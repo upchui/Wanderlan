@@ -45,12 +45,12 @@ uplink = "heim"
 changes = "server"
 
 [[map]]
-site = "haus3"
+site = "haus6"
 local = "native"
 shared = 20
 
 [[map]]
-site = "haus3"
+site = "haus6"
 local = 130
 shared = 30
 "#;

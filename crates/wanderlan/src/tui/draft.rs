@@ -617,7 +617,7 @@ mod tests {
             .network
             .sites
             .iter()
-            .position(|s| s.name == "haus3")
+            .position(|s| s.name == "haus6")
             .unwrap();
         draft.remove_site(index);
         assert_eq!(draft.network.maps.len(), before - 2);
@@ -643,10 +643,18 @@ mod tests {
         draft.rename_site(id("heim"), "home");
         draft.network.sites[1].name = "office".into();
         draft.rename_site(id("buero"), "office");
+        let haus6 = draft
+            .network
+            .sites
+            .iter()
+            .position(|s| s.name == "haus6")
+            .unwrap();
+        draft.network.sites[haus6].name = "haus66".into();
+        draft.rename_site(id("haus6"), "haus66");
         draft.revalidate();
         assert_eq!(draft.errors(), 0, "{:?}", draft.diagnostics);
         assert_eq!(draft.local.self_id, Some(id("home")));
-        assert!(draft.network.maps.iter().all(|m| m.site == id("haus33")));
+        assert!(draft.network.maps.iter().all(|m| m.site == id("haus66")));
         assert_eq!(
             draft
                 .local
@@ -656,7 +664,7 @@ mod tests {
                 .map(String::as_str),
             Some("ens20")
         );
-        let haus6 = draft.network.by_name("haus6").unwrap();
+        let haus6 = draft.network.by_name("haus66").unwrap();
         assert_eq!(haus6.uplink, Some(id("home")));
     }
 

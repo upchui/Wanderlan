@@ -42,8 +42,9 @@ vlans = "20,30"               # haus2 only takes part in VLANs 20 and 30
 
 [site.haus3]
 address = "10.8.0.12"
-# server = "heim"             # would make haus3 a client of heim
-# Source VLAN = VLAN on the trunk of haus3: VLAN 20 of the network is
-# untagged there, VLAN 30 is VLAN 130 there.
+server = "heim"               # haus3 is a client of heim: its only tunnel leads there
+# Source VLAN = VLAN on the trunk of haus3, the client end of that tunnel (a
+# server has the VLANs of the network): VLAN 20 of the network is untagged
+# there, VLAN 30 is VLAN 130 there.
 map = { 20 = "native", 30 = 130 }
 # tunnel_vlans = { heim = "20-30" }  # the tunnel to heim carries at most 20-30

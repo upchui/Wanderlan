@@ -10,7 +10,7 @@ use wanderlan_core::api::{BreakoutFamily, BreakoutStatus};
 use wanderlan_core::config::FieldPath;
 
 use super::{diagnostic_line, list, not_configured, severity_style, titled};
-use crate::tui::app::App;
+use crate::tui::app::{App, Grouped};
 use crate::tui::{format, theme};
 
 pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
@@ -30,45 +30,90 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let live: &[BreakoutStatus] = app.status.as_ref().map_or(&[], |s| &s.breakout);
     let running = app.running.as_ref().and_then(|r| r.network.as_ref());
     let rows = app.breakout_rows();
+    let grouped = app.breakout_list();
     let selected = app.breakouts_selected.min(rows.len().saturating_sub(1));
+    let total: usize = draft.network.sites.iter().map(|s| s.breakout.len()).sum();
+    let table_rect = if app.breakouts_filter.is_shown() {
+        let [filter, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(table_rect);
+        app.breakouts_filter.draw(frame, filter, rows.len(), total);
+        rest
+    } else {
+        table_rect
+    };
     let header = Row::new(vec![
-        "  SITE", "VLAN", "UPLINK", "IPV4", "IPV6", "EXC", "OUT/BACK",
+        "",
+        "TUNNEL / VLAN",
+        "UPLINK",
+        "IPV4",
+        "IPV6",
+        "EXC",
+        "OUT/BACK",
     ])
     .style(theme::header());
     let family = |f: &BreakoutFamily| match &f.dev {
         Some(dev) => Span::styled(format!("out {dev}"), theme::ok()),
         None => Span::styled("tunnel", theme::warn()),
     };
-    let table_rows: Vec<Row> = rows
+    let network = &draft.network;
+    let vlan = |vid: u16| format!("  {}", format::vlan_id(vid));
+    let head = |site| format::tunnel(network, site);
+    let first_width = grouped
         .iter()
-        .map(|(site, vid)| {
-            let index = draft
-                .network
+        .map(|r| match r {
+            Grouped::Head(site) => head(*site).chars().count(),
+            Grouped::Entry((_, vid)) => vlan(*vid).chars().count(),
+        })
+        .chain(std::iter::once("TUNNEL / VLAN".len()))
+        .max()
+        .unwrap_or_default()
+        .min(30);
+    let first = |text: &str| list::fit(text, u16::try_from(first_width).unwrap_or(30));
+    let table_rows: Vec<Row> = grouped
+        .iter()
+        .map(|r| {
+            let (site, vid) = match r {
+                Grouped::Head(site) => {
+                    let count = grouped
+                        .iter()
+                        .filter(|r| matches!(r, Grouped::Entry((s, _)) if s == site))
+                        .count();
+                    let what = match network.site(*site) {
+                        // A server breaks out nothing (the validation says
+                        // so).
+                        Some(s) if wanderlan_core::topology::is_server(s) => "ignored".to_string(),
+                        _ => format!("{count} VLAN{}", if count == 1 { "" } else { "s" }),
+                    };
+                    return Row::new(vec![
+                        Cell::from(""),
+                        Cell::from(Span::styled(first(&head(*site)), theme::bold())),
+                        Cell::from(Span::styled(what, theme::dim())),
+                    ]);
+                }
+                Grouped::Entry(entry) => *entry,
+            };
+            let index = network
                 .sites
                 .iter()
-                .position(|s| s.id == *site)
+                .position(|s| s.id == site)
                 .unwrap_or_default();
-            let entry = draft.network.site(*site).and_then(|s| s.breakout.get(vid));
+            let entry = network.site(site).and_then(|s| s.breakout.get(&vid));
             let marker = match running
-                .and_then(|n| n.site(*site))
-                .map(|s| s.breakout.get(vid))
+                .and_then(|n| n.site(site))
+                .map(|s| s.breakout.get(&vid))
             {
-                Some(Some(old)) if Some(old) == entry => Span::raw("  "),
-                Some(Some(_)) => Span::styled("* ", theme::warn()),
-                Some(None) | None if running.is_some() => Span::styled("+ ", theme::ok()),
-                _ => Span::raw("  "),
+                Some(Some(old)) if Some(old) == entry => Span::raw(" "),
+                Some(Some(_)) => Span::styled("*", theme::warn()),
+                Some(None) | None if running.is_some() => Span::styled("+", theme::ok()),
+                _ => Span::raw(" "),
             };
-            let shown = draft.network.site(*site).map_or_else(
-                || draft.network.label(*site),
-                |s| format::site_with_kind(&draft.network, s),
-            );
             let uplink = entry
                 .and_then(|b| b.uplink.clone())
                 .unwrap_or_else(|| "auto".into());
             let except = entry.map_or(0, |b| b.except.len());
             // One per segment (bridge) of this site with the VLAN.
-            let states: Vec<&BreakoutStatus> = if Some(*site) == me {
-                live.iter().filter(|b| b.vid == *vid).collect()
+            let states: Vec<&BreakoutStatus> = if Some(site) == me {
+                live.iter().filter(|b| b.vid == vid).collect()
             } else {
                 Vec::new()
             };
@@ -97,12 +142,8 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                 ),
             };
             Row::new(vec![
-                Cell::from(Line::from(vec![marker, Span::raw(shown)])),
-                Cell::from(if *vid == wanderlan_core::config::NATIVE_VID {
-                    "native".to_string()
-                } else {
-                    vid.to_string()
-                }),
+                Cell::from(marker),
+                Cell::from(first(&vlan(vid))),
                 Cell::from(uplink),
                 Cell::from(v4),
                 Cell::from(v6),
@@ -118,20 +159,27 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             ))
         })
         .collect();
-    let total = table_rows.len();
+    let count = table_rows.len();
     let widths = [
-        Constraint::Length(18),
-        Constraint::Length(4),
+        Constraint::Length(1),
+        Constraint::Length(u16::try_from(first_width).unwrap_or(30)),
         Constraint::Length(9),
         Constraint::Length(12),
         Constraint::Length(12),
         Constraint::Length(3),
         Constraint::Min(8),
     ];
-    let title = format!(" Local breakout: {total} VLAN(s) ");
+    let title = match app.breakouts_tunnel() {
+        Some(site) => format!(
+            " Local breakout of {}: {} of {total} - f: next tunnel ",
+            format::tunnel(network, site),
+            rows.len()
+        ),
+        None => format!(" Local breakout: {total} VLAN(s) "),
+    };
     let table = Table::new(table_rows, widths)
         .header(header)
-        .block(titled(title))
+        .block(titled(title.clone()))
         .row_highlight_style(theme::selected());
     if total == 0 {
         frame.render_widget(
@@ -149,14 +197,24 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             .block(titled(" Local breakout ")),
             table_rect,
         );
+    } else if count == 0 {
+        frame.render_widget(
+            Paragraph::new(" No breakout matches (/ changes the search, f the tunnel).")
+                .style(theme::dim())
+                .block(titled(title)),
+            table_rect,
+        );
     } else {
+        let row = rows
+            .get(selected)
+            .and_then(|b| grouped.iter().position(|r| *r == Grouped::Entry(*b)));
         list::show(
             frame,
             table,
             table_rect,
             &app.scrolls.breakouts,
-            Some(selected),
-            total,
+            row,
+            count,
             list::BOXED,
         );
     }

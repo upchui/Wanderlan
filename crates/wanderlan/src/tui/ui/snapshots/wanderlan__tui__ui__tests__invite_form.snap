@@ -15,7 +15,7 @@ expression: render(&app)
 "│ │                  empty: none; or the source VLAN that is untagged        │ │"
 "│ │                  (native) on its trunk                                   │ │"
 "│ │ Mappings                                                                 │ │"
-"│ │                  mapped:source, e.g. 130:30, 140:40 (source VLAN 30 is   │ │"
+"│ │                  source:mapped, e.g. 30:130, 40:140 (source VLAN 30 is   │ │"
 "│ │                  VLAN 130 on its trunk)                                  │ │"
 "│ │ Changes            only the server                                       │ │"
 "│ │                  who changes its VLANs, mappings, breakouts, online      │ │"

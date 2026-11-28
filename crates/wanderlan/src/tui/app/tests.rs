@@ -546,7 +546,7 @@ fn an_invitation_carries_the_rules_of_the_form() {
     }
     app.update(key(KeyCode::Tab));
     app.update(key(KeyCode::Tab));
-    for c in "130:30".chars() {
+    for c in "30:130".chars() {
         app.update(ch(c));
     }
     let fx = app.update(key(KeyCode::Enter));
@@ -560,7 +560,14 @@ fn an_invitation_carries_the_rules_of_the_form() {
     assert_eq!(sent.len(), 1, "{fx:?}");
     assert_eq!(sent[0].name.as_deref(), Some("haus7"));
     assert_eq!(sent[0].vlans.as_deref(), Some("native,20,30"));
-    assert_eq!(sent[0].translations.len(), 1);
+    // Source VLAN first: 30 is VLAN 130 on its trunk.
+    assert_eq!(
+        sent[0].translations,
+        [wanderlan_core::api::Translation {
+            local: 130,
+            shared: 30
+        }]
+    );
     assert_eq!(sent[0].changes(), wanderlan_core::config::Changes::Server);
     assert!(app.modal.is_none());
     assert!(
@@ -1342,5 +1349,69 @@ fn a_restricted_site_renames_itself_but_not_its_manager() {
             .is_some_and(|m| m.text.contains("only \"buero\" itself may")),
         "{:?}",
         app.message
+    );
+}
+
+#[test]
+fn mappings_and_breakouts_are_grouped_by_tunnel_and_filtered() {
+    use wanderlan_core::config::{Breakout, LocalVid, VlanMap};
+    let mut app = connected();
+    // Two clients of heim with mappings: haus5 and haus6.
+    let d = app.draft.as_mut().unwrap();
+    d.network.site_mut(id("haus5")).unwrap().uplink = Some(id("heim"));
+    d.network.maps.push(VlanMap {
+        site: id("haus5"),
+        local: LocalVid::Vid(150),
+        shared: 40,
+    });
+    for site in ["haus5", "haus6"] {
+        let site = d.network.site_mut(id(site)).unwrap();
+        site.breakout.insert(10, Breakout::default());
+        site.breakout.insert(20, Breakout::default());
+    }
+    app.update(ch('3'));
+    // Grouped in the order of the Sites view, by source VLAN inside.
+    assert_eq!(
+        app.map_rows(),
+        [
+            Grouped::Head(id("haus5")),
+            Grouped::Entry(2),
+            Grouped::Head(id("haus6")),
+            Grouped::Entry(0),
+            Grouped::Entry(1),
+        ]
+    );
+    // f: one tunnel after the other, then all again.
+    app.update(ch('f'));
+    assert_eq!(app.visible_maps(), [2]);
+    assert_eq!(app.maps_selected, 2, "the selection follows");
+    app.update(ch('f'));
+    assert_eq!(app.visible_maps(), [0, 1]);
+    app.update(ch('f'));
+    assert_eq!(app.visible_maps(), [2, 0, 1]);
+    // The search looks into the tunnel and the meaning too.
+    app.update(ch('/'));
+    for c in "untagged".chars() {
+        app.update(ch(c));
+    }
+    app.update(key(KeyCode::Enter));
+    assert_eq!(app.visible_maps(), [0]);
+
+    app.update(ch('7'));
+    assert_eq!(app.breakout_rows().len(), 4);
+    app.update(ch('f'));
+    assert_eq!(app.breakout_rows(), [(id("haus5"), 10), (id("haus5"), 20)]);
+    app.update(ch('/'));
+    for c in "20".chars() {
+        app.update(ch(c));
+    }
+    app.update(key(KeyCode::Enter));
+    assert_eq!(app.breakout_rows(), [(id("haus5"), 20)]);
+    assert_eq!(
+        app.breakout_list(),
+        [
+            Grouped::Head(id("haus5")),
+            Grouped::Entry((id("haus5"), 20))
+        ]
     );
 }

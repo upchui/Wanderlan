@@ -85,13 +85,16 @@ pub const SECTIONS: &[Section] = &[
         keys: &[
             ("v", "VLANs of the network (empty: all; e.g. native,10-50)"),
             ("o", "own VLANs of this site: trunk and own clients only"),
-            ("n", "new mapping (source VLAN -> mapped VLAN or native)"),
+            ("n", "new mapping on a tunnel (source -> mapped or native)"),
             ("e, Enter", "edit the mapping"),
             ("d, Del", "delete the mapping"),
+            ("f", "one tunnel after the other, then all again"),
             ("t", "tunnels: what each carries (Enter: limit it)"),
             ("/", "search in the mappings or the tunnels"),
         ],
-        text: "In the tunnel list (t): Enter limits what a tunnel carries, d lifts \
+        text: "The mappings are grouped by tunnel (server → client): a mapping \
+               gives a VLAN of the network another ID on the trunk of the client. \
+               In the tunnel list (t): Enter limits what a tunnel carries, d lifts \
                the limit; below it says which VLANs this site passes on.",
     },
     Section {
@@ -152,6 +155,8 @@ pub const SECTIONS: &[Section] = &[
             ),
             ("d, Del", "the VLAN goes through the tunnel again"),
             ("Enter on Uplink", "choose from the interfaces of this box"),
+            ("f", "one tunnel after the other, then all again"),
+            ("/", "search (tunnel, VLAN, uplink, exceptions)"),
         ],
         text: "Public IPv4 and IPv6 destinations of the VLAN leave through the uplink of \
                that client (masqueraded) instead of the tunnel to its server; its devices \
@@ -408,6 +413,8 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("n", "new"),
                 ("Enter", "edit"),
                 ("d", "remove"),
+                ("f", "tunnel"),
+                ("/", "search"),
                 ("Up/Down", "choose"),
             ],
             View::Vlans if app.vlans_tunnels => vec![
@@ -423,6 +430,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("n", "new"),
                 ("Enter", "edit"),
                 ("d", "delete"),
+                ("f", "tunnel"),
                 ("v", "VLANs"),
                 ("o", "own VLANs"),
                 ("/", "search"),

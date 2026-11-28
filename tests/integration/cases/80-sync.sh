@@ -100,6 +100,8 @@ check "site1 maps source VLAN 20 to VLAN 120 at lab" x site1 "wanderlan map add 
 wait_for 90 "site3 has the mapping" eval 'entry_of site3 lab | grep -q "^map = { 20 = 120 }"'
 check "site1 deletes it" x site1 "wanderlan map del lab 20 --confirm"
 check "the mapping is gone" eval '! entry_of site1 lab | grep -q "^map"'
+check "a server takes no new mapping (only the trunk of a client has them)" \
+  x site1 "! wanderlan map add site3 20 120 --confirm 2>/tmp/map.err && grep -q 'site \"site3\" is a server' /tmp/map.err"
 check "site1 removes lab" x site1 "wanderlan site remove lab --confirm"
 wait_for 90 "site3 no longer knows lab" eval '! entry_of site3 lab | grep -q lab'
 check "the network VLANs: nothing to change" x site1 "wanderlan vlans 10-50 | grep -q 'already'"

@@ -45,7 +45,20 @@ fn assert_error(network: &str, line: usize, contains: &str) {
 #[test]
 fn example_is_valid() {
     let outcome = load(EXAMPLE_NETWORK, EXAMPLE_LOCAL).expect("example loads");
-    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    // A network of an earlier version: its mappings at the server haus3
+    // still load (and work), they only warn.
+    let warnings: Vec<&str> = outcome
+        .warnings
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "map #1: site \"haus3\" is a server: VLAN mappings are only on the trunk of a client (the end of its tunnel to its server); new ones are refused, remove this one (wanderlan map del haus3 20)",
+            "map #2: site \"haus3\" is a server: VLAN mappings are only on the trunk of a client (the end of its tunnel to its server); new ones are refused, remove this one (wanderlan map del haus3 30)",
+        ]
+    );
     let Loaded::Configured(cfg) = outcome.loaded else {
         panic!("example must be configured");
     };
@@ -381,7 +394,7 @@ fn map_site_must_exist() {
 
 #[test]
 fn local_vid_inside_shared_range_is_a_warning() {
-    let network = EXAMPLE_NETWORK.replace("local = 130", "local = 15");
+    let network = example_with_client().replace("local = 130", "local = 15");
     let outcome = load(&network, LOCAL).expect("only a warning");
     assert_eq!(outcome.warnings.len(), 1);
     let w = &outcome.warnings[0];
@@ -500,7 +513,10 @@ fn reports_multiple_errors_at_once() {
 #[test]
 fn network_model_validation_without_text() {
     // The TUI validates the model directly; paths identify the field.
-    let mut network: Network = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
+    let mut network: Network = parse_network(&example_with_client())
+        .unwrap()
+        .network
+        .unwrap();
     network.sites[0].vlans = Some(crate::config::VlanSet::new());
     let diags = crate::config::validate(&network, None);
     assert_eq!(diags.len(), 1);
@@ -864,6 +880,16 @@ fn pid(name: &str) -> String {
 
 const EXAMPLE_NETWORK_2: &str = include_str!("../../../../../packaging/examples/network.toml");
 
+/// [`EXAMPLE_NETWORK`] as the example of today: haus3 a client of heim
+/// (mappings are on the trunk of a client).
+fn example_with_client() -> String {
+    edit(
+        EXAMPLE_NETWORK,
+        "# uplink = \"heim\"             # would make haus3 a client of heim",
+        "uplink = \"heim\"",
+    )
+}
+
 /// `text` with `from` replaced; fails if `from` is not there (a silent
 /// no-op would test nothing).
 fn edit(text: &str, from: &str, to: &str) -> String {
@@ -873,7 +899,7 @@ fn edit(text: &str, from: &str, to: &str) -> String {
 
 #[test]
 fn both_formats_describe_the_same_network() {
-    let old = parse_network(EXAMPLE_NETWORK).unwrap();
+    let old = parse_network(&example_with_client()).unwrap();
     let new = parse_network(EXAMPLE_NETWORK_2).unwrap();
     assert!(old.old_format());
     assert!(!new.old_format());
@@ -888,8 +914,9 @@ fn names_by_hand_are_written_back_with_identities() {
     let text = render_network(&network);
     assert!(
         text.contains(&format!(
-            "\n[site.\"{}\"]  # no box has joined as this site yet\nname = \"haus3\"\naddress = \"10.8.0.12\"\nmap = {{ 20 = \"native\", 30 = 130 }}\n",
-            pid("haus3")
+            "\n[site.\"{}\"]  # no box has joined as this site yet\nname = \"haus3\"\naddress = \"10.8.0.12\"\nserver = \"{}\"  # heim\nchanges = \"both\"\nmap = {{ 20 = \"native\", 30 = 130 }}\n",
+            pid("haus3"),
+            pid("heim")
         )),
         "{text}"
     );
@@ -1064,20 +1091,20 @@ fn errors_in_format_2_name_the_line() {
             "unknown field `colour`",
         ),
         (
-            haus3,
-            "[site.haus3]\naddress = \"10.8.0.12\"\nserver = \"\"\n",
+            "server = \"heim\"               #",
+            "server = \"\"               #",
             "server = \"\"",
             "a site without `server` is a server",
         ),
         (
-            haus3,
-            "[site.haus3]\naddress = \"10.8.0.12\"\nserver = \"nowhere\"\n",
+            "server = \"heim\"               #",
+            "server = \"nowhere\"               #",
             "server = \"nowhere\"",
             "server \"nowhere\" is not a site of the network",
         ),
         (
-            haus3,
-            "[site.haus3]\naddress = \"10.8.0.12\"\nserver = \"haus3\"\n",
+            "server = \"heim\"               #",
+            "server = \"haus3\"               #",
             "server = \"haus3\"",
             "cannot be its own server",
         ),

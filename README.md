@@ -200,8 +200,8 @@ towards the VPN (VPN addresses `10.8.0.1` at `hq` and `10.8.0.2` at
   VPN (and their own LAN, if any).
 * Only part of the network at a site: give the invitation its VLANs
   (`wanderlan invite --name office --vlans 10,20`), put the untagged traffic
-  of the site into a VLAN (`--native 30`) or map VLAN IDs (`--map 130:30`:
-  VLAN 130 there is source VLAN 30); see [Everyday tasks](#everyday-tasks).
+  of the site into a VLAN (`--native 30`) or map VLAN IDs (`--map 30:130`:
+  source VLAN 30 is VLAN 130 there); see [Everyday tasks](#everyday-tasks).
 * No DHCP server of its own on the switch at the second site, otherwise the
   one network has two.
 * Do not connect the two networks a second way as well (another VPN bridge,
@@ -343,19 +343,25 @@ decided.
 ### VLAN mappings
 
 A mapping gives a VLAN of the network, the **source VLAN**, another name on
-one site's trunk, the **mapped VLAN**:
+the trunk of a client, the **mapped VLAN**. It belongs to the tunnel of the
+client (`hq → lab`): a server has the VLANs of the network. A new or changed
+mapping on a server is refused; one there already (of an earlier version, or
+of a client made a server) still works, but warns until it is removed
+(`wanderlan map del <server> <source>`).
 
 * `source VLAN 30 = untagged at lab`: what arrives untagged at lab's trunk is
   VLAN 30 everywhere else, and VLAN 30 leaves lab's trunk untagged;
 * `source VLAN 30 = VLAN 130 at lab`: VLAN 130 at lab is VLAN 30 everywhere
   else.
 
-The VLAN mapping views (Site, Source VLAN, Mapped VLAN) show next to each
-site whether it is a server or a client. In `network.toml` the mappings are
-in the table of their site, source first: `map = { 30 = "native", 40 = 140 }`.
-On the command line `wanderlan map add <site> <source> <mapped>` names the
-source VLAN first too; an invitation's `--map MAPPED:SOURCE` (e.g. `130:30`)
-names the VLAN on the new site's trunk first, as the new site sees it.
+The VLAN mapping view (`3`) groups the mappings by tunnel (`hq → lab`), each
+by source VLAN; `/` searches (tunnel, sites, VLANs, meaning), `f` shows one
+tunnel after the other. A new mapping (`n`) chooses among the tunnels of the
+clients. In `network.toml` the mappings are in the table of their site,
+source first: `map = { 30 = "native", 40 = 140 }`. On the command line
+`wanderlan map add <site> <source> <mapped>` and an invitation's
+`--map SOURCE:MAPPED` (e.g. `30:130`: source VLAN 30 is VLAN 130 on the new
+site's trunk) name the source VLAN first too.
 
 The translation runs in tc (action `vlan`, module `act_vlan`). A kernel
 without it (Raspberry Pi kernels) gets the same rules in the nftables table
@@ -570,7 +576,7 @@ Keys refer to the terminal UI (`wanderlan`); every change ends with `a`
 **Invite a site.** Sites, `i`: name, VLANs, untagged VLAN, translations and
 "Changes" (who changes its tunnel later: only this site, only the new site,
 or both). CLI:
-`wanderlan invite --name lab --native 30 --map 130:30`. A code works once and
+`wanderlan invite --name lab --native 30 --map 40:140`. A code works once and
 is valid for a day (`--valid 2h`, `--valid 7d` or `--valid never`); expired
 codes are removed. Open codes with the time they are still valid: Sites, `I`
 (`d` deletes), or `wanderlan invite list` / `wanderlan invite delete <code>`.
@@ -813,7 +819,7 @@ was not restarted in between.
 | `site.<id>.online` | `true` | `false`: the tunnels of the site stay down. Sites that join start with `false`. |
 | `site.<id>.vlans` | `network.vlans` | VLANs this site takes part in. |
 | `site.<id>.own_vlans` | none | The site's own VLANs: on its trunk and towards its own clients, never towards its server. The site itself may always change them. |
-| `site.<id>.map` | none | VLAN mappings: `{ <source VLAN> = <mapped VLAN> }`. The source VLAN is the VLAN in the network (one of the VLANs of the site, not 1), the mapped VLAN its ID on the site's trunk or `"native"` (untagged), e.g. `{ 30 = "native", 40 = 140 }`. |
+| `site.<id>.map` | none | VLAN mappings of a client: `{ <source VLAN> = <mapped VLAN> }`. The source VLAN is the VLAN in the network (one of the VLANs of the site, not 1), the mapped VLAN its ID on the site's trunk or `"native"` (untagged), e.g. `{ 30 = "native", 40 = 140 }`. At a server: a warning (new ones are refused). |
 | `site.<id>.tunnel_vlans` | none | The most the tunnel to another site (its identity) carries (on top of the VLANs of both sites), e.g. `{ "Hq7pR2mT…=" = "30-40" }`; `"none"`: no VLAN at all. At one of the two sites. |
 | `site.<id>.control_port` | `network.control_port` | UDP and TCP port of this site's daemon. Only the site itself changes it (`wanderlan settings control-port`). |
 | `site.<id>.tunnel_port` | its own control port + 1; without one, `network.tunnel_port` | UDP port of this site's tunnels; a tunnel through NAT also sends from the one above. Only the site itself changes it. |
@@ -1098,11 +1104,11 @@ clicked.
 |-----|------|
 | `1` | Overview: this site with its role, the tunnel neighbours live (reply, round trip, path MTU, MSS, port state, MAC addresses, throughput, config in sync or `refused`), traffic of the tunnels and of every trunk, a graph of all tunnels and the LOAD of each over time (`z`: 2 min, 10 min, 1 h), and all known sites with role and link (`via hq` for sites without a tunnel from here), each server with its clients indented below. One cursor runs through the neighbours and the sites. `Enter` on a neighbour: traffic graph, the VLANs of the tunnel with their live traffic (Up/Down, `Enter` opens one: every port, MACs, graph; `m` its MAC table, PgUp/PgDn scroll its ports), round-trip graph with the lost probes, min/avg/max round trip, jitter, probe loss, counters, where it is probed (its address and ports) and, without answers, what to check (Left/Right: the next neighbour); on a site: its details. `o` on a site takes it online or offline (to the review), `u` / `U` unblock the port of a neighbour / a trunk port, `p` measures the path MTU, `t` optimizes the tunnel to the selected neighbour again (with `rps_transport = "auto"` here or there; also in its details). While a tunnel is optimized (about 30 s), a line above the neighbours, `tuning…` in its row and the status line of every view show it; its details show what was measured and kept, or the setting. |
 | `2` | Sites: name, address, VLANs, role, who changes it ("Changes"), tunnel; clients indented below their server. `Enter`: details (role, address and ports, VLANs, every tunnel with what it carries, mappings, who may change it; Up/Down: the next site). Invite (`i`), open invitations (`I`), online/offline (`o`), new (`n`), edit (`e`: name, address, VLANs, "Server", "Changes"), rename (`N`), delete (`d`), the VLANs of the network (`m`), trunk ports of this host (`l`). |
-| `3` | VLANs: the VLANs of the network (`v`), the own VLANs of this site (`o`) and the mappings (`n`, `Enter`, `d`) with their site and its role; conflicts are marked right away. `t` switches to the tunnels: what each carries, its limit (`Enter`, `d`). |
+| `3` | VLANs: the VLANs of the network (`v`), the own VLANs of this site (`o`) and the mappings (`n`, `Enter`, `d`), grouped by tunnel (server → client), with search (`/`) and one tunnel after the other (`f`); conflicts are marked right away. `t` switches to the tunnels: what each carries, its limit (`Enter`, `d`). |
 | `4` | MAC addresses: filter (`/`; `vlan:20` for one VLAN), sort (`s`, `o`). |
 | `5` | Log: live events in local time (`t`: UTC), filter by level (`l`), site (`p`) and text (`/`). |
 | `6` | Setup: new network or join; on a configured site invite (`i`) and reset (`R`). |
-| `7` | Breakout: the [local breakouts](#local-breakout) of all sites, per VLAN, with uplink and exceptions; for this site where IPv4 and IPv6 leave now (or why they go through the tunnel) and the traffic, above it the uplinks of this box. New (`n`), edit (`Enter`; `Enter` on the uplink lists the interfaces of this box to choose from), remove (`d`). |
+| `7` | Breakout: the [local breakouts](#local-breakout) of all sites, grouped by tunnel (server → client), per VLAN, with uplink and exceptions; for this site where IPv4 and IPv6 leave now (or why they go through the tunnel) and the traffic, above it the uplinks of this box. New (`n`), edit (`Enter`; `Enter` on the uplink lists the interfaces of this box to choose from), remove (`d`), search (`/`), one tunnel after the other (`f`). |
 | `8` | Settings of this host only (this site, trunk, commit timeout, path MTU check, MSS, its ports), each with an explanation, the trunk of every tunnel, and the role and rights of this site. `Enter` on a trunk lists the interfaces of the host to choose from (`Space`, `m`: main port). Saved, a setting (also a trunk) is applied at once, not kept in the draft; `c` keeps it. |
 
 Changes of the network are collected in a draft (the settings of this host
@@ -1128,7 +1134,7 @@ and keeps trying.
 | `wanderlan status [--json]` | This site, all known sites with role and link, the tunnel neighbours |
 | `wanderlan log [-f]` | Event log |
 | `wanderlan vlan <vid> [--json]` | Traffic of one VLAN on every port of this site now, its counters and MAC addresses |
-| `wanderlan invite [--name N] [--vlans V] [--native VID] [--map MAPPED:SOURCE]... [--changes server\|client\|both] [--valid DURATION\|never]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>` |
+| `wanderlan invite [--name N] [--vlans V] [--native VID] [--map SOURCE:MAPPED]... [--changes server\|client\|both] [--valid DURATION\|never]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>` |
 | `wanderlan invite list` / `wanderlan invite delete <code>` | Open invitations of this site |
 | `wanderlan new [--name N] [--address IP] [--trunk IF] [--vlans V] [--confirm]` | Start a new network with this site (on an unconfigured site), like the setup wizard |
 | `wanderlan join <address>[:port] <code> [--name N] [--trunk IF]` | Join a network (on an unconfigured site) |
@@ -1140,7 +1146,7 @@ and keeps trying.
 | `wanderlan site remove <name>` | Remove a site with its mappings (not while it has clients) |
 | `wanderlan site vlans <name> <vlans\|default>` | The VLANs of a site |
 | `wanderlan vlans <vlans\|all>` | The VLANs of the network |
-| `wanderlan map add <site> <source> <mapped\|native>` / `wanderlan map del <site> <source>` | VLAN mappings: source VLAN = mapped VLAN on the site's trunk |
+| `wanderlan map add <client> <source> <mapped\|native>` / `wanderlan map del <site> <source>` | VLAN mappings: source VLAN = mapped VLAN on the trunk of a client |
 | `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`): shown, or one changed. Only this site's: every site sets its own |
 | `wanderlan trunk <site> <interfaces\|default>` | Trunk ports of the tunnel to a site, or (this site's name) of the default trunk; several separated by commas |
 | `wanderlan own-vlans <site> <vlans\|none>` | Own VLANs of a site (trunk and its own clients only) |

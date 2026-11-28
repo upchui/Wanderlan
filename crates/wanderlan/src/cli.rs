@@ -457,9 +457,9 @@ pub struct RuleArgs {
     /// Source VLAN for the untagged traffic of the new site.
     #[arg(long)]
     native: Option<u16>,
-    /// Mapping MAPPED:SOURCE, e.g. 130:30: VLAN 130 on the new site's trunk
-    /// is source VLAN 30 (repeatable).
-    #[arg(long = "map", value_name = "MAPPED:SOURCE", value_parser = parse_translation)]
+    /// Mapping SOURCE:MAPPED, e.g. 30:130: source VLAN 30 is VLAN 130 on the
+    /// new site's trunk (repeatable).
+    #[arg(long = "map", value_name = "SOURCE:MAPPED", value_parser = parse_translation)]
     maps: Vec<api::Translation>,
     /// Who changes the tunnel of the new site later: "server" (only this
     /// site, the default), "client" (only the new site) or "both".
@@ -515,10 +515,11 @@ fn validity(inv: &Invitation) -> String {
     }
 }
 
+/// `SOURCE:MAPPED`: the source VLAN first, as everywhere.
 fn parse_translation(text: &str) -> Result<api::Translation, String> {
-    let (local, shared) = text
+    let (shared, local) = text
         .split_once(':')
-        .ok_or_else(|| format!("\"{text}\" is not MAPPED:SOURCE, e.g. 130:30"))?;
+        .ok_or_else(|| format!("\"{text}\" is not SOURCE:MAPPED, e.g. 30:130"))?;
     let vid = |v: &str| {
         v.trim()
             .parse::<u16>()
@@ -579,7 +580,8 @@ pub enum SiteAction {
 pub enum MapAction {
     /// Add a mapping, or change the mapped VLAN of a source VLAN.
     Add {
-        /// The site whose trunk uses another VLAN ID.
+        /// The client whose trunk uses another VLAN ID (the end of its
+        /// tunnel; a server has the VLANs of the network).
         site: String,
         /// The VLAN in the network (one of the VLANs of the site).
         #[arg(value_parser = clap::value_parser!(u16).range(1..=4094))]

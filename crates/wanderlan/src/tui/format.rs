@@ -2,6 +2,8 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
+use wanderlan_core::identity::SiteId;
+
 /// An age in seconds: `12s`, `5m`, `3h`, `2d`.
 pub fn age(secs: u64) -> String {
     match secs {
@@ -142,6 +144,43 @@ pub fn site_with_kind(
 ) -> String {
     let uplink = site.uplink.map(|up| network.label(up));
     format!("{} ({})", network.label(site.id), kind(uplink.as_deref()))
+}
+
+/// The tunnel of a client, from its server: `heim → marcel`; its VLAN
+/// mappings and breakouts are at its end. A server has no such tunnel:
+/// `haus3 (server)`.
+pub fn tunnel(network: &wanderlan_core::config::Network, site: SiteId) -> String {
+    match network.site(site).map(|s| s.uplink) {
+        Some(Some(up)) => format!("{} → {}", network.label(up), network.label(site)),
+        Some(None) => format!("{} (server)", network.label(site)),
+        None => network.label(site),
+    }
+}
+
+/// A VLAN ID as written: `native` for the untagged traffic, else the
+/// number.
+pub fn vlan_id(vid: u16) -> String {
+    if vid == wanderlan_core::config::NATIVE_VID {
+        "native".into()
+    } else {
+        vid.to_string()
+    }
+}
+
+/// What a VLAN mapping does: `source VLAN 30 = VLAN 130 at marcel`.
+pub fn map_meaning(
+    network: &wanderlan_core::config::Network,
+    map: &wanderlan_core::config::VlanMap,
+) -> String {
+    let site = network.label(map.site);
+    match map.local {
+        wanderlan_core::config::LocalVid::Native => {
+            format!("source VLAN {} = untagged at {site}", map.shared)
+        }
+        wanderlan_core::config::LocalVid::Vid(v) => {
+            format!("source VLAN {} = VLAN {v} at {site}", map.shared)
+        }
+    }
 }
 
 /// The role of a site: `server`, or `client of <uplink>`.

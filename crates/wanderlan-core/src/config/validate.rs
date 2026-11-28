@@ -536,6 +536,21 @@ impl Validator {
                 }
                 Some(_) => {}
             }
+            // A mapping is for the trunk of a client (the end of its tunnel).
+            // Networks of earlier versions may have one at a server, and a
+            // client made a server keeps its own: it still works, not an
+            // error, so the server keeps running after an update; new ones
+            // are refused (`policy`).
+            if network.site(id).is_some_and(crate::topology::is_server) {
+                self.warning(
+                    FieldPath::map_field(i, "site"),
+                    format!(
+                        "map #{}: site \"{site}\" is a server: VLAN mappings are only on the trunk of a client (the end of its tunnel to its server); new ones are refused, remove this one (wanderlan map del {site} {})",
+                        i + 1,
+                        map.shared
+                    ),
+                );
+            }
             // The VLAN on its trunk is a VLAN ID too (an invitation over the
             // API is not checked by the forms).
             if let LocalVid::Vid(local) = map.local

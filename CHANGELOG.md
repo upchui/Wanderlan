@@ -55,6 +55,23 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
   less and less often (at most every 10 minutes, at once when the peer has
   another revision).
 
+### VLAN mappings per tunnel; mappings and breakouts grouped
+
+- A VLAN mapping belongs to the tunnel of a client (`hq → lab`), on the
+  client's trunk: a server has the VLANs of the network. The terminal UI
+  offers only those tunnels; a new or changed mapping on a server is
+  refused (TUI, `wanderlan map add`, the API). One there already (of an
+  earlier version, or of a client made a server: its switch still uses
+  those VLAN IDs) still works and warns until it is removed.
+- **`wanderlan invite --map` names the source VLAN first now**, as
+  `network.toml` and `wanderlan map add` do: `--map 30:130` is source VLAN
+  30 = VLAN 130 on the trunk of the new site (before: `130:30`; an old
+  command is read the other way around). The field "Mappings" of the
+  invitation in the terminal UI too.
+- The VLAN mappings (`3`) and the breakouts (`7`) in the terminal UI are
+  grouped by tunnel, in the order of the Sites view; `/` searches (in the
+  breakouts too, new), `f` shows one tunnel after the other, then all again.
+
 ### Fixes in the throughput tools and the switch check
 
 - The speed test and the calibration authenticate before a box counts as

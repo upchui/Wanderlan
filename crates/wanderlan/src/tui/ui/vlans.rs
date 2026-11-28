@@ -6,10 +6,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
-use wanderlan_core::config::{FieldPath, LocalVid, Network, Severity, VlanMap, VlanSet};
+use wanderlan_core::config::{FieldPath, Severity, VlanSet};
 
 use super::{diagnostic_line, list, not_configured, severity_style, titled};
-use crate::tui::app::App;
+use crate::tui::app::{App, Grouped};
 use crate::tui::draft::Draft;
 use crate::tui::{format, theme};
 
@@ -45,7 +45,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     }
     if lines.is_empty() {
         lines.push(Line::styled(
-            " A mapping changes the VLAN ID on one site's trunk; all other sites see the source VLAN.",
+            " A mapping changes the VLAN ID on the trunk of a client; all other sites see the source VLAN.",
             theme::dim(),
         ));
     }
@@ -111,14 +111,6 @@ fn marked(text: String, severity: Option<Severity>) -> Cell<'static> {
     match severity {
         Some(s) => Cell::from(format!("{text} !")).style(theme::severity(s)),
         None => Cell::from(text),
-    }
-}
-
-fn effect(network: &Network, map: &VlanMap) -> String {
-    let site = network.label(map.site);
-    match map.local {
-        LocalVid::Native => format!("source VLAN {} = untagged at {site}", map.shared),
-        LocalVid::Vid(v) => format!("source VLAN {} = VLAN {v} at {site}", map.shared),
     }
 }
 
@@ -265,141 +257,166 @@ fn draw_tunnels(frame: &mut Frame, app: &App, draft: &Draft, area: Rect, detail:
 }
 
 fn draw_maps(frame: &mut Frame, app: &App, draft: &Draft, area: Rect) {
-    // The marker of a change and the number share a column ("* 2").
-    let number_width = draft.network.maps.len().max(1).to_string().len();
-    let header = Row::new(vec![
-        format!("  {:>number_width$}", "#"),
-        "SITE".into(),
-        "SOURCE VLAN".into(),
-        "MAPPED VLAN".into(),
-        "MEANING".into(),
-    ])
-    .style(theme::header());
+    let network = &draft.network;
     let running = app.running.as_ref().and_then(|r| r.network.as_ref());
-    let shown = app.visible_maps();
+    let rows = app.map_rows();
+    let total = network.maps.len();
+    let shown = rows
+        .iter()
+        .filter(|r| matches!(r, Grouped::Entry(_)))
+        .count();
     let area = if app.maps_filter.is_shown() {
         let [filter, rest] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-        app.maps_filter
-            .draw(frame, filter, shown.len(), draft.network.maps.len());
+        app.maps_filter.draw(frame, filter, shown, total);
         rest
     } else {
         area
     };
-    let selected_row = shown
-        .iter()
-        .position(|i| *i == app.maps_selected)
-        .unwrap_or_default();
-    let site_text = |map: &VlanMap| {
-        draft.network.site(map.site).map_or_else(
-            || draft.network.label(map.site),
-            |s| format::site_with_kind(&draft.network, s),
-        )
+    let errors = (0..total)
+        .filter(|&i| draft.worst_within(&FieldPath::map(i)) == Some(Severity::Error))
+        .count();
+    let title = match app.maps_tunnel() {
+        Some(site) => format!(
+            " VLAN mappings of {}: {shown} of {total} - f: next tunnel ",
+            format::tunnel(network, site)
+        ),
+        None if errors > 0 => {
+            format!(" VLAN mappings: {total} ({errors} with conflicts) - t: tunnels ")
+        }
+        None => format!(" VLAN mappings: {total} - t: tunnels "),
     };
-    let rows: Vec<Row> = shown
+    if rows.is_empty() {
+        let text = if total == 0 {
+            " No mappings: every site uses the VLAN IDs of the network. n adds one to the tunnel of a client."
+        } else {
+            " No mapping matches (/ changes the search, f the tunnel)."
+        };
+        frame.render_widget(
+            Paragraph::new(text)
+                .style(theme::dim())
+                .wrap(Wrap { trim: false })
+                .block(titled(title)),
+            area,
+        );
+        return;
+    }
+    // The texts first: the tunnel column is as wide as its longest head
+    // (at most 30), the meaning gets the rest.
+    let number = |i: usize| format!("  #{}", i + 1);
+    let head = |site| format::tunnel(network, site);
+    let summary = |site, count: usize| match network.site(site) {
+        None => "the site does not exist".to_string(),
+        Some(s) if wanderlan_core::topology::is_server(s) => {
+            "a server: remove them (new ones are refused)".to_string()
+        }
+        Some(_) => format!(
+            "{count} mapping{} on the trunk of {}",
+            if count == 1 { "" } else { "s" },
+            network.label(site)
+        ),
+    };
+    let mark = |i: usize, key: &str| draft.worst_at(&FieldPath::map_field(i, key));
+    let tunnel_width = rows
         .iter()
-        .filter_map(|&i| draft.network.maps.get(i).map(|m| (i, m)))
-        .map(|(i, map)| {
-            let at = |key: &str| draft.worst_at(&FieldPath::map_field(i, key));
-            let marker = match running {
-                Some(old) if old.maps.contains(map) => Span::raw(" "),
-                Some(old)
-                    if old.maps.iter().any(|m| {
-                        m.site == map.site && (m.local == map.local || m.shared == map.shared)
-                    }) =>
-                {
-                    Span::styled("*", theme::warn())
-                }
-                Some(_) => Span::styled("+", theme::ok()),
-                None => Span::raw(" "),
-            };
-            Row::new(vec![
-                Cell::from(Line::from(vec![
-                    marker,
-                    Span::raw(format!(" {:>number_width$}", i + 1)),
-                ])),
-                marked(site_text(map), at("site")),
-                marked(map.shared.to_string(), at("shared")),
-                marked(map.local.to_string(), at("local")),
-                Cell::from(effect(&draft.network, map)),
-            ])
-            .style(severity_style(draft.worst_within(&FieldPath::map(i))))
+        .map(|r| match r {
+            Grouped::Head(site) => head(*site).chars().count(),
+            Grouped::Entry(i) => number(*i).chars().count() + mark(*i, "site").map_or(0, |_| 2),
         })
-        .collect();
-    let empty = rows.is_empty();
-    // SITE as wide as its longest entry (with " !"), # as its largest
-    // number, over all mappings (the columns stay put while filtering).
-    let site_width = draft
-        .network
-        .maps
-        .iter()
-        .enumerate()
-        .map(|(i, map)| {
-            let mark = draft
-                .worst_at(&FieldPath::map_field(i, "site"))
-                .map_or(0, |_| 2);
-            site_text(map).chars().count() + mark
-        })
+        .chain(std::iter::once("TUNNEL".len()))
         .max()
         .unwrap_or_default()
-        .clamp(4, 21);
-    let meaning_width = draft
-        .network
-        .maps
+        .min(30);
+    let count_of = |site| {
+        rows.iter()
+            .filter(|r| matches!(r, Grouped::Entry(i) if network.maps.get(*i).is_some_and(|m| m.site == site)))
+            .count()
+    };
+    let meaning_of = |r: &Grouped<usize>| match r {
+        Grouped::Head(site) => summary(*site, count_of(*site)),
+        Grouped::Entry(i) => network
+            .maps
+            .get(*i)
+            .map(|m| format::map_meaning(network, m))
+            .unwrap_or_default(),
+    };
+    // Inside the border and the scrollbar; room between the columns: two
+    // spaces, as long as the longest meaning still fits.
+    let inner = usize::from(area.width.saturating_sub(3));
+    let longest = rows
         .iter()
-        .map(|m| effect(&draft.network, m).chars().count())
+        .map(|r| meaning_of(r).chars().count())
         .max()
         .unwrap_or_default();
-    // Room between the columns: up to three spaces, as long as the longest
-    // meaning still fits (in 80 columns that leaves one).
-    let fixed = 2 + number_width + site_width + 11 + 11 + meaning_width;
-    let inner = usize::from(area.width.saturating_sub(2));
-    let spacing: u16 = (1..=3)
-        .rev()
-        .find(|&s| fixed + 4 * usize::from(s) <= inner)
-        .unwrap_or(1);
+    let fixed = 1 + tunnel_width + 11 + 11;
+    let spacing: u16 = if fixed + longest + 8 <= inner { 2 } else { 1 };
+    let meaning_width = inner.saturating_sub(fixed + 4 * usize::from(spacing));
+    let fit = |text: &str, width: usize| list::fit(text, u16::try_from(width).unwrap_or(u16::MAX));
+    let table_rows: Vec<Row> = rows
+        .iter()
+        .map(|r| match r {
+            Grouped::Head(site) => Row::new(vec![
+                Cell::from(""),
+                Cell::from(Span::styled(fit(&head(*site), tunnel_width), theme::bold())),
+                Cell::from(""),
+                Cell::from(""),
+                Cell::from(Span::styled(
+                    fit(&meaning_of(r), meaning_width),
+                    theme::dim(),
+                )),
+            ]),
+            Grouped::Entry(i) => {
+                let Some(map) = network.maps.get(*i) else {
+                    return Row::new(Vec::<Cell>::new());
+                };
+                let marker = match running {
+                    Some(old) if old.maps.contains(map) => Span::raw(" "),
+                    Some(old)
+                        if old.maps.iter().any(|m| {
+                            m.site == map.site && (m.local == map.local || m.shared == map.shared)
+                        }) =>
+                    {
+                        Span::styled("*", theme::warn())
+                    }
+                    Some(_) => Span::styled("+", theme::ok()),
+                    None => Span::raw(" "),
+                };
+                Row::new(vec![
+                    Cell::from(marker),
+                    marked(number(*i), mark(*i, "site")),
+                    marked(map.shared.to_string(), mark(*i, "shared")),
+                    marked(map.local.to_string(), mark(*i, "local")),
+                    Cell::from(fit(&meaning_of(r), meaning_width)),
+                ])
+                .style(severity_style(draft.worst_within(&FieldPath::map(*i))))
+            }
+        })
+        .collect();
+    let header = Row::new(vec!["", "TUNNEL", "SOURCE VLAN", "MAPPED VLAN", "MEANING"])
+        .style(theme::header());
     let widths = [
-        Constraint::Length(u16::try_from(2 + number_width).unwrap_or(5)),
-        Constraint::Length(u16::try_from(site_width).unwrap_or(21)),
+        Constraint::Length(1),
+        Constraint::Length(u16::try_from(tunnel_width).unwrap_or(30)),
         Constraint::Length(11),
         Constraint::Length(11),
         Constraint::Min(10),
     ];
-    let errors = (0..draft.network.maps.len())
-        .filter(|&i| draft.worst_within(&FieldPath::map(i)) == Some(Severity::Error))
-        .count();
-    let title = if errors > 0 {
-        format!(
-            " VLAN mappings: {} ({errors} with conflicts) - t: tunnels ",
-            draft.network.maps.len()
-        )
-    } else {
-        format!(" VLAN mappings: {} - t: tunnels ", draft.network.maps.len())
-    };
-    let total = rows.len();
-    let table = Table::new(rows, widths)
+    let selected = rows
+        .iter()
+        .position(|r| *r == Grouped::Entry(app.maps_selected));
+    let count = table_rows.len();
+    let table = Table::new(table_rows, widths)
         .column_spacing(spacing)
         .header(header)
         .block(titled(title))
         .row_highlight_style(theme::selected());
-    if empty {
-        frame.render_widget(
-            Paragraph::new(
-                " No mappings: every site uses the VLAN IDs of the network. n adds one.",
-            )
-            .style(theme::dim())
-            .block(titled(" VLAN mappings ")),
-            area,
-        );
-    } else {
-        list::show(
-            frame,
-            table,
-            area,
-            &app.scrolls.maps,
-            Some(selected_row),
-            total,
-            list::BOXED,
-        );
-    }
+    list::show(
+        frame,
+        table,
+        area,
+        &app.scrolls.maps,
+        selected,
+        count,
+        list::BOXED,
+    );
 }

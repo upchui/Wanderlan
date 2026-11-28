@@ -321,7 +321,7 @@ impl Form {
             Field::text(
                 "translations",
                 "Mappings",
-                "mapped:source, e.g. 130:30, 140:40 (source VLAN 30 is VLAN 130 on its trunk)",
+                "source:mapped, e.g. 30:130, 40:140 (source VLAN 30 is VLAN 130 on its trunk)",
                 "",
             ),
             Field::choice(
@@ -389,18 +389,23 @@ impl Form {
     pub fn map(draft: &Draft, index: Option<usize>, site_hint: Option<SiteId>) -> Self {
         let network = &draft.network;
         let existing = index.and_then(|i| network.maps.get(i));
-        // "marcel (client)": where the mapped traffic comes from.
+        // "heim → marcel": the tunnels of the clients, the mapping is at
+        // their end (a server has the VLANs of the network); the site of
+        // the mapping as it is, should it be a server of an earlier version.
         let sites: Vec<String> = network
             .sites
             .iter()
-            .map(|s| format::site_with_kind(network, s))
+            .filter(|s| {
+                !wanderlan_core::topology::is_server(s) || existing.is_some_and(|m| m.site == s.id)
+            })
+            .map(|s| format::tunnel(network, s.id))
             .collect();
         let site = existing
             .map(|m| m.site)
             .or(site_hint)
             .or(draft.local.self_id)
-            .and_then(|id| network.site(id))
-            .map(|s| format::site_with_kind(network, s))
+            .filter(|id| network.site(*id).is_some())
+            .map(|id| format::tunnel(network, id))
             .unwrap_or_default();
         let (local, shared) = existing.map_or_else(
             || ("native".to_string(), String::new()),
@@ -413,8 +418,8 @@ impl Form {
         let fields = vec![
             Field::choice(
                 "site",
-                "Site",
-                "the site whose trunk uses a different VLAN",
+                "Tunnel",
+                "server → client: the trunk of the client uses other VLAN IDs",
                 sites,
                 &site,
             ),
@@ -1553,15 +1558,15 @@ fn vlans_field(vlans: &VlanSet) -> Field {
     )
 }
 
-/// Parses `130:30, 140:40`.
+/// Parses `30:130, 40:140`: source VLAN first, as everywhere.
 fn parse_translations(text: &str) -> Result<Vec<Translation>, String> {
     text.split(',')
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(|t| {
-            let (local, shared) = t
+            let (shared, local) = t
                 .split_once(':')
-                .ok_or_else(|| format!("\"{t}\" is not mapped:source, e.g. 130:30"))?;
+                .ok_or_else(|| format!("\"{t}\" is not source:mapped, e.g. 30:130"))?;
             Ok(Translation {
                 local: parse_vid(local.trim())?,
                 shared: parse_vid(shared.trim())?,
@@ -1601,9 +1606,10 @@ fn own_vlans_field(site: Option<&Site>) -> Field {
 const NO_SERVER: &str = "none (a server)";
 
 /// The site of a choice: its label (`c1`, `c1#Ab3dK9xQ`), maybe with its
-/// kind (`marcel (client)`).
+/// kind (`marcel (client)`), or the tunnel to it (`heim → marcel`).
 fn site_choice(network: &Network, value: &str) -> Option<SiteId> {
-    let label = value.split(" (").next().unwrap_or_default().trim();
+    let site = value.rsplit(" → ").next().unwrap_or_default();
+    let label = site.split(" (").next().unwrap_or_default().trim();
     network.find(label).ok().map(|s| s.id)
 }
 
@@ -1791,8 +1797,8 @@ mod tests {
     #[test]
     fn site_vlans_are_parsed_and_checked_against_mappings() {
         let d = draft();
-        // haus3 maps native traffic to VLAN 20 and local 130 to 30.
-        let index = d.network.sites.iter().position(|s| s.name == "haus3");
+        // haus6 maps native traffic to VLAN 20 and local 130 to 30.
+        let index = d.network.sites.iter().position(|s| s.name == "haus6");
         let mut form = Form::site(&d, index);
         form.focus = 2;
         type_text(&mut form, &d, "x");
@@ -1831,8 +1837,13 @@ mod tests {
                 .contains("not an IPv4 address")
         );
 
-        // A second native mapping for haus3 conflicts with map #1.
-        let mut map = Form::map(&d, None, Some(id("haus3")));
+        // A second native mapping for haus6 conflicts with map #1.
+        let mut map = Form::map(&d, None, Some(id("haus6")));
+        // Only the tunnels of clients: no server to choose.
+        let Input::Choice { options, .. } = &map.fields[0].input else {
+            panic!("a choice");
+        };
+        assert_eq!(options, &["heim → haus6"]);
         map.focus = 1;
         type_text(&mut map, &d, "40");
         let local = map.field("local").unwrap();

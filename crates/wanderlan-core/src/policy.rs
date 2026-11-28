@@ -440,6 +440,7 @@ fn check_changes(
             ));
         }
     }
+    check_server_maps(old, new)?;
     for site in &old.sites {
         if !editors
             .iter()
@@ -493,6 +494,26 @@ fn check_changes(
         }
     }
     Ok(())
+}
+
+/// A VLAN mapping is for the trunk of a client, the end of its tunnel to its
+/// server; a server has the VLANs of the network. A new or changed one at a
+/// server is refused. One there already stays until it is removed (see the
+/// warning of the validation): of an earlier version, or of a client made a
+/// server (the switch there still uses that VLAN ID).
+fn check_server_maps(old: &Network, new: &Network) -> Result<(), String> {
+    let server = |id: SiteId| new.site(id).is_some_and(topology::is_server);
+    match new
+        .maps
+        .iter()
+        .find(|m| server(m.site) && !old.maps.contains(m))
+    {
+        Some(map) => Err(format!(
+            "site \"{}\" is a server: VLAN mappings are only on the trunk of a client (the end of its tunnel to its server)",
+            new.label(map.site)
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The sites that get another identity ([`crate::rename::rekeys`]): a site
@@ -568,6 +589,36 @@ mod tests {
             site("d", 4, Some("a"), Changes::Both),
         ];
         network
+    }
+
+    #[test]
+    fn a_server_takes_no_new_vlan_mapping() {
+        let map = |site: &str| VlanMap {
+            site: id(site),
+            local: LocalVid::Vid(130),
+            shared: 30,
+        };
+        let old = network();
+        let mut new = old.clone();
+        new.maps.push(map("a"));
+        let err = check_edit(&old, &new, id("a")).unwrap_err();
+        assert!(err.contains("site \"a\" is a server"), "{err}");
+        // A client: fine. Made a server, it keeps them (they warn), but
+        // takes no new one.
+        let mut client = old.clone();
+        client.maps.push(map("c"));
+        assert!(check_edit(&old, &client, id("a")).is_ok());
+        let mut server = client.clone();
+        server.sites[2].uplink = None;
+        assert!(check_edit(&client, &server, id("a")).is_ok());
+        let mut more = server.clone();
+        more.maps[0].local = LocalVid::Native;
+        assert!(check_edit(&server, &more, id("a")).is_err());
+        // One of an earlier version stays until it is removed.
+        let mut other = new.clone();
+        other.sites[1].online = false;
+        assert!(check_edit(&new, &other, id("a")).is_ok());
+        assert!(check_edit(&new, &old, id("a")).is_ok());
     }
 
     #[test]

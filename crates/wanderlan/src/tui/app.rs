@@ -537,6 +537,78 @@ pub struct Scrolls {
     pub tabs_width: std::cell::Cell<u16>,
 }
 
+/// A row of a list grouped by tunnel (the VLAN mappings, the breakouts):
+/// the head of a group, named by the client at the end of the tunnel (or
+/// a server, from an earlier version), or one of its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grouped<T> {
+    /// The head of the entries of a site.
+    Head(SiteId),
+    /// An entry.
+    Entry(T),
+}
+
+/// `entries` (site and entry, each site's in their order) grouped by site:
+/// the sites in the order of the Sites view (servers with their clients
+/// below), unknown ones last; with `only` just that site's.
+fn group_rows<T: Copy>(
+    network: &wanderlan_core::config::Network,
+    entries: &[(SiteId, T)],
+    only: Option<SiteId>,
+) -> Vec<Grouped<T>> {
+    let mut order: Vec<SiteId> = topology::tree_order(network)
+        .into_iter()
+        .filter_map(|(i, _)| network.sites.get(i).map(|s| s.id))
+        .collect();
+    for (site, _) in entries {
+        if !order.contains(site) {
+            order.push(*site);
+        }
+    }
+    let mut rows = Vec::new();
+    for site in order.into_iter().filter(|s| only.is_none_or(|o| o == *s)) {
+        let mut group = entries
+            .iter()
+            .filter(|(s, _)| *s == site)
+            .map(|(_, e)| Grouped::Entry(*e))
+            .peekable();
+        if group.peek().is_some() {
+            rows.push(Grouped::Head(site));
+            rows.extend(group);
+        }
+    }
+    rows
+}
+
+/// The heads of grouped rows.
+fn heads<T>(rows: &[Grouped<T>]) -> Vec<SiteId> {
+    rows.iter()
+        .filter_map(|r| match r {
+            Grouped::Head(s) => Some(*s),
+            Grouped::Entry(_) => None,
+        })
+        .collect()
+}
+
+/// The entries of grouped rows, in their order.
+fn entries<T: Copy>(rows: &[Grouped<T>]) -> Vec<T> {
+    rows.iter()
+        .filter_map(|r| match r {
+            Grouped::Entry(e) => Some(*e),
+            Grouped::Head(_) => None,
+        })
+        .collect()
+}
+
+/// The tunnel filter after `f`: from all tunnels to the first, then one
+/// after the other; after the last all again.
+fn next_tunnel(tunnels: &[SiteId], current: Option<SiteId>) -> Option<SiteId> {
+    match current.and_then(|c| tunnels.iter().position(|t| *t == c)) {
+        Some(i) => tunnels.get(i + 1).copied(),
+        None => tunnels.first().copied(),
+    }
+}
+
 /// A list the mouse can point at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListId {
@@ -641,8 +713,14 @@ pub struct App {
     pub sites_filter: Filter,
     /// Search in the VLAN mappings.
     pub maps_filter: Filter,
+    /// The VLAN mappings of one tunnel only (`f`): its client.
+    pub maps_tunnel: Option<SiteId>,
     /// Search in the tunnels.
     pub tunnels_filter: Filter,
+    /// Search in the breakouts.
+    pub breakouts_filter: Filter,
+    /// The breakouts of one tunnel only (`f`): its client.
+    pub breakouts_tunnel: Option<SiteId>,
     /// Selected tunnel in the VLAN view.
     pub tunnels_selected: usize,
     /// The setup wizard.
@@ -728,7 +806,10 @@ impl App {
             vlans_tunnels: false,
             sites_filter: Filter::default(),
             maps_filter: Filter::default(),
+            maps_tunnel: None,
             tunnels_filter: Filter::default(),
+            breakouts_filter: Filter::default(),
+            breakouts_tunnel: None,
             tunnels_selected: 0,
             wizard: Wizard::new(),
             invitation: None,
@@ -2371,8 +2452,9 @@ impl App {
                 self.sites_selected = site;
                 again
             }
+            // A click on the head of a group does nothing.
             ListId::Maps => {
-                let Some(&map) = self.visible_maps().get(index) else {
+                let Some(&Grouped::Entry(map)) = self.map_rows().get(index) else {
                     return;
                 };
                 let again = self.maps_selected == map;
@@ -2385,6 +2467,12 @@ impl App {
                 again
             }
             ListId::Breakouts => {
+                let Some(&Grouped::Entry(breakout)) = self.breakout_list().get(index) else {
+                    return;
+                };
+                let Some(index) = self.breakout_rows().iter().position(|b| *b == breakout) else {
+                    return;
+                };
                 let again = self.breakouts_selected == index;
                 self.breakouts_selected = index;
                 again
@@ -3478,22 +3566,65 @@ impl App {
             .collect()
     }
 
-    /// Indices of the VLAN mappings passing the search.
+    /// Indices of the VLAN mappings passing the search and the tunnel
+    /// filter, in the order of the view.
     pub fn visible_maps(&self) -> Vec<usize> {
+        entries(&self.map_rows())
+    }
+
+    /// The rows of the VLAN mappings: grouped by tunnel, by source VLAN
+    /// inside a group; those passing the search and the tunnel filter.
+    pub fn map_rows(&self) -> Vec<Grouped<usize>> {
+        self.map_rows_of(self.maps_tunnel())
+    }
+
+    /// The tunnel the VLAN mappings are filtered by (`f`), while its site
+    /// is there (a sync may have removed it).
+    pub fn maps_tunnel(&self) -> Option<SiteId> {
+        self.maps_tunnel.filter(|s| self.has_site(*s))
+    }
+
+    /// The tunnel the breakouts are filtered by (`f`), while its site is
+    /// there.
+    pub fn breakouts_tunnel(&self) -> Option<SiteId> {
+        self.breakouts_tunnel.filter(|s| self.has_site(*s))
+    }
+
+    fn has_site(&self, site: SiteId) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|d| d.network.site(site).is_some())
+    }
+
+    fn map_rows_of(&self, tunnel: Option<SiteId>) -> Vec<Grouped<usize>> {
         let Some(d) = &self.draft else {
             return Vec::new();
         };
-        d.network
+        let network = &d.network;
+        let mut found: Vec<(SiteId, usize)> = network
             .maps
             .iter()
             .enumerate()
             .filter(|(_, m)| {
-                let site = d.network.label(m.site);
-                self.maps_filter
-                    .matches(&[&site, &m.local.to_string(), &m.shared.to_string()])
+                let site = network.site(m.site);
+                let server = site
+                    .and_then(|s| s.uplink)
+                    .map_or_else(String::new, |up| network.label(up));
+                let kind = format::kind(site.and_then(|s| s.uplink).map(|_| ""));
+                self.maps_filter.matches(&[
+                    &format::tunnel(network, m.site),
+                    &network.label(m.site),
+                    &server,
+                    kind,
+                    &m.shared.to_string(),
+                    &m.local.to_string(),
+                    &format::map_meaning(network, m),
+                ])
             })
-            .map(|(i, _)| i)
-            .collect()
+            .map(|(i, m)| (m.site, i))
+            .collect();
+        found.sort_by_key(|(_, i)| network.maps.get(*i).map(|m| (m.shared, m.local)));
+        group_rows(network, &found, tunnel)
     }
 
     /// The rows of the tunnel table passing the search.
@@ -3525,6 +3656,7 @@ impl App {
             View::Sites => &mut self.sites_filter,
             View::Vlans if self.vlans_tunnels => &mut self.tunnels_filter,
             View::Vlans => &mut self.maps_filter,
+            View::Breakout => &mut self.breakouts_filter,
             View::Log => &mut self.log.text,
             _ => return None,
         };
@@ -4004,8 +4136,15 @@ impl App {
         let Some(draft) = &self.draft else {
             return;
         };
+        let network = &draft.network;
+        let client = |s: SiteId| {
+            network
+                .site(s)
+                .is_some_and(|s| !wanderlan_core::topology::is_server(s))
+        };
         match key.code {
             KeyCode::Char('/') => self.maps_filter.start(),
+            KeyCode::Char('f') => self.next_maps_tunnel(),
             KeyCode::Char('v') => {
                 if self.may_change_network_vlans()
                     && let Some(draft) = &self.draft
@@ -4022,25 +4161,39 @@ impl App {
                 }
             }
             KeyCode::Char('n') => {
-                let mut form = Form::map(draft, None, None);
-                // Only sites this site may change.
+                // In the tunnel shown (else this site's, if a client).
+                let hint = self.maps_tunnel().filter(|s| client(*s));
+                let mut form = Form::map(draft, None, hint);
+                // Only the tunnels of clients (a server has the VLANs of
+                // the network), and only those this site may change.
                 let draft = draft.clone();
-                if form.limit_sites("site", |s| self.may_change_quietly(s), &draft) {
+                if form.limit_sites("site", |s| client(s) && self.may_change_quietly(s), &draft) {
                     self.modal = Some(Modal::Form(form));
                 } else {
                     self.say(
                         MessageKind::Error,
-                        "There is no site whose mappings this site may change.",
+                        "There is no tunnel whose mappings this site may change (mappings are on the trunk of a client).",
                     );
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('e')
+                if selected < count && selected_map_site.is_some_and(|s| !client(s)) =>
+            {
+                if let Some(site) = selected_map_site {
+                    let text = format!(
+                        "{} is a server: its mapping (of an earlier version) still works but cannot be changed; d removes it.",
+                        network.label(site)
+                    );
+                    self.say(MessageKind::Info, text);
                 }
             }
             KeyCode::Enter | KeyCode::Char('e') if selected < count => {
                 let mut form = Form::map(draft, Some(selected), None);
-                // Moved only to a site this site may change (as with `n`).
+                // Moved only to a tunnel this site may change (as with `n`).
                 let draft = draft.clone();
                 form.limit_sites(
                     "site",
-                    |s| Some(s) == selected_map_site || self.may_change_quietly(s),
+                    |s| Some(s) == selected_map_site || (client(s) && self.may_change_quietly(s)),
                     &draft,
                 );
                 self.modal = Some(Modal::Form(form));
@@ -4063,17 +4216,74 @@ impl App {
         }
     }
 
-    /// The rows of the breakout view: every VLAN of every site with a
-    /// breakout, in the order of the sites.
+    /// The breakouts of the view (site and VLAN), in its order: those
+    /// passing the search and the tunnel filter.
     pub fn breakout_rows(&self) -> Vec<(SiteId, u16)> {
+        entries(&self.breakout_list())
+    }
+
+    /// The rows of the breakout view: grouped by tunnel, by VLAN inside a
+    /// group; those passing the search and the tunnel filter.
+    pub fn breakout_list(&self) -> Vec<Grouped<(SiteId, u16)>> {
+        self.breakout_list_of(self.breakouts_tunnel())
+    }
+
+    fn breakout_list_of(&self, tunnel: Option<SiteId>) -> Vec<Grouped<(SiteId, u16)>> {
         let Some(d) = &self.draft else {
             return Vec::new();
         };
-        d.network
+        let network = &d.network;
+        let me = d.local.self_id;
+        let live: &[wanderlan_core::api::BreakoutStatus] =
+            self.status.as_ref().map_or(&[], |s| &s.breakout);
+        let found: Vec<(SiteId, (SiteId, u16))> = network
             .sites
             .iter()
-            .flat_map(|s| s.breakout.keys().map(|vid| (s.id, *vid)))
-            .collect()
+            .flat_map(|s| s.breakout.iter().map(move |(vid, b)| (s, *vid, b)))
+            .filter(|(site, vid, b)| {
+                let server = site.uplink.map_or_else(String::new, |up| network.label(up));
+                // What this site does with it now: the interfaces it
+                // leaves by, or "tunnel".
+                let doing: Vec<String> = live
+                    .iter()
+                    .filter(|l| Some(site.id) == me && l.vid == *vid)
+                    .flat_map(|l| [&l.ipv4, &l.ipv6])
+                    .map(|f| f.dev.clone().unwrap_or_else(|| "tunnel".into()))
+                    .collect();
+                let mut fields = vec![
+                    format::tunnel(network, site.id),
+                    network.label(site.id),
+                    server,
+                    format::vlan_id(*vid),
+                    b.uplink.clone().unwrap_or_else(|| "auto".into()),
+                ];
+                fields.extend(b.except.iter().map(ToString::to_string));
+                fields.extend(doing);
+                let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+                self.breakouts_filter.matches(&fields)
+            })
+            .map(|(site, vid, _)| (site.id, (site.id, vid)))
+            .collect();
+        group_rows(network, &found, tunnel)
+    }
+
+    /// `f` in the VLAN mappings: the next tunnel filter.
+    fn next_maps_tunnel(&mut self) {
+        self.maps_tunnel = next_tunnel(&heads(&self.map_rows_of(None)), self.maps_tunnel());
+        self.clamp_selection();
+    }
+
+    /// `f` in the breakouts: the next tunnel filter.
+    fn next_breakouts_tunnel(&mut self) {
+        let tunnels = heads(&self.breakout_list_of(None));
+        let next = next_tunnel(&tunnels, self.breakouts_tunnel());
+        // The same breakout stays selected where it is still shown.
+        let before = self.breakout_rows().get(self.breakouts_selected).copied();
+        self.breakouts_tunnel = next;
+        self.breakouts_selected = before
+            .and_then(|b| self.breakout_rows().iter().position(|x| *x == b))
+            .unwrap_or(0);
+        self.clamp_selection();
     }
 
     /// Keys of the breakout view.
@@ -4114,8 +4324,14 @@ impl App {
                 .is_some_and(wanderlan_core::topology::is_server)
         };
         match key.code {
+            KeyCode::Char('/') => self.breakouts_filter.start(),
+            KeyCode::Char('f') => self.next_breakouts_tunnel(),
             KeyCode::Char('n') => {
-                let site = selected.map(|(s, _)| s).or(draft.local.self_id);
+                // In the tunnel shown, or that of the selected breakout.
+                let site = self
+                    .breakouts_tunnel()
+                    .or(selected.map(|(s, _)| s))
+                    .or(draft.local.self_id);
                 if let Some(draft) = self.draft.clone() {
                     let mut form = Form::breakout(&draft, None, site);
                     // Only clients (a server is where the gateways are),
