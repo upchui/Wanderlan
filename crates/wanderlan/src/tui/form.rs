@@ -331,6 +331,12 @@ impl Form {
                 Changes::ALL.iter().map(|c| c.label().to_string()).collect(),
                 Changes::Server.label(),
             ),
+            Field::text(
+                "valid",
+                "Valid",
+                "how long the code works: 2h, 7d, never; empty: a day",
+                "",
+            ),
         ];
         let title = match draft.local.self_id {
             Some(me) => format!(
@@ -354,6 +360,7 @@ impl Form {
             native: text("native").and_then(|v| v.parse().ok()),
             translations: parse_translations(&self.value("translations")).unwrap_or_default(),
             changes: self.value("changes").parse().ok(),
+            valid_secs: text("valid").and_then(|v| crate::cli::parse_validity(&v).ok()),
             ..SiteRules::default()
         }
     }
@@ -1334,6 +1341,13 @@ impl Form {
                 return None;
             }
         };
+        let valid = self.value("valid");
+        if !valid.trim().is_empty()
+            && let Err(msg) = crate::cli::parse_validity(&valid)
+        {
+            self.set_error("valid", msg);
+            return None;
+        }
         if self.fields.iter().any(|f| f.error.is_some()) {
             return None;
         }

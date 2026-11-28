@@ -182,6 +182,7 @@ pub fn status() -> Status {
         networks: vec!["default".into()],
         conflicts: Vec::new(),
         shared_switch: Vec::new(),
+        kernel: Vec::new(),
         peers: vec![
             PeerStatus {
                 macs: 12,
@@ -268,6 +269,7 @@ pub fn unconfigured_status() -> Status {
         networks: vec!["default".into()],
         conflicts: Vec::new(),
         shared_switch: Vec::new(),
+        kernel: Vec::new(),
         peers: Vec::new(),
         sites: Vec::new(),
         blocked: Vec::new(),

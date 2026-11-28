@@ -149,6 +149,16 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Check what this kernel has for wanderlan: the modules (loaded, built
+    /// in, loadable or missing) and the way each function takes here (e.g.
+    /// VLAN mappings in nftables without the tc action vlan). Runs without
+    /// the daemon, also before setting up; exit code 1 if wanderlan cannot
+    /// run on this kernel.
+    Kernel {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Measure with a peer whether spreading the receive work over the cores
     /// (RPS) helps, on both boxes, and keep the better setting (about 30 s
     /// of full load; done by itself whenever a tunnel comes up).
@@ -486,7 +496,7 @@ impl RuleArgs {
 }
 
 /// `never` (0) or a duration of at least a minute, in seconds.
-fn parse_validity(text: &str) -> Result<u64, String> {
+pub fn parse_validity(text: &str) -> Result<u64, String> {
     if text.trim() == "never" {
         return Ok(0);
     }
@@ -573,6 +583,17 @@ pub enum SiteAction {
         #[arg(long)]
         confirm: bool,
     },
+    /// Set the address a site is reached at in the transport network (its
+    /// server decides; a server: every server).
+    Address {
+        /// The site.
+        name: String,
+        /// Its IPv4 address in the transport network (e.g. the VPN).
+        address: std::net::Ipv4Addr,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 /// What `wanderlan map` does.
@@ -646,6 +667,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Validate { file, local }) => validate(&file, local.as_deref()),
+        Some(Command::Kernel { json }) => kernel(json),
         Some(Command::Init { dir, force }) => init(dir.as_deref(), force),
         Some(Command::Status { json }) => status(&socket, json).await,
         Some(Command::Apply {
@@ -1851,6 +1873,23 @@ async fn site_command(socket: &Path, action: SiteAction) -> Result<ExitCode> {
             })
             .await
         }
+        SiteAction::Address {
+            name,
+            address,
+            confirm,
+        } => {
+            edit_site(socket, &name, confirm, |entry, _| {
+                if entry.address == address {
+                    return Ok(Edit::Nothing(format!(
+                        "{} is at {address} already.",
+                        entry.name
+                    )));
+                }
+                entry.address = address;
+                Ok(Edit::Done(format!("{} is at {address}", entry.name)))
+            })
+            .await
+        }
     }
 }
 
@@ -2222,6 +2261,74 @@ async fn connect_to(socket: &Path, network: Option<String>) -> Result<Client> {
     Ok(client.for_network(Some(name)))
 }
 
+/// `wanderlan kernel`: what this kernel has for wanderlan.
+fn kernel(json: bool) -> Result<ExitCode> {
+    let report = wanderlan_core::kernel::check(Path::new("/"));
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        for line in kernel_lines(&report) {
+            println!("{line}");
+        }
+    }
+    Ok(if report.runs() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// The report of `wanderlan kernel` as lines.
+pub fn kernel_lines(report: &wanderlan_core::kernel::Report) -> Vec<String> {
+    use wanderlan_core::kernel::Verdict;
+    let mut out = vec![format!(
+        "Linux {} ({})",
+        report.release,
+        std::env::consts::ARCH
+    )];
+    out.push(String::new());
+    let width = report
+        .functions
+        .iter()
+        .map(|f| f.name.len())
+        .max()
+        .unwrap_or_default();
+    for f in &report.functions {
+        let verdict = match f.verdict {
+            Verdict::Ok => "ok",
+            Verdict::Fallback => "ok, another way",
+            Verdict::Missing if f.required => "MISSING",
+            Verdict::Missing => "not possible",
+            Verdict::Unknown => "unknown",
+        };
+        out.push(format!("{:<width$}  {verdict}: {}", f.name, f.text));
+    }
+    out.push(String::new());
+    out.push("Modules:".into());
+    for (name, have) in &report.modules {
+        out.push(format!("  {name:<16} {}", have.label()));
+    }
+    out.push(match &report.config {
+        Some(from) => format!("Kernel configuration: {from}"),
+        None => "Kernel configuration: not found (/boot/config-<release>, /proc/config.gz); options without a module are not checked".into(),
+    });
+    out.push(String::new());
+    let missing = report.missing();
+    out.push(if missing.is_empty() {
+        "wanderlan runs on this kernel.".into()
+    } else {
+        format!(
+            "wanderlan cannot run on this kernel: {}.",
+            missing
+                .iter()
+                .map(|f| format!("{} ({})", f.name, f.text))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    });
+    out
+}
+
 fn validate(file: &Path, local: Option<&Path>) -> Result<ExitCode> {
     let network_text =
         std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
@@ -2416,7 +2523,7 @@ fn format_rate(bps: u64) -> String {
 
 /// `wanderlan perf`.
 async fn perf(socket: &Path, seconds: u32, json: bool) -> Result<ExitCode> {
-    use wanderlan_core::api::{FindingLevel, Perf, PerfParams};
+    use wanderlan_core::api::{Perf, PerfParams};
     let client = connect(socket).await?;
     if !json {
         println!("Watching for {seconds} s …");
@@ -2430,18 +2537,28 @@ async fn perf(socket: &Path, seconds: u32, json: bool) -> Result<ExitCode> {
         println!("{}", serde_json::to_string_pretty(&perf)?);
         return Ok(ExitCode::SUCCESS);
     }
+    for line in perf_lines(&perf) {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The findings of `wanderlan perf` as lines (also the terminal UI's).
+pub fn perf_lines(perf: &wanderlan_core::api::Perf) -> Vec<String> {
+    use wanderlan_core::api::FindingLevel;
+    let mut out = Vec::new();
     for finding in &perf.findings {
         let mark = match finding.level {
             FindingLevel::Problem => "PROBLEM",
             FindingLevel::Hint => "hint   ",
             FindingLevel::Ok => "ok     ",
         };
-        println!("{mark} {}", finding.text);
+        out.push(format!("{mark} {}", finding.text));
         if let Some(fix) = &finding.fix {
-            println!("        → {fix}");
+            out.push(format!("        → {fix}"));
         }
     }
-    Ok(ExitCode::SUCCESS)
+    out
 }
 
 /// `wanderlan tune <site>`.
@@ -2489,7 +2606,7 @@ async fn tune(socket: &Path, site: &str, json: bool) -> Result<ExitCode> {
 
 /// `wanderlan speedtest <site>`.
 async fn speedtest(socket: &Path, site: &str, seconds: u32, json: bool) -> Result<ExitCode> {
-    use wanderlan_core::api::{SpeedRun, Speedtest, SpeedtestParams};
+    use wanderlan_core::api::{Speedtest, SpeedtestParams};
     let client = connect(socket).await?;
     if !json {
         println!("Measuring for about {} s …", seconds * 6 + 5);
@@ -2504,11 +2621,21 @@ async fn speedtest(socket: &Path, site: &str, seconds: u32, json: bool) -> Resul
         println!("{}", serde_json::to_string_pretty(&test)?);
         return Ok(ExitCode::SUCCESS);
     }
+    for line in speedtest_lines(&test) {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The result of `wanderlan speedtest` as lines (also the terminal UI's).
+pub fn speedtest_lines(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
+    use wanderlan_core::api::SpeedRun;
+    let mut out = Vec::new();
     let peer = &test.peer;
-    println!(
+    out.push(format!(
         "Speed test with \"{peer}\" ({}), {} s per measurement:",
         test.address, test.seconds
-    );
+    ));
     let cell = |run: Option<&SpeedRun>| -> String {
         let Some(run) = run else {
             return String::new();
@@ -2541,28 +2668,30 @@ async fn speedtest(socket: &Path, site: &str, seconds: u32, json: bool) -> Resul
     }
     let up_head = format!("here → {peer}");
     let down_head = format!("{peer} → here");
-    println!("  {:<22} {:<42} {down_head}", "", up_head);
+    out.push(format!("  {:<22} {:<42} {down_head}", "", up_head));
     for frame in rows {
         let label = frame.map_or_else(
             || "TCP (transport)".to_string(),
             |f| format!("tunnel, {f} B frames"),
         );
         let find = |up: bool| test.runs.iter().find(|r| r.frame == frame && r.up == up);
-        println!(
+        out.push(format!(
             "  {label:<22} {:<42} {}",
             cell(find(true)),
             cell(find(false))
-        );
+        ));
     }
     if let Some(pmtu) = test.pmtu
         && pmtu < wanderlan_core::mtu::PROBE_MAX
     {
-        println!("Path MTU {pmtu}: full frames are split in two outside; the smaller frames fit.");
+        out.push(format!(
+            "Path MTU {pmtu}: full frames are split in two outside; the smaller frames fit."
+        ));
     }
-    println!(
-        "Frames are sent as fast as the sender can: what arrives per second is what the way takes (\"lost\": what it could not take; ≥: all arrived, the sender was the limit). Core: the busiest core of the receiver and its share of network work."
+    out.push(
+        "Frames are sent as fast as the sender can: what arrives per second is what the way takes (\"lost\": what it could not take; ≥: all arrived, the sender was the limit). Core: the busiest core of the receiver and its share of network work.".into(),
     );
-    Ok(ExitCode::SUCCESS)
+    out
 }
 
 /// `wanderlan breakout` without arguments.
@@ -2781,6 +2910,9 @@ async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             p.name,
             p.sync_error.as_deref().unwrap_or_default()
         );
+    }
+    for note in &st.kernel {
+        println!("Kernel: {note}");
     }
     println!();
     for p in &st.peers {

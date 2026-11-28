@@ -107,10 +107,14 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   `act_vlan`, `act_gact` and `nf_tables` (standard kernels have them; the
   service loads them when it starts); for a local breakout also the NAT
   modules of nftables, which the kernel loads by itself. Without `act_vlan`
-  (Raspberry Pi kernels do not build it) VLAN mappings need Linux 6.10 or
-  later: nftables translates them then. The breakout uses the bridge meta
-  of nftables (`nft_meta_bridge`) where there is one; without it (Raspberry
-  Pi kernels again) its rules name the trunk ports instead.
+  (Raspberry Pi kernels do not build it), flower or gact, nftables
+  translates the VLAN mappings on Linux 6.1.93, 6.6.33, 6.10 or later, and
+  8021q subinterfaces of the trunk do it on an older kernel. The breakout
+  uses the bridge meta of nftables (`nft_meta_bridge`) where there is one;
+  without it (Raspberry Pi kernels again) its rules name the trunk ports
+  instead. `wanderlan kernel` checks a box (also before it is set up, e.g. a
+  small board with the kernel of its vendor) and says what it lacks and
+  which way wanderlan takes.
 
 ## Installation
 
@@ -363,11 +367,12 @@ source first: `map = { 30 = "native", 40 = 140 }`. On the command line
 `--map SOURCE:MAPPED` (e.g. `30:130`: source VLAN 30 is VLAN 130 on the new
 site's trunk) name the source VLAN first too.
 
-The translation runs in tc (action `vlan`, module `act_vlan`). A kernel
-without it (Raspberry Pi kernels) gets the same rules in the nftables table
-`bridge wanderlan` instead, in the base chains `pre` and `post`: Linux 6.10
-and later rewrite the VLAN ID there. The log says so once. On an older
-kernel without `act_vlan` the mapping cannot work, and the error says why.
+The translation runs in tc (flower, actions `vlan` and `gact`, the clsact
+qdisc). A kernel without one of them (Raspberry Pi kernels lack `act_vlan`)
+gets the same rules in the nftables table `bridge wanderlan` instead, in the
+base chains `pre` and `post`: Linux 6.1.93, 6.6.33, 6.10 and later rewrite
+the VLAN ID there (an older kernel would garble the frames). The log says
+so once, and `wanderlan status` and Settings (`8`) keep saying it.
 
 A site with mappings checks every 30 s whether its trunk and the trunk of a
 peer are in one switch network: a marker frame in the source VLAN through
@@ -1103,13 +1108,13 @@ clicked.
 | Key | View |
 |-----|------|
 | `1` | Overview: this site with its role, the tunnel neighbours live (reply, round trip, path MTU, MSS, port state, MAC addresses, throughput, config in sync or `refused`), traffic of the tunnels and of every trunk, a graph of all tunnels and the LOAD of each over time (`z`: 2 min, 10 min, 1 h), and all known sites with role and link (`via hq` for sites without a tunnel from here), each server with its clients indented below. One cursor runs through the neighbours and the sites. `Enter` on a neighbour: traffic graph, the VLANs of the tunnel with their live traffic (Up/Down, `Enter` opens one: every port, MACs, graph; `m` its MAC table, PgUp/PgDn scroll its ports), round-trip graph with the lost probes, min/avg/max round trip, jitter, probe loss, counters, where it is probed (its address and ports) and, without answers, what to check (Left/Right: the next neighbour); on a site: its details. `o` on a site takes it online or offline (to the review), `u` / `U` unblock the port of a neighbour / a trunk port, `p` measures the path MTU, `t` optimizes the tunnel to the selected neighbour again (with `rps_transport = "auto"` here or there; also in its details). While a tunnel is optimized (about 30 s), a line above the neighbours, `tuning…` in its row and the status line of every view show it; its details show what was measured and kept, or the setting. |
-| `2` | Sites: name, address, VLANs, role, who changes it ("Changes"), tunnel; clients indented below their server. `Enter`: details (role, address and ports, VLANs, every tunnel with what it carries, mappings, who may change it; Up/Down: the next site). Invite (`i`), open invitations (`I`), online/offline (`o`), new (`n`), edit (`e`: name, address, VLANs, "Server", "Changes"), rename (`N`), delete (`d`), the VLANs of the network (`m`), trunk ports of this host (`l`). |
+| `2` | Sites: name, address, VLANs, role, who changes it ("Changes"), tunnel; clients indented below their server. `Enter`: details (role, address and ports, VLANs, every tunnel with what it carries, mappings, who may change it; Up/Down: the next site). Invite (`i`), open invitations (`I`), online/offline (`o`), new (`n`), edit (`e`: name, address, VLANs, "Server", "Changes"), rename (`N`), delete (`d`), the VLANs of the network (`m`), trunk ports of this host (`l`), unblock the tunnel port to the site (`u`). |
 | `3` | VLANs: the VLANs of the network (`v`), the own VLANs of this site (`o`) and the mappings (`n`, `Enter`, `d`), grouped by tunnel (server → client), with search (`/`) and one tunnel after the other (`f`); conflicts are marked right away. `t` switches to the tunnels: what each carries, its limit (`Enter`, `d`). |
 | `4` | MAC addresses: filter (`/`; `vlan:20` for one VLAN), sort (`s`, `o`). |
 | `5` | Log: live events in local time (`t`: UTC), filter by level (`l`), site (`p`) and text (`/`). |
-| `6` | Setup: new network or join; on a configured site invite (`i`) and reset (`R`). |
+| `6` | Setup: new network or join; on a configured site invite (`i`), open invitations (`I`) and reset (`R`). |
 | `7` | Breakout: the [local breakouts](#local-breakout) of all sites, grouped by tunnel (server → client), per VLAN, with uplink and exceptions; for this site where IPv4 and IPv6 leave now (or why they go through the tunnel) and the traffic, above it the uplinks of this box. New (`n`), edit (`Enter`; `Enter` on the uplink lists the interfaces of this box to choose from), remove (`d`), search (`/`), one tunnel after the other (`f`). |
-| `8` | Settings of this host only (this site, trunk, commit timeout, path MTU check, MSS, its ports), each with an explanation, the trunk of every tunnel, and the role and rights of this site. `Enter` on a trunk lists the interfaces of the host to choose from (`Space`, `m`: main port). Saved, a setting (also a trunk) is applied at once, not kept in the draft; `c` keeps it. |
+| `8` | Settings of this host only (this site, trunk, commit timeout, path MTU check, MSS, its ports, RPS transport, RPS trunk, skip conntrack, and what the kernel lacks and which way wanderlan takes instead), each with an explanation, the trunk of every tunnel, and the role and rights of this site. `Enter` on a trunk lists the interfaces of the host to choose from (`Space`, `m`: main port). Saved, a setting (also a trunk) is applied at once, not kept in the draft; `c` keeps it. |
 
 Changes of the network are collected in a draft (the settings of this host
 and its trunk ports are applied when saved); the status line says how many it holds,
@@ -1143,11 +1148,12 @@ and keeps trying.
 | `wanderlan rename <site> <new-name>` | Rename a site: this site always, a client of this site too |
 | `wanderlan role <site> server\|client <server>` | Make a site a server or a client |
 | `wanderlan site add <name> <address> [--server S\|none] [--vlans V]` | Add a site by hand (default: a client of this site, changed by it) |
+| `wanderlan site address <name> <address>` | The address a site is reached at in the transport network (its server decides) |
 | `wanderlan site remove <name>` | Remove a site with its mappings (not while it has clients) |
 | `wanderlan site vlans <name> <vlans\|default>` | The VLANs of a site |
 | `wanderlan vlans <vlans\|all>` | The VLANs of the network |
 | `wanderlan map add <client> <source> <mapped\|native>` / `wanderlan map del <site> <source>` | VLAN mappings: source VLAN = mapped VLAN on the trunk of a client |
-| `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`): shown, or one changed. Only this site's: every site sets its own |
+| `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`, `rps-transport`, `rps-trunk`, `skip-conntrack`): shown, or one changed. Only this site's: every site sets its own |
 | `wanderlan trunk <site> <interfaces\|default>` | Trunk ports of the tunnel to a site, or (this site's name) of the default trunk; several separated by commas |
 | `wanderlan own-vlans <site> <vlans\|none>` | Own VLANs of a site (trunk and its own clients only) |
 | `wanderlan tunnel-vlans <site> <site> <vlans\|all\|none>` | The most the tunnel between two sites carries |
@@ -1155,6 +1161,7 @@ and keeps trying.
 | `wanderlan apply [--network F] [--local F] [--timeout 60s]` | Apply files (default: those in `/etc/wanderlan`) |
 | `wanderlan confirm` / `wanderlan rollback` | Confirm or revert the pending change |
 | `wanderlan validate <network.toml> [--local <local.toml>]` | Check files without applying them |
+| `wanderlan kernel [--json]` | What this kernel has for wanderlan: each module (loaded, built in, loadable, missing) and the way each function takes here; without the daemon, also before setting up. Exit code 1 if wanderlan cannot run on it |
 | `wanderlan init [--dir D]` / `wanderlan export` | Print or write the example configuration / print the running `network.toml` |
 | `wanderlan perf [--seconds N] [--json]` | What limits the throughput of this box: the load of the cores, receive queues and the RPS settings, split packets, connection tracking, with what helps |
 | `wanderlan speedtest <site> [--seconds N] [--json]` | Throughput to a peer both ways: TCP over the transport network and frames through the tunnel |
@@ -1180,6 +1187,11 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   explains what it is and never runs twice.
 * **Permission denied on the socket**: join the group `wanderlan` and log in
   again, or use `sudo`.
+* **"Operation not supported" or "No such file or directory" when creating
+  interfaces or tables**: the kernel lacks a module (vendor kernels of small
+  boards often do). `wanderlan kernel` names what is missing and which way
+  wanderlan takes instead (VLAN mappings in nftables or with 8021q
+  subinterfaces, the breakout without the bridge meta).
 * **"trunk interface … is already attached to vmbr0"**: the trunk must not be
   part of another bridge or bond (on Proxmox: a dedicated NIC for the VM).
 * **"interface br0 already exists and was not created by wanderlan"**: remove

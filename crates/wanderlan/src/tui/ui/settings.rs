@@ -327,6 +327,24 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             Cell::from(Span::styled(value, theme::dim())),
         ]));
     }
+    // What the kernel lacks and the way wanderlan takes instead.
+    let kernel = app.status.as_ref().map_or(&[][..], |s| &s.kernel[..]);
+    if !kernel.is_empty() {
+        rows.push(Row::new(vec![
+            Cell::from(Span::styled("Kernel", theme::header())),
+            Cell::from(Span::styled(
+                "what it lacks, and the way taken instead; wanderlan kernel tells all",
+                theme::dim(),
+            )),
+        ]));
+        for note in kernel {
+            let (what, how) = note.split_once(": ").unwrap_or(("", note));
+            rows.push(Row::new(vec![
+                Cell::from(Span::styled(format!("  {what}"), theme::dim())),
+                Cell::from(Span::styled(how.to_string(), theme::warn())),
+            ]));
+        }
+    }
 
     rows.push(Row::new(vec![
         Cell::from(Span::styled("Trunk per tunnel", theme::header())),

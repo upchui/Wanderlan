@@ -907,6 +907,10 @@ impl Controller {
             warn!("{warning}");
             self.events.warn(warning);
         }
+        if let Some(warning) = check_kernel() {
+            warn!("{warning}");
+            self.events.warn(warning);
+        }
         let mut ticker = tokio::time::interval(Duration::from_secs(reconcile_interval));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut second = tokio::time::interval(Duration::from_secs(1));
@@ -6204,6 +6208,7 @@ impl Controller {
                 networks: self.host.networks(),
                 conflicts: Vec::new(),
                 shared_switch: Vec::new(),
+                kernel: self.kernel_notes(),
             };
         };
         let desired = derived
@@ -6495,8 +6500,55 @@ impl Controller {
             networks: self.host.networks(),
             conflicts: self.conflicts.clone(),
             shared_switch: self.shared_switch_status(),
+            kernel: self.kernel_notes(),
         }
     }
+
+    /// What the kernel lacks and the way wanderlan takes instead: what the
+    /// system found out while setting up, and the functions the check at
+    /// the start found missing.
+    fn kernel_notes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.sys.vlan_in_nft() {
+            out.push(
+                "VLAN mappings: in nftables (the kernel cannot translate VLANs in tc)".to_string(),
+            );
+        }
+        if !self.sys.bridge_meta() {
+            out.push(
+                "Local breakout: its rules name the trunk ports (no bridge meta in nftables, nft_meta_bridge)"
+                    .to_string(),
+            );
+        }
+        out.extend(KERNEL_MISSING.get().into_iter().flatten().cloned());
+        out
+    }
+}
+
+/// The functions of wanderlan the kernel check at the start found missing
+/// (`<function>: <what is missing>`), once per run of the daemon.
+static KERNEL_MISSING: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Checks the kernel once per run of the daemon: what is missing, as a
+/// warning (with the modules), and for the status.
+fn check_kernel() -> Option<String> {
+    let mut first = false;
+    let missing = KERNEL_MISSING.get_or_init(|| {
+        first = true;
+        let report = wanderlan_core::kernel::check(std::path::Path::new("/"));
+        report
+            .functions
+            .iter()
+            .filter(|f| f.verdict == wanderlan_core::kernel::Verdict::Missing)
+            .map(|f| format!("{}: {}", f.name, f.text))
+            .collect()
+    });
+    (first && !missing.is_empty()).then(|| {
+        format!(
+            "The kernel lacks what wanderlan needs for: {} (see `wanderlan kernel`)",
+            missing.join("; ")
+        )
+    })
 }
 
 #[cfg(test)]

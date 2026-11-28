@@ -947,6 +947,10 @@ pub struct Status {
     /// Trunks in one switch network with a peer, by mapped VLAN.
     #[serde(default)]
     pub shared_switch: Vec<SharedSwitch>,
+    /// What this kernel lacks for wanderlan and the way it takes instead
+    /// (e.g. the VLAN mappings in nftables); see `wanderlan kernel`.
+    #[serde(default)]
+    pub kernel: Vec<String>,
 }
 
 /// A mapped VLAN that also arrives as it is at its trunk: the trunk is in

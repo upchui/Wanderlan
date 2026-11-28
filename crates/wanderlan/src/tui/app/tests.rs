@@ -549,6 +549,12 @@ fn an_invitation_carries_the_rules_of_the_form() {
     for c in "30:130".chars() {
         app.update(ch(c));
     }
+    // Past "Changes": valid for a week.
+    app.update(key(KeyCode::Tab));
+    app.update(key(KeyCode::Tab));
+    for c in "7d".chars() {
+        app.update(ch(c));
+    }
     let fx = app.update(key(KeyCode::Enter));
     let sent: Vec<_> = requests(&fx)
         .into_iter()
@@ -569,6 +575,7 @@ fn an_invitation_carries_the_rules_of_the_form() {
         }]
     );
     assert_eq!(sent[0].changes(), wanderlan_core::config::Changes::Server);
+    assert_eq!(sent[0].valid_secs, Some(7 * 86_400));
     assert!(app.modal.is_none());
     assert!(
         !app.draft_dirty(),

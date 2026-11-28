@@ -7,6 +7,20 @@ All notable changes to wanderlan are documented in this file.
 Simpler: the sites behave like one switch, and a new site joins with a
 single command. Update all sites; 0.1 and 1.0 do not sync with each other.
 
+### What the kernel has: `wanderlan kernel`
+
+- `wanderlan kernel` checks a box, also before it is set up (no daemon
+  needed): every module wanderlan uses (loaded, built in, loadable,
+  missing; from the module lists and, where there is one, the kernel
+  configuration) and the way each function takes on it: VLAN mappings in
+  tc, in nftables or not at all, the breakout with or without the bridge
+  meta. For small boards with the kernel of their vendor.
+- The daemon says at the start what the kernel lacks, by module, and
+  `wanderlan status` and Settings (`8`) keep saying which way it took
+  instead (before only once in the log).
+- `wanderlan site address <name> <address>`; an invitation in the terminal
+  UI gets its validity ("Valid": `2h`, `7d`, `never`), like `--valid`.
+
 ### License
 
 - wanderlan is under the PolyForm Noncommercial License 1.0.0
