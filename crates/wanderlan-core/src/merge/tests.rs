@@ -132,6 +132,7 @@ fn breakout(bridge: &str, vid: u16) -> crate::sys::breakout::BreakoutSpec {
         port: format!("wlbp{vid}"),
         mac: [2, 0, 0, 0, 0, 1],
         trunks: Vec::new(),
+        untagged: Vec::new(),
         except: BTreeSet::new(),
         v4: Err("test".into()),
         v6: Err("test".into()),

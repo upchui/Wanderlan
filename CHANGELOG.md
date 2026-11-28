@@ -42,6 +42,13 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
   could not be applied there: the box stayed on the older revision, took
   it back every 30 s, and refused every change of its own with "wait for
   the sync".
+- The local breakout works there too: without the bridge meta of
+  nftables (`meta ibrname`, `meta ibrpvid`; module `nft_meta_bridge`, not
+  built into Raspberry Pi kernels) its rules name the trunk ports of the
+  segment instead; every other kernel keeps them as they are. Before, the
+  whole change was refused there ("Operation not supported"). The VLAN
+  translation in nftables now comes before the breakout (priority -300),
+  so the breakout sees the VLAN of the network as with tc.
 - A configuration of a peer that cannot be applied here is shown with the
   reason (`wanderlan status`: "SYNC FAILED", the peer details in the
   terminal UI), a change refused for it says so, and it is tried again

@@ -56,6 +56,11 @@ pub const PRE_CHAIN: &str = "pre";
 /// The base chain of the VLAN translation of outgoing frames (hook
 /// postrouting: after the bridge tagged them for their port).
 pub const POST_CHAIN: &str = "post";
+/// Their priorities: before everything else of wanderlan on the way in
+/// (the breakout looks at the VLAN at -200, as tc translated it), after
+/// everything on the way out.
+const PRE_PRIO: i32 = -300;
+const POST_PRIO: i32 = 300;
 
 /// Whether a rule matches frames leaving or entering through a port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -623,9 +628,9 @@ pub fn replace_batch(
     // The VLAN translation, only where tc cannot (frames that match no rule
     // go on as they are).
     if !vlan.is_empty() {
-        for (name, hook) in [
-            (PRE_CHAIN, NfHook::Prerouting),
-            (POST_CHAIN, NfHook::Postrouting),
+        for (name, hook, prio) in [
+            (PRE_CHAIN, NfHook::Prerouting, PRE_PRIO),
+            (POST_CHAIN, NfHook::Postrouting, POST_PRIO),
         ] {
             batch.add(NfListObject::Chain(Chain {
                 family: NfFamily::Bridge,
@@ -633,7 +638,7 @@ pub fn replace_batch(
                 name: Cow::Borrowed(name),
                 _type: Some(NfChainType::Filter),
                 hook: Some(hook),
-                prio: Some(0),
+                prio: Some(prio),
                 policy: Some(NfChainPolicy::Accept),
                 ..Chain::default()
             }));
@@ -1186,9 +1191,9 @@ mod tests {
         let json = serde_json::to_string(&replace_batch(&mss, &split, &dhcp, &vlan)).unwrap();
         for needle in [
             r#""name":"pre""#,
-            r#""hook":"prerouting""#,
+            r#""hook":"prerouting","prio":-300"#,
             r#""name":"post""#,
-            r#""hook":"postrouting""#,
+            r#""hook":"postrouting","prio":300"#,
             r#"{"match":{"left":{"meta":{"key":"iifname"}},"right":"eth1","op":"=="}}"#,
             r#"{"match":{"left":{"meta":{"key":"oifname"}},"right":"eth1","op":"=="}}"#,
             r#"{"match":{"left":{"payload":{"protocol":"vlan","field":"id"}},"right":111,"op":"=="}}"#,

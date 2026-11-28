@@ -70,6 +70,24 @@ check "a SYN through the breakout keeps its MSS (1460, not the tunnel's)" \
   x router "grep -q 'mss 1460' /tmp/syn44.txt"
 expect_ping c-site3 10.44.0.1 "private destinations still go through the tunnel"
 
+# nftables without bridge meta (a Raspberry Pi): the tables name the trunk
+# ports. The test kernel has it; the daemon is told to act as if not.
+mark=$(daemon_log_lines site3)
+x site3 "WANDERLAND_NO_BRIDGE_META=1 wl-daemon restart"
+wait_eq 60 "site3 without bridge meta: the breakout of VLAN 44 is in place" "true wlbo44" \
+  jqs site3 '.breakout[0] | "\(.ready) \(.router)"'
+check "the tables name the trunk port, not the bridge" \
+  x site3 "t=\$(nft list table bridge wanderlan-breakout) && ! grep -q ibrname <<<\"\$t\" && grep -Eq 'iifname (\\{ )?\"trunk0\"( \\})? vlan id 44 jump bo_' <<<\"\$t\""
+said=$(daemon_log_since site3 "$mark" | grep -c 'the local breakout names the trunk ports instead' || true)
+check "site3 says so once ($said)" test "$said" = 1
+expect_ping c-site3 203.0.113.1 "without bridge meta: IPv4 to the internet through site3's uplink"
+x c-site3 "ip -6 neigh flush dev trunk0.44" >/dev/null 2>&1 || true
+expect_ping c-site3 2001:db8:ffff::1 "without bridge meta: IPv6 to the internet through site3's uplink"
+expect_ping c-site3 10.44.0.1 "without bridge meta: private destinations still go through the tunnel"
+x site3 "wl-daemon restart"
+wait_for 60 "site3 with bridge meta again" \
+  x site3 "nft list table bridge wanderlan-breakout | grep -q 'meta ibrname'"
+
 begin "Local breakout: exceptions and a second uplink"
 
 check "an exception goes through the tunnel" \

@@ -43,6 +43,9 @@ pub struct Actual {
     /// The kernel has no tc action `vlan`: the VLAN translation of the
     /// trunks goes into nftables (see [`crate::sys::nft::VlanRule`]).
     pub vlan_in_nft: bool,
+    /// nftables has no bridge meta (`meta ibrname`): the tables of the
+    /// breakout name the trunk ports.
+    pub no_bridge_meta: bool,
     /// Why the nftables rules could not be read (e.g. no `nft`).
     pub nft_error: Option<String>,
     /// Where the tunnel interfaces send to, by name.
@@ -122,6 +125,7 @@ impl Actual {
             nft,
             vlan_stats_supported: net.vlan_stats_supported(),
             vlan_in_nft: net.vlan_in_nft(),
+            no_bridge_meta: !net.bridge_meta(),
             nft_error,
             remotes,
             learn,
@@ -796,7 +800,7 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     let breakout_changes = if actual.breakout_error.is_some() {
         Vec::new()
     } else {
-        let want = crate::sys::breakout::wanted(&ready);
+        let want = crate::sys::breakout::wanted(&ready, !actual.no_bridge_meta);
         if actual.breakout.satisfies(&want) {
             Vec::new()
         } else {
@@ -1386,6 +1390,9 @@ pub async fn reconcile<N: System>(
                 // The kernel has no tc action `vlan`: the next round puts the
                 // translation into nftables (and the tc rules of this one go).
                 Err(_) if !actual.vlan_in_nft && net.vlan_in_nft() => continue 'rounds,
+                // nftables has no bridge meta: the next round writes the
+                // tables of the breakout without it.
+                Err(_) if !actual.no_bridge_meta && !net.bridge_meta() => continue 'rounds,
                 // Only the MSS clamping is missing (the split horizon and the
                 // VLAN translation must not be).
                 Err(e)
@@ -1574,6 +1581,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         nft,
         vlan_stats_supported: net.vlan_stats_supported(),
         vlan_in_nft: net.vlan_in_nft(),
+        no_bridge_meta: !net.bridge_meta(),
         nft_error,
         remotes: BTreeMap::new(),
         learn,

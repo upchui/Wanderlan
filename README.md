@@ -108,7 +108,9 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   service loads them when it starts); for a local breakout also the NAT
   modules of nftables, which the kernel loads by itself. Without `act_vlan`
   (Raspberry Pi kernels do not build it) VLAN mappings need Linux 6.10 or
-  later: nftables translates them then.
+  later: nftables translates them then. The breakout uses the bridge meta
+  of nftables (`nft_meta_bridge`) where there is one; without it (Raspberry
+  Pi kernels again) its rules name the trunk ports instead.
 
 ## Installation
 
@@ -390,6 +392,12 @@ advertisements (router flag). So devices of the VLAN with global addresses
 still reach each other directly, and until a router was seen IPv6 stays in
 the tunnel. The router's own public address breaks out too; add it to the
 exceptions if it must be reached through the tunnel.
+
+The rules find the segment and the VLAN of a frame by the bridge meta of
+nftables (`meta ibrname`, `meta ibrpvid`). A kernel without it (module
+`nft_meta_bridge`, not built into Raspberry Pi kernels) gets rules that
+name the trunk ports of the segment instead (and those whose native VLAN it
+is, for untagged frames); the log says so once.
 
 The **uplink** is the interface of the box's default route, or one chosen
 per VLAN (`uplink = "ens20"`, e.g. a second line; it needs a default route

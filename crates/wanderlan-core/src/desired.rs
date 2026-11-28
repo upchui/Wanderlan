@@ -604,6 +604,12 @@ fn breakouts(
             let v4 = check(false);
             let v6 = check(true);
             let sysctls = breakout_sysctls(&v4, &v6, &router, &port, runtime);
+            // Where the VLAN is the native one, its frames come untagged.
+            let untagged = trunks
+                .iter()
+                .filter(|t| t.bridge == *bridge && t.vlans.get(vid).is_some_and(|f| f.pvid))
+                .map(|t| t.name.clone())
+                .collect();
             out.push(BreakoutSpec {
                 bridge: (*bridge).to_string(),
                 vid: *vid,
@@ -612,6 +618,7 @@ fn breakouts(
                 router,
                 port,
                 trunks: ports.clone(),
+                untagged,
                 except: b.except.clone(),
                 v4,
                 v6,

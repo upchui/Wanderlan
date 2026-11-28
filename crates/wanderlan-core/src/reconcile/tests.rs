@@ -1250,6 +1250,22 @@ fn breakout_runtime() -> Runtime {
 }
 
 #[tokio::test]
+async fn without_bridge_meta_the_breakout_names_the_trunk_ports() {
+    // A Raspberry Pi kernel: the tables with `meta ibrname` fail, the next
+    // round writes them without.
+    let network = with_breakout("{ 20 = {} }");
+    let net = fresh();
+    net.without_bridge_meta();
+    let d = derive(&config_from(&network, "haus2"), &breakout_runtime());
+    run(&net, &d).await;
+    let without = crate::sys::breakout::wanted(&d.breakout, false).nft;
+    assert!(without.is_some());
+    assert_eq!(net.state().breakout.nft, without);
+    assert_ne!(without, crate::sys::breakout::wanted(&d.breakout, true).nft);
+    assert!(run(&net, &d).await.is_empty(), "once");
+}
+
+#[tokio::test]
 async fn a_breakout_builds_its_pair_and_goes_again() {
     let network = with_breakout("{ 20 = {}, 30 = { uplink = \"eth1\" } }");
     let net = fresh();

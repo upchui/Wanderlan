@@ -565,7 +565,8 @@ impl BreakoutOps for LinuxSystem {
     }
 
     async fn set_breakout(&self, specs: &[BreakoutSpec]) -> SysResult<()> {
-        let want = wanted(specs);
+        let meta = self.bridge_meta();
+        let want = wanted(specs, meta);
         // The sysctls first: a router forwards before frames reach it.
         if let Err(e) = self.sysctls.apply(&want.sysctls) {
             // Nothing goes to a router that cannot forward.
@@ -613,14 +614,29 @@ impl BreakoutOps for LinuxSystem {
         if specs.is_empty() {
             apply_script("delete nftables tables of the breakout", &delete_script()).await
         } else if nft_hash().await? != want.nft {
-            apply_script(
-                &format!("apply nftables tables {TABLE} (bridge, inet)"),
-                &nft_script(specs),
-            )
-            .await
+            let op = format!("apply nftables tables {TABLE} (bridge, inet)");
+            match apply_script(&op, &nft_script(specs, meta)).await {
+                // Without the bridge meta: the next round writes the
+                // tables without it.
+                Err(e) if meta && super::breakout::lacks_bridge_meta(&e.to_string()) => {
+                    self.no_bridge_meta
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    Err(SysError::new(
+                        op,
+                        "nftables of this kernel has no bridge meta (nft_meta_bridge; e.g. not built into Raspberry Pi kernels): the breakout names the trunk ports instead",
+                    ))
+                }
+                result => result,
+            }
         } else {
             Ok(())
         }
+    }
+
+    fn bridge_meta(&self) -> bool {
+        !self
+            .no_bridge_meta
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     async fn delete_breakout(&self) -> SysResult<()> {

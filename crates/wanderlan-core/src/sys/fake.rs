@@ -38,6 +38,10 @@ pub struct FakeState {
     pub no_tc_vlan: bool,
     /// A translation rule failed for that.
     tc_vlan_missed: bool,
+    /// nftables without bridge meta: tables that use it fail.
+    pub no_bridge_meta: bool,
+    /// A table of the breakout failed for that.
+    bridge_meta_missed: bool,
     /// Bridge FDB entries.
     pub fdb: Vec<FdbEntry>,
     /// Log of all mutating calls, e.g. `create_bridge br0`.
@@ -162,6 +166,11 @@ impl FakeNet {
     /// translates VLANs in nftables).
     pub fn without_tc_vlan(&self) {
         self.lock().no_tc_vlan = true;
+    }
+
+    /// Behaves like nftables without bridge meta (`meta ibrname`).
+    pub fn without_bridge_meta(&self) {
+        self.lock().no_bridge_meta = true;
     }
 
     /// The VLAN rules in nftables.
@@ -835,7 +844,15 @@ impl super::breakout::BreakoutOps for FakeNet {
     async fn set_breakout(&self, specs: &[super::breakout::BreakoutSpec]) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("set_breakout {}", specs.len()));
-        let want = super::breakout::wanted(specs);
+        let meta = !s.bridge_meta_missed;
+        if meta && s.no_bridge_meta && !specs.is_empty() {
+            s.bridge_meta_missed = true;
+            return Err(err(
+                "apply nftables tables wanderlan-breakout (bridge, inet)",
+                "Error: Could not process rule: Operation not supported meta ibrname \"br0\"",
+            ));
+        }
+        let want = super::breakout::wanted(specs, meta);
         for (path, changed) in std::mem::take(&mut s.breakout.changed) {
             if want.sysctls.contains_key(&path) {
                 s.breakout.changed.insert(path, changed);
@@ -882,6 +899,10 @@ impl super::breakout::BreakoutOps for FakeNet {
         s.breakout.addresses = want.addresses;
         s.breakout.fdb = want.fdb;
         Ok(())
+    }
+
+    fn bridge_meta(&self) -> bool {
+        !self.lock().bridge_meta_missed
     }
 
     async fn delete_breakout(&self) -> SysResult<()> {

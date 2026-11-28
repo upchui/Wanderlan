@@ -15,6 +15,13 @@
 //!   forwarding. What wanderlan changes on interfaces that are not its own
 //!   (and globally) is written down first (with the boot, in
 //!   [`RESTORE_FILE`]) and put back when it is no longer needed.
+//!
+//! The bridge table finds the segment and the VLAN of a frame with the
+//! bridge meta of nftables (`meta ibrname`, `meta ibrpvid`, module
+//! `nft_meta_bridge`). A kernel without it (Raspberry Pi kernels do not
+//! build it) gets rules that name the trunk ports instead (see
+//! [`nft_body`]); it is found by the first table it refuses
+//! ([`BreakoutOps::bridge_meta`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -35,6 +42,16 @@ const ROUTER_TIMEOUT_SECS: u32 = 7200;
 
 /// Name of both nftables tables (families bridge and inet).
 pub const TABLE: &str = "wanderlan-breakout";
+/// Set to `1`, the daemon acts as if nftables had no bridge meta (the
+/// integration tests: their kernels have it).
+pub const NO_BRIDGE_META_ENV: &str = "WANDERLAND_NO_BRIDGE_META";
+
+/// True if `error` (of `nft -f`) is that of a kernel without the bridge
+/// meta of nftables.
+pub fn lacks_bridge_meta(error: &str) -> bool {
+    error.contains("Operation not supported")
+        && (error.contains("ibrname") || error.contains("ibrpvid"))
+}
 /// Start of the comment of the tables; the hash of their rules follows.
 const COMMENT_PREFIX: &str = "wanderlan breakout ";
 /// Where the sysctls are.
@@ -91,6 +108,9 @@ pub struct BreakoutSpec {
     pub mac: [u8; 6],
     /// The trunk ports of the segment: only frames from them break out.
     pub trunks: Vec<String>,
+    /// Those of them where the VLAN is the native one (untagged frames
+    /// belong to it there).
+    pub untagged: Vec<String>,
     /// Destinations that still go through the tunnel.
     pub except: BTreeSet<IpNet>,
     /// How IPv4 leaves, or why it does not break out.
@@ -212,10 +232,10 @@ impl BreakoutState {
 }
 
 /// What the system should hold for `specs` (the breakouts whose veth pairs
-/// are in place).
-pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
+/// are in place), with or without the bridge meta of nftables.
+pub fn wanted(specs: &[BreakoutSpec], bridge_meta: bool) -> BreakoutState {
     let mut state = BreakoutState {
-        nft: (!specs.is_empty()).then(|| nft_hash(&nft_body(specs))),
+        nft: (!specs.is_empty()).then(|| nft_hash(&nft_body(specs, bridge_meta))),
         ..BreakoutState::default()
     };
     for spec in specs {
@@ -287,8 +307,13 @@ fn keep(spec: &BreakoutSpec) -> (Vec<String>, Vec<String>) {
     (v4, v6)
 }
 
-/// The rules of both tables, without their comment.
-fn nft_body(specs: &[BreakoutSpec]) -> String {
+/// The rules of both tables, without their comment. Without `bridge_meta`
+/// the segment and the VLAN of a frame come from its port: the trunk ports
+/// of the segment, and those where the VLAN is the native one for untagged
+/// frames (a tunnel carries every VLAN tagged). The routers are then learned
+/// from the VLAN on every port: one of the same VLAN of another segment
+/// only counts for a frame from this trunk addressed to it.
+fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
     let mut out = String::new();
     let trunks = names(
         specs
@@ -356,15 +381,37 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     // before the forwarding lookup.
     out.push_str("  chain prerouting {\n");
     out.push_str("    type filter hook prerouting priority -200; policy accept;\n");
-    for spec in specs.iter().filter(|s| s.v6.is_ok()) {
-        let vlan = [
-            format!("meta ibrname \"{}\" vlan id {}", spec.bridge, spec.vid),
+    // The frames of the VLAN of `spec` (tagged, untagged): on its bridge, or
+    // (only for the jumps) from its trunk ports.
+    let vlan = |spec: &BreakoutSpec, jump: bool| -> Vec<String> {
+        if bridge_meta {
+            return vec![
+                format!("meta ibrname \"{}\" vlan id {}", spec.bridge, spec.vid),
+                format!(
+                    "meta ibrname \"{}\" ether type != 8021q meta ibrpvid {}",
+                    spec.bridge, spec.vid
+                ),
+            ];
+        }
+        let mut out = vec![if jump {
             format!(
-                "meta ibrname \"{}\" ether type != 8021q meta ibrpvid {}",
-                spec.bridge, spec.vid
-            ),
-        ];
-        for this in vlan {
+                "iifname {{ {} }} vlan id {}",
+                names(spec.trunks.iter().map(String::as_str)),
+                spec.vid
+            )
+        } else {
+            format!("vlan id {}", spec.vid)
+        }];
+        if !spec.untagged.is_empty() {
+            out.push(format!(
+                "iifname {{ {} }} ether type != 8021q",
+                names(spec.untagged.iter().map(String::as_str))
+            ));
+        }
+        out
+    };
+    for spec in specs.iter().filter(|s| s.v6.is_ok()) {
+        for this in vlan(spec, false) {
             let _ = writeln!(
                 out,
                 "    {this} icmpv6 type nd-router-advert add @gw6_{} {{ ether saddr }}",
@@ -380,16 +427,9 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     out.push_str("    iifname != @trunks accept\n");
     out.push_str("    meta pkttype { broadcast, multicast } accept\n");
     for spec in specs.iter().filter(|s| s.active()) {
-        let _ = writeln!(
-            out,
-            "    meta ibrname \"{}\" vlan id {} jump bo_{}",
-            spec.bridge, spec.vid, spec.id
-        );
-        let _ = writeln!(
-            out,
-            "    meta ibrname \"{}\" ether type != 8021q meta ibrpvid {} jump bo_{}",
-            spec.bridge, spec.vid, spec.id
-        );
+        for this in vlan(spec, true) {
+            let _ = writeln!(out, "    {this} jump bo_{}", spec.id);
+        }
     }
     out.push_str("  }\n");
     for spec in specs.iter().filter(|s| s.active()) {
@@ -589,8 +629,8 @@ fn nft_hash(body: &str) -> String {
 }
 
 /// The `nft -f` script that replaces both tables by those of `specs`.
-pub fn nft_script(specs: &[BreakoutSpec]) -> String {
-    let body = nft_body(specs);
+pub fn nft_script(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
+    let body = nft_body(specs, bridge_meta);
     let comment = format!("{COMMENT_PREFIX}{}", nft_hash(&body));
     let mut out = delete_script();
     out.push_str(&body.replace("@COMMENT@", &comment));
@@ -688,6 +728,12 @@ pub trait BreakoutOps: Send + Sync {
     /// Removes everything of the breakouts (but their veth pairs) and puts
     /// the sysctls back.
     fn delete_breakout(&self) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// False once nftables turned out to have no bridge meta (the tables
+    /// then name the trunk ports).
+    fn bridge_meta(&self) -> bool {
+        true
+    }
 }
 
 /// The sysctls under a root (normally [`SYSCTL_ROOT`]) and the record of
@@ -907,6 +953,7 @@ mod tests {
             port: format!("wlbp{id}"),
             mac: crate::breakout::mac(0, id),
             trunks: vec!["ens19".into()],
+            untagged: Vec::new(),
             except: ["203.0.113.0/24".parse().unwrap()].into(),
             v4: Ok(Egress::Main {
                 dev: "ens18".into(),
@@ -918,19 +965,58 @@ mod tests {
 
     #[test]
     fn the_script_diverts_only_active_families_and_carries_its_hash() {
-        let script = nft_script(&[spec(10)]);
+        let script = nft_script(&[spec(10)], true);
         assert!(script.starts_with(&delete_script()));
         assert!(script.contains("meta ibrname \"br0\" vlan id 10 jump bo_10"));
         assert!(script.contains("ip daddr != @keep4_10 ether daddr set 02:77:6c:00:00:0a"));
         assert!(!script.contains("ip6 daddr != @keep6_10 ether daddr set"));
         assert!(script.contains("203.0.113.0/24"));
         assert!(script.contains("ct mark set 0x5742000a"));
-        let hash = nft_hash(&nft_body(&[spec(10)]));
+        let hash = nft_hash(&nft_body(&[spec(10)], true));
         assert!(script.contains(&format!("comment \"wanderlan breakout {hash}\"")));
         // Another exception: other rules.
         let mut other = spec(10);
         other.except.clear();
-        assert_ne!(nft_hash(&nft_body(&[other])), hash);
+        assert_ne!(nft_hash(&nft_body(&[other], true)), hash);
+    }
+
+    #[test]
+    fn without_bridge_meta_the_rules_name_the_trunk_ports() {
+        let mut s = spec(10);
+        s.v6 = Ok(Egress::Main {
+            dev: "ens18".into(),
+        });
+        let with = nft_body(std::slice::from_ref(&s), true);
+        let without = nft_body(std::slice::from_ref(&s), false);
+        assert!(
+            !without.contains("ibrname") && !without.contains("ibrpvid"),
+            "{without}"
+        );
+        assert!(
+            without.contains("iifname { \"ens19\" } vlan id 10 jump bo_10"),
+            "{without}"
+        );
+        // The routers of the VLAN from every port, no untagged rules
+        // without a native trunk port.
+        assert!(without.contains("    vlan id 10 icmpv6 type nd-router-advert add @gw6_10"));
+        assert!(!without.contains("ether type != 8021q"), "{without}");
+        assert_ne!(nft_hash(&with), nft_hash(&without));
+        // The native VLAN of a trunk port: its untagged frames too.
+        s.untagged = vec!["ens19".into()];
+        let without = nft_body(&[s], false);
+        assert!(
+            without.contains("iifname { \"ens19\" } ether type != 8021q jump bo_10"),
+            "{without}"
+        );
+        assert!(without.contains(
+            "iifname { \"ens19\" } ether type != 8021q icmpv6 type nd-router-advert add @gw6_10"
+        ));
+        assert!(lacks_bridge_meta(
+            "Error: Could not process rule: Operation not supported meta ibrname \"br0\" vlan id 11"
+        ));
+        assert!(!lacks_bridge_meta(
+            "Error: Could not process rule: No such file or directory"
+        ));
     }
 
     #[test]
@@ -948,7 +1034,7 @@ mod tests {
         s.v6 = Ok(Egress::Main {
             dev: "ens18".into(),
         });
-        let script = nft_script(&[s]);
+        let script = nft_script(&[s], true);
         // Nothing for a router floods the tunnels (its port gone).
         assert!(script.contains("ether daddr @routermacs oifname != @ports drop"));
         // IPv6 only to a router of the VLAN, learned from its advertisements.
@@ -967,7 +1053,7 @@ mod tests {
             dev: "wg0".into(),
             gateway: None,
         });
-        let state = wanted(&[s]);
+        let state = wanted(&[s], true);
         // Per family the way back from the uplink and from the box itself,
         // and the way out of wg0.
         assert_eq!(state.rules.len(), 5, "{:?}", state.rules);
@@ -989,7 +1075,7 @@ mod tests {
             dev: "wg0".into(),
             gateway: None,
         }));
-        assert!(wanted(&[]).is_empty());
+        assert!(wanted(&[], true).is_empty());
     }
 
     #[test]

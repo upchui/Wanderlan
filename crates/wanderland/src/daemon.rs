@@ -1142,6 +1142,8 @@ pub async fn cleanup(args: &Args) -> Result<()> {
 
 /// Whether the daemon said that the VLAN translation runs in nftables.
 static VLAN_IN_NFT_SAID: AtomicBool = AtomicBool::new(false);
+/// Whether it said that the breakout goes without the bridge meta.
+static NO_BRIDGE_META_SAID: AtomicBool = AtomicBool::new(false);
 
 /// How long after a tunnel came up its receive work is calibrated (both
 /// ends of the tunnel up).
@@ -5388,6 +5390,11 @@ impl Controller {
         if self.sys.vlan_in_nft() && !VLAN_IN_NFT_SAID.swap(true, Ordering::Relaxed) {
             self.events.info(
                 "The kernel has no tc action vlan (act_vlan; e.g. not built into Raspberry Pi kernels): VLAN mappings are translated in nftables (table bridge wanderlan) instead",
+            );
+        }
+        if !self.sys.bridge_meta() && !NO_BRIDGE_META_SAID.swap(true, Ordering::Relaxed) {
+            self.events.info(
+                "nftables of this kernel has no bridge meta (nft_meta_bridge; e.g. not built into Raspberry Pi kernels): the local breakout names the trunk ports instead",
             );
         }
         for conflict in &applied.conflicts {

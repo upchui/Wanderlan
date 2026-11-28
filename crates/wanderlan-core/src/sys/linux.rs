@@ -25,6 +25,9 @@ pub struct LinuxSystem {
     pub learn: LearnCli,
     /// The sysctls of the local breakout.
     pub sysctls: super::breakout::Sysctls,
+    /// Set once nftables turned out to have no bridge meta (or by
+    /// [`super::breakout::NO_BRIDGE_META_ENV`]).
+    pub no_bridge_meta: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LinuxSystem {
@@ -35,6 +38,9 @@ impl LinuxSystem {
             nft: CachedNft::new(NftCli, NFT_CACHE_TTL),
             learn: LearnCli::default(),
             sysctls: super::breakout::Sysctls::default(),
+            no_bridge_meta: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                std::env::var_os(super::breakout::NO_BRIDGE_META_ENV).is_some_and(|v| v == "1"),
+            )),
         })
     }
 }
