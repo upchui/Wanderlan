@@ -7,6 +7,13 @@ All notable changes to wanderlan are documented in this file.
 Simpler: the sites behave like one switch, and a new site joins with a
 single command. Update all sites; 0.1 and 1.0 do not sync with each other.
 
+### License
+
+- wanderlan is under the PolyForm Noncommercial License 1.0.0
+  (`LICENSE.md`; Required Notice: Copyright 2026 Alexander Huthansl): free
+  for any noncommercial purpose, commercial use needs a license of its own.
+  The versions published before were under MIT OR Apache-2.0 and stay so.
+
 ### Fixes, fifth review
 
 - A configuration of a peer that cannot be applied here is no longer

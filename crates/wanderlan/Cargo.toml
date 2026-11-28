@@ -31,7 +31,8 @@ workspace = true
 [package.metadata.deb]
 name = "wanderlan"
 maintainer = "wanderlan maintainers <upchui@users.noreply.github.com>"
-copyright = "2026, wanderlan contributors"
+copyright = "2026, Alexander Huthansl"
+license-file = ["../../LICENSE.md", "0"]
 extended-description = """\
 wanderlan puts other sites into your network, as if a long network cable \
 ran there: the devices at a second office, a second apartment or a holiday \

@@ -20,8 +20,6 @@ need a decision by the project owner.
    authenticated hop by hop, not signed by the site that made it: a server
    takes what another server sends, so someone with root on a server can
    change anything. Should changes be signed by their author?
-4. **License.** `Cargo.toml` declares `MIT OR Apache-2.0` as a placeholder;
-   the license files are still missing. Which license should apply?
-5. **Duplicate MAC addresses.** The loop guard cannot tell a real loop from
+4. **Duplicate MAC addresses.** The loop guard cannot tell a real loop from
    two hosts with the same MAC address at different sites; both shut down a
    tunnel port. Is that acceptable or should the guard only warn first?

@@ -1422,3 +1422,14 @@ One-time setup (done for this repository):
 Locally: `scripts/build.sh` (with `WANDERLAN_VERSION=…` for a specific
 version), `scripts/smoke-test.sh dist <package version>`,
 `scripts/test-apt-repo.sh` (the repository script with a throwaway key).
+
+## License
+
+wanderlan is licensed under the [PolyForm Noncommercial License
+1.0.0](LICENSE.md): free for any noncommercial purpose (personal use, hobby
+projects, research, charitable and educational organizations, public
+institutions). Commercial use needs a license of its own from the licensor.
+Versions published before 2026-11-29 were under MIT OR Apache-2.0 and stay
+so.
+
+Required Notice: Copyright 2026 Alexander Huthansl
