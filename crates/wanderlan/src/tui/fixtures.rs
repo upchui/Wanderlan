@@ -129,6 +129,7 @@ fn peer(name: &str, address: &str) -> PeerStatus {
         revision: Some(7),
         in_sync: Some(true),
         refused: None,
+        sync_error: None,
         identity: Some(format!("{}Ab3dE", &name[..name.len().min(3)])),
         identity_state: Some(wanderlan_core::api::IdentityState::Confirmed),
         down_reason: None,

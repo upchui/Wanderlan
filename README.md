@@ -106,7 +106,9 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
 * The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_flower`,
   `act_vlan`, `act_gact` and `nf_tables` (standard kernels have them; the
   service loads them when it starts); for a local breakout also the NAT
-  modules of nftables, which the kernel loads by itself.
+  modules of nftables, which the kernel loads by itself. Without `act_vlan`
+  (Raspberry Pi kernels do not build it) VLAN mappings need Linux 6.10 or
+  later: nftables translates them then.
 
 ## Installation
 
@@ -352,6 +354,12 @@ in the table of their site, source first: `map = { 30 = "native", 40 = 140 }`.
 On the command line `wanderlan map add <site> <source> <mapped>` names the
 source VLAN first too; an invitation's `--map MAPPED:SOURCE` (e.g. `130:30`)
 names the VLAN on the new site's trunk first, as the new site sees it.
+
+The translation runs in tc (action `vlan`, module `act_vlan`). A kernel
+without it (Raspberry Pi kernels) gets the same rules in the nftables table
+`bridge wanderlan` instead, in the base chains `pre` and `post`: Linux 6.10
+and later rewrite the VLAN ID there. The log says so once. On an older
+kernel without `act_vlan` the mapping cannot work, and the error says why.
 
 A site with mappings checks every 30 s whether its trunk and the trunk of a
 peer are in one switch network: a marker frame in the source VLAN through
@@ -867,7 +875,8 @@ once more before every start in case that could not run):
 * tc `clsact` filters on the trunk for translations (recognised by their
   action cookie `wl:…`), all in one flower priority per direction
   (`0xc000`, handle = VLAN ID), so a frame costs one lookup however many
-  translations there are;
+  translations there are; on a kernel without the tc action `vlan` the same
+  rules in the chains `pre` and `post` of the nftables table below;
 * the nftables table `bridge wanderlan` for MSS clamping: every bridged
   frame of the host passes one rule there, only TCP SYNs go on to the MSS
   rules (chain `wl-mss`);
@@ -1163,6 +1172,12 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   or rename it; wanderlan does not touch foreign interfaces.
 * **A new site gets no traffic**: it starts offline; take it online on its
   server (Sites, `o`).
+* **"SYNC FAILED from …" / "Sync" in the peer details / changes refused
+  with "which cannot be applied here"**: the configuration of that peer came
+  but cannot be applied on this box (the reason follows, e.g. a kernel
+  module). Changes here wait for it, so nothing is lost on either side; it
+  is tried again by itself, less and less often (at most every 10 minutes,
+  at once when the peer has another revision).
 * **Tunnel up but no traffic in a VLAN**: the VLAN must be one of the VLANs of
   both ends (`status` shows the VLANs per tunnel; for two clients also their
   server's), and the switch port or VM must carry it tagged. UDP to the

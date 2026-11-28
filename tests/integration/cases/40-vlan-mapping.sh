@@ -52,6 +52,27 @@ expect_no_ping c-site5 10.30.0.1 "tagged VLAN 30 at site5 is dropped (it would m
 client_vlan_del c-site5 30
 client_vlan c-site5 130 10.30.0.13/24
 
+# A kernel without the tc action vlan (a Raspberry Pi): the same rules in
+# nftables. The test kernel has the action; the daemon is told to act as
+# if it had not.
+mark=$(daemon_log_lines site5)
+x site5 "WANDERLAND_NO_TC_VLAN=1 wl-daemon restart"
+in_nft() { x site5 "nft list chain bridge wanderlan $1 | grep '$2' | grep -q '$3'"; }
+wait_for 30 "site5 without the tc action vlan: the translation is in nftables" \
+  eval "in_nft pre 'wl vlan trunk0 i130>30' 'vlan id set 30' && in_nft post 'wl vlan trunk0 e30>130' 'vlan id set 130'"
+check "site5: incoming frames tagged with VLAN 30 are dropped in nftables" \
+  in_nft pre 'wl vlan trunk0 i30x' 'drop'
+check "site5: no tc rules on trunk0" \
+  x site5 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ -z \"\$(tc filter show dev trunk0 egress 2>/dev/null)\" ]"
+said=$(daemon_log_since site5 "$mark" | grep -c 'VLAN mappings are translated in nftables' || true)
+check "site5 says so once ($said)" test "$said" = 1
+expect_ping c-site5 10.30.0.1 "nftables: mapped VLAN 130 at site5 reaches VLAN 30 at site1"
+expect_ping c-site4 10.30.0.13 "nftables: VLAN 30 at site4 reaches mapped VLAN 130 at site5"
+x site5 "wl-daemon restart"
+wait_for 30 "site5 with the tc action: the translation is in tc again" \
+  x site5 "tc filter show dev trunk0 ingress | grep -A8 'vlan_id 130' | grep -q 'modify id 30'"
+expect_ping c-site5 10.30.0.1 "tc again: mapped VLAN 130 at site5 reaches VLAN 30 at site1"
+
 # Conflicting mappings are rejected.
 NETWORK_EXTRA='[[map]]
 site = "site5"

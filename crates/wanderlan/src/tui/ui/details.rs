@@ -385,6 +385,12 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             Span::styled(reason.clone(), theme::bad()),
         ]));
     }
+    if let Some(reason) = &peer.sync_error {
+        lines.push(Line::from(vec![
+            label("Sync"),
+            Span::styled(reason.clone(), theme::bad()),
+        ]));
+    }
     // As many fact lines as there are, the graphs get the rest.
     let [facts, graphs] = Layout::vertical([
         Constraint::Length(u16::try_from(lines.len() + 1).unwrap_or(9)),

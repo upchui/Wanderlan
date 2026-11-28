@@ -2773,6 +2773,13 @@ async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             p.refused.as_deref().unwrap_or_default()
         );
     }
+    for p in st.peers.iter().filter(|p| p.sync_error.is_some()) {
+        println!(
+            "SYNC FAILED from {}: {}",
+            p.name,
+            p.sync_error.as_deref().unwrap_or_default()
+        );
+    }
     println!();
     for p in &st.peers {
         let how = if p.tunnel_reason.is_empty() {

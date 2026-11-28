@@ -15,7 +15,7 @@ use crate::breakout::{PORT_PREFIX, ROUTER_PREFIX, is_breakout_name, is_port_name
 use crate::config::VlanSet;
 use crate::desired::{Desired, OWNER_ALIAS, TUNNEL_MTU};
 use crate::sys::breakout::{BreakoutSpec, BreakoutState};
-use crate::sys::nft::{DhcpRule, MssRule, NftState, SplitRule};
+use crate::sys::nft::{DhcpRule, MssRule, NftState, SplitRule, VlanRule};
 use crate::sys::nft_ip::{LearnState, LearnTable};
 use crate::sys::tc::{IfTc, TcRule};
 use crate::sys::{
@@ -40,6 +40,9 @@ pub struct Actual {
     pub nft: Option<NftState>,
     /// The kernel can count traffic per VLAN and port.
     pub vlan_stats_supported: bool,
+    /// The kernel has no tc action `vlan`: the VLAN translation of the
+    /// trunks goes into nftables (see [`crate::sys::nft::VlanRule`]).
+    pub vlan_in_nft: bool,
     /// Why the nftables rules could not be read (e.g. no `nft`).
     pub nft_error: Option<String>,
     /// Where the tunnel interfaces send to, by name.
@@ -118,6 +121,7 @@ impl Actual {
             tc,
             nft,
             vlan_stats_supported: net.vlan_stats_supported(),
+            vlan_in_nft: net.vlan_in_nft(),
             nft_error,
             remotes,
             learn,
@@ -218,11 +222,13 @@ pub enum Change {
     /// Remove a VLAN translation rule.
     DelTcRule { dev: String, rule: TcRule },
     /// Replace the rules of the nftables table `bridge wanderlan`: MSS
-    /// clamping, split horizon and broadcast DHCP replies.
+    /// clamping, split horizon, broadcast DHCP replies and (without the tc
+    /// action `vlan`) the VLAN translation.
     SetNft {
         mss: BTreeSet<MssRule>,
         split: BTreeSet<SplitRule>,
         dhcp: BTreeSet<DhcpRule>,
+        vlan: BTreeSet<VlanRule>,
     },
     /// Delete the nftables table.
     DeleteNftTable,
@@ -324,7 +330,12 @@ impl fmt::Display for Change {
             Self::DelClsact { dev } => write!(f, "Removing the clsact qdisc from {dev}"),
             Self::AddTcRule { dev, rule } => write!(f, "On {dev}: {rule}"),
             Self::DelTcRule { dev, rule } => write!(f, "On {dev}: no longer {rule}"),
-            Self::SetNft { mss, split, dhcp } => {
+            Self::SetNft {
+                mss,
+                split,
+                dhcp,
+                vlan,
+            } => {
                 let mut per_port: BTreeMap<&str, u16> = BTreeMap::new();
                 for r in mss.iter().filter(|r| !r.ipv6) {
                     per_port.insert(r.port.as_str(), r.mss);
@@ -343,6 +354,13 @@ impl fmt::Display for Change {
                     parts.push(format!(
                         "broadcast DHCP replies for VLAN {} from {} (both sites in one switch network)",
                         rule.vid, rule.port
+                    ));
+                }
+                if !vlan.is_empty() {
+                    let rules: Vec<String> = vlan.iter().map(ToString::to_string).collect();
+                    parts.push(format!(
+                        "the VLAN translation, without the tc action vlan ({})",
+                        rules.join("; ")
                     ));
                 }
                 write!(
@@ -811,9 +829,11 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     let (tc_dels, tc_adds): (Vec<Change>, Vec<Change>) = tc_changes(desired, actual)
         .into_iter()
         .partition(|c| matches!(c, Change::DelTcRule { .. } | Change::DelClsact { .. }));
-    let want = NftState::of(&desired.mss, &desired.split, &desired.dhcp);
+    let vlan = nft_vlan(desired, actual);
+    let want = NftState::of(&desired.mss, &desired.split, &desired.dhcp, &vlan);
+    // Without the split horizon or the VLAN translation a loop could form.
     if let Some(error) = &actual.nft_error
-        && !desired.split.is_empty()
+        && (!desired.split.is_empty() || !vlan.is_empty())
     {
         return Err(PlanError::Nft(error.clone()));
     }
@@ -826,6 +846,7 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
             mss: desired.mss.clone(),
             split: desired.split.clone(),
             dhcp: desired.dhcp.clone(),
+            vlan,
         }],
     };
     // A port loses `isolated` only once the split horizon in nftables is in
@@ -872,8 +893,27 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     Ok(out)
 }
 
+/// The VLAN translation of the trunks in nftables, where the kernel has no
+/// tc action `vlan` (else none: tc does it).
+fn nft_vlan(desired: &Desired, actual: &Actual) -> BTreeSet<VlanRule> {
+    if !actual.vlan_in_nft {
+        return BTreeSet::new();
+    }
+    desired
+        .trunks
+        .iter()
+        .flat_map(|t| {
+            t.tc.iter().map(|rule| VlanRule {
+                port: t.name.clone(),
+                rule: *rule,
+            })
+        })
+        .collect()
+}
+
 /// VLAN translation rules: every trunk gets exactly the desired rules;
 /// rules of ours on other interfaces (e.g. a former trunk) are removed.
+/// Where they are in nftables instead, the trunks have none in tc.
 fn tc_changes(desired: &Desired, actual: &Actual) -> Vec<Change> {
     let mut dels = Vec::new();
     let mut adds = Vec::new();
@@ -886,7 +926,11 @@ fn tc_changes(desired: &Desired, actual: &Actual) -> Vec<Change> {
             continue;
         };
         trunks.insert(trunk.index);
-        let wanted: BTreeSet<TcRule> = spec.tc.iter().copied().collect();
+        let wanted: BTreeSet<TcRule> = if actual.vlan_in_nft {
+            BTreeSet::new()
+        } else {
+            spec.tc.iter().copied().collect()
+        };
         let current = actual.tc.get(&trunk.index).cloned().unwrap_or_default();
         let mut have: BTreeSet<TcRule> = current.ours.iter().copied().collect();
         // Rules of an older version (one priority each) are put in place
@@ -1219,7 +1263,12 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         Change::DelClsact { dev } => net.del_clsact(index_of(dev)?).await?,
         Change::AddTcRule { dev, rule } => net.add_tc_rule(index_of(dev)?, rule).await?,
         Change::DelTcRule { dev, rule } => net.del_tc_rule(index_of(dev)?, rule).await?,
-        Change::SetNft { mss, split, dhcp } => net.set_nft_rules(mss, split, dhcp).await?,
+        Change::SetNft {
+            mss,
+            split,
+            dhcp,
+            vlan,
+        } => net.set_nft_rules(mss, split, dhcp, vlan).await?,
         Change::DeleteNftTable => net.delete_table().await?,
         Change::SetLearn { table } => net.set_learn(table).await?,
         Change::DeleteLearn => net.delete_learn().await?,
@@ -1280,7 +1329,7 @@ pub async fn reconcile<N: System>(
         .iter()
         .flat_map(|b| [b.router.as_str(), b.port.as_str()])
         .collect();
-    for _ in 0..MAX_ROUNDS {
+    'rounds: for _ in 0..MAX_ROUNDS {
         let mut actual = Actual::observe_with(net, breakout).await?;
         let mut changes = plan(desired, &actual)?;
         if nft_failed.is_some() {
@@ -1334,7 +1383,16 @@ pub async fn reconcile<N: System>(
             log(&change);
             match apply(net, &actual, &change).await {
                 Ok(()) => {}
-                Err(e) if is_nft(&change) && desired.split.is_empty() => {
+                // The kernel has no tc action `vlan`: the next round puts the
+                // translation into nftables (and the tc rules of this one go).
+                Err(_) if !actual.vlan_in_nft && net.vlan_in_nft() => continue 'rounds,
+                // Only the MSS clamping is missing (the split horizon and the
+                // VLAN translation must not be).
+                Err(e)
+                    if is_nft(&change)
+                        && desired.split.is_empty()
+                        && !matches!(&change, Change::SetNft { vlan, .. } if !vlan.is_empty()) =>
+                {
                     nft_failed = Some(e);
                     continue;
                 }
@@ -1515,6 +1573,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         tc,
         nft,
         vlan_stats_supported: net.vlan_stats_supported(),
+        vlan_in_nft: net.vlan_in_nft(),
         nft_error,
         remotes: BTreeMap::new(),
         learn,

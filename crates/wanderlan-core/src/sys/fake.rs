@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use std::collections::BTreeSet;
 
-use super::nft::{DhcpRule, MssRule, NftOps, NftState, SplitRule};
+use super::nft::{DhcpRule, MssRule, NftOps, NftState, SplitRule, VlanRule};
 use super::observe::{FdbEntry, FdbEvent, ObserveOps, VlanCounters};
 use super::tc::{IfTc, TcOps, TcRule};
 use super::{
@@ -32,6 +32,12 @@ pub struct FakeState {
     pub split: BTreeSet<SplitRule>,
     /// Broadcast DHCP rules (in the same table).
     pub dhcp: BTreeSet<DhcpRule>,
+    /// VLAN translation rules (in the same table).
+    pub vlan: BTreeSet<VlanRule>,
+    /// A kernel without the tc action `vlan`: translation rules fail.
+    pub no_tc_vlan: bool,
+    /// A translation rule failed for that.
+    tc_vlan_missed: bool,
     /// Bridge FDB entries.
     pub fdb: Vec<FdbEntry>,
     /// Log of all mutating calls, e.g. `create_bridge br0`.
@@ -150,6 +156,17 @@ impl FakeNet {
     /// Behaves like a kernel without per-VLAN counters per port.
     pub fn without_vlan_stats(&self) {
         self.lock().no_vlan_stats = true;
+    }
+
+    /// Behaves like a kernel without the tc action `vlan` (one that
+    /// translates VLANs in nftables).
+    pub fn without_tc_vlan(&self) {
+        self.lock().no_tc_vlan = true;
+    }
+
+    /// The VLAN rules in nftables.
+    pub fn nft_vlan(&self) -> BTreeSet<VlanRule> {
+        self.lock().vlan.clone()
     }
 
     /// Sets what [`super::breakout::BreakoutOps::uplinks`] reports.
@@ -613,6 +630,10 @@ impl TcOps for FakeNet {
         let mut s = self.lock();
         s.calls
             .push(format!("add_tc_rule #{index} {}", rule.cookie()));
+        if s.no_tc_vlan && matches!(rule.action, super::tc::TcAction::Translate(_)) {
+            s.tc_vlan_missed = true;
+            return Err(err("add tc rule", &super::tc::no_vlan_action(true)));
+        }
         let entry = s.tc.entry(index).or_default();
         if !entry.clsact {
             return Err(err("add tc rule", "no clsact qdisc"));
@@ -645,6 +666,10 @@ impl TcOps for FakeNet {
         }
         Ok(())
     }
+
+    fn vlan_in_nft(&self) -> bool {
+        self.lock().tc_vlan_missed
+    }
 }
 
 impl NftOps for FakeNet {
@@ -655,7 +680,7 @@ impl NftOps for FakeNet {
         }
         Ok(s.mss
             .as_ref()
-            .map(|mss| NftState::of(mss, &s.split, &s.dhcp)))
+            .map(|mss| NftState::of(mss, &s.split, &s.dhcp, &s.vlan)))
     }
 
     async fn set_nft_rules(
@@ -663,20 +688,23 @@ impl NftOps for FakeNet {
         rules: &BTreeSet<MssRule>,
         split: &BTreeSet<SplitRule>,
         dhcp: &BTreeSet<DhcpRule>,
+        vlan: &BTreeSet<VlanRule>,
     ) -> SysResult<()> {
         let mut s = self.lock();
         if s.no_nft {
             return Err(err("apply nftables table", "nft: command not found"));
         }
         s.calls.push(format!(
-            "set_nft_rules {} {} {}",
+            "set_nft_rules {} {} {} {}",
             rules.len(),
             split.len(),
-            dhcp.len()
+            dhcp.len(),
+            vlan.len()
         ));
         s.mss = Some(rules.clone());
         s.split = split.clone();
         s.dhcp = dhcp.clone();
+        s.vlan = vlan.clone();
         Ok(())
     }
 
@@ -691,6 +719,7 @@ impl NftOps for FakeNet {
         }
         s.split.clear();
         s.dhcp.clear();
+        s.vlan.clear();
         if s.mss.take().is_none() {
             return Err(err("delete table", "No such file or directory"));
         }

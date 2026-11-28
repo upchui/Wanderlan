@@ -33,6 +33,7 @@ pub fn health(peer: &PeerStatus) -> Health {
     } else if peer.port_state != PortState::Up
         || peer.in_sync == Some(false)
         || peer.refused.is_some()
+        || peer.sync_error.is_some()
         || peer.last_reply_secs.is_some_and(|s| s > LATE_REPLY_SECS)
     {
         Health::Degraded
@@ -314,6 +315,9 @@ fn config_cell(peer: &PeerStatus) -> String {
     use wanderlan_core::api::IdentityState;
     if peer.refused.is_some() {
         return "refused".into();
+    }
+    if peer.sync_error.is_some() {
+        return "not applied".into();
     }
     match peer.identity_state {
         Some(IdentityState::WrongKey) => return "wrong key".into(),

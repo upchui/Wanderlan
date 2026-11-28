@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,6 +44,7 @@ use wanderlan_core::sys::nft::NftOps as _;
 use wanderlan_core::sys::nft::PortDir;
 use wanderlan_core::sys::nft_ip::LearnOps as _;
 use wanderlan_core::sys::observe::ObserveOps as _;
+use wanderlan_core::sys::tc::TcOps as _;
 use wanderlan_core::sys::{LinkKind, NetOps as _};
 use wanderlan_core::topology::{self, ForwardingKey, TunnelKind};
 use wanderlan_core::view;
@@ -72,6 +74,20 @@ const GRACE: Duration = Duration::from_secs(300);
 const MAX_FORMER: usize = 4;
 /// Wait time after a failed fetch before trying the same peer again.
 const FETCH_BACKOFF: Duration = Duration::from_secs(30);
+/// The longest pause before a configuration that could not be applied
+/// here is tried again (the pause doubles from [`FETCH_BACKOFF`]).
+const FETCH_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// A configuration of a peer that could not be applied here.
+#[derive(Debug, Clone)]
+struct SyncFailed {
+    /// Its revision.
+    revision: u64,
+    /// Why not (the last time).
+    why: String,
+    /// Tries in a row.
+    failures: u32,
+}
 /// How long a rejected configuration is not fetched again.
 const REJECT_TTL: Duration = Duration::from_secs(600);
 /// How long a client waits after a push that failed (no answer).
@@ -477,6 +493,9 @@ struct Controller {
     derived: std::sync::Mutex<Option<Derived>>,
     fetching: bool,
     fetch_backoff: BTreeMap<SiteId, Instant>,
+    /// The configurations of peers that could not be applied here (until one
+    /// can, or they have another).
+    sync_failed: BTreeMap<SiteId, SyncFailed>,
     grace: BTreeMap<SiteId, (Ipv4Addr, Instant)>,
     /// The keys of the peers in `grace`: with them they still fetch the new
     /// network (authenticated), e.g. a server that became a client of
@@ -811,6 +830,7 @@ impl Controller {
             derived: std::sync::Mutex::new(None),
             fetching: false,
             fetch_backoff: BTreeMap::new(),
+            sync_failed: BTreeMap::new(),
             grace: BTreeMap::new(),
             grace_keys: BTreeMap::new(),
             grace_added: Vec::new(),
@@ -1119,6 +1139,9 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     let _ = std::fs::remove_file(&args.socket);
     result
 }
+
+/// Whether the daemon said that the VLAN translation runs in nftables.
+static VLAN_IN_NFT_SAID: AtomicBool = AtomicBool::new(false);
 
 /// How long after a tunnel came up its receive work is calibrated (both
 /// ends of the tunnel up).
@@ -2712,15 +2735,21 @@ impl Controller {
         // A change of this site (or of its clients) the uplink may not have.
         let unsent = self.own_change_up || !self.relayed.is_empty();
         for (name, kind) in &tunnels {
-            if self.fetch_backoff.get(name).is_some_and(|t| *t > now) {
-                continue;
-            }
             let Some(probe) = table.get(name) else {
                 continue;
             };
             let Some(announce) = probe.announce else {
                 continue;
             };
+            // The pause after a configuration that could not be applied
+            // ends when the peer has another one.
+            let other = self
+                .sync_failed
+                .get(name)
+                .is_some_and(|f| f.revision != announce.revision);
+            if !other && self.fetch_backoff.get(name).is_some_and(|t| *t > now) {
+                continue;
+            }
             // A revision that no network.toml can hold, or a jump far
             // ahead (written by hand somewhere), is not adopted.
             if announce.revision > config::MAX_REVISION
@@ -3532,6 +3561,7 @@ impl Controller {
                 }
                 let source = ChangeSource::Sync { peer: peer.clone() };
                 self.next_lineage = lineage;
+                let revision = cfg.network.revision;
                 let result = self.apply(cfg, source, Some(id), None, None, false).await;
                 // What was announced is rejected too on a rollback (an
                 // identity claimed here makes the result differ from it).
@@ -3550,19 +3580,38 @@ impl Controller {
                     self.relayed.insert(id, fingerprint.clone());
                 }
                 if let Err(e) = result {
-                    // Possibly transient (e.g. a busy kernel); try again later.
-                    self.fetch_backoff
-                        .insert(id, Instant::now() + FETCH_BACKOFF);
-                    self.events.emit(
-                        Level::Warn,
-                        Some(&peer),
-                        format!(
-                            "Cannot apply the configuration from \"{peer}\": {}",
-                            e.message
-                        ),
+                    // Possibly transient (e.g. a busy kernel): again later,
+                    // the same one less and less often (every try changes
+                    // the box and takes it back).
+                    let failed = self.sync_failed.entry(id).or_insert(SyncFailed {
+                        revision,
+                        why: String::new(),
+                        failures: 0,
+                    });
+                    if failed.revision != revision {
+                        failed.revision = revision;
+                        failed.failures = 0;
+                    }
+                    let news = failed.failures == 0 || failed.why != e.message;
+                    failed.why.clone_from(&e.message);
+                    failed.failures = failed.failures.saturating_add(1);
+                    let pause = FETCH_BACKOFF
+                        .saturating_mul(1 << failed.failures.saturating_sub(1).min(5))
+                        .min(FETCH_BACKOFF_MAX);
+                    self.fetch_backoff.insert(id, Instant::now() + pause);
+                    let text = format!(
+                        "Cannot apply the configuration from \"{peer}\" (revision {revision}): {}; again in {} s",
+                        e.message,
+                        pause.as_secs()
                     );
+                    if news {
+                        self.events.emit(Level::Warn, Some(&peer), text);
+                    } else {
+                        debug!("{text}");
+                    }
                     return TakeOver::Failed(e.message);
                 }
+                self.sync_failed.remove(&id);
                 TakeOver::Applied
             }
         }
@@ -4686,6 +4735,7 @@ impl Controller {
         self.last_error = None;
         self.rejected.clear();
         self.fetch_backoff.clear();
+        self.sync_failed.clear();
         self.grace.clear();
         self.grace_keys.clear();
         self.relayed.clear();
@@ -5052,6 +5102,19 @@ impl Controller {
                 })
         });
         if let Some((peer, a)) = newer {
+            // It came, but cannot be applied here: waiting would not help.
+            if let Some(failed) = self
+                .sync_failed
+                .get(&peer)
+                .filter(|f| f.revision == a.revision)
+            {
+                return Err(ApiError::new(format!(
+                    "peer \"{}\" has revision {}, which cannot be applied here: {}; changes here wait until it can be (it is tried again by itself)",
+                    cfg.network.label(peer),
+                    a.revision,
+                    failed.why
+                )));
+            }
             return Err(ApiError::new(format!(
                 "peer \"{}\" has a newer network configuration (revision {}); wait for the sync, reload and try again",
                 cfg.network.label(peer),
@@ -5321,6 +5384,12 @@ impl Controller {
             return Ok(Vec::new());
         }
         let changes = applied.changes;
+        // Said once per run of the daemon (the kernel stays as it is).
+        if self.sys.vlan_in_nft() && !VLAN_IN_NFT_SAID.swap(true, Ordering::Relaxed) {
+            self.events.info(
+                "The kernel has no tc action vlan (act_vlan; e.g. not built into Raspberry Pi kernels): VLAN mappings are translated in nftables (table bridge wanderlan) instead",
+            );
+        }
         for conflict in &applied.conflicts {
             self.error_once(format!(
                 "Left out because another network on this box has it: {conflict}"
@@ -6202,6 +6271,12 @@ impl Controller {
                         }
                     }),
                     refused: self.refused.get(&id).map(|r| r.reason.clone()),
+                    sync_error: self.sync_failed.get(&id).map(|f| {
+                        format!(
+                            "its configuration (revision {}) cannot be applied here: {}",
+                            f.revision, f.why
+                        )
+                    }),
                     identity: t.peer.own_id().map(|id| id.fingerprint()),
                     identity_state: self.peer_keys.contains_key(&id).then(|| {
                         self.runtime

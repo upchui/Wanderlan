@@ -33,6 +33,21 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
   above the peers, `tuning…` in its row, the status line of every view) and
   in the peer details what was measured and kept, or the setting.
 
+### VLAN mappings without the tc action vlan (Raspberry Pi)
+
+- A kernel without the tc action `vlan` (module `act_vlan`; Raspberry Pi
+  kernels do not build it) gets the VLAN translation of its trunk in the
+  nftables table `bridge wanderlan` instead (chains `pre` and `post`,
+  Linux 6.10 or later); every other kernel keeps tc. Before, the mapping
+  could not be applied there: the box stayed on the older revision, took
+  it back every 30 s, and refused every change of its own with "wait for
+  the sync".
+- A configuration of a peer that cannot be applied here is shown with the
+  reason (`wanderlan status`: "SYNC FAILED", the peer details in the
+  terminal UI), a change refused for it says so, and it is tried again
+  less and less often (at most every 10 minutes, at once when the peer has
+  another revision).
+
 ### Fixes in the throughput tools and the switch check
 
 - The speed test and the calibration authenticate before a box counts as

@@ -685,6 +685,33 @@ async fn translation_rules_of_an_older_version_move_into_one_priority() {
 }
 
 #[tokio::test]
+async fn without_the_tc_action_vlan_the_translation_goes_into_nftables() {
+    // A Raspberry Pi kernel: the drops go into tc, the translation fails;
+    // the next round puts all the rules into nftables and takes them out
+    // of tc.
+    let net = fresh();
+    net.without_tc_vlan();
+    let d = desired("haus3");
+    run(&net, &d).await;
+    assert_eq!(net.tc("ens19"), IfTc::default(), "nothing left in tc");
+    let comments: Vec<String> = net
+        .nft_vlan()
+        .iter()
+        .map(crate::sys::nft::VlanRule::comment)
+        .collect();
+    assert_eq!(
+        comments,
+        [
+            "wl vlan ens19 i20x",
+            "wl vlan ens19 i30x",
+            "wl vlan ens19 i130>30",
+            "wl vlan ens19 e30>130"
+        ]
+    );
+    assert!(run(&net, &d).await.is_empty(), "once");
+}
+
+#[tokio::test]
 async fn removing_the_mapping_removes_rules_and_qdisc() {
     let net = fresh();
     run(&net, &desired("haus3")).await;

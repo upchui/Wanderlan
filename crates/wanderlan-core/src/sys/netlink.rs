@@ -44,6 +44,9 @@ pub struct Netlink {
     dump: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Set once the kernel turned out to have no per-VLAN counters.
     no_vlan_stats: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set once the kernel turned out to have no tc action `vlan` (or by
+    /// [`super::tc::NO_TC_VLAN_ENV`]).
+    no_tc_vlan: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The task running the connection, until someone takes it to watch it.
     connection: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
@@ -59,6 +62,9 @@ impl Netlink {
             handle,
             dump: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             no_vlan_stats: std::sync::Arc::default(),
+            no_tc_vlan: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                std::env::var_os(super::tc::NO_TC_VLAN_ENV).is_some_and(|v| v == "1"),
+            )),
             connection: std::sync::Arc::new(std::sync::Mutex::new(Some(task))),
         })
     }
@@ -70,6 +76,17 @@ impl Netlink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// Remembers that the kernel has no tc action `vlan`.
+    pub(super) fn note_no_tc_vlan(&self) {
+        self.no_tc_vlan
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// True once the kernel turned out to have no tc action `vlan`.
+    pub(super) fn no_tc_vlan(&self) -> bool {
+        self.no_tc_vlan.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Remembers that the kernel has no per-VLAN counters per port.

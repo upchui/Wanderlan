@@ -5,6 +5,12 @@
 //! wanderlan owns the filters it created; they are recognised by an action
 //! cookie that encodes the rule (e.g. `wl:i130>30`), so no state file is
 //! needed and foreign filters are never touched.
+//!
+//! A kernel without the action `vlan` (act_vlan; Raspberry Pi kernels do
+//! not build it) gets the same rules in nftables instead (see
+//! [`super::nft::VlanRule`]): Linux 6.10 and later rewrite there the VLAN ID
+//! the kernel took out of the frame. That kernel is found by the first
+//! translation rule that fails with `ENOENT` ([`TcOps::vlan_in_nft`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,6 +25,42 @@ use super::SysResult;
 pub const TC_PRIO_BASE: u16 = 0xC000;
 /// Prefix of the action cookies of wanderlan's rules.
 pub const COOKIE_PREFIX: &str = "wl:";
+/// Set to `1`, the daemon acts as if the kernel had no tc action `vlan`
+/// (the integration tests: their kernels have it).
+pub const NO_TC_VLAN_ENV: &str = "WANDERLAND_NO_TC_VLAN";
+/// The first Linux whose nftables rewrites a VLAN ID the kernel took out of
+/// the frame ("nft_payload: skbuff vlan metadata mangle support").
+const NFT_VLAN_SINCE: (u32, u32) = (6, 10);
+
+/// True if Linux `release` (e.g. `6.18.50+rpt-rpi-v8`) rewrites VLAN IDs in
+/// nftables.
+pub fn nft_rewrites_vlan(release: &str) -> bool {
+    let mut parts = release.trim().split(|c: char| !c.is_ascii_digit());
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok());
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
+    matches!((major, minor), (Some(a), Some(b)) if (a, b) >= NFT_VLAN_SINCE)
+}
+
+/// The release of the running kernel (`/proc/sys/kernel/osrelease`).
+pub fn kernel_release() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// Why a translation rule cannot be added: the kernel has no tc action
+/// `vlan`; with `nft` the rules go into nftables instead.
+pub fn no_vlan_action(nft: bool) -> String {
+    if nft {
+        "the kernel has no tc action vlan (act_vlan; e.g. not built into Raspberry Pi kernels): VLAN translation goes into nftables instead".to_string()
+    } else {
+        format!(
+            "the kernel has no tc action vlan (act_vlan; e.g. not built into Raspberry Pi kernels), and Linux {} cannot translate VLANs in nftables either (6.10 or later): VLAN mappings cannot work on this box",
+            kernel_release()
+        )
+    }
+}
 
 /// Direction of a tc rule on the trunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -161,6 +203,12 @@ pub trait TcOps: Send + Sync {
 
     /// Removes a rule.
     fn del_tc_rule(&self, index: u32, rule: &TcRule) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// True if the VLAN translation goes into nftables: the kernel turned
+    /// out to have no tc action `vlan`, and nftables can rewrite VLAN IDs.
+    fn vlan_in_nft(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -199,5 +247,15 @@ mod tests {
         assert_eq!(rules[0].prio(), 0xC000, "one priority for all");
         assert_eq!(rules[0].handle(), 4094);
         assert_eq!(rules[0].legacy_prio(), 0xC000 + 4094);
+    }
+
+    #[test]
+    fn nftables_rewrites_vlan_ids_from_linux_6_10() {
+        assert!(nft_rewrites_vlan("6.18.50+rpt-rpi-v8"));
+        assert!(nft_rewrites_vlan("6.10.0"));
+        assert!(nft_rewrites_vlan("7.3.4-1-cachyos\n"));
+        assert!(!nft_rewrites_vlan("6.6.51+rpt-rpi-v8"));
+        assert!(!nft_rewrites_vlan("6.1.0-28-amd64"));
+        assert!(!nft_rewrites_vlan(""));
     }
 }

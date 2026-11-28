@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddrV4;
 
 use super::netlink::Netlink;
-use super::nft::{CachedNft, DhcpRule, MssRule, NftCli, NftOps, NftState, SplitRule};
+use super::nft::{CachedNft, DhcpRule, MssRule, NftCli, NftOps, NftState, SplitRule, VlanRule};
 use super::nft_ip::{LearnCli, LearnOps, LearnState, LearnTable, Learned};
 
 /// How long the MSS rules read from nftables are trusted.
@@ -124,6 +124,9 @@ impl TcOps for LinuxSystem {
     async fn del_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {
         self.net.del_tc_rule(index, rule).await
     }
+    fn vlan_in_nft(&self) -> bool {
+        self.net.vlan_in_nft()
+    }
 }
 
 impl NftOps for LinuxSystem {
@@ -135,8 +138,9 @@ impl NftOps for LinuxSystem {
         rules: &BTreeSet<MssRule>,
         split: &BTreeSet<SplitRule>,
         dhcp: &BTreeSet<DhcpRule>,
+        vlan: &BTreeSet<VlanRule>,
     ) -> SysResult<()> {
-        self.nft.set_nft_rules(rules, split, dhcp).await
+        self.nft.set_nft_rules(rules, split, dhcp, vlan).await
     }
     async fn delete_table(&self) -> SysResult<()> {
         self.nft.delete_table().await
