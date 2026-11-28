@@ -282,26 +282,16 @@ fn a_change_that_was_rolled_back_comes_back_into_the_draft() {
 
 #[test]
 fn t_optimizes_the_tunnel_to_the_selected_peer() {
+    use wanderlan_core::api::{TuneParams, TuningState, TuningStatus};
     let mut app = connected();
-    // Fixed by the setting (off, the default): it says so, nothing is asked.
-    let fx = app.update(ch('t'));
-    assert!(requests(&fx).is_empty());
-    assert!(
-        app.message
-            .as_ref()
-            .is_some_and(|m| m.text.contains("RPS is fixed by the setting here")),
-        "{:?}",
-        app.message
-    );
-    // auto: measured with the peer.
-    if let Some(running) = app.running.as_mut() {
-        running.local.rps_transport = wanderlan_core::config::RpsMode::Auto;
-    }
+    // Also with the setting off here (the peer's side may be measured); the
+    // UI does not wait for the end.
     let fx = app.update(ch('t'));
     assert_eq!(
         requests(&fx),
-        [&Request::Tune(wanderlan_core::api::TuneParams {
-            site: "buero".into()
+        [&Request::Tune(TuneParams {
+            site: "buero".into(),
+            detach: true,
         })]
     );
     assert!(
@@ -311,33 +301,31 @@ fn t_optimizes_the_tunnel_to_the_selected_peer() {
         "{:?}",
         app.message
     );
-    // The answer says what was kept.
-    app.update(reply(
-        Request::Tune(wanderlan_core::api::TuneParams {
-            site: "buero".into(),
-        }),
-        Reply::Tuned(wanderlan_core::api::Tune {
-            peer: "buero".into(),
-            here: wanderlan_core::api::TuneSide {
-                nic: Some("ens18".into()),
-                rps: Some(false),
-                off_bps: 1_400_000_000,
-                on_bps: 900_000_000,
-                why_not: None,
-            },
-            there: wanderlan_core::api::TuneSide {
-                nic: Some("ens18".into()),
-                rps: Some(true),
-                off_bps: 1_000_000_000,
-                on_bps: 1_300_000_000,
-                why_not: None,
-            },
-        }),
-    ));
+    // The status shows it running, then done: a message says what was kept.
+    let tuning = |state, here: Option<&str>| TuningStatus {
+        state,
+        by_peer: false,
+        since_ms: 0,
+        age_secs: 3,
+        here: here.map(Into::into),
+        there: Some("ens18 RPS on (off 1.00 Gbit/s, on 1.30 Gbit/s)".into()),
+        error: None,
+    };
+    for t in [
+        tuning(TuningState::Running, None),
+        tuning(
+            TuningState::Done,
+            Some("ens18 RPS off (off 1.40 Gbit/s, on 900 Mbit/s)"),
+        ),
+    ] {
+        let mut status = fixtures::status();
+        status.peers[0].tuning = Some(t);
+        app.update(reply(Request::Status, Reply::Status(Box::new(status))));
+    }
     assert!(
         app.message.as_ref().is_some_and(|m| m
             .text
-            .contains("Tunnel to buero optimized: here RPS off, there RPS on")),
+            .contains("Tunnel to buero optimized: here ens18 RPS off")),
         "{:?}",
         app.message
     );

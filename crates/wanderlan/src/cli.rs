@@ -2452,6 +2452,7 @@ async fn tune(socket: &Path, site: &str, json: bool) -> Result<ExitCode> {
     let tune: Tune = client
         .call(Request::Tune(TuneParams {
             site: site.to_string(),
+            detach: false,
         }))
         .await?;
     if json {

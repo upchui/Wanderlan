@@ -810,7 +810,7 @@ was not restarted in between.
 | `mss` (local) | `network.mss` | Fixed TCP MSS (536 to 1460) on this site's tunnels instead of the measured value. |
 | `rps_transport` (local) | `"off"` | Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS): `"off"`, `"on"`, `"auto"` (measured with the peers, see [Performance](#performance)). |
 | `rps_trunk` (local) | `"off"` | The same for the trunk ports: `"off"` or `"on"`. |
-| `skip_conntrack` (local) | `"clients"` | Which tunnel packets skip connection tracking where it is loaded: `"clients"` (those of the client tunnels of a site with clients), `"all"` (on a server every tunnel packet, both ways), `"off"`. |
+| `skip_conntrack` (local) | `"clients"` | Which tunnel packets skip connection tracking where it is loaded: `"clients"` (on a site with clients those that come in at its tunnel port, from clients and servers alike), `"all"` (on a server every tunnel packet, both ways), `"off"`. |
 
 Every file is checked when it is loaded or applied; problems are reported
 with file and line:
@@ -992,11 +992,14 @@ them only change the box itself:
   on the transport). A card carries the tunnels to several peers and RPS is
   one setting of the card: each tunnel's measurement is kept, and the card
   keeps RPS on only if it brings at least 10 % more over all its tunnels
-  and no tunnel loses more than 10 %; a tunnel that goes drops out. Each
-  box decides for itself from what it received; a box not on `auto` is not
-  switched by the measurement of a peer. `wanderlan tune <site>` (or `t` on
-  the peer in the terminal UI) measures again; the status and the terminal
-  UI show while it runs and what it kept.
+  and no tunnel loses more than 10 %; a tunnel that is down does not count
+  meanwhile, one that is removed drops out. Each box decides for itself
+  from what it received; a box not on `auto` is not switched by the
+  measurement of a peer, but it still starts it where it is the side that
+  starts (`auto` on one end is enough; on neither, nothing is measured).
+  One calibration at a time per box. `wanderlan tune <site>` (or `t` on the
+  peer in the terminal UI) measures again; the status and the terminal UI
+  show while it runs and what it kept.
 * **`rps_trunk`** (`off`, `on`; default `off`): the same for the trunk
   ports. A measurement between the boxes does not show their part, so
   there is no `auto`: compare with `wanderlan speedtest`.
@@ -1005,7 +1008,9 @@ them only change the box itself:
 
 RPS only touches cards with one receive queue, on a box with more than one
 core, where nobody set it before; the old value comes back when the
-setting goes back to `off` and when wanderlan stops or resets. More queues
+setting goes back to `off` and when wanderlan stops or resets (after a
+crash or a kill: by the cleanup, from `/var/lib/wanderlan/rps-before`).
+More queues
 are better than RPS: in a Proxmox VM "Multiqueue" = number of vCPUs on the
 network devices.
 
@@ -1023,7 +1028,7 @@ the transport network, and frames through the tunnel (full ones and,
 where they are split, ones that fit), with the busiest core of the
 receiver. The frames are untagged IPv4/UDP in 64 flows, like real traffic:
 the bridge of the peer drops them at the tunnel port, they never reach a
-LAN. Towards a client behind NAT, start it on the client.
+LAN. Towards a client, start it on the client (also `wanderlan tune`).
 
 ### Loops
 
@@ -1074,7 +1079,7 @@ clicked.
 
 | Key | View |
 |-----|------|
-| `1` | Overview: this site with its role, the tunnel neighbours live (reply, round trip, path MTU, MSS, port state, MAC addresses, throughput, config in sync or `refused`), traffic of the tunnels and of every trunk, a graph of all tunnels and the LOAD of each over time (`z`: 2 min, 10 min, 1 h), and all known sites with role and link (`via hq` for sites without a tunnel from here), each server with its clients indented below. One cursor runs through the neighbours and the sites. `Enter` on a neighbour: traffic graph, the VLANs of the tunnel with their live traffic (Up/Down, `Enter` opens one: every port, MACs, graph; `m` its MAC table, PgUp/PgDn scroll its ports), round-trip graph with the lost probes, min/avg/max round trip, jitter, probe loss, counters, where it is probed (its address and ports) and, without answers, what to check (Left/Right: the next neighbour); on a site: its details. `o` on a site takes it online or offline (to the review), `u` / `U` unblock the port of a neighbour / a trunk port, `p` measures the path MTU, `t` optimizes the tunnel to the selected neighbour again (with `rps_transport = "auto"`; also in its details). While a tunnel is optimized (about 30 s), a line above the neighbours, `tuning…` in its row and the status line of every view show it; its details show what was measured and kept, or the setting. |
+| `1` | Overview: this site with its role, the tunnel neighbours live (reply, round trip, path MTU, MSS, port state, MAC addresses, throughput, config in sync or `refused`), traffic of the tunnels and of every trunk, a graph of all tunnels and the LOAD of each over time (`z`: 2 min, 10 min, 1 h), and all known sites with role and link (`via hq` for sites without a tunnel from here), each server with its clients indented below. One cursor runs through the neighbours and the sites. `Enter` on a neighbour: traffic graph, the VLANs of the tunnel with their live traffic (Up/Down, `Enter` opens one: every port, MACs, graph; `m` its MAC table, PgUp/PgDn scroll its ports), round-trip graph with the lost probes, min/avg/max round trip, jitter, probe loss, counters, where it is probed (its address and ports) and, without answers, what to check (Left/Right: the next neighbour); on a site: its details. `o` on a site takes it online or offline (to the review), `u` / `U` unblock the port of a neighbour / a trunk port, `p` measures the path MTU, `t` optimizes the tunnel to the selected neighbour again (with `rps_transport = "auto"` here or there; also in its details). While a tunnel is optimized (about 30 s), a line above the neighbours, `tuning…` in its row and the status line of every view show it; its details show what was measured and kept, or the setting. |
 | `2` | Sites: name, address, VLANs, role, who changes it ("Changes"), tunnel; clients indented below their server. `Enter`: details (role, address and ports, VLANs, every tunnel with what it carries, mappings, who may change it; Up/Down: the next site). Invite (`i`), open invitations (`I`), online/offline (`o`), new (`n`), edit (`e`: name, address, VLANs, "Server", "Changes"), rename (`N`), delete (`d`), the VLANs of the network (`m`), trunk ports of this host (`l`). |
 | `3` | VLANs: the VLANs of the network (`v`), the own VLANs of this site (`o`) and the mappings (`n`, `Enter`, `d`) with their site and its role; conflicts are marked right away. `t` switches to the tunnels: what each carries, its limit (`Enter`, `d`). |
 | `4` | MAC addresses: filter (`/`; `vlan:20` for one VLAN), sort (`s`, `o`). |
@@ -1130,7 +1135,7 @@ and keeps trying.
 | `wanderlan init [--dir D]` / `wanderlan export` | Print or write the example configuration / print the running `network.toml` |
 | `wanderlan perf [--seconds N] [--json]` | What limits the throughput of this box: the load of the cores, receive queues and the RPS settings, split packets, connection tracking, with what helps |
 | `wanderlan speedtest <site> [--seconds N] [--json]` | Throughput to a peer both ways: TCP over the transport network and frames through the tunnel |
-| `wanderlan tune <site> [--json]` | With `rps_transport = "auto"`: measure with a peer whether RPS helps, both cards keep what all their tunnels speak for (about 30 s) |
+| `wanderlan tune <site> [--json]` | With `rps_transport = "auto"` here or there: measure with a peer whether RPS helps, both cards keep what all their tunnels speak for (about 30 s) |
 | `wanderlan probe` / `wanderlan unblock <site\|port>` | Measure the path MTU now / re-enable a port the loop guard shut down (the tunnel to a site, or a trunk port) |
 | `wanderlan reset [--yes]` | Remove everything wanderlan set up on this site |
 | `wanderlan networks [list\|add <name>\|remove <name> [--yes]]` | The [networks of this box](#several-networks-on-one-box) |

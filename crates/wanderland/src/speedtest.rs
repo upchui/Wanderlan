@@ -93,6 +93,16 @@ const BUSY_TEXT: &str = "another speed test is running";
 const BUSY_TRIES: u32 = 20;
 const BUSY_PAUSE: Duration = Duration::from_millis(250);
 
+/// What a calibration says where neither box may change RPS by its
+/// setting (nothing is measured, nothing kept for the status).
+pub const BOTH_FIXED: &str = "RPS is fixed by the settings here and at";
+
+/// True if `why` a measurement did not happen is that a box was busy (with
+/// another test or calibration): worth asking again, not a failure.
+pub fn is_busy(why: &str) -> bool {
+    why.contains(BUSY_TEXT) || why.contains(crate::tuning::LEASED)
+}
+
 /// One test at a time on a box (it would measure the other one too).
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -364,6 +374,12 @@ fn rate(bytes: u64, took: Duration) -> u64 {
     u64::try_from(u128::from(bytes) * 8 * 1_000_000 / micros).unwrap_or(u64::MAX)
 }
 
+/// Who asks and who is asked: in every tag of a measurement, so that a tag
+/// is worth nothing for another pair or the other direction.
+fn ids(client: SiteId, server: SiteId) -> String {
+    format!("{client} {server}\n")
+}
+
 // ---- the side that is asked -------------------------------------------------
 
 /// What a peer that calibrates the tunnel to this box did here (for the
@@ -396,8 +412,8 @@ where
     let client_nonce = parts.next().and_then(hex_decode::<NONCE_LEN>);
     let ask = Ask::parse(&mut parts);
     let keyed = client.and_then(|id| offer.keyed.get(&id));
-    let (Some(me), Some(client_nonce), Some(ask), Some(keyed)) =
-        (offer.me, client_nonce, ask, keyed)
+    let (Some(me), Some(client), Some(client_nonce), Some(ask), Some(keyed)) =
+        (offer.me, client, client_nonce, ask, keyed)
     else {
         write
             .write_all(b"NO unknown identity or measurement\n")
@@ -410,21 +426,17 @@ where
             .await?;
         bail!("{from} asked for a speed test as {}", keyed.name);
     }
-    let Some(busy) = Busy::take() else {
-        write
-            .write_all(format!("NO {BUSY_TEXT}\n").as_bytes())
-            .await?;
-        return Ok(());
-    };
     let server_nonce = crate::random::bytes::<NONCE_LEN>()?;
     write
         .write_all(format!("OK {me} {}\n", hex_encode(&server_nonce)).as_bytes())
         .await?;
     let (tag, _) = read_tagged(reader, LINE_TIMEOUT).await?;
     let keys = &keyed.keys;
+    let ids = ids(client, me);
     if !keys.sync_verify(
         &[
             LABEL_REQUEST,
+            ids.as_bytes(),
             &client_nonce,
             &server_nonce,
             ask.line().as_bytes(),
@@ -434,9 +446,24 @@ where
         bail!("{from} sent a wrong tag for a speed test");
     }
     let reply = |text: String| {
-        let tag = keys.sync_tag(&[LABEL_REPLY, &client_nonce, &server_nonce, text.as_bytes()]);
+        let tag = keys.sync_tag(&[
+            LABEL_REPLY,
+            ids.as_bytes(),
+            &client_nonce,
+            &server_nonce,
+            text.as_bytes(),
+        ]);
         format!("{} {}\n{text}", hex_encode(&tag), text.len())
     };
+    // Only a request with the right tag makes this box busy.
+    let Some(busy) = Busy::take() else {
+        write
+            .write_all(reply(format!("NO {BUSY_TEXT}")).as_bytes())
+            .await?;
+        write.shutdown().await?;
+        return Ok(());
+    };
+    write.write_all(reply("GO".into()).as_bytes()).await?;
     // The last answer, given after this box is free again: the client asks
     // for the next measurement as soon as it has it.
     let last = match ask.what {
@@ -477,15 +504,15 @@ where
             let result = match &keyed.underlay {
                 None => Err("no transport interface to that site known".to_string()),
                 Some(nic) if matches!(ask.what, What::Rps(_)) => {
-                    crate::tuning::try_setting(nic, on, LEASE).map(|()| nic.clone())
+                    crate::tuning::try_setting(nic, &client.to_string(), on, LEASE)
+                        .map(|()| nic.clone())
                 }
                 // What this tunnel received here, with the others of the
                 // NIC: the NIC keeps what all of them speak for (the peer's
                 // `on` is only its view of this one tunnel).
                 Some(nic) => {
                     let (off_bps, on_bps) = ask.note.unwrap_or_default();
-                    let peer = client.map(|c| c.to_string()).unwrap_or_default();
-                    crate::tuning::record(nic, &peer, off_bps, on_bps).map(|d| {
+                    crate::tuning::record(nic, &client.to_string(), off_bps, on_bps).map(|d| {
                         let text = side_text(nic, d.on, (off_bps, on_bps), d);
                         info!(
                             "Calibrated the receive work with \"{}\": here {text}",
@@ -502,18 +529,26 @@ where
                 }
             };
             let event = match (&result, ask.what) {
-                (Err(why), _) => TunedBy::Refused(why.clone()),
-                (Ok(_), What::Rps(_)) => TunedBy::Measuring,
+                // As this box is set: nothing to show of it.
+                (Err(why), _) if why.contains(crate::tuning::FIXED) => None,
+                (Err(why), _) if is_busy(why) => None,
+                (Err(why), _) => Some(TunedBy::Refused(why.clone())),
+                (Ok(_), What::Rps(_)) => Some(TunedBy::Measuring),
                 (Ok(kept), _) => {
                     let (off_bps, on_bps) = ask.note.unwrap_or_default();
-                    TunedBy::Kept(parse_kept(kept).map_or_else(String::new, |(nic, d)| {
-                        side_text(&nic, d.on, (off_bps, on_bps), d)
-                    }))
+                    Some(TunedBy::Kept(
+                        parse_kept(kept).map_or_else(String::new, |(nic, d)| {
+                            side_text(&nic, d.on, (off_bps, on_bps), d)
+                        }),
+                    ))
                 }
             };
-            if let Some(peer) = client {
+            if let Some(event) = event {
                 let _ = inputs
-                    .send(crate::daemon::Input::TunedBy { peer, event })
+                    .send(crate::daemon::Input::TunedBy {
+                        peer: client,
+                        event,
+                    })
                     .await;
             }
             Some(match result {
@@ -622,6 +657,7 @@ impl Peer {
         }
         let tag = self.keys.sync_tag(&[
             LABEL_REQUEST,
+            ids(self.me, self.id).as_bytes(),
             &client_nonce,
             &server_nonce,
             ask.line().as_bytes(),
@@ -629,18 +665,36 @@ impl Peer {
         write
             .write_all(format!("{} 0\n", hex_encode(&tag)).as_bytes())
             .await?;
-        Ok(Conn {
+        let mut conn = Conn {
             reader,
             write,
             client_nonce,
             server_nonce,
-        })
+        };
+        // The peer says whether it is free only after it checked the tag.
+        let text = self.reply(&mut conn, TIMEOUT).await.with_context(|| {
+            format!(
+                "\"{}\" did not confirm the measurement (the same version of wanderlan at both ends?)",
+                self.name
+            )
+        })?;
+        match (text.as_str(), text.strip_prefix("NO ")) {
+            ("GO", _) => Ok(conn),
+            (_, Some(reason)) => bail!("\"{}\" refused: {reason}", self.name),
+            _ => bail!("\"{}\" answered something else: {text}", self.name),
+        }
     }
 
     async fn reply(&self, conn: &mut Conn, wait: Duration) -> Result<String> {
         let (tag, text) = read_tagged(&mut conn.reader, wait).await?;
         if !self.keys.sync_verify(
-            &[LABEL_REPLY, &conn.client_nonce, &conn.server_nonce, &text],
+            &[
+                LABEL_REPLY,
+                ids(self.me, self.id).as_bytes(),
+                &conn.client_nonce,
+                &conn.server_nonce,
+                &text,
+            ],
             &tag,
         ) {
             bail!("\"{}\" answered with a wrong tag", self.name);
@@ -697,6 +751,9 @@ impl Peer {
                 .map(|(c, s, _)| (c, s));
             (bytes, took, core)
         };
+        if bytes == 0 {
+            bail!("nothing arrived");
+        }
         Ok(SpeedRun {
             frame: None,
             up,
@@ -756,10 +813,14 @@ impl Peer {
                 .context("no time")?;
             (sent, arrived, Duration::from_micros(micros), core)
         };
+        // Nothing at all: the tunnel does not carry them (yet), not a speed.
+        if arrived == 0 {
+            bail!("none of the {sent} test frames arrived");
+        }
         Ok(SpeedRun {
             frame: Some(size),
             up,
-            bits_per_second: rate(arrived * u64::from(size), took),
+            bits_per_second: rate(arrived.saturating_mul(u64::from(size)), took),
             sent: Some(sent),
             arrived: Some(arrived),
             busiest_core: core,
@@ -932,8 +993,13 @@ pub fn summary(off_bps: u64, on_bps: u64) -> String {
 /// Measures RPS off and on on the interface the tunnel packets of `peer`
 /// come in by, here (`nic`) and there, both ways, [`RUNS`] times each
 /// (alternating, so that a change of the load hits both alike); each box
-/// keeps what it received more with. About 30 s of full load.
-pub async fn calibrate(peer: Peer, nic: Option<String>) -> Result<Calibration, String> {
+/// keeps what it received more with. About 30 s of full load. `started`
+/// hears when the measurements begin (not if nothing can be changed).
+pub async fn calibrate(
+    peer: Peer,
+    nic: Option<String>,
+    started: Option<tokio::sync::mpsc::Sender<crate::daemon::Input>>,
+) -> Result<Calibration, String> {
     let Some(_busy) = Busy::take() else {
         return Err("another speed test is running on this box".into());
     };
@@ -944,13 +1010,27 @@ pub async fn calibrate(peer: Peer, nic: Option<String>) -> Result<Calibration, S
     let there = peer.rps(false, None).await.map_err(|e| format!("{e:#}"))?;
     let (there_nic, there_why) = match there {
         Ok(nic) => (Some(nic), None),
+        // Its card is measured with another peer right now: later.
+        Err(why) if is_busy(&why) => return Err(format!("\"{}\": {why}", peer.name)),
         Err(why) => (None, Some(why)),
     };
     if let (Some(here), Some(there)) = (&here_why, &there_why) {
+        let fixed = crate::tuning::FIXED;
+        if here.contains(fixed) && there.contains(fixed) {
+            return Err(format!(
+                "{BOTH_FIXED} \"{}\" (`wanderlan settings rps-transport auto` measures it)",
+                peer.name
+            ));
+        }
         return Err(format!(
             "RPS cannot be changed here ({here}) nor at \"{}\" ({there})",
             peer.name
         ));
+    }
+    if let Some(inputs) = started {
+        let _ = inputs
+            .send(crate::daemon::Input::TuningStarted { peer: peer.id })
+            .await;
     }
     // [off, on] × runs: what this box received (down) and the peer (up).
     let mut down = [[0u64; RUNS]; 2];
@@ -958,7 +1038,7 @@ pub async fn calibrate(peer: Peer, nic: Option<String>) -> Result<Calibration, S
     for run in 0..RUNS {
         for (i, on) in [false, true].into_iter().enumerate() {
             if let (Some(nic), None) = (&nic, &here_why) {
-                crate::tuning::try_setting(nic, on, LEASE)?;
+                crate::tuning::try_setting(nic, &peer.id.to_string(), on, LEASE)?;
             }
             if there_why.is_none() {
                 match peer.rps(on, None).await {

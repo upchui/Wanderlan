@@ -10,7 +10,7 @@ expression: render(&app)
 "│ Identity     bueAb3dE   confirmed                                            │"
 "│ VXLAN        direct (the servers reach each other)   VNI 1193046             │"
 "│ Path MTU     1420   TCP MSS 1326   MACs behind it 12                         │"
-"│ Tuning       RPS transport off (setting)   (Settings 8: auto measures it with│"
+"│ Tuning       RPS transport off (setting)   (Settings 8: auto measures it; t: │"
 "│ VLANs        10-50 (limited on this tunnel)   trunk ens19                    │"
 "│ Received     1.2Mbit/s now, 1.2 GB in 1000000 pkts, 0 err, 0 drop            │"
 "│ Sent         345.6kbit/s now, 345.7 MB in 400000 pkts, 0 err, 0 drop         │"

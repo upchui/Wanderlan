@@ -18,7 +18,7 @@
 //! back when wanderlan stops, resets, or the setting goes back to `off`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,12 @@ use wanderlan_core::config::RpsMode;
 
 /// Where the NICs are.
 const NET: &str = "/sys/class/net";
+/// The NICs whose RPS wanderlan may have changed, with their old values:
+/// put back by `wanderland --cleanup` and at the start, if the daemon could
+/// not do it itself (a crash, a kill).
+pub const RECORD: &str = "/var/lib/wanderlan/rps-before";
+/// The boot the record belongs to (after a reboot the NICs start anew).
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 /// The online CPUs, e.g. `0-3,8`.
 const CPUS_ONLINE: &str = "/sys/devices/system/cpu/online";
 /// The CPUs kept free for other work (`isolcpus`), the same form.
@@ -37,22 +43,49 @@ const CPUS_ISOLATED: &str = "/sys/devices/system/cpu/isolated";
 struct Nic {
     /// The `rps_cpus` file of its one receive queue.
     path: PathBuf,
+    /// Its interface index: an interface of the same name made anew is
+    /// another NIC.
+    ifindex: u32,
     /// Its value before wanderlan touched it (no CPU).
     original: String,
     /// What the settings say for it.
     mode: RpsMode,
-    /// A setting for a measurement, until then (`auto`).
-    lease: Option<(bool, Instant)>,
-    /// What each tunnel received through it with RPS off and on (bit/s),
-    /// and when, by peer (`auto`).
-    tunnels: BTreeMap<String, (u64, u64, Instant)>,
+    /// A setting for a measurement (`auto`).
+    lease: Option<Lease>,
+    /// What each tunnel received through it, by peer (`auto`).
+    tunnels: BTreeMap<String, Measured>,
 }
+
+/// What one tunnel received through a NIC with RPS off and on (bit/s).
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    off_bps: u64,
+    on_bps: u64,
+    at: Instant,
+    /// The tunnel is up: only then it counts for the NIC (one that is down
+    /// for a while keeps its measurement).
+    up: bool,
+}
+
+/// RPS of a NIC set for the measurements of one calibration.
+#[derive(Debug, Clone)]
+struct Lease {
+    on: bool,
+    until: Instant,
+    /// The peer the calibration is with: only it changes or ends the lease.
+    peer: String,
+}
+
+/// What a NIC answers while another calibration measures on it.
+pub const LEASED: &str = "is being measured with another peer";
+/// Why a NIC is not measured where the setting is not `auto`.
+pub const FIXED: &str = "is fixed by the setting";
 
 impl Nic {
     /// RPS on now: as the setting says, as measured, or for a measurement.
     fn on(&self) -> bool {
-        match (self.lease, self.mode) {
-            (Some((on, _)), RpsMode::Auto) => on,
+        match (&self.lease, self.mode) {
+            (Some(lease), RpsMode::Auto) => lease.on,
             (_, RpsMode::On) => true,
             (_, RpsMode::Off) => false,
             (_, RpsMode::Auto) => decision(self).on,
@@ -104,12 +137,21 @@ pub struct Decision {
 }
 
 fn decision(entry: &Nic) -> Decision {
-    let measured: Vec<(u64, u64)> = entry.tunnels.values().map(|(o, n, _)| (*o, *n)).collect();
+    let measured: Vec<(u64, u64)> = entry
+        .tunnels
+        .values()
+        .filter(|m| m.up)
+        .map(|m| (m.off_bps, m.on_bps))
+        .collect();
     Decision {
         on: choose(&measured),
         tunnels: measured.len(),
-        off_bps: measured.iter().map(|(o, _)| *o).sum(),
-        on_bps: measured.iter().map(|(_, n)| *n).sum(),
+        off_bps: measured
+            .iter()
+            .fold(0, |sum, (o, _)| sum.saturating_add(*o)),
+        on_bps: measured
+            .iter()
+            .fold(0, |sum, (_, n)| sum.saturating_add(*n)),
     }
 }
 
@@ -136,6 +178,11 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
 /// Several networks on one NIC: `auto` before `on` before `off`.
 pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
     with(|state| {
+        let before: Vec<(String, u32)> = state
+            .nics
+            .iter()
+            .map(|(n, nic)| (n.clone(), nic.ifindex))
+            .collect();
         state.wanted.insert(network.to_string(), nics);
         let mut modes: BTreeMap<String, RpsMode> = BTreeMap::new();
         for wanted in state.wanted.values() {
@@ -151,6 +198,15 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
                 }
             }
         }
+        // A NIC that is gone or was made anew: nothing to put back on it
+        // (a new one starts as it is).
+        state.nics.retain(|name, nic| {
+            let same = ifindex(name) == Some(nic.ifindex);
+            if !same {
+                debug!("{name} is gone or new: RPS of it no longer looked after");
+            }
+            same
+        });
         // Back to what it was where nothing wants RPS any more.
         let gone: Vec<String> = state
             .nics
@@ -166,6 +222,10 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
                 info!("RPS of {name} back to how it was");
             }
         }
+        // Why a NIC cannot be changed counts only while RPS is wanted on it.
+        state
+            .cannot
+            .retain(|n, _| modes.get(n).is_some_and(|m| *m != RpsMode::Off));
         for (name, mode) in modes {
             if mode == RpsMode::Off {
                 continue;
@@ -198,6 +258,14 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
                 }
             }
         }
+        if !state
+            .nics
+            .iter()
+            .map(|(n, nic)| (n.clone(), nic.ifindex))
+            .eq(before)
+        {
+            save(state);
+        }
     });
 }
 
@@ -216,13 +284,14 @@ pub struct Calibrated {
 pub fn cannot(nic: &str) -> Option<String> {
     with(|state| match state.nics.get(nic) {
         Some(n) if n.mode == RpsMode::Auto => None,
-        Some(n) => Some(format!(
-            "RPS of {nic} is fixed by the setting ({})",
-            n.mode.as_str()
-        )),
-        None => Some(state.cannot.get(nic).cloned().unwrap_or_else(|| {
-            format!("RPS of {nic} is fixed by the setting (off; auto measures)")
-        })),
+        Some(n) => Some(format!("RPS of {nic} {FIXED} ({})", n.mode.as_str())),
+        None => Some(
+            state
+                .cannot
+                .get(nic)
+                .cloned()
+                .unwrap_or_else(|| format!("RPS of {nic} {FIXED} (off; auto measures)")),
+        ),
     })
     .unwrap_or_else(|| Some("internal error".into()))
 }
@@ -245,6 +314,7 @@ fn prepare(nic: &str) -> Result<Nic, String> {
         ));
     };
     let path = queue.join("rps_cpus");
+    let index = ifindex(nic).ok_or_else(|| format!("{nic} is gone"))?;
     let original = std::fs::read_to_string(&path).map_err(|e| format!("{nic}: {e}"))?;
     if !is_zero(&original) {
         return Err(format!(
@@ -256,6 +326,7 @@ fn prepare(nic: &str) -> Result<Nic, String> {
     write(&path, &original)?;
     Ok(Nic {
         path,
+        ifindex: index,
         original,
         mode: RpsMode::Off,
         lease: None,
@@ -263,7 +334,7 @@ fn prepare(nic: &str) -> Result<Nic, String> {
     })
 }
 
-fn write(path: &PathBuf, value: &str) -> Result<(), String> {
+fn write(path: &Path, value: &str) -> Result<(), String> {
     std::fs::write(path, value).map_err(|e| {
         if e.raw_os_error() == Some(libc::EROFS) {
             "/sys cannot be written here (a container?)".to_string()
@@ -273,15 +344,27 @@ fn write(path: &PathBuf, value: &str) -> Result<(), String> {
     })
 }
 
-/// Sets RPS of `nic` for a measurement, until `lease` ends (then back to
-/// what was decided). Only with `auto`.
-pub fn try_setting(nic: &str, on: bool, lease: Duration) -> Result<(), String> {
+/// Sets RPS of `nic` for a measurement with `peer`, until `lease` ends (then
+/// back to what was decided). Only with `auto`, and not while a
+/// calibration with another peer measures on it.
+pub fn try_setting(nic: &str, peer: &str, on: bool, lease: Duration) -> Result<(), String> {
     if let Some(why) = cannot(nic) {
         return Err(why);
     }
     with(|state| {
         let entry = state.nics.get_mut(nic).ok_or("not looked after")?;
-        entry.lease = Some((on, Instant::now() + lease));
+        if entry
+            .lease
+            .as_ref()
+            .is_some_and(|l| l.peer != peer && l.until > Instant::now())
+        {
+            return Err(format!("RPS of {nic} {LEASED}"));
+        }
+        entry.lease = Some(Lease {
+            on,
+            until: Instant::now() + lease,
+            peer: peer.to_string(),
+        });
         let value = if on {
             usable_mask()
         } else {
@@ -301,24 +384,42 @@ pub fn record(nic: &str, peer: &str, off_bps: u64, on_bps: u64) -> Result<Decisi
     }
     with(|state| {
         let entry = state.nics.get_mut(nic).ok_or("not looked after")?;
-        entry
-            .tunnels
-            .insert(peer.to_string(), (off_bps, on_bps, Instant::now()));
-        entry.lease = None;
+        entry.tunnels.insert(
+            peer.to_string(),
+            Measured {
+                off_bps,
+                on_bps,
+                at: Instant::now(),
+                up: true,
+            },
+        );
+        // The measurement's own setting ends, not that of another one.
+        if entry.lease.as_ref().is_some_and(|l| l.peer == peer) {
+            entry.lease = None;
+        }
         entry.apply(nic);
         Ok(decision(entry))
     })
     .unwrap_or_else(|| Err("internal error".into()))
 }
 
-/// The tunnels to `peers` are gone: their measurements no longer count;
-/// their NICs get the setting the others speak for (off without any).
-pub fn forget(peers: &[String]) {
+/// The tunnels to `up` are up, those to `down` down (their measurements
+/// count again when they come back), those to `removed` are no longer
+/// configured (their measurements are gone). Their NICs get the setting the
+/// tunnels that are up speak for (off without any).
+pub fn tunnels(up: &BTreeSet<String>, down: &BTreeSet<String>, removed: &BTreeSet<String>) {
     with(|state| {
         for (name, nic) in &mut state.nics {
-            let before = nic.tunnels.len();
-            nic.tunnels.retain(|peer, _| !peers.contains(peer));
-            if nic.tunnels.len() != before && nic.lease.is_none() {
+            let before = nic.on();
+            nic.tunnels.retain(|peer, _| !removed.contains(peer));
+            for (peer, measured) in &mut nic.tunnels {
+                if up.contains(peer) {
+                    measured.up = true;
+                } else if down.contains(peer) {
+                    measured.up = false;
+                }
+            }
+            if nic.on() != before {
                 nic.apply(name);
             }
         }
@@ -330,7 +431,7 @@ pub fn expire_leases() {
     with(|state| {
         let now = Instant::now();
         for (name, nic) in &mut state.nics {
-            if nic.lease.is_some_and(|(_, until)| until <= now) {
+            if nic.lease.as_ref().is_some_and(|l| l.until <= now) {
                 nic.lease = None;
                 nic.apply(name);
             }
@@ -342,7 +443,7 @@ pub fn expire_leases() {
 pub fn calibrated(nic: &str) -> Option<Calibrated> {
     with(|state| {
         let entry = state.nics.get(nic)?;
-        let last = entry.tunnels.values().map(|(_, _, at)| *at).max()?;
+        let last = entry.tunnels.values().map(|m| m.at).max()?;
         Some(Calibrated {
             decision: decision(entry),
             ago: last.elapsed(),
@@ -357,12 +458,111 @@ pub fn restore_all() {
         state.wanted.clear();
         state.cannot.clear();
         for (name, nic) in std::mem::take(&mut state.nics) {
-            match write(&nic.path, &nic.original) {
-                Ok(()) => debug!("RPS of {name} back to {}", nic.original.trim()),
-                Err(e) => debug!("Cannot put back RPS of {name}: {e}"),
+            put_back(&name, &nic.path, nic.ifindex, &nic.original);
+        }
+        save(state);
+    });
+}
+
+/// Puts back the old value of one NIC, if it is still the same interface:
+/// true if it was written.
+fn put_back(name: &str, path: &Path, index: u32, original: &str) -> bool {
+    if ifindex(name) != Some(index) {
+        debug!("{name} is gone or new: nothing to put back");
+        return false;
+    }
+    match write(path, original) {
+        Ok(()) => {
+            debug!("RPS of {name} back to {}", original.trim());
+            true
+        }
+        Err(e) => {
+            debug!("Cannot put back RPS of {name}: {e}");
+            false
+        }
+    }
+}
+
+/// The record of the NICs wanderlan looks after (see [`RECORD`]).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Record {
+    boot_id: String,
+    /// By name: the `rps_cpus` file, the interface index, the old value.
+    nics: BTreeMap<String, (PathBuf, u32, String)>,
+}
+
+fn boot_id() -> String {
+    std::fs::read_to_string(BOOT_ID)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// Writes the record of the NICs looked after now (removes it without
+/// any).
+fn save(state: &State) {
+    let path = Path::new(RECORD);
+    if state.nics.is_empty() {
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            debug!("Cannot remove {RECORD}: {e}");
+        }
+        return;
+    }
+    let record = Record {
+        boot_id: boot_id(),
+        nics: state
+            .nics
+            .iter()
+            .map(|(name, n)| {
+                (
+                    name.clone(),
+                    (n.path.clone(), n.ifindex, n.original.clone()),
+                )
+            })
+            .collect(),
+    };
+    let tmp = path.with_extension("new");
+    let written = serde_json::to_string_pretty(&record)
+        .map_err(std::io::Error::other)
+        .and_then(|text| std::fs::write(&tmp, text))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = written {
+        debug!("Cannot write {RECORD}: {e}");
+    }
+}
+
+/// Puts back what an earlier run of the daemon changed and could not put
+/// back itself (a crash, a kill): `wanderland --cleanup` and the start.
+pub fn restore_recorded() {
+    let Ok(text) = std::fs::read_to_string(RECORD) else {
+        return;
+    };
+    match serde_json::from_str::<Record>(&text) {
+        // From another boot: the NICs started anew.
+        Ok(record) if record.boot_id == boot_id() => {
+            for (name, (path, index, original)) in &record.nics {
+                if put_back(name, path, *index, original) {
+                    info!("RPS of {name} back to how it was (left by an earlier run)");
+                }
             }
         }
-    });
+        Ok(_) => {}
+        Err(e) => debug!("{RECORD}: {e}"),
+    }
+    if let Err(e) = std::fs::remove_file(RECORD) {
+        debug!("Cannot remove {RECORD}: {e}");
+    }
+}
+
+/// The interface index of `nic`, if it is there.
+fn ifindex(nic: &str) -> Option<u32> {
+    std::fs::read_to_string(PathBuf::from(NET).join(nic).join("ifindex"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// True if RPS of `nic` is set (by anyone).
@@ -473,5 +673,40 @@ mod tests {
         // One tunnel alone: 10 % more.
         assert!(choose(&[(1_000, 1_100)]));
         assert!(!choose(&[(1_400, 900)]));
+    }
+
+    #[test]
+    fn only_tunnels_that_are_up_count_and_a_lease_wins() {
+        let at = Instant::now();
+        let measured = |off_bps, on_bps, up| Measured {
+            off_bps,
+            on_bps,
+            at,
+            up,
+        };
+        let mut nic = Nic {
+            path: PathBuf::new(),
+            ifindex: 1,
+            original: "0".into(),
+            mode: RpsMode::Auto,
+            lease: None,
+            tunnels: BTreeMap::from([
+                ("a".to_string(), measured(1_000, 2_000, true)),
+                ("b".to_string(), measured(1_000, 500, false)),
+            ]),
+        };
+        // b is down: a alone speaks for on.
+        assert!(nic.on());
+        if let Some(b) = nic.tunnels.get_mut("b") {
+            b.up = true;
+        }
+        assert!(!nic.on());
+        // A measurement sets it for a while, whatever was decided.
+        nic.lease = Some(Lease {
+            on: true,
+            until: at,
+            peer: "c".into(),
+        });
+        assert!(nic.on());
     }
 }

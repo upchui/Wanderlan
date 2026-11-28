@@ -274,7 +274,12 @@ impl fmt::Display for SplitRule {
 /// for it to the wrong port; a broadcast reaches every port.
 ///
 /// The rule sets the flags field and clears the UDP checksum: a raw change
-/// of the payload keeps the old checksum, and zero means none (IPv4).
+/// of the payload keeps the old checksum, and zero means none (IPv4). Only
+/// requests to the broadcast address: those a client sends without an
+/// address (from a raw socket, the checksum complete). A renewal goes to
+/// its server by unicast, from an ordinary socket whose checksum the NIC
+/// may still have to finish (it would come out wrong), and its reply comes
+/// by unicast anyway.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DhcpRule {
     /// Trunk interface the requests enter through.
@@ -342,6 +347,10 @@ impl DhcpRule {
                 meta(MetaKey::Protocol),
                 Expression::String(Cow::Borrowed("ip")),
             ),
+            is(
+                field("ip", "daddr"),
+                Expression::String(Cow::Borrowed("255.255.255.255")),
+            ),
             is(field("udp", "dport"), Expression::Number(67)),
             Statement::Mangle(Mangle {
                 key: Expression::Named(NamedExpression::Payload(Payload::PayloadRaw(PayloadRaw {
@@ -363,7 +372,7 @@ impl fmt::Display for DhcpRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "DHCP requests from {} in VLAN {} ask for broadcast replies",
+            "DHCP broadcasts from {} in VLAN {} ask for broadcast replies",
             self.port, self.vid
         )
     }

@@ -292,7 +292,11 @@ async fn perform(client: &Client, request: Request) -> Result<Reply, ClientError
             Reply::Done
         }
         r @ Request::RemoveNetwork(_) => Reply::Reset(client.call(r).await?),
-        // Not asked by the terminal UI (command line only).
+        // The terminal UI does not wait for the end (the status shows it).
+        Request::Tune(p) if p.detach => {
+            let _: api::Done = client.call(Request::Tune(p)).await?;
+            Reply::Done
+        }
         r @ Request::Tune(_) => Reply::Tuned(client.call(r).await?),
         r @ (Request::Perf(_) | Request::Speedtest(_)) => {
             let _: serde_json::Value = client.call(r).await?;

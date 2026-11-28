@@ -192,6 +192,13 @@ rps_off_of() { grep -Eq '^[0,]+$' <<<"$(x beta "cat /sys/class/net/$1/queues/rx-
 check "beta: RPS of trunk0 is off by default" rps_off_of trunk0
 check "beta: rps-trunk on" x beta "wanderlan settings rps-trunk on --confirm"
 wait_for 20 "beta: RPS of trunk0 is on, as set (ReadWritePaths=/sys/devices)" eval '! rps_off_of trunk0'
+# Killed, the daemon cannot put it back itself: the cleanup does, from the
+# record of the old values; the new daemon sets it again.
+x beta "systemctl kill -s KILL wanderland"
+wait_for 30 "beta: after a kill the cleanup put RPS of trunk0 back (from the record)" \
+  x beta "journalctl -u wanderland -o cat | grep -q 'RPS of trunk0 back to how it was (left by an earlier run)'"
+wait_for 30 "beta: started again, RPS of trunk0 is on again, as set" eval '! rps_off_of trunk0'
+wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
 check "beta: rps-trunk off" x beta "wanderlan settings rps-trunk off --confirm"
 wait_for 20 "beta: RPS of trunk0 is off again (its value before)" rps_off_of trunk0
 for s in alpha beta; do

@@ -26,8 +26,9 @@ pub const NETWORKS_DIR: &str = "networks";
 /// The file with the tag of a network (in its state directory).
 const TAG_FILE: &str = "tag";
 /// What a reset of the default network keeps in its state directory: it
-/// belongs to the box (the other networks, the sysctls a breakout changed).
-const BOX_STATE: &[&str] = &[NETWORKS_DIR, "breakout-sysctl"];
+/// belongs to the box (the other networks, the sysctls a breakout changed,
+/// the RPS values before wanderlan).
+const BOX_STATE: &[&str] = &[NETWORKS_DIR, "breakout-sysctl", "rps-before"];
 /// What a reset of another network keeps: its tag.
 const NETWORK_STATE: &[&str] = &[TAG_FILE];
 /// The form of `network.toml` the daemon writes: the sites by identity.

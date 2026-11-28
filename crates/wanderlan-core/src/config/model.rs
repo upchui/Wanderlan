@@ -506,7 +506,8 @@ impl std::str::FromStr for RpsMode {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum ConntrackSkip {
-    /// On a site with clients: the packets of its tunnels (as always).
+    /// On a site with clients: the packets that come in at its tunnel port,
+    /// from clients and servers alike (as always).
     #[default]
     Clients,
     /// On a server: all its tunnel packets, both ways (also those to

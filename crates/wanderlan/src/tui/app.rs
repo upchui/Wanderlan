@@ -1263,6 +1263,7 @@ impl App {
                 self.request_interfaces(fx);
             }
         }
+        self.tuning_ended(&status);
         // The cursor of the overview stays on its peer or site, also when
         // rows come or go above it.
         let item = self.overview_item();
@@ -1687,32 +1688,36 @@ impl App {
         self.vlan_traffic = Some(traffic);
     }
 
-    /// Opens the details of a peer and reads its VLANs.
     /// Optimizes the tunnel to `name` again (RPS measured with the peer,
-    /// about 30 s); the status shows it while it runs.
+    /// about 30 s); the status shows it while it runs, a message when it
+    /// ends. Also where this site's setting is not `auto`: the peer's side
+    /// may be measured (the daemon says if neither may).
     fn tune(&mut self, name: String, fx: &mut Vec<Effect>) {
         if !self.is_connected() {
-            return;
-        }
-        let mode = self.rps_transport();
-        if mode != wanderlan_core::config::RpsMode::Auto {
             self.say(
-                MessageKind::Info,
-                format!(
-                    "RPS is fixed by the setting here (RPS transport: {}); Settings (8) → RPS transport auto measures it with the peers.",
-                    mode.as_str()
-                ),
+                MessageKind::Error,
+                "Not connected to wanderland: nothing can be measured.",
             );
             return;
         }
-        let running = self.status.as_ref().is_some_and(|s| {
-            s.peers.iter().any(|p| {
-                p.name == name
-                    && p.tuning
-                        .as_ref()
-                        .is_some_and(|t| t.state == wanderlan_core::api::TuningState::Running)
-            })
-        });
+        let peer = self
+            .status
+            .as_ref()
+            .and_then(|s| s.peers.iter().find(|p| p.name == name));
+        let Some(peer) = peer else {
+            return;
+        };
+        if !peer.reachable {
+            self.say(
+                MessageKind::Info,
+                format!("{name} does not answer: its tunnel cannot be measured now."),
+            );
+            return;
+        }
+        let running = peer
+            .tuning
+            .as_ref()
+            .is_some_and(|t| t.state == wanderlan_core::api::TuningState::Running);
         if running {
             self.say(
                 MessageKind::Info,
@@ -1721,7 +1726,10 @@ impl App {
             return;
         }
         fx.push(Effect::Request(Request::Tune(
-            wanderlan_core::api::TuneParams { site: name.clone() },
+            wanderlan_core::api::TuneParams {
+                site: name.clone(),
+                detach: true,
+            },
         )));
         self.say(
             MessageKind::Info,
@@ -1732,6 +1740,50 @@ impl App {
         );
     }
 
+    /// An optimization started here ended since the last status: a
+    /// message says what came out.
+    fn tuning_ended(&mut self, status: &Status) {
+        use wanderlan_core::api::TuningState;
+        let Some(old) = &self.status else {
+            return;
+        };
+        let ended = status.peers.iter().find_map(|p| {
+            let was = old
+                .peers
+                .iter()
+                .find(|o| o.name == p.name)?
+                .tuning
+                .as_ref()?;
+            let now = p.tuning.as_ref();
+            let ran_here = was.state == TuningState::Running && !was.by_peer;
+            (ran_here && now.is_none_or(|t| t.state != TuningState::Running))
+                .then(|| (p.name.clone(), now.cloned()))
+        });
+        let Some((name, now)) = ended else {
+            return;
+        };
+        match now {
+            Some(t) if t.state == TuningState::Done => {
+                let kept: Vec<String> = [("here", &t.here), ("there", &t.there)]
+                    .into_iter()
+                    .filter_map(|(who, side)| side.as_ref().map(|s| format!("{who} {s}")))
+                    .collect();
+                self.say(
+                    MessageKind::Success,
+                    format!("Tunnel to {name} optimized: {}", kept.join("; ")),
+                );
+            }
+            Some(t) => self.say(
+                MessageKind::Info,
+                format!(
+                    "Tunnel to {name} not optimized: {}",
+                    t.error.unwrap_or_default()
+                ),
+            ),
+            None => {}
+        }
+    }
+
     /// The setting `rps_transport` of this site, as it runs.
     pub fn rps_transport(&self) -> wanderlan_core::config::RpsMode {
         self.running
@@ -1740,6 +1792,7 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Opens the details of a peer and reads its VLANs.
     fn open_peer(&mut self, name: String, fx: &mut Vec<Effect>) {
         self.modal = Some(Modal::Peer { name, vlan: None });
         self.request_vlan_traffic(fx);

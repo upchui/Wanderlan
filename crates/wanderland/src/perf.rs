@@ -191,18 +191,21 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         None => {}
     }
 
-    // The receive queues, and what the settings say (and measured).
+    // The receive queues, and what the settings say (and measured). A NIC
+    // that is a trunk and carries tunnels too gets `rps_transport` (as the
+    // daemon sets it).
     let mut nics: Vec<(&String, RpsMode, &str)> = input
-        .trunks
+        .underlay
         .iter()
-        .map(|n| (n, input.rps_trunk, "rps-trunk"))
+        .map(|n| (n, input.rps_transport, "rps-transport"))
         .chain(
             input
-                .underlay
+                .trunks
                 .iter()
-                .map(|n| (n, input.rps_transport, "rps-transport")),
+                .map(|n| (n, input.rps_trunk, "rps-trunk")),
         )
         .collect();
+    // Stable: of the same NIC the first (the transport) stays.
     nics.sort_by(|a, b| a.0.cmp(b.0));
     nics.dedup_by(|a, b| a.0 == b.0);
     for (nic, setting, key) in nics {

@@ -35,15 +35,16 @@ shared_switch_is() {
   [ "$(jqs site5 '[.shared_switch[] | "\(.trunk) \(.vid) \(.local) \(.broadcast) \(.lost | join(","))"] | join(";")')" = "$1" ]
 }
 no_warning() { ! x site5 "wanderlan status | grep -q WARNING"; }
-dhcp_rule() { x site5 "nft list chain bridge wanderlan forward | grep -q 'iifname \"trunk0\" vlan id 30 meta protocol ip udp dport 67 @th,144,16 set 0x8000 udp checksum set 0'"; }
+dhcp_rule() { x site5 "nft list chain bridge wanderlan forward | grep 'iifname \"trunk0\" vlan id 30 ' | grep -q 'ip daddr 255.255.255.255 udp dport 67 @th,144,16 set 0x8000 udp checksum set 0'"; }
 # bootp_request <xid byte>: a DHCP request of client 02:00:00:00:13:30 from
-# VLAN 130 at site5 (an address of its own: the switch learns no address of
-# c-site5 in two places). From a file: nc sends what it reads at once as
-# one packet.
+# VLAN 130 at site5, to the broadcast address as a client without an
+# address sends it (from an address of its own: the switch learns no
+# address of c-site5 in two places). From a file: nc sends what it reads at
+# once as one packet.
 bootp_request() {
   x c-site5 "{ printf '\x01\x01\x06\x00\x12\x34\x56\x$1'; head -c 20 /dev/zero; printf '\x02\x00\x00\x00\x13\x30';
               head -c 202 /dev/zero; printf '\x63\x82\x53\x63\xff'; head -c 59 /dev/zero; } > /tmp/bootp
-             nc -u -w1 -p 68 -s 10.99.0.2 10.99.0.1 67 < /tmp/bootp" >/dev/null 2>&1
+             nc -u -b -w1 -p 68 -s 10.99.0.2 255.255.255.255 67 < /tmp/bootp" >/dev/null 2>&1
 }
 
 wait_for 60 "site5 finds trunk0 in one switch network with a peer for VLAN 30 (130 there), not for 20" \
@@ -52,8 +53,7 @@ check "site5 notes it in its status, no warning" \
   x site5 "wanderlan status | grep -q 'Note: Trunk trunk0 is in one switch network with a peer: VLAN 30 (130 here) also arrives unmapped' && ! wanderlan status | grep -q WARNING"
 check "site5 leaves DHCP alone" x site5 "! nft list chain bridge wanderlan forward | grep -q 'udp dport 67'"
 
-x c-site5 "ip link add link trunk0.130 name dh0 type macvlan mode bridge; ip addr add 10.99.0.2/24 dev dh0; ip link set dh0 up
-           ip neigh replace 10.99.0.1 lladdr ff:ff:ff:ff:ff:ff dev dh0 nud permanent"
+x c-site5 "ip link add link trunk0.130 name dh0 type macvlan mode bridge; ip addr add 10.99.0.2/24 dev dh0; ip link set dh0 up"
 for xid in 01 02 03; do bootp_request "$xid"; done
 wait_for 30 "three unanswered DHCP requests from VLAN 130: they ask for broadcast replies" dhcp_rule
 check "still no warning (the broadcast replies may arrive)" no_warning

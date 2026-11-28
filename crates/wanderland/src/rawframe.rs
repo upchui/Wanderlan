@@ -176,9 +176,11 @@ fn op(code: u16, k: u32) -> libc::sock_filter {
 /// Ends `program` with `ret 0` and points every test that fails there: a
 /// `jeq` without jumps of its own when false, a `jset` when true.
 fn with_reject(mut program: Vec<libc::sock_filter>) -> Vec<libc::sock_filter> {
-    program.push(op(bpf::RET_K, 0));
-    let reject = program.len() - 1;
+    // The `ret 0` comes at index `reject`, after every instruction here.
+    let reject = program.len();
     for (i, ins) in program.iter_mut().enumerate() {
+        // The programs here are short; a jump that would not fit stays out
+        // of range, and the kernel refuses the program (EINVAL).
         let to_reject = u8::try_from(reject - i - 1).unwrap_or(u8::MAX);
         match ins.code {
             // A plain test (no jump of its own): it must hold.
@@ -187,6 +189,7 @@ fn with_reject(mut program: Vec<libc::sock_filter>) -> Vec<libc::sock_filter> {
             _ => {}
         }
     }
+    program.push(op(bpf::RET_K, 0));
     program
 }
 
@@ -272,6 +275,9 @@ fn filter_program(ethertype: u16, magic: [u8; 4], vid: Option<u16>) -> Vec<libc:
 /// interface, while it is open.
 pub struct Tap {
     socket: OwnedFd,
+    /// The interface and its index when the tap was opened.
+    ifname: String,
+    index: libc::c_int,
 }
 
 impl Tap {
@@ -354,7 +360,17 @@ impl Tap {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            ifname: ifname.to_string(),
+            index,
+        })
+    }
+
+    /// True if the interface is gone or was made anew since the tap was
+    /// opened: the tap sees nothing of it any more.
+    pub fn stale(&self) -> bool {
+        index_of(&self.ifname).ok() != Some(self.index)
     }
 
     /// The frames the filter took since the last call (also those the
@@ -456,6 +472,35 @@ impl Tap {
                 && accept(buf.get(..n).unwrap_or_default())
             {
                 return true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every jump lands inside the program, every failed test on the final
+    /// `ret 0`.
+    #[test]
+    fn jumps_stay_inside() {
+        let programs = [
+            filter_program(0x88b5, *b"wlan", None),
+            filter_program(0x88b5, *b"wlan", Some(4094)),
+            dhcp_program(None),
+            dhcp_program(Some(30)),
+            test_program(*b"wlst"),
+        ];
+        for program in programs {
+            let last = program.len() - 1;
+            assert_eq!((program[last].code, program[last].k), (bpf::RET_K, 0));
+            for (i, ins) in program.iter().enumerate() {
+                if matches!(ins.code, bpf::JEQ_K | bpf::JSET_K) {
+                    for jump in [ins.jt, ins.jf] {
+                        assert!(i + 1 + usize::from(jump) <= last, "{i}: {jump}");
+                    }
+                }
             }
         }
     }

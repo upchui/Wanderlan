@@ -87,7 +87,7 @@ pub const ROWS: [SettingRow; 10] = [
         key: "skip_conntrack",
         label: "Skip conntrack",
         scope: Scope::Local,
-        help: "Which tunnel packets skip connection tracking where it is loaded (it would look at every one of them). clients: those of the client tunnels of a site with clients. all: on a server every tunnel packet, both ways. off: all are tracked. A stateful firewall must accept the tunnel port by its port for those that skip it.",
+        help: "Which tunnel packets skip connection tracking where it is loaded (it would look at every one of them). clients: on a site with clients those that come in at its tunnel port (from clients and servers alike). all: on a server every tunnel packet, both ways. off: all are tracked. A stateful firewall must accept the tunnel port by its port for those that skip it.",
     },
     SettingRow {
         key: "control_port",

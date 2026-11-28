@@ -284,7 +284,7 @@ pub enum Input {
         event: shared_switch::DhcpEvent,
     },
     /// A calibration (optimization) of the tunnel to a peer, started by
-    /// this box, began measuring (after its delay).
+    /// this box, began measuring (after its delay and its turn).
     TuningStarted {
         /// The peer.
         peer: SiteId,
@@ -293,6 +293,8 @@ pub enum Input {
     Calibrated {
         /// The peer.
         peer: SiteId,
+        /// Started by itself (not asked for).
+        automatic: bool,
         /// What came out, or why not.
         result: Result<crate::speedtest::Calibration, String>,
     },
@@ -363,6 +365,8 @@ struct Pending {
 
 /// Learned MAC addresses per bridge port index.
 type MacCounts = Arc<BTreeMap<u32, usize>>;
+/// Where the answer to an API request goes.
+type ApiReply = oneshot::Sender<Result<serde_json::Value, ApiError>>;
 
 /// Derived from the configuration and the runtime state; computed again
 /// only when one of them changed (the status is asked for every second).
@@ -552,13 +556,25 @@ struct Controller {
     /// The peers whose tunnel was up at the last reconcile: one that comes
     /// up is calibrated with.
     tunnels_up: BTreeSet<SiteId>,
+    /// The peers with a tunnel in the configuration at the last reconcile.
+    tunnel_peers: BTreeSet<SiteId>,
+    /// `rps_transport` at the last reconcile: going to `auto` calibrates
+    /// the tunnels that are up, not only new ones.
+    last_rps_transport: Option<config::RpsMode>,
+    /// One calibration at a time on this box (each loads its tunnel fully);
+    /// the others wait for their turn.
+    calibration_turn: Arc<tokio::sync::Semaphore>,
+    /// Calibrations by itself that have not begun yet, by peer: set, one
+    /// stops (one by hand measures the same tunnel).
+    calibrations_waiting: BTreeMap<SiteId, Arc<std::sync::atomic::AtomicBool>>,
     /// When the receive work of an interface was calibrated (or tried) last.
     calibration_tried: BTreeMap<(String, SiteId), Instant>,
     /// The optimization of the tunnel to each peer (for the status), and
     /// when the peer last said something about one it runs.
     tuning: BTreeMap<SiteId, (api::TuningStatus, Instant)>,
-    /// Who waits for an optimization started by hand.
-    tuning_waiters: BTreeMap<SiteId, oneshot::Sender<Result<serde_json::Value, ApiError>>>,
+    /// Who waits for an optimization started by hand: for its end, or
+    /// (detached) only until it measures.
+    tuning_waiters: BTreeMap<SiteId, (bool, ApiReply)>,
     /// The trunks in one switch network with a peer, by mapped VLAN (see
     /// [`shared_switch`]).
     shared: BTreeMap<(String, u16), SharedState>,
@@ -591,6 +607,8 @@ struct Shared {
 /// Runs the daemon until SIGTERM or SIGINT.
 pub async fn run(args: Args) -> Result<()> {
     info!("wanderland {} starting", wanderlan_core::version_line());
+    // RPS an earlier run could not put back itself (a crash, a kill).
+    crate::tuning::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
     let mut sigterm = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
     let mut sigint = signal(SignalKind::interrupt()).context("cannot handle SIGINT")?;
@@ -826,6 +844,10 @@ impl Controller {
             underlay_nics: BTreeSet::new(),
             underlay_by_peer: BTreeMap::new(),
             tunnels_up: BTreeSet::new(),
+            tunnel_peers: BTreeSet::new(),
+            last_rps_transport: None,
+            calibration_turn: Arc::new(tokio::sync::Semaphore::new(1)),
+            calibrations_waiting: BTreeMap::new(),
             calibration_tried: BTreeMap::new(),
             tuning: BTreeMap::new(),
             tuning_waiters: BTreeMap::new(),
@@ -1063,8 +1085,9 @@ const STOP_TEARDOWN: Duration = Duration::from_secs(25);
 /// How long `wanderland --cleanup` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Removes everything a daemon of this host created; also the kernel's GRE
-/// fallback devices when nothing else needs their module. Run by systemd
+/// Removes everything a daemon of this host created (also RPS it set);
+/// also the kernel's GRE fallback devices when nothing else needs their
+/// module. Run by systemd
 /// after every end of the service (also a crash or a kill), before every
 /// start (in case that could not run) and when the package is removed, so
 /// nothing stays behind. Does nothing if nothing is there.
@@ -1090,23 +1113,23 @@ pub async fn cleanup(args: &Args) -> Result<()> {
             CLEANUP_TIMEOUT.as_secs()
         )),
     };
+    // RPS as it was before (the daemon puts it back itself when it can).
+    crate::tuning::restore_recorded();
     // The socket also after a failure.
     let _ = std::fs::remove_file(&args.socket);
     result
 }
 
-/// wanderlan's bridges (index, name): br0 and those of further trunks.
-/// A warning if br_netfilter sends bridged frames through iptables (Docker
-/// loads it with `bridge-nf-call-iptables = 1`): the bridge option of
-/// wanderlan can only add to that, not switch it off, so untagged frames of
-/// the trunk then pass iptables and conntrack.
 /// How long after a tunnel came up its receive work is calibrated (both
 /// ends of the tunnel up).
 const CALIBRATE_DELAY: Duration = Duration::from_secs(10);
 /// An interface is calibrated (or tried) at most this often by itself.
 const CALIBRATE_AGAIN: Duration = Duration::from_secs(600);
-/// Tries of a calibration by itself (the peer may be busy for a moment).
+/// Tries of a calibration by itself.
 const CALIBRATE_ATTEMPTS: u32 = 3;
+/// How often a calibration asks again while a box is busy with another one
+/// (not a try): by itself, and asked for by hand.
+const CALIBRATE_WAITS: (u32, u32) = (20, 2);
 /// The pause between two tries.
 const CALIBRATE_RETRY: Duration = Duration::from_secs(30);
 /// A peer that optimizes the tunnel to this box and says nothing for so
@@ -1138,6 +1161,10 @@ fn tune_side(s: crate::speedtest::Side) -> api::TuneSide {
     }
 }
 
+/// A warning if br_netfilter sends bridged frames through iptables (Docker
+/// loads it with `bridge-nf-call-iptables = 1`): the bridge option of
+/// wanderlan can only add to that, not switch it off, so untagged frames of
+/// the trunk then pass iptables and conntrack.
 fn bridge_netfilter_warning() -> Option<String> {
     let on = |name: &str| {
         std::fs::read_to_string(format!("/proc/sys/net/bridge/{name}"))
@@ -1156,6 +1183,7 @@ fn bridge_netfilter_warning() -> Option<String> {
     })
 }
 
+/// wanderlan's bridges (index, name): br0 and those of further trunks.
 fn owned_bridges(links: &[wanderlan_core::sys::LinkState]) -> Vec<(u32, String)> {
     links
         .iter()
@@ -2111,8 +2139,23 @@ impl Controller {
                 request: Request::Tune(params),
                 reply,
             } => self.start_tune(&params, reply),
-            Input::TuningStarted { peer } => self.tuning_running(peer, false),
-            Input::Calibrated { peer, result } => self.calibrated(peer, result),
+            Input::TuningStarted { peer } => {
+                self.tuning_running(peer, false);
+                // Asked for without waiting (the terminal UI): it runs.
+                if self
+                    .tuning_waiters
+                    .get(&peer)
+                    .is_some_and(|(detach, _)| *detach)
+                    && let Some((_, reply)) = self.tuning_waiters.remove(&peer)
+                {
+                    let _ = reply.send(to_value(&api::Done {}));
+                }
+            }
+            Input::Calibrated {
+                peer,
+                automatic,
+                result,
+            } => self.calibrated(peer, automatic, result),
             Input::TunedBy { peer, event } => self.tuned_by(peer, event),
             Input::Api { request, reply } => {
                 let result = self.api(request).await;
@@ -4001,8 +4044,6 @@ impl Controller {
         )
     }
 
-    /// Starts joining a network. The connection to the inviting site runs in
-    /// the background; its answer comes back as [`Input::JoinAnswer`].
     /// A speed test with a peer, in a task of its own (it takes a while).
     fn start_speedtest(
         &self,
@@ -4042,11 +4083,12 @@ impl Controller {
                     "\"{label}\" is no direct peer of this site (no tunnel to it)"
                 ))
             })?;
-        if tunnel.kind == TunnelKind::Client
-            && self.runtime.mode(&tunnel) == config::TunnelMode::Nat
-        {
+        // Where a client is (behind NAT, or its address now) only it knows
+        // for sure: it asks.
+        if tunnel.kind == TunnelKind::Client {
             return Err(ApiError::new(format!(
-                "\"{label}\" is a client behind NAT: its control port cannot be reached from here; start the speed test there (`wanderlan speedtest {}`)",
+                "\"{label}\" is a client of this site: start it there (`wanderlan speedtest {}`, `wanderlan tune {}`)",
+                cfg.self_name(),
                 cfg.self_name()
             )));
         }
@@ -4073,28 +4115,18 @@ impl Controller {
     }
 
     /// An optimization of the tunnel to a peer on request (`wanderlan
-    /// tune`, `t` in the terminal UI); the answer comes when it ends.
-    fn start_tune(
-        &mut self,
-        params: &api::TuneParams,
-        reply: oneshot::Sender<Result<serde_json::Value, ApiError>>,
-    ) {
+    /// tune`, `t` in the terminal UI); the answer comes when it ends, or
+    /// (`detach`) when it measures. Also where this box's setting is not
+    /// `auto`: the peer's side may be measured.
+    fn start_tune(&mut self, params: &api::TuneParams, reply: ApiReply) {
         let peer = self
             .config
             .as_ref()
             .ok_or_else(|| ApiError::new("this site is not part of a network yet"))
-            .and_then(|cfg| {
-                if cfg.local.rps_transport != config::RpsMode::Auto {
-                    return Err(ApiError::new(format!(
-                        "RPS is fixed by the setting rps_transport = {} here; `wanderlan settings rps-transport auto` (Settings 8) measures it",
-                        cfg.local.rps_transport.as_str()
-                    )));
-                }
-                cfg.network.find(&params.site).map_err(ApiError::new)
-            })
+            .and_then(|cfg| cfg.network.find(&params.site).map_err(ApiError::new))
             .map(|site| site.id);
         match peer {
-            Ok(peer) => self.start_calibration(peer, false, Some(reply)),
+            Ok(peer) => self.start_calibration(peer, false, Some((params.detach, reply))),
             Err(e) => {
                 let _ = reply.send(Err(e));
             }
@@ -4103,19 +4135,20 @@ impl Controller {
 
     /// Starts the optimization of the tunnel to `peer`: by itself
     /// (`automatic`: after [`CALIBRATE_DELAY`], with a few tries) or on
-    /// request (at once, `reply` gets the result).
+    /// request (at once, `reply` gets the result). One at a time on this
+    /// box; one that finds a box busy with another asks again later.
     fn start_calibration(
         &mut self,
         peer: SiteId,
         automatic: bool,
-        reply: Option<oneshot::Sender<Result<serde_json::Value, ApiError>>>,
+        reply: Option<(bool, ApiReply)>,
     ) {
-        let refuse = |reply: Option<oneshot::Sender<_>>, e: ApiError| {
-            if let Some(reply) = reply {
+        let refuse = |reply: Option<(bool, ApiReply)>, e: ApiError| {
+            if let Some((_, reply)) = reply {
                 let _ = reply.send(Err(e));
             }
         };
-        if self.tuning_running_here(peer) {
+        if self.tuning_running_here(peer) || self.tuning_waiters.contains_key(&peer) {
             refuse(
                 reply,
                 ApiError::new("the tunnel to that site is being optimized already"),
@@ -4126,6 +4159,17 @@ impl Controller {
             Ok(target) => target,
             Err(e) => return refuse(reply, e),
         };
+        // One by itself waits already, or this one by hand makes it
+        // needless.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if automatic {
+            if self.calibrations_waiting.contains_key(&peer) {
+                return;
+            }
+            self.calibrations_waiting.insert(peer, stop.clone());
+        } else if let Some(waiting) = self.calibrations_waiting.remove(&peer) {
+            waiting.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let nic = self.underlay_by_peer.get(&peer).cloned();
         if let Some(nic) = &nic {
             self.calibration_tried
@@ -4138,32 +4182,52 @@ impl Controller {
             self.tuning_running(peer, false);
         }
         let inputs = self.inputs.clone();
+        let turn = self.calibration_turn.clone();
         tokio::spawn(async move {
-            let attempts = if automatic {
+            let (attempts, waits) = if automatic {
                 // Both ends of the tunnel up first.
                 tokio::time::sleep(CALIBRATE_DELAY).await;
-                let _ = inputs.send(Input::TuningStarted { peer }).await;
-                CALIBRATE_ATTEMPTS
+                (CALIBRATE_ATTEMPTS, CALIBRATE_WAITS.0)
             } else {
-                1
+                (1, CALIBRATE_WAITS.1)
             };
             let name = target.name.clone();
-            let mut result = Err(String::new());
-            // The peer may be busy for a moment (starting too, a change,
-            // another test): a few tries.
-            for attempt in 0..attempts {
-                if attempt > 0 {
-                    tokio::time::sleep(CALIBRATE_RETRY).await;
-                }
-                result = crate::speedtest::calibrate(target.clone(), nic.clone()).await;
+            let (mut failed, mut waited) = (0, 0);
+            let result = loop {
+                let result = {
+                    // The turn is given back for the pause.
+                    let _turn = turn.acquire().await;
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        debug!("Calibration with \"{name}\" not needed: one by hand measured it");
+                        return;
+                    }
+                    crate::speedtest::calibrate(target.clone(), nic.clone(), Some(inputs.clone()))
+                        .await
+                };
                 match &result {
-                    Err(why) if !why.contains("cannot be changed") => {
+                    Err(why) if crate::speedtest::is_busy(why) && waited < waits => {
+                        waited += 1;
+                        debug!("Calibration with \"{name}\" waits: {why}");
+                    }
+                    Err(why)
+                        if failed + 1 < attempts
+                            && !why.contains("cannot be changed")
+                            && !why.contains(crate::speedtest::BOTH_FIXED) =>
+                    {
+                        failed += 1;
                         debug!("Calibration with \"{name}\" failed ({why}); trying again");
                     }
-                    _ => break,
+                    _ => break result,
                 }
-            }
-            let _ = inputs.send(Input::Calibrated { peer, result }).await;
+                tokio::time::sleep(CALIBRATE_RETRY).await;
+            };
+            let _ = inputs
+                .send(Input::Calibrated {
+                    peer,
+                    automatic,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -4205,11 +4269,27 @@ impl Controller {
     /// An optimization started here ended: kept for the status, logged
     /// (one that cannot change anything on either side only in the debug
     /// log), and the answer to who asked for it.
-    fn calibrated(&mut self, peer: SiteId, result: Result<crate::speedtest::Calibration, String>) {
+    fn calibrated(
+        &mut self,
+        peer: SiteId,
+        automatic: bool,
+        result: Result<crate::speedtest::Calibration, String>,
+    ) {
+        if automatic {
+            self.calibrations_waiting.remove(&peer);
+        }
         let name = self
             .config
             .as_ref()
             .map_or_else(|| peer.fingerprint(), |c| c.network.label(peer));
+        // Asked by itself where this box does not measure, for the peer's
+        // side: only what was measured counts (an older peer, one that is
+        // not reachable yet, the settings at both ends are not news).
+        let quiet = automatic
+            && self
+                .config
+                .as_ref()
+                .is_none_or(|c| c.local.rps_transport != config::RpsMode::Auto);
         let status = |state, here, there, error| api::TuningStatus {
             state,
             by_peer: false,
@@ -4225,25 +4305,50 @@ impl Controller {
                 self.events.info(format!(
                     "Calibrated the receive work with \"{name}\": here {here}; there {there}"
                 ));
-                status(api::TuningState::Done, Some(here), Some(there), None)
+                Some(status(
+                    api::TuningState::Done,
+                    Some(here),
+                    Some(there),
+                    None,
+                ))
+            }
+            // Fixed by the settings at both ends: nothing to show.
+            Err(why) if quiet || why.contains(crate::speedtest::BOTH_FIXED) => {
+                debug!("No calibration with \"{name}\": {why}");
+                None
             }
             Err(why) if why.contains("cannot be changed") => {
                 debug!("No calibration with \"{name}\": {why}");
-                status(
+                Some(status(
                     api::TuningState::Unchangeable,
                     None,
                     None,
                     Some(why.clone()),
-                )
+                ))
             }
             Err(why) => {
                 self.events
                     .info(format!("No calibration with \"{name}\": {why}"));
-                status(api::TuningState::Failed, None, None, Some(why.clone()))
+                Some(status(
+                    api::TuningState::Failed,
+                    None,
+                    None,
+                    Some(why.clone()),
+                ))
             }
         };
-        self.tuning.insert(peer, (tuning, Instant::now()));
-        if let Some(reply) = self.tuning_waiters.remove(&peer) {
+        match tuning {
+            Some(tuning) => {
+                self.tuning.insert(peer, (tuning, Instant::now()));
+            }
+            // What was there before stays, but not a "running".
+            None => {
+                if self.tuning_running_here(peer) {
+                    self.tuning.remove(&peer);
+                }
+            }
+        }
+        if let Some((_, reply)) = self.tuning_waiters.remove(&peer) {
             let answer = result.map_err(ApiError::new).and_then(|c| {
                 to_value(&api::Tune {
                     peer: name,
@@ -4336,6 +4441,8 @@ impl Controller {
         });
     }
 
+    /// Starts joining a network. The connection to the inviting site runs in
+    /// the background; its answer comes back as [`Input::JoinAnswer`].
     fn start_join(
         &mut self,
         params: JoinParams,
@@ -4619,12 +4726,7 @@ impl Controller {
         }
         // What other networks of the box have stays.
         let alone = !self.host.others_configured(&self.network).await;
-        if alone {
-            // RPS as it was before wanderlan measured.
-            crate::tuning::restore_all();
-            self.tunnels_up.clear();
-            self.calibration_tried.clear();
-        }
+        self.forget_tunnels();
         match reconcile::Actual::observe(&self.sys).await {
             Ok(_) if !alone => {}
             Ok(actual) => {
@@ -4648,6 +4750,37 @@ impl Controller {
                 .error(format!("Reset incomplete: {}", problems.join("; ")));
         }
         Ok(ResetReport { removed, problems })
+    }
+
+    /// The network has no tunnels any more (a reset): RPS of its NICs back
+    /// (where no other network of the box wants it), their measurements
+    /// and optimizations gone, no switch check of its trunks.
+    fn forget_tunnels(&mut self) {
+        crate::tuning::want(&self.network, BTreeMap::new());
+        let removed: BTreeSet<String> = self
+            .tunnel_peers
+            .iter()
+            .chain(&self.tunnels_up)
+            .map(ToString::to_string)
+            .collect();
+        crate::tuning::tunnels(&BTreeSet::new(), &BTreeSet::new(), &removed);
+        self.tunnels_up.clear();
+        self.tunnel_peers.clear();
+        self.last_rps_transport = None;
+        self.calibration_tried.clear();
+        for (_, waiting) in std::mem::take(&mut self.calibrations_waiting) {
+            waiting.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.tuning.clear();
+        for (_, (_, reply)) in std::mem::take(&mut self.tuning_waiters) {
+            let _ = reply.send(Err(ApiError::new("the site was reset")));
+        }
+        self.underlay_nics.clear();
+        self.underlay_by_peer.clear();
+        self.shared.clear();
+        self.runtime.dhcp_broadcast.clear();
+        self.switch_check
+            .send_replace(shared_switch::Targets::default());
     }
 
     fn config_texts(&self) -> ConfigTexts {
@@ -5261,29 +5394,41 @@ impl Controller {
     /// A tunnel that came up: the receive work is calibrated with its peer
     /// (see `speedtest::calibrate`), by the side that can reach the other
     /// (a client towards its uplink; between servers the smaller identity),
-    /// at most every [`CALIBRATE_AGAIN`] per interface.
+    /// at most every [`CALIBRATE_AGAIN`] per interface. Also where this
+    /// box's setting is not `auto` (the peer's may be); with `auto` on
+    /// neither side nothing is measured.
     fn calibrate_new_tunnels(&mut self, cfg: &Config, desired: &desired::Desired) {
+        let configured: BTreeSet<SiteId> = desired.tunnels.iter().map(|t| t.peer).collect();
         let up: BTreeSet<SiteId> = desired
             .tunnels
             .iter()
             .filter(|t| t.enabled)
             .map(|t| t.peer)
             .collect();
-        let new: Vec<SiteId> = up.difference(&self.tunnels_up).copied().collect();
-        // A tunnel that went: its measurement no longer counts for its NIC.
-        let gone: Vec<String> = self
-            .tunnels_up
-            .difference(&up)
-            .map(ToString::to_string)
-            .collect();
-        if !gone.is_empty() {
-            crate::tuning::forget(&gone);
-        }
+        // A tunnel that is down keeps its measurement but does not count
+        // for its NIC meanwhile; one no longer configured loses it.
+        let names = |set: &mut dyn Iterator<Item = &SiteId>| -> BTreeSet<String> {
+            set.map(ToString::to_string).collect()
+        };
+        crate::tuning::tunnels(
+            &names(&mut up.iter()),
+            &names(&mut configured.difference(&up)),
+            &names(&mut self.tunnel_peers.difference(&configured)),
+        );
+        // Set to `auto` just now: the tunnels that are up are measured too.
+        let to_auto = cfg.local.rps_transport == config::RpsMode::Auto
+            && self
+                .last_rps_transport
+                .is_some_and(|m| m != config::RpsMode::Auto);
+        let new: Vec<SiteId> = if to_auto {
+            self.calibration_tried.retain(|(_, p), _| !up.contains(p));
+            up.iter().copied().collect()
+        } else {
+            up.difference(&self.tunnels_up).copied().collect()
+        };
         self.tunnels_up = up;
-        // Measured only where the site says so.
-        if cfg.local.rps_transport != config::RpsMode::Auto {
-            return;
-        }
+        self.tunnel_peers = configured;
+        self.last_rps_transport = Some(cfg.local.rps_transport);
         let me = self.own_id();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {
             let peer = tunnel.peer.id;
@@ -5350,6 +5495,13 @@ impl Controller {
             self.shared.remove(key);
             // Taken out with the next reconcile.
             self.runtime.dhcp_broadcast.remove(key);
+        }
+        // The VLAN on the trunk of a mapping may change while it stays
+        // shared.
+        for target in &list {
+            if let Some(state) = self.shared.get_mut(&(target.trunk.clone(), target.vid)) {
+                state.local = target.local;
+            }
         }
         let source = shared_switch::marker_source(
             &self.own_id().map(|id| id.fingerprint()).unwrap_or_else(|| {
@@ -5445,6 +5597,9 @@ impl Controller {
                     }
                 }
             }
+            // A new watch knows nothing yet: what the old one reported no
+            // longer holds (it would never be taken back).
+            shared_switch::DhcpEvent::Restarted => state.lost.clear(),
             shared_switch::DhcpEvent::Recovered => {
                 if state.lost.remove(&client) && state.lost.is_empty() {
                     self.events.emit(

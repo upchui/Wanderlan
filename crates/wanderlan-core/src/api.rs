@@ -460,6 +460,10 @@ pub struct Speedtest {
 pub struct TuneParams {
     /// The peer (name or identity).
     pub site: String,
+    /// Answer as soon as it measures (with [`Done`]), not when it ends: the
+    /// status shows it (the terminal UI).
+    #[serde(default)]
+    pub detach: bool,
 }
 
 /// Result of [`Request::Tune`].

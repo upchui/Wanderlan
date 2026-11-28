@@ -22,7 +22,8 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
   when wanderlan stops or resets, or the setting goes back to `off`.
 - `skip_conntrack` (`clients`, `all`, `off`): which tunnel packets skip
   connection tracking; `all` spares it on a server for every tunnel, both
-  ways (before: only for the tunnels of its clients, still the default).
+  ways (before: only on a site with clients, for what comes in at its
+  tunnel port; still the default).
 - `wanderlan perf` names what limits the throughput of the box (the load of
   the cores, receive queues and the RPS settings, split packets, connection
   tracking) and what helps; `wanderlan speedtest <site>` measures TCP over
@@ -31,6 +32,32 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
 - The terminal UI shows the optimization of a tunnel while it runs (a line
   above the peers, `tuning…` in its row, the status line of every view) and
   in the peer details what was measured and kept, or the setting.
+
+### Fixes in the throughput tools and the switch check
+
+- The speed test and the calibration authenticate before a box counts as
+  busy (anyone who reached the control port could block them), and their
+  tags name both sites (a request could be turned back on its sender).
+- `auto` on one side is enough: the side that starts measures also when
+  its own setting is fixed, the other side's card is measured. With `auto`
+  on neither side nothing is shown. One calibration at a time per box; one
+  that finds a box busy waits instead of failing. Switching to `auto`
+  measures the tunnels that are up. A tunnel that is down keeps its
+  measurement (it does not count meanwhile); a reset forgets everything of
+  the network, and its RPS values come back.
+- RPS set by wanderlan comes back also after a crash or a kill (the old
+  values are kept in `/var/lib/wanderlan/rps-before`, put back by the
+  cleanup). A network card made anew is not written with the old values.
+- A measurement where nothing arrived is an error, not 0 bit/s. A client
+  is measured from the client (`speedtest`, `tune` say so). `t` in the
+  terminal UI does not block it for the 30 s, and says what came out.
+- The DHCP broadcast rule only touches requests to 255.255.255.255:
+  unicast renewals (whose checksum the card may still finish) stay as they
+  are. The DHCP watch opens its taps again when an interface is made anew,
+  forgets what it reported before, and does not run without a tunnel; a
+  check that sends nothing counts as a miss.
+- The packet filters of the taps are built without an arithmetic overflow
+  (a debug build stopped there).
 
 ### Both sites in one switch network
 

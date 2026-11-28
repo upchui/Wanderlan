@@ -161,13 +161,13 @@ fn tuning_line(peer: &PeerStatus, mode: wanderlan_core::config::RpsMode) -> Line
     use wanderlan_core::api::TuningState;
     use wanderlan_core::config::RpsMode;
     let again = Span::styled("   (t: optimize again)", theme::dim());
-    // Fixed by the setting: nothing is measured.
+    // Fixed by the setting here: only the peer's side may be measured.
     if mode != RpsMode::Auto && peer.tuning.is_none() {
         return Line::from(vec![
             label("Tuning"),
             Span::raw(format!("RPS transport {} (setting)", mode.as_str())),
             Span::styled(
-                "   (Settings 8: auto measures it with the peers)",
+                "   (Settings 8: auto measures it; t: the peer's side)",
                 theme::dim(),
             ),
         ]);

@@ -100,6 +100,8 @@ pub enum DhcpEvent {
     },
     /// Reported before, it got a reply now (or stopped asking).
     Recovered,
+    /// The watch started (anew): nothing is known about any client.
+    Restarted,
 }
 
 /// The source address of the markers of a site: locally administered
@@ -331,11 +333,15 @@ fn observe(
                 continue;
             }
         };
-        watch_dhcp(target, &trunk, &tunnels, stop, broadcast, inputs);
-        return;
+        // Back here when an interface was made anew: open the taps again.
+        if !watch_dhcp(target, &trunk, &tunnels, stop, broadcast, inputs) {
+            return;
+        }
+        failed = None;
     }
 }
 
+/// Watches until `stop` (false) or until an interface is made anew (true).
 fn watch_dhcp(
     target: &Target,
     trunk: &Tap,
@@ -343,11 +349,37 @@ fn watch_dhcp(
     stop: &AtomicBool,
     broadcast: &AtomicBool,
     inputs: &mpsc::Sender<Input>,
-) {
+) -> bool {
+    let send = |client: [u8; 6], event| {
+        inputs
+            .blocking_send(Input::Dhcp {
+                trunk: target.trunk.clone(),
+                vid: target.vid,
+                local: target.local,
+                client: format_mac(&client),
+                event,
+            })
+            .is_ok()
+    };
+    // What was reported before (by an earlier watch) no longer holds.
+    if !send([0; 6], DhcpEvent::Restarted) {
+        return false;
+    }
     let mut watch = DhcpWatch::default();
     let mut buf = [0u8; 512];
     let all: Vec<&Tap> = std::iter::once(trunk).chain(tunnels).collect();
+    let mut looked = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        if looked.elapsed() >= INTERVAL {
+            looked = Instant::now();
+            if all.iter().any(|t| t.stale()) {
+                debug!(
+                    "An interface of the DHCP watch at {} is new: opening it again",
+                    target.trunk
+                );
+                return true;
+            }
+        }
         watch.set_broadcast(broadcast.load(Ordering::Relaxed));
         let mut events = Vec::new();
         if Tap::poll(&all, Duration::from_secs(1)) {
@@ -366,25 +398,19 @@ fn watch_dhcp(
         }
         events.extend(watch.tick(Instant::now()));
         for (client, event) in events {
-            let input = Input::Dhcp {
-                trunk: target.trunk.clone(),
-                vid: target.vid,
-                local: target.local,
-                client: format_mac(&client),
-                event,
-            };
-            if inputs.blocking_send(input).is_err() {
-                return;
+            if !send(client, event) {
+                return false;
             }
         }
     }
+    false
 }
 
 async fn run(mut targets: watch::Receiver<Targets>, inputs: mpsc::Sender<Input>) {
     let mut seen: BTreeMap<(String, u16), Seen> = BTreeMap::new();
     let mut observers: BTreeMap<(String, u16), Observer> = BTreeMap::new();
-    // The last error per trunk, logged when it changes.
-    let mut failing: BTreeMap<String, String> = BTreeMap::new();
+    // The last error per target, logged when it changes.
+    let mut failing: BTreeMap<(String, u16), String> = BTreeMap::new();
     loop {
         let current = targets.borrow_and_update().clone();
         seen.retain(|(trunk, vid), _| {
@@ -393,32 +419,40 @@ async fn run(mut targets: watch::Receiver<Targets>, inputs: mpsc::Sender<Input>)
                 .iter()
                 .any(|t| t.trunk == *trunk && t.vid == *vid)
         });
-        failing.retain(|trunk, _| current.list.iter().any(|t| t.trunk == *trunk));
+        failing.retain(|(trunk, vid), _| {
+            current
+                .list
+                .iter()
+                .any(|t| t.trunk == *trunk && t.vid == *vid)
+        });
         follow(&current, &seen, &mut observers, &inputs);
         for target in current.list.iter().filter(|t| !t.tunnels.is_empty()) {
+            let key = (target.trunk.clone(), target.vid);
             let result = check(target.clone(), current.source).await;
+            // Nothing went out (the tunnels are down) or the check failed:
+            // not seen, so a trunk that was shared counts as alone after a
+            // while (and its DHCP is no longer watched).
             let hit = match result {
                 Ok(Some(hit)) => {
-                    if failing.remove(&target.trunk).is_some() {
+                    if failing.remove(&key).is_some() {
                         debug!("The switch check of {} works again", target.trunk);
                     }
                     hit
                 }
-                // Nothing went out (the tunnels are down): no answer.
-                Ok(None) => continue,
+                Ok(None) => false,
                 Err(e) => {
                     let message = e.to_string();
-                    if failing.get(&target.trunk) != Some(&message) {
+                    if failing.get(&key) != Some(&message) {
                         warn!(
                             "Cannot check whether {} is in one switch network with a peer: {message}",
                             target.trunk
                         );
-                        failing.insert(target.trunk.clone(), message);
+                        failing.insert(key.clone(), message);
                     }
-                    continue;
+                    false
                 }
             };
-            let entry = seen.entry((target.trunk.clone(), target.vid)).or_default();
+            let entry = seen.entry(key).or_default();
             let was = entry.shared;
             if hit {
                 entry.shared = true;
@@ -453,18 +487,21 @@ async fn run(mut targets: watch::Receiver<Targets>, inputs: mpsc::Sender<Input>)
     }
 }
 
-/// A DHCP watch for every shared target (started anew when its tunnels
-/// change), none for the others; tells them whether the broadcast rule is
-/// in place.
+/// A DHCP watch for every shared target with tunnels (started anew when
+/// its tunnels change), none for the others; tells them whether the
+/// broadcast rule is in place.
 fn follow(
     current: &Targets,
     seen: &BTreeMap<(String, u16), Seen>,
     observers: &mut BTreeMap<(String, u16), Observer>,
     inputs: &mpsc::Sender<Input>,
 ) {
+    // Without a tunnel that is up no reply can come from a peer: nothing
+    // to watch.
     let shared: BTreeMap<(String, u16), &Target> = current
         .list
         .iter()
+        .filter(|t| !t.tunnels.is_empty())
         .map(|t| ((t.trunk.clone(), t.vid), t))
         .filter(|(key, _)| seen.get(key).is_some_and(|s| s.shared))
         .collect();

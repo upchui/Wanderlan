@@ -28,12 +28,16 @@ check "the text names the split frames" grep -q "Path MTU 1400: full frames are 
 
 # RPS is a setting of each site: by default off, and nothing is measured.
 tune=$(x site1 "wanderlan tune site5" 2>&1)
-check "tune: RPS is fixed by the setting (off by default)" grep -q 'RPS is fixed by the setting rps_transport = off' <<<"$tune"
-# auto on both: /sys is read-only in these containers, so the calibration
-# says why and changes nothing (the systemd test calibrates for real).
-for s in site1 site5; do
-  check "$s: rps-transport auto (a setting of this site)" x "$s" "wanderlan settings rps-transport auto --confirm"
-done
+check "tune: RPS is fixed by the settings at both ends (off by default)" \
+  grep -q 'RPS is fixed by the settings here and at "site5"' <<<"$tune"
+# auto only on site5: site1 asks all the same (site5's side may be
+# measured). /sys is read-only in these containers, so it says why and
+# changes nothing (the systemd test calibrates for real).
+check "site5: rps-transport auto (a setting of this site)" x site5 "wanderlan settings rps-transport auto --confirm"
+tune=$(x site1 "wanderlan tune site5" 2>&1)
+check "tune from a site that is off: site5 is asked, and says why not" \
+  grep -q 'nor at "site5" (/sys cannot be written here' <<<"$tune"
+check "site1: rps-transport auto" x site1 "wanderlan settings rps-transport auto --confirm"
 check "the setting is in local.toml" x site1 "grep -qx 'rps_transport = \"auto\"' /etc/wanderlan/local.toml"
 tune=$(x site1 "wanderlan tune site5" 2>&1)
 check "tune: RPS cannot be changed here, and says why" grep -q 'RPS cannot be changed here (/sys cannot be written here' <<<"$tune"
