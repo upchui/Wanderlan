@@ -102,6 +102,12 @@ impl Actual {
             Ok(nft) => (nft, None),
             Err(e) => (None, Some(e.to_string())),
         };
+        // The table of an earlier run (a restart without teardown) holds the
+        // VLAN translation: tc could not do it then, it cannot now. Not taken
+        // out for a round first.
+        if !net.vlan_in_nft() && nft.as_ref().is_some_and(|n| !n.vlan.is_empty()) {
+            net.found_vlan_in_nft();
+        }
         let (learn, nat_error) = match net.learn_state().await {
             Ok(learn) => (learn, None),
             Err(e) => (None, Some(e.to_string())),
@@ -1336,8 +1342,12 @@ pub async fn reconcile<N: System>(
     'rounds: for _ in 0..MAX_ROUNDS {
         let mut actual = Actual::observe_with(net, breakout).await?;
         let mut changes = plan(desired, &actual)?;
+        // Without the MSS clamping, but never without the VLAN translation
+        // (its error is fatal).
         if nft_failed.is_some() {
-            changes.retain(|c| !is_nft(c));
+            changes.retain(|c| {
+                !is_nft(c) || matches!(c, Change::SetNft { vlan, .. } if !vlan.is_empty())
+            });
         }
         if nat_failed.is_some() {
             changes.retain(|c| !is_nat(c));
@@ -1386,6 +1396,8 @@ pub async fn reconcile<N: System>(
             }
             log(&change);
             match apply(net, &actual, &change).await {
+                // The whole table went in: the MSS clamping too.
+                Ok(()) if matches!(change, Change::SetNft { .. }) => nft_failed = None,
                 Ok(()) => {}
                 // The kernel has no tc action `vlan`: the next round puts the
                 // translation into nftables (and the tc rules of this one go).

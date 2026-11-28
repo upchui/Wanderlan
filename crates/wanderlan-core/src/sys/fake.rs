@@ -54,6 +54,8 @@ pub struct FakeState {
     pub no_vlan_stats: bool,
     /// nftables does not work (no `nft`, no bridge family).
     pub no_nft: bool,
+    /// The next `set_nft_rules` fails (once).
+    pub fail_nft_set: bool,
     /// Deleting the nftables table fails (the table stays).
     pub nft_delete_fails: bool,
     /// Reading the tc state fails.
@@ -160,6 +162,18 @@ impl FakeNet {
     /// Behaves like a kernel without per-VLAN counters per port.
     pub fn without_vlan_stats(&self) {
         self.lock().no_vlan_stats = true;
+    }
+
+    /// A daemon started anew without teardown: what it found out about the
+    /// kernel is gone (the kernel stays as it is).
+    pub fn forget_found(&self) {
+        self.lock().tc_vlan_missed = false;
+    }
+
+    /// The next table of `bridge wanderlan` cannot be written (once, e.g. a
+    /// timeout).
+    pub fn fail_nft_set_once(&self) {
+        self.lock().fail_nft_set = true;
     }
 
     /// Behaves like a kernel without the tc action `vlan` (one that
@@ -679,6 +693,10 @@ impl TcOps for FakeNet {
     fn vlan_in_nft(&self) -> bool {
         self.lock().tc_vlan_missed
     }
+
+    fn found_vlan_in_nft(&self) {
+        self.lock().tc_vlan_missed = true;
+    }
 }
 
 impl NftOps for FakeNet {
@@ -702,6 +720,9 @@ impl NftOps for FakeNet {
         let mut s = self.lock();
         if s.no_nft {
             return Err(err("apply nftables table", "nft: command not found"));
+        }
+        if std::mem::take(&mut s.fail_nft_set) {
+            return Err(err("apply nftables table", "timed out after 30s"));
         }
         s.calls.push(format!(
             "set_nft_rules {} {} {} {}",

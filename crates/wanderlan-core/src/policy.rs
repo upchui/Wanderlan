@@ -592,6 +592,20 @@ mod tests {
     }
 
     #[test]
+    fn a_server_passes_on_what_its_client_changed_itself() {
+        // c moved its own control port; a took it over. Put together with
+        // a change of another server, a's side holds it.
+        let old = network();
+        let mut new = old.clone();
+        new.sites[2].ports.control = Some(52841);
+        let err = check_edit(&old, &new, id("a")).unwrap_err();
+        assert!(err.contains("only \"c\" itself"), "{err}");
+        assert!(check_relayed(&old, &new, id("a")).is_ok());
+        // Not a change of another server's client.
+        assert!(check_relayed(&old, &new, id("b")).is_err());
+    }
+
+    #[test]
     fn a_server_takes_no_new_vlan_mapping() {
         let map = |site: &str| VlanMap {
             site: id(site),

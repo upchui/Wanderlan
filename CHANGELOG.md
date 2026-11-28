@@ -7,6 +7,30 @@ All notable changes to wanderlan are documented in this file.
 Simpler: the sites behave like one switch, and a new site joins with a
 single command. Update all sites; 0.1 and 1.0 do not sync with each other.
 
+### Fixes, fifth review
+
+- A configuration of a peer that cannot be applied here is no longer
+  fetched again every second: its pause held only while the peer
+  announced exactly the revision the result of a merge or of an identity
+  claimed here had, and any other configuration of that peer skipped every
+  pause (also after a failed fetch). "SYNC FAILED" goes once the peer has
+  another configuration or ours. A client that corrects its change is
+  taken at once instead of being told "busy" for up to 10 minutes.
+- Changes made at the same time are put together also where this server
+  took over a change of one of its clients before (e.g. a client that moved
+  its own ports); before, that change was lost.
+- VLAN mappings without the tc action vlan: nftables translates on Linux
+  6.1.93, 6.6.33 and 6.10 and later (the patch went back into both series;
+  before only from 6.10, so Raspberry Pi OS 6.6 kernels were refused). A
+  kernel without flower, gact or the clsact qdisc is found too, not only
+  one without the action vlan. A table that failed once (only the MSS
+  clamping) no longer holds back the translation, and after a restart
+  without teardown the translation stays in place.
+- Several networks on one box: without the bridge meta of nftables, the
+  breakout of a network no longer takes frames from a trunk port that went
+  to another network.
+- The terminal UI tells a mapping whose site is gone from one of a server.
+
 ### Throughput: settings, perf and speedtest
 
 - Spreading the receive work over the cores (RPS) is a setting of each

@@ -231,6 +231,12 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
             }
         }
         part.trunks.retain(|t| !dropped.contains(&t.name));
+        // Nor do its breakouts take frames from them (without the bridge
+        // meta of nftables their rules name the ports).
+        for b in &mut part.breakout {
+            b.trunks.retain(|p| !dropped.contains(p));
+            b.untagged.retain(|p| !dropped.contains(p));
+        }
         // A bridge of its own must not have the name of an earlier one.
         let used: BTreeSet<String> = out.bridges().map(str::to_string).collect();
         let own: BTreeSet<String> = part

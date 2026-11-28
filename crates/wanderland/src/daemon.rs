@@ -2743,13 +2743,17 @@ impl Controller {
             let Some(announce) = probe.announce else {
                 continue;
             };
-            // The pause after a configuration that could not be applied
-            // ends when the peer has another one.
-            let other = self
-                .sync_failed
-                .get(name)
-                .is_some_and(|f| f.revision != announce.revision);
-            if !other && self.fetch_backoff.get(name).is_some_and(|t| *t > now) {
+            // A configuration that could not be applied here is settled
+            // once the peer has another one, or ours: its pause ends (once;
+            // a failure after that pauses again).
+            if self.sync_failed.get(name).is_some_and(|f| {
+                f.revision != announce.revision
+                    || fingerprint_hex(&announce.fingerprint) == ours.fingerprint
+            }) {
+                self.sync_failed.remove(name);
+                self.fetch_backoff.remove(name);
+            }
+            if self.fetch_backoff.get(name).is_some_and(|t| *t > now) {
                 continue;
             }
             // A revision that no network.toml can hold, or a jump far
@@ -3137,6 +3141,16 @@ impl Controller {
     /// client may change), if nothing else is pending.
     async fn pushed_to_us(&mut self, peer: SiteId, text: String) -> sync_net::PushAnswer {
         let now = Instant::now();
+        // Another change than the one that could not be applied: no pause.
+        let pushed = config::parse_network(&text).ok().and_then(|p| p.network);
+        let other = match (self.sync_failed.get(&peer), &pushed) {
+            (Some(failed), Some(network)) => failed.revision != network.revision,
+            _ => false,
+        };
+        if other {
+            self.sync_failed.remove(&peer);
+            self.fetch_backoff.remove(&peer);
+        }
         // Busy, or the last attempt failed a moment ago (tried again later).
         if self.pending.is_some()
             || self.fetching
@@ -3148,7 +3162,7 @@ impl Controller {
             return sync_net::PushAnswer::Refused("not a client with a key".into());
         }
         // A change rolled back or refused here is not taken over again.
-        if let Some(network) = config::parse_network(&text).ok().and_then(|p| p.network)
+        if let Some(network) = pushed
             && self
                 .rejected
                 .active(now)
@@ -3340,9 +3354,10 @@ impl Controller {
                 "where both started from is not known here (any more)".to_string()
             }),
             merge3::Replace::Merged(m) => {
-                // The change of this site must be one it may make in theirs
-                // too, and both together must make a network.
-                policy::check_edit(theirs, &m.network, ours.self_id())?;
+                // The change of this site (with what it took over from the
+                // sites below it) must be one they may make in theirs too,
+                // and both together must make a network.
+                policy::check_relayed(theirs, &m.network, ours.self_id())?;
                 if let Some(e) = config::validate(&m.network, Some(local))
                     .into_iter()
                     .find(Diagnostic::is_error)
@@ -3411,6 +3426,9 @@ impl Controller {
             return TakeOver::Failed("empty".into());
         };
         let fingerprint = config::fingerprint(&network);
+        // As the peer announces it (a merge or an identity claimed here
+        // gives the result another one).
+        let announced = network.revision;
         let mut lineage = None;
         let network = match mode {
             FetchMode::Merge => {
@@ -3563,7 +3581,7 @@ impl Controller {
                 }
                 let source = ChangeSource::Sync { peer: peer.clone() };
                 self.next_lineage = lineage;
-                let revision = cfg.network.revision;
+                let revision = announced;
                 let result = self.apply(cfg, source, Some(id), None, None, false).await;
                 // What was announced is rejected too on a rollback (an
                 // identity claimed here makes the result differ from it).

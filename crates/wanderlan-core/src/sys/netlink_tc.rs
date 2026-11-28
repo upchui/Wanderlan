@@ -20,9 +20,6 @@ use super::netlink::Netlink;
 use super::tc::{Direction, IfTc, TcAction, TcOps, TcRule};
 use super::{SysError, SysResult};
 
-/// `ENOENT`: what the kernel answers for a tc action it has no module for.
-const ENOENT: i32 = 2;
-
 /// The errno of a netlink error, if `e` is one.
 fn errno(e: &SysError) -> Option<i32> {
     match e.source.downcast_ref::<rtnetlink::Error>()? {
@@ -184,6 +181,20 @@ fn cookie(msg: &TcMessage) -> Option<&[u8]> {
     })
 }
 
+impl Netlink {
+    /// `e` of `op`, or, where the kernel lacks what it asked for (the
+    /// qdisc, flower, the action vlan or gact: see
+    /// [`super::tc::lacks_tc_support`]), why and what happens instead: the
+    /// translation goes into nftables, where it can.
+    fn unsupported(&self, op: &str, e: SysError) -> SysError {
+        if !errno(&e).is_some_and(super::tc::lacks_tc_support) {
+            return e;
+        }
+        self.note_no_tc_vlan();
+        SysError::new(op, super::tc::no_vlan_action(self.vlan_in_nft()))
+    }
+}
+
 impl TcOps for Netlink {
     async fn tc_state(&self) -> SysResult<BTreeMap<u32, IfTc>> {
         let qdiscs = self
@@ -240,13 +251,15 @@ impl TcOps for Netlink {
     async fn add_clsact(&self, index: u32) -> SysResult<()> {
         let mut msg = header(index, CLSACT_HANDLE, TC_H_CLSACT, 0)?;
         msg.attributes.push(TcAttribute::Kind("clsact".into()));
-        self.tc_request(
-            "add clsact qdisc",
-            RouteNetlinkMessage::NewQueueDiscipline(msg),
-            NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
-        )
-        .await
-        .map(drop)
+        let op = "add clsact qdisc";
+        let result = self
+            .tc_request(
+                op,
+                RouteNetlinkMessage::NewQueueDiscipline(msg),
+                NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+            )
+            .await;
+        result.map(drop).map_err(|e| self.unsupported(op, e))
     }
 
     async fn del_clsact(&self, index: u32) -> SysResult<()> {
@@ -275,28 +288,14 @@ impl TcOps for Netlink {
             TcOption::Flower(TcFilterFlowerOption::Actions(vec![action_for(rule)])),
         ]));
         let op = format!("add tc rule ({rule})");
-        match self
+        let result = self
             .tc_request(
                 &op,
                 RouteNetlinkMessage::NewTrafficFilter(msg),
                 NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
             )
-            .await
-        {
-            Ok(_) => Ok(()),
-            // No module for the action `vlan` (the drops with `gact` went
-            // in): the translation goes into nftables, where it can.
-            Err(e)
-                if matches!(rule.action, TcAction::Translate(_)) && errno(&e) == Some(ENOENT) =>
-            {
-                self.note_no_tc_vlan();
-                Err(SysError::new(
-                    op,
-                    super::tc::no_vlan_action(self.vlan_in_nft()),
-                ))
-            }
-            Err(e) => Err(e),
-        }
+            .await;
+        result.map(drop).map_err(|e| self.unsupported(&op, e))
     }
 
     async fn del_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {

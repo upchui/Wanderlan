@@ -712,6 +712,27 @@ async fn without_the_tc_action_vlan_the_translation_goes_into_nftables() {
 }
 
 #[tokio::test]
+async fn a_failed_mss_table_does_not_hold_back_the_vlan_translation() {
+    // The table with only the MSS clamping fails once (a timeout), then the
+    // translation turns out to need nftables: that table goes in all the
+    // same, with the clamping, before the VLAN reaches the trunk.
+    let net = fresh();
+    net.without_tc_vlan();
+    net.fail_nft_set_once();
+    let mut runtime = Runtime::default();
+    runtime.pmtu.insert("heim".into(), 1400);
+    let d = derive(&config_from(NETWORK, "haus3"), &runtime);
+    run(&net, &d).await;
+    assert_eq!(net.nft_vlan().len(), 4);
+    assert!(net.state().mss.is_some_and(|m| !m.is_empty()));
+    assert_eq!(net.tc("ens19"), IfTc::default());
+    // A restart without teardown (what the daemon found is gone): the table
+    // says so at once, nothing is taken out for a round.
+    net.forget_found();
+    assert!(run(&net, &d).await.is_empty());
+}
+
+#[tokio::test]
 async fn removing_the_mapping_removes_rules_and_qdisc() {
     let net = fresh();
     run(&net, &desired("haus3")).await;

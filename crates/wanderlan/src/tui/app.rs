@@ -4180,10 +4180,17 @@ impl App {
                 if selected < count && selected_map_site.is_some_and(|s| !client(s)) =>
             {
                 if let Some(site) = selected_map_site {
-                    let text = format!(
-                        "{} is a server: its mapping (of an earlier version) still works but cannot be changed; d removes it.",
-                        network.label(site)
-                    );
+                    let text = if network.site(site).is_some() {
+                        format!(
+                            "{} is a server: its mapping still works but cannot be changed; d removes it.",
+                            network.label(site)
+                        )
+                    } else {
+                        format!(
+                            "Site {} does not exist (any more): d removes its mapping.",
+                            network.label(site)
+                        )
+                    };
                     self.say(MessageKind::Info, text);
                 }
             }

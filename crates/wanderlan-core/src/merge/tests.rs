@@ -188,3 +188,27 @@ fn a_later_network_needs_no_trunk_and_keeps_no_breakout_without_one() {
     let merged = merge(&[("default", &home), ("twin", &twin)]).unwrap();
     assert!(!merged.has_ports("twin"));
 }
+
+#[test]
+fn a_lost_trunk_port_is_no_port_of_the_breakout_either() {
+    // trunk0 is mapped by the default network: lab loses it, but keeps its
+    // segment on trunk3, and its breakout no longer names trunk0.
+    let mut home = network(51822, "trunk0", "br0", &[10, 20], &["a"]);
+    home.trunks[0].tc = vec![TcRule {
+        direction: Direction::Ingress,
+        vid: 30,
+        action: TcAction::Translate(130),
+    }];
+    let mut lab = network(51840, "trunk3", "wl-trunk3", &[60], &["la"]);
+    let mut second = lab.trunks[0].clone();
+    second.name = "trunk0".into();
+    lab.trunks.push(second);
+    let mut b = breakout("wl-trunk3", 60);
+    b.trunks = vec!["trunk0".into(), "trunk3".into()];
+    b.untagged = vec!["trunk0".into()];
+    lab.breakout = vec![b];
+    let merged = merge(&[("default", &home), ("lab", &lab)]).unwrap();
+    let b = &merged.desired.breakout[0];
+    assert_eq!(b.trunks, ["trunk3"]);
+    assert!(b.untagged.is_empty());
+}

@@ -133,6 +133,9 @@ impl TcOps for LinuxSystem {
     fn vlan_in_nft(&self) -> bool {
         self.net.vlan_in_nft()
     }
+    fn found_vlan_in_nft(&self) {
+        self.net.note_no_tc_vlan();
+    }
 }
 
 impl NftOps for LinuxSystem {
