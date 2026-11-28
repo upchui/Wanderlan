@@ -381,6 +381,18 @@ pub enum Modal {
     },
     /// Choosing the uplink of a breakout (from its form).
     Uplinks(UplinkPicker),
+    /// A measurement (`P`: perf of this box, `S`: speed test to a peer):
+    /// its result, `None` while it runs.
+    Measurement {
+        /// What is measured.
+        title: String,
+        /// How long it takes, about (while it runs).
+        seconds: u32,
+        /// The result as lines.
+        lines: Option<Vec<String>>,
+        /// First visible line.
+        scroll: u16,
+    },
 }
 
 impl Modal {
@@ -431,6 +443,10 @@ pub enum Reply {
     Networks(Vec<wanderlan_core::api::NetworkInfo>),
     /// Answer to `tune`: the optimization of a tunnel ended.
     Tuned(wanderlan_core::api::Tune),
+    /// Answer to `perf`.
+    Perf(Box<wanderlan_core::api::Perf>),
+    /// Answer to `speedtest`.
+    Speedtest(Box<wanderlan_core::api::Speedtest>),
     /// An empty answer.
     Done,
 }
@@ -1114,6 +1130,8 @@ impl App {
                 self.invite_pending = None;
                 self.on_invitation(inv, fx);
             }
+            (_, Ok(Reply::Perf(perf))) => self.measured(crate::cli::perf_lines(&perf)),
+            (_, Ok(Reply::Speedtest(test))) => self.measured(crate::cli::speedtest_lines(&test)),
             (_, Ok(Reply::Tuned(tune))) => {
                 let side = |s: &wanderlan_core::api::TuneSide| match s.rps {
                     Some(true) => "RPS on".to_string(),
@@ -1194,6 +1212,56 @@ impl App {
         }
     }
 
+    /// `P`: what limits the throughput of this box, in a window.
+    fn perf(&mut self, fx: &mut Vec<Effect>) {
+        let seconds = wanderlan_core::api::PERF_SECONDS;
+        self.modal = Some(Modal::Measurement {
+            title: "What limits the throughput of this box".into(),
+            seconds,
+            lines: None,
+            scroll: 0,
+        });
+        fx.push(Effect::Request(Request::Perf(
+            wanderlan_core::api::PerfParams {
+                seconds: Some(seconds),
+            },
+        )));
+    }
+
+    /// `S`: a speed test to the peer `name`, in a window.
+    fn speedtest(&mut self, name: String, fx: &mut Vec<Effect>) {
+        let seconds = wanderlan_core::api::SPEEDTEST_SECONDS;
+        self.modal = Some(Modal::Measurement {
+            title: format!("Speed test with {name}"),
+            // As `wanderlan speedtest` says.
+            seconds: seconds * 6 + 5,
+            lines: None,
+            scroll: 0,
+        });
+        fx.push(Effect::Request(Request::Speedtest(
+            wanderlan_core::api::SpeedtestParams {
+                site: name,
+                seconds: Some(seconds),
+            },
+        )));
+    }
+
+    /// The result of a measurement: into its window (closed meanwhile: a
+    /// message says where it is).
+    fn measured(&mut self, result: Vec<String>) {
+        if let Some(Modal::Measurement { lines, .. }) = &mut self.modal {
+            *lines = Some(result);
+        } else {
+            self.say(
+                MessageKind::Info,
+                format!(
+                    "Measurement done: {}",
+                    result.first().cloned().unwrap_or_default()
+                ),
+            );
+        }
+    }
+
     fn on_request_failed(&mut self, request: &Request, error: &ClientError) {
         let what = match request {
             Request::Status => {
@@ -1248,7 +1316,14 @@ impl App {
             Request::Subscribe => "log subscription",
             Request::Unblock(_) => "unblock",
             Request::ProbeNow => "MTU probe",
-            Request::Perf(_) | Request::Speedtest(_) => "measurement",
+            Request::Perf(_) | Request::Speedtest(_) => {
+                // Said in its window, if it is still open.
+                if let Some(Modal::Measurement { lines, .. }) = &mut self.modal {
+                    *lines = Some(vec![format!("The measurement failed: {error}")]);
+                    return;
+                }
+                "measurement"
+            }
             Request::Tune(_) => "optimizing the tunnel",
             Request::Validate(_) | Request::Apply(_) | Request::ApplyFiles(_) => "apply",
             Request::Invite(_) => {
@@ -2373,6 +2448,7 @@ impl App {
                         Some(
                             Modal::Help { .. }
                                 | Modal::Messages { .. }
+                                | Modal::Measurement { .. }
                                 | Modal::Review(_)
                                 | Modal::Peer { .. }
                                 | Modal::Vlan { .. }
@@ -2867,6 +2943,30 @@ impl App {
             Modal::Form(form) => self.on_form_key(form, key, fx),
             Modal::Invites { selected } => self.on_invites_key(selected, key),
             Modal::Networks { selected } => self.on_networks_key(selected, key, fx),
+            Modal::Measurement {
+                title,
+                seconds,
+                lines,
+                scroll,
+            } => {
+                let max = lines.as_ref().map_or(0, |l| {
+                    u16::try_from(l.len().saturating_sub(1)).unwrap_or(u16::MAX)
+                });
+                let scroll = match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return None,
+                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1).min(max),
+                    KeyCode::PageUp => scroll.saturating_sub(10),
+                    KeyCode::PageDown => scroll.saturating_add(10).min(max),
+                    _ => scroll,
+                };
+                Some(Modal::Measurement {
+                    title,
+                    seconds,
+                    lines,
+                    scroll,
+                })
+            }
             Modal::Messages { scroll } => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'M') => None,
                 KeyCode::Up | KeyCode::Char('k') => Some(Modal::Messages {
@@ -3749,6 +3849,13 @@ impl App {
                 Some(name) => self.tune(name, fx),
                 None => self.say(MessageKind::Info, "Select a peer (a tunnel) to optimize."),
             },
+            KeyCode::Char('S') if self.is_connected() => {
+                match self.selected_peer().map(|p| p.name.clone()) {
+                    Some(name) => self.speedtest(name, fx),
+                    None => self.say(MessageKind::Info, "Select a peer to measure the speed to."),
+                }
+            }
+            KeyCode::Char('P') if self.is_connected() => self.perf(fx),
             KeyCode::Enter => {
                 if let Some(peer) = self.selected_peer() {
                     let name = peer.name.clone();

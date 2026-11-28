@@ -20,6 +20,9 @@ single command. Update all sites; 0.1 and 1.0 do not sync with each other.
   instead (before only once in the log).
 - `wanderlan site address <name> <address>`; an invitation in the terminal
   UI gets its validity ("Valid": `2h`, `7d`, `never`), like `--valid`.
+- The terminal UI measures too: `S` on a neighbour in the overview runs a
+  speed test to it, `P` shows what limits the throughput of this box, each
+  in a window with the result of `wanderlan speedtest` / `wanderlan perf`.
 
 ### License
 

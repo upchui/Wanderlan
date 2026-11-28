@@ -972,3 +972,56 @@ fn help_bar_keys_are_explained() {
         key(&mut app, KeyCode::Esc);
     }
 }
+
+#[test]
+fn speed_test_window() {
+    use wanderlan_core::api::{SpeedRun, Speedtest, SpeedtestParams};
+    let mut app = connected();
+    let name = app.selected_peer().map(|p| p.name.clone()).expect("a peer");
+    // S on a peer: a window that waits for the result.
+    let fx = app.update(Msg::Key(KeyEvent::new(
+        KeyCode::Char('S'),
+        KeyModifiers::NONE,
+    )));
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            crate::tui::app::Effect::Request(Request::Speedtest(p)) if p.site == name
+        )),
+        "{fx:?}"
+    );
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Measurement { lines: None, .. })
+    ));
+    let run = |frame, up, bits_per_second| SpeedRun {
+        frame,
+        up,
+        bits_per_second,
+        sent: frame.map(|_| 1000),
+        arrived: frame.map(|_| 990),
+        busiest_core: None,
+        error: None,
+    };
+    let test = Speedtest {
+        peer: name.clone(),
+        address: "10.8.0.2".into(),
+        seconds: 5,
+        pmtu: None,
+        runs: vec![
+            run(None, true, 940_000_000),
+            run(None, false, 610_000_000),
+            run(Some(1400), true, 880_000_000),
+            run(Some(1400), false, 590_000_000),
+        ],
+    };
+    reply(
+        &mut app,
+        Request::Speedtest(SpeedtestParams {
+            site: name,
+            seconds: Some(5),
+        }),
+        Reply::Speedtest(Box::new(test)),
+    );
+    insta::assert_snapshot!(render_size(&app, 120, 24));
+}

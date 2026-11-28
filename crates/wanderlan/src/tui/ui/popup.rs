@@ -197,6 +197,49 @@ pub fn messages(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     );
 }
 
+/// A measurement: "measuring" while it runs, then its result.
+pub fn measurement(
+    frame: &mut Frame,
+    title: &str,
+    seconds: u32,
+    lines: Option<&[String]>,
+    scroll: u16,
+    area: Rect,
+) {
+    frame.render_widget(Clear, area);
+    let text: Vec<Line> = match lines {
+        None => vec![
+            Line::raw(""),
+            Line::styled(
+                format!(
+                    " Measuring … (about {seconds} s; Esc closes the window, the measurement goes on)"
+                ),
+                theme::dim(),
+            ),
+        ],
+        Some(lines) => lines
+            .iter()
+            .map(|l| {
+                let style = if l.starts_with("PROBLEM") || l.starts_with("The measurement failed") {
+                    theme::bad()
+                } else if l.starts_with("hint") {
+                    theme::warn()
+                } else {
+                    Style::new()
+                };
+                Line::styled(format!(" {l}"), style)
+            })
+            .collect(),
+    };
+    frame.render_widget(
+        Paragraph::new(text)
+            .block(titled(format!(" {title} (Esc closes) ")))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        area,
+    );
+}
+
 pub fn help(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     frame.render_widget(Clear, area);
     let lines: Vec<Line> = help::lines()

@@ -47,6 +47,8 @@ pub const SECTIONS: &[Section] = &[
             ("U", "unblock a trunk port (loop guard)"),
             ("p", "measure the path MTU to all peers now"),
             ("t", "optimize the selected tunnel (RPS auto here or there)"),
+            ("S", "speed test to the selected peer (TCP and the tunnel)"),
+            ("P", "what limits the throughput of this box"),
             ("z", "the graphs: the last 2 min, 10 min or 1 h"),
         ],
         text: "Green: reachable and up. Yellow: degraded (port down or offline, \
@@ -301,7 +303,9 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 vec![("y/Enter", "yes"), ("n/Esc", "no")]
             }
             Modal::Ask(_) => vec![("y", "yes"), ("n/Enter/Esc", "no")],
-            Modal::Messages { .. } => vec![("Up/Down", "scroll"), ("Esc", "close")],
+            Modal::Messages { .. } | Modal::Measurement { .. } => {
+                vec![("Up/Down", "scroll"), ("Esc", "close")]
+            }
             Modal::Uplinks(_) => vec![("Up/Down", "choose"), ("Enter", "take it"), ("Esc", "back")],
             Modal::Networks { .. } => {
                 vec![("Up/Down", "choose"), ("Enter", "switch"), ("Esc", "close")]
@@ -394,6 +398,8 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("t", "optimize"),
                 ("p", "probe MTU"),
                 ("Up/Down", "choose"),
+                ("S", "speed test"),
+                ("P", "perf"),
             ],
             View::Sites => vec![
                 ("Enter", "details"),
