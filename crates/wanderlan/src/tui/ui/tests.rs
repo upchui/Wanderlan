@@ -767,6 +767,7 @@ fn with_breakouts() -> App {
             .iter()
             .filter_map(|e| wanderlan_core::breakout::parse_net(e))
             .collect(),
+        upnp: false,
     };
     // Only clients break out: heim is a client of buero here (and the
     // server of haus6).
@@ -805,6 +806,7 @@ fn with_breakouts() -> App {
             rx_bps: 12_400_000,
             tx_bps: 98_000_000,
             traffic: Traffic::default(),
+            upnp: None,
         },
         BreakoutStatus {
             vid: 20,
@@ -825,6 +827,7 @@ fn with_breakouts() -> App {
             rx_bps: 0,
             tx_bps: 0,
             traffic: Traffic::default(),
+            upnp: None,
         },
     ];
     status.uplinks = vec![

@@ -586,6 +586,10 @@ pub struct Breakout {
     pub uplink: Option<String>,
     /// Public destinations that still go through the tunnel.
     pub except: BTreeSet<IpNet>,
+    /// The devices of the VLAN may open ports on the uplink (UPnP IGD and
+    /// NAT-PMP, answered by the box itself; the IGD of the network is
+    /// hidden for the VLAN then).
+    pub upnp: bool,
 }
 
 /// How a tunnel runs. Both are VXLAN on the tunnel port; they differ in who

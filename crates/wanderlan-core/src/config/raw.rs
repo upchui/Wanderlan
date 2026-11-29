@@ -112,12 +112,15 @@ struct RawMap {
     shared: Option<Spanned<i64>>,
 }
 
-/// One VLAN of `breakout = { <VLAN> = { uplink = "ens20", except = [..] } }`.
+/// One VLAN of `breakout = { <VLAN> = { uplink = "ens20", except = [..],
+/// upnp = true } }`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBreakout {
     uplink: Option<Spanned<String>>,
     except: Option<Spanned<Vec<Spanned<String>>>>,
+    #[serde(default)]
+    upnp: bool,
 }
 
 /// `[[tunnel]]`: the VLANs one tunnel carries at most.
@@ -1244,7 +1247,14 @@ fn lower_breakout(
                 }
             }
         }
-        breakouts.insert(vid, Breakout { uplink, except });
+        breakouts.insert(
+            vid,
+            Breakout {
+                uplink,
+                except,
+                upnp: entry.upnp,
+            },
+        );
     }
     breakouts
 }

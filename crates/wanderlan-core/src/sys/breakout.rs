@@ -37,6 +37,8 @@ use crate::breakout::{
     BACK_TABLE_BASE, MARK_BASE, MARK_MASK, OUT_TABLE_BASE, mac_text, not_public_v4, not_public_v6,
 };
 
+/// The MAC address of the SSDP group (239.255.255.250).
+const SSDP_MAC: &str = "01:00:5e:7f:ff:fa";
 /// How long a learned IPv6 router stays without a new advertisement.
 const ROUTER_TIMEOUT_SECS: u32 = 7200;
 
@@ -119,6 +121,11 @@ pub struct BreakoutSpec {
     pub v6: Result<Egress, String>,
     /// The sysctls it needs (path below [`SYSCTL_ROOT`] → value).
     pub sysctls: BTreeMap<String, String>,
+    /// Its devices may open ports on the uplink: the box answers UPnP and
+    /// NAT-PMP (see [`crate::upnp`]).
+    pub upnp: bool,
+    /// The ports they opened (IPv4).
+    pub mappings: Vec<crate::upnp::PortMapping>,
 }
 
 impl BreakoutSpec {
@@ -126,6 +133,16 @@ impl BreakoutSpec {
     /// back).
     pub fn mark(&self) -> u32 {
         MARK_BASE | u32::from(self.id)
+    }
+
+    /// The connection mark of the connections of its port mappings.
+    pub fn upnp_mark(&self) -> u32 {
+        crate::upnp::UPNP_MARK_BASE | u32::from(self.id)
+    }
+
+    /// The uplink of its UPnP: the one IPv4 leaves by, where it has UPnP.
+    pub fn upnp_uplink(&self) -> Option<&str> {
+        self.v4.as_ref().ok().filter(|_| self.upnp).map(Egress::dev)
     }
 
     /// True if at least one family breaks out.
@@ -435,6 +452,21 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
     for spec in specs.iter().filter(|s| s.active()) {
         let _ = writeln!(out, "  chain bo_{} {{", spec.id);
         let mac = mac_text(&spec.mac);
+        // Its own gateway (UPnP at the router address, NAT-PMP at the
+        // gateway address of the device): to the router too.
+        if spec.upnp_uplink().is_some() {
+            let _ = writeln!(
+                out,
+                "    meta protocol ip ip daddr {} tcp dport {} ether daddr set {mac} accept",
+                crate::breakout::ROUTER_ADDRESS,
+                crate::upnp::IGD_PORT
+            );
+            let _ = writeln!(
+                out,
+                "    meta protocol ip udp dport {} ether daddr set {mac} accept",
+                crate::upnp::NATPMP_PORT
+            );
+        }
         if spec.v4.is_ok() {
             let _ = writeln!(
                 out,
@@ -459,6 +491,23 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
     // the port is gone and a rewrite is still in place (it would flood the
     // tunnels).
     out.push_str("    ether daddr @routermacs oifname != @ports drop\n");
+    // A VLAN with UPnP of its own: the SSDP of the gateway of the network
+    // (through the tunnels) does not reach its devices, nor theirs it.
+    for spec in specs.iter().filter(|s| s.upnp_uplink().is_some()) {
+        let trunks = names(spec.trunks.iter().map(String::as_str));
+        let _ = writeln!(
+            out,
+            "    iifname {{ {trunks} }} vlan id {} udp dport {} oifname != @trunks oifname != @ports drop",
+            spec.vid,
+            crate::upnp::SSDP_PORT
+        );
+        let _ = writeln!(
+            out,
+            "    oifname {{ {trunks} }} vlan id {} udp sport {} iifname != @trunks iifname != @ports drop",
+            spec.vid,
+            crate::upnp::SSDP_PORT
+        );
+    }
     out.push_str("    iifname @ports jump from_port\n");
     out.push_str("    oifname @ports jump to_port\n");
     out.push_str("  }\n");
@@ -466,6 +515,15 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
     // neighbour discovery; never into a tunnel.
     out.push_str("  chain from_port {\n");
     out.push_str("    oifname != @trunks drop\n");
+    // The announcements of its own gateway (SSDP).
+    for spec in specs.iter().filter(|s| s.upnp_uplink().is_some()) {
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" ether daddr {SSDP_MAC} udp sport {} accept",
+            spec.port,
+            crate::upnp::SSDP_PORT
+        );
+    }
     out.push_str("    meta pkttype broadcast meta protocol != arp drop\n");
     out.push_str("    meta pkttype multicast meta l4proto != 58 drop\n");
     out.push_str(
@@ -475,6 +533,15 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
     // A router gets only the frames for it, from the trunk.
     out.push_str("  chain to_port {\n");
     out.push_str("    iifname != @trunks drop\n");
+    // The searches for its own gateway (SSDP).
+    for spec in specs.iter().filter(|s| s.upnp_uplink().is_some()) {
+        let _ = writeln!(
+            out,
+            "    oifname \"{}\" ether daddr {SSDP_MAC} udp dport {} accept",
+            spec.port,
+            crate::upnp::SSDP_PORT
+        );
+    }
     out.push_str("    oifname . ether daddr != @portmacs drop\n");
     out.push_str("  }\n");
     out.push_str("}\n");
@@ -503,6 +570,28 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
     }
     out.push_str("  chain prerouting {\n");
     out.push_str("    type filter hook prerouting priority mangle; policy accept;\n");
+    // The connections of a port mapping (from the uplink to a device): a
+    // mark of their own, and the way to the router for what goes to it.
+    for spec in specs {
+        let Some(dev) = spec.upnp_uplink() else {
+            continue;
+        };
+        for m in &spec.mappings {
+            let _ = writeln!(
+                out,
+                "    iifname \"{dev}\" {} dport {} ct state new ct mark set 0x{:08x}",
+                m.proto.lower(),
+                m.external,
+                spec.upnp_mark()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "    ct direction original ct mark 0x{:08x} meta mark set 0x{:08x}",
+            spec.upnp_mark(),
+            spec.mark()
+        );
+    }
     for spec in specs {
         let _ = writeln!(
             out,
@@ -565,8 +654,53 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
     out.push_str(
         "    iifname @routers icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept\n",
     );
+    // Its own gateway, where the VLAN has UPnP.
+    for spec in specs.iter().filter(|s| s.upnp_uplink().is_some()) {
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" tcp dport {} accept",
+            spec.router,
+            crate::upnp::IGD_PORT
+        );
+        let _ = writeln!(
+            out,
+            "    iifname \"{}\" udp dport {{ {}, {} }} accept",
+            spec.router,
+            crate::upnp::SSDP_PORT,
+            crate::upnp::NATPMP_PORT
+        );
+    }
     out.push_str("    iifname @routers drop\n");
     out.push_str("  }\n");
+    // NAT-PMP to the gateway address of a device to the box itself, and the
+    // port mappings to their devices.
+    if specs.iter().any(|s| s.upnp_uplink().is_some()) {
+        out.push_str("  chain prerouting_nat {\n");
+        out.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
+        for spec in specs {
+            let Some(dev) = spec.upnp_uplink() else {
+                continue;
+            };
+            let _ = writeln!(
+                out,
+                "    iifname \"{}\" udp dport {} dnat ip to {}",
+                spec.router,
+                crate::upnp::NATPMP_PORT,
+                crate::breakout::ROUTER_ADDRESS
+            );
+            for m in &spec.mappings {
+                let _ = writeln!(
+                    out,
+                    "    iifname \"{dev}\" {} dport {} dnat ip to {}:{}",
+                    m.proto.lower(),
+                    m.external,
+                    m.client,
+                    m.port
+                );
+            }
+        }
+        out.push_str("  }\n");
+    }
     out.push_str("  chain postrouting {\n");
     out.push_str("    type nat hook postrouting priority srcnat; policy accept;\n");
     let _ = writeln!(
@@ -960,6 +1094,8 @@ mod tests {
             }),
             v6: Err("no IPv6 default route".into()),
             sysctls: [(conf(false, "ens18", "forwarding"), "1".to_string())].into(),
+            upnp: false,
+            mappings: Vec::new(),
         }
     }
 
@@ -978,6 +1114,46 @@ mod tests {
         let mut other = spec(10);
         other.except.clear();
         assert_ne!(nft_hash(&nft_body(&[other], true)), hash);
+    }
+
+    #[test]
+    fn with_upnp_the_box_is_the_gateway_of_the_vlan() {
+        use crate::upnp::{PortMapping, Proto, Via};
+        let mut s = spec(10);
+        let plain = nft_body(std::slice::from_ref(&s), true);
+        s.upnp = true;
+        s.mappings = vec![PortMapping {
+            proto: Proto::Tcp,
+            external: 18080,
+            client: "10.30.0.13".parse().unwrap(),
+            port: 8080,
+            description: "game".into(),
+            expires: None,
+            via: Via::Upnp,
+        }];
+        let body = nft_body(std::slice::from_ref(&s), true);
+        let mac = "02:77:6c:00:00:0a";
+        for needle in [
+            // The gateway at the router address, NAT-PMP at the device's.
+            format!("meta protocol ip ip daddr 192.0.0.8 tcp dport 2869 ether daddr set {mac} accept"),
+            format!("meta protocol ip udp dport 5351 ether daddr set {mac} accept"),
+            // SSDP to and from its own gateway, not that of the network.
+            "oifname \"wlbp10\" ether daddr 01:00:5e:7f:ff:fa udp dport 1900 accept".to_string(),
+            "iifname \"wlbp10\" ether daddr 01:00:5e:7f:ff:fa udp sport 1900 accept".to_string(),
+            "iifname { \"ens19\" } vlan id 10 udp dport 1900 oifname != @trunks oifname != @ports drop".to_string(),
+            // The box answers it.
+            "iifname \"wlbo10\" tcp dport 2869 accept".to_string(),
+            "iifname \"wlbo10\" udp dport { 1900, 5351 } accept".to_string(),
+            "iifname \"wlbo10\" udp dport 5351 dnat ip to 192.0.0.8".to_string(),
+            // The mapping: to the device, by the way back to the router.
+            "iifname \"ens18\" tcp dport 18080 ct state new ct mark set 0x5744000a".to_string(),
+            "ct direction original ct mark 0x5744000a meta mark set 0x5742000a".to_string(),
+            "iifname \"ens18\" tcp dport 18080 dnat ip to 10.30.0.13:8080".to_string(),
+        ] {
+            assert!(body.contains(&needle), "{needle}\n{body}");
+        }
+        assert_ne!(nft_hash(&plain), nft_hash(&body));
+        assert!(!plain.contains("1900") && !plain.contains("prerouting_nat"));
     }
 
     #[test]

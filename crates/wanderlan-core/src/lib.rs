@@ -24,6 +24,7 @@ pub mod rename;
 pub mod sync;
 pub mod sys;
 pub mod topology;
+pub mod upnp;
 pub mod view;
 
 /// Name of the bridge created by wanderlan.

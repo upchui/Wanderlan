@@ -432,6 +432,33 @@ from an earlier version is ignored with a warning (`wanderlan breakout <site>
 server: in a segment with just tunnels to its own clients it is their
 server.
 
+#### UPnP and NAT-PMP of a breakout
+
+Without a breakout, UPnP is up to the gateway of the network: the devices
+find it through the tunnel (SSDP), it opens the ports on its WAN, and what
+comes in there reaches them through the tunnel, as their answers go back.
+With a breakout their answers to the internet leave locally, so ports
+opened at the gateway of the network do not work for them.
+
+`upnp = true` on a breakout (Breakout `7`, field "UPnP", or
+`wanderlan breakout <site> <vlan> on --upnp on`; off by default) makes the
+box the gateway of that VLAN for it:
+
+* it answers UPnP (Internet Gateway Device 1, at 192.0.0.8:2869) and
+  NAT-PMP (to the gateway address of the device; PCP falls back to it), and
+  hides the UPnP of the gateway of the network from the VLAN;
+* a port a device opens is forwarded from the uplink of the breakout to it;
+  only to the device that asks, ports from 1024 on and none of the box's own,
+  at most 16 per device and 64 per breakout; leases as asked (UPnP at most 7
+  days, 0: until the breakout or the daemon ends; NAT-PMP at most a day);
+* behind a router of its own (a private address on the uplink) it asks that
+  router for the same ports by UPnP; where it offers none, the ports are
+  open only up to it, and the status says so.
+
+Only IPv4 (IGD 1 and NAT-PMP have no IPv6 port mappings). Breakout (`7`)
+shows the number of open ports (`UPNP`) and, for the selected VLAN, each
+port and how it reaches the internet; so does `wanderlan breakout`.
+
 A breakout bypasses the firewall of the network, so it is part of the
 client's tunnel: **who changes the tunnel decides** ("Changes", see below;
 Breakout (`7`), or `wanderlan breakout`).
@@ -832,7 +859,7 @@ was not restarted in between.
 | `site.<id>.tunnel_vlans` | none | The most the tunnel to another site (its identity) carries (on top of the VLANs of both sites), e.g. `{ "Hq7pR2mT…=" = "30-40" }`; `"none"`: no VLAN at all. At one of the two sites. |
 | `site.<id>.control_port` | `network.control_port` | UDP and TCP port of this site's daemon. Only the site itself changes it (`wanderlan settings control-port`). |
 | `site.<id>.tunnel_port` | its own control port + 1; without one, `network.tunnel_port` | UDP port of this site's tunnels; a tunnel through NAT also sends from the one above. Only the site itself changes it. |
-| `site.<id>.breakout` | none | [Local breakout](#local-breakout) per VLAN of a client (not of a server; its ID in the network; untagged: 1): `{ <VLAN> = { uplink = "<interface>", except = [<networks>] } }`, both optional, e.g. `{ 10 = {}, 20 = { uplink = "ens20", except = ["203.0.113.0/24"] } }`. Older sites do not read a network with it: update all sites first. |
+| `site.<id>.breakout` | none | [Local breakout](#local-breakout) per VLAN of a client (not of a server; its ID in the network; untagged: 1): `{ <VLAN> = { uplink = "<interface>", except = [<networks>], upnp = true } }`, all optional, e.g. `{ 10 = {}, 20 = { uplink = "ens20", except = ["203.0.113.0/24"], upnp = true } }`; `upnp`: see [UPnP](#upnp-and-nat-pmp-of-a-breakout). Older sites do not read a network with it: update all sites first. |
 | `self` (local) | | Which site of `network.toml` this host is (its identity). |
 | `trunk` (local) | | The interface carrying the VLANs, or several (`["ens19", "ens22"]`, bridged like switch ports, the first is the main port). |
 | `tunnels."<identity>".trunk` (local) | `trunk` | A trunk of its own for the tunnel to that site: one interface or several. A port belongs to one segment. |
@@ -1117,7 +1144,7 @@ clicked.
 | `4` | MAC addresses: filter (`/`; `vlan:20` for one VLAN), sort (`s`, `o`). |
 | `5` | Log: live events in local time (`t`: UTC), filter by level (`l`), site (`p`) and text (`/`). |
 | `6` | Setup: new network or join; on a configured site invite (`i`), open invitations (`I`) and reset (`R`). |
-| `7` | Breakout: the [local breakouts](#local-breakout) of all sites, grouped by tunnel (server → client), per VLAN, with uplink and exceptions; for this site where IPv4 and IPv6 leave now (or why they go through the tunnel) and the traffic, above it the uplinks of this box. New (`n`), edit (`Enter`; `Enter` on the uplink lists the interfaces of this box to choose from), remove (`d`), search (`/`), one tunnel after the other (`f`). |
+| `7` | Breakout: the [local breakouts](#local-breakout) of all sites, grouped by tunnel (server → client), per VLAN, with uplink and exceptions; for this site where IPv4 and IPv6 leave now (or why they go through the tunnel) and the traffic, above it the uplinks of this box. New (`n`), edit (`Enter`; `Enter` on the uplink lists the interfaces of this box to choose from), remove (`d`), search (`/`), one tunnel after the other (`f`). With UPnP on, the column `UPNP` and the detail lines show the ports its devices opened. |
 | `8` | Settings of this host only (this site, trunk, commit timeout, path MTU check, MSS, its ports, RPS transport, RPS trunk, skip conntrack, and what the kernel lacks and which way wanderlan takes instead), each with an explanation, the trunk of every tunnel, and the role and rights of this site. `Enter` on a trunk lists the interfaces of the host to choose from (`Space`, `m`: main port). Saved, a setting (also a trunk) is applied at once, not kept in the draft; `c` keeps it. |
 
 Changes of the network are collected in a draft (the settings of this host
@@ -1161,7 +1188,7 @@ and keeps trying.
 | `wanderlan trunk <site> <interfaces\|default>` | Trunk ports of the tunnel to a site, or (this site's name) of the default trunk; several separated by commas |
 | `wanderlan own-vlans <site> <vlans\|none>` | Own VLANs of a site (trunk and its own clients only) |
 | `wanderlan tunnel-vlans <site> <site> <vlans\|all\|none>` | The most the tunnel between two sites carries |
-| `wanderlan breakout [<site> <vlans> on\|off [--uplink IF\|auto] [--except NETS\|none]]` | Local breakout of VLANs of a site; without arguments the breakouts of this site and its uplinks |
+| `wanderlan breakout [<site> <vlans> on\|off [--uplink IF\|auto] [--except NETS\|none] [--upnp on\|off]]` | Local breakout of VLANs of a site; without arguments the breakouts of this site, the ports its devices opened (UPnP) and its uplinks |
 | `wanderlan apply [--network F] [--local F] [--timeout 60s]` | Apply files (default: those in `/etc/wanderlan`) |
 | `wanderlan confirm` / `wanderlan rollback` | Confirm or revert the pending change |
 | `wanderlan validate <network.toml> [--local <local.toml>]` | Check files without applying them |

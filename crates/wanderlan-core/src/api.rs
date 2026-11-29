@@ -1097,6 +1097,22 @@ pub struct BreakoutStatus {
     pub tx_bps: u64,
     /// The counters of the router.
     pub traffic: Traffic,
+    /// UPnP and NAT-PMP of the VLAN, where it has them.
+    #[serde(default)]
+    pub upnp: Option<UpnpStatus>,
+}
+
+/// The gateway of a breakout with UPnP: what its devices opened, and how
+/// that reaches the internet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpnpStatus {
+    /// The ports the devices opened.
+    pub mappings: Vec<crate::upnp::PortMapping>,
+    /// The address outside, as the devices are told.
+    pub external: Option<String>,
+    /// How the ports reach the internet: directly (a public address), or
+    /// through the router in front (its UPnP), or why only up to it.
+    pub upstream: String,
 }
 
 /// One family of a breakout: the interface it leaves by, or why it goes

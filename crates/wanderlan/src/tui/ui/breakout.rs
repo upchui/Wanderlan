@@ -48,6 +48,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         "IPV4",
         "IPV6",
         "EXC",
+        "UPNP",
         "OUT/BACK",
     ])
     .style(theme::header());
@@ -111,6 +112,16 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                 .and_then(|b| b.uplink.clone())
                 .unwrap_or_else(|| "auto".into());
             let except = entry.map_or(0, |b| b.except.len());
+            // Off, on, or the ports its devices opened (this site).
+            let upnp = match entry.filter(|b| b.upnp) {
+                None => "-".to_string(),
+                Some(_) => live
+                    .iter()
+                    .filter(|b| Some(site) == me && b.vid == vid)
+                    .find_map(|b| b.upnp.as_ref())
+                    .filter(|u| !u.mappings.is_empty())
+                    .map_or_else(|| "on".to_string(), |u| u.mappings.len().to_string()),
+            };
             // One per segment (bridge) of this site with the VLAN.
             let states: Vec<&BreakoutStatus> = if Some(site) == me {
                 live.iter().filter(|b| b.vid == vid).collect()
@@ -152,6 +163,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     except.to_string()
                 }),
+                Cell::from(upnp),
                 Cell::from(traffic),
             ])
             .style(severity_style(
@@ -167,6 +179,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(12),
         Constraint::Length(12),
         Constraint::Length(3),
+        Constraint::Length(4),
         Constraint::Min(8),
     ];
     let title = match app.breakouts_tunnel() {
@@ -237,6 +250,8 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         if let Some(why) = states.iter().find_map(|b| b.blocked.clone()) {
             lines.push(Line::styled(format!(" {why}"), theme::bad()));
         }
+        // What does not work first, then its UPnP, then how it leaves.
+        let mut info = Vec::new();
         for b in states {
             // Several segments: each named by its bridge.
             let at = if several {
@@ -252,7 +267,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                             .as_ref()
                             .filter(|g| *g != "direct")
                             .map_or_else(String::new, |g| format!(" via {g}"));
-                        lines.push(Line::styled(
+                        info.push(Line::styled(
                             format!(
                                 "{at} {name}: public destinations leave out of {dev}{via}, masqueraded"
                             ),
@@ -266,13 +281,24 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     (None, None) => {}
                 }
             }
+            if let Some(upnp) = &b.upnp {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                lines.extend(
+                    format::upnp_lines(upnp, now)
+                        .into_iter()
+                        .map(|l| Line::styled(format!("{at} {l}"), theme::dim())),
+                );
+            }
             if !b.except.is_empty() {
-                lines.push(Line::styled(
+                info.push(Line::styled(
                     format!(" Through the tunnel also: {}", b.except.join(", ")),
                     theme::dim(),
                 ));
             }
         }
+        lines.extend(info);
     }
     if lines.is_empty() {
         lines.push(Line::styled(

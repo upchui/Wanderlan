@@ -484,6 +484,11 @@ impl Form {
         let except: Vec<String> = entry
             .map(|b| b.except.iter().map(ToString::to_string).collect())
             .unwrap_or_default();
+        let upnp = if entry.is_some_and(|b| b.upnp) {
+            "on"
+        } else {
+            "off"
+        };
         let title = match &existing {
             Some((s, v)) => format!("Breakout of VLAN {v} at {}", network.label(*s)),
             None => "New local breakout".to_string(),
@@ -516,6 +521,13 @@ impl Form {
                 "Except",
                 "public destinations that still go through the tunnel, e.g. 203.0.113.0/24, 2001:db8::/32",
                 except.join(", "),
+            ),
+            Field::choice(
+                "upnp",
+                "UPnP",
+                "on: its devices may open ports here (UPnP, NAT-PMP)",
+                vec!["off".into(), "on".into()],
+                upnp,
             ),
         ];
         Self::new(FormKind::Breakout(existing), title, fields, draft)
@@ -1266,9 +1278,15 @@ impl Form {
                     );
                     return None;
                 }
-                entry
-                    .breakout
-                    .insert(vid, wanderlan_core::config::Breakout { uplink, except });
+                let upnp = self.value("upnp") == "on";
+                entry.breakout.insert(
+                    vid,
+                    wanderlan_core::config::Breakout {
+                        uplink,
+                        except,
+                        upnp,
+                    },
+                );
             }
         }
         candidate.revalidate();

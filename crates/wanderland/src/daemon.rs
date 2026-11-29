@@ -285,6 +285,17 @@ pub enum Input {
         /// In one switch network with a peer.
         shared: bool,
     },
+    /// The gateway (UPnP, NAT-PMP) of a breakout: its mappings and state.
+    Upnp {
+        /// The router end of the breakout.
+        router: String,
+        /// Its number.
+        id: u16,
+        /// The ports its devices opened.
+        mappings: Vec<wanderlan_core::upnp::PortMapping>,
+        /// For the status.
+        status: api::UpnpStatus,
+    },
     /// The DHCP watch of a shared trunk found a client whose requests go
     /// unanswered, or that recovered.
     Dhcp {
@@ -568,6 +579,10 @@ struct Controller {
     keepalive: watch::Sender<keepalive::Keepalives>,
     /// What the switch check looks at.
     switch_check: watch::Sender<shared_switch::Targets>,
+    /// The breakouts the UPnP gateway answers.
+    upnp: watch::Sender<crate::upnp::Targets>,
+    /// The state of their gateways, by router end.
+    upnp_status: BTreeMap<String, api::UpnpStatus>,
     /// The interfaces the tunnel packets leave and come in by.
     underlay_nics: BTreeSet<String>,
     /// The interface the tunnel to each peer runs by.
@@ -768,6 +783,7 @@ impl Controller {
         let (ports_tx, ports_rx) = watch::channel(PortMap::default());
         let (keepalive_tx, keepalive_rx) = watch::channel(keepalive::Keepalives::default());
         let (switch_tx, switch_rx) = watch::channel(shared_switch::Targets::default());
+        let (upnp_tx, upnp_rx) = watch::channel(crate::upnp::Targets::default());
         let services = vec![
             (
                 "probes",
@@ -788,6 +804,7 @@ impl Controller {
                 "switch check",
                 shared_switch::spawn(switch_rx, inputs_tx.clone()),
             ),
+            ("UPnP", crate::upnp::spawn(upnp_rx, inputs_tx.clone())),
         ];
         let invites = Invites::load(paths.invites());
         let ctl = Controller {
@@ -861,6 +878,8 @@ impl Controller {
             push_refused: None,
             keepalive: keepalive_tx,
             switch_check: switch_tx,
+            upnp: upnp_tx,
+            upnp_status: BTreeMap::new(),
             underlay_nics: BTreeSet::new(),
             underlay_by_peer: BTreeMap::new(),
             tunnels_up: BTreeSet::new(),
@@ -2269,6 +2288,12 @@ impl Controller {
                 client,
                 event,
             } => self.dhcp_event((trunk, vid), local, client, event).await,
+            Input::Upnp {
+                router,
+                id,
+                mappings,
+                status,
+            } => self.upnp_event(router, id, mappings, status).await,
             Input::Loop(report) => {
                 if self.runtime.blocked.insert(report.port.clone()) {
                     let peer = self.config.as_ref().and_then(|c| {
@@ -5494,6 +5519,7 @@ impl Controller {
         }
         self.update_port_map().await;
         self.update_switch_check(&desired);
+        self.update_upnp(&cfg, &desired);
         // RPS as the settings say: the transport interfaces and the trunk
         // ports (see `tuning`).
         let mut rps: BTreeMap<String, config::RpsMode> = desired
@@ -5574,6 +5600,75 @@ impl Controller {
             }
             self.start_calibration(peer, true, None);
         }
+    }
+
+    /// The breakouts with UPnP whose router end is in place, for the gateway
+    /// service; what is gone of the others goes from the runtime too.
+    fn update_upnp(&mut self, cfg: &Config, desired: &desired::Desired) {
+        let mut reserved = self.host.ports_of_others(&self.network);
+        reserved.extend([cfg.control_port(), cfg.tunnel_port()]);
+        let site = self.own_id().map(|id| id.to_string()).unwrap_or_default();
+        let list: Vec<crate::upnp::Target> = desired
+            .breakout
+            .iter()
+            .filter(|b| self.bridges.contains(&b.bridge))
+            .filter_map(|b| {
+                let dev = b.upnp_uplink()?;
+                Some(crate::upnp::Target {
+                    id: b.id,
+                    router: b.router.clone(),
+                    mark: b.mark(),
+                    uplink: dev.to_string(),
+                    // A public one, where it has several.
+                    address: self.runtime.uplinks.by_name.get(dev).and_then(|u| {
+                        u.v4.iter()
+                            .copied()
+                            .find(|a| wanderlan_core::breakout::is_public(std::net::IpAddr::V4(*a)))
+                            .or_else(|| u.v4.first().copied())
+                    }),
+                    reserved: reserved.clone(),
+                    seed: format!("{site} {} {}", self.network, b.id),
+                })
+            })
+            .collect();
+        self.runtime
+            .upnp
+            .retain(|id, _| list.iter().any(|t| t.id == *id));
+        self.upnp_status
+            .retain(|router, _| list.iter().any(|t| t.router == *router));
+        self.upnp.send_if_modified(|t| {
+            let changed = t.list != list;
+            if changed {
+                t.list = list;
+            }
+            changed
+        });
+    }
+
+    /// The gateway of a breakout reported: its mappings into the rules (a
+    /// reconcile where they changed), its state into the status.
+    async fn upnp_event(
+        &mut self,
+        router: String,
+        id: u16,
+        mappings: Vec<wanderlan_core::upnp::PortMapping>,
+        status: api::UpnpStatus,
+    ) {
+        // A gateway that is going (its breakout went): nothing to keep.
+        if !self.upnp.borrow().list.iter().any(|t| t.router == router) {
+            return;
+        }
+        self.upnp_status.insert(router, status);
+        let before = self.runtime.upnp.get(&id).cloned().unwrap_or_default();
+        if before == mappings {
+            return;
+        }
+        if mappings.is_empty() {
+            self.runtime.upnp.remove(&id);
+        } else {
+            self.runtime.upnp.insert(id, mappings);
+        }
+        self.reconcile().await;
     }
 
     /// Tells the switch check which mapped VLANs of the trunks to look at,
@@ -6447,6 +6542,9 @@ impl Controller {
                     rx_bps,
                     tx_bps,
                     traffic: router.map(|l| l.traffic).unwrap_or_default(),
+                    upnp: b
+                        .upnp
+                        .then(|| self.upnp_status.get(&b.router).cloned().unwrap_or_default()),
                 }
             })
             .collect();

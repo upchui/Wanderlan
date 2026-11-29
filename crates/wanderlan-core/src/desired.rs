@@ -270,6 +270,9 @@ pub struct Runtime {
     /// translated VLAN gets a VLAN interface of the trunk (8021q) as a port
     /// of its own, with the VLAN of the network untagged.
     pub vlan_by_subif: bool,
+    /// The ports the devices of a breakout with UPnP opened, by its number
+    /// ([`crate::breakout::id`]).
+    pub upnp: BTreeMap<u16, Vec<crate::upnp::PortMapping>>,
 }
 
 impl Runtime {
@@ -684,6 +687,12 @@ fn breakouts(
                 v4,
                 v6,
                 sysctls,
+                upnp: b.upnp,
+                mappings: if b.upnp {
+                    runtime.upnp.get(&id).cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
             });
         }
     }

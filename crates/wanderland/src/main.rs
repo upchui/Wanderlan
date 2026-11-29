@@ -26,6 +26,7 @@ mod speedtest;
 mod stats;
 mod sync_net;
 mod tuning;
+mod upnp;
 
 use std::fs::File;
 use std::io::IsTerminal as _;

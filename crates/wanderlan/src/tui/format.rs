@@ -157,6 +157,46 @@ pub fn tunnel(network: &wanderlan_core::config::Network, site: SiteId) -> String
     }
 }
 
+/// The gateway (UPnP, NAT-PMP) of a breakout as lines: how many ports are
+/// open and how they reach the internet, then each port (`now`: seconds
+/// since the epoch, for what is left of a lease).
+pub fn upnp_lines(u: &wanderlan_core::api::UpnpStatus, now: u64) -> Vec<String> {
+    let mut out = vec![format!(
+        "UPnP: {} port{} open; {}",
+        u.mappings.len(),
+        if u.mappings.len() == 1 { "" } else { "s" },
+        u.upstream
+    )];
+    for m in &u.mappings {
+        let left = m.expires.map_or_else(
+            || "until it ends".to_string(),
+            |t| {
+                format!(
+                    "{} left",
+                    duration(Duration::from_secs(t.saturating_sub(now)))
+                )
+            },
+        );
+        let via = match m.via {
+            wanderlan_core::upnp::Via::Upnp => "UPnP",
+            wanderlan_core::upnp::Via::NatPmp => "NAT-PMP",
+        };
+        let name = if m.description.is_empty() {
+            String::new()
+        } else {
+            format!(" \"{}\"", m.description)
+        };
+        out.push(format!(
+            "  {} {} → {}:{}{name} ({via}, {left})",
+            m.proto.upper(),
+            m.external,
+            m.client,
+            m.port
+        ));
+    }
+    out
+}
+
 /// A VLAN ID as written: `native` for the untagged traffic, else the
 /// number.
 pub fn vlan_id(vid: u16) -> String {

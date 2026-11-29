@@ -157,6 +157,10 @@ pub const SECTIONS: &[Section] = &[
             ),
             ("d, Del", "the VLAN goes through the tunnel again"),
             ("Enter on Uplink", "choose from the interfaces of this box"),
+            (
+                "UPnP (in the form)",
+                "on: the box is the UPnP/NAT-PMP gateway",
+            ),
             ("f", "one tunnel after the other, then all again"),
             ("/", "search (tunnel, VLAN, uplink, exceptions)"),
         ],

@@ -7,6 +7,23 @@ All notable changes to wanderlan are documented in this file.
 Simpler: the sites behave like one switch, and a new site joins with a
 single command. Update all sites; 0.1 and 1.0 do not sync with each other.
 
+### UPnP and NAT-PMP of a local breakout
+
+- A breakout can have UPnP of its own (`upnp = true`; Breakout `7`, field
+  "UPnP"; `wanderlan breakout … --upnp on`), off by default. The box then
+  answers the devices of that VLAN as their gateway (UPnP IGD 1 at
+  192.0.0.8:2869, NAT-PMP; PCP falls back to it) and hides the UPnP of the
+  gateway of the network from them. The ports they open are forwarded from
+  the uplink of the breakout to them: only for the device that asks, from
+  port 1024, none of the box's own, at most 16 per device and 64 per
+  breakout. Behind a router of its own the box asks that router for the
+  ports by UPnP. Before, ports opened at the gateway of the network did not
+  work for a VLAN that breaks out (its answers left locally). IPv4 only.
+  Sites of an earlier version do not read a network with `upnp`: update
+  all sites before turning it on.
+- `wanderlan breakout` and Breakout (`7`, column `UPNP`) show the open
+  ports and how they reach the internet.
+
 ### VLAN mappings on kernels that translate neither in tc nor in nftables
 
 - A kernel without the tc action vlan (or flower, gact, clsact) that is

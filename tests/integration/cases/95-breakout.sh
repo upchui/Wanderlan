@@ -88,6 +88,48 @@ x site3 "wl-daemon restart"
 wait_for 60 "site3 with bridge meta again" \
   x site3 "nft list table bridge wanderlan-breakout | grep -q 'meta ibrname'"
 
+begin "Local breakout: UPnP and NAT-PMP of its own"
+
+# The devices of VLAN 44 open ports of site3's uplink; "the internet"
+# (203.0.113.1 at the router) connects there. The UPnP and NAT-PMP clients
+# take only a public address outside: the uplink gets one (outside every
+# reserved range, routed only between the test containers).
+updev=$(x site3 "ip -4 route show default | awk '{print \$5; exit}'")
+x site3 "ip addr add 5.11.0.10/32 dev $updev"
+x router "ip route replace 5.11.0.10/32 via 10.100.11.10"
+check "UPnP on for VLAN 44 of site3" x site3 "wanderlan breakout site3 44 on --upnp on --confirm"
+wait_for 30 "site3 is the gateway of VLAN 44" \
+  x site3 "nft list chain inet wanderlan-breakout input | grep -q 'tcp dport 2869 accept'"
+wait_for 30 "c-site3 finds the UPnP gateway of site3 (192.0.0.8)" \
+  x c-site3 "upnpc -m trunk0.44 -l 2>&1 | grep -q 'http://192.0.0.8:2869/rootDesc.xml'"
+check "c-site3 opens TCP 18080 to its port 8080" \
+  x c-site3 "upnpc -m trunk0.44 -e test -a 10.44.0.3 8080 18080 TCP 2>&1 | grep -qi 'is redirected'"
+wait_for 30 "site3 forwards 18080 of its uplink to c-site3" \
+  x site3 "nft list chain inet wanderlan-breakout prerouting_nat | grep -q 'tcp dport 18080 dnat ip to 10.44.0.3:8080'"
+x c-site3 "rm -f /tmp/upnp.txt; (timeout 20 nc -l 8080 > /tmp/upnp.txt) >/dev/null 2>&1 &"
+sleep 1
+x router "echo through | timeout 5 nc -N -s 203.0.113.1 5.11.0.10 18080" >/dev/null 2>&1 || true
+sleep 1
+check "a connection from the internet to site3:18080 reaches c-site3" \
+  x c-site3 "grep -q through /tmp/upnp.txt"
+check "a port for another device is refused" \
+  x c-site3 "! upnpc -m trunk0.44 -a 10.44.0.99 8080 18081 TCP 2>&1 | grep -qi 'is redirected'"
+check "wanderlan breakout lists the port, open to the internet" \
+  x site3 "wanderlan breakout | grep -q 'TCP 18080 → 10.44.0.3:8080' && wanderlan breakout | grep -q '5.11.0.10 of $updev is public'"
+check "c-site3 closes it again" x c-site3 "upnpc -m trunk0.44 -d 18080 TCP >/dev/null 2>&1"
+wait_for 30 "the forwarding of 18080 is gone" \
+  x site3 "! nft list table inet wanderlan-breakout | grep -q 'dport 18080'"
+# NAT-PMP goes to the gateway address of the device.
+check "NAT-PMP: c-site3 opens UDP 8081" \
+  x c-site3 "natpmpc -g 10.44.0.1 -a 8081 8081 udp 3600 2>&1 | grep -qi 'Mapped public port 8081'"
+wait_for 30 "site3 forwards UDP 8081 to c-site3" \
+  x site3 "nft list chain inet wanderlan-breakout prerouting_nat | grep -q 'udp dport 8081 dnat ip to 10.44.0.3:8081'"
+check "UPnP off again" x site3 "wanderlan breakout site3 44 on --upnp off --confirm"
+wait_for 30 "site3 is no gateway of VLAN 44 any more" \
+  x site3 "! nft list table inet wanderlan-breakout | grep -Eq '2869|8081'"
+x site3 "ip addr del 5.11.0.10/32 dev $updev" || true
+x router "ip route del 5.11.0.10/32" || true
+
 begin "Local breakout: exceptions and a second uplink"
 
 check "an exception goes through the tunnel" \

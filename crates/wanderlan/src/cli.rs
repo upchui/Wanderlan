@@ -296,6 +296,10 @@ pub enum Command {
         /// 203.0.113.0/24,2001:db8::/32; "none": no exceptions.
         #[arg(long)]
         except: Option<String>,
+        /// Whether the devices of the VLANs may open ports on the uplink
+        /// (UPnP and NAT-PMP, answered by the box; IPv4): "on" or "off".
+        #[arg(long, value_parser = ["on", "off"])]
+        upnp: Option<String>,
         /// Confirm the change right away.
         #[arg(long)]
         confirm: bool,
@@ -834,11 +838,14 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             state,
             uplink,
             except,
+            upnp,
             confirm,
         }) => {
-            if site.is_none() && uplink.is_none() && except.is_none() && !confirm {
+            if site.is_none() && uplink.is_none() && except.is_none() && upnp.is_none() && !confirm
+            {
                 return show_breakout(&socket).await;
             }
+            let upnp = upnp.map(|u| u == "on");
             // Half a command does not fall back to showing them.
             let (Some(site), Some(vlans), Some(state)) = (site, vlans, state) else {
                 bail!(
@@ -875,6 +882,9 @@ pub async fn run(args: Args) -> Result<ExitCode> {
                     }
                     if let Some(except) = &except {
                         b.except.clone_from(except);
+                    }
+                    if let Some(upnp) = upnp {
+                        b.upnp = upnp;
                     }
                 }
                 if entry.breakout == before {
@@ -2512,6 +2522,14 @@ fn print_breakouts(st: &Status) {
         }
         if let Some(why) = &b.blocked {
             println!("    WARNING: {why}");
+        }
+        if let Some(upnp) = &b.upnp {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            for line in crate::tui::format::upnp_lines(upnp, now) {
+                println!("    {line}");
+            }
         }
     }
 }
