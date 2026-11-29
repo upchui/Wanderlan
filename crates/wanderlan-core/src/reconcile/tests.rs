@@ -5,7 +5,7 @@ use super::*;
 use crate::config::{Config, Loaded, load};
 use crate::desired::{BRIDGE_OPTIONS, Runtime, derive};
 use crate::sys::fake::FakeNet;
-use crate::sys::tc::{IfTc, TcRule};
+use crate::sys::tc::{IfTc, TcOps as _, TcRule};
 use crate::sys::{BridgeOptions, LinkKind, LinkState, NetOps, VlanFlags};
 
 const NETWORK: &str = include_str!("../config/testdata/network-v1.toml");
@@ -730,6 +730,40 @@ async fn a_failed_mss_table_does_not_hold_back_the_vlan_translation() {
     // says so at once, nothing is taken out for a round.
     net.forget_found();
     assert!(run(&net, &d).await.is_empty());
+}
+
+#[tokio::test]
+async fn without_any_translation_the_mapped_vlan_gets_a_vlan_interface() {
+    // A kernel without the tc action vlan whose nftables cannot rewrite
+    // either: the first try fails and says so; derived again, VLAN 130 of
+    // the trunk comes as VLAN 30 untagged through a VLAN interface.
+    let net = fresh();
+    net.without_vlan_translation();
+    let err = reconcile(&net, &desired("haus3"), |_| {})
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("8021q"), "{err}");
+    assert!(net.vlan_by_subif() && !net.vlan_in_nft());
+    let runtime = Runtime {
+        vlan_by_subif: true,
+        ..Runtime::default()
+    };
+    let d = derive(&config_from(NETWORK, "haus3"), &runtime);
+    run(&net, &d).await;
+    let name = crate::desired::subif_name("ens19", 130);
+    let subif = net.link(&name).expect("the VLAN interface");
+    assert!(crate::reconcile::is_owned(&subif));
+    assert_eq!(subif.master, net.link("br0").map(|b| b.index));
+    assert_eq!(net.vlans(&name).get(&30), Some(&VlanFlags::NATIVE));
+    let trunk = net.vlans("ens19");
+    assert!(!trunk.contains_key(&30) && !trunk.contains_key(&130));
+    assert_eq!(net.tc("ens19"), IfTc::default(), "nothing in tc");
+    assert!(net.nft_vlan().is_empty(), "nothing in nftables");
+    assert!(run(&net, &d).await.is_empty(), "once");
+    // Without the mapping it goes.
+    let plain = derive(&config_from(NETWORK, "heim"), &runtime);
+    run(&net, &plain).await;
+    assert!(net.link(&name).is_none());
 }
 
 #[tokio::test]

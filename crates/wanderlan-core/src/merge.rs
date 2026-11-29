@@ -201,12 +201,19 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         // earlier network that has one of its ports, else its own.
         let mut bridge_map: BTreeMap<String, String> = BTreeMap::new();
         let mut dropped: BTreeSet<String> = BTreeSet::new();
-        for trunk in &part.trunks {
+        // Mapped: translation rules, or VLAN interfaces of the port.
+        let mapped = |all: &[TrunkSpec], trunk: &TrunkSpec| {
+            !trunk.tc.is_empty()
+                || all
+                    .iter()
+                    .any(|t| t.vlan_of.as_ref().is_some_and(|(p, _)| *p == trunk.name))
+        };
+        for trunk in part.trunks.iter().filter(|t| !t.is_subinterface()) {
             let Some(theirs) = out.trunks.iter().find(|t| t.name == trunk.name) else {
                 continue;
             };
             let owner = trunk_of.get(&trunk.name).copied().unwrap_or("?");
-            if !trunk.tc.is_empty() || !theirs.tc.is_empty() {
+            if mapped(&part.trunks, trunk) || mapped(&out.trunks, theirs) {
                 lost.push(Lost::Trunk {
                     port: trunk.name.clone(),
                     owner: owner.to_string(),
@@ -230,7 +237,11 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
                 }
             }
         }
-        part.trunks.retain(|t| !dropped.contains(&t.name));
+        // With a lost port go its VLAN interfaces.
+        part.trunks.retain(|t| {
+            !dropped.contains(&t.name)
+                && !t.vlan_of.as_ref().is_some_and(|(p, _)| dropped.contains(p))
+        });
         // Nor do its breakouts take frames from them (without the bridge
         // meta of nftables their rules name the ports).
         for b in &mut part.breakout {

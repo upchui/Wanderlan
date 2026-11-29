@@ -29,6 +29,16 @@ pub const COOKIE_PREFIX: &str = "wl:";
 /// Set to `1`, the daemon acts as if the kernel had no tc action `vlan`
 /// (the integration tests: their kernels have it).
 pub const NO_TC_VLAN_ENV: &str = "WANDERLAND_NO_TC_VLAN";
+/// Set to `1`, the daemon acts as if nftables could not rewrite VLAN IDs
+/// either (the integration tests of the 8021q subinterfaces).
+pub const NO_NFT_VLAN_ENV: &str = "WANDERLAND_NO_NFT_VLAN";
+
+/// True if nftables of this kernel can rewrite VLAN IDs (and the test
+/// switch [`NO_NFT_VLAN_ENV`] does not say otherwise).
+pub fn nft_can_translate() -> bool {
+    std::env::var_os(NO_NFT_VLAN_ENV).is_none_or(|v| v != "1")
+        && nft_rewrites_vlan(&kernel_release())
+}
 /// True if Linux `release` (e.g. `6.18.50+rpt-rpi-v8`) rewrites VLAN IDs in
 /// nftables ("nft_payload: skbuff vlan metadata mangle support"): from
 /// 6.10, and from 6.6.33 and 6.1.93, which got it with its dependencies. An
@@ -63,7 +73,8 @@ pub fn kernel_release() -> String {
 const TC_MODULES: &str = "sch_ingress, cls_flower, act_vlan, act_gact; e.g. act_vlan is not built into Raspberry Pi kernels";
 
 /// Why a translation rule cannot be added: the kernel cannot translate VLANs
-/// in tc; with `nft` the rules go into nftables instead.
+/// in tc; with `nft` the rules go into nftables instead, else the mapped
+/// VLANs get VLAN interfaces of the trunk (8021q).
 pub fn no_vlan_action(nft: bool) -> String {
     if nft {
         format!(
@@ -71,7 +82,7 @@ pub fn no_vlan_action(nft: bool) -> String {
         )
     } else {
         format!(
-            "the kernel cannot translate VLANs in tc ({TC_MODULES}), and Linux {} cannot in nftables either (6.1.93, 6.6.33, 6.10 or later): VLAN mappings cannot work on this box",
+            "the kernel cannot translate VLANs in tc ({TC_MODULES}), and Linux {} cannot in nftables either (6.1.93, 6.6.33, 6.10 or later): the mapped VLANs get VLAN interfaces of the trunk instead (8021q)",
             kernel_release()
         )
     }
@@ -238,6 +249,13 @@ pub trait TcOps: Send + Sync {
     /// without teardown): the kernel could not do it in tc then. From now
     /// on [`TcOps::vlan_in_nft`], where nftables can.
     fn found_vlan_in_nft(&self) {}
+
+    /// True if the mapped VLANs get VLAN interfaces of the trunk (8021q):
+    /// the kernel turned out to translate VLANs neither in tc nor in
+    /// nftables.
+    fn vlan_by_subif(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

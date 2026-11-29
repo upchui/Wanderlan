@@ -38,6 +38,8 @@ pub struct FakeState {
     pub no_tc_vlan: bool,
     /// A translation rule failed for that.
     tc_vlan_missed: bool,
+    /// nftables cannot rewrite VLAN IDs either (an older kernel).
+    no_nft_vlan: bool,
     /// nftables without bridge meta: tables that use it fail.
     pub no_bridge_meta: bool,
     /// A table of the breakout failed for that.
@@ -180,6 +182,14 @@ impl FakeNet {
     /// translates VLANs in nftables).
     pub fn without_tc_vlan(&self) {
         self.lock().no_tc_vlan = true;
+    }
+
+    /// Behaves like a kernel without the tc action `vlan` whose nftables
+    /// cannot rewrite VLAN IDs either (8021q subinterfaces).
+    pub fn without_vlan_translation(&self) {
+        let mut s = self.lock();
+        s.no_tc_vlan = true;
+        s.no_nft_vlan = true;
     }
 
     /// Behaves like nftables without bridge meta (`meta ibrname`).
@@ -436,6 +446,34 @@ impl NetOps for FakeNet {
         Ok(())
     }
 
+    async fn create_vlan(&self, name: &str, parent: u32, vid: u16) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("create_vlan {name} #{parent} {vid}"));
+        if s.name_taken(name) {
+            return Err(err("create VLAN interface", "File exists"));
+        }
+        if !s.links.contains_key(&parent) {
+            return Err(err("create VLAN interface", "No such device"));
+        }
+        let index = s.alloc();
+        s.links.insert(
+            index,
+            LinkState {
+                index,
+                name: name.to_string(),
+                kind: LinkKind::Other("vlan".into()),
+                alias: None,
+                master: None,
+                admin_up: false,
+                oper_up: false,
+                mtu: 1500,
+                isolated: None,
+                traffic: crate::api::Traffic::default(),
+            },
+        );
+        Ok(())
+    }
+
     async fn create_veth(&self, name: &str, peer: &str, _mac: [u8; 6]) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("create_veth {name} {peer}"));
@@ -655,7 +693,8 @@ impl TcOps for FakeNet {
             .push(format!("add_tc_rule #{index} {}", rule.cookie()));
         if s.no_tc_vlan && matches!(rule.action, super::tc::TcAction::Translate(_)) {
             s.tc_vlan_missed = true;
-            return Err(err("add tc rule", &super::tc::no_vlan_action(true)));
+            let nft = !s.no_nft_vlan;
+            return Err(err("add tc rule", &super::tc::no_vlan_action(nft)));
         }
         let entry = s.tc.entry(index).or_default();
         if !entry.clsact {
@@ -691,7 +730,13 @@ impl TcOps for FakeNet {
     }
 
     fn vlan_in_nft(&self) -> bool {
-        self.lock().tc_vlan_missed
+        let s = self.lock();
+        s.tc_vlan_missed && !s.no_nft_vlan
+    }
+
+    fn vlan_by_subif(&self) -> bool {
+        let s = self.lock();
+        s.tc_vlan_missed && s.no_nft_vlan
     }
 
     fn found_vlan_in_nft(&self) {

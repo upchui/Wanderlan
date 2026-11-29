@@ -7,6 +7,18 @@ All notable changes to wanderlan are documented in this file.
 Simpler: the sites behave like one switch, and a new site joins with a
 single command. Update all sites; 0.1 and 1.0 do not sync with each other.
 
+### VLAN mappings on kernels that translate neither in tc nor in nftables
+
+- A kernel without the tc action vlan (or flower, gact, clsact) that is
+  also too old for the translation in nftables (before 6.1.93, 6.6.33,
+  6.10: vendor kernels of small boards) gets the mappings with VLAN
+  interfaces of the trunk (8021q): VLAN L of the trunk is a port of the
+  bridge of its own (`wlm<hash>.<L>`) with the source VLAN untagged; the
+  trunk carries neither. Before, the mappings could not work there. It is
+  found as the other ways (the first rule the kernel refuses), said once
+  and kept in the status; nothing is rolled back.
+- The service loads `8021q` at its start too.
+
 ### What the kernel has: `wanderlan kernel`
 
 - `wanderlan kernel` checks a box, also before it is set up (no daemon

@@ -329,7 +329,11 @@ impl TcOps for Netlink {
     }
 
     fn vlan_in_nft(&self) -> bool {
-        self.no_tc_vlan() && super::tc::nft_rewrites_vlan(&super::tc::kernel_release())
+        self.no_tc_vlan() && super::tc::nft_can_translate()
+    }
+
+    fn vlan_by_subif(&self) -> bool {
+        self.no_tc_vlan() && !super::tc::nft_can_translate()
     }
 }
 

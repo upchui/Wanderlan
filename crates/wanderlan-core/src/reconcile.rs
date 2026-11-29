@@ -189,6 +189,13 @@ pub enum Change {
     SetLearn { table: LearnTable },
     /// Delete the table `ip wanderlan`.
     DeleteLearn,
+    /// Create the VLAN interface of a mapped VLAN on a trunk port (without
+    /// translation in tc or nftables).
+    CreateVlanPort {
+        name: String,
+        parent: String,
+        vid: u16,
+    },
     /// Create the veth pair of a breakout.
     CreateVeth {
         router: String,
@@ -419,6 +426,10 @@ impl fmt::Display for Change {
                 f,
                 "Creating the breakout interfaces {router} (to the uplink) and {port} (bridge port)"
             ),
+            Self::CreateVlanPort { name, parent, vid } => write!(
+                f,
+                "Creating {name} for mapped VLAN {vid} of {parent} (8021q: the kernel translates VLANs neither in tc nor in nftables)"
+            ),
             Self::SetBreakout { specs } if specs.is_empty() => {
                 write!(f, "Removing the local breakout")
             }
@@ -640,6 +651,25 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
             });
         }
     }
+    // The VLAN interfaces of the mappings (without translation in tc or
+    // nftables): those no trunk spec wants go.
+    let wanted_subifs: BTreeSet<&str> = desired
+        .trunks
+        .iter()
+        .filter(|t| t.is_subinterface())
+        .map(|t| t.name.as_str())
+        .collect();
+    for link in actual.links.values() {
+        if is_owned(link)
+            && crate::desired::is_subif_name(&link.name)
+            && !wanted_subifs.contains(link.name.as_str())
+        {
+            deletes.push(Change::DeleteLink {
+                name: link.name.clone(),
+                reason: "its VLAN mapping is gone, or translated otherwise".into(),
+            });
+        }
+    }
     let deleted: BTreeSet<String> = deletes
         .iter()
         .filter_map(|c| match c {
@@ -668,9 +698,23 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
             if spec.required {
                 return Err(PlanError::TrunkMissing(spec.name.clone()));
             }
+            // The VLAN interface of a mapping: created on its trunk port
+            // (where that is there), a port of the bridge the next round.
+            if let Some((parent, vid)) = &spec.vlan_of
+                && actual.links.contains_key(parent)
+            {
+                creates.push(Change::CreateVlanPort {
+                    name: spec.name.clone(),
+                    parent: parent.clone(),
+                    vid: *vid,
+                });
+            }
             // A further port that is not there (unplugged): the rest runs.
             continue;
         };
+        if spec.is_subinterface() && !is_owned(trunk) {
+            return Err(PlanError::Foreign(trunk.name.clone()));
+        }
         if let Some(master) = trunk.master
             && !owned_bridges.contains(&master)
         {
@@ -1285,6 +1329,9 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         Change::CreateVeth { router, port, mac } => net.create_veth(router, port, *mac).await?,
         Change::SetBreakout { specs } => net.set_breakout(specs).await?,
         Change::DeleteBreakout => net.delete_breakout().await?,
+        Change::CreateVlanPort { name, parent, vid } => {
+            net.create_vlan(name, index_of(parent)?, *vid).await?;
+        }
     }
     Ok(())
 }
@@ -1308,6 +1355,7 @@ fn changes_links(change: &Change) -> bool {
         Change::CreateBridge { .. }
             | Change::CreateTunnel { .. }
             | Change::CreateVeth { .. }
+            | Change::CreateVlanPort { .. }
             | Change::DeleteLink { .. }
     )
 }
@@ -1436,6 +1484,9 @@ pub async fn reconcile<N: System>(
                     Change::CreateVeth { router, port, .. } => {
                         mark_owned(net, router, OWNER_ALIAS).await?;
                         mark_owned(net, port, OWNER_ALIAS).await?;
+                    }
+                    Change::CreateVlanPort { name, .. } => {
+                        mark_owned(net, name, OWNER_ALIAS).await?;
                     }
                     _ => {}
                 }

@@ -86,6 +86,9 @@ impl NetOps for LinuxSystem {
             .set_tunnel_remote(index, name, own_port, remote)
             .await
     }
+    async fn create_vlan(&self, name: &str, parent: u32, vid: u16) -> SysResult<()> {
+        self.net.create_vlan(name, parent, vid).await
+    }
     async fn create_veth(&self, name: &str, peer: &str, mac: [u8; 6]) -> SysResult<()> {
         self.net.create_veth(name, peer, mac).await
     }
@@ -135,6 +138,9 @@ impl TcOps for LinuxSystem {
     }
     fn found_vlan_in_nft(&self) {
         self.net.note_no_tc_vlan();
+    }
+    fn vlan_by_subif(&self) -> bool {
+        self.net.vlan_by_subif()
     }
 }
 

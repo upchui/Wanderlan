@@ -18,7 +18,7 @@ use rtnetlink::packet_route::neighbour::{
 };
 use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::{
-    Handle, LinkBridge, LinkBridgePort, LinkBridgeVlan, LinkUnspec, LinkVeth, LinkVxlan,
+    Handle, LinkBridge, LinkBridgePort, LinkBridgeVlan, LinkUnspec, LinkVeth, LinkVlan, LinkVxlan,
 };
 
 use super::{
@@ -625,6 +625,23 @@ impl NetOps for Netlink {
             .map_err(fail)?;
         }
         Ok(())
+    }
+
+    async fn create_vlan(&self, name: &str, parent: u32, vid: u16) -> SysResult<()> {
+        // Down at first: the reconciliation sets it up once it is in place.
+        self.handle
+            .link()
+            .add(LinkVlan::new(name, parent, vid).build())
+            .execute()
+            .await
+            .map_err(|e| {
+                SysError::new(
+                    format!(
+                        "create VLAN interface {name} (VLAN {vid} of interface #{parent}; module 8021q)"
+                    ),
+                    e,
+                )
+            })
     }
 
     async fn create_veth(&self, name: &str, peer: &str, mac: [u8; 6]) -> SysResult<()> {

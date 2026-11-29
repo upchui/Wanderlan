@@ -73,6 +73,40 @@ pub struct TrunkSpec {
     pub required: bool,
     /// Why the port is down (blocked by the loop guard), if it is.
     pub down_reason: Option<String>,
+    /// A VLAN interface of the trunk port (parent, VLAN on the trunk) that
+    /// wanderlan creates: the VLAN mapping on a kernel that cannot translate
+    /// in tc or nftables ([`Runtime::vlan_by_subif`]).
+    pub vlan_of: Option<(String, u16)>,
+}
+
+impl TrunkSpec {
+    /// True for a VLAN interface wanderlan creates for a mapping, not a
+    /// trunk port of the configuration.
+    pub fn is_subinterface(&self) -> bool {
+        self.vlan_of.is_some()
+    }
+}
+
+/// Start of the names of the VLAN interfaces of the mappings.
+pub const SUBIF_PREFIX: &str = "wlm";
+
+/// The VLAN interface for mapped VLAN `vid` of trunk port `parent`:
+/// `wlm<4 hex digits of the parent's name>.<vid>`, at most 12 characters.
+pub fn subif_name(parent: &str, vid: u16) -> String {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(parent.as_bytes());
+    format!("{SUBIF_PREFIX}{:02x}{:02x}.{vid}", hash[0], hash[1])
+}
+
+/// True if `name` is one of [`subif_name`].
+pub fn is_subif_name(name: &str) -> bool {
+    name.strip_prefix(SUBIF_PREFIX)
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(hash, vid)| {
+            hash.len() == 4
+                && hash.chars().all(|c| c.is_ascii_hexdigit())
+                && vid.parse::<u16>().is_ok()
+        })
 }
 
 /// One tunnel port (VXLAN).
@@ -232,6 +266,10 @@ pub struct Runtime {
     /// in one switch network with a peer, see [`dropped_mappings`]) and
     /// DHCP requests from there went unanswered.
     pub dhcp_broadcast: BTreeSet<(String, u16)>,
+    /// The kernel can translate VLANs neither in tc nor in nftables: each
+    /// translated VLAN gets a VLAN interface of the trunk (8021q) as a port
+    /// of its own, with the VLAN of the network untagged.
+    pub vlan_by_subif: bool,
 }
 
 impl Runtime {
@@ -322,7 +360,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             (v, flags)
         })
         .collect();
-    let (trunk_vlans, tc) = trunk_mapping(cfg, &shared);
+    let (trunk_vlans, tc, subifs) = trunk_mapping(cfg, &shared, runtime.vlan_by_subif);
     let default_trunk = if tag == topology::DEFAULT_TAG {
         cfg.trunk()
     } else {
@@ -457,7 +495,26 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 down_reason: blocked
                     .contains(port)
                     .then(|| "blocked by the loop guard".to_string()),
+                vlan_of: None,
             });
+            // Without translation in tc or nftables: a VLAN interface of
+            // the port per translated VLAN, a port of the segment with the
+            // VLAN of the network untagged (the kernel hands it what comes
+            // tagged with the mapped VLAN, before the bridge sees it).
+            for (local, target) in &subifs {
+                let name = subif_name(port, *local);
+                trunks.push(TrunkSpec {
+                    down_reason: blocked
+                        .contains(&name)
+                        .then(|| "blocked by the loop guard".to_string()),
+                    name,
+                    bridge: bridge.clone(),
+                    vlans: [(*target, VlanFlags::NATIVE)].into_iter().collect(),
+                    tc: Vec::new(),
+                    required: false,
+                    vlan_of: Some((port.clone(), *local)),
+                });
+            }
         }
     }
 
@@ -488,7 +545,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     } else {
         BTreeSet::new()
     };
-    let breakout = breakouts(cfg, runtime, &trunks, &tunnels, &trunk_vlans);
+    let breakout = breakouts(cfg, runtime, &trunks, &tunnels);
     let fixed = tunnels
         .iter()
         .filter(|t| t.params.source_port.is_some())
@@ -549,7 +606,6 @@ fn breakouts(
     runtime: &Runtime,
     trunks: &[TrunkSpec],
     tunnels: &[TunnelSpec],
-    trunk_vlans: &PortVlans,
 ) -> Vec<BreakoutSpec> {
     let Some(site) = cfg.self_site() else {
         return Vec::new();
@@ -578,7 +634,12 @@ fn breakouts(
             continue;
         }
         for (vid, b) in &site.breakout {
-            if !trunk_vlans.contains_key(vid) {
+            // On a port of the segment: the trunk, or (a mapped VLAN without
+            // translation in tc or nftables) a VLAN interface of it.
+            if !trunks
+                .iter()
+                .any(|t| t.bridge == *bridge && t.vlans.contains_key(vid))
+            {
                 continue;
             }
             let Some(id) = crate::breakout::id(segment, *vid) else {
@@ -899,7 +960,15 @@ fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSe
 /// * Frames arriving tagged with a translation target S are dropped, unless S
 ///   is itself a translated local VLAN; otherwise local VLAN S and the
 ///   translated VLAN would merge into one.
-fn trunk_mapping(cfg: &Config, shared: &PortVlans) -> (PortVlans, Vec<TcRule>) {
+/// * With `subif` (no translation in tc or nftables) the translations
+///   (local, target) come back as the VLAN interfaces to create instead: the
+///   trunk carries neither L nor S then (a tagged S falls to the VLAN filter
+///   of the bridge), and no tc rules.
+fn trunk_mapping(
+    cfg: &Config,
+    shared: &PortVlans,
+    subif: bool,
+) -> (PortVlans, Vec<TcRule>, Vec<(u16, u16)>) {
     let me = cfg.self_id();
     let mut native = None;
     let mut translations: Vec<(u16, u16)> = Vec::new();
@@ -917,8 +986,15 @@ fn trunk_mapping(cfg: &Config, shared: &PortVlans) -> (PortVlans, Vec<TcRule>) {
         .filter(|(vid, _)| !locals.contains(vid) || targets.contains(vid))
         .map(|(vid, flags)| (*vid, *flags))
         .collect();
+    if subif {
+        vlans.retain(|vid, _| !locals.contains(vid) && !targets.contains(vid));
+    }
     if let Some(vid) = native {
         vlans.insert(vid, VlanFlags::NATIVE);
+    }
+    if subif {
+        translations.sort_unstable();
+        return (vlans, Vec::new(), translations);
     }
 
     let mut rules = Vec::new();
@@ -950,7 +1026,7 @@ fn trunk_mapping(cfg: &Config, shared: &PortVlans) -> (PortVlans, Vec<TcRule>) {
         });
     }
     rules.sort();
-    (vlans, rules)
+    (vlans, rules, Vec::new())
 }
 
 /// A VLAN mapping of a trunk: VLAN `shared` of the network is VLAN `local`
@@ -1316,6 +1392,34 @@ mod tests {
         assert!(!d.trunk().vlans.contains_key(&130));
         assert_eq!(d.tunnels.len(), 3);
         assert!(d.tunnels.iter().all(|t| t.isolated));
+    }
+
+    #[test]
+    fn without_translation_the_mapped_vlans_get_vlan_interfaces() {
+        let runtime = Runtime {
+            vlan_by_subif: true,
+            ..Runtime::default()
+        };
+        let d = derive(&config("haus3"), &runtime);
+        let trunk = d.trunk();
+        // The trunk: no tc, neither 130 nor 30 (a tagged 30 falls to the
+        // VLAN filter); the native mapping stays its PVID.
+        assert!(trunk.tc.is_empty());
+        assert!(!trunk.vlans.contains_key(&130) && !trunk.vlans.contains_key(&30));
+        assert_eq!(trunk.vlans.get(&20), Some(&VlanFlags::NATIVE));
+        // 130 of the trunk is VLAN 30 untagged on a port of its own.
+        let subifs: Vec<&TrunkSpec> = d.trunks.iter().filter(|t| t.is_subinterface()).collect();
+        assert_eq!(subifs.len(), 1);
+        let s = subifs[0];
+        assert_eq!(s.name, subif_name("ens19", 130));
+        assert!(is_subif_name(&s.name) && s.name.len() <= 15, "{}", s.name);
+        assert_eq!(s.vlan_of, Some(("ens19".to_string(), 130)));
+        assert_eq!(s.bridge, trunk.bridge);
+        assert_eq!(
+            s.vlans.iter().collect::<Vec<_>>(),
+            [(&30, &VlanFlags::NATIVE)]
+        );
+        assert!(!is_subif_name("ens19.130") && !is_subif_name("wlmzz.1"));
     }
 
     #[test]

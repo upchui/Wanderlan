@@ -237,6 +237,15 @@ pub trait NetOps: Send + Sync {
         remote: Option<SocketAddrV4>,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
+    /// Creates the VLAN interface `name` for VLAN `vid` of the interface
+    /// `parent` (8021q; down at first).
+    fn create_vlan(
+        &self,
+        name: &str,
+        parent: u32,
+        vid: u16,
+    ) -> impl Future<Output = SysResult<()>> + Send;
+
     /// Creates a veth pair: `name` with the MAC address `mac`, and its peer.
     fn create_veth(
         &self,

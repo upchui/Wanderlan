@@ -68,7 +68,29 @@ said=$(daemon_log_since site5 "$mark" | grep -c 'VLAN mappings are translated in
 check "site5 says so once ($said)" test "$said" = 1
 expect_ping c-site5 10.30.0.1 "nftables: mapped VLAN 130 at site5 reaches VLAN 30 at site1"
 expect_ping c-site4 10.30.0.13 "nftables: VLAN 30 at site4 reaches mapped VLAN 130 at site5"
+
+# A kernel that translates VLANs neither in tc nor in nftables (older than
+# 6.1.93): VLAN 130 of the trunk gets a VLAN interface, a port of the bridge
+# with VLAN 30 untagged.
+mark=$(daemon_log_lines site5)
+x site5 "WANDERLAND_NO_TC_VLAN=1 WANDERLAND_NO_NFT_VLAN=1 wl-daemon restart"
+subif_of() { x site5 "ip -o link show type vlan | grep -oE 'wlm[0-9a-f]{4}\.130' | head -n 1"; }
+wait_for 30 "site5 without any translation: VLAN 130 of trunk0 has a VLAN interface" \
+  x site5 "ip -o -d link show type vlan | grep -E 'wlm[0-9a-f]{4}\.130@trunk0' | grep -q 'id 130'"
+sub=$(subif_of)
+check "site5: $sub is a port of br0 with VLAN 30 untagged" \
+  x site5 "[ \"\$(ip -o link show $sub | grep -o 'master [^ ]*')\" = 'master br0' ] && bridge vlan show dev $sub | grep -q '30 PVID Egress Untagged'"
+wait_eq 30 "site5: trunk0 carries neither VLAN 30 nor 130" "10-19,20:pu,21-29,31-50" \
+  vlan_summary site5 trunk0
+check "site5: no tc rules, no VLAN rules in nftables" \
+  x site5 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && ! nft list table bridge wanderlan 2>/dev/null | grep -q 'wl vlan'"
+said=$(daemon_log_since site5 "$mark" | grep -c 'VLAN interfaces of the trunk instead' || true)
+check "site5 says so once ($said)" test "$said" = 1
+expect_ping c-site5 10.30.0.1 "8021q: mapped VLAN 130 at site5 reaches VLAN 30 at site1"
+expect_ping c-site4 10.30.0.13 "8021q: VLAN 30 at site4 reaches mapped VLAN 130 at site5"
 x site5 "wl-daemon restart"
+check "site5 with the tc action: no VLAN interface of a mapping is left" \
+  x site5 "! ip -o link show type vlan | grep -q 'wlm'"
 wait_for 30 "site5 with the tc action: the translation is in tc again" \
   x site5 "tc filter show dev trunk0 ingress | grep -A8 'vlan_id 130' | grep -q 'modify id 30'"
 expect_ping c-site5 10.30.0.1 "tc again: mapped VLAN 130 at site5 reaches VLAN 30 at site1"

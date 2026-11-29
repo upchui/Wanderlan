@@ -1146,6 +1146,8 @@ pub async fn cleanup(args: &Args) -> Result<()> {
 
 /// Whether the daemon said that the VLAN translation runs in nftables.
 static VLAN_IN_NFT_SAID: AtomicBool = AtomicBool::new(false);
+/// Whether it said that the VLAN mappings use VLAN interfaces of the trunk.
+static VLAN_BY_SUBIF_SAID: AtomicBool = AtomicBool::new(false);
 /// Whether it said that the breakout goes without the bridge meta.
 static NO_BRIDGE_META_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -4496,7 +4498,7 @@ impl Controller {
             input.trunks = desired
                 .trunks
                 .iter()
-                .filter(|t| self.bridges.contains(&t.bridge))
+                .filter(|t| self.bridges.contains(&t.bridge) && !t.is_subinterface())
                 .map(|t| t.name.clone())
                 .collect();
             input.tunnels = desired.tunnels.iter().map(|t| t.name.clone()).collect();
@@ -5391,17 +5393,33 @@ impl Controller {
             self.publish();
         }
         self.refresh_breakout(&cfg).await;
-        let desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
+        self.runtime.vlan_by_subif = self.sys.vlan_by_subif();
+        let mut desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
         for (peer, reason) in &desired.unbuilt {
             let peer = cfg.network.label(*peer);
             self.error_once(format!("No tunnel to site \"{peer}\": {reason}"));
         }
-        let applied = self
+        let applied = match self
             .host
             .reconcile(&self.network, Some(desired.clone()), |c| {
                 events.info(c.to_string());
             })
-            .await?;
+            .await
+        {
+            // The kernel turned out to translate VLANs neither in tc nor in
+            // nftables: derived again with VLAN interfaces of the trunk, and
+            // put in place at once (nothing is rolled back).
+            Err(_) if !self.runtime.vlan_by_subif && self.sys.vlan_by_subif() => {
+                self.runtime.vlan_by_subif = true;
+                desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
+                self.host
+                    .reconcile(&self.network, Some(desired.clone()), |c| {
+                        events.info(c.to_string());
+                    })
+                    .await?
+            }
+            result => result?,
+        };
         // The box waits for another network: nothing was applied.
         self.waiting = applied.waiting;
         if applied.waiting {
@@ -5412,6 +5430,11 @@ impl Controller {
         if self.sys.vlan_in_nft() && !VLAN_IN_NFT_SAID.swap(true, Ordering::Relaxed) {
             self.events.info(
                 "The kernel has no tc action vlan (act_vlan; e.g. not built into Raspberry Pi kernels): VLAN mappings are translated in nftables (table bridge wanderlan) instead",
+            );
+        }
+        if self.sys.vlan_by_subif() && !VLAN_BY_SUBIF_SAID.swap(true, Ordering::Relaxed) {
+            self.events.info(
+                "The kernel translates VLANs neither in tc nor in nftables (Linux 6.1.93, 6.6.33, 6.10 or later): the mapped VLANs get VLAN interfaces of the trunk instead (8021q, wlm…)",
             );
         }
         if !self.sys.bridge_meta() && !NO_BRIDGE_META_SAID.swap(true, Ordering::Relaxed) {
@@ -5476,7 +5499,7 @@ impl Controller {
         let mut rps: BTreeMap<String, config::RpsMode> = desired
             .trunks
             .iter()
-            .filter(|t| self.bridges.contains(&t.bridge))
+            .filter(|t| self.bridges.contains(&t.bridge) && !t.is_subinterface())
             .map(|t| (t.name.clone(), cfg.local.rps_trunk))
             .collect();
         rps.extend(
@@ -6366,6 +6389,7 @@ impl Controller {
         let trunks: Vec<PortTraffic> = desired
             .trunks
             .iter()
+            .filter(|t| !t.is_subinterface())
             .filter_map(|t| links.iter().find(|l| l.name == t.name))
             .map(|l| {
                 let (rx_bps, tx_bps) = rates.get(&l.name).copied().unwrap_or_default();
@@ -6489,7 +6513,7 @@ impl Controller {
             missing_ports: desired
                 .trunks
                 .iter()
-                .filter(|t| !links.iter().any(|l| l.name == t.name))
+                .filter(|t| !t.is_subinterface() && !links.iter().any(|l| l.name == t.name))
                 .map(|t| t.name.clone())
                 .collect(),
             site_id: self.own_id().map(|id| id.to_string()),
@@ -6512,6 +6536,12 @@ impl Controller {
         if self.sys.vlan_in_nft() {
             out.push(
                 "VLAN mappings: in nftables (the kernel cannot translate VLANs in tc)".to_string(),
+            );
+        }
+        if self.sys.vlan_by_subif() {
+            out.push(
+                "VLAN mappings: with VLAN interfaces of the trunk (8021q; the kernel translates VLANs neither in tc nor in nftables)"
+                    .to_string(),
             );
         }
         if !self.sys.bridge_meta() {

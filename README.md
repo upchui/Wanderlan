@@ -103,8 +103,8 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   * **Clients** only need to reach their server, outgoing: TCP and UDP to
     its control port, UDP to its tunnel port. A client may sit behind NAT,
     several behind the same one (see [Clients behind NAT](#clients-behind-nat)).
-* The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_flower`,
-  `act_vlan`, `act_gact` and `nf_tables` (standard kernels have them; the
+* The kernel modules `bridge`, `vxlan`, `veth`, `8021q`, `sch_ingress`,
+  `cls_flower`, `act_vlan`, `act_gact` and `nf_tables` (standard kernels have them; the
   service loads them when it starts); for a local breakout also the NAT
   modules of nftables, which the kernel loads by itself. Without `act_vlan`
   (Raspberry Pi kernels do not build it), flower or gact, nftables
@@ -371,8 +371,12 @@ The translation runs in tc (flower, actions `vlan` and `gact`, the clsact
 qdisc). A kernel without one of them (Raspberry Pi kernels lack `act_vlan`)
 gets the same rules in the nftables table `bridge wanderlan` instead, in the
 base chains `pre` and `post`: Linux 6.1.93, 6.6.33, 6.10 and later rewrite
-the VLAN ID there (an older kernel would garble the frames). The log says
-so once, and `wanderlan status` and Settings (`8`) keep saying it.
+the VLAN ID there (an older kernel would garble the frames). On an older
+kernel each translated VLAN gets a VLAN interface of the trunk instead
+(8021q, `wlm<hash>.<mapped VLAN>`): a port of the bridge of its own with
+the source VLAN untagged, while the trunk carries neither the mapped nor
+the source VLAN. The log says which way once, and `wanderlan status` and
+Settings (`8`) keep saying it.
 
 A site with mappings checks every 30 s whether its trunk and the trunk of a
 peer are in one switch network: a marker frame in the source VLAN through
