@@ -29,6 +29,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   `D` every port of a device, `e` the switches. `wanderlan upnp` lists them,
   `wanderlan upnp close <vlan> tcp|udp <port>` or `… <device>` closes them
   (a new request: the daemon must be of this version).
+- The form of a breakout says what UPnP and NAT-PMP do, on and off; NAT-PMP
+  is greyed out while UPnP is off. A form field that may not be changed
+  says why (before: "not used here").
 
 ### Fixes, sixth review
 

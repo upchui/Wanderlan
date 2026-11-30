@@ -41,13 +41,18 @@ pub fn form(frame: &mut Frame, form: &Form, area: Rect) {
         spans.extend(value);
         lines.push(Line::from(spans));
         // Hints, errors and warnings wrap below the value.
+        // A disabled field says why (its hint).
         let (below, style) = match (field.visible_error(form.submitted), &field.warning) {
-            _ if !field.enabled => ("not used here".to_string(), theme::dim()),
+            _ if !field.enabled && field.hint.is_empty() => {
+                ("not used here".to_string(), theme::dim())
+            }
+            _ if !field.enabled => (field.hint.clone(), theme::dim()),
             (Some(e), _) => (e.to_string(), theme::bad()),
             (None, Some(w)) => (w.clone(), theme::warn()),
             (None, None) => (field.hint.clone(), theme::dim()),
         };
-        for part in format::wrap(&below, usize::from(value_width.saturating_sub(1)).max(10)) {
+        let width = usize::from(value_width.saturating_sub(1)).max(10);
+        for part in below.split('\n').flat_map(|l| format::wrap(l, width)) {
             lines.push(Line::styled(format!("{pad}{part}"), style));
         }
         if focused {

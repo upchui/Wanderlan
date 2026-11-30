@@ -892,6 +892,19 @@ fn breakout_form() {
     key(&mut app, KeyCode::Char('7'));
     key(&mut app, KeyCode::Char('n'));
     insta::assert_snapshot!(render(&app));
+    // NAT-PMP only with UPnP on.
+    let natpmp = |app: &App| match &app.modal {
+        Some(Modal::Form(form)) => form.field("natpmp").is_some_and(|f| f.enabled),
+        other => panic!("the form: {other:?}"),
+    };
+    assert!(!natpmp(&app));
+    for _ in 0..4 {
+        key(&mut app, KeyCode::Tab);
+    }
+    key(&mut app, KeyCode::Right);
+    assert!(natpmp(&app));
+    key(&mut app, KeyCode::Tab);
+    insta::assert_snapshot!(render(&app));
 }
 
 /// Enter on the uplink of a breakout lists the interfaces of this box (not

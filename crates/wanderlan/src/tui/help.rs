@@ -159,11 +159,11 @@ pub const SECTIONS: &[Section] = &[
             ("Enter on Uplink", "choose from the interfaces of this box"),
             (
                 "UPnP (in the form)",
-                "on: the box is the UPnP/NAT-PMP gateway",
+                "on: devices open ports to the internet themselves",
             ),
             (
                 "NAT-PMP (form)",
-                "off: UPnP only (NAT-PMP trusts the sender address)",
+                "off: UPnP alone (NAT-PMP trusts the sender address)",
             ),
             ("p", "the ports opened here (d closes one, D a device's)"),
             ("f", "one tunnel after the other, then all again"),
@@ -173,7 +173,11 @@ pub const SECTIONS: &[Section] = &[
                that client (masqueraded) instead of the tunnel to its server; its devices \
                keep their gateway and DHCP. Private destinations and the exceptions still \
                go through the tunnel. Only clients break out: a server is where the \
-               gateways are. Who changes the client's tunnel decides.",
+               gateways are. Who changes the client's tunnel decides. With UPnP on, the \
+               devices of the VLAN (game consoles, NAS, torrent clients) open ports on the \
+               uplink themselves and are reached there from the internet, for at most 7 \
+               days; p lists and closes them. NAT-PMP is a second way to ask, by UDP: one \
+               device can give another one's address.",
     },
     Section {
         title: "8 Settings",

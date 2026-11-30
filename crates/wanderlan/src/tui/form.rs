@@ -530,14 +530,14 @@ impl Form {
             Field::choice(
                 "upnp",
                 "UPnP",
-                "on: its devices may open ports here (UPnP, NAT-PMP)",
+                UPNP_HINT,
                 vec!["off".into(), "on".into()],
                 upnp,
             ),
             Field::choice(
                 "natpmp",
                 "NAT-PMP",
-                "with UPnP: NAT-PMP too; it trusts the sender address",
+                NATPMP_HINT,
                 vec!["on".into(), "off".into()],
                 natpmp,
             ),
@@ -812,7 +812,22 @@ impl Form {
         }
     }
 
-    fn update_enabled(&mut self) {}
+    /// Fields that depend on another one: NAT-PMP of a breakout only with
+    /// UPnP on.
+    fn update_enabled(&mut self) {
+        if matches!(self.kind, FormKind::Breakout(_)) {
+            let upnp = self.value("upnp") == "on";
+            if let Some(field) = self.field_mut("natpmp") {
+                field.enabled = upnp;
+                field.hint = if upnp {
+                    NATPMP_HINT
+                } else {
+                    "only with UPnP on"
+                }
+                .into();
+            }
+        }
+    }
 
     /// Shows an error that belongs to no single field (the daemon refused
     /// what the form sent).
@@ -1650,6 +1665,17 @@ fn own_vlans_field(site: Option<&Site>) -> Field {
 
 /// The "Server" choice of a server.
 const NO_SERVER: &str = "none (a server)";
+
+/// What UPnP of a breakout does (a line break starts a new line).
+const UPNP_HINT: &str = "on: devices of this VLAN (game consoles, NAS, torrent clients) \
+    open ports on the uplink themselves, and the internet reaches them there (a router in \
+    front is asked too). A port closes when its device lets go of it, is away for 10 \
+    minutes, or after 7 days at most.\noff: nothing from outside gets in (going out works)";
+
+/// What NAT-PMP of a breakout does.
+const NATPMP_HINT: &str = "on: devices may also ask by NAT-PMP (Apple devices, many torrent \
+    clients); it is UDP and trusts the sender address: one device can open a port to \
+    another.\noff: UPnP alone (TCP, cannot be forged)";
 
 /// The site of a choice: its label (`c1`, `c1#Ab3dK9xQ`), maybe with its
 /// kind (`marcel (client)`), or the tunnel to it (`heim → marcel`).

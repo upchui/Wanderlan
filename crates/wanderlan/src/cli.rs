@@ -297,11 +297,13 @@ pub enum Command {
         #[arg(long)]
         except: Option<String>,
         /// Whether the devices of the VLANs may open ports on the uplink
-        /// (UPnP and NAT-PMP, answered by the box; IPv4): "on" or "off".
+        /// themselves, so the internet reaches them there (UPnP and
+        /// NAT-PMP, answered by the box; IPv4): "on" or "off".
         #[arg(long, value_parser = ["on", "off"])]
         upnp: Option<String>,
         /// With UPnP: NAT-PMP too ("on", the default) or UPnP alone ("off";
-        /// NAT-PMP takes the sender address on trust, UDP).
+        /// NAT-PMP takes the sender address on trust, UDP: one device can
+        /// open a port to another).
         #[arg(long, value_parser = ["on", "off"])]
         natpmp: Option<String>,
         /// Confirm the change right away.
