@@ -127,9 +127,9 @@ sudo apt update && sudo apt install wanderlan
 (On minimal installations first `sudo apt install curl gpg`.)
 
 Every commit on `main` that passes all tests is published with a version of
-its own: 1.0.0, 1.0.1, 1.0.2 and so on; the package is named exactly like
+its own: 1.1.0, 1.1.1, 1.1.2 and so on; the package is named exactly like
 the version, and `wanderlan --version` also names the commit
-(`wanderlan 1.0.2 (c463aa1)`), so
+(`wanderlan 1.1.2 (c463aa1)`), so
 `sudo apt upgrade` always brings the newest one. The last 20 versions and
 every tagged release stay in the repository: `apt-cache madison wanderlan`
 lists them, `sudo apt install wanderlan=<version>` goes back. Update all
@@ -1436,8 +1436,8 @@ tests, systemd test) is published by `publish.yml`:
 
 * as the version of the commit (`scripts/version.sh`): the version in
   `Cargo.toml` with its last number raised by the commits since that line
-  last changed, so the commit that sets 1.0.0 is 1.0.0 and the next one
-  1.0.1; the package version is the same, `--version`, the job names, the
+  last changed, so the commit that sets 1.1.0 is 1.1.0 and the next one
+  1.1.1; the package version is the same, `--version`, the job names, the
   summaries and the release title add the commit;
 * into the signed repository on the branch `gh-pages` (one commit without
   history), suite `stable`; the newest 20 versions per architecture stay,

@@ -2,10 +2,13 @@
 
 All notable changes to wanderlan are documented in this file.
 
-## [1.0.0] - 2026-11-25
+## [1.1.0] - 2026-11-30
 
-Simpler: the sites behave like one switch, and a new site joins with a
-single command. Update all sites; 0.1 and 1.0 do not sync with each other.
+VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry
+Pi and vendor kernels of small boards) and `wanderlan kernel` to check a box;
+UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
+the PolyForm Noncommercial License from now on. Every commit from here on is
+1.1.x.
 
 ### UPnP and NAT-PMP of a local breakout
 
@@ -869,6 +872,11 @@ identities, and joins need the new join protocol (2) on both sides.
   takes that only from a new bridge: after the update the bridge is built
   anew once, a short interruption. A kernel without the counters keeps its
   bridge and shows no traffic per VLAN.
+
+## [1.0.0] - 2026-11-25
+
+Simpler: the sites behave like one switch, and a new site joins with a
+single command. Update all sites; 0.1 and 1.0 do not sync with each other.
 
 ### Version numbers
 
