@@ -102,10 +102,17 @@ wait_for 30 "site3 is the gateway of VLAN 44" \
   x site3 "nft list chain inet wanderlan-breakout input | grep -q 'tcp dport 2869 accept'"
 wait_for 30 "c-site3 finds the UPnP gateway of site3 (192.0.0.8)" \
   x c-site3 "upnpc -m trunk0.44 -l 2>&1 | grep -q 'http://192.0.0.8:2869/rootDesc.xml'"
+# The router of VLAN 44 learned anew (the tables were written for UPnP).
+x c-site3 "ip -6 neigh flush dev trunk0.44" >/dev/null 2>&1 || true
+expect_ping c-site3 2001:db8:ffff::1 "with UPnP: IPv6 to the internet through site3's uplink"
+check "site3 knows the router of VLAN 44" \
+  x site3 "nft list set bridge wanderlan-breakout gw6_44 | grep -q 'elements = {'"
 check "c-site3 opens TCP 18080 to its port 8080" \
   x c-site3 "upnpc -m trunk0.44 -e test -a 10.44.0.3 8080 18080 TCP 2>&1 | grep -qi 'is redirected'"
-wait_for 30 "site3 forwards 18080 of its uplink to c-site3" \
-  x site3 "nft list chain inet wanderlan-breakout prerouting_nat | grep -q 'tcp dport 18080 dnat ip to 10.44.0.3:8080'"
+wait_for 30 "site3 forwards 18080 of its uplink (to itself only) to c-site3" \
+  x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'fib daddr type local tcp dport 18080 dnat ip to 10.44.0.3:8080'"
+check "a mapping leaves the tables of the breakout alone (the router of VLAN 44 is still known)" \
+  x site3 "nft list set bridge wanderlan-breakout gw6_44 | grep -q 'elements = {'"
 x c-site3 "rm -f /tmp/upnp.txt; (timeout 20 nc -l 8080 > /tmp/upnp.txt) >/dev/null 2>&1 &"
 sleep 1
 x router "echo through | timeout 5 nc -N -s 203.0.113.1 5.11.0.10 18080" >/dev/null 2>&1 || true
@@ -114,19 +121,29 @@ check "a connection from the internet to site3:18080 reaches c-site3" \
   x c-site3 "grep -q through /tmp/upnp.txt"
 check "a port for another device is refused" \
   x c-site3 "! upnpc -m trunk0.44 -a 10.44.0.99 8080 18081 TCP 2>&1 | grep -qi 'is redirected'"
+x site3 "(timeout 30 nc -l 2222 >/dev/null 2>&1 &)"
+sleep 1
+check "a port the box listens on is refused" \
+  x c-site3 "! upnpc -m trunk0.44 -a 10.44.0.3 2222 2222 TCP 2>&1 | grep -qi 'is redirected'"
 check "wanderlan breakout lists the port, open to the internet" \
   x site3 "wanderlan breakout | grep -q 'TCP 18080 → 10.44.0.3:8080' && wanderlan breakout | grep -q '5.11.0.10 of $updev is public'"
 check "c-site3 closes it again" x c-site3 "upnpc -m trunk0.44 -d 18080 TCP >/dev/null 2>&1"
 wait_for 30 "the forwarding of 18080 is gone" \
-  x site3 "! nft list table inet wanderlan-breakout | grep -q 'dport 18080'"
+  x site3 "! nft list table inet wanderlan-upnp 2>/dev/null | grep -q 'dport 18080'"
 # NAT-PMP goes to the gateway address of the device.
 check "NAT-PMP: c-site3 opens UDP 8081" \
   x c-site3 "natpmpc -g 10.44.0.1 -a 8081 8081 udp 3600 2>&1 | grep -qi 'Mapped public port 8081'"
 wait_for 30 "site3 forwards UDP 8081 to c-site3" \
-  x site3 "nft list chain inet wanderlan-breakout prerouting_nat | grep -q 'udp dport 8081 dnat ip to 10.44.0.3:8081'"
-check "UPnP off again" x site3 "wanderlan breakout site3 44 on --upnp off --confirm"
+  x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'udp dport 8081 dnat ip to 10.44.0.3:8081'"
+# NAT-PMP off (UPnP stays): its rules and its ports go.
+check "NAT-PMP off for VLAN 44 of site3" x site3 "wanderlan breakout site3 44 on --natpmp off --confirm"
+wait_for 30 "site3 answers no NAT-PMP, and its UDP 8081 is closed" \
+  x site3 "! nft list table inet wanderlan-breakout | grep -q 5351 && ! nft list table inet wanderlan-upnp 2>/dev/null | grep -q 'dport 8081'"
+check "UPnP still answers, and the status says NAT-PMP is off" \
+  x site3 "nft list chain inet wanderlan-breakout input | grep -q 'tcp dport 2869 accept' && wanderlan breakout | grep -q 'UPnP (NAT-PMP off)'"
+check "UPnP off again" x site3 "wanderlan breakout site3 44 on --upnp off --natpmp on --confirm"
 wait_for 30 "site3 is no gateway of VLAN 44 any more" \
-  x site3 "! nft list table inet wanderlan-breakout | grep -Eq '2869|8081'"
+  x site3 "! nft list table inet wanderlan-breakout | grep -Eq '2869|5351' && ! nft list table inet wanderlan-upnp 2>/dev/null"
 x site3 "ip addr del 5.11.0.10/32 dev $updev" || true
 x router "ip route del 5.11.0.10/32" || true
 

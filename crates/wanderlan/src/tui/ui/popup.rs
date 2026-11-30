@@ -198,21 +198,18 @@ pub fn messages(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
 }
 
 /// A measurement: "measuring" while it runs, then its result.
-pub fn measurement(
-    frame: &mut Frame,
-    title: &str,
-    seconds: u32,
-    lines: Option<&[String]>,
-    scroll: u16,
-    area: Rect,
-) {
+pub fn measurement(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {
     frame.render_widget(Clear, area);
-    let text: Vec<Line> = match lines {
+    let Some(m) = &app.measurement else {
+        return;
+    };
+    let text: Vec<Line> = match &m.lines {
         None => vec![
             Line::raw(""),
             Line::styled(
                 format!(
-                    " Measuring … (about {seconds} s; Esc closes the window, the measurement goes on)"
+                    " Measuring … (about {} s; Esc closes the window, the measurement goes on and its window opens again with the result)",
+                    m.seconds
                 ),
                 theme::dim(),
             ),
@@ -231,13 +228,21 @@ pub fn measurement(
             })
             .collect(),
     };
+    // Wrapped lines decide how far it scrolls.
+    let width = usize::from(area.width.saturating_sub(2).max(1));
+    let total: usize = text.iter().map(|l| l.width().div_ceil(width).max(1)).sum();
+    let visible = usize::from(area.height.saturating_sub(2));
+    let max = u16::try_from(total.saturating_sub(visible)).unwrap_or(u16::MAX);
+    app.scrolls.measure_max.set(max);
+    let scroll = scroll.min(max);
     frame.render_widget(
         Paragraph::new(text)
-            .block(titled(format!(" {title} (Esc closes) ")))
+            .block(titled(format!(" {} (Esc closes) ", m.title)))
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
         area,
     );
+    super::list::scrollbar(frame, area, 1, 1, total, usize::from(scroll), visible);
 }
 
 pub fn help(frame: &mut Frame, app: &App, scroll: u16, area: Rect) {

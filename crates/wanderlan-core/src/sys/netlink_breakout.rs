@@ -520,13 +520,21 @@ impl Netlink {
 
 /// `nft -j list tables`: the hash of the breakout tables.
 async fn nft_hash() -> SysResult<Option<String>> {
-    let tables = nftables::helper::get_current_ruleset_raw_async(
+    Ok(parse_tables(&list_tables().await?))
+}
+
+/// The hash of the table of the port mappings, if it is there.
+async fn upnp_hash() -> SysResult<Option<String>> {
+    Ok(super::breakout::parse_upnp_table(&list_tables().await?))
+}
+
+async fn list_tables() -> SysResult<String> {
+    nftables::helper::get_current_ruleset_raw_async(
         nftables::helper::DEFAULT_NFT,
         ["list", "tables"],
     )
     .await
-    .map_err(|e| SysError::new("list nftables tables", e))?;
-    Ok(parse_tables(&tables))
+    .map_err(|e| SysError::new("list nftables tables", e))
 }
 
 impl BreakoutOps for LinuxSystem {
@@ -552,6 +560,7 @@ impl BreakoutOps for LinuxSystem {
         }
         Ok(BreakoutState {
             nft: nft_hash().await?,
+            upnp: upnp_hash().await?,
             rules: rules.into_iter().map(|(r, _)| r).collect(),
             routes: routes.into_iter().map(|(r, _)| r).collect(),
             addresses: self.net.router_addresses(&names).await?,
@@ -610,7 +619,15 @@ impl BreakoutOps for LinuxSystem {
         for rule in &want.rules {
             self.net.add_rule(rule).await?;
         }
-        // The tables last.
+        // The tables last; the port mappings in a table of their own, so
+        // that they change without the tables of the breakout.
+        if upnp_hash().await? != want.upnp {
+            apply_script(
+                &format!("apply nftables table inet {}", super::breakout::UPNP_TABLE),
+                &super::breakout::upnp_script(specs),
+            )
+            .await?;
+        }
         if specs.is_empty() {
             apply_script("delete nftables tables of the breakout", &delete_script()).await
         } else if nft_hash().await? != want.nft {
@@ -648,6 +665,15 @@ impl BreakoutOps for LinuxSystem {
         if !matches!(nft_hash().await, Ok(None))
             && let Err(e) =
                 apply_script("delete nftables tables of the breakout", &delete_script()).await
+        {
+            errors.push(e.to_string());
+        }
+        if !matches!(upnp_hash().await, Ok(None))
+            && let Err(e) = apply_script(
+                "delete the nftables table of the port mappings",
+                &super::breakout::delete_upnp_script(),
+            )
+            .await
         {
             errors.push(e.to_string());
         }

@@ -245,10 +245,11 @@ pub trait TcOps: Send + Sync {
         false
     }
 
-    /// The table of an earlier run holds the VLAN translation (a restart
-    /// without teardown): the kernel could not do it in tc then. From now
-    /// on [`TcOps::vlan_in_nft`], where nftables can.
-    fn found_vlan_in_nft(&self) {}
+    /// An earlier run left the VLAN translation in nftables or VLAN
+    /// interfaces of mappings (a restart without teardown): the kernel
+    /// could not do it in tc then. From now on [`TcOps::vlan_in_nft`],
+    /// where nftables can, else [`TcOps::vlan_by_subif`].
+    fn found_no_tc_vlan(&self) {}
 
     /// True if the mapped VLANs get VLAN interfaces of the trunk (8021q):
     /// the kernel turned out to translate VLANs neither in tc nor in

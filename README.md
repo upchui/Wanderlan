@@ -448,12 +448,21 @@ box the gateway of that VLAN for it:
   NAT-PMP (to the gateway address of the device; PCP falls back to it), and
   hides the UPnP of the gateway of the network from the VLAN;
 * a port a device opens is forwarded from the uplink of the breakout to it;
-  only to the device that asks, ports from 1024 on and none of the box's own,
-  at most 16 per device and 64 per breakout; leases as asked (UPnP at most 7
+  only to the device that asks, ports from 1024 on and none the box uses
+  (those of its networks, and what listens on it), at most 16 per device
+  and 64 per breakout; leases as asked (UPnP at most 7
   days, 0: until the breakout or the daemon ends; NAT-PMP at most a day);
 * behind a router of its own (a private address on the uplink) it asks that
   router for the same ports by UPnP; where it offers none, the ports are
   open only up to it, and the status says so.
+
+NAT-PMP takes the sender address of a request on trust (UDP, as RFC 6886
+and every NAT-PMP gateway do): a device of the VLAN can open a port to
+another one by giving its address. UPnP needs a TCP connection, which a
+forged address cannot make. Where the devices of the VLAN do not trust each
+other, switch NAT-PMP off and keep UPnP: `natpmp = false` (field "NAT-PMP",
+or `wanderlan breakout <site> <vlan> on --natpmp off`); on by default. Older
+sites do not read a network with `natpmp = false`: update all sites first.
 
 Only IPv4 (IGD 1 and NAT-PMP have no IPv6 port mappings). Breakout (`7`)
 shows the number of open ports (`UPNP`) and, for the selected VLAN, each
@@ -859,7 +868,7 @@ was not restarted in between.
 | `site.<id>.tunnel_vlans` | none | The most the tunnel to another site (its identity) carries (on top of the VLANs of both sites), e.g. `{ "Hq7pR2mT…=" = "30-40" }`; `"none"`: no VLAN at all. At one of the two sites. |
 | `site.<id>.control_port` | `network.control_port` | UDP and TCP port of this site's daemon. Only the site itself changes it (`wanderlan settings control-port`). |
 | `site.<id>.tunnel_port` | its own control port + 1; without one, `network.tunnel_port` | UDP port of this site's tunnels; a tunnel through NAT also sends from the one above. Only the site itself changes it. |
-| `site.<id>.breakout` | none | [Local breakout](#local-breakout) per VLAN of a client (not of a server; its ID in the network; untagged: 1): `{ <VLAN> = { uplink = "<interface>", except = [<networks>], upnp = true } }`, all optional, e.g. `{ 10 = {}, 20 = { uplink = "ens20", except = ["203.0.113.0/24"], upnp = true } }`; `upnp`: see [UPnP](#upnp-and-nat-pmp-of-a-breakout). Older sites do not read a network with it: update all sites first. |
+| `site.<id>.breakout` | none | [Local breakout](#local-breakout) per VLAN of a client (not of a server; its ID in the network; untagged: 1): `{ <VLAN> = { uplink = "<interface>", except = [<networks>], upnp = true } }`, all optional, e.g. `{ 10 = {}, 20 = { uplink = "ens20", except = ["203.0.113.0/24"], upnp = true } }`; `upnp`, `natpmp` (default `true`): see [UPnP](#upnp-and-nat-pmp-of-a-breakout). Older sites do not read a network with it: update all sites first. |
 | `self` (local) | | Which site of `network.toml` this host is (its identity). |
 | `trunk` (local) | | The interface carrying the VLANs, or several (`["ens19", "ens22"]`, bridged like switch ports, the first is the main port). |
 | `tunnels."<identity>".trunk` (local) | `trunk` | A trunk of its own for the tunnel to that site: one interface or several. A port belongs to one segment. |

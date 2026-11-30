@@ -383,6 +383,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
         View::Sites => app.sites_filter.editing,
         View::Vlans if app.vlans_tunnels => app.tunnels_filter.editing,
         View::Vlans => app.maps_filter.editing,
+        View::Breakout => app.breakouts_filter.editing,
         View::Log => app.log.text.editing,
         _ => false,
     };

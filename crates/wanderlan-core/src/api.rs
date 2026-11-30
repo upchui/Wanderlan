@@ -1113,6 +1113,13 @@ pub struct UpnpStatus {
     /// How the ports reach the internet: directly (a public address), or
     /// through the router in front (its UPnP), or why only up to it.
     pub upstream: String,
+    /// NAT-PMP answered too (else only UPnP).
+    #[serde(default = "nat_pmp_default")]
+    pub natpmp: bool,
+}
+
+fn nat_pmp_default() -> bool {
+    true
 }
 
 /// One family of a breakout: the interface it leaves by, or why it goes

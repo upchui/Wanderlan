@@ -1364,19 +1364,22 @@ address = "10.13.0.103"
 [site.site2]
 address = "10.13.0.104"
 server = "alex"
-breakout = { 10 = { upnp = true }, 20 = { uplink = "ens20", except = ["203.0.113.9/24", "2001:db8::1"] } }
+breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = "ens20", except = ["203.0.113.9/24", "2001:db8::1"] } }
 "#;
     let network = parse_network(text).unwrap().network.unwrap();
     let site2 = network.by_name("site2").unwrap();
     assert_eq!(site2.breakout.len(), 2);
     assert!(site2.breakout[&10].upnp);
+    assert!(!site2.breakout[&10].natpmp);
     let twenty = &site2.breakout[&20];
     assert!(!twenty.upnp);
+    // NAT-PMP is on unless switched off.
+    assert!(twenty.natpmp);
     assert_eq!(twenty.uplink, Some("ens20".into()));
     let except: Vec<String> = twenty.except.iter().map(ToString::to_string).collect();
     assert_eq!(except, ["203.0.113.0/24", "2001:db8::1/128"]);
     // Both forms carry it, and read back the same.
-    let line = "breakout = { 10 = { upnp = true }, 20 = { uplink = \"ens20\", except = [\"203.0.113.0/24\", \"2001:db8::1/128\"] } }";
+    let line = "breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = \"ens20\", except = [\"203.0.113.0/24\", \"2001:db8::1/128\"] } }";
     for form in [
         render_network(&network),
         crate::config::render_network_wire(&network),

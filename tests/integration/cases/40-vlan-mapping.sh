@@ -74,16 +74,16 @@ expect_ping c-site4 10.30.0.13 "nftables: VLAN 30 at site4 reaches mapped VLAN 1
 # with VLAN 30 untagged.
 mark=$(daemon_log_lines site5)
 x site5 "WANDERLAND_NO_TC_VLAN=1 WANDERLAND_NO_NFT_VLAN=1 wl-daemon restart"
-subif_of() { x site5 "ip -o link show type vlan | grep -oE 'wlm[0-9a-f]{4}\.130' | head -n 1"; }
+subif_of() { x site5 "ip -o link show type vlan | grep -oE 'wlm[0-9a-f]{6}\.130' | head -n 1"; }
 wait_for 30 "site5 without any translation: VLAN 130 of trunk0 has a VLAN interface" \
-  x site5 "ip -o -d link show type vlan | grep -E 'wlm[0-9a-f]{4}\.130@trunk0' | grep -q 'id 130'"
+  x site5 "ip -o -d link show type vlan | grep -E 'wlm[0-9a-f]{6}\.130@trunk0' | grep -q 'id 130'"
 sub=$(subif_of)
 check "site5: $sub is a port of br0 with VLAN 30 untagged" \
   x site5 "[ \"\$(ip -o link show $sub | grep -o 'master [^ ]*')\" = 'master br0' ] && bridge vlan show dev $sub | grep -q '30 PVID Egress Untagged'"
 wait_eq 30 "site5: trunk0 carries neither VLAN 30 nor 130" "10-19,20:pu,21-29,31-50" \
   vlan_summary site5 trunk0
-check "site5: no tc rules, no VLAN rules in nftables" \
-  x site5 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && ! nft list table bridge wanderlan 2>/dev/null | grep -q 'wl vlan'"
+check "site5: no tc rules; in nftables only the drop of a tagged 20 (the native mapping)" \
+  x site5 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ \"\$(nft list table bridge wanderlan | grep -o 'wl vlan [^\\\"]*' | sort -u)\" = 'wl vlan trunk0 i20x' ]"
 said=$(daemon_log_since site5 "$mark" | grep -c 'VLAN interfaces of the trunk instead' || true)
 check "site5 says so once ($said)" test "$said" = 1
 expect_ping c-site5 10.30.0.1 "8021q: mapped VLAN 130 at site5 reaches VLAN 30 at site1"

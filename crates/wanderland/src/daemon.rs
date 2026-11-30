@@ -1169,6 +1169,8 @@ static VLAN_IN_NFT_SAID: AtomicBool = AtomicBool::new(false);
 static VLAN_BY_SUBIF_SAID: AtomicBool = AtomicBool::new(false);
 /// Whether it said that the breakout goes without the bridge meta.
 static NO_BRIDGE_META_SAID: AtomicBool = AtomicBool::new(false);
+/// Whether it looked for VLAN interfaces of mappings an earlier run left.
+static SUBIFS_LOOKED_FOR: AtomicBool = AtomicBool::new(false);
 
 /// How long after a tunnel came up its receive work is calibrated (both
 /// ends of the tunnel up).
@@ -5418,6 +5420,18 @@ impl Controller {
             self.publish();
         }
         self.refresh_breakout(&cfg).await;
+        // VLAN interfaces of mappings an earlier run left (a restart without
+        // teardown): the kernel could not translate then, it cannot now.
+        // Known before the first derive, so that they are not taken out.
+        if !self.sys.vlan_by_subif()
+            && !SUBIFS_LOOKED_FOR.swap(true, Ordering::Relaxed)
+            && let Ok(links) = self.sys.links().await
+            && links
+                .iter()
+                .any(|l| reconcile::is_owned(l) && desired::is_subif_name(&l.name))
+        {
+            self.sys.found_no_tc_vlan();
+        }
         self.runtime.vlan_by_subif = self.sys.vlan_by_subif();
         let mut desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
         for (peer, reason) in &desired.unbuilt {
@@ -5433,7 +5447,9 @@ impl Controller {
         {
             // The kernel turned out to translate VLANs neither in tc nor in
             // nftables: derived again with VLAN interfaces of the trunk, and
-            // put in place at once (nothing is rolled back).
+            // put in place at once (nothing is rolled back). Another network
+            // of the box takes it with its next reconcile (a few seconds;
+            // several networks with mappings on such a kernel are rare).
             Err(_) if !self.runtime.vlan_by_subif && self.sys.vlan_by_subif() => {
                 self.runtime.vlan_by_subif = true;
                 desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
@@ -5519,7 +5535,7 @@ impl Controller {
         }
         self.update_port_map().await;
         self.update_switch_check(&desired);
-        self.update_upnp(&cfg, &desired);
+        self.update_upnp(&desired);
         // RPS as the settings say: the transport interfaces and the trunk
         // ports (see `tuning`).
         let mut rps: BTreeMap<String, config::RpsMode> = desired
@@ -5604,9 +5620,11 @@ impl Controller {
 
     /// The breakouts with UPnP whose router end is in place, for the gateway
     /// service; what is gone of the others goes from the runtime too.
-    fn update_upnp(&mut self, cfg: &Config, desired: &desired::Desired) {
+    fn update_upnp(&mut self, desired: &desired::Desired) {
+        // Those of the networks (the one above the tunnel port too); what
+        // else listens on the box, the gateway reads at each request.
         let mut reserved = self.host.ports_of_others(&self.network);
-        reserved.extend([cfg.control_port(), cfg.tunnel_port()]);
+        reserved.extend(wanderlan_core::merge::ports(desired));
         let site = self.own_id().map(|id| id.to_string()).unwrap_or_default();
         let list: Vec<crate::upnp::Target> = desired
             .breakout
@@ -5628,6 +5646,7 @@ impl Controller {
                     }),
                     reserved: reserved.clone(),
                     seed: format!("{site} {} {}", self.network, b.id),
+                    natpmp: b.natpmp,
                 })
             })
             .collect();
@@ -5659,16 +5678,27 @@ impl Controller {
             return;
         }
         self.upnp_status.insert(router, status);
-        let before = self.runtime.upnp.get(&id).cloned().unwrap_or_default();
-        if before == mappings {
-            return;
-        }
+        // What the rules take: a renewal (only `expires`) changes none.
+        let rules = |list: &[wanderlan_core::upnp::PortMapping]| {
+            list.iter()
+                .map(|m| (m.proto, m.external, m.client, m.port))
+                .collect::<BTreeSet<_>>()
+        };
+        let before = self
+            .runtime
+            .upnp
+            .get(&id)
+            .map(|l| rules(l))
+            .unwrap_or_default();
+        let same = before == rules(&mappings);
         if mappings.is_empty() {
             self.runtime.upnp.remove(&id);
         } else {
             self.runtime.upnp.insert(id, mappings);
         }
-        self.reconcile().await;
+        if !same {
+            self.reconcile().await;
+        }
     }
 
     /// Tells the switch check which mapped VLANs of the trunks to look at,
@@ -6663,7 +6693,7 @@ fn check_kernel() -> Option<String> {
     let mut first = false;
     let missing = KERNEL_MISSING.get_or_init(|| {
         first = true;
-        let report = wanderlan_core::kernel::check(std::path::Path::new("/"));
+        let report = wanderlan_core::kernel::report();
         report
             .functions
             .iter()

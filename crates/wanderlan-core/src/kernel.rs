@@ -188,6 +188,20 @@ fn option(config: &str, name: &str) -> Option<String> {
     })
 }
 
+/// Where the service unit leaves the report of `wanderlan kernel --json`,
+/// made with full rights before the daemon starts (the daemon sees no
+/// `/lib/modules`, `ProtectKernelModules`).
+pub const REPORT_PATH: &str = "/run/wanderlan/kernel.json";
+
+/// The report the unit left ([`REPORT_PATH`]), else what the daemon sees
+/// itself.
+pub fn report() -> Report {
+    std::fs::read_to_string(REPORT_PATH)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| check(Path::new("/")))
+}
+
 /// What the kernel under `root` (normally `/`) has.
 pub fn check(root: &Path) -> Report {
     let release = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
@@ -242,7 +256,9 @@ pub fn check(root: &Path) -> Report {
                 match options.get(*opt).map(String::as_str) {
                     Some("y") => Have::BuiltIn,
                     Some("n") => Have::Missing,
-                    _ if loadable.is_some() => Have::Missing,
+                    // Not in either list (with only one, it may be in the
+                    // other).
+                    _ if loadable.is_some() && builtin.is_some() => Have::Missing,
                     _ => Have::Unknown,
                 }
             };
@@ -367,6 +383,14 @@ fn functions(report: &Report) -> Vec<Function> {
                 Verdict::Fallback,
                 format!(
                     "with 8021q subinterfaces (no {} in tc, and Linux {} cannot rewrite VLAN IDs in nftables: 6.1.93, 6.6.33, 6.10 or later)",
+                    tc_gone.join(", "),
+                    report.release
+                ),
+            ),
+            _ if subif == Verdict::Unknown => (
+                Verdict::Unknown,
+                format!(
+                    "with 8021q subinterfaces, if 8021q is there (no {} in tc, and Linux {} cannot rewrite VLAN IDs in nftables)",
                     tc_gone.join(", "),
                     report.release
                 ),
@@ -503,5 +527,27 @@ mod tests {
         let mappings = function(&r, "VLAN mappings");
         assert_eq!(mappings.verdict, Verdict::Fallback, "{}", mappings.text);
         assert!(mappings.text.starts_with("with 8021q subinterfaces"));
+    }
+
+    #[test]
+    fn one_list_of_modules_tells_nothing_of_what_it_lacks() {
+        // Only modules.dep: what is not in it may be built in.
+        let t = Tree::new("halflist", "5.15.0-custom");
+        t.write(
+            "boot/config-5.15.0-custom",
+            "# CONFIG_NET_ACT_VLAN is not set\n",
+        );
+        t.write(
+            "lib/modules/5.15.0-custom/modules.dep",
+            "kernel/drivers/net/vxlan/vxlan.ko:\n",
+        );
+        let r = check(&t.0);
+        assert_eq!(r.have("vxlan"), Have::Loadable);
+        assert_eq!(r.have("bridge"), Have::Unknown);
+        assert_eq!(r.have("8021q"), Have::Unknown);
+        // No act_vlan, too old for nftables, 8021q unknown: unknown, not
+        // impossible.
+        let mappings = function(&r, "VLAN mappings");
+        assert_eq!(mappings.verdict, Verdict::Unknown, "{}", mappings.text);
     }
 }

@@ -300,6 +300,10 @@ pub enum Command {
         /// (UPnP and NAT-PMP, answered by the box; IPv4): "on" or "off".
         #[arg(long, value_parser = ["on", "off"])]
         upnp: Option<String>,
+        /// With UPnP: NAT-PMP too ("on", the default) or UPnP alone ("off";
+        /// NAT-PMP takes the sender address on trust, UDP).
+        #[arg(long, value_parser = ["on", "off"])]
+        natpmp: Option<String>,
         /// Confirm the change right away.
         #[arg(long)]
         confirm: bool,
@@ -839,13 +843,20 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             uplink,
             except,
             upnp,
+            natpmp,
             confirm,
         }) => {
-            if site.is_none() && uplink.is_none() && except.is_none() && upnp.is_none() && !confirm
+            if site.is_none()
+                && uplink.is_none()
+                && except.is_none()
+                && upnp.is_none()
+                && natpmp.is_none()
+                && !confirm
             {
                 return show_breakout(&socket).await;
             }
             let upnp = upnp.map(|u| u == "on");
+            let natpmp = natpmp.map(|u| u == "on");
             // Half a command does not fall back to showing them.
             let (Some(site), Some(vlans), Some(state)) = (site, vlans, state) else {
                 bail!(
@@ -885,6 +896,9 @@ pub async fn run(args: Args) -> Result<ExitCode> {
                     }
                     if let Some(upnp) = upnp {
                         b.upnp = upnp;
+                    }
+                    if let Some(natpmp) = natpmp {
+                        b.natpmp = natpmp;
                     }
                 }
                 if entry.breakout == before {

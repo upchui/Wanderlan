@@ -62,6 +62,9 @@ pub struct FakeState {
     pub nft_delete_fails: bool,
     /// Reading the tc state fails.
     pub tc_state_fails: bool,
+    /// VLAN interfaces cannot be created (one of the user's own has the
+    /// VLAN of the port).
+    pub create_vlan_fails: bool,
     /// Where the VXLAN interfaces send to (their default FDB entry), by
     /// index.
     pub remotes: BTreeMap<u32, std::net::SocketAddrV4>,
@@ -159,6 +162,11 @@ impl FakeNet {
     /// Reading the tc state fails from now on.
     pub fn fail_tc_state(&self) {
         self.lock().tc_state_fails = true;
+    }
+
+    /// Creating VLAN interfaces fails from now on.
+    pub fn fail_create_vlan(&self) {
+        self.lock().create_vlan_fails = true;
     }
 
     /// Behaves like a kernel without per-VLAN counters per port.
@@ -449,7 +457,7 @@ impl NetOps for FakeNet {
     async fn create_vlan(&self, name: &str, parent: u32, vid: u16) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("create_vlan {name} #{parent} {vid}"));
-        if s.name_taken(name) {
+        if s.name_taken(name) || s.create_vlan_fails {
             return Err(err("create VLAN interface", "File exists"));
         }
         if !s.links.contains_key(&parent) {
@@ -739,7 +747,7 @@ impl TcOps for FakeNet {
         s.tc_vlan_missed && s.no_nft_vlan
     }
 
-    fn found_vlan_in_nft(&self) {
+    fn found_no_tc_vlan(&self) {
         self.lock().tc_vlan_missed = true;
     }
 }
@@ -890,6 +898,7 @@ impl super::breakout::BreakoutOps for FakeNet {
         let b = &s.breakout;
         Ok(super::breakout::BreakoutState {
             nft: b.nft.clone(),
+            upnp: b.upnp.clone(),
             rules: b.rules.clone(),
             routes: b
                 .routes
@@ -960,6 +969,7 @@ impl super::breakout::BreakoutOps for FakeNet {
             }
         }
         s.breakout.nft = want.nft;
+        s.breakout.upnp = want.upnp;
         s.breakout.rules = want.rules;
         s.breakout.routes = want.routes;
         s.breakout.addresses = want.addresses;
@@ -975,6 +985,7 @@ impl super::breakout::BreakoutOps for FakeNet {
         let mut s = self.lock();
         s.calls.push("delete_breakout".into());
         s.breakout.nft = None;
+        s.breakout.upnp = None;
         s.breakout.rules.clear();
         s.breakout.routes.clear();
         s.breakout.addresses.clear();

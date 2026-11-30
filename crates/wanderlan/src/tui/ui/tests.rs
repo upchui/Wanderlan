@@ -768,6 +768,7 @@ fn with_breakouts() -> App {
             .filter_map(|e| wanderlan_core::breakout::parse_net(e))
             .collect(),
         upnp: false,
+        natpmp: true,
     };
     // Only clients break out: heim is a client of buero here (and the
     // server of haus6).
@@ -859,6 +860,30 @@ fn breakout_view() {
     key(&mut app, KeyCode::Char('7'));
     key(&mut app, KeyCode::Down);
     insta::assert_snapshot!(render(&app));
+}
+
+#[test]
+fn the_breakout_search_keeps_the_selection() {
+    let mut app = with_breakouts();
+    key(&mut app, KeyCode::Char('7'));
+    let selected = |app: &App| {
+        app.breakout_rows()
+            .get(app.breakouts_selected)
+            .map(|(_, vid)| *vid)
+    };
+    key(&mut app, KeyCode::Char('/'));
+    for c in "haus6".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    assert_eq!(selected(&app), Some(30));
+    // All rows again: still VLAN 30 of haus6, not the first row.
+    for _ in 0..5 {
+        key(&mut app, KeyCode::Backspace);
+    }
+    assert_eq!(app.breakout_rows().len(), 3);
+    assert_eq!(selected(&app), Some(30));
+    // While it is typed, c and r type.
+    assert!(!app.confirm_keys_live());
 }
 
 #[test]
@@ -993,10 +1018,24 @@ fn speed_test_window() {
         )),
         "{fx:?}"
     );
-    assert!(matches!(
-        &app.modal,
-        Some(Modal::Measurement { lines: None, .. })
-    ));
+    assert!(matches!(&app.modal, Some(Modal::Measurement { .. })));
+    assert!(app.measurement.as_ref().is_some_and(|m| m.lines.is_none()));
+    // Closed, P meanwhile: its window again, no second measurement.
+    key(&mut app, KeyCode::Esc);
+    let fx = app.update(Msg::Key(KeyEvent::new(
+        KeyCode::Char('P'),
+        KeyModifiers::NONE,
+    )));
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, crate::tui::app::Effect::Request(Request::Perf(_)))),
+        "{fx:?}"
+    );
+    assert!(matches!(&app.modal, Some(Modal::Measurement { .. })));
+    // The result comes while the help is open: its window after that.
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('?'));
+    assert!(matches!(&app.modal, Some(Modal::Help { .. })));
     let run = |frame, up, bits_per_second| SpeedRun {
         frame,
         up,
@@ -1026,5 +1065,7 @@ fn speed_test_window() {
         }),
         Reply::Speedtest(Box::new(test)),
     );
+    assert!(matches!(&app.modal, Some(Modal::Help { .. })));
+    key(&mut app, KeyCode::Esc);
     insta::assert_snapshot!(render_size(&app, 120, 24));
 }

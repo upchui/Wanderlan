@@ -43,6 +43,9 @@ pub struct Actual {
     /// The kernel has no tc action `vlan`: the VLAN translation of the
     /// trunks goes into nftables (see [`crate::sys::nft::VlanRule`]).
     pub vlan_in_nft: bool,
+    /// Neither tc nor nftables translate VLANs: the mappings are VLAN
+    /// interfaces, the drops of the trunks are in nftables.
+    pub vlan_by_subif: bool,
     /// nftables has no bridge meta (`meta ibrname`): the tables of the
     /// breakout name the trunk ports.
     pub no_bridge_meta: bool,
@@ -103,10 +106,16 @@ impl Actual {
             Err(e) => (None, Some(e.to_string())),
         };
         // The table of an earlier run (a restart without teardown) holds the
-        // VLAN translation: tc could not do it then, it cannot now. Not taken
-        // out for a round first.
-        if !net.vlan_in_nft() && nft.as_ref().is_some_and(|n| !n.vlan.is_empty()) {
-            net.found_vlan_in_nft();
+        // VLAN translation, or it left VLAN interfaces of mappings: tc could
+        // not do it then, it cannot now. Not taken out for a round first.
+        if !net.vlan_in_nft()
+            && !net.vlan_by_subif()
+            && (nft.as_ref().is_some_and(|n| !n.vlan.is_empty())
+                || links
+                    .values()
+                    .any(|l| is_owned(l) && crate::desired::is_subif_name(&l.name)))
+        {
+            net.found_no_tc_vlan();
         }
         let (learn, nat_error) = match net.learn_state().await {
             Ok(learn) => (learn, None),
@@ -131,6 +140,7 @@ impl Actual {
             nft,
             vlan_stats_supported: net.vlan_stats_supported(),
             vlan_in_nft: net.vlan_in_nft(),
+            vlan_by_subif: net.vlan_by_subif(),
             no_bridge_meta: !net.bridge_meta(),
             nft_error,
             remotes,
@@ -950,7 +960,9 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
 /// The VLAN translation of the trunks in nftables, where the kernel has no
 /// tc action `vlan` (else none: tc does it).
 fn nft_vlan(desired: &Desired, actual: &Actual) -> BTreeSet<VlanRule> {
-    if !actual.vlan_in_nft {
+    // With VLAN interfaces, the drops of the trunks (a drop rewrites no
+    // VLAN, nftables of every kernel can).
+    if !actual.vlan_in_nft && !actual.vlan_by_subif {
         return BTreeSet::new();
     }
     desired
@@ -980,7 +992,7 @@ fn tc_changes(desired: &Desired, actual: &Actual) -> Vec<Change> {
             continue;
         };
         trunks.insert(trunk.index);
-        let wanted: BTreeSet<TcRule> = if actual.vlan_in_nft {
+        let wanted: BTreeSet<TcRule> = if actual.vlan_in_nft || actual.vlan_by_subif {
             BTreeSet::new()
         } else {
             spec.tc.iter().copied().collect()
@@ -1380,6 +1392,10 @@ pub async fn reconcile<N: System>(
     // on without it (and its VLANs go through the tunnel).
     let is_breakout = |c: &Change| matches!(c, Change::SetBreakout { .. } | Change::DeleteBreakout);
     let mut breakout_failed: Option<SysError> = None;
+    // A VLAN interface of a mapping the kernel refuses (one of the user's
+    // own has the VLAN of that port, or there is no 8021q) only concerns
+    // that mapping.
+    let mut vlan_port_failed: Option<SysError> = None;
     let sysctls = desired.breakout_sysctls();
     let breakout = (!desired.breakout.is_empty()).then_some(sysctls.as_slice());
     let wanted_pairs: BTreeSet<&str> = desired
@@ -1402,6 +1418,9 @@ pub async fn reconcile<N: System>(
         }
         if breakout_failed.is_some() {
             changes.retain(|c| !is_breakout(c));
+        }
+        if vlan_port_failed.is_some() {
+            changes.retain(|c| !matches!(c, Change::CreateVlanPort { .. }));
         }
         // The pair of a breakout that goes is deleted after the rules that
         // send frames to it, and only once they are gone: else frames for
@@ -1428,6 +1447,11 @@ pub async fn reconcile<N: System>(
                     .and(actual.breakout_error.clone())
                     .map(|e| SysError::new("read the local breakout", e))
             });
+            if nft_failed.is_none()
+                && let Some(e) = vlan_port_failed
+            {
+                return Err(e.into());
+            }
             return match (nft_failed, actual.nft_error, nat_failed, breakout_error) {
                 (Some(e), _, _, _) | (None, None, Some(e), _) | (None, None, None, Some(e)) => {
                     Err(e.into())
@@ -1469,6 +1493,10 @@ pub async fn reconcile<N: System>(
                 }
                 Err(e) if is_breakout(&change) => {
                     breakout_failed = Some(e);
+                    continue;
+                }
+                Err(e) if matches!(change, Change::CreateVlanPort { .. }) => {
+                    vlan_port_failed = Some(e);
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -1644,6 +1672,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         nft,
         vlan_stats_supported: net.vlan_stats_supported(),
         vlan_in_nft: net.vlan_in_nft(),
+        vlan_by_subif: net.vlan_by_subif(),
         no_bridge_meta: !net.bridge_meta(),
         nft_error,
         remotes: BTreeMap::new(),

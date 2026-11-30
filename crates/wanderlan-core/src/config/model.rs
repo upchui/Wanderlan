@@ -579,7 +579,7 @@ pub type Breakouts = BTreeMap<u16, Breakout>;
 /// The local internet breakout of one VLAN at a site: frames of the VLAN
 /// that arrive at the site's trunk with a public IPv4 or IPv6 destination
 /// leave through the box's own uplink (masqueraded) instead of the tunnel.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Breakout {
     /// The interface of the box they leave through; `None`: the one of the
     /// default route.
@@ -590,6 +590,20 @@ pub struct Breakout {
     /// NAT-PMP, answered by the box itself; the IGD of the network is
     /// hidden for the VLAN then).
     pub upnp: bool,
+    /// With `upnp`, NAT-PMP too (the default). NAT-PMP trusts the source
+    /// address of its requests (UDP): off, only UPnP (over TCP) is left.
+    pub natpmp: bool,
+}
+
+impl Default for Breakout {
+    fn default() -> Self {
+        Self {
+            uplink: None,
+            except: BTreeSet::new(),
+            upnp: false,
+            natpmp: true,
+        }
+    }
 }
 
 /// How a tunnel runs. Both are VXLAN on the tunnel port; they differ in who

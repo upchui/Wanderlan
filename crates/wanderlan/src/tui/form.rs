@@ -489,6 +489,11 @@ impl Form {
         } else {
             "off"
         };
+        let natpmp = if entry.is_none_or(|b| b.natpmp) {
+            "on"
+        } else {
+            "off"
+        };
         let title = match &existing {
             Some((s, v)) => format!("Breakout of VLAN {v} at {}", network.label(*s)),
             None => "New local breakout".to_string(),
@@ -528,6 +533,13 @@ impl Form {
                 "on: its devices may open ports here (UPnP, NAT-PMP)",
                 vec!["off".into(), "on".into()],
                 upnp,
+            ),
+            Field::choice(
+                "natpmp",
+                "NAT-PMP",
+                "with UPnP: NAT-PMP too; it trusts the sender address",
+                vec!["on".into(), "off".into()],
+                natpmp,
             ),
         ];
         Self::new(FormKind::Breakout(existing), title, fields, draft)
@@ -1279,12 +1291,14 @@ impl Form {
                     return None;
                 }
                 let upnp = self.value("upnp") == "on";
+                let natpmp = self.value("natpmp") != "off";
                 entry.breakout.insert(
                     vid,
                     wanderlan_core::config::Breakout {
                         uplink,
                         except,
                         upnp,
+                        natpmp,
                     },
                 );
             }

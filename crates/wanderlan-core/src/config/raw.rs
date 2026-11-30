@@ -113,7 +113,7 @@ struct RawMap {
 }
 
 /// One VLAN of `breakout = { <VLAN> = { uplink = "ens20", except = [..],
-/// upnp = true } }`.
+/// upnp = true, natpmp = false } }` (`natpmp`: on unless `false`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBreakout {
@@ -121,6 +121,7 @@ struct RawBreakout {
     except: Option<Spanned<Vec<Spanned<String>>>>,
     #[serde(default)]
     upnp: bool,
+    natpmp: Option<bool>,
 }
 
 /// `[[tunnel]]`: the VLANs one tunnel carries at most.
@@ -1253,6 +1254,7 @@ fn lower_breakout(
                 uplink,
                 except,
                 upnp: entry.upnp,
+                natpmp: entry.natpmp.unwrap_or(true),
             },
         );
     }

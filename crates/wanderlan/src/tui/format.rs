@@ -162,7 +162,8 @@ pub fn tunnel(network: &wanderlan_core::config::Network, site: SiteId) -> String
 /// since the epoch, for what is left of a lease).
 pub fn upnp_lines(u: &wanderlan_core::api::UpnpStatus, now: u64) -> Vec<String> {
     let mut out = vec![format!(
-        "UPnP: {} port{} open; {}",
+        "UPnP{}: {} port{} open; {}",
+        if u.natpmp { "" } else { " (NAT-PMP off)" },
         u.mappings.len(),
         if u.mappings.len() == 1 { "" } else { "s" },
         u.upstream

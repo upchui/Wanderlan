@@ -381,18 +381,27 @@ pub enum Modal {
     },
     /// Choosing the uplink of a breakout (from its form).
     Uplinks(UplinkPicker),
-    /// A measurement (`P`: perf of this box, `S`: speed test to a peer):
-    /// its result, `None` while it runs.
+    /// The window of the measurement ([`App::measurement`]).
     Measurement {
-        /// What is measured.
-        title: String,
-        /// How long it takes, about (while it runs).
-        seconds: u32,
-        /// The result as lines.
-        lines: Option<Vec<String>>,
         /// First visible line.
         scroll: u16,
     },
+}
+
+/// A measurement (`P`: perf of this box, `S`: speed test to a peer): one at
+/// a time, its result kept until the next one.
+#[derive(Debug, Clone)]
+pub struct Measurement {
+    /// The request it answers.
+    pub request: Request,
+    /// What is measured.
+    pub title: String,
+    /// How long it takes, about (while it runs).
+    pub seconds: u32,
+    /// The result as lines; `None` while it runs.
+    pub lines: Option<Vec<String>>,
+    /// Done while another window was open: its window opens after that.
+    pub unseen: bool,
 }
 
 impl Modal {
@@ -543,6 +552,8 @@ pub struct Scrolls {
     pub breakouts: list::Scroll,
     /// Largest scroll offset of the help screen at its last size.
     pub help_max: std::cell::Cell<u16>,
+    /// Largest scroll offset of the measurement window at its last size.
+    pub measure_max: std::cell::Cell<u16>,
     /// Largest scroll offset of the site details at their last size.
     pub site_max: std::cell::Cell<u16>,
     /// Keys of the help bar as drawn: first and last column, label.
@@ -751,6 +762,8 @@ pub struct App {
     select_invite: Option<String>,
     /// The invitation form while its request runs (back if refused).
     invite_pending: Option<Form>,
+    /// The last measurement (`P`, `S`).
+    pub measurement: Option<Measurement>,
     /// The traffic and round trips the daemon recorded (the graphs).
     pub recorded: HistoryStore,
     /// Why the daemon gave none (an older version).
@@ -833,6 +846,7 @@ impl App {
             networks: Vec::new(),
             select_invite: None,
             invite_pending: None,
+            measurement: None,
             recorded: HistoryStore::default(),
             recorded_error: None,
             graph_range: Range::default(),
@@ -875,6 +889,15 @@ impl App {
             Msg::Diagnosis(d) => self.diagnosis = Some(d),
             Msg::Response { request, result } => self.on_response(request, result, &mut fx),
             Msg::Event(event) => self.log.push(event),
+        }
+        // A result that came while another window was open: its window
+        // once that one is closed.
+        if self.modal.is_none()
+            && let Some(m) = &mut self.measurement
+            && m.unseen
+        {
+            m.unseen = false;
+            self.modal = Some(Modal::Measurement { scroll: 0 });
         }
         fx
     }
@@ -990,6 +1013,15 @@ impl App {
             review.state = ReviewState::Failed(ApiError::new(
                 "the connection to the daemon was lost; check the overview after reconnecting",
             ));
+        }
+        if self.measurement.as_ref().is_some_and(|m| m.lines.is_none()) {
+            self.measured(
+                None,
+                vec![
+                    "The connection to the daemon was lost: the result does not come (the measurement may go on there)."
+                        .into(),
+                ],
+            );
         }
         if self.wizard.step == Step::Joining {
             self.wizard.step = Step::Summary;
@@ -1130,8 +1162,12 @@ impl App {
                 self.invite_pending = None;
                 self.on_invitation(inv, fx);
             }
-            (_, Ok(Reply::Perf(perf))) => self.measured(crate::cli::perf_lines(&perf)),
-            (_, Ok(Reply::Speedtest(test))) => self.measured(crate::cli::speedtest_lines(&test)),
+            (request, Ok(Reply::Perf(perf))) => {
+                self.measured(Some(&request), crate::cli::perf_lines(&perf));
+            }
+            (request, Ok(Reply::Speedtest(test))) => {
+                self.measured(Some(&request), crate::cli::speedtest_lines(&test));
+            }
             (_, Ok(Reply::Tuned(tune))) => {
                 let side = |s: &wanderlan_core::api::TuneSide| match s.rps {
                     Some(true) => "RPS on".to_string(),
@@ -1215,50 +1251,72 @@ impl App {
     /// `P`: what limits the throughput of this box, in a window.
     fn perf(&mut self, fx: &mut Vec<Effect>) {
         let seconds = wanderlan_core::api::PERF_SECONDS;
-        self.modal = Some(Modal::Measurement {
-            title: "What limits the throughput of this box".into(),
-            seconds,
-            lines: None,
-            scroll: 0,
+        let request = Request::Perf(wanderlan_core::api::PerfParams {
+            seconds: Some(seconds),
         });
-        fx.push(Effect::Request(Request::Perf(
-            wanderlan_core::api::PerfParams {
-                seconds: Some(seconds),
-            },
-        )));
+        self.measure(
+            request,
+            "What limits the throughput of this box".into(),
+            seconds,
+            fx,
+        );
     }
 
     /// `S`: a speed test to the peer `name`, in a window.
     fn speedtest(&mut self, name: String, fx: &mut Vec<Effect>) {
         let seconds = wanderlan_core::api::SPEEDTEST_SECONDS;
-        self.modal = Some(Modal::Measurement {
-            title: format!("Speed test with {name}"),
-            // As `wanderlan speedtest` says.
-            seconds: seconds * 6 + 5,
-            lines: None,
-            scroll: 0,
+        let title = format!("Speed test with {name}");
+        let request = Request::Speedtest(wanderlan_core::api::SpeedtestParams {
+            site: name,
+            seconds: Some(seconds),
         });
-        fx.push(Effect::Request(Request::Speedtest(
-            wanderlan_core::api::SpeedtestParams {
-                site: name,
-                seconds: Some(seconds),
-            },
-        )));
+        // As `wanderlan speedtest` says.
+        self.measure(request, title, seconds * 6 + 5, fx);
     }
 
-    /// The result of a measurement: into its window (closed meanwhile: a
-    /// message says where it is).
-    fn measured(&mut self, result: Vec<String>) {
-        if let Some(Modal::Measurement { lines, .. }) = &mut self.modal {
-            *lines = Some(result);
-        } else {
-            self.say(
-                MessageKind::Info,
-                format!(
-                    "Measurement done: {}",
-                    result.first().cloned().unwrap_or_default()
-                ),
-            );
+    /// Starts a measurement in its window; while one runs, its window
+    /// (one at a time: they would disturb each other).
+    fn measure(&mut self, request: Request, title: String, seconds: u32, fx: &mut Vec<Effect>) {
+        if let Some(running) = self.measurement.as_ref().filter(|m| m.lines.is_none()) {
+            if running.request != request {
+                self.say(
+                    MessageKind::Info,
+                    format!(
+                        "One measurement at a time: \"{}\" still runs.",
+                        running.title
+                    ),
+                );
+            }
+            self.modal = Some(Modal::Measurement { scroll: 0 });
+            return;
+        }
+        self.measurement = Some(Measurement {
+            request: request.clone(),
+            title,
+            seconds,
+            lines: None,
+            unseen: false,
+        });
+        self.modal = Some(Modal::Measurement { scroll: 0 });
+        fx.push(Effect::Request(request));
+    }
+
+    /// The result of the measurement that runs (`request`: what it
+    /// answers; `None`: whichever runs). Its window opens where it was
+    /// closed: at once without another window, else after that one.
+    fn measured(&mut self, request: Option<&Request>, result: Vec<String>) {
+        let Some(m) = self
+            .measurement
+            .as_mut()
+            .filter(|m| m.lines.is_none() && request.is_none_or(|r| *r == m.request))
+        else {
+            return;
+        };
+        m.lines = Some(result);
+        match &self.modal {
+            Some(Modal::Measurement { .. }) => {}
+            None => self.modal = Some(Modal::Measurement { scroll: 0 }),
+            Some(_) => m.unseen = true,
         }
     }
 
@@ -1317,12 +1375,12 @@ impl App {
             Request::Unblock(_) => "unblock",
             Request::ProbeNow => "MTU probe",
             Request::Perf(_) | Request::Speedtest(_) => {
-                // Said in its window, if it is still open.
-                if let Some(Modal::Measurement { lines, .. }) = &mut self.modal {
-                    *lines = Some(vec![format!("The measurement failed: {error}")]);
-                    return;
-                }
-                "measurement"
+                // Said in its window.
+                self.measured(
+                    Some(request),
+                    vec![format!("The measurement failed: {error}")],
+                );
+                return;
             }
             Request::Tune(_) => "optimizing the tunnel",
             Request::Validate(_) | Request::Apply(_) | Request::ApplyFiles(_) => "apply",
@@ -2353,8 +2411,18 @@ impl App {
             self.macs.handle_key(key);
             return;
         }
-        if let Some(filter) = self.typing_filter() {
-            filter.handle_key(key);
+        if self.typing_filter().is_some() {
+            // The selected breakout stays selected while it is shown.
+            let before = (self.view == View::Breakout)
+                .then(|| self.breakout_rows().get(self.breakouts_selected).copied())
+                .flatten();
+            if let Some(filter) = self.typing_filter() {
+                filter.handle_key(key);
+            }
+            if let Some(i) = before.and_then(|b| self.breakout_rows().iter().position(|x| *x == b))
+            {
+                self.breakouts_selected = i;
+            }
             self.log.scroll = 0;
             self.clamp_selection();
             return;
@@ -2716,6 +2784,7 @@ impl App {
             &self.sites_filter,
             &self.maps_filter,
             &self.tunnels_filter,
+            &self.breakouts_filter,
             &self.log.text,
         ]
         .iter()
@@ -2943,15 +3012,9 @@ impl App {
             Modal::Form(form) => self.on_form_key(form, key, fx),
             Modal::Invites { selected } => self.on_invites_key(selected, key),
             Modal::Networks { selected } => self.on_networks_key(selected, key, fx),
-            Modal::Measurement {
-                title,
-                seconds,
-                lines,
-                scroll,
-            } => {
-                let max = lines.as_ref().map_or(0, |l| {
-                    u16::try_from(l.len().saturating_sub(1)).unwrap_or(u16::MAX)
-                });
+            Modal::Measurement { scroll } => {
+                // The wrapped lines, as drawn last.
+                let max = self.scrolls.measure_max.get();
                 let scroll = match key.code {
                     KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return None,
                     KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
@@ -2960,12 +3023,7 @@ impl App {
                     KeyCode::PageDown => scroll.saturating_add(10).min(max),
                     _ => scroll,
                 };
-                Some(Modal::Measurement {
-                    title,
-                    seconds,
-                    lines,
-                    scroll,
-                })
+                Some(Modal::Measurement { scroll })
             }
             Modal::Messages { scroll } => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'M') => None,
@@ -4347,23 +4405,14 @@ impl App {
             return Vec::new();
         };
         let network = &d.network;
-        let me = d.local.self_id;
-        let live: &[wanderlan_core::api::BreakoutStatus] =
-            self.status.as_ref().map_or(&[], |s| &s.breakout);
+        // Only what is configured (live fields would make the rows jump
+        // with every status).
         let found: Vec<(SiteId, (SiteId, u16))> = network
             .sites
             .iter()
             .flat_map(|s| s.breakout.iter().map(move |(vid, b)| (s, *vid, b)))
             .filter(|(site, vid, b)| {
                 let server = site.uplink.map_or_else(String::new, |up| network.label(up));
-                // What this site does with it now: the interfaces it
-                // leaves by, or "tunnel".
-                let doing: Vec<String> = live
-                    .iter()
-                    .filter(|l| Some(site.id) == me && l.vid == *vid)
-                    .flat_map(|l| [&l.ipv4, &l.ipv6])
-                    .map(|f| f.dev.clone().unwrap_or_else(|| "tunnel".into()))
-                    .collect();
                 let mut fields = vec![
                     format::tunnel(network, site.id),
                     network.label(site.id),
@@ -4372,7 +4421,6 @@ impl App {
                     b.uplink.clone().unwrap_or_else(|| "auto".into()),
                 ];
                 fields.extend(b.except.iter().map(ToString::to_string));
-                fields.extend(doing);
                 let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
                 self.breakouts_filter.matches(&fields)
             })
@@ -4381,15 +4429,25 @@ impl App {
         group_rows(network, &found, tunnel)
     }
 
+    /// The tunnels of grouped rows `f` goes through: those of sites that
+    /// are there (a group of a missing site cannot be filtered by).
+    fn tunnels_of<T>(&self, rows: &[Grouped<T>]) -> Vec<SiteId> {
+        heads(rows)
+            .into_iter()
+            .filter(|s| self.has_site(*s))
+            .collect()
+    }
+
     /// `f` in the VLAN mappings: the next tunnel filter.
     fn next_maps_tunnel(&mut self) {
-        self.maps_tunnel = next_tunnel(&heads(&self.map_rows_of(None)), self.maps_tunnel());
+        let tunnels = self.tunnels_of(&self.map_rows_of(None));
+        self.maps_tunnel = next_tunnel(&tunnels, self.maps_tunnel());
         self.clamp_selection();
     }
 
     /// `f` in the breakouts: the next tunnel filter.
     fn next_breakouts_tunnel(&mut self) {
-        let tunnels = heads(&self.breakout_list_of(None));
+        let tunnels = self.tunnels_of(&self.breakout_list_of(None));
         let next = next_tunnel(&tunnels, self.breakouts_tunnel());
         // The same breakout stays selected where it is still shown.
         let before = self.breakout_rows().get(self.breakouts_selected).copied();

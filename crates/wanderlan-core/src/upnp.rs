@@ -216,17 +216,22 @@ impl Table {
     }
 
     /// The first free outside port from `wanted` on (wrapping at the end),
-    /// for `client` (its own counts as free).
+    /// for port `internal` of `client` (its own mapping of that port counts
+    /// as free, one of another of its ports does not).
     pub fn free_port(
         &self,
         proto: Proto,
         wanted: u16,
         client: Ipv4Addr,
+        internal: u16,
         reserved: &BTreeSet<u16>,
     ) -> Option<u16> {
         let start = wanted.max(MIN_PORT);
         (start..=u16::MAX).chain(MIN_PORT..start).find(|p| {
-            !reserved.contains(p) && self.get(proto, *p).is_none_or(|m| m.client == client)
+            !reserved.contains(p)
+                && self
+                    .get(proto, *p)
+                    .is_none_or(|m| m.client == client && m.port == internal)
         })
     }
 
@@ -854,7 +859,13 @@ pub fn handle(
                 external,
                 client,
                 port: internal,
-                description: arg("NewPortMappingDescription").chars().take(64).collect(),
+                // Only what can be shown (no escape sequences for the
+                // terminal of whoever looks at it).
+                description: arg("NewPortMappingDescription")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect(),
                 expires: (lease > 0).then(|| ctx.now + lease.min(MAX_UPNP_LEASE)),
                 via: Via::Upnp,
             };
@@ -1060,9 +1071,9 @@ pub fn natpmp(packet: &[u8], ctx: &mut Context<'_>, epoch: u32) -> Option<Vec<u8
                 .find(|m| m.client == ctx.requester && m.proto == proto && m.port == internal)
                 .map(|m| m.external);
             let wanted = existing.unwrap_or(if suggested == 0 { internal } else { suggested });
-            let Some(external) = ctx
-                .table
-                .free_port(proto, wanted, ctx.requester, ctx.reserved)
+            let Some(external) =
+                ctx.table
+                    .free_port(proto, wanted, ctx.requester, internal, ctx.reserved)
             else {
                 return Some(answer(4, 0, 0));
             };
@@ -1282,6 +1293,31 @@ mod tests {
             .as_deref(),
             Some("http://192.168.178.1:49000/igddesc.xml")
         );
+    }
+
+    #[test]
+    fn natpmp_keeps_the_other_mappings_of_a_device() {
+        let reserved = BTreeSet::new();
+        let mut table = Table::default();
+        let map = |table: &mut Table, internal: u16, suggested: u16| {
+            let mut req = vec![0, 2, 0, 0];
+            req.extend_from_slice(&internal.to_be_bytes());
+            req.extend_from_slice(&suggested.to_be_bytes());
+            req.extend_from_slice(&3600u32.to_be_bytes());
+            let answer = natpmp(&req, &mut ctx(table, &reserved), 1).unwrap();
+            u16::from_be_bytes([answer[10], answer[11]])
+        };
+        // 5000 → 5001 (5001 was asked for), then its port 5001: not on top
+        // of the first one.
+        assert_eq!(map(&mut table, 5000, 5001), 5001);
+        assert_ne!(map(&mut table, 5001, 5001), 5001);
+        assert_eq!(table.mappings.len(), 2);
+        // A description is shown as text only.
+        let mut call = add("18090", "");
+        call.args
+            .insert("NewPortMappingDescription".into(), "a\u{1b}[2Jb".into());
+        handle(&call, &mut ctx(&mut table, &reserved)).unwrap();
+        assert_eq!(table.get(Proto::Tcp, 18090).unwrap().description, "a[2Jb");
     }
 
     #[test]

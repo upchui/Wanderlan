@@ -758,12 +758,40 @@ async fn without_any_translation_the_mapped_vlan_gets_a_vlan_interface() {
     let trunk = net.vlans("ens19");
     assert!(!trunk.contains_key(&30) && !trunk.contains_key(&130));
     assert_eq!(net.tc("ens19"), IfTc::default(), "nothing in tc");
-    assert!(net.nft_vlan().is_empty(), "nothing in nftables");
+    // Only the drop of a tagged 20 (the native mapping), in nftables.
+    let drops: Vec<String> = net
+        .nft_vlan()
+        .iter()
+        .map(crate::sys::nft::VlanRule::comment)
+        .collect();
+    assert_eq!(drops, ["wl vlan ens19 i20x"]);
     assert!(run(&net, &d).await.is_empty(), "once");
+    // A restart without teardown: its VLAN interface says so at once.
+    net.forget_found();
+    assert!(run(&net, &d).await.is_empty(), "nothing taken out");
     // Without the mapping it goes.
     let plain = derive(&config_from(NETWORK, "heim"), &runtime);
     run(&net, &plain).await;
     assert!(net.link(&name).is_none());
+}
+
+#[tokio::test]
+async fn a_vlan_interface_the_kernel_refuses_stops_only_its_mapping() {
+    let net = fresh();
+    net.without_vlan_translation();
+    net.fail_create_vlan();
+    let _ = reconcile(&net, &desired("haus3"), |_| {}).await;
+    let runtime = Runtime {
+        vlan_by_subif: true,
+        ..Runtime::default()
+    };
+    let d = derive(&config_from(NETWORK, "haus3"), &runtime);
+    let err = reconcile(&net, &d, |_| {}).await.unwrap_err();
+    assert!(err.to_string().contains("VLAN interface"), "{err}");
+    // The rest is in place: the tunnels, the trunk with the native VLAN.
+    assert!(net.link("br0").is_some());
+    assert!(d.tunnels.iter().all(|t| net.link(&t.name).is_some()));
+    assert_eq!(net.vlans("ens19").get(&20), Some(&VlanFlags::NATIVE));
 }
 
 #[tokio::test]

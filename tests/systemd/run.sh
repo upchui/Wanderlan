@@ -144,6 +144,8 @@ expect_output "in a terminal it only explains what it is" 'The user interface is
 expect_output "and exits with 2" 'exit=2' "$out"
 check "the socket is still there" x alpha "test -S /run/wanderlan/wanderlan.sock"
 check "the tunnel is still there" x alpha "[ -n \"\$(tun beta)\" ]"
+check "the unit left the kernel check for the daemon (it sees no /lib/modules)" \
+  x alpha "jq -e '.release != \"\" and (.functions | length > 0)' /run/wanderlan/kernel.json"
 check "VLAN 20 still works" ping_ok
 healthy
 

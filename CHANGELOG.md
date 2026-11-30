@@ -10,6 +10,55 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Fixes, sixth review
+
+- UPnP of a breakout:
+  - a device can no longer take a port the box uses: the one above the
+    tunnel port (the source ports through NAT) and every port something
+    on the box listens on (e.g. SSH on 2222) are refused too, and only
+    what comes for the box itself is forwarded, not what passes through
+    it;
+  - two breakouts with UPnP on one uplink no longer give the same port to
+    two devices;
+  - a mapping no longer writes the tables of the breakout anew: it has a
+    table of its own (`inet wanderlan-upnp`), and IPv6 of the breakout no
+    longer falls back to the tunnel until the next router advertisement;
+  - NAT-PMP no longer takes over another port of the same device, and a
+    renewal no longer changes the rules;
+  - an answer of the router in front with a character split between two
+    chunks no longer ends the gateway, a slow or flooding device no
+    longer holds its HTTP server, and the router in front is searched for
+    again after it stopped answering or got another address;
+  - a router end created anew gets the gateway back within 30 seconds;
+    names with control characters no longer reach the terminal.
+- NAT-PMP takes the sender address on trust (UDP, as every NAT-PMP
+  gateway): it can be switched off per breakout, keeping UPnP
+  (`natpmp = false`; field "NAT-PMP"; `wanderlan breakout … --natpmp
+  off`), on by default.
+- VLAN mappings with VLAN interfaces (8021q):
+  - frames tagged with the VLAN of a native mapping are dropped there too
+    (in nftables), as with tc: no loop through the tunnel, and the switch
+    check sees the mapping;
+  - a VLAN interface goes down with its trunk port when the loop guard
+    blocks it;
+  - one the kernel refuses (e.g. one of the user's own has that VLAN of
+    the port) stops only its mapping;
+  - their names take 6 hex digits (fewer collisions; those of 1.0 are
+    replaced), and a restart without teardown keeps them.
+- `wanderlan kernel` and the status of the daemon: a module in neither list
+  is "missing" only where both lists are there, and an unknown 8021q no
+  longer says "not possible". Under systemd the daemon takes the check the
+  unit makes with full rights (`/run/wanderlan/kernel.json`) instead of
+  "unknown" for everything.
+- Terminal UI:
+  - the result of a measurement goes to its window only, and one at a
+    time (`S` or `P` while one runs shows it); a window closed while it
+    ran opens again with the result; a lost connection says so; long
+    results scroll to their end;
+  - the search of the breakouts keeps the selected one, no longer jumps
+    with the status, and `c`/`r` no longer confirm while it is typed;
+  - `f` no longer gets stuck at a group of a site that is gone.
+
 ### UPnP and NAT-PMP of a local breakout
 
 - A breakout can have UPnP of its own (`upnp = true`; Breakout `7`, field

@@ -28,7 +28,8 @@ const NETWORK_HEADER: &str = "\
 # changes the tunnel to it (\"server\", \"client\" or \"both\");
 # map = { <source VLAN> = <VLAN on its trunk, or \"native\"> };
 # tunnel_vlans = { \"<other site>\" = <the most that tunnel carries> };
-# breakout = { <VLAN> = { uplink = <interface>, except = [<networks>], upnp = true } }:
+# breakout = { <VLAN> = { uplink = <interface>, except = [<networks>], upnp = true,
+# natpmp = false } }:
 # at a client, the public destinations of the VLAN leave through its own uplink.
 # By hand a site may be named by its name instead (`server = \"hq\"`, a new
 # site as [site.hq]): the daemon writes it back with the identities.
@@ -240,6 +241,9 @@ fn breakout_line(breakouts: &Breakouts) -> Option<String> {
             }
             if b.upnp {
                 fields.push("upnp = true".into());
+            }
+            if !b.natpmp {
+                fields.push("natpmp = false".into());
             }
             if fields.is_empty() {
                 format!("{vid} = {{}}")

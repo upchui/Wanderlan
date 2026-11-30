@@ -139,6 +139,7 @@ fn breakout(bridge: &str, vid: u16) -> crate::sys::breakout::BreakoutSpec {
         v6: Err("test".into()),
         sysctls: BTreeMap::new(),
         upnp: false,
+        natpmp: true,
         mappings: Vec::new(),
     }
 }

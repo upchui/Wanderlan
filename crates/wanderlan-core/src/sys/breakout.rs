@@ -124,6 +124,9 @@ pub struct BreakoutSpec {
     /// Its devices may open ports on the uplink: the box answers UPnP and
     /// NAT-PMP (see [`crate::upnp`]).
     pub upnp: bool,
+    /// NAT-PMP too (with `upnp`): it trusts the source address of its
+    /// requests, so it can be switched off on its own.
+    pub natpmp: bool,
     /// The ports they opened (IPv4).
     pub mappings: Vec<crate::upnp::PortMapping>,
 }
@@ -143,6 +146,11 @@ impl BreakoutSpec {
     /// The uplink of its UPnP: the one IPv4 leaves by, where it has UPnP.
     pub fn upnp_uplink(&self) -> Option<&str> {
         self.v4.as_ref().ok().filter(|_| self.upnp).map(Egress::dev)
+    }
+
+    /// True if it answers NAT-PMP (with UPnP, unless switched off).
+    pub fn natpmp_on(&self) -> bool {
+        self.upnp_uplink().is_some() && self.natpmp
     }
 
     /// True if at least one family breaks out.
@@ -206,6 +214,9 @@ pub struct Changed {
 pub struct BreakoutState {
     /// The hash of the nftables tables; `None` without them.
     pub nft: Option<String>,
+    /// The hash of the table of the port mappings ([`UPNP_TABLE`]); `None`
+    /// without it.
+    pub upnp: Option<String>,
     /// The routing rules.
     pub rules: BTreeSet<RuleSpec>,
     /// The routes.
@@ -224,6 +235,7 @@ impl BreakoutState {
     /// True if nothing of the breakout is left outside its own interfaces.
     pub fn is_empty(&self) -> bool {
         self.nft.is_none()
+            && self.upnp.is_none()
             && self.rules.is_empty()
             && self.routes.is_empty()
             && self.changed.is_empty()
@@ -233,6 +245,7 @@ impl BreakoutState {
     /// and nothing changed that `want` no longer needs.
     pub fn satisfies(&self, want: &Self) -> bool {
         self.nft == want.nft
+            && self.upnp == want.upnp
             && self.rules == want.rules
             && self.routes == want.routes
             && self.addresses == want.addresses
@@ -251,8 +264,10 @@ impl BreakoutState {
 /// What the system should hold for `specs` (the breakouts whose veth pairs
 /// are in place), with or without the bridge meta of nftables.
 pub fn wanted(specs: &[BreakoutSpec], bridge_meta: bool) -> BreakoutState {
+    let upnp = upnp_body(specs);
     let mut state = BreakoutState {
         nft: (!specs.is_empty()).then(|| nft_hash(&nft_body(specs, bridge_meta))),
+        upnp: (!upnp.is_empty()).then(|| nft_hash(&upnp)),
         ..BreakoutState::default()
     };
     for spec in specs {
@@ -461,11 +476,13 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
                 crate::breakout::ROUTER_ADDRESS,
                 crate::upnp::IGD_PORT
             );
-            let _ = writeln!(
-                out,
-                "    meta protocol ip udp dport {} ether daddr set {mac} accept",
-                crate::upnp::NATPMP_PORT
-            );
+            if spec.natpmp {
+                let _ = writeln!(
+                    out,
+                    "    meta protocol ip udp dport {} ether daddr set {mac} accept",
+                    crate::upnp::NATPMP_PORT
+                );
+            }
         }
         if spec.v4.is_ok() {
             let _ = writeln!(
@@ -570,28 +587,6 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
     }
     out.push_str("  chain prerouting {\n");
     out.push_str("    type filter hook prerouting priority mangle; policy accept;\n");
-    // The connections of a port mapping (from the uplink to a device): a
-    // mark of their own, and the way to the router for what goes to it.
-    for spec in specs {
-        let Some(dev) = spec.upnp_uplink() else {
-            continue;
-        };
-        for m in &spec.mappings {
-            let _ = writeln!(
-                out,
-                "    iifname \"{dev}\" {} dport {} ct state new ct mark set 0x{:08x}",
-                m.proto.lower(),
-                m.external,
-                spec.upnp_mark()
-            );
-        }
-        let _ = writeln!(
-            out,
-            "    ct direction original ct mark 0x{:08x} meta mark set 0x{:08x}",
-            spec.upnp_mark(),
-            spec.mark()
-        );
-    }
     for spec in specs {
         let _ = writeln!(
             out,
@@ -662,25 +657,31 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
             spec.router,
             crate::upnp::IGD_PORT
         );
-        let _ = writeln!(
-            out,
-            "    iifname \"{}\" udp dport {{ {}, {} }} accept",
-            spec.router,
-            crate::upnp::SSDP_PORT,
-            crate::upnp::NATPMP_PORT
-        );
+        if spec.natpmp {
+            let _ = writeln!(
+                out,
+                "    iifname \"{}\" udp dport {{ {}, {} }} accept",
+                spec.router,
+                crate::upnp::SSDP_PORT,
+                crate::upnp::NATPMP_PORT
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    iifname \"{}\" udp dport {} accept",
+                spec.router,
+                crate::upnp::SSDP_PORT
+            );
+        }
     }
     out.push_str("    iifname @routers drop\n");
     out.push_str("  }\n");
-    // NAT-PMP to the gateway address of a device to the box itself, and the
-    // port mappings to their devices.
-    if specs.iter().any(|s| s.upnp_uplink().is_some()) {
+    // NAT-PMP to the gateway address of a device to the box itself (the
+    // port mappings are in a table of their own, see [`upnp_body`]).
+    if specs.iter().any(BreakoutSpec::natpmp_on) {
         out.push_str("  chain prerouting_nat {\n");
         out.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
-        for spec in specs {
-            let Some(dev) = spec.upnp_uplink() else {
-                continue;
-            };
+        for spec in specs.iter().filter(|s| s.natpmp_on()) {
             let _ = writeln!(
                 out,
                 "    iifname \"{}\" udp dport {} dnat ip to {}",
@@ -688,16 +689,6 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
                 crate::upnp::NATPMP_PORT,
                 crate::breakout::ROUTER_ADDRESS
             );
-            for m in &spec.mappings {
-                let _ = writeln!(
-                    out,
-                    "    iifname \"{dev}\" {} dport {} dnat ip to {}:{}",
-                    m.proto.lower(),
-                    m.external,
-                    m.client,
-                    m.port
-                );
-            }
         }
         out.push_str("  }\n");
     }
@@ -710,6 +701,105 @@ fn nft_body(specs: &[BreakoutSpec], bridge_meta: bool) -> String {
     out.push_str("  }\n");
     out.push_str("}\n");
     out
+}
+
+/// Name of the table of the port mappings (family inet): a table of its
+/// own, so that a mapping that comes or goes does not rewrite the tables
+/// of the breakout (their learned IPv6 routers would go with them).
+pub const UPNP_TABLE: &str = "wanderlan-upnp";
+/// Start of the comment of that table; the hash of its rules follows.
+const UPNP_COMMENT_PREFIX: &str = "wanderlan upnp ";
+
+/// The rules of the port mappings (empty without any): connections to the
+/// box itself on a mapped port of the uplink get a mark of their own and
+/// the way to the router of their breakout, and go to their device.
+fn upnp_body(specs: &[BreakoutSpec]) -> String {
+    let with: Vec<(&BreakoutSpec, &str)> = specs
+        .iter()
+        .filter(|s| !s.mappings.is_empty())
+        .filter_map(|s| s.upnp_uplink().map(|dev| (s, dev)))
+        .collect();
+    if with.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "table inet {UPNP_TABLE} {{");
+    let _ = writeln!(out, "  comment \"@COMMENT@\"");
+    out.push_str("  chain mapped_mark {\n");
+    out.push_str("    type filter hook prerouting priority mangle; policy accept;\n");
+    for (spec, dev) in &with {
+        for m in &spec.mappings {
+            let _ = writeln!(
+                out,
+                "    iifname \"{dev}\" fib daddr type local {} dport {} ct state new ct mark set 0x{:08x}",
+                m.proto.lower(),
+                m.external,
+                spec.upnp_mark()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "    ct direction original ct mark 0x{:08x} meta mark set 0x{:08x}",
+            spec.upnp_mark(),
+            spec.mark()
+        );
+    }
+    out.push_str("  }\n");
+    out.push_str("  chain mapped_nat {\n");
+    out.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
+    for (spec, dev) in &with {
+        for m in &spec.mappings {
+            let _ = writeln!(
+                out,
+                "    iifname \"{dev}\" fib daddr type local {} dport {} dnat ip to {}:{}",
+                m.proto.lower(),
+                m.external,
+                m.client,
+                m.port
+            );
+        }
+    }
+    out.push_str("  }\n");
+    out.push_str("}\n");
+    out
+}
+
+/// The `nft -f` script that replaces the table of the port mappings by
+/// that of `specs` (or removes it, without mappings).
+pub fn upnp_script(specs: &[BreakoutSpec]) -> String {
+    let body = upnp_body(specs);
+    let mut out = delete_upnp_script();
+    if !body.is_empty() {
+        let comment = format!("{UPNP_COMMENT_PREFIX}{}", nft_hash(&body));
+        out.push_str(&body.replace("@COMMENT@", &comment));
+    }
+    out
+}
+
+/// Removes the table of the port mappings (also when there is none).
+pub fn delete_upnp_script() -> String {
+    format!("table inet {UPNP_TABLE}\ndelete table inet {UPNP_TABLE}\n")
+}
+
+/// The hash of the table of the port mappings in the output of `nft -j
+/// list tables`, if it is there.
+pub fn parse_upnp_table(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    value
+        .get("nftables")?
+        .as_array()?
+        .iter()
+        .find_map(|object| {
+            let table = object.get("table")?;
+            (table.get("name").and_then(|n| n.as_str()) == Some(UPNP_TABLE)).then(|| {
+                table
+                    .get("comment")
+                    .and_then(|c| c.as_str())
+                    .and_then(|c| c.strip_prefix(UPNP_COMMENT_PREFIX))
+                    .unwrap_or("?")
+                    .to_string()
+            })
+        })
 }
 
 /// The base chains of other tables on the forward hook that drop what they
@@ -1095,6 +1185,7 @@ mod tests {
             v6: Err("no IPv6 default route".into()),
             sysctls: [(conf(false, "ens18", "forwarding"), "1".to_string())].into(),
             upnp: false,
+            natpmp: true,
             mappings: Vec::new(),
         }
     }
@@ -1145,15 +1236,40 @@ mod tests {
             "iifname \"wlbo10\" tcp dport 2869 accept".to_string(),
             "iifname \"wlbo10\" udp dport { 1900, 5351 } accept".to_string(),
             "iifname \"wlbo10\" udp dport 5351 dnat ip to 192.0.0.8".to_string(),
-            // The mapping: to the device, by the way back to the router.
-            "iifname \"ens18\" tcp dport 18080 ct state new ct mark set 0x5744000a".to_string(),
-            "ct direction original ct mark 0x5744000a meta mark set 0x5742000a".to_string(),
-            "iifname \"ens18\" tcp dport 18080 dnat ip to 10.30.0.13:8080".to_string(),
         ] {
             assert!(body.contains(&needle), "{needle}\n{body}");
         }
         assert_ne!(nft_hash(&plain), nft_hash(&body));
         assert!(!plain.contains("1900") && !plain.contains("prerouting_nat"));
+        // The mapping is in a table of its own (the breakout's stay as they
+        // are): only to the box itself, to the device, by the way back to the
+        // router.
+        assert!(!body.contains("18080"), "{body}");
+        let upnp = upnp_script(std::slice::from_ref(&s));
+        assert!(upnp.starts_with(&delete_upnp_script()));
+        for needle in [
+            "iifname \"ens18\" fib daddr type local tcp dport 18080 ct state new ct mark set 0x5744000a",
+            "ct direction original ct mark 0x5744000a meta mark set 0x5742000a",
+            "iifname \"ens18\" fib daddr type local tcp dport 18080 dnat ip to 10.30.0.13:8080",
+        ] {
+            assert!(upnp.contains(needle), "{needle}\n{upnp}");
+        }
+        let with = wanted(std::slice::from_ref(&s), true);
+        let hash = with.upnp.clone().expect("a table of the mappings");
+        assert!(upnp.contains(&format!("comment \"wanderlan upnp {hash}\"")));
+        // Another mapping: only that table changes.
+        let mut more = s.clone();
+        more.mappings[0].external = 18081;
+        let after = wanted(std::slice::from_ref(&more), true);
+        assert_eq!(after.nft, with.nft);
+        assert_ne!(after.upnp, with.upnp);
+        // NAT-PMP off: UPnP stays, NAT-PMP goes.
+        s.natpmp = false;
+        let body = nft_body(std::slice::from_ref(&s), true);
+        assert!(
+            body.contains("tcp dport 2869 accept") && !body.contains("5351"),
+            "{body}"
+        );
     }
 
     #[test]
