@@ -41,6 +41,23 @@ else
 fi
 check "the SYN arrives at site1 with MSS 1306" x c-site1 "grep -q 'mss 1306' /tmp/syn.txt"
 
+# IPv6 is clamped 20 bytes lower (its header is 20 bytes longer): between
+# site1 and site2 (path MTU 1500) to 1386, the SYN and its SYN-ACK.
+x c-site1 "ip -6 addr add fd20::1/64 dev trunk0.20 nodad 2>/dev/null || true"
+x c-site2 "ip -6 addr add fd20::2/64 dev trunk0.20 nodad 2>/dev/null || true"
+x c-site2 "(timeout 20 nc -6 -l 5003 >/dev/null) >/dev/null 2>&1 &
+          (timeout 20 tcpdump -nli trunk0.20 'ip6 and tcp port 5003' > /tmp/syn6.txt 2>/dev/null) &
+          sleep 1"
+x c-site1 "(timeout 20 tcpdump -nli trunk0.20 'ip6 and tcp port 5003' > /tmp/syn6.txt 2>/dev/null) & sleep 1"
+x c-site1 "echo hi | timeout 10 nc -6 -N fd20::2 5003" >/dev/null 2>&1 || true
+sleep 1
+check "an IPv6 SYN arrives at site2 with MSS 1386" \
+  x c-site2 "grep 'Flags \[S\],' /tmp/syn6.txt | grep -q 'mss 1386'"
+check "its SYN-ACK arrives at site1 with MSS 1386" \
+  x c-site1 "grep 'Flags \[S\.\],' /tmp/syn6.txt | grep -q 'mss 1386'"
+x c-site1 "ip -6 addr del fd20::1/64 dev trunk0.20 2>/dev/null || true"
+x c-site2 "ip -6 addr del fd20::2/64 dev trunk0.20 2>/dev/null || true"
+
 begin "Fragmentation: inner packets larger than the path still arrive"
 
 expect_ping c-site1 "-M do -s 1472 10.20.0.2" "1500-byte packet with DF set crosses the tunnel"

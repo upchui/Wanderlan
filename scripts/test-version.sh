@@ -40,4 +40,13 @@ expect 1.1.1
 [ "$(scripts/version.sh --commit)" = "$(git rev-parse --short=7 HEAD)" ] || fail "--commit"
 echo change >> notes
 [ "$(scripts/version.sh --commit)" = "$(git rev-parse --short=7 HEAD)-modified" ] || fail "--commit with changes"
+# --ref: the version and commit of another commit, from git alone.
+[ "$(scripts/version.sh --ref HEAD~1)" = 1.1.0 ] || fail "--ref HEAD~1"
+[ "$(scripts/version.sh --ref HEAD~2)" = 1.0.3 ] || fail "--ref HEAD~2"
+[ "$(scripts/version.sh --ref "$(git rev-list --max-parents=0 HEAD)")" = 0.2.0 ] || fail "--ref of the first commit"
+sed -i 's/^version = .*/version = "9.0.0"/' Cargo.toml
+[ "$(scripts/version.sh --ref HEAD)" = 1.1.1 ] || fail "--ref reads the working tree"
+[ "$(scripts/version.sh --ref HEAD~1 --commit)" = "$(git rev-parse --short=7 HEAD~1)" ] || fail "--ref --commit"
+[ "$(scripts/version.sh --commit --ref HEAD)" = "$(git rev-parse --short=7 HEAD)" ] || fail "--ref --commit with changes"
+! scripts/version.sh --ref no-such-commit >/dev/null 2>&1 || fail "--ref of no commit"
 echo "version test passed"

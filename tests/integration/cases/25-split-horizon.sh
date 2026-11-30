@@ -1,0 +1,58 @@
+# shellcheck shell=bash
+# Split horizon in nftables: VLAN 40 only on the tunnels of site2 (a star
+# around it), so site2 passes VLAN 40 on between its server tunnels. It
+# drops `isolated` and keeps the split horizon of the other VLANs with a
+# `wl split` rule (table bridge wanderlan). After case 20 (five servers).
+
+begin "Split horizon in nftables: site2 passes VLAN 40 on between servers"
+
+# Every tunnel without site2 carries all VLANs but 40.
+NETWORK_EXTRA=$(for pair in "site1 site3" "site1 site4" "site1 site5" "site3 site4" "site3 site5" "site4 site5"; do
+  set -- $pair
+  printf '[[tunnel]]\nbetween = ["%s", "%s"]\nvlans = "10-39,41-50"\n\n' "$1" "$2"
+done) network_toml "10-50" site1 site2 site3 site4 site5 >"$RUN_DIR/network-split.toml"
+for s in site1 site2 site3 site4 site5; do
+  configure "$s" "$RUN_DIR/network-split.toml"
+  x "$s" "wl-daemon reload"
+done
+
+tunnels_isolated() { # tunnels_isolated <site> <on|off>: all its tunnels
+  x "$1" "for p in \$(br-ports br0 tunnels); do bridge -d link show dev \$(tun \$p) | grep -q 'isolated $2' || exit 1; done"
+}
+wait_for 30 "site3's tunnel to site4 carries all VLANs but 40" \
+  eval '[ "$(vlan_summary site3 "$(tunnel_of site3 site4)")" = "10-39,41-50" ]'
+wait_for 30 "site2 passes VLAN 40 on: none of its tunnels is isolated" tunnels_isolated site2 off
+check "site2 keeps the split horizon of the other VLANs in nftables (wl split)" \
+  x site2 "nft list chain bridge wanderlan forward | grep 'comment \"wl split ' | grep -q 'vlan id { 10-39, 41-50 } drop'"
+check "site3 passes nothing on: its tunnels stay isolated, no nftables rule" \
+  eval 'tunnels_isolated site3 on && ! x site3 "nft list chain bridge wanderlan forward | grep -q \"wl split\""'
+
+client_vlan c-site3 40 10.40.0.11/24
+client_vlan c-site4 40 10.40.0.12/24
+expect_ping c-site3 10.40.0.12 "VLAN 40: site3 reaches site4 through site2"
+
+# One broadcast in VLAN 20 (split group) arrives once at every other site:
+# site2 does not pass it on between its tunnels.
+mac3=$(x c-site3 "cat /sys/class/net/trunk0/address")
+for c in c-site1 c-site4; do
+  x "$c" "rm -f /tmp/bcast.txt; (timeout 6 tcpdump -Q in -nli trunk0.20 'ether src $mac3 and icmp' > /tmp/bcast.txt 2>/dev/null) & sleep 1"
+done
+x c-site3 "ping -b -c 1 -W 1 10.20.0.255" >/dev/null 2>&1 || true
+sleep 6
+for c in c-site1 c-site4; do
+  copies=$(x "$c" "grep -c . /tmp/bcast.txt")
+  check "VLAN 20: a broadcast of site3's client arrives once at $c (got ${copies:-?})" test "$copies" = 1
+done
+
+# Back to all VLANs on every tunnel for the following cases.
+client_vlan_del c-site3 40
+client_vlan_del c-site4 40
+renew "$RUN_DIR/network-5.toml"
+for s in site1 site2 site3 site4 site5; do
+  configure "$s" "$RUN_DIR/network-5.toml"
+  x "$s" "wl-daemon reload"
+done
+wait_for 30 "site2 isolates its tunnels again, without the nftables rule" \
+  eval 'tunnels_isolated site2 on && ! x site2 "nft list chain bridge wanderlan forward | grep -q \"wl split\""'
+wait_for 30 "site3's tunnel to site4 carries VLANs 10-50 again" \
+  eval '[ "$(vlan_summary site3 "$(tunnel_of site3 site4)")" = "10-50" ]'

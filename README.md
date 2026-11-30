@@ -1097,8 +1097,9 @@ network card still computes. A kernel without BPF (`wanderlan kernel`)
 fragments outside only; the status says so.
 
 The program is checked on the kernels of Raspberry Pi OS (Pi 3/4/400/Zero
-2/CM4 and Pi 5; 5.15, 6.1, 6.6, 6.12, 6.18), each booted in QEMU with its
-own verifier and JIT: `scripts/pi-kernels.sh`.
+2/CM4 and Pi 5; 5.15, 6.1, 6.6, 6.12, 6.18), Debian 12 and 13 and Ubuntu
+24.04 (arm64), each booted in QEMU with its own verifier and JIT:
+`scripts/pi-kernels.sh`.
 
 ### Performance
 
@@ -1486,6 +1487,9 @@ scripts/cargo.sh test         # any cargo command in the build container
 scripts/build.sh amd64        # static binaries and .deb into dist/ (also arm64)
 scripts/integration.sh        # the .deb in Debian 13 containers: five sites, a router, clients
 scripts/systemd-test.sh       # the daemon under systemd with the hardened unit
+scripts/kernel-tests.sh       # the BPF programs with real frames on this machine's kernel
+scripts/pi-kernels.sh         # the same on Raspberry Pi OS, Debian and Ubuntu kernels (QEMU, arm64)
+scripts/bench.sh              # throughput and cost per frame of two sites (--ref <commit>)
 ```
 
 `scripts/integration.sh` loads the needed kernel modules into the host kernel
@@ -1494,7 +1498,10 @@ through a privileged helper container and runs the scenarios in
 `scripts/systemd-test.sh` boots two Debian 13 containers with systemd as
 PID 1 and goes through what users do: a new network, an invitation, a join, a
 mistyped `wanderland`, a deleted socket, a reset, a new network while the old
-one still lists the site, a crash, restart and stop.
+one still lists the site, a crash, restart and stop, an update from the
+previous version (`PREV_REF`, built from its commit) and a downgrade back,
+and `apt remove`; after every end it checks that nothing of wanderlan is
+left (links, tc filters, nftables tables, BPF programs and maps).
 
 The workspace has three crates: `wanderlan-core` (configuration, topology,
 views, rights, desired state, reconciliation, system access behind traits

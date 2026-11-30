@@ -6,17 +6,47 @@
 # it prints the version of Cargo.toml as it is (with a warning).
 # With --commit it prints the short commit instead (7 characters, with
 # "-modified" if tracked files have changes), or nothing without git.
-# Usage: scripts/version.sh [--commit]
+# With --ref the version (or commit) of another commit, from git alone: the
+# working tree is neither read nor changed.
+# Usage: scripts/version.sh [--ref <commit>] [--commit]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [ "${1:-}" = --commit ]; then
+ref=""
+want_commit=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ref) ref="${2:?--ref needs a commit}"; shift 2 ;;
+    --commit) want_commit=true; shift ;;
+    *) echo "usage: scripts/version.sh [--ref <commit>] [--commit]" >&2; exit 2 ;;
+  esac
+done
+if [ -n "$ref" ]; then
+  if ! git rev-parse --git-dir >/dev/null 2>&1; then
+    echo "error: --ref needs a git checkout" >&2
+    exit 1
+  fi
+  if ! hash=$(git rev-parse --verify --quiet "$ref^{commit}"); then
+    echo "error: no commit $ref" >&2
+    exit 1
+  fi
+  ref=$hash
+fi
+if [ "$want_commit" = true ]; then
   git rev-parse --git-dir >/dev/null 2>&1 || exit 0
+  if [ -n "$ref" ]; then
+    git rev-parse --short=7 "$ref"
+    exit 0
+  fi
   commit=$(git rev-parse --short=7 HEAD)
   git diff --quiet HEAD -- 2>/dev/null || commit="$commit-modified"
   echo "$commit"
   exit 0
 fi
-base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+if [ -n "$ref" ]; then
+  base=$(git show "$ref:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -n 1)
+else
+  base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+fi
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
   echo "warning: not a git checkout; the version is that of Cargo.toml" >&2
   echo "$base"
@@ -27,11 +57,12 @@ if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
   echo "$base"
   exit 0
 fi
-since=$(git log -1 --format=%H -G '^version = ' -- Cargo.toml)
+ref="${ref:-HEAD}"
+since=$(git log -1 --format=%H -G '^version = ' "$ref" -- Cargo.toml)
 if [ -z "$since" ]; then
   echo "$base"
   exit 0
 fi
-count=$(git rev-list --count "$since..HEAD")
+count=$(git rev-list --count "$since..$ref")
 IFS=. read -r major minor patch <<<"$base"
 echo "$major.$minor.$((patch + count))"

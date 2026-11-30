@@ -2,16 +2,26 @@
 # wanderland under systemd with the hardened unit of the package, driven
 # through what users do: start a network, invite, join, type `wanderland` by
 # mistake, delete the socket, reset, start a new network while the old one
-# still lists the site, join again, crash, restart, stop, update, remove and
-# install again. After every step
+# still lists the site, join again, update from the previous version and
+# downgrade back, kill, crash, restart, stop, update, remove and install
+# again. After every step
 # both services must be active, restarted only as expected, and their
-# journals free of internal errors.
+# journals free of internal errors; after every end of the daemon nothing of
+# wanderlan is left (tests/systemd/wl-state).
 #   SYSTEMDNODE_IMAGE  image (default wanderlan-systemdnode)
+#   PREV_DEB           the .deb of the previous version, for the update and
+#                      the downgrade (scripts/systemd-test.sh builds it)
 #   KEEP=1             keep the containers
+# The BPF checks look at the whole kernel, which all containers share: no
+# other test of wanderlan may run at the same time.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 COMPOSE=(docker compose -f "$here/compose.yml")
 x() { local s="$1"; shift; "${COMPOSE[@]}" exec -T "$s" bash -c "$*"; }
+if [ ! -f "${PREV_DEB:-}" ]; then
+  echo "PREV_DEB must name the .deb of the previous version (scripts/systemd-test.sh builds it)" >&2
+  exit 2
+fi
 
 failures=0
 failed=()
@@ -80,13 +90,46 @@ join() { # join <host> <code>
   expect_output "$1 joined alpha's network" 'is part of the network' "$out"
 }
 ping_ok() { x c-alpha "ping -c 2 -i 0.2 -W 1 10.20.0.2"; }
-# Nothing of wanderlan is left on a host: no bridge, tunnel or segment, no
-# nftables table, no tc filter on the trunk, no API socket.
-nothing_left() {
-  x "$1" "! ip link show br0 2>/dev/null && ! ip -o link show | grep -qE ' (vx|gt|wl)-' \
-    && ! nft list table bridge wanderlan 2>/dev/null \
-    && [ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] \
-    && ! test -e /run/wanderlan/wanderlan.sock"
+# The BPF programs and maps of wanderlan in the kernel (all containers share
+# it) that none of the given hosts uses: attached to its interfaces or held
+# by its daemon (wl-state --bpf).
+bpf_orphans() { # bpf_orphans <host to ask> [<host>...]
+  local kernel owned="" h kind id name
+  kernel=$(x "$1" "wl-state --kernel")
+  shift
+  for h in "$@"; do owned+=$(x "$h" "wl-state --bpf")$'\n'; done
+  while read -r kind id name; do
+    [ -z "$kind" ] || grep -qx "$kind $id" <<<"$owned" || echo "$kind $id $name"
+  done <<<"$kernel"
+}
+# expect_none <what> <command...>: the command prints nothing, within 5 s
+# (the kernel frees a program a moment after its filter); else it shows
+# what it printed.
+expect_none() {
+  local what="$1" out
+  shift
+  for _ in 1 2 3 4 5; do
+    out=$("$@")
+    [ -n "$out" ] || break
+    sleep 1
+  done
+  if [ -z "$out" ]; then
+    pass "$what"
+  else
+    fail "$what"
+    sed 's/^/          left: /' <<<"$out"
+  fi
+}
+# Nothing of wanderlan is left on a host (wl-state: no bridge, tunnel,
+# breakout or VLAN interface, no clsact or tc filter on any interface, no
+# nftables table, rule, route, record, socket or daemon), and the kernel has
+# no BPF program or map of wanderlan that the hosts still running do not
+# use.
+leftovers() { x "$1" wl-state; bpf_orphans "$@"; }
+nothing_left() { # nothing_left <what> <host> [<host still running>...]
+  local what="$1"
+  shift
+  expect_none "$what" leftovers "$@"
 }
 br0_index() { x alpha "ip -j link show br0 | jq -r '.[0].ifindex'"; }
 journal_cursor() { x "$1" "journalctl -n 1 --show-cursor --no-pager -o cat | sed -n 's/^-- cursor: //p'"; }
@@ -111,6 +154,11 @@ cleanup() {
 trap cleanup EXIT
 "${COMPOSE[@]}" down -v -t 1 >/dev/null 2>&1
 "${COMPOSE[@]}" up -d --quiet-pull || exit 1
+# Next to the package of the image (this version): that of the previous one.
+for s in alpha beta; do
+  "${COMPOSE[@]}" cp "$PREV_DEB" "$s:/var/cache/wanderlan-test/prev.deb" >/dev/null 2>&1 \
+    || { echo "cannot copy $PREV_DEB into $s" >&2; exit 1; }
+done
 
 begin "Boot: the package's service starts, unconfigured"
 for s in alpha beta; do
@@ -118,6 +166,7 @@ for s in alpha beta; do
   wait_for 30 "$s: wanderland answers" x "$s" "wanderlan status --json"
   check "$s is unconfigured" test "$(state "$s")" = unconfigured
 done
+expect_none "the kernel has no BPF program or map of wanderlan (no other test runs)" bpf_orphans alpha
 for c in c-alpha c-beta; do
   wait_for 30 "$c is ready" x "$c" "test -f /run/node-ready"
 done
@@ -244,6 +293,7 @@ wait_for 20 "VLAN 20: the clients reach each other with the split" ping_ok
 x beta "systemctl stop wanderland"
 check "beta stopped: no tunnel and no program left" \
   eval '[ -z "$(x beta "ip -o link show type vxlan")" ] && [ "$(programs)" = 0 ]'
+nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta started again: it splits again (fragments inside)" \
   x beta "tc filter show dev \$(tun alpha) egress | grep -q 'wl-frag-1446'"
@@ -273,6 +323,7 @@ x beta "systemctl stop wanderland"
 check "beta: after a stop forwarding on $uplink is off again" test "$(forwarding)" = 0
 check "beta: no breakout interface, table or rule is left" \
   x beta "! ip link show wlbo20 2>/dev/null && ! nft list table inet wanderlan-breakout 2>/dev/null && ! ip rule show | grep -q 'proto 87' && [ ! -e /var/lib/wanderlan/breakout-sysctl ]"
+nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta: the breakout is back after the start" \
   x beta "wanderlan status --json | jq -e '.breakout[0].ready'"
@@ -282,7 +333,185 @@ x beta "ip route del default via 10.8.0.254"
 wait_for 30 "VLAN 20: the clients still reach each other" ping_ok
 healthy
 
+DEBS=/var/cache/wanderlan-test
+new_ver=$(x beta "dpkg-deb -f $DEBS/wanderlan.deb Version")
+prev_ver=$(x beta "dpkg-deb -f $DEBS/prev.deb Version")
+# runs <host> <version>: the package and the running daemon are of <version>.
+runs() {
+  x "$1" "dpkg-query -W -f '\${Version}' wanderlan | grep -qxF '$2' \
+    && wanderlan status --json | jq -e --arg v '$2' '.state == \"running\" and (.version | split(\" \")[0]) == \$v'"
+}
+# apt_get <what> <host> <arguments>: apt-get as on a real host, without
+# questions (the configuration files the daemon wrote stay).
+apt_get() {
+  local what="$1" host="$2" out
+  shift 2
+  if out=$(x "$host" "DEBIAN_FRONTEND=noninteractive apt-get -y -q -o Dpkg::Options::=--force-confdef \
+      -o Dpkg::Options::=--force-confold $* </dev/null 2>&1"); then
+    pass "$what"
+  else
+    fail "$what"
+    tail -n 20 <<<"$out" | sed 's/^/          /'
+  fi
+}
+# What beta gets configured below, in place: the mapping (BPF both ways on
+# trunk0), the split on its tunnel to alpha and the breakout.
+features() {
+  x beta "tc filter show dev trunk0 ingress | grep -q '130>30' && tc filter show dev trunk0 egress | grep -q '30>130' \
+    && tc filter show dev \$(tun alpha) egress | grep -qE 'wl-frag-1446|frag=1446' \
+    && wanderlan status --json | jq -e '.breakout[0].ready' >/dev/null"
+}
+works() { # works <when>
+  wait_for 30 "VLAN 20 works $1" ping_ok
+  wait_for 30 "VLAN 30 (130 at beta) works $1" x c-alpha "ping -c 2 -i 0.2 -W 1 10.30.0.2"
+  wait_for 30 "packets of 1500 bytes pass $1" x c-beta "ping -c 2 -i 0.2 -W 1 -s 1472 10.20.0.1"
+}
+# Interfaces and directions with more than one tc filter.
+doubled() { x "$1" wl-state | awk '$1 == "filter" {print $2, $3}' | sort | uniq -d; }
+# gone <host> <wl-state --bpf of before>: none of those programs and maps is
+# in the kernel any more (the kernel never reuses an id).
+gone() {
+  local kernel kind id
+  kernel=$(x "$1" "wl-state --kernel")
+  while read -r kind id; do
+    [ -z "$kind" ] || ! grep -q "^$kind $id " <<<"$kernel" || return 1
+  done <<<"$2"
+}
+# listed <host> <wl-state --bpf>: the kernel lists all those programs as
+# wanderlan's (wl_…), so the checks of the kernel see them.
+listed() {
+  local kernel kind id
+  kernel=$(x "$1" "wl-state --kernel")
+  while read -r kind id; do
+    [ "$kind" != prog ] || grep -q "^prog $id wl_" <<<"$kernel" || return 1
+  done <<<"$2"
+}
+# settled <host>: wl-state once it holds still (two samples 2 s apart agree).
+settled() {
+  local a b
+  b=$(x "$1" wl-state)
+  for _ in $(seq 1 15); do
+    a=$b
+    sleep 2
+    b=$(x "$1" wl-state)
+    [ "$a" != "$b" ] || break
+  done
+  printf '%s\n' "$b"
+}
+# as_fresh <what> <host> <wl-state>: a restart (the daemon removes
+# everything, the cleanup, a new daemon) builds the same again, nothing more
+# and nothing less.
+as_fresh() {
+  local what="$1" host="$2" now=""
+  x "$host" "systemctl restart wanderland"
+  for _ in $(seq 1 60); do
+    now=$(x "$host" wl-state)
+    [ "$now" != "$3" ] || break
+    sleep 1
+  done
+  if [ "$now" = "$3" ]; then
+    pass "$what"
+  else
+    fail "$what"
+    diff <(printf '%s\n' "$3") <(printf '%s\n' "$now") | sed 's/^/          /'
+  fi
+}
+# after_change <what was installed>: the checks after an update or a
+# downgrade on beta; $cursor is the journal before it, $before what of BPF
+# the version before used.
+after_change() {
+  local now
+  check "the daemon before removed everything before the new one started" \
+    eval 'journal_since beta "$cursor" | grep "Stopping; removing everything wanderlan created" >/dev/null'
+  wait_for 60 "beta: the mapping, the split and the breakout are in place again" features
+  works "after the $1"
+  check "beta: none of the $(grep -c . <<<"$before") BPF programs and maps of the version before is left" \
+    gone beta "$before"
+  expect_none "beta: at most one tc filter per interface and direction (nothing twice)" doubled beta
+  now=$(x beta "wl-state --bpf")
+  check "beta uses BPF programs ($(grep -c '^prog' <<<"$now")), the kernel lists them as wanderlan's" \
+    eval 'grep -q "^prog" <<<"$now" && listed beta "$now"'
+  expect_none "no BPF program or map of wanderlan that neither host uses" bpf_orphans beta alpha beta
+}
+# show_state <host> <wl-state> <title>: it as info, and that it sees what
+# wanderlan built (else the comparisons with it would prove nothing).
+show_state() {
+  local shown="$2" tunnel
+  tunnel=$(x "$1" "tun alpha")
+  echo "  info  $3:"
+  sed 's/^/          /' <<<"$shown"
+  check "wl-state sees the bridge, the filters of the tunnel and of trunk0 both ways, nftables" \
+    eval 'grep -q "^link br0$" <<<"$shown" && grep -q "^filter $tunnel egress " <<<"$shown" \
+      && grep -q "^filter trunk0 ingress " <<<"$shown" && grep -q "^filter trunk0 egress " <<<"$shown" \
+      && grep -q "^nft " <<<"$shown"'
+}
+
+begin "Update from the previous version ($prev_ver) and downgrade back"
+apt_get "beta: apt-get installs the previous version $prev_ver over $new_ver" \
+  beta install --allow-downgrades "$DEBS/prev.deb"
+wait_for 30 "beta runs $prev_ver" runs beta "$prev_ver"
+wait_for 30 "VLAN 20 works between $new_ver (alpha) and $prev_ver (beta)" ping_ok
+x c-alpha "ip link add link trunk0 name trunk0.30 type vlan id 30 && ip addr add 10.30.0.1/24 dev trunk0.30 && ip link set trunk0.30 up"
+x c-beta "ip link add link trunk0 name trunk0.130 type vlan id 130 && ip addr add 10.30.0.2/24 dev trunk0.130 && ip link set trunk0.130 up"
+check "alpha maps VLAN 30 to 130 at beta" x alpha "wanderlan map add beta 30 130 --confirm"
+check "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
+x beta "ip route replace default via 10.8.0.254"
+check "alpha lets beta break out VLAN 20" x alpha "wanderlan breakout beta 20 on --confirm"
+wait_for 60 "beta ($prev_ver): the mapping on trunk0 both ways, the split on its tunnel, the breakout" features
+works "with $prev_ver"
+before=$(x beta "wl-state --bpf")
+check "beta ($prev_ver) uses BPF programs ($(grep -c '^prog' <<<"$before")), the kernel lists them as wanderlan's" \
+  eval 'grep -q "^prog" <<<"$before" && listed beta "$before"'
+
+cursor=$(journal_cursor beta)
+apt_get "beta: apt-get updates to $new_ver" beta install "$DEBS/wanderlan.deb"
+wait_for 30 "beta runs $new_ver" runs beta "$new_ver"
+after_change update
+state=$(settled beta)
+show_state beta "$state" "what of wanderlan is on beta after the update"
+as_fresh "beta: the update left exactly what a fresh start of $new_ver builds" beta "$state"
+works "after a restart"
+
+before=$(x beta "wl-state --bpf")
+cursor=$(journal_cursor beta)
+apt_get "beta: apt-get downgrades to $prev_ver" beta install --allow-downgrades "$DEBS/prev.deb"
+wait_for 30 "beta runs $prev_ver again" runs beta "$prev_ver"
+after_change downgrade
+state=$(settled beta)
+show_state beta "$state" "what of wanderlan is on beta after the downgrade"
+as_fresh "beta: the downgrade left exactly what a fresh start of $prev_ver builds" beta "$state"
+works "after a restart"
+
+before=$(x beta "wl-state --bpf")
+cursor=$(journal_cursor beta)
+apt_get "beta: apt-get updates to $new_ver again" beta install "$DEBS/wanderlan.deb"
+wait_for 30 "beta runs $new_ver again" runs beta "$new_ver"
+after_change update
+healthy
+
+begin "kill -9 without a restart, and a stop: the cleanup alone leaves nothing"
+dropin=/run/systemd/system/wanderland.service.d
+x beta "mkdir -p $dropin && printf '[Service]\nRestart=no\n' > $dropin/no-restart.conf && systemctl daemon-reload"
+x beta "kill -KILL \$(systemctl show -p MainPID --value wanderland)"
+wait_for 30 "beta: the daemon is dead and its cleanup ran (ExecStopPost)" x beta "systemctl is-failed -q wanderland"
+nothing_left "beta killed: nothing of wanderlan left (mapping, split and breakout were on)" beta alpha
+x beta "rm -r $dropin && systemctl daemon-reload && systemctl start wanderland"
+wait_for 60 "beta started again: the mapping, the split and the breakout are in place" features
+works "after the start"
+x beta "systemctl stop wanderland"
+nothing_left "beta stopped: nothing of wanderlan left (mapping, split and breakout were on)" beta alpha
+x beta "systemctl start wanderland"
+wait_for 60 "beta started again: the mapping, the split and the breakout are in place" features
+works "after the start"
+# The mapping and the split stay for the rest: beta keeps BPF programs while
+# alpha is checked.
+check "alpha takes the breakout of beta back" x alpha "wanderlan breakout beta 20 off --confirm"
+x beta "ip route del default via 10.8.0.254"
+wait_for 30 "VLAN 20 works" ping_ok
+healthy
+
 begin "A crash: the cleanup removes what is left, the restart builds it anew"
+dead=$(x alpha "wl-state --bpf")
 before=$(br0_index)
 cursor=$(journal_cursor alpha)
 failures_before=$failures
@@ -316,6 +545,8 @@ if [ "$failures" -gt "$failures_before" ]; then
   annotate "crash cleanup" "$report"
 fi
 wait_for 30 "VLAN 20 works" ping_ok
+check "none of the $(grep -c . <<<"$dead") BPF programs and maps of the dead daemon is left" gone alpha "$dead"
+expect_none "no BPF program or map of wanderlan that neither host uses" bpf_orphans alpha alpha beta
 healthy
 
 begin "systemctl restart and stop/start"
@@ -324,7 +555,7 @@ RESTARTS[alpha]=0 # an explicit start resets systemd's counter
 wait_for 20 "alpha runs again after a restart" x alpha "wanderlan status --json | jq -e '.state == \"running\"'"
 wait_for 30 "VLAN 20 works after the restart" ping_ok
 x alpha "systemctl stop wanderland"
-check "stopping removes everything: interfaces, nftables, tc, socket" nothing_left alpha
+nothing_left "stopping removes everything: interfaces, tc, nftables, BPF, socket" alpha beta
 x alpha "systemctl start wanderland"
 wait_for 20 "alpha runs again after a start" x alpha "wanderlan status --json | jq -e '.state == \"running\"'"
 wait_for 30 "VLAN 20 works after the start" ping_ok
@@ -344,13 +575,22 @@ healthy
 begin "Removing the package removes everything, installing it again brings it back"
 x alpha "dpkg -r wanderlan >/dev/null 2>&1"
 check "the package is removed" x alpha "! test -x /usr/bin/wanderland"
-check "nothing of wanderlan is left" nothing_left alpha
+nothing_left "nothing of wanderlan is left" alpha beta
 check "the configuration is kept" x alpha "site-entry alpha | grep -q '^address = '"
 x alpha "dpkg -i /var/cache/wanderlan-test/wanderlan.deb >/dev/null 2>&1"
 wait_for 20 "alpha runs again with its configuration" \
   x alpha "systemctl is-active wanderland | grep -qx active && wanderlan status --json | jq -e '.state == \"running\"'"
 wait_for 30 "VLAN 20 works again" ping_ok
 healthy
+
+begin "apt-get remove (not purge) on beta, with its mapping and split on; then alpha stops too"
+check "beta still has its BPF programs" x beta "wl-state --bpf | grep -q '^prog'"
+apt_get "beta: apt-get remove wanderlan" beta remove wanderlan
+check "beta: the package is removed" x beta "! test -x /usr/bin/wanderland"
+nothing_left "beta: nothing of wanderlan is left" beta alpha
+check "beta: the configuration is kept" x beta "grep -q '^self' /etc/wanderlan/local.toml"
+x alpha "systemctl stop wanderland"
+nothing_left "alpha stopped too: nothing of wanderlan on alpha nor in the kernel" alpha
 
 echo
 if [ "$failures" -eq 0 ]; then

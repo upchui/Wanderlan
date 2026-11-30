@@ -31,11 +31,17 @@ join site1 in case 92 (clients behind NAT, VXLAN in `nat` mode).
 Options: `KEEP=1` keeps the containers running, `CASES="10 20"` runs only
 some cases.
 
-## The BPF program on Raspberry Pi kernels
+## The BPF programs on other kernels
 
-`scripts/pi-kernels.sh` runs the kernel tests of the program that splits
-packets (`crates/wanderlan-core/src/sys/frag.rs`) on the kernels of
-Raspberry Pi OS: each package is fetched from the Pi archive (once, Docker
-volume `wanderlan-pi-kernels`) and booted in QEMU (arm64) with the test
-binary in an initramfs (`tests/pi/boot-kernels`). Arguments pick kernels,
-e.g. `scripts/pi-kernels.sh 6.18:2712 bullseye:20221104`.
+The kernel tests of the BPF programs (modules `in_kernel` in
+`crates/wanderlan-core/src/sys/`: real frames through veth pairs, bridges and
+tunnels) run in two ways:
+
+* `scripts/kernel-tests.sh`: on the kernel of this machine, as root in a
+  container (NET_ADMIN, BPF).
+* `scripts/pi-kernels.sh`: on the kernels of Raspberry Pi OS (5.15 to 6.18,
+  Pi 3/4 and Pi 5), Debian 12 and 13 and Ubuntu 24.04 (arm64). Each package
+  is fetched once (Docker volume `wanderlan-pi-kernels`) and booted in QEMU
+  with the test binary in an initramfs (`tests/pi/boot-kernels`), so every
+  program meets the verifier and JIT of that kernel. Arguments pick kernels,
+  e.g. `scripts/pi-kernels.sh 6.18:2712 bullseye:20221104 debian:12`.

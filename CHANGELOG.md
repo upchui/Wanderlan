@@ -10,6 +10,23 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Checks before the datapath moves to BPF
+
+- The systemd test updates from the previous version and downgrades back
+  (each built from its commit), removes the package, and checks after every
+  end (stop, kill, crash, update, downgrade, remove) that nothing of
+  wanderlan is left: links, tc filters, nftables tables, BPF programs and
+  maps.
+- The BPF programs are also checked on the kernels of Debian 12 and 13 and
+  Ubuntu 24.04 (arm64, in QEMU) and on the kernel of the machine
+  (`scripts/kernel-tests.sh`).
+- New integration checks hold today's behaviour: the split horizon of a site
+  that passes VLANs on between servers (case 25: passed on, a broadcast
+  arrives once), the MSS of IPv6, the fixed source port of tunnels through
+  NAT, no frame of a breakout in a tunnel.
+- `scripts/bench.sh`: throughput and cost per frame of two sites, for a
+  commit or the working tree, to compare before and after.
+
 ### VLAN mappings in BPF on every kernel
 
 - The VLAN mappings of a trunk port are two small BPF programs (incoming,

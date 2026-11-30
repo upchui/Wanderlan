@@ -102,8 +102,21 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the previous version is built from its commit
       - name: Load kernel modules
         run: scripts/load-modules.sh
+      - name: Build the .deb of the previous version (update and downgrade)
+        # The commit before this one, as scripts/systemd-test.sh builds it.
+        run: |
+          ref=HEAD~1
+          dir=target/systemd-test/prev
+          mkdir -p "$dir"
+          git archive "$ref" | docker build -f docker/Dockerfile --target artifacts \
+            --build-arg WANDERLAN_VERSION="$(scripts/version.sh --ref "$ref")" \
+            --build-arg WANDERLAN_COMMIT="$(scripts/version.sh --ref "$ref" --commit)" \
+            --output "type=local,dest=$dir" -
+          echo "PREV_DEB=$(ls "$PWD/$dir"/wanderlan_*.deb)" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v4
       - name: Build systemdnode image (systemd as PID 1, installs the .deb)
         uses: docker/build-push-action@v7

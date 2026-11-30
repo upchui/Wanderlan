@@ -1,0 +1,120 @@
+# Benchmark topology of scripts/bench.sh: two sites, each with its own
+# underlay network behind a router (like tests/integration) and a client on
+# its trunk. Own project name and subnets, so it runs next to the
+# integration and systemd tests.
+#
+# The t-* containers hold the measuring tools (tests/bench/Dockerfile, the
+# same for every commit measured) and share the network namespace of a
+# client or site; t-site1 and t-site2 are privileged for bpftool.
+name: wanderlan-bench
+
+x-common: &common
+  image: ${BENCH_IMAGE:-wanderlan-bench:worktree}
+  init: true
+  cap_add: [NET_ADMIN, BPF]
+  stop_grace_period: 5s
+  sysctls:
+    net.ipv6.conf.all.disable_ipv6: "1"
+    net.ipv6.conf.default.disable_ipv6: "1"
+
+x-client: &client
+  <<: *common
+  sysctls:
+    net.ipv6.conf.all.disable_ipv6: "0"
+    net.ipv6.conf.default.disable_ipv6: "0"
+
+x-tools: &tools
+  image: ${BENCH_TOOLS_IMAGE:-wanderlan-bench-tools}
+  init: true
+  stop_grace_period: 1s
+
+services:
+  router:
+    <<: *common
+    hostname: router
+    environment:
+      ROLE: router
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    networks:
+      ul-site1: { ipv4_address: 10.152.1.254 }
+      ul-site2: { ipv4_address: 10.152.2.254 }
+
+  site1:
+    <<: *common
+    hostname: site1
+    environment:
+      ROLE: site
+      TRUNK_NET: "10.252.1."
+      GATEWAY: 10.152.1.254
+    networks:
+      ul-site1: { ipv4_address: 10.152.1.10 }
+      tr-site1: { ipv4_address: 10.252.1.10 }
+
+  c-site1:
+    <<: *client
+    hostname: c-site1
+    environment:
+      ROLE: client
+      TRUNK_NET: "10.252.1."
+    networks:
+      tr-site1: { ipv4_address: 10.252.1.20 }
+
+  site2:
+    <<: *common
+    hostname: site2
+    environment:
+      ROLE: site
+      TRUNK_NET: "10.252.2."
+      GATEWAY: 10.152.2.254
+    networks:
+      ul-site2: { ipv4_address: 10.152.2.10 }
+      tr-site2: { ipv4_address: 10.252.2.10 }
+
+  c-site2:
+    <<: *client
+    hostname: c-site2
+    environment:
+      ROLE: client
+      TRUNK_NET: "10.252.2."
+    networks:
+      tr-site2: { ipv4_address: 10.252.2.20 }
+
+  t-site1:
+    <<: *tools
+    privileged: true
+    network_mode: "service:site1"
+    depends_on: [site1]
+  t-site2:
+    <<: *tools
+    privileged: true
+    network_mode: "service:site2"
+    depends_on: [site2]
+  t-c1:
+    <<: *tools
+    network_mode: "service:c-site1"
+    depends_on: [c-site1]
+  t-c2:
+    <<: *tools
+    network_mode: "service:c-site2"
+    depends_on: [c-site2]
+
+networks:
+  ul-site1:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.152.1.0/24 }]
+  ul-site2:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.152.2.0/24 }]
+  tr-site1:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.252.1.0/24 }]
+  tr-site2:
+    internal: true
+    ipam:
+      config: [{ subnet: 10.252.2.0/24 }]

@@ -574,26 +574,15 @@ mod tests {
         assert_eq!(first.bytes()[..2], [ALU64 | MOV | X, (R1 << 4) | R6]);
     }
 
-    /// The verifier of the running kernel takes it. Needs CAP_BPF, as root:
-    /// `docker run --cap-add NET_ADMIN --cap-add BPF … wanderlan-base cargo
-    /// test -p wanderlan-core frag -- --ignored` (with a target directory of
-    /// its own, e.g. `-e CARGO_TARGET_DIR=/tmp/target`).
-    #[test]
-    #[ignore = "needs CAP_BPF"]
-    fn the_kernel_takes_the_program() {
-        for limit in [MIN_LIMIT, 1346, 1446] {
-            if let Err(e) = load(limit) {
-                panic!("limit {limit}: {e}");
-            }
-        }
-    }
-
-    /// Frames through a veth pair with the filter on one end (CAP_NET_ADMIN
-    /// and CAP_BPF, see above).
+    /// The tests that need a real kernel (CAP_NET_ADMIN and CAP_BPF, as
+    /// root); every module of them is named `in_kernel`, so that the filter
+    /// `::in_kernel::` selects them all: on the running kernel
+    /// `scripts/kernel-tests.sh`, on kernels in QEMU `scripts/pi-kernels.sh`.
     #[allow(unsafe_code)]
-    mod kernel {
+    mod in_kernel {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
+        use super::super::{MIN_LIMIT, load};
         use crate::sys::netlink::Netlink;
         use crate::sys::tc::TcOps as _;
         use crate::sys::{LinkUpdate, NetOps as _};
@@ -790,6 +779,18 @@ mod tests {
             payload
         }
 
+        /// The verifier of the running kernel takes it.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_kernel_takes_the_program() {
+            for limit in [MIN_LIMIT, 1346, 1446] {
+                if let Err(e) = load(limit) {
+                    panic!("limit {limit}: {e}");
+                }
+            }
+        }
+
+        /// Frames through a veth pair with the filter on one end.
         #[tokio::test]
         #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
         async fn large_packets_leave_in_parts() {

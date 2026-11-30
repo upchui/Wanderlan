@@ -298,40 +298,10 @@ mod tests {
         }
     }
 
-    /// The verifier of the running kernel takes it (see the tests of
-    /// [`super::super::frag`] for how to run them).
-    #[test]
-    #[ignore = "needs CAP_BPF"]
-    fn the_kernel_takes_the_program() {
-        let many: Vec<(u16, TcAction)> = (1..=300)
-            .map(|v| {
-                (
-                    v,
-                    if v % 7 == 0 {
-                        TcAction::Drop
-                    } else {
-                        TcAction::Translate(v + 1000)
-                    },
-                )
-            })
-            .collect();
-        for rules in [
-            vec![(30, TcAction::Translate(130))],
-            vec![(30, TcAction::Drop)],
-            many,
-        ] {
-            if let Err(e) = load(&rules) {
-                panic!("{} rules: {e}", rules.len());
-            }
-        }
-    }
-
-    /// Frames through a veth pair with the programs on its ends (CAP_NET_ADMIN
-    /// and CAP_BPF, see the tests of [`super::super::frag`]). The tags come
-    /// and go through 8021q interfaces, so that they are in the metadata
-    /// of the frames, as the bridge and the receive path put them there.
+    /// The tests that need a real kernel (CAP_NET_ADMIN and CAP_BPF; the
+    /// filter `::in_kernel::`, see the tests of [`crate::sys::frag`]).
     #[allow(unsafe_code)]
-    mod kernel {
+    mod in_kernel {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
         use rtnetlink::LinkVlan;
@@ -453,6 +423,37 @@ mod tests {
             }
         }
 
+        /// The verifier of the running kernel takes it.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_kernel_takes_the_program() {
+            let many: Vec<(u16, TcAction)> = (1..=300)
+                .map(|v| {
+                    (
+                        v,
+                        if v % 7 == 0 {
+                            TcAction::Drop
+                        } else {
+                            TcAction::Translate(v + 1000)
+                        },
+                    )
+                })
+                .collect();
+            for rules in [
+                vec![(30, TcAction::Translate(130))],
+                vec![(30, TcAction::Drop)],
+                many,
+            ] {
+                if let Err(e) = load(&rules) {
+                    panic!("{} rules: {e}", rules.len());
+                }
+            }
+        }
+
+        /// Frames through a veth pair with the programs on its ends. The tags
+        /// come and go through 8021q interfaces, so that they are in the
+        /// metadata of the frames, as the bridge and the receive path put
+        /// them there.
         #[tokio::test]
         #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
         async fn tags_are_rewritten_and_dropped() {

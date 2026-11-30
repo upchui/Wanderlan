@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Runs the kernel tests of the BPF programs of wanderlan (splitting packets,
-# crates/wanderlan-core/src/sys/frag.rs; the VLAN mappings, vlan.rs) on the
-# kernels of Raspberry Pi OS, each booted in QEMU (arm64): their
-# verifier, their JIT, real frames. Downloads the kernel packages once
-# (Docker volume wanderlan-pi-kernels).
+# Runs the kernel tests of wanderlan-core (every test below a module
+# `in_kernel`: the BPF programs that split packets and map VLANs,
+# crates/wanderlan-core/src/sys/frag.rs and vlan.rs) on arm64 kernels, each
+# booted in QEMU: Raspberry Pi OS, Debian and Ubuntu. Their verifier, their
+# JIT, real frames. Downloads the kernel packages once (Docker volume
+# wanderlan-pi-kernels); tests/pi/boot-kernels says which kernels there are.
+# The running kernel: scripts/kernel-tests.sh.
 # Usage: scripts/pi-kernels.sh [<series>:<variant>...]
-#   default: 6.18:v8 6.18:2712 6.12:v8 6.6:v8 bullseye:20230405 bullseye:20221104
+#   default: 6.18:v8 6.18:2712 6.12:v8 6.6:v8 bullseye:20230405
+#            bullseye:20221104 debian:12 debian:13 ubuntu:24.04
 set -euo pipefail
 cd "$(dirname "$0")/.."
 target=aarch64-unknown-linux-musl
@@ -14,5 +17,5 @@ bin=$(scripts/cargo.sh test -p wanderlan-core --lib --locked --target "$target" 
 [ -n "$bin" ] && [ -f "$bin" ] || { echo "the test binary for $target was not built" >&2; exit 1; }
 docker build -q -f docker/Dockerfile --target pikernel -t wanderlan-pikernel . >/dev/null
 docker volume create wanderlan-pi-kernels >/dev/null
-docker run --rm -v wanderlan-pi-kernels:/cache -v "$PWD/$bin":/frag-tests:ro \
+docker run --rm -v wanderlan-pi-kernels:/cache -v "$PWD/$bin":/kernel-tests:ro \
   -e PI_KERNEL_TIMEOUT wanderlan-pikernel "$@"

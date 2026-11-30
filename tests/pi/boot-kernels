@@ -1,27 +1,41 @@
 #!/usr/bin/env bash
-# Boots kernels of Raspberry Pi OS in QEMU (arm64) and runs the kernel tests
-# of the BPF programs of wanderlan on each: splitting packets
-# (crates/wanderlan-core/src/sys/frag.rs) and the VLAN mappings (vlan.rs);
-# their verifier, their JIT, real frames through a veth pair. Runs in the
-# image of the stage `pikernel` (see scripts/pi-kernels.sh), with the test
-# binary at /frag-tests and a cache for the packages at /cache.
+# Boots arm64 kernels in QEMU and runs the kernel tests of wanderlan-core on
+# each: every test below a module `in_kernel` (filter `::in_kernel::`), e.g.
+# the BPF programs that split packets (crates/wanderlan-core/src/sys/frag.rs)
+# and map VLANs (vlan.rs) through that kernel's verifier and JIT and real
+# frames through veth pairs. Runs in the image of the stage `pikernel` (see
+# scripts/pi-kernels.sh), with the test binary at /kernel-tests and a cache
+# for the packages at /cache.
 #
-# A kernel is <series>:<variant>, e.g. 6.18:v8 (Pi 3/4/400/Zero 2/CM4),
-# 6.18:2712 (Pi 5), or bullseye:<date> for a package raspberrypi-kernel of
-# Raspberry Pi OS 11 (bullseye:20230405 is 6.1.21, bullseye:20221104 5.15).
+# A kernel is <series>:<variant>:
+#   6.18:v8, 6.18:2712   Raspberry Pi OS 12+ (v8: Pi 3/4/400/Zero 2/CM4,
+#                        2712: Pi 5), the newest package of that series
+#   bullseye:<date>      a package raspberrypi-kernel of Raspberry Pi OS 11
+#                        (bullseye:20230405 is 6.1.21, bullseye:20221104 5.15)
+#   debian:<12|13>       the kernel of Debian (metapackage linux-image-arm64,
+#                        newest of the release, -updates and -security)
+#   ubuntu:<24.04|26.04> the kernel of Ubuntu from <release>-updates
+#                        (metapackage linux-image-generic: linux-image-unsigned,
+#                        linux-modules and, where there is one, -extra;
+#                        26.04 is an EFI zboot image)
 set -euo pipefail
 
 NEW_POOL=https://archive.raspberrypi.com/debian/pool/main/l/linux
 OLD_POOL=https://archive.raspberrypi.org/debian/pool/main/r/raspberrypi-firmware
+DEBIAN=https://deb.debian.org/debian
+DEBIAN_SECURITY=https://deb.debian.org/debian-security
+UBUNTU=https://ports.ubuntu.com/ubuntu-ports
+MODULES=(veth sch_ingress cls_bpf 8021q bridge vxlan tun)
 TIMEOUT=${PI_KERNEL_TIMEOUT:-600}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# fetch <url> <file>: once (the cache keeps it).
+# fetch <url>: once, into /cache/<its file name> (the cache keeps it).
 fetch() {
-  if [ ! -s "/cache/$2" ]; then
-    curl -fsSL -o "/cache/$2.part" "$1/$2" || return 1
-    mv -f "/cache/$2.part" "/cache/$2"
+  local file="/cache/${1##*/}"
+  if [ ! -s "$file" ]; then
+    curl -fsSL -o "$file.part" "$1" || return 1
+    mv -f "$file.part" "$file"
   fi
 }
 
@@ -32,32 +46,124 @@ newest() {
     sort -uV | tail -n 1
 }
 
-# unpack <spec> <dir>: the kernel at <dir>/kernel, its modules below <dir>/root.
-unpack() {
-  local spec="$1" dir="$2" deb series variant
-  series=${spec%%:*}
-  variant=${spec#*:}
-  if [ "$series" = bullseye ]; then
-    deb="raspberrypi-kernel_1.${variant}-1_arm64.deb"
-    fetch "$OLD_POOL" "$deb" || { echo "cannot fetch $deb" >&2; return 1; }
-  else
-    deb=$(newest "$series" "$variant")
-    [ -n "$deb" ] || { echo "no kernel $series for rpi-$variant in the pool" >&2; return 1; }
-    fetch "$NEW_POOL" "$deb" || { echo "cannot fetch $deb" >&2; return 1; }
-  fi
-  echo "  package $deb" >&2
-  dpkg-deb -x "/cache/$deb" "$dir/root"
-  local kernel
-  kernel=$(find "$dir/root/boot" -maxdepth 1 \( -name 'vmlinuz-*' -o -name kernel8.img \) | head -n 1)
-  [ -n "$kernel" ] || { echo "no arm64 kernel in $deb" >&2; return 1; }
-  cp "$kernel" "$dir/kernel"
+# index <out> <mirror> <suite>...: the arm64 packages of the suites (main),
+# one per line: package, version, URL, depends (tab-separated).
+index() {
+  local out="$1" mirror="$2" suite
+  shift 2
+  for suite in "$@"; do
+    curl -fsSL "$mirror/dists/$suite/main/binary-arm64/Packages.xz" | xz -dc |
+      awk -v mirror="$mirror" '
+        function emit() { if (p != "") print p "\t" v "\t" mirror "/" f "\t" d; p = v = f = d = "" }
+        /^Package: / { p = $2 }
+        /^Version: / { v = $2 }
+        /^Filename: / { f = $2 }
+        /^Depends: / { d = substr($0, 10) }
+        /^$/ { emit() }
+        END { emit() }' >>"$out" || { echo "cannot read $mirror $suite" >&2; return 1; }
+  done
 }
 
-# The module directory of the arm64 kernel (a package of bullseye has several;
-# newer ones keep them below /usr).
+# url <index> <package>: the URL of its newest version.
+url() {
+  awk -F'\t' -v p="$2" '$1 == p { print $2 "\t" $3 }' "$1" | sort -V | tail -n 1 | cut -f2
+}
+
+# kernel_of <index> <metapackage>: the kernel package the newest version of
+# the metapackage depends on.
+kernel_of() {
+  awk -F'\t' -v p="$2" '$1 == p { print $2 "\t" $4 }' "$1" | sort -V | tail -n 1 |
+    cut -f2 | grep -oE 'linux-image-[0-9][^ ,(]*' | head -n 1
+}
+
+# debs <spec> <dir>: the URLs of the packages of a kernel, one per line.
+debs() {
+  local series="$1" variant="$2" dir="$3" deb suite kernel u
+  case "$series" in
+    bullseye) echo "$OLD_POOL/raspberrypi-kernel_1.${variant}-1_arm64.deb" ;;
+    debian)
+      case "$variant" in 12) suite=bookworm ;; 13) suite=trixie ;; *) suite=$variant ;; esac
+      index "$dir/index" "$DEBIAN" "$suite" "$suite-updates" || return 1
+      index "$dir/index" "$DEBIAN_SECURITY" "$suite-security" || return 1
+      kernel=$(kernel_of "$dir/index" linux-image-arm64)
+      [ -n "$kernel" ] || { echo "no linux-image-arm64 in $suite" >&2; return 1; }
+      url "$dir/index" "$kernel"
+      ;;
+    ubuntu)
+      case "$variant" in 24.04) suite=noble ;; 26.04) suite=resolute ;; *) suite=$variant ;; esac
+      index "$dir/index" "$UBUNTU" "$suite-updates" || return 1
+      kernel=$(kernel_of "$dir/index" linux-image-generic)
+      [ -n "$kernel" ] || { echo "no linux-image-generic in $suite-updates" >&2; return 1; }
+      for deb in linux-image-unsigned linux-modules; do
+        u=$(url "$dir/index" "$deb-${kernel#linux-image-}")
+        [ -n "$u" ] || { echo "no $deb-${kernel#linux-image-} in $suite-updates" >&2; return 1; }
+        echo "$u"
+      done
+      # Up to 24.04 sch_ingress and cls_bpf are in -extra; later ones have none.
+      url "$dir/index" "linux-modules-extra-${kernel#linux-image-}"
+      ;;
+    *)
+      deb=$(newest "$series" "$variant")
+      [ -n "$deb" ] || { echo "no kernel $series for rpi-$variant in the pool" >&2; return 1; }
+      echo "$NEW_POOL/$deb"
+      ;;
+  esac
+}
+
+# image <file> <out>: the plain arm64 Image, from a plain, gzip or EFI zboot
+# one ("zimg" at byte 4; the payload's offset and size at bytes 8 and 12, its
+# compression at 24).
+image() {
+  local magic offset size method
+  magic=$(head -c 8 "$1" | od -An -tx1 | tr -d ' \n')
+  case "$magic" in
+    1f8b*) gzip -dc "$1" >"$2" 2>/dev/null || true ;;
+    4d5a????7a696d67)
+      read -r offset size < <(od -An -tu4 -j 8 -N 8 "$1")
+      method=$(dd if="$1" bs=1 skip=24 count=32 status=none | tr -d '\0')
+      echo "  EFI zboot, $method" >&2
+      tail -c +$((offset + 1)) "$1" | head -c "$size" >"$2.z"
+      case "$method" in
+        gzip) gzip -dc "$2.z" >"$2" 2>/dev/null || true ;;
+        zstd | zstd22) zstd -qdc "$2.z" >"$2" || true ;;
+        xz) xz -dc "$2.z" >"$2" 2>/dev/null || true ;;
+        lzma) xz -F lzma -dc "$2.z" >"$2" 2>/dev/null || true ;;
+        *) echo "zboot payload with $method" >&2; return 1 ;;
+      esac
+      rm -f "$2.z"
+      ;;
+    *) cp "$1" "$2" ;;
+  esac
+  # An arm64 Image says "ARM\x64" at byte 56.
+  [ "$(od -An -tx1 -j 56 -N 4 "$2" | tr -d ' \n')" = 41524d64 ] ||
+    { echo "no arm64 Image in $1" >&2; return 1; }
+}
+
+# unpack <spec> <dir>: the kernel at <dir>/kernel, its modules below
+# <dir>/root/lib/modules.
+unpack() {
+  local spec="$1" dir="$2" urls u kernel
+  urls=$(debs "${spec%%:*}" "${spec#*:}" "$dir") || return 1
+  mkdir -p "$dir/root"
+  for u in $urls; do
+    fetch "$u" || { echo "cannot fetch $u" >&2; return 1; }
+    echo "  package ${u##*/}" >&2
+    dpkg-deb -x "/cache/${u##*/}" "$dir/root"
+  done
+  # Newer packages keep the modules below /usr.
+  if [ -d "$dir/root/usr/lib/modules" ]; then
+    mkdir -p "$dir/root/lib/modules"
+    cp -a "$dir/root/usr/lib/modules/." "$dir/root/lib/modules/"
+  fi
+  kernel=$(find "$dir/root/boot" -maxdepth 1 \( -name 'vmlinuz-*' -o -name kernel8.img \) | head -n 1)
+  [ -n "$kernel" ] || { echo "no arm64 kernel in the packages" >&2; return 1; }
+  image "$kernel" "$dir/kernel"
+}
+
+# The module directory of the arm64 kernel (a package of bullseye has several).
 moddir() {
-  find "$1/root/lib/modules" "$1/root/usr/lib/modules" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
-    grep -E '(-v8\+|rpi-v8|rpi-2712)$' | head -n 1
+  find "$1/root/lib/modules" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
+    grep -E '(-v8\+|rpi-v8|rpi-2712|-arm64|-generic)$' | head -n 1
 }
 
 # unpacked <file> <to>: a module, decompressed.
@@ -78,8 +184,12 @@ load_order() {
   shift 2
   for name in "$@"; do
     grep -qx "$name.ko" "$out/order" 2>/dev/null && continue
-    file=$(find "$mods" -name "$name.ko" -o -name "$name.ko.*" | head -n 1)
-    [ -n "$file" ] || continue
+    file=$(find "$mods" -name "${name//_/[_-]}.ko" -o -name "${name//_/[_-]}.ko.*" | head -n 1)
+    if [ -z "$file" ]; then
+      grep -qE "/${name//_/[_-]}\.ko$" "$mods/modules.builtin" 2>/dev/null ||
+        echo "  no module $name" >&2
+      continue
+    fi
     unpacked "$file" "$out/$name.ko"
     deps=$(grep -a -o 'depends=[^[:cntrl:]]*' "$out/$name.ko" | head -n 1 | cut -d= -f2 | tr ',' ' ')
     for d in $deps; do load_order "$mods" "$out" "$d"; done
@@ -92,42 +202,42 @@ initramfs() {
   local dir="$1" mods="$2" root="$1/initramfs"
   mkdir -p "$root"/{bin,proc,sys,dev,modules}
   cp /opt/busybox-arm64/usr/bin/busybox "$root/bin/busybox"
-  cp /frag-tests "$root/frag-tests"
+  cp /kernel-tests "$root/kernel-tests"
   : >"$root/modules/order"
-  load_order "$mods" "$root/modules" veth sch_ingress cls_bpf 8021q
+  load_order "$mods" "$root/modules" "${MODULES[@]}"
+  echo "  modules: $(tr '\n' ' ' <"$root/modules/order")" >&2
   cat >"$root/init" <<'EOF'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
 mount -t proc proc /proc
 mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
 for m in $(cat /modules/order); do insmod "/modules/$m" || echo "insmod $m failed"; done
-echo "PI-KERNEL $(uname -r) $(uname -m)"
-/frag-tests --include-ignored --test-threads=1 sys::frag sys::vlan
-echo "PI-KERNEL-RESULT $?"
+echo "IN-KERNEL $(uname -r) $(uname -m)"
+/kernel-tests --include-ignored --test-threads=1 ::in_kernel::
+echo "IN-KERNEL-RESULT $?"
 poweroff -f
 EOF
-  chmod +x "$root/init" "$root/frag-tests"
+  chmod +x "$root/init" "$root/kernel-tests"
   (cd "$root" && find . | cpio -o -H newc --quiet | gzip -1) >"$dir/initrd.gz"
 }
 
-# boot <spec>: 0 if the tests of both programs pass on that kernel.
+# boot <spec>: 0 if the kernel tests pass on that kernel: the test binary
+# says "test result: ok" with at least one passed and none failed.
 boot() {
   local spec="$1" dir="$WORK/${1//[:\/]/-}" mods log
   mkdir -p "$dir"
   unpack "$spec" "$dir" || return 1
   mods=$(moddir "$dir")
-  [ -n "$mods" ] || { echo "no arm64 modules in the package" >&2; return 1; }
+  [ -n "$mods" ] || { echo "no arm64 modules in the packages" >&2; return 1; }
   initramfs "$dir" "$mods"
   log="$dir/console.log"
   timeout "$TIMEOUT" qemu-system-aarch64 -M virt -cpu max -smp 2 -m 2048 \
     -nographic -nic none -no-reboot -kernel "$dir/kernel" -initrd "$dir/initrd.gz" \
-    -append "console=ttyAMA0 panic=-1 rdinit=/init" >"$log" 2>&1 || true
-  tr -d '\r' <"$log" | grep -E '^PI-KERNEL|^test |test result|panicked|assertion|BPF|insmod' | sed 's/^/    /' >&2
-  if grep -q 'PI-KERNEL-RESULT 0' "$log" &&
-    grep -q 'frag::tests::the_kernel_takes_the_program \.\.\. ok' "$log" &&
-    grep -q 'large_packets_leave_in_parts \.\.\. ok' "$log" &&
-    grep -q 'vlan::tests::the_kernel_takes_the_program \.\.\. ok' "$log" &&
-    grep -q 'tags_are_rewritten_and_dropped \.\.\. ok' "$log"; then
+    -append "console=ttyAMA0 panic=-1 loglevel=4 rdinit=/init" >"$log" 2>&1 || true
+  tr -d '\r' <"$log" | grep -E '^IN-KERNEL|^test |test result|panicked|assertion|BPF|insmod' | sed 's/^/    /' >&2
+  if tr -d '\r' <"$log" | grep -q '^IN-KERNEL-RESULT 0$' &&
+    tr -d '\r' <"$log" | grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed;'; then
     return 0
   fi
   echo "    --- the end of its console:" >&2
@@ -137,10 +247,11 @@ boot() {
 
 KERNELS=("$@")
 [ ${#KERNELS[@]} -gt 0 ] ||
-  KERNELS=(6.18:v8 6.18:2712 6.12:v8 6.6:v8 bullseye:20230405 bullseye:20221104)
+  KERNELS=(6.18:v8 6.18:2712 6.12:v8 6.6:v8 bullseye:20230405 bullseye:20221104
+    debian:12 debian:13 ubuntu:24.04)
 failed=()
 for k in "${KERNELS[@]}"; do
-  echo "== Raspberry Pi kernel $k" >&2
+  echo "== kernel $k" >&2
   if boot "$k"; then
     echo "  ok   $k" >&2
   else
@@ -152,4 +263,4 @@ if [ ${#failed[@]} -gt 0 ]; then
   echo "Failed on: ${failed[*]}" >&2
   exit 1
 fi
-echo "The programs passed on every Raspberry Pi kernel: ${KERNELS[*]}" >&2
+echo "The kernel tests passed on every kernel: ${KERNELS[*]}" >&2

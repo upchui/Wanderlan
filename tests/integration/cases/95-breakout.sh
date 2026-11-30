@@ -59,6 +59,21 @@ x c-site1 "ip -6 addr add 2001:db8:44::11/64 dev trunk0.44 nodad 2>/dev/null || 
 expect_ping c-site3 2001:db8:44::11 "VLAN 44: IPv6 to another device of the VLAN stays in the tunnel"
 check "a frame for a router goes to its port only (never into a tunnel)" \
   x site3 "nft list table bridge wanderlan-breakout | grep -q 'ether daddr @routermacs oifname != @ports drop'"
+# Nothing the router of VLAN 44 (02:77:6c:00:00:2c) sends enters a tunnel:
+# its ARP request (a broadcast) and its answers reach the device at site3,
+# no device of VLAN 44 at another site.
+for c in c-site1 c-site2 c-site3; do
+  x "$c" "rm -f /tmp/bo.txt; (timeout 8 tcpdump -nli trunk0.44 'ether src 02:77:6c:00:00:2c' > /tmp/bo.txt 2>/dev/null) & sleep 1"
+done
+x site3 "ip neigh flush dev wlbo44"
+x c-site3 "ping -c 3 -i 0.3 -W 1 203.0.113.1" >/dev/null 2>&1 || true
+sleep 6
+check "the router's ARP request and answers reach the device at site3" \
+  x c-site3 "grep -q 'who-has 10.44.0.3 tell 192.0.0.8' /tmp/bo.txt && grep -q 'ICMP echo reply' /tmp/bo.txt"
+for c in c-site1 c-site2; do
+  n=$(x "$c" "grep -c . /tmp/bo.txt")
+  check "no frame of the router reaches $c (another site; got ${n:-?})" test "$n" = 0
+done
 # Only what goes through a tunnel gets a smaller MSS: the breakout keeps the
 # one of the devices (1460 behind a trunk of 1500).
 x router "rm -f /tmp/syn44.txt; (timeout 60 nc -l 5002 >/dev/null) >/dev/null 2>&1 &

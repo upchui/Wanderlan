@@ -60,6 +60,20 @@ expect_ping c-natc1 10.20.0.32 "VLAN 20: the two reach each other through site1"
 check "site1 never opened a flow towards the boxes behind the NAT" \
   x nat "nft list chain ip watch pre | grep -q 'counter packets 0 bytes 0'"
 
+# The frames of the speed test go through the tunnel in 64 flows: the
+# VXLAN interface sends them from 51822 or 51823, the rule in output puts
+# 51822 into every packet (one mapping at the NAT).
+lan=$(x nat "ip -o -4 addr show | awk '/ 192\\.168\\.77\\./ {print \$2; exit}'")
+x nat "rm -f /tmp/sport.txt; (timeout 60 tcpdump -nqli $lan -s 64 'src host 192.168.77.11 and udp dst port 51822' > /tmp/sport.txt 2>/dev/null) & sleep 1"
+speed=$(x natc1 "wanderlan speedtest site1 --seconds 1 --json" 2>&1)
+x nat "pkill -INT -x tcpdump; sleep 1"
+read -r all fixed <<<"$(x nat "echo \$(grep -c . /tmp/sport.txt) \$(grep -c ' 192.168.77.11.51822 > ' /tmp/sport.txt)")"
+if [ "${all:-0}" -gt 100 ] && [ "$fixed" = "$all" ]; then
+  pass "every tunnel packet of natc1 leaves from port 51822 (speed test, 64 flows: $all packets)"
+else
+  fail "tunnel packets of natc1 from port 51822: ${fixed:-?} of ${all:-?} (speed test: $speed)"
+fi
+
 begin "NAT: a new mapping (the NAT forgot the flows) is followed"
 
 before=$(peer_of site1 natc1 .endpoint)

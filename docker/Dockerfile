@@ -6,7 +6,7 @@
 #   build     release build for TARGET plus .deb package (output in /out)
 #   artifacts the contents of /out only, for `docker build --output`
 #   testnode  slim Debian with the built .deb installed, simulates a site
-#   pikernel  QEMU (arm64) for the kernel tests on Raspberry Pi OS kernels
+#   pikernel  QEMU for the kernel tests on arm64 kernels (Pi OS, Debian, Ubuntu)
 #   modloader loads the kernel modules for the integration tests
 #   aptrepo   apt-ftparchive and gpg to build the APT repository
 #   repotest  fresh Debian/Ubuntu that installs wanderlan from the APT repo
@@ -90,7 +90,7 @@ FROM ${DEBIAN_IMAGE} AS testnode
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       iproute2 nftables iputils-ping tcpdump netcat-openbsd jq procps conntrack \
-      ethtool iperf3 miniupnpc natpmpc \
+      ethtool iperf3 miniupnpc natpmpc bpftool \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /tmp/out/
 RUN cd /tmp/out \
@@ -119,15 +119,15 @@ RUN cd /tmp/out \
  # Docker image forbids it, for builds).
  && rm -f /usr/sbin/policy-rc.d
 COPY tests/integration/node/ /usr/local/bin/
-COPY tests/systemd/wl-node-setup /usr/local/bin/
+COPY tests/systemd/wl-node-setup tests/systemd/wl-state /usr/local/bin/
 COPY tests/systemd/wl-node-setup.service /etc/systemd/system/
 RUN systemctl enable wl-node-setup.service wanderland.service \
  && systemctl mask getty.target console-getty.service systemd-firstboot.service
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
 
-# Boots kernels of Raspberry Pi OS in QEMU (arm64) for the kernel tests of
-# the BPF program that splits packets (scripts/pi-kernels.sh).
+# Boots arm64 kernels (Raspberry Pi OS, Debian, Ubuntu) in QEMU for the kernel
+# tests of wanderlan-core (scripts/pi-kernels.sh).
 FROM ${DEBIAN_IMAGE} AS pikernel
 RUN dpkg --add-architecture arm64 \
  && apt-get update \
