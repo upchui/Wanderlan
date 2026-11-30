@@ -300,6 +300,7 @@ async fn perform(client: &Client, request: Request) -> Result<Reply, ClientError
         r @ Request::Tune(_) => Reply::Tuned(client.call(r).await?),
         r @ Request::Perf(_) => Reply::Perf(Box::new(client.call(r).await?)),
         r @ Request::Speedtest(_) => Reply::Speedtest(Box::new(client.call(r).await?)),
+        r @ Request::UpnpClose(_) => Reply::UpnpClosed(client.call(r).await?),
         r @ (Request::Rollback
         | Request::Unblock(_)
         | Request::ProbeNow

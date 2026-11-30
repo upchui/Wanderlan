@@ -85,6 +85,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
             Modal::Site { name, scroll } => details::site(frame, app, name, *scroll, body),
             Modal::Ports(p) => ports::draw(frame, app, p, body),
             Modal::Uplinks(p) => uplinks::draw(frame, app, p, body),
+            Modal::UpnpPorts { router, selected } => {
+                breakout::ports(frame, app, router, *selected, body);
+            }
             Modal::Networks { selected } => details::networks(frame, app, *selected, body),
             Modal::Measurement { scroll } => popup::measurement(frame, app, *scroll, body),
         }

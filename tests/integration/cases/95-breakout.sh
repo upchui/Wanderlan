@@ -135,6 +135,38 @@ check "NAT-PMP: c-site3 opens UDP 8081" \
   x c-site3 "natpmpc -g 10.44.0.1 -a 8081 8081 udp 3600 2>&1 | grep -qi 'Mapped public port 8081'"
 wait_for 30 "site3 forwards UDP 8081 to c-site3" \
   x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'udp dport 8081 dnat ip to 10.44.0.3:8081'"
+# A restart of the daemon (also every update) takes the ports up again
+# (upnp.json). From now on a device is gone after 20 s instead of 10 min.
+mark=$(daemon_log_lines site3)
+x site3 "WANDERLAND_UPNP_GONE_SECS=20 wl-daemon restart"
+wait_for 60 "after a restart site3 forwards UDP 8081 to c-site3 again" \
+  x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'udp dport 8081 dnat ip to 10.44.0.3:8081'"
+wait_for 30 "c-site3 answers ARP: wanderlan upnp names its MAC address" \
+  x site3 "wanderlan upnp | grep -Eq 'device 10.44.0.3 \([0-9a-f:]{17}\): there'"
+check "wanderlan upnp close 44 udp 8081" \
+  x site3 "wanderlan upnp close 44 udp 8081 | grep -q 'Closed UDP 8081'"
+wait_for 30 "closed by hand: the forwarding of UDP 8081 is gone" \
+  x site3 "! nft list table inet wanderlan-upnp 2>/dev/null | grep -q 'dport 8081'"
+# A device that is gone loses its ports: a second address of c-site3 asks
+# for TCP 18090 without end (7 days), then goes.
+x c-site3 "ip addr add 10.44.0.33/24 dev trunk0.44"
+body='<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:AddPortMapping xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewRemoteHost></NewRemoteHost><NewExternalPort>18090</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>8090</NewInternalPort><NewInternalClient>10.44.0.33</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>gone</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>'
+printf 'POST /ctl/IPConn HTTP/1.1\r\nHOST: 192.0.0.8:2869\r\nCONTENT-TYPE: text/xml; charset="utf-8"\r\nSOAPACTION: "urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping"\r\nCONTENT-LENGTH: %d\r\nCONNECTION: close\r\n\r\n%s' \
+  "${#body}" "$body" | put c-site3 /tmp/add.http
+check "10.44.0.33 opens TCP 18090 without end" \
+  x c-site3 "timeout 10 nc -N -s 10.44.0.33 192.0.0.8 2869 < /tmp/add.http | grep -q '200 OK'"
+wait_for 30 "site3 forwards 18090 to 10.44.0.33, for 7 days at most" \
+  x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'tcp dport 18090 dnat ip to 10.44.0.33:8090' && wanderlan upnp | grep 'TCP 18090' | grep -q 'days'"
+x c-site3 "ip addr del 10.44.0.33/24 dev trunk0.44"
+wait_for 90 "10.44.0.33 no longer answers: its port goes" \
+  x site3 "! nft list table inet wanderlan-upnp 2>/dev/null | grep -q 'dport 18090'"
+said=$(daemon_log_since site3 "$mark" | grep -c '10.44.0.33 not seen for' || true)
+check "site3 says so ($said)" test "$said" = 1
+# NAT-PMP again for the switch below.
+check "NAT-PMP: c-site3 opens UDP 8081 again" \
+  x c-site3 "natpmpc -g 10.44.0.1 -a 8081 8081 udp 3600 2>&1 | grep -qi 'Mapped public port 8081'"
+wait_for 30 "site3 forwards UDP 8081 to c-site3" \
+  x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'udp dport 8081 dnat ip to 10.44.0.3:8081'"
 # NAT-PMP off (UPnP stays): its rules and its ports go.
 check "NAT-PMP off for VLAN 44 of site3" x site3 "wanderlan breakout site3 44 on --natpmp off --confirm"
 wait_for 30 "site3 answers no NAT-PMP, and its UDP 8081 is closed" \
@@ -144,6 +176,8 @@ check "UPnP still answers, and the status says NAT-PMP is off" \
 check "UPnP off again" x site3 "wanderlan breakout site3 44 on --upnp off --natpmp on --confirm"
 wait_for 30 "site3 is no gateway of VLAN 44 any more" \
   x site3 "! nft list table inet wanderlan-breakout | grep -Eq '2869|5351' && ! nft list table inet wanderlan-upnp 2>/dev/null"
+check "nothing of it is kept for the next start" \
+  x site3 "! grep -qs wlbo44 /var/lib/wanderlan/upnp.json"
 x site3 "ip addr del 5.11.0.10/32 dev $updev" || true
 x router "ip route del 5.11.0.10/32" || true
 

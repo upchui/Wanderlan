@@ -245,6 +245,12 @@ impl Paths {
         self.config_dir.join("local.toml")
     }
 
+    /// The ports the devices opened at the breakouts (UPnP, NAT-PMP), for
+    /// the next start.
+    pub fn upnp(&self) -> PathBuf {
+        self.state_dir.join("upnp.json")
+    }
+
     fn confirmed_dir(&self) -> PathBuf {
         self.state_dir.join("confirmed")
     }

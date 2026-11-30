@@ -10,6 +10,26 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### UPnP ports are cleaned up
+
+- A device with UPnP or NAT-PMP ports that does not answer ARP for 10
+  minutes, or whose address another device has now, loses its ports, also
+  at the router in front. The box asks the devices every few minutes from
+  the router end of the breakout.
+- A UPnP lease asked for without end lasts 7 days (as UPnP IGD 2 says);
+  before, it stayed until the breakout or the daemon ended.
+- The ports survive a restart of the daemon (also an update): they are kept
+  in `upnp.json` in the state directory and taken up at the next start.
+  When the daemon stops, it closes them at the router in front, and a
+  router in front found at another uplink (or one no longer needed) gets
+  its ports deleted before it is forgotten. A reset, a removed network, and
+  a site without configuration stop every gateway.
+- Ports are closed by hand: Breakout (`7`), `p`, a window with each port,
+  its device (MAC, whether it is there) and its time left; `d` closes one,
+  `D` every port of a device, `e` the switches. `wanderlan upnp` lists them,
+  `wanderlan upnp close <vlan> tcp|udp <port>` or `… <device>` closes them
+  (a new request: the daemon must be of this version).
+
 ### Fixes, sixth review
 
 - UPnP of a breakout:

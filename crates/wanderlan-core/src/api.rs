@@ -98,6 +98,23 @@ pub enum Request {
     /// Resets a network and removes it from the box (not the default
     /// network) → [`ResetReport`].
     RemoveNetwork(NetworkParams),
+    /// Closes ports a device opened at a breakout of this site (UPnP,
+    /// NAT-PMP) → [`UpnpClosed`].
+    UpnpClose(UpnpCloseParams),
+}
+
+/// Parameters of [`Request::UpnpClose`]: one port, or every port of a
+/// device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpnpCloseParams {
+    /// The router end of the breakout ([`BreakoutStatus::router`]).
+    pub router: String,
+    /// The port outside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<(crate::upnp::Proto, u16)>,
+    /// Every port of this device (its address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// Parameters of [`Request::AddNetwork`] and [`Request::RemoveNetwork`].
@@ -1116,6 +1133,28 @@ pub struct UpnpStatus {
     /// NAT-PMP answered too (else only UPnP).
     #[serde(default = "nat_pmp_default")]
     pub natpmp: bool,
+    /// The devices with ports, as the box last saw them.
+    #[serde(default)]
+    pub devices: Vec<UpnpDevice>,
+}
+
+/// Answer to [`Request::UpnpClose`]: the ports that were closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpnpClosed {
+    /// The ports closed.
+    pub closed: Vec<crate::upnp::PortMapping>,
+}
+
+/// A device with ports at a breakout: whether it is still there (it
+/// answers ARP). One gone for 10 minutes loses its ports.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpnpDevice {
+    /// Its address in the VLAN.
+    pub address: String,
+    /// Its MAC address, once it answered.
+    pub mac: Option<String>,
+    /// Since when it does not answer (seconds since the epoch).
+    pub missing_since: Option<u64>,
 }
 
 fn nat_pmp_default() -> bool {

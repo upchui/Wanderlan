@@ -897,6 +897,70 @@ fn breakout_form() {
 /// Enter on the uplink of a breakout lists the interfaces of this box (not
 /// its trunk port); the one chosen goes into the form, Esc changes nothing.
 #[test]
+fn upnp_ports_window() {
+    use wanderlan_core::api::{UpnpDevice, UpnpStatus};
+    use wanderlan_core::upnp::{PortMapping, Proto, Via};
+    let mut app = with_breakouts();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let device: std::net::Ipv4Addr = "10.10.0.23".parse().unwrap();
+    let mapping = |proto, external, via| PortMapping {
+        proto,
+        external,
+        client: device,
+        port: external,
+        description: "game".into(),
+        expires: Some(now + 3 * 86_400 + 100),
+        via,
+    };
+    if let Some(status) = app.status.as_mut() {
+        status.breakout[0].upnp = Some(UpnpStatus {
+            mappings: vec![
+                mapping(Proto::Tcp, 18080, Via::Upnp),
+                mapping(Proto::Udp, 3074, Via::NatPmp),
+            ],
+            external: Some("203.0.113.7".into()),
+            upstream: "203.0.113.7 of ens18 is public: the ports are open to the internet".into(),
+            natpmp: true,
+            devices: vec![UpnpDevice {
+                address: device.to_string(),
+                mac: Some("aa:bb:cc:00:00:23".into()),
+                missing_since: Some(now - 240),
+            }],
+        });
+    }
+    let heim = id("heim");
+    if let Some(site) = app.draft.as_mut().and_then(|d| d.network.site_mut(heim)) {
+        site.breakout.entry(10).or_default().upnp = true;
+    }
+    key(&mut app, KeyCode::Char('7'));
+    app.breakouts_selected = app
+        .breakout_rows()
+        .iter()
+        .position(|r| *r == (heim, 10))
+        .expect("VLAN 10 of heim");
+    key(&mut app, KeyCode::Char('p'));
+    assert!(matches!(&app.modal, Some(Modal::UpnpPorts { router, .. }) if router == "wlbo10"));
+    insta::assert_snapshot!(render_size(&app, 120, 24));
+    // D: every port of the device, after a question.
+    key(&mut app, KeyCode::Char('D'));
+    let fx = app.update(Msg::Key(KeyEvent::new(
+        KeyCode::Char('y'),
+        KeyModifiers::NONE,
+    )));
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            crate::tui::app::Effect::Request(Request::UpnpClose(p))
+                if p.router == "wlbo10" && p.device.as_deref() == Some("10.10.0.23")
+        )),
+        "{fx:?}"
+    );
+    assert!(matches!(&app.modal, Some(Modal::UpnpPorts { .. })));
+}
+
+#[test]
 fn breakout_uplinks() {
     use wanderlan_core::api::UplinkStatus;
     let mut app = with_breakouts();

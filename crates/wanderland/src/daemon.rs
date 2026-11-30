@@ -295,6 +295,8 @@ pub enum Input {
         mappings: Vec<wanderlan_core::upnp::PortMapping>,
         /// For the status.
         status: api::UpnpStatus,
+        /// What went by itself (devices gone), for the log.
+        notes: Vec<String>,
     },
     /// The DHCP watch of a shared trunk found a client whose requests go
     /// unanswered, or that recovered.
@@ -583,6 +585,13 @@ struct Controller {
     upnp: watch::Sender<crate::upnp::Targets>,
     /// The state of their gateways, by router end.
     upnp_status: BTreeMap<String, api::UpnpStatus>,
+    /// Ports to close by hand, to the gateways.
+    upnp_closes: mpsc::Sender<crate::upnp::Close>,
+    /// What the gateways had before the start (`upnp.json`), until their
+    /// breakout is in place again.
+    upnp_saved: crate::upnp::SavedAll,
+    /// What `upnp.json` holds, as written last.
+    upnp_written: Option<String>,
     /// The interfaces the tunnel packets leave and come in by.
     underlay_nics: BTreeSet<String>,
     /// The interface the tunnel to each peer runs by.
@@ -733,6 +742,9 @@ pub async fn run(args: Args) -> Result<()> {
         }
     };
 
+    // The UPnP gateways close their ports at the router in front (and keep
+    // them in upnp.json for the next start) while the networks still run.
+    crate::upnp::stop_all(Duration::from_secs(5)).await;
     // The netlink connection stays until everything is removed.
     for network in &networks {
         network.task.abort();
@@ -784,6 +796,7 @@ impl Controller {
         let (keepalive_tx, keepalive_rx) = watch::channel(keepalive::Keepalives::default());
         let (switch_tx, switch_rx) = watch::channel(shared_switch::Targets::default());
         let (upnp_tx, upnp_rx) = watch::channel(crate::upnp::Targets::default());
+        let (upnp_closes, upnp_closes_rx) = mpsc::channel(8);
         let services = vec![
             (
                 "probes",
@@ -804,9 +817,13 @@ impl Controller {
                 "switch check",
                 shared_switch::spawn(switch_rx, inputs_tx.clone()),
             ),
-            ("UPnP", crate::upnp::spawn(upnp_rx, inputs_tx.clone())),
+            (
+                "UPnP",
+                crate::upnp::spawn(upnp_rx, inputs_tx.clone(), upnp_closes_rx),
+            ),
         ];
         let invites = Invites::load(paths.invites());
+        let upnp_saved = crate::upnp::load(&paths.upnp());
         let ctl = Controller {
             sys: shared.sys.clone(),
             host: shared.host.clone(),
@@ -880,6 +897,9 @@ impl Controller {
             switch_check: switch_tx,
             upnp: upnp_tx,
             upnp_status: BTreeMap::new(),
+            upnp_closes,
+            upnp_saved,
+            upnp_written: None,
             underlay_nics: BTreeSet::new(),
             underlay_by_peer: BTreeMap::new(),
             tunnels_up: BTreeSet::new(),
@@ -2295,7 +2315,8 @@ impl Controller {
                 id,
                 mappings,
                 status,
-            } => self.upnp_event(router, id, mappings, status).await,
+                notes,
+            } => self.upnp_event(router, id, mappings, status, notes).await,
             Input::Loop(report) => {
                 if self.runtime.blocked.insert(report.port.clone()) {
                     let peer = self.config.as_ref().and_then(|c| {
@@ -3820,6 +3841,7 @@ impl Controller {
             Request::Join(_) | Request::Speedtest(_) | Request::Perf(_) | Request::Tune(_) => {
                 Err(ApiError::new("handled separately"))
             }
+            Request::UpnpClose(params) => to_value(&self.upnp_close(params).await?),
             Request::Reset => to_value(&self.reset().await?),
             Request::Networks | Request::AddNetwork(_) | Request::RemoveNetwork(_) => Err(
                 ApiError::new("the networks of the box are handled by the daemon itself"),
@@ -4784,6 +4806,7 @@ impl Controller {
         self.bridges.clear();
         self.conflicts.clear();
         self.runtime = Runtime::default();
+        self.clear_upnp(true);
         self.applied_key = None;
         self.last_error = None;
         self.rejected.clear();
@@ -5405,6 +5428,7 @@ impl Controller {
         self.runtime.conntrack = std::path::Path::new(CONNTRACK_MAX).exists();
         let events = self.events.clone();
         let Some(cfg) = self.config.clone() else {
+            self.clear_upnp(false);
             // The host waits for every network to say what it wants.
             self.host
                 .reconcile(&self.network, None, |c| events.info(c.to_string()))
@@ -5626,7 +5650,16 @@ impl Controller {
         let mut reserved = self.host.ports_of_others(&self.network);
         reserved.extend(wanderlan_core::merge::ports(desired));
         let site = self.own_id().map(|id| id.to_string()).unwrap_or_default();
-        let list: Vec<crate::upnp::Target> = desired
+        // What was saved goes to its gateway when that starts (once), and
+        // only while its breakout has UPnP (its uplink may come later).
+        self.upnp_saved.retain(|router, saved| {
+            desired
+                .breakout
+                .iter()
+                .any(|b| b.router == *router && b.id == saved.id && b.upnp)
+        });
+        let before = self.upnp.borrow().list.clone();
+        let mut list: Vec<crate::upnp::Target> = desired
             .breakout
             .iter()
             .filter(|b| self.bridges.contains(&b.bridge))
@@ -5634,7 +5667,9 @@ impl Controller {
                 let dev = b.upnp_uplink()?;
                 Some(crate::upnp::Target {
                     id: b.id,
+                    vid: b.vid,
                     router: b.router.clone(),
+                    mac: b.mac,
                     mark: b.mark(),
                     uplink: dev.to_string(),
                     // A public one, where it has several.
@@ -5647,9 +5682,20 @@ impl Controller {
                     reserved: reserved.clone(),
                     seed: format!("{site} {} {}", self.network, b.id),
                     natpmp: b.natpmp,
+                    restore: None,
                 })
             })
             .collect();
+        for target in &mut list {
+            target.restore = match before
+                .iter()
+                .find(|t| t.router == target.router && t.id == target.id)
+            {
+                // Its gateway runs: as it was (no change for it).
+                Some(running) => running.restore.clone(),
+                None => self.upnp_saved.remove(&target.router),
+            };
+        }
         self.runtime
             .upnp
             .retain(|id, _| list.iter().any(|t| t.id == *id));
@@ -5662,6 +5708,146 @@ impl Controller {
             }
             changed
         });
+        self.save_upnp();
+    }
+
+    /// Closes ports of a breakout by hand: one, or every one of a device.
+    async fn upnp_close(
+        &mut self,
+        params: api::UpnpCloseParams,
+    ) -> Result<api::UpnpClosed, ApiError> {
+        let device = params
+            .device
+            .as_deref()
+            .map(|d| {
+                d.parse::<Ipv4Addr>()
+                    .map_err(|_| ApiError::new(format!("{d} is no IPv4 address")))
+            })
+            .transpose()?;
+        if params.port.is_none() && device.is_none() {
+            return Err(ApiError::new("give a port or the address of a device"));
+        }
+        let vid = self
+            .upnp
+            .borrow()
+            .list
+            .iter()
+            .find(|t| t.router == params.router)
+            .map(|t| t.vid);
+        let Some(vid) = vid else {
+            return Err(ApiError::new(format!(
+                "{} has no UPnP on this site",
+                params.router
+            )));
+        };
+        let (reply, answer) = oneshot::channel();
+        let close = crate::upnp::Close {
+            router: params.router,
+            port: params.port,
+            device,
+            reply,
+        };
+        if self.upnp_closes.send(close).await.is_err() {
+            return Err(ApiError::new("the UPnP gateway does not run"));
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(10), answer)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .ok_or_else(|| ApiError::new("the UPnP gateway of that VLAN does not run (yet)"))?;
+        if !closed.is_empty() {
+            let ports: Vec<String> = closed
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{} {} → {}:{}",
+                        m.proto.upper(),
+                        m.external,
+                        m.client,
+                        m.port
+                    )
+                })
+                .collect();
+            self.events.info(format!(
+                "UPnP of VLAN {vid}: closed by hand: {}",
+                ports.join(", ")
+            ));
+        }
+        Ok(api::UpnpClosed { closed })
+    }
+
+    /// No gateway any more (a reset, no configuration): their ports go,
+    /// here and at the router in front. `forget`: nothing is kept for the
+    /// next start either (a reset); else `upnp.json` stays as it is.
+    fn clear_upnp(&mut self, forget: bool) {
+        self.upnp.send_if_modified(|t| {
+            let changed = !t.list.is_empty();
+            t.list.clear();
+            changed
+        });
+        self.upnp_status.clear();
+        self.runtime.upnp.clear();
+        if forget {
+            self.upnp_saved.clear();
+            self.save_upnp();
+        }
+    }
+
+    /// Writes `upnp.json`: the ports of every gateway and the MAC addresses
+    /// of their devices, and what waits for its gateway still. Only where
+    /// it changed.
+    fn save_upnp(&mut self) {
+        let mut all = self.upnp_saved.clone();
+        for target in &self.upnp.borrow().list {
+            let Some(status) = self.upnp_status.get(&target.router) else {
+                // Its gateway did not report yet: what it takes up.
+                if let Some(saved) = &target.restore {
+                    all.insert(target.router.clone(), saved.clone());
+                }
+                continue;
+            };
+            if status.mappings.is_empty() {
+                continue;
+            }
+            all.insert(
+                target.router.clone(),
+                crate::upnp::Saved {
+                    id: target.id,
+                    mappings: status.mappings.clone(),
+                    macs: status
+                        .devices
+                        .iter()
+                        .filter_map(|d| Some((d.address.parse().ok()?, d.mac.clone()?)))
+                        .collect(),
+                },
+            );
+        }
+        let text = serde_json::to_string_pretty(&all).unwrap_or_default();
+        if self.upnp_written.as_ref() == Some(&text) {
+            return;
+        }
+        let path = self.paths.upnp();
+        let written = if all.is_empty() {
+            std::fs::remove_file(&path)
+                .or_else(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(anyhow::Error::from)
+        } else {
+            crate::files::write_atomic(&path, &text)
+        };
+        match written {
+            Ok(()) => self.upnp_written = Some(text),
+            Err(e) => self.error_once(format!(
+                "Cannot keep the UPnP ports for the next start in {}: {e:#}",
+                path.display()
+            )),
+        }
     }
 
     /// The gateway of a breakout reported: its mappings into the rules (a
@@ -5672,12 +5858,24 @@ impl Controller {
         id: u16,
         mappings: Vec<wanderlan_core::upnp::PortMapping>,
         status: api::UpnpStatus,
+        notes: Vec<String>,
     ) {
         // A gateway that is going (its breakout went): nothing to keep.
-        if !self.upnp.borrow().list.iter().any(|t| t.router == router) {
+        let Some(vid) = self
+            .upnp
+            .borrow()
+            .list
+            .iter()
+            .find(|t| t.router == router)
+            .map(|t| t.vid)
+        else {
             return;
+        };
+        for note in notes {
+            self.events.info(format!("UPnP of VLAN {vid}: {note}"));
         }
         self.upnp_status.insert(router, status);
+        self.save_upnp();
         // What the rules take: a renewal (only `expires`) changes none.
         let rules = |list: &[wanderlan_core::upnp::PortMapping]| {
             list.iter()

@@ -3,35 +3,66 @@
 //! the router end (`wlbo…`), keeps the mappings and, behind a router of its
 //! own, asks that one for the ports too (UPnP). The mappings go to the
 //! controller, which puts them into the rules of the breakout.
+//!
+//! Nothing stays open that no device wants any more:
+//! * a device that does not answer ARP for [`GONE_AFTER`] seconds, or whose
+//!   address another device has now, loses its ports;
+//! * every lease ends (UPnP at most 7 days, also one asked for without end);
+//! * ports are closed by hand ([`Close`]), and all of them go with the
+//!   breakout, with UPnP, and when the daemon stops ([`stop_all`]: at the
+//!   router in front too). The controller keeps them in `upnp.json`
+//!   ([`Saved`]) for the next start, where the device check takes them up.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
-use wanderlan_core::api::UpnpStatus;
-use wanderlan_core::upnp::{self, Context, Proto, Table, Via};
+use wanderlan_core::api::{UpnpDevice, UpnpStatus};
+use wanderlan_core::breakout::mac_text;
+use wanderlan_core::upnp::{self, Context, PortMapping, Proto, Table, Via};
 
 use crate::daemon::Input;
-use crate::sockopt;
+use crate::{rawframe, sockopt};
 
 /// HTTP connections of one gateway at once (more are closed).
 const HTTP_CONNECTIONS: usize = 16;
 /// How long one HTTP request may take.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a device with ports may not answer ARP before they go.
+pub const GONE_AFTER: u64 = 600;
+/// Set (seconds): a shorter [`GONE_AFTER`] (the integration tests).
+pub const GONE_ENV: &str = "WANDERLAND_UPNP_GONE_SECS";
+/// How long the replies of an ARP check are waited for.
+const ARP_WAIT: Duration = Duration::from_secs(2);
+
+fn gone_after() -> u64 {
+    std::env::var(GONE_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(GONE_AFTER)
+}
 
 /// One breakout with UPnP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     /// Its number ([`wanderlan_core::breakout::id`]).
     pub id: u16,
+    /// Its VLAN (for messages).
+    pub vid: u16,
     /// Its router end.
     pub router: String,
+    /// The MAC address of the router end (the sender of its ARP requests).
+    pub mac: [u8; 6],
     /// The mark of its way back (the answers of the gateway take it).
     pub mark: u32,
     /// The interface IPv4 leaves by.
@@ -44,6 +75,8 @@ pub struct Target {
     pub seed: String,
     /// NAT-PMP too.
     pub natpmp: bool,
+    /// What it had before the daemon started anew (taken when it starts).
+    pub restore: Option<Saved>,
 }
 
 /// The breakouts with UPnP.
@@ -53,24 +86,106 @@ pub struct Targets {
     pub list: Vec<Target>,
 }
 
+/// What a gateway had (`upnp.json`, by router end): its ports and the MAC
+/// addresses of their devices, taken up after a restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    /// The number of its breakout.
+    pub id: u16,
+    /// Its ports.
+    pub mappings: Vec<PortMapping>,
+    /// The MAC addresses of their devices, where known.
+    #[serde(default)]
+    pub macs: BTreeMap<Ipv4Addr, String>,
+}
+
+/// The saved gateways of a network, by router end.
+pub type SavedAll = BTreeMap<String, Saved>;
+
+/// What `path` holds (nothing where it is missing or unreadable).
+pub fn load(path: &Path) -> SavedAll {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Ports to close by hand: one, or every one of a device.
+#[derive(Debug)]
+pub struct Close {
+    /// The router end of the breakout.
+    pub router: String,
+    /// The port outside.
+    pub port: Option<(Proto, u16)>,
+    /// Every port of this device.
+    pub device: Option<Ipv4Addr>,
+    /// The ports closed; `None`: no gateway there.
+    pub reply: oneshot::Sender<Option<Vec<PortMapping>>>,
+}
+
 /// The ports the gateways gave out, by router end: its uplink and the
 /// ports. A port of an uplink goes to one device only, whichever breakout
 /// it is in.
 type Claims = Arc<Mutex<BTreeMap<String, (String, BTreeSet<u16>)>>>;
 
+/// Set once the daemon stops ([`stop_all`]).
+fn shutdown() -> &'static watch::Sender<bool> {
+    static SHUTDOWN: OnceLock<watch::Sender<bool>> = OnceLock::new();
+    SHUTDOWN.get_or_init(|| watch::channel(false).0)
+}
+
+/// The gateways that run, in every network of the box.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a gateway while it runs.
+struct Live;
+
+impl Live {
+    fn new() -> Self {
+        LIVE.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The daemon stops: every gateway says goodbye and closes its ports at the
+/// router in front, waited for `limit` at most. They tell the controller
+/// nothing, so that `upnp.json` keeps the ports for the next start.
+pub async fn stop_all(limit: Duration) {
+    shutdown().send_replace(true);
+    let until = Instant::now() + limit;
+    while LIVE.load(Ordering::Relaxed) > 0 && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Starts the service.
-pub fn spawn(targets: watch::Receiver<Targets>, inputs: mpsc::Sender<Input>) -> JoinHandle<()> {
-    tokio::spawn(run(targets, inputs))
+pub fn spawn(
+    targets: watch::Receiver<Targets>,
+    inputs: mpsc::Sender<Input>,
+    closes: mpsc::Receiver<Close>,
+) -> JoinHandle<()> {
+    tokio::spawn(run(targets, inputs, closes))
 }
 
 /// A gateway that runs.
 struct Running {
     config: watch::Sender<Target>,
     stop: watch::Sender<bool>,
+    closes: mpsc::Sender<Close>,
     task: JoinHandle<()>,
 }
 
-async fn run(mut targets: watch::Receiver<Targets>, inputs: mpsc::Sender<Input>) {
+async fn run(
+    mut targets: watch::Receiver<Targets>,
+    inputs: mpsc::Sender<Input>,
+    mut closes: mpsc::Receiver<Close>,
+) {
     let claims: Claims = Arc::default();
     let mut running: BTreeMap<String, Running> = BTreeMap::new();
     loop {
@@ -109,17 +224,48 @@ async fn run(mut targets: watch::Receiver<Targets>, inputs: mpsc::Sender<Input>)
             if !running.contains_key(&target.router) {
                 let (config, config_rx) = watch::channel(target.clone());
                 let (stop, stop_rx) = watch::channel(false);
-                let task =
-                    tokio::spawn(gateway(config_rx, stop_rx, inputs.clone(), claims.clone()));
-                running.insert(target.router.clone(), Running { config, stop, task });
+                let (closes_tx, closes_rx) = mpsc::channel(8);
+                let task = tokio::spawn(gateway(
+                    config_rx,
+                    stop_rx,
+                    closes_rx,
+                    inputs.clone(),
+                    claims.clone(),
+                ));
+                running.insert(
+                    target.router.clone(),
+                    Running {
+                        config,
+                        stop,
+                        closes: closes_tx,
+                        task,
+                    },
+                );
             }
         }
-        if targets.changed().await.is_err() {
-            break;
+        // Ports closed by hand go to their gateway; the list again only
+        // when it changed.
+        loop {
+            tokio::select! {
+                r = targets.changed() => {
+                    if r.is_err() {
+                        for (_, r) in running {
+                            halt(r).await;
+                        }
+                        return;
+                    }
+                    break;
+                }
+                Some(close) = closes.recv() => match running.get(&close.router) {
+                    Some(r) => {
+                        let _ = r.closes.send(close).await;
+                    }
+                    None => {
+                        let _ = close.reply.send(None);
+                    }
+                },
+            }
         }
-    }
-    for (_, r) in running {
-        halt(r).await;
     }
 }
 
@@ -167,6 +313,17 @@ struct Front {
     control: String,
 }
 
+/// A device with ports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Device {
+    /// Its MAC address, once it answered.
+    mac: Option<[u8; 6]>,
+    /// When it last asked or answered (seconds since the epoch).
+    seen: u64,
+    /// Since when it does not answer.
+    missing_since: Option<u64>,
+}
+
 /// What a gateway knows.
 #[derive(Debug, Default)]
 struct State {
@@ -178,6 +335,8 @@ struct State {
     external: Option<Ipv4Addr>,
     upstream: String,
     front: Option<Front>,
+    /// The uplink the router in front was found at.
+    front_uplink: String,
     /// When the router in front was last searched for and not found (or
     /// did not answer).
     no_front_since: Option<Instant>,
@@ -186,6 +345,34 @@ struct State {
     at_front: BTreeMap<(Proto, u16), (Instant, Ipv4Addr)>,
     /// Why the router in front refused one, by port.
     refused: BTreeMap<(Proto, u16), String>,
+    /// The devices with ports.
+    devices: BTreeMap<Ipv4Addr, Device>,
+    /// What went by itself since the last report (for the log).
+    notes: Vec<String>,
+}
+
+impl State {
+    /// A device per address with ports, none for one without.
+    fn tidy(&mut self, now: u64) {
+        let clients: BTreeSet<Ipv4Addr> = self.table.mappings.iter().map(|m| m.client).collect();
+        self.devices.retain(|a, _| clients.contains(a));
+        for client in clients {
+            self.devices.entry(client).or_insert(Device {
+                seen: now,
+                ..Device::default()
+            });
+        }
+    }
+
+    /// Takes the ports of `client` out: what went.
+    fn drop_device(&mut self, client: Ipv4Addr) -> Vec<PortMapping> {
+        let (gone, kept) = std::mem::take(&mut self.table.mappings)
+            .into_iter()
+            .partition(|m| m.client == client);
+        self.table.mappings = kept;
+        self.devices.remove(&client);
+        gone
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -196,6 +383,89 @@ fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// `aa:bb:cc:dd:ee:ff` as bytes.
+fn parse_mac(text: &str) -> Option<[u8; 6]> {
+    let bytes: Vec<u8> = text
+        .split(':')
+        .map(|b| u8::from_str_radix(b, 16).ok())
+        .collect::<Option<_>>()?;
+    bytes.try_into().ok()
+}
+
+/// The ports of `gone`, e.g. `TCP 18080, UDP 8081`.
+fn ports_text(gone: &[PortMapping]) -> String {
+    gone.iter()
+        .map(|m| format!("{} {}", m.proto.upper(), m.external))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// How long, for a message: seconds below two minutes, else minutes.
+fn span_text(secs: u64) -> String {
+    if secs < 120 {
+        format!("{secs} s")
+    } else {
+        format!("{} minutes", secs / 60)
+    }
+}
+
+/// What the answers of an ARP check say of `device` (`answers`: the MAC
+/// addresses that answered for its address): `Some(why)` where its ports
+/// go, because it is gone for `gone_after` seconds, or another device has
+/// its address now.
+fn judge(
+    device: &mut Device,
+    answers: Option<&BTreeSet<[u8; 6]>>,
+    now: u64,
+    gone_after: u64,
+) -> Option<String> {
+    match answers.and_then(|a| a.first().map(|first| (a, *first))) {
+        Some((macs, first)) => match device.mac {
+            Some(mac) if !macs.contains(&mac) => Some(format!(
+                "another device ({}) has its address now",
+                mac_text(&first)
+            )),
+            _ => {
+                device.mac.get_or_insert(first);
+                device.missing_since = None;
+                device.seen = now;
+                None
+            }
+        },
+        None => {
+            let since = *device.missing_since.get_or_insert(now);
+            let missing = now.saturating_sub(since);
+            (missing >= gone_after).then(|| format!("not seen for {}", span_text(missing)))
+        }
+    }
+}
+
+/// Asks `addresses` by ARP out of `router` (from `mac`, the address of
+/// every router end): the MAC addresses that answered, by address.
+fn arp_check(
+    router: &str,
+    mac: [u8; 6],
+    addresses: &[Ipv4Addr],
+) -> std::io::Result<BTreeMap<Ipv4Addr, BTreeSet<[u8; 6]>>> {
+    let tap = rawframe::Tap::open_arp(router)?;
+    for address in addresses {
+        rawframe::send(
+            router,
+            &rawframe::arp_request(mac, wanderlan_core::breakout::ROUTER_ADDRESS, *address),
+        )?;
+    }
+    let mut out: BTreeMap<Ipv4Addr, BTreeSet<[u8; 6]>> = BTreeMap::new();
+    tap.wait(ARP_WAIT, |frame| {
+        if let Some((address, mac)) = rawframe::arp_reply(frame)
+            && addresses.contains(&address)
+        {
+            out.entry(address).or_default().insert(mac);
+        }
+        false
+    });
+    Ok(out)
 }
 
 /// The ports something on the box listens on (TCP) or is bound to (UDP):
@@ -281,14 +551,23 @@ fn open(target: &Target) -> std::io::Result<Sockets> {
     })
 }
 
-/// Tells the controller the mappings and the state.
+/// Tells the controller the mappings, the state, and what went by itself.
 async fn report(inputs: &mpsc::Sender<Input>, target: &Target, state: &Mutex<State>) {
-    let (mappings, status) = {
-        let s = lock(state);
+    let (mappings, status, notes) = {
+        let mut s = lock(state);
         let mut upstream = s.upstream.clone();
         for (port, why) in &s.refused {
             upstream.push_str(&format!("; {} {}: {why}", port.0.upper(), port.1));
         }
+        let devices = s
+            .devices
+            .iter()
+            .map(|(address, d)| UpnpDevice {
+                address: address.to_string(),
+                mac: d.mac.as_ref().map(mac_text),
+                missing_since: d.missing_since,
+            })
+            .collect();
         (
             s.table.mappings.clone(),
             UpnpStatus {
@@ -296,7 +575,9 @@ async fn report(inputs: &mpsc::Sender<Input>, target: &Target, state: &Mutex<Sta
                 external: s.external.map(|a| a.to_string()),
                 upstream,
                 natpmp: target.natpmp,
+                devices,
             },
+            std::mem::take(&mut s.notes),
         )
     };
     let _ = inputs
@@ -305,6 +586,7 @@ async fn report(inputs: &mpsc::Sender<Input>, target: &Target, state: &Mutex<Sta
             id: target.id,
             mappings,
             status,
+            notes,
         })
         .await;
 }
@@ -323,9 +605,11 @@ struct Shared {
 impl Shared {
     /// Runs `f` on the table with the context of `requester`, then notes
     /// the ports given out; a change is announced. Check and claim under
-    /// one lock of the ports of all gateways.
+    /// one lock of the ports of all gateways. The device that asks is
+    /// there.
     fn with_table<R>(&self, requester: Ipv4Addr, f: impl FnOnce(&mut Context<'_>) -> R) -> R {
         let listening = listening_ports();
+        let now = now();
         let (result, change) = {
             let mut claims = lock(&self.claims);
             let mut guard = lock(&self.state);
@@ -337,10 +621,15 @@ impl Shared {
                 requester,
                 external: s.external,
                 reserved: &reserved,
-                now: now(),
+                now,
                 uptime: self.started.elapsed().as_secs(),
             };
             let result = f(&mut ctx);
+            s.tidy(now);
+            if let Some(d) = s.devices.get_mut(&requester) {
+                d.seen = now;
+                d.missing_since = None;
+            }
             publish(&mut claims, s, &self.router);
             (result, s.table.mappings != before)
         };
@@ -351,19 +640,107 @@ impl Shared {
     }
 }
 
+/// Takes up what `target` had before a restart: the ports that are still
+/// valid and allowed, and the MAC addresses of their devices (checked
+/// at once).
+fn take_up(target: &Target, state: &Mutex<State>, claims: &Claims) {
+    let Some(saved) = &target.restore else {
+        return;
+    };
+    let listening = listening_ports();
+    let now = now();
+    let mut claims = lock(claims);
+    let mut s = lock(state);
+    let reserved = reserved_for(&claims, &s, &target.router, &listening);
+    for m in &saved.mappings {
+        if m.expires.is_some_and(|t| t <= now) || (m.via == Via::NatPmp && !target.natpmp) {
+            continue;
+        }
+        let _ = s.table.add(m.clone(), m.client, &reserved);
+    }
+    s.tidy(now);
+    for (address, mac) in &saved.macs {
+        if let Some(d) = s.devices.get_mut(address) {
+            d.mac = parse_mac(mac);
+        }
+    }
+    publish(&mut claims, &s, &target.router);
+}
+
+/// Asks the devices with ports whether they are there (those that did not
+/// ask for anything for a while, and those not known yet); the ports of
+/// one that is gone go. `None`: nobody asked; else whether any went.
+async fn check_devices(
+    target: &Target,
+    state: &Mutex<State>,
+    claims: &Claims,
+    every: u64,
+) -> Option<bool> {
+    let ask: Vec<Ipv4Addr> = {
+        let now = now();
+        lock(state)
+            .devices
+            .iter()
+            .filter(|(_, d)| d.mac.is_none() || now.saturating_sub(d.seen) >= every)
+            .map(|(a, _)| *a)
+            .collect()
+    };
+    if ask.is_empty() {
+        return None;
+    }
+    let (router, mac, asked) = (target.router.clone(), target.mac, ask.clone());
+    let answers = match tokio::task::spawn_blocking(move || arp_check(&router, mac, &asked)).await {
+        Ok(Ok(answers)) => answers,
+        // Not asked (no raw socket): nobody counts as gone.
+        Ok(Err(e)) => {
+            debug!("UPnP: cannot ask the devices at {}: {e}", target.router);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let now = now();
+    let gone_after = gone_after();
+    let mut claims = lock(claims);
+    let mut s = lock(state);
+    let mut any = false;
+    for address in ask {
+        let why = s
+            .devices
+            .get_mut(&address)
+            .and_then(|d| judge(d, answers.get(&address), now, gone_after));
+        if let Some(why) = why {
+            let gone = s.drop_device(address);
+            if !gone.is_empty() {
+                s.notes
+                    .push(format!("{address} {why}: {} closed", ports_text(&gone)));
+                any = true;
+            }
+        }
+    }
+    publish(&mut claims, &s, &target.router);
+    Some(any)
+}
+
 /// The gateway of one breakout.
 async fn gateway(
     mut config: watch::Receiver<Target>,
     mut stop: watch::Receiver<bool>,
+    mut closes: mpsc::Receiver<Close>,
     inputs: mpsc::Sender<Input>,
     claims: Claims,
 ) {
+    let _live = Live::new();
+    let mut down = shutdown().subscribe();
+    if *down.borrow_and_update() {
+        return;
+    }
     let mut target = config.borrow_and_update().clone();
     let state = Arc::new(Mutex::new(State {
         reserved: target.reserved.clone(),
         uplink: target.uplink.clone(),
         ..State::default()
     }));
+    take_up(&target, &state, &claims);
     let base = upnp::uuid_base(target.seed.as_bytes());
     let started = Instant::now();
     let (changed_tx, mut changed) = mpsc::channel::<()>(16);
@@ -375,6 +752,10 @@ async fn gateway(
         changed: changed_tx,
         started,
     };
+    // A device is asked a few times before its time is up.
+    let every = (gone_after() / 4).clamp(5, 60);
+    // The daemon stops: no report (`upnp.json` keeps the ports).
+    let mut quiet = false;
     // Its sockets, anew when its router end was created anew (they are
     // bound to the interface) or NAT-PMP was switched.
     'sockets: loop {
@@ -386,6 +767,10 @@ async fn gateway(
                     report(&inputs, &target, &state).await;
                     tokio::select! {
                         _ = stop.changed() => break 'sockets,
+                        _ = down.changed() => {
+                            quiet = true;
+                            break 'sockets;
+                        }
                         () = tokio::time::sleep(Duration::from_secs(10)) => {}
                     }
                 }
@@ -407,12 +792,20 @@ async fn gateway(
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
+        // The first check at once (ports taken up after a restart).
+        let mut check = tokio::time::interval(Duration::from_secs(every));
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_notify = Instant::now();
         let mut last_outward = Instant::now();
         loop {
             tokio::select! {
                 _ = stop.changed() => {
                     notify(&ssdp, &base, false).await;
+                    break 'sockets;
+                }
+                _ = down.changed() => {
+                    notify(&ssdp, &base, false).await;
+                    quiet = true;
                     break 'sockets;
                 }
                 r = config.changed() => {
@@ -429,6 +822,7 @@ async fn gateway(
                         // Off: its NAT-PMP mappings go.
                         if !target.natpmp {
                             s.table.mappings.retain(|m| m.via != Via::NatPmp);
+                            s.tidy(now());
                         }
                         publish(&mut claims, &s, &target.router);
                     }
@@ -439,6 +833,31 @@ async fn gateway(
                         continue 'sockets;
                     }
                 }
+                Some(close) = closes.recv() => {
+                    let closed = {
+                        let mut claims = lock(&claims);
+                        let mut s = lock(&state);
+                        let (gone, kept): (Vec<PortMapping>, Vec<PortMapping>) =
+                            std::mem::take(&mut s.table.mappings)
+                                .into_iter()
+                                .partition(|m| {
+                                    close.port.is_some_and(|(p, e)| m.proto == p && m.external == e)
+                                        || close.device == Some(m.client)
+                                });
+                        s.table.mappings = kept;
+                        s.tidy(now());
+                        publish(&mut claims, &s, &target.router);
+                        gone
+                    };
+                    // Answered first: the controller waits for it.
+                    let any = !closed.is_empty();
+                    let _ = close.reply.send(Some(closed));
+                    if any {
+                        report(&inputs, &target, &state).await;
+                        outward(&target, &state).await;
+                        report(&inputs, &target, &state).await;
+                    }
+                }
                 Some(()) = changed.recv() => {
                     while changed.try_recv().is_ok() {}
                     // The rules at once, the router in front after.
@@ -446,11 +865,24 @@ async fn gateway(
                     outward(&target, &state).await;
                     report(&inputs, &target, &state).await;
                 }
+                _ = check.tick() => {
+                    let went = check_devices(&target, &state, &claims, every).await;
+                    if went == Some(true) {
+                        report(&inputs, &target, &state).await;
+                        outward(&target, &state).await;
+                    }
+                    // The status shows who does not answer.
+                    if went.is_some() {
+                        report(&inputs, &target, &state).await;
+                    }
+                }
                 _ = tick.tick() => {
                     let expired = {
                         let mut claims = lock(&claims);
                         let mut s = lock(&state);
-                        let expired = s.table.expire(now());
+                        let now = now();
+                        let expired = s.table.expire(now);
+                        s.tidy(now);
                         publish(&mut claims, &s, &target.router);
                         expired
                     };
@@ -472,10 +904,16 @@ async fn gateway(
             }
         }
     }
-    lock(&state).table.mappings.clear();
+    {
+        let mut s = lock(&state);
+        s.table.mappings.clear();
+        s.devices.clear();
+    }
     lock(&claims).remove(&target.router);
     outward(&target, &state).await;
-    report(&inputs, &target, &state).await;
+    if !quiet {
+        report(&inputs, &target, &state).await;
+    }
 }
 
 /// `ssdp:alive` (or `ssdp:byebye`) of every part of the gateway.
@@ -696,8 +1134,36 @@ async fn serve_natpmp(socket: UdpSocket, shared: Shared) {
 
 // ----- The way outward -------------------------------------------------------
 
+/// The arguments of `DeletePortMapping` for `key`.
+fn delete_args(key: (Proto, u16)) -> [(&'static str, String); 3] {
+    [
+        ("NewRemoteHost", String::new()),
+        ("NewExternalPort", key.1.to_string()),
+        ("NewProtocol", key.0.upper().to_string()),
+    ]
+}
+
 /// The address outside and, behind a router of its own, the ports there.
 async fn outward(target: &Target, state: &Mutex<State>) {
+    // A router in front found at another uplink, or none needed any more
+    // (no address, or a public one): its ports there go first.
+    let old = {
+        let mut s = lock(state);
+        let needed = target
+            .address
+            .is_some_and(|a| !wanderlan_core::breakout::is_public(IpAddr::V4(a)));
+        if s.front.is_some() && (!needed || s.front_uplink != target.uplink) {
+            s.front.take().map(|f| (f, std::mem::take(&mut s.at_front)))
+        } else {
+            None
+        }
+    };
+    if let Some((front, ports)) = old {
+        for key in ports.keys() {
+            let _ = call_front(&front, "DeletePortMapping", &delete_args(*key)).await;
+        }
+        lock(state).refused.clear();
+    }
     let Some(address) = target.address else {
         let mut s = lock(state);
         s.external = None;
@@ -760,13 +1226,6 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         let s = lock(state);
         (s.table.mappings.clone(), s.at_front.clone())
     };
-    let delete = |key: (Proto, u16)| {
-        [
-            ("NewRemoteHost", String::new()),
-            ("NewExternalPort", key.1.to_string()),
-            ("NewProtocol", key.0.upper().to_string()),
-        ]
-    };
     let mut done = BTreeMap::new();
     let mut refused = BTreeMap::new();
     for m in &wanted {
@@ -779,7 +1238,7 @@ async fn outward(target: &Target, state: &Mutex<State>) {
             }
             // Asked for another address of the uplink: that one goes first.
             Some((_, to)) if *to != address => {
-                let _ = call_front(&front, "DeletePortMapping", &delete(key)).await;
+                let _ = call_front(&front, "DeletePortMapping", &delete_args(key)).await;
             }
             _ => {}
         }
@@ -820,7 +1279,7 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         .keys()
         .filter(|k| !wanted.iter().any(|m| (m.proto, m.external) == **k))
     {
-        let _ = call_front(&front, "DeletePortMapping", &delete(*key)).await;
+        let _ = call_front(&front, "DeletePortMapping", &delete_args(*key)).await;
     }
     let mut s = lock(state);
     s.external = external.or(Some(address));
@@ -835,6 +1294,7 @@ async fn outward(target: &Target, state: &Mutex<State>) {
         ),
     };
     s.front = Some(front);
+    s.front_uplink.clone_from(&target.uplink);
     s.at_front = done;
     s.refused = refused;
 }
@@ -995,6 +1455,89 @@ fn dechunk(body: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_that_is_gone_or_replaced_loses_its_ports() {
+        let (mine, other) = ([0xaa; 6], [0xbb; 6]);
+        let answered = |macs: &[[u8; 6]]| macs.iter().copied().collect::<BTreeSet<_>>();
+        let mut d = Device::default();
+        // Its first answer names it.
+        assert_eq!(judge(&mut d, Some(&answered(&[mine])), 100, 600), None);
+        assert_eq!((d.mac, d.seen), (Some(mine), 100));
+        // Silent: kept until the time is up, then gone.
+        assert_eq!(judge(&mut d, None, 200, 600), None);
+        assert_eq!(judge(&mut d, Some(&BTreeSet::new()), 700, 600), None);
+        assert_eq!(
+            judge(&mut d, None, 800, 600).as_deref(),
+            Some("not seen for 10 minutes")
+        );
+        // An answer in between starts it anew.
+        let mut d = Device {
+            mac: Some(mine),
+            missing_since: Some(100),
+            ..Device::default()
+        };
+        assert_eq!(
+            judge(&mut d, Some(&answered(&[mine, other])), 900, 600),
+            None
+        );
+        assert_eq!(d.missing_since, None);
+        // Another device with its address: at once.
+        assert!(
+            judge(&mut d, Some(&answered(&[other])), 901, 600)
+                .is_some_and(|why| why.starts_with("another device (bb:bb:bb:bb:bb:bb)"))
+        );
+    }
+
+    #[test]
+    fn ports_are_taken_up_where_they_are_still_valid() {
+        let mapping = |external, expires, via| PortMapping {
+            proto: Proto::Udp,
+            external,
+            client: Ipv4Addr::new(10, 44, 0, 3),
+            port: external,
+            description: String::new(),
+            expires,
+            via,
+        };
+        let far = now() + 3600;
+        let target = Target {
+            id: 44,
+            vid: 44,
+            router: "wlbo44".into(),
+            mac: [2, 0x77, 0x6c, 0, 0, 44],
+            mark: 0,
+            uplink: "eth0".into(),
+            address: None,
+            reserved: BTreeSet::from([51820]),
+            seed: String::new(),
+            natpmp: false,
+            restore: Some(Saved {
+                id: 44,
+                mappings: vec![
+                    mapping(18080, Some(far), Via::Upnp),
+                    mapping(18081, Some(1), Via::Upnp),
+                    mapping(18082, Some(far), Via::NatPmp),
+                    mapping(51820, Some(far), Via::Upnp),
+                ],
+                macs: BTreeMap::from([(Ipv4Addr::new(10, 44, 0, 3), "aa:bb:cc:dd:ee:ff".into())]),
+            }),
+        };
+        let state = Mutex::new(State {
+            reserved: target.reserved.clone(),
+            uplink: target.uplink.clone(),
+            ..State::default()
+        });
+        take_up(&target, &state, &Claims::default());
+        let s = lock(&state);
+        // Not the expired one, not NAT-PMP (off), not a port of the box.
+        let ports: Vec<u16> = s.table.mappings.iter().map(|m| m.external).collect();
+        assert_eq!(ports, [18080]);
+        assert_eq!(
+            s.devices[&Ipv4Addr::new(10, 44, 0, 3)].mac,
+            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
+        );
+    }
 
     #[test]
     fn a_chunk_may_end_in_the_middle_of_a_character() {

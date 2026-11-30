@@ -450,8 +450,8 @@ box the gateway of that VLAN for it:
 * a port a device opens is forwarded from the uplink of the breakout to it;
   only to the device that asks, ports from 1024 on and none the box uses
   (those of its networks, and what listens on it), at most 16 per device
-  and 64 per breakout; leases as asked (UPnP at most 7
-  days, 0: until the breakout or the daemon ends; NAT-PMP at most a day);
+  and 64 per breakout; leases as asked, UPnP at most 7 days (one asked for
+  without end too, as UPnP IGD 2 says), NAT-PMP at most a day;
 * behind a router of its own (a private address on the uplink) it asks that
   router for the same ports by UPnP; where it offers none, the ports are
   open only up to it, and the status says so.
@@ -465,8 +465,32 @@ or `wanderlan breakout <site> <vlan> on --natpmp off`); on by default. Older
 sites do not read a network with `natpmp = false`: update all sites first.
 
 Only IPv4 (IGD 1 and NAT-PMP have no IPv6 port mappings). Breakout (`7`)
-shows the number of open ports (`UPNP`) and, for the selected VLAN, each
-port and how it reaches the internet; so does `wanderlan breakout`.
+shows the number of open ports (`UPNP`); `p` opens the ports of the
+selected VLAN: each port, its device (address, MAC, whether it is there),
+how long it has left, and how the ports reach the internet. There `d`
+closes a port, `D` every port of a device, `e` the UPnP and NAT-PMP
+switches. On the command line: `wanderlan upnp` lists them,
+`wanderlan upnp close 44 tcp 18080` closes one,
+`wanderlan upnp close 44 10.44.0.23` every one of a device. A device that
+still wants a port asks for it again; for good, switch UPnP off.
+
+Nothing stays open that no device wants any more:
+
+* every few minutes the box asks the devices with ports by ARP whether
+  they are there (from its router end, as it finds them for their
+  traffic); one that does not answer for 10 minutes, or whose address
+  another device has now (another MAC address), loses all its ports;
+* every lease ends (see above), unless the device renews it;
+* UPnP off, NAT-PMP off (its ports), the breakout removed, or the tunnel to
+  the server gone (the site no longer a client): its ports go at once,
+  also at the router in front;
+* when the daemon stops (also for an update) it closes the ports at the
+  router in front; it keeps them in `upnp.json` (in the state directory)
+  and takes them up again at the next start, where the devices are asked
+  at once. A reset deletes that file.
+
+A tunnel that is only down (the server offline) changes nothing: the
+breakout and its ports do not need it.
 
 A breakout bypasses the firewall of the network, so it is part of the
 client's tunnel: **who changes the tunnel decides** ("Changes", see below;

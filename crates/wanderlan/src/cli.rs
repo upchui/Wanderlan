@@ -440,6 +440,31 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<NetworksAction>,
     },
+    /// The ports the devices opened at the breakouts of this site (UPnP,
+    /// NAT-PMP), and closing them.
+    Upnp {
+        #[command(subcommand)]
+        action: Option<UpnpAction>,
+    },
+}
+
+/// What `wanderlan upnp` does.
+#[derive(Debug, Subcommand)]
+pub enum UpnpAction {
+    /// List the ports, their devices and whether those are there (the
+    /// default).
+    List,
+    /// Close a port (`wanderlan upnp close 44 tcp 18080`) or every port of
+    /// a device (`wanderlan upnp close 44 10.44.0.3`). A device that still
+    /// wants one asks for it again; for good: `--upnp off`.
+    Close {
+        /// The VLAN of the breakout.
+        vlan: u16,
+        /// `tcp` or `udp`, or the address of a device.
+        what: String,
+        /// The port outside (with `tcp` or `udp`).
+        port: Option<u16>,
+    },
 }
 
 /// What `wanderlan networks` does.
@@ -1002,6 +1027,101 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         }
         Some(Command::Reset { yes }) => reset(&socket, yes).await,
         Some(Command::Networks { action }) => networks(&socket, action).await,
+        Some(Command::Upnp { action }) => upnp(&socket, action).await,
+    }
+}
+
+/// `wanderlan upnp`.
+async fn upnp(socket: &Path, action: Option<UpnpAction>) -> Result<ExitCode> {
+    let client = connect(socket).await?;
+    let st: Status = client.call(Request::Status).await?;
+    let with: Vec<&api::BreakoutStatus> = st.breakout.iter().filter(|b| b.upnp.is_some()).collect();
+    match action.unwrap_or(UpnpAction::List) {
+        UpnpAction::List => {
+            if with.is_empty() {
+                println!(
+                    "No breakout of this site has UPnP. Example: wanderlan breakout {} 44 on --upnp on",
+                    st.site.as_deref().unwrap_or("<site>")
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            for b in with {
+                println!("VLAN {} ({}):", b.vid, b.router);
+                let Some(u) = &b.upnp else { continue };
+                for line in crate::tui::format::upnp_lines(u, now) {
+                    println!("  {line}");
+                }
+                for d in &u.devices {
+                    let state = d.missing_since.map_or_else(
+                        || "there".to_string(),
+                        |t| {
+                            format!(
+                                "not seen for {}",
+                                api::duration_words(now.saturating_sub(t))
+                            )
+                        },
+                    );
+                    println!(
+                        "  device {} ({}): {state}",
+                        d.address,
+                        d.mac.as_deref().unwrap_or("MAC not known yet")
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        UpnpAction::Close { vlan, what, port } => {
+            let routers: Vec<String> = with
+                .iter()
+                .filter(|b| b.vid == vlan)
+                .map(|b| b.router.clone())
+                .collect();
+            if routers.is_empty() {
+                bail!("VLAN {vlan} of this site has no breakout with UPnP");
+            }
+            let (port, device) = match (wanderlan_core::upnp::Proto::parse(&what), port) {
+                (Some(proto), Some(port)) => (Some((proto, port)), None),
+                (Some(_), None) => {
+                    bail!("give the port too, e.g. wanderlan upnp close {vlan} {what} 18080")
+                }
+                (None, None) => {
+                    let address: std::net::Ipv4Addr = what
+                        .parse()
+                        .map_err(|_| anyhow!("{what}: neither tcp, udp nor an IPv4 address"))?;
+                    (None, Some(address.to_string()))
+                }
+                (None, Some(_)) => bail!("{what}: tcp or udp before the port"),
+            };
+            let mut closed = Vec::new();
+            for router in routers {
+                let answer: api::UpnpClosed = client
+                    .call(Request::UpnpClose(api::UpnpCloseParams {
+                        router,
+                        port,
+                        device: device.clone(),
+                    }))
+                    .await?;
+                closed.extend(answer.closed);
+            }
+            if closed.is_empty() {
+                println!("Nothing to close: no such port at VLAN {vlan}.");
+                return Ok(ExitCode::FAILURE);
+            }
+            for m in &closed {
+                println!(
+                    "Closed {} {} → {}:{}",
+                    m.proto.upper(),
+                    m.external,
+                    m.client,
+                    m.port
+                );
+            }
+            println!("A device that still wants a port asks for it again; for good: --upnp off.");
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

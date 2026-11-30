@@ -281,15 +281,14 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     (None, None) => {}
                 }
             }
-            if let Some(upnp) = &b.upnp {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                lines.extend(
-                    format::upnp_lines(upnp, now)
-                        .into_iter()
-                        .map(|l| Line::styled(format!("{at} {l}"), theme::dim())),
-                );
+            // The summary; the ports themselves in their window (p).
+            if let Some(upnp) = &b.upnp
+                && let Some(first) = format::upnp_lines(upnp, 0).into_iter().next()
+            {
+                lines.push(Line::styled(
+                    format!("{at} {first} (p: the ports)"),
+                    theme::dim(),
+                ));
             }
             if !b.except.is_empty() {
                 info.push(Line::styled(
@@ -373,5 +372,142 @@ fn draw_uplinks(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(lines).block(titled(" Uplinks of this box ")),
         area,
+    );
+}
+
+/// The window of the ports the devices opened at a breakout of this site
+/// (UPnP, NAT-PMP): how they reach the internet, each port with its device
+/// and whether that is still there.
+pub fn ports(frame: &mut Frame, app: &App, router: &str, selected: usize, area: Rect) {
+    let live = app
+        .status
+        .as_ref()
+        .and_then(|s| s.breakout.iter().find(|b| b.router == router));
+    let upnp = live.and_then(|b| b.upnp.as_ref());
+    let mappings = upnp.map_or(&[][..], |u| u.mappings.as_slice());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let width = usize::from(area.width.min(110).saturating_sub(4)).max(20);
+    let mut head: Vec<String> = Vec::new();
+    if let Some(u) = upnp {
+        head.extend(format::wrap(
+            &format!(
+                "UPnP on, NAT-PMP {}; outside {}",
+                if u.natpmp { "on" } else { "off" },
+                u.external.as_deref().unwrap_or("unknown")
+            ),
+            width,
+        ));
+        head.extend(format::wrap(&u.upstream, width));
+    } else {
+        head.push("UPnP is off here (or the breakout is not in place).".into());
+    }
+    let rows = mappings.len().max(1);
+    let below: u16 = 2;
+    let height = u16::try_from(head.len() + rows + 5)
+        .unwrap_or(u16::MAX)
+        .saturating_add(below);
+    let popup = area.centered(Constraint::Max(110), Constraint::Max(height));
+    super::clear_around(frame, popup);
+    let title = live.map_or_else(
+        || " Ports ".to_string(),
+        |b| format!(" Ports of VLAN {} (UPnP, NAT-PMP) ", b.vid),
+    );
+    let block = titled(title);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let [head_area, rows_area, below_area] = Layout::vertical([
+        Constraint::Length(u16::try_from(head.len() + 1).unwrap_or(u16::MAX)),
+        Constraint::Min(2),
+        Constraint::Length(below),
+    ])
+    .areas(inner);
+    frame.render_widget(
+        Paragraph::new(
+            head.iter()
+                .map(|l| Line::styled(format!(" {l}"), theme::dim()))
+                .collect::<Vec<_>>(),
+        ),
+        head_area,
+    );
+    let devices = upnp.map_or(&[][..], |u| u.devices.as_slice());
+    let device =
+        |client: &std::net::Ipv4Addr| devices.iter().find(|d| d.address == client.to_string());
+    let table_rows: Vec<Row> = if mappings.is_empty() {
+        vec![Row::new(vec![Cell::from("no device opened a port")]).style(theme::dim())]
+    } else {
+        mappings
+            .iter()
+            .map(|m| {
+                let d = device(&m.client);
+                let (state, style) = match d.and_then(|d| d.missing_since) {
+                    Some(since) => (
+                        format!(
+                            "not seen {}",
+                            wanderlan_core::api::duration_words(now.saturating_sub(since))
+                        ),
+                        theme::warn(),
+                    ),
+                    None => ("there".to_string(), ratatui::style::Style::new()),
+                };
+                let left = m.expires.map_or_else(
+                    || "-".to_string(),
+                    |t| wanderlan_core::api::duration_words(t.saturating_sub(now)),
+                );
+                let via = match m.via {
+                    wanderlan_core::upnp::Via::Upnp => "UPnP",
+                    wanderlan_core::upnp::Via::NatPmp => "NAT-PMP",
+                };
+                Row::new(vec![
+                    Cell::from(format!("{} {}", m.proto.upper(), m.external)),
+                    Cell::from(format!("{}:{}", m.client, m.port)),
+                    Cell::from(d.and_then(|d| d.mac.clone()).unwrap_or_else(|| "?".into())),
+                    Cell::from(Span::styled(state, style)),
+                    Cell::from(via),
+                    Cell::from(left),
+                    Cell::from(m.description.clone()),
+                ])
+            })
+            .collect()
+    };
+    let total = table_rows.len();
+    list::show(
+        frame,
+        Table::new(
+            table_rows,
+            [
+                Constraint::Length(10),
+                Constraint::Length(21),
+                Constraint::Length(17),
+                Constraint::Length(14),
+                Constraint::Length(7),
+                Constraint::Length(10),
+                Constraint::Min(8),
+            ],
+        )
+        .header(
+            Row::new(vec![
+                "PORT", "DEVICE", "MAC", "STATE", "VIA", "LEFT", "NAME",
+            ])
+            .style(theme::header()),
+        )
+        .row_highlight_style(theme::selected()),
+        rows_area,
+        &app.scrolls.upnp_ports,
+        (!mappings.is_empty()).then_some(selected),
+        total,
+        list::Chrome {
+            bordered: false,
+            header: true,
+        },
+    );
+    frame.render_widget(
+        Paragraph::new(vec![Line::styled(
+            " A device that does not answer for 10 minutes loses its ports; every lease ends after 7 days at most.",
+            theme::dim(),
+        )])
+        .wrap(Wrap { trim: false }),
+        below_area,
     );
 }

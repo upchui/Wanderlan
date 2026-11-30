@@ -161,6 +161,11 @@ pub const SECTIONS: &[Section] = &[
                 "UPnP (in the form)",
                 "on: the box is the UPnP/NAT-PMP gateway",
             ),
+            (
+                "NAT-PMP (form)",
+                "off: UPnP only (NAT-PMP trusts the sender address)",
+            ),
+            ("p", "the ports opened here (d closes one, D a device's)"),
             ("f", "one tunnel after the other, then all again"),
             ("/", "search (tunnel, VLAN, uplink, exceptions)"),
         ],
@@ -320,6 +325,13 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("d", "delete"),
                 ("Esc", "close"),
             ],
+            Modal::UpnpPorts { .. } => vec![
+                ("Up/Down", "choose"),
+                ("d", "close port"),
+                ("D", "all of device"),
+                ("e", "UPnP settings"),
+                ("Esc", "close"),
+            ],
             Modal::Peer { .. } => vec![
                 ("Up/Down", "VLAN"),
                 ("Enter", "open VLAN"),
@@ -424,6 +436,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("n", "new"),
                 ("Enter", "edit"),
                 ("d", "remove"),
+                ("p", "ports"),
                 ("f", "tunnel"),
                 ("/", "search"),
                 ("Up/Down", "choose"),

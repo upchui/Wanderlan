@@ -231,6 +231,17 @@ pub enum AskAction {
     DiscardInput(Box<Form>),
     /// Close the trunk port window and lose the choice (no: back to it).
     DiscardPorts(Box<PortPicker>),
+    /// Close ports a device opened at a breakout (then back to them).
+    ClosePorts {
+        /// The router end of the breakout.
+        router: String,
+        /// One port.
+        port: Option<(wanderlan_core::upnp::Proto, u16)>,
+        /// Every port of this device.
+        device: Option<String>,
+        /// Selected row of the window.
+        selected: usize,
+    },
 }
 
 impl AskAction {
@@ -386,6 +397,14 @@ pub enum Modal {
         /// First visible line.
         scroll: u16,
     },
+    /// The ports the devices opened at a breakout of this site (UPnP,
+    /// NAT-PMP).
+    UpnpPorts {
+        /// The router end of the breakout.
+        router: String,
+        /// Selected row.
+        selected: usize,
+    },
 }
 
 /// A measurement (`P`: perf of this box, `S`: speed test to a peer): one at
@@ -456,6 +475,8 @@ pub enum Reply {
     Perf(Box<wanderlan_core::api::Perf>),
     /// Answer to `speedtest`.
     Speedtest(Box<wanderlan_core::api::Speedtest>),
+    /// Answer to `upnp_close`.
+    UpnpClosed(wanderlan_core::api::UpnpClosed),
     /// An empty answer.
     Done,
 }
@@ -550,6 +571,8 @@ pub struct Scrolls {
     pub vlan_ports: list::Scroll,
     /// The breakouts.
     pub breakouts: list::Scroll,
+    /// The ports of a breakout (UPnP).
+    pub upnp_ports: list::Scroll,
     /// Largest scroll offset of the help screen at its last size.
     pub help_max: std::cell::Cell<u16>,
     /// Largest scroll offset of the measurement window at its last size.
@@ -652,6 +675,8 @@ enum ListId {
     Breakouts,
     /// The ports of the VLAN window (scrolled, nothing to choose).
     VlanPorts,
+    /// The ports the devices opened at a breakout.
+    UpnpPorts,
 }
 
 /// The key a label of the help bar stands for; `None` for labels that
@@ -1162,6 +1187,23 @@ impl App {
                 self.invite_pending = None;
                 self.on_invitation(inv, fx);
             }
+            (Request::UpnpClose(_), Ok(Reply::UpnpClosed(answer))) => {
+                let text = if answer.closed.is_empty() {
+                    "Nothing to close: the port was gone already.".to_string()
+                } else {
+                    let ports: Vec<String> = answer
+                        .closed
+                        .iter()
+                        .map(|m| format!("{} {}", m.proto.upper(), m.external))
+                        .collect();
+                    format!(
+                        "Closed: {} (a device that still wants a port asks for it again; for good: UPnP off).",
+                        ports.join(", ")
+                    )
+                };
+                self.say(MessageKind::Info, text);
+                self.request_status(fx);
+            }
             (request, Ok(Reply::Perf(perf))) => {
                 self.measured(Some(&request), crate::cli::perf_lines(&perf));
             }
@@ -1373,6 +1415,7 @@ impl App {
             }
             Request::Subscribe => "log subscription",
             Request::Unblock(_) => "unblock",
+            Request::UpnpClose(_) => "closing a port",
             Request::ProbeNow => "MTU probe",
             Request::Perf(_) | Request::Speedtest(_) => {
                 // Said in its window.
@@ -2537,6 +2580,9 @@ impl App {
     fn lists(&self) -> Vec<(ListId, &list::Scroll)> {
         match (&self.modal, self.view) {
             (Some(Modal::Invites { .. }), _) => vec![(ListId::Invites, &self.scrolls.invites)],
+            (Some(Modal::UpnpPorts { .. }), _) => {
+                vec![(ListId::UpnpPorts, &self.scrolls.upnp_ports)]
+            }
             (Some(Modal::Ports(_)), _) => vec![(ListId::Ports, &self.scrolls.ports)],
             (Some(Modal::Uplinks(_)), _) => vec![(ListId::Uplinks, &self.scrolls.uplinks)],
             (Some(Modal::Peer { .. }), _) => vec![(ListId::PeerVlans, &self.scrolls.peer_vlans)],
@@ -2627,6 +2673,12 @@ impl App {
             }
             ListId::Invites => {
                 self.modal = Some(Modal::Invites { selected: index });
+                false
+            }
+            ListId::UpnpPorts => {
+                if let Some(Modal::UpnpPorts { selected, .. }) = &mut self.modal {
+                    *selected = index;
+                }
                 false
             }
             // A click on a VLAN chooses it, a second one opens it.
@@ -2996,6 +3048,30 @@ impl App {
                     (false, AskAction::DeleteInvite { selected, .. }) => {
                         Some(Modal::Invites { selected })
                     }
+                    (
+                        false,
+                        AskAction::ClosePorts {
+                            router, selected, ..
+                        },
+                    ) => Some(Modal::UpnpPorts { router, selected }),
+                    (
+                        true,
+                        AskAction::ClosePorts {
+                            router,
+                            port,
+                            device,
+                            selected,
+                        },
+                    ) => {
+                        fx.push(Effect::Request(Request::UpnpClose(
+                            wanderlan_core::api::UpnpCloseParams {
+                                router: router.clone(),
+                                port,
+                                device,
+                            },
+                        )));
+                        Some(Modal::UpnpPorts { router, selected })
+                    }
                     (false, _) => None,
                     (true, AskAction::DeleteInvite { code, selected }) => {
                         fx.push(Effect::Request(Request::DeleteInvite(InviteParams {
@@ -3011,6 +3087,7 @@ impl App {
             }
             Modal::Form(form) => self.on_form_key(form, key, fx),
             Modal::Invites { selected } => self.on_invites_key(selected, key),
+            Modal::UpnpPorts { router, selected } => self.on_upnp_ports_key(router, selected, key),
             Modal::Networks { selected } => self.on_networks_key(selected, key, fx),
             Modal::Measurement { scroll } => {
                 // The wrapped lines, as drawn last.
@@ -3209,6 +3286,163 @@ impl App {
                 None
             }
             _ => Some(Modal::Networks { selected }),
+        }
+    }
+
+    /// The form of the breakout of VLAN `selected.1` of site `selected.0`.
+    fn edit_breakout(&mut self, selected: (SiteId, u16)) {
+        let Some(draft) = self.draft.clone() else {
+            return;
+        };
+        let mut form = Form::breakout(&draft, Some(selected), None);
+        // Moved only to a client this site may change (as with `n`).
+        let client = |s: SiteId| {
+            draft
+                .network
+                .site(s)
+                .is_some_and(|s| !wanderlan_core::topology::is_server(s))
+        };
+        form.limit_sites(
+            "site",
+            |s| s == selected.0 || (client(s) && self.may_change_quietly(s)),
+            &draft,
+        );
+        self.modal = Some(Modal::Form(form));
+    }
+
+    /// The state of the UPnP gateway of the breakout with router end
+    /// `router` (this site).
+    pub fn upnp_of(&self, router: &str) -> Option<&wanderlan_core::api::UpnpStatus> {
+        self.status
+            .as_ref()?
+            .breakout
+            .iter()
+            .find(|b| b.router == router)?
+            .upnp
+            .as_ref()
+    }
+
+    /// `p` in the breakouts: the ports the devices opened at the selected
+    /// one (only those of this site are known here).
+    fn open_upnp_ports(&mut self, selected: Option<(SiteId, u16)>) {
+        let Some((site, vid)) = selected else {
+            self.say(MessageKind::Info, "No VLAN breaks out yet: n chooses one.");
+            return;
+        };
+        let Some(draft) = &self.draft else {
+            self.not_configured();
+            return;
+        };
+        let label = draft.network.label(site);
+        let upnp = draft
+            .network
+            .site(site)
+            .and_then(|s| s.breakout.get(&vid))
+            .is_some_and(|b| b.upnp);
+        let text = if Some(site) != draft.local.self_id {
+            format!(
+                "The ports of {label} are known only there: its terminal UI, or wanderlan upnp."
+            )
+        } else if !upnp {
+            format!("UPnP is off for VLAN {vid}: Enter, field UPnP, turns it on.")
+        } else {
+            let router = self.status.as_ref().and_then(|st| {
+                st.breakout
+                    .iter()
+                    .find(|b| b.vid == vid && b.upnp.is_some())
+                    .map(|b| b.router.clone())
+            });
+            match router {
+                Some(router) => {
+                    self.modal = Some(Modal::UpnpPorts {
+                        router,
+                        selected: 0,
+                    });
+                    return;
+                }
+                None => {
+                    format!("The breakout of VLAN {vid} is not in place yet (see the overview).")
+                }
+            }
+        };
+        self.say(MessageKind::Info, text);
+    }
+
+    /// Keys of the window of the ports of a breakout.
+    fn on_upnp_ports_key(
+        &mut self,
+        router: String,
+        selected: usize,
+        key: &KeyEvent,
+    ) -> Option<Modal> {
+        let mappings = self
+            .upnp_of(&router)
+            .map(|u| u.mappings.clone())
+            .unwrap_or_default();
+        if let Some(n) = nav(
+            key.code,
+            selected,
+            mappings.len(),
+            self.scrolls.upnp_ports.page(),
+        ) {
+            return Some(Modal::UpnpPorts {
+                router,
+                selected: n,
+            });
+        }
+        let chosen = mappings.get(selected);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 'p') => None,
+            KeyCode::Char('d') | KeyCode::Delete if chosen.is_some() => {
+                let m = chosen?;
+                Some(Modal::Ask(Ask {
+                    title: "Close port".into(),
+                    text: format!(
+                        "Close {} {} → {}:{}? A device that still wants it asks for it again.",
+                        m.proto.upper(),
+                        m.external,
+                        m.client,
+                        m.port
+                    ),
+                    action: AskAction::ClosePorts {
+                        router,
+                        port: Some((m.proto, m.external)),
+                        device: None,
+                        selected,
+                    },
+                }))
+            }
+            KeyCode::Char('D') if chosen.is_some() => {
+                let client = chosen?.client;
+                let count = mappings.iter().filter(|m| m.client == client).count();
+                Some(Modal::Ask(Ask {
+                    title: "Close the ports of a device".into(),
+                    text: format!(
+                        "Close all {count} port{} of {client}?",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    action: AskAction::ClosePorts {
+                        router,
+                        port: None,
+                        device: Some(client.to_string()),
+                        selected,
+                    },
+                }))
+            }
+            KeyCode::Char('e') => {
+                let vid = self
+                    .status
+                    .as_ref()
+                    .and_then(|st| st.breakout.iter().find(|b| b.router == router))
+                    .map(|b| b.vid);
+                let me = self.draft.as_ref().and_then(|d| d.local.self_id);
+                if let (Some(vid), Some(me)) = (vid, me) {
+                    self.edit_breakout((me, vid));
+                    return self.modal.take();
+                }
+                Some(Modal::UpnpPorts { router, selected })
+            }
+            _ => Some(Modal::UpnpPorts { router, selected }),
         }
     }
 
@@ -3626,6 +3860,20 @@ impl App {
                 fx.push(Effect::Request(Request::DeleteInvite(InviteParams {
                     code,
                 })));
+            }
+            AskAction::ClosePorts {
+                router,
+                port,
+                device,
+                ..
+            } => {
+                fx.push(Effect::Request(Request::UpnpClose(
+                    wanderlan_core::api::UpnpCloseParams {
+                        router,
+                        port,
+                        device,
+                    },
+                )));
             }
             AskAction::DiscardInput(_) | AskAction::DiscardPorts(_) => {}
         }
@@ -4535,24 +4783,11 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Char('e') => {
-                if let (Some(draft), Some(selected)) = (self.draft.clone(), selected) {
-                    let mut form = Form::breakout(&draft, Some(selected), None);
-                    // Moved only to a client this site may change (as with
-                    // `n`).
-                    let client = |s: SiteId| {
-                        draft
-                            .network
-                            .site(s)
-                            .is_some_and(|s| !wanderlan_core::topology::is_server(s))
-                    };
-                    form.limit_sites(
-                        "site",
-                        |s| s == selected.0 || (client(s) && self.may_change_quietly(s)),
-                        &draft,
-                    );
-                    self.modal = Some(Modal::Form(form));
+                if let Some(selected) = selected {
+                    self.edit_breakout(selected);
                 }
             }
+            KeyCode::Char('p') => self.open_upnp_ports(selected),
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some((site, vid)) = selected {
                     let name = draft.network.label(site);

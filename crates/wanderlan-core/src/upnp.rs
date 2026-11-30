@@ -32,7 +32,9 @@ pub const MIN_PORT: u16 = 1024;
 pub const MAX_MAPPINGS: usize = 64;
 /// Mappings of one device at most.
 pub const MAX_PER_DEVICE: usize = 16;
-/// The longest lease of a UPnP mapping (0 asks for one without end).
+/// The longest lease of a UPnP mapping; one without end (0) gets it too,
+/// as UPnP IGD 2 says: no port stays open for ever after its device
+/// forgot it.
 pub const MAX_UPNP_LEASE: u64 = 7 * 86_400;
 /// The longest lease of a NAT-PMP mapping.
 pub const MAX_NATPMP_LEASE: u64 = 86_400;
@@ -853,7 +855,10 @@ pub fn handle(
                 "" => ctx.requester,
                 text => text.parse().map_err(|_| MapError::InvalidArgs)?,
             };
-            let lease: u64 = arg("NewLeaseDuration").parse().unwrap_or(0);
+            let lease = match arg("NewLeaseDuration").parse::<u64>().unwrap_or(0) {
+                0 => MAX_UPNP_LEASE,
+                lease => lease.min(MAX_UPNP_LEASE),
+            };
             let mapping = PortMapping {
                 proto,
                 external,
@@ -866,7 +871,7 @@ pub fn handle(
                     .filter(|c| !c.is_control())
                     .take(64)
                     .collect(),
-                expires: (lease > 0).then(|| ctx.now + lease.min(MAX_UPNP_LEASE)),
+                expires: Some(ctx.now + lease),
                 via: Via::Upnp,
             };
             ctx.table.add(mapping, ctx.requester, ctx.reserved)?;
@@ -1176,9 +1181,12 @@ mod tests {
             (Proto::Tcp, 18080, DEVICE, 8080)
         );
         assert_eq!(m.expires, Some(4600));
-        // Again: renewed, not twice.
-        handle(&call, &mut ctx(&mut table, &reserved)).unwrap();
+        // Again: renewed, not twice; without end: 7 days.
+        let mut forever = call.clone();
+        forever.args.insert("NewLeaseDuration".into(), "0".into());
+        handle(&forever, &mut ctx(&mut table, &reserved)).unwrap();
         assert_eq!(table.mappings.len(), 1);
+        assert_eq!(table.mappings[0].expires, Some(1000 + MAX_UPNP_LEASE));
         // Another device, a port of the box, a low port: refused.
         let other = add("18081", "10.30.0.14");
         assert_eq!(
