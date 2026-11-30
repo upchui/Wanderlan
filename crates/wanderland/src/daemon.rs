@@ -2263,6 +2263,26 @@ impl Controller {
                     self.reconcile().await;
                 }
             }
+            Input::Probe(ProbeEvent::Fragments { peer, lost }) => {
+                let changed = if lost == Some(true) {
+                    self.runtime.fragments_lost.insert(peer)
+                } else {
+                    self.runtime.fragments_lost.remove(&peer)
+                };
+                let outside = self
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| c.local.fragments == config::Fragments::Outside);
+                if changed && lost == Some(true) && outside {
+                    self.events.warn(format!(
+                        "Packets larger than the path to \"{}\" are lost: fragments = \"outside\" (with \"auto\" this box splits the IPv4 packets itself)",
+                        self.peer_label(peer)
+                    ));
+                }
+                if changed {
+                    self.reconcile().await;
+                }
+            }
             Input::Probe(ProbeEvent::Identity { peer, state }) => {
                 self.peer_identity(peer, state).await;
             }
@@ -6614,6 +6634,17 @@ impl Controller {
                     .find(|d| d.name == port)
                     .and_then(|d| d.down_reason.clone())
                     .or_else(|| desired.unbuilt.get(&id).cloned());
+                // Packets split by this box before the tunnel, or why not.
+                let split_error = desired
+                    .frag
+                    .contains_key(&port)
+                    .then(|| self.sys.frag_unavailable())
+                    .flatten();
+                let split_above = desired
+                    .frag
+                    .get(&port)
+                    .copied()
+                    .filter(|_| split_error.is_none());
                 PeerStatus {
                     name: cfg.network.label(id),
                     address: t.peer.address.to_string(),
@@ -6632,6 +6663,9 @@ impl Controller {
                     traffic: link.map(|l| l.traffic).unwrap_or_default(),
                     pmtu: probe.and_then(|p| p.pmtu),
                     mss,
+                    fragments_lost: probe.and_then(|p| p.fragments_lost),
+                    split_above,
+                    split_error,
                     macs,
                     rx_bps,
                     tx_bps,

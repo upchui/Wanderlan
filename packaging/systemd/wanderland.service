@@ -14,7 +14,7 @@ Type=simple
 ExecStartPre=-+/usr/bin/wanderland --cleanup
 # The kernel modules only while wanderlan runs ("+": with full rights, the
 # daemon itself may not load modules; "-": not possible in a container).
-ExecStartPre=-+/sbin/modprobe -a bridge vxlan veth 8021q sch_ingress cls_flower act_vlan act_gact nf_tables
+ExecStartPre=-+/sbin/modprobe -a bridge vxlan veth 8021q sch_ingress cls_flower act_vlan act_gact cls_bpf nf_tables
 # What the kernel has, seen with full rights (the daemon sees no
 # /lib/modules): for its warnings and its status.
 ExecStartPre=-+/bin/sh -c '/usr/bin/wanderlan kernel --json > /run/wanderlan/kernel.json'
@@ -30,14 +30,18 @@ RestartSec=2s
 LimitNOFILE=8192
 TimeoutStopSec=30s
 
-# Runs as root but with CAP_NET_ADMIN and CAP_NET_RAW as its only
+# Runs as root but with CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF as its only
 # capabilities (CAP_NET_RAW and AF_PACKET: a client behind NAT sends a
-# keepalive frame through its tunnel, so that its NAT stays open).
+# keepalive frame through its tunnel, so that its NAT stays open; CAP_BPF
+# and the call bpf: where fragments are lost on the way, a small program on
+# the tunnel interface splits the IPv4 packets too large for the path;
+# kernels before 5.11 count it against the locked memory).
 User=root
 Group=wanderlan
 UMask=0007
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF
+LimitMEMLOCK=16M
 NoNewPrivileges=yes
 
 RuntimeDirectory=wanderlan
@@ -69,6 +73,7 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+SystemCallFilter=bpf
 SystemCallErrorNumber=EPERM
 
 [Install]

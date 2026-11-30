@@ -1445,6 +1445,10 @@ pub enum SettingName {
     /// Which tunnel packets skip connection tracking: clients (the client
     /// tunnels of a site with clients), all (on a server every tunnel), off.
     SkipConntrack,
+    /// Where IPv4 packets too large for the path are split: auto (by this
+    /// box towards the peers whose path loses fragments, else the tunnel
+    /// packets outside), inside (by this box towards every peer), outside.
+    Fragments,
 }
 
 /// `wanderlan settings`: shows the settings of this site or changes one,
@@ -1515,6 +1519,11 @@ async fn settings(
             "skip-conntrack  {}{}",
             local.skip_conntrack.label(),
             default_mark(local.skip_conntrack == config::ConntrackSkip::default())
+        );
+        println!(
+            "fragments       {}{}",
+            local.fragments.label(),
+            default_mark(local.fragments == config::Fragments::default())
         );
         return Ok(ExitCode::SUCCESS);
     };
@@ -1587,6 +1596,18 @@ async fn settings(
             format!(
                 "Tunnel packets that skip connection tracking: {}",
                 skip.label()
+            )
+        }
+        SettingName::Fragments => {
+            let where_: config::Fragments = if default {
+                config::Fragments::default()
+            } else {
+                value.parse().map_err(|e: String| anyhow!(e))?
+            };
+            local.fragments = where_;
+            format!(
+                "Packets too large for the path are split: {}",
+                where_.label()
             )
         }
         SettingName::ControlPort | SettingName::TunnelPort => {
@@ -3087,6 +3108,9 @@ async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         println!("  interface {}; {sync}", p.port);
         if let Some(why) = &p.down_reason {
             println!("  down: {why}");
+        }
+        if let Some(note) = p.fragments_note() {
+            println!("  {note}");
         }
     }
     Ok(ExitCode::SUCCESS)

@@ -553,6 +553,61 @@ impl std::str::FromStr for ConntrackSkip {
     }
 }
 
+/// Where an IPv4 packet too large for the path to a peer is split: the
+/// tunnel packet outside (fragmented on the way, put together by the peer),
+/// or the packet itself by this box (where fragments are lost on the way;
+/// see [`crate::sys::frag`]).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Fragments {
+    /// Inside towards the peers whose path loses fragments (the probes
+    /// find out), else outside.
+    #[default]
+    Auto,
+    /// Inside towards every peer whose path is too small for a full frame.
+    Inside,
+    /// Always outside.
+    Outside,
+}
+
+impl Fragments {
+    /// All options, in the order they are offered.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Inside, Self::Outside];
+
+    /// Its value in `local.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Inside => "inside",
+            Self::Outside => "outside",
+        }
+    }
+
+    /// For displays.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto (inside where fragments are lost)",
+            Self::Inside => "inside (this box splits them)",
+            Self::Outside => "outside (the tunnel packets)",
+        }
+    }
+}
+
+impl std::str::FromStr for Fragments {
+    type Err = String;
+
+    /// `auto`, `inside` or `outside`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str() == text || m.label() == text)
+            .ok_or_else(|| format!("\"{text}\" is not auto, inside or outside"))
+    }
+}
+
 /// The ports of one site; `None`: the default of the network.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct SitePorts {
@@ -755,6 +810,8 @@ pub struct Local {
     pub rps_trunk: RpsMode,
     /// Which tunnel packets skip connection tracking.
     pub skip_conntrack: ConntrackSkip,
+    /// Where packets too large for the path are split.
+    pub fragments: Fragments,
 }
 
 impl Local {

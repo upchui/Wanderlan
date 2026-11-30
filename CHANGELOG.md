@@ -10,6 +10,21 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Large packets where fragments are lost
+
+- A path that loses fragments (a NAT, a firewall, a provider) lost every
+  packet whose tunnel packet was larger than the path: UDP of a VPN
+  (IPsec/ESP, WireGuard), QUIC, video calls, ping; MSS clamping only reaches
+  TCP in the clear. After each path MTU measurement the box now sends a
+  full frame without DF; where no answer comes, it splits the IPv4 packets
+  towards that peer itself (in the kernel: a BPF program on the tunnel
+  interface, DF cleared), so that every part fits the tunnel. A packet that
+  fits costs one comparison.
+- Setting `fragments` (`auto`, `inside`, `outside`; `wanderlan settings`,
+  Settings `8`). The status and the peer details say where the box splits.
+- The service has `CAP_BPF` (and the call `bpf`) in addition; `wanderlan
+  kernel` checks `cls_bpf` and BPF.
+
 ### UPnP ports are cleaned up
 
 - A device with UPnP or NAT-PMP ports that does not answer ARP for 10

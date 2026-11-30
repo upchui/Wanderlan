@@ -7,15 +7,16 @@ use std::collections::BTreeMap;
 
 use futures_util::StreamExt as _;
 use rtnetlink::packet_core::{
-    DefaultNla, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REQUEST, NetlinkMessage,
-    NetlinkPayload,
+    DefaultNla, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+    NetlinkMessage, NetlinkPayload,
 };
 use rtnetlink::packet_route::RouteNetlinkMessage;
 use rtnetlink::packet_route::tc::{
-    TcAction as NlAction, TcActionAttribute, TcActionOption, TcAttribute, TcFilterFlowerOption,
-    TcHandle, TcMessage, TcOption,
+    TcAction as NlAction, TcActionAttribute, TcActionOption, TcAttribute, TcBpfFlags,
+    TcFilterBpfOption, TcFilterFlowerOption, TcHandle, TcMessage, TcOption,
 };
 
+use super::frag::{self, FRAG_HANDLE, FRAG_PRIO};
 use super::netlink::Netlink;
 use super::tc::{Direction, IfTc, TcAction, TcOps, TcRule};
 use super::{SysError, SysResult};
@@ -37,6 +38,8 @@ const PARENT_INGRESS: u32 = 0xFFFF_FFF2;
 /// Parent of egress filters on clsact (`ffff:fff3`).
 const PARENT_EGRESS: u32 = 0xFFFF_FFF3;
 const ETH_P_8021Q: u16 = 0x8100;
+/// The split filter sees every frame (it looks at IPv4 itself).
+const ETH_P_ALL: u16 = 0x0003;
 const TCA_VLAN_PARMS: u16 = 2;
 const TCA_VLAN_PUSH_VLAN_ID: u16 = 3;
 const TCA_VLAN_ACT_MODIFY: i32 = 3;
@@ -53,6 +56,11 @@ fn parent(direction: Direction) -> u32 {
 
 fn info(prio: u16) -> u32 {
     (u32::from(prio) << 16) | u32::from(ETH_P_8021Q.to_be())
+}
+
+/// Priority and protocol of the split filter.
+fn frag_info() -> u32 {
+    (u32::from(FRAG_PRIO) << 16) | u32::from(ETH_P_ALL.to_be())
 }
 
 /// `struct tc_gen` followed by optional extra fields, native endian.
@@ -163,6 +171,20 @@ fn kind(msg: &TcMessage) -> Option<&str> {
     })
 }
 
+/// The limit of a split filter of ours (by its name).
+fn frag_limit(msg: &TcMessage) -> Option<u16> {
+    if kind(msg) != Some("bpf") {
+        return None;
+    }
+    msg.attributes.iter().find_map(|a| match a {
+        TcAttribute::Options(opts) => opts.iter().find_map(|o| match o {
+            TcOption::Bpf(TcFilterBpfOption::ProgName(name)) => frag::limit_of(name),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
 /// Finds the cookie of the first action of a flower filter.
 fn cookie(msg: &TcMessage) -> Option<&[u8]> {
     msg.attributes.iter().find_map(|a| match a {
@@ -179,6 +201,45 @@ fn cookie(msg: &TcMessage) -> Option<&[u8]> {
         }),
         _ => None,
     })
+}
+
+impl Netlink {
+    /// The descriptor of the program for `limit`: loaded once, kept (a
+    /// filter keeps its own reference). The first failure is remembered:
+    /// this kernel cannot (see [`TcOps::frag_unavailable`]).
+    fn frag_program(&self, limit: u16) -> Result<u32, String> {
+        use std::os::fd::AsRawFd as _;
+        let mut programs = self
+            .frag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(why) = &programs.unavailable {
+            return Err(why.clone());
+        }
+        if let Some(fd) = programs.loaded.get(&limit) {
+            return u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string());
+        }
+        match frag::load(limit) {
+            Ok(fd) => {
+                let raw = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
+                programs.loaded.insert(limit, fd);
+                Ok(raw)
+            }
+            Err(why) => {
+                programs.unavailable = Some(why.clone());
+                Err(why)
+            }
+        }
+    }
+
+    /// Remembers that this kernel cannot split packets.
+    fn frag_failed(&self, why: String) {
+        self.frag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unavailable
+            .get_or_insert(why);
+    }
 }
 
 impl Netlink {
@@ -227,6 +288,13 @@ impl TcOps for Netlink {
                         continue;
                     }
                     seen.push((prio, handle));
+                    if direction == Direction::Egress
+                        && prio == FRAG_PRIO
+                        && let Some(limit) = frag_limit(&f)
+                    {
+                        state.frag = Some(limit);
+                        continue;
+                    }
                     match cookie(&f).and_then(TcRule::from_cookie) {
                         Some(rule)
                             if rule.direction == direction
@@ -326,6 +394,53 @@ impl TcOps for Netlink {
             Ok(_) => Ok(()),
             Err(_) => first.map(drop),
         }
+    }
+
+    async fn set_frag(&self, index: u32, limit: u16) -> SysResult<()> {
+        let op = format!("split packets larger than {limit} bytes");
+        let fd = self
+            .frag_program(limit)
+            .map_err(|e| SysError::new(&op, e))?;
+        let mut msg = header(index, FRAG_HANDLE, PARENT_EGRESS, frag_info())?;
+        msg.attributes.push(TcAttribute::Kind("bpf".into()));
+        msg.attributes.push(TcAttribute::Options(vec![
+            TcOption::Bpf(TcFilterBpfOption::ProgFd(fd)),
+            TcOption::Bpf(TcFilterBpfOption::ProgName(frag::filter_name(limit))),
+            TcOption::Bpf(TcFilterBpfOption::Flags(TcBpfFlags::DirectAction)),
+        ]));
+        let result = self
+            .tc_request(
+                &op,
+                RouteNetlinkMessage::NewTrafficFilter(msg),
+                NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+            )
+            .await;
+        if let Err(e) = &result
+            && errno(e).is_some_and(super::tc::lacks_tc_support)
+        {
+            self.frag_failed("tc has no bpf filter (module cls_bpf)".into());
+        }
+        result.map(drop)
+    }
+
+    async fn del_frag(&self, index: u32) -> SysResult<()> {
+        let mut msg = header(index, FRAG_HANDLE, PARENT_EGRESS, frag_info())?;
+        msg.attributes.push(TcAttribute::Kind("bpf".into()));
+        self.tc_request(
+            "no longer split packets",
+            RouteNetlinkMessage::DelTrafficFilter(msg),
+            NLM_F_ACK,
+        )
+        .await
+        .map(drop)
+    }
+
+    fn frag_unavailable(&self) -> Option<String> {
+        self.frag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unavailable
+            .clone()
     }
 
     fn vlan_in_nft(&self) -> bool {

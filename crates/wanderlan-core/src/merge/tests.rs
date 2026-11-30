@@ -64,6 +64,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
         control_port: port - 1,
         unbuilt: BTreeMap::new(),
         breakout: Vec::new(),
+        frag: BTreeMap::new(),
     }
 }
 

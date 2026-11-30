@@ -62,3 +62,34 @@ if [ "${frag_after:-0}" -gt "${frag_before:-0}" ] && [ "${reasm_after:-0}" -gt "
 else
   fail "no fragmentation of the tunnel packets seen (FragCreates $frag_before -> $frag_after, ReasmOKs $reasm_before -> $reasm_after)"
 fi
+
+begin "Splitting: where fragments are lost, the box splits the IPv4 packets itself"
+
+# The router drops every fragment but the first of what site1 sends to
+# site2, as some NATs, firewalls and providers do (before its own
+# reassembly, priority -400).
+x router "nft add table ip wlfrag && nft add chain ip wlfrag pre '{ type filter hook prerouting priority -450; }' && nft add rule ip wlfrag pre ip saddr ${ADDR[site1]} ip daddr ${ADDR[site2]} ip frag-off and 0x1fff != 0 drop"
+wait_for 60 "site1 finds the fragments to site2 lost (a full frame without DF)" \
+  x site1 "grep -q 'Fragmented packets to \"site2\" are lost on the way' /var/log/wanderland.log"
+wait_for 30 "site1 splits IPv4 packets larger than 1446 bytes on its tunnel to site2 (BPF)" \
+  x site1 "tc filter show dev \$(tun site2) egress | grep -q 'wl-frag-1446'"
+check "site1 says so in its status" \
+  x site1 "wanderlan status | grep -q 'IPv4 packets larger than 1446 bytes are split by this box'"
+reasm_host=$(x c-site2 "nstat -az IpReasmOKs | awk '/IpReasmOKs/ {print \$2}'")
+expect_ping c-site1 "-M do -s 1472 10.20.0.2" "a 1500-byte packet with DF set arrives, split by site1"
+x c-site2 "rm -f /tmp/udp; (timeout 10 nc -u -l 5002 > /tmp/udp) >/dev/null 2>&1 & sleep 1"
+x c-site1 "head -c 4000 /dev/zero | tr '\\0' 'y' | timeout 3 nc -u -w 1 10.20.0.2 5002" || true
+sleep 1
+size=$(x c-site2 "wc -c < /tmp/udp")
+check "a 4000-byte UDP datagram arrives complete ($size bytes)" test "$size" = 4000
+reasm_host_after=$(x c-site2 "nstat -az IpReasmOKs | awk '/IpReasmOKs/ {print \$2}'")
+check "the destination put the parts together ($reasm_host -> $reasm_host_after)" \
+  test "${reasm_host_after:-0}" -gt "${reasm_host:-0}"
+
+# The path heals: the probes find it, the tunnel packets are fragmented
+# outside again.
+x router "nft delete table ip wlfrag"
+wait_for 60 "site1 finds the fragments to site2 arriving again" \
+  x site1 "grep -q 'Fragmented packets to \"site2\" arrive again' /var/log/wanderland.log"
+wait_for 30 "site1 no longer splits them" \
+  x site1 "! tc filter show dev \$(tun site2) egress | grep -q wl-frag"

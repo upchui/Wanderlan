@@ -60,6 +60,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("cls_flower", "NET_CLS_FLOWER"),
     ("act_vlan", "NET_ACT_VLAN"),
     ("act_gact", "NET_ACT_GACT"),
+    ("cls_bpf", "NET_CLS_BPF"),
     ("nf_tables", "NF_TABLES"),
     ("nft_ct", "NFT_CT"),
     ("nft_meta_bridge", "NFT_BRIDGE_META"),
@@ -73,7 +74,7 @@ pub const MODULES: &[(&str, &str)] = &[
 ];
 
 /// Kernel options without a module of their own that wanderlan needs.
-const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "NF_TABLES_BRIDGE"];
+const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "NF_TABLES_BRIDGE", "BPF_SYSCALL"];
 
 /// How well a kernel serves one function of wanderlan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +337,31 @@ fn functions(report: &Report) -> Vec<Function> {
             _ => (
                 verdict,
                 "split horizon, MSS clamping, DHCP replies (table bridge wanderlan)".into(),
+            ),
+        },
+    ));
+
+    // Packets too large for a path that loses fragments, split by the box
+    // (`fragments`, see `crate::sys::frag`).
+    let (mut verdict, mut gone) = all(report, &["sch_ingress", "cls_bpf"]);
+    if option_off(report, "BPF_SYSCALL") {
+        verdict = Verdict::Missing;
+        gone.push("BPF (CONFIG_BPF_SYSCALL)".into());
+    }
+    out.push(function(
+        "Splitting large packets",
+        false,
+        match verdict {
+            Verdict::Missing => (
+                verdict,
+                format!(
+                    "{}: packets larger than the path are fragmented outside only",
+                    missing(&gone)
+                ),
+            ),
+            _ => (
+                verdict,
+                "BPF on the tunnel interfaces, where fragments are lost on the way".into(),
             ),
         },
     ));

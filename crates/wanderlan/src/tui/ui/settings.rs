@@ -40,7 +40,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 10] = [
+pub const ROWS: [SettingRow; 11] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -88,6 +88,12 @@ pub const ROWS: [SettingRow; 10] = [
         label: "Skip conntrack",
         scope: Scope::Local,
         help: "Which tunnel packets skip connection tracking where it is loaded (it would look at every one of them). clients: on a site with clients those that come in at its tunnel port (from clients and servers alike). all: on a server every tunnel packet, both ways. off: all are tracked. A stateful firewall must accept the tunnel port by its port for those that skip it.",
+    },
+    SettingRow {
+        key: "fragments",
+        label: "Fragments",
+        scope: Scope::Local,
+        help: "Where an IPv4 packet too large for the path to a peer is split (TCP is clamped; UDP, ESP of a VPN or a ping are not). outside: the tunnel packet is fragmented on the way and put together by the peer. inside: this box splits the packet itself (in the kernel, DF cleared), the destination puts it together; for paths that lose fragments (some NATs, firewalls, providers). auto: inside towards the peers where the probes find fragments lost, else outside. IPv6 is always fragmented outside.",
     },
     SettingRow {
         key: "control_port",
@@ -145,6 +151,7 @@ fn value(draft: &Draft, key: &str) -> String {
         "rps_transport" => l.rps_transport.label().to_string(),
         "rps_trunk" => l.rps_trunk.label().to_string(),
         "skip_conntrack" => l.skip_conntrack.label().to_string(),
+        "fragments" => l.fragments.label().to_string(),
         "self" => draft
             .local
             .self_id

@@ -13,8 +13,8 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::{
-    Changes, ConntrackSkip, Diagnostic, FieldPath, LocalVid, Network, RpsMode, Severity, Site,
-    VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
+    Changes, ConntrackSkip, Diagnostic, FieldPath, Fragments, LocalVid, Network, RpsMode, Severity,
+    Site, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::policy;
@@ -721,6 +721,16 @@ impl Form {
                     .collect(),
                 l.skip_conntrack.as_str(),
             ),
+            Field::choice(
+                "fragments",
+                "Fragments",
+                "packets too large for the path: auto (split here where fragments are lost), inside, outside",
+                Fragments::ALL
+                    .iter()
+                    .map(|m| m.as_str().to_string())
+                    .collect(),
+                l.fragments.as_str(),
+            ),
         ];
         Self::new(FormKind::Local, "This host (local.toml)", fields, draft)
     }
@@ -1227,6 +1237,7 @@ impl Form {
                 let rps_transport = self.value("rps_transport").parse::<RpsMode>();
                 let rps_trunk = self.value("rps_trunk").parse::<RpsMode>();
                 let skip_conntrack = self.value("skip_conntrack").parse::<ConntrackSkip>();
+                let fragments = self.value("fragments").parse::<Fragments>();
                 let local = &mut candidate.local;
                 local.commit_timeout = timeout?;
                 local.mtu_probe_interval = interval?;
@@ -1234,6 +1245,7 @@ impl Form {
                 local.rps_transport = rps_transport.unwrap_or_default();
                 local.rps_trunk = rps_trunk.unwrap_or_default();
                 local.skip_conntrack = skip_conntrack.unwrap_or_default();
+                local.fragments = fragments.unwrap_or_default();
             }
             FormKind::Breakout(old) => {
                 if let Some((site, vid)) = &old {
@@ -1998,7 +2010,8 @@ mod tests {
                 "mss",
                 "rps_transport",
                 "rps_trunk",
-                "skip_conntrack"
+                "skip_conntrack",
+                "fragments"
             ]
         );
     }

@@ -7,6 +7,7 @@
 
 pub mod breakout;
 pub mod fake;
+pub mod frag;
 pub mod linux;
 pub mod netlink;
 mod netlink_breakout;

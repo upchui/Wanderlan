@@ -98,6 +98,36 @@ async fn second_run_changes_nothing() {
 }
 
 #[tokio::test]
+async fn packets_are_split_on_the_tunnels_that_need_it() {
+    let net = fresh();
+    let mut d = desired("heim");
+    d.frag.insert("vx-buero".into(), 1446);
+    run(&net, &d).await;
+    let index = net.link("vx-buero").unwrap().index;
+    let frag = |net: &FakeNet| net.state().tc.get(&index).and_then(|t| t.frag);
+    assert_eq!(frag(&net), Some(1446));
+    assert!(run(&net, &d).await.is_empty(), "in place: nothing to do");
+    // Another path: the filter is replaced, the qdisc stays.
+    d.frag.insert("vx-buero".into(), 1346);
+    assert_eq!(
+        run(&net, &d).await,
+        vec![Change::SetFrag {
+            dev: "vx-buero".into(),
+            limit: 1346
+        }]
+    );
+    // No longer needed: the filter and its qdisc go.
+    d.frag.clear();
+    run(&net, &d).await;
+    assert_eq!(frag(&net), None);
+    assert!(!net.state().tc.get(&index).is_some_and(|t| t.clsact));
+    // A kernel that cannot: nothing is tried.
+    net.without_frag();
+    d.frag.insert("vx-buero".into(), 1446);
+    assert!(run(&net, &d).await.is_empty());
+}
+
+#[tokio::test]
 async fn native_mapping_sets_pvid_on_trunk() {
     let net = fresh();
     run(&net, &desired("haus3")).await;

@@ -735,6 +735,18 @@ pub struct PeerStatus {
     pub pmtu: Option<u16>,
     /// TCP MSS clamped on this port.
     pub mss: Option<u16>,
+    /// Tunnel packets larger than the path, fragmented, do not reach the
+    /// peer (`None`: not tested, or a full frame fits the path).
+    #[serde(default)]
+    pub fragments_lost: Option<bool>,
+    /// IPv4 packets larger than this (bytes) are split by this box before
+    /// the tunnel, instead of the tunnel packets outside (see
+    /// [`crate::sys::frag`]).
+    #[serde(default)]
+    pub split_above: Option<u16>,
+    /// Why this box cannot split them where it should.
+    #[serde(default)]
+    pub split_error: Option<String>,
     /// Learned MAC addresses behind this port.
     pub macs: usize,
     /// Receive rate in bit/s.
@@ -774,6 +786,32 @@ pub struct PeerStatus {
     /// over the cores helps), the last or the running one.
     #[serde(default)]
     pub tuning: Option<TuningStatus>,
+}
+
+impl PeerStatus {
+    /// What happens to packets larger than the path to the peer, where it
+    /// is not the usual (the tunnel packets fragmented outside).
+    pub fn fragments_note(&self) -> Option<String> {
+        let lost = self.fragments_lost == Some(true);
+        match (self.split_above, &self.split_error) {
+            (Some(limit), _) => Some(format!(
+                "IPv4 packets larger than {limit} bytes are split by this box{}",
+                if lost {
+                    " (fragments are lost on the way)"
+                } else {
+                    ""
+                }
+            )),
+            (None, Some(why)) => Some(format!(
+                "fragments are lost on the way, and this box cannot split the packets: {why}"
+            )),
+            (None, None) if lost => Some(
+                "fragments are lost on the way: packets larger than the path are lost (fragments = \"outside\")"
+                    .into(),
+            ),
+            _ => None,
+        }
+    }
 }
 
 /// The optimization of a tunnel: the receive rate through it measured with

@@ -112,9 +112,11 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   8021q subinterfaces of the trunk do it on an older kernel. The breakout
   uses the bridge meta of nftables (`nft_meta_bridge`) where there is one;
   without it (Raspberry Pi kernels again) its rules name the trunk ports
-  instead. `wanderlan kernel` checks a box (also before it is set up, e.g. a
-  small board with the kernel of its vendor) and says what it lacks and
-  which way wanderlan takes.
+  instead. Where fragments are lost on the way, the box splits large
+  packets with BPF (`cls_bpf`); without it they are fragmented outside only
+  (see [MTU and MSS](#mtu-and-mss)). `wanderlan kernel` checks a box (also
+  before it is set up, e.g. a small board with the kernel of its vendor)
+  and says what it lacks and which way wanderlan takes.
 
 ## Installation
 
@@ -902,6 +904,7 @@ was not restarted in between.
 | `rps_transport` (local) | `"off"` | Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS): `"off"`, `"on"`, `"auto"` (measured with the peers, see [Performance](#performance)). |
 | `rps_trunk` (local) | `"off"` | The same for the trunk ports: `"off"` or `"on"`. |
 | `skip_conntrack` (local) | `"clients"` | Which tunnel packets skip connection tracking where it is loaded: `"clients"` (on a site with clients those that come in at its tunnel port, from clients and servers alike), `"all"` (on a server every tunnel packet, both ways), `"off"`. |
+| `fragments` (local) | `"auto"` | Where IPv4 packets too large for the path are split: `"auto"` (by this box towards the peers whose path loses fragments, else the tunnel packets outside), `"inside"` (by this box towards every peer whose path is smaller than a full frame), `"outside"`. See [MTU and MSS](#mtu-and-mss). |
 
 Every file is checked when it is loaded or applied; problems are reported
 with file and line:
@@ -1063,6 +1066,30 @@ tunnel port are clamped to
 path). Larger packets still arrive, also with DF set: the tunnel packets are
 fragmented on the way (no DF outside) and put together at the other end.
 
+MSS clamping only reaches TCP that the box sees in the clear. UDP (a VPN of
+the devices such as IPsec/ESP or WireGuard, QUIC, video calls) and ping have
+no MSS, and TCP inside a VPN is encrypted: their packets depend on the
+fragments. Some paths lose them (a NAT, a firewall, a provider), and then
+every packet whose tunnel packet is larger than the path is lost, without
+a word to the sender. The box finds such a path: after each measurement of a
+path smaller than a full frame it sends one more probe of a full frame
+without DF. If it gets no answer, it logs `Fragmented packets to "<peer>"
+are lost on the way` and from then on splits the IPv4 packets towards that
+peer itself: a packet larger than the path MTU − 54 (1446 bytes on a path
+of 1500) leaves as two IPv4 fragments (DF cleared, as VPN gateways do), each
+of which fits the tunnel; the destination puts them together. This runs in
+the kernel, a small BPF program on the tunnel interface (`tc filter show dev
+<tunnel> egress` shows `wl-frag-1446`); a packet that fits costs one
+comparison. The status says it at the tunnel (`wanderlan status`, the peer
+details of the terminal UI), and the log when the path heals. The setting
+`fragments` decides it per box (`wanderlan settings fragments …`, Settings
+`8`): `auto` (the default) as described, `inside` towards every peer whose
+path is smaller than a full frame, `outside` never. Not split, fragmented
+outside as before: IPv6 (only its sender may split it), TCP (clamped), IPv4
+with options, and UDP of a VM or container on the box itself whose checksum
+its network card still computes. A kernel without BPF (`wanderlan kernel`)
+fragments outside only; the status says so.
+
 ### Performance
 
 What limits the throughput is mostly the box, not the tunnel. Three
@@ -1144,8 +1171,9 @@ a blocked trunk port: `U`) or a confirmed change.
 ### Operation
 
 `wanderland` runs as the systemd service `wanderland`, as root with
-`CAP_NET_ADMIN` and `CAP_NET_RAW` (for the keepalive frames of the client
-tunnels) as its only capabilities and a hardened unit. systemd restarts
+`CAP_NET_ADMIN`, `CAP_NET_RAW` (for the keepalive frames of the client
+tunnels) and `CAP_BPF` (for splitting packets where fragments are lost) as
+its only capabilities and a hardened unit. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
 same way. Only one daemon
@@ -1217,7 +1245,7 @@ and keeps trying.
 | `wanderlan site vlans <name> <vlans\|default>` | The VLANs of a site |
 | `wanderlan vlans <vlans\|all>` | The VLANs of the network |
 | `wanderlan map add <client> <source> <mapped\|native>` / `wanderlan map del <site> <source>` | VLAN mappings: source VLAN = mapped VLAN on the trunk of a client |
-| `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`, `rps-transport`, `rps-trunk`, `skip-conntrack`): shown, or one changed. Only this site's: every site sets its own |
+| `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`, `rps-transport`, `rps-trunk`, `skip-conntrack`, `fragments`): shown, or one changed. Only this site's: every site sets its own |
 | `wanderlan trunk <site> <interfaces\|default>` | Trunk ports of the tunnel to a site, or (this site's name) of the default trunk; several separated by commas |
 | `wanderlan own-vlans <site> <vlans\|none>` | Own VLANs of a site (trunk and its own clients only) |
 | `wanderlan tunnel-vlans <site> <site> <vlans\|all\|none>` | The most the tunnel between two sites carries |

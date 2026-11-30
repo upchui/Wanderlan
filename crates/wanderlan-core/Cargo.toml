@@ -13,6 +13,7 @@ futures-util.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 humantime.workspace = true
+libc.workspace = true
 ipnet.workspace = true
 nftables.workspace = true
 netlink-packet-core.workspace = true

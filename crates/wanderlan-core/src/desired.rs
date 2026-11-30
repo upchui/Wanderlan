@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::BRIDGE_NAME;
-use crate::config::{Config, ConntrackSkip, LocalVid, NATIVE_VID, Network, TunnelMode};
+use crate::config::{Config, ConntrackSkip, Fragments, LocalVid, NATIVE_VID, Network, TunnelMode};
 use crate::forwarding;
 use crate::identity::{PeerIdentity, SiteId};
 use crate::mtu;
@@ -38,8 +38,11 @@ pub fn is_owner_alias(alias: Option<&str>) -> bool {
     })
 }
 /// MTU of the tunnel interfaces: full Ethernet frames. On a smaller path
-/// the outer packets of frames without DF are fragmented; for those with DF
-/// the kernel answers "fragmentation needed" (VXLAN path MTU discovery).
+/// the tunnel packets are fragmented outside (the VXLAN interface sends
+/// without DF; the frames in it are tagged, so the kernel's path MTU
+/// discovery for bridged frames leaves them alone, also those with DF), or
+/// where fragments are lost the IPv4 packets inside (see
+/// [`crate::sys::frag`]).
 pub const TUNNEL_MTU: u32 = 1500;
 
 /// Prefix of the bridges of additional trunks (`wl-<trunk>`). The default
@@ -176,6 +179,9 @@ pub struct Desired {
     /// The local breakouts (see [`crate::breakout`]), one per segment with
     /// a tunnel and VLAN with a breakout.
     pub breakout: Vec<BreakoutSpec>,
+    /// The tunnels whose IPv4 packets this box splits itself, by name, with
+    /// the largest IP packet that fits (see [`crate::sys::frag`]).
+    pub frag: BTreeMap<String, u16>,
 }
 
 impl Desired {
@@ -229,6 +235,9 @@ pub struct Runtime {
     pub blocked: BTreeSet<String>,
     /// Measured path MTU per peer site.
     pub pmtu: BTreeMap<SiteId, u16>,
+    /// The peers whose path loses fragments: tunnel packets larger than
+    /// the path, fragmented, do not arrive (the probes found out).
+    pub fragments_lost: BTreeSet<SiteId>,
     /// MTU of the interface the tunnel to a peer site leaves by: the path
     /// MTU is at most that, so it gives an MSS until the path is measured.
     pub underlay_mtu: BTreeMap<SiteId, u16>,
@@ -591,6 +600,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         bridge_options: BRIDGE_OPTIONS,
         trunks,
         mss: mss_rules(cfg, &tunnels, runtime),
+        frag: frag_limits(cfg, &tunnels, runtime),
         dhcp,
         split: passing
             .split
@@ -969,6 +979,31 @@ fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSe
     out
 }
 
+/// The tunnels whose IPv4 packets too large for the path this box splits
+/// itself (see [`crate::sys::frag`]), with the largest IP packet that fits:
+/// towards the peers whose path loses fragments (`fragments = "auto"`), or
+/// every one whose path is too small for a full frame (`"inside"`). A path
+/// not measured yet counts as large as the interface towards the peer.
+fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeMap<String, u16> {
+    tunnels
+        .iter()
+        .filter(|t| match cfg.local.fragments {
+            Fragments::Auto => runtime.fragments_lost.contains(&t.peer),
+            Fragments::Inside => true,
+            Fragments::Outside => false,
+        })
+        .filter_map(|t| {
+            let pmtu = runtime
+                .pmtu
+                .get(&t.peer)
+                .or_else(|| runtime.underlay_mtu.get(&t.peer))
+                .copied()
+                .unwrap_or(1500);
+            crate::sys::frag::limit_for_pmtu(pmtu).map(|limit| (t.name.clone(), limit))
+        })
+        .collect()
+}
+
 /// VLAN membership and translation rules of the trunk.
 ///
 /// * A native mapping makes the shared VLAN the untagged VLAN of the trunk.
@@ -1183,6 +1218,43 @@ mod tests {
         let d = derive(&cfg, &runtime);
         let other = d.tunnels.iter().find(|t| t.peer_name == "haus3").unwrap();
         assert_eq!(other.remote.map(|r| r.port()), Some(53001));
+    }
+
+    #[test]
+    fn packets_are_split_here_towards_peers_that_lose_fragments() {
+        let mut cfg = config("heim");
+        let id = |name: &str| cfg.network.named(name).next().unwrap().id;
+        let (buero, haus3) = (id("buero"), id("haus3"));
+        let runtime = Runtime {
+            pmtu: [(buero, 1500), (haus3, 1400)].into(),
+            fragments_lost: [buero].into(),
+            ..Runtime::default()
+        };
+        let tunnel = |d: &Desired, peer: &str| {
+            d.tunnels
+                .iter()
+                .find(|t| t.peer_name == peer)
+                .unwrap()
+                .name
+                .clone()
+        };
+        // auto: only towards the peer whose path loses fragments.
+        let d = derive(&cfg, &runtime);
+        assert_eq!(d.frag, [(tunnel(&d, "buero"), 1446)].into());
+        // inside: every peer whose path is too small for a full frame (one
+        // not measured yet: as its interface, else 1500).
+        cfg.local.fragments = Fragments::Inside;
+        let d = derive(&cfg, &runtime);
+        assert_eq!(d.frag.get(&tunnel(&d, "haus3")), Some(&1346));
+        assert_eq!(d.frag.len(), d.tunnels.len());
+        let jumbo = Runtime {
+            pmtu: [(buero, 9000)].into(),
+            ..runtime.clone()
+        };
+        assert!(!derive(&cfg, &jumbo).frag.contains_key(&tunnel(&d, "buero")));
+        // outside: never.
+        cfg.local.fragments = Fragments::Outside;
+        assert!(derive(&cfg, &runtime).frag.is_empty());
     }
 
     #[test]

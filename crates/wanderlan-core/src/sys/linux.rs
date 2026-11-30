@@ -133,6 +133,15 @@ impl TcOps for LinuxSystem {
     async fn del_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {
         self.net.del_tc_rule(index, rule).await
     }
+    async fn set_frag(&self, index: u32, limit: u16) -> SysResult<()> {
+        self.net.set_frag(index, limit).await
+    }
+    async fn del_frag(&self, index: u32) -> SysResult<()> {
+        self.net.del_frag(index).await
+    }
+    fn frag_unavailable(&self) -> Option<String> {
+        self.net.frag_unavailable()
+    }
     fn vlan_in_nft(&self) -> bool {
         self.net.vlan_in_nft()
     }

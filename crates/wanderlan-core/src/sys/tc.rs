@@ -220,6 +220,9 @@ pub struct IfTc {
     /// Some of wanderlan's rules are still at the priorities of an older
     /// version (one per VLAN); they are put in place anew.
     pub legacy: bool,
+    /// The filter that splits IPv4 packets larger than this (egress of a
+    /// tunnel interface, see [`super::frag`]).
+    pub frag: Option<u16>,
 }
 
 /// tc operations needed for VLAN translation.
@@ -238,6 +241,20 @@ pub trait TcOps: Send + Sync {
 
     /// Removes a rule.
     fn del_tc_rule(&self, index: u32, rule: &TcRule) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Puts the filter that splits IPv4 packets larger than `limit` bytes
+    /// on the egress of interface `index` (replacing one for another
+    /// limit; see [`super::frag`]). The interface has a clsact qdisc.
+    fn set_frag(&self, index: u32, limit: u16) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Removes that filter.
+    fn del_frag(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Why this kernel cannot split packets (the program could not be
+    /// loaded, or tc has no `bpf` filter), once that turned out.
+    fn frag_unavailable(&self) -> Option<String> {
+        None
+    }
 
     /// True if the VLAN translation goes into nftables: the kernel turned
     /// out to have no tc action `vlan`, and nftables can rewrite VLAN IDs.

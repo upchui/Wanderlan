@@ -36,6 +36,8 @@ pub struct FakeState {
     pub vlan: BTreeSet<VlanRule>,
     /// A kernel without the tc action `vlan`: translation rules fail.
     pub no_tc_vlan: bool,
+    /// Why this kernel cannot split packets (no BPF).
+    pub no_frag: Option<String>,
     /// A translation rule failed for that.
     tc_vlan_missed: bool,
     /// nftables cannot rewrite VLAN IDs either (an older kernel).
@@ -198,6 +200,11 @@ impl FakeNet {
         let mut s = self.lock();
         s.no_tc_vlan = true;
         s.no_nft_vlan = true;
+    }
+
+    /// Behaves like a kernel that cannot split packets (no BPF).
+    pub fn without_frag(&self) {
+        self.lock().no_frag = Some("no BPF".into());
     }
 
     /// Behaves like nftables without bridge meta (`meta ibrname`).
@@ -735,6 +742,36 @@ impl TcOps for FakeNet {
             return Err(err("del tc rule", "No such file or directory"));
         }
         Ok(())
+    }
+
+    async fn set_frag(&self, index: u32, limit: u16) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("set_frag #{index} {limit}"));
+        if let Some(why) = &s.no_frag {
+            return Err(err("split packets", why));
+        }
+        let entry = s.tc.entry(index).or_default();
+        if !entry.clsact {
+            return Err(err("split packets", "no clsact qdisc"));
+        }
+        entry.frag = Some(limit);
+        Ok(())
+    }
+
+    async fn del_frag(&self, index: u32) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("del_frag #{index}"));
+        match s.tc.get_mut(&index) {
+            Some(entry) if entry.frag.is_some() => {
+                entry.frag = None;
+                Ok(())
+            }
+            _ => Err(err("no longer split packets", "No such file or directory")),
+        }
+    }
+
+    fn frag_unavailable(&self) -> Option<String> {
+        self.lock().no_frag.clone()
     }
 
     fn vlan_in_nft(&self) -> bool {

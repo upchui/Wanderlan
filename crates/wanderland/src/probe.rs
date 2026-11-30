@@ -18,6 +18,13 @@
 //! tunnel interface for a moment; the server sends it from a socket of its
 //! own (not the tunnel port) and follows what the client says about it.
 //!
+//! After each measurement of a path smaller than a full frame, one more
+//! probe of a full frame goes out without DF: the kernel fragments it like
+//! the tunnel packets. If no answer comes, the path loses fragments, and
+//! this box splits the IPv4 packets towards that peer itself (see
+//! `wanderlan_core::sys::frag`). The socket sends without DF only for that
+//! probe; no measurement leaves meanwhile.
+//!
 //! A request also carries the ports its sender uses now (behind its tag, see
 //! [`wire2::Ports`]): the peers follow a change of them at once, before they
 //! have the network with it. After a change of the control port the old
@@ -237,6 +244,9 @@ pub struct PeerProbe {
     pub pmtu: Option<u16>,
     /// When the path MTU was last measured.
     pub pmtu_measured: Option<SystemTime>,
+    /// Fragmented packets do not reach the peer (`None`: not tested, or a
+    /// full frame fits the path).
+    pub fragments_lost: Option<bool>,
     /// What the peer announced last.
     #[serde(skip)]
     pub announce: Option<wire::Announce>,
@@ -325,6 +335,9 @@ pub type ProbeTable = Arc<RwLock<BTreeMap<SiteId, PeerProbe>>>;
 pub enum ProbeEvent {
     /// The measured path MTU of a peer changed.
     Pmtu { peer: SiteId, pmtu: Option<u16> },
+    /// Whether fragmented packets reach a peer changed (`None`: not tested,
+    /// or a full frame fits the path).
+    Fragments { peer: SiteId, lost: Option<bool> },
     /// A peer announced a network revision.
     Announce {
         peer: SiteId,
@@ -368,6 +381,9 @@ struct Answer {
 
 struct Shared {
     socket: Arc<UdpSocket>,
+    /// Held while a probe of the path MTU leaves (with DF), and while the
+    /// socket sends one without (see [`send_fragmented`]).
+    df: tokio::sync::Mutex<()>,
     pending: Mutex<HashMap<PendingKey, Waiter>>,
     seq: AtomicU32,
     config: watch::Receiver<ProbeConfig>,
@@ -499,6 +515,7 @@ async fn run(
             .map(|a| a.port());
         let shared = Arc::new(Shared {
             socket,
+            df: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
             seq: AtomicU32::new(1),
             config: config.clone(),
@@ -1181,10 +1198,12 @@ async fn probe_once(
     timeout: Duration,
 ) -> Outcome {
     let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
-    probe_seq(shared, name, peer, size, timeout, 0, seq).await
+    probe_seq(shared, name, peer, size, timeout, 0, seq, false).await
 }
 
-/// [`probe_once`] with the flags and the sequence number of the request.
+/// [`probe_once`] with the flags and the sequence number of the request;
+/// `fragmented`: sent without DF (see [`send_fragmented`]).
+#[allow(clippy::too_many_arguments)]
 async fn probe_seq(
     shared: &Shared,
     name: SiteId,
@@ -1193,6 +1212,7 @@ async fn probe_seq(
     timeout: Duration,
     flags: u8,
     seq: u32,
+    fragmented: bool,
 ) -> Outcome {
     let (announce, me, keys, ports) = {
         let cfg = shared.config.borrow();
@@ -1235,7 +1255,16 @@ async fn probe_seq(
     // Removed again also when the prober is aborted while waiting.
     let _pending = PendingGuard { shared, key };
     let start = Instant::now();
-    match shared.socket.send_to(&packet, peer).await {
+    let sent = if fragmented {
+        send_fragmented(shared, &packet, peer).await
+    } else if size > RTT_SIZE {
+        // A probe of the path MTU: never while the socket sends without DF.
+        let _df = shared.df.lock().await;
+        shared.socket.send_to(&packet, peer).await
+    } else {
+        shared.socket.send_to(&packet, peer).await
+    };
+    match sent {
         // EMSGSIZE: larger than the local interface MTU.
         Err(_) => Outcome::Lost,
         Ok(_) => match tokio::time::timeout(timeout, rx).await {
@@ -1246,6 +1275,23 @@ async fn probe_seq(
             _ => Outcome::Lost,
         },
     }
+}
+
+/// Sends `packet` without DF: the kernel fragments it like the tunnel
+/// packets (the VXLAN interfaces send without DF). Then DF again; no probe
+/// of the path MTU leaves meanwhile.
+async fn send_fragmented(
+    shared: &Shared,
+    packet: &[u8],
+    peer: SocketAddrV4,
+) -> std::io::Result<usize> {
+    let _df = shared.df.lock().await;
+    crate::sockopt::set_pmtudisc(&*shared.socket, libc::IP_PMTUDISC_DONT)?;
+    let sent = shared.socket.send_to(packet, peer).await;
+    if let Err(e) = crate::sockopt::set_pmtudisc(&*shared.socket, libc::IP_PMTUDISC_PROBE) {
+        warn!("The control probes cannot set DF again: {e}");
+    }
+    sent
 }
 
 /// Removes a waiting probe when the wait ends, however it ends.
@@ -1285,6 +1331,8 @@ async fn probe_peer(
     };
     let mut next_mtu: Option<Instant> = Some(Instant::now());
     let mut last_pmtu: Option<u16> = None;
+    // Whether fragmented packets reach the peer, as last reported.
+    let mut last_lost: Option<bool> = None;
     // The last good measurement, and the interval it was made for.
     let mut measured_at: Option<Instant> = None;
     let mut every = shared.config.borrow().mtu_interval;
@@ -1371,7 +1419,17 @@ async fn probe_peer(
                 Err(why) => t.untestable(why, Instant::now()),
             }
         }
-        let outcome = probe_seq(&shared, name, target, RTT_SIZE, RTT_TIMEOUT, flags, seq).await;
+        let outcome = probe_seq(
+            &shared,
+            name,
+            target,
+            RTT_SIZE,
+            RTT_TIMEOUT,
+            flags,
+            seq,
+            false,
+        )
+        .await;
         if let (Some(u), Some(t)) = (&uplink, test.as_mut()) {
             let seen = match tap {
                 Some(wait) => Some(wait.await.unwrap_or(false)),
@@ -1469,7 +1527,8 @@ async fn probe_peer(
                     for _ in 0..MTU_ATTEMPTS {
                         let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
                         let outcome =
-                            probe_seq(&shared, name, target, size, timeout, flags, seq).await;
+                            probe_seq(&shared, name, target, size, timeout, flags, seq, false)
+                                .await;
                         if outcome.rtt().is_some() {
                             return true;
                         }
@@ -1514,9 +1573,66 @@ async fn probe_peer(
                 last_pmtu = pmtu;
                 let _ = events.send(ProbeEvent::Pmtu { peer: name, pmtu }).await;
             }
+            if measured.is_some() {
+                let lost = fragments_lost(&shared, name, target, pmtu, timeout, flags).await;
+                if lost != last_lost {
+                    let who = label(&shared, name);
+                    match lost {
+                        Some(true) => warn!(
+                            "Fragmented packets to \"{who}\" are lost on the way (tunnel packets larger than the path of {} bytes)",
+                            pmtu.unwrap_or_default()
+                        ),
+                        Some(false) if last_lost == Some(true) => {
+                            info!("Fragmented packets to \"{who}\" arrive again");
+                        }
+                        _ => {}
+                    }
+                    if let Ok(mut t) = table.write() {
+                        t.entry(name).or_default().fragments_lost = lost;
+                    }
+                    last_lost = lost;
+                    let _ = events
+                        .send(ProbeEvent::Fragments { peer: name, lost })
+                        .await;
+                }
+            }
         }
         pause(&shared, wake).await;
     }
+}
+
+/// Whether fragmented packets are lost on the way to a peer with path MTU
+/// `pmtu`: a probe of a full frame without DF, as often as the path MTU
+/// probes try a size. `None` where a full frame fits the path.
+async fn fragments_lost(
+    shared: &Shared,
+    name: SiteId,
+    target: SocketAddrV4,
+    pmtu: Option<u16>,
+    timeout: Duration,
+    flags: u8,
+) -> Option<bool> {
+    if pmtu? >= mtu::PROBE_MAX {
+        return None;
+    }
+    for _ in 0..MTU_ATTEMPTS {
+        let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
+        let outcome = probe_seq(
+            shared,
+            name,
+            target,
+            mtu::PROBE_MAX,
+            timeout,
+            flags,
+            seq,
+            true,
+        )
+        .await;
+        if outcome.rtt().is_some() {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// What makes a prober go on before its next probe is due: other ports of
@@ -1838,6 +1954,7 @@ mod tests {
         std::mem::forget(_tx);
         let shared = Arc::new(Shared {
             socket: Arc::new(socket),
+            df: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
             seq: AtomicU32::new(1),
             config: rx,

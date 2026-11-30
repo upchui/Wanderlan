@@ -49,6 +49,18 @@ pub struct Netlink {
     no_tc_vlan: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The task running the connection, until someone takes it to watch it.
     connection: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// The programs that split packets, by limit, and why they cannot be
+    /// loaded (see [`super::frag`]).
+    pub(super) frag: std::sync::Arc<std::sync::Mutex<FragPrograms>>,
+}
+
+/// The loaded programs of [`super::frag`].
+#[derive(Debug, Default)]
+pub(super) struct FragPrograms {
+    /// By limit.
+    pub(super) loaded: BTreeMap<u16, std::os::fd::OwnedFd>,
+    /// Why they cannot be (loading failed, or tc has no `bpf` filter).
+    pub(super) unavailable: Option<String>,
 }
 
 impl Netlink {
@@ -66,6 +78,7 @@ impl Netlink {
                 std::env::var_os(super::tc::NO_TC_VLAN_ENV).is_some_and(|v| v == "1"),
             )),
             connection: std::sync::Arc::new(std::sync::Mutex::new(Some(task))),
+            frag: std::sync::Arc::default(),
         })
     }
 

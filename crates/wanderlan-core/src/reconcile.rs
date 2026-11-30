@@ -61,6 +61,9 @@ pub struct Actual {
     pub breakout: BreakoutState,
     /// Why they could not be read.
     pub breakout_error: Option<String>,
+    /// Why this kernel cannot split packets itself (see
+    /// [`crate::sys::frag`]): the tunnel packets are fragmented outside.
+    pub frag_unavailable: Option<String>,
 }
 
 impl Actual {
@@ -148,6 +151,7 @@ impl Actual {
             nat_error,
             breakout,
             breakout_error,
+            frag_unavailable: net.frag_unavailable(),
         })
     }
 
@@ -240,7 +244,7 @@ pub enum Change {
     },
     /// Remove VLAN entries from a port.
     DelVlans { port: String, vids: Vec<u16> },
-    /// Add a clsact qdisc for VLAN translation.
+    /// Add a clsact qdisc (VLAN translation, splitting packets).
     AddClsact { dev: String },
     /// Remove the clsact qdisc.
     DelClsact { dev: String },
@@ -248,6 +252,11 @@ pub enum Change {
     AddTcRule { dev: String, rule: TcRule },
     /// Remove a VLAN translation rule.
     DelTcRule { dev: String, rule: TcRule },
+    /// Split IPv4 packets larger than `limit` bytes leaving by tunnel
+    /// interface `dev` (see [`crate::sys::frag`]).
+    SetFrag { dev: String, limit: u16 },
+    /// No longer split them.
+    DelFrag { dev: String },
     /// Replace the rules of the nftables table `bridge wanderlan`: MSS
     /// clamping, split horizon, broadcast DHCP replies and (without the tc
     /// action `vlan`) the VLAN translation.
@@ -351,12 +360,18 @@ impl fmt::Display for Change {
                 "Removing VLANs {} from port {port}",
                 vid_list(vids.iter().copied())
             ),
-            Self::AddClsact { dev } => {
-                write!(f, "Adding a clsact qdisc to {dev} for VLAN translation")
-            }
+            Self::AddClsact { dev } => write!(f, "Adding a clsact qdisc to {dev}"),
             Self::DelClsact { dev } => write!(f, "Removing the clsact qdisc from {dev}"),
             Self::AddTcRule { dev, rule } => write!(f, "On {dev}: {rule}"),
             Self::DelTcRule { dev, rule } => write!(f, "On {dev}: no longer {rule}"),
+            Self::SetFrag { dev, limit } => write!(
+                f,
+                "On {dev}: IPv4 packets larger than {limit} bytes are split by this box"
+            ),
+            Self::DelFrag { dev } => write!(
+                f,
+                "On {dev}: packets larger than the path are fragmented outside again"
+            ),
             Self::SetNft {
                 mss,
                 split,
@@ -890,9 +905,12 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     // trunk (else the trunk takes the VLAN as it is for a moment: where both
     // sites are in one network, a loop through the tunnel), and go only
     // after it left (the VLANs that leave go first of all, see below).
-    let (tc_dels, tc_adds): (Vec<Change>, Vec<Change>) = tc_changes(desired, actual)
+    let (mut tc_dels, mut tc_adds): (Vec<Change>, Vec<Change>) = tc_changes(desired, actual)
         .into_iter()
         .partition(|c| matches!(c, Change::DelTcRule { .. } | Change::DelClsact { .. }));
+    let (frag_dels, frag_adds) = frag_changes(desired, actual);
+    tc_dels.extend(frag_dels);
+    tc_adds.extend(frag_adds);
     let vlan = nft_vlan(desired, actual);
     let want = NftState::of(&desired.mss, &desired.split, &desired.dhcp, &vlan);
     // Without the split horizon or the VLAN translation a loop could form.
@@ -975,6 +993,51 @@ fn nft_vlan(desired: &Desired, actual: &Actual) -> BTreeSet<VlanRule> {
             })
         })
         .collect()
+}
+
+/// The split filters of the tunnel interfaces (see [`crate::sys::frag`]):
+/// the desired ones in place, the others off (of tunnels that stay; a
+/// tunnel that goes takes its filter with it). Where this kernel cannot
+/// split, none is put in place. Returns (removals, additions).
+fn frag_changes(desired: &Desired, actual: &Actual) -> (Vec<Change>, Vec<Change>) {
+    let mut dels = Vec::new();
+    let mut adds = Vec::new();
+    for t in &desired.tunnels {
+        let Some(link) = actual.links.get(&t.name) else {
+            continue;
+        };
+        let current = actual.tc.get(&link.index).cloned().unwrap_or_default();
+        let wanted = desired
+            .frag
+            .get(&t.name)
+            .copied()
+            .filter(|_| actual.frag_unavailable.is_none());
+        match (current.frag, wanted) {
+            (have, Some(limit)) if have != Some(limit) => {
+                if !current.clsact {
+                    adds.push(Change::AddClsact {
+                        dev: t.name.clone(),
+                    });
+                }
+                adds.push(Change::SetFrag {
+                    dev: t.name.clone(),
+                    limit,
+                });
+            }
+            (Some(_), None) => {
+                dels.push(Change::DelFrag {
+                    dev: t.name.clone(),
+                });
+                if current.ours.is_empty() && current.foreign == 0 {
+                    dels.push(Change::DelClsact {
+                        dev: t.name.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    (dels, adds)
 }
 
 /// VLAN translation rules: every trunk gets exactly the desired rules;
@@ -1329,6 +1392,8 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         Change::DelClsact { dev } => net.del_clsact(index_of(dev)?).await?,
         Change::AddTcRule { dev, rule } => net.add_tc_rule(index_of(dev)?, rule).await?,
         Change::DelTcRule { dev, rule } => net.del_tc_rule(index_of(dev)?, rule).await?,
+        Change::SetFrag { dev, limit } => net.set_frag(index_of(dev)?, *limit).await?,
+        Change::DelFrag { dev } => net.del_frag(index_of(dev)?).await?,
         Change::SetNft {
             mss,
             split,
@@ -1680,6 +1745,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         nat_error,
         breakout,
         breakout_error,
+        frag_unavailable: None,
     };
     Ok((actual, problems))
 }

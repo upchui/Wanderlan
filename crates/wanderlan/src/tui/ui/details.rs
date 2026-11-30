@@ -379,6 +379,17 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             ]),
         );
     }
+    if let Some(note) = peer.fragments_note() {
+        let style = if peer.split_above.is_some() {
+            theme::dim()
+        } else {
+            theme::warn()
+        };
+        lines.push(Line::from(vec![
+            label("Fragments"),
+            Span::styled(note, style),
+        ]));
+    }
     if let Some(reason) = &peer.refused {
         lines.push(Line::from(vec![
             label("Refused"),

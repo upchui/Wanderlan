@@ -233,6 +233,16 @@ for s in alpha beta; do
 done
 healthy
 
+begin "Splitting packets under the hardened unit (CAP_BPF, the call bpf)"
+check "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
+wait_for 30 "beta splits IPv4 packets larger than 1446 bytes on its tunnel to alpha (BPF loaded)" \
+  x beta "tc filter show dev \$(tun alpha) egress | grep -q 'wl-frag-1446'"
+wait_for 20 "VLAN 20: the clients reach each other with the split" ping_ok
+check "beta: fragments auto again" x beta "wanderlan settings fragments default --confirm"
+wait_for 30 "beta no longer splits them (the path keeps the fragments)" \
+  x beta "! tc filter show dev \$(tun alpha) egress | grep -q wl-frag"
+healthy
+
 begin "Local breakout under the hardened unit: sysctls written and put back"
 uplink=$(x beta "ip -o -4 addr show | awk '/ 10\\.8\\.0\\.2\\// {print \$2}'")
 forwarding() { x beta "cat /proc/sys/net/ipv4/conf/$uplink/forwarding"; }
