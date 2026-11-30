@@ -12,8 +12,10 @@
 //! little as possible: the split horizon (sets) and one gate that sends TCP
 //! SYNs to the chain with the MSS rules. All other frames leave after it.
 //!
-//! On a kernel without the tc action `vlan` the VLAN translation of the
-//! trunks is here too ([`VlanRule`]), in two more base chains.
+//! Older versions put the VLAN translation of the trunks here too on kernels
+//! without the tc action `vlan` ([`VlanRule`], two more base chains): they
+//! are still read, so that the next table goes in without them (the VLAN
+//! rules are BPF programs now, see [`super::vlan`]).
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -393,11 +395,11 @@ impl fmt::Display for DhcpRule {
     }
 }
 
-/// A VLAN rule of a trunk port (see [`TcRule`]) in nftables instead of tc:
-/// on a kernel without the tc action `vlan` (act_vlan; Raspberry Pi kernels
-/// do not build it). Linux 6.10 and later rewrite the VLAN ID the kernel
-/// took out of the frame. Incoming frames in [`PRE_CHAIN`], the drops before
-/// the translations; outgoing ones in [`POST_CHAIN`].
+/// A VLAN rule of a trunk port (see [`TcRule`]) in nftables, as older
+/// versions wrote them on kernels without the tc action `vlan`: read, so
+/// that they go; none is written any more. Incoming frames in
+/// [`PRE_CHAIN`], the drops before the translations; outgoing ones in
+/// [`POST_CHAIN`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VlanRule {
     /// The trunk port.

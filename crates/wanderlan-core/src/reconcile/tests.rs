@@ -5,7 +5,7 @@ use super::*;
 use crate::config::{Config, Loaded, load};
 use crate::desired::{BRIDGE_OPTIONS, Runtime, derive};
 use crate::sys::fake::FakeNet;
-use crate::sys::tc::{IfTc, TcOps as _, TcRule};
+use crate::sys::tc::{Direction, IfTc, TcAction, TcRule};
 use crate::sys::{BridgeOptions, LinkKind, LinkState, NetOps, VlanFlags};
 
 const NETWORK: &str = include_str!("../config/testdata/network-v1.toml");
@@ -122,7 +122,7 @@ async fn packets_are_split_on_the_tunnels_that_need_it() {
     assert_eq!(frag(&net), None);
     assert!(!net.state().tc.get(&index).is_some_and(|t| t.clsact));
     // A kernel that cannot: nothing is tried.
-    net.without_frag();
+    net.without_bpf();
     d.frag.insert("vx-buero".into(), 1446);
     assert!(run(&net, &d).await.is_empty());
 }
@@ -673,19 +673,29 @@ fn forwarding_key_reflects_tunnels() {
     assert_ne!(forwarding_key(&a), forwarding_key(&b));
 }
 
+/// The VLAN rules of a trunk port in a direction, as the fake keeps them.
+fn rules(net: &FakeNet, direction: Direction) -> Vec<(u16, TcAction)> {
+    net.vlan_rules("ens19", direction).unwrap_or_default()
+}
+
 #[tokio::test]
-async fn translation_rules_are_installed_once() {
+async fn translation_rules_are_in_place_once() {
     let net = fresh();
     let d = desired("haus3");
     run(&net, &d).await;
-    let tc = net.tc("ens19");
-    assert!(tc.clsact);
-    let mut cookies: Vec<String> = tc.ours.iter().map(TcRule::cookie).collect();
-    cookies.sort();
+    assert!(net.tc("ens19").clsact);
     // haus3 also has native = 20: tagged 20 is dropped.
     assert_eq!(
-        cookies,
-        vec!["wl:e30>130", "wl:i130>30", "wl:i20x", "wl:i30x"]
+        rules(&net, Direction::Ingress),
+        [
+            (20, TcAction::Drop),
+            (30, TcAction::Drop),
+            (130, TcAction::Translate(30))
+        ]
+    );
+    assert_eq!(
+        rules(&net, Direction::Egress),
+        [(30, TcAction::Translate(130))]
     );
     net.take_calls();
     assert!(run(&net, &d).await.is_empty());
@@ -693,135 +703,45 @@ async fn translation_rules_are_installed_once() {
 }
 
 #[tokio::test]
-async fn translation_rules_of_an_older_version_move_into_one_priority() {
+async fn what_an_older_version_left_for_the_mappings_goes() {
+    // Its flower rules in tc and its VLAN interface (8021q) of a mapping.
     let net = fresh();
-    let d = desired("haus3");
-    run(&net, &d).await;
-    net.mark_tc_legacy("ens19");
-    let changes = run(&net, &d).await;
-    let dels = changes
-        .iter()
-        .filter(|c| matches!(c, Change::DelTcRule { .. }))
-        .count();
-    let adds = changes
-        .iter()
-        .filter(|c| matches!(c, Change::AddTcRule { .. }))
-        .count();
-    assert_eq!((dels, adds), (4, 4), "{changes:?}");
-    let tc = net.tc("ens19");
-    assert!(!tc.legacy);
-    assert_eq!(tc.ours.len(), 4);
-    assert!(run(&net, &d).await.is_empty(), "once");
-}
-
-#[tokio::test]
-async fn without_the_tc_action_vlan_the_translation_goes_into_nftables() {
-    // A Raspberry Pi kernel: the drops go into tc, the translation fails;
-    // the next round puts all the rules into nftables and takes them out
-    // of tc.
-    let net = fresh();
-    net.without_tc_vlan();
-    let d = desired("haus3");
-    run(&net, &d).await;
-    assert_eq!(net.tc("ens19"), IfTc::default(), "nothing left in tc");
-    let comments: Vec<String> = net
-        .nft_vlan()
-        .iter()
-        .map(crate::sys::nft::VlanRule::comment)
-        .collect();
-    assert_eq!(
-        comments,
-        [
-            "wl vlan ens19 i20x",
-            "wl vlan ens19 i30x",
-            "wl vlan ens19 i130>30",
-            "wl vlan ens19 e30>130"
-        ]
+    net.add_old_rule(
+        "ens19",
+        TcRule {
+            direction: Direction::Ingress,
+            vid: 130,
+            action: TcAction::Translate(30),
+        },
     );
-    assert!(run(&net, &d).await.is_empty(), "once");
+    net.add_old_subif("wlm1a2b3c.130");
+    let changes = run(&net, &desired("haus3")).await;
+    assert!(
+        changes
+            .iter()
+            .any(|c| matches!(c, Change::DelTcRule { .. })),
+        "{changes:#?}"
+    );
+    assert!(net.tc("ens19").old.is_empty());
+    assert!(net.link("wlm1a2b3c.130").is_none());
+    assert_eq!(
+        rules(&net, Direction::Egress),
+        [(30, TcAction::Translate(130))]
+    );
+    assert!(run(&net, &desired("haus3")).await.is_empty(), "once");
 }
 
 #[tokio::test]
-async fn a_failed_mss_table_does_not_hold_back_the_vlan_translation() {
-    // The table with only the MSS clamping fails once (a timeout), then the
-    // translation turns out to need nftables: that table goes in all the
-    // same, with the clamping, before the VLAN reaches the trunk.
+async fn without_bpf_there_are_no_mappings() {
     let net = fresh();
-    net.without_tc_vlan();
-    net.fail_nft_set_once();
-    let mut runtime = Runtime::default();
-    runtime.pmtu.insert("heim".into(), 1400);
-    let d = derive(&config_from(NETWORK, "haus3"), &runtime);
-    run(&net, &d).await;
-    assert_eq!(net.nft_vlan().len(), 4);
-    assert!(net.state().mss.is_some_and(|m| !m.is_empty()));
-    assert_eq!(net.tc("ens19"), IfTc::default());
-    // A restart without teardown (what the daemon found is gone): the table
-    // says so at once, nothing is taken out for a round.
-    net.forget_found();
-    assert!(run(&net, &d).await.is_empty());
-}
-
-#[tokio::test]
-async fn without_any_translation_the_mapped_vlan_gets_a_vlan_interface() {
-    // A kernel without the tc action vlan whose nftables cannot rewrite
-    // either: the first try fails and says so; derived again, VLAN 130 of
-    // the trunk comes as VLAN 30 untagged through a VLAN interface.
-    let net = fresh();
-    net.without_vlan_translation();
+    net.without_bpf();
     let err = reconcile(&net, &desired("haus3"), |_| {})
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("8021q"), "{err}");
-    assert!(net.vlan_by_subif() && !net.vlan_in_nft());
-    let runtime = Runtime {
-        vlan_by_subif: true,
-        ..Runtime::default()
-    };
-    let d = derive(&config_from(NETWORK, "haus3"), &runtime);
-    run(&net, &d).await;
-    let name = crate::desired::subif_name("ens19", 130);
-    let subif = net.link(&name).expect("the VLAN interface");
-    assert!(crate::reconcile::is_owned(&subif));
-    assert_eq!(subif.master, net.link("br0").map(|b| b.index));
-    assert_eq!(net.vlans(&name).get(&30), Some(&VlanFlags::NATIVE));
+    assert!(err.to_string().contains("BPF"), "{err}");
+    // The mapped VLAN never reached the trunk as it is.
     let trunk = net.vlans("ens19");
-    assert!(!trunk.contains_key(&30) && !trunk.contains_key(&130));
-    assert_eq!(net.tc("ens19"), IfTc::default(), "nothing in tc");
-    // Only the drop of a tagged 20 (the native mapping), in nftables.
-    let drops: Vec<String> = net
-        .nft_vlan()
-        .iter()
-        .map(crate::sys::nft::VlanRule::comment)
-        .collect();
-    assert_eq!(drops, ["wl vlan ens19 i20x"]);
-    assert!(run(&net, &d).await.is_empty(), "once");
-    // A restart without teardown: its VLAN interface says so at once.
-    net.forget_found();
-    assert!(run(&net, &d).await.is_empty(), "nothing taken out");
-    // Without the mapping it goes.
-    let plain = derive(&config_from(NETWORK, "heim"), &runtime);
-    run(&net, &plain).await;
-    assert!(net.link(&name).is_none());
-}
-
-#[tokio::test]
-async fn a_vlan_interface_the_kernel_refuses_stops_only_its_mapping() {
-    let net = fresh();
-    net.without_vlan_translation();
-    net.fail_create_vlan();
-    let _ = reconcile(&net, &desired("haus3"), |_| {}).await;
-    let runtime = Runtime {
-        vlan_by_subif: true,
-        ..Runtime::default()
-    };
-    let d = derive(&config_from(NETWORK, "haus3"), &runtime);
-    let err = reconcile(&net, &d, |_| {}).await.unwrap_err();
-    assert!(err.to_string().contains("VLAN interface"), "{err}");
-    // The rest is in place: the tunnels, the trunk with the native VLAN.
-    assert!(net.link("br0").is_some());
-    assert!(d.tunnels.iter().all(|t| net.link(&t.name).is_some()));
-    assert_eq!(net.vlans("ens19").get(&20), Some(&VlanFlags::NATIVE));
+    assert!(!trunk.contains_key(&130), "{trunk:?}");
 }
 
 #[tokio::test]
@@ -834,22 +754,28 @@ async fn removing_the_mapping_removes_rules_and_qdisc() {
     let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
     assert!(
         text.iter()
-            .any(|t| t == "On ens19: translate mapped VLAN 131 to source VLAN 31 (incoming)"),
+            .any(|t| t.contains("translate mapped VLAN 131 to source VLAN 31 (incoming)")),
         "{text:?}"
     );
-    let mut cookies: Vec<String> = net.tc("ens19").ours.iter().map(TcRule::cookie).collect();
-    cookies.sort();
     assert_eq!(
-        cookies,
-        vec!["wl:e31>131", "wl:i131>31", "wl:i20x", "wl:i31x"]
+        rules(&net, Direction::Ingress),
+        [
+            (20, TcAction::Drop),
+            (31, TcAction::Drop),
+            (131, TcAction::Translate(31))
+        ]
+    );
+    assert_eq!(
+        rules(&net, Direction::Egress),
+        [(31, TcAction::Translate(131))]
     );
 
-    // Only the native mapping left: only its drop rule.
+    // Only the native mapping left: only its drop rule, no egress filter.
     let network = NETWORK.replace("[[map]]\nsite = \"haus3\"\nlocal = 130\nshared = 30\n", "");
     let d = derive(&config_from(&network, "haus3"), &Runtime::default());
     run(&net, &d).await;
-    let cookies: Vec<String> = net.tc("ens19").ours.iter().map(TcRule::cookie).collect();
-    assert_eq!(cookies, vec!["wl:i20x"]);
+    assert_eq!(rules(&net, Direction::Ingress), [(20, TcAction::Drop)]);
+    assert!(!net.tc("ens19").vlan.contains_key(&Direction::Egress));
     // No mapping at all: nothing left.
     let network = network.replace(
         "[[map]]\nsite = \"haus3\"\nlocal = \"native\"\nshared = 20\n",
@@ -873,7 +799,7 @@ async fn a_mapped_vlan_reaches_the_trunk_only_after_its_rules() {
     let changes = run(&net, &derived(&after)).await;
     let rules = changes
         .iter()
-        .position(|c| matches!(c, Change::AddTcRule { .. }))
+        .position(|c| matches!(c, Change::SetVlan { .. }))
         .expect("the rules");
     let vlan = changes
         .iter()
@@ -888,7 +814,7 @@ async fn a_mapped_vlan_reaches_the_trunk_only_after_its_rules() {
         .expect("the VLAN");
     let rules = changes
         .iter()
-        .position(|c| matches!(c, Change::DelTcRule { .. }))
+        .position(|c| matches!(c, Change::DelVlan { .. }))
         .expect("the rules");
     assert!(vlan < rules, "{changes:#?}");
 }
@@ -900,11 +826,11 @@ async fn foreign_filters_are_kept() {
     run(&net, &desired("haus3")).await;
     let tc = net.tc("ens19");
     assert_eq!(tc.foreign, 1);
-    assert_eq!(tc.ours.len(), 4);
+    assert_eq!(tc.vlan.len(), 2);
     teardown(&net, |_| {}).await.unwrap();
     let tc = net.tc("ens19");
     assert!(tc.clsact, "the clsact qdisc is still used by someone else");
-    assert!(tc.ours.is_empty());
+    assert!(tc.vlan.is_empty());
     assert_eq!(tc.foreign, 1);
 }
 

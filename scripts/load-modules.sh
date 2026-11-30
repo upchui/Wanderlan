@@ -4,7 +4,7 @@
 # with the host's module tree mounted, so nothing has to be installed locally.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-MODULES=(bridge 8021q vxlan sch_ingress cls_flower act_vlan act_gact nf_tables veth)
+MODULES=(bridge 8021q vxlan sch_ingress cls_bpf nf_tables veth)
 # For the NAT router and the local breakout of the integration tests; built in
 # on some kernels.
 NAT_MODULES=(nf_conntrack nf_nat nft_masq nft_chain_nat nft_ct nft_meta_bridge)

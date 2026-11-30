@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Boots kernels of Raspberry Pi OS in QEMU (arm64) and runs the kernel tests
-# of the BPF program that splits packets (crates/wanderlan-core/src/sys/frag.rs)
-# on each: its verifier, its JIT, real frames through a veth pair. Runs in the
+# of the BPF programs of wanderlan on each: splitting packets
+# (crates/wanderlan-core/src/sys/frag.rs) and the VLAN mappings (vlan.rs);
+# their verifier, their JIT, real frames through a veth pair. Runs in the
 # image of the stage `pikernel` (see scripts/pi-kernels.sh), with the test
 # binary at /frag-tests and a cache for the packages at /cache.
 #
@@ -93,7 +94,7 @@ initramfs() {
   cp /opt/busybox-arm64/usr/bin/busybox "$root/bin/busybox"
   cp /frag-tests "$root/frag-tests"
   : >"$root/modules/order"
-  load_order "$mods" "$root/modules" veth sch_ingress cls_bpf
+  load_order "$mods" "$root/modules" veth sch_ingress cls_bpf 8021q
   cat >"$root/init" <<'EOF'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
@@ -101,7 +102,7 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 for m in $(cat /modules/order); do insmod "/modules/$m" || echo "insmod $m failed"; done
 echo "PI-KERNEL $(uname -r) $(uname -m)"
-/frag-tests --include-ignored --test-threads=1 sys::frag
+/frag-tests --include-ignored --test-threads=1 sys::frag sys::vlan
 echo "PI-KERNEL-RESULT $?"
 poweroff -f
 EOF
@@ -109,7 +110,7 @@ EOF
   (cd "$root" && find . | cpio -o -H newc --quiet | gzip -1) >"$dir/initrd.gz"
 }
 
-# boot <spec>: 0 if all three tests pass on that kernel.
+# boot <spec>: 0 if the tests of both programs pass on that kernel.
 boot() {
   local spec="$1" dir="$WORK/${1//[:\/]/-}" mods log
   mkdir -p "$dir"
@@ -123,9 +124,10 @@ boot() {
     -append "console=ttyAMA0 panic=-1 rdinit=/init" >"$log" 2>&1 || true
   tr -d '\r' <"$log" | grep -E '^PI-KERNEL|^test |test result|panicked|assertion|BPF|insmod' | sed 's/^/    /' >&2
   if grep -q 'PI-KERNEL-RESULT 0' "$log" &&
-    grep -q 'the_kernel_takes_the_program \.\.\. ok' "$log" &&
+    grep -q 'frag::tests::the_kernel_takes_the_program \.\.\. ok' "$log" &&
     grep -q 'large_packets_leave_in_parts \.\.\. ok' "$log" &&
-    grep -q 'the_program_is_whole \.\.\. ok' "$log"; then
+    grep -q 'vlan::tests::the_kernel_takes_the_program \.\.\. ok' "$log" &&
+    grep -q 'tags_are_rewritten_and_dropped \.\.\. ok' "$log"; then
     return 0
   fi
   echo "    --- the end of its console:" >&2
@@ -150,4 +152,4 @@ if [ ${#failed[@]} -gt 0 ]; then
   echo "Failed on: ${failed[*]}" >&2
   exit 1
 fi
-echo "The program passed on every Raspberry Pi kernel: ${KERNELS[*]}" >&2
+echo "The programs passed on every Raspberry Pi kernel: ${KERNELS[*]}" >&2

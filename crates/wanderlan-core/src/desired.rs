@@ -76,36 +76,15 @@ pub struct TrunkSpec {
     pub required: bool,
     /// Why the port is down (blocked by the loop guard), if it is.
     pub down_reason: Option<String>,
-    /// A VLAN interface of the trunk port (parent, VLAN on the trunk) that
-    /// wanderlan creates: the VLAN mapping on a kernel that cannot translate
-    /// in tc or nftables ([`Runtime::vlan_by_subif`]).
-    pub vlan_of: Option<(String, u16)>,
 }
 
-impl TrunkSpec {
-    /// True for a VLAN interface wanderlan creates for a mapping, not a
-    /// trunk port of the configuration.
-    pub fn is_subinterface(&self) -> bool {
-        self.vlan_of.is_some()
-    }
-}
-
-/// Start of the names of the VLAN interfaces of the mappings.
+/// Start of the names of the VLAN interfaces older versions made for the
+/// mappings on kernels that translated VLANs neither in tc nor in nftables
+/// (8021q, `wlm<hash>.<mapped VLAN>`).
 pub const SUBIF_PREFIX: &str = "wlm";
 
-/// The VLAN interface for mapped VLAN `vid` of trunk port `parent`:
-/// `wlm<6 hex digits of the parent's name>.<vid>`, at most 14 characters.
-pub fn subif_name(parent: &str, vid: u16) -> String {
-    use sha2::Digest as _;
-    let hash = sha2::Sha256::digest(parent.as_bytes());
-    format!(
-        "{SUBIF_PREFIX}{:02x}{:02x}{:02x}.{vid}",
-        hash[0], hash[1], hash[2]
-    )
-}
-
-/// True if `name` is one of [`subif_name`] (or of 1.0, with 4 hex digits:
-/// those go).
+/// True if `name` is one of those VLAN interfaces (they go: the mappings
+/// are BPF programs now).
 pub fn is_subif_name(name: &str) -> bool {
     name.strip_prefix(SUBIF_PREFIX)
         .and_then(|rest| rest.split_once('.'))
@@ -279,10 +258,6 @@ pub struct Runtime {
     /// in one switch network with a peer, see [`dropped_mappings`]) and
     /// DHCP requests from there went unanswered.
     pub dhcp_broadcast: BTreeSet<(String, u16)>,
-    /// The kernel can translate VLANs neither in tc nor in nftables: each
-    /// translated VLAN gets a VLAN interface of the trunk (8021q) as a port
-    /// of its own, with the VLAN of the network untagged.
-    pub vlan_by_subif: bool,
     /// The ports the devices of a breakout with UPnP opened, by its number
     /// ([`crate::breakout::id`]).
     pub upnp: BTreeMap<u16, Vec<crate::upnp::PortMapping>>,
@@ -376,7 +351,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             (v, flags)
         })
         .collect();
-    let (trunk_vlans, tc, subifs) = trunk_mapping(cfg, &shared, runtime.vlan_by_subif);
+    let (trunk_vlans, tc) = trunk_mapping(cfg, &shared);
     let default_trunk = if tag == topology::DEFAULT_TAG {
         cfg.trunk()
     } else {
@@ -511,31 +486,8 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 vlans: trunk_vlans.clone(),
                 tc: tc.clone(),
                 required: s == 0 && i == 0,
-                down_reason: port_down.clone(),
-                vlan_of: None,
+                down_reason: port_down,
             });
-            // Without translation in tc or nftables: a VLAN interface of
-            // the port per translated VLAN, a port of the segment with the
-            // VLAN of the network untagged (the kernel hands it what comes
-            // tagged with the mapped VLAN, before the bridge sees it).
-            for (local, target) in &subifs {
-                let name = subif_name(port, *local);
-                trunks.push(TrunkSpec {
-                    // Down with its port (a VLAN interface of a port that
-                    // is down cannot be up).
-                    down_reason: port_down.clone().or_else(|| {
-                        blocked
-                            .contains(&name)
-                            .then(|| "blocked by the loop guard".to_string())
-                    }),
-                    name,
-                    bridge: bridge.clone(),
-                    vlans: [(*target, VlanFlags::NATIVE)].into_iter().collect(),
-                    tc: Vec::new(),
-                    required: false,
-                    vlan_of: Some((port.clone(), *local)),
-                });
-            }
         }
     }
 
@@ -1014,15 +966,10 @@ fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTree
 /// * Frames arriving tagged with a translation target S are dropped, unless S
 ///   is itself a translated local VLAN; otherwise local VLAN S and the
 ///   translated VLAN would merge into one.
-/// * With `subif` (no translation in tc or nftables) the translations
-///   (local, target) come back as the VLAN interfaces to create instead: the
-///   trunk carries neither L nor S then (a tagged S falls to the VLAN filter
-///   of the bridge), and no tc rules.
-fn trunk_mapping(
-    cfg: &Config,
-    shared: &PortVlans,
-    subif: bool,
-) -> (PortVlans, Vec<TcRule>, Vec<(u16, u16)>) {
+///
+/// The rules are carried out by BPF programs on the trunk port (see
+/// [`crate::sys::vlan`]).
+fn trunk_mapping(cfg: &Config, shared: &PortVlans) -> (PortVlans, Vec<TcRule>) {
     let me = cfg.self_id();
     let mut native = None;
     let mut translations: Vec<(u16, u16)> = Vec::new();
@@ -1040,29 +987,9 @@ fn trunk_mapping(
         .filter(|(vid, _)| !locals.contains(vid) || targets.contains(vid))
         .map(|(vid, flags)| (*vid, *flags))
         .collect();
-    if subif {
-        vlans.retain(|vid, _| !locals.contains(vid) && !targets.contains(vid));
-    }
     if let Some(vid) = native {
         vlans.insert(vid, VlanFlags::NATIVE);
     }
-    if subif {
-        translations.sort_unstable();
-        // The trunk carries no translated VLAN, but the untagged one of
-        // the native mapping: frames tagged with it are dropped all the
-        // same (in nftables, a drop needs no rewriting of the VLAN).
-        let drops = native
-            .filter(|n| !locals.contains(n))
-            .map(|vid| TcRule {
-                direction: Direction::Ingress,
-                vid,
-                action: TcAction::Drop,
-            })
-            .into_iter()
-            .collect();
-        return (vlans, drops, translations);
-    }
-
     let mut rules = Vec::new();
     for (local, target) in &translations {
         rules.push(TcRule {
@@ -1092,7 +1019,7 @@ fn trunk_mapping(
         });
     }
     rules.sort();
-    (vlans, rules, Vec::new())
+    (vlans, rules)
 }
 
 /// A VLAN mapping of a trunk: VLAN `shared` of the network is VLAN `local`
@@ -1495,50 +1422,6 @@ mod tests {
         assert!(!d.trunk().vlans.contains_key(&130));
         assert_eq!(d.tunnels.len(), 3);
         assert!(d.tunnels.iter().all(|t| t.isolated));
-    }
-
-    #[test]
-    fn without_translation_the_mapped_vlans_get_vlan_interfaces() {
-        let runtime = Runtime {
-            vlan_by_subif: true,
-            ..Runtime::default()
-        };
-        let d = derive(&config("haus3"), &runtime);
-        let trunk = d.trunk();
-        // The trunk: neither 130 nor 30 (a tagged 30 falls to the VLAN
-        // filter); the native mapping stays its PVID, and a tagged 20 is
-        // dropped (the only rule).
-        assert_eq!(
-            trunk.tc,
-            [TcRule {
-                direction: Direction::Ingress,
-                vid: 20,
-                action: TcAction::Drop,
-            }]
-        );
-        assert!(!trunk.vlans.contains_key(&130) && !trunk.vlans.contains_key(&30));
-        assert_eq!(trunk.vlans.get(&20), Some(&VlanFlags::NATIVE));
-        // 130 of the trunk is VLAN 30 untagged on a port of its own.
-        let subifs: Vec<&TrunkSpec> = d.trunks.iter().filter(|t| t.is_subinterface()).collect();
-        assert_eq!(subifs.len(), 1);
-        let s = subifs[0];
-        assert_eq!(s.name, subif_name("ens19", 130));
-        assert!(is_subif_name(&s.name) && s.name.len() <= 15, "{}", s.name);
-        assert_eq!(s.vlan_of, Some(("ens19".to_string(), 130)));
-        assert_eq!(s.bridge, trunk.bridge);
-        assert_eq!(
-            s.vlans.iter().collect::<Vec<_>>(),
-            [(&30, &VlanFlags::NATIVE)]
-        );
-        assert!(!is_subif_name("ens19.130") && !is_subif_name("wlmzz.1"));
-        assert!(s.down_reason.is_none());
-        // Its port blocked by the loop guard: down with it.
-        let blocked = Runtime {
-            blocked: BTreeSet::from(["ens19".to_string()]),
-            ..runtime
-        };
-        let d = derive(&config("haus3"), &blocked);
-        assert!(d.trunks.iter().all(|t| t.down_reason.is_some()));
     }
 
     #[test]

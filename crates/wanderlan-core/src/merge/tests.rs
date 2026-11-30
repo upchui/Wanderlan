@@ -42,7 +42,6 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
             tc: Vec::new(),
             required: true,
             down_reason: None,
-            vlan_of: None,
         }],
         learn: LearnTable {
             rules: tunnels

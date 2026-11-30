@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs the kernel tests of the BPF program that splits packets
-# (crates/wanderlan-core/src/sys/frag.rs: IPv4 split, IPv6 Packet Too Big)
-# on the kernels of Raspberry Pi OS, each booted in QEMU (arm64): their
+# Runs the kernel tests of the BPF programs of wanderlan (splitting packets,
+# crates/wanderlan-core/src/sys/frag.rs; the VLAN mappings, vlan.rs) on the
+# kernels of Raspberry Pi OS, each booted in QEMU (arm64): their
 # verifier, their JIT, real frames. Downloads the kernel packages once
 # (Docker volume wanderlan-pi-kernels).
 # Usage: scripts/pi-kernels.sh [<series>:<variant>...]

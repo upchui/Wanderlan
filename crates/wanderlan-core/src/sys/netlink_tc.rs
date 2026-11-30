@@ -1,24 +1,26 @@
-//! [`TcOps`] implemented with raw rtnetlink tc messages.
-//!
-//! netlink-packet-route models flower filters but not the `vlan` and `gact`
-//! actions; their parameters are built as raw attributes here.
+//! [`TcOps`] implemented with raw rtnetlink tc messages: the clsact qdisc,
+//! wanderlan's BPF filters (the VLAN mappings of the trunks, see
+//! [`super::vlan`]; splitting packets on tunnels, see [`super::frag`]) and
+//! the flower rules older versions left (only removed).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 
 use futures_util::StreamExt as _;
 use rtnetlink::packet_core::{
-    DefaultNla, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
-    NetlinkMessage, NetlinkPayload,
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage,
+    NetlinkPayload,
 };
 use rtnetlink::packet_route::RouteNetlinkMessage;
 use rtnetlink::packet_route::tc::{
-    TcAction as NlAction, TcActionAttribute, TcActionOption, TcAttribute, TcBpfFlags,
-    TcFilterBpfOption, TcFilterFlowerOption, TcHandle, TcMessage, TcOption,
+    TcActionAttribute, TcAttribute, TcBpfFlags, TcFilterBpfOption, TcFilterFlowerOption, TcHandle,
+    TcMessage, TcOption,
 };
 
 use super::frag::{self, FRAG_HANDLE, FRAG_PRIO};
 use super::netlink::Netlink;
 use super::tc::{Direction, IfTc, TcAction, TcOps, TcRule};
+use super::vlan::{self, VLAN_HANDLE, VLAN_PRIO};
 use super::{SysError, SysResult};
 
 /// The errno of a netlink error, if `e` is one.
@@ -37,15 +39,10 @@ const CLSACT_HANDLE: u32 = 0xFFFF_0000;
 const PARENT_INGRESS: u32 = 0xFFFF_FFF2;
 /// Parent of egress filters on clsact (`ffff:fff3`).
 const PARENT_EGRESS: u32 = 0xFFFF_FFF3;
+/// The protocol of the flower rules of older versions.
 const ETH_P_8021Q: u16 = 0x8100;
-/// The split filter sees every frame (it looks at IPv4 itself).
+/// The BPF filters see every frame (they look at it themselves).
 const ETH_P_ALL: u16 = 0x0003;
-const TCA_VLAN_PARMS: u16 = 2;
-const TCA_VLAN_PUSH_VLAN_ID: u16 = 3;
-const TCA_VLAN_ACT_MODIFY: i32 = 3;
-const TCA_GACT_PARMS: u16 = 2;
-const TC_ACT_SHOT: i32 = 2;
-const TC_ACT_PIPE: i32 = 3;
 
 fn parent(direction: Direction) -> u32 {
     match direction {
@@ -54,60 +51,14 @@ fn parent(direction: Direction) -> u32 {
     }
 }
 
+/// Priority and protocol of a flower rule of an older version.
 fn info(prio: u16) -> u32 {
     (u32::from(prio) << 16) | u32::from(ETH_P_8021Q.to_be())
 }
 
-/// Priority and protocol of the split filter.
-fn frag_info() -> u32 {
-    (u32::from(FRAG_PRIO) << 16) | u32::from(ETH_P_ALL.to_be())
-}
-
-/// `struct tc_gen` followed by optional extra fields, native endian.
-fn tc_gen(action: i32, extra: &[i32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(20 + 4 * extra.len());
-    out.extend_from_slice(&0u32.to_ne_bytes()); // index
-    out.extend_from_slice(&0u32.to_ne_bytes()); // capab
-    out.extend_from_slice(&action.to_ne_bytes()); // action
-    out.extend_from_slice(&0i32.to_ne_bytes()); // refcnt
-    out.extend_from_slice(&0i32.to_ne_bytes()); // bindcnt
-    for v in extra {
-        out.extend_from_slice(&v.to_ne_bytes());
-    }
-    out
-}
-
-fn action_for(rule: &TcRule) -> NlAction {
-    let (kind, options) = match rule.action {
-        TcAction::Translate(to) => (
-            "vlan",
-            vec![
-                TcActionOption::Other(DefaultNla::new(
-                    TCA_VLAN_PARMS,
-                    tc_gen(TC_ACT_PIPE, &[TCA_VLAN_ACT_MODIFY]),
-                )),
-                TcActionOption::Other(DefaultNla::new(
-                    TCA_VLAN_PUSH_VLAN_ID,
-                    to.to_ne_bytes().to_vec(),
-                )),
-            ],
-        ),
-        TcAction::Drop => (
-            "gact",
-            vec![TcActionOption::Other(DefaultNla::new(
-                TCA_GACT_PARMS,
-                tc_gen(TC_ACT_SHOT, &[]),
-            ))],
-        ),
-    };
-    let mut action = NlAction::default();
-    action.tab = 1;
-    action.attributes = vec![
-        TcActionAttribute::Kind(kind.to_string()),
-        TcActionAttribute::Options(options),
-        TcActionAttribute::Cookie(rule.cookie().into_bytes()),
-    ];
-    action
+/// Priority and protocol of a BPF filter.
+fn bpf_info(prio: u16) -> u32 {
+    (u32::from(prio) << 16) | u32::from(ETH_P_ALL.to_be())
 }
 
 fn header(index: u32, handle: u32, parent: u32, info: u32) -> SysResult<TcMessage> {
@@ -117,6 +68,19 @@ fn header(index: u32, handle: u32, parent: u32, info: u32) -> SysResult<TcMessag
     msg.header.parent = TcHandle::from(parent);
     msg.header.info = info;
     Ok(msg)
+}
+
+/// The loaded programs of wanderlan (a filter keeps its own reference; a
+/// program no filter uses is released, see [`TcOps::tc_state`]).
+#[derive(Debug, Default)]
+pub(super) struct Programs {
+    /// Splitting packets, by limit.
+    frag: BTreeMap<u16, OwnedFd>,
+    /// VLAN rules, by the hash of their rules.
+    vlan: BTreeMap<u32, OwnedFd>,
+    /// Why this kernel runs none (loading failed, or tc has no `bpf`
+    /// filter).
+    unavailable: Option<String>,
 }
 
 impl Netlink {
@@ -162,6 +126,90 @@ impl Netlink {
         )
         .await
     }
+
+    fn programs(&self) -> std::sync::MutexGuard<'_, Programs> {
+        self.programs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The descriptor of a program: loaded once (`load`), kept while a
+    /// filter uses it. The first failure is remembered: this kernel cannot
+    /// (see [`TcOps::bpf_unavailable`]).
+    fn program<K: Ord + Copy>(
+        &self,
+        table: impl Fn(&mut Programs) -> &mut BTreeMap<K, OwnedFd>,
+        key: K,
+        load: impl FnOnce() -> Result<OwnedFd, String>,
+    ) -> Result<u32, String> {
+        let mut programs = self.programs();
+        if let Some(why) = &programs.unavailable {
+            return Err(why.clone());
+        }
+        if let Some(fd) = table(&mut programs).get(&key) {
+            return u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string());
+        }
+        match load() {
+            Ok(fd) => {
+                let raw = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
+                table(&mut programs).insert(key, fd);
+                Ok(raw)
+            }
+            Err(why) => {
+                programs.unavailable = Some(why.clone());
+                Err(why)
+            }
+        }
+    }
+
+    /// Puts a BPF filter (`fd`, named `name`) at `prio`/`handle` in a
+    /// direction of interface `index`, replacing one there.
+    async fn set_bpf(
+        &self,
+        op: &str,
+        index: u32,
+        direction: Direction,
+        (prio, handle): (u16, u32),
+        fd: u32,
+        name: String,
+    ) -> SysResult<()> {
+        let mut msg = header(index, handle, parent(direction), bpf_info(prio))?;
+        msg.attributes.push(TcAttribute::Kind("bpf".into()));
+        msg.attributes.push(TcAttribute::Options(vec![
+            TcOption::Bpf(TcFilterBpfOption::ProgFd(fd)),
+            TcOption::Bpf(TcFilterBpfOption::ProgName(name)),
+            TcOption::Bpf(TcFilterBpfOption::Flags(TcBpfFlags::DirectAction)),
+        ]));
+        let result = self
+            .tc_request(
+                op,
+                RouteNetlinkMessage::NewTrafficFilter(msg),
+                NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+            )
+            .await;
+        if let Err(e) = &result
+            && errno(e).is_some_and(super::tc::lacks_tc_support)
+        {
+            self.programs()
+                .unavailable
+                .get_or_insert_with(|| "tc has no bpf filter (module cls_bpf)".into());
+        }
+        result.map(drop)
+    }
+
+    async fn del_bpf(
+        &self,
+        op: &str,
+        index: u32,
+        direction: Direction,
+        (prio, handle): (u16, u32),
+    ) -> SysResult<()> {
+        let mut msg = header(index, handle, parent(direction), bpf_info(prio))?;
+        msg.attributes.push(TcAttribute::Kind("bpf".into()));
+        self.tc_request(op, RouteNetlinkMessage::DelTrafficFilter(msg), NLM_F_ACK)
+            .await
+            .map(drop)
+    }
 }
 
 fn kind(msg: &TcMessage) -> Option<&str> {
@@ -171,14 +219,14 @@ fn kind(msg: &TcMessage) -> Option<&str> {
     })
 }
 
-/// The limit of a split filter of ours (by its name).
-fn frag_limit(msg: &TcMessage) -> Option<u16> {
+/// The name of a BPF filter.
+fn bpf_name(msg: &TcMessage) -> Option<&str> {
     if kind(msg) != Some("bpf") {
         return None;
     }
     msg.attributes.iter().find_map(|a| match a {
         TcAttribute::Options(opts) => opts.iter().find_map(|o| match o {
-            TcOption::Bpf(TcFilterBpfOption::ProgName(name)) => frag::limit_of(name),
+            TcOption::Bpf(TcFilterBpfOption::ProgName(name)) => Some(name.as_str()),
             _ => None,
         }),
         _ => None,
@@ -201,59 +249,6 @@ fn cookie(msg: &TcMessage) -> Option<&[u8]> {
         }),
         _ => None,
     })
-}
-
-impl Netlink {
-    /// The descriptor of the program for `limit`: loaded once, kept (a
-    /// filter keeps its own reference). The first failure is remembered:
-    /// this kernel cannot (see [`TcOps::frag_unavailable`]).
-    fn frag_program(&self, limit: u16) -> Result<u32, String> {
-        use std::os::fd::AsRawFd as _;
-        let mut programs = self
-            .frag
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(why) = &programs.unavailable {
-            return Err(why.clone());
-        }
-        if let Some(fd) = programs.loaded.get(&limit) {
-            return u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string());
-        }
-        match frag::load(limit) {
-            Ok(fd) => {
-                let raw = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
-                programs.loaded.insert(limit, fd);
-                Ok(raw)
-            }
-            Err(why) => {
-                programs.unavailable = Some(why.clone());
-                Err(why)
-            }
-        }
-    }
-
-    /// Remembers that this kernel cannot split packets.
-    fn frag_failed(&self, why: String) {
-        self.frag
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unavailable
-            .get_or_insert(why);
-    }
-}
-
-impl Netlink {
-    /// `e` of `op`, or, where the kernel lacks what it asked for (the
-    /// qdisc, flower, the action vlan or gact: see
-    /// [`super::tc::lacks_tc_support`]), why and what happens instead: the
-    /// translation goes into nftables, where it can.
-    fn unsupported(&self, op: &str, e: SysError) -> SysError {
-        if !errno(&e).is_some_and(super::tc::lacks_tc_support) {
-            return e;
-        }
-        self.note_no_tc_vlan();
-        SysError::new(op, super::tc::no_vlan_action(self.vlan_in_nft()))
-    }
 }
 
 impl TcOps for Netlink {
@@ -288,9 +283,17 @@ impl TcOps for Netlink {
                         continue;
                     }
                     seen.push((prio, handle));
+                    let name = bpf_name(&f);
+                    if prio == VLAN_PRIO
+                        && let Some((dir, hash)) = name.and_then(vlan::parse_name)
+                        && dir == direction
+                    {
+                        state.vlan.insert(direction, hash);
+                        continue;
+                    }
                     if direction == Direction::Egress
                         && prio == FRAG_PRIO
-                        && let Some(limit) = frag_limit(&f)
+                        && let Some(limit) = name.and_then(frag::limit_of)
                     {
                         state.frag = Some(limit);
                         continue;
@@ -298,14 +301,9 @@ impl TcOps for Netlink {
                     match cookie(&f).and_then(TcRule::from_cookie) {
                         Some(rule)
                             if rule.direction == direction
-                                && prio == rule.prio()
-                                && handle == rule.handle() =>
+                                && (prio == rule.prio() || prio == rule.legacy_prio()) =>
                         {
-                            state.ours.push(rule);
-                        }
-                        Some(rule) if rule.direction == direction && prio == rule.legacy_prio() => {
-                            state.ours.push(rule);
-                            state.legacy = true;
+                            state.old.push(rule);
                         }
                         _ => state.foreign += 1,
                     }
@@ -315,13 +313,14 @@ impl TcOps for Netlink {
         }
         // A program no filter uses any more is released (a filter keeps
         // its own reference; one wanted again is loaded again).
-        let attached: std::collections::BTreeSet<u16> =
-            out.values().filter_map(|t| t.frag).collect();
-        self.frag
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .loaded
-            .retain(|limit, _| attached.contains(limit));
+        let frag: BTreeSet<u16> = out.values().filter_map(|t| t.frag).collect();
+        let vlan: BTreeSet<u32> = out
+            .values()
+            .flat_map(|t| t.vlan.values().copied())
+            .collect();
+        let mut programs = self.programs();
+        programs.frag.retain(|limit, _| frag.contains(limit));
+        programs.vlan.retain(|hash, _| vlan.contains(hash));
         Ok(out)
     }
 
@@ -336,7 +335,14 @@ impl TcOps for Netlink {
                 NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
             )
             .await;
-        result.map(drop).map_err(|e| self.unsupported(op, e))
+        if let Err(e) = &result
+            && errno(e).is_some_and(super::tc::lacks_tc_support)
+        {
+            self.programs()
+                .unavailable
+                .get_or_insert_with(|| "tc has no clsact qdisc (module sch_ingress)".into());
+        }
+        result.map(drop)
     }
 
     async fn del_clsact(&self, index: u32) -> SysResult<()> {
@@ -351,32 +357,8 @@ impl TcOps for Netlink {
         .map(drop)
     }
 
-    async fn add_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {
-        let mut msg = header(
-            index,
-            rule.handle(),
-            parent(rule.direction),
-            info(rule.prio()),
-        )?;
-        msg.attributes.push(TcAttribute::Kind("flower".into()));
-        msg.attributes.push(TcAttribute::Options(vec![
-            TcOption::Flower(TcFilterFlowerOption::EthType(ETH_P_8021Q)),
-            TcOption::Flower(TcFilterFlowerOption::VlanId(rule.vid)),
-            TcOption::Flower(TcFilterFlowerOption::Actions(vec![action_for(rule)])),
-        ]));
-        let op = format!("add tc rule ({rule})");
-        let result = self
-            .tc_request(
-                &op,
-                RouteNetlinkMessage::NewTrafficFilter(msg),
-                NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
-            )
-            .await;
-        result.map(drop).map_err(|e| self.unsupported(&op, e))
-    }
-
     async fn del_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {
-        let op = format!("remove tc rule ({rule})");
+        let op = format!("remove tc rule of an older version ({rule})");
         let mut msg = header(
             index,
             rule.handle(),
@@ -390,7 +372,7 @@ impl TcOps for Netlink {
         if first.is_ok() {
             return Ok(());
         }
-        // A rule of an older version: its own priority, handle 0 removes it.
+        // Still older: its own priority, handle 0 removes it.
         let legacy = header(index, 0, parent(rule.direction), info(rule.legacy_prio()))?;
         match self
             .tc_request(
@@ -405,91 +387,87 @@ impl TcOps for Netlink {
         }
     }
 
+    async fn set_vlan(
+        &self,
+        index: u32,
+        direction: Direction,
+        rules: &[(u16, TcAction)],
+    ) -> SysResult<()> {
+        let op = format!(
+            "put the VLAN rules of {} in place",
+            match direction {
+                Direction::Ingress => "incoming frames",
+                Direction::Egress => "outgoing frames",
+            }
+        );
+        let fd = self
+            .program(|p| &mut p.vlan, vlan::hash(rules), || vlan::load(rules))
+            .map_err(|e| SysError::new(&op, e))?;
+        self.set_bpf(
+            &op,
+            index,
+            direction,
+            (VLAN_PRIO, VLAN_HANDLE),
+            fd,
+            vlan::filter_name(direction, rules),
+        )
+        .await
+    }
+
+    async fn del_vlan(&self, index: u32, direction: Direction) -> SysResult<()> {
+        self.del_bpf(
+            "remove VLAN rules",
+            index,
+            direction,
+            (VLAN_PRIO, VLAN_HANDLE),
+        )
+        .await
+    }
+
     async fn set_frag(&self, index: u32, limit: u16) -> SysResult<()> {
         let op = format!("split packets larger than {limit} bytes");
         let fd = self
-            .frag_program(limit)
+            .program(|p| &mut p.frag, limit, || frag::load(limit))
             .map_err(|e| SysError::new(&op, e))?;
-        let mut msg = header(index, FRAG_HANDLE, PARENT_EGRESS, frag_info())?;
-        msg.attributes.push(TcAttribute::Kind("bpf".into()));
-        msg.attributes.push(TcAttribute::Options(vec![
-            TcOption::Bpf(TcFilterBpfOption::ProgFd(fd)),
-            TcOption::Bpf(TcFilterBpfOption::ProgName(frag::filter_name(limit))),
-            TcOption::Bpf(TcFilterBpfOption::Flags(TcBpfFlags::DirectAction)),
-        ]));
-        let result = self
-            .tc_request(
-                &op,
-                RouteNetlinkMessage::NewTrafficFilter(msg),
-                NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-            )
-            .await;
-        if let Err(e) = &result
-            && errno(e).is_some_and(super::tc::lacks_tc_support)
-        {
-            self.frag_failed("tc has no bpf filter (module cls_bpf)".into());
-        }
-        result.map(drop)
+        self.set_bpf(
+            &op,
+            index,
+            Direction::Egress,
+            (FRAG_PRIO, FRAG_HANDLE),
+            fd,
+            frag::filter_name(limit),
+        )
+        .await
     }
 
     async fn del_frag(&self, index: u32) -> SysResult<()> {
-        let mut msg = header(index, FRAG_HANDLE, PARENT_EGRESS, frag_info())?;
-        msg.attributes.push(TcAttribute::Kind("bpf".into()));
-        self.tc_request(
+        self.del_bpf(
             "no longer split packets",
-            RouteNetlinkMessage::DelTrafficFilter(msg),
-            NLM_F_ACK,
+            index,
+            Direction::Egress,
+            (FRAG_PRIO, FRAG_HANDLE),
         )
         .await
-        .map(drop)
     }
 
-    fn frag_unavailable(&self) -> Option<String> {
-        self.frag
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unavailable
-            .clone()
-    }
-
-    fn vlan_in_nft(&self) -> bool {
-        self.no_tc_vlan() && super::tc::nft_can_translate()
-    }
-
-    fn vlan_by_subif(&self) -> bool {
-        self.no_tc_vlan() && !super::tc::nft_can_translate()
+    fn bpf_unavailable(&self) -> Option<String> {
+        self.programs().unavailable.clone()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tc_gen_layout() {
-        assert_eq!(tc_gen(TC_ACT_SHOT, &[]).len(), 20);
-        let vlan = tc_gen(TC_ACT_PIPE, &[TCA_VLAN_ACT_MODIFY]);
-        assert_eq!(vlan.len(), 24);
-        assert_eq!(&vlan[8..12], &TC_ACT_PIPE.to_ne_bytes());
-        assert_eq!(&vlan[20..24], &TCA_VLAN_ACT_MODIFY.to_ne_bytes());
-    }
+    use crate::sys::tc::TC_PRIO_BASE;
 
     #[test]
     fn filter_info_has_prio_and_protocol() {
         let i = info(0xC000 + 30);
         assert_eq!(i >> 16, 0xC000 + 30);
         assert_eq!((i & 0xFFFF) as u16, ETH_P_8021Q.to_be());
-    }
-
-    #[test]
-    fn all_rules_share_one_priority_with_the_vlan_as_handle() {
-        let rule = TcRule {
-            direction: Direction::Ingress,
-            vid: 130,
-            action: TcAction::Translate(30),
-        };
-        assert_eq!(rule.prio(), 0xC000);
-        assert_eq!(rule.handle(), 130);
-        assert_eq!(rule.legacy_prio(), 0xC000 + 130);
+        let b = bpf_info(VLAN_PRIO);
+        assert_eq!(b >> 16, u32::from(VLAN_PRIO));
+        assert_eq!((b & 0xFFFF) as u16, ETH_P_ALL.to_be());
+        assert_ne!(VLAN_PRIO, TC_PRIO_BASE, "not with the old flower rules");
     }
 }

@@ -5,6 +5,7 @@
 //! in-memory model of the kernel so that the reconciliation logic can be
 //! tested without root privileges.
 
+pub mod bpf;
 pub mod breakout;
 pub mod fake;
 pub mod frag;
@@ -17,6 +18,7 @@ pub mod nft;
 pub mod nft_ip;
 pub mod observe;
 pub mod tc;
+pub mod vlan;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -236,15 +238,6 @@ pub trait NetOps: Send + Sync {
         name: &str,
         own_port: u16,
         remote: Option<SocketAddrV4>,
-    ) -> impl Future<Output = SysResult<()>> + Send;
-
-    /// Creates the VLAN interface `name` for VLAN `vid` of the interface
-    /// `parent` (8021q; down at first).
-    fn create_vlan(
-        &self,
-        name: &str,
-        parent: u32,
-        vid: u16,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Creates a veth pair: `name` with the MAC address `mac`, and its peer.

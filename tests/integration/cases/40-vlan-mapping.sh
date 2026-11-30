@@ -20,14 +20,13 @@ done
 
 wait_eq 20 "site5: trunk0 has VLAN 20 as untagged PVID" "10-19,20:pu,21-50" \
   vlan_summary site5 trunk0
-check "site5: ingress rule translates VLAN 130 to 30" \
-  x site5 "tc filter show dev trunk0 ingress | grep -A8 'vlan_id 130' | grep -q 'modify id 30'"
-check "site5: egress rule translates VLAN 30 back to 130" \
-  x site5 "tc filter show dev trunk0 egress | grep -A8 'vlan_id 30' | grep -q 'modify id 130'"
-check "site5: incoming frames tagged with VLAN 30 are dropped" \
-  x site5 "tc filter show dev trunk0 ingress | grep -A8 'vlan_id 30' | grep -q 'gact action drop'"
-check "site5: all rules of a direction share one priority (0xc000), the VLAN is the handle" \
-  x site5 "[ \"\$(tc filter show dev trunk0 ingress | grep -o 'pref [0-9]*' | sort -u)\" = 'pref 49152' ] && tc filter show dev trunk0 ingress | grep -q 'handle 0x82 '"
+# The rules are BPF programs on the trunk port (their names say them).
+check "site5: incoming VLAN 130 is translated to 30, tagged 20 and 30 are dropped (BPF)" \
+  x site5 "tc filter show dev trunk0 ingress | grep -q 'bpf.*wl-vlan i[0-9a-f]* 20x 30x 130>30'"
+check "site5: outgoing VLAN 30 is translated back to 130 (BPF)" \
+  x site5 "tc filter show dev trunk0 egress | grep -q 'bpf.*wl-vlan e[0-9a-f]* 30>130'"
+check "site5: one filter per direction, nothing else in tc" \
+  x site5 "[ \"\$(tc filter show dev trunk0 ingress | grep -c 'wl-vlan')\" = 1 ] && ! tc filter show dev trunk0 ingress | grep -q flower"
 check "site2 (no mappings) has no tc rules" x site2 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ]"
 
 # Native mapping: an untagged client at site5 is in VLAN 20 everywhere.
@@ -52,48 +51,20 @@ expect_no_ping c-site5 10.30.0.1 "tagged VLAN 30 at site5 is dropped (it would m
 client_vlan_del c-site5 30
 client_vlan c-site5 130 10.30.0.13/24
 
-# A kernel without the tc action vlan (a Raspberry Pi): the same rules in
-# nftables. The test kernel has the action; the daemon is told to act as
-# if it had not.
-mark=$(daemon_log_lines site5)
-x site5 "WANDERLAND_NO_TC_VLAN=1 wl-daemon restart"
-in_nft() { x site5 "nft list chain bridge wanderlan $1 | grep '$2' | grep -q '$3'"; }
-wait_for 30 "site5 without the tc action vlan: the translation is in nftables" \
-  eval "in_nft pre 'wl vlan trunk0 i130>30' 'vlan id set 30' && in_nft post 'wl vlan trunk0 e30>130' 'vlan id set 130'"
-check "site5: incoming frames tagged with VLAN 30 are dropped in nftables" \
-  in_nft pre 'wl vlan trunk0 i30x' 'drop'
-check "site5: no tc rules on trunk0" \
-  x site5 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ -z \"\$(tc filter show dev trunk0 egress 2>/dev/null)\" ]"
-said=$(daemon_log_since site5 "$mark" | grep -c 'VLAN mappings are translated in nftables' || true)
-check "site5 says so once ($said)" test "$said" = 1
-expect_ping c-site5 10.30.0.1 "nftables: mapped VLAN 130 at site5 reaches VLAN 30 at site1"
-expect_ping c-site4 10.30.0.13 "nftables: VLAN 30 at site4 reaches mapped VLAN 130 at site5"
-
-# A kernel that translates VLANs neither in tc nor in nftables (older than
-# 6.1.93): VLAN 130 of the trunk gets a VLAN interface, a port of the bridge
-# with VLAN 30 untagged.
-mark=$(daemon_log_lines site5)
-x site5 "WANDERLAND_NO_TC_VLAN=1 WANDERLAND_NO_NFT_VLAN=1 wl-daemon restart"
-subif_of() { x site5 "ip -o link show type vlan | grep -oE 'wlm[0-9a-f]{6}\.130' | head -n 1"; }
-wait_for 30 "site5 without any translation: VLAN 130 of trunk0 has a VLAN interface" \
-  x site5 "ip -o -d link show type vlan | grep -E 'wlm[0-9a-f]{6}\.130@trunk0' | grep -q 'id 130'"
-sub=$(subif_of)
-check "site5: $sub is a port of br0 with VLAN 30 untagged" \
-  x site5 "[ \"\$(ip -o link show $sub | grep -o 'master [^ ]*')\" = 'master br0' ] && bridge vlan show dev $sub | grep -q '30 PVID Egress Untagged'"
-wait_eq 30 "site5: trunk0 carries neither VLAN 30 nor 130" "10-19,20:pu,21-29,31-50" \
-  vlan_summary site5 trunk0
-check "site5: no tc rules; in nftables only the drop of a tagged 20 (the native mapping)" \
-  x site5 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ \"\$(nft list table bridge wanderlan | grep -o 'wl vlan [^\\\"]*' | sort -u)\" = 'wl vlan trunk0 i20x' ]"
-said=$(daemon_log_since site5 "$mark" | grep -c 'VLAN interfaces of the trunk instead' || true)
-check "site5 says so once ($said)" test "$said" = 1
-expect_ping c-site5 10.30.0.1 "8021q: mapped VLAN 130 at site5 reaches VLAN 30 at site1"
-expect_ping c-site4 10.30.0.13 "8021q: VLAN 30 at site4 reaches mapped VLAN 130 at site5"
-x site5 "wl-daemon restart"
-check "site5 with the tc action: no VLAN interface of a mapping is left" \
-  x site5 "! ip -o link show type vlan | grep -q 'wlm'"
-wait_for 30 "site5 with the tc action: the translation is in tc again" \
-  x site5 "tc filter show dev trunk0 ingress | grep -A8 'vlan_id 130' | grep -q 'modify id 30'"
-expect_ping c-site5 10.30.0.1 "tc again: mapped VLAN 130 at site5 reaches VLAN 30 at site1"
+# What an older version left (a restart without teardown): its flower rule
+# in tc (at an earlier priority than the BPF filter, so it gets the frames
+# first) and its VLAN interface of a mapping (8021q, `wlm…`). The next
+# reconcile takes both away.
+x site5 "tc filter add dev trunk0 ingress prio 49152 protocol 802.1Q handle 130 flower vlan_id 130 action vlan modify id 30 cookie \$(printf 'wl:i130>30' | od -An -tx1 | tr -d ' \\n')"
+x site5 "ip link add link trunk0 name wlm1a2b3c.130 type vlan id 130 && ip link set wlm1a2b3c.130 alias wanderlan"
+check "site5 carries the leftovers of an older version" \
+  x site5 "tc filter show dev trunk0 ingress | grep -q flower && ip link show wlm1a2b3c.130 >/dev/null"
+x site5 "wl-daemon reload"
+wait_for 30 "site5: the flower rule and the VLAN interface of an older version are gone" \
+  x site5 "! tc filter show dev trunk0 ingress | grep -q flower && ! ip link show wlm1a2b3c.130 >/dev/null 2>&1"
+check "site5: the BPF filters are still in place" \
+  x site5 "tc filter show dev trunk0 ingress | grep -q 'wl-vlan i' && tc filter show dev trunk0 egress | grep -q 'wl-vlan e'"
+expect_ping c-site5 10.30.0.1 "mapped VLAN 130 at site5 reaches VLAN 30 at site1 again"
 
 # Conflicting mappings are rejected.
 NETWORK_EXTRA='[[map]]

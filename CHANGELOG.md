@@ -10,6 +10,22 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### VLAN mappings in BPF on every kernel
+
+- The VLAN mappings of a trunk port are two small BPF programs (incoming,
+  outgoing) on its clsact qdisc: a decision tree over the VLANs of the
+  mappings rewrites the VLAN ID (its priority bits kept) or drops the
+  frame. One way on every kernel instead of three: tc (flower, act_vlan,
+  act_gact) on standard kernels, nftables on Raspberry Pi and vendor
+  kernels from 6.1.93/6.6.33/6.10, and VLAN interfaces of the trunk (8021q)
+  on older ones (Raspberry Pi OS 11: 5.15, 6.1). Checked on all of them,
+  Raspberry Pi kernels in QEMU (`scripts/pi-kernels.sh`).
+- What an older version left is removed with the next reconcile: its
+  flower rules, its VLAN rules in nftables, its VLAN interfaces (`wlm…`).
+- The service no longer loads cls_flower, act_vlan, act_gact and 8021q;
+  `wanderlan kernel` checks sch_ingress, cls_bpf and BPF for the mappings.
+  Without BPF there are no mappings (the status says why).
+
 ### Large packets where fragments are lost
 
 - A path that loses fragments (a NAT, a firewall, a provider) lost every

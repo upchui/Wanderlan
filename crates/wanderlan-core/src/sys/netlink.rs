@@ -18,7 +18,7 @@ use rtnetlink::packet_route::neighbour::{
 };
 use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::{
-    Handle, LinkBridge, LinkBridgePort, LinkBridgeVlan, LinkUnspec, LinkVeth, LinkVlan, LinkVxlan,
+    Handle, LinkBridge, LinkBridgePort, LinkBridgeVlan, LinkUnspec, LinkVeth, LinkVxlan,
 };
 
 use super::{
@@ -44,23 +44,11 @@ pub struct Netlink {
     dump: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Set once the kernel turned out to have no per-VLAN counters.
     no_vlan_stats: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Set once the kernel turned out to have no tc action `vlan` (or by
-    /// [`super::tc::NO_TC_VLAN_ENV`]).
-    no_tc_vlan: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The task running the connection, until someone takes it to watch it.
     connection: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    /// The programs that split packets, by limit, and why they cannot be
-    /// loaded (see [`super::frag`]).
-    pub(super) frag: std::sync::Arc<std::sync::Mutex<FragPrograms>>,
-}
-
-/// The loaded programs of [`super::frag`].
-#[derive(Debug, Default)]
-pub(super) struct FragPrograms {
-    /// By limit.
-    pub(super) loaded: BTreeMap<u16, std::os::fd::OwnedFd>,
-    /// Why they cannot be (loading failed, or tc has no `bpf` filter).
-    pub(super) unavailable: Option<String>,
+    /// The BPF programs of wanderlan (VLAN rules, splitting packets), and
+    /// why they cannot be loaded.
+    pub(super) programs: std::sync::Arc<std::sync::Mutex<super::netlink_tc::Programs>>,
 }
 
 impl Netlink {
@@ -74,11 +62,8 @@ impl Netlink {
             handle,
             dump: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             no_vlan_stats: std::sync::Arc::default(),
-            no_tc_vlan: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                std::env::var_os(super::tc::NO_TC_VLAN_ENV).is_some_and(|v| v == "1"),
-            )),
             connection: std::sync::Arc::new(std::sync::Mutex::new(Some(task))),
-            frag: std::sync::Arc::default(),
+            programs: std::sync::Arc::default(),
         })
     }
 
@@ -89,17 +74,6 @@ impl Netlink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-    }
-
-    /// Remembers that the kernel has no tc action `vlan`.
-    pub(super) fn note_no_tc_vlan(&self) {
-        self.no_tc_vlan
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// True once the kernel turned out to have no tc action `vlan`.
-    pub(super) fn no_tc_vlan(&self) -> bool {
-        self.no_tc_vlan.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Remembers that the kernel has no per-VLAN counters per port.
@@ -638,23 +612,6 @@ impl NetOps for Netlink {
             .map_err(fail)?;
         }
         Ok(())
-    }
-
-    async fn create_vlan(&self, name: &str, parent: u32, vid: u16) -> SysResult<()> {
-        // Down at first: the reconciliation sets it up once it is in place.
-        self.handle
-            .link()
-            .add(LinkVlan::new(name, parent, vid).build())
-            .execute()
-            .await
-            .map_err(|e| {
-                SysError::new(
-                    format!(
-                        "create VLAN interface {name} (VLAN {vid} of interface #{parent}; module 8021q)"
-                    ),
-                    e,
-                )
-            })
     }
 
     async fn create_veth(&self, name: &str, peer: &str, mac: [u8; 6]) -> SysResult<()> {

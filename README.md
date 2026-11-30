@@ -103,20 +103,18 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   * **Clients** only need to reach their server, outgoing: TCP and UDP to
     its control port, UDP to its tunnel port. A client may sit behind NAT,
     several behind the same one (see [Clients behind NAT](#clients-behind-nat)).
-* The kernel modules `bridge`, `vxlan`, `veth`, `8021q`, `sch_ingress`,
-  `cls_flower`, `act_vlan`, `act_gact` and `nf_tables` (standard kernels have them; the
-  service loads them when it starts); for a local breakout also the NAT
-  modules of nftables, which the kernel loads by itself. Without `act_vlan`
-  (Raspberry Pi kernels do not build it), flower or gact, nftables
-  translates the VLAN mappings on Linux 6.1.93, 6.6.33, 6.10 or later, and
-  8021q subinterfaces of the trunk do it on an older kernel. The breakout
-  uses the bridge meta of nftables (`nft_meta_bridge`) where there is one;
-  without it (Raspberry Pi kernels again) its rules name the trunk ports
-  instead. Where fragments are lost on the way, the box splits large
-  packets with BPF (`cls_bpf`); without it they are fragmented outside only
-  (see [MTU and MSS](#mtu-and-mss)). `wanderlan kernel` checks a box (also
-  before it is set up, e.g. a small board with the kernel of its vendor)
-  and says what it lacks and which way wanderlan takes.
+* The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf`
+  and `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor
+  kernels have them; the service loads them when it starts); for a local
+  breakout also the NAT modules of nftables, which the kernel loads by
+  itself. The VLAN mappings and the splitting of packets where fragments
+  are lost are small BPF programs (see [VLAN mappings](#vlan-mappings) and
+  [MTU and MSS](#mtu-and-mss)): without BPF no mappings, and packets are
+  fragmented outside only. The breakout uses the bridge meta of nftables
+  (`nft_meta_bridge`) where there is one; without it (Raspberry Pi kernels)
+  its rules name the trunk ports instead. `wanderlan kernel` checks a box
+  (also before it is set up, e.g. a small board with the kernel of its
+  vendor) and says what it lacks and which way wanderlan takes.
 
 ## Installation
 
@@ -369,16 +367,18 @@ source first: `map = { 30 = "native", 40 = 140 }`. On the command line
 `--map SOURCE:MAPPED` (e.g. `30:130`: source VLAN 30 is VLAN 130 on the new
 site's trunk) name the source VLAN first too.
 
-The translation runs in tc (flower, actions `vlan` and `gact`, the clsact
-qdisc). A kernel without one of them (Raspberry Pi kernels lack `act_vlan`)
-gets the same rules in the nftables table `bridge wanderlan` instead, in the
-base chains `pre` and `post`: Linux 6.1.93, 6.6.33, 6.10 and later rewrite
-the VLAN ID there (an older kernel would garble the frames). On an older
-kernel each translated VLAN gets a VLAN interface of the trunk instead
-(8021q, `wlm<hash>.<mapped VLAN>`): a port of the bridge of its own with
-the source VLAN untagged, while the trunk carries neither the mapped nor
-the source VLAN. The log says which way once, and `wanderlan status` and
-Settings (`8`) keep saying it.
+The translation is one way on every kernel: a small BPF program per
+direction on the clsact qdisc of the trunk port (`tc filter show dev <trunk>
+ingress` shows `wl-vlan i… 20x 30x 130>30`: tagged 20 and 30 dropped,
+incoming 130 becomes 30; egress `wl-vlan e… 30>130`). It looks the VLAN ID
+up in a decision tree (a few comparisons also for many mappings), rewrites
+it with its priority bits kept, or drops the frame; a trunk without
+mappings gets none. It runs on standard, Raspberry Pi (checked on Pi OS
+5.15 to 6.18, `scripts/pi-kernels.sh`) and vendor kernels alike. Without
+BPF there are no mappings (the status and `wanderlan kernel` say why).
+Earlier versions translated in tc (flower and the actions `vlan` and
+`gact`), in nftables or with VLAN interfaces of the trunk (8021q, `wlm…`);
+what they left is removed with the next reconcile.
 
 A site with mappings checks every 30 s whether its trunk and the trunk of a
 peer are in one switch network: a marker frame in the source VLAN through
@@ -1295,8 +1295,7 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
 * **"Operation not supported" or "No such file or directory" when creating
   interfaces or tables**: the kernel lacks a module (vendor kernels of small
   boards often do). `wanderlan kernel` names what is missing and which way
-  wanderlan takes instead (VLAN mappings in nftables or with 8021q
-  subinterfaces, the breakout without the bridge meta).
+  wanderlan takes instead (the breakout without the bridge meta).
 * **"trunk interface … is already attached to vmbr0"**: the trunk must not be
   part of another bridge or bond (on Proxmox: a dedicated NIC for the VM).
 * **"interface br0 already exists and was not created by wanderlan"**: remove

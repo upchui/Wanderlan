@@ -34,14 +34,10 @@ pub struct FakeState {
     pub dhcp: BTreeSet<DhcpRule>,
     /// VLAN translation rules (in the same table).
     pub vlan: BTreeSet<VlanRule>,
-    /// A kernel without the tc action `vlan`: translation rules fail.
-    pub no_tc_vlan: bool,
-    /// Why this kernel cannot split packets (no BPF).
-    pub no_frag: Option<String>,
-    /// A translation rule failed for that.
-    tc_vlan_missed: bool,
-    /// nftables cannot rewrite VLAN IDs either (an older kernel).
-    no_nft_vlan: bool,
+    /// Why this kernel runs no BPF programs.
+    pub no_bpf: Option<String>,
+    /// The rules of the VLAN filters, by index and direction.
+    pub vlan_rules: BTreeMap<u32, BTreeMap<super::tc::Direction, Vec<(u16, super::tc::TcAction)>>>,
     /// nftables without bridge meta: tables that use it fail.
     pub no_bridge_meta: bool,
     /// A table of the breakout failed for that.
@@ -65,8 +61,6 @@ pub struct FakeState {
     /// Reading the tc state fails.
     pub tc_state_fails: bool,
     /// VLAN interfaces cannot be created (one of the user's own has the
-    /// VLAN of the port).
-    pub create_vlan_fails: bool,
     /// Where the VXLAN interfaces send to (their default FDB entry), by
     /// index.
     pub remotes: BTreeMap<u32, std::net::SocketAddrV4>,
@@ -132,6 +126,16 @@ impl FakeNet {
         index
     }
 
+    /// A VLAN interface of a mapping an older version made (8021q, owned).
+    pub fn add_old_subif(&self, name: &str) -> u32 {
+        let index = self.add_physical(name);
+        if let Some(link) = self.lock().links.get_mut(&index) {
+            link.kind = LinkKind::Other("vlan".into());
+            link.alias = Some(crate::desired::OWNER_ALIAS.to_string());
+        }
+        index
+    }
+
     /// Inserts an arbitrary link (for "foreign interface" scenarios).
     pub fn insert_link(&self, mut link: LinkState) -> u32 {
         let mut s = self.lock();
@@ -166,20 +170,9 @@ impl FakeNet {
         self.lock().tc_state_fails = true;
     }
 
-    /// Creating VLAN interfaces fails from now on.
-    pub fn fail_create_vlan(&self) {
-        self.lock().create_vlan_fails = true;
-    }
-
     /// Behaves like a kernel without per-VLAN counters per port.
     pub fn without_vlan_stats(&self) {
         self.lock().no_vlan_stats = true;
-    }
-
-    /// A daemon started anew without teardown: what it found out about the
-    /// kernel is gone (the kernel stays as it is).
-    pub fn forget_found(&self) {
-        self.lock().tc_vlan_missed = false;
     }
 
     /// The next table of `bridge wanderlan` cannot be written (once, e.g. a
@@ -188,23 +181,9 @@ impl FakeNet {
         self.lock().fail_nft_set = true;
     }
 
-    /// Behaves like a kernel without the tc action `vlan` (one that
-    /// translates VLANs in nftables).
-    pub fn without_tc_vlan(&self) {
-        self.lock().no_tc_vlan = true;
-    }
-
-    /// Behaves like a kernel without the tc action `vlan` whose nftables
-    /// cannot rewrite VLAN IDs either (8021q subinterfaces).
-    pub fn without_vlan_translation(&self) {
-        let mut s = self.lock();
-        s.no_tc_vlan = true;
-        s.no_nft_vlan = true;
-    }
-
-    /// Behaves like a kernel that cannot split packets (no BPF).
-    pub fn without_frag(&self) {
-        self.lock().no_frag = Some("no BPF".into());
+    /// Behaves like a kernel that runs no BPF programs.
+    pub fn without_bpf(&self) {
+        self.lock().no_bpf = Some("no BPF".into());
     }
 
     /// Behaves like nftables without bridge meta (`meta ibrname`).
@@ -260,13 +239,26 @@ impl FakeNet {
             .unwrap_or_default()
     }
 
-    /// Marks wanderlan's tc rules of a link as left by an older version (at
-    /// one priority per VLAN).
-    pub fn mark_tc_legacy(&self, name: &str) {
+    /// A flower rule an older version left on a link (with a clsact
+    /// qdisc).
+    pub fn add_old_rule(&self, name: &str, rule: TcRule) {
         let mut s = self.lock();
         if let Some(index) = s.links.values().find(|l| l.name == name).map(|l| l.index) {
-            s.tc.entry(index).or_default().legacy = true;
+            let entry = s.tc.entry(index).or_default();
+            entry.clsact = true;
+            entry.old.push(rule);
         }
+    }
+
+    /// The rules of the VLAN filter of a link in a direction.
+    pub fn vlan_rules(
+        &self,
+        name: &str,
+        direction: super::tc::Direction,
+    ) -> Option<Vec<(u16, super::tc::TcAction)>> {
+        let s = self.lock();
+        let index = s.links.values().find(|l| l.name == name)?.index;
+        s.vlan_rules.get(&index)?.get(&direction).cloned()
     }
 
     /// Adds a foreign filter (not created by wanderlan) to a link.
@@ -461,34 +453,6 @@ impl NetOps for FakeNet {
         Ok(())
     }
 
-    async fn create_vlan(&self, name: &str, parent: u32, vid: u16) -> SysResult<()> {
-        let mut s = self.lock();
-        s.calls.push(format!("create_vlan {name} #{parent} {vid}"));
-        if s.name_taken(name) || s.create_vlan_fails {
-            return Err(err("create VLAN interface", "File exists"));
-        }
-        if !s.links.contains_key(&parent) {
-            return Err(err("create VLAN interface", "No such device"));
-        }
-        let index = s.alloc();
-        s.links.insert(
-            index,
-            LinkState {
-                index,
-                name: name.to_string(),
-                kind: LinkKind::Other("vlan".into()),
-                alias: None,
-                master: None,
-                admin_up: false,
-                oper_up: false,
-                mtu: 1500,
-                isolated: None,
-                traffic: crate::api::Traffic::default(),
-            },
-        );
-        Ok(())
-    }
-
     async fn create_veth(&self, name: &str, peer: &str, _mac: [u8; 6]) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("create_veth {name} {peer}"));
@@ -534,6 +498,7 @@ impl NetOps for FakeNet {
         }
         s.vlans.remove(&index);
         s.tc.remove(&index);
+        s.vlan_rules.remove(&index);
         s.remotes.remove(&index);
         let ports: Vec<u32> = s
             .links
@@ -696,34 +661,11 @@ impl TcOps for FakeNet {
     async fn del_clsact(&self, index: u32) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("del_clsact #{index}"));
+        s.vlan_rules.remove(&index);
         match s.tc.remove(&index) {
             Some(t) if t.clsact => Ok(()),
             _ => Err(err("del clsact", "No such file or directory")),
         }
-    }
-
-    async fn add_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {
-        let mut s = self.lock();
-        s.calls
-            .push(format!("add_tc_rule #{index} {}", rule.cookie()));
-        if s.no_tc_vlan && matches!(rule.action, super::tc::TcAction::Translate(_)) {
-            s.tc_vlan_missed = true;
-            let nft = !s.no_nft_vlan;
-            return Err(err("add tc rule", &super::tc::no_vlan_action(nft)));
-        }
-        let entry = s.tc.entry(index).or_default();
-        if !entry.clsact {
-            return Err(err("add tc rule", "no clsact qdisc"));
-        }
-        if entry
-            .ours
-            .iter()
-            .any(|r| r.direction == rule.direction && r.handle() == rule.handle())
-        {
-            return Err(err("add tc rule", "File exists"));
-        }
-        entry.ours.push(*rule);
-        Ok(())
     }
 
     async fn del_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {
@@ -731,23 +673,61 @@ impl TcOps for FakeNet {
         s.calls
             .push(format!("del_tc_rule #{index} {}", rule.cookie()));
         let entry = s.tc.entry(index).or_default();
-        let before = entry.ours.len();
+        let before = entry.old.len();
         entry
-            .ours
+            .old
             .retain(|r| !(r.direction == rule.direction && r.handle() == rule.handle()));
-        if entry.ours.is_empty() {
-            entry.legacy = false;
-        }
-        if entry.ours.len() == before {
+        if entry.old.len() == before {
             return Err(err("del tc rule", "No such file or directory"));
         }
         Ok(())
     }
 
+    async fn set_vlan(
+        &self,
+        index: u32,
+        direction: super::tc::Direction,
+        rules: &[(u16, super::tc::TcAction)],
+    ) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!(
+            "set_vlan #{index} {}",
+            super::vlan::filter_name(direction, rules)
+        ));
+        if let Some(why) = &s.no_bpf {
+            return Err(err("put the VLAN rules in place", why));
+        }
+        let entry = s.tc.entry(index).or_default();
+        if !entry.clsact {
+            return Err(err("put the VLAN rules in place", "no clsact qdisc"));
+        }
+        entry.vlan.insert(direction, super::vlan::hash(rules));
+        s.vlan_rules
+            .entry(index)
+            .or_default()
+            .insert(direction, rules.to_vec());
+        Ok(())
+    }
+
+    async fn del_vlan(&self, index: u32, direction: super::tc::Direction) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("del_vlan #{index} {direction:?}"));
+        if let Some(rules) = s.vlan_rules.get_mut(&index) {
+            rules.remove(&direction);
+        }
+        let removed =
+            s.tc.get_mut(&index)
+                .and_then(|entry| entry.vlan.remove(&direction));
+        match removed {
+            Some(_) => Ok(()),
+            None => Err(err("remove VLAN rules", "No such file or directory")),
+        }
+    }
+
     async fn set_frag(&self, index: u32, limit: u16) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("set_frag #{index} {limit}"));
-        if let Some(why) = &s.no_frag {
+        if let Some(why) = &s.no_bpf {
             return Err(err("split packets", why));
         }
         let entry = s.tc.entry(index).or_default();
@@ -770,22 +750,8 @@ impl TcOps for FakeNet {
         }
     }
 
-    fn frag_unavailable(&self) -> Option<String> {
-        self.lock().no_frag.clone()
-    }
-
-    fn vlan_in_nft(&self) -> bool {
-        let s = self.lock();
-        s.tc_vlan_missed && !s.no_nft_vlan
-    }
-
-    fn vlan_by_subif(&self) -> bool {
-        let s = self.lock();
-        s.tc_vlan_missed && s.no_nft_vlan
-    }
-
-    fn found_no_tc_vlan(&self) {
-        self.lock().tc_vlan_missed = true;
+    fn bpf_unavailable(&self) -> Option<String> {
+        self.lock().no_bpf.clone()
     }
 }
 

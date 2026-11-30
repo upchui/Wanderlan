@@ -9,7 +9,7 @@ use super::nft_ip::{LearnCli, LearnOps, LearnState, LearnTable, Learned};
 
 /// How long the MSS rules read from nftables are trusted.
 const NFT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
-use super::tc::{IfTc, TcOps, TcRule};
+use super::tc::{Direction, IfTc, TcAction, TcOps, TcRule};
 use super::{
     BridgeOptions, LinkState, LinkUpdate, NetOps, PortVlans, SysResult, VlanFlags, VxlanParams,
 };
@@ -86,9 +86,6 @@ impl NetOps for LinuxSystem {
             .set_tunnel_remote(index, name, own_port, remote)
             .await
     }
-    async fn create_vlan(&self, name: &str, parent: u32, vid: u16) -> SysResult<()> {
-        self.net.create_vlan(name, parent, vid).await
-    }
     async fn create_veth(&self, name: &str, peer: &str, mac: [u8; 6]) -> SysResult<()> {
         self.net.create_veth(name, peer, mac).await
     }
@@ -127,11 +124,19 @@ impl TcOps for LinuxSystem {
     async fn del_clsact(&self, index: u32) -> SysResult<()> {
         self.net.del_clsact(index).await
     }
-    async fn add_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {
-        self.net.add_tc_rule(index, rule).await
-    }
     async fn del_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {
         self.net.del_tc_rule(index, rule).await
+    }
+    async fn set_vlan(
+        &self,
+        index: u32,
+        direction: Direction,
+        rules: &[(u16, TcAction)],
+    ) -> SysResult<()> {
+        self.net.set_vlan(index, direction, rules).await
+    }
+    async fn del_vlan(&self, index: u32, direction: Direction) -> SysResult<()> {
+        self.net.del_vlan(index, direction).await
     }
     async fn set_frag(&self, index: u32, limit: u16) -> SysResult<()> {
         self.net.set_frag(index, limit).await
@@ -139,17 +144,8 @@ impl TcOps for LinuxSystem {
     async fn del_frag(&self, index: u32) -> SysResult<()> {
         self.net.del_frag(index).await
     }
-    fn frag_unavailable(&self) -> Option<String> {
-        self.net.frag_unavailable()
-    }
-    fn vlan_in_nft(&self) -> bool {
-        self.net.vlan_in_nft()
-    }
-    fn found_no_tc_vlan(&self) {
-        self.net.note_no_tc_vlan();
-    }
-    fn vlan_by_subif(&self) -> bool {
-        self.net.vlan_by_subif()
+    fn bpf_unavailable(&self) -> Option<String> {
+        self.net.bpf_unavailable()
     }
 }
 

@@ -1,8 +1,7 @@
 //! What wanderlan needs from the kernel, and what a kernel has
 //! (`wanderlan kernel`): the modules, loaded, built in, loadable or
 //! missing, and what follows from them, with the ways wanderlan takes where
-//! one is missing (VLAN mappings in nftables or with 8021q subinterfaces,
-//! the breakout without the bridge meta of nftables).
+//! one is missing (the breakout without the bridge meta of nftables).
 //!
 //! It reads only files: `/proc/modules`, `/sys/module`, the lists of
 //! `/lib/modules/<release>` and, if there is one, the kernel configuration
@@ -13,8 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-
-use crate::sys::tc::nft_rewrites_vlan;
 
 /// Whether the kernel has a module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,11 +52,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("bridge", "BRIDGE"),
     ("vxlan", "VXLAN"),
     ("veth", "VETH"),
-    ("8021q", "VLAN_8021Q"),
     ("sch_ingress", "NET_SCH_INGRESS"),
-    ("cls_flower", "NET_CLS_FLOWER"),
-    ("act_vlan", "NET_ACT_VLAN"),
-    ("act_gact", "NET_ACT_GACT"),
     ("cls_bpf", "NET_CLS_BPF"),
     ("nf_tables", "NF_TABLES"),
     ("nft_ct", "NFT_CT"),
@@ -380,55 +373,25 @@ fn functions(report: &Report) -> Vec<Function> {
         },
     ));
 
-    // The VLAN mappings: tc, else nftables, else 8021q subinterfaces.
-    let (tc, tc_gone) = all(
-        report,
-        &["sch_ingress", "cls_flower", "act_vlan", "act_gact"],
-    );
-    let nft = all(report, &["nf_tables"]).0 == Verdict::Ok && nft_rewrites_vlan(&report.release);
-    let subif = all(report, &["8021q"]).0;
+    // The VLAN mappings: BPF programs on the trunk ports.
+    let (mut verdict, mut gone) = all(report, &["sch_ingress", "cls_bpf"]);
+    if option_off(report, "BPF_SYSCALL") {
+        verdict = Verdict::Missing;
+        gone.push("BPF (CONFIG_BPF_SYSCALL)".into());
+    }
     out.push(function(
         "VLAN mappings",
         false,
-        match tc {
-            Verdict::Ok => (Verdict::Ok, "in tc".into()),
-            Verdict::Unknown if !nft => (Verdict::Unknown, "in tc, if its modules are there".into()),
-            _ if nft => (
-                Verdict::Fallback,
-                format!(
-                    "in nftables ({}; Linux {} rewrites VLAN IDs there)",
-                    if tc_gone.is_empty() {
-                        "tc unknown".to_string()
-                    } else {
-                        format!("no {}", tc_gone.join(", "))
-                    },
-                    report.release
-                ),
+        match verdict {
+            Verdict::Missing => (
+                verdict,
+                format!("{}: no VLAN mappings on this kernel", missing(&gone)),
             ),
-            _ if subif == Verdict::Ok => (
-                Verdict::Fallback,
-                format!(
-                    "with 8021q subinterfaces (no {} in tc, and Linux {} cannot rewrite VLAN IDs in nftables: 6.1.93, 6.6.33, 6.10 or later)",
-                    tc_gone.join(", "),
-                    report.release
-                ),
+            Verdict::Unknown => (
+                verdict,
+                "BPF on the trunk ports, if its modules are there".into(),
             ),
-            _ if subif == Verdict::Unknown => (
-                Verdict::Unknown,
-                format!(
-                    "with 8021q subinterfaces, if 8021q is there (no {} in tc, and Linux {} cannot rewrite VLAN IDs in nftables)",
-                    tc_gone.join(", "),
-                    report.release
-                ),
-            ),
-            _ => (
-                Verdict::Missing,
-                format!(
-                    "not possible: no {} in tc, nftables of Linux {} cannot rewrite VLAN IDs, and no 8021q",
-                    tc_gone.join(", "),
-                    report.release
-                ),
-            ),
+            _ => (verdict, "BPF on the trunk ports".into()),
         },
     ));
 
@@ -497,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vendor_kernel_without_act_vlan_translates_in_nftables() {
+    fn a_vendor_kernel_maps_vlans_in_bpf() {
         let t = Tree::new("vendor", "6.1.99-rockchip");
         t.write(
             "proc/modules",
@@ -505,7 +468,7 @@ mod tests {
         );
         t.write(
             "lib/modules/6.1.99-rockchip/modules.builtin",
-            "kernel/net/sched/sch_ingress.ko\nkernel/net/sched/cls_flower.ko\nkernel/net/sched/act_gact.ko\nkernel/drivers/net/veth.ko\n",
+            "kernel/net/sched/sch_ingress.ko\nkernel/net/sched/cls_bpf.ko\nkernel/drivers/net/veth.ko\n",
         );
         t.write(
             "lib/modules/6.1.99-rockchip/modules.dep",
@@ -516,15 +479,9 @@ mod tests {
         assert_eq!(r.have("bridge"), Have::Loaded);
         assert_eq!(r.have("veth"), Have::BuiltIn);
         assert_eq!(r.have("vxlan"), Have::Loadable);
-        assert_eq!(r.have("act_vlan"), Have::Missing);
         assert!(r.runs(), "{:?}", r.missing());
         let mappings = function(&r, "VLAN mappings");
-        assert_eq!(mappings.verdict, Verdict::Fallback);
-        assert!(
-            mappings.text.starts_with("in nftables (no act_vlan;"),
-            "{}",
-            mappings.text
-        );
+        assert_eq!(mappings.verdict, Verdict::Ok, "{}", mappings.text);
         // No NAT modules: no breakout, but wanderlan runs.
         assert_eq!(function(&r, "Local breakout").verdict, Verdict::Missing);
         assert!(r.config.is_none());
@@ -535,13 +492,12 @@ mod tests {
         let t = Tree::new("config", "5.15.0-custom");
         t.write(
             "boot/config-5.15.0-custom",
-            "CONFIG_BRIDGE=y\nCONFIG_VXLAN=m\nCONFIG_VETH=y\n# CONFIG_BRIDGE_VLAN_FILTERING is not set\n# CONFIG_NET_ACT_VLAN is not set\nCONFIG_VLAN_8021Q=y\n",
+            "CONFIG_BRIDGE=y\nCONFIG_VXLAN=m\nCONFIG_VETH=y\n# CONFIG_BRIDGE_VLAN_FILTERING is not set\n# CONFIG_BPF_SYSCALL is not set\nCONFIG_NET_CLS_BPF=y\n",
         );
         let r = check(&t.0);
         assert_eq!(r.config.as_deref(), Some("/boot/config-5.15.0-custom"));
         assert_eq!(r.have("bridge"), Have::BuiltIn);
         assert_eq!(r.have("vxlan"), Have::Unknown, "m, but no list of modules");
-        assert_eq!(r.have("act_vlan"), Have::Missing);
         // Without VLAN filtering the bridge cannot do it.
         assert!(!r.runs());
         assert!(
@@ -549,10 +505,14 @@ mod tests {
                 .text
                 .contains("BRIDGE_VLAN_FILTERING")
         );
-        // Too old for nftables: the subinterfaces.
+        // Without BPF: no mappings, no splitting.
         let mappings = function(&r, "VLAN mappings");
-        assert_eq!(mappings.verdict, Verdict::Fallback, "{}", mappings.text);
-        assert!(mappings.text.starts_with("with 8021q subinterfaces"));
+        assert_eq!(mappings.verdict, Verdict::Missing, "{}", mappings.text);
+        assert!(mappings.text.contains("CONFIG_BPF_SYSCALL"));
+        assert_eq!(
+            function(&r, "Splitting large packets").verdict,
+            Verdict::Missing
+        );
     }
 
     #[test]
@@ -560,19 +520,14 @@ mod tests {
         // Only modules.dep: what is not in it may be built in.
         let t = Tree::new("halflist", "5.15.0-custom");
         t.write(
-            "boot/config-5.15.0-custom",
-            "# CONFIG_NET_ACT_VLAN is not set\n",
-        );
-        t.write(
             "lib/modules/5.15.0-custom/modules.dep",
             "kernel/drivers/net/vxlan/vxlan.ko:\n",
         );
         let r = check(&t.0);
         assert_eq!(r.have("vxlan"), Have::Loadable);
         assert_eq!(r.have("bridge"), Have::Unknown);
-        assert_eq!(r.have("8021q"), Have::Unknown);
-        // No act_vlan, too old for nftables, 8021q unknown: unknown, not
-        // impossible.
+        assert_eq!(r.have("cls_bpf"), Have::Unknown);
+        // cls_bpf unknown: unknown, not impossible.
         let mappings = function(&r, "VLAN mappings");
         assert_eq!(mappings.verdict, Verdict::Unknown, "{}", mappings.text);
     }

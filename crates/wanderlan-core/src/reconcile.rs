@@ -17,7 +17,7 @@ use crate::desired::{Desired, OWNER_ALIAS, TUNNEL_MTU};
 use crate::sys::breakout::{BreakoutSpec, BreakoutState};
 use crate::sys::nft::{DhcpRule, MssRule, NftState, SplitRule, VlanRule};
 use crate::sys::nft_ip::{LearnState, LearnTable};
-use crate::sys::tc::{IfTc, TcRule};
+use crate::sys::tc::{Direction, IfTc, TcAction, TcRule};
 use crate::sys::{
     BridgeOptions, LinkKind, LinkState, LinkUpdate, PortVlans, SysError, System, VlanFlags,
     VxlanParams,
@@ -40,12 +40,6 @@ pub struct Actual {
     pub nft: Option<NftState>,
     /// The kernel can count traffic per VLAN and port.
     pub vlan_stats_supported: bool,
-    /// The kernel has no tc action `vlan`: the VLAN translation of the
-    /// trunks goes into nftables (see [`crate::sys::nft::VlanRule`]).
-    pub vlan_in_nft: bool,
-    /// Neither tc nor nftables translate VLANs: the mappings are VLAN
-    /// interfaces, the drops of the trunks are in nftables.
-    pub vlan_by_subif: bool,
     /// nftables has no bridge meta (`meta ibrname`): the tables of the
     /// breakout name the trunk ports.
     pub no_bridge_meta: bool,
@@ -61,9 +55,10 @@ pub struct Actual {
     pub breakout: BreakoutState,
     /// Why they could not be read.
     pub breakout_error: Option<String>,
-    /// Why this kernel cannot split packets itself (see
-    /// [`crate::sys::frag`]): the tunnel packets are fragmented outside.
-    pub frag_unavailable: Option<String>,
+    /// Why this kernel runs no BPF programs of wanderlan: no VLAN
+    /// mappings ([`crate::sys::vlan`]), no splitting of packets
+    /// ([`crate::sys::frag`]).
+    pub bpf_unavailable: Option<String>,
 }
 
 impl Actual {
@@ -108,18 +103,6 @@ impl Actual {
             Ok(nft) => (nft, None),
             Err(e) => (None, Some(e.to_string())),
         };
-        // The table of an earlier run (a restart without teardown) holds the
-        // VLAN translation, or it left VLAN interfaces of mappings: tc could
-        // not do it then, it cannot now. Not taken out for a round first.
-        if !net.vlan_in_nft()
-            && !net.vlan_by_subif()
-            && (nft.as_ref().is_some_and(|n| !n.vlan.is_empty())
-                || links
-                    .values()
-                    .any(|l| is_owned(l) && crate::desired::is_subif_name(&l.name)))
-        {
-            net.found_no_tc_vlan();
-        }
         let (learn, nat_error) = match net.learn_state().await {
             Ok(learn) => (learn, None),
             Err(e) => (None, Some(e.to_string())),
@@ -142,8 +125,6 @@ impl Actual {
             tc,
             nft,
             vlan_stats_supported: net.vlan_stats_supported(),
-            vlan_in_nft: net.vlan_in_nft(),
-            vlan_by_subif: net.vlan_by_subif(),
             no_bridge_meta: !net.bridge_meta(),
             nft_error,
             remotes,
@@ -151,7 +132,7 @@ impl Actual {
             nat_error,
             breakout,
             breakout_error,
-            frag_unavailable: net.frag_unavailable(),
+            bpf_unavailable: net.bpf_unavailable(),
         })
     }
 
@@ -203,13 +184,6 @@ pub enum Change {
     SetLearn { table: LearnTable },
     /// Delete the table `ip wanderlan`.
     DeleteLearn,
-    /// Create the VLAN interface of a mapped VLAN on a trunk port (without
-    /// translation in tc or nftables).
-    CreateVlanPort {
-        name: String,
-        parent: String,
-        vid: u16,
-    },
     /// Create the veth pair of a breakout.
     CreateVeth {
         router: String,
@@ -248,9 +222,16 @@ pub enum Change {
     AddClsact { dev: String },
     /// Remove the clsact qdisc.
     DelClsact { dev: String },
-    /// Add a VLAN translation rule.
-    AddTcRule { dev: String, rule: TcRule },
-    /// Remove a VLAN translation rule.
+    /// Put the VLAN rules of a direction in place (a BPF filter, see
+    /// [`crate::sys::vlan`]), replacing other ones.
+    SetVlan {
+        dev: String,
+        direction: Direction,
+        rules: Vec<(u16, TcAction)>,
+    },
+    /// Remove the VLAN rules of a direction.
+    DelVlan { dev: String, direction: Direction },
+    /// Remove a flower rule an older version left.
     DelTcRule { dev: String, rule: TcRule },
     /// Split IPv4 packets larger than `limit` bytes leaving by tunnel
     /// interface `dev` (see [`crate::sys::frag`]).
@@ -362,8 +343,38 @@ impl fmt::Display for Change {
             ),
             Self::AddClsact { dev } => write!(f, "Adding a clsact qdisc to {dev}"),
             Self::DelClsact { dev } => write!(f, "Removing the clsact qdisc from {dev}"),
-            Self::AddTcRule { dev, rule } => write!(f, "On {dev}: {rule}"),
-            Self::DelTcRule { dev, rule } => write!(f, "On {dev}: no longer {rule}"),
+            Self::SetVlan {
+                dev,
+                direction,
+                rules,
+            } => {
+                let parts: Vec<String> = rules
+                    .iter()
+                    .map(|(vid, action)| {
+                        TcRule {
+                            direction: *direction,
+                            vid: *vid,
+                            action: *action,
+                        }
+                        .to_string()
+                    })
+                    .collect();
+                write!(f, "On {dev}: {}", parts.join("; "))
+            }
+            Self::DelVlan { dev, direction } => write!(
+                f,
+                "On {dev}: no VLAN rules for {} frames any more",
+                match direction {
+                    Direction::Ingress => "incoming",
+                    Direction::Egress => "outgoing",
+                }
+            ),
+            Self::DelTcRule { dev, rule } => {
+                write!(
+                    f,
+                    "On {dev}: no longer {rule} (a tc rule of an older version)"
+                )
+            }
             Self::SetFrag { dev, limit } => write!(
                 f,
                 "On {dev}: IPv4 packets larger than {limit} bytes are split by this box"
@@ -451,10 +462,6 @@ impl fmt::Display for Change {
                 f,
                 "Creating the breakout interfaces {router} (to the uplink) and {port} (bridge port)"
             ),
-            Self::CreateVlanPort { name, parent, vid } => write!(
-                f,
-                "Creating {name} for mapped VLAN {vid} of {parent} (8021q: the kernel translates VLANs neither in tc nor in nftables)"
-            ),
             Self::SetBreakout { specs } if specs.is_empty() => {
                 write!(f, "Removing the local breakout")
             }
@@ -507,6 +514,9 @@ pub enum PlanError {
     /// The split horizon needs nftables, which does not work.
     #[error("the split horizon between the server tunnels needs nftables: {0}")]
     Nft(String),
+    /// VLAN mappings need BPF programs, which this kernel does not run.
+    #[error("VLAN mappings need BPF programs (cls_bpf), which this kernel does not run: {0}")]
+    Vlan(String),
 }
 
 /// Computes the changes needed to get from `actual` to `desired`.
@@ -676,22 +686,13 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
             });
         }
     }
-    // The VLAN interfaces of the mappings (without translation in tc or
-    // nftables): those no trunk spec wants go.
-    let wanted_subifs: BTreeSet<&str> = desired
-        .trunks
-        .iter()
-        .filter(|t| t.is_subinterface())
-        .map(|t| t.name.as_str())
-        .collect();
+    // The VLAN interfaces of mappings an older version made (8021q,
+    // `wlm…`): the mappings are BPF programs now.
     for link in actual.links.values() {
-        if is_owned(link)
-            && crate::desired::is_subif_name(&link.name)
-            && !wanted_subifs.contains(link.name.as_str())
-        {
+        if is_owned(link) && crate::desired::is_subif_name(&link.name) {
             deletes.push(Change::DeleteLink {
                 name: link.name.clone(),
-                reason: "its VLAN mapping is gone, or translated otherwise".into(),
+                reason: "VLAN mappings are translated in BPF now".into(),
             });
         }
     }
@@ -723,23 +724,9 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
             if spec.required {
                 return Err(PlanError::TrunkMissing(spec.name.clone()));
             }
-            // The VLAN interface of a mapping: created on its trunk port
-            // (where that is there), a port of the bridge the next round.
-            if let Some((parent, vid)) = &spec.vlan_of
-                && actual.links.contains_key(parent)
-            {
-                creates.push(Change::CreateVlanPort {
-                    name: spec.name.clone(),
-                    parent: parent.clone(),
-                    vid: *vid,
-                });
-            }
             // A further port that is not there (unplugged): the rest runs.
             continue;
         };
-        if spec.is_subinterface() && !is_owned(trunk) {
-            return Err(PlanError::Foreign(trunk.name.clone()));
-        }
         if let Some(master) = trunk.master
             && !owned_bridges.contains(&master)
         {
@@ -905,17 +892,30 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     // trunk (else the trunk takes the VLAN as it is for a moment: where both
     // sites are in one network, a loop through the tunnel), and go only
     // after it left (the VLANs that leave go first of all, see below).
-    let (mut tc_dels, mut tc_adds): (Vec<Change>, Vec<Change>) = tc_changes(desired, actual)
-        .into_iter()
-        .partition(|c| matches!(c, Change::DelTcRule { .. } | Change::DelClsact { .. }));
+    // Without the VLAN rules a mapped VLAN would reach the trunk as it is
+    // (a loop where the trunks of both sites are in one network).
+    if let Some(why) = &actual.bpf_unavailable
+        && desired.trunks.iter().any(|t| !t.tc.is_empty())
+    {
+        return Err(PlanError::Vlan(why.clone()));
+    }
+    let (mut tc_dels, mut tc_adds): (Vec<Change>, Vec<Change>) =
+        tc_changes(desired, actual).into_iter().partition(|c| {
+            matches!(
+                c,
+                Change::DelTcRule { .. } | Change::DelVlan { .. } | Change::DelClsact { .. }
+            )
+        });
     let (frag_dels, frag_adds) = frag_changes(desired, actual);
     tc_dels.extend(frag_dels);
     tc_adds.extend(frag_adds);
-    let vlan = nft_vlan(desired, actual);
+    // nftables holds no VLAN rules (those of older versions go with the
+    // next table).
+    let vlan = BTreeSet::new();
     let want = NftState::of(&desired.mss, &desired.split, &desired.dhcp, &vlan);
-    // Without the split horizon or the VLAN translation a loop could form.
+    // Without the split horizon a loop could form.
     if let Some(error) = &actual.nft_error
-        && (!desired.split.is_empty() || !vlan.is_empty())
+        && !desired.split.is_empty()
     {
         return Err(PlanError::Nft(error.clone()));
     }
@@ -975,26 +975,6 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     Ok(out)
 }
 
-/// The VLAN translation of the trunks in nftables, where the kernel has no
-/// tc action `vlan` (else none: tc does it).
-fn nft_vlan(desired: &Desired, actual: &Actual) -> BTreeSet<VlanRule> {
-    // With VLAN interfaces, the drops of the trunks (a drop rewrites no
-    // VLAN, nftables of every kernel can).
-    if !actual.vlan_in_nft && !actual.vlan_by_subif {
-        return BTreeSet::new();
-    }
-    desired
-        .trunks
-        .iter()
-        .flat_map(|t| {
-            t.tc.iter().map(|rule| VlanRule {
-                port: t.name.clone(),
-                rule: *rule,
-            })
-        })
-        .collect()
-}
-
 /// The split filters of the tunnel interfaces (see [`crate::sys::frag`]):
 /// the desired ones in place, the others off (of tunnels that stay; a
 /// tunnel that goes takes its filter with it). Where this kernel cannot
@@ -1011,7 +991,7 @@ fn frag_changes(desired: &Desired, actual: &Actual) -> (Vec<Change>, Vec<Change>
             .frag
             .get(&t.name)
             .copied()
-            .filter(|_| actual.frag_unavailable.is_none());
+            .filter(|_| actual.bpf_unavailable.is_none());
         match (current.frag, wanted) {
             (have, Some(limit)) if have != Some(limit) => {
                 if !current.clsact {
@@ -1028,7 +1008,7 @@ fn frag_changes(desired: &Desired, actual: &Actual) -> (Vec<Change>, Vec<Change>
                 dels.push(Change::DelFrag {
                     dev: t.name.clone(),
                 });
-                if current.ours.is_empty() && current.foreign == 0 {
+                if current.vlan.is_empty() && current.old.is_empty() && current.foreign == 0 {
                     dels.push(Change::DelClsact {
                         dev: t.name.clone(),
                     });
@@ -1040,78 +1020,95 @@ fn frag_changes(desired: &Desired, actual: &Actual) -> (Vec<Change>, Vec<Change>
     (dels, adds)
 }
 
-/// VLAN translation rules: every trunk gets exactly the desired rules;
-/// rules of ours on other interfaces (e.g. a former trunk) are removed.
-/// Where they are in nftables instead, the trunks have none in tc.
+/// The VLAN rules: every trunk port gets the BPF filters of its rules, a
+/// direction without rules none; flower rules of an older version go, and
+/// the filters of ours on other interfaces (e.g. a former trunk).
 fn tc_changes(desired: &Desired, actual: &Actual) -> Vec<Change> {
     let mut dels = Vec::new();
     let mut adds = Vec::new();
     let mut qdisc_adds = Vec::new();
     let mut qdisc_dels = Vec::new();
     let mut trunks: BTreeSet<u32> = BTreeSet::new();
+    // The VLAN filters and old rules of a link go (and its qdisc, where
+    // nothing else is on it).
+    let remove =
+        |link: &LinkState, state: &IfTc, dels: &mut Vec<Change>, qdisc_dels: &mut Vec<Change>| {
+            for rule in &state.old {
+                dels.push(Change::DelTcRule {
+                    dev: link.name.clone(),
+                    rule: *rule,
+                });
+            }
+            for direction in state.vlan.keys() {
+                dels.push(Change::DelVlan {
+                    dev: link.name.clone(),
+                    direction: *direction,
+                });
+            }
+            if state.frag.is_none() && state.foreign == 0 {
+                qdisc_dels.push(Change::DelClsact {
+                    dev: link.name.clone(),
+                });
+            }
+        };
 
     for spec in &desired.trunks {
         let Some(trunk) = actual.links.get(&spec.name) else {
             continue;
         };
         trunks.insert(trunk.index);
-        let wanted: BTreeSet<TcRule> = if actual.vlan_in_nft || actual.vlan_by_subif {
-            BTreeSet::new()
-        } else {
-            spec.tc.iter().copied().collect()
-        };
         let current = actual.tc.get(&trunk.index).cloned().unwrap_or_default();
-        let mut have: BTreeSet<TcRule> = current.ours.iter().copied().collect();
-        // Rules of an older version (one priority each) are put in place
-        // anew, all in one priority.
-        let gone: Vec<TcRule> = if current.legacy {
-            std::mem::take(&mut have).into_iter().collect()
-        } else {
-            have.difference(&wanted).copied().collect()
-        };
-        for rule in gone {
+        if spec.tc.is_empty() {
+            if !current.vlan.is_empty() || !current.old.is_empty() {
+                remove(trunk, &current, &mut dels, &mut qdisc_dels);
+            }
+            continue;
+        }
+        for rule in &current.old {
             dels.push(Change::DelTcRule {
-                dev: trunk.name.clone(),
-                rule,
-            });
-        }
-        let missing: Vec<&TcRule> = wanted.difference(&have).collect();
-        if !missing.is_empty() && !current.clsact {
-            qdisc_adds.push(Change::AddClsact {
-                dev: trunk.name.clone(),
-            });
-        }
-        for rule in missing {
-            adds.push(Change::AddTcRule {
                 dev: trunk.name.clone(),
                 rule: *rule,
             });
         }
-        if wanted.is_empty() && !current.ours.is_empty() && current.foreign == 0 {
-            qdisc_dels.push(Change::DelClsact {
+        let mut wanted = false;
+        for direction in [Direction::Ingress, Direction::Egress] {
+            let rules = crate::sys::vlan::rules_of(direction, &spec.tc);
+            let have = current.vlan.get(&direction).copied();
+            if rules.is_empty() {
+                if have.is_some() {
+                    dels.push(Change::DelVlan {
+                        dev: trunk.name.clone(),
+                        direction,
+                    });
+                }
+                continue;
+            }
+            wanted = true;
+            if have != Some(crate::sys::vlan::hash(&rules)) {
+                adds.push(Change::SetVlan {
+                    dev: trunk.name.clone(),
+                    direction,
+                    rules,
+                });
+            }
+        }
+        if wanted && !current.clsact {
+            qdisc_adds.push(Change::AddClsact {
                 dev: trunk.name.clone(),
             });
         }
     }
 
     for (index, state) in &actual.tc {
-        if trunks.contains(index) || state.ours.is_empty() {
+        if trunks.contains(index) || (state.vlan.is_empty() && state.old.is_empty()) {
             continue;
         }
         let Some(link) = actual.by_index(*index) else {
             continue;
         };
-        for rule in &state.ours {
-            dels.push(Change::DelTcRule {
-                dev: link.name.clone(),
-                rule: *rule,
-            });
-        }
-        if state.foreign == 0 {
-            qdisc_dels.push(Change::DelClsact {
-                dev: link.name.clone(),
-            });
-        }
+        // A tunnel interface goes with its tunnel; an owned link that stays
+        // has no VLAN rules of ours.
+        remove(link, state, &mut dels, &mut qdisc_dels);
     }
 
     let mut out = dels;
@@ -1208,16 +1205,23 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
         let Some(link) = actual.by_index(*index) else {
             continue;
         };
-        if state.ours.is_empty() || is_owned(link) {
+        // An owned link goes with all its filters.
+        if (state.old.is_empty() && state.vlan.is_empty()) || is_owned(link) {
             continue;
         }
-        for rule in &state.ours {
+        for rule in &state.old {
             tc.push(Change::DelTcRule {
                 dev: link.name.clone(),
                 rule: *rule,
             });
         }
-        if state.foreign == 0 {
+        for direction in state.vlan.keys() {
+            tc.push(Change::DelVlan {
+                dev: link.name.clone(),
+                direction: *direction,
+            });
+        }
+        if state.foreign == 0 && state.frag.is_none() {
             tc.push(Change::DelClsact {
                 dev: link.name.clone(),
             });
@@ -1390,8 +1394,13 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         }
         Change::AddClsact { dev } => net.add_clsact(index_of(dev)?).await?,
         Change::DelClsact { dev } => net.del_clsact(index_of(dev)?).await?,
-        Change::AddTcRule { dev, rule } => net.add_tc_rule(index_of(dev)?, rule).await?,
         Change::DelTcRule { dev, rule } => net.del_tc_rule(index_of(dev)?, rule).await?,
+        Change::SetVlan {
+            dev,
+            direction,
+            rules,
+        } => net.set_vlan(index_of(dev)?, *direction, rules).await?,
+        Change::DelVlan { dev, direction } => net.del_vlan(index_of(dev)?, *direction).await?,
         Change::SetFrag { dev, limit } => net.set_frag(index_of(dev)?, *limit).await?,
         Change::DelFrag { dev } => net.del_frag(index_of(dev)?).await?,
         Change::SetNft {
@@ -1406,9 +1415,6 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         Change::CreateVeth { router, port, mac } => net.create_veth(router, port, *mac).await?,
         Change::SetBreakout { specs } => net.set_breakout(specs).await?,
         Change::DeleteBreakout => net.delete_breakout().await?,
-        Change::CreateVlanPort { name, parent, vid } => {
-            net.create_vlan(name, index_of(parent)?, *vid).await?;
-        }
     }
     Ok(())
 }
@@ -1432,7 +1438,6 @@ fn changes_links(change: &Change) -> bool {
         Change::CreateBridge { .. }
             | Change::CreateTunnel { .. }
             | Change::CreateVeth { .. }
-            | Change::CreateVlanPort { .. }
             | Change::DeleteLink { .. }
     )
 }
@@ -1457,10 +1462,6 @@ pub async fn reconcile<N: System>(
     // on without it (and its VLANs go through the tunnel).
     let is_breakout = |c: &Change| matches!(c, Change::SetBreakout { .. } | Change::DeleteBreakout);
     let mut breakout_failed: Option<SysError> = None;
-    // A VLAN interface of a mapping the kernel refuses (one of the user's
-    // own has the VLAN of that port, or there is no 8021q) only concerns
-    // that mapping.
-    let mut vlan_port_failed: Option<SysError> = None;
     let sysctls = desired.breakout_sysctls();
     let breakout = (!desired.breakout.is_empty()).then_some(sysctls.as_slice());
     let wanted_pairs: BTreeSet<&str> = desired
@@ -1471,21 +1472,15 @@ pub async fn reconcile<N: System>(
     'rounds: for _ in 0..MAX_ROUNDS {
         let mut actual = Actual::observe_with(net, breakout).await?;
         let mut changes = plan(desired, &actual)?;
-        // Without the MSS clamping, but never without the VLAN translation
-        // (its error is fatal).
+        // Without the MSS clamping.
         if nft_failed.is_some() {
-            changes.retain(|c| {
-                !is_nft(c) || matches!(c, Change::SetNft { vlan, .. } if !vlan.is_empty())
-            });
+            changes.retain(|c| !is_nft(c));
         }
         if nat_failed.is_some() {
             changes.retain(|c| !is_nat(c));
         }
         if breakout_failed.is_some() {
             changes.retain(|c| !is_breakout(c));
-        }
-        if vlan_port_failed.is_some() {
-            changes.retain(|c| !matches!(c, Change::CreateVlanPort { .. }));
         }
         // The pair of a breakout that goes is deleted after the rules that
         // send frames to it, and only once they are gone: else frames for
@@ -1512,11 +1507,6 @@ pub async fn reconcile<N: System>(
                     .and(actual.breakout_error.clone())
                     .map(|e| SysError::new("read the local breakout", e))
             });
-            if nft_failed.is_none()
-                && let Some(e) = vlan_port_failed
-            {
-                return Err(e.into());
-            }
             return match (nft_failed, actual.nft_error, nat_failed, breakout_error) {
                 (Some(e), _, _, _) | (None, None, Some(e), _) | (None, None, None, Some(e)) => {
                     Err(e.into())
@@ -1536,19 +1526,18 @@ pub async fn reconcile<N: System>(
                 // The whole table went in: the MSS clamping too.
                 Ok(()) if matches!(change, Change::SetNft { .. }) => nft_failed = None,
                 Ok(()) => {}
-                // The kernel has no tc action `vlan`: the next round puts the
-                // translation into nftables (and the tc rules of this one go).
-                Err(_) if !actual.vlan_in_nft && net.vlan_in_nft() => continue 'rounds,
+                // The kernel turned out to run no BPF programs: the next
+                // round says why (VLAN mappings) or goes on without them
+                // (splitting packets).
+                Err(_) if actual.bpf_unavailable.is_none() && net.bpf_unavailable().is_some() => {
+                    continue 'rounds;
+                }
                 // nftables has no bridge meta: the next round writes the
                 // tables of the breakout without it.
                 Err(_) if !actual.no_bridge_meta && !net.bridge_meta() => continue 'rounds,
-                // Only the MSS clamping is missing (the split horizon and the
-                // VLAN translation must not be).
-                Err(e)
-                    if is_nft(&change)
-                        && desired.split.is_empty()
-                        && !matches!(&change, Change::SetNft { vlan, .. } if !vlan.is_empty()) =>
-                {
+                // Only the MSS clamping is missing (the split horizon must not
+                // be).
+                Err(e) if is_nft(&change) && desired.split.is_empty() => {
                     nft_failed = Some(e);
                     continue;
                 }
@@ -1558,10 +1547,6 @@ pub async fn reconcile<N: System>(
                 }
                 Err(e) if is_breakout(&change) => {
                     breakout_failed = Some(e);
-                    continue;
-                }
-                Err(e) if matches!(change, Change::CreateVlanPort { .. }) => {
-                    vlan_port_failed = Some(e);
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -1577,9 +1562,6 @@ pub async fn reconcile<N: System>(
                     Change::CreateVeth { router, port, .. } => {
                         mark_owned(net, router, OWNER_ALIAS).await?;
                         mark_owned(net, port, OWNER_ALIAS).await?;
-                    }
-                    Change::CreateVlanPort { name, .. } => {
-                        mark_owned(net, name, OWNER_ALIAS).await?;
                     }
                     _ => {}
                 }
@@ -1736,8 +1718,6 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         tc,
         nft,
         vlan_stats_supported: net.vlan_stats_supported(),
-        vlan_in_nft: net.vlan_in_nft(),
-        vlan_by_subif: net.vlan_by_subif(),
         no_bridge_meta: !net.bridge_meta(),
         nft_error,
         remotes: BTreeMap::new(),
@@ -1745,7 +1725,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         nat_error,
         breakout,
         breakout_error,
-        frag_unavailable: None,
+        bpf_unavailable: None,
     };
     Ok((actual, problems))
 }
