@@ -106,7 +106,7 @@ ENTRYPOINT ["/usr/local/bin/node-entrypoint"]
 FROM ${DEBIAN_IMAGE} AS systemdnode
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      systemd systemd-sysv dbus iproute2 nftables iputils-ping jq procps kmod \
+      systemd systemd-sysv dbus iproute2 nftables iputils-ping jq procps kmod bpftool \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /tmp/out/
 RUN cd /tmp/out \

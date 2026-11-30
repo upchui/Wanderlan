@@ -313,6 +313,15 @@ impl TcOps for Netlink {
             }
             out.insert(index, state);
         }
+        // A program no filter uses any more is released (a filter keeps
+        // its own reference; one wanted again is loaded again).
+        let attached: std::collections::BTreeSet<u16> =
+            out.values().filter_map(|t| t.frag).collect();
+        self.frag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .loaded
+            .retain(|limit, _| attached.contains(limit));
         Ok(out)
     }
 

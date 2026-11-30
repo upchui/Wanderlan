@@ -101,5 +101,5 @@ x c-site2 "ip -6 addr del fd20::2/64 dev trunk0.20 2>/dev/null || true"
 x router "nft delete table ip wlfrag"
 wait_for 60 "site1 finds the fragments to site2 arriving again" \
   x site1 "grep -q 'Fragmented packets to \"site2\" arrive again' /var/log/wanderland.log"
-wait_for 30 "site1 no longer splits them" \
-  x site1 "! tc filter show dev \$(tun site2) egress | grep -q wl-frag"
+wait_for 30 "site1 no longer splits them (filter and clsact qdisc gone)" \
+  x site1 "! tc filter show dev \$(tun site2) egress | grep -q wl-frag && ! tc qdisc show dev \$(tun site2) | grep -q clsact"

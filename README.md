@@ -1183,7 +1183,10 @@ a blocked trunk port: `U`) or a confirmed change.
 `wanderland` runs as the systemd service `wanderland`, as root with
 `CAP_NET_ADMIN`, `CAP_NET_RAW` (for the keepalive frames of the client
 tunnels) and `CAP_BPF` (for splitting packets where fragments are lost) as
-its only capabilities and a hardened unit. systemd restarts
+its only capabilities and a hardened unit. The BPF program that splits them
+hangs only on the tunnel interfaces and goes with them; it is released as
+soon as no tunnel uses it, and nothing of it is pinned, so a stop or the
+cleanup leaves none behind. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
 same way. Only one daemon

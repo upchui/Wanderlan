@@ -233,14 +233,25 @@ for s in alpha beta; do
 done
 healthy
 
-begin "Splitting packets under the hardened unit (CAP_BPF, the call bpf)"
+begin "Splitting packets under the hardened unit (CAP_BPF, the call bpf), and taken down"
+# The programs of the kernel (all containers share it): those of wanderlan.
+programs() { x beta "bpftool prog show 2>/dev/null | grep -c 'name wl_frag'" || true; }
 check "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
 wait_for 30 "beta splits IPv4 packets larger than 1446 bytes on its tunnel to alpha (BPF loaded)" \
   x beta "tc filter show dev \$(tun alpha) egress | grep -q 'wl-frag-1446'"
+check "the kernel has the program ($(programs))" test "$(programs)" = 1
 wait_for 20 "VLAN 20: the clients reach each other with the split" ping_ok
+x beta "systemctl stop wanderland"
+check "beta stopped: no tunnel and no program left" \
+  eval '[ -z "$(x beta "ip -o link show type vxlan")" ] && [ "$(programs)" = 0 ]'
+x beta "systemctl start wanderland"
+wait_for 30 "beta started again: it splits again (fragments inside)" \
+  x beta "tc filter show dev \$(tun alpha) egress | grep -q 'wl-frag-1446'"
 check "beta: fragments auto again" x beta "wanderlan settings fragments default --confirm"
 wait_for 30 "beta no longer splits them (the path keeps the fragments)" \
-  x beta "! tc filter show dev \$(tun alpha) egress | grep -q wl-frag"
+  x beta "! tc filter show dev \$(tun alpha) egress | grep -q wl-frag && ! tc qdisc show dev \$(tun alpha) | grep -q clsact"
+wait_for 30 "the program is released while beta runs on" eval '[ "$(programs)" = 0 ]'
+wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
 healthy
 
 begin "Local breakout under the hardened unit: sysctls written and put back"
