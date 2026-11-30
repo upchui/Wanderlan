@@ -20,6 +20,13 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   towards that peer itself (in the kernel: a BPF program on the tunnel
   interface, DF cleared), so that every part fits the tunnel. A packet that
   fits costs one comparison.
+- IPv6, which only its sender may split: towards such a peer an IPv6
+  packet too large is answered with an ICMPv6 Packet Too Big to its sender
+  (in the same program), which then sends smaller.
+- Checked on the kernels of Raspberry Pi OS (5.15, 6.1, 6.6, 6.12, 6.18; Pi
+  3/4 and Pi 5) in QEMU: `scripts/pi-kernels.sh`. Kernels before 6.6 cannot
+  cut the end of a frame that lost bytes before: the parts are made from
+  the last to the first, the frame only cut at its end.
 - Setting `fragments` (`auto`, `inside`, `outside`; `wanderlan settings`,
   Settings `8`). The status and the peer details say where the box splits.
 - The service has `CAP_BPF` (and the call `bpf`) in addition; `wanderlan

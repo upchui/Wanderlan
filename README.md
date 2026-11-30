@@ -1084,11 +1084,21 @@ comparison. The status says it at the tunnel (`wanderlan status`, the peer
 details of the terminal UI), and the log when the path heals. The setting
 `fragments` decides it per box (`wanderlan settings fragments …`, Settings
 `8`): `auto` (the default) as described, `inside` towards every peer whose
-path is smaller than a full frame, `outside` never. Not split, fragmented
-outside as before: IPv6 (only its sender may split it), TCP (clamped), IPv4
-with options, and UDP of a VM or container on the box itself whose checksum
-its network card still computes. A kernel without BPF (`wanderlan kernel`)
+path is smaller than a full frame, `outside` never.
+
+IPv6 may only be split by its sender. Towards such a peer the box answers an
+IPv6 packet too large as an IPv6 router does: it does not send it on, its
+sender gets an ICMPv6 Packet Too Big with the size (as if from the
+destination) and sends smaller (UDP and ping fragmented by the sender, TCP
+with a smaller MSS). TCP needs none of it: its MSS is clamped, every segment
+fits. Not split, fragmented outside as before: IPv4 with options, and UDP
+or TCP of a VM or container on the same host as the box whose checksum its
+network card still computes. A kernel without BPF (`wanderlan kernel`)
 fragments outside only; the status says so.
+
+The program is checked on the kernels of Raspberry Pi OS (Pi 3/4/400/Zero
+2/CM4 and Pi 5; 5.15, 6.1, 6.6, 6.12, 6.18), each booted in QEMU with its
+own verifier and JIT: `scripts/pi-kernels.sh`.
 
 ### Performance
 

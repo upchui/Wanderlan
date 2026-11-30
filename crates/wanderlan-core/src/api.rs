@@ -795,7 +795,12 @@ impl PeerStatus {
         let lost = self.fragments_lost == Some(true);
         match (self.split_above, &self.split_error) {
             (Some(limit), _) => Some(format!(
-                "IPv4 packets larger than {limit} bytes are split by this box{}",
+                "IPv4 packets larger than {limit} bytes are split by this box{}{}",
+                if limit >= 1280 {
+                    ", IPv6 senders are told the size (Packet Too Big)"
+                } else {
+                    ""
+                },
                 if lost {
                     " (fragments are lost on the way)"
                 } else {

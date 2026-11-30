@@ -93,7 +93,7 @@ pub const ROWS: [SettingRow; 11] = [
         key: "fragments",
         label: "Fragments",
         scope: Scope::Local,
-        help: "Where an IPv4 packet too large for the path to a peer is split (TCP is clamped; UDP, ESP of a VPN or a ping are not). outside: the tunnel packet is fragmented on the way and put together by the peer. inside: this box splits the packet itself (in the kernel, DF cleared), the destination puts it together; for paths that lose fragments (some NATs, firewalls, providers). auto: inside towards the peers where the probes find fragments lost, else outside. IPv6 is always fragmented outside.",
+        help: "Where an IPv4 packet too large for the path to a peer is split (TCP is clamped; UDP, ESP of a VPN or a ping are not). outside: the tunnel packet is fragmented on the way and put together by the peer. inside: this box splits the packet itself (in the kernel, DF cleared), the destination puts it together; for paths that lose fragments (some NATs, firewalls, providers). auto: inside towards the peers where the probes find fragments lost, else outside. IPv6 may only be split by its sender: inside, a sender of a packet too large is told the size (ICMPv6 Packet Too Big) and sends smaller. TCP needs none of it, it is clamped.",
     },
     SettingRow {
         key: "control_port",

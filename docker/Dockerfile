@@ -6,6 +6,7 @@
 #   build     release build for TARGET plus .deb package (output in /out)
 #   artifacts the contents of /out only, for `docker build --output`
 #   testnode  slim Debian with the built .deb installed, simulates a site
+#   pikernel  QEMU (arm64) for the kernel tests on Raspberry Pi OS kernels
 #   modloader loads the kernel modules for the integration tests
 #   aptrepo   apt-ftparchive and gpg to build the APT repository
 #   repotest  fresh Debian/Ubuntu that installs wanderlan from the APT repo
@@ -124,6 +125,21 @@ RUN systemctl enable wl-node-setup.service wanderland.service \
  && systemctl mask getty.target console-getty.service systemd-firstboot.service
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
+
+# Boots kernels of Raspberry Pi OS in QEMU (arm64) for the kernel tests of
+# the BPF program that splits packets (scripts/pi-kernels.sh).
+FROM ${DEBIAN_IMAGE} AS pikernel
+RUN dpkg --add-architecture arm64 \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      qemu-system-arm cpio xz-utils zstd gzip curl ca-certificates \
+ && cd /tmp \
+ && apt-get download busybox-static:arm64 \
+ && dpkg-deb -x busybox-static_*_arm64.deb /opt/busybox-arm64 \
+ && rm -f busybox-static_*_arm64.deb \
+ && rm -rf /var/lib/apt/lists/*
+COPY tests/pi/boot-kernels /usr/local/bin/
+ENTRYPOINT ["/usr/local/bin/boot-kernels"]
 
 # Loads the kernel modules needed by the integration tests into the host
 # kernel (run privileged with /lib/modules mounted).

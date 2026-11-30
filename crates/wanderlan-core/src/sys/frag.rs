@@ -14,20 +14,30 @@
 //! as a constant: one program per limit, loaded once. What it leaves as it
 //! is (fragmented outside as before):
 //!
-//! * IPv6 (only its sender may split it), frames with the VLAN tag in the
-//!   frame, GSO packets;
+//! * frames with the VLAN tag in the frame, GSO packets;
 //! * IPv4 with options;
 //! * TCP and SCTP (TCP is clamped, and comes in GSO packets);
 //! * UDP whose checksum the network card still has to compute (a packet of
 //!   a VM or container on the box itself: the field holds the sum of the
 //!   pseudo header): split, the card would compute it over one part only.
 //!
-//! The split: the header is made that of the first part (MF set), a copy
-//! of the frame goes to the egress of the same interface
-//! (`bpf_clone_redirect`), where the program cuts it to that length (it
-//! leaves first); the frame itself loses the first part's payload
-//! (`bpf_skb_adjust_room`) and gets the header of the rest. A rest still
-//! too large goes round once more (`bpf_redirect`).
+//! The split, from the last part to the first: the header is made that of
+//! the part, a copy of the frame goes to the egress of the same interface
+//! (`bpf_clone_redirect`), where the program removes the payload before
+//! the part (`bpf_skb_adjust_room`) and it leaves; the frame itself loses
+//! that part at its end (`bpf_skb_change_tail`). What is left is the first
+//! part. The frame is only cut at its end and a copy only before its part:
+//! kernels before 6.6 (Raspberry Pi OS 11: 5.15, 6.1) cannot cut the end
+//! of a frame that lost bytes before its payload.
+//!
+//! IPv6 may only be split by its sender. An IPv6 packet too large is
+//! answered as an IPv6 router answers it: the frame itself becomes an
+//! ICMPv6 Packet Too Big with the limit (its start quoted, 1280 bytes in
+//! all) and goes back into the bridge as if it came out of the tunnel
+//! (`bpf_redirect` to the ingress), to the sender; the sender sends smaller
+//! (UDP and ping fragmented, TCP with a smaller MSS). Not for an error, a
+//! multicast frame or sender, or UDP/TCP whose checksum the card still
+//! computes; not where the limit is below the IPv6 minimum of 1280.
 
 use std::os::fd::OwnedFd;
 
@@ -98,6 +108,7 @@ const R5: u8 = 5;
 const R6: u8 = 6;
 const R7: u8 = 7;
 const R8: u8 = 8;
+const R9: u8 = 9;
 const R10: u8 = 10;
 
 // Instruction classes, sizes, modes, operations.
@@ -111,6 +122,7 @@ const MEM: u8 = 0x60;
 const K: u8 = 0x00;
 const X: u8 = 0x08;
 const ADD: u8 = 0x00;
+const SUB: u8 = 0x10;
 const OR: u8 = 0x40;
 const AND: u8 = 0x50;
 const LSH: u8 = 0x60;
@@ -124,6 +136,7 @@ const JEQ: u8 = 0x10;
 const JGT: u8 = 0x20;
 const JGE: u8 = 0x30;
 const JNE: u8 = 0x50;
+const JLT: u8 = 0xa0;
 const JLE: u8 = 0xb0;
 const CALL: u8 = 0x80;
 const EXIT: u8 = 0x90;
@@ -131,6 +144,7 @@ const EXIT: u8 = 0x90;
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
 enum Size {
+    DW = 0x18,
     B = 0x10,
     H = 0x08,
     W = 0x00,
@@ -244,6 +258,8 @@ const SKB_LEN: i16 = 0;
 const SKB_PROTOCOL: i16 = 16;
 const SKB_IFINDEX: i16 = 40;
 const SKB_GSO_SEGS: i16 = 164;
+const SKB_DATA: i16 = 76;
+const SKB_DATA_END: i16 = 80;
 // Helpers.
 const SKB_STORE_BYTES: i32 = 9;
 const CLONE_REDIRECT: i32 = 13;
@@ -251,10 +267,15 @@ const REDIRECT: i32 = 23;
 const SKB_LOAD_BYTES: i32 = 26;
 const CSUM_DIFF: i32 = 28;
 const SKB_CHANGE_TAIL: i32 = 38;
+const SKB_PULL_DATA: i32 = 39;
 const SKB_ADJUST_ROOM: i32 = 50;
 // Return values.
 const TC_ACT_OK: i32 = 0;
 const TC_ACT_SHOT: i32 = 2;
+/// `bpf_redirect` to the ingress of the interface.
+const BPF_F_INGRESS: i32 = 1;
+/// `bpf_skb_adjust_room` right after the Ethernet header.
+const BPF_ADJ_ROOM_MAC: i32 = 1;
 /// The IPv4 header on the stack (8-byte aligned; every field naturally).
 const HDR: i16 = -24;
 /// The UDP checksum on the stack.
@@ -263,6 +284,227 @@ const UDP_CHECK: i16 = -32;
 /// frame here).
 const ETH: i32 = 14;
 const IP: i32 = 20;
+/// The IPv6 header, the minimum MTU, and what a Packet Too Big quotes of
+/// the packet (the answer fills the minimum MTU).
+const IP6: i32 = 40;
+const IPV6_MIN_MTU: i32 = 1280;
+const ICMP6: i32 = 8;
+const QUOTE: i32 = IPV6_MIN_MTU - IP6 - ICMP6;
+// The stack of the IPv6 branch.
+const S6_HDR: i16 = -104;
+const S6_PSEUDO: i16 = -144;
+const S6_ETH_IN: i16 = -160;
+const S6_ETH_OUT: i16 = -176;
+const S6_ICMP: i16 = -184;
+const S6_L4: i16 = -192;
+const S6_CSUM: i16 = -200;
+
+/// Copies `len` bytes (a multiple of 8) on the stack.
+fn copy8(a: &mut Asm, from: i16, to: i16, len: i16) {
+    for at in (0..len).step_by(8) {
+        a.ldx(Size::DW, R2, R10, from + at);
+        a.stx(Size::DW, R10, to + at, R2);
+    }
+}
+
+/// `r0` = the ones' complement sum (`csum_diff`) of `len` bytes at stack
+/// offset `at`, added to the sum in `seed` (a register, or none).
+fn csum_stack(a: &mut Asm, at: i16, len: i32, seed: Option<u8>) {
+    a.movi(R1, 0);
+    a.movi(R2, 0);
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(at));
+    a.movi(R4, len);
+    match seed {
+        Some(r) => a.mov(R5, r),
+        None => a.movi(R5, 0),
+    }
+    a.call(CSUM_DIFF);
+}
+
+/// Writes `len` bytes from stack offset `from` into the frame at `to`;
+/// jumps to `failed` if that fails.
+fn store(a: &mut Asm, to: i32, from: i16, len: i32, failed: Label) {
+    a.mov(R1, R6);
+    a.movi(R2, to);
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(from));
+    a.movi(R4, len);
+    a.movi(R5, 0);
+    a.call(SKB_STORE_BYTES);
+    a.jmpi(JNE, R0, 0, failed);
+}
+
+/// Loads `len` bytes of the frame at `at` onto the stack at `to`; jumps to
+/// `failed` if that fails.
+fn load_frame(a: &mut Asm, at: i32, to: i16, len: i32, failed: Label) {
+    a.mov(R1, R6);
+    a.movi(R2, at);
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(to));
+    a.movi(R4, len);
+    a.call(SKB_LOAD_BYTES);
+    a.jmpi(JNE, R0, 0, failed);
+}
+
+/// The IPv6 branch (see the module doc): the frame becomes a Packet Too Big
+/// to its sender, or stays as it is (`ok`).
+fn ipv6(a: &mut Asm, l: i32, ok: Label, drop: Label) {
+    let not_icmp = a.label();
+    let tcp = a.label();
+    let l4 = a.label();
+    let answer = a.label();
+    // Not to multicast, not from multicast or nobody.
+    load_frame(a, 0, S6_ETH_IN, ETH, ok);
+    a.ldx(Size::B, R2, R10, S6_ETH_IN);
+    a.alui(AND, R2, 1);
+    a.jmpi(JNE, R2, 0, ok);
+    load_frame(a, ETH, S6_HDR, IP6, ok);
+    a.ldx(Size::B, R2, R10, S6_HDR);
+    a.alui(RSH, R2, 4);
+    a.jmpi(JNE, R2, 6, ok);
+    a.ldx(Size::B, R2, R10, S6_HDR + 8);
+    a.jmpi(JEQ, R2, 0xff, ok);
+    a.ldx(Size::DW, R2, R10, S6_HDR + 8);
+    a.ldx(Size::DW, R3, R10, S6_HDR + 16);
+    a.alu(OR, R2, R3);
+    a.jmpi(JEQ, R2, 0, ok);
+    // r7: the next header. No error answers an error.
+    a.ldx(Size::B, R7, R10, S6_HDR + 6);
+    a.jmpi(JNE, R7, 58, not_icmp);
+    load_frame(a, ETH + IP6, S6_L4, 1, ok);
+    a.ldx(Size::B, R2, R10, S6_L4);
+    a.jmpi(JLT, R2, 128, ok);
+    a.ja(answer);
+    // UDP or TCP whose checksum the card still computes: as it is.
+    a.bind(not_icmp);
+    a.jmpi(JEQ, R7, 6, tcp);
+    a.jmpi(JNE, R7, 17, answer);
+    a.movi(R8, ETH + IP6 + 6);
+    a.ja(l4);
+    a.bind(tcp);
+    a.movi(R8, ETH + IP6 + 16);
+    a.bind(l4);
+    a.mov(R1, R6);
+    a.mov(R2, R8);
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(S6_L4));
+    a.movi(R4, 2);
+    a.call(SKB_LOAD_BYTES);
+    a.jmpi(JNE, R0, 0, ok);
+    copy8(a, S6_HDR + 8, S6_PSEUDO, 32);
+    a.sti(Size::W, R10, S6_PSEUDO + 32, 0);
+    a.ldx(Size::H, R2, R10, S6_HDR + 4);
+    a.stx(Size::H, R10, S6_PSEUDO + 34, R2);
+    a.mov(R2, R7);
+    a.alui(LSH, R2, 24);
+    a.stx(Size::W, R10, S6_PSEUDO + 36, R2);
+    csum_stack(a, S6_PSEUDO, 40, None);
+    a.zext32(R0);
+    fold16(a, R0, R1);
+    a.ldx(Size::H, R3, R10, S6_L4);
+    a.jmp(JEQ, R0, R3, ok);
+
+    // The answer: its pseudo header (from the original destination to its
+    // sender, ICMPv6 of 1240 bytes) and its sum.
+    a.bind(answer);
+    copy8(a, S6_HDR + 24, S6_PSEUDO, 16);
+    copy8(a, S6_HDR + 8, S6_PSEUDO + 16, 16);
+    let message = u16::try_from(ICMP6 + QUOTE)
+        .unwrap_or_default()
+        .to_be_bytes();
+    a.sti(
+        Size::W,
+        R10,
+        S6_PSEUDO + 32,
+        i32::from_ne_bytes([0, 0, message[0], message[1]]),
+    );
+    a.sti(
+        Size::W,
+        R10,
+        S6_PSEUDO + 36,
+        i32::from_ne_bytes([0, 0, 0, 58]),
+    );
+    csum_stack(a, S6_PSEUDO, 40, None);
+    a.mov(R9, R0);
+    // Its headers: IPv6 (hop limit 64), ICMPv6 Packet Too Big with the
+    // limit, Ethernet back to the sender.
+    a.sti(Size::W, R10, S6_HDR, i32::from_ne_bytes([0x60, 0, 0, 0]));
+    a.sti(
+        Size::W,
+        R10,
+        S6_HDR + 4,
+        i32::from_ne_bytes([message[0], message[1], 58, 64]),
+    );
+    copy8(a, S6_PSEUDO, S6_HDR + 8, 32);
+    a.sti(Size::W, R10, S6_ICMP, i32::from_ne_bytes([2, 0, 0, 0]));
+    let mtu = u32::try_from(l).unwrap_or_default().to_be_bytes();
+    a.sti(Size::W, R10, S6_ICMP + 4, i32::from_ne_bytes(mtu));
+    for k in (0..6).step_by(2) {
+        a.ldx(Size::H, R2, R10, S6_ETH_IN + 6 + k);
+        a.stx(Size::H, R10, S6_ETH_OUT + k, R2);
+        a.ldx(Size::H, R2, R10, S6_ETH_IN + k);
+        a.stx(Size::H, R10, S6_ETH_OUT + 6 + k, R2);
+    }
+    a.sti(
+        Size::H,
+        R10,
+        S6_ETH_OUT + 12,
+        i32::from(i16::from_ne_bytes([0x86, 0xdd])),
+    );
+    // The frame: its start quoted, room for the new headers.
+    a.mov(R1, R6);
+    a.movi(R2, ETH + QUOTE);
+    a.movi(R3, 0);
+    a.call(SKB_CHANGE_TAIL);
+    a.jmpi(JNE, R0, 0, drop);
+    a.mov(R1, R6);
+    a.movi(R2, IP6 + ICMP6);
+    a.movi(R3, BPF_ADJ_ROOM_MAC);
+    a.movi(R4, 0);
+    a.call(SKB_ADJUST_ROOM);
+    a.jmpi(JNE, R0, 0, drop);
+    store(a, 0, S6_ETH_OUT, ETH, drop);
+    store(a, ETH, S6_HDR, IP6, drop);
+    store(a, ETH + IP6, S6_ICMP, ICMP6, drop);
+    // The checksum over the message, read from the frame (512 bytes at a
+    // time, what csum_diff takes).
+    let total = ETH + IP6 + ICMP6 + QUOTE;
+    a.mov(R1, R6);
+    a.movi(R2, total);
+    a.call(SKB_PULL_DATA);
+    a.jmpi(JNE, R0, 0, drop);
+    a.ldx(Size::W, R2, R6, SKB_DATA);
+    a.ldx(Size::W, R3, R6, SKB_DATA_END);
+    a.mov(R7, R2);
+    a.mov(R4, R2);
+    a.alui(ADD, R4, total);
+    a.jmp(JGT, R4, R3, drop);
+    let mut at = ETH + IP6;
+    while at < total {
+        let len = (total - at).min(512);
+        a.movi(R1, 0);
+        a.movi(R2, 0);
+        a.mov(R3, R7);
+        a.alui(ADD, R3, at);
+        a.movi(R4, len);
+        a.mov(R5, R9);
+        a.call(CSUM_DIFF);
+        a.mov(R9, R0);
+        at += len;
+    }
+    a.mov(R0, R9);
+    a.zext32(R0);
+    fold16(a, R0, R1);
+    a.alui(XOR, R0, 0xffff);
+    a.stx(Size::H, R10, S6_CSUM, R0);
+    store(a, ETH + IP6 + 2, S6_CSUM, 2, drop);
+    // Back to the sender, as if it came out of the tunnel.
+    a.ldx(Size::W, R1, R6, SKB_IFINDEX);
+    a.movi(R2, BPF_F_INGRESS);
+    a.call(REDIRECT);
+    a.exit();
+}
 
 /// `r` = `r` folded to 16 bits twice (ones' complement), with `tmp`.
 fn fold16(a: &mut Asm, r: u8, tmp: u8) {
@@ -307,18 +549,24 @@ pub fn program(limit: u16) -> Vec<Insn> {
     let mut a = Asm::default();
     let ok = a.label();
     let drop = a.label();
-    let not_head = a.label();
+    let whole = a.label();
+    let trailer = a.label();
     let split = a.label();
-    let rest_failed = a.label();
+    let v6 = a.label();
+    // IPv6 is answered only where the limit is not below its minimum.
+    let with_v6 = l >= IPV6_MIN_MTU;
 
     // r6: the skb. A frame that fits leaves at once.
     a.mov(R6, R1);
     a.ldx(Size::W, R2, R6, SKB_LEN);
     a.jmpi(JLE, R2, ETH + l, ok);
-    a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
-    a.jmpi(JNE, R2, i32::from(0x0800u16.to_be()), ok);
     a.ldx(Size::W, R2, R6, SKB_GSO_SEGS);
     a.jmpi(JGT, R2, 1, ok);
+    a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
+    if with_v6 {
+        a.jmpi(JEQ, R2, i32::from(0x86ddu16.to_be()), v6);
+    }
+    a.jmpi(JNE, R2, i32::from(0x0800u16.to_be()), ok);
     // The IP header onto the stack.
     a.mov(R1, R6);
     a.movi(R2, ETH);
@@ -329,23 +577,35 @@ pub fn program(limit: u16) -> Vec<Insn> {
     a.jmpi(JNE, R0, 0, ok);
     a.ldx(Size::B, R2, R10, HDR);
     a.jmpi(JNE, R2, 0x45, ok);
-    // r7: the length of the packet.
+    // r7: the length of the packet; r8: flags and fragment offset.
     a.ldx(Size::H, R7, R10, HDR + 2);
     a.swap16(R7);
-    // The copy of a split frame (its header says the first part): cut.
+    a.ldx(Size::H, R8, R10, HDR + 6);
+    a.swap16(R8);
+    // A frame longer than its packet: a copy made below (its header says
+    // the part, a fragment, whose payload is the end of the frame: the
+    // payload before it goes), or a trailer (cut).
     a.mov(R2, R7);
     a.alui(ADD, R2, ETH);
     a.ldx(Size::W, R3, R6, SKB_LEN);
-    a.jmp(JGE, R2, R3, not_head);
+    a.jmp(JGE, R2, R3, whole);
+    a.mov(R4, R8);
+    a.alui(AND, R4, 0x3fff);
+    a.jmpi(JEQ, R4, 0, trailer);
+    a.alu(SUB, R2, R3);
+    a.mov(R1, R6);
+    a.movi(R3, 0);
+    a.movi(R4, 0);
+    a.call(SKB_ADJUST_ROOM);
+    a.jmpi(JNE, R0, 0, drop);
+    a.ja(ok);
+    a.bind(trailer);
     a.mov(R1, R6);
     a.movi(R3, 0);
     a.call(SKB_CHANGE_TAIL);
     a.ja(ok);
-    a.bind(not_head);
+    a.bind(whole);
     a.jmpi(JLE, R7, l, ok);
-    // r8: flags and fragment offset.
-    a.ldx(Size::H, R8, R10, HDR + 6);
-    a.swap16(R8);
     a.mov(R2, R8);
     a.alui(AND, R2, 0x1fff);
     a.jmpi(JNE, R2, 0, split);
@@ -381,8 +641,60 @@ pub fn program(limit: u16) -> Vec<Insn> {
     a.ldx(Size::H, R3, R10, UDP_CHECK);
     a.jmp(JEQ, R2, R3, ok);
 
-    // The first part: its length, MF, no DF.
+    // The parts from the last to the first: each a copy that leaves at
+    // once (it loses the payload before its part, see above), then the
+    // frame loses that part at its end. The frame itself is only ever cut
+    // at its end, a copy only before its part: kernels before 6.6 cannot
+    // cut the end of a frame that lost bytes before (its transport header
+    // stays behind).
     a.bind(split);
+    // At most what fits the tunnel interface (1500 bytes).
+    let parts = (1500 - IP + chunk - 1) / chunk;
+    a.mov(R2, R7);
+    a.alui(ADD, R2, -IP);
+    a.jmpi(JGT, R2, parts * chunk, ok);
+    for k in (1..parts).rev() {
+        let skip = a.label();
+        let size = a.label();
+        let more = a.label();
+        // r3: the payload from this part on.
+        a.mov(R3, R7);
+        a.alui(ADD, R3, -IP);
+        a.jmpi(JLE, R3, k * chunk, skip);
+        a.alui(ADD, R3, -(k * chunk));
+        a.mov(R2, R3);
+        a.jmpi(JLE, R2, chunk, size);
+        a.movi(R2, chunk);
+        a.bind(size);
+        a.alui(ADD, R2, IP);
+        a.swap16(R2);
+        a.stx(Size::H, R10, HDR + 2, R2);
+        // MF but on the last part, which keeps the packet's own.
+        a.movi(R4, 0x2000);
+        a.jmpi(JGT, R3, chunk, more);
+        a.mov(R4, R8);
+        a.alui(AND, R4, 0x2000);
+        a.bind(more);
+        a.mov(R2, R8);
+        a.alui(AND, R2, 0x1fff);
+        a.alui(ADD, R2, k * chunk / 8);
+        a.alu(OR, R2, R4);
+        a.swap16(R2);
+        a.stx(Size::H, R10, HDR + 6, R2);
+        store_header(&mut a, drop);
+        a.mov(R1, R6);
+        a.ldx(Size::W, R2, R6, SKB_IFINDEX);
+        a.movi(R3, 0);
+        a.call(CLONE_REDIRECT);
+        a.jmpi(JNE, R0, 0, drop);
+        a.mov(R1, R6);
+        a.movi(R2, ETH + IP + k * chunk);
+        a.movi(R3, 0);
+        a.call(SKB_CHANGE_TAIL);
+        a.jmpi(JNE, R0, 0, drop);
+        a.bind(skip);
+    }
+    // The first part is what is left of the frame.
     a.movi(R2, IP + chunk);
     a.swap16(R2);
     a.stx(Size::H, R10, HDR + 2, R2);
@@ -391,44 +703,15 @@ pub fn program(limit: u16) -> Vec<Insn> {
     a.alui(OR, R2, 0x2000);
     a.swap16(R2);
     a.stx(Size::H, R10, HDR + 6, R2);
-    store_header(&mut a, ok);
-    // A copy leaves first, cut to the first part.
-    a.mov(R1, R6);
-    a.ldx(Size::W, R2, R6, SKB_IFINDEX);
-    a.movi(R3, 0);
-    a.call(CLONE_REDIRECT);
-    a.jmpi(JNE, R0, 0, drop);
-    // The rest: without the first part's payload, its own header.
-    a.mov(R1, R6);
-    a.movi(R2, -chunk);
-    a.movi(R3, 0);
-    a.movi(R4, 0);
-    a.call(SKB_ADJUST_ROOM);
-    a.jmpi(JNE, R0, 0, drop);
-    a.mov(R2, R7);
-    a.alui(ADD, R2, -chunk);
-    a.swap16(R2);
-    a.stx(Size::H, R10, HDR + 2, R2);
-    a.mov(R2, R8);
-    a.alui(AND, R2, 0x1fff);
-    a.alui(ADD, R2, chunk / 8);
-    a.mov(R3, R8);
-    a.alui(AND, R3, 0x2000);
-    a.alu(OR, R2, R3);
-    a.swap16(R2);
-    a.stx(Size::H, R10, HDR + 6, R2);
-    store_header(&mut a, rest_failed);
-    // Still too large (a small path): once more.
-    a.mov(R2, R7);
-    a.alui(ADD, R2, -chunk);
-    a.jmpi(JLE, R2, l, ok);
-    a.ldx(Size::W, R1, R6, SKB_IFINDEX);
-    a.movi(R2, 0);
-    a.call(REDIRECT);
-    a.exit();
+    store_header(&mut a, drop);
+    a.ja(ok);
 
-    // The first part left: a rest with the wrong header is worth nothing.
-    a.bind(rest_failed);
+    if with_v6 {
+        a.bind(v6);
+        ipv6(&mut a, l, ok, drop);
+    }
+
+    // Parts left already: the rest with the wrong header is worth nothing.
     a.bind(drop);
     a.movi(R0, TC_ACT_SHOT);
     a.exit();
@@ -550,7 +833,12 @@ mod tests {
     fn the_program_is_whole() {
         for limit in [MIN_LIMIT, 1346, 1446] {
             let insns = program(limit);
-            assert!(insns.len() < 200, "{} instructions", insns.len());
+            assert!(insns.len() < 400, "{} instructions", insns.len());
+            // IPv6 is answered only where the limit is not below its minimum.
+            let v6 = insns
+                .iter()
+                .any(|i| i.code == JMP | JEQ | K && i.imm == i32::from(0x86ddu16.to_be()));
+            assert_eq!(v6, limit >= 1280, "IPv6 branch at limit {limit}");
             assert_eq!(insns.last().map(|i| i.code), Some(JMP | EXIT));
             for (at, insn) in insns.iter().enumerate() {
                 let class = insn.code & 0x07;
@@ -598,6 +886,8 @@ mod tests {
 
         const SRC: [u8; 4] = [10, 99, 0, 1];
         const DST: [u8; 4] = [10, 99, 0, 2];
+        const SRC6: [u8; 16] = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        const DST6: [u8; 16] = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
 
         fn socket(index: u32) -> OwnedFd {
             // SAFETY: plain socket calls; results checked.
@@ -652,6 +942,65 @@ mod tests {
             out
         }
 
+        /// The IPv6 frames that arrive within the timeout: from SRC6, or
+        /// (`answers`) Packet Too Big to it.
+        fn receive6(fd: &OwnedFd, answers: bool) -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            loop {
+                let mut buf = vec![0u8; 4096];
+                // SAFETY: `buf` lives for the call, with its length.
+                let n =
+                    unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+                let Ok(n) = usize::try_from(n) else { break };
+                buf.truncate(n);
+                if buf.len() <= 62 || buf[12..14] != [0x86, 0xdd] {
+                    continue;
+                }
+                let wanted = if answers {
+                    buf[20] == 58 && buf[54] == 2 && buf[38..54] == SRC6
+                } else {
+                    buf[22..38] == SRC6
+                };
+                if wanted {
+                    out.push(buf);
+                }
+            }
+            out
+        }
+
+        /// An Ethernet frame with an IPv6 packet of `len` bytes.
+        fn frame6(len: usize, next: u8, l4_check: Option<[u8; 2]>) -> Vec<u8> {
+            let mut f = vec![0; 14 + len];
+            f[0..6].copy_from_slice(&[2, 0, 0, 0, 0, 2]);
+            f[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+            f[12..14].copy_from_slice(&[0x86, 0xdd]);
+            f[14] = 0x60;
+            f[18..20].copy_from_slice(&u16::try_from(len - 40).unwrap().to_be_bytes());
+            f[20] = next;
+            f[21] = 64;
+            f[22..38].copy_from_slice(&SRC6);
+            f[38..54].copy_from_slice(&DST6);
+            for (i, b) in f[54..].iter_mut().enumerate() {
+                *b = (i % 249) as u8;
+            }
+            if next == 17 {
+                f[54..56].copy_from_slice(&[0x30, 0x39]);
+                f[56..58].copy_from_slice(&[0x11, 0x95]);
+                f[58..60].copy_from_slice(&u16::try_from(len - 40).unwrap().to_be_bytes());
+                f[60..62].copy_from_slice(&l4_check.unwrap_or([0, 0]));
+            }
+            f
+        }
+
+        /// The IPv6 pseudo header.
+        fn pseudo6(src: &[u8], dst: &[u8], len: u32, next: u8) -> Vec<u8> {
+            let mut p = src.to_vec();
+            p.extend_from_slice(dst);
+            p.extend_from_slice(&len.to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0, next]);
+            p
+        }
+
         fn checksum(data: &[u8]) -> u16 {
             let mut sum: u32 = data
                 .chunks(2)
@@ -695,6 +1044,13 @@ mod tests {
         }
 
         /// The packet put together from its fragments (payload by offset).
+        /// The fragment offset of a part (bytes).
+        fn offset(p: &[u8]) -> usize {
+            usize::from(u16::from_be_bytes([p[20], p[21]]) & 0x1fff) * 8
+        }
+
+        /// The packet put together from its parts, in any order: every part
+        /// but the last with MF.
         fn reassemble(parts: &[Vec<u8>]) -> Vec<u8> {
             let mut payload = Vec::new();
             for p in parts {
@@ -709,8 +1065,14 @@ mod tests {
                 }
                 payload[off..off + tot - 20].copy_from_slice(&p[34..]);
             }
-            let last = parts.last().unwrap();
-            assert_eq!(last[20] & 0x20, 0, "the last part without MF");
+            let end = parts.iter().map(|p| offset(p)).max().unwrap();
+            for p in parts {
+                assert_eq!(
+                    p[20] & 0x20 == 0,
+                    offset(p) == end,
+                    "MF but on the last part"
+                );
+            }
             payload
         }
 
@@ -750,8 +1112,8 @@ mod tests {
                 "{:?}",
                 parts.iter().map(Vec::len).collect::<Vec<_>>()
             );
-            assert_eq!(parts[0].len(), 14 + 20 + 976);
-            assert_ne!(parts[0][20] & 0x20, 0, "the first part has MF");
+            let first = parts.iter().find(|p| offset(p) == 0).unwrap();
+            assert_eq!(first.len(), 14 + 20 + 976, "the first part fills the limit");
             assert_eq!(reassemble(&parts), sent[34..]);
 
             // A frame that fits passes as it is.
@@ -772,13 +1134,68 @@ mod tests {
             send(&tx, &partial);
             assert_eq!(receive(&rx), vec![partial]);
 
+            // IPv6 too large: a Packet Too Big back to the sender, the
+            // packet goes no further.
+            net.set_frag(a, 1446).await.unwrap();
+            let big = frame6(1500, 17, None);
+            send(&tx, &big);
+            assert!(receive6(&rx, false).is_empty(), "the packet is not sent on");
+            let back = receive6(&tx, true);
+            assert_eq!(back.len(), 1, "one Packet Too Big");
+            let p = &back[0];
+            assert_eq!(p.len(), 14 + 1280, "the answer fills the IPv6 minimum");
+            assert_eq!((&p[0..6], &p[6..12]), (&big[6..12], &big[0..6]), "MACs");
+            assert_eq!(p[14] >> 4, 6);
+            assert_eq!(
+                p[18..22],
+                [0x04, 0xd8, 58, 64],
+                "1240 bytes ICMPv6, hop limit 64"
+            );
+            assert_eq!(
+                (&p[22..38], &p[38..54]),
+                (&DST6[..], &SRC6[..]),
+                "addresses"
+            );
+            assert_eq!(p[54..56], [2, 0], "Packet Too Big");
+            assert_eq!(p[58..62], 1446u32.to_be_bytes(), "the MTU");
+            assert_eq!(
+                p[62..],
+                big[14..14 + 1232],
+                "the start of the packet quoted"
+            );
+            let mut sum = pseudo6(&p[22..38], &p[38..54], 1240, 58);
+            sum.extend_from_slice(&p[54..]);
+            assert_eq!(checksum(&sum), 0, "ICMPv6 checksum");
+            // IPv6 that fits, and UDP whose checksum the card computes: on.
+            let small = frame6(1400, 17, None);
+            send(&tx, &small);
+            assert_eq!(receive6(&rx, false), vec![small]);
+            let partial = !checksum(&pseudo6(&SRC6, &DST6, 1460, 17));
+            let partial = frame6(1500, 17, Some(partial.to_be_bytes()));
+            send(&tx, &partial);
+            assert_eq!(receive6(&rx, false), vec![partial]);
+            assert!(receive6(&tx, true).is_empty());
+
             // A small limit: three parts, a fragment split again.
             net.set_frag(a, 600).await.unwrap();
             let sent = frame(1500, 1, false, None);
             send(&tx, &sent);
             let parts = receive(&rx);
-            assert_eq!(parts.len(), 3);
-            assert!(parts.iter().all(|p| p.len() <= 14 + 600));
+            // Length of the frame, and of its packet, offset and MF.
+            let shape: Vec<(usize, u16, u16, bool)> = parts
+                .iter()
+                .map(|p| {
+                    let flags = u16::from_be_bytes([p[20], p[21]]);
+                    (
+                        p.len(),
+                        u16::from_be_bytes([p[16], p[17]]),
+                        (flags & 0x1fff) * 8,
+                        flags & 0x2000 != 0,
+                    )
+                })
+                .collect();
+            assert_eq!(parts.len(), 3, "{shape:?}");
+            assert!(parts.iter().all(|p| p.len() <= 14 + 600), "{shape:?}");
             assert_eq!(reassemble(&parts), sent[34..]);
 
             net.del_frag(a).await.unwrap();

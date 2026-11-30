@@ -86,6 +86,16 @@ reasm_host_after=$(x c-site2 "nstat -az IpReasmOKs | awk '/IpReasmOKs/ {print \$
 check "the destination put the parts together ($reasm_host -> $reasm_host_after)" \
   test "${reasm_host_after:-0}" -gt "${reasm_host:-0}"
 
+# IPv6 may only be split by its sender: site1 tells it the size (ICMPv6
+# Packet Too Big), the sender sends smaller.
+x c-site1 "ip -6 addr add fd20::1/64 dev trunk0.20 nodad 2>/dev/null || true"
+x c-site2 "ip -6 addr add fd20::2/64 dev trunk0.20 nodad 2>/dev/null || true"
+expect_ping c-site1 "-6 -s 1452 fd20::2" "a 1500-byte IPv6 packet arrives after a Packet Too Big"
+check "c-site1 learned the size from site1 (path MTU 1446 to fd20::2)" \
+  x c-site1 "ip -6 route get fd20::2 | grep -q 'mtu 1446'"
+x c-site1 "ip -6 addr del fd20::1/64 dev trunk0.20 2>/dev/null || true"
+x c-site2 "ip -6 addr del fd20::2/64 dev trunk0.20 2>/dev/null || true"
+
 # The path heals: the probes find it, the tunnel packets are fragmented
 # outside again.
 x router "nft delete table ip wlfrag"
