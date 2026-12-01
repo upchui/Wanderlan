@@ -6,7 +6,8 @@
 //!
 //! Nothing stays open that no device wants any more:
 //! * a device that does not answer ARP for [`GONE_AFTER`] seconds, or whose
-//!   address another device has now, loses its ports;
+//!   address another device has now, loses its ports (the kernel asks, see
+//!   [`arp_check`]);
 //! * every lease ends (UPnP at most 7 days, also one asked for without end);
 //! * ports are closed by hand ([`Close`]), and all of them go with the
 //!   breakout, with UPnP, and when the daemon stops ([`stop_all`]: at the
@@ -28,10 +29,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use wanderlan_core::api::{UpnpDevice, UpnpStatus};
 use wanderlan_core::breakout::mac_text;
+use wanderlan_core::sys::{SysError, SysResult, netlink::Netlink};
 use wanderlan_core::upnp::{self, Context, PortMapping, Proto, Table, Via};
 
 use crate::daemon::Input;
-use crate::{rawframe, sockopt};
+use crate::sockopt;
 
 /// HTTP connections of one gateway at once (more are closed).
 const HTTP_CONNECTIONS: usize = 16;
@@ -41,7 +43,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const GONE_AFTER: u64 = 600;
 /// Set (seconds): a shorter [`GONE_AFTER`] (the integration tests).
 pub const GONE_ENV: &str = "WANDERLAND_UPNP_GONE_SECS";
-/// How long the replies of an ARP check are waited for.
+/// How long the answers of an ARP check are waited for.
 const ARP_WAIT: Duration = Duration::from_secs(2);
 
 fn gone_after() -> u64 {
@@ -61,8 +63,6 @@ pub struct Target {
     pub vid: u16,
     /// Its router end.
     pub router: String,
-    /// The MAC address of the router end (the sender of its ARP requests).
-    pub mac: [u8; 6],
     /// The mark of its way back (the answers of the gateway take it).
     pub mark: u32,
     /// The interface IPv4 leaves by.
@@ -187,6 +187,10 @@ async fn run(
     mut closes: mpsc::Receiver<Close>,
 ) {
     let claims: Claims = Arc::default();
+    // The neighbour tables of the router ends (the device check).
+    let net = Netlink::connect()
+        .inspect_err(|e| debug!("UPnP: the devices are not asked: {e}"))
+        .ok();
     let mut running: BTreeMap<String, Running> = BTreeMap::new();
     loop {
         let list = targets.borrow_and_update().list.clone();
@@ -231,6 +235,7 @@ async fn run(
                     closes_rx,
                     inputs.clone(),
                     claims.clone(),
+                    net.clone(),
                 ));
                 running.insert(
                     target.router.clone(),
@@ -411,24 +416,24 @@ fn span_text(secs: u64) -> String {
     }
 }
 
-/// What the answers of an ARP check say of `device` (`answers`: the MAC
-/// addresses that answered for its address): `Some(why)` where its ports
-/// go, because it is gone for `gone_after` seconds, or another device has
-/// its address now.
+/// What the answer of an ARP check says of `device` (`answer`: the MAC
+/// address that answered for its address): `Some(why)` where its ports go,
+/// because it is gone for `gone_after` seconds, or another device has its
+/// address now.
 fn judge(
     device: &mut Device,
-    answers: Option<&BTreeSet<[u8; 6]>>,
+    answer: Option<[u8; 6]>,
     now: u64,
     gone_after: u64,
 ) -> Option<String> {
-    match answers.and_then(|a| a.first().map(|first| (a, *first))) {
-        Some((macs, first)) => match device.mac {
-            Some(mac) if !macs.contains(&mac) => Some(format!(
+    match answer {
+        Some(answer) => match device.mac {
+            Some(mac) if mac != answer => Some(format!(
                 "another device ({}) has its address now",
-                mac_text(&first)
+                mac_text(&answer)
             )),
             _ => {
-                device.mac.get_or_insert(first);
+                device.mac.get_or_insert(answer);
                 device.missing_since = None;
                 device.seen = now;
                 None
@@ -442,29 +447,31 @@ fn judge(
     }
 }
 
-/// Asks `addresses` by ARP out of `router` (from `mac`, the address of
-/// every router end): the MAC addresses that answered, by address.
-fn arp_check(
+/// Asks `addresses` by ARP out of `router`: the kernel asks, in its
+/// neighbour table of the router end (from the address of every router
+/// end, as for their traffic), and the entries tell [`ARP_WAIT`] later who
+/// answered. The MAC addresses that answered, by address.
+async fn arp_check(
+    net: &Netlink,
     router: &str,
-    mac: [u8; 6],
     addresses: &[Ipv4Addr],
-) -> std::io::Result<BTreeMap<Ipv4Addr, BTreeSet<[u8; 6]>>> {
-    let tap = rawframe::Tap::open_arp(router)?;
-    for address in addresses {
-        rawframe::send(
-            router,
-            &rawframe::arp_request(mac, wanderlan_core::breakout::ROUTER_ADDRESS, *address),
-        )?;
+) -> SysResult<BTreeMap<Ipv4Addr, [u8; 6]>> {
+    let index = sockopt::ifindex(router);
+    if index == 0 {
+        return Err(SysError::new(format!("interface {router}"), "not found"));
     }
-    let mut out: BTreeMap<Ipv4Addr, BTreeSet<[u8; 6]>> = BTreeMap::new();
-    tap.wait(ARP_WAIT, |frame| {
-        if let Some((address, mac)) = rawframe::arp_reply(frame)
-            && addresses.contains(&address)
-        {
-            out.entry(address).or_default().insert(mac);
+    let asked = Instant::now();
+    for address in addresses {
+        net.probe_neigh(index, *address).await?;
+    }
+    tokio::time::sleep(ARP_WAIT).await;
+    let mut out = BTreeMap::new();
+    for address in addresses {
+        let entry = net.get_neigh(index, *address).await?;
+        if let Some(mac) = entry.and_then(|e| e.answer(asked.elapsed())) {
+            out.insert(*address, mac);
         }
-        false
-    });
+    }
     Ok(out)
 }
 
@@ -671,6 +678,7 @@ fn take_up(target: &Target, state: &Mutex<State>, claims: &Claims) {
 /// ask for anything for a while, and those not known yet); the ports of
 /// one that is gone go. `None`: nobody asked; else whether any went.
 async fn check_devices(
+    net: Option<&Netlink>,
     target: &Target,
     state: &Mutex<State>,
     claims: &Claims,
@@ -688,15 +696,13 @@ async fn check_devices(
     if ask.is_empty() {
         return None;
     }
-    let (router, mac, asked) = (target.router.clone(), target.mac, ask.clone());
-    let answers = match tokio::task::spawn_blocking(move || arp_check(&router, mac, &asked)).await {
-        Ok(Ok(answers)) => answers,
-        // Not asked (no raw socket): nobody counts as gone.
-        Ok(Err(e)) => {
+    let answers = match arp_check(net?, &target.router, &ask).await {
+        Ok(answers) => answers,
+        // Not asked (no netlink, no router end): nobody counts as gone.
+        Err(e) => {
             debug!("UPnP: cannot ask the devices at {}: {e}", target.router);
             return None;
         }
-        Err(_) => return None,
     };
     let now = now();
     let gone_after = gone_after();
@@ -707,7 +713,7 @@ async fn check_devices(
         let why = s
             .devices
             .get_mut(&address)
-            .and_then(|d| judge(d, answers.get(&address), now, gone_after));
+            .and_then(|d| judge(d, answers.get(&address).copied(), now, gone_after));
         if let Some(why) = why {
             let gone = s.drop_device(address);
             if !gone.is_empty() {
@@ -728,6 +734,7 @@ async fn gateway(
     mut closes: mpsc::Receiver<Close>,
     inputs: mpsc::Sender<Input>,
     claims: Claims,
+    net: Option<Netlink>,
 ) {
     let _live = Live::new();
     let mut down = shutdown().subscribe();
@@ -866,7 +873,7 @@ async fn gateway(
                     report(&inputs, &target, &state).await;
                 }
                 _ = check.tick() => {
-                    let went = check_devices(&target, &state, &claims, every).await;
+                    let went = check_devices(net.as_ref(), &target, &state, &claims, every).await;
                     if went == Some(true) {
                         report(&inputs, &target, &state).await;
                         outward(&target, &state).await;
@@ -1459,14 +1466,13 @@ mod tests {
     #[test]
     fn a_device_that_is_gone_or_replaced_loses_its_ports() {
         let (mine, other) = ([0xaa; 6], [0xbb; 6]);
-        let answered = |macs: &[[u8; 6]]| macs.iter().copied().collect::<BTreeSet<_>>();
         let mut d = Device::default();
         // Its first answer names it.
-        assert_eq!(judge(&mut d, Some(&answered(&[mine])), 100, 600), None);
+        assert_eq!(judge(&mut d, Some(mine), 100, 600), None);
         assert_eq!((d.mac, d.seen), (Some(mine), 100));
         // Silent: kept until the time is up, then gone.
         assert_eq!(judge(&mut d, None, 200, 600), None);
-        assert_eq!(judge(&mut d, Some(&BTreeSet::new()), 700, 600), None);
+        assert_eq!(judge(&mut d, None, 700, 600), None);
         assert_eq!(
             judge(&mut d, None, 800, 600).as_deref(),
             Some("not seen for 10 minutes")
@@ -1477,14 +1483,11 @@ mod tests {
             missing_since: Some(100),
             ..Device::default()
         };
-        assert_eq!(
-            judge(&mut d, Some(&answered(&[mine, other])), 900, 600),
-            None
-        );
+        assert_eq!(judge(&mut d, Some(mine), 900, 600), None);
         assert_eq!(d.missing_since, None);
         // Another device with its address: at once.
         assert!(
-            judge(&mut d, Some(&answered(&[other])), 901, 600)
+            judge(&mut d, Some(other), 901, 600)
                 .is_some_and(|why| why.starts_with("another device (bb:bb:bb:bb:bb:bb)"))
         );
     }
@@ -1505,7 +1508,6 @@ mod tests {
             id: 44,
             vid: 44,
             router: "wlbo44".into(),
-            mac: [2, 0x77, 0x6c, 0, 0, 44],
             mark: 0,
             uplink: "eth0".into(),
             address: None,

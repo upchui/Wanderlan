@@ -10,6 +10,19 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### UPnP asks the neighbour table whether a device is still there
+
+- Whether a device with UPnP or NAT-PMP ports is still there, the kernel
+  asks now, in the neighbour table of the router end of the breakout
+  (`ip neigh show dev wlbo44`): an entry with a MAC address is probed at
+  that address (`NUD_PROBE`, unicast, as the kernel does itself before it
+  gives up an entry), any other is resolved anew by broadcast (`NTF_USE`).
+  Two seconds later the entry tells who answered: one confirmed since then
+  names the MAC address (shown by `wanderlan upnp`), an incomplete or
+  failed one is no answer. The same on every kernel from 5.15. What goes
+  and when stays as it was; the packet socket that sent the ARP requests and
+  read the replies is gone.
+
 ### The speed test counts in BPF
 
 - The receiver of the frames of `wanderlan speedtest` (and of the

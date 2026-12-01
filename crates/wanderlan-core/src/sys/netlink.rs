@@ -1,8 +1,10 @@
-//! [`NetOps`] implemented with rtnetlink.
+//! [`NetOps`] implemented with rtnetlink, and the ARP entries of an
+//! interface ([`Netlink::get_neigh`], [`Netlink::probe_neigh`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::time::Duration;
 
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use rtnetlink::packet_core::{
@@ -130,7 +132,8 @@ impl Netlink {
         &self.handle
     }
 
-    /// Sends a neighbour (FDB) change and waits for the kernel's answer.
+    /// Sends a neighbour (FDB or ARP) change and waits for the kernel's
+    /// answer.
     async fn neighbour(
         &self,
         msg: RouteNetlinkMessage,
@@ -149,6 +152,173 @@ impl Netlink {
         }
         Ok(())
     }
+
+    /// The ARP entry of `address` on interface `index`, `None` without one.
+    pub async fn get_neigh(&self, index: u32, address: Ipv4Addr) -> SysResult<Option<Neighbour>> {
+        let mut req = NetlinkMessage::from(RouteNetlinkMessage::GetNeighbour(arp_message(
+            index, address,
+        )));
+        req.header.flags = NLM_F_REQUEST;
+        let fail = |e| {
+            SysError::new(
+                format!("read the ARP entry of {address} on interface #{index}"),
+                e,
+            )
+        };
+        let mut handle = self.handle.clone();
+        let mut responses = handle.request(req).map_err(fail)?;
+        let mut found = None;
+        while let Some(resp) = responses.next().await {
+            match resp.payload {
+                NetlinkPayload::Error(err) if err.code.is_some_and(|c| c.get() == -ENOENT) => {
+                    return Ok(None);
+                }
+                NetlinkPayload::Error(err) if err.code.is_some() => {
+                    return Err(fail(rtnetlink::Error::NetlinkError(err)));
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(m)) => {
+                    found = Some(parse_neigh(&m));
+                }
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// Has the kernel ask `address` by ARP out of interface `index` (from
+    /// the address of the interface), as it does for traffic; what came of
+    /// it: [`Self::get_neigh`] a moment later. The same on every kernel
+    /// from 5.15 (`neigh_add`):
+    /// * an entry with a MAC address (REACHABLE, STALE, DELAY, PROBE)
+    ///   becomes PROBE: the kernel asks that address at once, unicast, as it
+    ///   does itself before it gives up an entry, and keeps sending to it
+    ///   meanwhile; an answer makes it REACHABLE, none FAILED (after
+    ///   `ucast_solicit` tries, a second apart);
+    /// * any other (none, INCOMPLETE, FAILED) is used (`NTF_USE`, as if a
+    ///   packet waited for it): INCOMPLETE, and the kernel asks by broadcast
+    ///   at once, so that whichever device has the address now answers.
+    ///   Setting PROBE needs a MAC address, and a used STALE entry would
+    ///   wait 5 s (DELAY) before it asks.
+    ///
+    /// An entry set by hand stays as it is. Needs `CAP_NET_ADMIN`.
+    pub async fn probe_neigh(&self, index: u32, address: Ipv4Addr) -> SysResult<()> {
+        let now = self.get_neigh(index, address).await?;
+        let Some(msg) = probe_message(index, address, now.as_ref()) else {
+            return Ok(());
+        };
+        self.neighbour(RouteNetlinkMessage::NewNeighbour(msg), NLM_F_CREATE)
+            .await
+            .map_err(|e| SysError::new(format!("ask {address} by ARP on interface #{index}"), e))
+    }
+}
+
+/// The unit of the times of a neighbour entry (`clock_t`, `USER_HZ`: 100
+/// on Linux).
+const USER_HZ: u64 = 100;
+
+/// One entry of the ARP table (IPv4 neighbours) of an interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Neighbour {
+    /// Its state (`NUD_…`).
+    pub state: NeighbourState,
+    /// Its MAC address: only while the state is valid.
+    pub lladdr: Option<[u8; 6]>,
+    /// How long ago an answer (or a TCP connection of the box) confirmed
+    /// it.
+    pub confirmed: Duration,
+    /// How long ago its state or MAC address changed.
+    pub updated: Duration,
+}
+
+impl Neighbour {
+    /// Set by hand (or without ARP): the kernel never asks for it.
+    pub fn fixed(&self) -> bool {
+        matches!(
+            self.state,
+            NeighbourState::Permanent | NeighbourState::Noarp
+        )
+    }
+
+    /// The MAC address that answered within `since` (the time since it was
+    /// asked, measured after the entry was read): a valid entry confirmed
+    /// since then, or one set by hand. `None` while it is still asked
+    /// (INCOMPLETE, PROBE without an answer), once it FAILED, and where it
+    /// was only confirmed before.
+    pub fn answer(&self, since: Duration) -> Option<[u8; 6]> {
+        // The kernel counts the time in ticks.
+        let tick = Duration::from_millis(1000 / USER_HZ);
+        match self.state {
+            NeighbourState::Reachable
+            | NeighbourState::Stale
+            | NeighbourState::Delay
+            | NeighbourState::Probe
+                if self.confirmed <= since.saturating_add(tick) =>
+            {
+                self.lladdr
+            }
+            _ if self.fixed() => self.lladdr,
+            _ => None,
+        }
+    }
+}
+
+/// An ARP message for `address` on interface `index` (as a get: nothing
+/// else in it).
+fn arp_message(index: u32, address: Ipv4Addr) -> NeighbourMessage {
+    let mut msg = NeighbourMessage::default();
+    msg.header.family = AddressFamily::Inet;
+    msg.header.ifindex = index;
+    msg.attributes
+        .push(NeighbourAttribute::Destination(NeighbourAddress::Inet(
+            address,
+        )));
+    msg
+}
+
+/// The change of [`Netlink::probe_neigh`] for `address` on interface
+/// `index`, given its entry `now`; `None` for one set by hand.
+fn probe_message(
+    index: u32,
+    address: Ipv4Addr,
+    now: Option<&Neighbour>,
+) -> Option<NeighbourMessage> {
+    let mut msg = arp_message(index, address);
+    match now {
+        Some(n) if n.fixed() => return None,
+        Some(Neighbour {
+            lladdr: Some(mac), ..
+        }) => {
+            msg.header.state = NeighbourState::Probe;
+            msg.attributes
+                .push(NeighbourAttribute::LinkLayerAddress(mac.to_vec()));
+        }
+        _ => msg.header.flags = NeighbourFlags::Use,
+    }
+    Some(msg)
+}
+
+/// An ARP entry from the kernel's message.
+fn parse_neigh(msg: &NeighbourMessage) -> Neighbour {
+    let ticks = |t: u32| Duration::from_millis(u64::from(t) * 1000 / USER_HZ);
+    let mut out = Neighbour {
+        state: msg.header.state,
+        lladdr: None,
+        confirmed: Duration::MAX,
+        updated: Duration::MAX,
+    };
+    for attr in &msg.attributes {
+        match attr {
+            NeighbourAttribute::LinkLayerAddress(mac) => {
+                out.lladdr = <[u8; 6]>::try_from(mac.as_slice()).ok();
+            }
+            NeighbourAttribute::CacheInfo(info) => {
+                out.confirmed = ticks(info.confirmed);
+                out.updated = ticks(info.updated);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn parse_link(msg: &LinkMessage) -> LinkState {
@@ -735,11 +905,17 @@ mod tests {
 
     use rtnetlink::packet_route::AddressFamily;
     use rtnetlink::packet_route::link::{InfoBridge, InfoKind, InfoVxlan};
+    use std::time::Duration;
+
     use rtnetlink::packet_route::neighbour::{
-        NeighbourAddress, NeighbourAttribute, NeighbourMessage,
+        NeighbourAddress, NeighbourAttribute, NeighbourCacheInfo, NeighbourFlags, NeighbourMessage,
+        NeighbourState,
     };
 
-    use super::{BridgeOptions, VxlanParams, bridge_info, parse_bridge, parse_remote, parse_vxlan};
+    use super::{
+        BridgeOptions, Neighbour, VxlanParams, bridge_info, parse_bridge, parse_neigh,
+        parse_remote, parse_vxlan, probe_message,
+    };
     use crate::desired::BRIDGE_OPTIONS;
 
     #[test]
@@ -792,6 +968,114 @@ mod tests {
         let mut learned = own.clone();
         learned.attributes = vec![NeighbourAttribute::LinkLayerAddress(vec![2, 0, 0, 0, 0, 1])];
         assert_eq!(parse_remote(&learned), None);
+    }
+
+    #[test]
+    fn an_arp_entry_answered_if_confirmed_since_it_was_asked() {
+        let mac = [2, 0, 0, 0, 0, 0x21];
+        // As the kernel sends it: confirmed 0.5 s, updated 1.5 s ago (in
+        // ticks of 10 ms).
+        let mut msg = NeighbourMessage::default();
+        msg.header.family = AddressFamily::Inet;
+        msg.header.state = NeighbourState::Reachable;
+        let info: Vec<u8> = [50u32, 0, 150, 1]
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
+        msg.attributes = vec![
+            NeighbourAttribute::Destination(NeighbourAddress::Inet(Ipv4Addr::new(10, 44, 0, 3))),
+            NeighbourAttribute::LinkLayerAddress(mac.to_vec()),
+            NeighbourAttribute::CacheInfo(NeighbourCacheInfo::parse(&info).unwrap()),
+        ];
+        let entry = parse_neigh(&msg);
+        assert_eq!(
+            (entry.lladdr, entry.confirmed, entry.updated),
+            (
+                Some(mac),
+                Duration::from_millis(500),
+                Duration::from_millis(1500)
+            )
+        );
+        let asked = Duration::from_secs(2);
+        assert_eq!(entry.answer(asked), Some(mac));
+        // Confirmed before it was asked: no answer, in any valid state.
+        for state in [
+            NeighbourState::Reachable,
+            NeighbourState::Stale,
+            NeighbourState::Delay,
+            NeighbourState::Probe,
+        ] {
+            let old = Neighbour {
+                state,
+                confirmed: Duration::from_secs(30),
+                ..entry
+            };
+            assert_eq!(old.answer(asked), None, "{state}");
+        }
+        // Still asked by broadcast, or given up: no MAC address, no answer.
+        for state in [NeighbourState::Incomplete, NeighbourState::Failed] {
+            let none = Neighbour {
+                state,
+                lladdr: None,
+                ..entry
+            };
+            assert_eq!(none.answer(asked), None, "{state}");
+        }
+        // Set by hand: there, never asked.
+        let fixed = Neighbour {
+            state: NeighbourState::Permanent,
+            confirmed: Duration::from_secs(3600),
+            ..entry
+        };
+        assert_eq!(fixed.answer(asked), Some(mac));
+    }
+
+    #[test]
+    fn an_entry_with_a_mac_address_is_probed_any_other_used() {
+        let address = Ipv4Addr::new(10, 44, 0, 3);
+        let mac = [2, 0, 0, 0, 0, 0x21];
+        let entry = Neighbour {
+            state: NeighbourState::Stale,
+            lladdr: Some(mac),
+            confirmed: Duration::from_secs(90),
+            updated: Duration::from_secs(60),
+        };
+        // Known: PROBE at its MAC address (unicast).
+        let probe = probe_message(7, address, Some(&entry)).unwrap();
+        assert_eq!(
+            (probe.header.ifindex, probe.header.state, probe.header.flags),
+            (7, NeighbourState::Probe, NeighbourFlags::empty())
+        );
+        assert!(
+            probe
+                .attributes
+                .contains(&NeighbourAttribute::LinkLayerAddress(mac.to_vec()))
+        );
+        // Unknown or failed: used, asked by broadcast.
+        let failed = Neighbour {
+            state: NeighbourState::Failed,
+            lladdr: None,
+            ..entry
+        };
+        for now in [None, Some(&failed)] {
+            let used = probe_message(7, address, now).unwrap();
+            assert_eq!(
+                (used.header.state, used.header.flags),
+                (NeighbourState::None, NeighbourFlags::Use)
+            );
+            assert_eq!(
+                used.attributes,
+                [NeighbourAttribute::Destination(NeighbourAddress::Inet(
+                    address
+                ))]
+            );
+        }
+        // Set by hand: left alone.
+        let fixed = Neighbour {
+            state: NeighbourState::Permanent,
+            ..entry
+        };
+        assert!(probe_message(7, address, Some(&fixed)).is_none());
     }
 
     #[test]

@@ -497,8 +497,10 @@ still wants a port asks for it again; for good, switch UPnP off.
 Nothing stays open that no device wants any more:
 
 * every few minutes the box asks the devices with ports by ARP whether
-  they are there (from its router end, as it finds them for their
-  traffic); one that does not answer for 10 minutes, or whose address
+  they are there: the kernel asks, in the neighbour table of its router end
+  (as it finds them for their traffic: one it knows at its MAC address,
+  any other by broadcast), and the entries say two seconds later who
+  answered; one that does not answer for 10 minutes, or whose address
   another device has now (another MAC address), loses all its ports;
 * every lease ends (see above), unless the device renews it;
 * UPnP off, NAT-PMP off (its ports), the breakout removed, or the tunnel to

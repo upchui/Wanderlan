@@ -1,9 +1,8 @@
 //! Ethernet frames through an interface (AF_PACKET): sending the keepalives
 //! of the client tunnels and the marker of the switch check, receiving the
 //! test frame of the server, the marker and DHCP (while a trunk is in one
-//! switch network with a peer), asking the devices with UPnP ports of a
-//! breakout by ARP whether they are still there; the frames of a speed test
-//! (sent, and counted where no BPF program can count them).
+//! switch network with a peer); the frames of a speed test (sent, and
+//! counted where no BPF program can count them).
 //!
 //! The sending socket has protocol 0: the kernel never copies a received
 //! frame to it. The receiving one ([`Tap`]) is open only for a test (a few
@@ -12,7 +11,6 @@
 
 use std::ffi::CString;
 use std::io;
-use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -236,41 +234,6 @@ fn dhcp_program(vid: Option<u16>) -> Vec<libc::sock_filter> {
     with_reject(program)
 }
 
-/// ARP replies (IPv4 over Ethernet), the first 64 bytes.
-fn arp_program() -> Vec<libc::sock_filter> {
-    with_reject(vec![
-        op(bpf::LD_H_ABS, 12),
-        op(bpf::JEQ_K, 0x0806),
-        op(bpf::LD_H_ABS, 20),
-        op(bpf::JEQ_K, 2),
-        op(bpf::RET_K, 64),
-    ])
-}
-
-/// An ARP request (broadcast) for `target`, from `mac` with `address`.
-pub fn arp_request(mac: [u8; 6], address: Ipv4Addr, target: Ipv4Addr) -> [u8; 42] {
-    let mut frame = [0u8; 42];
-    frame[..6].copy_from_slice(&[0xff; 6]);
-    frame[6..12].copy_from_slice(&mac);
-    frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
-    // Ethernet, IPv4, their lengths, a request.
-    frame[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
-    frame[22..28].copy_from_slice(&mac);
-    frame[28..32].copy_from_slice(&address.octets());
-    frame[38..42].copy_from_slice(&target.octets());
-    frame
-}
-
-/// The sender of an ARP reply: its address and MAC.
-pub fn arp_reply(frame: &[u8]) -> Option<(Ipv4Addr, [u8; 6])> {
-    if frame.get(12..14)? != [0x08, 0x06] || frame.get(14..22)? != [0, 1, 8, 0, 6, 4, 0, 2] {
-        return None;
-    }
-    let mac: [u8; 6] = frame.get(22..28)?.try_into().ok()?;
-    let address: [u8; 4] = frame.get(28..32)?.try_into().ok()?;
-    Some((Ipv4Addr::from(address), mac))
-}
-
 /// The UDP port of the test frames of a speed test (discard).
 pub const TEST_PORT: u16 = wanderlan_core::sys::speed::TEST_PORT;
 
@@ -344,11 +307,6 @@ impl Tap {
     /// VLAN `vid` (`None`: untagged).
     pub fn open_dhcp(ifname: &str, vid: Option<u16>) -> io::Result<Self> {
         Self::open_with(ifname, dhcp_program(vid))
-    }
-
-    /// Opens the tap on `ifname` for ARP replies.
-    pub fn open_arp(ifname: &str) -> io::Result<Self> {
-        Self::open_with(ifname, arp_program())
     }
 
     #[allow(unsafe_code)]
@@ -535,7 +493,6 @@ mod tests {
             dhcp_program(None),
             dhcp_program(Some(30)),
             test_program(*b"wlst"),
-            arp_program(),
         ];
         for program in programs {
             let last = program.len() - 1;
@@ -548,24 +505,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn an_arp_reply_names_its_sender() {
-        let mac = [2, 0x77, 0x6c, 0, 0, 0x2c];
-        let mut frame = arp_request(
-            mac,
-            Ipv4Addr::new(192, 0, 0, 8),
-            Ipv4Addr::new(10, 44, 0, 3),
-        );
-        assert_eq!(arp_reply(&frame), None, "a request");
-        // The device answers: a reply from it.
-        frame[21] = 2;
-        frame[22..28].copy_from_slice(&[0xaa; 6]);
-        frame[28..32].copy_from_slice(&[10, 44, 0, 3]);
-        assert_eq!(
-            arp_reply(&frame),
-            Some((Ipv4Addr::new(10, 44, 0, 3), [0xaa; 6]))
-        );
     }
 }

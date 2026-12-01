@@ -5668,7 +5668,6 @@ impl Controller {
                     id: b.id,
                     vid: b.vid,
                     router: b.router.clone(),
-                    mac: b.mac,
                     mark: b.mark(),
                     uplink: dev.to_string(),
                     // A public one, where it has several.
