@@ -10,6 +10,35 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Split horizon in the BPF programs of the tunnels
+
+- A site that passes VLANs on between servers keeps the split horizon of the
+  other VLANs in the BPF programs of its tunnels, on their way out
+  (`tc filter show dev <tunnel> egress`: `wl e… split=2`), instead of the
+  rules in nftables (`wl split`). The same drops: a frame of a VLAN of a
+  group that came in through one tunnel of the group does not leave through
+  another. A tunnel still loses `isolated` only once the programs are in
+  place, and gets it back before they go.
+- The table `bridge wanderlan` is gone: wanderlan writes nothing there any
+  more. What 1.1.x left in it (split horizon, MSS, DHCP and VLAN rules)
+  goes with the next reconcile, after the programs that do it now are in
+  place, so the split horizon holds all along (the VLAN translation before
+  the programs that translate). A table that cannot be read no longer fails
+  the reconcile: it stays, and the log says why.
+- The programs know a tunnel by its interface index, which it only has once
+  it exists: while a tunnel of such a site is new (or built anew), the
+  other tunnels of its groups get their VLANs only once the programs know
+  it, one round of the reconcile later. A table of 1.1.x that cannot be
+  deleted no longer stops the rest (the log says why).
+- nftables for bridges (`CONFIG_NF_TABLES_BRIDGE`) is no longer needed,
+  only for a local breakout. `wanderlan kernel` no longer names nftables as
+  required (connection tracking exceptions, clients behind NAT, local
+  breakout), and names the split horizon among what the BPF programs do;
+  the status too. Without BPF a site that passes VLANs on stops with an
+  error, as VLAN mappings do; so does a filter of someone else in the place
+  of the program of such a tunnel, or a refused program of the split
+  horizon.
+
 ### Broadcast DHCP replies in the BPF programs
 
 - The DHCP requests of a trunk in one switch network with a peer ask for

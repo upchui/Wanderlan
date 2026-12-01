@@ -5,7 +5,7 @@ use super::*;
 use crate::config::{Config, Loaded, load};
 use crate::desired::{BRIDGE_OPTIONS, Runtime, derive};
 use crate::sys::fake::FakeNet;
-use crate::sys::hook::{DhcpFrom, HookName, HookSpec, Mss};
+use crate::sys::hook::{DhcpFrom, HookName, HookSpec, Mss, SplitFrom};
 use crate::sys::tc::{Direction, IfTc, TcAction, TcRule};
 use crate::sys::{BridgeOptions, LinkKind, LinkState, NetOps, VlanFlags};
 
@@ -135,6 +135,7 @@ async fn packets_are_split_on_the_tunnels_that_need_it() {
                 direction: Direction::Egress,
                 hash: before.hash(),
                 vlan: false,
+                split: false,
                 dhcp: false,
                 mss: None,
                 frag: Some(1446),
@@ -380,15 +381,10 @@ async fn teardown_removes_everything_we_created() {
 #[tokio::test]
 async fn a_failing_step_does_not_stop_the_teardown() {
     let net = fresh();
-    let limited = format!(
-        "{NETWORK}\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n"
-    );
-    run(
-        &net,
-        &derive(&config_from(&limited, "buero"), &Runtime::default()),
-    )
-    .await;
-    assert!(net.state().nft_table, "the split horizon needs the table");
+    let d = passing_on();
+    run(&net, &d).await;
+    // The table of the split horizon of 1.1.x.
+    net.add_old_split(&d.split);
     net.fail_nft_delete();
     net.take_calls();
     let err = teardown(&net, |_| {}).await.unwrap_err().to_string();
@@ -404,6 +400,31 @@ async fn a_failing_step_does_not_stop_the_teardown() {
         .filter(|c| *c == "delete_table")
         .count();
     assert_eq!(deletes, 2, "the failed step is tried once more");
+}
+
+#[tokio::test]
+async fn a_table_of_an_older_version_that_stays_does_not_stop_the_rest() {
+    let net = fresh();
+    let d = passing_on();
+    // The table of the split horizon of 1.1.x, which cannot be deleted.
+    net.add_old_split(&d.split);
+    net.fail_nft_delete();
+    let err = reconcile(&net, &d, |_| {})
+        .await
+        .expect_err("the failed delete is reported")
+        .to_string();
+    assert!(err.contains("Device or resource busy"), "{err}");
+    // The rest is in place: the programs with the split horizon, the VLANs.
+    for tunnel in d.tunnels.iter().filter(|t| net.link(&t.name).is_some()) {
+        assert!(net.link(&tunnel.name).unwrap().admin_up, "{}", tunnel.name);
+    }
+    assert!(!net.vlans("ens19").is_empty());
+    let deletes = net
+        .take_calls()
+        .iter()
+        .filter(|c| *c == "delete_table")
+        .count();
+    assert_eq!(deletes, 1, "tried once per reconcile");
 }
 
 #[tokio::test]
@@ -564,17 +585,43 @@ async fn a_kernel_without_vlan_counters_does_not_rebuild_forever() {
     assert!(run(&net, &desired("heim")).await.is_empty(), "stable");
 }
 
+/// The network where buero passes VLANs on: VLAN 40 only on heim - buero
+/// and buero - haus3 (haus2 does not have it), the split horizon for the
+/// other VLANs.
+const PASSING_ON: &str = "\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n";
+
+/// buero, which passes VLAN 40 on between heim and haus3.
+fn passing_on() -> Desired {
+    let d = derive(
+        &config_from(&format!("{NETWORK}{PASSING_ON}"), "buero"),
+        &Runtime::default(),
+    );
+    assert!(!d.split.is_empty() && d.tunnels.iter().all(|t| !t.isolated));
+    d
+}
+
+/// The tunnels whose outgoing programs keep the split horizon, with where
+/// from (port and its interface index) and the VLANs.
+fn split_of(net: &FakeNet, d: &Desired) -> Vec<(String, Vec<SplitFrom>)> {
+    d.tunnels
+        .iter()
+        .filter_map(|t| {
+            let split = net.hook(&t.name, Direction::Egress)?.split;
+            (!split.is_empty()).then(|| (t.name.clone(), split))
+        })
+        .collect()
+}
+
+/// A change that puts a program with the split horizon in place.
+fn sets_split(c: &Change) -> bool {
+    matches!(c, Change::SetHook { spec, .. } if !spec.split.is_empty())
+}
+
 #[tokio::test]
 async fn new_vlans_reach_the_ports_only_after_the_split_horizon_covers_them() {
     let net = fresh();
-    let limited = format!(
-        "{NETWORK}\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n"
-    );
-    run(
-        &net,
-        &derive(&config_from(&limited, "buero"), &Runtime::default()),
-    )
-    .await;
+    let limited = format!("{NETWORK}{PASSING_ON}");
+    run(&net, &passing_on()).await;
     // The network gets VLANs 51-60, also on heim - haus3: split horizon.
     let wider = limited
         .replacen("vlans = \"10-50\"", "vlans = \"10-60\"", 1)
@@ -584,8 +631,8 @@ async fn new_vlans_reach_the_ports_only_after_the_split_horizon_covers_them() {
     let changes = plan(&d, &Actual::observe(&net).await.unwrap()).unwrap();
     let rules = changes
         .iter()
-        .position(|c| matches!(c, Change::SetNft { .. }))
-        .expect("the rules grow");
+        .rposition(sets_split)
+        .expect("the programs grow");
     let vlans = changes
         .iter()
         .position(|c| matches!(c, Change::AddVlans { port, .. } if port.starts_with("vx-")))
@@ -594,14 +641,13 @@ async fn new_vlans_reach_the_ports_only_after_the_split_horizon_covers_them() {
 }
 
 #[tokio::test]
-async fn without_nftables_the_rest_goes_on() {
+async fn without_nftables_everything_runs() {
+    // Nothing of the bridges is in nftables any more: what an older
+    // version left there cannot be read, and stays.
     let net = fresh();
     net.without_nft();
-    let err = reconcile(&net, &measured("heim", "buero", 1400), |_| {})
-        .await
-        .expect_err("the error is reported");
-    assert!(err.to_string().contains("nft"), "{err}");
-    // Everything else is in place: the tunnels are up, and clamp the MSS.
+    run(&net, &measured("heim", "buero", 1400)).await;
+    // Everything is in place: the tunnels are up, and clamp the MSS.
     let buero = net.link("vx-buero").expect("the tunnel exists");
     assert!(buero.admin_up);
     assert_eq!(net.vlans("ens19").len(), 41);
@@ -609,17 +655,12 @@ async fn without_nftables_the_rest_goes_on() {
         net.hook("vx-buero", Direction::Egress).and_then(|s| s.mss),
         Some(Mss { v4: 1306, v6: 1286 })
     );
-    // With a split horizon it is a hard stop: no loops without the rules.
-    let limited = format!(
-        "{NETWORK}\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n"
-    );
-    let d = derive(&config_from(&limited, "buero"), &Runtime::default());
-    assert!(!d.split.is_empty());
-    let err = reconcile(&net, &d, |_| {}).await.expect_err("refused");
-    assert!(
-        matches!(err, ReconcileError::Plan(PlanError::Nft(_))),
-        "{err}"
-    );
+    // The split horizon too: it is in the programs of the tunnels.
+    let net = fresh();
+    net.without_nft();
+    let d = passing_on();
+    run(&net, &d).await;
+    assert_eq!(split_of(&net, &d).len(), d.tunnels.len(), "{d:?}");
 }
 
 #[tokio::test]
@@ -656,15 +697,12 @@ async fn a_program_the_kernel_refuses_stops_only_itself() {
 
 #[tokio::test]
 async fn the_teardown_removes_the_tunnels_before_the_split_horizon() {
+    // The programs of the split horizon go with their tunnels; a table of
+    // 1.1.x only after them.
     let net = fresh();
-    let limited = format!(
-        "{NETWORK}\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n"
-    );
-    run(
-        &net,
-        &derive(&config_from(&limited, "buero"), &Runtime::default()),
-    )
-    .await;
+    let d = passing_on();
+    run(&net, &d).await;
+    net.add_old_split(&d.split);
     let changes = plan_teardown(&Actual::observe(&net).await.unwrap());
     let last_tunnel = changes
         .iter()
@@ -755,6 +793,30 @@ fn the_programs_are_described_as_the_filters_before() {
     assert_eq!(
         del(Direction::Egress, name(&clamp)),
         "On ens19: TCP SYNs no longer clamped; packets larger than the path are fragmented outside again"
+    );
+    // The split horizon of a tunnel.
+    let horizon = HookSpec {
+        split: vec![SplitFrom {
+            port: "vx-a".into(),
+            ifindex: 4,
+            vlans: vec![(10, 39), (41, 50)],
+        }],
+        ..split(1446)
+    };
+    assert_eq!(
+        set(&horizon, None),
+        "On ens19: VLANs 10-39,41-50 from vx-a not passed on here; IPv4 packets larger than 1446 bytes are split by this box"
+    );
+    assert_eq!(
+        set(&split(1446), name(&horizon)),
+        format!(
+            "{}; VLANs of the split horizon passed on here again",
+            set(&split(1446), None)
+        )
+    );
+    assert_eq!(
+        del(Direction::Egress, name(&horizon)),
+        "On ens19: VLANs of the split horizon passed on here again; packets larger than the path are fragmented outside again"
     );
     // The DHCP requests of another trunk port.
     let dhcp = HookSpec {
@@ -908,7 +970,7 @@ async fn what_an_older_version_left_for_the_mappings_goes() {
 }
 
 #[tokio::test]
-async fn without_bpf_there_are_no_mappings() {
+async fn without_bpf_there_are_no_mappings_and_no_split_horizon() {
     let net = fresh();
     net.without_bpf();
     let err = reconcile(&net, &desired("haus3"), |_| {})
@@ -918,6 +980,29 @@ async fn without_bpf_there_are_no_mappings() {
     // The mapped VLAN never reached the trunk as it is.
     let trunk = net.vlans("ens19");
     assert!(!trunk.contains_key(&130), "{trunk:?}");
+    // With a split horizon it is a hard stop: no loops without it.
+    let net = fresh();
+    run(&net, &desired("buero")).await;
+    net.without_bpf();
+    let err = reconcile(&net, &passing_on(), |_| {})
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, ReconcileError::Plan(PlanError::SplitHorizon(_))),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .starts_with("the split horizon needs BPF programs (cls_bpf)"),
+        "{err}"
+    );
+    assert!(
+        desired("buero")
+            .tunnels
+            .iter()
+            .all(|t| net.link(&t.name).unwrap().isolated == Some(true)),
+        "the tunnels stay isolated"
+    );
 }
 
 #[tokio::test]
@@ -1023,6 +1108,7 @@ fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
             direction,
             hash: crate::sys::vlan::hash(vlan),
             vlan: true,
+            split: false,
             dhcp: false,
             mss: None,
             frag: None,
@@ -1310,11 +1396,9 @@ async fn clamped_in_nftables(d: &Desired) -> FakeNet {
 
 #[tokio::test]
 async fn the_mss_rules_of_an_older_version_go_after_the_programs() {
-    // buero passes VLANs on between heim and haus3: the table keeps the
+    // buero passes VLANs on between heim and haus3: its programs keep the
     // split horizon.
-    let limited = format!(
-        "{NETWORK}\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n"
-    );
+    let limited = format!("{NETWORK}{PASSING_ON}");
     let mut runtime = Runtime::default();
     runtime.pmtu.insert("heim".into(), 1400);
     let d = derive(&config_from(&limited, "buero"), &runtime);
@@ -1329,13 +1413,16 @@ async fn the_mss_rules_of_an_older_version_go_after_the_programs() {
         .expect("the programs");
     let table = changes
         .iter()
-        .position(|c| matches!(c, Change::SetNft { .. }))
-        .expect("the table anew");
+        .position(|c| matches!(c, Change::DeleteNftTable))
+        .expect("the table goes");
     assert!(programs < table, "{text:#?}");
-    assert!(!text[table].contains("MSS"), "{}", text[table]);
     let state = net.state();
-    assert!(state.nft_table && state.mss.is_empty());
-    assert_eq!(state.split, d.split, "the split horizon stays");
+    assert!(!state.nft_table && state.mss.is_empty());
+    assert_eq!(
+        split_of(&net, &d).len(),
+        d.tunnels.len(),
+        "the split horizon stays"
+    );
     assert!(run(&net, &d).await.is_empty(), "once");
 
     // Nothing else in the table: it goes, after the programs too.
@@ -1358,11 +1445,10 @@ async fn the_mss_rules_of_an_older_version_go_after_the_programs() {
 async fn the_dhcp_rules_of_an_older_version_go_after_the_programs() {
     // buero maps VLAN 30 to 130 on its trunk, and its DHCP requests from
     // there ask for broadcast replies; it passes VLANs on between heim and
-    // haus3 (the table keeps the split horizon). An older version had the
+    // haus3 (its programs keep the split horizon). An older version had the
     // DHCP rule in the table.
-    let network = format!(
-        "{NETWORK}\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n\n[[map]]\nsite = \"buero\"\nlocal = 130\nshared = 30\n"
-    );
+    let network =
+        format!("{NETWORK}{PASSING_ON}\n[[map]]\nsite = \"buero\"\nlocal = 130\nshared = 30\n");
     let cfg = config_from(&network, "buero");
     let runtime = Runtime {
         dhcp_broadcast: BTreeSet::from([("ens19".to_string(), 30)]),
@@ -1382,13 +1468,16 @@ async fn the_dhcp_rules_of_an_older_version_go_after_the_programs() {
         .expect("the programs");
     let table = changes
         .iter()
-        .position(|c| matches!(c, Change::SetNft { .. }))
-        .expect("the table anew");
+        .position(|c| matches!(c, Change::DeleteNftTable))
+        .expect("the table goes");
     assert!(programs < table, "{text:#?}");
-    assert!(!text[table].contains("DHCP"), "{}", text[table]);
     let state = net.state();
-    assert!(state.nft_table && state.dhcp.is_empty());
-    assert_eq!(state.split, d.split, "the split horizon stays");
+    assert!(!state.nft_table && state.dhcp.is_empty());
+    assert_eq!(
+        split_of(&net, &d).len(),
+        d.tunnels.len(),
+        "the split horizon stays"
+    );
     // Every tunnel of the bridge, on the way out.
     let index = net.link("ens19").unwrap().index;
     for tunnel in &d.tunnels {
@@ -1532,26 +1621,19 @@ async fn a_trunk_in_a_foreign_bridge_is_refused() {
 }
 
 #[tokio::test]
-async fn the_split_horizon_moves_to_nftables_before_isolated_goes() {
+async fn the_split_horizon_moves_to_the_programs_before_isolated_goes() {
     let net = fresh();
     run(&net, &desired("buero")).await;
     // VLAN 40 only on heim - buero and buero - haus3 (haus2 does not have
-    // it): buero is the only way between heim and haus3.
-    let limited = format!(
-        "{NETWORK}\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n"
-    );
-    let d = derive(&config_from(&limited, "buero"), &Runtime::default());
-    assert!(
-        !d.split.is_empty(),
-        "the other VLANs keep the split horizon"
-    );
-    assert!(d.tunnels.iter().all(|t| !t.isolated), "{:?}", d.tunnels);
+    // it): buero is the only way between heim and haus3. The other VLANs
+    // keep the split horizon.
+    let d = passing_on();
     let changes = run(&net, &d).await;
     let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
     let rules = changes
         .iter()
-        .position(|c| matches!(c, Change::SetNft { .. }))
-        .expect("nftables rules");
+        .rposition(sets_split)
+        .expect("the programs of the split horizon");
     let unisolate = changes
         .iter()
         .position(|c| {
@@ -1565,21 +1647,217 @@ async fn the_split_horizon_moves_to_nftables_before_isolated_goes() {
         })
         .expect("isolated goes");
     assert!(rules < unisolate, "{text:#?}");
-    assert!(text[rules].contains("split horizon"), "{}", text[rules]);
-    assert_eq!(net.state().split, d.split);
+    assert!(
+        text[rules].contains("not passed on here"),
+        "{}",
+        text[rules]
+    );
+    // From each other tunnel of its groups, the VLANs of those groups.
+    let index = |name: &str| net.link(name).unwrap().index;
+    let from = |name: &str, vlans: &[(u16, u16)]| SplitFrom {
+        port: name.into(),
+        ifindex: index(name),
+        vlans: vlans.to_vec(),
+    };
+    let both = [(20, 20), (30, 30)];
+    assert_eq!(
+        split_of(&net, &d),
+        [
+            (
+                "vx-haus2".into(),
+                vec![from("vx-haus3", &both), from("vx-heim", &both)]
+            ),
+            (
+                "vx-haus3".into(),
+                vec![
+                    from("vx-haus2", &both),
+                    from("vx-heim", &[(10, 39), (41, 50)])
+                ]
+            ),
+            (
+                "vx-heim".into(),
+                vec![
+                    from("vx-haus2", &both),
+                    from("vx-haus3", &[(10, 39), (41, 50)])
+                ]
+            ),
+        ]
+    );
     assert!(run(&net, &d).await.is_empty(), "stable");
-    // Back: isolated first, then the rules go.
+    // Back: isolated first, then the programs lose the split horizon.
     let back = run(&net, &desired("buero")).await;
     let isolate = back
         .iter()
-        .position(|c| matches!(c, Change::SetIsolated { isolated: true, .. }))
+        .rposition(|c| matches!(c, Change::SetIsolated { isolated: true, .. }))
         .expect("isolated again");
     let gone = back
         .iter()
+        .position(|c| matches!(c, Change::DelHook { .. } | Change::SetHook { .. }))
+        .expect("the programs go");
+    assert!(isolate < gone, "{back:#?}");
+    assert!(split_of(&net, &d).is_empty());
+}
+
+#[tokio::test]
+async fn the_split_horizon_of_1_1_in_nftables_goes_after_the_programs_keep_it() {
+    // 1.1.x: the split horizon in the table, the tunnels not isolated, no
+    // program.
+    let net = fresh();
+    run(&net, &desired("buero")).await;
+    let d = passing_on();
+    for t in &d.tunnels {
+        net.set_port_isolated(net.link(&t.name).unwrap().index, false)
+            .await
+            .unwrap();
+    }
+    net.add_old_split(&d.split);
+    let changes = run(&net, &d).await;
+    let rules = changes
+        .iter()
+        .rposition(sets_split)
+        .expect("the programs of the split horizon");
+    let table = changes
+        .iter()
         .position(|c| matches!(c, Change::DeleteNftTable))
         .expect("the table goes");
-    assert!(isolate < gone);
-    assert!(net.state().split.is_empty());
+    assert!(rules < table, "{changes:#?}");
+    assert!(
+        !changes
+            .iter()
+            .any(|c| matches!(c, Change::SetIsolated { .. })),
+        "never without the split horizon, never isolated in between: {changes:#?}"
+    );
+    assert!(!net.state().nft_table);
+    assert_eq!(split_of(&net, &d).len(), d.tunnels.len());
+}
+
+#[tokio::test]
+async fn a_tunnel_of_a_split_group_gets_its_vlans_after_the_programs_know_it() {
+    let net = fresh();
+    run(&net, &desired("buero")).await;
+    // haus3 is not there yet (new, or gone), vx-heim lacks VLAN 20, and
+    // buero now passes VLAN 40 on between heim and haus3.
+    let d = passing_on();
+    let gone = net.link("vx-haus3").unwrap().index;
+    net.delete_link(gone).await.unwrap();
+    net.del_vlans(net.link("vx-heim").unwrap().index, false, &[20])
+        .await
+        .unwrap();
+    // Until it is there, no tunnel of its groups gets VLANs or loses
+    // `isolated`: the programs cannot name it yet.
+    let first = plan(&d, &Actual::observe(&net).await.unwrap()).unwrap();
+    assert!(
+        first
+            .iter()
+            .any(|c| matches!(c, Change::CreateTunnel { name, .. } if name == "vx-haus3"))
+    );
+    assert!(
+        !first
+            .iter()
+            .any(|c| matches!(c, Change::AddVlans { .. } | Change::SetIsolated { .. })),
+        "{first:#?}"
+    );
+    // Then the programs, with its interface, before any of it.
+    let changes = run(&net, &d).await;
+    let index = net.link("vx-haus3").unwrap().index;
+    assert_ne!(index, gone);
+    let knows = changes
+        .iter()
+        .rposition(|c| {
+            matches!(c, Change::SetHook { dev, spec, .. }
+                if dev == "vx-heim" && spec.split.iter().any(|f| f.ifindex == index))
+        })
+        .expect("vx-heim drops what comes from the new vx-haus3");
+    let vlans = changes
+        .iter()
+        .position(|c| matches!(c, Change::AddVlans { port, .. } if port.starts_with("vx-")))
+        .expect("VLANs");
+    let unisolate = changes
+        .iter()
+        .position(|c| {
+            matches!(
+                c,
+                Change::SetIsolated {
+                    isolated: false,
+                    ..
+                }
+            )
+        })
+        .expect("isolated goes");
+    assert!(knows < vlans && knows < unisolate, "{changes:#?}");
+    assert_eq!(split_of(&net, &d).len(), d.tunnels.len());
+
+    // Built anew (another VNI): the same.
+    let mut runtime = Runtime::default();
+    let haus3 = d
+        .tunnels
+        .iter()
+        .find(|t| t.name == "vx-haus3")
+        .unwrap()
+        .peer;
+    runtime.vnis.insert(haus3, 4711);
+    let anew = derive(
+        &config_from(&format!("{NETWORK}{PASSING_ON}"), "buero"),
+        &runtime,
+    );
+    let first = plan(&anew, &Actual::observe(&net).await.unwrap()).unwrap();
+    assert!(
+        first
+            .iter()
+            .any(|c| matches!(c, Change::DeleteLink { name, .. } if name == "vx-haus3"))
+    );
+    let changes = run(&net, &anew).await;
+    let index = net.link("vx-haus3").unwrap().index;
+    let knows = changes
+        .iter()
+        .rposition(|c| {
+            matches!(c, Change::SetHook { dev, spec, .. }
+                if dev == "vx-heim" && spec.split.iter().any(|f| f.ifindex == index))
+        })
+        .expect("vx-heim drops what comes from the new vx-haus3");
+    let vlans = changes
+        .iter()
+        .position(|c| matches!(c, Change::AddVlans { port, .. } if port == "vx-haus3"))
+        .expect("its VLANs");
+    assert!(knows < vlans, "{changes:#?}");
+    assert_eq!(split_of(&net, &anew).len(), anew.tunnels.len());
+}
+
+#[tokio::test]
+async fn a_refused_program_of_the_split_horizon_stops_the_round() {
+    // Unlike one that only clamps the MSS: without it frames would loop.
+    let net = fresh();
+    run(&net, &desired("buero")).await;
+    net.refuse_split_programs();
+    let d = passing_on();
+    let err = reconcile(&net, &d, |_| {}).await.expect_err("refused");
+    assert!(
+        matches!(err, ReconcileError::Sys(_)) && err.to_string().contains("Permission denied"),
+        "{err}"
+    );
+    for t in &d.tunnels {
+        assert_eq!(
+            net.link(&t.name).unwrap().isolated,
+            Some(true),
+            "{}",
+            t.name
+        );
+    }
+    // A filter of someone else in its place stops it before anything.
+    let net = fresh();
+    run(&net, &desired("buero")).await;
+    net.add_foreign_at_slot("vx-heim", Direction::Egress);
+    let err = reconcile(&net, &d, |_| {}).await.expect_err("taken");
+    assert!(
+        matches!(err, ReconcileError::Plan(PlanError::HookTaken { ref dev, .. }) if dev == "vx-heim"),
+        "{err}"
+    );
+    assert!(
+        err.to_string().starts_with(
+            "the split horizon on vx-heim needs the BPF program of wanderlan for outgoing frames"
+        ),
+        "{err}"
+    );
 }
 
 fn config_with(local: &str) -> Config {

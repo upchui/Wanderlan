@@ -3,8 +3,9 @@
 //! A frame whose tunnel packet would be larger than the path MTU is
 //! normally fragmented outside: the VXLAN interface sends without DF, the
 //! peer puts the fragments together. Some paths lose fragments (a NAT, a
-//! firewall, a provider). Towards such a peer a block ([`emit`], the first)
-//! of the program on the egress of its tunnel interface ([`super::hook`])
+//! firewall, a provider). Towards such a peer a block ([`emit`], the first
+//! after the split horizon) of the program on the egress of its tunnel
+//! interface ([`super::hook`])
 //! splits an IPv4 packet that does not fit into IPv4 fragments that each
 //! fit, DF cleared (as VPN gateways do); the destination host puts them
 //! together. No tunnel packet needs fragmenting outside any more.
@@ -23,7 +24,8 @@
 //! The split, from the last part to the first: the header is made that of
 //! the part, a copy of the frame goes to the egress of the same interface
 //! (`bpf_clone_redirect`), where the whole program runs again and this
-//! block, the first, removes the payload before the part
+//! block (before it only the split horizon, which lets the copy pass as
+//! its frame) removes the payload before the part
 //! (`bpf_skb_adjust_room`); the frame itself loses that part at its end
 //! (`bpf_skb_change_tail`). What is left is the first part. The frame is
 //! only cut at its end and a copy only before its part: kernels before 6.6
@@ -359,7 +361,8 @@ fn store_header(a: &mut Asm, failed: Label) {
 /// The block for packets larger than `limit` bytes (IP packet), r6 the
 /// skb: on to `ok` with the frame (split, the first part, or as it was);
 /// to `drop` where a part left already and the rest cannot be made right.
-/// Nothing is left in the registers. It must be the first block: the copies
+/// Nothing is left in the registers. Only blocks that decide the same for a
+/// copy as for its frame may come before it (the split horizon): the copies
 /// it sends go through the whole program again, are trimmed here and then
 /// meet every later block once, as every part does.
 pub(super) fn emit(a: &mut Asm, limit: u16, ok: Label, drop: Label) {

@@ -27,20 +27,22 @@ pub struct FakeState {
     pub vlans: BTreeMap<u32, PortVlans>,
     /// tc state by index.
     pub tc: BTreeMap<u32, IfTc>,
-    /// The nftables table exists.
+    /// The nftables table of older versions exists.
     pub nft_table: bool,
     /// MSS rules an older version left in it.
     pub mss: BTreeSet<MssRule>,
-    /// Split horizon rules (in the same table).
+    /// Split horizon rules an older version left in it.
     pub split: BTreeSet<SplitRule>,
     /// Broadcast DHCP rules an older version left in it.
     pub dhcp: BTreeSet<DhcpRule>,
-    /// VLAN translation rules (in the same table).
+    /// VLAN translation rules an older version left in it.
     pub vlan: BTreeSet<VlanRule>,
     /// Why this kernel runs no BPF programs.
     pub no_bpf: Option<String>,
     /// The verifier refuses the programs that clamp the MSS.
     pub refuse_mss: bool,
+    /// The verifier refuses the programs that keep the split horizon.
+    pub refuse_split: bool,
     /// The specs of the programs, by index and direction.
     pub hooks: BTreeMap<(u32, Direction), HookSpec>,
     /// nftables without bridge meta: tables that use it fail.
@@ -59,8 +61,6 @@ pub struct FakeState {
     pub no_vlan_stats: bool,
     /// nftables does not work (no `nft`, no bridge family).
     pub no_nft: bool,
-    /// The next `set_nft_rules` fails (once).
-    pub fail_nft_set: bool,
     /// Deleting the nftables table fails (the table stays).
     pub nft_delete_fails: bool,
     /// Reading the tc state fails.
@@ -180,16 +180,16 @@ impl FakeNet {
         self.lock().no_vlan_stats = true;
     }
 
-    /// The next table of `bridge wanderlan` cannot be written (once, e.g. a
-    /// timeout).
-    pub fn fail_nft_set_once(&self) {
-        self.lock().fail_nft_set = true;
-    }
-
     /// Behaves like a kernel whose verifier refuses the programs that clamp
     /// the MSS (the others load).
     pub fn refuse_mss_programs(&self) {
         self.lock().refuse_mss = true;
+    }
+
+    /// Behaves like a kernel whose verifier refuses the programs that keep
+    /// the split horizon (the others load).
+    pub fn refuse_split_programs(&self) {
+        self.lock().refuse_split = true;
     }
 
     /// Behaves like a kernel that runs no BPF programs.
@@ -220,6 +220,13 @@ impl FakeNet {
         s.mss.clone_from(mss);
         s.dhcp.clone_from(dhcp);
         s.vlan.clone_from(vlan);
+    }
+
+    /// The split horizon in the nftables table, as 1.1.x had it.
+    pub fn add_old_split(&self, split: &BTreeSet<SplitRule>) {
+        let mut s = self.lock();
+        s.nft_table = true;
+        s.split.clone_from(split);
     }
 
     /// Sets what [`super::breakout::BreakoutOps::uplinks`] reports.
@@ -767,7 +774,7 @@ impl TcOps for FakeNet {
         if let Some(why) = &s.no_bpf {
             return Err(err(op, why));
         }
-        if s.refuse_mss && spec.mss.is_some() {
+        if (s.refuse_mss && spec.mss.is_some()) || (s.refuse_split && !spec.split.is_empty()) {
             return Err(err(op, "load the BPF program: Permission denied"));
         }
         let entry = s.tc.entry(index).or_default();
@@ -841,31 +848,10 @@ impl NftOps for FakeNet {
         }
         Ok(s.nft_table.then(|| NftState {
             mss: s.mss.clone(),
+            split: s.split.iter().map(SplitRule::comment).collect(),
             dhcp: s.dhcp.clone(),
-            ..NftState::of(&s.split, &s.vlan)
+            vlan: s.vlan.clone(),
         }))
-    }
-
-    async fn set_nft_rules(
-        &self,
-        split: &BTreeSet<SplitRule>,
-        vlan: &BTreeSet<VlanRule>,
-    ) -> SysResult<()> {
-        let mut s = self.lock();
-        if s.no_nft {
-            return Err(err("apply nftables table", "nft: command not found"));
-        }
-        if std::mem::take(&mut s.fail_nft_set) {
-            return Err(err("apply nftables table", "timed out after 30s"));
-        }
-        s.calls
-            .push(format!("set_nft_rules {} {}", split.len(), vlan.len()));
-        s.nft_table = true;
-        s.mss.clear();
-        s.dhcp.clear();
-        s.split = split.clone();
-        s.vlan = vlan.clone();
-        Ok(())
     }
 
     async fn delete_table(&self) -> SysResult<()> {

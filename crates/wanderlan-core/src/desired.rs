@@ -139,8 +139,9 @@ pub struct Desired {
     /// TCP MSS clamping rules (the BPF programs of the tunnels,
     /// [`crate::datapath`]).
     pub mss: BTreeSet<MssRule>,
-    /// Split horizon in nftables instead of `isolated` ports, where this
-    /// site passes VLANs on between server tunnels (see [`forwarding`]).
+    /// Split horizon in the BPF programs of the tunnels instead of
+    /// `isolated` ports, where this site passes VLANs on between server
+    /// tunnels (see [`forwarding`], [`crate::datapath`]).
     pub split: BTreeSet<SplitRule>,
     /// Broadcast DHCP replies for the mapped VLANs whose DHCP replies went
     /// missing (see [`Runtime::dhcp_broadcast`]).

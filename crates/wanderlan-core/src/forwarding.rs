@@ -17,7 +17,8 @@
 //!
 //! The kernel's port flag `isolated` expresses the usual case (all server
 //! tunnels of a site in one block for every VLAN). Only a site that passes
-//! a VLAN on between server tunnels needs nftables rules instead.
+//! a VLAN on between server tunnels needs the BPF programs of its tunnels
+//! instead (see [`crate::datapath`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -357,7 +358,7 @@ mod tests {
             without(&mut network, x, y, 15);
         }
         let c = forwarding(&network, id("c"));
-        assert!(c.isolated.is_empty(), "nftables instead of isolated");
+        assert!(c.isolated.is_empty(), "the programs instead of isolated");
         assert_eq!(c.passes.len(), 1);
         assert_eq!(c.passes[0].0, VlanSet::from_range(15, 15));
         assert_eq!(c.passes[0].1.len(), 3, "a, b and d each in a block");

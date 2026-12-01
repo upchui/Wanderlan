@@ -475,9 +475,10 @@ cursor=$(journal_cursor beta)
 apt_get "beta: apt-get updates to $new_ver" beta install "$DEBS/wanderlan.deb"
 wait_for 30 "beta runs $new_ver" runs beta "$new_ver"
 after_change update
-# $prev_ver clamped the MSS in nftables; now the program of the tunnel does.
-wait_for 30 "beta: no MSS rule in nftables any more, the program of its tunnel to alpha clamps (mss=)" \
-  x beta "! nft list table bridge wanderlan 2>/dev/null | grep -q maxseg && tc filter show dev \$(tun alpha) egress | grep -q ' mss=[0-9]*/[0-9]* '"
+# $prev_ver clamped the MSS in nftables (table bridge wanderlan); now the
+# program of the tunnel does, and that table is gone.
+wait_for 30 "beta: no table bridge wanderlan any more, the program of its tunnel to alpha clamps (mss=)" \
+  x beta "! nft list table bridge wanderlan 2>/dev/null && tc filter show dev \$(tun alpha) egress | grep -q ' mss=[0-9]*/[0-9]* '"
 state=$(settled beta)
 show_state beta "$state" "what of wanderlan is on beta after the update"
 as_fresh "beta: the update left exactly what a fresh start of $new_ver builds" beta "$state"

@@ -2,10 +2,11 @@
 # Boots arm64 kernels in QEMU and runs the kernel tests of wanderlan-core on
 # each: every test below a module `in_kernel` (filter `::in_kernel::`), e.g.
 # the BPF programs of the interfaces (crates/wanderlan-core/src/sys/hookgen.rs,
-# with their blocks that split packets, frag.rs, clamp the TCP MSS, mss.rs,
-# and map VLANs, vlan.rs) through that kernel's verifier and JIT and real
-# frames through veth pairs. The tests run as root; those that load every
-# program (hookgen.rs, mss.rs) do it in a thread with only the capabilities
+# with their blocks: split packets, frag.rs; the split horizon, split.rs;
+# broadcast DHCP replies, dhcp.rs; clamp the TCP MSS, mss.rs; map VLANs,
+# vlan.rs) through that kernel's verifier and JIT and real frames through
+# veth pairs and bridges. The tests run as root; those that load programs
+# (hookgen.rs and the blocks) do it in a thread with only the capabilities
 # of the service (CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF: bpf::restricted), so
 # the verifier applies its stricter rules as for the service. (The busybox
 # here cannot drop capabilities of root for a whole process: setpriv has no

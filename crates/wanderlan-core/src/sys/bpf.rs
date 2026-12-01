@@ -2,8 +2,9 @@
 //! per interface and direction ([`super::hook`], put together by
 //! [`super::hookgen`] from blocks such as the VLAN mappings,
 //! [`super::vlan`], splitting packets too large for the path,
-//! [`super::frag`], broadcast DHCP replies, [`super::dhcp`], and clamping
-//! the TCP MSS, [`super::mss`]). The programs
+//! [`super::frag`], the split horizon of the tunnels, [`super::split`],
+//! broadcast DHCP replies, [`super::dhcp`], and clamping the TCP MSS,
+//! [`super::mss`]). The programs
 //! are assembled here, so no compiler for BPF is needed; their settings are
 //! immediates, one program per spec, loaded once. Little-endian hosts
 //! (x86-64, arm64).
@@ -173,6 +174,39 @@ impl Asm {
 
     pub(super) fn exit(&mut self) {
         self.push(JMP | EXIT, 0, 0, 0, 0);
+    }
+
+    /// A decision tree over `ranges` (from, to: both included; sorted, none
+    /// overlapping another) for the value in `reg`: jumps to the label of
+    /// the range that holds it, else to `none`. Two comparisons per level,
+    /// a few also for many ranges; up to three in a row.
+    pub(super) fn tree(&mut self, reg: u8, ranges: &[(i32, i32, Label)], none: Label) {
+        if ranges.len() <= 3 {
+            for &(from, to, leaf) in ranges {
+                if from == to {
+                    self.jmpi(JEQ, reg, from, leaf);
+                } else {
+                    // (Below it: below every range after it too.)
+                    self.jmpi(JLT, reg, from, none);
+                    self.jmpi(JLE, reg, to, leaf);
+                }
+            }
+            self.ja(none);
+            return;
+        }
+        let mid = ranges.len() / 2;
+        let (from, to, leaf) = ranges[mid];
+        let right = self.label();
+        if from == to {
+            self.jmpi(JEQ, reg, from, leaf);
+            self.jmpi(JGT, reg, from, right);
+        } else {
+            self.jmpi(JGT, reg, to, right);
+            self.jmpi(JGE, reg, from, leaf);
+        }
+        self.tree(reg, &ranges[..mid], none);
+        self.bind(right);
+        self.tree(reg, &ranges[mid + 1..], none);
     }
 
     /// True if a jump goes to `label` (the verifier takes no code that is

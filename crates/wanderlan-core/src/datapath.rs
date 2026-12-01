@@ -13,6 +13,9 @@
 //!   the rules of [`Desired::mss`] ([`crate::sys::mss`]).
 //! * A tunnel towards a peer whose path loses fragments: splitting packets
 //!   on its egress ([`crate::sys::frag`]).
+//! * The tunnels of a group of the split horizon ([`Desired::split`]): on
+//!   its egress, each drops the VLANs of the group that came in through
+//!   another tunnel of it ([`crate::sys::split`]).
 //!
 //! An interface and direction with nothing to do gets no program. Where the
 //! kernel runs no BPF programs of wanderlan, nothing gets one.
@@ -21,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::desired::Desired;
 use crate::reconcile::Actual;
-use crate::sys::hook::{DhcpFrom, HookSpec, Mss};
+use crate::sys::hook::{DhcpFrom, HookSpec, Mss, SplitFrom};
 use crate::sys::nft::{MssRule, PortDir};
 use crate::sys::tc::Direction;
 use crate::sys::vlan;
@@ -96,7 +99,68 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
     for spec in out.values_mut() {
         spec.dhcp.sort();
     }
+    // The split horizon of a site that passes VLANs on between server
+    // tunnels: each tunnel does not pass on the VLANs of its groups that came
+    // in through another tunnel of them, as the nftables rules of older
+    // versions did (`iifname {ports} oifname {ports} vlan id {vlans} drop`),
+    // on its way out.
+    for (tunnel, split) in split_of(desired, actual) {
+        out.entry((tunnel, Direction::Egress))
+            .or_insert_with(|| HookSpec::new(Direction::Egress))
+            .split = split;
+    }
     out.retain(|_, spec| !spec.is_empty());
+    out
+}
+
+/// The split horizon on the way out of each tunnel there is: from each other
+/// tunnel there is of its groups, the VLANs of all the groups with both
+/// (merged), sorted by that tunnel.
+fn split_of(desired: &Desired, actual: &Actual) -> BTreeMap<String, Vec<SplitFrom>> {
+    let index = |name: &str| {
+        desired
+            .tunnels
+            .iter()
+            .any(|t| t.name == name)
+            .then(|| actual.links.get(name).map(|l| l.index))
+            .flatten()
+    };
+    let mut pairs: BTreeMap<(&str, &str), SplitFrom> = BTreeMap::new();
+    for rule in &desired.split {
+        for to in rule.ports.iter().filter(|p| index(p).is_some()) {
+            for from in rule.ports.iter().filter(|p| *p != to) {
+                if let Some(ifindex) = index(from) {
+                    pairs
+                        .entry((to, from))
+                        .or_insert_with(|| SplitFrom {
+                            port: from.clone(),
+                            ifindex,
+                            vlans: Vec::new(),
+                        })
+                        .vlans
+                        .extend(&rule.vlans);
+                }
+            }
+        }
+    }
+    let mut out: BTreeMap<String, Vec<SplitFrom>> = BTreeMap::new();
+    for ((to, _), mut from) in pairs {
+        from.vlans = merged(from.vlans);
+        out.entry(to.to_string()).or_default().push(from);
+    }
+    out
+}
+
+/// VLAN ranges sorted, those that overlap or touch made one.
+fn merged(mut ranges: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(u16, u16)> = Vec::new();
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some((_, last)) if a <= last.saturating_add(1) => *last = (*last).max(b),
+            _ => out.push((a, b)),
+        }
+    }
     out
 }
 
@@ -143,6 +207,7 @@ mod tests {
     use super::*;
     use crate::config::{Loaded, load};
     use crate::desired::{Runtime, derive};
+    use crate::sys::nft::SplitRule;
     use crate::sys::tc::TcAction;
     use crate::sys::{LinkKind, LinkState};
 
@@ -302,6 +367,64 @@ mod tests {
         assert!(!hooks(&d, &gone).contains_key(&(tunnel, Direction::Egress)));
         gone.links.remove("ens19");
         assert!(hooks(&d, &gone).values().all(|spec| spec.dhcp.is_empty()));
+    }
+
+    #[test]
+    fn the_tunnels_of_a_split_group_drop_what_came_from_the_others() {
+        let mut d = desired("heim");
+        let names: Vec<String> = d.tunnels.iter().map(|t| t.name.clone()).collect();
+        let (a, b, c) = (names[0].as_str(), names[1].as_str(), names[2].as_str());
+        let ports =
+            |p: &[&str]| -> BTreeSet<String> { p.iter().map(|p| (*p).to_string()).collect() };
+        // Two groups with a and b: their VLANs overlap (15-20) and touch
+        // (30, 31-40). c is in one of them, with a tunnel not there.
+        d.split = BTreeSet::from([
+            SplitRule {
+                ports: ports(&[a, b, c, "vx-gone"]),
+                vlans: vec![(10, 20), (30, 30)],
+            },
+            SplitRule {
+                ports: ports(&[a, b]),
+                vlans: vec![(15, 25), (31, 40)],
+            },
+        ]);
+        let there = actual(&d, &[]);
+        let from = |name: &str, vlans: &[(u16, u16)]| SplitFrom {
+            port: name.to_string(),
+            ifindex: there.links[name].index,
+            vlans: vlans.to_vec(),
+        };
+        let hooks = hooks(&d, &there);
+        let split = |name: &str| hooks[&(name.to_string(), Direction::Egress)].split.clone();
+        assert_eq!(
+            split(a),
+            [
+                from(b, &[(10, 25), (30, 40)]),
+                from(c, &[(10, 20), (30, 30)])
+            ]
+        );
+        assert_eq!(
+            split(c),
+            [
+                from(a, &[(10, 20), (30, 30)]),
+                from(b, &[(10, 20), (30, 30)])
+            ]
+        );
+        assert!(
+            hooks
+                .keys()
+                .all(|(_, direction)| *direction == Direction::Egress),
+            "only on the way out: {hooks:?}"
+        );
+        // A tunnel that is not there yet: none for it, and none from it.
+        let mut without = there.clone();
+        without.links.remove(c);
+        let hooks = super::hooks(&d, &without);
+        assert!(!hooks.contains_key(&(c.to_string(), Direction::Egress)));
+        assert_eq!(
+            hooks[&(a.to_string(), Direction::Egress)].split,
+            [from(b, &[(10, 25), (30, 40)])]
+        );
     }
 
     #[test]

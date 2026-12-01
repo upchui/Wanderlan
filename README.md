@@ -107,15 +107,20 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor kernels
   have them; the service loads them when it starts); for a local breakout
   also the NAT modules of nftables, which the kernel loads by itself. The
-  MSS clamping, the VLAN mappings, the broadcast DHCP replies and the
-  splitting of packets where fragments are lost are small BPF programs (see
-  [MTU and MSS](#mtu-and-mss) and [VLAN mappings](#vlan-mappings)): without
-  BPF no MSS clamping, no mappings, and packets are fragmented outside
-  only. The breakout uses the bridge meta of nftables (`nft_meta_bridge`)
-  where there is one; without it (Raspberry Pi kernels) its rules name the
-  trunk ports instead. `wanderlan kernel` checks a box (also before it is
-  set up, e.g. a small board with the kernel of its vendor) and says what it
-  lacks and which way wanderlan takes.
+  MSS clamping, the VLAN mappings, the split horizon of a site that passes
+  VLANs on between servers, the broadcast DHCP replies and the splitting of
+  packets where fragments are lost are small BPF programs (see [MTU and
+  MSS](#mtu-and-mss), [VLAN mappings](#vlan-mappings) and [Loops](#loops)):
+  without BPF no MSS clamping, no mappings, no passing VLANs on between
+  servers, and packets are fragmented outside only. nftables serves the
+  clients behind NAT, skipping connection tracking and the local breakout
+  (a network of servers runs without it); nftables for bridges
+  (`CONFIG_NF_TABLES_BRIDGE`) only the breakout, which uses the bridge meta
+  of nftables (`nft_meta_bridge`) where there is one; without it (Raspberry
+  Pi kernels) its rules name the trunk ports instead. `wanderlan kernel`
+  checks a box (also before it is set up, e.g. a small board with the
+  kernel of its vendor) and says what it lacks and which way wanderlan
+  takes.
 
 ## Installation
 
@@ -964,9 +969,13 @@ once more before every start in case that could not run):
   interface and direction, on its `clsact` qdisc (tc priority
   `0xc200`, handle 1, direct action), that does everything wanderlan does
   there: the VLAN mappings of a trunk port; on a tunnel, clamping the MSS of
-  TCP SYNs (both ways) and splitting the packets; on the way out of the
-  other ports of the bridge of a trunk in one switch network with a peer,
-  the broadcast flag in its DHCP requests (`dhcp=ens19.30`, see
+  TCP SYNs (both ways) and splitting the packets; on the way out of a
+  tunnel of a site that passes VLANs on between servers, its split horizon
+  (`split=2`: frames of the VLANs of its groups that came in through
+  another tunnel of the group, here from two, go no further, see
+  [Loops](#loops)); on the way out of
+  the other ports of the bridge of a trunk in one switch network with a
+  peer, the broadcast flag in its DHCP requests (`dhcp=ens19.30`, see
   Troubleshooting, "DHCP replies get lost"). What it does is constants in
   its code, so a frame it has nothing to do with leaves after a comparison
   or two, and goes on to the filters after it (of other software); a change
@@ -975,16 +984,18 @@ once more before every start in case that could not run):
   vlan=20x,30x,130>30` (the direction, the hash of what it does, then each
   part: here the VLAN rules) or `wl e… mss=1406/1386 frag=1446`; `bpftool
   prog show` names the programs `wl_i_…` and `wl_e_…`. A filter of other
-  software in that place is left alone (the mappings of that port then stop
-  with an error that says so). The filters of older versions (flower rules
-  recognised by their action cookie `wl:…`, `wl-vlan …`, `wl-frag-…`) are
-  removed or replaced with the next reconcile, after the program is in place
-  (flower rules that would run after it before);
-* where needed, the nftables table `bridge wanderlan`: the split horizon of
-  a site that passes VLANs on between servers (see [Loops](#loops)). Older
-  versions clamped the MSS there (chain `wl-mss`) and set the broadcast
-  flag of DHCP requests (`wl dhcp-bcast`): those rules go with the next
-  reconcile, after the programs are in place;
+  software in that place is left alone (the mappings of that port, or the
+  split horizon of that tunnel, then stop with an error that says so). The
+  filters of older versions (flower rules recognised by their action cookie
+  `wl:…`, `wl-vlan …`, `wl-frag-…`) are removed or replaced with the next
+  reconcile, after the program is in place (flower rules that would run
+  after it before);
+* no nftables table `bridge wanderlan` any more. What 1.1.x had there (the
+  split horizon `wl split`, the MSS clamping in chain `wl-mss`, the
+  broadcast flag of DHCP requests `wl dhcp-bcast`, on some kernels the VLAN
+  translation) goes with the next reconcile: after the programs that do it
+  now are in place, the VLAN translation before the programs that
+  translate;
 * with a [local breakout](#local-breakout), per VLAN and segment a veth
   pair: `wlbp<vid>` is a port of the bridge (only in that VLAN, untagged,
   with a static forwarding entry), `wlbo<vid>` its other end in the IP stack
@@ -1196,9 +1207,14 @@ tunnels that carry it fall into blocks (parts in which every two tunnels
 lie on a common cycle); a site passes a VLAN on only between tunnels of
 different blocks, so a frame crosses each block in one hop and never comes
 back. Usually the kernel's `isolated` port flag does this; a site that
-passes VLANs on between servers uses nftables rules (`wl split` in table
-`bridge wanderlan`, checked on every reconcile) and only then drops
-`isolated`. The LANs of two sites may still be connected by another path.
+passes VLANs on between servers drops those frames in the BPF programs of
+its tunnels instead, on their way out (`tc filter show dev <tunnel>
+egress`: `wl e… split=2`, from two other tunnels; checked on every
+reconcile), and only then drops `isolated`. The programs know a tunnel by
+its interface index, so while a tunnel of such a site is new (or built
+anew), the other tunnels of its groups get their VLANs only once the
+programs know it, one round of the reconcile later.
+The LANs of two sites may still be connected by another path.
 The loop guard watches the forwarding database of every bridge: if a MAC
 address keeps moving between the trunk and a tunnel, between two tunnels or
 between two trunk ports (5 times within 10 s), it shuts a port down: the
@@ -1212,8 +1228,8 @@ a blocked trunk port: `U`) or a confirmed change.
 `wanderland` runs as the systemd service `wanderland`, as root with
 `CAP_NET_ADMIN`, `CAP_NET_RAW` (for the keepalive frames of the client
 tunnels) and `CAP_BPF` (for the BPF programs on the interfaces: MSS
-clamping, VLAN mappings, splitting packets, broadcast DHCP replies) as its
-only capabilities and a hardened unit. A program is released as soon as no
+clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP
+replies) as its only capabilities and a hardened unit. A program is released as soon as no
 interface uses it, and nothing of it is pinned, so a stop or the cleanup
 leaves none behind. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
@@ -1325,6 +1341,11 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   interfaces or tables**: the kernel lacks a module (vendor kernels of small
   boards often do). `wanderlan kernel` names what is missing and which way
   wanderlan takes instead (the breakout without the bridge meta).
+* **"the split horizon needs BPF programs"** / **"the split horizon on vx…
+  needs the BPF program of wanderlan"**: this site passes VLANs on between
+  servers (see [Loops](#loops)), and its tunnels need their BPF programs
+  for it: the kernel runs none (`wanderlan kernel` says what is missing), or
+  a filter of other software sits in their place (remove it).
 * **"trunk interface … is already attached to vmbr0"**: the trunk must not be
   part of another bridge or bond (on Proxmox: a dedicated NIC for the VM).
 * **"interface br0 already exists and was not created by wanderlan"**: remove

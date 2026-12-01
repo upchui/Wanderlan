@@ -5,9 +5,16 @@
 //! go: the next block, and `drop` (`TC_ACT_SHOT`). Nothing stays in a
 //! register from one block to the next. The blocks, in this order:
 //!
-//! * splitting packets on a tunnel ([`super::frag`]), the first: the copies
-//!   it sends go through the whole program again and are trimmed to their
-//!   part there first, so every later block meets every part once;
+//! * the split horizon of a tunnel, outgoing ([`super::split`]), the first:
+//!   a frame it drops needs nothing more (no part, no Packet Too Big that
+//!   would teach the bridge a wrong port), and it matches the VLAN in the
+//!   bridge (before the VLAN rules translate it); the copies of the split
+//!   below keep the tag and the interface of their frame, the same decision
+//!   for every part;
+//! * splitting packets on a tunnel ([`super::frag`]): the copies it sends
+//!   go through the whole program again and are trimmed to their part there
+//!   (after the split horizon, which lets them pass as their frame), so
+//!   every later block meets every part once;
 //! * broadcast DHCP replies, outgoing ([`super::dhcp`]): before the VLAN
 //!   rules, as it matches the VLAN in the bridge (the forward hook of
 //!   nftables saw it before a trunk translated it);
@@ -36,13 +43,18 @@ use std::os::fd::OwnedFd;
 
 use super::bpf::*;
 use super::hook::HookSpec;
-use super::{dhcp, frag, mss, vlan};
+use super::{dhcp, frag, mss, split, vlan};
 
 /// The program for `spec`.
 pub fn program(spec: &HookSpec) -> Vec<Insn> {
     let mut a = Asm::default();
     let drop = a.label();
     a.mov(R6, R1);
+    if !spec.split.is_empty() {
+        let next = a.label();
+        split::emit(&mut a, &spec.split, next, drop);
+        a.bind(next);
+    }
     if let Some(limit) = spec.frag {
         let next = a.label();
         frag::emit(&mut a, limit, next, drop);
@@ -112,7 +124,7 @@ pub(super) fn marker() -> Vec<Insn> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::hook::{DhcpFrom, Mss};
+    use crate::sys::hook::{DhcpFrom, Mss, SplitFrom};
     use crate::sys::tc::{Direction, TcAction};
 
     const MSS: Mss = Mss { v4: 1406, v6: 1386 };
@@ -125,6 +137,27 @@ mod tests {
                 port: port.into(),
                 ifindex,
                 vid,
+            })
+            .collect()
+    }
+
+    /// The split horizon of a tunnel: from two others of its group, or
+    /// from many in groups of their own (in many VLAN ranges).
+    fn split(many: bool) -> Vec<SplitFrom> {
+        let ranges = |k: u16| -> Vec<(u16, u16)> {
+            if many {
+                (0..1 + k % 20)
+                    .map(|j| (200 * j + k, 200 * j + k + 50))
+                    .collect()
+            } else {
+                vec![(10, 19), (21, 21), (100, 4094)]
+            }
+        };
+        (0..if many { 40 } else { 2 })
+            .map(|k: u16| SplitFrom {
+                port: format!("vx-{k}"),
+                ifindex: 3 * u32::from(k) + 2,
+                vlans: ranges(k),
             })
             .collect()
     }
@@ -183,6 +216,21 @@ mod tests {
                 frag: Some(limit),
                 ..HookSpec::new(Direction::Egress)
             });
+            // A tunnel of a group (split horizon), the same.
+            out.push(HookSpec {
+                split: split(false),
+                dhcp: dhcp(),
+                mss: Some(MSS),
+                frag: Some(limit),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        // The split horizon alone: a small group, many sources and ranges.
+        for many in [false, true] {
+            out.push(HookSpec {
+                split: split(many),
+                ..HookSpec::new(Direction::Egress)
+            });
         }
         // The outgoing frames of a trunk port in such a switch.
         for vlan in [vec![(30, TcAction::Translate(130))], many] {
@@ -195,6 +243,7 @@ mod tests {
         // Every block.
         out.push(HookSpec {
             vlan: vec![(30, TcAction::Translate(130)), (40, TcAction::Drop)],
+            split: split(true),
             dhcp: dhcp(),
             mss: Some(MSS),
             frag: Some(1446),
@@ -260,9 +309,10 @@ mod tests {
     }
 
     #[test]
-    fn splitting_comes_first() {
+    fn splitting_comes_first_after_the_split_horizon() {
         // Its copies run through the program again: whatever comes after it
-        // acts once on every part, never twice on a copy.
+        // acts once on every part, never twice on a copy. Only the split
+        // horizon comes before (it drops a frame before it is split).
         let alone = HookSpec {
             frag: Some(1446),
             ..HookSpec::new(Direction::Egress)
@@ -290,6 +340,19 @@ mod tests {
             assert_eq!(ops(&both[..start]), ops(&frag[..start]));
             assert!(both.len() > frag.len());
         }
+        // The split horizon first: its program, but its end, starts the one
+        // with both.
+        let horizon = HookSpec {
+            split: split(false),
+            ..HookSpec::new(Direction::Egress)
+        };
+        let first = program(&horizon);
+        let start = first.len() - 4;
+        let both = program(&HookSpec {
+            frag: Some(1446),
+            ..horizon
+        });
+        assert_eq!(ops(&both[..start]), ops(&first[..start]));
     }
 
     #[test]

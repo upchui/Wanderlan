@@ -10,6 +10,11 @@
 //! program, or block its priority: they go first. A program whose filter
 //! says the hash of the wanted one stays as it is (also one a daemon before
 //! put there: nothing to do after a restart).
+//!
+//! The programs without VLAN rules go in before the table `bridge
+//! wanderlan` of older versions goes (its split horizon, MSS clamping and
+//! broadcast DHCP replies hold until they do it), those with VLAN rules
+//! after (it may still translate VLANs: no frame is translated twice).
 
 use std::collections::BTreeSet;
 
@@ -22,8 +27,11 @@ use crate::sys::tc::Direction;
 #[derive(Debug, Default)]
 pub(super) struct HookChanges {
     /// Flower rules of the oldest layout at or after the programs, then
-    /// clsact qdiscs and programs put in place.
+    /// clsact qdiscs and programs put in place: those without VLAN rules.
     pub adds: Vec<Change>,
+    /// The same for the programs with VLAN rules (and their interfaces
+    /// with no other program put in place).
+    pub adds_vlan: Vec<Change>,
     /// What older versions left before the programs, removed.
     pub old: Vec<Change>,
     /// Programs no longer wanted, and their qdiscs where nothing else is
@@ -33,15 +41,23 @@ pub(super) struct HookChanges {
 
 /// The changes for the programs. `going`: links this plan deletes (they
 /// take their filters with them). A filter of someone else in the place of
-/// a program that maps VLANs stops the plan; one that maps none (MSS
-/// clamping, broadcast DHCP replies, splitting packets) is left out (and
-/// the filter of an older version that split them there stays).
+/// a program that maps VLANs or keeps the split horizon stops the plan; any
+/// other (MSS clamping, broadcast DHCP replies, splitting packets) is left
+/// out (and the filter of an older version that split the packets there
+/// stays).
 pub(super) fn hook_changes(
     desired: &Desired,
     actual: &Actual,
     going: &BTreeSet<String>,
 ) -> Result<HookChanges, PlanError> {
-    let want = datapath::hooks(desired, actual);
+    let mut want = datapath::hooks(desired, actual);
+    // A tunnel this plan deletes is no longer where frames come from: built
+    // anew (another interface index), it comes into the split horizon of the
+    // others in the next round, before it gets its VLANs.
+    for spec in want.values_mut() {
+        spec.split.retain(|from| !going.contains(&from.port));
+    }
+    want.retain(|_, spec| !spec.is_empty());
     let mut names: BTreeSet<&str> = want.keys().map(|(name, _)| name.as_str()).collect();
     for (index, state) in &actual.tc {
         if !state.nothing_ours()
@@ -57,33 +73,47 @@ pub(super) fn hook_changes(
         };
         let dev = || link.name.clone();
         let state = actual.tc.get(&link.index).cloned().unwrap_or_default();
+        // Programs put in place: without VLAN rules, with them.
         let mut sets = Vec::new();
+        let mut sets_vlan = Vec::new();
         let mut dels = Vec::new();
         // Programs of ours on the interface after the changes.
         let mut stay = 0;
         // Splitting packets is wanted where a filter of someone else is.
-        let mut split_blocked = false;
+        let mut frag_blocked = false;
         for direction in [Direction::Ingress, Direction::Egress] {
             let have = state.hooks.get(&direction);
             match want.get(&(name.to_string(), direction)) {
                 Some(spec) if state.taken.contains(&direction) => {
-                    if !spec.vlan.is_empty() {
+                    let needed = if !spec.vlan.is_empty() {
+                        Some("VLAN mappings")
+                    } else if !spec.split.is_empty() {
+                        Some("the split horizon")
+                    } else {
+                        None
+                    };
+                    if let Some(what) = needed {
                         return Err(PlanError::HookTaken {
                             dev: dev(),
                             direction,
-                            what: "VLAN mappings",
+                            what,
                         });
                     }
-                    split_blocked |= spec.frag.is_some();
+                    frag_blocked |= spec.frag.is_some();
                 }
                 Some(spec) => {
                     stay += 1;
                     if have.and_then(|h| h.hash) != Some(spec.hash()) {
-                        sets.push(Change::SetHook {
+                        let set = Change::SetHook {
                             dev: dev(),
                             spec: spec.clone(),
                             old: have.and_then(|h| h.what()),
-                        });
+                        };
+                        if spec.vlan.is_empty() {
+                            sets.push(set);
+                        } else {
+                            sets_vlan.push(set);
+                        }
                     }
                 }
                 None => {
@@ -97,22 +127,28 @@ pub(super) fn hook_changes(
                 }
             }
         }
-        out.adds
-            .extend(state.old_late.iter().map(|rule| Change::DelTcRule {
-                dev: dev(),
-                rule: *rule,
-            }));
-        if !sets.is_empty() && !state.clsact {
-            out.adds.push(Change::AddClsact { dev: dev() });
+        // What the programs need goes with the first of them.
+        let first = if sets.is_empty() {
+            &mut out.adds_vlan
+        } else {
+            &mut out.adds
+        };
+        first.extend(state.old_late.iter().map(|rule| Change::DelTcRule {
+            dev: dev(),
+            rule: *rule,
+        }));
+        if (!sets.is_empty() || !sets_vlan.is_empty()) && !state.clsact {
+            first.push(Change::AddClsact { dev: dev() });
         }
         out.adds.extend(sets);
+        out.adds_vlan.extend(sets_vlan);
         out.old
             .extend(state.old.iter().map(|rule| Change::DelTcRule {
                 dev: dev(),
                 rule: *rule,
             }));
         // (Where nothing of ours can split, the old filter still does.)
-        if state.old_frag && !split_blocked {
+        if state.old_frag && !frag_blocked {
             out.old.push(Change::DelOldFrag { dev: dev() });
         }
         // The qdisc goes with the last of ours, where nothing else is on

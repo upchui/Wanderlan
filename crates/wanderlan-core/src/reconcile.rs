@@ -16,7 +16,7 @@ use crate::config::VlanSet;
 use crate::desired::{Desired, OWNER_ALIAS, TUNNEL_MTU};
 use crate::sys::breakout::{BreakoutSpec, BreakoutState};
 use crate::sys::hook::{HookName, HookSpec};
-use crate::sys::nft::{NftState, SplitRule, VlanRule};
+use crate::sys::nft::NftState;
 use crate::sys::nft_ip::{LearnState, LearnTable};
 use crate::sys::tc::{Direction, IfTc, TcRule};
 use crate::sys::{
@@ -39,14 +39,16 @@ pub struct Actual {
     pub vlans: BTreeMap<u32, PortVlans>,
     /// tc state of the links with a clsact qdisc, by index.
     pub tc: BTreeMap<u32, IfTc>,
-    /// The nftables rules, `None` if the table does not exist.
+    /// The nftables table `bridge wanderlan` of older versions, `None` if
+    /// there is none (or it could not be read).
     pub nft: Option<NftState>,
     /// The kernel can count traffic per VLAN and port.
     pub vlan_stats_supported: bool,
     /// nftables has no bridge meta (`meta ibrname`): the tables of the
     /// breakout name the trunk ports.
     pub no_bridge_meta: bool,
-    /// Why the nftables rules could not be read (e.g. no `nft`).
+    /// Why that table could not be read (e.g. no `nft`): what is in it
+    /// stays.
     pub nft_error: Option<String>,
     /// Where the tunnel interfaces send to, by name.
     pub remotes: BTreeMap<String, SocketAddrV4>,
@@ -59,8 +61,9 @@ pub struct Actual {
     /// Why they could not be read.
     pub breakout_error: Option<String>,
     /// Why this kernel runs no BPF programs of wanderlan
-    /// ([`crate::sys::hook`]): no MSS clamping, no VLAN mappings, no
-    /// splitting of packets, no broadcast DHCP replies.
+    /// ([`crate::sys::hook`]): no MSS clamping, no VLAN mappings, no split
+    /// horizon of a site that passes VLANs on, no splitting of packets, no
+    /// broadcast DHCP replies.
     pub bpf_unavailable: Option<String>,
 }
 
@@ -100,8 +103,8 @@ impl Actual {
         }
         let vlans = net.port_vlans().await?;
         let tc = net.tc_state().await?;
-        // nftables only holds the split horizon (see `plan`): without it
-        // the rest still goes on.
+        // The table `bridge wanderlan` only holds what older versions left
+        // (see `plan`): not read, it stays.
         let (nft, nft_error) = match net.nft_state().await {
             Ok(nft) => (nft, None),
             Err(e) => (None, Some(e.to_string())),
@@ -243,14 +246,7 @@ pub enum Change {
     DelTcRule { dev: String, rule: TcRule },
     /// Remove the filter an older version had for splitting packets.
     DelOldFrag { dev: String },
-    /// Replace the rules of the nftables table `bridge wanderlan` with the
-    /// split horizon (`vlan`: none, the programs translate the VLANs); what
-    /// older versions had there besides goes.
-    SetNft {
-        split: BTreeSet<SplitRule>,
-        vlan: BTreeSet<VlanRule>,
-    },
-    /// Delete the nftables table.
+    /// Delete the nftables table `bridge wanderlan` of older versions.
     DeleteNftTable,
 }
 
@@ -382,25 +378,6 @@ impl fmt::Display for Change {
                 f,
                 "On {dev}: no longer the filter that splits packets (a filter of an older version)"
             ),
-            Self::SetNft { split, vlan } => {
-                let mut parts = Vec::new();
-                if !split.is_empty() {
-                    let split: Vec<String> = split.iter().map(ToString::to_string).collect();
-                    parts.push(format!("the split horizon ({})", split.join("; ")));
-                }
-                if !vlan.is_empty() {
-                    let rules: Vec<String> = vlan.iter().map(ToString::to_string).collect();
-                    parts.push(format!(
-                        "the VLAN translation, without the tc action vlan ({})",
-                        rules.join("; ")
-                    ));
-                }
-                write!(
-                    f,
-                    "Setting {} in nftables table bridge wanderlan",
-                    parts.join(" and ")
-                )
-            }
             Self::DeleteNftTable => write!(f, "Deleting nftables table bridge wanderlan"),
             Self::SetLearn { table } => {
                 let clients: Vec<&str> = table.rules.iter().map(|r| r.client.as_str()).collect();
@@ -486,6 +463,9 @@ fn dropped(old: &HookName, new: Option<&HookSpec>) -> Vec<String> {
             old.direction.frames()
         ));
     }
+    if old.split && new.is_none_or(|n| n.split.is_empty()) {
+        out.push("VLANs of the split horizon passed on here again".into());
+    }
     if old.dhcp && new.is_none_or(|n| n.dhcp.is_empty()) {
         out.push("DHCP broadcasts no longer ask for broadcast replies".into());
     }
@@ -512,16 +492,19 @@ pub enum PlanError {
     /// The trunk is attached to another bridge or bond.
     #[error("trunk interface {trunk} is already attached to {master}; detach it first")]
     TrunkEnslaved { trunk: String, master: String },
-    /// The split horizon needs nftables, which does not work.
-    #[error("the split horizon between the server tunnels needs nftables: {0}")]
-    Nft(String),
+    /// The split horizon of a site that passes VLANs on between server
+    /// tunnels needs BPF programs, which this kernel does not run.
+    #[error("the split horizon needs BPF programs (cls_bpf), which this kernel does not run: {0}")]
+    SplitHorizon(String),
     /// VLAN mappings need BPF programs, which this kernel does not run.
     #[error("VLAN mappings need BPF programs (cls_bpf), which this kernel does not run: {0}")]
     Vlan(String),
     /// A filter of someone else is in the place of the program a feature
     /// needs (it is never replaced).
     #[error(
-        "{what} on {dev} need the BPF program of wanderlan for {} frames, but another filter is in its place (tc priority {:#x}, handle {}); remove it, wanderlan will not touch it",
+        "{what} on {dev} {} the BPF program of wanderlan for {} frames, but another filter is in its place (tc priority {:#x}, handle {}); remove it, wanderlan will not touch it",
+        // "VLAN mappings need", "the split horizon needs".
+        if what.ends_with('s') { "need" } else { "needs" },
         direction.frames(),
         crate::sys::hook::HOOK_PRIO,
         crate::sys::hook::HOOK_HANDLE
@@ -913,6 +896,12 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     {
         return Err(PlanError::Vlan(why.clone()));
     }
+    // Without the split horizon a loop could form.
+    if let Some(why) = &actual.bpf_unavailable
+        && !desired.split.is_empty()
+    {
+        return Err(PlanError::SplitHorizon(why.clone()));
+    }
     // A link this plan deletes takes its filters with it (a veth its
     // peer).
     let going: BTreeSet<String> = deleted
@@ -921,37 +910,47 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
         .filter(|name| !name.is_empty())
         .collect();
     let hook_changes = hooks::hook_changes(desired, actual, &going)?;
-    // nftables holds no VLAN rules (those of older versions go with the
-    // next table).
-    let vlan = BTreeSet::new();
-    let want = NftState::of(&desired.split, &vlan);
-    // Without the split horizon a loop could form.
-    if let Some(error) = &actual.nft_error
-        && !desired.split.is_empty()
-    {
-        return Err(PlanError::Nft(error.clone()));
-    }
-    let nft_changes = match (&actual.nft, want.is_empty()) {
-        _ if actual.nft_error.is_some() => Vec::new(),
-        (None, true) => Vec::new(),
-        (Some(_), true) => vec![Change::DeleteNftTable],
-        (Some(have), false) if *have == want => Vec::new(),
-        _ => vec![Change::SetNft {
-            split: desired.split.clone(),
-            vlan,
-        }],
+    // The table `bridge wanderlan` holds nothing this version wants: what
+    // older versions left there (the split horizon, MSS, DHCP and VLAN
+    // rules of 1.1.x) goes. Not read, it stays.
+    let delete_table = actual.nft.as_ref().map(|_| Change::DeleteNftTable);
+    // A port loses `isolated` only once the programs that keep its split
+    // horizon are in place (and gains it before they go: the settings come
+    // first): never a moment without.
+    let (mut unisolate, settings): (Vec<Change>, Vec<Change>) =
+        settings.into_iter().partition(|c| {
+            matches!(
+                c,
+                Change::SetIsolated {
+                    isolated: false,
+                    ..
+                }
+            )
+        });
+    // The programs compare interface indexes, which a tunnel only has once
+    // it exists (nftables named the ports): while a tunnel of a group of
+    // the split horizon does not exist yet, or is built anew, no tunnel of
+    // the group gets VLANs or loses `isolated`. The next round has all of
+    // them, puts the programs in place, then the VLANs.
+    let waiting: BTreeSet<&str> = desired
+        .split
+        .iter()
+        .filter(|rule| {
+            rule.ports.iter().any(|p| {
+                wanted.contains_key(p.as_str())
+                    && (!actual.links.contains_key(p) || deleted.contains(p))
+            })
+        })
+        .flat_map(|rule| rule.ports.iter().map(String::as_str))
+        .collect();
+    let held = |c: &Change| match c {
+        Change::AddVlans { port: name, .. } | Change::SetIsolated { name, .. } => {
+            waiting.contains(name.as_str())
+        }
+        _ => false,
     };
-    // A port loses `isolated` only once the split horizon in nftables is in
-    // place (and gains it before the rules go): never a moment without.
-    let (unisolate, settings): (Vec<Change>, Vec<Change>) = settings.into_iter().partition(|c| {
-        matches!(
-            c,
-            Change::SetIsolated {
-                isolated: false,
-                ..
-            }
-        )
-    });
+    vlan_adds.retain(|c| !held(c));
+    unisolate.retain(|c| !held(c));
 
     // The table `ip wanderlan` follows the client tunnels.
     let unwanted = desired.learn.is_empty();
@@ -974,20 +973,18 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     out.extend(settings);
     out.extend(vlan_dels);
     // After the VLANs that leave, before those that come: the programs in
-    // place (replaced in place), the nftables table (its split horizon
-    // covers a new VLAN before the VLAN reaches the ports), what older
-    // versions left, the programs no longer wanted. The programs before the
-    // table, which loses the MSS and DHCP rules of an older version with
-    // it: SYNs are clamped, and DHCP requests ask for broadcast replies,
-    // all along. Where the table still translates VLANs (an older version),
-    // it goes first: else a frame is translated twice.
-    if actual.nft.as_ref().is_some_and(|nft| !nft.vlan.is_empty()) {
-        out.extend(nft_changes);
-        out.extend(hook_changes.adds);
-    } else {
-        out.extend(hook_changes.adds);
-        out.extend(nft_changes);
-    }
+    // place (replaced in place; the split horizon covers a new VLAN before
+    // the VLAN reaches the ports), what older versions left, the programs
+    // no longer wanted. The table of an older version goes after the
+    // programs without VLAN rules, which do what it did: the split horizon
+    // holds, SYNs are clamped and DHCP requests ask for broadcast replies
+    // all along (but on a trunk with VLAN rules, whose program comes after
+    // it: a moment without the broadcast flag there). It goes before the
+    // programs with VLAN rules: where it still translates VLANs, a frame
+    // would else be translated twice.
+    out.extend(hook_changes.adds);
+    out.extend(delete_table);
+    out.extend(hook_changes.adds_vlan);
     out.extend(hook_changes.old);
     out.extend(hook_changes.dels);
     out.extend(vlan_adds);
@@ -1119,9 +1116,10 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
             reason: "wanderlan is stopping".into(),
         })
         .collect();
-    // The tunnels first (while the split horizon still holds), then the
-    // nftables table and the tc rules, the bridges last (that detaches the
-    // trunk).
+    // The tunnels first (while the split horizon still holds: their
+    // programs go with them, the rules of a table of 1.1.x after them),
+    // then the nftables tables and the tc rules, the bridges last (that
+    // detaches the trunk).
     // A veth goes with its peer: the port end only without its router.
     let links: Vec<Change> = links
         .into_iter()
@@ -1283,7 +1281,6 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
             net.del_hook(index_of(dev)?, *direction).await?;
         }
         Change::DelOldFrag { dev } => net.del_old_frag(index_of(dev)?).await?,
-        Change::SetNft { split, vlan } => net.set_nft_rules(split, vlan).await?,
         Change::DeleteNftTable => net.delete_table().await?,
         Change::SetLearn { table } => net.set_learn(table).await?,
         Change::DeleteLearn => net.delete_learn().await?,
@@ -1325,11 +1322,6 @@ pub async fn reconcile<N: System>(
     mut log: impl FnMut(&Change),
 ) -> Result<Vec<Change>, ReconcileError> {
     let mut applied = Vec::new();
-    // Without split horizon nftables holds nothing this version needs,
-    // only what an older version left there: failing, it does not stop
-    // the rest (the old table stays), the error is returned at the end.
-    let mut nft_failed: Option<SysError> = None;
-    let is_nft = |c: &Change| matches!(c, Change::SetNft { .. } | Change::DeleteNftTable);
     // The table `ip wanderlan` only concerns the clients behind NAT: the
     // rest goes on without it.
     let is_nat = |c: &Change| matches!(c, Change::SetLearn { .. } | Change::DeleteLearn);
@@ -1338,11 +1330,16 @@ pub async fn reconcile<N: System>(
     // on without it (and its VLANs go through the tunnel).
     let is_breakout = |c: &Change| matches!(c, Change::SetBreakout { .. } | Change::DeleteBreakout);
     let mut breakout_failed: Option<SysError> = None;
-    // A program the kernel refuses that maps no VLANs (it clamps the MSS,
-    // asks for broadcast DHCP replies, splits packets): the rest goes on
-    // without it, and it is tried again with the next reconcile.
+    // A program the kernel refuses that neither maps VLANs nor keeps the
+    // split horizon (it clamps the MSS, asks for broadcast DHCP replies,
+    // splits packets): the rest goes on without it, and it is tried again
+    // with the next reconcile.
     let mut hook_failed: Option<SysError> = None;
     let mut refused: BTreeSet<(String, Direction)> = BTreeSet::new();
+    // The table of older versions that cannot be deleted: nothing of this
+    // version is in it (its split horizon only drops more), so the rest
+    // goes on, and it is tried again with the next reconcile.
+    let mut table_failed: Option<SysError> = None;
     let sysctls = desired.breakout_sysctls();
     let breakout = (!desired.breakout.is_empty()).then_some(sysctls.as_slice());
     let wanted_pairs: BTreeSet<&str> = desired
@@ -1353,10 +1350,6 @@ pub async fn reconcile<N: System>(
     'rounds: for _ in 0..MAX_ROUNDS {
         let mut actual = Actual::observe_with(net, breakout).await?;
         let mut changes = plan(desired, &actual)?;
-        // Without nftables.
-        if nft_failed.is_some() {
-            changes.retain(|c| !is_nft(c));
-        }
         if nat_failed.is_some() {
             changes.retain(|c| !is_nat(c));
         }
@@ -1364,6 +1357,9 @@ pub async fn reconcile<N: System>(
             changes.retain(|c| !is_breakout(c));
         }
         changes.retain(|c| !is_refused(&refused, c));
+        if table_failed.is_some() {
+            changes.retain(|c| !matches!(c, Change::DeleteNftTable));
+        }
         // The pair of a breakout that goes is deleted after the rules that
         // send frames to it, and only once they are gone: else frames for
         // its router would flood the tunnels.
@@ -1389,14 +1385,13 @@ pub async fn reconcile<N: System>(
                     .and(actual.breakout_error.clone())
                     .map(|e| SysError::new("read the local breakout", e))
             });
-            return match (nft_failed, actual.nft_error, nat_failed, breakout_error) {
-                (Some(e), _, _, _) | (None, None, Some(e), _) | (None, None, None, Some(e)) => {
-                    Err(e.into())
-                }
-                (None, Some(e), _, _) => {
-                    Err(SysError::new("read nftables table bridge wanderlan", e).into())
-                }
-                (None, None, None, None) => hook_failed.map_or(Ok(applied), |e| Err(e.into())),
+            note_unread_table(actual.nft_error.as_deref());
+            return match (nat_failed, breakout_error) {
+                (Some(e), _) | (None, Some(e)) => Err(e.into()),
+                (None, None) => match hook_failed.or(table_failed) {
+                    Some(e) => Err(e.into()),
+                    None => Ok(applied),
+                },
             };
         }
         for change in changes {
@@ -1407,20 +1402,15 @@ pub async fn reconcile<N: System>(
             match apply(net, &actual, &change).await {
                 Ok(()) => {}
                 // The kernel turned out to run no BPF programs: the next
-                // round says why (VLAN mappings) or goes on without them
-                // (MSS clamping, splitting packets, broadcast DHCP replies).
+                // round says why (VLAN mappings, the split horizon) or goes
+                // on without them (MSS clamping, splitting packets, broadcast
+                // DHCP replies).
                 Err(_) if actual.bpf_unavailable.is_none() && net.bpf_unavailable().is_some() => {
                     continue 'rounds;
                 }
                 // nftables has no bridge meta: the next round writes the
                 // tables of the breakout without it.
                 Err(_) if !actual.no_bridge_meta && !net.bridge_meta() => continue 'rounds,
-                // The table an older version left stays (the split horizon
-                // must not be missing).
-                Err(e) if is_nft(&change) && desired.split.is_empty() => {
-                    nft_failed = Some(e);
-                    continue;
-                }
                 Err(e) if is_nat(&change) => {
                     nat_failed = Some(e);
                     continue;
@@ -1429,8 +1419,14 @@ pub async fn reconcile<N: System>(
                     breakout_failed = Some(e);
                     continue;
                 }
+                Err(e) if matches!(change, Change::DeleteNftTable) => {
+                    table_failed = Some(e);
+                    continue;
+                }
                 Err(e) => match &change {
-                    Change::SetHook { dev, spec, .. } if spec.vlan.is_empty() => {
+                    Change::SetHook { dev, spec, .. }
+                        if spec.vlan.is_empty() && spec.split.is_empty() =>
+                    {
                         refused.insert((dev.clone(), spec.direction));
                         hook_failed = Some(e);
                         continue;
@@ -1458,7 +1454,9 @@ pub async fn reconcile<N: System>(
         }
     }
     let mut pending = plan(desired, &Actual::observe_with(net, breakout).await?)?;
-    pending.retain(|c| !is_refused(&refused, c));
+    pending.retain(|c| {
+        !is_refused(&refused, c) && !(table_failed.is_some() && matches!(c, Change::DeleteNftTable))
+    });
     if pending.is_empty() {
         Ok(applied)
     } else {
@@ -1470,11 +1468,36 @@ pub async fn reconcile<N: System>(
 /// A change for a program the kernel refused (`refused`: interface and
 /// direction): it is not tried again in this reconcile, and the filter of an
 /// older version that splits the packets stays where it was to be replaced.
+/// One that maps VLANs or keeps the split horizon is always tried (refused,
+/// it stops the reconcile).
 fn is_refused(refused: &BTreeSet<(String, Direction)>, change: &Change) -> bool {
     match change {
-        Change::SetHook { dev, spec, .. } => refused.contains(&(dev.clone(), spec.direction)),
+        Change::SetHook { dev, spec, .. } => {
+            spec.vlan.is_empty()
+                && spec.split.is_empty()
+                && refused.contains(&(dev.clone(), spec.direction))
+        }
         Change::DelOldFrag { dev } => refused.contains(&(dev.clone(), Direction::Egress)),
         _ => false,
+    }
+}
+
+/// Logs that the table `bridge wanderlan` of older versions could not be
+/// read (`why`; `None`: it could), once per reason: nothing this version
+/// wants is there, so the reconcile goes on, and what an older version left
+/// there stays.
+fn note_unread_table(why: Option<&str>) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.as_deref() != why {
+        if let Some(why) = why {
+            tracing::warn!(
+                "nftables table bridge wanderlan not read (what an older version left there stays): {why}"
+            );
+        }
+        *last = why.map(str::to_string);
     }
 }
 
@@ -1592,8 +1615,9 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         Ok(nft) => (nft, None),
         Err(e) => (None, Some(e.to_string())),
     };
-    // Not read: table bridge wanderlan may stay (its split horizon, what
-    // older versions left in it), so the teardown is not done.
+    // Not read: the table bridge wanderlan an older version left may stay
+    // (its split horizon, what else it had in it), so the teardown is not
+    // done.
     if let Some(e) = &nft_error {
         problems.push(e.clone());
     }

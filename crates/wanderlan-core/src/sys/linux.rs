@@ -1,13 +1,13 @@
 //! The real system: rtnetlink for links, bridge and tc, `nft` for nftables.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::SocketAddrV4;
 
 use super::netlink::Netlink;
-use super::nft::{CachedNft, NftCli, NftOps, NftState, SplitRule, VlanRule};
+use super::nft::{CachedNft, NftCli, NftOps, NftState};
 use super::nft_ip::{LearnCli, LearnOps, LearnState, LearnTable, Learned};
 
-/// How long the rules read from nftables are trusted.
+/// How long what was read of the table of older versions is trusted.
 const NFT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 use super::hook::HookSpec;
 use super::tc::{Direction, IfTc, TcOps, TcRule};
@@ -20,7 +20,7 @@ use super::{
 pub struct LinuxSystem {
     /// rtnetlink backend.
     pub net: Netlink,
-    /// nftables backend (its reads are cached).
+    /// The nftables table of older versions (its reads are cached).
     pub nft: CachedNft<NftCli>,
     /// Where the clients are (table `ip wanderlan`).
     pub learn: LearnCli,
@@ -145,13 +145,6 @@ impl TcOps for LinuxSystem {
 impl NftOps for LinuxSystem {
     async fn nft_state(&self) -> SysResult<Option<NftState>> {
         self.nft.nft_state().await
-    }
-    async fn set_nft_rules(
-        &self,
-        split: &BTreeSet<SplitRule>,
-        vlan: &BTreeSet<VlanRule>,
-    ) -> SysResult<()> {
-        self.nft.set_nft_rules(split, vlan).await
     }
     async fn delete_table(&self) -> SysResult<()> {
         self.nft.delete_table().await

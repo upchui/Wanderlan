@@ -93,25 +93,6 @@ pub fn parse_name(name: &str) -> Option<(Direction, u32)> {
     Some((direction, hash))
 }
 
-/// The decision tree over `rules` (sorted) for the VLAN ID in r2: jumps to
-/// the leaf of the rule it finds, else to `none`.
-fn tree(a: &mut Asm, rules: &[(u16, TcAction)], leaves: &[Label], none: Label) {
-    if rules.len() <= 3 {
-        for ((vid, _), leaf) in rules.iter().zip(leaves) {
-            a.jmpi(JEQ, R2, i32::from(*vid), *leaf);
-        }
-        a.ja(none);
-        return;
-    }
-    let mid = rules.len() / 2;
-    let right = a.label();
-    a.jmpi(JEQ, R2, i32::from(rules[mid].0), leaves[mid]);
-    a.jmpi(JGT, R2, i32::from(rules[mid].0), right);
-    tree(a, &rules[..mid], &leaves[..mid], none);
-    a.bind(right);
-    tree(a, &rules[mid + 1..], &leaves[mid + 1..], none);
-}
-
 /// The block of the rules of a direction (sorted by VLAN, see
 /// [`rules_of`]; at least one), r6 the skb: a frame a rule drops goes to
 /// `drop`, every other one (rewritten or not) on to `next`. Nothing is
@@ -131,7 +112,13 @@ pub(super) fn emit(a: &mut Asm, rules: &[(u16, TcAction)], next: Label, drop: La
             TcAction::Translate(_) => a.label(),
         })
         .collect();
-    tree(a, rules, &leaves, next);
+    // The decision tree over the VLANs of the rules, one value each.
+    let vids: Vec<(i32, i32, Label)> = rules
+        .iter()
+        .zip(&leaves)
+        .map(|((vid, _), leaf)| (i32::from(*vid), i32::from(*vid), *leaf))
+        .collect();
+    a.tree(R2, &vids, next);
     // A translation: r8 = the new tag, its priority bits kept.
     for ((_, action), leaf) in rules.iter().zip(&leaves) {
         if let TcAction::Translate(to) = action {

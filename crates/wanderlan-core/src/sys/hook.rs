@@ -42,6 +42,11 @@ pub struct HookSpec {
     /// The VLAN rules of a trunk port in this direction, sorted by VLAN ID
     /// ([`super::vlan::rules_of`]).
     pub vlan: Vec<(u16, TcAction)>,
+    /// The split horizon of a site that passes VLANs on between servers:
+    /// frames of these VLANs that came in through another tunnel of the
+    /// group are not passed on here (outgoing frames of a tunnel,
+    /// [`super::split`]), sorted by port.
+    pub split: Vec<SplitFrom>,
     /// DHCP requests to the broadcast address that came in through a trunk
     /// port in a VLAN ask for broadcast replies when they leave here
     /// (outgoing frames of the other ports of its bridge, [`super::dhcp`]),
@@ -54,6 +59,19 @@ pub struct HookSpec {
     /// Split IPv4 packets larger than this many bytes (outgoing frames of a
     /// tunnel, [`super::frag`]).
     pub frag: Option<u16>,
+}
+
+/// Where frames come from that a tunnel does not pass on (split horizon),
+/// as the rules `wl split …` of nftables did (`iifname {ports} oifname
+/// {ports} vlan id {vlans} drop`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SplitFrom {
+    /// Name of the other tunnel.
+    pub port: String,
+    /// Its interface index (what the program compares).
+    pub ifindex: u32,
+    /// The VLANs, as sorted ranges that neither overlap nor touch.
+    pub vlans: Vec<(u16, u16)>,
 }
 
 /// Where DHCP requests come from that ask for broadcast replies: a trunk
@@ -85,6 +103,7 @@ impl HookSpec {
         Self {
             direction,
             vlan: Vec::new(),
+            split: Vec::new(),
             dhcp: Vec::new(),
             mss: None,
             frag: None,
@@ -93,7 +112,11 @@ impl HookSpec {
 
     /// True if the spec asks for nothing (no program).
     pub fn is_empty(&self) -> bool {
-        self.vlan.is_empty() && self.dhcp.is_empty() && self.mss.is_none() && self.frag.is_none()
+        self.vlan.is_empty()
+            && self.split.is_empty()
+            && self.dhcp.is_empty()
+            && self.mss.is_none()
+            && self.frag.is_none()
     }
 
     /// The hash identifying the program: FNV-1a over the direction, what
@@ -119,6 +142,9 @@ impl HookSpec {
         let head = NAME_PREFIX.len() + 1 + 8 + 1;
         // The tokens after the VLAN rules (short ones).
         let mut rest = Vec::new();
+        if !self.split.is_empty() {
+            rest.push(format!("split={}", self.split.len()));
+        }
         if !self.dhcp.is_empty() {
             let from: Vec<String> = self
                 .dhcp
@@ -206,6 +232,24 @@ impl HookSpec {
                 .to_string()
             })
             .collect();
+        for from in &self.split {
+            let vlans: Vec<String> = from
+                .vlans
+                .iter()
+                .map(|&(a, b)| {
+                    if a == b {
+                        a.to_string()
+                    } else {
+                        format!("{a}-{b}")
+                    }
+                })
+                .collect();
+            parts.push(format!(
+                "VLANs {} from {} not passed on here",
+                vlans.join(","),
+                from.port
+            ));
+        }
         for d in &self.dhcp {
             parts.push(format!(
                 "DHCP broadcasts from {} in VLAN {} ask for broadcast replies",
@@ -240,6 +284,8 @@ pub struct HookName {
     pub hash: u32,
     /// The token `vlan=`: VLAN rules.
     pub vlan: bool,
+    /// The token `split=`: the split horizon.
+    pub split: bool,
     /// The token `dhcp=`: DHCP requests ask for broadcast replies.
     pub dhcp: bool,
     /// The token `mss=<v4>/<v6>`.
@@ -269,6 +315,7 @@ pub fn parse_name(name: &str) -> Option<HookName> {
         direction,
         hash,
         vlan: false,
+        split: false,
         dhcp: false,
         mss: None,
         frag: None,
@@ -276,6 +323,8 @@ pub fn parse_name(name: &str) -> Option<HookName> {
     for word in words {
         if word.starts_with("vlan=") {
             out.vlan = true;
+        } else if word.starts_with("split=") {
+            out.split = true;
         } else if word.starts_with("dhcp=") {
             out.dhcp = true;
         } else if let Some(mss) = word.strip_prefix("mss=") {
@@ -301,6 +350,7 @@ pub fn parse_filter_name(name: &str) -> Option<HookName> {
             direction,
             hash,
             vlan: true,
+            split: false,
             dhcp: false,
             mss: None,
             frag: None,
@@ -376,6 +426,7 @@ mod tests {
                 direction: Direction::Ingress,
                 hash: spec.hash(),
                 vlan: true,
+                split: false,
                 dhcp: false,
                 mss: None,
                 frag: Some(1446),
@@ -409,6 +460,7 @@ mod tests {
                 direction: Direction::Egress,
                 hash: 0x1234_abcd,
                 vlan: true,
+                split: false,
                 dhcp: false,
                 mss: None,
                 frag: None,
