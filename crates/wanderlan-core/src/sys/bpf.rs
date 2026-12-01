@@ -815,12 +815,39 @@ pub(super) fn test_run(prog: &OwnedFd, frame: &[u8]) -> Result<(u32, Vec<u8>), S
 /// (`ingress_ifindex`: a frame the bridge forwards; 0: none). Kernels
 /// before 6.1 do not take that (`EINVAL`).
 #[cfg(test)]
-#[allow(unsafe_code)]
 pub(super) fn test_run_from(
     prog: &OwnedFd,
     frame: &[u8],
     came_in_on: u32,
 ) -> Result<(u32, Vec<u8>), String> {
+    test_run_repeat(prog, frame, came_in_on, 1).map(|run| (run.ret, run.out))
+}
+
+/// What [`test_run_repeat`] saw.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct TestRun {
+    /// What the last run returned.
+    pub ret: u32,
+    /// The frame as the last run left it.
+    pub out: Vec<u8>,
+    /// The mean time of a run in ns, as the kernel measured it
+    /// (`duration`: the runs and its loop around them, not the call).
+    pub ns: u32,
+}
+
+/// [`test_run_from`] `repeat` times in one call. The kernel runs the
+/// program again on the same skb, as the run before left it: a frame the
+/// program changes (an MSS clamped, a packet split) is changed only in the
+/// first run.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(super) fn test_run_repeat(
+    prog: &OwnedFd,
+    frame: &[u8],
+    came_in_on: u32,
+    repeat: u32,
+) -> Result<TestRun, String> {
     const BPF_PROG_TEST_RUN: libc::c_long = 10;
     let mut out = vec![0u8; frame.len() + 512];
     let size = |n: usize| u32::try_from(n).map_err(|e| e.to_string());
@@ -838,7 +865,7 @@ pub(super) fn test_run_from(
     put32(&mut attr, 12, size(out.len())?);
     put64(&mut attr, 16, frame.as_ptr() as u64);
     put64(&mut attr, 24, out.as_mut_ptr() as u64);
-    put32(&mut attr, 32, 1);
+    put32(&mut attr, 32, repeat);
     if came_in_on != 0 {
         put32(&mut attr, 40, size(ctx.len())?);
         put64(&mut attr, 48, ctx.as_ptr() as u64);
@@ -847,7 +874,7 @@ pub(super) fn test_run_from(
     // BPF_PROG_TEST_RUN; the frame, the buffer for the result and the
     // context live for the duration of the call, with their sizes (the
     // context only read). The kernel writes the return
-    // value and the size of the result back into `attr`.
+    // value, the size of the result and the duration back into `attr`.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_bpf,
@@ -865,7 +892,11 @@ pub(super) fn test_run_from(
     let get32 =
         |at: usize| u32::from_ne_bytes([attr[at], attr[at + 1], attr[at + 2], attr[at + 3]]);
     out.truncate(usize::try_from(get32(12)).map_err(|e| e.to_string())?);
-    Ok((get32(4), out))
+    Ok(TestRun {
+        ret: get32(4),
+        out,
+        ns: get32(36),
+    })
 }
 
 /// Runs `f` in a thread of its own that has only the capabilities of the

@@ -10,6 +10,64 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A benchmark that can tell
+
+- `scripts/bench.sh --ref A --ref B` compares two commits in one session:
+  both images are built first, both topologies run side by side, and every
+  measurement runs on A and on B right after each other, in the order ABBA
+  over 7 rounds of 6 s (`--rounds`, `--duration`). Per measurement the
+  report gives the median of the paired differences B − A with a bootstrap
+  95 % confidence interval, and "not significant" where it contains 0. The
+  same ref twice (A/A) shows the noise floor of the box. One ref alone
+  still works (each run, median, spread).
+- The noise floor here (x86 laptop, kernel 7.3, Docker restricted to the
+  E-cores; A/A of 9b87767, 7 rounds of 6 s; half the width of the
+  interval of B − A): TCP with 1 flow ±1 %, with 4 flows ±3 %, IPv6 and
+  the other way ±3 %; packets per second ±3 % with 64-byte and ±0.5 %
+  with 256-byte datagrams; the softirq time of all cores ±1–2 %; short
+  connections ±10–40 %; the tunnel speed test ±5–20 %. With 7 rounds the
+  interval holds the true median in about 88 % of cases, not 95 %: 5 of
+  57 measurements came out "significant" with A and B the same.
+- Every flow is an iperf3 process of its own, pinned with `-A` to a client
+  and a server core (`--cores`, `--server-cores`; by default the fastest
+  cores), N flows at once (`--flows`, default 4), so that a change that
+  spreads the work over the cores shows. The report names the governor,
+  energy preference, turbo and platform profile.
+- New: packets per second with 64 and 256 byte UDP datagrams in N flows,
+  with GSO, TSO and GRO off in every namespace, so that one skb is one
+  packet (TCP over veth carries super-packets, and one UDP sender was
+  limited by itself): kpps received, loss, and the CPU per packet.
+- Around each measurement the counters of every namespace (router, sites,
+  clients) as deltas: link and qdisc drops and errors, the TCP and UDP
+  counters of `nstat` (retransmits, backlog and receive queue drops, SACK
+  reordering, buffer errors, failed reassemblies) and per CPU the drops and
+  time squeezes of softnet_stat. TCP retransmits as loss events (seconds of
+  a flow with retransmits) and per 1000 segments sent, instead of a median
+  that was either 0 or hundreds.
+- The CPU of every core over a window inside each run (/proc/stat: busy,
+  softirq; NET_RX per second), how far the softirq work spreads (all cores
+  ÷ the busiest), instead of the host-wide share scraped from `wanderlan
+  perf`.
+- `scripts/bpf-cost.sh`: what each block of the BPF programs costs on the
+  kernel of the box. Programs with more and more blocks (none, MSS, MSS and
+  splitting, NAT, the split horizon, DHCP and breakout of a tunnel,
+  learning, VLAN rules and breakouts of a trunk port) run 10^6 times on
+  typical frames (`BPF_PROG_TEST_RUN`, pinned to one core): ns per run, and
+  the first run on a fresh frame (a clamp, a split). On x86 (kernel 7.3,
+  an E-core at 3.7 GHz), above the 5 ns of an empty program: the MSS
+  clamp 5–6 ns for a frame it leaves (32 for a SYN at the limit, about
+  50 for one it clamps), splitting 2–3 ns for a frame that fits (about
+  500 for one it splits, its parts sent included), learning 5–6, the
+  breakouts of a trunk port 9–15, everything a tunnel can have 18. NAT
+  costs 1 ns once the frame has a hash, and about 60 ns where it has to
+  compute one (the VXLAN interface would compute it anyway). With
+  `bpf_stats_enabled` the same MSS programs showed 50–60 ns per run in the
+  benchmark, against 11 here: most of that is likely the statistics
+  themselves (a clock read before and after every run) and colder caches.
+  A 64-byte packet costs about 12 µs of CPU on its way through the Docker
+  topology (veth pairs, bridges, VXLAN, the router): the programs are well
+  below 1 % of that, under the noise floor of the benchmark.
+
 ### The switch check watches in BPF
 
 - The marker of the switch check is looked for by a small BPF program on

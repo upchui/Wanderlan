@@ -1,64 +1,138 @@
 #!/usr/bin/env bash
-# Measures the datapath, to compare commits: two sites in Docker
+# Measures the datapath, to judge a change: two sites in Docker
 # (tests/bench/compose.yml) joined into one network, a client with VLAN 20 on
 # each trunk, traffic between the clients through trunk → bridge → VXLAN →
-# bridge → trunk. Every measurement runs once per round (the rounds
-# interleave, so a drift of the box spreads over all of them); the report
-# has each run, the median and the spread ((max − min) / median).
+# bridge → trunk.
 #
-# Usage: scripts/bench.sh [--ref <git-ref>] [-- <docker build arguments>]
-#   without --ref   the working tree
-#   --ref 358b5a2   a commit, built from `git archive` (no checkout)
+# Usage: scripts/bench.sh [options] [-- <docker build arguments>]
+#   (no --ref)            the working tree alone
+#   --ref <git-ref>       a commit, built from `git archive` (no checkout);
+#                         `.` is the working tree
+#   --ref A --ref B       A/B (also --a A --b B): both images built first,
+#                         both topologies up side by side; every measurement
+#                         runs on A and on B right after each other, in the
+#                         order ABBA over the rounds (A first in odd rounds)
+#   --ref A --ref A       A/A: the same twice, for the noise floor
+#   --rounds N            rounds (default 7)
+#   --duration S          seconds per iperf3 run (default 6; TCP 1 s more,
+#                         omitted)
+#   --flows N             flows of the runs with several (default 4)
+#   --cores LIST          cores of the iperf3 clients on c-site1, flow k on
+#                         the k-th (e.g. 0-3,8; default: the fastest cores,
+#                         by their highest frequency)
+#   --server-cores LIST   cores of the servers on c-site2 (default: the next
+#                         fastest after those of the clients)
+#   --name NAME           of the report (default: the ref or `worktree`;
+#                         A/B <A>-vs-<B>; A/A <A>-aa)
 #
-# Measured, between the clients: iperf3 TCP over IPv4 (-P 1, -P 4, -R) and
-# IPv6, UDP with 1400 and 64 byte datagrams at full rate (-b 0); 1000 short
-# TCP connections over IPv4 and IPv6 (tests/bench/conn.pl). On the sites:
-# `wanderlan speedtest site2` on site1, `wanderlan perf` on site2 during TCP
-# -P 1. Then one more round with kernel.bpf_stats_enabled=1 (host-wide; the
-# previous value is restored) for the run time of the wl_ BPF programs
+# Measured between the clients, every flow an iperf3 process of its own,
+# pinned with -A to its client and server core: TCP over IPv4 with 1 and N
+# flows, the other way (-R) and over IPv6 with 1; packets per second: UDP
+# with 64 and 256 byte datagrams at full rate in N flows, with GSO, TSO and
+# GRO off on every interface of the clients, the sites and the router (one
+# skb is one packet; the host's ends of the veth pairs keep theirs); 1000
+# short TCP connections over IPv4 and IPv6 (tests/bench/conn.pl, pinned with
+# taskset). On the sites: `wanderlan speedtest site2` on site1.
+#
+# Around each measurement, as deltas: the counters of every namespace
+# (router, sites, clients): drops and errors of the links (`ip -s -s -j
+# link`) and qdiscs (`tc -s -j qdisc`), and of `nstat` TCP retransmits,
+# backlog and receive queue drops, SACK reordering, DSACK undos, lost
+# retransmits, UDP buffer errors and failed reassemblies; per CPU dropped
+# and time squeeze of /proc/net/softnet_stat (the same in every namespace).
+# TCP also as loss events (seconds of a flow with retransmits in the iperf3
+# JSON) and retransmits per 1000 segments sent. Inside each iperf3 run, over
+# a window from 1.5 s to 0.5 s before its end: the time of every core
+# (/proc/stat: user, sys, irq, softirq, steal, idle), NET_RX and NET_TX of
+# /proc/softirqs and the packets processed (softnet_stat). Containers see
+# the host's /proc/stat: it is the host's view, so the box should be idle,
+# and the pinning keeps the flows on known cores.
+#
+# Then one more round per side with kernel.bpf_stats_enabled=1 (host-wide;
+# the previous value is restored) for the run time of the wl_ BPF programs
 # attached in the sites; it does not count for the other numbers (the
-# statistics cost time per run).
+# statistics cost time per run). The cost of each block of the programs
+# alone: scripts/bpf-cost.sh.
 #
-# Output: target/bench/<ref|worktree>.md (also printed), with the host
-# kernel and CPU; the raw results in target/bench/<ref|worktree>/.
+# Output: target/bench/<name>.md (also printed), with the host kernel, CPU,
+# governor and turbo; the raw results in target/bench/<name>/ (data.tsv:
+# side, round, measurement, unit, value; counters.tsv; cpu.tsv; the JSON
+# of every run). A/B: per measurement the medians over the rounds and the
+# median of the paired differences B − A (the two runs of a round) with a
+# bootstrap 95 % confidence interval, "not significant" where it contains
+# 0. One ref: each run, the median and the spread. Then the CPU per core,
+# the counters that were not zero, and the runs.
 #
-# Needs only Docker, bash and git on amd64 or arm64 (e.g. a Raspberry Pi
-# 5/CM5): every image builds for the platform of the host. Loads the kernel
-# modules like the integration tests (scripts/load-modules.sh). Numbers are
-# comparable only between runs on the same otherwise idle box: compare two
-# refs right after each other, e.g.
-#   scripts/bench.sh --ref 358b5a2 && scripts/bench.sh
+# Needs only Docker, bash, git and awk on amd64 or arm64 (e.g. a Raspberry
+# Pi 5/CM5): every image builds for the platform of the host. Loads the
+# kernel modules like the integration tests (scripts/load-modules.sh).
+# Nothing else should run on the box meanwhile; compare A/B, not two
+# reports made at different times:
+#   scripts/bench.sh --ref 358b5a2 --ref .
 #
-#   ROUNDS=3      rounds (the median of these)
-#   DURATION=10   seconds per iperf3 run (plus 1 s omitted for TCP)
 #   CONNS=1000    connections per short-connection run
 #   BPF_STATS=0   no round with BPF statistics
+#   SPEEDTEST=0   no `wanderlan speedtest`
+#   BOOTSTRAP     resamples for the confidence intervals (default 10000)
 #   KEEP=1        keep the containers afterwards
-#   PROJECT       compose project (default wanderlan-bench)
+#   PROJECT       compose project (default wanderlan-bench; A/B: -a, -b)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 BENCH_DIR=$ROOT/tests/bench
-ROUNDS=${ROUNDS:-3}
-DURATION=${DURATION:-10}
+ROUNDS=${ROUNDS:-7}
+DURATION=${DURATION:-6}
+FLOWS=${FLOWS:-4}
+CORES=${CORES:-}
+SERVER_CORES=${SERVER_CORES:-}
 CONNS=${CONNS:-1000}
 BPF_STATS=${BPF_STATS:-1}
+SPEEDTEST=${SPEEDTEST:-1}
+BOOTSTRAP=${BOOTSTRAP:-10000}
 PROJECT=${PROJECT:-wanderlan-bench}
-PAUSE=2
+PAUSE=1
 
-ref=""
+die() { echo "$*" >&2; exit 2; }
+log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
+
+refs=("" "")
+name=""
 build_args=()
+set_ref() { # set_ref <slot|next> <ref>
+  local slot=$1
+  [ -n "$2" ] || die "an empty ref"
+  if [ "$slot" = next ]; then
+    if [ -z "${refs[0]}" ]; then slot=0; elif [ -z "${refs[1]}" ]; then slot=1; else die "at most two refs"; fi
+  fi
+  refs[slot]=$2
+}
 while [ $# -gt 0 ]; do
   case "$1" in
-    --ref) ref=${2:?--ref needs a git ref}; shift 2 ;;
-    --ref=*) ref=${1#--ref=}; shift ;;
+    --ref | --a | --b)
+      [ $# -ge 2 ] || die "$1 needs a git ref"
+      case "$1" in --a) set_ref 0 "$2" ;; --b) set_ref 1 "$2" ;; *) set_ref next "$2" ;; esac
+      shift 2 ;;
+    --ref=*) set_ref next "${1#--ref=}"; shift ;;
+    --rounds) ROUNDS=${2:?}; shift 2 ;;
+    --duration) DURATION=${2:?}; shift 2 ;;
+    --flows) FLOWS=${2:?}; shift 2 ;;
+    --cores) CORES=${2:?}; shift 2 ;;
+    --server-cores) SERVER_CORES=${2:?}; shift 2 ;;
+    --name) name=${2:?}; shift 2 ;;
     --) shift; build_args=("$@"); break ;;
     -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
-    *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
+    *) die "unknown argument: $1 (see --help)" ;;
   esac
 done
+[ -n "${refs[0]}" ] || [ -z "${refs[1]}" ] || die "--b without --a"
+[ -n "${refs[0]}" ] || refs[0]=.
+for n in "$ROUNDS" "$DURATION" "$FLOWS" "$BOOTSTRAP"; do
+  [[ $n =~ ^[1-9][0-9]*$ ]] || die "not a positive number: $n"
+done
+((DURATION >= 3)) || die "--duration: at least 3 s"
+WINDOW=$((DURATION - 2)) # the CPU window: from 1.5 s to 0.5 s before the end
 
-log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
+# ---- the sides -------------------------------------------------------------
 
 # The version of a commit, like scripts/version.sh for HEAD.
 ref_version() {
@@ -74,57 +148,158 @@ ref_version() {
   echo "$major.$minor.$((patch + count))"
 }
 
-if [ -n "$ref" ]; then
-  commit=$(git rev-parse --verify --quiet "$ref^{commit}") || { echo "unknown ref: $ref" >&2; exit 2; }
-  name=${ref//[^A-Za-z0-9_.-]/-}
-  version=$(ref_version "$commit")
-  label=$(git rev-parse --short=7 "$commit")
-else
-  name=worktree
-  version=$(scripts/version.sh)
-  label=$(scripts/version.sh --commit)
+SIDES=(0)
+[ -z "${refs[1]}" ] || SIDES=(0 1)
+SID=(A B)
+COMMIT=() NAME=() VERSION=() LABEL=() IMAGE=() PROJ=() UL=(10.152 10.153) TR=(10.252 10.253)
+for i in "${SIDES[@]}"; do
+  if [ "${refs[i]}" = . ]; then
+    COMMIT[i]=. NAME[i]=worktree
+    VERSION[i]=$(scripts/version.sh)
+    LABEL[i]=$(scripts/version.sh --commit)
+  else
+    COMMIT[i]=$(git rev-parse --verify --quiet "${refs[i]}^{commit}") || die "unknown ref: ${refs[i]}"
+    NAME[i]=${refs[i]//[^A-Za-z0-9_.-]/-}
+    VERSION[i]=$(ref_version "${COMMIT[i]}")
+    LABEL[i]=$(git rev-parse --short=7 "${COMMIT[i]}")
+  fi
+  IMAGE[i]="wanderlan-bench:${NAME[i]}"
+  PROJ[i]=$PROJECT
+done
+MODE=single
+if [ ${#SIDES[@]} = 2 ]; then
+  PROJ=("$PROJECT-a" "$PROJECT-b")
+  if [ "${COMMIT[0]}" = "${COMMIT[1]}" ]; then
+    MODE=aa
+    IMAGE[1]=${IMAGE[0]}
+  else
+    MODE=ab
+    [ "${NAME[0]}" != "${NAME[1]}" ] || NAME[1]="${NAME[1]}-b"
+    IMAGE[1]="wanderlan-bench:${NAME[1]}"
+  fi
 fi
-export BENCH_IMAGE="wanderlan-bench:$name" BENCH_TOOLS_IMAGE=wanderlan-bench-tools
+if [ -z "$name" ]; then
+  case $MODE in
+    single) name=${NAME[0]} ;;
+    aa) name="${NAME[0]}-aa" ;;
+    ab) name="${NAME[0]}-vs-${NAME[1]}" ;;
+  esac
+fi
+export BENCH_TOOLS_IMAGE=wanderlan-bench-tools
+
+# ---- the cores -------------------------------------------------------------
+
+log "Building $BENCH_TOOLS_IMAGE"
+docker build -q -t "$BENCH_TOOLS_IMAGE" "$BENCH_DIR" >/dev/null
+# The cores a container may use (a cpuset of Docker or systemd, e.g.
+# AllowedCPUs of system.slice, may leave some out; iperf3 -A to another one
+# fails).
+ALLOWED=$(docker run --rm --network none "$BENCH_TOOLS_IMAGE" taskset -pc 1 | sed 's/.*: *//')
+
+# The cores containers may use, fastest first (by their highest frequency;
+# ties by number).
+cores_by_speed() {
+  local c f
+  for c in $(expand_cores "$ALLOWED"); do
+    f=$(cat "/sys/devices/system/cpu/cpu$c/cpufreq/cpuinfo_max_freq" 2>/dev/null || echo 0)
+    echo "$f $c"
+  done | sort -k1,1nr -k2,2n | awk '{ print $2 }'
+}
+
+# "0-3,8" → "0 1 2 3 8".
+expand_cores() {
+  local part out=() parts
+  IFS=, read -ra parts <<<"$1"
+  for part in "${parts[@]}"; do
+    if [[ $part =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      mapfile -t -O "${#out[@]}" out < <(seq "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
+    elif [[ $part =~ ^[0-9]+$ ]]; then
+      out+=("$part")
+    else
+      die "not a list of cores: $1"
+    fi
+  done
+  echo "${out[*]}"
+}
+
+# check_cores <list>: dies unless containers may use every core of it.
+check_cores() {
+  local c
+  for c in $(expand_cores "$1"); do
+    [[ " ${BY_SPEED[*]} " == *" $c "* ]] || die "core $c is not one containers may use here ($ALLOWED)"
+  done
+}
+
+mapfile -t BY_SPEED < <(cores_by_speed)
+NCPU=${#BY_SPEED[@]}
+((NCPU > 0)) || die "no cores for the containers? ($ALLOWED)"
+if [ -n "$CORES" ]; then
+  check_cores "$CORES"
+  read -ra CL <<<"$(expand_cores "$CORES")"
+else
+  CL=()
+  for ((k = 0; k < FLOWS; k++)); do CL+=("${BY_SPEED[k % NCPU]}"); done
+fi
+if [ -n "$SERVER_CORES" ]; then
+  check_cores "$SERVER_CORES"
+  read -ra SV <<<"$(expand_cores "$SERVER_CORES")"
+else
+  SV=()
+  for ((k = 0; k < FLOWS; k++)); do SV+=("${BY_SPEED[(FLOWS + k) % NCPU]}"); done
+fi
+client_core() { echo "${CL[$1 % ${#CL[@]}]}"; }
+server_core() { echo "${SV[$1 % ${#SV[@]}]}"; }
+
+# ---- output ----------------------------------------------------------------
+
 OUT=$ROOT/target/bench/$name.md
 RAW=$ROOT/target/bench/$name
 rm -rf "$RAW"
 mkdir -p "$RAW"
-DATA=$RAW/data.tsv       # round, metric, unit, value
-BPF_TESTS=$RAW/bpf-tests.tsv
-BPF_PROGS=$RAW/bpf-programs.tsv
+DATA=$RAW/data.tsv         # side, round, measurement, unit, value
+COUNTERS=$RAW/counters.tsv # side, round, step, namespace, counter, delta
+CPUDATA=$RAW/cpu.tsv       # side, round, step, cpu, busy, user, sys, irq, softirq, steal (%), NET_RX/s, NET_TX/s, processed/s
+STEP_TITLES=$RAW/steps.tsv # step, title
 : >"$DATA"
+: >"$COUNTERS"
+: >"$CPUDATA"
 
-# ---- images --------------------------------------------------------------
+# ---- images ----------------------------------------------------------------
 
 scripts/load-modules.sh >&2 || log "Could not load the kernel modules; going on with those loaded"
-log "Building $BENCH_IMAGE (wanderlan $version, $label)"
-build=(docker build -f docker/Dockerfile --target testnode -t "$BENCH_IMAGE"
-  --build-arg WANDERLAN_VERSION="$version" --build-arg WANDERLAN_COMMIT="$label" "${build_args[@]}")
-if [ -n "$ref" ]; then
-  git archive --format=tar "$commit" | "${build[@]}" -
-else
-  "${build[@]}" .
-fi
-log "Building $BENCH_TOOLS_IMAGE"
-docker build -q -t "$BENCH_TOOLS_IMAGE" "$BENCH_DIR" >/dev/null
+for i in "${SIDES[@]}"; do
+  if [ "$i" = 1 ] && [ "$MODE" = aa ]; then
+    continue
+  fi
+  log "Building ${IMAGE[i]} (wanderlan ${VERSION[i]}, ${LABEL[i]})"
+  build=(docker build -f docker/Dockerfile --target testnode -t "${IMAGE[i]}"
+    --build-arg WANDERLAN_VERSION="${VERSION[i]}" --build-arg WANDERLAN_COMMIT="${LABEL[i]}" "${build_args[@]}")
+  if [ "${COMMIT[i]}" = . ]; then
+    "${build[@]}" .
+  else
+    git archive --format=tar "${COMMIT[i]}" | "${build[@]}" -
+  fi
+done
+# ---- topologies ------------------------------------------------------------
 
-# ---- topology ------------------------------------------------------------
+S=0 # the side the functions below act on
 
-COMPOSE=(docker compose -p "$PROJECT" -f "$BENCH_DIR/compose.yml")
+# dc <compose arguments...>: docker compose for the topology of side S.
+dc() {
+  BENCH_IMAGE=${IMAGE[S]} BENCH_UL=${UL[S]} BENCH_TR=${TR[S]} \
+    docker compose -p "${PROJ[S]}" -f "$BENCH_DIR/compose.yml" "$@"
+}
 
 # x <service> <command>: runs a shell command in a container (never reads
 # the stdin of the script).
 x() {
   local svc=$1
   shift
-  "${COMPOSE[@]}" exec -T "$svc" bash -c "$*" </dev/null
+  dc exec -T "$svc" bash -c "$*" </dev/null
 }
 
 # put <service> <path>: writes stdin to a file in a container.
-put() { "${COMPOSE[@]}" exec -T "$1" sh -c "mkdir -p \"\$(dirname '$2')\" && cat > '$2'"; }
-
-# jq from the tools image where the host has none.
-command -v jq >/dev/null || jq() { docker exec -i "$JQ_CONTAINER" jq "$@"; }
+put() { dc exec -T "$1" sh -c "mkdir -p \"\$(dirname '$2')\" && cat > '$2'"; }
 
 STATS_OLD=""
 cleanup() {
@@ -133,7 +308,9 @@ cleanup() {
       sh -c "echo $STATS_OLD > /proc/sys/kernel/bpf_stats_enabled" || true
   fi
   if [ "${KEEP:-0}" != 1 ]; then
-    "${COMPOSE[@]}" down -v --remove-orphans -t 2 >/dev/null 2>&1 || true
+    for S in "${SIDES[@]}"; do
+      dc down -v --remove-orphans -t 2 >/dev/null 2>&1 || true
+    done
   fi
 }
 trap cleanup EXIT
@@ -157,38 +334,11 @@ wait_until() {
 give_up() {
   local s
   for s in site1 site2; do
-    echo "----- $s: wanderland.log -----" >&2
+    echo "----- ${SID[S]} $s: wanderland.log -----" >&2
     x "$s" "tail -n 60 /var/log/wanderland.log; wanderlan status 2>&1 | head -n 40" >&2 || true
   done
   exit 1
 }
-
-log "Starting the topology ($PROJECT)"
-"${COMPOSE[@]}" down -v --remove-orphans -t 2 >/dev/null 2>&1 || true
-"${COMPOSE[@]}" up -d --pull never >&2
-JQ_CONTAINER=$("${COMPOSE[@]}" ps -q t-site1)
-for svc in router site1 c-site1 site2 c-site2; do
-  wait_until 30 "$svc ready" x "$svc" "test -f /run/node-ready" || give_up
-done
-
-# The sites as in tests/integration (lib.sh: network_toml, configure).
-network='[network]
-revision = 1
-vlans = "20"
-
-[[site]]
-name = "site1"
-address = "10.152.1.10"
-
-[[site]]
-name = "site2"
-address = "10.152.2.10"
-'
-for s in site1 site2; do
-  printf '%s' "$network" | put "$s" /etc/wanderlan/network.toml
-  printf 'self = "%s"\ntrunk = "trunk0"\n' "$s" | put "$s" /etc/wanderlan/local.toml
-  x "$s" "wl-daemon start"
-done
 
 # ready <site>: every peer confirmed, its tunnel up and the MSS clamped
 # (after the first path MTU measurement).
@@ -198,17 +348,6 @@ ready() {
   [ "$(jq -r '[.peers[] | .identity_state == "confirmed" and .port_state == "up" and .mss != null]
     | length > 0 and all' <<<"$st")" = true ]
 }
-for s in site1 site2; do
-  wait_until 180 "$s: peer confirmed, tunnel up, MSS clamped" ready "$s" || give_up
-done
-
-for c in 1 2; do
-  x "c-site$c" "ip link add link trunk0 name trunk0.20 type vlan id 20 &&
-    ip addr add 10.20.0.$c/24 dev trunk0.20 && ip -6 addr add fd20::$c/64 dev trunk0.20 nodad &&
-    ip link set trunk0.20 up"
-done
-wait_until 30 "c-site1 reaches c-site2 in VLAN 20 (IPv4)" x c-site1 "ping -c 2 -i 0.2 -W 1 10.20.0.2" || give_up
-wait_until 30 "c-site1 reaches c-site2 in VLAN 20 (IPv6)" x c-site1 "ping -6 -c 2 -i 0.2 -W 1 fd20::2" || give_up
 
 # Lines of the daemon log that describe system changes (as
 # tests/integration/lib.sh).
@@ -234,11 +373,55 @@ settle() {
     before=$after
   done
 }
-log "Waiting until the daemons change nothing any more"
-settle || { echo "the daemons keep changing the system" >&2; give_up; }
+
+for S in "${SIDES[@]}"; do
+  log "Starting the topology ${PROJ[S]} (${SID[S]}: ${IMAGE[S]})"
+  dc down -v --remove-orphans -t 2 >/dev/null 2>&1 || true
+  dc up -d --pull never >&2
+done
+for S in "${SIDES[@]}"; do
+  for svc in router site1 c-site1 site2 c-site2; do
+    wait_until 30 "${SID[S]}: $svc ready" x "$svc" "test -f /run/node-ready" || give_up
+  done
+  # The sites as in tests/integration (lib.sh: network_toml, configure).
+  network="[network]
+revision = 1
+vlans = \"20\"
+
+[[site]]
+name = \"site1\"
+address = \"${UL[S]}.1.10\"
+
+[[site]]
+name = \"site2\"
+address = \"${UL[S]}.2.10\"
+"
+  for s in site1 site2; do
+    printf '%s' "$network" | put "$s" /etc/wanderlan/network.toml
+    printf 'self = "%s"\ntrunk = "trunk0"\n' "$s" | put "$s" /etc/wanderlan/local.toml
+    x "$s" "wl-daemon start"
+  done
+done
+TUNNEL=() CHANGES_BEFORE=() ATTACHED=() BPF_IDS=()
+for S in "${SIDES[@]}"; do
+  for s in site1 site2; do
+    wait_until 180 "${SID[S]}: $s: peer confirmed, tunnel up, MSS clamped" ready "$s" || give_up
+  done
+  for c in 1 2; do
+    x "c-site$c" "ip link add link trunk0 name trunk0.20 type vlan id 20 &&
+      ip addr add 10.20.0.$c/24 dev trunk0.20 && ip -6 addr add fd20::$c/64 dev trunk0.20 nodad &&
+      ip link set trunk0.20 up"
+  done
+  wait_until 30 "${SID[S]}: c-site1 reaches c-site2 in VLAN 20 (IPv4)" x c-site1 "ping -c 2 -i 0.2 -W 1 10.20.0.2" || give_up
+  wait_until 30 "${SID[S]}: c-site1 reaches c-site2 in VLAN 20 (IPv6)" x c-site1 "ping -6 -c 2 -i 0.2 -W 1 fd20::2" || give_up
+done
+for S in "${SIDES[@]}"; do
+  log "${SID[S]}: waiting until the daemons change nothing any more"
+  settle || { echo "the daemons keep changing the system" >&2; give_up; }
+  TUNNEL[S]=$(x site1 "tun site2")
+  CHANGES_BEFORE[S]=$(changes)
+done
 log "Settled"
-tunnel=$(x site1 "tun site2")
-changes_before=$(changes)
 
 # The datapath as measured: BPF programs on the interfaces, nftables tables.
 bpf_attached() { # JSON: [{id, at: "<site> <dev> <direction>", filter}]
@@ -252,90 +435,275 @@ bpf_progs() { # JSON: [{id, name, runs, ns}] of every wl_ program on the host
   x t-site1 "bpftool -j prog show" |
     jq -c '[.[] | select((.name // "") | startswith("wl_")) | {id, name, runs: (.run_cnt // 0), ns: (.run_time_ns // 0)}]'
 }
-ATTACHED=$(bpf_attached)
-BPF_IDS=$(jq -c 'map(.id)' <<<"$ATTACHED")
-progs=$(bpf_progs)
-jq -r --argjson p "$progs" '.[] | .id as $i | "\(.at): \(.filter) (\([$p[] | select(.id == $i) | .name][0] // "?"))"' \
-  <<<"$ATTACHED" >"$RAW/datapath.txt"
-for s in site1 site2; do
-  echo "$s nftables: $(x "$s" "nft list tables 2>/dev/null | sed 's/^table //' | paste -sd, -")" >>"$RAW/datapath.txt"
+for S in "${SIDES[@]}"; do
+  mkdir -p "$RAW/${SID[S]}"
+  ATTACHED[S]=$(bpf_attached)
+  BPF_IDS[S]=$(jq -c 'map(.id)' <<<"${ATTACHED[S]}")
+  progs=$(bpf_progs)
+  jq -r --argjson p "$progs" '.[] | .id as $i | "\(.at): \(.filter) (\([$p[] | select(.id == $i) | .name][0] // "?"))"' \
+    <<<"${ATTACHED[S]}" >"$RAW/${SID[S]}/datapath.txt"
+  for s in site1 site2; do
+    echo "$s nftables: $(x "$s" "nft list tables 2>/dev/null | sed 's/^table //' | paste -sd, -")" >>"$RAW/${SID[S]}/datapath.txt"
+  done
 done
 
-# ---- measurements ----------------------------------------------------------
+# ---- counters and CPU --------------------------------------------------------
+
+# The tools containers of the namespaces, and the names of these.
+NS_SVCS=(t-router t-site1 t-site2 t-c1 t-c2)
+NS_NAMES=(router site1 site2 c-site1 c-site2)
+
+# snap <dir> <before|after>: the counters of every namespace of side S.
+snap() {
+  local k pids=()
+  for k in "${!NS_SVCS[@]}"; do
+    x "${NS_SVCS[k]}" "bench-tool snap" >"$1/$2-${NS_NAMES[k]}.json" 2>/dev/null &
+    pids+=($!)
+  done
+  cat /proc/net/softnet_stat >"$1/$2-softnet"
+  wait "${pids[@]}" || true
+}
+
+# The counters of nstat that are looked at (TcpOutSegs only for the
+# retransmits per segment, UdpInDatagrams for the packets that arrived).
+NSTAT_KEYS='["TcpOutSegs","TcpRetransSegs","UdpInDatagrams","TcpExtTCPBacklogDrop","TcpExtTCPRcvQDrop",
+  "TcpExtTCPSACKReorder","TcpExtTCPDSACKUndo","TcpExtTCPLostRetransmit","UdpRcvbufErrors",
+  "UdpSndbufErrors","UdpInErrors","Udp6RcvbufErrors","Udp6SndbufErrors","Udp6InErrors",
+  "IpReasmFails","Ip6ReasmFails","IpInDiscards","IpOutDiscards","Ip6InDiscards","Ip6OutDiscards"]'
+# The deltas of one namespace: "<counter>\t<delta>", those not zero (and
+# the two TCP counters always). The tunnel is "vx*" (its name differs per
+# topology).
+# shellcheck disable=SC2016 # (jq, not the shell)
+COUNTER_JQ='
+  def dev: sub("^vx[a-z0-9]+$"; "vx*");
+  $a[0] as $a | $b[0] as $b
+  | ([$b.link[]? | . as $l | ($a.link[]? | select(.ifname == $l.ifname)) as $o
+      | ("rx", "tx") as $d | ($l.stats64[$d] // {}) | to_entries[]
+      | select(.key | IN("bytes", "packets", "multicast") | not)
+      | ["link \($l.ifname | dev) \($d)_\(.key)", (.value - ($o.stats64[$d][.key] // 0))]]
+    + [$b.qdisc[]? | . as $q
+      | ($a.qdisc[]? | select(.dev == $q.dev and .handle == $q.handle and .kind == $q.kind)) as $o
+      | ("drops", "overlimits", "requeues", "ecn_mark", "drop_overlimit") as $f
+      | select($q[$f] != null)
+      | ["qdisc \($q.dev | dev) \($q.kind) \($f)", ($q[$f] - ($o[$f] // 0))]]
+    + [($b.nstat.kernel // {}) | to_entries[] | select(.key | IN($keys[]))
+      | [.key, (.value - ($a.nstat.kernel[.key] // 0))]])
+  | .[] | select(.[1] != 0 or (.[0] | IN("TcpOutSegs", "TcpRetransSegs"))) | @tsv'
+
+# counters <dir> <step>: the deltas of the step into <dir>/counters.tsv
+# ("<namespace>\t<counter>\t<delta>") and $COUNTERS.
+counters() {
+  local dir=$1 step=$2 ns
+  : >"$dir/counters.tsv"
+  for ns in "${NS_NAMES[@]}"; do
+    jq -rn --slurpfile a "$dir/before-$ns.json" --slurpfile b "$dir/after-$ns.json" \
+      --argjson keys "$NSTAT_KEYS" "$COUNTER_JQ" 2>/dev/null | sed "s/^/$ns\t/" >>"$dir/counters.tsv" || true
+  done
+  # softnet_stat per CPU (hex; the CPU in column 13 where there is one).
+  awk '
+    function hex(s, i, v) { v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
+    { c = NF >= 13 ? hex($13) : FNR - 1 }
+    FNR == NR { d0[c] = hex($2); s0[c] = hex($3); next }
+    { d = hex($2) - d0[c]; s = hex($3) - s0[c]
+      if (d) printf "host\tsoftnet cpu%d dropped\t%d\n", c, d
+      if (s) printf "host\tsoftnet cpu%d time_squeeze\t%d\n", c, s }' \
+    "$dir/before-softnet" "$dir/after-softnet" >>"$dir/counters.tsv"
+  sed "s/^/${SID[S]}\t$ROUND\t$step\t/" "$dir/counters.tsv" >>"$COUNTERS"
+}
+
+# counter <dir> <namespace> <counter>: its delta in the step (0 if none).
+counter() {
+  awk -F'\t' -v ns="$2" -v c="$3" '$1 == ns && $2 == c { v = $3 } END { print v + 0 }' "$1/counters.tsv"
+}
+
+# cpu <dir> <step>: the time of each core over the window of the run, from
+# the snapshots of `bench-tool run`, into $CPUDATA; prints "<busy> <softirq>
+# <busiest softirq>" summed over the cores (% of one core).
+cpu() {
+  local dir=$1 step=$2
+  awk '
+    function hex(s, i, v) { v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
+    FNR == 1 { k = FILENAME ~ /cpu-0\./ ? 0 : 1; kind = FILENAME; sub(/.*\./, "", kind); row = 0 }
+    kind == "time" { t[k] = $1 }
+    kind == "stat" && $1 ~ /^cpu[0-9]+$/ {
+      c = substr($1, 4) + 0; cpus[c] = 1
+      u[k, c] = $2 + $3; sy[k, c] = $4; id[k, c] = $5 + $6; ir[k, c] = $7; si[k, c] = $8; st[k, c] = $9 }
+    kind == "softirqs" && $1 ~ /^CPU/ { for (i = 1; i <= NF; i++) col[i] = substr($i, 4) + 0 }
+    kind == "softirqs" && ($1 == "NET_RX:" || $1 == "NET_TX:") { for (i = 2; i <= NF; i++) n[k, $1, col[i - 1]] = $i }
+    kind == "softnet" { c = NF >= 13 ? hex($13) : row; row++; p[k, c] = hex($1) }
+    END {
+      dt = t[1] - t[0]
+      if (dt <= 0) exit 1
+      for (c in cpus) {
+        du = u[1, c] - u[0, c]; ds = sy[1, c] - sy[0, c]; di = id[1, c] - id[0, c]
+        dr = ir[1, c] - ir[0, c]; dsi = si[1, c] - si[0, c]; dst = st[1, c] - st[0, c]
+        all = du + ds + di + dr + dsi + dst
+        if (all <= 0) continue
+        printf "%d\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.0f\t%.0f\t%.0f\n", c,
+          (all - di) * 100 / all, du * 100 / all, ds * 100 / all, dr * 100 / all, dsi * 100 / all, dst * 100 / all,
+          (n[1, "NET_RX:", c] - n[0, "NET_RX:", c]) / dt, (n[1, "NET_TX:", c] - n[0, "NET_TX:", c]) / dt,
+          (p[1, c] - p[0, c]) / dt
+      }
+    }' "$dir"/cpu-0.time "$dir"/cpu-1.time "$dir"/cpu-0.stat "$dir"/cpu-1.stat \
+    "$dir"/cpu-0.softirqs "$dir"/cpu-1.softirqs "$dir"/cpu-0.softnet "$dir"/cpu-1.softnet |
+    sort -n >"$dir/cpu.tsv" || return 1
+  sed "s/^/${SID[S]}\t$ROUND\t$step\t/" "$dir/cpu.tsv" >>"$CPUDATA"
+  awk -F'\t' '{ b += $2; s += $6; if ($6 > m) m = $6 } END { printf "%.1f %.1f %.1f\n", b, s, m }' "$dir/cpu.tsv"
+}
+
+# ---- measurements ------------------------------------------------------------
 
 ROUND=0
 STATS_ROUND=0
 FAILED=()
 
-# record <metric> <unit> <value>: one value of this round.
-record() { printf '%s\t%s\t%s\t%s\n' "$ROUND" "$1" "$2" "$3" >>"$DATA"; }
+# record <measurement> <unit> <value>: one value of this side and round.
+record() { printf '%s\t%s\t%s\t%s\t%s\n' "${SID[S]}" "$ROUND" "$1" "$2" "$3" >>"$DATA"; }
+fail() { FAILED+=("round $ROUND, ${SID[S]}: $*"); }
 
-# iperf <file> <iperf3 client arguments...>: one run against a fresh server
-# on c-site2, the JSON in <file>.
-iperf() {
-  local file=$1 _
-  shift
+# offload <off|restore>: GSO, TSO and GRO of every namespace of side S.
+offload() {
+  local svc pids=()
+  for svc in "${NS_SVCS[@]}"; do
+    x "$svc" "bench-tool offload $1" >/dev/null 2>&1 &
+    pids+=($!)
+  done
+  wait "${pids[@]}" || true
+}
+
+# flows <dir> <n> <iperf3 client arguments...>: n iperf3 clients at once on
+# c-site1 against n fresh servers on c-site2, flow k on port 5201+k, pinned
+# to its client and server core; the JSON of each in <dir>/flow-<k>.out, the
+# CPU snapshots of the window beside it.
+flows() {
+  local dir=$1 n=$2 k cmds ports
+  shift 2
+  ports=$(seq -s ' ' 5201 $((5200 + n)))
   for _ in 1 2 3; do
-    x t-c2 "pkill -x iperf3; iperf3 -s -1 -D" >/dev/null 2>&1 || true
+    x t-c2 "pkill -x iperf3; for p in $ports; do iperf3 -s -1 -D -J -p \$p; done" >/dev/null 2>&1 || true
     sleep 0.5
-    if x t-c1 "iperf3 $* -J" >"$file" 2>"$file.err" && jq -e .end.sum_received "$file" >/dev/null 2>&1; then
+    cmds=""
+    for ((k = 0; k < n; k++)); do
+      cmds+="iperf3 $* -p $((5201 + k)) -A $(client_core "$k"),$(server_core "$k") -J --get-server-output"$'\n'
+    done
+    rm -f "$dir"/flow-* "$dir"/cpu-*
+    if dc exec -T t-c1 bench-tool run 1.5 "$WINDOW" <<<"$cmds" | tar -xf - -C "$dir"; then
+      for ((k = 0; k < n; k++)); do
+        jq -e .end.sum_received "$dir/flow-$k.out" >/dev/null 2>&1 || break
+      done
+      ((k < n)) || return 0
+    fi
+    sleep 2
+  done
+  fail "iperf3 $*: $(jq -r '.error // empty' "$dir"/flow-*.out 2>/dev/null | sort -u | paste -sd';' - || true)"
+  return 1
+}
+
+# The CPU of a run: busy and softirq over all cores, the busiest core's
+# softirq and how far it spreads (all ÷ busiest); the busy cores also in
+# CPU_BUSY (empty without a window).
+CPU_BUSY=""
+cpu_metrics() { # cpu_metrics <dir> <step> <measurement>
+  local busy si top
+  CPU_BUSY=""
+  if ! read -r busy si top < <(cpu "$1" "$2"); then
+    fail "$3: no CPU window"
+    return 0
+  fi
+  record "$3: CPU busy, all cores" core-% "$busy"
+  record "$3: softirq, all cores" core-% "$si"
+  record "$3: softirq, busiest core" % "$top"
+  record "$3: softirq spread (all ÷ busiest)" cores "$(awk -v s="$si" -v m="$top" 'BEGIN { print (m > 0 ? s / m : 0) }')"
+  CPU_BUSY=$busy
+}
+
+tcp() { # tcp <dir> <step> <measurement> <flows> <sender namespace> <iperf3 arguments...>
+  local dir=$1 step=$2 metric=$3 n=$4 sender=$5
+  shift 5
+  if ! flows "$dir" "$n" "$@" -t "$DURATION" -O 1; then
+    record "$metric" Gbit/s fail
+    return 1
+  fi
+  record "$metric" Gbit/s "$(jq -s 'map(.end.sum_received.bits_per_second) | add / 1e9' "$dir"/flow-*.out)"
+  # The sender's intervals (that of the server with -R).
+  record "$metric: loss events" flow-s "$(jq -s '[.[]
+    | (if .start.test_start.reverse == 1 then .server_output_json.intervals else .intervals end) // []
+    | .[].sum | select((.omitted | not) and (.retransmits // 0) > 0)] | length' "$dir"/flow-*.out)"
+  cpu_metrics "$dir" "$step" "$metric"
+  echo "$sender" >"$dir/sender"
+}
+
+# After the counters: the retransmits per 1000 segments the sender sent.
+tcp_retransmits() { # tcp_retransmits <dir> <measurement>
+  local sender out retrans
+  [ -f "$1/sender" ] || return 0
+  sender=$(cat "$1/sender")
+  out=$(counter "$1" "$sender" TcpOutSegs)
+  retrans=$(counter "$1" "$sender" TcpRetransSegs)
+  if [ "$out" != 0 ]; then
+    record "$2: retransmits" "per 1000 segments" "$(awk -v r="$retrans" -v o="$out" 'BEGIN { print r * 1000 / o }')"
+  fi
+}
+
+udp() { # udp <dir> <step> <measurement> <datagram size>
+  local dir=$1 step=$2 metric=$3 size=$4 ok=1 kpps
+  offload off
+  flows "$dir" "$FLOWS" -c 10.20.0.2 -u -b 0 -l "$size" -t "$DURATION" || ok=0
+  offload restore
+  if [ "$ok" = 0 ]; then
+    record "$metric: received" kpps fail
+    return 1
+  fi
+  kpps=$(jq -s 'map(.end.sum_received | (.packets - .lost_packets) / .seconds) | add / 1000' "$dir"/flow-*.out)
+  record "$metric: received" kpps "$kpps"
+  record "$metric: lost" % \
+    "$(jq -s 'map(.end.sum_received) | (map(.lost_packets) | add) * 100 / ((map(.packets) | add) // 1)' "$dir"/flow-*.out)"
+  cpu_metrics "$dir" "$step" "$metric"
+  echo "$CPU_BUSY" >"$dir/udp"
+}
+
+# After the counters: the datagrams that arrived at UDP in c-site2 (also
+# those its sockets had no room for) per second of the run, the datapath
+# without the receiving iperf3; the CPU of all cores per such packet.
+udp_arrived() { # udp_arrived <dir> <measurement>
+  local busy kpps
+  [ -f "$1/udp" ] || return 0
+  busy=$(cat "$1/udp")
+  kpps=$(awk -v i="$(counter "$1" c-site2 UdpInDatagrams)" -v e="$(counter "$1" c-site2 UdpInErrors)" \
+    -v d="$DURATION" 'BEGIN { print (i + e) / d / 1000 }')
+  record "$2: arrived" kpps "$kpps"
+  if [ -n "$busy" ]; then
+    record "$2: CPU per packet arrived" ns \
+      "$(awk -v b="$busy" -v k="$kpps" 'BEGIN { print (k > 0 ? b / 100 * 1e9 / (k * 1000) : 0) }')"
+  fi
+}
+
+conns() { # conns <dir> <measurement> <address>
+  local out us failed
+  for _ in 1 2 3; do
+    if out=$(x t-c1 "taskset -c $(client_core 0) conn.pl connect $3 5300 $CONNS" 2>&1) && read -r us failed <<<"$out"; then
+      record "$2" µs/conn "$us"
+      [ "$failed" = 0 ] || fail "$2: $failed of $CONNS connections failed"
       return 0
     fi
     sleep 2
   done
-  FAILED+=("round $ROUND: iperf3 $*: $(jq -r '.error // empty' "$file" 2>/dev/null || head -c 200 "$file.err")")
-  return 1
+  record "$2" µs/conn fail
+  fail "$2: $out"
 }
 
-tcp() { # tcp <metric> <iperf3 arguments...>
-  local metric=$1 file="$RAW/tcp-$ROUND-$((++RUN)).json"
-  shift
-  if iperf "$file" "$@" -t "$DURATION" -O 1; then
-    record "$metric" Gbit/s "$(jq '.end.sum_received.bits_per_second / 1e9' "$file")"
-    record "$metric: retransmits" segments "$(jq '.end.sum_sent.retransmits // 0' "$file")"
-  else
-    record "$metric" Gbit/s fail
-  fi
-}
-
-udp() { # udp <metric> <datagram size> <unit: Mbit/s|kpps>
-  local metric=$1 size=$2 unit=$3 file="$RAW/udp-$ROUND-$((++RUN)).json"
-  if iperf "$file" -c 10.20.0.2 -u -b 0 -l "$size" -t "$DURATION"; then
-    if [ "$unit" = kpps ]; then
-      record "$metric: received" kpps \
-        "$(jq '.end.sum_received | (.packets - .lost_packets) / .seconds / 1000' "$file")"
-    else
-      record "$metric: received" Mbit/s "$(jq '.end.sum_received.bits_per_second / 1e6' "$file")"
-    fi
-    record "$metric: lost" % "$(jq '.end.sum_received.lost_percent' "$file")"
-  else
-    record "$metric: received" "$unit" fail
-  fi
-}
-
-conns() { # conns <metric> <address>
-  local out us failed
-  if out=$(x t-c1 "conn.pl connect $2 5202 $CONNS") && read -r us failed <<<"$out"; then
-    record "$1" µs/conn "$us"
-    [ "$failed" = 0 ] || FAILED+=("round $ROUND: $1: $failed of $CONNS connections failed")
-  else
-    record "$1" µs/conn fail
-    FAILED+=("round $ROUND: $1: $out")
-  fi
-}
-
-speedtest() {
-  local file="$RAW/speedtest-$ROUND.json" what dir bps sent arrived error
+speedtest() { # speedtest <dir>
+  local file="$1/speedtest.json" what dir bps sent arrived error
   if ! x site1 "wanderlan speedtest site2 --json" >"$file" 2>&1 || ! jq -e .runs "$file" >/dev/null 2>&1; then
     record "speedtest" Mbit/s fail
-    FAILED+=("round $ROUND: speedtest: $(head -c 300 "$file")")
+    fail "speedtest: $(head -c 300 "$file")"
     return
   fi
   # "-": none (an empty field would vanish between the tabs).
   while IFS=$'\t' read -r what dir bps sent arrived error; do
     if [ "$error" != - ]; then
       record "speedtest $what $dir" Mbit/s fail
-      FAILED+=("round $ROUND: speedtest $what $dir: $error")
+      fail "speedtest $what $dir: $error"
       continue
     fi
     record "speedtest $what $dir" Mbit/s "$(awk -v b="$bps" 'BEGIN { print b / 1e6 }')"
@@ -347,100 +715,132 @@ speedtest() {
     (.error // "-")] | @tsv' "$file")
 }
 
-# TCP -P 1 with `wanderlan perf` on site2 in the middle of it.
-tcp_perf() {
-  local file="$RAW/perf-$ROUND.json" seconds=$((DURATION / 2)) pid busy all
-  ((seconds > 0)) || seconds=1
-  (sleep 2 && x site2 "wanderlan perf --seconds $seconds --json" >"$file" 2>&1) &
-  pid=$!
-  tcp "TCP IPv4 -P 1" -c 10.20.0.2
-  wait "$pid" || true
-  read -r busy all < <(jq -r '[.findings[].text
-    | capture("(busiest core [0-9]+ at |Core [0-9]+ spends )(?<busy>[0-9]+) %.*?(?<all>[0-9]+) %")][0]
-    | "\(.busy // "fail") \(.all // "fail")"' "$file" 2>/dev/null || echo "fail fail")
-  record "perf on site2 during TCP -P 1: busiest core" "% net" "${busy:-fail}"
-  record "perf on site2 during TCP -P 1: all cores" "% net" "${all:-fail}"
+STEPS=(tcp1 tcpn tcpr tcp6 udp64 udp256 conn4 conn6)
+[ "$SPEEDTEST" = 0 ] || STEPS+=(speedtest)
+title() {
+  case $1 in
+    tcp1) echo "TCP IPv4, 1 flow" ;;
+    tcpn) echo "TCP IPv4, $FLOWS flows" ;;
+    tcpr) echo "TCP IPv4 reverse (-R), 1 flow" ;;
+    tcp6) echo "TCP IPv6, 1 flow" ;;
+    udp64) echo "UDP 64 B, $FLOWS flows" ;;
+    udp256) echo "UDP 256 B, $FLOWS flows" ;;
+    conn4) echo "$CONNS TCP connections IPv4" ;;
+    conn6) echo "$CONNS TCP connections IPv6" ;;
+    speedtest) echo "speedtest site1 → site2" ;;
+  esac
 }
+for step in "${STEPS[@]}"; do printf '%s\t%s\n' "$step" "$(title "$step")"; done >"$STEP_TITLES"
 
-# step <name> <command...>: one measurement; in the statistics round also
-# the run time of the attached wl_ programs meanwhile.
+# step <step>: one measurement on side S, with the counters around it; in
+# the statistics round also the run time of the attached wl_ programs.
 step() {
-  local name=$1 before after
-  shift
-  log "round $ROUND: $name"
+  local key=$1 t dir before after
+  t=$(title "$key")
+  dir="$RAW/${SID[S]}/$ROUND/$key"
+  mkdir -p "$dir"
+  log "round $ROUND, ${SID[S]}: $t"
+  [ "$STATS_ROUND" = 0 ] || before=$(bpf_progs)
+  snap "$dir" before
+  case $key in
+    tcp1) tcp "$dir" "$key" "$t" 1 c-site1 -c 10.20.0.2 ;;
+    tcpn) tcp "$dir" "$key" "$t" "$FLOWS" c-site1 -c 10.20.0.2 ;;
+    tcpr) tcp "$dir" "$key" "$t" 1 c-site2 -c 10.20.0.2 -R ;;
+    tcp6) tcp "$dir" "$key" "$t" 1 c-site1 -c fd20::2 ;;
+    udp64) udp "$dir" "$key" "$t" 64 ;;
+    udp256) udp "$dir" "$key" "$t" 256 ;;
+    conn4) conns "$dir" "$t" 10.20.0.2 ;;
+    conn6) conns "$dir" "$t" fd20::2 ;;
+    speedtest) speedtest "$dir" ;;
+  esac || fail "$t failed"
+  snap "$dir" after
+  counters "$dir" "$key"
+  tcp_retransmits "$dir" "$t"
+  udp_arrived "$dir" "$t"
   if [ "$STATS_ROUND" = 1 ]; then
-    before=$(bpf_progs)
-    "$@" || FAILED+=("round $ROUND: $name failed")
     after=$(bpf_progs)
-    jq -rn --argjson a "$before" --argjson b "$after" --argjson ids "$BPF_IDS" --arg name "$name" '
+    jq -rn --argjson a "$before" --argjson b "$after" --argjson ids "${BPF_IDS[S]}" --arg name "$t" '
       [$b[] | . as $p | select(any($ids[]; . == $p.id))
         | ([$a[] | select(.id == $p.id)][0] // {runs: 0, ns: 0}) as $o
         | {runs: ($p.runs - $o.runs), ns: ($p.ns - $o.ns)}]
-      | [$name, (map(.runs) | add // 0), (map(.ns) | add // 0)] | @tsv' >>"$BPF_TESTS"
-  else
-    "$@" || FAILED+=("round $ROUND: $name failed")
+      | [$name, (map(.runs) | add // 0), (map(.ns) | add // 0)] | @tsv' >>"$RAW/${SID[S]}/bpf-tests.tsv"
   fi
   sleep "$PAUSE"
 }
 
-round() {
-  RUN=0
-  step "TCP IPv4 -P 1 (and perf)" tcp_perf
-  step "TCP IPv4 -P 4" tcp "TCP IPv4 -P 4" -c 10.20.0.2 -P 4
-  step "TCP IPv4 -R" tcp "TCP IPv4 -R" -c 10.20.0.2 -R
-  step "TCP IPv6 -P 1" tcp "TCP IPv6 -P 1" -c fd20::2
-  step "UDP 1400 B -b 0" udp "UDP 1400 B -b 0" 1400 Mbit/s
-  step "UDP 64 B -b 0" udp "UDP 64 B -b 0" 64 kpps
-  step "$CONNS TCP connections IPv4" conns "$CONNS TCP connections IPv4" 10.20.0.2
-  step "$CONNS TCP connections IPv6" conns "$CONNS TCP connections IPv6" fd20::2
-  step "speedtest site1 → site2" speedtest
-}
-
-"${COMPOSE[@]}" exec -d -T t-c2 conn.pl serve 5202
-log "Warming up (not counted)"
-iperf "$RAW/warmup.json" -c 10.20.0.2 -t 3 || true
-x t-c1 "conn.pl connect 10.20.0.2 5202 100" >/dev/null || true
+for S in "${SIDES[@]}"; do
+  dc exec -d -T t-c2 taskset -c "$(server_core 0)" conn.pl serve 5300
+  log "${SID[S]}: warming up (not counted)"
+  mkdir -p "$RAW/${SID[S]}/warmup"
+  flows "$RAW/${SID[S]}/warmup" 1 -c 10.20.0.2 -t 3 || true
+  x t-c1 "conn.pl connect 10.20.0.2 5300 100" >/dev/null || true
+done
+FAILED=()
 load_before=$(cut -d' ' -f1-3 /proc/loadavg)
 started=$SECONDS
 for ((ROUND = 1; ROUND <= ROUNDS; ROUND++)); do
-  round
+  order=("${SIDES[@]}")
+  if [ ${#SIDES[@]} = 2 ] && ((ROUND % 2 == 0)); then order=(1 0); fi
+  for key in "${STEPS[@]}"; do
+    for S in "${order[@]}"; do
+      step "$key"
+    done
+  done
 done
 measured=$((SECONDS - started))
 
-# One more round with BPF statistics, if there is something to measure and
-# the sysctl can be set.
+# `wanderlan perf` on site2 during TCP, 1 flow, for its hints (not counted).
+for S in "${SIDES[@]}"; do
+  dir="$RAW/${SID[S]}/perf"
+  mkdir -p "$dir"
+  log "${SID[S]}: wanderlan perf during TCP, 1 flow (not counted)"
+  (sleep 2 && x site2 "wanderlan perf --seconds $((DURATION / 2)) --json" >"$dir/perf.json" 2>&1) &
+  pid=$!
+  ROUND=perf flows "$dir" 1 -c 10.20.0.2 -t "$DURATION" -O 1 || true
+  wait "$pid" || true
+done
+
+# One more round per side with BPF statistics, if there is something to
+# measure and the sysctl can be set.
 STATS_NOTE=""
 if [ "$BPF_STATS" != 1 ]; then
   STATS_NOTE="Not measured (BPF_STATS=0)."
-elif [ "$BPF_IDS" = "[]" ]; then
-  STATS_NOTE="No BPF program is attached in the sites: nothing to measure."
 elif ! STATS_OLD=$(docker run --rm --privileged --network none "$BENCH_TOOLS_IMAGE" \
   sh -c 'cat /proc/sys/kernel/bpf_stats_enabled && echo 1 > /proc/sys/kernel/bpf_stats_enabled'); then
   STATS_OLD=""
   STATS_NOTE="Not measured: kernel.bpf_stats_enabled cannot be set here."
 else
-  log "One more round with kernel.bpf_stats_enabled=1 (it was $STATS_OLD)"
-  DATA=$RAW/data-stats-round.tsv
+  log "One more round per side with kernel.bpf_stats_enabled=1 (it was $STATS_OLD)"
+  DATA_COUNTED=$DATA COUNTERS_COUNTED=$COUNTERS CPUDATA_COUNTED=$CPUDATA
+  DATA=$RAW/data-stats-round.tsv COUNTERS=$RAW/counters-stats-round.tsv CPUDATA=$RAW/cpu-stats-round.tsv
   STATS_ROUND=1
   ROUND=stats
-  progs_before=$(bpf_progs)
-  round
-  progs_after=$(bpf_progs)
-  jq -rn --argjson a "$progs_before" --argjson b "$progs_after" --argjson at "$ATTACHED" '
-    $at[] | . as $t | ([$b[] | select(.id == $t.id)][0]) as $p | select($p != null)
-    | ([$a[] | select(.id == $t.id)][0] // {runs: 0, ns: 0}) as $o
-    | [$t.at, $t.filter, $p.name, ($p.runs - $o.runs), ($p.ns - $o.ns)] | @tsv' >"$BPF_PROGS"
+  for S in "${SIDES[@]}"; do
+    [ "${BPF_IDS[S]}" != "[]" ] || continue
+    progs_before=$(bpf_progs)
+    for key in "${STEPS[@]}"; do
+      step "$key"
+    done
+    progs_after=$(bpf_progs)
+    jq -rn --argjson a "$progs_before" --argjson b "$progs_after" --argjson at "${ATTACHED[S]}" '
+      $at[] | . as $t | ([$b[] | select(.id == $t.id)][0]) as $p | select($p != null)
+      | ([$a[] | select(.id == $t.id)][0] // {runs: 0, ns: 0}) as $o
+      | [$t.at, $t.filter, $p.name, ($p.runs - $o.runs), ($p.ns - $o.ns)] | @tsv' >"$RAW/${SID[S]}/bpf-programs.tsv"
+  done
   docker run --rm --privileged --network none "$BENCH_TOOLS_IMAGE" \
     sh -c "echo $STATS_OLD > /proc/sys/kernel/bpf_stats_enabled"
   STATS_OLD=""
-  DATA=$RAW/data.tsv
+  DATA=$DATA_COUNTED COUNTERS=$COUNTERS_COUNTED CPUDATA=$CPUDATA_COUNTED
 fi
 
 load_after=$(cut -d' ' -f1-3 /proc/loadavg)
-changes_during=$(($(changes) - changes_before))
-tunnel_after=$(x site1 "tun site2")
-perf_text=$(jq -r '.findings[] | "- \(.level): \(.text)"' "$RAW/perf-$ROUNDS.json" 2>/dev/null || echo "- (no result)")
-wl_version=$(x site1 "wanderland --version" | head -n 1)
+CHANGES_DURING=() TUNNEL_AFTER=() WL_VERSION=()
+for S in "${SIDES[@]}"; do
+  CHANGES_DURING[S]=$(($(changes) - CHANGES_BEFORE[S]))
+  TUNNEL_AFTER[S]=$(x site1 "tun site2")
+  WL_VERSION[S]=$(x site1 "wanderland --version" | head -n 1)
+done
+S=0
 iperf_version=$(x t-c1 "iperf3 --version" | head -n 1 | cut -d' ' -f1-2)
 
 # ---- report ----------------------------------------------------------------
@@ -449,20 +849,48 @@ cpu=$(LC_ALL=C lscpu 2>/dev/null | sed -n 's/^Model name: *//p' | head -n 1 || t
 [ -n "$cpu" ] || cpu=$(sed -n 's/^model name\s*: //p' /proc/cpuinfo | head -n 1)
 board=$(sed -n 's/^Model\s*: //p' /proc/cpuinfo | head -n 1)
 [ -z "$board" ] || cpu="$cpu ($board)"
-governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)
+# The settings of the cores that change the numbers: governor, energy
+# preference, turbo, the platform profile.
+uniq_of() { cat "$@" 2>/dev/null | sort | uniq -c | awk '{ printf "%s%s (%d)", (NR > 1 ? ", " : ""), $2, $1 }'; }
+governor=$(uniq_of /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor)
+epp=$(uniq_of /sys/devices/system/cpu/cpu[0-9]*/cpufreq/energy_performance_preference)
+if [ -r /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
+  turbo=$([ "$(cat /sys/devices/system/cpu/intel_pstate/no_turbo)" = 0 ] && echo on || echo off)
+elif [ -r /sys/devices/system/cpu/cpufreq/boost ]; then
+  turbo=$([ "$(cat /sys/devices/system/cpu/cpufreq/boost)" = 1 ] && echo on || echo off)
+else
+  turbo=unknown
+fi
+profile=$(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo unknown)
+max_mhz() { awk '{ printf "%d", $1 / 1000 }' "/sys/devices/system/cpu/cpu$1/cpufreq/cpuinfo_max_freq" 2>/dev/null || echo "?"; }
+pinned() {
+  local c out=()
+  for c in "$@"; do out+=("$c ($(max_mhz "$c") MHz)"); done
+  local IFS=, list
+  list="${out[*]}"
+  echo "${list//,/, }"
+}
 
-# The table: one row per metric (in the order measured), its runs, the
+# fmt: how the numbers of a unit are written (awk).
+AWK_FMT='
+  function fmt(v, u) {
+    if (u == "Gbit/s" || u == "cores" || u == "per 1000 segments") return sprintf("%.2f", v)
+    if (u == "Mbit/s") return sprintf((v < 100 && v > -100) ? "%.1f" : "%.0f", v)
+    if (u == "flow-s" && v == int(v)) return sprintf("%d", v)
+    if (u == "kpps" || u == "µs/conn" || u == "flow-s" || u == "%" && (v >= 10 || v <= -10)) return sprintf("%.1f", v)
+    if (u == "%") return sprintf("%.2f", v)
+    return sprintf("%.0f", v)
+  }
+  function sfmt(v, u) { return (v > 0 ? "+" : "") fmt(v, u) }
+  function isnum(v) { return v ~ /^-?[0-9.]+([eE][-+]?[0-9]+)?$/ }
+  function sort(a, n, i, j, x) { for (i = 2; i <= n; i++) { x = a[i]; for (j = i - 1; j > 0 && a[j] > x; j--) a[j + 1] = a[j]; a[j + 1] = x } }
+  function median(a, n) { sort(a, n); return n % 2 ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2 }'
+
+# One ref: one row per measurement (in the order measured), its runs, the
 # median and the spread.
-table() {
-  LC_ALL=C awk -F'\t' -v rounds="$ROUNDS" '
-    function fmt(v, u) {
-      if (u == "Gbit/s") return sprintf("%.2f", v)
-      if (u == "Mbit/s") return sprintf(v < 100 ? "%.1f" : "%.0f", v)
-      if (u == "µs/conn") return sprintf("%.1f", v)
-      if (u == "%") return sprintf("%.2f", v)
-      return sprintf("%.0f", v)
-    }
-    { if (!($2 in unit)) { order[++n] = $2; unit[$2] = $3 } val[$2, $1] = $4 }
+table_single() {
+  LC_ALL=C awk -F'\t' -v rounds="$ROUNDS" "$AWK_FMT"'
+    { if (!($3 in unit)) { order[++n] = $3; unit[$3] = $4 } val[$3, $2] = $5 }
     END {
       head = "| Measurement | Unit"; line = "|---|---"
       for (r = 1; r <= rounds; r++) { head = head " | Run " r; line = line "|---:" }
@@ -471,39 +899,239 @@ table() {
         m = order[i]; u = unit[m]; k = 0; row = "| " m " | " u
         for (r = 1; r <= rounds; r++) {
           v = ((m, r) in val) ? val[m, r] : ""
-          if (v ~ /^-?[0-9.]+([eE][-+]?[0-9]+)?$/) {
-            x = v + 0; row = row " | " fmt(x, u)
-            for (j = k; j > 0 && a[j] > x; j--) a[j + 1] = a[j]
-            a[j + 1] = x; k++
-          } else row = row " | " (v == "" ? "–" : v)
+          if (isnum(v)) { a[++k] = v + 0; row = row " | " fmt(v + 0, u) }
+          else row = row " | " (v == "" ? "–" : v)
         }
-        med = k == 0 ? "" : (k % 2 ? a[(k + 1) / 2] : (a[k / 2] + a[k / 2 + 1]) / 2)
-        spread = (k > 1 && med != 0) ? sprintf("%.1f %%", (a[k] - a[1]) / med * 100) : "–"
+        med = k ? median(a, k) : 0
+        spread = (k > 1 && med != 0) ? sprintf("%.1f %%", (a[k] - a[1]) / (med < 0 ? -med : med) * 100) : "–"
         print row " | " (k ? "**" fmt(med, u) "**" : "–") " | " spread " |"
       }
     }' "$DATA"
 }
 
+# A/B: per measurement the medians of A and B, the median of the paired
+# differences B − A with a bootstrap 95 % confidence interval (percentiles
+# of the medians of BOOTSTRAP resamples of the differences; seed fixed).
+table_ab() {
+  LC_ALL=C awk -F'\t' -v rounds="$ROUNDS" -v boot="$BOOTSTRAP" "$AWK_FMT"'
+    BEGIN { srand(1); CONVFMT = "%.12g" }
+    { if (!($3 in unit)) { order[++n] = $3; unit[$3] = $4 }
+      if (isnum($5)) { val[$1, $3, $2] = $5 + 0; has[$1, $3, $2] = 1 } }
+    END {
+      print "| Measurement | Unit | A | B | B − A | 95 % CI | B − A in % (CI) | |"
+      print "|---|---|---:|---:|---:|---:|---:|---|"
+      for (i = 1; i <= n; i++) {
+        m = order[i]; u = unit[m]; na = nb = nd = 0
+        for (r = 1; r <= rounds; r++) {
+          if (has["A", m, r]) a[++na] = val["A", m, r]
+          if (has["B", m, r]) b[++nb] = val["B", m, r]
+          if (has["A", m, r] && has["B", m, r]) d[++nd] = val["B", m, r] - val["A", m, r]
+        }
+        ma = na ? median(a, na) : 0; mb = nb ? median(b, nb) : 0
+        row = "| " m " | " u " | " (na ? fmt(ma, u) : "–") " | " (nb ? fmt(mb, u) : "–")
+        if (nd < 3) { print row " | – | – | – | too few pairs |"; continue }
+        for (j = 1; j <= nd; j++) dd[j] = d[j]
+        md = median(dd, nd)
+        delete cnt; nk = 0
+        for (s = 1; s <= boot; s++) {
+          for (j = 1; j <= nd; j++) x[j] = d[int(rand() * nd) + 1]
+          v = median(x, nd)
+          if (!(v in cnt)) key[++nk] = v + 0
+          cnt[v]++
+        }
+        sort(key, nk)
+        lo = hi = ""; c = 0
+        for (j = 1; j <= nk; j++) {
+          c += cnt[key[j]]
+          if (lo == "" && c >= 0.025 * boot) lo = key[j]
+          if (hi == "" && c >= 0.975 * boot) hi = key[j]
+        }
+        delete key
+        rel = ma != 0 ? sprintf("%+.1f %% (%+.1f … %+.1f)", md * 100 / ma, lo * 100 / ma, hi * 100 / ma) : "–"
+        verdict = (lo <= 0 && hi >= 0) ? "not significant" : ""
+        print row " | " sfmt(md, u) " | " sfmt(lo, u) " … " sfmt(hi, u) " | " rel " | " verdict " |"
+      }
+    }' "$DATA"
+}
+
+# A/B: the runs of each side, in the order of the rounds.
+table_runs() {
+  LC_ALL=C awk -F'\t' -v rounds="$ROUNDS" "$AWK_FMT"'
+    { if (!($3 in unit)) { order[++n] = $3; unit[$3] = $4 } val[$1, $3, $2] = $5 }
+    END {
+      print "| Measurement | Unit | A, rounds 1–" rounds " | B, rounds 1–" rounds " |"
+      print "|---|---|---|---|"
+      for (i = 1; i <= n; i++) {
+        m = order[i]; row = "| " m " | " unit[m]
+        for (s = 0; s < 2; s++) {
+          side = s ? "B" : "A"; cell = ""
+          for (r = 1; r <= rounds; r++) {
+            v = ((side, m, r) in val) ? val[side, m, r] : "–"
+            cell = cell (r > 1 ? " " : "") (isnum(v) ? fmt(v + 0, unit[m]) : v)
+          }
+          row = row " | " cell
+        }
+        print row " |"
+      }
+    }' "$DATA"
+}
+
+# The CPU per core, per measurement with iperf3: the medians over the
+# rounds of each core the flows are pinned to or that was at least 10 %
+# busy on a side, the rest and all together.
+table_cpu() {
+  LC_ALL=C awk -F'\t' -v sides="${#SIDES[@]}" -v pinned="${CL[*]} ${SV[*]}" "$AWK_FMT"'
+    BEGIN { np = split(pinned, pin, " ") }
+    FNR == NR { title[$1] = $2; steps[++ns] = $1; next }
+    { k = $1 SUBSEP $3 SUBSEP $4
+      nb[k]++; busy[k, nb[k]] = $5; si[k, nb[k]] = $9; rx[k, nb[k]] = $11
+      cpus[$4] = 1; seen[$3] = 1 }
+    END {
+      for (c in cpus) cl[++ncl] = c + 0
+      sort(cl, ncl)
+      for (i = 1; i <= ns; i++) {
+        st = steps[i]
+        if (!(st in seen)) continue
+        delete show
+        for (j = 1; j <= np; j++) show[pin[j] + 0] = 1
+        for (s = 0; s < sides; s++) {
+          side = s ? "B" : "A"
+          for (j = 1; j <= ncl; j++) {
+            k = side SUBSEP st SUBSEP cl[j]; n = nb[k]
+            for (r = 1; r <= n; r++) { a[r] = busy[k, r]; b[r] = si[k, r]; e[r] = rx[k, r] }
+            mb[side, cl[j]] = n ? median(a, n) : 0; ms[side, cl[j]] = n ? median(b, n) : 0
+            mr[side, cl[j]] = n ? median(e, n) : 0
+            if (mb[side, cl[j]] >= 10) show[cl[j]] = 1
+          }
+        }
+        print ""; print "#### " title[st]; print ""
+        head = "| | "; line = "|---|"
+        for (j = 1; j <= ncl; j++) if (cl[j] in show) { head = head "core " cl[j] " | "; line = line "---:|" }
+        print head "other cores | all |"; print line "---:|---:|"
+        for (s = 0; s < sides; s++) {
+          side = s ? "B" : "A"; pre = sides > 1 ? side " " : ""
+          for (f = 1; f <= 3; f++) {
+            row = "| " pre (f == 1 ? "busy %" : f == 2 ? "softirq %" : "NET_RX k/s") " | "
+            rest = all = 0
+            for (j = 1; j <= ncl; j++) {
+              v = f == 1 ? mb[side, cl[j]] : f == 2 ? ms[side, cl[j]] : mr[side, cl[j]] / 1000
+              all += v
+              if (cl[j] in show) row = row sprintf(f == 3 ? "%.1f" : "%.0f", v) " | "
+              else rest += v
+            }
+            print row sprintf(f == 3 ? "%.1f" : "%.0f", rest) " | " sprintf(f == 3 ? "%.1f" : "%.0f", all) " |"
+          }
+        }
+      }
+    }' "$STEP_TITLES" "$CPUDATA"
+}
+
+# The counters that were not zero: per measurement, namespace and counter
+# the sum over the rounds and in how many rounds.
+table_counters() {
+  LC_ALL=C awk -F'\t' -v sides="${#SIDES[@]}" -v rounds="$ROUNDS" '
+    FNR == NR { title[$1] = $2; rank[$1] = FNR; next }
+    $5 == "TcpOutSegs" || $5 == "UdpInDatagrams" { next }
+    { k = $3 SUBSEP $4 SUBSEP $5
+      if (!(k in seen)) { seen[k] = 1; keys[++n] = k }
+      sum[$1, k] += $6; if ($6 != 0) { rd[$1, k]++; nz[k] = 1 } }
+    END {
+      # In the order of the measurements, then namespace and counter.
+      for (i = 2; i <= n; i++) {
+        x = keys[i]
+        for (j = i - 1; j > 0 && before(x, keys[j]); j--) keys[j + 1] = keys[j]
+        keys[j + 1] = x
+      }
+      head = sides > 1 ? "| Measurement | Where | Counter | A | B |" : "| Measurement | Where | Counter | Sum |"
+      line = sides > 1 ? "|---|---|---|---:|---:|" : "|---|---|---|---:|"
+      shown = 0
+      for (i = 1; i <= n; i++) {
+        k = keys[i]
+        if (!(k in nz)) continue
+        if (!shown++) { print head; print line }
+        split(k, p, SUBSEP)
+        row = "| " title[p[1]] " | " p[2] " | " p[3]
+        for (s = 0; s < sides; s++) {
+          side = s ? "B" : "A"
+          row = row " | " (sum[side, k] + 0) (rd[side, k] ? " (" rd[side, k] " of " rounds ")" : "")
+        }
+        print row " |"
+      }
+      if (!shown) print "None: no drops, errors, retransmits or buffer errors anywhere."
+    }
+    function before(x, y, px, py) {
+      split(x, px, SUBSEP); split(y, py, SUBSEP)
+      if (rank[px[1]] != rank[py[1]]) return rank[px[1]] < rank[py[1]]
+      if (px[2] != py[2]) return px[2] < py[2]
+      return px[3] < py[3]
+    }' "$STEP_TITLES" "$COUNTERS"
+}
+
+bpf_tables() { # for side S
+  local tests="$RAW/${SID[S]}/bpf-tests.tsv" progs="$RAW/${SID[S]}/bpf-programs.tsv"
+  if [ "${BPF_IDS[S]}" = "[]" ]; then
+    echo "No BPF program is attached in the sites: nothing to measure."
+    return
+  fi
+  echo "All wl_ programs attached in the sites together, per measurement:"
+  echo
+  echo "| Measurement | Program runs | Time in BPF | ns per run |"
+  echo "|---|---:|---:|---:|"
+  LC_ALL=C awk -F'\t' '{ printf "| %s | %d | %.1f ms | %s |\n", $1, $2, $3 / 1e6, $2 ? sprintf("%.1f", $3 / $2) : "–" }' "$tests"
+  echo
+  echo "Per program over the whole round:"
+  echo
+  echo "| Attached at | Filter | Program | Runs | ns per run |"
+  echo "|---|---|---|---:|---:|"
+  LC_ALL=C awk -F'\t' '{ printf "| %s | %s | %s | %d | %s |\n", $1, $2, $3, $4, $4 ? sprintf("%.1f", $5 / $4) : "–" }' "$progs"
+}
+
+side_label() { # for side S
+  if [ "${COMMIT[S]}" = . ]; then echo "the working tree (${LABEL[S]}, wanderlan ${VERSION[S]})"; else echo "${refs[S]} (${LABEL[S]}, wanderlan ${VERSION[S]})"; fi
+}
+
 {
-  if [ -n "$ref" ]; then
-    echo "# Benchmark of $ref ($label, wanderlan $version)"
-  else
-    echo "# Benchmark of the working tree ($label, wanderlan $version)"
-  fi
+  case $MODE in
+    single) S=0; echo "# Benchmark of $(side_label)" ;;
+    aa) S=0; echo "# Benchmark A/A of $(side_label): the noise floor" ;;
+    ab) echo "# Benchmark A/B: A $(S=0; side_label), B $(S=1; side_label)" ;;
+  esac
   echo
-  echo "- Date: $(date -u '+%Y-%m-%d %H:%M UTC'); \`$wl_version\`"
-  echo "- Host: kernel $(uname -r) ($(uname -m)); CPU $cpu, $(nproc --all) cores; governor $governor; Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
+  echo "- Date: $(date -u '+%Y-%m-%d %H:%M UTC'); $(for S in "${SIDES[@]}"; do
+    printf '%s%s' "$([ ${#SIDES[@]} = 1 ] || echo "${SID[S]}: ")" "\`${WL_VERSION[S]}\`"
+    [ "$S" = "${SIDES[-1]}" ] || printf ', '
+  done)"
+  echo "- Host: kernel $(uname -r) ($(uname -m)); CPU $cpu, $(nproc --all) cores; Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
+  echo "- Cores: governor $governor; energy preference ${epp:-none}; turbo $turbo; platform profile $profile"
+  [ "$NCPU" = "$(nproc --all)" ] || echo "- Containers may use only cores $ALLOWED (a cpuset of Docker or systemd)"
+  echo "- Pinned: iperf3 clients (c-site1) on core $(pinned "${CL[@]}"), servers (c-site2) on $(pinned "${SV[@]}"); flow k on the k-th of each; conn.pl on $(client_core 0) and $(server_core 0)"
   echo "- Load average (1, 5, 15 min) before $load_before, after $load_after"
-  echo "- $ROUNDS rounds in ${measured} s; iperf3 ($iperf_version) ${DURATION} s per run (TCP: 1 s more, omitted), between the clients in VLAN 20 (trunk → bridge → VXLAN → bridge → trunk); $CONNS connections per run (tests/bench/conn.pl)"
-  if [ "$changes_during" = 0 ] && [ "$tunnel" = "$tunnel_after" ]; then
-    echo "- The daemons changed nothing while measuring (tunnel $tunnel)."
+  if [ "$MODE" = single ]; then
+    echo "- $ROUNDS rounds in ${measured} s"
   else
-    echo "- **The daemons changed the system $changes_during times while measuring** (tunnel $tunnel, after $tunnel_after)."
+    echo "- $ROUNDS rounds in ${measured} s, each measurement on A and B right after each other: A first in odd rounds, B first in even ones (ABBA); two topologies side by side, the one not measured idle"
+  fi
+  echo "- iperf3 ($iperf_version): ${DURATION} s per run (TCP: 1 s more, omitted), each flow a process of its own; UDP with GSO, TSO and GRO off in every namespace; $CONNS connections per run (tests/bench/conn.pl); between the clients in VLAN 20 (trunk → bridge → VXLAN → bridge → trunk)"
+  for S in "${SIDES[@]}"; do
+    p=$([ ${#SIDES[@]} = 1 ] || echo "${SID[S]}: ")
+    if [ "${CHANGES_DURING[S]}" = 0 ] && [ "${TUNNEL[S]}" = "${TUNNEL_AFTER[S]}" ]; then
+      echo "- ${p}The daemons changed nothing while measuring (tunnel ${TUNNEL[S]})."
+    else
+      echo "- ${p}**The daemons changed the system ${CHANGES_DURING[S]} times while measuring** (tunnel ${TUNNEL[S]}, after ${TUNNEL_AFTER[S]})."
+    fi
+  done
+  echo
+  if [ "$MODE" = single ]; then
+    table_single
+    echo
+    echo "Spread: (max − min) / median over the runs."
+  else
+    table_ab
+    echo
+    echo "A, B: the medians over the rounds. B − A: the median of the differences of the rounds (A and B of a round right after each other), with a bootstrap 95 % confidence interval ($BOOTSTRAP resamples); \"not significant\" where it contains 0. In % of the median of A. With few rounds the interval is narrower than its name: with 7 it runs from the second smallest to the second largest difference and holds the true median in about 88 % of cases, so about one measurement in eight comes out \"significant\" in an A/A run; a change smaller than the interval of an A/A run is not one (more rounds: --rounds)."
   fi
   echo
-  table
-  echo
-  echo "Spread: (max − min) / median over the runs."
+  echo "Loss events: seconds of a flow with retransmits (the 1-s intervals of iperf3). Retransmits: per 1000 segments the sender sent (nstat). CPU: over a window of $WINDOW s inside the run (from 1.5 s), summed over all cores (100 = one core); spread: how many cores the softirq work is spread over (all ÷ the busiest). UDP: received is what iperf3 read; arrived the datagrams that reached UDP in c-site2 (nstat InDatagrams and InErrors, per second of the run), the datapath without the drops of the receiving sockets (UdpRcvbufErrors in the counters); CPU per packet: busy time of all cores per packet arrived."
   if [ ${#FAILED[@]} -gt 0 ]; then
     echo
     echo "### Failures"
@@ -511,36 +1139,46 @@ table() {
     printf -- '- %s\n' "${FAILED[@]}"
   fi
   echo
-  echo "### BPF programs (one more round with kernel.bpf_stats_enabled=1)"
+  echo "### CPU per core"
   echo
-  if [ -n "$STATS_NOTE" ]; then
-    echo "$STATS_NOTE"
-  else
-    echo "All wl_ programs attached in the sites together, per measurement:"
+  echo "The host's view: containers share /proc/stat, so this is every core of the box, also what else runs on it; the iperf3 flows are pinned (above), the softirq work of a flow mostly runs on the core of its sender (veth hands frames on in the same softirq). Medians over the rounds, over the window inside each run; the pinned cores and those at least 10 % busy on a side, the others together."
+  table_cpu
+  echo
+  echo "### Counters"
+  echo
+  echo "Deltas over each measurement in every namespace (links, qdiscs, nstat) and per CPU of /proc/net/softnet_stat (host), summed over the rounds (in how many rounds not zero); only those that were not zero. TcpOutSegs and UdpInDatagrams are left out."
+  echo
+  table_counters
+  if [ "$MODE" != single ]; then
     echo
-    echo "| Measurement | Program runs | Time in BPF | ns per run |"
-    echo "|---|---:|---:|---:|"
-    LC_ALL=C awk -F'\t' '{ printf "| %s | %d | %.1f ms | %s |\n", $1, $2, $3 / 1e6, $2 ? sprintf("%.1f", $3 / $2) : "–" }' "$BPF_TESTS"
+    echo "### Runs"
     echo
-    echo "Per program over the whole round:"
-    echo
-    echo "| Attached at | Filter | Program | Runs | ns per run |"
-    echo "|---|---|---|---:|---:|"
-    LC_ALL=C awk -F'\t' '{ printf "| %s | %s | %s | %d | %s |\n", $1, $2, $3, $4, $4 ? sprintf("%.1f", $5 / $4) : "–" }' "$BPF_PROGS"
+    table_runs
   fi
   echo
-  echo "### wanderlan perf on site2 (round $ROUNDS, during TCP IPv4 -P 1)"
+  echo "### BPF programs (one more round with kernel.bpf_stats_enabled=1)"
+  for S in "${SIDES[@]}"; do
+    echo
+    [ ${#SIDES[@]} = 1 ] || { echo "#### ${SID[S]}"; echo; }
+    if [ -n "$STATS_NOTE" ]; then echo "$STATS_NOTE"; else bpf_tables; fi
+  done
   echo
-  echo "$perf_text"
+  echo "### wanderlan perf on site2 (during TCP, 1 flow; not counted)"
+  for S in "${SIDES[@]}"; do
+    echo
+    [ ${#SIDES[@]} = 1 ] || { echo "#### ${SID[S]}"; echo; }
+    jq -r '.findings[] | "- \(.level): \(.text)"' "$RAW/${SID[S]}/perf/perf.json" 2>/dev/null || echo "- (no result)"
+  done
   echo
   echo "### Datapath as measured"
-  echo
-  echo '```'
-  if [ "$BPF_IDS" = "[]" ]; then
-    echo "no BPF programs on the interfaces of the sites"
-  fi
-  cat "$RAW/datapath.txt"
-  echo '```'
+  for S in "${SIDES[@]}"; do
+    echo
+    [ ${#SIDES[@]} = 1 ] || { echo "#### ${SID[S]}"; echo; }
+    echo '```'
+    [ "${BPF_IDS[S]}" != "[]" ] || echo "no BPF programs on the interfaces of the sites"
+    cat "$RAW/${SID[S]}/datapath.txt"
+    echo '```'
+  done
 } >"$OUT"
 
 echo

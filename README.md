@@ -1273,6 +1273,14 @@ program of wanderlan), so counting costs it next to nothing; without BPF a
 packet socket counts them. Towards a client, start it on the client (also
 `wanderlan tune`).
 
+A change to the datapath is measured with `scripts/bench.sh --ref <before>
+--ref <after>` (two sites in Docker, see Development): TCP with one and
+several flows, packets per second with small UDP datagrams in several flows
+(offloads off, so that every packet costs what it costs), the CPU of every
+core, and every drop on the way; per measurement it says whether the
+difference stands out of the noise. `scripts/bpf-cost.sh` gives what each
+block of the BPF programs costs per packet on the kernel of the box.
+
 ### Loops
 
 The network itself is loop-free: split horizon between the servers, a tree
@@ -1646,8 +1654,19 @@ scripts/integration.sh        # the .deb in Debian 13 containers: five sites, a 
 scripts/systemd-test.sh       # the daemon under systemd with the hardened unit
 scripts/kernel-tests.sh       # the BPF programs with real frames on this machine's kernel
 scripts/pi-kernels.sh         # the same on Raspberry Pi OS, Debian and Ubuntu kernels (QEMU, arm64)
-scripts/bench.sh              # throughput and cost per frame of two sites (--ref <commit>)
+scripts/bench.sh              # throughput, packets per second, CPU and drops of two sites; A/B: --ref A --ref B
+scripts/bpf-cost.sh           # ns per packet of each block of the BPF programs on this machine's kernel
 ```
+
+`scripts/bench.sh --ref <before> --ref <after>` builds both, runs both
+topologies side by side and every measurement on each right after the
+other (in the order ABBA over 7 rounds), with the iperf3 flows pinned to
+fixed cores (`--cores`, `--server-cores`, `--flows`). The report gives per
+measurement the median of the paired differences with a bootstrap 95 %
+confidence interval and says where it is not significant; the same ref
+twice shows the noise of the box. Besides throughput it reports the CPU of
+every core (softirq, NET_RX) and every drop, error and retransmit in the
+namespaces of the sites, clients and router.
 
 `scripts/integration.sh` loads the needed kernel modules into the host kernel
 through a privileged helper container and runs the scenarios in

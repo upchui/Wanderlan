@@ -1,0 +1,85 @@
+#!/bin/bash
+# The part of scripts/bench.sh that runs in the tools containers (in the
+# network namespace of a client, a site or the router).
+#   bench-tool snap              the counters of this namespace as one JSON
+#                                object: links, qdiscs, nstat
+#   bench-tool offload off       GSO, TSO and GRO off on every interface
+#                                (one skb is one packet); the state before
+#                                is kept
+#   bench-tool offload restore   back to that state
+#   bench-tool run <start> <len> runs the commands on stdin (one per line) at
+#                                the same time; reads /proc/stat,
+#                                /proc/softirqs and /proc/net/softnet_stat
+#                                <start> s after their start and <len> s
+#                                later; writes a tar to stdout: flow-<k>.out,
+#                                .err, .rc, and cpu-<0|1>.{time,stat,
+#                                softirqs,softnet}
+set -euo pipefail
+STATE=/tmp/bench-offload
+
+case "${1:-}" in
+  snap)
+    printf '{"link":%s,"qdisc":%s,"nstat":%s}\n' \
+      "$(ip -s -s -j link)" "$(tc -s -j qdisc)" "$(nstat -asz -j)"
+    ;;
+  offload)
+    case "${2:-}" in
+      off)
+        if [ ! -f "$STATE" ]; then
+          for dev in /sys/class/net/*; do
+            dev=${dev##*/}
+            [ "$dev" != lo ] || continue
+            ethtool -k "$dev" | awk -v d="$dev" '
+              /^generic-segmentation-offload:/ { print d, "gso", $2 }
+              /^tcp-segmentation-offload:/ { print d, "tso", $2 }
+              /^generic-receive-offload:/ { print d, "gro", $2 }'
+          done >"$STATE"
+        fi
+        while read -r dev feature _; do
+          ethtool -K "$dev" "$feature" off 2>/dev/null || true
+        done <"$STATE"
+        ;;
+      restore)
+        [ -f "$STATE" ] || exit 0
+        while read -r dev feature value; do
+          ethtool -K "$dev" "$feature" "$value" 2>/dev/null || true
+        done <"$STATE"
+        rm -f "$STATE"
+        ;;
+      *) echo "usage: bench-tool offload off|restore" >&2; exit 2 ;;
+    esac
+    ;;
+  run)
+    start=${2:?start} len=${3:?length}
+    dir=$(mktemp -d)
+    pids=()
+    k=0
+    while IFS= read -r cmd; do
+      [ -n "$cmd" ] || continue
+      bash -c "$cmd" >"$dir/flow-$k.out" 2>"$dir/flow-$k.err" </dev/null &
+      pids+=($!)
+      k=$((k + 1))
+    done
+    cpu() {
+      date +%s.%N >"$dir/cpu-$1.time"
+      cat /proc/stat >"$dir/cpu-$1.stat"
+      cat /proc/softirqs >"$dir/cpu-$1.softirqs"
+      cat /proc/net/softnet_stat >"$dir/cpu-$1.softnet"
+    }
+    sleep "$start"
+    cpu 0
+    sleep "$len"
+    cpu 1
+    for k in "${!pids[@]}"; do
+      rc=0
+      wait "${pids[$k]}" || rc=$?
+      echo "$rc" >"$dir/flow-$k.rc"
+    done
+    tar -C "$dir" -cf - .
+    rm -rf "$dir"
+    ;;
+  *)
+    sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0" >&2
+    exit 2
+    ;;
+esac

@@ -1500,4 +1500,333 @@ mod tests {
             assert!(e.contains("R0 !read_ok"), "{e}");
         }
     }
+
+    /// What the blocks cost on the running kernel: programs with more and
+    /// more blocks, run on typical frames (`BPF_PROG_TEST_RUN`). A
+    /// measurement, not one of the kernel tests: `scripts/bpf-cost.sh`
+    /// (pinned to a core, nothing else running).
+    mod cost {
+        use super::*;
+        use crate::sys::bpf::{Map, restricted, test_run_repeat};
+        use crate::sys::hook::{LEARN_MAP, LEARN_MAP_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE};
+
+        /// Runs per call, the kernel's mean of them one value.
+        const REPEAT: u32 = 1_000_000;
+        /// Calls of [`REPEAT`] runs per program and frame (their median).
+        const CALLS: usize = 3;
+        /// Calls of one run each, every one on a fresh frame (their median).
+        const SINGLE: usize = 1001;
+        /// Where the frames out of a tunnel or trunk port came in: a trunk
+        /// port (the bridge forwards them).
+        const TRUNK: u32 = 7;
+
+        const MACS: [u8; 12] = [2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1];
+        const SRC4: [u8; 4] = [10, 20, 0, 1];
+        const DST4: [u8; 4] = [10, 20, 0, 2];
+        const SRC6: [u8; 16] = [0xfd, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        const DST6: [u8; 16] = [0xfd, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        const TCP: u8 = 6;
+        const UDP: u8 = 17;
+        const SYN: u8 = 0x02;
+        const ACK: u8 = 0x10;
+        /// The timestamps of every segment of Linux.
+        const TS: [u8; 12] = [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2];
+
+        /// The checksum of the Internet over `parts` (each but the last of
+        /// an even length).
+        fn checksum(parts: &[&[u8]]) -> u16 {
+            let mut sum: u64 = parts
+                .iter()
+                .flat_map(|p| p.chunks(2))
+                .map(|c| u64::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])))
+                .sum();
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            match !(sum as u16) {
+                0 => 0xffff,
+                c => c,
+            }
+        }
+
+        /// TCP from port 40000 to 5201: `flags`, `options` (a multiple of 4
+        /// bytes), `payload` bytes.
+        fn tcp(flags: u8, options: &[u8], payload: usize) -> Vec<u8> {
+            let mut t = vec![0u8; 20];
+            t[0..2].copy_from_slice(&40000u16.to_be_bytes());
+            t[2..4].copy_from_slice(&5201u16.to_be_bytes());
+            t[4..8].copy_from_slice(&1u32.to_be_bytes());
+            t[8..12].copy_from_slice(&1u32.to_be_bytes());
+            t[12] = u8::try_from((20 + options.len()) / 4).unwrap() << 4;
+            t[13] = flags;
+            t[14..16].copy_from_slice(&64240u16.to_be_bytes());
+            t.extend_from_slice(options);
+            t.resize(t.len() + payload, 0x5a);
+            t
+        }
+
+        /// UDP from port 40000 to 5201 with `payload` bytes.
+        fn udp(payload: usize) -> Vec<u8> {
+            let mut u = [40000u16, 5201, u16::try_from(8 + payload).unwrap(), 0]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<u8>>();
+            u.resize(8 + payload, 0x5a);
+            u
+        }
+
+        /// `l4` with its checksum over `pseudo` (the header of IP for it).
+        fn summed(proto: u8, pseudo: &[u8], mut l4: Vec<u8>) -> Vec<u8> {
+            let at = if proto == TCP { 16 } else { 6 };
+            let sum = checksum(&[pseudo, &l4]);
+            l4[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+            l4
+        }
+
+        /// An Ethernet frame with IPv4 (DF, no options) and `l4`.
+        fn v4(proto: u8, l4: Vec<u8>) -> Vec<u8> {
+            let len = u16::try_from(l4.len()).unwrap();
+            let pseudo = [&SRC4[..], &DST4, &[0, proto], &len.to_be_bytes()].concat();
+            let l4 = summed(proto, &pseudo, l4);
+            let mut ip = vec![0x45, 0];
+            ip.extend_from_slice(&(len + 20).to_be_bytes());
+            ip.extend_from_slice(&[0x12, 0x34, 0x40, 0, 64, proto, 0, 0]);
+            ip.extend_from_slice(&SRC4);
+            ip.extend_from_slice(&DST4);
+            let sum = checksum(&[&ip]);
+            ip[10..12].copy_from_slice(&sum.to_be_bytes());
+            [&MACS[..], &[8, 0], &ip, &l4].concat()
+        }
+
+        /// An Ethernet frame with IPv6 and `l4`.
+        fn v6(proto: u8, l4: Vec<u8>) -> Vec<u8> {
+            let len = u16::try_from(l4.len()).unwrap();
+            let pseudo = [
+                &SRC6[..],
+                &DST6,
+                &u32::from(len).to_be_bytes(),
+                &[0, 0, 0, proto],
+            ]
+            .concat();
+            let l4 = summed(proto, &pseudo, l4);
+            let mut ip = vec![0x60, 0, 0, 0];
+            ip.extend_from_slice(&len.to_be_bytes());
+            ip.extend_from_slice(&[proto, 64]);
+            ip.extend_from_slice(&SRC6);
+            ip.extend_from_slice(&DST6);
+            [&MACS[..], &[0x86, 0xdd], &ip, &l4].concat()
+        }
+
+        /// The frames: an ACK, a SYN (MSS 1460, SACK, timestamps, window
+        /// scale), a small datagram, an IPv4 packet too large for a path of
+        /// 1500 bytes (1446 inside the tunnel) and a full IPv6 segment that
+        /// fits it.
+        fn frames() -> Vec<(&'static str, Vec<u8>)> {
+            let syn = [
+                2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7,
+            ];
+            vec![
+                ("TCP ACK", v4(TCP, tcp(ACK, &TS, 0))),
+                ("TCP SYN, options", v4(TCP, tcp(SYN, &syn, 0))),
+                ("UDP 64 B", v4(UDP, udp(64))),
+                ("IPv4 1500 B (UDP)", v4(UDP, udp(1472))),
+                ("IPv6 TCP 1446 B", v6(TCP, tcp(ACK, &TS, 1374))),
+            ]
+        }
+
+        /// The programs, from none to many blocks: those of a tunnel
+        /// (outgoing as it gets more blocks), of an uplink, of a trunk port.
+        fn programs() -> Vec<(&'static str, HookSpec)> {
+            let egress = HookSpec::new(Direction::Egress);
+            let ingress = HookSpec::new(Direction::Ingress);
+            let mss_frag = HookSpec {
+                mss: Some(MSS),
+                frag: Some(1446),
+                ..egress.clone()
+            };
+            let many: Vec<(u16, TcAction)> = (1..=300)
+                .map(|v| (v, TcAction::Translate(v + 1000)))
+                .collect();
+            vec![
+                ("empty", egress.clone()),
+                (
+                    "MSS (tunnel, in)",
+                    HookSpec {
+                        mss: Some(MSS),
+                        ..ingress.clone()
+                    },
+                ),
+                (
+                    "MSS (tunnel, out)",
+                    HookSpec {
+                        mss: Some(MSS),
+                        ..egress.clone()
+                    },
+                ),
+                ("MSS + frag (tunnel, out)", mss_frag.clone()),
+                (
+                    "MSS + frag + NAT (tunnel, out)",
+                    HookSpec {
+                        nat: Some(51822),
+                        ..mss_frag.clone()
+                    },
+                ),
+                (
+                    "+ split horizon, DHCP, breakout (tunnel, out)",
+                    HookSpec {
+                        split: split(false),
+                        dhcp: dhcp(),
+                        nat: Some(51822),
+                        breakout: tunnel_out(),
+                        ..mss_frag.clone()
+                    },
+                ),
+                (
+                    "NAT (tunnel, out)",
+                    HookSpec {
+                        nat: Some(51822),
+                        ..egress.clone()
+                    },
+                ),
+                (
+                    "learn, 1 client (uplink, in)",
+                    HookSpec {
+                        learn: Some(learn(false, false)),
+                        ..ingress.clone()
+                    },
+                ),
+                (
+                    "learn, 4 ports of 300 clients (uplink, in)",
+                    HookSpec {
+                        learn: Some(learn(false, true)),
+                        ..ingress.clone()
+                    },
+                ),
+                (
+                    "VLAN, 300 rules (trunk, in)",
+                    HookSpec {
+                        vlan: many,
+                        ..ingress.clone()
+                    },
+                ),
+                (
+                    "VLAN + breakout, 2 exceptions (trunk, in)",
+                    HookSpec {
+                        vlan: vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)],
+                        breakout: trunk_in(2),
+                        ..ingress.clone()
+                    },
+                ),
+                (
+                    "VLAN + breakout, 256 exceptions (trunk, in)",
+                    HookSpec {
+                        vlan: vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)],
+                        breakout: trunk_in(crate::breakout::MAX_EXCEPT as u32),
+                        ..ingress
+                    },
+                ),
+                (
+                    "VLAN + DHCP + breakout, 6 routers (trunk, out)",
+                    HookSpec {
+                        vlan: vec![(30, TcAction::Translate(130))],
+                        dhcp: dhcp(),
+                        breakout: trunk_out(6),
+                        ..egress.clone()
+                    },
+                ),
+                (
+                    "breakout (port of a router, out)",
+                    HookSpec {
+                        breakout: to_router(true),
+                        ..egress
+                    },
+                ),
+            ]
+        }
+
+        /// The median of `values`.
+        fn median(mut values: Vec<u32>) -> u32 {
+            values.sort_unstable();
+            values[values.len() / 2]
+        }
+
+        /// ns per run of each program on each frame: the mean of
+        /// [`REPEAT`] runs on one skb (the frame as the first run left it),
+        /// and the first run on a fresh frame (single runs: their median;
+        /// with the kernel's timer around it); whether the first run
+        /// changed the frame or did not let it pass.
+        #[test]
+        #[ignore = "a measurement: scripts/bpf-cost.sh"]
+        fn per_block() {
+            let specs = programs();
+            let loaded: Vec<OwnedFd> = restricted(|| {
+                let learn = Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap();
+                let routers = Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap();
+                let maps = Maps {
+                    learn: Some(learn.fd()),
+                    routers6: Some(routers.fd()),
+                    count: None,
+                };
+                specs
+                    .iter()
+                    .map(|(what, spec)| load(spec, maps).unwrap_or_else(|e| panic!("{what}: {e}")))
+                    .collect()
+            });
+            let frames = frames();
+            let unspec = TC_ACT_UNSPEC as u32;
+            let mut repeated = Vec::new();
+            let mut first = Vec::new();
+            for ((what, spec), prog) in specs.iter().zip(&loaded) {
+                let came_in_on = if spec.direction == Direction::Egress {
+                    TRUNK
+                } else {
+                    0
+                };
+                let (mut row, mut row1) = (Vec::new(), Vec::new());
+                for (frame_is, frame) in &frames {
+                    let run = |repeat| test_run_repeat(prog, frame, came_in_on, repeat).unwrap();
+                    let once = run(1);
+                    let changed = once.ret != unspec || once.out != *frame;
+                    let mark = if changed { "*" } else { "" };
+                    let ns = median((0..CALLS).map(|_| run(REPEAT).ns).collect());
+                    let ns1 = median((0..SINGLE).map(|_| run(1).ns).collect());
+                    row.push(format!("{ns}{mark}"));
+                    row1.push(format!("{ns1}{mark}"));
+                    // What the measurement stands on: the SYN clamped, the
+                    // packet too large split (the frame keeps its first
+                    // part), the rest passed as it is.
+                    if spec.mss.is_some() && spec.direction == Direction::Ingress {
+                        assert_eq!(
+                            changed,
+                            *frame_is == "TCP SYN, options",
+                            "{what}: {frame_is}"
+                        );
+                    }
+                    if spec.frag.is_some() && *frame_is == "IPv4 1500 B (UDP)" {
+                        assert!(once.out.len() < frame.len(), "{what}: not split");
+                    }
+                }
+                let insns = program(spec).len();
+                repeated.push(format!("| {what} | {insns} | {} |", row.join(" | ")));
+                first.push(format!("| {what} | {insns} | {} |", row1.join(" | ")));
+            }
+            let names: Vec<&str> = frames.iter().map(|(n, _)| *n).collect();
+            let head = format!("| Program | Instructions | {} |", names.join(" | "));
+            let line = format!("|---|---:|{}", "---:|".repeat(names.len()));
+            println!("--- bpf-cost begin ---");
+            println!(
+                "ns per run, the mean of {REPEAT} runs on one frame (median of {CALLS} calls):"
+            );
+            println!();
+            println!("{head}\n{line}\n{}", repeated.join("\n"));
+            println!();
+            println!(
+                "The first run on a fresh frame, ns (median of {SINGLE} calls of one run each; \
+                 the kernel's timer and a softirq the run raised included):"
+            );
+            println!();
+            println!("{head}\n{line}\n{}", first.join("\n"));
+            println!("--- bpf-cost end ---");
+        }
+    }
 }

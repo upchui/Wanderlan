@@ -1,11 +1,14 @@
 # Benchmark topology of scripts/bench.sh: two sites, each with its own
 # underlay network behind a router (like tests/integration) and a client on
 # its trunk. Own project name and subnets, so it runs next to the
-# integration and systemd tests.
+# integration and systemd tests; the subnets come from BENCH_UL (underlay,
+# 10.152) and BENCH_TR (trunks, 10.252), so that the two topologies of an
+# A/B comparison run side by side.
 #
 # The t-* containers hold the measuring tools (tests/bench/Dockerfile, the
 # same for every commit measured) and share the network namespace of a
-# client or site; t-site1 and t-site2 are privileged for bpftool.
+# client, a site or the router; t-site1 and t-site2 are privileged for
+# bpftool, the others may change their interfaces (ethtool).
 name: wanderlan-bench
 
 x-common: &common
@@ -39,49 +42,54 @@ services:
       net.ipv6.conf.all.disable_ipv6: "1"
       net.ipv6.conf.default.disable_ipv6: "1"
     networks:
-      ul-site1: { ipv4_address: 10.152.1.254 }
-      ul-site2: { ipv4_address: 10.152.2.254 }
+      ul-site1: { ipv4_address: "${BENCH_UL:-10.152}.1.254" }
+      ul-site2: { ipv4_address: "${BENCH_UL:-10.152}.2.254" }
 
   site1:
     <<: *common
     hostname: site1
     environment:
       ROLE: site
-      TRUNK_NET: "10.252.1."
-      GATEWAY: 10.152.1.254
+      TRUNK_NET: "${BENCH_TR:-10.252}.1."
+      GATEWAY: "${BENCH_UL:-10.152}.1.254"
     networks:
-      ul-site1: { ipv4_address: 10.152.1.10 }
-      tr-site1: { ipv4_address: 10.252.1.10 }
+      ul-site1: { ipv4_address: "${BENCH_UL:-10.152}.1.10" }
+      tr-site1: { ipv4_address: "${BENCH_TR:-10.252}.1.10" }
 
   c-site1:
     <<: *client
     hostname: c-site1
     environment:
       ROLE: client
-      TRUNK_NET: "10.252.1."
+      TRUNK_NET: "${BENCH_TR:-10.252}.1."
     networks:
-      tr-site1: { ipv4_address: 10.252.1.20 }
+      tr-site1: { ipv4_address: "${BENCH_TR:-10.252}.1.20" }
 
   site2:
     <<: *common
     hostname: site2
     environment:
       ROLE: site
-      TRUNK_NET: "10.252.2."
-      GATEWAY: 10.152.2.254
+      TRUNK_NET: "${BENCH_TR:-10.252}.2."
+      GATEWAY: "${BENCH_UL:-10.152}.2.254"
     networks:
-      ul-site2: { ipv4_address: 10.152.2.10 }
-      tr-site2: { ipv4_address: 10.252.2.10 }
+      ul-site2: { ipv4_address: "${BENCH_UL:-10.152}.2.10" }
+      tr-site2: { ipv4_address: "${BENCH_TR:-10.252}.2.10" }
 
   c-site2:
     <<: *client
     hostname: c-site2
     environment:
       ROLE: client
-      TRUNK_NET: "10.252.2."
+      TRUNK_NET: "${BENCH_TR:-10.252}.2."
     networks:
-      tr-site2: { ipv4_address: 10.252.2.20 }
+      tr-site2: { ipv4_address: "${BENCH_TR:-10.252}.2.20" }
 
+  t-router:
+    <<: *tools
+    cap_add: [NET_ADMIN]
+    network_mode: "service:router"
+    depends_on: [router]
   t-site1:
     <<: *tools
     privileged: true
@@ -94,10 +102,12 @@ services:
     depends_on: [site2]
   t-c1:
     <<: *tools
+    cap_add: [NET_ADMIN]
     network_mode: "service:c-site1"
     depends_on: [c-site1]
   t-c2:
     <<: *tools
+    cap_add: [NET_ADMIN]
     network_mode: "service:c-site2"
     depends_on: [c-site2]
 
@@ -105,16 +115,16 @@ networks:
   ul-site1:
     internal: true
     ipam:
-      config: [{ subnet: 10.152.1.0/24 }]
+      config: [{ subnet: "${BENCH_UL:-10.152}.1.0/24" }]
   ul-site2:
     internal: true
     ipam:
-      config: [{ subnet: 10.152.2.0/24 }]
+      config: [{ subnet: "${BENCH_UL:-10.152}.2.0/24" }]
   tr-site1:
     internal: true
     ipam:
-      config: [{ subnet: 10.252.1.0/24 }]
+      config: [{ subnet: "${BENCH_TR:-10.252}.1.0/24" }]
   tr-site2:
     internal: true
     ipam:
-      config: [{ subnet: 10.252.2.0/24 }]
+      config: [{ subnet: "${BENCH_TR:-10.252}.2.0/24" }]
