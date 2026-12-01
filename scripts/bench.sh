@@ -13,6 +13,12 @@
 #                         runs on A and on B right after each other, in the
 #                         order ABBA over the rounds (A first in odd rounds)
 #   --ref A --ref A       A/A: the same twice, for the noise floor
+#   --access-a WAY        how the BPF programs of side A get at the frames:
+#   --access-b WAY        `helper` (WANDERLAN_BPF_ACCESS=helper for its
+#                         daemons) or `auto` (default: what the daemon
+#                         decides, direct where the kernel takes it). The
+#                         same ref with another way on each side is an A/B:
+#                           scripts/bench.sh --ref . --ref . --access-a helper
 #   --rounds N            rounds (default 7)
 #   --duration S          seconds per iperf3 run (default 6; TCP 1 s more,
 #                         omitted)
@@ -96,6 +102,7 @@ die() { echo "$*" >&2; exit 2; }
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
 
 refs=("" "")
+ACCESS=(auto auto)
 name=""
 build_args=()
 set_ref() { # set_ref <slot|next> <ref>
@@ -113,6 +120,10 @@ while [ $# -gt 0 ]; do
       case "$1" in --a) set_ref 0 "$2" ;; --b) set_ref 1 "$2" ;; *) set_ref next "$2" ;; esac
       shift 2 ;;
     --ref=*) set_ref next "${1#--ref=}"; shift ;;
+    --access-a | --access-b)
+      [[ ${2:-} =~ ^(helper|auto)$ ]] || die "$1: helper or auto"
+      if [ "$1" = --access-a ]; then ACCESS[0]=$2; else ACCESS[1]=$2; fi
+      shift 2 ;;
     --rounds) ROUNDS=${2:?}; shift 2 ;;
     --duration) DURATION=${2:?}; shift 2 ;;
     --flows) FLOWS=${2:?}; shift 2 ;;
@@ -172,6 +183,8 @@ if [ ${#SIDES[@]} = 2 ]; then
   if [ "${COMMIT[0]}" = "${COMMIT[1]}" ]; then
     MODE=aa
     IMAGE[1]=${IMAGE[0]}
+    # (The same build with the BPF programs another way on each side.)
+    [ "${ACCESS[0]}" = "${ACCESS[1]}" ] || MODE=ab
   else
     MODE=ab
     [ "${NAME[0]}" != "${NAME[1]}" ] || NAME[1]="${NAME[1]}-b"
@@ -184,6 +197,9 @@ if [ -z "$name" ]; then
     aa) name="${NAME[0]}-aa" ;;
     ab) name="${NAME[0]}-vs-${NAME[1]}" ;;
   esac
+  for i in "${SIDES[@]}"; do
+    [ "${ACCESS[i]}" = auto ] || name="$name-${SID[i],,}-${ACCESS[i]}"
+  done
 fi
 export BENCH_TOOLS_IMAGE=wanderlan-bench-tools
 
@@ -268,7 +284,7 @@ STEP_TITLES=$RAW/steps.tsv # step, title
 
 scripts/load-modules.sh >&2 || log "Could not load the kernel modules; going on with those loaded"
 for i in "${SIDES[@]}"; do
-  if [ "$i" = 1 ] && [ "$MODE" = aa ]; then
+  if [ "$i" = 1 ] && [ "${IMAGE[1]}" = "${IMAGE[0]}" ]; then
     continue
   fi
   log "Building ${IMAGE[i]} (wanderlan ${VERSION[i]}, ${LABEL[i]})"
@@ -399,7 +415,11 @@ address = \"${UL[S]}.2.10\"
   for s in site1 site2; do
     printf '%s' "$network" | put "$s" /etc/wanderlan/network.toml
     printf 'self = "%s"\ntrunk = "trunk0"\n' "$s" | put "$s" /etc/wanderlan/local.toml
-    x "$s" "wl-daemon start"
+    if [ "${ACCESS[S]}" = helper ]; then
+      x "$s" "WANDERLAN_BPF_ACCESS=helper wl-daemon start"
+    else
+      x "$s" "wl-daemon start"
+    fi
   done
 done
 TUNNEL=() CHANGES_BEFORE=() ATTACHED=() BPF_IDS=()
@@ -1087,7 +1107,9 @@ bpf_tables() { # for side S
 }
 
 side_label() { # for side S
-  if [ "${COMMIT[S]}" = . ]; then echo "the working tree (${LABEL[S]}, wanderlan ${VERSION[S]})"; else echo "${refs[S]} (${LABEL[S]}, wanderlan ${VERSION[S]})"; fi
+  local way=""
+  [ "${ACCESS[S]}" = auto ] || way=", BPF programs with ${ACCESS[S]}s"
+  if [ "${COMMIT[S]}" = . ]; then echo "the working tree (${LABEL[S]}, wanderlan ${VERSION[S]}$way)"; else echo "${refs[S]} (${LABEL[S]}, wanderlan ${VERSION[S]}$way)"; fi
 }
 
 {

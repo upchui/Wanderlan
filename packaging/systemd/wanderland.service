@@ -30,18 +30,22 @@ RestartSec=2s
 LimitNOFILE=8192
 TimeoutStopSec=30s
 
-# Runs as root but with CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF as its only
-# capabilities (CAP_NET_RAW and AF_PACKET: a client behind NAT sends a
-# keepalive frame through its tunnel, so that its NAT stays open; CAP_BPF
-# and the call bpf: the BPF programs on the interfaces clamp the TCP MSS,
-# map VLANs, keep the split horizon, split the IPv4 packets too large for
-# the path and let DHCP requests ask for broadcast replies; kernels before
-# 5.11 count them against the locked memory).
+# Runs as root but with CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and CAP_PERFMON
+# as its only capabilities (CAP_NET_RAW and AF_PACKET: a client behind NAT
+# sends a keepalive frame through its tunnel, so that its NAT stays open;
+# CAP_BPF and the call bpf: the BPF programs on the interfaces clamp the TCP
+# MSS, map VLANs, keep the split horizon, split the IPv4 packets too large
+# for the path and let DHCP requests ask for broadcast replies; kernels
+# before 5.11 count them against the locked memory). CAP_PERFMON never
+# stays in the effective set: the daemon lowers it at its start, drops it
+# for good where the kernel takes the programs that read the frames
+# directly without it, and else raises it only while it loads such a
+# program (5.15 and early 6.1 need it for that; see `wanderlan status`).
 User=root
 Group=wanderlan
 UMask=0007
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON
 LimitMEMLOCK=16M
 NoNewPrivileges=yes
 

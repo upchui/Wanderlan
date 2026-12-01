@@ -40,7 +40,7 @@ use rtnetlink::packet_route::tc::{
     TcMessage, TcOption,
 };
 
-use super::bpf::Map;
+use super::bpf::{Access, Map};
 use super::breakout::Router6;
 use super::frag::{self, FRAG_HANDLE, FRAG_PRIO};
 use super::hook::{
@@ -175,6 +175,10 @@ pub(super) struct Programs {
     /// Why this kernel runs none (the probe failed, or tc has no `bpf`
     /// filter or `clsact` qdisc).
     unavailable: Option<String>,
+    /// The specs whose direct variant the kernel refused, by the hash of
+    /// that variant: what the program does and why (they get the helper
+    /// variant, see [`Netlink::program`]).
+    refused: BTreeMap<u32, String>,
 }
 
 impl Programs {
@@ -434,12 +438,44 @@ impl Netlink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The descriptor of the program for `spec` (see [`Programs::fd`]).
-    fn program(&self, spec: &HookSpec) -> Result<u32, String> {
-        self.programs()
-            .fd(spec.hash(), Uses::of(spec), super::bpf::probe, |maps| {
-                hookgen::load(spec, maps)
+    /// The descriptor of the program for `spec` (see [`Programs::fd`]),
+    /// and the spec it was loaded for: where the kernel refuses the direct
+    /// variant ([`Access::Direct`]), the helper one instead (the reason in
+    /// the log, once, and in [`TcOps::bpf_access`]; the next time at once).
+    fn program(&self, spec: &HookSpec) -> Result<(u32, HookSpec), String> {
+        let mut programs = self.programs();
+        let mut refused = None;
+        let direct = spec.access == Access::Direct;
+        let fd = programs.fd(spec.hash(), Uses::of(spec), super::bpf::probe, |maps| {
+            hookgen::load(spec, maps).inspect_err(|e| {
+                if direct {
+                    refused = Some(e.clone());
+                }
             })
+        });
+        let why = match (fd, refused) {
+            (Ok(fd), _) => return Ok((fd, spec.clone())),
+            (Err(e), None) => return Err(e),
+            (Err(_), Some(why)) => why,
+        };
+        let what = format!("{} frames, {}", spec.direction.frames(), spec.describe());
+        tracing::warn!(
+            "The kernel refused the BPF program for {what} that reads and writes them directly ({why}); it gets the one with helpers"
+        );
+        programs
+            .refused
+            .insert(spec.hash(), format!("{what}: {why}"));
+        let helper = HookSpec {
+            access: Access::Helper,
+            ..spec.clone()
+        };
+        let fd = programs.fd(
+            helper.hash(),
+            Uses::of(&helper),
+            super::bpf::probe,
+            |maps| hookgen::load(&helper, maps),
+        )?;
+        Ok((fd, helper))
     }
 
     /// The keepalives the programs of the uplinks saw within
@@ -853,14 +889,14 @@ impl TcOps for Netlink {
             "put the BPF program for {} frames in place",
             spec.direction.frames()
         );
-        let fd = self.program(spec).map_err(|e| SysError::new(&op, e))?;
+        let (fd, loaded) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
         self.set_bpf(
             &op,
             index,
             spec.direction,
             (HOOK_PRIO, HOOK_HANDLE),
             fd,
-            spec.name(),
+            loaded.name(),
         )
         .await
     }
@@ -891,6 +927,16 @@ impl TcOps for Netlink {
 
     fn bpf_unavailable(&self) -> Option<String> {
         self.programs().unavailable.clone()
+    }
+
+    fn bpf_access(&self) -> Option<crate::api::BpfAccess> {
+        let mut access = super::caps::decided()?.clone();
+        access.fallbacks = self.programs().refused.values().cloned().collect();
+        Some(access)
+    }
+
+    fn direct_refused(&self) -> BTreeSet<u32> {
+        self.programs().refused.keys().copied().collect()
     }
 
     async fn hook_counts(&self) -> SysResult<BTreeMap<(u32, Count), u64>> {

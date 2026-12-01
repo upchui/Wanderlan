@@ -1054,6 +1054,58 @@ pub struct Status {
     /// (e.g. the VLAN mappings in nftables); see `wanderlan kernel`.
     #[serde(default)]
     pub kernel: Vec<String>,
+    /// How the BPF programs get at the frames (none from a daemon that
+    /// loads no programs, or an older one).
+    #[serde(default)]
+    pub bpf_access: Option<BpfAccess>,
+}
+
+/// The way the BPF programs of the daemon read and write the frames,
+/// decided once at its start (`crate::sys::caps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BpfWay {
+    /// Directly; the kernel takes such programs without `CAP_PERFMON`,
+    /// which the daemon dropped for good.
+    Direct,
+    /// Directly; the kernel takes them only with `CAP_PERFMON`, which the
+    /// daemon raises only while it loads a program (the verifier then
+    /// leaves out its hardening against Spectre in them).
+    DirectPerfmon,
+    /// Through helpers (`bpf_skb_load_bytes`, `bpf_skb_store_bytes`).
+    Helper,
+}
+
+/// How the BPF programs of the daemon get at the frames, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BpfAccess {
+    /// The way.
+    pub way: BpfWay,
+    /// Why ("the kernel takes it without CAP_PERFMON", "CAP_PERFMON
+    /// missing, …", "WANDERLAN_BPF_ACCESS=helper").
+    pub why: String,
+    /// The programs the kernel refused in their direct variant, with its
+    /// reason: they run with helpers.
+    #[serde(default)]
+    pub fallbacks: Vec<String>,
+}
+
+impl BpfAccess {
+    /// One line: the way, why, and how many programs fell back.
+    pub fn summary(&self) -> String {
+        let way = match self.way {
+            BpfWay::Direct => "read and written directly",
+            BpfWay::DirectPerfmon => "read and written directly, CAP_PERFMON only while loading",
+            BpfWay::Helper => "read and written through helpers",
+        };
+        let mut out = format!("{way} ({})", self.why);
+        match self.fallbacks.len() {
+            0 => {}
+            1 => out.push_str("; 1 program refused that way runs with helpers"),
+            n => out.push_str(&format!("; {n} programs refused that way run with helpers")),
+        }
+        out
+    }
 }
 
 /// A mapped VLAN that also arrives as it is at its trunk: the trunk is in

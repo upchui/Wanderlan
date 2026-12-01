@@ -10,6 +10,72 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The BPF programs read and write the frames directly, CAP_PERFMON only while loading
+
+- Every BPF program of the interfaces comes in two variants with the same
+  verdict and frame. The direct one reads the headers at constant offsets
+  in the frame itself (`data`, `data_end`: a bounds check; where the frame
+  is not linear that far, the helper as before) and writes the destination
+  MAC of a frame a breakout sends to its router directly; the other reads
+  and writes through helpers (`bpf_skb_load_bytes`, `bpf_skb_store_bytes`)
+  as before. With the helpers in both stay: what lies at a variable offset
+  (behind IPv4 options and IPv6 extension headers, the TCP options: without
+  `CAP_PERFMON` the verifier takes no variable offset added to a packet
+  pointer, and walking them directly would multiply its work) and the
+  other writes (the MSS, its checksum with `bpf_l4_csum_replace`; the
+  broadcast flag of DHCP; the headers of a split packet), all of them rare
+  ways; splitting packets reads with the helper too (only frames that do
+  not fit, whose header it changes on the stack). The variant is part of
+  the code, so of the hash in the filter's name: this version replaces the
+  programs of an older one in place, as any change of the code does.
+- The service has `CAP_PERFMON` too (`CapabilityBoundingSet`,
+  `AmbientCapabilities`), never in effect: `wanderland` lowers it from the
+  effective and the ambient set first thing in `main`, before any other
+  thread (a thread inherits the capabilities of the one that makes it),
+  and loads a small program that reads and writes directly. Taken without
+  `CAP_PERFMON` (6.1.53 on, 6.6 and later): the direct variant,
+  `CAP_PERFMON` dropped for good, also from the permitted set. Taken only
+  with it (5.15, 6.1 before its later stable releases: Raspberry Pi OS 11):
+  the direct variant, `CAP_PERFMON` raised into the effective set of the
+  thread that loads a program around the call that loads it (a guard
+  lowers it again, also on an error or a panic). Neither: the helpers,
+  `CAP_PERFMON` dropped. A program the kernel refuses in its direct variant
+  gets the helper one (the reason in the log and the status; the next time
+  at once). What the verifier loads with `CAP_PERFMON` it leaves without
+  its hardening against Spectre (variants 1 and 4): README "Project
+  decisions", docs/OPEN-QUESTIONS.md.
+- `WANDERLAN_BPF_ACCESS=helper` in the environment of the service
+  (`systemctl edit wanderland`) keeps every program on the helpers;
+  `scripts/bench.sh --ref . --ref . --access-a helper` compares both
+  variants on one build (A with the helpers).
+- Which way, why and the programs that fell back: `wanderlan status` (`BPF
+  programs: the frames are read and written directly (the kernel takes it
+  without CAP_PERFMON)`; `--json`: `bpf_access` with `way` `direct`,
+  `direct_perfmon` or `helper`, `why` and `fallbacks`), Settings (`8`) of
+  the terminal UI under Kernel, and the log at the start. `wanderlan
+  kernel` (as root) says which way this kernel allows.
+- Tests: the invariants of the programs hold for both variants (the direct
+  one gets at the frame only after its bounds check, and writes it only
+  there; other stores only to the stack and to a value of a map). The
+  kernel tests run both variants of every program over the same 20 frames,
+  as forwarded from three interfaces, and compare verdict and frame, and
+  load both without and with `CAP_PERFMON`; `scripts/pi-kernels.sh` does
+  the same on its 9 kernels, with a line per kernel which way the daemon
+  takes there. The systemd test checks that no thread of the daemon has
+  `CAP_PERFMON` in effect, and on its kernel not even permitted.
+- `scripts/bpf-cost.sh` (x86, kernel 7.3, core 4; ns per run, repeated
+  runs, helpers → direct; the empty program 5): the MSS clamp 10–11 → 5–6
+  (a SYN it clamps 36 → 29), MSS, splitting and NAT 10–12 → 6, everything a
+  tunnel can have 20–21 → 8–9, learning 9–10 → 5–6, the VLAN rules and
+  breakouts of a trunk 12–14 → 8–10 (outgoing 11 → 8), the port of a
+  router 12–13 → 6; first runs on a fresh frame 5–20 less. A frame sent
+  through a veth pair to the program of a trunk port with a breakout (it
+  keeps that frame): 602 ns with an empty program, 617 with the helpers,
+  607 directly; with a tap on that port (the frames arrive cloned) 835, 831
+  and 927: the prologue that copies a cloned frame for a program that
+  writes directly costs about 95 ns per cloned frame, the writing it saves
+  a few ns per frame it writes.
+
 ### A benchmark with virtual machines
 
 - `scripts/vm-bench.sh` measures the datapath in VMs like a Proxmox setup:

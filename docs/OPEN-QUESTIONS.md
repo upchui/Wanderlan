@@ -38,12 +38,25 @@ need a decision by the project owner.
    MSS clamping, the DHCP rewrite and the splitting of packets. Should a
    kernel's verifier refuse it (none of the tested ones does), the reconcile
    stops; it could load the split horizon alone instead.
-7. **The cost of reading a frame.** On 5.15 and early 6.1 the verifier
-   refuses direct packet access without `CAP_PERFMON`, so the programs read
-   the headers with `bpf_skb_load_bytes`: one call per frame where a block
-   looks at its headers (about 7 % of the tunnel speed test with 1464-byte
-   frames on x86). A probe at start could choose direct reads where the
-   kernel allows them.
+7. **Direct packet access and `CAP_PERFMON`.** The programs read the
+   headers and write the MAC of a breakout directly where the kernel takes
+   it (a probe at the start of the daemon, see README "Project
+   decisions"). On 5.15 and early 6.1 (Raspberry Pi OS 11) the verifier
+   takes that only with `CAP_PERFMON`, which the daemon raises only while it
+   loads such a program; but what it loads so, it leaves without its
+   hardening against Spectre (variants 1 and 4: no masking of pointer
+   arithmetic, no barrier after stores to the stack). The programs are
+   wanderlan's own and the daemon could change the network anyway, so this
+   was taken as acceptable; should those kernels rather keep the helpers
+   (`WANDERLAN_BPF_ACCESS=helper`)? Second: a program that writes the frame
+   directly (only the breakout of a trunk port) gets a prologue from the
+   verifier that copies every cloned frame (a tap such as tcpdump, a flood
+   of the bridge) before it runs, whether it writes that frame or not;
+   with helpers a frame is copied only where it is written. Measured on
+   x86 (`scripts/bpf-cost.sh`): about 95 ns per cloned frame, against a
+   few ns saved per frame it writes; reading directly saves about 10 ns
+   per frame. Should the direct variant read directly but write with the
+   helper?
 8. **What the BPF programs do slightly differently from the nftables rules
    of 1.1.x** (all harmless, as far as known):
    * MSS: SYNs that arrive through a tunnel for the box itself, and packets

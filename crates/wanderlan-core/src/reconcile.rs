@@ -11,9 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddrV4;
 
+use crate::api::BpfWay;
 use crate::breakout::{PORT_PREFIX, ROUTER_PREFIX, is_breakout_name, is_port_name};
 use crate::config::VlanSet;
 use crate::desired::{Desired, OWNER_ALIAS, TUNNEL_MTU};
+use crate::sys::bpf::Access;
 use crate::sys::breakout::{BreakoutSpec, BreakoutState};
 use crate::sys::hook::{BreakoutHook, HookName, HookSpec};
 use crate::sys::nft::NftState;
@@ -65,6 +67,12 @@ pub struct Actual {
     /// horizon of a site that passes VLANs on, no splitting of packets, no
     /// broadcast DHCP replies, no clients behind NAT, no local breakout.
     pub bpf_unavailable: Option<String>,
+    /// The variant of the programs ([`crate::sys::caps`]): direct where the
+    /// daemon decided so at its start.
+    pub access: Access,
+    /// The specs whose direct variant the kernel refused (by the hash of
+    /// that variant): they get the helper variant.
+    pub direct_refused: BTreeSet<u32>,
 }
 
 impl Actual {
@@ -147,6 +155,11 @@ impl Actual {
             breakout,
             breakout_error,
             bpf_unavailable: net.bpf_unavailable(),
+            access: match net.bpf_access().map(|a| a.way) {
+                Some(BpfWay::Direct | BpfWay::DirectPerfmon) => Access::Direct,
+                _ => Access::Helper,
+            },
+            direct_refused: net.direct_refused(),
         })
     }
 
@@ -1793,6 +1806,8 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         breakout,
         breakout_error,
         bpf_unavailable: None,
+        access: Access::Helper,
+        direct_refused: BTreeSet::new(),
     };
     Ok((actual, problems))
 }

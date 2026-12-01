@@ -65,6 +65,16 @@ expect_output() { # expect_output <what> <pattern> <output>
   if grep -q -- "$2" <<<"$3"; then pass "$1"; else fail "$1: $3"; fi
 }
 
+# perfmon_out <host> <CapEff|CapPrm>: CAP_PERFMON (38) is in that set of no
+# thread of the daemon (it lowers it at its start, before any thread, and
+# raises it only while it loads a program where the kernel needs it).
+perfmon_out() {
+  x "$1" "pid=\$(systemctl show -p MainPID --value wanderland); [ \"\$pid\" -gt 0 ] || exit 1
+    for s in /proc/\$pid/task/*/status; do
+      v=\$(sed -n 's/^$2:[[:space:]]*//p' \"\$s\")
+      [ -n \"\$v\" ] && [ \$(( 0x\$v >> 38 & 1 )) = 0 ] || exit 1
+    done"
+}
 declare -A RESTARTS=([alpha]=0 [beta]=0)
 healthy() {
   local s
@@ -74,6 +84,7 @@ healthy() {
       test "$(x "$s" 'systemctl show -p NRestarts --value wanderland')" = "${RESTARTS[$s]}"
     check "$s: no internal error in the journal" \
       x "$s" "! journalctl -u wanderland -b --no-pager -o cat | grep -qE 'panicked|Internal error|internal error'"
+    check "$s: CAP_PERFMON in the effective set of no thread of the daemon" perfmon_out "$s" CapEff
   done
 }
 
@@ -166,6 +177,11 @@ for s in alpha beta; do
   wait_for 90 "$s booted" x "$s" "systemctl is-system-running | grep -qE '^(running|degraded)$'"
   wait_for 30 "$s: wanderland answers" x "$s" "wanderlan status --json"
   check "$s is unconfigured" test "$(state "$s")" = unconfigured
+  # The kernel of the tests takes direct packet access without CAP_PERFMON:
+  # the daemon dropped it for good.
+  check "$s: the BPF programs get at the frames directly" \
+    test "$(x "$s" "wanderlan status --json | jq -r .bpf_access.way")" = direct
+  check "$s: CAP_PERFMON not even permitted to any thread of the daemon" perfmon_out "$s" CapPrm
 done
 expect_none "the kernel has no BPF program or map of wanderlan (no other test runs)" bpf_orphans alpha
 for c in c-alpha c-beta; do

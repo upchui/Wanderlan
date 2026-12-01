@@ -54,7 +54,10 @@
 //! (15 instructions in all for one tunnel port). Only a packet to a tunnel port
 //! is looked at further, the header checksum and the map last. IP options
 //! cost a second load (and a third for more than 28 bytes of them): their
-//! words count for the checksum, and UDP starts after them.
+//! words count for the checksum, and UDP starts after them. The direct
+//! variant (see [`super::hookgen`]) reads the headers in the frame (r5
+//! points to them); behind IP options it loads them onto the stack as the
+//! helper variant does.
 //!
 //! The map is in the code as a placeholder: [`super::hookgen::load`] puts
 //! the daemon's in. The program, and so its hash, is the same for every
@@ -153,7 +156,7 @@ fn port_of(a: &mut Asm, reg: u8, ports: &[i32], hit: Label, miss: Label) {
 /// The block that learns the keepalives `learn` asks for, r6 the skb: on
 /// to `next` with the frame as it was, learned or not. Nothing is left in
 /// the registers.
-pub(super) fn emit(a: &mut Asm, learn: &Learn, next: Label) {
+pub(super) fn emit(a: &mut Asm, access: Access, learn: &Learn, next: Label) {
     // Per port (as on the wire, sorted) the ranges of its VNIs.
     let mut by_port: Vec<(i32, Vec<(i32, i32)>)> = learn
         .ports
@@ -180,11 +183,10 @@ pub(super) fn emit(a: &mut Asm, learn: &Learn, next: Label) {
     a.jmpi(JNE, R2, be16(0x0800), next);
     a.ldx(Size::W, R2, R6, SKB_LEN);
     a.jmpi(JGT, R2, LONGEST, next);
-    a.movi(R2, off);
-    load(a, S_HDR, IP + TAIL, next);
-    a.ldx(Size::B, R2, R10, S_HDR);
+    let h = read(a, access, (off, IP + TAIL), S_HDR, R5, next);
+    h.ldx(a, Size::B, R2, 0);
     a.jmpi(JNE, R2, 0x45, options);
-    a.ldx(Size::H, R2, R10, S_HDR + DPORT);
+    h.ldx(a, Size::H, R2, DPORT);
     port_of(a, R2, &ports, fast, next);
     // r8: the length of the header; r9: the sum of its options.
     a.bind(fast);
@@ -196,6 +198,11 @@ pub(super) fn emit(a: &mut Asm, learn: &Learn, next: Label) {
     // sum of their words for the checksum, then UDP and the rest where they
     // are.
     a.bind(options);
+    if access == Access::Direct {
+        // (The offsets vary: all of it from the stack, as with the helper.)
+        load_bytes(a, off, IP + TAIL, S_HDR, next);
+        a.ldx(Size::B, R2, R10, S_HDR);
+    }
     a.mov(R8, R2);
     a.alui(RSH, R2, 4);
     a.jmpi(JNE, R2, 4, next);
@@ -225,20 +232,21 @@ pub(super) fn emit(a: &mut Asm, learn: &Learn, next: Label) {
     a.mov(R2, R8);
     a.alui(ADD, R2, off);
     load(a, S_HDR + SPORT, TAIL, next);
+    h.now_on_stack(a, S_HDR);
     a.ldx(Size::H, R2, R10, S_HDR + DPORT);
     port_of(a, R2, &ports, candidate, next);
 
     // To a tunnel port: UDP, a keepalive's VXLAN header and inner Ethernet
     // type, no later fragment.
     a.bind(candidate);
-    a.ldx(Size::B, R2, R10, S_HDR + PROTOCOL);
+    h.ldx(a, Size::B, R2, PROTOCOL);
     a.jmpi(JNE, R2, PROTO_UDP, next);
-    a.ldx(Size::B, R2, R10, S_HDR + VX_FLAGS);
+    h.ldx(a, Size::B, R2, VX_FLAGS);
     a.jmpi(JNE, R2, VXLAN_FLAGS, next);
-    a.ldx(Size::H, R2, R10, S_HDR + INNER_TYPE);
+    h.ldx(a, Size::H, R2, INNER_TYPE);
     a.jmpi(JNE, R2, be16(KEEPALIVE), next);
     // (The offset: the low 5 bits of the first byte, the second.)
-    a.ldx(Size::H, R2, R10, S_HDR + FRAG);
+    h.ldx(a, Size::H, R2, FRAG);
     a.alui(AND, R2, 0xff1f);
     a.jmpi(JNE, R2, 0, next);
     // What the receive path lets through to IP.
@@ -252,7 +260,7 @@ pub(super) fn emit(a: &mut Asm, learn: &Learn, next: Label) {
     a.bind(untagged);
     // The length of the packet: what the rules read in it, within the
     // frame.
-    a.ldx(Size::H, R3, R10, S_HDR + TOT_LEN);
+    h.ldx(a, Size::H, R3, TOT_LEN);
     a.swap16(R3);
     a.mov(R2, R8);
     a.alui(ADD, R2, TAIL);
@@ -264,7 +272,7 @@ pub(super) fn emit(a: &mut Asm, learn: &Learn, next: Label) {
     // order: the sum is that of the 16-bit words, folded, in that order),
     // folded to 16 bits; right if all ones.
     for word in 0..5i16 {
-        a.ldx(Size::W, R2, R10, S_HDR + 4 * word);
+        h.ldx(a, Size::W, R2, 4 * word);
         a.alu(ADD, R9, R2);
     }
     for _ in 0..2 {
@@ -281,7 +289,7 @@ pub(super) fn emit(a: &mut Asm, learn: &Learn, next: Label) {
     }
     a.jmpi(JNE, R9, 0xffff, next);
     // r7: the VNI; one of the clients of the port.
-    a.ldx(Size::W, R7, R10, S_HDR + VNI);
+    h.ldx(a, Size::W, R7, VNI);
     a.swap32(R7);
     a.alui(RSH, R7, 8);
     let vnis = |a: &mut Asm, ranges: &[(i32, i32)]| {
@@ -295,7 +303,7 @@ pub(super) fn emit(a: &mut Asm, learn: &Learn, next: Label) {
         vnis(a, only);
     } else {
         let leaves: Vec<(i32, i32, Label)> = ports.iter().map(|&p| (p, p, a.label())).collect();
-        a.ldx(Size::H, R2, R10, S_HDR + DPORT);
+        h.ldx(a, Size::H, R2, DPORT);
         a.tree(R2, &leaves, next);
         for ((_, _, leaf), (_, ranges)) in leaves.iter().zip(&by_port) {
             a.bind(*leaf);
@@ -306,8 +314,8 @@ pub(super) fn emit(a: &mut Asm, learn: &Learn, next: Label) {
     // The key (source address, source port, tunnel port as on the wire;
     // the VNI) and the time into the map.
     a.bind(learned);
-    a.ldx(Size::W, R2, R10, S_HDR + SADDR);
-    a.ldx(Size::W, R3, R10, S_HDR + SPORT);
+    h.ldx(a, Size::W, R2, SADDR);
+    h.ldx(a, Size::W, R3, SPORT);
     a.alui(LSH, R3, 32);
     a.alu(OR, R2, R3);
     a.stx(Size::DW, R10, S_KEY, R2);

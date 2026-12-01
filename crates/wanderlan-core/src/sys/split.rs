@@ -47,7 +47,8 @@
 //! in its metadata takes six more and a tree over the ranges of the
 //! source. Only a frame from a source without one calls a helper: one
 //! `bpf_skb_load_bytes` of its Ethernet type and the two bytes after it.
-//! The frame is never read directly (see [`super::hookgen`]) nor written.
+//! The direct variant reads them in the frame (see [`super::hookgen`]); it
+//! never writes the frame.
 
 use std::collections::BTreeMap;
 
@@ -85,23 +86,17 @@ fn merged(mut vlans: Vec<(u16, u16)>) -> Vec<(i32, i32)> {
 /// The VLAN ID of the frame as `vlan id` of nftables reads it, into r2; on
 /// to `none` where it has none (no tag of 802.1Q, or the frame too short
 /// for one).
-fn vid(a: &mut Asm, none: Label) {
+fn vid(a: &mut Asm, access: Access, none: Label) {
     let tagged = a.label();
     let id = a.label();
     a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
     a.jmpi(JNE, R2, 0, tagged);
     // No tag in the metadata: the Ethernet type of the frame and, behind
     // 802.1Q, the TCI of its tag.
-    a.mov(R1, R6);
-    a.movi(R2, ETH_TYPE);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(S_TAG));
-    a.movi(R4, 4);
-    a.call(SKB_LOAD_BYTES);
-    a.jmpi(JNE, R0, 0, none);
-    a.ldx(Size::H, R2, R10, S_TAG);
+    let h = read(a, access, (ETH_TYPE, 4), S_TAG, R3, none);
+    h.ldx(a, Size::H, R2, 0);
     a.jmpi(JNE, R2, be16(TPID), none);
-    a.ldx(Size::H, R2, R10, S_TAG + 2);
+    h.ldx(a, Size::H, R2, 2);
     a.swap16(R2);
     a.ja(id);
     // The tag in the metadata, in the place of the Ethernet type.
@@ -116,7 +111,7 @@ fn vid(a: &mut Asm, none: Label) {
 /// The block of the split horizon of a tunnel: a frame from one of the
 /// sources `from` in one of its VLANs goes to `drop`, every other one on to
 /// `next` (as it was), r6 the skb. Nothing is left in the registers.
-pub(super) fn emit(a: &mut Asm, from: &[SplitFrom], next: Label, drop: Label) {
+pub(super) fn emit(a: &mut Asm, access: Access, from: &[SplitFrom], next: Label, drop: Label) {
     // The VLANs per interface. (A port index that is no `int` is no
     // interface; 0 would match the frames of the box itself, which no
     // tunnel has.)
@@ -144,7 +139,7 @@ pub(super) fn emit(a: &mut Asm, from: &[SplitFrom], next: Label, drop: Label) {
     a.tree(R2, &sources, next);
     for (ranges, leaf) in leaves {
         a.bind(leaf);
-        vid(a, next);
+        vid(a, access, next);
         let ranges: Vec<(i32, i32, Label)> = ranges
             .into_iter()
             .map(|(from, to)| (from, to, drop))

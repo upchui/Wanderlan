@@ -64,7 +64,9 @@
 //! another port after two more for that entry: all from the metadata,
 //! before any helper. Only a frame from a port in its VLAN is looked at
 //! further: one `bpf_skb_load_bytes` of its headers (two behind IP
-//! options). The frame is never read directly (see [`super::hookgen`]).
+//! options). The direct variant reads the headers in the frame (see
+//! [`super::hookgen`]); the flag and the checksum are written with the
+//! helper in both (behind options the offset varies).
 
 use super::bpf::*;
 use super::hook::DhcpFrom;
@@ -128,7 +130,7 @@ fn store(a: &mut Asm, at: i32, from: i16) {
 /// and VLANs `from` (in order, the first that matches acts: they all do the
 /// same), r6 the skb: on to `next` with the frame, rewritten or as it was.
 /// Nothing is left in the registers.
-pub(super) fn emit(a: &mut Asm, from: &[DhcpFrom], next: Label) {
+pub(super) fn emit(a: &mut Asm, access: Access, from: &[DhcpFrom], next: Label) {
     // (A port index that is no `int` is no interface; 0 would match the
     // frames of the box itself, which no port has.)
     let from: Vec<(i32, i32)> = from
@@ -163,33 +165,32 @@ pub(super) fn emit(a: &mut Asm, from: &[DhcpFrom], next: Label) {
     a.jmpi(JNE, R2, be16(0x0800), next);
     // The headers onto the stack (a frame shorter than that has no port
     // of UDP for nftables either).
-    a.movi(R2, ETH - 2);
-    load(a, S_ETH, 2 + IP + 4, next);
-    a.ldx(Size::H, R2, R10, S_ETH);
+    let h = read(a, access, (ETH - 2, 2 + IP + 4), S_ETH, R9, next);
+    h.ldx(a, Size::H, R2, 0);
     a.jmpi(JNE, R2, be16(0x0800), next);
-    a.ldx(Size::H, R2, R10, S_IP + 16);
+    h.ldx(a, Size::H, R2, 18);
     a.jmpi(JNE, R2, 0xffff, next);
-    a.ldx(Size::H, R2, R10, S_IP + 18);
+    h.ldx(a, Size::H, R2, 20);
     a.jmpi(JNE, R2, 0xffff, next);
     // IPv4: r2 the length of the header; the length of the packet not
     // below it, within the frame.
-    a.ldx(Size::B, R2, R10, S_IP);
+    h.ldx(a, Size::B, R2, 2);
     a.mov(R3, R2);
     a.alui(RSH, R3, 4);
     a.jmpi(JNE, R3, 4, next);
     a.alui(AND, R2, 0x0f);
     a.jmpi(JLT, R2, 5, next);
     a.alui(LSH, R2, 2);
-    a.ldx(Size::H, R3, R10, S_IP + 2);
+    h.ldx(a, Size::H, R3, 4);
     a.swap16(R3);
     a.jmp(JLT, R3, R2, next);
     a.alui(ADD, R3, ETH);
     a.ldx(Size::W, R4, R6, SKB_LEN);
     a.jmp(JGT, R3, R4, next);
     // UDP, fragment offset 0.
-    a.ldx(Size::B, R3, R10, S_IP + 9);
+    h.ldx(a, Size::B, R3, 11);
     a.jmpi(JNE, R3, PROTO_UDP, next);
-    a.ldx(Size::H, R3, R10, S_IP + 6);
+    h.ldx(a, Size::H, R3, 8);
     a.swap16(R3);
     a.alui(AND, R3, 0x1fff);
     a.jmpi(JNE, R3, 0, next);
@@ -199,8 +200,9 @@ pub(super) fn emit(a: &mut Asm, from: &[DhcpFrom], next: Label) {
     a.jmpi(JEQ, R2, IP, ports);
     a.mov(R2, R7);
     load(a, S_IP + 20, 4, next);
+    h.now_on_stack(a, S_ETH);
     a.bind(ports);
-    a.ldx(Size::H, R2, R10, S_IP + 22);
+    h.ldx(a, Size::H, R2, 24);
     a.jmpi(JNE, R2, be16(SERVER_PORT), next);
 
     // The flags, then (only where they were written) the checksum.

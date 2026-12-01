@@ -51,17 +51,32 @@
 //! (24 instructions, two helper calls).
 //!
 //! A frame the program lets pass leaves with `TC_ACT_UNSPEC`: the filters
-//! after ours (of other software) still see it. The packet is only written
-//! through helpers (`bpf_skb_store_bytes`, `bpf_l4_csum_replace`,
-//! `bpf_skb_vlan_push` …), never directly: for a program that writes
-//! directly the verifier adds a prologue that copies every cloned frame
-//! (floods, taps) before it runs. A program stores into memory only on the
-//! stack and into a value of a map that a lookup found (the counter of a
-//! speed test). The programs are loaded with only the
-//! capabilities of the service (`CAP_BPF`, not `CAP_PERFMON`): no variable
-//! offsets on the stack or added to packet pointers, and on 5.15 and early
-//! 6.1 (Raspberry Pi OS 11) no comparison of a packet pointer with
-//! `data_end`, so no direct packet access; and on 5.15 and 6.1 no narrow
+//! after ours (of other software) still see it.
+//!
+//! Every program comes in two variants ([`Access`], in the spec): the one
+//! with helpers reads the frame with `bpf_skb_load_bytes` onto the stack and
+//! writes it with `bpf_skb_store_bytes`, `bpf_l4_csum_replace`,
+//! `bpf_skb_vlan_push` …; the direct one reads the headers at constant
+//! offsets in the frame itself (`data`, `data_end`; [`read`]: a bounds
+//! check, the helper where the frame is not linear that far) and writes the
+//! destination MAC a breakout rewrites ([`write_mac`]). Both give the same
+//! verdict and frame. What lies at a variable offset (behind IPv4 options
+//! and IPv6 extension headers, the TCP options) and every other write (the
+//! MSS, the flag of DHCP, the headers of a split packet, rare ways) stay
+//! with the helpers in both: without `CAP_PERFMON` the verifier takes no
+//! variable offset added to a packet pointer. A program that writes the
+//! frame directly gets a prologue from the verifier that copies a cloned
+//! frame (floods, taps) before it runs. A program stores into memory only
+//! on the stack, into a value of a map that a lookup found (the counter of a
+//! speed test) and, the direct variant, into the frame after its bounds
+//! check. The daemon decides the variant at its start ([`super::caps`]).
+//!
+//! The programs are loaded with only the capabilities of the service
+//! (`CAP_BPF`; `CAP_PERFMON` only for the direct variant on kernels that
+//! take it only so): no variable offsets on the stack or added to packet
+//! pointers, and on 5.15 and early 6.1 (Raspberry Pi OS 11) no comparison
+//! of a packet pointer with `data_end` without `CAP_PERFMON`, so no direct
+//! packet access; and on 5.15 and 6.1 no narrow
 //! store and no write of a helper into an 8-byte slot of the stack that
 //! holds a spilled register: after a store of 8 bytes of a constant or
 //! bounded value, or (Debian 12) a narrow one at its start, also across the
@@ -89,16 +104,16 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
     a.mov(R6, R1);
     if let Some(learn) = &spec.learn {
         let next = a.label();
-        learn::emit(&mut a, learn, next);
+        learn::emit(&mut a, spec.access, learn, next);
         a.bind(next);
     }
     if !spec.split.is_empty() {
         let next = a.label();
-        split::emit(&mut a, &spec.split, next, drop);
+        split::emit(&mut a, spec.access, &spec.split, next, drop);
         a.bind(next);
     }
     let next = a.label();
-    breakout_hook::emit_egress(&mut a, &spec.breakout, next, drop);
+    breakout_hook::emit_egress(&mut a, spec.access, &spec.breakout, next, drop);
     a.bind(next);
     if let Some(limit) = spec.frag {
         let next = a.label();
@@ -107,12 +122,12 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
     }
     if !spec.dhcp.is_empty() {
         let next = a.label();
-        dhcp::emit(&mut a, &spec.dhcp, next);
+        dhcp::emit(&mut a, spec.access, &spec.dhcp, next);
         a.bind(next);
     }
     if let Some(clamp) = spec.mss {
         let next = a.label();
-        mss::emit(&mut a, clamp, spec.direction, next, drop);
+        mss::emit(&mut a, spec.access, clamp, spec.direction, next, drop);
         a.bind(next);
     }
     if spec.nat.is_some() {
@@ -128,7 +143,7 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
         a.bind(next);
     }
     let next = a.label();
-    breakout_hook::emit_ingress(&mut a, &spec.breakout, next);
+    breakout_hook::emit_ingress(&mut a, spec.access, &spec.breakout, next);
     a.bind(next);
     // Nothing (more) to do: on to the filters after ours.
     a.movi(R0, TC_ACT_UNSPEC);
@@ -241,7 +256,8 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, String> {
         fds.push((MAP_COUNTERS, map.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
-    super::bpf::load(&insns, &spec.program_name())
+    let perfmon = super::caps::raise_for(spec.access);
+    super::bpf::load_with(&insns, &spec.program_name(), perfmon)
 }
 
 /// The priority of the filter the tests put after ours.
@@ -642,12 +658,24 @@ mod tests {
     /// and the DHCP watch of the switch check
     /// ([`crate::sys::switch_check`]; bytes above 2^31, all VLANs one way
     /// or another, requests or not): the rules of the module doc hold for
-    /// all of them.
+    /// all of them, in both variants ([`Access`]: the direct one named so).
     fn programs() -> Vec<(String, Vec<Insn>)> {
         use crate::sys::switch_check::{WatchSpec, marker_program, watch_program};
         let mut out: Vec<(String, Vec<Insn>)> = specs()
             .into_iter()
-            .map(|spec| (spec.name(), program(&spec)))
+            .flat_map(|spec| {
+                Access::ALL.map(|access| {
+                    let spec = HookSpec {
+                        access,
+                        ..spec.clone()
+                    };
+                    let what = match access {
+                        Access::Helper => spec.name(),
+                        Access::Direct => format!("{} (direct)", spec.name()),
+                    };
+                    (what, program(&spec))
+                })
+            })
             .collect();
         for magic in [[1, 2, 3, 4], [0xde, 0xad, 0xbe, 0xef]] {
             out.push((
@@ -827,19 +855,23 @@ mod tests {
 
     /// What [`stray_stores`] knows of a register: the value a map lookup
     /// returned (at that instruction) before it was compared with 0, that
-    /// value where it is not 0, or anything else.
+    /// value where it is not 0, a pointer into the frame (`data` and a
+    /// constant), or anything else.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Ptr {
         MaybeNull(usize),
         Value,
+        Packet,
         Other,
     }
 
     /// The stores to memory (ST, STX, in any mode) that go neither to the
     /// stack (r10) nor to a value of a map: through the pointer
     /// `bpf_map_lookup_elem` returned (or a copy), on the way where a
-    /// comparison found it not 0. On every way through the program.
-    fn stray_stores(insns: &[Insn]) -> Vec<String> {
+    /// comparison found it not 0; with `packet` also into the frame
+    /// (through `data` and a constant; the verifier checks the bounds). On
+    /// every way through the program.
+    fn stray_stores(insns: &[Insn], packet: bool) -> Vec<String> {
         let mut states: Vec<Option<[Ptr; 11]>> = vec![None; insns.len() + 1];
         states[0] = Some([Ptr::Other; 11]);
         let mut out = Vec::new();
@@ -854,7 +886,8 @@ mod tests {
             // Where to go on, with the registers there.
             let next: Vec<(usize, [Ptr; 11])> = match class {
                 ST | STX => {
-                    if dst != usize::from(R10) && regs[dst] != Ptr::Value {
+                    let into_frame = packet && regs[dst] == Ptr::Packet;
+                    if dst != usize::from(R10) && regs[dst] != Ptr::Value && !into_frame {
                         out.push(format!("a store at {at} through r{dst} ({:?})", regs[dst]));
                     }
                     vec![(at + 1, regs)]
@@ -864,14 +897,15 @@ mod tests {
                     vec![(at + 2, regs)]
                 }
                 LDX => {
-                    regs[dst] = Ptr::Other;
+                    let data = src == usize::from(R6) && i.off == SKB_DATA;
+                    regs[dst] = if data { Ptr::Packet } else { Ptr::Other };
                     vec![(at + 1, regs)]
                 }
                 ALU | ALU64 => {
-                    regs[dst] = if class == ALU64 && op == MOV && i.code & X != 0 {
-                        regs[src]
-                    } else {
-                        Ptr::Other
+                    regs[dst] = match (class, op, i.code & X != 0) {
+                        (ALU64, MOV, true) => regs[src],
+                        (ALU64, ADD, false) if regs[dst] == Ptr::Packet => Ptr::Packet,
+                        _ => Ptr::Other,
                     };
                     vec![(at + 1, regs)]
                 }
@@ -922,23 +956,72 @@ mod tests {
         out
     }
 
+    /// The bounds checks of the direct accesses ([`bounds`]) in `insns`:
+    /// where they start, or what is not of their shape. The loads of `data`
+    /// and `data_end` are there only.
+    fn bounds_checks(insns: &[Insn]) -> Result<Vec<usize>, String> {
+        let is = |at: usize, code: u8, dst: Option<u8>, src: u8, off: i16| -> Option<u8> {
+            let i = insns.get(at)?;
+            (i.code == code
+                && dst.is_none_or(|d| i.regs & 0x0f == d)
+                && i.regs >> 4 == src
+                && (i.off == off || i.code & 0x07 == JMP))
+                .then_some(i.regs & 0x0f)
+        };
+        let mut out = Vec::new();
+        let mut ends = Vec::new();
+        for (at, insn) in insns.iter().enumerate() {
+            let data = insn.code & 0x07 == LDX && insn.regs >> 4 == R6;
+            if data && insn.off == SKB_DATA_END {
+                ends.push(at);
+            }
+            if !data || insn.off != SKB_DATA {
+                continue;
+            }
+            let shape = || -> Option<()> {
+                let ptr = insn.regs & 0x0f;
+                (insn.code == LDX | MEM | Size::W as u8).then_some(())?;
+                let end = is(at + 1, LDX | MEM | Size::W as u8, None, R6, SKB_DATA_END)?;
+                let mut k = at + 2;
+                if insns[k].code == ALU64 | ADD | K && insns[k].regs & 0x0f == ptr {
+                    (insns[k].imm > 0).then_some(())?;
+                    k += 1;
+                }
+                let last = is(k, ALU64 | MOV | X, None, ptr, 0)?;
+                is(k + 1, ALU64 | ADD | K, Some(last), 0, 0)?;
+                (insns[k + 1].imm > 0).then_some(())?;
+                is(k + 2, JMP | JLE | X, Some(last), end, 0)?;
+                Some(())
+            };
+            match shape() {
+                Some(()) => out.push(at),
+                None => return Err(format!("data loaded at {at} outside a bounds check")),
+            }
+        }
+        match ends.iter().find(|&&e| !out.contains(&(e - 1))) {
+            Some(at) => Err(format!("data_end loaded at {at} outside a bounds check")),
+            None => Ok(out),
+        }
+    }
+
     #[test]
     fn packets_are_only_written_through_helpers() {
         // A store to memory goes to the stack (r10) or to a value of a map
         // only: a direct write into the packet would make the verifier copy
         // every cloned frame before the program runs. Nor is the packet read
-        // directly (see the module doc).
+        // directly (see the module doc). The direct variants get at it only
+        // after a bounds check, and write only the MAC of a breakout.
         for (what, insns) in programs() {
-            for (at, insn) in insns.iter().enumerate() {
-                assert!(
-                    insn.code & 0x07 != LDX
-                        || insn.regs >> 4 != R6
-                        || ![SKB_DATA, SKB_DATA_END].contains(&insn.off),
-                    "{what}: the packet read directly at {at}"
-                );
-            }
-            let stray = stray_stores(&insns);
+            let direct = what.ends_with("(direct)");
+            let checks = bounds_checks(&insns).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(direct || checks.is_empty(), "{what}: read directly");
+            let stray = stray_stores(&insns, direct);
             assert!(stray.is_empty(), "{what}:\n{}", stray.join("\n"));
+            let into_frame = stray_stores(&insns, false).len();
+            assert!(
+                into_frame == 0 || what.contains(" bo="),
+                "{what}: {into_frame} stores into the frame"
+            );
         }
         // The check itself: a store through a lookup's value before it was
         // compared with 0, or through the skb, is found; one after it not.
@@ -955,7 +1038,7 @@ mod tests {
         a.bind(done);
         a.sti(Size::W, R6, 0, 1);
         a.exit();
-        let stray = stray_stores(&a.finish());
+        let stray = stray_stores(&a.finish(), true);
         assert_eq!(stray.len(), 2, "{stray:?}");
     }
 
@@ -1510,82 +1593,146 @@ mod tests {
     mod in_kernel {
         use super::*;
 
-        /// The verifier of the running kernel takes every program, also
-        /// blocks together that no interface has yet (VLAN rules and
-        /// splitting), with only the capabilities of the service (its rules
-        /// are stricter than for root); those of the uplinks with any map
-        /// of the learned endpoints.
-        #[test]
-        #[ignore = "needs CAP_BPF"]
-        fn the_kernel_takes_the_programs() {
-            use crate::sys::bpf::Map;
-            use crate::sys::hook::{
-                COUNT_MAP, COUNT_MAP_SIZE, LEARN_MAP, LEARN_MAP_SIZE, ROUTERS6_MAP,
-                ROUTERS6_MAP_SIZE,
-            };
-            let refused: Vec<String> = crate::sys::bpf::restricted(|| {
-                let learn = [
-                    Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap(),
-                    Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap(),
-                ];
-                let routers = [
-                    Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap(),
-                    Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap(),
-                ];
-                let count = [
-                    Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE).unwrap(),
-                    Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE).unwrap(),
-                ];
-                let mut refused = Vec::new();
-                for spec in specs() {
-                    let needs = (
-                        spec.learn.is_some(),
-                        breakout_hook::uses_routers6(&spec.breakout),
-                        counts(&spec),
-                    );
-                    let all = Maps {
-                        learn: Some(learn[0].fd()),
-                        routers6: Some(routers[0].fd()),
-                        count: Some(count[0].fd()),
-                    };
-                    if needs.0 {
-                        let without = Maps { learn: None, ..all };
-                        assert!(load(&spec, without).is_err(), "no map");
-                    }
-                    if needs.1 {
-                        let without = Maps {
-                            routers6: None,
-                            ..all
-                        };
-                        assert!(load(&spec, without).is_err(), "no map");
-                    }
-                    if needs.2 {
-                        let without = Maps { count: None, ..all };
-                        assert!(load(&spec, without).is_err(), "no map");
-                    }
-                    let with: Vec<Maps<'_>> = if needs.0 || needs.1 || needs.2 {
-                        (0..2)
-                            .map(|k| Maps {
-                                learn: needs.0.then(|| learn[k].fd()),
-                                routers6: needs.1.then(|| routers[k].fd()),
-                                count: needs.2.then(|| count[k].fd()),
-                            })
-                            .collect()
-                    } else {
-                        vec![Maps::default()]
-                    };
-                    for maps in with {
-                        if let Err(e) = load(&spec, maps) {
-                            refused.push(format!("{}: {e}", spec.name()));
-                        }
+        use crate::sys::bpf::{Map, restricted, restricted_perfmon, test_run_from};
+        use crate::sys::hook::{
+            COUNT_MAP, COUNT_MAP_SIZE, LEARN_MAP, LEARN_MAP_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE,
+        };
+
+        /// The maps of a daemon, twice (a program takes any of them).
+        struct DaemonMaps {
+            learn: [Map; 2],
+            routers: [Map; 2],
+            count: [Map; 2],
+        }
+
+        impl DaemonMaps {
+            fn new() -> Self {
+                let two = |f: &dyn Fn() -> Map| [f(), f()];
+                Self {
+                    learn: two(&|| Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap()),
+                    routers: two(&|| Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap()),
+                    count: two(&|| Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE).unwrap()),
+                }
+            }
+
+            /// The maps `spec` needs, the `k`-th of each.
+            fn of(&self, spec: &HookSpec, k: usize) -> Maps<'_> {
+                Maps {
+                    learn: spec.learn.is_some().then(|| self.learn[k].fd()),
+                    routers6: breakout_hook::uses_routers6(&spec.breakout)
+                        .then(|| self.routers[k].fd()),
+                    count: counts(spec).then(|| self.count[k].fd()),
+                }
+            }
+        }
+
+        /// Loads every spec of [`specs`] in the variant `access` with each of
+        /// the maps of a daemon: why the kernel refused those it refused.
+        /// Without a map it needs, none loads.
+        fn load_all(access: Access) -> Vec<String> {
+            let maps = DaemonMaps::new();
+            let mut refused = Vec::new();
+            for spec in specs() {
+                let spec = HookSpec { access, ..spec };
+                let all = Maps {
+                    learn: Some(maps.learn[0].fd()),
+                    routers6: Some(maps.routers[0].fd()),
+                    count: Some(maps.count[0].fd()),
+                };
+                let needs = maps.of(&spec, 0);
+                for without in [
+                    needs.learn.map(|_| Maps { learn: None, ..all }),
+                    needs.routers6.map(|_| Maps {
+                        routers6: None,
+                        ..all
+                    }),
+                    needs.count.map(|_| Maps { count: None, ..all }),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    assert!(load(&spec, without).is_err(), "no map");
+                }
+                for k in 0..2 {
+                    if let Err(e) = load(&spec, maps.of(&spec, k)) {
+                        refused.push(format!("{}: {e}", spec.name()));
                     }
                 }
-                refused
-            });
+            }
+            refused
+        }
+
+        /// The release of the running kernel.
+        fn release() -> String {
+            std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map(|r| r.trim().to_string())
+                .unwrap_or_default()
+        }
+
+        /// The verifier of the running kernel takes every program, also
+        /// blocks together that no interface has yet (VLAN rules and
+        /// splitting), in both variants: the helper one with only the
+        /// capabilities of the service (its rules are stricter than for
+        /// root), the direct one so where the probe of the daemon finds the
+        /// kernel takes it (on 5.15 and early 6.1 every program that reads
+        /// directly is refused then), and with `CAP_PERFMON` on every
+        /// kernel; those of the uplinks with any map of the learned
+        /// endpoints. The line `BPF access on …` says which variant the
+        /// daemon takes here (scripts/pi-kernels.sh shows it per kernel).
+        #[test]
+        #[ignore = "needs CAP_BPF and CAP_PERFMON"]
+        fn the_kernel_takes_the_programs() {
+            let refused = restricted(|| load_all(Access::Helper));
             assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
+            let probe = restricted(|| crate::sys::bpf::probe_direct(false));
+            let without = restricted(|| load_all(Access::Direct));
+            let reads: usize = specs()
+                .into_iter()
+                .map(|spec| {
+                    program(&HookSpec {
+                        access: Access::Direct,
+                        ..spec
+                    })
+                })
+                .filter(|insns| {
+                    insns.iter().any(|i| {
+                        i.code == LDX | MEM | Size::W as u8
+                            && i.off == SKB_DATA
+                            && i.regs >> 4 == R6
+                    })
+                })
+                .count();
+            match &probe {
+                Ok(()) => assert!(without.is_empty(), "refused:\n{}", without.join("\n")),
+                // Each with both maps.
+                Err(_) => assert_eq!(without.len(), 2 * reads, "{}", without.join("\n")),
+            }
+            let with_probe = restricted_perfmon(|| crate::sys::bpf::probe_direct(false));
+            let with = restricted_perfmon(|| load_all(Access::Direct));
+            assert!(
+                with.is_empty(),
+                "refused with CAP_PERFMON:\n{}",
+                with.join("\n")
+            );
+            assert!(with_probe.is_ok(), "{with_probe:?}");
+            let way = match &probe {
+                Ok(()) => "direct without CAP_PERFMON".to_string(),
+                Err(e) => format!(
+                    "direct only with CAP_PERFMON (without: {})",
+                    e.rsplit("; ").next().unwrap_or(e)
+                ),
+            };
+            // (Past the capture of the test's output: the console of
+            // scripts/pi-kernels.sh shows it.)
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "BPF access on {}: helpers ok; {way}; with CAP_PERFMON ok",
+                release()
+            );
             // Every program has an id of its own (with the capabilities of
             // the service).
-            let ids = crate::sys::bpf::restricted(|| {
+            let ids = restricted(|| {
                 use std::os::fd::AsFd as _;
                 let progs: Vec<OwnedFd> = (0..2)
                     .map(|_| crate::sys::bpf::load(&marker(), "test_marker").unwrap())
@@ -1597,9 +1744,143 @@ mod tests {
             });
             assert!(ids[0] > 0 && ids[1] > 0 && ids[0] != ids[1], "{ids:?}");
             // The probe of whether the kernel runs programs at all.
-            if let Err(e) = crate::sys::bpf::restricted(crate::sys::bpf::probe) {
+            if let Err(e) = restricted(crate::sys::bpf::probe) {
                 panic!("the probe: {e}");
             }
+        }
+
+        /// Frames for every way of the blocks: those of the measurement
+        /// ([`super::cost`]), ARP, a frame too short for IPv4, IPv4 with
+        /// options, a first and a later fragment, a SYN of IPv6 behind a
+        /// hop-by-hop header, a router advertisement, a DHCP request, a
+        /// keepalive of a client behind NAT, SSDP, a frame to a router of a
+        /// breakout, one to the router address (UPnP) and to NAT-PMP, a tag
+        /// of 802.1Q in the frame.
+        fn frames() -> Vec<(String, Vec<u8>)> {
+            use super::cost::{tcp, udp, v4, v6};
+            let mut out: Vec<(String, Vec<u8>)> = super::cost::frames()
+                .into_iter()
+                .map(|(what, f)| (what.to_string(), f))
+                .collect();
+            let with = |what: &str, f: Vec<u8>, edit: &dyn Fn(&mut Vec<u8>)| {
+                let mut f = f;
+                edit(&mut f);
+                (what.to_string(), f)
+            };
+            let udp4 = v4(17, udp(64));
+            out.push(with("ARP", udp4.clone(), &|f| {
+                f[12..14].copy_from_slice(&[8, 6]);
+            }));
+            out.push(("too short".into(), udp4[..30].to_vec()));
+            out.push(("Ethernet only".into(), udp4[..14].to_vec()));
+            out.push(with(
+                "IPv4 options",
+                v4(6, tcp(0x02, &[2, 4, 5, 0xb4], 0)),
+                &|f| {
+                    // (A header of 24 bytes: the options are the first 4 of TCP.)
+                    f[14] = 0x46;
+                },
+            ));
+            out.push(with("first fragment", udp4.clone(), &|f| f[20] |= 0x20));
+            out.push(with("later fragment", udp4.clone(), &|f| f[21] = 0x10));
+            let mut hop = vec![6, 0, 1, 4, 0, 0, 0, 0];
+            hop.extend_from_slice(&tcp(0x02, &[2, 4, 5, 0xa0, 1, 1, 4, 2], 0));
+            out.push(with("IPv6 SYN behind hop-by-hop", v6(0, hop), &|_| {}));
+            let mut ra = vec![134, 0, 0, 0, 64, 0, 7, 8];
+            ra.resize(16, 0);
+            out.push(with("router advertisement", v6(58, ra), &|f| {
+                f[..6].copy_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
+            }));
+            // UDP from 68 to 67 (its length set), a BOOTP request.
+            let mut dhcp = vec![0, 68, 0, 67, 0, 248, 0, 0, 1, 1, 6, 0];
+            dhcp.resize(8 + 240, 0);
+            out.push(with("DHCP request", v4(17, dhcp), &|f| {
+                f[..6].copy_from_slice(&[0xff; 6]);
+                f[30..34].copy_from_slice(&[0xff; 4]);
+            }));
+            // UDP from 40001 to 51822, VXLAN of VNI 0x123456, a keepalive.
+            let mut vx = vec![
+                0x9c, 0x41, 0xca, 0x6e, 0, 76, 0, 0, 8, 0, 0, 0, 0x12, 0x34, 0x56, 0,
+            ];
+            vx.extend_from_slice(&[2, 0x77, 0x6c, 0, 0, 1, 2, 0, 0, 0, 0x0c, 1, 0x88, 0xb5]);
+            vx.resize(8 + 8 + 60, 0);
+            out.push(with("keepalive", v4(17, vx), &|f| {
+                f[..6].copy_from_slice(&[0; 6]);
+            }));
+            out.push(with("SSDP", v4(17, udp(64)), &|f| {
+                f[..6].copy_from_slice(&[1, 0, 0x5e, 0x7f, 0xff, 0xfa]);
+                f[34..38].copy_from_slice(&[0x07, 0x6c, 0x07, 0x6c]);
+            }));
+            out.push(with("to a router", v4(17, udp(64)), &|f| {
+                f[..6].copy_from_slice(&ROUTER);
+                f[30..34].copy_from_slice(&[8, 8, 8, 8]);
+            }));
+            out.push(with("UPnP", v4(6, tcp(0x02, &[], 0)), &|f| {
+                f[30..34].copy_from_slice(&[192, 0, 0, 8]);
+                f[36..38].copy_from_slice(&2869u16.to_be_bytes());
+            }));
+            out.push(with("NAT-PMP", v4(17, udp(12)), &|f| {
+                f[36..38].copy_from_slice(&5351u16.to_be_bytes());
+            }));
+            out.push(with("802.1Q in the frame", udp4.clone(), &|f| {
+                f.splice(12..12, [0x81, 0, 0, 30]);
+            }));
+            out
+        }
+
+        /// Both variants of every program give the same verdict and the same
+        /// frame for every frame of [`frames`], as forwarded from a trunk
+        /// port, from a port of a breakout and from the box itself (where
+        /// the kernel takes an interface for a test run, 6.1 on). The direct
+        /// variant with `CAP_PERFMON` where the kernel takes it only so.
+        #[test]
+        #[ignore = "needs CAP_BPF and CAP_PERFMON"]
+        fn both_variants_give_the_same_verdict_and_frame() {
+            let direct_without = restricted(|| crate::sys::bpf::probe_direct(false)).is_ok();
+            let maps = restricted(DaemonMaps::new);
+            let frames = frames();
+            let mut differ = Vec::new();
+            let mut runs = 0;
+            for spec in specs() {
+                let loaded: Vec<OwnedFd> = Access::ALL
+                    .iter()
+                    .map(|&access| {
+                        let spec = HookSpec {
+                            access,
+                            ..spec.clone()
+                        };
+                        let load = || load(&spec, maps.of(&spec, 0)).unwrap();
+                        if access == Access::Direct && !direct_without {
+                            restricted_perfmon(load)
+                        } else {
+                            restricted(load)
+                        }
+                    })
+                    .collect();
+                for (what, frame) in &frames {
+                    for came_in_on in [7, 21, 0] {
+                        let run = |prog: &OwnedFd| test_run_from(prog, frame, came_in_on);
+                        let (helper, direct) = (run(&loaded[0]), run(&loaded[1]));
+                        if came_in_on != 0 && helper.is_err() {
+                            // (Before 6.1: no interface for a test run.)
+                            continue;
+                        }
+                        runs += 1;
+                        if helper != direct {
+                            differ.push(format!(
+                                "{} / {what} / from {came_in_on}:\n  helper {helper:?}\n  direct {direct:?}",
+                                spec.name()
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(
+                differ.is_empty(),
+                "{} of {runs}:\n{}",
+                differ.len(),
+                differ.join("\n")
+            );
         }
 
         /// A refused program: the error says why, in the verifier's words.
@@ -1663,7 +1944,7 @@ mod tests {
 
         /// TCP from port 40000 to 5201: `flags`, `options` (a multiple of 4
         /// bytes), `payload` bytes.
-        fn tcp(flags: u8, options: &[u8], payload: usize) -> Vec<u8> {
+        pub(super) fn tcp(flags: u8, options: &[u8], payload: usize) -> Vec<u8> {
             let mut t = vec![0u8; 20];
             t[0..2].copy_from_slice(&40000u16.to_be_bytes());
             t[2..4].copy_from_slice(&5201u16.to_be_bytes());
@@ -1678,7 +1959,7 @@ mod tests {
         }
 
         /// UDP from port 40000 to 5201 with `payload` bytes.
-        fn udp(payload: usize) -> Vec<u8> {
+        pub(super) fn udp(payload: usize) -> Vec<u8> {
             let mut u = [40000u16, 5201, u16::try_from(8 + payload).unwrap(), 0]
                 .iter()
                 .flat_map(|v| v.to_be_bytes())
@@ -1696,7 +1977,7 @@ mod tests {
         }
 
         /// An Ethernet frame with IPv4 (DF, no options) and `l4`.
-        fn v4(proto: u8, l4: Vec<u8>) -> Vec<u8> {
+        pub(super) fn v4(proto: u8, l4: Vec<u8>) -> Vec<u8> {
             let len = u16::try_from(l4.len()).unwrap();
             let pseudo = [&SRC4[..], &DST4, &[0, proto], &len.to_be_bytes()].concat();
             let l4 = summed(proto, &pseudo, l4);
@@ -1711,7 +1992,7 @@ mod tests {
         }
 
         /// An Ethernet frame with IPv6 and `l4`.
-        fn v6(proto: u8, l4: Vec<u8>) -> Vec<u8> {
+        pub(super) fn v6(proto: u8, l4: Vec<u8>) -> Vec<u8> {
             let len = u16::try_from(l4.len()).unwrap();
             let pseudo = [
                 &SRC6[..],
@@ -1733,7 +2014,7 @@ mod tests {
         /// scale), a small datagram, an IPv4 packet too large for a path of
         /// 1500 bytes (1446 inside the tunnel) and a full IPv6 segment that
         /// fits it.
-        fn frames() -> Vec<(&'static str, Vec<u8>)> {
+        pub(super) fn frames() -> Vec<(&'static str, Vec<u8>)> {
             let syn = [
                 2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7,
             ];
@@ -1862,33 +2143,63 @@ mod tests {
             values[values.len() / 2]
         }
 
-        /// ns per run of each program on each frame: the mean of
+        /// Loads `spec` (both maps it may need, made here) with the
+        /// capabilities of the service, the direct variant with
+        /// `CAP_PERFMON` where the kernel takes it only so; `None` where it
+        /// takes it not even then.
+        fn load_measured(spec: &HookSpec, maps: Maps<'_>) -> Option<OwnedFd> {
+            let direct = spec.access == Access::Direct;
+            if !direct || restricted(|| crate::sys::bpf::probe_direct(false)).is_ok() {
+                return Some(restricted(|| load(spec, maps)).unwrap());
+            }
+            crate::sys::bpf::restricted_perfmon(|| load(spec, maps)).ok()
+        }
+
+        /// ns per run of each program on each frame, in both variants
+        /// (the direct one where the kernel takes it): the mean of
         /// [`REPEAT`] runs on one skb (the frame as the first run left it),
         /// and the first run on a fresh frame (single runs: their median;
         /// with the kernel's timer around it); whether the first run
-        /// changed the frame or did not let it pass.
+        /// changed the frame or did not let it pass. Then frames through a
+        /// veth pair ([`through_veth`]).
         #[test]
         #[ignore = "a measurement: scripts/bpf-cost.sh"]
         fn per_block() {
-            let specs = programs();
-            let loaded: Vec<OwnedFd> = restricted(|| {
-                let learn = Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap();
-                let routers = Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap();
-                let maps = Maps {
-                    learn: Some(learn.fd()),
-                    routers6: Some(routers.fd()),
-                    count: None,
-                };
-                specs
-                    .iter()
-                    .map(|(what, spec)| load(spec, maps).unwrap_or_else(|e| panic!("{what}: {e}")))
-                    .collect()
-            });
+            let learn = restricted(|| Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap());
+            let routers =
+                restricted(|| Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap());
+            let maps = Maps {
+                learn: Some(learn.fd()),
+                routers6: Some(routers.fd()),
+                count: None,
+            };
+            let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
+                .into_iter()
+                .flat_map(|(what, spec)| {
+                    Access::ALL.map(|access| {
+                        let what = match access {
+                            Access::Helper => what.to_string(),
+                            Access::Direct => format!("{what}, direct"),
+                        };
+                        (
+                            what,
+                            HookSpec {
+                                access,
+                                ..spec.clone()
+                            },
+                        )
+                    })
+                })
+                .filter_map(|(what, spec)| {
+                    let prog = load_measured(&spec, maps)?;
+                    Some((what, spec, prog))
+                })
+                .collect();
             let frames = frames();
             let unspec = TC_ACT_UNSPEC as u32;
             let mut repeated = Vec::new();
             let mut first = Vec::new();
-            for ((what, spec), prog) in specs.iter().zip(&loaded) {
+            for (what, spec, prog) in &specs {
                 let came_in_on = if spec.direction == Direction::Egress {
                     TRUNK
                 } else {
@@ -1925,6 +2236,7 @@ mod tests {
             let names: Vec<&str> = frames.iter().map(|(n, _)| *n).collect();
             let head = format!("| Program | Instructions | {} |", names.join(" | "));
             let line = format!("|---|---:|{}", "---:|".repeat(names.len()));
+            let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
             println!(
                 "ns per run, the mean of {REPEAT} runs on one frame (median of {CALLS} calls):"
@@ -1938,7 +2250,186 @@ mod tests {
             );
             println!();
             println!("{head}\n{line}\n{}", first.join("\n"));
+            println!();
+            println!("{veth}");
             println!("--- bpf-cost end ---");
+        }
+
+        /// Frames sent through a veth pair, per run of its pairs of each
+        /// variant: they are of the program on the ingress of the far end.
+        const VETH_FRAMES: usize = 20_000;
+        /// Runs of each, their median.
+        const VETH_RUNS: usize = 9;
+
+        /// The program of a trunk port with a local breakout (incoming: its
+        /// VLAN rules and breakouts), in both variants, on the ingress of
+        /// the far end of a veth pair: ns per frame sent (an AF_PACKET send
+        /// through the pair, the receive path of the far end in the same
+        /// call), the frames for an address the breakout keeps (it does not
+        /// write them), without and with a tap there (a packet socket that
+        /// takes every frame: the frames are clones). A program that writes
+        /// the frame directly gets a prologue from the verifier that copies
+        /// a cloned frame first; the one with helpers copies it only where
+        /// it writes. As a table (markdown).
+        #[allow(unsafe_code)]
+        fn through_veth(maps: &Maps<'_>) -> String {
+            use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+            use crate::sys::NetOps as _;
+            use crate::sys::netlink::Netlink;
+            use crate::sys::tc::TcOps as _;
+            const PROG: &str = "VLAN + breakout, 2 exceptions (trunk, in)";
+            /// A packet socket on interface `index` (all protocols).
+            fn socket(index: u32) -> OwnedFd {
+                // SAFETY: plain socket calls; results checked.
+                unsafe {
+                    let all = i32::from((libc::ETH_P_ALL as u16).to_be());
+                    let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, all);
+                    assert!(fd >= 0, "socket");
+                    let mut addr: libc::sockaddr_ll = std::mem::zeroed();
+                    addr.sll_family = libc::AF_PACKET as u16;
+                    addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
+                    addr.sll_ifindex = i32::try_from(index).unwrap();
+                    let len = std::mem::size_of::<libc::sockaddr_ll>() as u32;
+                    assert_eq!(libc::bind(fd, (&raw const addr).cast(), len), 0, "bind");
+                    // Room for every frame of a run, so that each is cloned
+                    // (a full socket takes none).
+                    let size: libc::c_int = 256 << 20;
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVBUFFORCE,
+                        (&raw const size).cast(),
+                        4,
+                    );
+                    OwnedFd::from_raw_fd(fd)
+                }
+            }
+            /// Reads every frame waiting on the tap.
+            fn drain(fd: &OwnedFd) {
+                let mut buf = [0u8; 2048];
+                // SAFETY: `buf` lives for the call, with its length.
+                while unsafe {
+                    libc::recv(
+                        fd.as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                } > 0
+                {}
+            }
+            let spec = programs()
+                .into_iter()
+                .find(|(what, _)| *what == PROG)
+                .map(|(_, spec)| spec)
+                .unwrap();
+            // To an address the breakout keeps, in its untagged VLAN (30).
+            let frame = frames()
+                .into_iter()
+                .find(|(what, _)| *what == "UDP 64 B")
+                .map(|(_, f)| f)
+                .unwrap();
+            // The empty program (the floor), then the program in both
+            // variants.
+            let empty = restricted(|| load(&HookSpec::new(Direction::Ingress), *maps)).unwrap();
+            let mut progs: Vec<(String, OwnedFd)> = vec![("empty program".into(), empty)];
+            progs.extend(Access::ALL.into_iter().filter_map(|access| {
+                let spec = HookSpec {
+                    access,
+                    ..spec.clone()
+                };
+                let what = match access {
+                    Access::Helper => format!("{PROG}, helpers"),
+                    Access::Direct => format!("{PROG}, direct"),
+                };
+                Some((what, load_measured(&spec, *maps)?))
+            }));
+            let rows = crate::sys::bpf::restricted_async_out(|| async {
+                let net = Netlink::connect().unwrap();
+                net.create_veth("wlcosta", "wlcostb", [2, 0, 0, 0, 0xc0, 1])
+                    .await
+                    .unwrap();
+                let index = |name: &'static str| {
+                    let net = &net;
+                    async move {
+                        net.links()
+                            .await
+                            .unwrap()
+                            .into_iter()
+                            .find(|l| l.name == name)
+                            .unwrap()
+                            .index
+                    }
+                };
+                let (a, b) = (index("wlcosta").await, index("wlcostb").await);
+                for link in [a, b] {
+                    let up = crate::sys::LinkUpdate {
+                        up: Some(true),
+                        ..crate::sys::LinkUpdate::default()
+                    };
+                    net.update_link(link, &up).await.unwrap();
+                }
+                net.add_clsact(b).await.unwrap();
+                let tx = socket(a);
+                // ns per frame of `runs[program][tap]`: every round each
+                // program without and with the tap, the programs in turn
+                // (the order turned round every other round).
+                let mut runs = vec![[Vec::new(), Vec::new()]; progs.len()];
+                for round in 0..VETH_RUNS {
+                    let mut order: Vec<usize> = (0..progs.len()).collect();
+                    if round % 2 == 1 {
+                        order.reverse();
+                    }
+                    for k in order {
+                        let fd = u32::try_from(progs[k].1.as_raw_fd()).unwrap();
+                        net.set_bpf(
+                            "attach the measured program",
+                            b,
+                            Direction::Ingress,
+                            (crate::sys::hook::HOOK_PRIO, crate::sys::hook::HOOK_HANDLE),
+                            fd,
+                            "wl measured".into(),
+                        )
+                        .await
+                        .unwrap();
+                        for tap in [false, true] {
+                            let tap_fd = tap.then(|| socket(b));
+                            let start = std::time::Instant::now();
+                            for _ in 0..VETH_FRAMES {
+                                // SAFETY: `frame` lives for the call.
+                                let n = unsafe {
+                                    libc::send(
+                                        tx.as_raw_fd(),
+                                        frame.as_ptr().cast(),
+                                        frame.len(),
+                                        0,
+                                    )
+                                };
+                                assert_eq!(usize::try_from(n).ok(), Some(frame.len()));
+                            }
+                            let ns = start.elapsed().as_nanos() / VETH_FRAMES as u128;
+                            runs[k][usize::from(tap)].push(u32::try_from(ns).unwrap_or(u32::MAX));
+                            if let Some(tap) = &tap_fd {
+                                drain(tap);
+                            }
+                        }
+                    }
+                }
+                let rows: Vec<String> = progs
+                    .iter()
+                    .zip(runs)
+                    .map(|((what, _), [plain, tapped])| {
+                        format!("| {what} | {} | {} |", median(plain), median(tapped))
+                    })
+                    .collect();
+                net.delete_link(a).await.unwrap();
+                rows
+            });
+            format!(
+                "Frames through a veth pair, ns per frame sent (the median of {VETH_RUNS} rounds of {VETH_FRAMES}, the programs in turn; an AF_PACKET send of the UDP frame of 64 bytes to an address the breakout keeps, the program on the ingress of the far end, its receive path in the same call), without and with a tap on the far end (a packet socket that takes every frame: they arrive cloned):\n\n| Program | Without a tap | With a tap (clones) |\n|---|---:|---:|\n{}",
+                rows.join("\n")
+            )
         }
     }
 }

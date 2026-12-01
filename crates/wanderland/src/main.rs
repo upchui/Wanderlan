@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use wanderlan_core::sys::{bpf, caps};
 
 /// Command line of the daemon.
 #[derive(Debug, Parser)]
@@ -79,8 +80,22 @@ fn main() -> ExitCode {
         eprintln!("{TERMINAL_HINT}");
         return ExitCode::from(2);
     }
+    // Before any other thread (capabilities belong to a thread, and a new
+    // one inherits those of the thread that makes it): CAP_PERFMON out of
+    // the effective set, and the way the BPF programs get at the frames
+    // decided (wanderlan_core::sys::caps).
+    let access = if args.cleanup {
+        let _ = caps::lower_perfmon();
+        None
+    } else {
+        let force = std::env::var(caps::ACCESS_ENV).ok();
+        Some(caps::start(force.as_deref(), bpf::probe, bpf::probe_direct))
+    };
     logging::init();
     log_panics();
+    if let Some(access) = access {
+        tracing::info!("BPF programs: the frames are {}", access.summary());
+    }
     // Held until the process ends: a second daemon would steal the API
     // socket and tear down the network of the running one when it stops.
     let _lock = match lock(&args.socket) {

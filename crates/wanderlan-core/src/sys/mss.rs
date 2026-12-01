@@ -53,10 +53,14 @@
 //! more, for where it came in). Only a SYN, a
 //! frame with IPv4 options or IPv6 extension headers is looked at further
 //! (the options read one at a time onto the same place of the stack: no
-//! loops, no variable offsets on the stack). Not read directly (`data`,
-//! `data_end`): without `CAP_PERFMON` the verifier of 5.15 and of 6.1
-//! before its later stable releases (Raspberry Pi OS 11) takes no
-//! comparison of a packet pointer with the end of the data.
+//! loops, no variable offsets on the stack). The variant that gets at the
+//! frame directly ([`Access::Direct`]) reads the headers in the frame
+//! instead of loading them (r9 points to them until the slow ways take
+//! it); behind IPv4 options and IPv6 extension headers, and the TCP
+//! options, the offsets vary: those stay with the helper in both variants,
+//! as does writing the MSS (without `CAP_PERFMON` the verifier takes no
+//! variable offset added to a packet pointer), and the checksum is updated
+//! by `bpf_l4_csum_replace`.
 
 use super::bpf::*;
 use super::hook::Mss;
@@ -130,7 +134,14 @@ fn gate(a: &mut Asm, direction: Direction, next: Label) {
 /// the skb: on to `next` with the frame (clamped or as it was); to `drop`
 /// where the MSS was written and the checksum could not follow. Nothing is
 /// left in the registers.
-pub(super) fn emit(a: &mut Asm, mss: Mss, direction: Direction, next: Label, drop: Label) {
+pub(super) fn emit(
+    a: &mut Asm,
+    access: Access,
+    mss: Mss,
+    direction: Direction,
+    next: Label,
+    drop: Label,
+) {
     let v4 = a.label();
     let tcp6 = a.label();
     let slow4 = a.label();
@@ -149,36 +160,48 @@ pub(super) fn emit(a: &mut Asm, mss: Mss, direction: Direction, next: Label, dro
     // IPv6: its header and as much as a TCP header after it onto the stack
     // (a frame shorter than that has no TCP header for nftables either). On
     // unless a SYN or behind extension headers.
-    a.movi(R2, i32::from(ETH));
-    load(a, R2, S_HDR, i32::from(IP6 + TCP_HDR), next);
-    a.ldx(Size::B, R2, R10, S_HDR + 6);
+    let h6 = read(
+        a,
+        access,
+        (i32::from(ETH), i32::from(IP6 + TCP_HDR)),
+        S_HDR,
+        R9,
+        next,
+    );
+    h6.ldx(a, Size::B, R2, 6);
     a.jmpi(JEQ, R2, PROTO_TCP, tcp6);
     for ext in [HOP, ROUTING, FRAGMENT, DEST] {
         a.jmpi(JEQ, R2, ext, slow6);
     }
     a.ja(next);
     a.bind(tcp6);
-    a.ldx(Size::B, R2, R10, S_HDR + IP6 + TCP_FLAGS);
+    h6.ldx(a, Size::B, R2, IP6 + TCP_FLAGS);
     a.alui(AND, R2, SYN);
     a.jmpi(JEQ, R2, 0, next);
     a.ja(slow6);
 
     // IPv4 likewise: on unless a SYN or with options.
     a.bind(v4);
-    a.movi(R2, i32::from(ETH));
-    load(a, R2, S_HDR, i32::from(IP + TCP_HDR), next);
-    a.ldx(Size::B, R2, R10, S_HDR + 9);
+    let h4 = read(
+        a,
+        access,
+        (i32::from(ETH), i32::from(IP + TCP_HDR)),
+        S_HDR,
+        R9,
+        next,
+    );
+    h4.ldx(a, Size::B, R2, 9);
     a.jmpi(JNE, R2, PROTO_TCP, next);
-    a.ldx(Size::B, R2, R10, S_HDR);
+    h4.ldx(a, Size::B, R2, 0);
     a.jmpi(JNE, R2, 0x45, slow4);
-    a.ldx(Size::B, R2, R10, S_HDR + IP + TCP_FLAGS);
+    h4.ldx(a, Size::B, R2, IP + TCP_FLAGS);
     a.alui(AND, R2, SYN);
     a.jmpi(JEQ, R2, 0, next);
 
     // From here on (SYNs, IPv4 options, IPv6 extension headers) every check
     // of nftables. IPv4 (TCP), its header on the stack: r9 the TCP header.
     a.bind(slow4);
-    a.ldx(Size::B, R2, R10, S_HDR);
+    h4.ldx(a, Size::B, R2, 0);
     a.mov(R3, R2);
     a.alui(RSH, R3, 4);
     a.jmpi(JNE, R3, 4, next);
@@ -187,13 +210,13 @@ pub(super) fn emit(a: &mut Asm, mss: Mss, direction: Direction, next: Label, dro
     a.jmpi(JLT, R2, 5, next);
     a.alui(LSH, R2, 2);
     // The length of the packet: not below its header, within the frame.
-    a.ldx(Size::H, R3, R10, S_HDR + 2);
+    h4.ldx(a, Size::H, R3, 2);
     a.swap16(R3);
     a.jmp(JLT, R3, R2, next);
     a.alui(ADD, R3, i32::from(ETH));
     a.ldx(Size::W, R4, R6, SKB_LEN);
     a.jmp(JGT, R3, R4, next);
-    a.ldx(Size::H, R3, R10, S_HDR + 6);
+    h4.ldx(a, Size::H, R3, 6);
     a.swap16(R3);
     a.alui(AND, R3, 0x1fff);
     a.jmpi(JNE, R3, 0, next);
@@ -205,16 +228,16 @@ pub(super) fn emit(a: &mut Asm, mss: Mss, direction: Direction, next: Label, dro
     // IPv6, its header on the stack: r7 the next header, r9 where it
     // starts.
     a.bind(slow6);
-    a.ldx(Size::B, R2, R10, S_HDR);
+    h6.ldx(a, Size::B, R2, 0);
     a.alui(RSH, R2, 4);
     a.jmpi(JNE, R2, 6, next);
-    a.ldx(Size::H, R3, R10, S_HDR + 4);
+    h6.ldx(a, Size::H, R3, 4);
     a.swap16(R3);
     a.alui(ADD, R3, i32::from(ETH + IP6));
     a.ldx(Size::W, R4, R6, SKB_LEN);
     a.jmp(JGT, R3, R4, next);
     a.sti(Size::H, R10, S_MSS, be16(mss.v6));
-    a.ldx(Size::B, R7, R10, S_HDR + 6);
+    h6.ldx(a, Size::B, R7, 6);
     a.movi(R9, i32::from(ETH + IP6));
     // Every extension header is 8 bytes at least: where 4 cannot be read,
     // nftables finds no TCP header within the frame either.

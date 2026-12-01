@@ -8,6 +8,7 @@
 pub mod bpf;
 pub mod breakout;
 pub mod breakout_hook;
+pub mod caps;
 pub mod dhcp;
 pub mod fake;
 pub mod frag;

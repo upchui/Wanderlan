@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::bpf::Access;
 use super::tc::{Direction, TcAction, TcRule};
 
 /// tc priority of the programs (that of the VLAN filters of older
@@ -79,6 +80,11 @@ pub struct HookSpec {
     /// code, and with it the hash, differs only where the program counts
     /// something ([`super::hookgen::counts`]).
     pub count: bool,
+    /// How the program gets at the bytes of the frames: the variant the
+    /// daemon decided at its start ([`super::caps`]), the helpers for a spec
+    /// whose direct variant the kernel refused. Not in the name: the code,
+    /// and with it the hash, differs where a block reads or writes.
+    pub access: Access,
 }
 
 /// The keepalives of the clients behind NAT that an uplink watches for, as
@@ -304,6 +310,7 @@ impl HookSpec {
             breakout: BreakoutHook::default(),
             frag: None,
             count: false,
+            access: Access::Helper,
         }
     }
 

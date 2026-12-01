@@ -144,6 +144,12 @@ impl TcOps for LinuxSystem {
     fn bpf_unavailable(&self) -> Option<String> {
         self.net.bpf_unavailable()
     }
+    fn bpf_access(&self) -> Option<crate::api::BpfAccess> {
+        self.net.bpf_access()
+    }
+    fn direct_refused(&self) -> std::collections::BTreeSet<u32> {
+        self.net.direct_refused()
+    }
     async fn hook_counts(&self) -> SysResult<BTreeMap<(u32, Count), u64>> {
         self.net.hook_counts().await
     }

@@ -334,9 +334,11 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             Cell::from(Span::styled(value, theme::dim())),
         ]));
     }
-    // What the kernel lacks and the way wanderlan takes instead.
+    // What the kernel lacks and the way wanderlan takes instead; how the
+    // BPF programs get at the frames.
     let kernel = app.status.as_ref().map_or(&[][..], |s| &s.kernel[..]);
-    if !kernel.is_empty() {
+    let access = app.status.as_ref().and_then(|s| s.bpf_access.as_ref());
+    if !kernel.is_empty() || access.is_some() {
         rows.push(Row::new(vec![
             Cell::from(Span::styled("Kernel", theme::header())),
             Cell::from(Span::styled(
@@ -344,6 +346,18 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                 theme::dim(),
             )),
         ]));
+        if let Some(access) = access {
+            rows.push(Row::new(vec![
+                Cell::from(Span::styled("  BPF access", theme::dim())),
+                Cell::from(Span::styled(access.summary(), theme::dim())),
+            ]));
+            for program in &access.fallbacks {
+                rows.push(Row::new(vec![
+                    Cell::from(Span::styled("  with helpers", theme::dim())),
+                    Cell::from(Span::styled(program.clone(), theme::warn())),
+                ]));
+            }
+        }
         for note in kernel {
             let (what, how) = note.split_once(": ").unwrap_or(("", note));
             rows.push(Row::new(vec![

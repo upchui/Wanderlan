@@ -5,10 +5,56 @@
 //! It reads only files: `/proc/modules`, `/sys/module`, the lists of
 //! `/lib/modules/<release>` and, if there is one, the kernel configuration
 //! (`/boot/config-<release>` or `/proc/config.gz`). It needs no root and no
-//! daemon, so a box can be checked before it is set up.
+//! daemon, so a box can be checked before it is set up. As root,
+//! `wanderlan kernel` also loads the small BPF program with which the
+//! daemon decides how its programs get at the frames ([`access`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+/// The name of the function [`access`] tells about.
+pub const ACCESS: &str = "Direct packet access";
+
+/// How the BPF programs of the daemon will get at the frames on this
+/// kernel (see [`crate::sys::caps`]): the daemon's probe, in threads with
+/// its capabilities, without and with `CAP_PERFMON`. Unknown where this
+/// process may not load BPF programs (no root).
+pub fn access() -> Function {
+    use crate::sys::{bpf, caps};
+    let probe = |c: u64| caps::with_caps(c, || (bpf::probe(), bpf::probe_direct(false)));
+    let unknown = |why: String| {
+        (
+            Verdict::Unknown,
+            format!(
+                "not checked: {why} (the service decides at its start, see `wanderlan status`)"
+            ),
+        )
+    };
+    let (verdict, text) = match probe(caps::SERVICE) {
+        Err(e) | Ok((Err(e), _)) => unknown(e),
+        Ok((Ok(()), Ok(()))) => (
+            Verdict::Ok,
+            "the BPF programs read and write the frames directly; the service drops CAP_PERFMON for good".into(),
+        ),
+        Ok((Ok(()), Err(without))) => match probe(caps::SERVICE | 1 << caps::CAP_PERFMON) {
+            Ok((_, Ok(()))) => (
+                Verdict::Fallback,
+                format!("directly, with CAP_PERFMON raised only while the service loads a program (without it the kernel refuses: {without})"),
+            ),
+            Ok((_, Err(with))) => (
+                Verdict::Fallback,
+                format!("through helpers: the kernel refuses direct access, also with CAP_PERFMON ({with})"),
+            ),
+            Err(e) => unknown(e),
+        },
+    };
+    Function {
+        name: ACCESS.into(),
+        required: false,
+        verdict,
+        text,
+    }
+}
 
 use serde::{Deserialize, Serialize};
 

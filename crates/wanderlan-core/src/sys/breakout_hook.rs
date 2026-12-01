@@ -123,10 +123,14 @@
 //! of the box itself leaves after 2 instructions, one from a breakout port
 //! into a tunnel after 3; a forwarded one costs a load of its destination
 //! MAC (where router MACs are dropped) and the comparisons of its interface
-//! and tag (16 to 30 instructions); a frame that may be SSDP (by its
+//! and tag (15 to 29 instructions); a frame that may be SSDP (by its
 //! interface and VLAN) or comes from a breakout port loads its headers
-//! instead, in the same one load (60 to 80). The frame is never read
-//! directly (see [`super::hookgen`]).
+//! instead, in the same one load (60 to 80). The direct variant (see
+//! [`super::hookgen`]) reads the headers in the frame (r8 points to them,
+//! where the helper loaded them where the frame is not linear that far) and
+//! writes the destination MAC of a frame for the router directly; the
+//! extension headers and the transport header behind IP options stay with
+//! the helper.
 
 use std::collections::BTreeMap;
 
@@ -271,34 +275,31 @@ fn load(a: &mut Asm, to: i16, len: i32, failed: Label) {
     a.jmpi(JNE, R0, 0, failed);
 }
 
-/// Loads the start of the frame onto the stack: Ethernet, the IP header
-/// (IPv6 where `v6`, else IPv4 without options) and [`TH`] bytes after it;
-/// where the frame is shorter, Ethernet and the IP header. r8 = how many
-/// bytes it loaded; on to `failed` where not even those are there. (The
-/// longer load first: where it fails, the helper clears its bytes, so for
-/// the verifier all of them are written on every way on, see
-/// [`emit_egress`].)
-fn load_ip(a: &mut Asm, v6: bool, failed: Label) {
+/// Reads the start of the frame: Ethernet, the IP header (IPv6 where `v6`,
+/// else IPv4 without options) and [`TH`] bytes after it; where the frame is
+/// shorter, Ethernet and the IP header, onto the stack ([`th`] tells them
+/// apart by the length of the frame). On to `failed` where not even those
+/// are there. (The longer load first: where it fails, the helper clears its
+/// bytes, so for the verifier all of them are written on every way on, see
+/// [`emit_egress`].) Directly ([`read`]): r8 points to them, in the frame
+/// or on the stack.
+fn load_ip(a: &mut Asm, access: Access, v6: bool, failed: Label) -> Bytes {
     let ip = if v6 { IP6 } else { IP };
     let short = a.label();
     let got = a.label();
-    a.movi(R2, 0);
-    load(a, S_HDR, ETH + ip + TH, short);
-    a.movi(R8, ETH + ip + TH);
+    let h = read(a, access, (0, ETH + ip + TH), S_HDR, R8, short);
     a.ja(got);
     a.bind(short);
-    a.movi(R2, 0);
-    load(a, S_HDR, ETH + ip, failed);
-    a.movi(R8, ETH + ip);
+    load_bytes(a, 0, ETH + ip, S_HDR, failed);
+    h.now_on_stack(a, S_HDR);
     a.bind(got);
+    h
 }
 
-/// The destination MAC of the frame onto the stack (r8 = 6); on to
+/// Reads the destination MAC of the frame (as [`load_ip`]); on to
 /// `failed` where the frame is shorter.
-fn load_mac(a: &mut Asm, failed: Label) {
-    a.movi(R2, 0);
-    load(a, S_HDR, 6, failed);
-    a.movi(R8, 6);
+fn load_mac(a: &mut Asm, access: Access, failed: Label) -> Bytes {
+    read(a, access, (0, 6), S_HDR, R8, failed)
 }
 
 /// The transport header as nftables finds it for the bridge family (see
@@ -306,34 +307,34 @@ fn load_mac(a: &mut Asm, failed: Label) {
 /// in the frame, loaded by [`load_ip`] of that family): r2 = its protocol
 /// (with [`LATER`]), r9 = where it starts in the frame; on to `none` where
 /// there is none (r9 set all the same, see [`emit_egress`]).
-fn l4(a: &mut Asm, v6: bool, none: Label) {
+fn l4(a: &mut Asm, h: Bytes, v6: bool, none: Label) {
     let done = a.label();
     a.movi(R9, 0);
-    a.ldx(Size::H, R2, R10, S_HDR + 12);
+    h.ldx(a, Size::H, R2, 12);
     if v6 {
         a.jmpi(JNE, R2, be16(ETH_P_IPV6), none);
         // Version 6, the payload within the frame.
-        a.ldx(Size::B, R2, R10, S_HDR + 14);
+        h.ldx(a, Size::B, R2, 14);
         a.alui(RSH, R2, 4);
         a.jmpi(JNE, R2, 6, none);
-        a.ldx(Size::H, R3, R10, S_HDR + 18);
+        h.ldx(a, Size::H, R3, 18);
         a.swap16(R3);
         a.alui(ADD, R3, ETH + IP6);
         a.ldx(Size::W, R4, R6, SKB_LEN);
         a.jmp(JGT, R3, R4, none);
-        walk(a, done, none);
+        walk(a, h, done, none);
     } else {
         // Version 4, a header of 20 bytes at least (r2: its length), the
         // length of the packet within the frame and not below it.
         a.jmpi(JNE, R2, be16(ETH_P_IP), none);
-        a.ldx(Size::B, R2, R10, S_HDR + 14);
+        h.ldx(a, Size::B, R2, 14);
         a.mov(R3, R2);
         a.alui(RSH, R3, 4);
         a.jmpi(JNE, R3, 4, none);
         a.alui(AND, R2, 0x0f);
         a.jmpi(JLT, R2, 5, none);
         a.alui(LSH, R2, 2);
-        a.ldx(Size::H, R3, R10, S_HDR + 16);
+        h.ldx(a, Size::H, R3, 16);
         a.swap16(R3);
         a.mov(R4, R3);
         a.alui(ADD, R4, ETH);
@@ -343,10 +344,10 @@ fn l4(a: &mut Asm, v6: bool, none: Label) {
         a.mov(R9, R2);
         a.alui(ADD, R9, ETH);
         // The protocol; the fragment offset.
-        a.ldx(Size::H, R3, R10, S_HDR + 20);
+        h.ldx(a, Size::H, R3, 20);
         a.swap16(R3);
         a.alui(AND, R3, 0x1fff);
-        a.ldx(Size::B, R2, R10, S_HDR + 23);
+        h.ldx(a, Size::B, R2, 23);
         a.jmpi(JEQ, R3, 0, done);
         a.alui(OR, R2, LATER);
     }
@@ -354,10 +355,10 @@ fn l4(a: &mut Asm, v6: bool, none: Label) {
 }
 
 /// [`l4`] into r7 ([`NO_L4`] where there is none).
-fn l4_r7(a: &mut Asm, v6: bool) {
+fn l4_r7(a: &mut Asm, h: Bytes, v6: bool) {
     let none = a.label();
     let done = a.label();
-    l4(a, v6, none);
+    l4(a, h, v6, none);
     a.mov(R7, R2);
     a.ja(done);
     a.bind(none);
@@ -371,8 +372,8 @@ fn l4_r7(a: &mut Asm, v6: bool) {
 /// where there is none. Each header is loaded as far as the kernel reads it
 /// (2 bytes, 4 of a routing or fragment header): where they are not in the
 /// frame, there is none.
-fn walk(a: &mut Asm, done: Label, none: Label) {
-    a.ldx(Size::B, R2, R10, S_HDR + 20);
+fn walk(a: &mut Asm, h: Bytes, done: Label, none: Label) {
+    h.ldx(a, Size::B, R2, 20);
     a.movi(R9, ETH + IP6);
     for _ in 0..EXT_MAX {
         let opt = a.label();
@@ -442,9 +443,9 @@ fn walk(a: &mut Asm, done: Label, none: Label) {
 /// `size` bytes of the transport header at `off` (r9 where it starts; `off`
 /// and the bytes within [`TH`]) of a frame of IPv6 where `v6`, else IPv4,
 /// into `dst`, as nftables reads them: from the first load where it took
-/// them ([`load_ip`], r8), else loaded; on to `none` where the frame ends
-/// before.
-fn th(a: &mut Asm, v6: bool, off: i32, size: Size, dst: u8, none: Label) {
+/// them ([`load_ip`]: the frame is that long), else loaded; on to `none`
+/// where the frame ends before.
+fn th(a: &mut Asm, h: Bytes, v6: bool, off: i32, size: Size, dst: u8, none: Label) {
     let n = match size {
         Size::B => 1,
         Size::H => 2,
@@ -454,9 +455,10 @@ fn th(a: &mut Asm, v6: bool, off: i32, size: Size, dst: u8, none: Label) {
     let ip = if v6 { IP6 } else { IP };
     let slow = a.label();
     let got = a.label();
-    a.jmpi(JNE, R8, ETH + ip + TH, slow);
+    a.ldx(Size::W, R2, R6, SKB_LEN);
+    a.jmpi(JLT, R2, ETH + ip + TH, slow);
     a.jmpi(JNE, R9, ETH + ip, slow);
-    a.ldx(size, dst, R10, S_HDR + (ETH + ip + off) as i16);
+    h.ldx(a, size, dst, (ETH + ip + off) as i16);
     a.ja(got);
     a.bind(slow);
     a.mov(R2, R9);
@@ -469,14 +471,14 @@ fn th(a: &mut Asm, v6: bool, off: i32, size: Size, dst: u8, none: Label) {
 /// To `hit` where the transport header (of IPv6 where `v6`) is UDP (r7, no
 /// later fragment) and its port at `off` (0: source, 2: destination) is
 /// `port`, else to `miss`.
-fn udp_port(a: &mut Asm, v6: bool, off: i32, port: u16, hit: Label, miss: Label) {
+fn udp_port(a: &mut Asm, h: Bytes, v6: bool, off: i32, port: u16, hit: Label, miss: Label) {
     a.jmpi(JNE, R7, PROTO_UDP, miss);
-    th(a, v6, off, Size::H, R2, miss);
+    th(a, h, v6, off, Size::H, R2, miss);
     a.jmpi(JEQ, R2, be16(port), hit);
     a.ja(miss);
 }
 
-/// The two parts of a MAC as the destination MAC of the frame on the stack
+/// The two parts of a MAC as the destination MAC of the frame read
 /// is read below: its first 2 bytes, its last 4 (as they are in memory).
 fn mac_parts(mac: [u8; 6]) -> (i32, u32) {
     let [m0, m1, m2, m3, m4, m5] = mac;
@@ -486,11 +488,11 @@ fn mac_parts(mac: [u8; 6]) -> (i32, u32) {
     )
 }
 
-/// To `hit` where the destination MAC of the frame (on the stack) is one
+/// To `hit` where the destination MAC of the frame (read: `h`) is one
 /// of `macs`, else on.
-fn mac_in(a: &mut Asm, macs: &[[u8; 6]], hit: Label) {
-    a.ldx(Size::H, R2, R10, S_HDR);
-    a.ldx(Size::W, R3, R10, S_HDR + 2);
+fn mac_in(a: &mut Asm, h: Bytes, macs: &[[u8; 6]], hit: Label) {
+    h.ldx(a, Size::H, R2, 0);
+    h.ldx(a, Size::W, R3, 2);
     if macs.len() <= 4 {
         for &mac in macs {
             let other = a.label();
@@ -562,7 +564,7 @@ fn unicast(a: &mut Asm, next: Label) {
 /// The key of a router into its place on the stack: the number `id` << 48
 /// (from r7 where `None`: there above bit 16), the MAC of the frame at 0
 /// (destination) or 6 (source) in the lower 48 bits.
-fn key(a: &mut Asm, id: Option<u16>, source: bool) {
+fn key(a: &mut Asm, h: Bytes, id: Option<u16>, source: bool) {
     match id {
         Some(id) => a.movi(R2, i32::from(id)),
         None => {
@@ -573,19 +575,19 @@ fn key(a: &mut Asm, id: Option<u16>, source: bool) {
     a.alui(LSH, R2, 48);
     if source {
         // Bytes 6 to 10, then 10 and 11.
-        a.ldx(Size::W, R3, R10, S_HDR + 6);
+        h.ldx(a, Size::W, R3, 6);
         a.swap32(R3);
         a.alui(LSH, R3, 16);
         a.alu(OR, R2, R3);
-        a.ldx(Size::H, R3, R10, S_HDR + 10);
+        h.ldx(a, Size::H, R3, 10);
         a.swap16(R3);
     } else {
         // Bytes 0 and 1, then 2 to 6.
-        a.ldx(Size::H, R3, R10, S_HDR);
+        h.ldx(a, Size::H, R3, 0);
         a.swap16(R3);
         a.alui(LSH, R3, 32);
         a.alu(OR, R2, R3);
-        a.ldx(Size::W, R3, R10, S_HDR + 2);
+        h.ldx(a, Size::W, R3, 2);
         a.swap32(R3);
     }
     a.alu(OR, R2, R3);
@@ -601,19 +603,10 @@ fn lookup(a: &mut Asm) {
 }
 
 /// Rewrites the destination MAC of the frame to `mac` and goes on to
-/// `next` (nftables: accept; where it cannot write, nothing else could).
-fn rewrite(a: &mut Asm, mac: [u8; 6], next: Label) {
-    let [m0, m1, m2, m3, m4, m5] = mac;
-    a.ld_imm64(R2, u64::from_le_bytes([m0, m1, m2, m3, m4, m5, 0, 0]));
-    a.stx(Size::DW, R10, S_MAC, R2);
-    a.mov(R1, R6);
-    a.movi(R2, 0);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(S_MAC));
-    a.movi(R4, 6);
-    a.movi(R5, 0);
-    a.call(SKB_STORE_BYTES);
-    a.ja(next);
+/// `next` (nftables: accept; where it cannot write, nothing else could):
+/// directly in the variant that does ([`write_mac`]).
+fn rewrite(a: &mut Asm, access: Access, mac: [u8; 6], next: Label) {
+    write_mac(a, access, mac, S_MAC, next);
 }
 
 /// To `inside` where the IPv6 address in r2 (its upper 64 bits) and r3
@@ -668,7 +661,7 @@ fn tree128(a: &mut Asm, ranges: &[(u128, u128)], inside: Label, outside: Label) 
 /// the frames that go to a router), r6 the skb: on to `next` with the frame
 /// (rewritten or as it was). It never drops a frame. Nothing is left in the
 /// registers.
-pub(super) fn emit_ingress(a: &mut Asm, bo: &BreakoutHook, next: Label) {
+pub(super) fn emit_ingress(a: &mut Asm, access: Access, bo: &BreakoutHook, next: Label) {
     // The VLANs that learn, with their numbers (the first of a VLAN).
     let mut learn: Vec<(i32, u16)> = Vec::new();
     for v in &bo.learn6 {
@@ -726,16 +719,16 @@ pub(super) fn emit_ingress(a: &mut Asm, bo: &BreakoutHook, next: Label) {
             tree_to(a, R2, &vids, headers, next);
         }
         a.bind(headers);
-        load_ip(a, true, next);
+        let h = load_ip(a, access, true, next);
         let diverts = a.label();
         if !learn.is_empty() {
-            learn6(a, &learn, diverts);
+            learn6(a, h, &learn, diverts);
         }
         a.bind(diverts);
         if div6.is_empty() {
             a.ja(next);
         } else {
-            divert6(a, &div6, next);
+            divert6(a, access, h, &div6, next);
         }
     }
 
@@ -749,15 +742,15 @@ pub(super) fn emit_ingress(a: &mut Asm, bo: &BreakoutHook, next: Label) {
         let vids = ranges(div4.iter().map(|d| i32::from(d.vlan.vid)));
         tree_to(a, R2, &vids, headers, next);
         a.bind(headers);
-        load_ip(a, false, next);
-        divert4(a, &div4, next);
+        let h = load_ip(a, access, false, next);
+        divert4(a, access, h, &div4, next);
     }
 }
 
 /// Learning the routers of the VLANs `learn` (VLAN ID, number; sorted)
-/// from an IPv6 frame on the stack (r8 bytes), its VLAN in r7: on to `next`
+/// from an IPv6 frame read (`h`), its VLAN in r7: on to `next`
 /// either way.
-fn learn6(a: &mut Asm, learn: &[(i32, u16)], next: Label) {
+fn learn6(a: &mut Asm, h: Bytes, learn: &[(i32, u16)], next: Label) {
     let valid = a.label();
     let router = a.label();
     // The number of the VLAN into r7, above bit 16.
@@ -774,7 +767,7 @@ fn learn6(a: &mut Asm, learn: &[(i32, u16)], next: Label) {
     // look; the rest below).
     a.bind(valid);
     let icmp = a.label();
-    a.ldx(Size::B, R2, R10, S_HDR + 20);
+    h.ldx(a, Size::B, R2, 20);
     a.jmpi(JEQ, R2, PROTO_ICMPV6, icmp);
     for ext in EXT {
         a.jmpi(JEQ, R2, ext, icmp);
@@ -783,29 +776,29 @@ fn learn6(a: &mut Asm, learn: &[(i32, u16)], next: Label) {
     // IPv6 by the Ethernet type in the frame, from a valid source MAC (the
     // bridge drops frames from others before prerouting).
     a.bind(icmp);
-    a.ldx(Size::H, R2, R10, S_HDR + 12);
+    h.ldx(a, Size::H, R2, 12);
     a.jmpi(JNE, R2, be16(ETH_P_IPV6), next);
-    a.ldx(Size::B, R2, R10, S_HDR + 6);
+    h.ldx(a, Size::B, R2, 6);
     a.alui(AND, R2, 1);
     a.jmpi(JNE, R2, 0, next);
-    a.ldx(Size::W, R2, R10, S_HDR + 6);
-    a.ldx(Size::H, R3, R10, S_HDR + 10);
+    h.ldx(a, Size::W, R2, 6);
+    h.ldx(a, Size::H, R3, 10);
     a.alu(OR, R2, R3);
     a.jmpi(JEQ, R2, 0, next);
     // ICMPv6 (no later fragment): a router advertisement, a neighbour
     // advertisement with the router flag.
-    l4(a, true, next);
+    l4(a, h, true, next);
     a.jmpi(JNE, R2, PROTO_ICMPV6, next);
-    th(a, true, 0, Size::B, R2, next);
+    th(a, h, true, 0, Size::B, R2, next);
     a.jmpi(JEQ, R2, ND_ROUTER_ADVERT, router);
     a.jmpi(JNE, R2, ND_NEIGHBOR_ADVERT, next);
-    th(a, true, 4, Size::B, R2, next);
+    th(a, h, true, 4, Size::B, R2, next);
     a.alui(AND, R2, NA_ROUTER);
     a.jmpi(JEQ, R2, 0, next);
     // Into the map, unless it is there and still counts.
     a.bind(router);
     let put = a.label();
-    key(a, None, true);
+    key(a, h, None, true);
     a.call(KTIME_GET_NS);
     a.mov(R9, R0);
     lookup(a);
@@ -826,10 +819,10 @@ fn learn6(a: &mut Asm, learn: &[(i32, u16)], next: Label) {
     a.ja(next);
 }
 
-/// The diverts of IPv6 (`keep6` set) for a unicast frame on the stack, its
+/// The diverts of IPv6 (`keep6` set) for a unicast frame read (`h`), its
 /// VLAN in r7: the destination MAC rewritten where it goes to a router of
 /// the VLAN and leaves the network; on to `next`.
-fn divert6(a: &mut Asm, divert: &[&Divert], next: Label) {
+fn divert6(a: &mut Asm, access: Access, h: Bytes, divert: &[&Divert], next: Label) {
     unicast(a, next);
     a.mov(R2, R7);
     a.alui(AND, R2, DIVERT_MASK);
@@ -841,31 +834,31 @@ fn divert6(a: &mut Asm, divert: &[&Divert], next: Label) {
             let skip = a.label();
             let out = a.label();
             // The destination address outside the ranges kept,
-            a.ldx(Size::DW, R2, R10, S_HDR + 38);
+            h.ldx(a, Size::DW, R2, 38);
             a.swap64(R2);
-            a.ldx(Size::DW, R3, R10, S_HDR + 46);
+            h.ldx(a, Size::DW, R3, 46);
             a.swap64(R3);
             let keep = merged(keep.clone(), |v: u128| v.checked_add(1));
             tree128(a, &keep, skip, out);
             // the destination MAC a router of the VLAN that still counts.
             a.bind(out);
-            key(a, Some(d.vlan.id), false);
+            key(a, h, Some(d.vlan.id), false);
             lookup(a);
             a.jmpi(JEQ, R0, 0, skip);
             a.ldx(Size::DW, R9, R0, 0);
             a.call(KTIME_GET_NS);
             a.alu(SUB, R0, R9);
             a.jmp64(JGE, R0, TIMEOUT_NS, R4, skip);
-            rewrite(a, d.mac, next);
+            rewrite(a, access, d.mac, next);
             a.bind(skip);
         }
         a.ja(next);
     }
 }
 
-/// The diverts of IPv4 (`keep4` set, or UPnP) for a unicast frame on the
-/// stack (r8 bytes), its VLAN in r7: on to `next`.
-fn divert4(a: &mut Asm, divert: &[&Divert], next: Label) {
+/// The diverts of IPv4 (`keep4` set, or UPnP) for a unicast frame
+/// (read: `h`), its VLAN in r7: on to `next`.
+fn divert4(a: &mut Asm, access: Access, h: Bytes, divert: &[&Divert], next: Label) {
     a.mov(R2, R7);
     a.alui(AND, R2, DIVERT_MASK);
     let by_vid = by_vid(a, divert, R2, next);
@@ -877,7 +870,7 @@ fn divert4(a: &mut Asm, divert: &[&Divert], next: Label) {
             let gateway = a.label();
             // The destination address outside the ranges kept.
             if let Some(keep) = &d.keep4 {
-                a.ldx(Size::W, R2, R10, S_HDR + 30);
+                h.ldx(a, Size::W, R2, 30);
                 a.swap32(R2);
                 let keep = merged(keep.clone(), |v: u32| v.checked_add(1));
                 let leaves: Vec<(u32, u32, Label)> =
@@ -896,24 +889,25 @@ fn divert4(a: &mut Asm, divert: &[&Divert], next: Label) {
                 let udp = a.label();
                 let valid = a.label();
                 let tcp_first = a.label();
-                a.ldx(Size::B, R2, R10, S_HDR + 23);
+                h.ldx(a, Size::B, R2, 23);
                 a.jmpi(JEQ, R2, PROTO_TCP, tcp_first);
                 if d.natpmp {
                     a.jmpi(JNE, R2, PROTO_UDP, skip);
-                    a.ldx(Size::B, R2, R10, S_HDR + 14);
+                    h.ldx(a, Size::B, R2, 14);
                     a.jmpi(JNE, R2, 0x45, valid);
-                    a.jmpi(JNE, R8, ETH + IP + TH, valid);
-                    a.ldx(Size::H, R2, R10, S_HDR + 36);
+                    a.ldx(Size::W, R3, R6, SKB_LEN);
+                    a.jmpi(JLT, R3, ETH + IP + TH, valid);
+                    h.ldx(a, Size::H, R2, 36);
                     a.jmpi(JNE, R2, be16(NATPMP_PORT), skip);
                     a.ja(valid);
                 } else {
                     a.ja(skip);
                 }
                 a.bind(tcp_first);
-                a.ldx(Size::W, R2, R10, S_HDR + 30);
+                h.ldx(a, Size::W, R2, 30);
                 a.jmp32i(JNE, R2, u32::from_le_bytes(ROUTER_ADDRESS.octets()), skip);
                 a.bind(valid);
-                l4(a, false, skip);
+                l4(a, h, false, skip);
                 a.jmpi(JEQ, R2, PROTO_TCP, tcp);
                 if d.natpmp {
                     a.jmpi(JEQ, R2, PROTO_UDP, udp);
@@ -921,12 +915,12 @@ fn divert4(a: &mut Asm, divert: &[&Divert], next: Label) {
                 a.ja(skip);
                 // (TCP to the router address: looked at above.)
                 a.bind(tcp);
-                th(a, false, 2, Size::H, R2, skip);
+                th(a, h, false, 2, Size::H, R2, skip);
                 a.jmpi(JEQ, R2, be16(IGD_PORT), to_router);
                 a.ja(skip);
                 if d.natpmp {
                     a.bind(udp);
-                    th(a, false, 2, Size::H, R2, skip);
+                    th(a, h, false, 2, Size::H, R2, skip);
                     a.jmpi(JEQ, R2, be16(NATPMP_PORT), to_router);
                     a.ja(skip);
                 }
@@ -936,7 +930,7 @@ fn divert4(a: &mut Asm, divert: &[&Divert], next: Label) {
                 a.ja(skip);
             }
             a.bind(to_router);
-            rewrite(a, d.mac, next);
+            rewrite(a, access, d.mac, next);
             a.bind(skip);
         }
         a.ja(next);
@@ -1012,7 +1006,13 @@ struct Out<'b> {
 /// what reads the headers comes after their load only, once per family
 /// (IPv4, IPv6, neither: the destination MAC alone), and [`load_ip`] writes
 /// all its bytes on every way.
-pub(super) fn emit_egress(a: &mut Asm, bo: &BreakoutHook, next: Label, drop: Label) {
+pub(super) fn emit_egress(
+    a: &mut Asm,
+    access: Access,
+    bo: &BreakoutHook,
+    next: Label,
+    drop: Label,
+) {
     let from_ports = ifindexes(&bo.from_ports);
     let mut ssdp_in: BTreeMap<i32, Vec<(i32, i32)>> = BTreeMap::new();
     for &(trunk, vid) in &bo.ssdp_from_trunks {
@@ -1105,28 +1105,35 @@ pub(super) fn emit_egress(a: &mut Asm, bo: &BreakoutHook, next: Label, drop: Lab
         a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
         a.jmpi(JEQ, R2, be16(ETH_P_IPV6), v6);
         a.jmpi(JNE, R2, be16(ETH_P_IP), mac_only);
-        load_ip(a, false, mac_only);
-        l4_r7(a, false);
-        rules(a, &out, Some(false), next, drop);
+        let h = load_ip(a, access, false, mac_only);
+        l4_r7(a, h, false);
+        rules(a, (access, h), &out, Some(false), next, drop);
         a.bind(v6);
-        load_ip(a, true, mac_only);
-        l4_r7(a, true);
-        rules(a, &out, Some(true), next, drop);
+        let h = load_ip(a, access, true, mac_only);
+        l4_r7(a, h, true);
+        rules(a, (access, h), &out, Some(true), next, drop);
     }
     // Neither IPv4 nor IPv6 (or too short for it): the destination MAC.
     a.bind(mac_only);
-    load_mac(a, next);
-    rules(a, &out, None, next, drop);
+    let h = load_mac(a, access, next);
+    rules(a, (access, h), &out, None, next, drop);
 }
 
-/// The rules of the outgoing part for a frame on the stack: with its
+/// The rules of the outgoing part for a frame read (`h`): with its
 /// headers of IPv6 (`Some(true)`) or IPv4 (`Some(false)`) and its
 /// transport protocol in r7 ([`l4_r7`]), or its destination MAC only
 /// (`None`: no transport header). On to `next` or `drop`.
-fn rules(a: &mut Asm, out: &Out<'_>, family: Option<bool>, next: Label, drop: Label) {
+fn rules(
+    a: &mut Asm,
+    (access, h): (Access, Bytes),
+    out: &Out<'_>,
+    family: Option<bool>,
+    next: Label,
+    drop: Label,
+) {
     // To a router MAC.
     if !out.macs.is_empty() {
-        mac_in(a, &out.macs, drop);
+        mac_in(a, h, &out.macs, drop);
     }
     if let Some(v6) = family {
         // SSDP of the network into a tunnel, from a trunk port.
@@ -1135,7 +1142,7 @@ fn rules(a: &mut Asm, out: &Out<'_>, family: Option<bool>, next: Label, drop: La
             let other = a.label();
             from_ssdp_trunk(a, &out.ssdp_in, check, other);
             a.bind(check);
-            udp_port(a, v6, 2, SSDP_PORT, drop, other);
+            udp_port(a, h, v6, 2, SSDP_PORT, drop, other);
             a.bind(other);
         }
         // SSDP answers of the network to a trunk port.
@@ -1144,7 +1151,7 @@ fn rules(a: &mut Asm, out: &Out<'_>, family: Option<bool>, next: Label, drop: La
             let other = a.label();
             from_outside(a, &out.ssdp_out, &out.inner, check, other);
             a.bind(check);
-            udp_port(a, v6, 0, SSDP_PORT, drop, other);
+            udp_port(a, h, v6, 0, SSDP_PORT, drop, other);
             a.bind(other);
         }
     }
@@ -1157,22 +1164,22 @@ fn rules(a: &mut Asm, out: &Out<'_>, family: Option<bool>, next: Label, drop: La
         a.tree(R2, &leaves, other);
         for (&(_, _, leaf), &(_, upnp)) in leaves.iter().zip(&out.ports) {
             a.bind(leaf);
-            from_port(a, family, upnp, drop, other);
+            from_port(a, h, family, upnp, drop, other);
         }
         a.bind(other);
     }
     // To the port of a router.
     if let Some(to_port) = out.to_port {
         let own = a.label();
-        mac_in(a, &[to_port.mac], own);
+        mac_in(a, h, &[to_port.mac], own);
         if to_port.upnp {
             let ssdp = a.label();
-            mac_in(a, &[SSDP_MAC], ssdp);
+            mac_in(a, h, &[SSDP_MAC], ssdp);
             a.ja(drop);
             a.bind(ssdp);
             match family {
-                Some(v6) => udp_port(a, v6, 2, SSDP_PORT, own, drop),
-                None => ssdp_search(a, own, drop),
+                Some(v6) => udp_port(a, h, v6, 2, SSDP_PORT, own, drop),
+                None => ssdp_search(a, access, own, drop),
             }
         } else {
             a.ja(drop);
@@ -1184,7 +1191,7 @@ fn rules(a: &mut Asm, out: &Out<'_>, family: Option<bool>, next: Label, drop: La
 
 /// A frame to the SSDP group of which only the destination MAC was loaded:
 /// to `hit` where it is UDP to port 1900, else to `miss`.
-fn ssdp_search(a: &mut Asm, hit: Label, miss: Label) {
+fn ssdp_search(a: &mut Asm, access: Access, hit: Label, miss: Label) {
     let v6 = a.label();
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     a.jmpi(JEQ, R2, be16(ETH_P_IPV6), v6);
@@ -1193,33 +1200,33 @@ fn ssdp_search(a: &mut Asm, hit: Label, miss: Label) {
         if family {
             a.bind(v6);
         }
-        load_ip(a, family, miss);
-        l4_r7(a, family);
-        udp_port(a, family, 2, SSDP_PORT, hit, miss);
+        let h = load_ip(a, access, family, miss);
+        l4_r7(a, h, family);
+        udp_port(a, h, family, 2, SSDP_PORT, hit, miss);
     }
 }
 
 /// The chain `from_port` for a frame from a breakout port (its router
 /// answers UPnP where `upnp`) to a trunk port, as for [`rules`]: to `drop`
 /// or `pass`.
-fn from_port(a: &mut Asm, family: Option<bool>, upnp: bool, drop: Label, pass: Label) {
+fn from_port(a: &mut Asm, h: Bytes, family: Option<bool>, upnp: bool, drop: Label, pass: Label) {
     let rules = a.label();
     let multicast = a.label();
     if let (true, Some(v6)) = (upnp, family) {
         // Its SSDP announcements.
         let ssdp = a.label();
-        mac_in(a, &[SSDP_MAC], ssdp);
+        mac_in(a, h, &[SSDP_MAC], ssdp);
         a.ja(rules);
         a.bind(ssdp);
-        udp_port(a, v6, 0, SSDP_PORT, pass, rules);
+        udp_port(a, h, v6, 0, SSDP_PORT, pass, rules);
     }
     a.bind(rules);
     // Unicast passes; a broadcast only of ARP.
-    a.ldx(Size::B, R2, R10, S_HDR);
+    h.ldx(a, Size::B, R2, 0);
     a.alui(AND, R2, 1);
     a.jmpi(JEQ, R2, 0, pass);
-    a.ldx(Size::H, R2, R10, S_HDR);
-    a.ldx(Size::W, R3, R10, S_HDR + 2);
+    h.ldx(a, Size::H, R2, 0);
+    h.ldx(a, Size::W, R3, 2);
     a.jmpi(JNE, R2, 0xffff, multicast);
     a.jmp32i(JNE, R3, u32::MAX, multicast);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
@@ -1243,9 +1250,9 @@ fn from_port(a: &mut Asm, family: Option<bool>, upnp: bool, drop: Label, pass: L
     a.jmpi(JNE, R7, PROTO_ICMPV6, pass);
     a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
     a.jmpi(JNE, R2, 0, pass);
-    a.ldx(Size::H, R2, R10, S_HDR + 12);
+    h.ldx(a, Size::H, R2, 12);
     a.jmpi(JNE, R2, be16(ETH_P_IPV6), pass);
-    th(a, v6, 0, Size::B, R2, pass);
+    th(a, h, v6, 0, Size::B, R2, pass);
     a.jmpi(JEQ, R2, ND_NEIGHBOR_SOLICIT, pass);
     a.jmpi(JEQ, R2, ND_NEIGHBOR_ADVERT, pass);
     a.ja(drop);
@@ -1737,7 +1744,7 @@ mod tests {
                 None,
                 &public,
                 pass,
-                43,
+                42,
                 1,
             ),
             (
@@ -1750,7 +1757,7 @@ mod tests {
                 18,
                 0,
             ),
-            ("IPv6 kept", &trunk_in, 0, q(30), &ula6, pass, 49, 1),
+            ("IPv6 kept", &trunk_in, 0, q(30), &ula6, pass, 48, 1),
             (
                 "IPv6 to no router",
                 &trunk_in,
@@ -1758,7 +1765,7 @@ mod tests {
                 q(30),
                 &no_router6,
                 pass,
-                62,
+                61,
                 1,
             ),
             (
@@ -1768,7 +1775,7 @@ mod tests {
                 q(30),
                 &public6,
                 pass,
-                76,
+                75,
                 1,
             ),
             ("an RA", &trunk_in, 0, q(30), &ra, pass, 86, 1),
@@ -1783,7 +1790,7 @@ mod tests {
                 12,
                 0,
             ),
-            ("IPv6", &tunnel_in, 0, q(30), &public6, pass, 33, 1),
+            ("IPv6", &tunnel_in, 0, q(30), &public6, pass, 32, 1),
             (
                 "tunnel out, of the box",
                 &tunnel_out,
@@ -1804,7 +1811,7 @@ mod tests {
                 3,
                 0,
             ),
-            ("forwarded", &tunnel_out, 9, q(30), &public, pass, 21, 1),
+            ("forwarded", &tunnel_out, 9, q(30), &public, pass, 20, 1),
             (
                 "from the trunk port",
                 &tunnel_out,
@@ -1822,11 +1829,11 @@ mod tests {
                 q(40),
                 &public,
                 pass,
-                30,
+                29,
                 1,
             ),
             ("SSDP may be", &trunk_out, 9, q(30), &public, pass, 76, 1),
-            ("from a router", &trunk_out, 21, None, &public, pass, 61, 1),
+            ("from a router", &trunk_out, 21, None, &public, pass, 60, 1),
             (
                 "port out, to the router",
                 &port_out,
@@ -1834,7 +1841,7 @@ mod tests {
                 None,
                 &to_router,
                 pass,
-                16,
+                15,
                 1,
             ),
             ("from elsewhere", &port_out, 9, None, &public, shot, 4, 0),

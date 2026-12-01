@@ -4,8 +4,11 @@
 # crates/wanderlan-core/src/sys/hookgen.rs with their blocks that split
 # packets and map VLANs, frag.rs and vlan.rs) on arm64 kernels, each
 # booted in QEMU: Raspberry Pi OS, Debian and Ubuntu. Their verifier, their
-# JIT, real frames. Downloads the kernel packages once (Docker volume
-# wanderlan-pi-kernels); tests/pi/boot-kernels says which kernels there are.
+# JIT, real frames; both variants of the programs (through helpers and
+# directly), without and with CAP_PERFMON, and a line per kernel which way
+# the daemon takes there (`BPF access on <release>: …`). Downloads the
+# kernel packages once (Docker volume wanderlan-pi-kernels);
+# tests/pi/boot-kernels says which kernels there are.
 # The running kernel: scripts/kernel-tests.sh.
 # Usage: scripts/pi-kernels.sh [<series>:<variant>...]
 #   default: 6.18:v8 6.18:2712 6.12:v8 6.6:v8 bullseye:20230405

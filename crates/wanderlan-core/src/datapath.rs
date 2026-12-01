@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::breakout::is_breakout_name;
 use crate::desired::{Desired, TrunkSpec, TunnelSpec};
 use crate::reconcile::{Actual, is_owned};
+use crate::sys::bpf::Access;
 use crate::sys::breakout::{BreakoutSpec, keep_ranges};
 use crate::sys::hook::{
     BreakoutHook, BreakoutVlan, DhcpFrom, Divert, HookSpec, Learn, Mss, SplitFrom, ToPort,
@@ -51,6 +52,25 @@ use crate::topology::is_tunnel_name;
 /// The programs the desired state asks for, by interface and direction;
 /// only for interfaces that exist, never an empty one.
 pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
+    let mut out = hooks_of(desired, actual);
+    // The variant: direct where the daemon decided so, unless the kernel
+    // refused that of this spec (then the helper one is in place).
+    if actual.access == Access::Direct {
+        for spec in out.values_mut() {
+            let direct = HookSpec {
+                access: Access::Direct,
+                ..spec.clone()
+            };
+            if !actual.direct_refused.contains(&direct.hash()) {
+                *spec = direct;
+            }
+        }
+    }
+    out
+}
+
+/// [`hooks`] in the helper variant.
+fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out: BTreeMap<(String, Direction), HookSpec> = BTreeMap::new();
     if actual.bpf_unavailable.is_some() {
         return out;
@@ -645,12 +665,26 @@ mod tests {
             (ingress.mss, ingress.frag),
             (Some(Mss { v4: 1306, v6: 1286 }), None)
         );
-        let egress = &hooks[&(tunnel, Direction::Egress)];
+        let egress = &hooks[&(tunnel.clone(), Direction::Egress)];
         assert_eq!(
             (egress.mss, egress.frag),
             (Some(Mss { v4: 1406, v6: 1386 }), Some(1446)),
             "one program does both"
         );
+        // The variant the daemon decided; the helper one for a spec whose
+        // direct variant the kernel refused.
+        assert!(hooks.values().all(|spec| spec.access == Access::Helper));
+        let mut direct = actual(&d, &[]);
+        direct.access = Access::Direct;
+        let hooks = super::hooks(&d, &direct);
+        assert!(hooks.values().all(|spec| spec.access == Access::Direct));
+        direct.direct_refused = [hooks[&(tunnel.clone(), Direction::Egress)].hash()].into();
+        let hooks = super::hooks(&d, &direct);
+        assert_eq!(
+            hooks[&(tunnel.clone(), Direction::Egress)].access,
+            Access::Helper
+        );
+        assert_eq!(hooks[&(tunnel, Direction::Ingress)].access, Access::Direct);
     }
 
     #[test]

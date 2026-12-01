@@ -2427,9 +2427,11 @@ async fn connect_to(socket: &Path, network: Option<String>) -> Result<Client> {
     Ok(client.for_network(Some(name)))
 }
 
-/// `wanderlan kernel`: what this kernel has for wanderlan.
+/// `wanderlan kernel`: what this kernel has for wanderlan, and how the BPF
+/// programs get at the frames (checked where this process may load them).
 fn kernel(json: bool) -> Result<ExitCode> {
-    let report = wanderlan_core::kernel::check(Path::new("/"));
+    let mut report = wanderlan_core::kernel::check(Path::new("/"));
+    report.functions.push(wanderlan_core::kernel::access());
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -3095,6 +3097,12 @@ async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     }
     for note in &st.kernel {
         println!("Kernel: {note}");
+    }
+    if let Some(access) = &st.bpf_access {
+        println!("BPF programs: the frames are {}", access.summary());
+        for program in &access.fallbacks {
+            println!("  with helpers: {program}");
+        }
     }
     println!();
     for p in &st.peers {

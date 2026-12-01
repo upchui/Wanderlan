@@ -347,6 +347,157 @@ impl Asm {
     }
 }
 
+/// How a program gets at the bytes of the frame: the variants of every
+/// program, the same verdict and frame either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Access {
+    /// Through helpers: `bpf_skb_load_bytes` onto the stack,
+    /// `bpf_skb_store_bytes`. Every kernel takes it, also without
+    /// `CAP_PERFMON`.
+    #[default]
+    Helper,
+    /// Directly in the frame (`data`, `data_end`) where its bytes are in
+    /// the linear part of the skb (else through the helpers, as above): the
+    /// headers at constant offsets, and the destination MAC a breakout
+    /// rewrites. 5.15 and 6.1 before its later stable releases take it only
+    /// with `CAP_PERFMON` (a packet pointer compared with `data_end`). A
+    /// program that writes directly gets a prologue from the verifier that
+    /// copies a cloned frame (a flood of the bridge, a tap) before it runs.
+    Direct,
+}
+
+impl Access {
+    /// Both variants, the helper first.
+    pub const ALL: [Self; 2] = [Self::Helper, Self::Direct];
+}
+
+/// Where a block finds the bytes of the frame a [`read`] took: what it adds
+/// to a register (r10: they are on the stack; else a pointer into the frame,
+/// or to the stack where the frame was not linear that far).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Bytes {
+    reg: u8,
+    off: i16,
+}
+
+impl Bytes {
+    /// The bytes on the stack at `at`.
+    pub(super) const fn stack(at: i16) -> Self {
+        Self { reg: R10, off: at }
+    }
+
+    /// `dst` = the `size` bytes at `at` of them.
+    pub(super) fn ldx(self, a: &mut Asm, size: Size, dst: u8, at: i16) {
+        a.ldx(size, dst, self.reg, self.off + at);
+    }
+
+    /// From here on they are on the stack at `at` (a way that loaded them
+    /// there with a helper): the register points there.
+    pub(super) fn now_on_stack(self, a: &mut Asm, at: i16) {
+        if self.reg != R10 {
+            a.mov(self.reg, R10);
+            a.alui(ADD, self.reg, i32::from(at));
+        }
+    }
+}
+
+/// Two registers of r2 to r5 other than `not`, for a bounds check.
+fn scratch(not: u8) -> (u8, u8) {
+    let mut free = [R2, R3, R4, R5].into_iter().filter(|r| *r != not);
+    (free.next().unwrap_or(R4), free.next().unwrap_or(R5))
+}
+
+/// The bounds check of a direct access: `ptr` = `data` + `at`; on to `ok`
+/// where `len` bytes from there are in the linear part of the frame (a
+/// packet pointer compared with `data_end`, 64 bits), else on after it
+/// (`end` and `last` used). The verifier proves every access through `ptr`
+/// within `len` bytes from this.
+pub(super) fn bounds(a: &mut Asm, ptr: u8, at: i32, len: i32, (end, last): (u8, u8), ok: Label) {
+    a.ldx(Size::W, ptr, R6, SKB_DATA);
+    a.ldx(Size::W, end, R6, SKB_DATA_END);
+    if at != 0 {
+        a.alui(ADD, ptr, at);
+    }
+    a.mov(last, ptr);
+    a.alui(ADD, last, len);
+    a.jmp(JLE, last, end, ok);
+}
+
+/// `bpf_skb_load_bytes` of `len` bytes from `at` of the frame onto the
+/// stack at `to`; on to `failed` where the frame is shorter (the helper
+/// clears the bytes then). r0 to r4 used.
+pub(super) fn load_bytes(a: &mut Asm, at: i32, len: i32, to: i16, failed: Label) {
+    a.movi(R2, at);
+    a.mov(R1, R6);
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(to));
+    a.movi(R4, len);
+    a.call(SKB_LOAD_BYTES);
+    a.jmpi(JNE, R0, 0, failed);
+}
+
+/// Reads `len` bytes of the frame from `at` (r6 the skb; both constants:
+/// a variable offset, behind IP options, IPv6 extension headers or in the
+/// TCP options, stays with the helper) for loads at constant offsets
+/// ([`Bytes::ldx`]); on to `failed` where the frame is shorter. Through
+/// the helper ([`load_bytes`]) onto the stack at `to`. Directly: `base`
+/// points to them in the frame where it is linear that far, else to the
+/// stack, where the helper loaded them; a register the block keeps while
+/// it reads (and no helper that changes the frame comes before: that
+/// makes every packet pointer invalid).
+pub(super) fn read(
+    a: &mut Asm,
+    access: Access,
+    (at, len): (i32, i32),
+    to: i16,
+    base: u8,
+    failed: Label,
+) -> Bytes {
+    if access == Access::Helper {
+        load_bytes(a, at, len, to, failed);
+        return Bytes::stack(to);
+    }
+    let direct = a.label();
+    bounds(a, base, at, len, scratch(base), direct);
+    load_bytes(a, at, len, to, failed);
+    let bytes = Bytes { reg: base, off: 0 };
+    bytes.now_on_stack(a, to);
+    a.bind(direct);
+    bytes
+}
+
+/// Writes the 6 bytes of `mac` at the start of the frame (a destination
+/// MAC), r6 the skb, then on to `next`: directly where the frame is linear
+/// that far (pointers loaded anew: a helper before may have changed the
+/// frame), else with `bpf_skb_store_bytes` from the stack at `at` (a slot
+/// of 8 bytes, written with one store). Where the helper fails, nothing
+/// could write it. r0 to r5 used.
+pub(super) fn write_mac(a: &mut Asm, access: Access, mac: [u8; 6], at: i16, next: Label) {
+    let [m0, m1, m2, m3, m4, m5] = mac;
+    let direct = a.label();
+    if access == Access::Direct {
+        bounds(a, R2, 0, 6, (R3, R4), direct);
+    }
+    a.ld_imm64(R2, u64::from_le_bytes([m0, m1, m2, m3, m4, m5, 0, 0]));
+    a.stx(Size::DW, R10, at, R2);
+    a.mov(R1, R6);
+    a.movi(R2, 0);
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(at));
+    a.movi(R4, 6);
+    a.movi(R5, 0);
+    a.call(SKB_STORE_BYTES);
+    a.ja(next);
+    if access == Access::Direct {
+        a.bind(direct);
+        a.movi(R5, i32::from_le_bytes([m0, m1, m2, m3]));
+        a.stx(Size::W, R2, 0, R5);
+        a.movi(R5, i32::from(u16::from_le_bytes([m4, m5])));
+        a.stx(Size::H, R2, 4, R5);
+        a.ja(next);
+    }
+}
+
 /// Puts the map `fd` into every load of the map of the learned endpoints in
 /// `insns` (placeholder [`MAP_LEARN`]): how many there are (the tests).
 #[cfg(test)]
@@ -389,11 +540,9 @@ pub(super) const SKB_VLAN_PROTO: i16 = 28;
 pub(super) const SKB_INGRESS_IFINDEX: i16 = 36;
 pub(super) const SKB_IFINDEX: i16 = 40;
 pub(super) const SKB_GSO_SEGS: i16 = 164;
-/// The frame itself (`data`, `data_end`): for the tests that make sure no
-/// program reads it directly (see [`restricted`]).
-#[cfg(test)]
+/// The frame itself: where its linear part starts and ends (`data`,
+/// `data_end`; [`Access::Direct`]).
 pub(super) const SKB_DATA: i16 = 76;
-#[cfg(test)]
 pub(super) const SKB_DATA_END: i16 = 80;
 // Helpers.
 pub(super) const MAP_LOOKUP_ELEM: i32 = 1;
@@ -732,6 +881,18 @@ pub fn load(insns: &[Insn], name: &str) -> Result<OwnedFd, String> {
     Err(out)
 }
 
+/// [`load`], with `CAP_PERFMON` raised into the effective set of this thread
+/// while the kernel verifies the program where `perfmon` (it must be
+/// permitted: [`super::caps`]), and lowered right after.
+pub fn load_with(insns: &[Insn], name: &str, perfmon: bool) -> Result<OwnedFd, String> {
+    let _raised = if perfmon {
+        Some(super::caps::raise_perfmon().map_err(|e| format!("load the BPF program: {e}"))?)
+    } else {
+        None
+    };
+    load(insns, name)
+}
+
 /// Whether this kernel runs BPF programs of wanderlan at all, with the
 /// capabilities of the caller: loads the smallest (`r0 = -1; exit`). The
 /// error says why not.
@@ -740,6 +901,31 @@ pub fn probe() -> Result<(), String> {
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
     load(&a.finish(), "wl_probe").map(drop)
+}
+
+/// A program with the direct accesses of [`Access::Direct`]: a [`read`]
+/// (its bounds check against `data_end`, its fallback to the helper) and a
+/// [`write_mac`].
+pub(super) fn direct_probe_program() -> Vec<Insn> {
+    let mut a = Asm::default();
+    let next = a.label();
+    a.mov(R6, R1);
+    let bytes = read(&mut a, Access::Direct, (14, 20), -24, R9, next);
+    bytes.ldx(&mut a, Size::B, R2, 9);
+    a.jmpi(JNE, R2, 17, next);
+    write_mac(&mut a, Access::Direct, [2, 0, 0, 0, 0, 1], -32, next);
+    a.bind(next);
+    a.movi(R0, TC_ACT_UNSPEC);
+    a.exit();
+    a.finish()
+}
+
+/// Whether this kernel takes programs that get at the frame directly
+/// ([`Access::Direct`]) with the capabilities of the caller, with
+/// `CAP_PERFMON` raised while it verifies where `perfmon`. The error says
+/// why not, in the verifier's words.
+pub fn probe_direct(perfmon: bool) -> Result<(), String> {
+    load_with(&direct_probe_program(), "wl_probe_direct", perfmon).map(drop)
 }
 
 fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {
@@ -907,31 +1093,33 @@ pub(super) fn test_run_repeat(
 /// of a packet pointer with `data_end`, so no direct packet access), also
 /// where the tests run as root with all of them (the kernels in QEMU).
 #[cfg(test)]
-#[allow(unsafe_code)]
 pub(super) fn restricted<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    const VERSION_3: u32 = 0x2008_0522;
-    const CAPS: u64 = 1 << 12 | 1 << 13 | 1 << 39;
-    std::thread::scope(|scope| {
-        let thread = scope.spawn(|| {
-            let header = [VERSION_3, 0];
-            // Effective, permitted, inheritable: the low 32 bits, the high.
-            let (low, high) = ((CAPS & 0xffff_ffff) as u32, (CAPS >> 32) as u32);
-            let data = [low, low, 0, high, high, 0];
-            // SAFETY: a capability header and two data structs (version 3)
-            // that live for the call; it changes this thread only (pid 0).
-            let rc = unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), data.as_ptr()) };
-            assert_eq!(
-                rc,
-                0,
-                "keep only CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF: {}",
-                std::io::Error::last_os_error()
-            );
-            f()
-        });
-        match thread.join() {
-            Ok(out) => out,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
+    super::caps::with_caps(super::caps::SERVICE, f)
+        .unwrap_or_else(|e| panic!("keep only CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF: {e}"))
+}
+
+/// [`restricted`] with `CAP_PERFMON` as well, as the daemon has it while it
+/// loads a program it raised it for (`super::caps`). The test process
+/// needs it (`scripts/kernel-tests.sh` adds it).
+#[cfg(test)]
+pub(super) fn restricted_perfmon<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    let caps = super::caps::SERVICE | 1 << super::caps::CAP_PERFMON;
+    super::caps::with_caps(caps, f).unwrap_or_else(|e| {
+        panic!("keep only CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and CAP_PERFMON: {e}")
+    })
+}
+
+/// [`restricted_async`], with what the future gives.
+#[cfg(test)]
+pub(super) fn restricted_async_out<T: Send, F: std::future::Future<Output = T>>(
+    test: impl FnOnce() -> F + Send,
+) -> T {
+    restricted(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test())
     })
 }
 

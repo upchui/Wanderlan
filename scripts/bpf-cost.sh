@@ -7,11 +7,15 @@
 # service and run on typical frames with BPF_PROG_TEST_RUN (the test
 # `cost::per_block` in crates/wanderlan-core/src/sys/hookgen.rs): ns per
 # run, the mean of 10^6 runs on one frame, and the first run on a fresh
-# frame. The programs come from the working tree.
+# frame; each in both variants, through helpers and directly. Then the
+# program of a trunk port with a breakout in both variants on a veth pair,
+# frames sent through it without and with a tap (cloned frames). The
+# programs come from the working tree.
 #
-# Like scripts/kernel-tests.sh: in the base image as root with CAP_NET_ADMIN
-# and CAP_BPF, built into the same Docker volume (on every core), then run
-# pinned to one core. Nothing else should run on the box meanwhile.
+# Like scripts/kernel-tests.sh: in the base image as root with CAP_NET_ADMIN,
+# CAP_BPF and CAP_PERFMON, built into the same Docker volume (on every
+# core), then run pinned to one core. Nothing else should run on the box
+# meanwhile.
 #
 # Usage: scripts/bpf-cost.sh [--core N] [--name NAME]
 #   --core N     the core to run on (default: the fastest a container may
@@ -52,7 +56,7 @@ in_base() {
   local args=()
   while [ "$1" != -- ]; do args+=("$1"); shift; done
   shift
-  docker run --rm --cap-add NET_ADMIN --cap-add BPF "${args[@]}" \
+  docker run --rm --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON "${args[@]}" \
     -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e OWNER="$(id -u):$(id -g)" \
     -v wanderlan-cargo-registry:/cargo -v "$volume":/target \
     -v "$PWD":/src -w /src \
@@ -99,6 +103,7 @@ mkdir -p target/bench
   echo "- Outgoing programs see the frames as forwarded from a trunk port (\`ingress_ifindex\` 7), incoming ones as from no interface."
   echo "- A test run has no VLAN tag in the metadata of the frame: the VLAN rules see untagged frames (they go on after two instructions), the breakouts of the trunk see them in its untagged VLAN."
   echo "- The parts of a packet split go to the loopback interface in a test run; its receive path runs in the softirq the run raised, inside the time of the first run."
+  echo "- \`, direct\`: the variant that reads (and in the breakout of a trunk writes) the frame directly, loaded as the daemon loads it here (with CAP_PERFMON only where the kernel takes it only so; left out where not even then). A test run's frame is linear and never a clone: no direct access falls back to a helper, and the prologue that copies a cloned frame for a program that writes directly costs its check only. The veth pair shows the clones."
 } >"$OUT"
 cat "$OUT"
 echo "Report: $OUT" >&2

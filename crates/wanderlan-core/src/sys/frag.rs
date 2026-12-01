@@ -50,10 +50,10 @@
 //! tunnel ([`super::hookgen::count`]): the frame once, not each part (the
 //! copies never get to the split).
 //!
-//! The frame is read with `bpf_skb_load_bytes` only, never directly
-//! (`data`, `data_end`): without `CAP_PERFMON` the verifier of 5.15 and of
-//! 6.1 before its later stable releases (Raspberry Pi OS 11) takes no
-//! comparison of a packet pointer with the end of the data. Several bytes of
+//! The frame is read with `bpf_skb_load_bytes` and written with
+//! `bpf_skb_store_bytes` in both variants of the programs (see
+//! [`super::hookgen`]): a frame that fits costs no read, and the header of
+//! a part is made on the stack. Several bytes of
 //! the stack are written with one store of 8 (`st8`), and such a slot is
 //! not written again in parts, not by a helper either, on any way through
 //! the program: the verifier of 5.15 and 6.1 refuses that without

@@ -283,6 +283,19 @@ pub trait TcOps: Send + Sync {
         None
     }
 
+    /// How the BPF programs get at the frames (decided at the start of the
+    /// daemon, [`super::caps`]), with the programs whose direct variant the
+    /// kernel refused; `None` where nothing decided it.
+    fn bpf_access(&self) -> Option<crate::api::BpfAccess> {
+        None
+    }
+
+    /// The hashes of the specs ([`super::hook::HookSpec::hash`]) whose
+    /// direct variant the kernel refused: they get the helper variant.
+    fn direct_refused(&self) -> BTreeSet<u32> {
+        BTreeSet::new()
+    }
+
     /// What the programs this daemon put in place counted
     /// ([`super::hook::COUNT_MAP`]), by interface index and what, summed
     /// over the CPUs (an interface without an entry: nothing yet). Those a

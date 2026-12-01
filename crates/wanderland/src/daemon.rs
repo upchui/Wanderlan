@@ -6581,6 +6581,7 @@ impl Controller {
                 conflicts: Vec::new(),
                 shared_switch: Vec::new(),
                 kernel: self.kernel_notes(),
+                bpf_access: self.sys.bpf_access(),
             };
         };
         let desired = derived
@@ -6981,6 +6982,7 @@ impl Controller {
             conflicts: self.conflicts.clone(),
             shared_switch: self.shared_switch_status(),
             kernel: self.kernel_notes(),
+            bpf_access: self.sys.bpf_access(),
         }
     }
 

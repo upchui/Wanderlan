@@ -1208,7 +1208,12 @@ before; a count costs a lookup and an update of a BPF map.
 The programs are checked on the kernels of Raspberry Pi OS (Pi 3/4/400/Zero
 2/CM4 and Pi 5; 5.15, 6.1, 6.6, 6.12, 6.18), Debian 12 and 13 and Ubuntu
 24.04 (arm64), each booted in QEMU with its own verifier and JIT, loaded
-with only the capabilities of the service: `scripts/pi-kernels.sh`. (The
+with only the capabilities of the service, in both variants (through
+helpers and directly; the direct one without and with `CAP_PERFMON`):
+`scripts/pi-kernels.sh` says per kernel which way the daemon takes there.
+`wanderlan kernel` says it for the kernel of the box (run as root), and
+`wanderlan status` and Settings (`8`) of the terminal UI the way the
+daemon took, why, and the programs that fell back to helpers. (The
 kernels of Raspberry Pi OS 11, 5.15 and 6.1, are built without the VLAN
 filtering of the bridge, which wanderlan needs; there only the programs are
 checked.)
@@ -1293,7 +1298,13 @@ several flows, packets per second with small UDP datagrams in several flows
 (offloads off, so that every packet costs what it costs), the CPU of every
 core, and every drop on the way; per measurement it says whether the
 difference stands out of the noise. `scripts/bpf-cost.sh` gives what each
-block of the BPF programs costs per packet on the kernel of the box.
+block of the BPF programs costs per packet on the kernel of the box, in
+both variants (through helpers and directly), and what the program of a
+trunk port costs per frame on a veth pair without and with a tap (cloned
+frames, which a program that writes directly copies first).
+`scripts/bench.sh --ref . --ref . --access-a helper` compares the variants
+on one build: A with `WANDERLAN_BPF_ACCESS=helper`, B as the daemon
+decides.
 
 `scripts/vm-bench.sh` measures in VMs on KVM like a Proxmox setup (QEMU in
 a container, virtio-net with vhost; one queue, receive rings of 256 and the
@@ -1361,9 +1372,12 @@ a blocked trunk port: `U`) or a confirmed change.
 
 `wanderland` runs as the systemd service `wanderland`, as root with
 `CAP_NET_ADMIN`, `CAP_NET_RAW` (for the keepalive frames of the client
-tunnels) and `CAP_BPF` (for the BPF programs on the interfaces: MSS
+tunnels), `CAP_BPF` (for the BPF programs on the interfaces: MSS
 clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP
-replies, clients behind NAT) as its only capabilities and a hardened unit. A program is released as soon as no
+replies, clients behind NAT) and `CAP_PERFMON` (never in effect but while
+a program that reads the frames directly is loaded on a kernel that needs
+it, see Project decisions; `wanderlan status` says which way the programs
+took) as its only capabilities and a hardened unit. A program is released as soon as no
 interface uses it, the map of the clients with the daemon, and nothing of
 them is pinned, so a stop or the cleanup leaves none behind. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
@@ -1420,7 +1434,7 @@ and keeps trying.
 
 | Command | Purpose |
 |---------|---------|
-| `wanderlan status [--json]` | This site, all known sites with role and link, the tunnel neighbours, what the BPF programs counted (frames split, Packet Too Big sent, frames dropped for the mappings) |
+| `wanderlan status [--json]` | This site, all known sites with role and link, the tunnel neighbours, what the BPF programs counted (frames split, Packet Too Big sent, frames dropped for the mappings), how they get at the frames (directly or through helpers, why, and those that fell back; `--json`: `bpf_access`) |
 | `wanderlan log [-f]` | Event log |
 | `wanderlan vlan <vid> [--json]` | Traffic of one VLAN on every port of this site now, its counters and MAC addresses |
 | `wanderlan invite [--name N] [--vlans V] [--native VID] [--map SOURCE:MAPPED]... [--changes server\|client\|both] [--valid DURATION\|never]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>` |
@@ -1445,7 +1459,7 @@ and keeps trying.
 | `wanderlan apply [--network F] [--local F] [--timeout 60s]` | Apply files (default: those in `/etc/wanderlan`) |
 | `wanderlan confirm` / `wanderlan rollback` | Confirm or revert the pending change |
 | `wanderlan validate <network.toml> [--local <local.toml>]` | Check files without applying them |
-| `wanderlan kernel [--json]` | What this kernel has for wanderlan: each module (loaded, built in, loadable, missing) and which function works here, and what it lacks where it does not; without the daemon, also before setting up. Exit code 1 if wanderlan cannot run on it |
+| `wanderlan kernel [--json]` | What this kernel has for wanderlan: each module (loaded, built in, loadable, missing) and which function works here, and what it lacks where it does not; without the daemon, also before setting up; as root also whether the BPF programs can read the frames directly (without `CAP_PERFMON`, only with it, or not). Exit code 1 if wanderlan cannot run on it |
 | `wanderlan init [--dir D]` / `wanderlan export` | Print or write the example configuration / print the running `network.toml` |
 | `wanderlan perf [--seconds N] [--json]` | What limits the throughput of this box: the load of the cores, receive queues and the RPS settings, split packets, connection tracking, with what helps |
 | `wanderlan speedtest <site> [--seconds N] [--json]` | Throughput to a peer both ways: TCP over the transport network and frames through the tunnel |
@@ -1652,9 +1666,38 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   and without vendor options. The programs hang on `clsact` with `cls_bpf`
   (not tcx, which only 6.6 has): they stay in place while the daemon is
   restarted or killed, and a daemon that starts again finds them by the
-  hash in their name. Nothing is pinned; the service needs `CAP_BPF` and no
-  more (not `CAP_PERFMON`, so the programs read and write the frames
-  through helpers only, see `scripts/pi-kernels.sh`).
+  hash in their name. Nothing is pinned.
+* **The programs read and write the frames directly, `CAP_PERFMON` only
+  while loading.** Every program comes in two variants that give the same
+  verdict and frame: one reads the headers in the frame itself (`data`,
+  `data_end`, a bounds check, the helper where the frame is not linear that
+  far) and writes the MAC a breakout rewrites, the other reads and writes
+  through helpers (`bpf_skb_load_bytes`, `bpf_skb_store_bytes`). The
+  service has `CAP_BPF` and `CAP_PERFMON`, but `CAP_PERFMON` never stays
+  in the effective set of a thread: the daemon lowers it first thing,
+  before any other thread, and checks with a small program whether the
+  kernel takes direct access without it (6.1.53 on, 6.6 and later: then it
+  drops it for good), only with it (5.15 and early 6.1, the kernels of
+  Raspberry Pi OS 11: it raises it into the effective set of the thread
+  that loads a program, around the call that loads it, and lowers it right
+  after) or not at all (the helper variant). A program the kernel refuses
+  in its direct variant gets the helper one, with the reason in the log and
+  the status. The price on 5.15 and early 6.1: what the verifier loads with
+  `CAP_PERFMON` it leaves without its hardening against Spectre (variants 1
+  and 4: no masking of pointer arithmetic, no barrier after stores to the
+  stack); the programs come from wanderlan itself, loaded by a daemon that
+  can change the network anyway. `WANDERLAN_BPF_ACCESS=helper` in the
+  environment of the service (`systemctl edit wanderland`:
+  `Environment=WANDERLAN_BPF_ACCESS=helper`) keeps every program on the
+  helpers and drops `CAP_PERFMON` at once. On x86 the direct variant
+  takes 4–12 ns less per frame and program (`scripts/bpf-cost.sh`: the
+  program of a tunnel with every block 8–9 ns instead of 20–21). A program
+  that writes the frame directly gets a prologue from the verifier that
+  copies every cloned frame (a flood of the bridge, a tap such as
+  tcpdump) before it runs, about 95 ns per such frame; only the breakout
+  of a trunk port writes directly (docs/OPEN-QUESTIONS.md). Both variants
+  are checked on every kernel of `scripts/pi-kernels.sh`, with and without
+  `CAP_PERFMON`.
 * **What needs connection tracking stays in nftables**: the IP part of a
   local breakout (marks for the way back, masquerade, the MSS towards its
   uplink, the filters of its router) and UPnP/NAT-PMP (port forwardings).
