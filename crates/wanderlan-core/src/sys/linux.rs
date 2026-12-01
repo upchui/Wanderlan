@@ -138,6 +138,9 @@ impl TcOps for LinuxSystem {
     async fn del_old_speed(&self, index: u32) -> SysResult<()> {
         self.net.del_old_speed(index).await
     }
+    async fn del_switch(&self, index: u32, filter: super::tc::SwitchFilter) -> SysResult<()> {
+        TcOps::del_switch(&self.net, index, filter).await
+    }
     fn bpf_unavailable(&self) -> Option<String> {
         self.net.bpf_unavailable()
     }

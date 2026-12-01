@@ -402,10 +402,14 @@ program changes; see [MTU and MSS](#mtu-and-mss)).
 
 A site with mappings checks every 30 s whether its trunk and the trunk of a
 peer are in one switch network: a marker frame in the source VLAN through
-its tunnels that comes back at its trunk. There the switch sees every device
-of the mapped VLAN twice (in the mapped VLAN at its own port, in the source
-VLAN at the port of the peer's trunk). That is harmless, and the status
-only notes it; see Troubleshooting, "DHCP replies get lost".
+its tunnels that comes back at its trunk. A small BPF program on the
+ingress of the trunk looks for it there, only while the check waits for it
+(2 s at most: `tc filter show dev <trunk> ingress` shows `wl marker
+<VLAN>` right before the program of wanderlan); without BPF a packet
+socket does. There the switch sees every device of the mapped VLAN twice
+(in the mapped VLAN at its own port, in the source VLAN at the port of the
+peer's trunk). That is harmless, and the status only notes it; see
+Troubleshooting, "DHCP replies get lost".
 
 ### Local breakout
 
@@ -1027,7 +1031,13 @@ once more before every start in case that could not run):
   filters of older versions (flower rules recognised by their action cookie
   `wl:…`, `wl-vlan …`, `wl-frag-…`) are removed or replaced with the next
   reconcile, after the program is in place (flower rules that would run
-  after it before);
+  after it before). Right before it (`0xc1ff`) a small filter of wanderlan
+  may be there for a while, which looks and lets every frame pass: the
+  counter of a speed test on a tunnel (`wl speed …`, handle 1), the marker
+  of the switch check on a trunk (`wl marker …`, handle 2, at most 2 s
+  every 30 s) and its DHCP watch on a trunk and its tunnels (`wl watch …`,
+  handle 3, while the trunk is in one switch network with a peer); one a
+  stopped daemon left goes with the next reconcile;
 * no nftables table `bridge wanderlan` any more. What 1.1.x had there (the
   split horizon `wl split`, the MSS clamping in chain `wl-mss`, the
   broadcast flag of DHCP requests `wl dhcp-bcast`, on some kernels the VLAN
@@ -1481,16 +1491,18 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   port (DHCP snooping, UniFi "Rogue DHCP Server Detection", DHCP guarding,
   port security) may send its DHCP replies to the wrong port; devices lose
   their address one by one. While a trunk is shared, wanderlan watches the
-  DHCP of the mapped VLAN: once a device's requests go unanswered 3 times in
-  a row, the requests from there ask for broadcast replies (the BPF programs
-  of the other ports of its bridge set the flag as they leave: `tc filter
-  show dev <tunnel> egress` shows `dhcp=<trunk>.<source VLAN>`; until the
-  trunk is alone again); only if they stay unanswered all the same, it
-  warns. Turn those features off for these VLANs, or keep the trunks in
-  separate networks. A DHCP server on this site's own LAN that answers by
-  unicast is invisible to wanderlan: there, requests may count as
-  unanswered although they are not (no harm beyond the broadcast replies
-  and the warning).
+  DHCP of the mapped VLAN (small BPF programs on the ingress of the trunk
+  and of its tunnels count the requests and replies per device, `wl watch
+  …`, read every second; without BPF packet sockets take them): once a
+  device's requests go unanswered 3 times in a row, the requests from
+  there ask for broadcast replies (the BPF programs of the other ports of
+  its bridge set the flag as they leave: `tc filter show dev <tunnel>
+  egress` shows `dhcp=<trunk>.<source VLAN>`; until the trunk is alone
+  again); only if they stay unanswered all the same, it warns. Turn those
+  features off for these VLANs, or keep the trunks in separate networks.
+  A DHCP server on this site's own LAN that answers by unicast is
+  invisible to wanderlan: there, requests may count as unanswered although
+  they are not (no harm beyond the broadcast replies and the warning).
 * **A port is BLOCKED**: the loop guard found a loop through another layer-2
   path between sites; remove it, then `wanderlan unblock <site>` (or the
   port; `u` on the peer in the terminal UI, `U` for a trunk port).

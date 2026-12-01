@@ -17,6 +17,7 @@ use std::future::Future;
 
 use super::SysResult;
 use super::hook::{Count, HookName, HookSpec};
+pub use super::switch_check::SwitchFilter;
 
 /// The tc priority of the flower rules of older versions (one priority per
 /// VLAN still older: [`TcRule::legacy_prio`]).
@@ -195,6 +196,16 @@ pub struct IfTc {
     /// stopped during a test left it): it is removed. That of a test running
     /// here counts as a filter of someone else ([`IfTc::foreign`]).
     pub old_speed: bool,
+    /// The filters of the switch check that this process does not hold
+    /// (`wl marker …`, `wl watch …` on the ingress,
+    /// [`super::switch_check::SWITCH_PRIO`]; a daemon stopped while it
+    /// checked or watched left them): they are removed.
+    pub old_switch: BTreeSet<SwitchFilter>,
+    /// Those this process holds (a check looks for its marker, the DHCP of
+    /// a shared trunk is watched): they count as filters of someone else
+    /// ([`IfTc::foreign`]), so the reconcile leaves them alone and they keep
+    /// the qdisc; only the teardown removes them, with everything else.
+    pub held_switch: BTreeSet<SwitchFilter>,
     /// Flower rules of an older version, recognised by their cookie: they
     /// are removed, after the programs are in place (they run before them).
     pub old: Vec<TcRule>,
@@ -217,6 +228,7 @@ impl IfTc {
         self.hooks.is_empty()
             && !self.old_frag
             && !self.old_speed
+            && self.old_switch.is_empty()
             && self.old.is_empty()
             && self.old_late.is_empty()
     }
@@ -254,6 +266,14 @@ pub trait TcOps: Send + Sync {
 
     /// Removes the counter of a speed test a stopped daemon left.
     fn del_old_speed(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Removes a filter of the switch check (one that is not there is no
+    /// error).
+    fn del_switch(
+        &self,
+        index: u32,
+        filter: SwitchFilter,
+    ) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Why this kernel runs no BPF programs of wanderlan (one could not be
     /// loaded, or tc has no `bpf` filter), once that turned out: no MSS

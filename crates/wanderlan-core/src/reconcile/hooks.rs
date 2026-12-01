@@ -17,7 +17,9 @@
 //! the map of the counters: a program of a daemon before counts into its
 //! map, which nobody reads, until it changes (the status shows its counts
 //! as not known). The counter of a speed test a daemon stopped during the
-//! test left goes ([`crate::sys::speed`]).
+//! test left goes ([`crate::sys::speed`]), and so do the filters of the
+//! switch check a daemon before left ([`crate::sys::switch_check`]; those
+//! of this daemon are left alone, as filters of someone else).
 //!
 //! The programs without VLAN rules go in before the table `bridge
 //! wanderlan` of older versions goes (its split horizon, MSS clamping and
@@ -165,10 +167,16 @@ pub(super) fn hook_changes(
         if state.old_frag && !frag_blocked {
             out.old.push(Change::DelOldFrag { dev: dev() });
         }
-        // The counter of a speed test a stopped daemon left.
+        // The counter of a speed test a stopped daemon left, the filters of
+        // the switch check a daemon before left.
         if state.old_speed {
             out.old.push(Change::DelOldSpeed { dev: dev() });
         }
+        out.old
+            .extend(state.old_switch.iter().map(|filter| Change::DelSwitch {
+                dev: dev(),
+                filter: *filter,
+            }));
         // The qdisc goes with the last of ours, where nothing else is on
         // it, on an uplink too: whether we added it cannot be told (a new
         // daemon, `wanderland --cleanup`), so an empty clsact qdisc someone

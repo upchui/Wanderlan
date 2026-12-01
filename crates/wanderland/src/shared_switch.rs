@@ -12,18 +12,25 @@
 //!
 //! Every [`INTERVAL`] (and when the tunnels change) a marker frame in V goes
 //! into every tunnel of the trunk's segment that carries V: the peer floods
-//! it (its destination is never learned) out of its trunk. A tap on the
-//! trunk looks for it there in V, before tc drops it. One marker seen means
-//! shared; [`MISSES`] in a row without one mean no longer.
+//! it (its destination is never learned) out of its trunk. A small BPF
+//! program on the ingress of the trunk looks for it there in V, before the
+//! program of wanderlan drops it, only while the check waits for it
+//! ([`switch_check::Marker`], `wl marker <V>`); where none can be put in
+//! place (no BPF), a tap (AF_PACKET). One marker seen means shared;
+//! [`MISSES`] in a row without one mean no longer.
 //!
-//! While a trunk is shared, a thread watches the DHCP of the mapped VLAN
+//! While a trunk is shared, the DHCP of the mapped VLAN is watched
 //! ([`DhcpWatch`]): the requests that come in at the trunk and the replies
-//! for their clients (from the tunnels, or from the trunk itself). Requests
-//! of a client that go unanswered [`UNANSWERED`] times in a row are
-//! reported: the daemon then asks for broadcast replies, and warns if they
-//! get lost all the same.
+//! for their clients (from the tunnels, or from the trunk itself). Programs
+//! on the ingress of the trunk and of those tunnels count them per client
+//! into a map ([`switch_check::Watch`], `wl watch …`), which a task reads
+//! every [`POLL`] and turns into the frames the watch takes; where no
+//! program can be put in place, taps do (a thread per trunk). Requests of
+//! a client that go unanswered [`UNANSWERED`] times in a row are reported:
+//! the daemon then asks for broadcast replies, and warns if they get lost
+//! all the same.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,14 +41,17 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use wanderlan_core::loopguard::format_mac;
 use wanderlan_core::sys::nft_ip::KEEPALIVE_ETHERTYPE;
+use wanderlan_core::sys::switch_check::{self, DhcpSeen, WatchSpec};
 
 use crate::daemon::Input;
 use crate::rawframe::{self, Tap};
 
 /// How often a trunk is checked.
 pub const INTERVAL: Duration = Duration::from_secs(30);
-/// How long the tap waits for the marker.
+/// How long a check waits for the marker.
 const WAIT: Duration = Duration::from_secs(2);
+/// How often it looks whether the program saw the marker meanwhile.
+const LOOK: Duration = Duration::from_millis(50);
 /// Checks in a row without the marker until a trunk counts as alone again.
 pub const MISSES: u8 = 3;
 /// Magic of the marker, after the ethertype.
@@ -63,6 +73,11 @@ pub const REPLY_WAIT: Duration = Duration::from_secs(10);
 pub const UNANSWERED: u8 = 3;
 /// A client that asked nothing for so long is forgotten.
 const FORGET: Duration = Duration::from_secs(600);
+/// How often the map of the DHCP watch is read.
+pub const POLL: Duration = Duration::from_secs(1);
+/// The most requests of one client a read of the map hands on (a client
+/// that asks more often than that in a second is reported all the same).
+const MAX_REQUESTS: u64 = 16;
 
 /// One mapped VLAN of a trunk to check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +146,15 @@ fn marker_frame(vid: u16, source: [u8; 6], nonce: &[u8; NONCE_LEN]) -> [u8; MARK
     frame
 }
 
+/// The marker as it comes in at the trunk (the receive path moves the tag
+/// into the metadata), up to the end of the nonce: what the program of the
+/// check compares (all but the source address).
+fn marker_head(frame: &[u8; MARKER_LEN]) -> Vec<u8> {
+    let mut head = frame[..12].to_vec();
+    head.extend_from_slice(&frame[16..23 + NONCE_LEN]);
+    head
+}
+
 /// True if `frame`, as a tap gets it (the kernel took the VLAN tag out),
 /// is the marker with `nonce`.
 fn is_marker(frame: &[u8], nonce: &[u8; NONCE_LEN]) -> bool {
@@ -190,18 +214,31 @@ impl DhcpWatch {
         }
     }
 
-    /// A DHCP frame: from the trunk (`from_trunk`) or a tunnel. Requests
-    /// count only from the trunk (the clients of this site); a reply for a
-    /// client answers all its requests.
+    /// A DHCP frame as a tap gets it: from the trunk (`from_trunk`) or a
+    /// tunnel (see [`DhcpWatch::bootp`]).
     pub fn frame(
         &mut self,
         now: Instant,
         from_trunk: bool,
         frame: &[u8],
     ) -> Vec<([u8; 6], DhcpEvent)> {
-        let Some((request, mac)) = parse_bootp(frame) else {
-            return Vec::new();
-        };
+        match parse_bootp(frame) {
+            Some((request, mac)) => self.bootp(now, from_trunk, request, mac),
+            None => Vec::new(),
+        }
+    }
+
+    /// A BOOTP request (else a reply) of client `mac`: from the trunk
+    /// (`from_trunk`) or a tunnel. Requests count only from the trunk (the
+    /// clients of this site); a reply for a client answers all its
+    /// requests.
+    pub fn bootp(
+        &mut self,
+        now: Instant,
+        from_trunk: bool,
+        request: bool,
+        mac: [u8; 6],
+    ) -> Vec<([u8; 6], DhcpEvent)> {
         if request {
             if from_trunk {
                 let client = self.clients.entry(mac).or_insert(Client {
@@ -272,7 +309,353 @@ struct Seen {
     misses: u8,
 }
 
-/// The DHCP watch of one shared target (a thread); stops when dropped.
+/// What the map of the BPF watch had of one client on one interface in one
+/// VLAN the last time it was read: its requests and the replies for it.
+type Counted = HashMap<(u32, Option<u16>, [u8; 6]), (u64, u64)>;
+
+/// Where the frames of one target are in the map of the BPF watch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Places {
+    /// The trunk (its index) and its VLAN of the mapping, once it has a
+    /// filter.
+    trunk: Option<(u32, Option<u16>)>,
+    /// The tunnels with a filter (their indexes) and the source VLAN.
+    tunnels: BTreeSet<(u32, u16)>,
+}
+
+impl Places {
+    /// Where `seen` comes from: the trunk (true) or a tunnel (false); `None`
+    /// if from neither.
+    fn side(&self, seen: &DhcpSeen) -> Option<bool> {
+        if self.trunk == Some((seen.index, seen.vlan)) {
+            return Some(true);
+        }
+        let vid = seen.vlan?;
+        self.tunnels.contains(&(seen.index, vid)).then_some(false)
+    }
+}
+
+/// What the map had at `places` (the start of a watch: nothing of it is
+/// new).
+fn counted(places: &Places, seen: &[DhcpSeen]) -> Counted {
+    seen.iter()
+        .filter(|s| places.side(s).is_some())
+        .map(|s| ((s.index, s.vlan, s.client), (s.requests, s.replies)))
+        .collect()
+}
+
+/// Hands what the map counted at `places` since `counted` (updated; an
+/// entry no longer there is forgotten) to `watch` as the frames a tap would
+/// have seen, `now` when the map was read: per client the requests at the
+/// trunk at the time of the last one, the replies (at the trunk or from a
+/// tunnel) at the time of the last one; those that came first first.
+fn feed(
+    watch: &mut DhcpWatch,
+    counted: &mut Counted,
+    places: &Places,
+    now: Instant,
+    seen: &[DhcpSeen],
+) -> Vec<([u8; 6], DhcpEvent)> {
+    /// What is new of one client.
+    #[derive(Default)]
+    struct New {
+        requests: u64,
+        last_request: Option<Instant>,
+        replies: u64,
+        last_reply: Option<Instant>,
+    }
+    // Fewer than before: the entry was made anew (the map drops the oldest
+    // when it is full).
+    let more = |count: u64, before: u64| count.checked_sub(before).unwrap_or(count);
+    let at = |age: Option<Duration>| age.map(|a| now.checked_sub(a).unwrap_or(now));
+    let mut new: BTreeMap<[u8; 6], New> = BTreeMap::new();
+    let mut there = HashSet::new();
+    for s in seen {
+        let Some(from_trunk) = places.side(s) else {
+            continue;
+        };
+        let key = (s.index, s.vlan, s.client);
+        there.insert(key);
+        let (requests, replies) = counted
+            .insert(key, (s.requests, s.replies))
+            .unwrap_or_default();
+        let n = new.entry(s.client).or_default();
+        let requests = if from_trunk {
+            more(s.requests, requests)
+        } else {
+            0
+        };
+        if requests > 0 {
+            n.requests += requests;
+            n.last_request = n.last_request.max(at(s.last_request));
+        }
+        let replies = more(s.replies, replies);
+        if replies > 0 {
+            n.replies += replies;
+            n.last_reply = n.last_reply.max(at(s.last_reply));
+        }
+    }
+    counted.retain(|key, _| there.contains(key));
+    let mut events = Vec::new();
+    for (client, n) in new {
+        let request_at = n.last_request.unwrap_or(now);
+        let reply_at = n.last_reply.unwrap_or(now);
+        let reply_first = n.replies > 0 && n.requests > 0 && reply_at < request_at;
+        if reply_first {
+            events.extend(watch.bootp(reply_at, false, false, client));
+        }
+        // After a reply (the last request came later): only that one waits,
+        // those before it were answered.
+        let requests = if reply_first { 1 } else { n.requests };
+        for _ in 0..requests.min(MAX_REQUESTS) {
+            events.extend(watch.bootp(request_at, true, true, client));
+        }
+        if n.replies > 0 && !reply_first {
+            events.extend(watch.bootp(reply_at, false, false, client));
+        }
+    }
+    events
+}
+
+/// The DHCP watch of one shared target in BPF: what its clients did, what
+/// the map had the last time.
+#[derive(Debug)]
+struct BpfWatch {
+    target: Target,
+    watch: DhcpWatch,
+    /// `None` before the first read (what the map had then came before).
+    counted: Option<Counted>,
+    /// The indexes of its interfaces as they were: one made anew starts
+    /// the watch anew (as the taps were opened anew).
+    indexes: BTreeMap<String, u32>,
+}
+
+impl BpfWatch {
+    fn new(target: &Target) -> Self {
+        let mut watch = DhcpWatch::default();
+        watch.set_broadcast(target.broadcast);
+        Self {
+            target: target.clone(),
+            watch,
+            counted: None,
+            indexes: BTreeMap::new(),
+        }
+    }
+
+    /// The filters it needs: requests and replies at the trunk in its VLAN,
+    /// replies from the tunnels in the source VLAN.
+    fn wants(&self, out: &mut BTreeMap<String, WatchSpec>) {
+        let trunk = out.entry(self.target.trunk.clone()).or_default();
+        trunk.vlans.insert(self.target.local);
+        trunk.requests = true;
+        for tunnel in &self.target.tunnels {
+            out.entry(tunnel.clone())
+                .or_default()
+                .vlans
+                .insert(Some(self.target.vid));
+        }
+    }
+
+    /// One read of the map (`seen`; `indexes`: the interfaces with a
+    /// filter) at `now`: what the watch reports.
+    fn read(
+        &mut self,
+        now: Instant,
+        seen: &[DhcpSeen],
+        indexes: &BTreeMap<String, u32>,
+    ) -> Vec<([u8; 6], DhcpEvent)> {
+        let index = |name: &String| indexes.get(name).copied();
+        let places = Places {
+            trunk: index(&self.target.trunk).map(|i| (i, self.target.local)),
+            tunnels: self
+                .target
+                .tunnels
+                .iter()
+                .filter_map(index)
+                .map(|i| (i, self.target.vid))
+                .collect(),
+        };
+        let mut anew = false;
+        for name in std::iter::once(&self.target.trunk).chain(&self.target.tunnels) {
+            if let Some(i) = index(name) {
+                anew |= self
+                    .indexes
+                    .insert(name.clone(), i)
+                    .is_some_and(|was| was != i);
+            }
+        }
+        match &mut self.counted {
+            Some(counted) if !anew => {
+                let mut events = feed(&mut self.watch, counted, &places, now, seen);
+                events.extend(self.watch.tick(now));
+                events
+            }
+            _ => {
+                if anew {
+                    debug!(
+                        "An interface of the DHCP watch at {} is new: watching anew",
+                        self.target.trunk
+                    );
+                }
+                let broadcast = self.watch.broadcast;
+                self.watch = DhcpWatch::default();
+                self.watch.set_broadcast(broadcast);
+                self.counted = Some(counted(&places, seen));
+                // What was reported before (by an earlier watch) no longer
+                // holds.
+                vec![([0; 6], DhcpEvent::Restarted)]
+            }
+        }
+    }
+}
+
+/// The DHCP watch of one shared target.
+enum Watched {
+    /// In BPF.
+    Bpf(BpfWatch),
+    /// With taps, where it cannot be in BPF.
+    Tap(Observer),
+}
+
+impl Watched {
+    fn target(&self) -> &Target {
+        match self {
+            Self::Bpf(w) => &w.target,
+            Self::Tap(o) => &o.target,
+        }
+    }
+
+    /// The same target watched with taps from now on (`why` not in BPF).
+    fn watch_with_taps(&mut self, why: &str, inputs: &mpsc::Sender<Input>) {
+        if let Self::Bpf(w) = self {
+            debug!("The DHCP at {} is watched with taps: {why}", w.target.trunk);
+            let mut target = w.target.clone();
+            target.broadcast = w.watch.broadcast;
+            *self = Self::Tap(Observer::start(&target, inputs.clone()));
+        }
+    }
+}
+
+/// The DHCP watch of the shared targets in `shared` (each with a tunnel),
+/// until it closes: in BPF ([`switch_check::Watch`], read every [`POLL`]),
+/// else with taps ([`Observer`]). Its filters go when it ends.
+async fn watch_dhcp(mut shared: watch::Receiver<Vec<Target>>, inputs: mpsc::Sender<Input>) {
+    let mut bpf: Option<switch_check::Watch> = None;
+    // Why the DHCP cannot be watched in BPF here, once that turned out.
+    let mut no_bpf: Option<String> = None;
+    let mut watched: BTreeMap<(String, u16), Watched> = BTreeMap::new();
+    // The last error reading the map, logged when it changes.
+    let mut failed: Option<String> = None;
+    let mut verified = Instant::now();
+    'watch: loop {
+        let list = shared.borrow_and_update().clone();
+        // Started anew when its tunnels or its VLAN of the mapping change.
+        watched.retain(|(trunk, vid), w| {
+            list.iter().any(|t| {
+                t.trunk == *trunk
+                    && t.vid == *vid
+                    && t.tunnels == w.target().tunnels
+                    && t.local == w.target().local
+            })
+        });
+        for target in &list {
+            let key = (target.trunk.clone(), target.vid);
+            let w = watched.entry(key).or_insert_with(|| match no_bpf {
+                None => Watched::Bpf(BpfWatch::new(target)),
+                Some(_) => Watched::Tap(Observer::start(target, inputs.clone())),
+            });
+            match w {
+                Watched::Bpf(w) => w.watch.set_broadcast(target.broadcast),
+                Watched::Tap(o) => o.broadcast.store(target.broadcast, Ordering::Relaxed),
+            }
+        }
+        let in_bpf =
+            |watched: &BTreeMap<_, Watched>| watched.values().any(|w| matches!(w, Watched::Bpf(_)));
+        if in_bpf(&watched) && bpf.is_none() && no_bpf.is_none() {
+            match switch_check::Watch::new() {
+                Ok(w) => bpf = Some(w),
+                Err(why) => no_bpf = Some(why),
+            }
+        }
+        if let Some(why) = &no_bpf {
+            for w in watched.values_mut() {
+                w.watch_with_taps(why, &inputs);
+            }
+        }
+        let mut events = Vec::new();
+        if let Some(w) = bpf.as_mut().filter(|_| in_bpf(&watched)) {
+            let mut wanted = BTreeMap::new();
+            for t in watched.values() {
+                if let Watched::Bpf(t) = t {
+                    t.wants(&mut wanted);
+                }
+            }
+            if verified.elapsed() >= INTERVAL {
+                verified = Instant::now();
+                w.verify().await;
+            }
+            let errors = w.set(&wanted).await;
+            for t in watched.values_mut() {
+                let target = t.target();
+                let why = std::iter::once(&target.trunk)
+                    .chain(&target.tunnels)
+                    .find_map(|name| errors.get(name))
+                    .cloned();
+                if let Some(why) = why {
+                    t.watch_with_taps(&why, &inputs);
+                }
+            }
+            match w.seen(FORGET) {
+                Ok(seen) => {
+                    failed = None;
+                    let (now, indexes) = (Instant::now(), w.indexes());
+                    for t in watched.values_mut() {
+                        if let Watched::Bpf(t) = t {
+                            let target = &t.target;
+                            let key = (target.trunk.clone(), target.vid, target.local);
+                            let read = t.read(now, &seen, &indexes);
+                            events.extend(read.into_iter().map(|e| (key.clone(), e)));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if failed.as_ref() != Some(&e) {
+                        warn!("The DHCP watch: {e}");
+                        failed = Some(e);
+                    }
+                }
+            }
+        }
+        // The last one in BPF went: its filters and map too.
+        if !in_bpf(&watched)
+            && let Some(w) = bpf.take()
+        {
+            w.stop().await;
+        }
+        for ((trunk, vid, local), (client, event)) in events {
+            let input = Input::Dhcp {
+                trunk,
+                vid,
+                local,
+                client: format_mac(&client),
+                event,
+            };
+            if inputs.send(input).await.is_err() {
+                break 'watch;
+            }
+        }
+        tokio::select! {
+            r = shared.changed() => if r.is_err() { break },
+            () = tokio::time::sleep(POLL) => {}
+        }
+    }
+    if let Some(w) = bpf.take() {
+        w.stop().await;
+    }
+}
+
+/// The DHCP watch of one shared target with taps (a thread), where it
+/// cannot be in BPF; stops when dropped.
 struct Observer {
     target: Target,
     stop: Arc<AtomicBool>,
@@ -304,7 +687,7 @@ impl Drop for Observer {
     }
 }
 
-/// The DHCP watch of `target` until `stop`.
+/// The DHCP watch of `target` with taps until `stop`.
 fn observe(
     target: &Target,
     stop: &AtomicBool,
@@ -334,15 +717,16 @@ fn observe(
             }
         };
         // Back here when an interface was made anew: open the taps again.
-        if !watch_dhcp(target, &trunk, &tunnels, stop, broadcast, inputs) {
+        if !watch_taps(target, &trunk, &tunnels, stop, broadcast, inputs) {
             return;
         }
         failed = None;
     }
 }
 
-/// Watches until `stop` (false) or until an interface is made anew (true).
-fn watch_dhcp(
+/// Watches with taps until `stop` (false) or until an interface is made
+/// anew (true).
+fn watch_taps(
     target: &Target,
     trunk: &Tap,
     tunnels: &[Tap],
@@ -382,7 +766,7 @@ fn watch_dhcp(
         }
         watch.set_broadcast(broadcast.load(Ordering::Relaxed));
         let mut events = Vec::new();
-        if Tap::poll(&all, Duration::from_secs(1)) {
+        if Tap::poll(&all, POLL) {
             while let Some(n) = trunk.try_recv(&mut buf) {
                 events.extend(watch.frame(Instant::now(), true, buf.get(..n).unwrap_or_default()));
             }
@@ -406,12 +790,23 @@ fn watch_dhcp(
     false
 }
 
+/// Until the sender of `rx` is gone.
+async fn closed<T>(rx: &watch::Receiver<T>) {
+    let mut rx = rx.clone();
+    while rx.changed().await.is_ok() {}
+}
+
 async fn run(mut targets: watch::Receiver<Targets>, inputs: mpsc::Sender<Input>) {
     let mut seen: BTreeMap<(String, u16), Seen> = BTreeMap::new();
-    let mut observers: BTreeMap<(String, u16), Observer> = BTreeMap::new();
     // The last error per target, logged when it changes.
     let mut failing: BTreeMap<(String, u16), String> = BTreeMap::new();
-    loop {
+    // Why the marker is looked for with a tap, logged when it changes.
+    let mut tap: Option<String> = None;
+    // The DHCP watch of the shared targets: a task of its own (it reads
+    // every second), until they close.
+    let (watching, shared_targets) = watch::channel(Vec::new());
+    let dhcp = tokio::spawn(watch_dhcp(shared_targets, inputs.clone()));
+    'run: loop {
         let current = targets.borrow_and_update().clone();
         seen.retain(|(trunk, vid), _| {
             current
@@ -425,10 +820,15 @@ async fn run(mut targets: watch::Receiver<Targets>, inputs: mpsc::Sender<Input>)
                 .iter()
                 .any(|t| t.trunk == *trunk && t.vid == *vid)
         });
-        follow(&current, &seen, &mut observers, &inputs);
+        follow(&current, &seen, &watching);
         for target in current.list.iter().filter(|t| !t.tunnels.is_empty()) {
             let key = (target.trunk.clone(), target.vid);
-            let result = check(target.clone(), current.source).await;
+            // The network goes: no check after that (one under way is
+            // called off, its marker removed).
+            let result = tokio::select! {
+                r = check(target, current.source, &mut tap) => r,
+                () = closed(&targets) => break 'run,
+            };
             // Nothing went out (the tunnels are down) or the check failed:
             // not seen, so a trunk that was shared counts as alone after a
             // while (and its DHCP is no longer watched).
@@ -473,76 +873,166 @@ async fn run(mut targets: watch::Receiver<Targets>, inputs: mpsc::Sender<Input>)
                     shared,
                 };
                 if inputs.send(input).await.is_err() {
-                    return;
+                    break 'run;
                 }
                 // The DHCP watch at once, not after the other checks.
-                follow(&current, &seen, &mut observers, &inputs);
+                follow(&current, &seen, &watching);
             }
         }
-        follow(&current, &seen, &mut observers, &inputs);
+        follow(&current, &seen, &watching);
         tokio::select! {
-            r = targets.changed() => if r.is_err() { return },
+            r = targets.changed() => if r.is_err() { break },
             () = tokio::time::sleep(INTERVAL) => {}
         }
     }
+    // The DHCP watch ends with its targets (its filters go).
+    drop(watching);
+    let _ = dhcp.await;
 }
 
-/// A DHCP watch for every shared target with tunnels (started anew when
-/// its tunnels change), none for the others; tells them whether the
-/// broadcast rule is in place.
+/// Tells the DHCP watch the shared targets with tunnels (it starts a watch
+/// anew when its tunnels change) and whether the broadcast rule is in
+/// place.
 fn follow(
     current: &Targets,
     seen: &BTreeMap<(String, u16), Seen>,
-    observers: &mut BTreeMap<(String, u16), Observer>,
-    inputs: &mpsc::Sender<Input>,
+    watching: &watch::Sender<Vec<Target>>,
 ) {
     // Without a tunnel that is up no reply can come from a peer: nothing
     // to watch.
-    let shared: BTreeMap<(String, u16), &Target> = current
+    let shared: Vec<Target> = current
         .list
         .iter()
         .filter(|t| !t.tunnels.is_empty())
-        .map(|t| ((t.trunk.clone(), t.vid), t))
-        .filter(|(key, _)| seen.get(key).is_some_and(|s| s.shared))
+        .filter(|t| {
+            seen.get(&(t.trunk.clone(), t.vid))
+                .is_some_and(|s| s.shared)
+        })
+        .cloned()
         .collect();
-    observers.retain(|key, o| {
-        shared
-            .get(key)
-            .is_some_and(|t| t.tunnels == o.target.tunnels && t.local == o.target.local)
+    watching.send_if_modified(|list| {
+        let changed = *list != shared;
+        *list = shared;
+        changed
     });
-    for (key, target) in shared {
-        let observer = observers
-            .entry(key)
-            .or_insert_with(|| Observer::start(target, inputs.clone()));
-        observer
-            .broadcast
-            .store(target.broadcast, Ordering::Relaxed);
+}
+
+/// Where a check looks for its marker.
+enum Look {
+    /// The program on the trunk.
+    Bpf(switch_check::Marker),
+    /// A tap, where no program can be put in place.
+    Tap(Tap),
+}
+
+impl Look {
+    /// Starts looking for `frame` at the trunk of `target`: in BPF, else
+    /// with a tap (`tap`: why, logged when it changes).
+    async fn start(
+        target: &Target,
+        frame: &[u8; MARKER_LEN],
+        tap: &mut Option<String>,
+    ) -> io::Result<Self> {
+        match switch_check::Marker::start(&target.trunk, target.vid, &marker_head(frame)).await {
+            Ok(marker) => {
+                if tap.take().is_some() {
+                    debug!("The switch check looks for its marker in BPF again");
+                }
+                Ok(Self::Bpf(marker))
+            }
+            Err(why) => {
+                if tap.as_ref() != Some(&why) {
+                    debug!("The switch check looks for its marker with a tap: {why}");
+                    *tap = Some(why);
+                }
+                let (trunk, vid) = (target.trunk.clone(), target.vid);
+                let opened = tokio::task::spawn_blocking(move || {
+                    Tap::open(&trunk, KEEPALIVE_ETHERTYPE, *MAGIC, Some(vid))
+                })
+                .await
+                .map_err(io::Error::other)??;
+                Ok(Self::Tap(opened))
+            }
+        }
+    }
+
+    /// Waits up to [`WAIT`] for the marker with `nonce`: whether it came.
+    /// The program goes.
+    async fn wait(self, nonce: [u8; NONCE_LEN]) -> io::Result<bool> {
+        match self {
+            Self::Bpf(marker) => {
+                let deadline = tokio::time::Instant::now() + WAIT;
+                loop {
+                    match marker.seen() {
+                        Ok(false) if tokio::time::Instant::now() < deadline => {
+                            tokio::time::sleep(LOOK).await;
+                        }
+                        Ok(_) => break,
+                        Err(e) => {
+                            let _ = marker.stop().await;
+                            return Err(io::Error::other(e));
+                        }
+                    }
+                }
+                marker.stop().await.map_err(io::Error::other)
+            }
+            Self::Tap(tap) => {
+                tokio::task::spawn_blocking(move || tap.wait(WAIT, |f| is_marker(f, &nonce)))
+                    .await
+                    .map_err(io::Error::other)
+            }
+        }
+    }
+
+    /// Stops looking.
+    async fn stop(self) {
+        if let Self::Bpf(marker) = self {
+            let _ = marker.stop().await;
+        }
     }
 }
 
-/// One check of `target`: `None` if no marker went out.
-async fn check(target: Target, source: [u8; 6]) -> io::Result<Option<bool>> {
-    tokio::task::spawn_blocking(move || {
-        let nonce = crate::random::bytes::<NONCE_LEN>().map_err(io::Error::other)?;
-        // Open before sending: the marker may be back in microseconds.
-        let tap = Tap::open(&target.trunk, KEEPALIVE_ETHERTYPE, *MAGIC, Some(target.vid))?;
-        let frame = marker_frame(target.vid, source, &nonce);
-        let mut sent = false;
-        for tunnel in &target.tunnels {
-            match rawframe::send(tunnel, &frame) {
-                Ok(()) => sent = true,
-                // Down or not there (yet): nothing to check through it.
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENETDOWN | libc::ENODEV)) => {}
-                Err(e) => return Err(io::Error::new(e.kind(), format!("{tunnel}: {e}"))),
-            }
+/// Sends `frame` into each of `tunnels`: whether it went into one.
+fn send_marker(tunnels: &[String], frame: &[u8]) -> io::Result<bool> {
+    let mut sent = false;
+    for tunnel in tunnels {
+        match rawframe::send(tunnel, frame) {
+            Ok(()) => sent = true,
+            // Down or not there (yet): nothing to check through it.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENETDOWN | libc::ENODEV)) => {}
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{tunnel}: {e}"))),
         }
-        if !sent {
-            return Ok(None);
+    }
+    Ok(sent)
+}
+
+/// One check of `target`: `None` if no marker went out. `tap`: why the
+/// marker is looked for with a tap (see [`Look::start`]).
+async fn check(
+    target: &Target,
+    source: [u8; 6],
+    tap: &mut Option<String>,
+) -> io::Result<Option<bool>> {
+    let nonce = crate::random::bytes::<NONCE_LEN>().map_err(io::Error::other)?;
+    let frame = marker_frame(target.vid, source, &nonce);
+    // Look before sending: the marker may be back in microseconds.
+    let look = Look::start(target, &frame, tap).await?;
+    let tunnels = target.tunnels.clone();
+    let sent = tokio::task::spawn_blocking(move || send_marker(&tunnels, &frame))
+        .await
+        .map_err(io::Error::other)
+        .and_then(|sent| sent);
+    match sent {
+        Ok(true) => look.wait(nonce).await.map(Some),
+        Ok(false) => {
+            look.stop().await;
+            Ok(None)
         }
-        Ok(Some(tap.wait(WAIT, |f| is_marker(f, &nonce))))
-    })
-    .await
-    .map_err(io::Error::other)?
+        Err(e) => {
+            look.stop().await;
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -563,6 +1053,160 @@ mod tests {
         assert!(is_marker(&untagged, &nonce));
         assert!(!is_marker(&untagged, &[8u8; NONCE_LEN]));
         assert!(!is_marker(&frame, &nonce));
+        // The program compares what the tap compared.
+        let head = marker_head(&frame);
+        assert_eq!(head, untagged[..12 + 7 + NONCE_LEN]);
+        assert!(is_marker(&head, &nonce));
+        assert!(!is_marker(&head[..head.len() - 1], &nonce));
+    }
+
+    const TRUNK: u32 = 3;
+    const TUNNEL: u32 = 7;
+
+    /// An entry of the map of the BPF watch: the last request and reply
+    /// that many seconds before it is read.
+    fn seen(
+        (index, vlan): (u32, Option<u16>),
+        client: [u8; 6],
+        (requests, replies): (u64, u64),
+        (request, reply): (Option<u64>, Option<u64>),
+    ) -> DhcpSeen {
+        DhcpSeen {
+            index,
+            vlan,
+            client,
+            requests,
+            replies,
+            last_request: request.map(Duration::from_secs),
+            last_reply: reply.map(Duration::from_secs),
+        }
+    }
+
+    /// What the map counted reaches the watch as the frames a tap saw:
+    /// requests at the trunk, replies there and from the tunnels, in the
+    /// order they came; what it had before, other VLANs and interfaces and
+    /// requests from a tunnel do not count.
+    #[test]
+    fn what_the_map_counted_reaches_the_watch_as_frames() {
+        let (a, b, c) = (
+            [2, 0, 0, 0, 0, 0xa],
+            [2, 0, 0, 0, 0, 0xb],
+            [2, 0, 0, 0, 0, 0xc],
+        );
+        let places = Places {
+            trunk: Some((TRUNK, Some(130))),
+            tunnels: [(TUNNEL, 30)].into(),
+        };
+        let trunk = (TRUNK, Some(130));
+        let tunnel = (TUNNEL, Some(30));
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut w = DhcpWatch::default();
+        // Before the watch: a asked 5 times.
+        let mut counted = counted(&places, &[seen(trunk, a, (5, 0), (Some(9), None))]);
+        let unanswered = DhcpEvent::Unanswered { broadcast: false };
+        let read = [
+            seen(trunk, a, (8, 0), (Some(0), None)),
+            seen(trunk, b, (3, 0), (Some(1), None)),
+            seen(tunnel, b, (0, 1), (None, Some(0))),
+            seen((TRUNK, Some(30)), c, (3, 0), (Some(0), None)),
+            seen((TRUNK, None), c, (3, 0), (Some(0), None)),
+            seen(tunnel, c, (3, 0), (Some(0), None)),
+            seen((9, Some(130)), c, (3, 0), (Some(0), None)),
+        ];
+        assert_eq!(feed(&mut w, &mut counted, &places, at(1), &read), []);
+        // (Remembered: the entries at its places.)
+        assert_eq!(counted.len(), 4, "{counted:?}");
+        assert_eq!(w.tick(at(10)), []);
+        // a asked 3 times (not 8), b got its reply, c is not known.
+        assert_eq!(w.tick(at(11)), [(a, unanswered)]);
+        // A reply for a at the trunk.
+        let read = [seen(trunk, a, (8, 1), (Some(5), Some(0)))];
+        assert_eq!(
+            feed(&mut w, &mut counted, &places, at(12), &read),
+            [(a, DhcpEvent::Recovered)]
+        );
+        // Requests and an older reply in one read: only the last request
+        // waits (those before the reply were answered); the next ones count
+        // one by one.
+        let read = [
+            seen(trunk, a, (11, 1), (Some(0), None)),
+            seen(tunnel, a, (0, 1), (None, Some(1))),
+        ];
+        assert_eq!(feed(&mut w, &mut counted, &places, at(20), &read), []);
+        assert_eq!(w.tick(at(30)), []);
+        for (requests, now) in [(12, 21), (13, 22)] {
+            let read = [
+                seen(trunk, a, (requests, 1), (Some(0), None)),
+                seen(tunnel, a, (0, 1), (None, Some(now - 19))),
+            ];
+            assert_eq!(feed(&mut w, &mut counted, &places, at(now), &read), []);
+        }
+        assert_eq!(w.tick(at(32)), [(a, unanswered)]);
+        // The entry at the trunk made anew (fewer than before): its own
+        // count; one that is gone is forgotten.
+        let read = [seen(trunk, a, (1, 0), (Some(0), None))];
+        assert_eq!(feed(&mut w, &mut counted, &places, at(33), &read), []);
+        assert_eq!(counted.len(), 1);
+        let read = [
+            seen(trunk, a, (1, 0), (Some(0), None)),
+            seen(tunnel, a, (0, 1), (None, Some(0))),
+        ];
+        assert_eq!(
+            feed(&mut w, &mut counted, &places, at(34), &read),
+            [(a, DhcpEvent::Recovered)]
+        );
+    }
+
+    /// A watch in BPF starts with what the map has (nothing of it is new),
+    /// and anew when an interface is made anew; it asks for a filter on
+    /// the trunk and on each tunnel.
+    #[test]
+    fn a_watch_in_bpf_starts_anew_with_its_interfaces() {
+        let a = [2, 0, 0, 0, 0, 0xa];
+        let target = Target {
+            trunk: "ens19".into(),
+            vid: 30,
+            local: Some(130),
+            tunnels: vec!["vx-a".into(), "vx-b".into()],
+            broadcast: true,
+        };
+        let mut w = BpfWatch::new(&target);
+        let mut wanted = BTreeMap::new();
+        w.wants(&mut wanted);
+        let spec = |vlan, requests| WatchSpec {
+            vlans: [vlan].into(),
+            requests,
+        };
+        assert_eq!(
+            wanted,
+            [
+                ("ens19".to_string(), spec(Some(130), true)),
+                ("vx-a".to_string(), spec(Some(30), false)),
+                ("vx-b".to_string(), spec(Some(30), false)),
+            ]
+            .into()
+        );
+        // vx-b is not there (yet).
+        let indexes: BTreeMap<String, u32> =
+            [("ens19".into(), TRUNK), ("vx-a".into(), TUNNEL)].into();
+        let trunk = (TRUNK, Some(130));
+        let restarted = [([0; 6], DhcpEvent::Restarted)];
+        let start = Instant::now();
+        let before = [seen(trunk, a, (5, 0), (Some(0), None))];
+        assert_eq!(w.read(start, &before, &indexes), restarted);
+        let now = start + Duration::from_secs(1);
+        let read = [seen(trunk, a, (8, 0), (Some(0), None))];
+        assert_eq!(w.read(now, &read, &indexes), []);
+        let unanswered = DhcpEvent::Unanswered { broadcast: true };
+        assert_eq!(w.read(now + REPLY_WAIT, &read, &indexes), [(a, unanswered)]);
+        // vx-b comes: nothing new; vx-a made anew: watched anew.
+        let mut more = indexes.clone();
+        more.insert("vx-b".into(), 8);
+        assert_eq!(w.read(now + REPLY_WAIT, &read, &more), []);
+        more.insert("vx-a".into(), 9);
+        assert_eq!(w.read(now + REPLY_WAIT, &read, &more), restarted);
+        assert!(w.watch.broadcast, "it keeps the broadcast rule");
     }
 
     /// A DHCP frame as a tap gets it: `op` 1 (request) or 2 (reply).

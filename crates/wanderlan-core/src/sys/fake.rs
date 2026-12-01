@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use super::hook::{Count, HookSpec, parse_name};
 use super::nft::{DhcpRule, MssRule, NftOps, NftState, SplitRule, VlanRule};
 use super::observe::{FdbEntry, FdbEvent, ObserveOps, VlanCounters};
-use super::tc::{Direction, HookState, IfTc, TcAction, TcOps, TcRule};
+use super::tc::{Direction, HookState, IfTc, SwitchFilter, TcAction, TcOps, TcRule};
 use super::{
     BridgeOptions, LinkKind, LinkState, LinkUpdate, NetOps, PortVlans, SysError, SysResult,
     VlanFlags, VxlanParams,
@@ -374,6 +374,19 @@ impl FakeNet {
     /// The counter of a speed test a stopped daemon left.
     pub fn add_old_speed(&self, name: &str) {
         self.with_tc(name, |t| t.old_speed = true);
+    }
+
+    /// A filter of the switch check: held by this daemon (a filter of
+    /// someone else for the reconcile), or left by a daemon before.
+    pub fn add_switch(&self, name: &str, filter: SwitchFilter, held: bool) {
+        self.with_tc(name, |t| {
+            if held {
+                t.foreign += 1;
+                t.held_switch.insert(filter);
+            } else {
+                t.old_switch.insert(filter);
+            }
+        });
     }
 
     /// The program on `name` counts `n` more of `what` (as the kernel would:
@@ -963,6 +976,18 @@ impl TcOps for FakeNet {
         s.calls.push(format!("del_old_speed #{index}"));
         if let Some(entry) = s.tc.get_mut(&index) {
             entry.old_speed = false;
+        }
+        Ok(())
+    }
+
+    async fn del_switch(&self, index: u32, filter: SwitchFilter) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("del_switch #{index} {filter:?}"));
+        if let Some(entry) = s.tc.get_mut(&index) {
+            entry.old_switch.remove(&filter);
+            if entry.held_switch.remove(&filter) {
+                entry.foreign -= 1;
+            }
         }
         Ok(())
     }

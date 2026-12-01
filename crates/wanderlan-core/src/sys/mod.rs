@@ -26,6 +26,7 @@ pub mod nft_ip;
 pub mod observe;
 pub mod speed;
 pub mod split;
+pub mod switch_check;
 pub mod tc;
 pub mod vlan;
 
@@ -46,6 +47,15 @@ pub struct SysError {
 }
 
 impl SysError {
+    /// True if the kernel refused to create something because it is there
+    /// already (`EEXIST`).
+    pub fn already_there(&self) -> bool {
+        matches!(
+            self.source.downcast_ref::<rtnetlink::Error>(),
+            Some(rtnetlink::Error::NetlinkError(msg)) if msg.code.map(|c| -c.get()) == Some(17)
+        )
+    }
+
     /// Wraps an error with a description of the operation.
     pub fn new(
         op: impl Into<String>,

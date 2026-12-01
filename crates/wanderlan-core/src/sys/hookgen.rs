@@ -635,10 +635,14 @@ mod tests {
         out
     }
 
-    /// Every program of [`specs`] with its name, and the counter of a speed
-    /// test ([`crate::sys::speed`]; a magic above 2^31 too): the rules of
-    /// the module doc hold for all of them.
+    /// Every program of [`specs`] with its name, the counter of a speed
+    /// test ([`crate::sys::speed`]; a magic above 2^31 too), and the marker
+    /// and the DHCP watch of the switch check
+    /// ([`crate::sys::switch_check`]; bytes above 2^31, all VLANs one way
+    /// or another, requests or not): the rules of the module doc hold for
+    /// all of them.
     fn programs() -> Vec<(String, Vec<Insn>)> {
+        use crate::sys::switch_check::{WatchSpec, marker_program, watch_program};
         let mut out: Vec<(String, Vec<Insn>)> = specs()
             .into_iter()
             .map(|spec| (spec.name(), program(&spec)))
@@ -648,6 +652,28 @@ mod tests {
                 format!("speed {magic:02x?}"),
                 crate::sys::speed::program(magic),
             ));
+        }
+        let mut head: Vec<u8> = (0xe0..0xe0 + 27).collect();
+        head[12..14].copy_from_slice(&[0x88, 0xb5]);
+        for (vid, len) in [(30, 27), (4094, 32), (1, 14), (2, 15)] {
+            let mut head = head.clone();
+            head.resize(len, 0xff);
+            out.push((format!("marker {vid} {len}"), marker_program(vid, &head)));
+        }
+        let vlans = [
+            vec![Some(130)],
+            vec![None],
+            vec![None, Some(30)],
+            vec![Some(1), Some(30), Some(4094)],
+        ];
+        for vlans in vlans {
+            for requests in [false, true] {
+                let spec = WatchSpec {
+                    vlans: vlans.iter().copied().collect(),
+                    requests,
+                };
+                out.push((format!("watch {spec:?}"), watch_program(&spec)));
+            }
         }
         out
     }
@@ -1293,15 +1319,16 @@ mod tests {
                         Some(Reg::Const(n)) => n,
                         _ => 0,
                     };
-                    let key = match st.regs[1] {
-                        Some(Reg::Map(MAP_LEARN)) => 12,
-                        Some(Reg::Map(MAP_COUNT)) => 4,
-                        _ => 8,
+                    let (key, value) = match st.regs[1] {
+                        Some(Reg::Map(MAP_LEARN)) => (12, 8),
+                        Some(Reg::Map(MAP_COUNT | MAP_SEEN)) => (4, 8),
+                        Some(Reg::Map(MAP_DHCP)) => (12, 32),
+                        _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
                         SKB_STORE_BYTES | CSUM_DIFF => vec![(3, len(4))],
                         MAP_LOOKUP_ELEM => vec![(2, key)],
-                        MAP_UPDATE_ELEM => vec![(2, key), (3, 8)],
+                        MAP_UPDATE_ELEM => vec![(2, key), (3, value)],
                         _ => Vec::new(),
                     };
                     for (r, n) in reads {

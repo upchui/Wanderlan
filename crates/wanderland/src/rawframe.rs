@@ -1,13 +1,16 @@
 //! Ethernet frames through an interface (AF_PACKET): sending the keepalives
 //! of the client tunnels and the marker of the switch check, receiving the
-//! test frame of the server, the marker and DHCP (while a trunk is in one
-//! switch network with a peer); the frames of a speed test (sent, and
-//! counted where no BPF program can count them).
+//! test frame of the server; the frames of a speed test (sent, and counted
+//! where no BPF program can count them); the marker and the DHCP of the
+//! switch check where no BPF program can look for them
+//! (`wanderlan_core::sys::switch_check`: a kernel without BPF), the DHCP
+//! while a trunk is in one switch network with a peer.
 //!
 //! The sending socket has protocol 0: the kernel never copies a received
 //! frame to it. The receiving one ([`Tap`]) is open only for a test (a few
-//! seconds), with a filter in the kernel and none of the sent frames. Both
-//! need `CAP_NET_RAW`.
+//! seconds) or, without BPF, while the DHCP of a shared trunk is watched,
+//! with a filter in the kernel and none of the sent frames. Both need
+//! `CAP_NET_RAW`.
 
 use std::ffi::CString;
 use std::io;
@@ -208,8 +211,9 @@ fn vlan_check(vid: Option<u16>) -> Vec<libc::sock_filter> {
     }
 }
 
-/// DHCP (IPv4, UDP to port 67 or 68, no fragment) in VLAN `vid` (`None`:
-/// untagged), the first 350 bytes.
+/// DHCP (IPv4, UDP to port 67 or 68, no later fragment) in VLAN `vid`
+/// (`None`: untagged), the first 350 bytes (enough for the part of the
+/// message the watch reads; where no BPF program can watch).
 fn dhcp_program(vid: Option<u16>) -> Vec<libc::sock_filter> {
     let mut program = vlan_check(vid);
     program.extend([
@@ -283,10 +287,11 @@ pub struct Tap {
 
 impl Tap {
     /// Opens the tap on `ifname` for frames of `ethertype` that start with
-    /// `magic` after it and, with `vid`, arrive tagged with that VLAN. The
-    /// filter runs in the kernel before the socket sees anything; frames sent
-    /// by this box are not copied. The tap sees the frames before tc and the
-    /// bridge: also those a tc rule drops.
+    /// `magic` after it and, with `vid`, arrive tagged with that VLAN (the
+    /// marker of the switch check, where its program cannot look for it).
+    /// The filter runs in the kernel before the socket sees anything;
+    /// frames sent by this box are not copied. The tap sees the frames
+    /// before tc and the bridge: also those a tc rule drops.
     pub fn open(
         ifname: &str,
         ethertype: u16,
@@ -304,7 +309,8 @@ impl Tap {
     }
 
     /// Opens the tap on `ifname` for the DHCP frames (IPv4) that arrive in
-    /// VLAN `vid` (`None`: untagged).
+    /// VLAN `vid` (`None`: untagged), where the programs of the switch
+    /// check cannot watch them.
     pub fn open_dhcp(ifname: &str, vid: Option<u16>) -> io::Result<Self> {
         Self::open_with(ifname, dhcp_program(vid))
     }

@@ -18,7 +18,7 @@ use crate::sys::breakout::{BreakoutSpec, BreakoutState};
 use crate::sys::hook::{BreakoutHook, HookName, HookSpec};
 use crate::sys::nft::NftState;
 use crate::sys::nft_ip::{LearnState, LearnTable};
-use crate::sys::tc::{Direction, IfTc, TcRule};
+use crate::sys::tc::{Direction, IfTc, SwitchFilter, TcRule};
 use crate::sys::{
     BridgeOptions, LinkKind, LinkState, LinkUpdate, PortVlans, SysError, System, VlanFlags,
     VxlanParams,
@@ -260,6 +260,9 @@ pub enum Change {
     DelOldFrag { dev: String },
     /// Remove the counter of a speed test a stopped daemon left.
     DelOldSpeed { dev: String },
+    /// Remove a filter of the switch check: one a daemon before left (or,
+    /// in the teardown, one of this daemon).
+    DelSwitch { dev: String, filter: SwitchFilter },
     /// Delete the nftables table `bridge wanderlan` of older versions.
     DeleteNftTable,
 }
@@ -396,6 +399,7 @@ impl fmt::Display for Change {
                 f,
                 "On {dev}: no longer the counter of a speed test (left by a daemon stopped during the test)"
             ),
+            Self::DelSwitch { dev, filter } => write!(f, "On {dev}: no longer {filter}"),
             Self::DeleteNftTable => write!(f, "Deleting nftables table bridge wanderlan"),
             Self::SetLearn { table } => {
                 let ports: Vec<String> = table.notrack.iter().map(u16::to_string).collect();
@@ -1105,7 +1109,7 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
             continue;
         };
         // An owned link goes with all its filters.
-        if state.nothing_ours() || is_owned(link) {
+        if (state.nothing_ours() && state.held_switch.is_empty()) || is_owned(link) {
             continue;
         }
         let dev = || link.name.clone();
@@ -1130,9 +1134,21 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
         if state.old_speed {
             tc.push(Change::DelOldSpeed { dev: dev() });
         }
+        // The filters of the switch check, also those this daemon holds
+        // (else they are a filter of someone else).
+        let switch: BTreeSet<SwitchFilter> = state
+            .old_switch
+            .union(&state.held_switch)
+            .copied()
+            .collect();
+        tc.extend(
+            switch
+                .into_iter()
+                .map(|filter| Change::DelSwitch { dev: dev(), filter }),
+        );
         // The qdisc goes where nothing else is on it, also on an uplink
         // (see `hooks::hook_changes`).
-        if state.foreign == 0 && state.taken.is_empty() {
+        if state.foreign == state.held_switch.len() && state.taken.is_empty() {
             tc.push(Change::DelClsact { dev: dev() });
         }
     }
@@ -1309,7 +1325,11 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
             let is_bridge = matches!(link.kind, LinkKind::Bridge(_));
             net.del_vlans(link.index, is_bridge, vids).await?;
         }
-        Change::AddClsact { dev } => net.add_clsact(index_of(dev)?).await?,
+        Change::AddClsact { dev } => match net.add_clsact(index_of(dev)?).await {
+            // Put there since (a check of the switch, a speed test).
+            Err(e) if e.already_there() => {}
+            other => other?,
+        },
         Change::DelClsact { dev } => net.del_clsact(index_of(dev)?).await?,
         Change::DelTcRule { dev, rule } => net.del_tc_rule(index_of(dev)?, rule).await?,
         Change::SetHook { dev, spec, .. } => net.set_hook(index_of(dev)?, spec).await?,
@@ -1318,6 +1338,7 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         }
         Change::DelOldFrag { dev } => net.del_old_frag(index_of(dev)?).await?,
         Change::DelOldSpeed { dev } => net.del_old_speed(index_of(dev)?).await?,
+        Change::DelSwitch { dev, filter } => net.del_switch(index_of(dev)?, *filter).await?,
         Change::DeleteNftTable => net.delete_table().await?,
         Change::SetLearn { table } => net.set_learn(table).await?,
         Change::DeleteLearn => net.delete_learn().await?,
@@ -1578,7 +1599,8 @@ fn tc_dev(change: &Change) -> Option<&str> {
         | Change::DelHook { dev, .. }
         | Change::DelTcRule { dev, .. }
         | Change::DelOldFrag { dev }
-        | Change::DelOldSpeed { dev } => Some(dev),
+        | Change::DelOldSpeed { dev }
+        | Change::DelSwitch { dev, .. } => Some(dev),
         _ => None,
     }
 }

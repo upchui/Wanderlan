@@ -6,7 +6,9 @@
 //! after them), the BPF filters of the VLAN rules (at the place of the
 //! programs) and of splitting packets (before them), and the counter of a
 //! speed test ([`super::speed`], right before the program on the ingress of
-//! a tunnel): one a daemon stopped during a test left is removed.
+//! a tunnel): one a daemon stopped during a test left is removed; so are
+//! the filters of the switch check ([`super::switch_check`], at the same
+//! priority on a trunk and its tunnels) that this daemon does not hold.
 //!
 //! The programs that learn where the clients behind NAT are write into one
 //! map of the daemon ([`super::hook::LEARN_MAP`]), those of the local
@@ -48,6 +50,7 @@ use super::hook::{
 use super::netlink::Netlink;
 use super::nft_ip::{ENDPOINT_TIMEOUT_SECS, Seen};
 use super::speed::{self, SPEED_HANDLE, SPEED_PRIO};
+use super::switch_check::{self, SWITCH_PRIO, SwitchFilter};
 use super::tc::{Direction, HookState, IfTc, TcOps, TcRule};
 use super::{SysError, SysResult, hookgen, vlan};
 
@@ -366,7 +369,7 @@ fn key_bytes(key: &LearnKey) -> [u8; 12] {
 /// The time of `CLOCK_MONOTONIC` in nanoseconds (that of
 /// `bpf_ktime_get_ns`).
 #[allow(unsafe_code)]
-fn monotonic_ns() -> u64 {
+pub(super) fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -730,6 +733,21 @@ impl TcOps for Netlink {
                         state.old_frag = true;
                         continue;
                     }
+                    // A filter of the switch check: held here (left alone,
+                    // it keeps the qdisc as a filter of someone else would;
+                    // the teardown removes it), or one a daemon before left.
+                    if direction == Direction::Ingress
+                        && prio == SWITCH_PRIO
+                        && let Some(filter) = name.and_then(|n| SwitchFilter::of(handle, n))
+                    {
+                        if bpf_id(&f).is_some_and(switch_check::is_live) {
+                            state.foreign += 1;
+                            state.held_switch.insert(filter);
+                        } else {
+                            state.old_switch.insert(filter);
+                        }
+                        continue;
+                    }
                     // The counter of a speed test: of one running here (left
                     // alone, it keeps the qdisc as a filter of someone else
                     // would), or one a daemon stopped during a test left.
@@ -865,6 +883,10 @@ impl TcOps for Netlink {
 
     async fn del_old_speed(&self, index: u32) -> SysResult<()> {
         self.del_speed(index).await
+    }
+
+    async fn del_switch(&self, index: u32, filter: SwitchFilter) -> SysResult<()> {
+        Netlink::del_switch(self, index, filter).await
     }
 
     fn bpf_unavailable(&self) -> Option<String> {

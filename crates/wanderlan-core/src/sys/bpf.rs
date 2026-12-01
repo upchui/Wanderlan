@@ -7,13 +7,15 @@
 //! [`super::mss`], the source port of the tunnels through NAT,
 //! [`super::nat`], learning where the clients behind NAT are,
 //! [`super::learn`], and the bridge part of the local breakouts,
-//! [`super::breakout_hook`]), and the counter of a speed test
-//! ([`super::speed`]). The programs
+//! [`super::breakout_hook`]), the counter of a speed test
+//! ([`super::speed`]) and the programs of the switch check
+//! ([`super::switch_check`]). The programs
 //! are assembled here, so no compiler for BPF is needed; their settings are
 //! immediates, one program per spec, loaded once. The maps, of the learned
-//! endpoints, of the IPv6 routers of the breakouts and of the counters of
-//! the programs, belong to the daemon, that of a speed test to the test
-//! ([`Map`]). Little-endian hosts (x86-64, arm64).
+//! endpoints, of the IPv6 routers of the breakouts, of the counters of the
+//! programs and of the DHCP watch, belong to the daemon, that of a speed
+//! test to the test, that of a marker to its check ([`Map`]).
+//! Little-endian hosts (x86-64, arm64).
 
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 
@@ -91,12 +93,15 @@ pub(super) const PSEUDO_MAP_FD: u8 = 1;
 /// The placeholders of the maps in the code ([`set_maps`]): the learned
 /// endpoints ([`super::hook::LEARN_MAP`]), the IPv6 routers of the
 /// breakouts ([`super::hook::ROUTERS6_MAP`]), the counter of a speed test
-/// ([`super::speed`]) and the counters of the programs
-/// ([`super::hook::COUNT_MAP`]).
+/// ([`super::speed`]), the counters of the programs
+/// ([`super::hook::COUNT_MAP`]), the marker and the DHCP watch of the
+/// switch check ([`super::switch_check`]).
 pub(super) const MAP_LEARN: i32 = 0;
 pub(super) const MAP_ROUTERS6: i32 = 1;
 pub(super) const MAP_COUNT: i32 = 2;
 pub(super) const MAP_COUNTERS: i32 = 3;
+pub(super) const MAP_SEEN: i32 = 4;
+pub(super) const MAP_DHCP: i32 = 5;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]

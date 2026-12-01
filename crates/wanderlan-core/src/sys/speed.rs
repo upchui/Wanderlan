@@ -351,7 +351,7 @@ impl Inner {
 
 /// The index of the interface `ifname`.
 #[allow(unsafe_code)]
-fn index_of(ifname: &str) -> std::io::Result<u32> {
+pub(super) fn index_of(ifname: &str) -> std::io::Result<u32> {
     let name = std::ffi::CString::new(ifname)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     // SAFETY: `name` is a valid NUL-terminated string for the duration of

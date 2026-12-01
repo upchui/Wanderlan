@@ -10,6 +10,39 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The switch check watches in BPF
+
+- The marker of the switch check is looked for by a small BPF program on
+  the ingress of the trunk, right before the program of wanderlan (`tc
+  filter show dev <trunk> ingress`: `wl marker <VLAN>`, tc priority
+  0xc1ff, handle 2), only while a check waits for it (2 s at most, every
+  30 s; it goes as soon as the marker came): the same frame as before
+  (tagged with the source VLAN, its ethertype, destination, magic, version
+  and the nonce of the check), noted in a map of the check. Before, a
+  packet socket (AF_PACKET) took it.
+- The DHCP of the mapped VLAN of a shared trunk is watched by small
+  programs on the ingress of the trunk (requests and replies in its VLAN of
+  the mapping) and of its tunnels that carry the source VLAN (replies),
+  `wl watch …` (handle 3), instead of a thread with packet sockets that
+  took every DHCP frame. They count per device (`chaddr`) into a map of the
+  daemon (`wl_watch`, an LRU hash): requests, replies and when the last of
+  each came. The daemon reads it every second and decides as before (3
+  unanswered requests in a row ask for broadcast replies; unanswered all
+  the same, a warning). The filters go when the trunk is alone again or
+  its mapping goes.
+- What a frame on the trunk and those tunnels costs while the trunk is
+  shared: the VLAN, IPv4 and the length come from the metadata (a few
+  instructions); only an IPv4 frame of the VLAN that is long enough for a
+  BOOTP message (236 bytes before its options) is read, with one helper
+  call (the IPv4 header, UDP, BOOTP up to the address of the device; a
+  second one behind IPv4 options). A shorter frame no longer counts as
+  DHCP (the packet socket took it).
+- Without BPF packet sockets look and watch as before. A filter of the
+  switch check that a daemon stopped while it checked or watched left is
+  removed by the next reconcile and by `wanderland --cleanup`; one this
+  daemon holds is left alone by the reconcile (a filter of someone else,
+  it keeps the qdisc) and removed by the teardown with everything else.
+
 ### Counters of the BPF programs in the status
 
 - The programs count their rare ways per interface into a map of the

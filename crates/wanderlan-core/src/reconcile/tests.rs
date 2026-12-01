@@ -6,7 +6,7 @@ use crate::config::{Config, Loaded, load};
 use crate::desired::{BRIDGE_OPTIONS, Runtime, derive};
 use crate::sys::fake::FakeNet;
 use crate::sys::hook::{Count, DhcpFrom, HookName, HookSpec, Mss, SplitFrom};
-use crate::sys::tc::{Direction, IfTc, TcAction, TcRule};
+use crate::sys::tc::{Direction, IfTc, SwitchFilter, TcAction, TcRule};
 use crate::sys::{BridgeOptions, LinkKind, LinkState, NetOps, VlanFlags};
 
 const NETWORK: &str = include_str!("../config/testdata/network-v1.toml");
@@ -1258,6 +1258,37 @@ async fn the_counter_of_a_speed_test_a_stopped_daemon_left_goes() {
     assert!(tc.clsact && tc.hooks.len() == 1 && !tc.old_speed);
     // `wanderland --cleanup`, where the interface stays: both go.
     net.add_old_speed("ens19");
+    teardown(&net, |_| {}).await.unwrap();
+    assert_eq!(net.tc("ens19"), IfTc::default());
+}
+
+#[tokio::test]
+async fn the_filters_of_the_switch_check_a_daemon_before_left_go() {
+    let net = fresh();
+    let d = desired("heim");
+    run(&net, &d).await;
+    let dev = || "vx-buero".to_string();
+    let del = |filter| Change::DelSwitch { dev: dev(), filter };
+    // Nothing else of ours on the tunnel: the qdisc goes with it.
+    net.add_switch("vx-buero", SwitchFilter::Marker, false);
+    assert_eq!(
+        run(&net, &d).await,
+        [del(SwitchFilter::Marker), Change::DelClsact { dev: dev() }]
+    );
+    assert_eq!(net.tc("vx-buero"), IfTc::default());
+    // Held by this daemon: left alone, it keeps the qdisc (also for one a
+    // daemon before left).
+    net.add_switch("vx-buero", SwitchFilter::Watch, true);
+    assert_eq!(run(&net, &d).await, []);
+    net.add_switch("vx-buero", SwitchFilter::Marker, false);
+    assert_eq!(run(&net, &d).await, [del(SwitchFilter::Marker)]);
+    let tc = net.tc("vx-buero");
+    assert!(tc.clsact && tc.old_switch.is_empty() && tc.foreign == 1);
+    assert_eq!(tc.held_switch, [SwitchFilter::Watch].into());
+    // The teardown, where the interface stays: all of them go, the qdisc
+    // too.
+    net.add_switch("ens19", SwitchFilter::Watch, true);
+    net.add_switch("ens19", SwitchFilter::Marker, false);
     teardown(&net, |_| {}).await.unwrap();
     assert_eq!(net.tc("ens19"), IfTc::default());
 }
