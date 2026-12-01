@@ -10,6 +10,37 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The datapath in BPF: what stays, and what it costs
+
+- What wanderlan does to the frames in the bridge now runs in its BPF
+  programs, on every kernel from 5.15 on, without kernel modules of
+  nftables for bridges. nftables keeps only what needs connection tracking:
+  `notrack` for the tunnel packets (table `ip wanderlan`), the IP part of a
+  local breakout and UPnP/NAT-PMP (tables `inet wanderlan-breakout`,
+  `inet wanderlan-upnp`). Why, and what is still open: README "Project
+  decisions", docs/OPEN-QUESTIONS.md.
+- Measured with `scripts/bench.sh` (two sites in Docker, x86, kernel 7.3,
+  three rounds each, medians; 1.1.8 and this version right after each
+  other on the same box; the programs here clamp the MSS on the tunnels):
+
+  | Measurement | 1.1.8 | now | |
+  |---|---:|---:|---:|
+  | TCP IPv4 -P 1 (Gbit/s) | 16.97 | 16.39 | −3.4 % |
+  | TCP IPv4 -P 4 (Gbit/s) | 61.17 | 62.64 | +2.4 % |
+  | TCP IPv4 -R (Gbit/s) | 17.34 | 16.73 | −3.5 % |
+  | TCP IPv6 -P 1 (Gbit/s) | 18.11 | 17.47 | −3.5 % |
+  | UDP 1400 B (Mbit/s received) | 762 | 704 | −7.6 % |
+  | UDP 64 B (kpps received) | 73 | 68 | −6.8 % |
+  | 1000 TCP connections IPv4 (µs each) | 176.5 | 176.4 | ±0 |
+  | Tunnel speed test, 1464 B frames (Mbit/s) | 7896 / 8166 | 7305 / 7453 | −8 % |
+
+  Runs of the same version vary by about 3 % on this box. A program run
+  costs 55–75 ns with `bpf_stats_enabled` (which adds its own time): most
+  of it reading the headers with a helper call, as the verifier of some
+  kernels refuses direct packet access under the capabilities of the
+  service (docs/OPEN-QUESTIONS.md). For a Raspberry Pi 5/CM5:
+  `scripts/bench.sh --ref 358b5a2 && scripts/bench.sh` on the box itself.
+
 ### Local breakout: its bridge part in BPF
 
 - Which frames of a VLAN with a local breakout go to its router is decided

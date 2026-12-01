@@ -1543,6 +1543,26 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   clamped: the local breakout keeps the MSS of the devices and lowers it only
   where its uplink itself is smaller (to the MTU of the route, e.g. PPPoE);
   no interface MTU is changed.
+* **The datapath in BPF programs of our own.** What wanderlan does to the
+  frames in the bridge (VLAN mappings, the split horizon, MSS clamping,
+  broadcast DHCP replies, splitting packets, the fixed source port through
+  NAT, learning where the clients are, the bridge part of a local breakout)
+  runs in one tc program per interface and direction, assembled by
+  wanderlan itself (no compiler, no BTF), its settings as constants: a
+  frame nothing concerns costs a few instructions, and it works the same on
+  every kernel from 5.15 on, without kernel modules of nftables for bridges
+  and without vendor options. The programs hang on `clsact` with `cls_bpf`
+  (not tcx, which only 6.6 has): they stay in place while the daemon is
+  restarted or killed, and a daemon that starts again finds them by the
+  hash in their name. Nothing is pinned; the service needs `CAP_BPF` and no
+  more (not `CAP_PERFMON`, so the programs read and write the frames
+  through helpers only, see `scripts/pi-kernels.sh`).
+* **What needs connection tracking stays in nftables**: the IP part of a
+  local breakout (marks for the way back, masquerade, the MSS towards its
+  uplink, the filters of its router) and UPnP/NAT-PMP (port forwardings).
+  The connection tracking and NAT of the kernel do that, with fragments,
+  ICMP errors and other firewalls; a NAT of our own in BPF would need BTF
+  and newer kernels, and still the NAT hooks of netfilter.
 * **Skipping connection tracking stays in nftables.** Everything else
   wanderlan does to packets runs in its BPF programs, but no program of tc
   can untrack a packet: connection tracking runs after tc in the hooks of

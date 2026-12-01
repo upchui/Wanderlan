@@ -23,3 +23,56 @@ need a decision by the project owner.
 4. **Duplicate MAC addresses.** The loop guard cannot tell a real loop from
    two hosts with the same MAC address at different sites; both shut down a
    tunnel port. Is that acceptable or should the guard only warn first?
+5. **Other software's tc programs before ours.** wanderlan's BPF programs
+   sit at tc priority `0xc200` of the `clsact` qdisc. A filter of other
+   software at a lower priority that ends the classification (`TC_ACT_OK`),
+   or a tcx program (kernel 6.6+, runs before every `clsact` filter) that
+   returns `TCX_PASS`, keeps frames from them: no VLAN mapping, no split
+   horizon (a loop is possible), no MSS clamping, no learning for those
+   frames. nftables could not be bypassed this way. A program of someone
+   else in wanderlan's own place stops the VLAN mappings and the split
+   horizon with an error and leaves out the rest with a log line. Should
+   the status warn about filters before ours?
+6. **A refused program of a tunnel stops the site.** The program of a
+   tunnel that passes VLANs on carries the split horizon together with the
+   MSS clamping, the DHCP rewrite and the splitting of packets. Should a
+   kernel's verifier refuse it (none of the tested ones does), the reconcile
+   stops; it could load the split horizon alone instead.
+7. **The cost of reading a frame.** On 5.15 and early 6.1 the verifier
+   refuses direct packet access without `CAP_PERFMON`, so the programs read
+   the headers with `bpf_skb_load_bytes`: one call per frame where a block
+   looks at its headers (about 7 % of the tunnel speed test with 1464-byte
+   frames on x86). A probe at start could choose direct reads where the
+   kernel allows them.
+8. **What the BPF programs do slightly differently from the nftables rules
+   of 1.1.x** (all harmless, as far as known):
+   * MSS: SYNs that arrive through a tunnel for the box itself, and packets
+     the box routes into the bridge, are clamped too; IPv6 with more than 8
+     extension headers is not; an MSS option at an odd offset now gets a
+     correct checksum.
+   * The breakout copies the quirks of its old rules: multicast ICMPv6 of a
+     router passes to a trunk where its VLAN is tagged but not where it is
+     the native one; NAT-PMP is diverted without looking at the
+     destination address.
+   * The learned IPv6 routers of a breakout share one map of 1024 entries
+     (before: 64 per VLAN, refusing more), and the endpoints of the clients
+     behind NAT one of 4096 (before: 8 per client): a flood of forged
+     keepalives for one client could push out others.
+9. **Uplinks that come and go.** Where the clients behind NAT are is learned
+   in the programs of the uplinks; a new uplink (a PPP or WireGuard
+   interface that is built anew) gets its program with the next periodic
+   reconcile, up to 30 seconds later (the last endpoint stays meanwhile).
+   Interfaces with a link layer other than Ethernet or none (IPoIB, NBMA
+   GRE, a VLAN with `reorder_hdr off`) learn nothing. Should link events
+   start a reconcile?
+10. **An empty `clsact` of someone else** on an uplink is removed with
+    wanderlan's last program there: wanderlan cannot tell who added a
+    qdisc that holds no filters, and it leaves nothing behind.
+11. **Replacing the bridge, VXLAN and veth by BPF** (not built). A bridge of
+    BPF programs (`bpf_redirect` between the ports, an FDB in a map) or
+    VXLAN encapsulation in tc would make wanderlan independent of more of
+    the kernel, but would give up what the kernel does well: flooding,
+    learning and ageing, STP-free loop handling, GRO/GSO, offloads.
+12. **Raspberry Pi OS 11** (bullseye) cannot run wanderlan with its own
+    kernels (5.15, 6.1): they are built without the VLAN filtering of the
+    bridge. Its kernels are still part of the BPF checks.
