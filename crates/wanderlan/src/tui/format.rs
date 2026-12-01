@@ -198,6 +198,19 @@ pub fn upnp_lines(u: &wanderlan_core::api::UpnpStatus, now: u64) -> Vec<String> 
     out
 }
 
+/// The IPv6 routers a breakout learned in its VLAN (IPv6 breaks out only
+/// to them): `IPv6 routers: 00:00:5e:00:02:01 (seen 5m ago)`.
+pub fn routers6(routers: &[wanderlan_core::api::Router6]) -> String {
+    if routers.is_empty() {
+        return "IPv6 routers: none seen yet (IPv6 goes through the tunnel until one is)".into();
+    }
+    let list: Vec<String> = routers
+        .iter()
+        .map(|r| format!("{} (seen {} ago)", r.mac, age(r.age_secs)))
+        .collect();
+    format!("IPv6 routers: {}", list.join(", "))
+}
+
 /// A VLAN ID as written: `native` for the untagged traffic, else the
 /// number.
 pub fn vlan_id(vid: u16) -> String {
@@ -255,6 +268,15 @@ mod tests {
         assert_eq!(rate_unit(950), "950 bit/s");
         assert_eq!(rtt(1.234), "1.2ms");
         assert_eq!(rtt(23.6), "24ms");
+        let router = wanderlan_core::api::Router6 {
+            mac: "00:00:5e:00:02:01".into(),
+            age_secs: 310,
+        };
+        assert_eq!(
+            routers6(&[router]),
+            "IPv6 routers: 00:00:5e:00:02:01 (seen 5m ago)"
+        );
+        assert!(routers6(&[]).contains("none seen yet"));
     }
 
     #[test]

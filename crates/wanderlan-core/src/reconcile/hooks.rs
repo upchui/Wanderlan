@@ -9,10 +9,11 @@
 //! oldest layout from VLAN 512 on (a priority per VLAN) run after the
 //! program, or block its priority: they go first. A program whose filter
 //! says the hash of the wanted one stays as it is (also one a daemon before
-//! put there: nothing to do after a restart), but one that learns where the
-//! clients behind NAT are: that one writes into the map of the daemon that
-//! loaded it, so a new daemon loads it anew (into its own map) and puts it
-//! in place of the old one.
+//! put there: nothing to do after a restart), but one that uses a map of
+//! the daemon that loaded it (learning where the clients behind NAT are,
+//! learning the IPv6 routers of a breakout or sending IPv6 to them): a new
+//! daemon loads each of them anew (with its own maps) and puts it in place
+//! of the old one, all that share a map, so that they see the same.
 //!
 //! The programs without VLAN rules go in before the table `bridge
 //! wanderlan` of older versions goes (its split horizon, MSS clamping and
@@ -24,6 +25,7 @@ use std::collections::BTreeSet;
 use super::{Actual, Change, PlanError};
 use crate::datapath;
 use crate::desired::Desired;
+use crate::sys::breakout_hook::uses_routers6;
 use crate::sys::tc::Direction;
 
 /// The changes of the programs, in the order they go into the plan.
@@ -108,8 +110,9 @@ pub(super) fn hook_changes(
                 Some(spec) => {
                     stay += 1;
                     let same = have.and_then(|h| h.hash) == Some(spec.hash());
-                    // (Learning into the map of a daemon before.)
-                    let rebind = spec.learn.is_some() && !have.is_some_and(|h| h.own);
+                    // (With the map of a daemon before.)
+                    let maps = spec.learn.is_some() || uses_routers6(&spec.breakout);
+                    let rebind = maps && !have.is_some_and(|h| h.own);
                     if !same || rebind {
                         let set = Change::SetHook {
                             dev: dev(),

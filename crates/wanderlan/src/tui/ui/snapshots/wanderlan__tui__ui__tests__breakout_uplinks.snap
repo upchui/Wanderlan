@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 838
 expression: render(&app)
 ---
 " 1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 Settings   "
@@ -24,6 +23,6 @@ expression: render(&app)
 "                                                                                "
 " IPv4: public destinations leave out of ens18, masqueraded                      "
 " IPv6: public destinations leave out of ens18, masqueraded                      "
-"                                                                                "
+" IPv6 routers: 00:00:5e:00:02:01 (seen 5m ago)                                  "
 "                          1 blocked, 1 down (see 1)  draft: no changes  heim r7 "
 " Up/Down  choose   Enter  take it   Esc  back                                   "

@@ -252,6 +252,9 @@ pub struct Runtime {
     pub sysctl_writable: bool,
     /// The kernel has no IPv6 (`ipv6.disable=1`): no IPv6 sysctls either.
     pub ipv6_disabled: bool,
+    /// Why this kernel runs no BPF programs of wanderlan, once that turned
+    /// out: nothing breaks out (which frames go to a router is up to them).
+    pub bpf_unavailable: Option<String>,
     /// The ports (control, tunnel) the direct peers say they use now, in
     /// their probes: they win over their entries in the network, which
     /// learn a change only with the sync.
@@ -625,6 +628,11 @@ fn breakouts(
             let (router, port) = crate::breakout::names(segment, *vid);
             let uplink = b.uplink.as_deref();
             let check = |v6| -> Result<Egress, String> {
+                if let Some(why) = &runtime.bpf_unavailable {
+                    return Err(format!(
+                        "the breakout needs BPF programs (cls_bpf), which this kernel does not run: {why}"
+                    ));
+                }
                 if let Some(dev) = uplink
                     && (trunk_ports.contains(dev) || is_own_interface(dev))
                 {

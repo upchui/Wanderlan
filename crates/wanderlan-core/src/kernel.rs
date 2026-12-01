@@ -1,7 +1,6 @@
 //! What wanderlan needs from the kernel, and what a kernel has
 //! (`wanderlan kernel`): the modules, loaded, built in, loadable or
-//! missing, and what follows from them, with the ways wanderlan takes where
-//! one is missing (the breakout without the bridge meta of nftables).
+//! missing, and what follows from them for each function of wanderlan.
 //!
 //! It reads only files: `/proc/modules`, `/sys/module`, the lists of
 //! `/lib/modules/<release>` and, if there is one, the kernel configuration
@@ -56,10 +55,10 @@ pub const MODULES: &[(&str, &str)] = &[
     ("cls_bpf", "NET_CLS_BPF"),
     ("nf_tables", "NF_TABLES"),
     ("nft_ct", "NFT_CT"),
-    ("nft_meta_bridge", "NFT_BRIDGE_META"),
     ("nf_conntrack", "NF_CONNTRACK"),
     ("nf_nat", "NF_NAT"),
     ("nft_chain_nat", "NFT_NAT"),
+    ("nft_nat", "NFT_NAT"),
     ("nft_masq", "NFT_MASQ"),
     ("nft_fib_inet", "NFT_FIB_INET"),
     ("nft_fib_ipv4", "NFT_FIB_IPV4"),
@@ -67,7 +66,7 @@ pub const MODULES: &[(&str, &str)] = &[
 ];
 
 /// Kernel options without a module of their own that wanderlan needs.
-const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "NF_TABLES_BRIDGE", "BPF_SYSCALL"];
+const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "BPF_SYSCALL"];
 
 /// How well a kernel serves one function of wanderlan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,7 +340,8 @@ fn functions(report: &Report) -> Vec<Function> {
     // clamping, the VLAN mappings, the split horizon of a site that passes
     // VLANs on between servers, splitting packets too large for a path that
     // loses fragments, the broadcast DHCP replies, the clients behind NAT
-    // (learning where they are, the source port of their tunnels).
+    // (learning where they are, the source port of their tunnels), which
+    // frames go to the router of a local breakout.
     let (mut verdict, mut gone) = all(report, &["sch_ingress", "cls_bpf"]);
     if option_off(report, "BPF_SYSCALL") {
         verdict = Verdict::Missing;
@@ -354,13 +354,13 @@ fn functions(report: &Report) -> Vec<Function> {
             Verdict::Missing => (
                 verdict,
                 format!(
-                    "{}: no MSS clamping, no VLAN mappings, no split horizon, no splitting of packets, no broadcast DHCP replies, no clients behind NAT",
+                    "{}: no MSS clamping, no VLAN mappings, no split horizon, no splitting of packets, no broadcast DHCP replies, no clients behind NAT, no local breakout",
                     missing(&gone)
                 ),
             ),
             _ => (
                 verdict,
-                "MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies, clients behind NAT"
+                "MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies, clients behind NAT, local breakout"
                     .into(),
             ),
         },
@@ -380,14 +380,17 @@ fn functions(report: &Report) -> Vec<Function> {
         },
     ));
 
-    // The local breakout of a client (its table `bridge
-    // wanderlan-breakout` needs nftables for bridges).
-    let (mut verdict, mut gone) = all(
+    // The local breakout of a client: its table `inet wanderlan-breakout`
+    // (connection marks, masquerade, NAT-PMP to the box) and that of its
+    // port mappings (`fib`, `dnat`); which frames go to its router is up to
+    // the BPF programs (above), no nftables for bridges.
+    let (verdict, gone) = all(
         report,
         &[
             "nf_conntrack",
             "nf_nat",
             "nft_chain_nat",
+            "nft_nat",
             "nft_masq",
             "nft_fib_inet",
             "nft_fib_ipv4",
@@ -395,20 +398,11 @@ fn functions(report: &Report) -> Vec<Function> {
             "nft_ct",
         ],
     );
-    if option_off(report, "NF_TABLES_BRIDGE") {
-        verdict = Verdict::Missing;
-        gone.push("nftables for bridges (CONFIG_NF_TABLES_BRIDGE)".into());
-    }
-    let meta = report.have("nft_meta_bridge");
     out.push(function(
         "Local breakout",
         false,
         match verdict {
             Verdict::Missing => (verdict, missing(&gone)),
-            _ if meta == Have::Missing => (
-                Verdict::Fallback,
-                "without the bridge meta of nftables (no nft_meta_bridge): its rules name the trunk ports".into(),
-            ),
             _ => (verdict, "NAT, masquerading, policy routing".into()),
         },
     ));
@@ -477,7 +471,7 @@ mod tests {
         assert_eq!(bpf.verdict, Verdict::Ok, "{}", bpf.text);
         assert_eq!(
             bpf.text,
-            "MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies, clients behind NAT"
+            "MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies, clients behind NAT, local breakout"
         );
         // No NAT modules: no breakout, but wanderlan runs.
         assert_eq!(function(&r, "Local breakout").verdict, Verdict::Missing);
@@ -507,7 +501,7 @@ mod tests {
         );
         assert_eq!(
             function(&r, BPF).text,
-            "missing: BPF (CONFIG_BPF_SYSCALL): no MSS clamping, no VLAN mappings, no split horizon, no splitting of packets, no broadcast DHCP replies, no clients behind NAT"
+            "missing: BPF (CONFIG_BPF_SYSCALL): no MSS clamping, no VLAN mappings, no split horizon, no splitting of packets, no broadcast DHCP replies, no clients behind NAT, no local breakout"
         );
         assert_eq!(function(&r, "nftables").verdict, Verdict::Missing);
     }

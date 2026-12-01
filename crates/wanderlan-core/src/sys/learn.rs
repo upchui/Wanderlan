@@ -983,7 +983,16 @@ mod tests {
         /// with the capabilities of the service.
         fn tagged_first(spec: &HookSpec, vid: Option<u16>, map: &Map) -> OwnedFd {
             let Some(vid) = vid else {
-                return restricted(|| hookgen::load(spec, Some(map.fd()))).unwrap();
+                return restricted(|| {
+                    hookgen::load(
+                        spec,
+                        hookgen::Maps {
+                            learn: Some(map.fd()),
+                            ..hookgen::Maps::default()
+                        },
+                    )
+                })
+                .unwrap();
             };
             let mut a = Asm::default();
             a.mov(R6, R1);
@@ -1045,7 +1054,7 @@ mod tests {
             want[..2].copy_from_slice(&[8, 0]);
             check("without Ethernet", &prog, &ip, Some(want));
             // A spec that learns needs the map.
-            assert!(hookgen::load(&spec(false), None).is_err());
+            assert!(hookgen::load(&spec(false), hookgen::Maps::default()).is_err());
         }
 
         fn socket(index: u32) -> OwnedFd {
@@ -1165,7 +1174,14 @@ mod tests {
                     let net = Netlink::connect().unwrap();
                     let attach = async |index: u32, spec: &HookSpec| {
                         net.add_clsact(index).await.unwrap();
-                        let prog = hookgen::load(spec, Some(map.fd())).unwrap();
+                        let prog = hookgen::load(
+                            spec,
+                            hookgen::Maps {
+                                learn: Some(map.fd()),
+                                ..hookgen::Maps::default()
+                            },
+                        )
+                        .unwrap();
                         net.set_bpf(
                             "put the program in place",
                             index,

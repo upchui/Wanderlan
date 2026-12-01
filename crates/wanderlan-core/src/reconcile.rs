@@ -15,7 +15,7 @@ use crate::breakout::{PORT_PREFIX, ROUTER_PREFIX, is_breakout_name, is_port_name
 use crate::config::VlanSet;
 use crate::desired::{Desired, OWNER_ALIAS, TUNNEL_MTU};
 use crate::sys::breakout::{BreakoutSpec, BreakoutState};
-use crate::sys::hook::{HookName, HookSpec};
+use crate::sys::hook::{BreakoutHook, HookName, HookSpec};
 use crate::sys::nft::NftState;
 use crate::sys::nft_ip::{LearnState, LearnTable};
 use crate::sys::tc::{Direction, IfTc, TcRule};
@@ -28,7 +28,7 @@ use crate::topology::{LEGACY_TUNNEL_PREFIX, is_tunnel_name};
 mod hooks;
 
 /// Maximum number of observe/plan/apply rounds before giving up.
-pub const MAX_ROUNDS: usize = 6;
+pub const MAX_ROUNDS: usize = 8;
 
 /// A snapshot of the parts of the system wanderlan looks at.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,9 +47,6 @@ pub struct Actual {
     pub nft: Option<NftState>,
     /// The kernel can count traffic per VLAN and port.
     pub vlan_stats_supported: bool,
-    /// nftables has no bridge meta (`meta ibrname`): the tables of the
-    /// breakout name the trunk ports.
-    pub no_bridge_meta: bool,
     /// Why that table could not be read (e.g. no `nft`): what is in it
     /// stays.
     pub nft_error: Option<String>,
@@ -66,7 +63,7 @@ pub struct Actual {
     /// Why this kernel runs no BPF programs of wanderlan
     /// ([`crate::sys::hook`]): no MSS clamping, no VLAN mappings, no split
     /// horizon of a site that passes VLANs on, no splitting of packets, no
-    /// broadcast DHCP replies, no clients behind NAT.
+    /// broadcast DHCP replies, no clients behind NAT, no local breakout.
     pub bpf_unavailable: Option<String>,
 }
 
@@ -143,7 +140,6 @@ impl Actual {
             tc,
             nft,
             vlan_stats_supported: net.vlan_stats_supported(),
-            no_bridge_meta: !net.bridge_meta(),
             nft_error,
             remotes,
             learn,
@@ -169,6 +165,8 @@ pub fn is_owned(link: &LinkState) -> bool {
 }
 
 /// One change to the system.
+// (A program's spec is the large one; a plan holds a few dozen changes.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     /// Create the bridge.
@@ -210,7 +208,8 @@ pub enum Change {
         mac: [u8; 6],
     },
     /// Put the breakouts whose veth pairs are in place in the kernel (and
-    /// remove the rest).
+    /// remove the rest): all but the programs that send frames to their
+    /// routers ([`crate::sys::breakout::BreakoutOps::set_breakout`]).
     SetBreakout { specs: Vec<BreakoutSpec> },
     /// Remove everything of the breakouts but their veth pairs.
     DeleteBreakout,
@@ -414,7 +413,7 @@ impl fmt::Display for Change {
             }
             Self::DeleteBreakout => write!(
                 f,
-                "Removing the local breakout (nftables tables {}, routing rules, sysctls)",
+                "Removing the local breakout (nftables table inet {}, routing rules, sysctls)",
                 crate::sys::breakout::TABLE
             ),
         }
@@ -471,6 +470,9 @@ fn dropped(old: &HookName, new: Option<&HookSpec>) -> Vec<String> {
     }
     if old.learn && new.is_none_or(|n| n.learn.is_none()) {
         out.push("keepalives of the clients behind NAT no longer tell where they are".into());
+    }
+    if old.breakout && new.is_none_or(|n| n.breakout == BreakoutHook::default()) {
+        out.push("the local breakout no longer here".into());
     }
     out
 }
@@ -857,21 +859,14 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
                 reason: None,
             });
         }
-        let attached = bridge_index
-            .get(spec.bridge.as_str())
-            .is_some_and(|b| port.master == Some(*b));
-        if attached
-            && router.admin_up
-            && port.admin_up
-            && actual.vlans_of(port).get(&spec.vid) == Some(&VlanFlags::NATIVE)
-        {
+        if crate::datapath::breakout_ready(spec, actual) {
             ready.push(spec.clone());
         }
     }
     let breakout_changes = if actual.breakout_error.is_some() {
         Vec::new()
     } else {
-        let want = crate::sys::breakout::wanted(&ready, !actual.no_bridge_meta);
+        let want = crate::sys::breakout::wanted(&ready);
         if actual.breakout.satisfies(&want) {
             Vec::new()
         } else {
@@ -976,9 +971,7 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
         _ => vec![Change::SetLearn { table: exceptions }],
     };
 
-    // The breakouts first: a frame goes to a router only while it is there.
-    let mut out = breakout_changes;
-    out.extend(deletes);
+    let mut out = deletes;
     out.extend(tunnel_changes);
     out.extend(bridge_changes);
     out.extend(creates);
@@ -1004,6 +997,14 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     out.extend(hook_changes.adds_vlan);
     out.extend(hook_changes.old);
     out.extend(hook_changes.dels);
+    // The rest of the breakouts after the programs: a frame goes to a
+    // router only while it can route it. The programs send frames only to
+    // the routers that were in place before this plan
+    // ([`crate::datapath::routable`]): one this puts in place gets them
+    // from the next round on, one it takes away no longer gets them from
+    // here (the table of 1.1.x, which still sent them, goes in the same
+    // step). Its veth pair goes last of all (see [`reconcile`]).
+    out.extend(breakout_changes);
     out.extend(vlan_adds);
     out.extend(unisolate);
     out.extend(ups);
@@ -1135,10 +1136,10 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
             reason: "wanderlan is stopping".into(),
         })
         .collect();
-    // The tunnels first (while the split horizon still holds: their
-    // programs go with them, the rules of a table of 1.1.x after them),
-    // then the nftables tables and the tc rules, the bridges last (that
-    // detaches the trunk).
+    // The routers of the breakouts first (see below), then the tunnels
+    // (while the split horizon still holds: their programs go with them,
+    // the rules of a table of 1.1.x after them), then the nftables tables
+    // and the tc rules, the bridges last (that detaches the trunk).
     // A veth goes with its peer: the port end only without its router.
     let links: Vec<Change> = links
         .into_iter()
@@ -1149,6 +1150,9 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
             _ => true,
         })
         .collect();
+    let (routers, links): (Vec<Change>, Vec<Change>) = links
+        .into_iter()
+        .partition(|c| matches!(c, Change::DeleteLink { name, .. } if is_breakout_name(name)));
     let (tunnels, bridges): (Vec<Change>, Vec<Change>) = links
         .into_iter()
         .partition(|c| matches!(c, Change::DeleteLink { name, .. } if is_tunnel_name(name)));
@@ -1167,8 +1171,12 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
         .map(|l| Change::Detach {
             name: l.name.clone(),
         });
-    // No frame goes to a router any more before anything else.
-    let mut out = Vec::new();
+    // No frame goes to a router any more before anything else: the
+    // programs of the trunk ports that send frames there go only after the
+    // tunnels (their VLAN rules), so the routers go first (a frame still
+    // sent to one is then dropped on every other port, by the programs of
+    // the tunnels and trunk ports), then what they routed with.
+    let mut out = routers;
     // Not read: removed all the same (what can be removed without it is,
     // the sysctls of the uplinks above all).
     if !actual.breakout.is_empty() || actual.breakout_error.is_some() {
@@ -1346,7 +1354,10 @@ pub async fn reconcile<N: System>(
     let is_nat = |c: &Change| matches!(c, Change::SetLearn { .. } | Change::DeleteLearn);
     let mut nat_failed: Option<SysError> = None;
     // The breakout only concerns the internet of its VLANs: the rest goes
-    // on without it (and its VLANs go through the tunnel).
+    // on without it (and its VLANs go through the tunnel). Where one of its
+    // programs fails, the rest of it stays as it is too: the routers keep
+    // what they route with, and their veth pairs stay, while a program may
+    // still send frames there.
     let is_breakout = |c: &Change| matches!(c, Change::SetBreakout { .. } | Change::DeleteBreakout);
     let mut breakout_failed: Option<SysError> = None;
     // A program the kernel refuses that neither maps VLANs nor keeps the
@@ -1419,7 +1430,11 @@ pub async fn reconcile<N: System>(
             };
         }
         for change in changes {
-            if (going(&change) && breakout_failed.is_some()) || refused.holds(&change) {
+            // (A program of the breakout that failed earlier in this round
+            // holds the rest back at once: a router keeps its routes while a
+            // program may still send it frames.)
+            let frozen = going(&change) || is_breakout(&change);
+            if (frozen && breakout_failed.is_some()) || refused.holds(&change) {
                 continue;
             }
             log(&change);
@@ -1432,9 +1447,6 @@ pub async fn reconcile<N: System>(
                 Err(_) if actual.bpf_unavailable.is_none() && net.bpf_unavailable().is_some() => {
                     continue 'rounds;
                 }
-                // nftables has no bridge meta: the next round writes the
-                // tables of the breakout without it.
-                Err(_) if !actual.no_bridge_meta && !net.bridge_meta() => continue 'rounds,
                 Err(e) if is_nat(&change) => {
                     nat_failed = Some(e);
                     continue;
@@ -1447,13 +1459,17 @@ pub async fn reconcile<N: System>(
                     table_failed = Some(e);
                     continue;
                 }
-                // Not a trunk port or tunnel of wanderlan (an uplink): the
-                // rest goes on, its programs are tried again with the next
-                // reconcile; one that went away meanwhile (a container, a
-                // dial-up connection) is no error at all.
+                // Not a trunk port or tunnel of wanderlan (an uplink, a
+                // breakout port): the rest goes on, its programs are tried
+                // again with the next reconcile; one that went away
+                // meanwhile (a container, a dial-up connection) is no error
+                // at all.
                 Err(e) if tc_dev(&change).is_some_and(|dev| !is_port(desired, dev)) => {
                     let dev = tc_dev(&change).unwrap_or_default().to_string();
-                    if net.links().await?.iter().any(|l| l.name == dev) {
+                    if is_breakout_name(&dev) {
+                        // What may reach a router is not in place there.
+                        breakout_failed = Some(e);
+                    } else if net.links().await?.iter().any(|l| l.name == dev) {
                         hook_failed = Some(e);
                     } else {
                         tracing::debug!("{dev} went away meanwhile: {e}");
@@ -1462,11 +1478,17 @@ pub async fn reconcile<N: System>(
                     continue;
                 }
                 Err(e) => match &change {
-                    Change::SetHook { dev, spec, .. }
+                    Change::SetHook { dev, spec, old }
                         if spec.vlan.is_empty() && spec.split.is_empty() =>
                     {
                         refused.hooks.insert((dev.clone(), spec.direction));
-                        hook_failed = Some(e);
+                        if spec.breakout != BreakoutHook::default()
+                            || old.as_ref().is_some_and(|o| o.breakout)
+                        {
+                            breakout_failed = Some(e);
+                        } else {
+                            hook_failed = Some(e);
+                        }
                         continue;
                     }
                     _ => return Err(e.into()),
@@ -1731,7 +1753,6 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         tc,
         nft,
         vlan_stats_supported: net.vlan_stats_supported(),
-        no_bridge_meta: !net.bridge_meta(),
         nft_error,
         remotes: BTreeMap::new(),
         learn,

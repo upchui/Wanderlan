@@ -5,12 +5,13 @@
 //! [`super::frag`], the split horizon of the tunnels, [`super::split`],
 //! broadcast DHCP replies, [`super::dhcp`], clamping the TCP MSS,
 //! [`super::mss`], the source port of the tunnels through NAT,
-//! [`super::nat`], and learning where the clients behind NAT are,
-//! [`super::learn`]). The programs
+//! [`super::nat`], learning where the clients behind NAT are,
+//! [`super::learn`], and the bridge part of the local breakouts,
+//! [`super::breakout_hook`]). The programs
 //! are assembled here, so no compiler for BPF is needed; their settings are
-//! immediates, one program per spec, loaded once. The one map, that of the
-//! learned endpoints, belongs to the daemon ([`Map`]). Little-endian hosts
-//! (x86-64, arm64).
+//! immediates, one program per spec, loaded once. The maps, of the learned
+//! endpoints and of the IPv6 routers of the breakouts, belong to the daemon
+//! ([`Map`]). Little-endian hosts (x86-64, arm64).
 
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 
@@ -55,6 +56,9 @@ pub(super) const ST: u8 = 0x02;
 pub(super) const STX: u8 = 0x03;
 pub(super) const ALU: u8 = 0x04;
 pub(super) const JMP: u8 = 0x05;
+/// Jumps that compare the low 32 bits only (their immediate is a value of
+/// 32 bits, not sign-extended).
+pub(super) const JMP32: u8 = 0x06;
 pub(super) const ALU64: u8 = 0x07;
 pub(super) const IMM: u8 = 0x00;
 pub(super) const MEM: u8 = 0x60;
@@ -82,6 +86,11 @@ pub(super) const EXIT: u8 = 0x90;
 /// The source register of a load of 64 bits (two instructions) whose
 /// immediate is the descriptor of a map: the kernel puts the map there.
 pub(super) const PSEUDO_MAP_FD: u8 = 1;
+/// The placeholders of the maps in the code ([`set_maps`]): the learned
+/// endpoints ([`super::hook::LEARN_MAP`]) and the IPv6 routers of the
+/// breakouts ([`super::hook::ROUTERS6_MAP`]).
+pub(super) const MAP_LEARN: i32 = 0;
+pub(super) const MAP_ROUTERS6: i32 = 1;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -154,11 +163,30 @@ impl Asm {
         self.push(ALU | END | TO_BE, dst, 0, 0, 32);
     }
 
+    /// The same for all 64 bits.
+    pub(super) fn swap64(&mut self, dst: u8) {
+        self.push(ALU | END | TO_BE, dst, 0, 0, 64);
+    }
+
     /// `dst` = the map with the descriptor `fd` (two instructions; see
     /// [`set_map`]).
     pub(super) fn ld_map_fd(&mut self, dst: u8, fd: i32) {
         self.push(LD | IMM | Size::DW as u8, dst, PSEUDO_MAP_FD, 0, fd);
         self.push(0, 0, 0, 0, 0);
+    }
+
+    /// `dst` = `v`, all 64 bits (two instructions; an immediate of one is
+    /// sign-extended from 32).
+    pub(super) fn ld_imm64(&mut self, dst: u8, v: u64) {
+        let [l0, l1, l2, l3, h0, h1, h2, h3] = v.to_le_bytes();
+        self.push(
+            LD | IMM | Size::DW as u8,
+            dst,
+            0,
+            0,
+            i32::from_le_bytes([l0, l1, l2, l3]),
+        );
+        self.push(0, 0, 0, 0, i32::from_le_bytes([h0, h1, h2, h3]));
     }
 
     pub(super) fn ldx(&mut self, size: Size, dst: u8, src: u8, off: i16) {
@@ -183,6 +211,31 @@ impl Asm {
         self.push(JMP | op | X, dst, src, 0, 0);
     }
 
+    /// A jump on the low 32 bits of `dst` against `imm` (unsigned for the
+    /// comparisons of order).
+    pub(super) fn jmp32i(&mut self, op: u8, dst: u8, imm: u32, to: Label) {
+        self.jumps.push((self.insns.len(), to));
+        self.push(
+            JMP32 | op | K,
+            dst,
+            0,
+            0,
+            i32::from_ne_bytes(imm.to_ne_bytes()),
+        );
+    }
+
+    /// A jump on all 64 bits of `dst` against `v`: one instruction where
+    /// `v` fits an immediate (positive), else three (`v` into `tmp`).
+    pub(super) fn jmp64(&mut self, op: u8, dst: u8, v: u64, tmp: u8, to: Label) {
+        match i32::try_from(v) {
+            Ok(imm) => self.jmpi(op, dst, imm, to),
+            Err(_) => {
+                self.ld_imm64(tmp, v);
+                self.jmp(op, dst, tmp, to);
+            }
+        }
+    }
+
     pub(super) fn ja(&mut self, to: Label) {
         self.jumps.push((self.insns.len(), to));
         self.push(JMP | JA, 0, 0, 0, 0);
@@ -201,14 +254,51 @@ impl Asm {
     /// the range that holds it, else to `none`. Two comparisons per level,
     /// a few also for many ranges; up to three in a row.
     pub(super) fn tree(&mut self, reg: u8, ranges: &[(i32, i32, Label)], none: Label) {
+        let ranges: Vec<(u64, u64, Label)> = ranges
+            .iter()
+            .map(|&(from, to, leaf)| (i64::from(from) as u64, i64::from(to) as u64, leaf))
+            .collect();
+        self.tree_by(&ranges, none, &mut |a, op, v, to| {
+            a.jmpi(op, reg, v as i64 as i32, to);
+        });
+    }
+
+    /// [`Asm::tree`] over values of 32 bits (all of them: the comparisons
+    /// are of 32 bits, unsigned).
+    pub(super) fn tree32(&mut self, reg: u8, ranges: &[(u32, u32, Label)], none: Label) {
+        let ranges: Vec<(u64, u64, Label)> = ranges
+            .iter()
+            .map(|&(from, to, leaf)| (u64::from(from), u64::from(to), leaf))
+            .collect();
+        self.tree_by(&ranges, none, &mut |a, op, v, to| {
+            a.jmp32i(op, reg, v as u32, to);
+        });
+    }
+
+    /// [`Asm::tree`] over values of 64 bits (a comparison with a value that
+    /// is no immediate puts it into `tmp` first).
+    pub(super) fn tree64(&mut self, reg: u8, tmp: u8, ranges: &[(u64, u64, Label)], none: Label) {
+        self.tree_by(ranges, none, &mut |a, op, v, to| {
+            a.jmp64(op, reg, v, tmp, to);
+        });
+    }
+
+    /// The trees: `cmp(asm, op, v, to)` jumps to `to` where the value
+    /// compares to `v` as `op` says.
+    fn tree_by(
+        &mut self,
+        ranges: &[(u64, u64, Label)],
+        none: Label,
+        cmp: &mut impl FnMut(&mut Self, u8, u64, Label),
+    ) {
         if ranges.len() <= 3 {
             for &(from, to, leaf) in ranges {
                 if from == to {
-                    self.jmpi(JEQ, reg, from, leaf);
+                    cmp(self, JEQ, from, leaf);
                 } else {
                     // (Below it: below every range after it too.)
-                    self.jmpi(JLT, reg, from, none);
-                    self.jmpi(JLE, reg, to, leaf);
+                    cmp(self, JLT, from, none);
+                    cmp(self, JLE, to, leaf);
                 }
             }
             self.ja(none);
@@ -218,15 +308,15 @@ impl Asm {
         let (from, to, leaf) = ranges[mid];
         let right = self.label();
         if from == to {
-            self.jmpi(JEQ, reg, from, leaf);
-            self.jmpi(JGT, reg, from, right);
+            cmp(self, JEQ, from, leaf);
+            cmp(self, JGT, from, right);
         } else {
-            self.jmpi(JGT, reg, to, right);
-            self.jmpi(JGE, reg, from, leaf);
+            cmp(self, JGT, to, right);
+            cmp(self, JGE, from, leaf);
         }
-        self.tree(reg, &ranges[..mid], none);
+        self.tree_by(&ranges[..mid], none, cmp);
         self.bind(right);
-        self.tree(reg, &ranges[mid + 1..], none);
+        self.tree_by(&ranges[mid + 1..], none, cmp);
     }
 
     /// True if a jump goes to `label` (the verifier takes no code that is
@@ -246,12 +336,23 @@ impl Asm {
     }
 }
 
-/// Puts the map `fd` into every load of a map in `insns`
-/// ([`Asm::ld_map_fd`]): how many there are.
+/// Puts the map `fd` into every load of the map of the learned endpoints in
+/// `insns` (placeholder [`MAP_LEARN`]): how many there are (the tests).
+#[cfg(test)]
 pub(super) fn set_map(insns: &mut [Insn], fd: i32) -> usize {
+    set_maps(insns, &[(MAP_LEARN, fd)])
+}
+
+/// Puts the maps `fds` (placeholder, descriptor) into the loads of maps in
+/// `insns` ([`Asm::ld_map_fd`]; all in one pass, so a descriptor that
+/// equals another placeholder stays): how many there are.
+pub(super) fn set_maps(insns: &mut [Insn], fds: &[(i32, i32)]) -> usize {
     let mut n = 0;
     for insn in insns {
-        if insn.code == LD | IMM | Size::DW as u8 && insn.regs >> 4 == PSEUDO_MAP_FD {
+        if insn.code == LD | IMM | Size::DW as u8
+            && insn.regs >> 4 == PSEUDO_MAP_FD
+            && let Some(&(_, fd)) = fds.iter().find(|(placeholder, _)| *placeholder == insn.imm)
+        {
             insn.imm = fd;
             n += 1;
         }
@@ -263,6 +364,9 @@ pub(super) fn set_map(insns: &mut [Insn], fd: i32) -> usize {
 pub(super) const SKB_LEN: i16 = 0;
 /// Whom the frame is for (`PACKET_HOST`, `PACKET_OTHERHOST` …).
 pub(super) const SKB_PKT_TYPE: i16 = 4;
+/// `skb->pkt_type` of broadcast and multicast frames.
+pub(super) const PACKET_BROADCAST: i32 = 1;
+pub(super) const PACKET_MULTICAST: i32 = 2;
 pub(super) const SKB_PROTOCOL: i16 = 16;
 /// The VLAN tag in the metadata (outgoing, the bridge's): whether there is
 /// one, its TCI, its protocol (network order).
@@ -281,6 +385,7 @@ pub(super) const SKB_DATA: i16 = 76;
 #[cfg(test)]
 pub(super) const SKB_DATA_END: i16 = 80;
 // Helpers.
+pub(super) const MAP_LOOKUP_ELEM: i32 = 1;
 pub(super) const MAP_UPDATE_ELEM: i32 = 2;
 pub(super) const KTIME_GET_NS: i32 = 5;
 pub(super) const SKB_STORE_BYTES: i32 = 9;
@@ -434,6 +539,21 @@ impl Map {
             _ => Ok(()),
         }
     }
+
+    /// Sets the entry of `key` to `value` (the tests: an entry of their
+    /// own).
+    #[cfg(test)]
+    pub(super) fn update(&self, key: &[u8], value: &[u8]) -> Result<(), String> {
+        const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
+        if key.len() != self.key_size || value.len() != self.value_size {
+            return Err("a key or value of the wrong size for the BPF map".into());
+        }
+        let mut value = value.to_vec();
+        let mut attr = self.elem(Some(key), Some(&mut value));
+        sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr)
+            .map(drop)
+            .map_err(|e| format!("update the BPF map: {e}"))
+    }
 }
 
 /// The id of a loaded program (as `tc filter show` and `bpftool` say it).
@@ -574,11 +694,27 @@ fn raise_memlock() {
 /// its own, as if it came in on no interface; `ingress_ifindex` 0): what it
 /// returned, and the frame as it left.
 #[cfg(test)]
-#[allow(unsafe_code)]
 pub(super) fn test_run(prog: &OwnedFd, frame: &[u8]) -> Result<(u32, Vec<u8>), String> {
+    test_run_from(prog, frame, 0)
+}
+
+/// [`test_run`], the frame as if it came in on the interface `came_in_on`
+/// (`ingress_ifindex`: a frame the bridge forwards; 0: none). Kernels
+/// before 6.1 do not take that (`EINVAL`).
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(super) fn test_run_from(
+    prog: &OwnedFd,
+    frame: &[u8],
+    came_in_on: u32,
+) -> Result<(u32, Vec<u8>), String> {
     const BPF_PROG_TEST_RUN: libc::c_long = 10;
     let mut out = vec![0u8; frame.len() + 512];
     let size = |n: usize| u32::try_from(n).map_err(|e| e.to_string());
+    // The start of `struct __sk_buff`, up to `ingress_ifindex`.
+    let mut ctx = [0u8; 40];
+    ctx[usize::try_from(SKB_INGRESS_IFINDEX).unwrap_or(36)..]
+        .copy_from_slice(&came_in_on.to_ne_bytes());
     let mut attr = [0u8; ATTR_SIZE];
     put32(
         &mut attr,
@@ -590,9 +726,14 @@ pub(super) fn test_run(prog: &OwnedFd, frame: &[u8]) -> Result<(u32, Vec<u8>), S
     put64(&mut attr, 16, frame.as_ptr() as u64);
     put64(&mut attr, 24, out.as_mut_ptr() as u64);
     put32(&mut attr, 32, 1);
+    if came_in_on != 0 {
+        put32(&mut attr, 40, size(ctx.len())?);
+        put64(&mut attr, 48, ctx.as_ptr() as u64);
+    }
     // SAFETY: `attr` is a zeroed `union bpf_attr` prefix for
-    // BPF_PROG_TEST_RUN; the frame and the buffer for the result live for the
-    // duration of the call, with their sizes. The kernel writes the return
+    // BPF_PROG_TEST_RUN; the frame, the buffer for the result and the
+    // context live for the duration of the call, with their sizes (the
+    // context only read). The kernel writes the return
     // value and the size of the result back into `attr`.
     let rc = unsafe {
         libc::syscall(

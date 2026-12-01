@@ -7,14 +7,16 @@
 //! programs) and of splitting packets (before them).
 //!
 //! The programs that learn where the clients behind NAT are write into one
-//! map of the daemon ([`super::hook::LEARN_MAP`]), made with the first of
-//! them and kept while the daemon runs. Nothing is pinned: the programs a
-//! daemon before left write into its map, so a new daemon tells its own
-//! programs from those by their ids ([`HookState::own`]) and replaces the
-//! others that learn.
+//! map of the daemon ([`super::hook::LEARN_MAP`]), those of the local
+//! breakouts that learn the IPv6 routers of their VLANs (or divert IPv6 by
+//! them) use another ([`super::hook::ROUTERS6_MAP`]); each is made with the
+//! first program that uses it and kept while the daemon runs. Nothing is
+//! pinned: the programs a daemon before left use its maps, so a new daemon
+//! tells its own programs from those by their ids ([`HookState::own`]) and
+//! replaces the others that use a map (all of them: they share it).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -29,8 +31,12 @@ use rtnetlink::packet_route::tc::{
 };
 
 use super::bpf::Map;
+use super::breakout::Router6;
 use super::frag::{self, FRAG_HANDLE, FRAG_PRIO};
-use super::hook::{self, HOOK_HANDLE, HOOK_PRIO, HookSpec, LEARN_MAP, LEARN_MAP_SIZE, LearnKey};
+use super::hook::{
+    self, HOOK_HANDLE, HOOK_PRIO, HookSpec, LEARN_MAP, LEARN_MAP_SIZE, LearnKey, ROUTERS6_MAP,
+    ROUTERS6_MAP_SIZE, ROUTERS6_TIMEOUT_SECS,
+};
 use super::netlink::Netlink;
 use super::nft_ip::{ENDPOINT_TIMEOUT_SECS, Seen};
 use super::tc::{Direction, HookState, IfTc, TcOps, TcRule};
@@ -88,6 +94,31 @@ const LEARN_KEY_SIZE: u32 = 12;
 const _: () = assert!(std::mem::size_of::<LearnKey>() == LEARN_KEY_SIZE as usize);
 /// The size of its values (the time of the last keepalive).
 const LEARN_VALUE_SIZE: u32 = 8;
+/// The size of a key of the map of the IPv6 routers (`(id << 48) | MAC`)
+/// and of its values (the time it was seen first).
+const ROUTERS6_SIZE: u32 = 8;
+
+/// The maps of the daemon a program uses.
+#[derive(Debug, Clone, Copy, Default)]
+struct Uses {
+    /// The learned endpoints ([`LEARN_MAP`]).
+    learn: bool,
+    /// The IPv6 routers of the breakouts ([`ROUTERS6_MAP`]).
+    routers6: bool,
+}
+
+impl Uses {
+    fn of(spec: &HookSpec) -> Self {
+        Self {
+            learn: spec.learn.is_some(),
+            routers6: super::breakout_hook::uses_routers6(&spec.breakout),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.learn || self.routers6
+    }
+}
 
 /// A program of wanderlan this daemon loaded.
 #[derive(Debug)]
@@ -100,7 +131,7 @@ struct Program {
 
 /// The loaded programs of wanderlan (a filter keeps its own reference; a
 /// program no filter uses is released, see [`TcOps::tc_state`]) and the
-/// map of the learned endpoints.
+/// maps they use.
 #[derive(Debug, Default)]
 pub(super) struct Programs {
     /// By the hash of their spec ([`HookSpec::hash`]).
@@ -109,6 +140,8 @@ pub(super) struct Programs {
     /// them, kept while the daemon runs (the endpoints stay when the last
     /// program goes and another one comes).
     learn: Option<Map>,
+    /// The map of the IPv6 routers of the breakouts, the same way.
+    routers6: Option<Map>,
     /// Whether this kernel runs programs of wanderlan at all was found out
     /// (once, with the smallest program: [`super::bpf::probe`]).
     probed: bool,
@@ -119,19 +152,19 @@ pub(super) struct Programs {
 
 impl Programs {
     /// The descriptor of the program with the hash `hash`: loaded with
-    /// `load` once (with the map of the learned endpoints where it
-    /// `learns`), kept while a filter uses it. Before the first program,
-    /// `probe` finds out whether this kernel runs any; its failure is
-    /// remembered ([`TcOps::bpf_unavailable`]). A program the verifier
-    /// refuses is an error of its own (its filter is missing, the others
-    /// work): it is loaded again the next time. One that learns needs its id
-    /// (else it would look like one a daemon before left).
+    /// `load` once (with the maps it `uses`), kept while a filter uses it.
+    /// Before the first program, `probe` finds out whether this kernel runs
+    /// any; its failure is remembered ([`TcOps::bpf_unavailable`]). A
+    /// program the verifier refuses is an error of its own (its filter is
+    /// missing, the others work): it is loaded again the next time. One that
+    /// uses a map needs its id (else it would look like one a daemon before
+    /// left).
     fn fd(
         &mut self,
         hash: u32,
-        learns: bool,
+        uses: Uses,
         probe: impl FnOnce() -> Result<(), String>,
-        load: impl FnOnce(Option<BorrowedFd<'_>>) -> Result<OwnedFd, String>,
+        load: impl FnOnce(hookgen::Maps<'_>) -> Result<OwnedFd, String>,
     ) -> Result<u32, String> {
         if !self.probed {
             self.probed = true;
@@ -145,14 +178,30 @@ impl Programs {
         if let Some(program) = self.hooks.get(&hash) {
             return u32::try_from(program.fd.as_raw_fd()).map_err(|e| e.to_string());
         }
-        if learns && self.learn.is_none() {
+        if uses.learn && self.learn.is_none() {
             let map = Map::lru_hash(LEARN_MAP, LEARN_KEY_SIZE, LEARN_VALUE_SIZE, LEARN_MAP_SIZE)?;
             self.learn = Some(map);
         }
-        let fd = load(self.learn.as_ref().filter(|_| learns).map(Map::fd))?;
+        if uses.routers6 && self.routers6.is_none() {
+            let map = Map::lru_hash(
+                ROUTERS6_MAP,
+                ROUTERS6_SIZE,
+                ROUTERS6_SIZE,
+                ROUTERS6_MAP_SIZE,
+            )?;
+            self.routers6 = Some(map);
+        }
+        let fd = load(hookgen::Maps {
+            learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
+            routers6: self
+                .routers6
+                .as_ref()
+                .filter(|_| uses.routers6)
+                .map(Map::fd),
+        })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
-            Err(e) if learns => return Err(e),
+            Err(e) if uses.any() => return Err(e),
             Err(_) => None,
         };
         let raw = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
@@ -187,6 +236,38 @@ impl Programs {
         }
         Ok(out)
     }
+
+    /// The IPv6 routers in the map seen first less than `timeout` ago, `now`
+    /// the time of `CLOCK_MONOTONIC` in nanoseconds. The older ones stay
+    /// (the programs take them anew with the next advertisement; deleted
+    /// here, one just taken anew could go). None without the map.
+    fn routers6(&self, now: u64, timeout: Duration) -> Result<Vec<Router6>, String> {
+        let Some(map) = &self.routers6 else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (key, value) in map.entries()? {
+            let (Some((id, mac)), Ok(at)) =
+                (router6_key(&key), <[u8; 8]>::try_from(value.as_slice()))
+            else {
+                continue;
+            };
+            let age = Duration::from_nanos(now.saturating_sub(u64::from_ne_bytes(at)));
+            if age < timeout {
+                out.push(Router6 { id, mac, age });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The breakout and the MAC address of a key of the map of the IPv6 routers
+/// (`(id << 48) | MAC`, a u64 of the host).
+fn router6_key(bytes: &[u8]) -> Option<(u16, [u8; 6])> {
+    let key = u64::from_ne_bytes(bytes.try_into().ok()?);
+    let id = u16::try_from(key >> 48).ok()?;
+    let [_, _, mac @ ..] = key.to_be_bytes();
+    Some((id, mac))
 }
 
 /// A key of the map of the learned endpoints, from its bytes.
@@ -280,12 +361,10 @@ impl Netlink {
 
     /// The descriptor of the program for `spec` (see [`Programs::fd`]).
     fn program(&self, spec: &HookSpec) -> Result<u32, String> {
-        self.programs().fd(
-            spec.hash(),
-            spec.learn.is_some(),
-            super::bpf::probe,
-            |map| hookgen::load(spec, map),
-        )
+        self.programs()
+            .fd(spec.hash(), Uses::of(spec), super::bpf::probe, |maps| {
+                hookgen::load(spec, maps)
+            })
     }
 
     /// The keepalives the programs of the uplinks saw within
@@ -295,6 +374,32 @@ impl Netlink {
         self.programs()
             .learned(monotonic_ns(), timeout)
             .map_err(|e| SysError::new(format!("read the BPF map {LEARN_MAP}"), e))
+    }
+
+    /// The name of the program of wanderlan on interface `index` in
+    /// `direction` (`None`: none there), for the status: only read, the
+    /// programs this daemon holds stay as they are (unlike
+    /// [`TcOps::tc_state`], which runs with the reconciliation alone).
+    pub async fn hook_name(&self, index: u32, direction: Direction) -> SysResult<Option<String>> {
+        let filters = self.dump_filters(index, direction).await?;
+        Ok(filters
+            .iter()
+            .filter(|f| {
+                ((f.header.info >> 16) as u16, u32::from(f.header.handle))
+                    == (HOOK_PRIO, HOOK_HANDLE)
+            })
+            .filter_map(bpf_name)
+            .find(|name| hook::parse_name(name).is_some())
+            .map(|name| name.trim_end_matches('\0').to_string()))
+    }
+
+    /// The IPv6 routers the programs of the breakouts learned that still
+    /// count (see [`super::breakout::BreakoutOps::routers6`]).
+    pub(super) fn routers6(&self) -> SysResult<Vec<Router6>> {
+        let timeout = Duration::from_secs(ROUTERS6_TIMEOUT_SECS);
+        self.programs()
+            .routers6(monotonic_ns(), timeout)
+            .map_err(|e| SysError::new(format!("read the BPF map {ROUTERS6_MAP}"), e))
     }
 
     /// Puts a BPF filter (`fd`, named `name`) at `prio`/`handle` in a
@@ -662,41 +767,57 @@ mod tests {
             &[203, 0, 113, 7, 0x9c, 0x41, 0xca, 0x6e]
         );
         assert!(monotonic_ns() > 0);
+        // A router of the breakout 4106 (VLAN 10 of the second segment), the
+        // MAC address in the low 48 bits as read from the frame.
+        let key: u64 = (4106 << 48) | 0x0011_2233_4455;
+        assert_eq!(
+            router6_key(&key.to_ne_bytes()),
+            Some((4106, [0x00, 0x11, 0x22, 0x33, 0x44, 0x55]))
+        );
+        assert_eq!(router6_key(&[0; 4]), None);
     }
 
     /// A program the verifier refuses is an error of its own, loaded again
     /// the next time; only the probe says that the kernel runs none.
     #[test]
     fn a_refused_program_is_not_a_kernel_without_programs() {
-        let fd = |_: Option<BorrowedFd<'_>>| -> Result<OwnedFd, String> {
+        let fd = |_: hookgen::Maps<'_>| -> Result<OwnedFd, String> {
             Ok(std::fs::File::open("/dev/null").unwrap().into())
         };
+        let none = Uses::default();
         let mut programs = Programs::default();
         let refused = programs.fd(
             1,
-            false,
+            none,
             || Ok(()),
             |_| Err("refused by the verifier".into()),
         );
         assert_eq!(refused, Err("refused by the verifier".into()));
         assert_eq!(programs.unavailable, None);
-        assert!(programs.fd(2, false, || panic!("probed again"), fd).is_ok());
+        assert!(programs.fd(2, none, || panic!("probed again"), fd).is_ok());
         assert!(
-            programs.fd(1, false, || panic!("probed again"), fd).is_ok(),
+            programs.fd(1, none, || panic!("probed again"), fd).is_ok(),
             "loaded again"
         );
 
-        let mut none = Programs::default();
+        let mut without = Programs::default();
         let no = || Err("no BPF".to_string());
+        let both = Uses {
+            learn: true,
+            routers6: true,
+        };
         assert_eq!(
-            none.fd(1, true, no, |_| panic!("loaded")),
+            without.fd(1, both, no, |_| panic!("loaded")),
             Err("no BPF".into())
         );
         assert_eq!(
-            none.fd(2, false, || panic!("probed again"), |_| panic!("loaded")),
+            without.fd(2, none, || panic!("probed again"), |_| panic!("loaded")),
             Err("no BPF".into())
         );
-        assert!(none.learn.is_none(), "no map without BPF");
-        assert_eq!(none.unavailable.as_deref(), Some("no BPF"));
+        assert!(
+            without.learn.is_none() && without.routers6.is_none(),
+            "no map without BPF"
+        );
+        assert_eq!(without.unavailable.as_deref(), Some("no BPF"));
     }
 }

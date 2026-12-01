@@ -141,8 +141,14 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                             String::new()
                         };
                         format!("{}/{}{segments}", format::rate(rx), format::rate(tx))
-                    } else {
+                    } else if states
+                        .iter()
+                        .any(|s| s.ipv4.dev.is_some() || s.ipv6.dev.is_some())
+                    {
                         "setting up".into()
+                    } else {
+                        // Nothing breaks out (the families say why).
+                        "-".into()
                     },
                 ),
                 // Another site: only it knows what it does.
@@ -273,6 +279,13 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                             ),
                             theme::dim(),
                         ));
+                        // IPv6 only to the routers learned in the VLAN.
+                        if name == "IPv6" && b.ready {
+                            info.push(Line::styled(
+                                format!("{at} {}", format::routers6(&b.routers6)),
+                                theme::dim(),
+                            ));
+                        }
                     }
                     (None, Some(why)) => lines.push(Line::styled(
                         format!("{at} {name} goes through the tunnel: {why}"),

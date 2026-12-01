@@ -808,6 +808,10 @@ fn with_breakouts() -> App {
             tx_bps: 98_000_000,
             traffic: Traffic::default(),
             upnp: None,
+            routers6: vec![wanderlan_core::api::Router6 {
+                mac: "00:00:5e:00:02:01".into(),
+                age_secs: 310,
+            }],
         },
         BreakoutStatus {
             vid: 20,
@@ -829,6 +833,7 @@ fn with_breakouts() -> App {
             tx_bps: 0,
             traffic: Traffic::default(),
             upnp: None,
+            routers6: Vec::new(),
         },
     ];
     status.uplinks = vec![

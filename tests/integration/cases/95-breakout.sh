@@ -46,19 +46,21 @@ wait_eq 30 "site3: the breakout of VLAN 44 is in place" "true wlbo44" \
 wait_for 30 "site2 took the breakout of site3 over by sync" \
   x site2 "grep -q '^breakout = { 44 = {} }' /etc/wanderlan/network.toml"
 expect_ping c-site3 203.0.113.1 "VLAN 44: IPv4 to the internet through site3's uplink"
+check "the program of trunk0 sends VLAN 44 to its router, no table of the bridge does" \
+  x site3 "tc filter show dev trunk0 ingress | grep -q ' bo=44' && ! nft list table bridge wanderlan-breakout 2>/dev/null"
 check "the internet sees site3's uplink address, nothing unmasked" \
   eval '[ "$(seen uplink)" -gt 0 ] && [ "$(seen unmasked)" = 0 ]'
 # IPv6 breaks out by the router of the VLAN, learned from its neighbour
 # advertisement (asked for anew here).
 x c-site3 "ip -6 neigh flush dev trunk0.44" >/dev/null 2>&1 || true
 expect_ping c-site3 2001:db8:ffff::1 "VLAN 44: IPv6 to the internet through site3's uplink too"
-check "site3 learned the router of VLAN 44" \
-  x site3 "nft list set bridge wanderlan-breakout gw6_44 | grep -q 'elements = {'"
+wait_eq 10 "site3 learned the router of VLAN 44" "true" \
+  jqs site3 '.breakout[0].routers6 | length > 0'
 client_vlan c-site1 44 10.44.0.11/24
 x c-site1 "ip -6 addr add 2001:db8:44::11/64 dev trunk0.44 nodad 2>/dev/null || true"
 expect_ping c-site3 2001:db8:44::11 "VLAN 44: IPv6 to another device of the VLAN stays in the tunnel"
 check "a frame for a router goes to its port only (never into a tunnel)" \
-  x site3 "nft list table bridge wanderlan-breakout | grep -q 'ether daddr @routermacs oifname != @ports drop'"
+  x site3 "tc filter show dev \$(tun site2) egress | grep -q ' bodrop'"
 # Nothing the router of VLAN 44 (02:77:6c:00:00:2c) sends enters a tunnel:
 # its ARP request (a broadcast) and its answers reach the device at site3,
 # no device of VLAN 44 at another site.
@@ -85,23 +87,27 @@ check "a SYN through the breakout keeps its MSS (1460, not the tunnel's)" \
   x router "grep -q 'mss 1460' /tmp/syn44.txt"
 expect_ping c-site3 10.44.0.1 "private destinations still go through the tunnel"
 
-# nftables without bridge meta (a Raspberry Pi): the tables name the trunk
-# ports. The test kernel has it; the daemon is told to act as if not.
+# nftables without bridge meta (a Raspberry Pi) gets the same path: what
+# made 1.1.x name the trunk ports instead is ignored. A restarted daemon
+# puts the programs that learn the IPv6 routers (or send IPv6 to them) in
+# place anew, with its own map.
+rebound() { # rebound <mark>: site3 put both programs that learn in place since
+  [ "$(daemon_log_since site3 "$1" | grep -c 'the IPv6 routers of VLAN 44 are learned')" -ge 2 ]
+}
 mark=$(daemon_log_lines site3)
 x site3 "WANDERLAND_NO_BRIDGE_META=1 wl-daemon restart"
 wait_eq 60 "site3 without bridge meta: the breakout of VLAN 44 is in place" "true wlbo44" \
   jqs site3 '.breakout[0] | "\(.ready) \(.router)"'
-check "the tables name the trunk port, not the bridge" \
-  x site3 "t=\$(nft list table bridge wanderlan-breakout) && ! grep -q ibrname <<<\"\$t\" && grep -Eq 'iifname (\\{ )?\"trunk0\"( \\})? vlan id 44 jump bo_' <<<\"\$t\""
-said=$(daemon_log_since site3 "$mark" | grep -c 'the local breakout names the trunk ports instead' || true)
-check "site3 says so once ($said)" test "$said" = 1
+wait_for 60 "site3 put its programs that learn the routers in place anew" rebound "$mark"
+wait_for 30 "no table of the bridge, the program of trunk0 sends VLAN 44 to its router" \
+  x site3 "! nft list table bridge wanderlan-breakout 2>/dev/null && tc filter show dev trunk0 ingress | grep -q ' bo=44'"
 expect_ping c-site3 203.0.113.1 "without bridge meta: IPv4 to the internet through site3's uplink"
 x c-site3 "ip -6 neigh flush dev trunk0.44" >/dev/null 2>&1 || true
 expect_ping c-site3 2001:db8:ffff::1 "without bridge meta: IPv6 to the internet through site3's uplink"
 expect_ping c-site3 10.44.0.1 "without bridge meta: private destinations still go through the tunnel"
+mark=$(daemon_log_lines site3)
 x site3 "wl-daemon restart"
-wait_for 60 "site3 with bridge meta again" \
-  x site3 "nft list table bridge wanderlan-breakout | grep -q 'meta ibrname'"
+wait_for 60 "site3 is back, its programs that learn the routers in place anew" rebound "$mark"
 
 begin "Local breakout: UPnP and NAT-PMP of its own"
 
@@ -117,17 +123,17 @@ wait_for 30 "site3 is the gateway of VLAN 44" \
   x site3 "nft list chain inet wanderlan-breakout input | grep -q 'tcp dport 2869 accept'"
 wait_for 30 "c-site3 finds the UPnP gateway of site3 (192.0.0.8)" \
   x c-site3 "upnpc -m trunk0.44 -l 2>&1 | grep -q 'http://192.0.0.8:2869/rootDesc.xml'"
-# The router of VLAN 44 learned anew (the tables were written for UPnP).
+# The router of VLAN 44 (asked for anew: the restart above emptied the map).
 x c-site3 "ip -6 neigh flush dev trunk0.44" >/dev/null 2>&1 || true
 expect_ping c-site3 2001:db8:ffff::1 "with UPnP: IPv6 to the internet through site3's uplink"
-check "site3 knows the router of VLAN 44" \
-  x site3 "nft list set bridge wanderlan-breakout gw6_44 | grep -q 'elements = {'"
+wait_eq 10 "site3 knows the router of VLAN 44" "true" \
+  jqs site3 '.breakout[0].routers6 | length > 0'
 check "c-site3 opens TCP 18080 to its port 8080" \
   x c-site3 "upnpc -m trunk0.44 -e test -a 10.44.0.3 8080 18080 TCP 2>&1 | grep -qi 'is redirected'"
 wait_for 30 "site3 forwards 18080 of its uplink (to itself only) to c-site3" \
   x site3 "nft list chain inet wanderlan-upnp mapped_nat | grep -q 'fib daddr type local tcp dport 18080 dnat ip to 10.44.0.3:8080'"
-check "a mapping leaves the tables of the breakout alone (the router of VLAN 44 is still known)" \
-  x site3 "nft list set bridge wanderlan-breakout gw6_44 | grep -q 'elements = {'"
+check "a mapping leaves the breakout alone (the router of VLAN 44 is still known)" \
+  eval '[ "$(jqs site3 ".breakout[0].routers6 | length > 0")" = true ]'
 x c-site3 "rm -f /tmp/upnp.txt; (timeout 20 nc -l 8080 > /tmp/upnp.txt) >/dev/null 2>&1 &"
 sleep 1
 x router "echo through | timeout 5 nc -N -s 203.0.113.1 5.11.0.10 18080" >/dev/null 2>&1 || true
@@ -216,6 +222,8 @@ wait_for 30 "site3: no breakout interfaces" \
   x site3 "[ -z \"\$(ip -o link show | grep -E ' wlb[op][0-9]')\" ]"
 check "site3: no breakout tables, rules or routes" \
   x site3 "! nft list table inet wanderlan-breakout 2>/dev/null && ! nft list table bridge wanderlan-breakout 2>/dev/null && ! ip rule show | grep -q 'proto 87' && ! ip -6 rule show | grep -q 'proto 87'"
+check "site3: no program does anything of a breakout any more" \
+  x site3 "! for d in trunk0 \$(tun site2); do tc filter show dev \$d ingress; tc filter show dev \$d egress; done 2>/dev/null | grep -Eq ' (bo=|gw6=|bodrop)'"
 expect_no_ping c-site3 203.0.113.1 "VLAN 44 goes through the tunnel again"
 x router "nft delete table inet bo" || true
 client_vlan_del c-site2 44

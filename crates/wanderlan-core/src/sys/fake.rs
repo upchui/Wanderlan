@@ -43,12 +43,11 @@ pub struct FakeState {
     pub refuse_mss: bool,
     /// The verifier refuses the programs that keep the split horizon.
     pub refuse_split: bool,
+    /// The verifier refuses the programs with parts of a local breakout on
+    /// these interfaces.
+    pub refuse_breakout: BTreeSet<String>,
     /// The specs of the programs, by index and direction.
     pub hooks: BTreeMap<(u32, Direction), HookSpec>,
-    /// nftables without bridge meta: tables that use it fail.
-    pub no_bridge_meta: bool,
-    /// A table of the breakout failed for that.
-    bridge_meta_missed: bool,
     /// Bridge FDB entries.
     pub fdb: Vec<FdbEntry>,
     /// Log of all mutating calls, e.g. `create_bridge br0`.
@@ -85,6 +84,8 @@ pub struct FakeState {
     pub breakout: super::breakout::BreakoutState,
     /// What [`super::breakout::BreakoutOps::uplinks`] reports.
     pub uplinks: super::breakout::Uplinks,
+    /// The IPv6 routers the programs learned.
+    pub routers6: Vec<super::breakout::Router6>,
     /// Writing a sysctl fails (read-only, like in a container).
     pub sysctl_read_only: bool,
     /// A bridge asked for counters came without them.
@@ -198,14 +199,15 @@ impl FakeNet {
         self.lock().refuse_split = true;
     }
 
+    /// Behaves like a kernel whose verifier refuses the programs with parts
+    /// of a local breakout on interface `name` (the others load).
+    pub fn refuse_breakout_programs_on(&self, name: &str) {
+        self.lock().refuse_breakout.insert(name.to_string());
+    }
+
     /// Behaves like a kernel that runs no BPF programs.
     pub fn without_bpf(&self) {
         self.lock().no_bpf = Some("no BPF".into());
-    }
-
-    /// Behaves like nftables without bridge meta (`meta ibrname`).
-    pub fn without_bridge_meta(&self) {
-        self.lock().no_bridge_meta = true;
     }
 
     /// The VLAN rules in nftables.
@@ -233,6 +235,23 @@ impl FakeNet {
         let mut s = self.lock();
         s.nft_table = true;
         s.split.clone_from(split);
+    }
+
+    /// The breakouts of `specs` as 1.1.x left them: their table with the
+    /// table `bridge wanderlan-breakout` (which diverted the frames), and
+    /// all the rest as now.
+    pub fn add_old_breakout(&self, specs: &[super::breakout::BreakoutSpec]) {
+        let want = super::breakout::wanted(specs);
+        let mut s = self.lock();
+        s.breakout = super::breakout::BreakoutState {
+            nft: Some("1.1.x".into()),
+            old_bridge: true,
+            sysctls: s.breakout.sysctls.clone(),
+            ..want
+        };
+        for (path, value) in specs.iter().flat_map(|spec| &spec.sysctls) {
+            s.breakout.sysctls.insert(path.clone(), value.clone());
+        }
     }
 
     /// Sets what [`super::breakout::BreakoutOps::uplinks`] reports.
@@ -840,7 +859,14 @@ impl TcOps for FakeNet {
         if let Some(why) = &s.no_bpf {
             return Err(err(op, why));
         }
-        if (s.refuse_mss && spec.mss.is_some()) || (s.refuse_split && !spec.split.is_empty()) {
+        let refuse_breakout = spec.breakout != super::hook::BreakoutHook::default()
+            && s.links
+                .get(&index)
+                .is_some_and(|l| s.refuse_breakout.contains(&l.name));
+        if (s.refuse_mss && spec.mss.is_some())
+            || (s.refuse_split && !spec.split.is_empty())
+            || refuse_breakout
+        {
             return Err(err(op, "load the BPF program: Permission denied"));
         }
         let entry = s.tc.entry(index).or_default();
@@ -1013,6 +1039,7 @@ impl super::breakout::BreakoutOps for FakeNet {
         let b = &s.breakout;
         Ok(super::breakout::BreakoutState {
             nft: b.nft.clone(),
+            old_bridge: b.old_bridge,
             upnp: b.upnp.clone(),
             rules: b.rules.clone(),
             routes: b
@@ -1034,15 +1061,7 @@ impl super::breakout::BreakoutOps for FakeNet {
     async fn set_breakout(&self, specs: &[super::breakout::BreakoutSpec]) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("set_breakout {}", specs.len()));
-        let meta = !s.bridge_meta_missed;
-        if meta && s.no_bridge_meta && !specs.is_empty() {
-            s.bridge_meta_missed = true;
-            return Err(err(
-                "apply nftables tables wanderlan-breakout (bridge, inet)",
-                "Error: Could not process rule: Operation not supported meta ibrname \"br0\"",
-            ));
-        }
-        let want = super::breakout::wanted(specs, meta);
+        let want = super::breakout::wanted(specs);
         for (path, changed) in std::mem::take(&mut s.breakout.changed) {
             if want.sysctls.contains_key(&path) {
                 s.breakout.changed.insert(path, changed);
@@ -1056,7 +1075,6 @@ impl super::breakout::BreakoutOps for FakeNet {
                 continue;
             }
             if s.sysctl_read_only {
-                s.breakout.nft = None;
                 return Err(err(&format!("set sysctl {path}"), "Read-only file system"));
             }
             let own = path
@@ -1084,6 +1102,7 @@ impl super::breakout::BreakoutOps for FakeNet {
             }
         }
         s.breakout.nft = want.nft;
+        s.breakout.old_bridge = false;
         s.breakout.upnp = want.upnp;
         s.breakout.rules = want.rules;
         s.breakout.routes = want.routes;
@@ -1092,14 +1111,11 @@ impl super::breakout::BreakoutOps for FakeNet {
         Ok(())
     }
 
-    fn bridge_meta(&self) -> bool {
-        !self.lock().bridge_meta_missed
-    }
-
     async fn delete_breakout(&self) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push("delete_breakout".into());
         s.breakout.nft = None;
+        s.breakout.old_bridge = false;
         s.breakout.upnp = None;
         s.breakout.rules.clear();
         s.breakout.routes.clear();
@@ -1111,5 +1127,9 @@ impl super::breakout::BreakoutOps for FakeNet {
             }
         }
         Ok(())
+    }
+
+    async fn routers6(&self) -> SysResult<Vec<super::breakout::Router6>> {
+        Ok(self.lock().routers6.clone())
     }
 }

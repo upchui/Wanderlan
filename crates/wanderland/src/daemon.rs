@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1184,9 +1183,6 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     let _ = std::fs::remove_file(&args.socket);
     result
 }
-
-/// Whether it said that the breakout goes without the bridge meta.
-static NO_BRIDGE_META_SAID: AtomicBool = AtomicBool::new(false);
 
 /// How long after a tunnel came up its receive work is calibrated (both
 /// ends of the tunnel up).
@@ -5510,12 +5506,6 @@ impl Controller {
             return Ok(Vec::new());
         }
         let changes = applied.changes;
-        // Said once per run of the daemon (the kernel stays as it is).
-        if !self.sys.bridge_meta() && !NO_BRIDGE_META_SAID.swap(true, Ordering::Relaxed) {
-            self.events.info(
-                "nftables of this kernel has no bridge meta (nft_meta_bridge; e.g. not built into Raspberry Pi kernels): the local breakout names the trunk ports instead",
-            );
-        }
         for conflict in &applied.conflicts {
             self.error_once(format!(
                 "Left out because another network on this box has it: {conflict}"
@@ -6122,6 +6112,7 @@ impl Controller {
         }
         self.runtime.sysctls = values;
         self.runtime.sysctl_writable = sysctls.writable();
+        self.runtime.bpf_unavailable = self.sys.bpf_unavailable();
         self.runtime.ipv6_disabled =
             !std::path::Path::new(wanderlan_core::sys::breakout::SYSCTL_ROOT)
                 .join("ipv6")
@@ -6772,11 +6763,46 @@ impl Controller {
                 ..BreakoutFamily::default()
             },
         };
+        // The IPv6 routers the programs learned (only where IPv6 breaks out).
+        let routers6 = if desired.breakout.iter().any(|b| b.v6.is_ok()) {
+            self.sys.routers6().await.unwrap_or_else(|e| {
+                debug!("{e}");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        // The VLANs the programs of the trunk ports of the segments with a
+        // breakout send to their routers (as their names say).
+        let mut diverted: BTreeMap<&str, Vec<u16>> = BTreeMap::new();
+        for trunk in desired
+            .trunks
+            .iter()
+            .filter(|t| desired.breakout.iter().any(|b| b.bridge == t.bridge))
+        {
+            if let Some(link) = links.iter().find(|l| l.name == trunk.name) {
+                let name = self
+                    .sys
+                    .net
+                    .hook_name(link.index, Direction::Ingress)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                diverted.insert(
+                    trunk.name.as_str(),
+                    wanderlan_core::datapath::diverted_vlans(&name),
+                );
+            }
+        }
         let breakout = desired
             .breakout
             .iter()
             .map(|b| {
                 let router = links.iter().find(|l| l.name == b.router);
+                let mut learned: Vec<&wanderlan_core::sys::breakout::Router6> =
+                    routers6.iter().filter(|r| r.id == b.id).collect();
+                learned.sort_by_key(|r| r.age);
                 let port = links.iter().find(|l| l.name == b.port);
                 let (rx_bps, tx_bps) = rates.get(&b.router).copied().unwrap_or_default();
                 BreakoutStatus {
@@ -6789,8 +6815,22 @@ impl Controller {
                     except: b.except.iter().map(ToString::to_string).collect(),
                     ipv4: family(&b.v4),
                     ipv6: family(&b.v6),
+                    // Frames go to its router: the pair is in place, and
+                    // the program of each trunk port of its segment there
+                    // is sends them (which it does only while everything
+                    // else of it is in place).
                     ready: router.is_some_and(|l| l.admin_up)
-                        && port.is_some_and(|l| l.admin_up && l.master.is_some()),
+                        && port.is_some_and(|l| l.admin_up && l.master.is_some())
+                        && b.active()
+                        && {
+                            let mut trunks = desired
+                                .trunks
+                                .iter()
+                                .filter(|t| t.bridge == b.bridge)
+                                .filter_map(|t| diverted.get(t.name.as_str()))
+                                .peekable();
+                            trunks.peek().is_some() && trunks.all(|vids| vids.contains(&b.vid))
+                        },
                     blocked: (!self.forward_drops.is_empty()).then(|| {
                         format!(
                             "{} drops forwarded packets (its policy): it must accept those of {} (e.g. Docker: DOCKER-USER, ufw: route allow)",
@@ -6804,6 +6844,13 @@ impl Controller {
                     upnp: b
                         .upnp
                         .then(|| self.upnp_status.get(&b.router).cloned().unwrap_or_default()),
+                    routers6: learned
+                        .iter()
+                        .map(|r| api::Router6 {
+                            mac: wanderlan_core::breakout::mac_text(&r.mac),
+                            age_secs: r.age.as_secs(),
+                        })
+                        .collect(),
                 }
             })
             .collect();
@@ -6892,14 +6939,8 @@ impl Controller {
         let mut out = Vec::new();
         if let Some(why) = self.sys.bpf_unavailable() {
             out.push(format!(
-                "BPF: no MSS clamping, no VLAN mappings, no split horizon where VLANs pass on between servers, no splitting of packets too large for the path, no broadcast DHCP replies, no clients behind NAT ({why})"
+                "BPF: no MSS clamping, no VLAN mappings, no split horizon where VLANs pass on between servers, no splitting of packets too large for the path, no broadcast DHCP replies, no clients behind NAT, no local breakout ({why})"
             ));
-        }
-        if !self.sys.bridge_meta() {
-            out.push(
-                "Local breakout: its rules name the trunk ports (no bridge meta in nftables, nft_meta_bridge)"
-                    .to_string(),
-            );
         }
         out.extend(KERNEL_MISSING.get().into_iter().flatten().cloned());
         out

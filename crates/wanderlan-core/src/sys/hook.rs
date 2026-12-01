@@ -66,6 +66,10 @@ pub struct HookSpec {
     /// Learning where the clients behind NAT are (incoming frames of an
     /// uplink, [`super::learn`]).
     pub learn: Option<Learn>,
+    /// The parts of the local breakouts on this interface and direction
+    /// ([`super::breakout_hook`]), as the table `bridge wanderlan-breakout`
+    /// of nftables did them.
+    pub breakout: BreakoutHook,
     /// Split IPv4 packets larger than this many bytes (outgoing frames of a
     /// tunnel, [`super::frag`]).
     pub frag: Option<u16>,
@@ -83,6 +87,103 @@ pub struct Learn {
     /// The VNIs of the clients by tunnel port.
     pub ports: BTreeMap<u16, BTreeSet<u32>>,
 }
+
+/// What a program does for the local breakouts of its bridge (see the
+/// table `bridge wanderlan-breakout` of 1.1.x, `nft_body` in
+/// [`super::breakout`]). Every list sorted; all empty: nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BreakoutHook {
+    /// Ingress of a trunk port: the VLAN its untagged frames have in the
+    /// bridge (its PVID), for `learn6` and `divert` (`meta ibrpvid`).
+    pub untagged_vid: Option<u16>,
+    /// Ingress (trunk port, tunnel): the IPv6 routers of these VLANs are
+    /// learned into [`ROUTERS6_MAP`]: the source MAC of a router
+    /// advertisement, or of a neighbour advertisement with the router
+    /// flag, in the VLAN (tagged; untagged where it is `untagged_vid`).
+    pub learn6: Vec<BreakoutVlan>,
+    /// Ingress of a trunk port: the unicast frames of these VLANs that
+    /// leave the network go to the router of the VLAN instead (destination
+    /// MAC rewritten), after the VLAN rules and `learn6`.
+    pub divert: Vec<Divert>,
+    /// Egress of a trunk port or tunnel, forwarded frames: a frame to one
+    /// of these router MACs is dropped (it goes to its breakout port
+    /// only).
+    pub router_macs: Vec<[u8; 6]>,
+    /// Egress of a tunnel, forwarded frames: frames that came in through a
+    /// breakout port (these interface indexes) are dropped.
+    pub from_ports: Vec<u32>,
+    /// Egress of a tunnel, forwarded frames: SSDP to UDP port 1900 that
+    /// came in through a trunk port in a VLAN with UPnP of its own (trunk
+    /// index, VLAN) is dropped.
+    pub ssdp_from_trunks: Vec<(u32, u16)>,
+    /// Egress of a trunk port, forwarded frames: SSDP from UDP port 1900 in
+    /// these VLANs (with UPnP of their own) that came in through neither a
+    /// trunk port nor a breakout port (`inner`) is dropped.
+    pub ssdp_replies: Vec<u16>,
+    /// The interface indexes of all trunk ports and breakout ports of the
+    /// box (for `ssdp_replies`).
+    pub inner: Vec<u32>,
+    /// Egress of a trunk port, forwarded frames: frames that came in
+    /// through a breakout port (index; true: its router answers UPnP, its
+    /// SSDP announcements pass) are filtered as the chain `from_port` did.
+    pub port_filter: Vec<(u32, bool)>,
+    /// Egress of a breakout port: what may reach its router.
+    pub to_port: Option<ToPort>,
+}
+
+/// A VLAN of a local breakout: its ID in the bridge and its number
+/// ([`crate::breakout::id`], the key of its routers in [`ROUTERS6_MAP`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BreakoutVlan {
+    /// The VLAN in the bridge.
+    pub vid: u16,
+    /// Its number.
+    pub id: u16,
+}
+
+/// The frames of a VLAN that go to its router (the chain `bo_<id>`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Divert {
+    /// The VLAN.
+    pub vlan: BreakoutVlan,
+    /// The MAC address of its router.
+    pub mac: [u8; 6],
+    /// IPv4 breaks out: to every destination outside these ranges (sorted,
+    /// neither overlapping nor touching; the private and special ones and
+    /// the exceptions). `None`: IPv4 does not break out.
+    pub keep4: Option<Vec<(u32, u32)>>,
+    /// IPv6 breaks out: frames to a router learned in the VLAN, to every
+    /// destination outside these ranges. `None`: IPv6 does not.
+    pub keep6: Option<Vec<(u128, u128)>>,
+    /// The router answers UPnP (TCP to 192.0.0.8 port 2869 goes to it).
+    pub upnp: bool,
+    /// And NAT-PMP (UDP port 5351 goes to it).
+    pub natpmp: bool,
+}
+
+/// What may reach the router of a breakout port (the chain `to_port`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToPort {
+    /// The interface indexes of all trunk ports of the box: only frames
+    /// from them.
+    pub trunks: Vec<u32>,
+    /// The MAC address of its router: only frames to it,
+    pub mac: [u8; 6],
+    /// but SSDP searches too where it answers UPnP.
+    pub upnp: bool,
+}
+
+/// Name of the map of the IPv6 routers learned in the VLANs of the
+/// breakouts (LRU hash, owned by the daemon, not pinned): key `(id << 48) |
+/// MAC` (u64, the MAC in its 48 low bits as read big-endian from the
+/// frame), value the time it was first seen (u64, nanoseconds of
+/// `CLOCK_MONOTONIC`); an entry counts for [`ROUTERS6_TIMEOUT_SECS`] from
+/// then (as the dynamic sets `gw6_<id>` did: added, not refreshed).
+pub const ROUTERS6_MAP: &str = "wl_rtr6";
+/// Entries of the map.
+pub const ROUTERS6_MAP_SIZE: u32 = 1024;
+/// How long a learned router counts.
+pub const ROUTERS6_TIMEOUT_SECS: u64 = 7200;
 
 /// Name of the map of the learned endpoints (LRU hash, owned by the daemon,
 /// not pinned): key [`LearnKey`], value the time of the last keepalive (u64,
@@ -152,6 +253,7 @@ impl HookSpec {
             mss: None,
             nat: None,
             learn: None,
+            breakout: BreakoutHook::default(),
             frag: None,
         }
     }
@@ -164,6 +266,7 @@ impl HookSpec {
             && self.mss.is_none()
             && self.nat.is_none()
             && self.learn.is_none()
+            && self.breakout == BreakoutHook::default()
             && self.frag.is_none()
     }
 
@@ -190,6 +293,24 @@ impl HookSpec {
         let head = NAME_PREFIX.len() + 1 + 8 + 1;
         // The tokens after the VLAN rules (short ones).
         let mut rest = Vec::new();
+        let bo = &self.breakout;
+        if !bo.divert.is_empty() {
+            let ids: Vec<String> = bo.divert.iter().map(|d| d.vlan.vid.to_string()).collect();
+            rest.push(format!("bo={}", ids.join(",")));
+        }
+        if !bo.learn6.is_empty() {
+            let ids: Vec<String> = bo.learn6.iter().map(|v| v.vid.to_string()).collect();
+            rest.push(format!("gw6={}", ids.join(",")));
+        }
+        if !bo.router_macs.is_empty()
+            || !bo.from_ports.is_empty()
+            || !bo.ssdp_from_trunks.is_empty()
+            || !bo.ssdp_replies.is_empty()
+            || !bo.port_filter.is_empty()
+            || bo.to_port.is_some()
+        {
+            rest.push("bodrop".into());
+        }
         if !self.split.is_empty() {
             rest.push(format!("split={}", self.split.len()));
         }
@@ -290,6 +411,25 @@ impl HookSpec {
                 .to_string()
             })
             .collect();
+        for d in &self.breakout.divert {
+            parts.push(format!(
+                "frames of VLAN {} to the internet go to its router (local breakout)",
+                d.vlan.vid
+            ));
+        }
+        for v in &self.breakout.learn6 {
+            parts.push(format!("the IPv6 routers of VLAN {} are learned", v.vid));
+        }
+        if self.breakout.router_macs.len()
+            + self.breakout.from_ports.len()
+            + self.breakout.ssdp_from_trunks.len()
+            + self.breakout.ssdp_replies.len()
+            + self.breakout.port_filter.len()
+            + usize::from(self.breakout.to_port.is_some())
+            > 0
+        {
+            parts.push("the frames of the breakout routers stay where they belong".into());
+        }
         for from in &self.split {
             let vlans: Vec<String> = from
                 .vlans
@@ -364,6 +504,8 @@ pub struct HookName {
     pub nat: Option<u16>,
     /// The token `learn=`: learning where the clients behind NAT are.
     pub learn: bool,
+    /// The tokens `bo=`, `gw6=`, `bodrop`: parts of a local breakout.
+    pub breakout: bool,
     /// The token `frag=`.
     pub frag: Option<u16>,
 }
@@ -394,6 +536,7 @@ pub fn parse_name(name: &str) -> Option<HookName> {
         mss: None,
         nat: None,
         learn: false,
+        breakout: false,
         frag: None,
     };
     for word in words {
@@ -414,6 +557,8 @@ pub fn parse_name(name: &str) -> Option<HookName> {
             out.nat = port.parse().ok();
         } else if word.starts_with("learn=") {
             out.learn = true;
+        } else if word.starts_with("bo=") || word.starts_with("gw6=") || word == "bodrop" {
+            out.breakout = true;
         } else if let Some(limit) = word.strip_prefix("frag=") {
             out.frag = limit.parse().ok();
         }
@@ -435,6 +580,7 @@ pub fn parse_filter_name(name: &str) -> Option<HookName> {
             mss: None,
             nat: None,
             learn: false,
+            breakout: false,
             frag: None,
         })
     })
@@ -513,6 +659,7 @@ mod tests {
                 mss: None,
                 nat: None,
                 learn: false,
+                breakout: false,
                 frag: Some(1446),
             }
         );
@@ -549,6 +696,7 @@ mod tests {
                 mss: None,
                 nat: None,
                 learn: false,
+                breakout: false,
                 frag: None,
             })
         );

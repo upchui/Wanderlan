@@ -1148,7 +1148,10 @@ pub struct BreakoutStatus {
     pub ipv4: BreakoutFamily,
     /// How IPv6 leaves.
     pub ipv6: BreakoutFamily,
-    /// The veth pair is in place (up, in its bridge and VLAN).
+    /// Frames go to its router: the veth pair is in place (up, in its bridge
+    /// and VLAN), a family breaks out, and the BPF programs of the trunk
+    /// ports send it what leaves the network (only once everything else of
+    /// it is in place).
     pub ready: bool,
     /// Another firewall on this box drops forwarded packets: the breakout
     /// cannot work until it accepts them.
@@ -1164,6 +1167,21 @@ pub struct BreakoutStatus {
     /// UPnP and NAT-PMP of the VLAN, where it has them.
     #[serde(default)]
     pub upnp: Option<UpnpStatus>,
+    /// The IPv6 routers of the VLAN the box learned (where IPv6 breaks
+    /// out): IPv6 to them breaks out, the youngest first.
+    #[serde(default)]
+    pub routers6: Vec<Router6>,
+}
+
+/// An IPv6 router of the VLAN of a breakout, learned from its router
+/// advertisements or its neighbour advertisements with the router flag.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Router6 {
+    /// Its MAC address.
+    pub mac: String,
+    /// How long ago it was seen first, in seconds (it counts for 2 hours
+    /// from then, and is learned anew with its next advertisement).
+    pub age_secs: u64,
 }
 
 /// The gateway of a breakout with UPnP: what its devices opened, and how

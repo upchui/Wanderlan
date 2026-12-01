@@ -21,6 +21,13 @@
 //! * On a site with clients behind NAT ([`Desired::learn`]), every uplink
 //!   ([`uplinks`]): on its ingress, the keepalives of the clients tell where
 //!   they are ([`crate::sys::learn`]).
+//! * The local breakouts ([`Desired::breakout`], [`breakout_of`]), as the
+//!   table `bridge wanderlan-breakout` of 1.1.x did it: the trunk ports and
+//!   tunnels of a segment with a breakout learn the IPv6 routers of its
+//!   VLANs as frames come in; a trunk port sends what leaves the network to
+//!   the router of its VLAN ([`routable`]); the trunk ports, tunnels and
+//!   breakout ports drop what must not reach a router or come from one as
+//!   frames leave.
 //!
 //! An interface and direction with nothing to do gets no program. Where the
 //! kernel runs no BPF programs of wanderlan, nothing gets one.
@@ -28,13 +35,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::breakout::is_breakout_name;
-use crate::desired::Desired;
+use crate::desired::{Desired, TrunkSpec, TunnelSpec};
 use crate::reconcile::{Actual, is_owned};
-use crate::sys::hook::{DhcpFrom, HookSpec, Learn, Mss, SplitFrom};
+use crate::sys::breakout::{BreakoutSpec, keep_ranges};
+use crate::sys::hook::{
+    BreakoutHook, BreakoutVlan, DhcpFrom, Divert, HookSpec, Learn, Mss, SplitFrom, ToPort,
+};
 use crate::sys::nft::{MssRule, PortDir};
 use crate::sys::nft_ip::FixedRule;
 use crate::sys::tc::Direction;
-use crate::sys::{ARPHRD_ETHER, ARPHRD_LOOPBACK, LinkKind, LinkState, vlan};
+use crate::sys::{ARPHRD_ETHER, ARPHRD_LOOPBACK, LinkKind, LinkState, VlanFlags, vlan};
 use crate::topology::is_tunnel_name;
 
 /// The programs the desired state asks for, by interface and direction;
@@ -138,8 +148,269 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
             .or_insert_with(|| HookSpec::new(Direction::Egress))
             .split = split;
     }
+    for ((name, direction), part) in breakout_of(desired, actual) {
+        out.entry((name, direction))
+            .or_insert_with(|| HookSpec::new(direction))
+            .breakout = part;
+    }
     out.retain(|_, spec| !spec.is_empty());
     out
+}
+
+/// The veth pair of `spec` is in place: both ends ours and veths, the port
+/// in the bridge of `spec` in its VLAN (untagged), both ends up.
+pub fn breakout_ready(spec: &BreakoutSpec, actual: &Actual) -> bool {
+    let veth = LinkKind::Other("veth".into());
+    let (Some(router), Some(port)) = (actual.links.get(&spec.router), actual.links.get(&spec.port))
+    else {
+        return false;
+    };
+    let bridge = actual
+        .links
+        .get(&spec.bridge)
+        .filter(|b| is_owned(b) && matches!(b.kind, LinkKind::Bridge(_)));
+    [router, port]
+        .iter()
+        .all(|l| is_owned(l) && l.kind == veth && l.admin_up)
+        && bridge.is_some_and(|b| port.master == Some(b.index))
+        && actual.vlans.get(&port.index).and_then(|v| v.get(&spec.vid)) == Some(&VlanFlags::NATIVE)
+}
+
+/// The VLANs whose frames a program sends to their routers, as the name of
+/// its filter says them (`wl i… bo=20,30`, [`HookSpec::tokens`]).
+pub fn diverted_vlans(name: &str) -> Vec<u16> {
+    name.split_whitespace()
+        .find_map(|token| token.strip_prefix("bo="))
+        .map(|vids| vids.split(',').filter_map(|v| v.parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// The breakouts frames may go to now: at least one family breaks out,
+/// the veth pair is in place ([`breakout_ready`]), and all the rest of it
+/// is in the kernel ([`crate::sys::breakout::BreakoutState::holds`]). The
+/// reconciliation puts the rest in place first (so a new breakout gets
+/// frames from the round after) and takes it away only after the programs
+/// stopped sending frames there. Not read: none.
+pub fn routable<'a>(desired: &'a Desired, actual: &Actual) -> Vec<&'a BreakoutSpec> {
+    if actual.breakout_error.is_some() {
+        return Vec::new();
+    }
+    desired
+        .breakout
+        .iter()
+        .filter(|s| s.active() && breakout_ready(s, actual) && actual.breakout.holds(s))
+        .collect()
+}
+
+/// A breakout port there is: its interface index, the MAC address of its
+/// router and its breakout (`None`: one that goes, by its name).
+struct Port<'a> {
+    index: u32,
+    mac: [u8; 6],
+    spec: Option<&'a BreakoutSpec>,
+}
+
+/// The parts of the local breakouts in the programs, by interface and
+/// direction, as the table `bridge wanderlan-breakout` of 1.1.x had them
+/// (`nft_body` of 1.1.x in [`crate::sys::breakout`]; its sets `trunks`,
+/// `ports` and `routermacs`, and its chains `forward`, `from_port` and
+/// `to_port`, saw every bridge of the box, so the drops are on every trunk
+/// port and tunnel here too):
+/// * learning the IPv6 routers (`gw6_<id>`): on the way in of the trunk
+///   ports and tunnels of the segment (`meta ibrname`), for each VLAN whose
+///   IPv6 breaks out; untagged frames of a trunk port in its native VLAN;
+/// * which frames go to a router (`bo_<id>`): on the way in of the trunk
+///   ports of the segment, for the [`routable`] breakouts only;
+/// * a frame for a router goes to its port and nowhere else (also while the
+///   port is gone and a rewrite is still in place: it would flood the
+///   tunnels), nothing a router sends enters a tunnel, and only its answers,
+///   ARP and neighbour discovery (and its SSDP where it answers UPnP) reach
+///   a trunk port: on the way out of every trunk port and tunnel, for the
+///   breakouts wanted and the breakout ports there are (one that goes keeps
+///   them until it is gone);
+/// * a router gets only the frames for it from a trunk port (and the SSDP
+///   searches where it answers UPnP): on the way out of its port;
+/// * a VLAN with UPnP of its own: the SSDP of the gateway of the network
+///   does not reach its devices, nor theirs it, and that of its router
+///   passes, for the routable breakouts (as the table of 1.1.x had all of
+///   it for the breakouts in place).
+pub fn breakout_of(
+    desired: &Desired,
+    actual: &Actual,
+) -> BTreeMap<(String, Direction), BreakoutHook> {
+    let mut out: BTreeMap<(String, Direction), BreakoutHook> = BTreeMap::new();
+    let index = |name: &str| actual.links.get(name).map(|l| l.index);
+    let specs = &desired.breakout;
+    let upnp = |s: &BreakoutSpec| s.upnp_uplink().is_some();
+    // The breakout ports there are: those wanted, and ours that go (the MAC
+    // address of their router from their name).
+    let mut ports: Vec<Port<'_>> = specs
+        .iter()
+        .filter_map(|s| {
+            Some(Port {
+                index: index(&s.port)?,
+                mac: s.mac,
+                spec: Some(s),
+            })
+        })
+        .collect();
+    ports.extend(
+        actual
+            .links
+            .values()
+            .filter(|l| is_owned(l) && crate::breakout::is_port_name(&l.name))
+            .filter(|l| !specs.iter().any(|s| s.port == l.name))
+            .filter_map(|l| {
+                let (segment, vid) = crate::breakout::parse_name(&l.name)?;
+                Some(Port {
+                    index: l.index,
+                    mac: crate::breakout::mac(segment, vid),
+                    spec: None,
+                })
+            }),
+    );
+    if specs.is_empty() && ports.is_empty() {
+        return out;
+    }
+    let trunks: Vec<(&TrunkSpec, u32)> = desired
+        .trunks
+        .iter()
+        .filter_map(|t| Some((t, index(&t.name)?)))
+        .collect();
+    let tunnels: Vec<&TunnelSpec> = desired
+        .tunnels
+        .iter()
+        .filter(|t| index(&t.name).is_some())
+        .collect();
+    let routable = routable(desired, actual);
+    // Where the box is the UPnP gateway of a VLAN: only while its router
+    // gets frames (the SSDP of the gateway of the network is hidden from it
+    // then too).
+    let upnp_now = |s: &BreakoutSpec| upnp(s) && routable.iter().any(|r| r.id == s.id);
+    let sorted = |mut v: Vec<u32>| {
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    // The sets of 1.1.x: the trunk ports of the segments with a breakout,
+    // the breakout ports, the MAC addresses of the routers.
+    let trunk_set = sorted(
+        trunks
+            .iter()
+            .filter(|(t, _)| specs.iter().any(|s| s.bridge == t.bridge))
+            .map(|(_, i)| *i)
+            .collect(),
+    );
+    let port_set = sorted(ports.iter().map(|p| p.index).collect());
+    let mut router_macs: Vec<[u8; 6]> = specs
+        .iter()
+        .map(|s| s.mac)
+        .chain(ports.iter().map(|p| p.mac))
+        .collect();
+    router_macs.sort_unstable();
+    router_macs.dedup();
+    let mut port_filter: Vec<(u32, bool)> = ports
+        .iter()
+        .map(|p| (p.index, p.spec.is_some_and(upnp_now)))
+        .collect();
+    port_filter.sort_unstable();
+    let vlan_of = |s: &BreakoutSpec| BreakoutVlan {
+        vid: s.vid,
+        id: s.id,
+    };
+    // The VLANs of `bridge` whose IPv6 routers are learned.
+    let learn6 = |bridge: &str| {
+        let mut v: Vec<BreakoutVlan> = specs
+            .iter()
+            .filter(|s| s.bridge == bridge && s.v6.is_ok())
+            .map(vlan_of)
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    for (trunk, _) in &trunks {
+        let bridge = trunk.bridge.as_str();
+        let learn6 = learn6(bridge);
+        let mut divert: Vec<Divert> = routable
+            .iter()
+            .filter(|s| s.bridge == bridge)
+            .map(|s| {
+                let keep = keep_ranges(s);
+                Divert {
+                    vlan: vlan_of(s),
+                    mac: s.mac,
+                    keep4: s.v4.is_ok().then_some(keep.v4),
+                    keep6: s.v6.is_ok().then_some(keep.v6),
+                    upnp: upnp(s),
+                    natpmp: s.natpmp_on(),
+                }
+            })
+            .collect();
+        divert.sort();
+        // Its untagged frames: those of its native VLAN, where that breaks
+        // out.
+        let untagged_vid = specs
+            .iter()
+            .filter(|s| s.bridge == bridge && s.untagged.contains(&trunk.name))
+            .map(|s| s.vid)
+            .find(|vid| {
+                learn6.iter().any(|v| v.vid == *vid) || divert.iter().any(|d| d.vlan.vid == *vid)
+            });
+        if !learn6.is_empty() || !divert.is_empty() {
+            let ingress = part(&mut out, &trunk.name, Direction::Ingress);
+            ingress.untagged_vid = untagged_vid;
+            ingress.learn6 = learn6;
+            ingress.divert = divert;
+        }
+        let mut ssdp_replies: Vec<u16> = routable
+            .iter()
+            .filter(|s| upnp(s) && s.trunks.contains(&trunk.name))
+            .map(|s| s.vid)
+            .collect();
+        ssdp_replies.sort_unstable();
+        let egress = part(&mut out, &trunk.name, Direction::Egress);
+        egress.router_macs.clone_from(&router_macs);
+        egress.port_filter.clone_from(&port_filter);
+        if !ssdp_replies.is_empty() {
+            egress.inner = sorted(trunk_set.iter().chain(&port_set).copied().collect());
+        }
+        egress.ssdp_replies = ssdp_replies;
+    }
+    for tunnel in &tunnels {
+        let learn6 = learn6(&tunnel.bridge);
+        if !learn6.is_empty() {
+            part(&mut out, &tunnel.name, Direction::Ingress).learn6 = learn6;
+        }
+        let mut ssdp_from_trunks: Vec<(u32, u16)> = routable
+            .iter()
+            .filter(|s| upnp(s) && s.bridge == tunnel.bridge)
+            .flat_map(|s| s.trunks.iter().filter_map(|t| index(t)).map(|i| (i, s.vid)))
+            .collect();
+        ssdp_from_trunks.sort_unstable();
+        let egress = part(&mut out, &tunnel.name, Direction::Egress);
+        egress.router_macs.clone_from(&router_macs);
+        egress.from_ports.clone_from(&port_set);
+        egress.ssdp_from_trunks = ssdp_from_trunks;
+    }
+    for port in &ports {
+        let Some(spec) = port.spec else { continue };
+        part(&mut out, &spec.port, Direction::Egress).to_port = Some(ToPort {
+            trunks: trunk_set.clone(),
+            mac: spec.mac,
+            upnp: upnp_now(spec),
+        });
+    }
+    out.retain(|_, part| *part != BreakoutHook::default());
+    out
+}
+
+/// The part of an interface and direction, to fill in.
+fn part<'a>(
+    out: &'a mut BTreeMap<(String, Direction), BreakoutHook>,
+    name: &str,
+    direction: Direction,
+) -> &'a mut BreakoutHook {
+    out.entry((name.to_string(), direction)).or_default()
 }
 
 /// The interfaces the tunnel packets of the clients behind NAT may come in
@@ -604,6 +875,240 @@ mod tests {
         // Without clients behind NAT: none.
         let d = desired("heim");
         assert!(super::hooks(&d, &there).values().all(|s| s.learn.is_none()));
+    }
+
+    /// haus3 as a client of heim, breaking out VLAN 20 (untagged on its
+    /// trunk port), VLAN 30 (with UPnP) and VLAN 40, IPv4 and IPv6 by eth0:
+    /// the veth pairs of 20 and 30 in place with the rest of them, the pair
+    /// of 40 not there yet.
+    fn breakouts() -> (Desired, Actual) {
+        use crate::sys::breakout::{Uplink, Uplinks, wanted};
+        let network = NETWORK.replace(
+            "# uplink = \"heim\"             # would make haus3 a client of heim",
+            "uplink = \"heim\"\nbreakout = { 20 = {}, 30 = { upnp = true }, 40 = {} }",
+        );
+        let local = "self = \"haus3\"\ntrunk = \"ens19\"\n";
+        let Loaded::Configured(cfg) = load(&network, local).unwrap().loaded else {
+            panic!("configured");
+        };
+        let eth0 = Uplink {
+            up: true,
+            v4: vec!["192.0.2.2".parse().unwrap()],
+            v6: vec!["2001:db8::2".parse().unwrap()],
+            default4: Some(Some("192.0.2.1".parse().unwrap())),
+            default6: Some(Some("2001:db8::1".parse().unwrap())),
+            ..Uplink::default()
+        };
+        let runtime = Runtime {
+            sysctl_writable: true,
+            uplinks: Uplinks {
+                by_name: [("eth0".to_string(), eth0)].into(),
+                auto4: Some("eth0".into()),
+                auto6: Some("eth0".into()),
+            },
+            ..Runtime::default()
+        };
+        let d = derive(&cfg, &runtime);
+        let vids: Vec<u16> = d.breakout.iter().map(|s| s.vid).collect();
+        assert_eq!(vids, [20, 30, 40]);
+        assert!(d.breakout.iter().all(|s| s.v4.is_ok() && s.v6.is_ok()));
+        let ready = &d.breakout[..2];
+        let names: Vec<&str> = ready
+            .iter()
+            .flat_map(|s| [s.router.as_str(), s.port.as_str()])
+            .chain(["br0"])
+            .collect();
+        let mut there = actual(&d, &names);
+        let br0 = there.links["br0"].index;
+        for (name, link) in &mut there.links {
+            let ours = Some(crate::desired::OWNER_ALIAS.to_string());
+            if name == "br0" {
+                link.kind = LinkKind::Bridge(crate::desired::BRIDGE_OPTIONS);
+                link.alias = ours;
+            } else if is_breakout_name(name) {
+                link.kind = LinkKind::Other("veth".into());
+                link.alias = ours;
+                if crate::breakout::is_port_name(name) {
+                    link.master = Some(br0);
+                }
+            }
+        }
+        for s in ready {
+            let port = there.links[&s.port].index;
+            there
+                .vlans
+                .insert(port, [(s.vid, VlanFlags::NATIVE)].into());
+        }
+        there.breakout = wanted(ready);
+        (d, there)
+    }
+
+    #[test]
+    fn the_breakouts_learn_divert_and_drop_as_the_table_of_1_1_x_did() {
+        let (d, there) = breakouts();
+        let hooks = hooks(&d, &there);
+        let index = |name: &str| there.links[name].index;
+        let part = |name: &str, direction| hooks[&(name.to_string(), direction)].breakout.clone();
+        let mac = |vid| crate::breakout::mac(0, vid);
+        let vlans = |vids: &[u16]| -> Vec<BreakoutVlan> {
+            vids.iter()
+                .map(|&vid| BreakoutVlan { vid, id: vid })
+                .collect()
+        };
+        let tunnel = d.tunnels[0].name.clone();
+        assert_eq!(d.tunnels.len(), 1, "a client: one tunnel");
+
+        // The trunk port: learning in every VLAN, diverting those in place
+        // (40 has no veth pair yet), untagged frames in VLAN 20.
+        let ingress = part("ens19", Direction::Ingress);
+        assert_eq!(ingress.untagged_vid, Some(20));
+        assert_eq!(ingress.learn6, vlans(&[20, 30, 40]));
+        let diverted: Vec<(u16, bool, bool, bool, bool)> = ingress
+            .divert
+            .iter()
+            .map(|d| {
+                assert_eq!(d.mac, mac(d.vlan.vid));
+                (
+                    d.vlan.vid,
+                    d.keep4.is_some(),
+                    d.keep6.is_some(),
+                    d.upnp,
+                    d.natpmp,
+                )
+            })
+            .collect();
+        assert_eq!(
+            diverted,
+            [(20, true, true, false, false), (30, true, true, true, true)]
+        );
+        let keep = keep_ranges(&d.breakout[0]);
+        assert_eq!(ingress.divert[0].keep4.as_ref(), Some(&keep.v4));
+        assert_eq!(ingress.divert[0].keep6.as_ref(), Some(&keep.v6));
+        // Its way out: nothing for a router, what comes from a breakout port
+        // filtered, the SSDP of the network kept from VLAN 30.
+        let egress = part("ens19", Direction::Egress);
+        assert_eq!(egress.router_macs, [mac(20), mac(30), mac(40)]);
+        let mut filter = vec![(index("wlbp20"), false), (index("wlbp30"), true)];
+        filter.sort_unstable();
+        assert_eq!(egress.port_filter, filter);
+        assert_eq!(egress.ssdp_replies, [30]);
+        let mut inner = vec![index("ens19"), index("wlbp20"), index("wlbp30")];
+        inner.sort_unstable();
+        assert_eq!(egress.inner, inner);
+        assert!(
+            !hooks[&("ens19".to_string(), Direction::Egress)]
+                .vlan
+                .is_empty(),
+            "one program with the VLAN rules"
+        );
+
+        // The tunnel: learning too; nothing of a router, no SSDP of VLAN 30.
+        assert_eq!(
+            part(&tunnel, Direction::Ingress).learn6,
+            vlans(&[20, 30, 40])
+        );
+        let egress = part(&tunnel, Direction::Egress);
+        assert_eq!(egress.router_macs, [mac(20), mac(30), mac(40)]);
+        let mut from = vec![index("wlbp20"), index("wlbp30")];
+        from.sort_unstable();
+        assert_eq!(egress.from_ports, from);
+        assert_eq!(egress.ssdp_from_trunks, [(index("ens19"), 30)]);
+        assert!(egress.divert.is_empty() && egress.to_port.is_none());
+
+        // A router gets only what is for it, from the trunk port.
+        assert_eq!(
+            part("wlbp30", Direction::Egress).to_port,
+            Some(ToPort {
+                trunks: vec![index("ens19")],
+                mac: mac(30),
+                upnp: true,
+            })
+        );
+        assert_eq!(
+            part("wlbp20", Direction::Egress).to_port.map(|t| t.upnp),
+            Some(false)
+        );
+        let names: BTreeSet<&str> = hooks.keys().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["ens19", tunnel.as_str(), "wlbp20", "wlbp30"]),
+            "none on the routers, none for the port not there"
+        );
+    }
+
+    #[test]
+    fn frames_go_to_a_router_only_while_it_can_route_them() {
+        let (d, there) = breakouts();
+        let diverted = |d: &Desired, there: &Actual| -> Vec<u16> {
+            hooks(d, there)
+                .get(&("ens19".to_string(), Direction::Ingress))
+                .map(|h| h.breakout.divert.iter().map(|d| d.vlan.vid).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(diverted(&d, &there), [20, 30]);
+        // A routing rule of VLAN 20 missing (written last): not for it.
+        let mut half = there.clone();
+        let rule = crate::sys::breakout::wanted(&d.breakout[..1])
+            .rules
+            .into_iter()
+            .next()
+            .unwrap();
+        half.breakout.rules.remove(&rule);
+        assert_eq!(diverted(&d, &half), [30]);
+        // Its port down: neither.
+        let mut down = there.clone();
+        down.links.get_mut("wlbp20").unwrap().admin_up = false;
+        assert_eq!(diverted(&d, &down), [30]);
+        // VLAN 30 (UPnP) not in place: its router neither answers UPnP nor
+        // gets the SSDP searches, and the SSDP of the network is not hidden.
+        let mut half30 = there.clone();
+        let rule = crate::sys::breakout::wanted(&d.breakout[1..2])
+            .rules
+            .into_iter()
+            .next()
+            .unwrap();
+        half30.breakout.rules.remove(&rule);
+        let h = hooks(&d, &half30);
+        let wlbp30 = there.links["wlbp30"].index;
+        let trunk = &h[&("ens19".to_string(), Direction::Egress)].breakout;
+        assert!(trunk.port_filter.contains(&(wlbp30, false)));
+        assert!(trunk.ssdp_replies.is_empty());
+        let to_port = h[&("wlbp30".to_string(), Direction::Egress)]
+            .breakout
+            .to_port
+            .clone();
+        assert_eq!(to_port.map(|t| t.upnp), Some(false));
+        // The status reads the diverts from the name of the program.
+        let name = hooks(&d, &there)[&("ens19".to_string(), Direction::Ingress)].name();
+        assert_eq!(diverted_vlans(&name), [20, 30]);
+        assert!(diverted_vlans("wl i1a2b3c4d vlan=20x gw6=20").is_empty());
+        // Not read: none at all (but the routers are still learned).
+        let mut unread = there.clone();
+        unread.breakout_error = Some("nft: command not found".into());
+        assert!(diverted(&d, &unread).is_empty());
+        assert!(hooks(&d, &unread).contains_key(&("ens19".to_string(), Direction::Ingress)));
+
+        // VLAN 30 breaks out no more: no frame goes there, but its port
+        // keeps what is dropped for it until it is gone.
+        let mut less = d.clone();
+        less.breakout.retain(|s| s.vid != 30);
+        assert_eq!(diverted(&less, &there), [20]);
+        let hooks = hooks(&less, &there);
+        let tunnel = &hooks[&(d.tunnels[0].name.clone(), Direction::Egress)].breakout;
+        assert!(tunnel.router_macs.contains(&crate::breakout::mac(0, 30)));
+        assert!(tunnel.from_ports.contains(&there.links["wlbp30"].index));
+        assert!(tunnel.ssdp_from_trunks.is_empty());
+        assert!(!hooks.contains_key(&("wlbp30".to_string(), Direction::Egress)));
+        // Without any breakout or its ports: nothing of them.
+        let mut none = d.clone();
+        none.breakout.clear();
+        let mut gone = there.clone();
+        gone.links.retain(|name, _| !is_breakout_name(name));
+        assert!(
+            super::hooks(&none, &gone)
+                .values()
+                .all(|h| h.breakout == BreakoutHook::default())
+        );
     }
 
     #[test]

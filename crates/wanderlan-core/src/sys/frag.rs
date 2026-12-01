@@ -828,7 +828,7 @@ mod tests {
         #[ignore = "needs CAP_BPF"]
         fn the_kernel_takes_the_program() {
             for limit in [MIN_LIMIT, 1346, 1446] {
-                if let Err(e) = hookgen::load(&spec(limit), None) {
+                if let Err(e) = hookgen::load(&spec(limit), hookgen::Maps::default()) {
                     panic!("limit {limit}: {e}");
                 }
                 if let Err(e) = crate::sys::bpf::load(&legacy_program(limit), "wl_frag") {

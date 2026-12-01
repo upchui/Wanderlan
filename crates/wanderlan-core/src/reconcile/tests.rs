@@ -140,6 +140,7 @@ async fn packets_are_split_on_the_tunnels_that_need_it() {
                 mss: None,
                 nat: None,
                 learn: false,
+                breakout: false,
                 frag: Some(1446),
             }),
         }]
@@ -1118,6 +1119,7 @@ fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
             mss: None,
             nat: None,
             learn: false,
+            breakout: false,
             frag: None,
         }),
     }
@@ -2289,20 +2291,246 @@ fn breakout_runtime() -> Runtime {
     }
 }
 
+/// The VLANs the program of the trunk port of haus2 sends to a router.
+fn diverted(net: &FakeNet) -> Vec<u16> {
+    net.hook("ens19", Direction::Ingress)
+        .map(|h| h.breakout.divert.iter().map(|d| d.vlan.vid).collect())
+        .unwrap_or_default()
+}
+
+/// The VLANs a change puts the program of the trunk port of haus2 in place
+/// for (`None`: another change).
+fn diverts(change: &Change) -> Option<Vec<u16>> {
+    match change {
+        Change::SetHook { dev, spec, .. }
+            if dev == "ens19" && spec.direction == Direction::Ingress =>
+        {
+            Some(spec.breakout.divert.iter().map(|d| d.vlan.vid).collect())
+        }
+        Change::DelHook {
+            dev,
+            direction: Direction::Ingress,
+            ..
+        } if dev == "ens19" => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// Reconciles and returns the changes in the order they were made.
+async fn logged(net: &FakeNet, d: &Desired) -> Vec<Change> {
+    let mut log = Vec::new();
+    reconcile(net, d, |c| log.push(c.clone()))
+        .await
+        .expect("reconcile");
+    log
+}
+
 #[tokio::test]
-async fn without_bridge_meta_the_breakout_names_the_trunk_ports() {
-    // A Raspberry Pi kernel: the tables with `meta ibrname` fail, the next
-    // round writes them without.
-    let network = with_breakout("{ 20 = {} }");
+async fn a_breakout_gets_frames_only_once_its_router_can_route_them() {
     let net = fresh();
-    net.without_bridge_meta();
-    let d = derive(&config_from(&network, "haus2"), &breakout_runtime());
+    let runtime = breakout_runtime();
+    let d = derive(
+        &config_from(&with_breakout("{ 20 = {} }"), "haus2"),
+        &runtime,
+    );
+    let log = logged(&net, &d).await;
+    assert_eq!(diverted(&net), [20]);
+    let set = log
+        .iter()
+        .position(|c| matches!(c, Change::SetBreakout { specs } if specs.len() == 1))
+        .unwrap();
+    let divert = log
+        .iter()
+        .position(|c| diverts(c) == Some(vec![20]))
+        .unwrap();
+    assert!(set < divert, "the router in place first: {log:?}");
+    // Nothing for the router enters the tunnel, nothing of it either; its
+    // port gets only what is for it, from the trunk port.
+    let index = |name: &str| net.link(name).unwrap().index;
+    let tunnel = net.hook("vx-heim", Direction::Egress).unwrap().breakout;
+    assert_eq!(tunnel.router_macs, [crate::breakout::mac(0, 20)]);
+    assert_eq!(tunnel.from_ports, [index("wlbp20")]);
+    let to_port = net
+        .hook("wlbp20", Direction::Egress)
+        .unwrap()
+        .breakout
+        .to_port;
+    assert_eq!(to_port.map(|t| t.trunks), Some(vec![index("ens19")]));
+
+    // A second VLAN: its router in place first, then its frames; those of
+    // VLAN 20 go to its router all along.
+    let d = derive(
+        &config_from(&with_breakout("{ 20 = {}, 30 = {} }"), "haus2"),
+        &runtime,
+    );
+    let log = logged(&net, &d).await;
+    assert_eq!(diverted(&net), [20, 30]);
+    let set = log
+        .iter()
+        .position(|c| matches!(c, Change::SetBreakout { specs } if specs.len() == 2))
+        .unwrap();
+    let divert = log
+        .iter()
+        .position(|c| diverts(c) == Some(vec![20, 30]))
+        .unwrap();
+    assert!(set < divert, "{log:?}");
+    assert!(
+        log.iter().filter_map(diverts).all(|v| v.contains(&20)),
+        "{log:?}"
+    );
+    assert!(run(&net, &d).await.is_empty(), "nothing left to do");
+}
+
+#[tokio::test]
+async fn a_breakout_that_goes_gets_no_frames_before_its_router_goes() {
+    let net = fresh();
+    let runtime = breakout_runtime();
+    let both = derive(
+        &config_from(&with_breakout("{ 20 = {}, 30 = {} }"), "haus2"),
+        &runtime,
+    );
+    run(&net, &both).await;
+    assert_eq!(diverted(&net), [20, 30]);
+    let mac30 = crate::breakout::mac(0, 30);
+    let d = derive(
+        &config_from(&with_breakout("{ 20 = {} }"), "haus2"),
+        &runtime,
+    );
+    let log = logged(&net, &d).await;
+    let at = |what: &dyn Fn(&Change) -> bool| log.iter().position(what).unwrap();
+    // The trunk port stops sending frames there, then its routes go, then
+    // its pair; the tunnel drops frames for it until its port is gone.
+    let retreat = at(&|c| diverts(c) == Some(vec![20]));
+    let set = at(&|c| matches!(c, Change::SetBreakout { specs } if specs.len() == 1));
+    let pair = at(&|c| matches!(c, Change::DeleteLink { name, .. } if name == "wlbo30"));
+    assert!(retreat < set && set < pair, "{log:?}");
+    assert!(
+        !log[..pair]
+            .iter()
+            .any(|c| matches!(c, Change::SetHook { dev, spec, .. }
+            if dev == "vx-heim" && !spec.breakout.router_macs.contains(&mac30))),
+        "{log:?}"
+    );
+    assert_eq!(diverted(&net), [20]);
+    assert!(net.link("wlbp30").is_none());
+    assert_eq!(net.state().breakout, {
+        let mut want = crate::sys::breakout::wanted(&d.breakout);
+        want.sysctls = net.state().breakout.sysctls;
+        want.changed = net.state().breakout.changed;
+        want
+    });
+    assert!(run(&net, &d).await.is_empty(), "nothing left to do");
+}
+
+/// Reconciles, expecting an error: the changes made, in their order.
+async fn failing(net: &FakeNet, d: &Desired) -> Vec<Change> {
+    let mut log = Vec::new();
+    let result = reconcile(net, d, |c| log.push(c.clone())).await;
+    assert!(result.is_err(), "{log:?}");
+    log
+}
+
+#[tokio::test]
+async fn a_refused_program_of_a_new_breakout_keeps_its_router_from_being_set_up() {
+    let net = fresh();
+    let runtime = breakout_runtime();
+    let one = derive(
+        &config_from(&with_breakout("{ 20 = {} }"), "haus2"),
+        &runtime,
+    );
+    run(&net, &one).await;
+    let before = net.state().breakout;
+    // What may reach the router of VLAN 30 cannot be put on its port.
+    net.refuse_breakout_programs_on("wlbp30");
+    let two = derive(
+        &config_from(&with_breakout("{ 20 = {}, 30 = {} }"), "haus2"),
+        &runtime,
+    );
+    // Its pair comes, the rest of it never: not in the round of the failure
+    // (the next reconcile tries the program again before it), nor after.
+    for _ in 0..2 {
+        let log = failing(&net, &two).await;
+        assert!(
+            !log.iter().any(|c| matches!(c, Change::SetBreakout { .. })),
+            "{log:?}"
+        );
+    }
+    assert!(net.link("wlbo30").is_some());
+    assert_eq!(diverted(&net), [20]);
+    assert_eq!(net.state().breakout.nft, before.nft);
+    assert!(!net.state().breakout.holds(&two.breakout[1]));
+}
+
+#[tokio::test]
+async fn a_refused_retreat_keeps_the_router_that_still_gets_frames() {
+    let net = fresh();
+    let runtime = breakout_runtime();
+    let both = derive(
+        &config_from(&with_breakout("{ 20 = {}, 30 = {} }"), "haus2"),
+        &runtime,
+    );
+    run(&net, &both).await;
+    // The program of the trunk port that would stop sending frames to the
+    // router of VLAN 30 is refused: that router keeps all it routes with.
+    net.refuse_breakout_programs_on("ens19");
+    let one = derive(
+        &config_from(&with_breakout("{ 20 = {} }"), "haus2"),
+        &runtime,
+    );
+    let log = failing(&net, &one).await;
+    assert!(
+        log.iter().any(|c| diverts(c) == Some(vec![20])),
+        "the retreat was tried: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|c| matches!(c, Change::SetBreakout { .. } | Change::DeleteLink { .. })),
+        "{log:?}"
+    );
+    assert_eq!(diverted(&net), [20, 30]);
+    assert!(net.link("wlbp30").is_some());
+    assert!(net.state().breakout.holds(&both.breakout[1]));
+}
+
+#[tokio::test]
+async fn the_breakout_of_1_1_x_goes_over_to_the_programs() {
+    use crate::sys::tc::TcOps as _;
+    let net = fresh();
+    let d = derive(
+        &config_from(&with_breakout("{ 20 = {} }"), "haus2"),
+        &breakout_runtime(),
+    );
     run(&net, &d).await;
-    let without = crate::sys::breakout::wanted(&d.breakout, false).nft;
-    assert!(without.is_some());
-    assert_eq!(net.state().breakout.nft, without);
-    assert_ne!(without, crate::sys::breakout::wanted(&d.breakout, true).nft);
-    assert!(run(&net, &d).await.is_empty(), "once");
+    // As 1.1.x left it: no programs of the breakout, its table of the
+    // bridge sent the frames to the router.
+    for (name, direction) in [
+        ("ens19", Direction::Ingress),
+        ("ens19", Direction::Egress),
+        ("vx-heim", Direction::Egress),
+        ("wlbp20", Direction::Egress),
+    ] {
+        let index = net.link(name).unwrap().index;
+        net.del_hook(index, direction).await.unwrap();
+    }
+    net.add_old_breakout(&d.breakout);
+    assert_eq!(diverted(&net), Vec::<u16>::new());
+    let log = logged(&net, &d).await;
+    // The router is there: the program sends it the frames at once, before
+    // the table of 1.1.x goes (with the new table, in one step).
+    let divert = log
+        .iter()
+        .position(|c| diverts(c) == Some(vec![20]))
+        .unwrap();
+    let set = log
+        .iter()
+        .position(|c| matches!(c, Change::SetBreakout { .. }))
+        .unwrap();
+    assert!(divert < set, "{log:?}");
+    let state = net.state().breakout;
+    assert!(!state.old_bridge);
+    assert_eq!(state.nft, crate::sys::breakout::wanted(&d.breakout).nft);
+    assert!(net.hook("vx-heim", Direction::Egress).is_some());
+    assert!(run(&net, &d).await.is_empty(), "nothing left to do");
 }
 
 #[tokio::test]
@@ -2345,10 +2573,17 @@ async fn a_breakout_builds_its_pair_and_goes_again() {
     );
     assert!(run(&net, &d).await.is_empty(), "nothing left to do");
 
-    // No breakout any more: the pairs and the rest go, eth1 is as before.
+    // No breakout any more: no frame goes to a router, then the rest goes
+    // (the pairs last), eth1 is as before.
     let plain = derive(&config_from(NETWORK, "haus2"), &runtime);
     let changes = run(&net, &plain).await;
-    assert!(matches!(changes[0], Change::SetBreakout { ref specs } if specs.is_empty()));
+    let at = |what: &dyn Fn(&Change) -> bool| changes.iter().position(what).unwrap();
+    let diverts_gone = at(
+        &|c| matches!(c, Change::DelHook { dev, direction: Direction::Ingress, .. } if dev == "ens19"),
+    );
+    let set = at(&|c| matches!(c, Change::SetBreakout { specs } if specs.is_empty()));
+    let pair = at(&|c| matches!(c, Change::DeleteLink { name, .. } if name.starts_with("wlbo")));
+    assert!(diverts_gone < set && set < pair, "{changes:?}");
     assert!(net.link("wlbo20").is_none() && net.link("wlbp30").is_none());
     assert!(net.state().breakout.is_empty());
     assert_eq!(
@@ -2356,12 +2591,23 @@ async fn a_breakout_builds_its_pair_and_goes_again() {
         Some("0")
     );
 
-    // The teardown takes it all, the diversion first.
+    // The teardown takes it all, the routers first (the trunk port still
+    // sends frames to them until its program goes, after the tunnels), then
+    // what they routed with.
     run(&net, &d).await;
     net.take_calls();
     teardown(&net, |_| {}).await.unwrap();
     let calls = net.take_calls();
-    assert_eq!(calls[0], "delete_breakout", "{calls:?}");
+    let first: Vec<&str> = calls.iter().take(3).map(String::as_str).collect();
+    assert_eq!(
+        first,
+        [
+            "delete_link wlbo20",
+            "delete_link wlbo30",
+            "delete_breakout"
+        ],
+        "{calls:?}"
+    );
     assert!(net.state().links.values().all(|l| !is_owned(l)));
     assert_eq!(
         net.sysctl("ipv4/conf/eth1/forwarding").as_deref(),

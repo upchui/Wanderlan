@@ -14,6 +14,12 @@
 //!   bridge (before the VLAN rules translate it); the copies of the split
 //!   below keep the tag and the interface of their frame, the same decision
 //!   for every part;
+//! * the drops of the local breakouts, outgoing on a tunnel, a trunk port
+//!   or the port of a router ([`super::breakout_hook`]), for the same
+//!   reasons right after the split horizon: only drops, of the VLAN in the
+//!   bridge (the forward hook of nftables saw it), before anything is split
+//!   or written; the copies of the split pass them as their frame did (the
+//!   same interface, tag and MAC, no transport header);
 //! * splitting packets on a tunnel ([`super::frag`]): the copies it sends
 //!   go through the whole program again and are trimmed to their part there
 //!   (after the split horizon, which lets them pass as their frame), so
@@ -26,11 +32,17 @@
 //! * the hash from which a tunnel through NAT picks its source port,
 //!   outgoing ([`super::nat`]): after every block that may still drop or
 //!   change the frame, for every part of the split;
-//! * the VLAN rules of a trunk port ([`super::vlan`]).
+//! * the VLAN rules of a trunk port ([`super::vlan`]);
+//! * learning the IPv6 routers and diverting frames to the routers of the
+//!   local breakouts, incoming on a trunk port and a tunnel
+//!   ([`super::breakout_hook`]): last, as the prerouting hook of the bridge
+//!   saw a frame after tc ingress, with the VLAN the rules translated it to
+//!   (a frame they drop never gets there).
 //!
-//! The program of an uplink refers to the map of the learned endpoints: in
-//! the code a placeholder (so the program and its hash are the same for
-//! every daemon), the daemon's map put in where it is loaded ([`load`]).
+//! The programs of an uplink and of the ports of a breakout refer to the
+//! maps of the learned endpoints and of the IPv6 routers: in the code
+//! placeholders (so the program and its hash are the same for every
+//! daemon), the daemon's maps put in where it is loaded ([`load`]).
 //!
 //! A frame the program lets pass leaves with `TC_ACT_UNSPEC`: the filters
 //! after ours (of other software) still see it. The packet is only written
@@ -45,15 +57,20 @@
 //! store and no write of a helper into an 8-byte slot of the stack that
 //! holds a spilled register: after a store of 8 bytes of a constant or
 //! bounded value, or (Debian 12) a narrow one at its start, also across the
-//! blocks (see `st8` in [`super::frag`]). No loops (unrolled), no tail
-//! calls; immediates are sign-extended to 64 bits, so none is negative where
-//! it stands for a value of 32 bits.
+//! blocks (see `st8` in [`super::frag`]). Up to 6.12 (not 6.18) the
+//! verifier also follows a jump the other way than a constant decides it
+//! (a speculative execution, without `CAP_PERFMON`): on every way through
+//! the program, nothing is read (a register, a byte of the stack) that the
+//! way did not write. No loops (unrolled), no tail calls; immediates are
+//! sign-extended to 64 bits, so none is negative where it stands for a
+//! value of 32 bits (those above 2^31 are compared by jumps of 32 bits,
+//! constants of 64 bits loaded with two instructions).
 
 use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 
 use super::bpf::*;
 use super::hook::HookSpec;
-use super::{dhcp, frag, learn, mss, nat, split, vlan};
+use super::{breakout_hook, dhcp, frag, learn, mss, nat, split, vlan};
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
 /// see [`load`]).
@@ -71,6 +88,9 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
         split::emit(&mut a, &spec.split, next, drop);
         a.bind(next);
     }
+    let next = a.label();
+    breakout_hook::emit_egress(&mut a, &spec.breakout, next, drop);
+    a.bind(next);
     if let Some(limit) = spec.frag {
         let next = a.label();
         frag::emit(&mut a, limit, next, drop);
@@ -94,6 +114,9 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
         vlan::emit(&mut a, &spec.vlan, next, drop);
         a.bind(next);
     }
+    let next = a.label();
+    breakout_hook::emit_ingress(&mut a, &spec.breakout, next);
+    a.bind(next);
     // Nothing (more) to do: on to the filters after ours.
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
@@ -107,20 +130,44 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
     a.finish()
 }
 
+/// The maps of the daemon a program may use (each `None` where there is
+/// none yet).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Maps<'a> {
+    /// The learned endpoints of the clients behind NAT
+    /// ([`super::hook::LEARN_MAP`]).
+    pub learn: Option<BorrowedFd<'a>>,
+    /// The IPv6 routers of the VLANs of the breakouts
+    /// ([`super::hook::ROUTERS6_MAP`]).
+    pub routers6: Option<BorrowedFd<'a>>,
+}
+
 /// Loads the program for `spec` into the kernel, named
-/// [`HookSpec::program_name`], with `learn` the map of the learned
-/// endpoints ([`super::hook::LEARN_MAP`]; needed where the spec learns).
-/// The error says why not.
-pub fn load(spec: &HookSpec, learn: Option<BorrowedFd<'_>>) -> Result<OwnedFd, String> {
+/// [`HookSpec::program_name`], with the daemon's `maps`: that of the
+/// learned endpoints where the spec learns where clients are, that of the
+/// IPv6 routers where it learns them or diverts IPv6 to them
+/// ([`breakout_hook::uses_routers6`]). The error says why not.
+pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, String> {
     let mut insns = program(spec);
+    let mut fds = Vec::new();
     if spec.learn.is_some() {
-        let Some(map) = learn else {
+        let Some(map) = maps.learn else {
             return Err(
                 "load the BPF program: it learns where clients are, but has no map for that".into(),
             );
         };
-        set_map(&mut insns, map.as_raw_fd());
+        fds.push((MAP_LEARN, map.as_raw_fd()));
     }
+    if breakout_hook::uses_routers6(&spec.breakout) {
+        let Some(map) = maps.routers6 else {
+            return Err(
+                "load the BPF program: it learns the IPv6 routers of a local breakout, but has no map for them"
+                    .into(),
+            );
+        };
+        fds.push((MAP_ROUTERS6, map.as_raw_fd()));
+    }
+    set_maps(&mut insns, &fds);
     super::bpf::load(&insns, &spec.program_name())
 }
 
@@ -156,10 +203,132 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::sys::hook::{DhcpFrom, Learn, Mss, SplitFrom};
+    use crate::sys::hook::{
+        BreakoutHook, BreakoutVlan, DhcpFrom, Divert, Learn, Mss, SplitFrom, ToPort,
+    };
     use crate::sys::tc::{Direction, TcAction};
 
     const MSS: Mss = Mss { v4: 1406, v6: 1386 };
+    const ROUTER: [u8; 6] = [2, 0, 0, 0, 0xb0, 30];
+
+    /// `ranges` sorted, overlapping and touching ones joined.
+    fn joined<T: Copy + Ord>(
+        mut ranges: Vec<(T, T)>,
+        next: impl Fn(T) -> Option<T>,
+    ) -> Vec<(T, T)> {
+        ranges.sort_unstable();
+        let mut out: Vec<(T, T)> = Vec::new();
+        for (from, to) in ranges {
+            match out.last_mut() {
+                Some((_, last)) if next(*last).is_none_or(|n| from <= n) => *last = (*last).max(to),
+                _ => out.push((from, to)),
+            }
+        }
+        out
+    }
+
+    /// The ranges a breakout keeps in the network, IPv4 and IPv6.
+    type Keep = (Vec<(u32, u32)>, Vec<(u128, u128)>);
+
+    /// What a breakout keeps in the network: the destinations that are not
+    /// public and `except` exceptions per family (networks and single
+    /// addresses, spread over the public ones).
+    fn keep(except: u32) -> Keep {
+        let mut v4: Vec<(u32, u32)> = crate::breakout::not_public_v4()
+            .iter()
+            .map(|n| (u32::from(n.network()), u32::from(n.broadcast())))
+            .collect();
+        let mut v6: Vec<(u128, u128)> = crate::breakout::not_public_v6()
+            .iter()
+            .map(|n| (u128::from(n.network()), u128::from(n.broadcast())))
+            .collect();
+        for k in 0..except {
+            let a = 0x0b00_0000 + k * 0x0013_1f00;
+            v4.push((a, a + (k % 3) * 0xff));
+            // 2001:db8:<k>::/48, or one address in it.
+            let b = (0x2001_0db8_u128 << 96) | (u128::from(k) << 80);
+            v6.push(if k % 2 == 0 {
+                (b, b | ((1 << 80) - 1))
+            } else {
+                (b | 7, b | 7)
+            });
+        }
+        (
+            joined(v4, |v: u32| v.checked_add(1)),
+            joined(v6, |v: u128| v.checked_add(1)),
+        )
+    }
+
+    /// The incoming part of the breakouts of a trunk port (its PVID 30):
+    /// VLANs 30 and 40 learn routers and divert (30 with UPnP), 50 IPv4
+    /// only, 60 with UPnP but without NAT-PMP, 70 UPnP and IPv6 only;
+    /// `except` exceptions each.
+    fn trunk_in(except: u32) -> BreakoutHook {
+        let (keep4, keep6) = keep(except);
+        let vlan = |vid, id| BreakoutVlan { vid, id };
+        let divert = |vid, id, v6: bool, upnp: bool| Divert {
+            vlan: vlan(vid, id),
+            mac: [2, 0, 0, 0, 0xb0, u8::try_from(vid).unwrap()],
+            keep4: Some(keep4.clone()),
+            keep6: v6.then(|| keep6.clone()),
+            upnp,
+            natpmp: upnp,
+        };
+        let no_natpmp = Divert {
+            natpmp: false,
+            ..divert(60, 0x202, false, true)
+        };
+        let v6_only = Divert {
+            keep4: None,
+            ..divert(70, 0x203, true, true)
+        };
+        BreakoutHook {
+            untagged_vid: Some(30),
+            learn6: vec![vlan(30, 1), vlan(40, 0x13)],
+            divert: vec![
+                divert(30, 1, true, true),
+                divert(40, 0x13, true, false),
+                divert(50, 0x201, false, false),
+                no_natpmp,
+                v6_only,
+            ],
+            ..BreakoutHook::default()
+        }
+    }
+
+    /// The outgoing part of the breakouts of a tunnel.
+    fn tunnel_out() -> BreakoutHook {
+        BreakoutHook {
+            router_macs: vec![ROUTER],
+            from_ports: vec![21, 22],
+            ssdp_from_trunks: vec![(7, 30), (7, 40), (12, 30)],
+            ..BreakoutHook::default()
+        }
+    }
+
+    /// The outgoing part of the breakouts of a trunk port, with `macs`
+    /// routers.
+    fn trunk_out(macs: u8) -> BreakoutHook {
+        BreakoutHook {
+            router_macs: (0..macs).map(|k| [2, 0, 0, 0, 0xb0, k]).collect(),
+            ssdp_replies: vec![30, 40],
+            inner: vec![7, 12, 21, 22],
+            port_filter: vec![(21, true), (22, false)],
+            ..BreakoutHook::default()
+        }
+    }
+
+    /// The outgoing part of the port of a router.
+    fn to_router(upnp: bool) -> BreakoutHook {
+        BreakoutHook {
+            to_port: Some(ToPort {
+                trunks: vec![7, 12],
+                mac: ROUTER,
+                upnp,
+            }),
+            ..BreakoutHook::default()
+        }
+    }
 
     /// Learning on an uplink: one tunnel port with one client, or several
     /// ports with many (in ranges and alone).
@@ -314,13 +483,71 @@ mod tests {
                 });
             }
         }
-        // Every block.
+        // The local breakouts: a trunk port (incoming: after its VLAN
+        // rules; with a few exceptions and with the most), a tunnel (in,
+        // out), a trunk port (out: one router and many), the port of a
+        // router.
+        for except in [2, crate::breakout::MAX_EXCEPT as u32] {
+            out.push(HookSpec {
+                vlan: vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)],
+                breakout: trunk_in(except),
+                ..HookSpec::new(Direction::Ingress)
+            });
+        }
+        out.push(HookSpec {
+            mss: Some(MSS),
+            breakout: BreakoutHook {
+                learn6: trunk_in(0).learn6,
+                ..BreakoutHook::default()
+            },
+            ..HookSpec::new(Direction::Ingress)
+        });
+        out.push(HookSpec {
+            split: split(false),
+            dhcp: dhcp(),
+            mss: Some(MSS),
+            nat: Some(51822),
+            frag: Some(1446),
+            breakout: tunnel_out(),
+            ..HookSpec::new(Direction::Egress)
+        });
+        for macs in [1, 6] {
+            out.push(HookSpec {
+                vlan: vec![(30, TcAction::Translate(130))],
+                dhcp: dhcp(),
+                breakout: trunk_out(macs),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        for upnp in [false, true] {
+            out.push(HookSpec {
+                breakout: to_router(upnp),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        // Every block (also those of other interfaces and directions).
+        let mut every = trunk_in(16);
+        let BreakoutHook {
+            router_macs,
+            from_ports,
+            ssdp_from_trunks,
+            ..
+        } = tunnel_out();
+        let out_of_trunk = trunk_out(2);
+        every.router_macs = router_macs;
+        every.from_ports = from_ports;
+        every.ssdp_from_trunks = ssdp_from_trunks;
+        every.ssdp_replies = out_of_trunk.ssdp_replies;
+        every.inner = out_of_trunk.inner;
+        every.port_filter = out_of_trunk.port_filter;
+        every.to_port = to_router(true).to_port;
         out.push(HookSpec {
             vlan: vec![(30, TcAction::Translate(130)), (40, TcAction::Drop)],
             split: split(true),
             dhcp: dhcp(),
             mss: Some(MSS),
             frag: Some(1446),
+            breakout: every,
             ..HookSpec::new(Direction::Egress)
         });
         out
@@ -336,6 +563,49 @@ mod tests {
     }
 
     #[test]
+    fn every_instruction_is_reached() {
+        // The verifier refuses a program with an instruction no way leads
+        // to ("unreachable insn"). The jumps go forward only, so one pass.
+        for spec in specs() {
+            let insns = program(&spec);
+            let mut reached = vec![false; insns.len()];
+            reached[0] = true;
+            let mut at = 0;
+            while at < insns.len() {
+                let insn = insns[at];
+                // The second half of a 64-bit load.
+                let width = if insn.code == LD | IMM | Size::DW as u8 {
+                    2
+                } else {
+                    1
+                };
+                if reached[at] {
+                    let class = insn.code & 0x07;
+                    let op = insn.code & 0xf0;
+                    let jump = class == JMP32 || (class == JMP && op != CALL && op != EXIT);
+                    if jump {
+                        let target =
+                            usize::try_from(i64::try_from(at).unwrap() + 1 + i64::from(insn.off))
+                                .unwrap();
+                        reached[target] = true;
+                    }
+                    let falls = !(class == JMP && (op == EXIT || op == JA));
+                    if falls && at + width < insns.len() {
+                        reached[at + width] = true;
+                    }
+                    if width == 2 {
+                        reached[at + 1] = true;
+                    }
+                }
+                at += width;
+            }
+            if let Some(at) = reached.iter().position(|r| !r) {
+                panic!("{}: instruction {at} is never reached", spec.name());
+            }
+        }
+    }
+
+    #[test]
     fn programs_are_whole_and_never_say_ok() {
         for spec in specs() {
             let insns = program(&spec);
@@ -344,7 +614,9 @@ mod tests {
             assert_eq!(insns.last().map(|i| i.code), Some(JMP | EXIT), "{what}");
             for (at, insn) in insns.iter().enumerate() {
                 let op = insn.code & 0xf0;
-                if insn.code & 0x07 == JMP && op != CALL && op != EXIT {
+                if (insn.code & 0x07 == JMP && op != CALL && op != EXIT)
+                    || insn.code & 0x07 == JMP32
+                {
                     let target = i64::try_from(at).unwrap() + 1 + i64::from(insn.off);
                     assert!(
                         (0..i64::try_from(insns.len()).unwrap()).contains(&target),
@@ -354,8 +626,8 @@ mod tests {
                     assert!(insn.off >= 0, "{what}: jump back at {at}");
                     // A comparison of 64 bits with a negative immediate
                     // (sign-extended) is one with a value of 32 bits gone
-                    // wrong.
-                    if op != JA && insn.code & X == 0 {
+                    // wrong (those of 32 bits compare 32).
+                    if insn.code & 0x07 == JMP && op != JA && insn.code & X == 0 {
                         assert!(insn.imm >= 0, "{what}: comparison at {at}");
                     }
                 }
@@ -476,10 +748,10 @@ mod tests {
     }
 
     /// The helpers that do not write onto the stack (they may read it):
-    /// map update, ktime, store bytes, l4 checksum, clone redirect, VLAN
-    /// push and pop, redirect, csum diff, get hash, change tail, set hash,
-    /// adjust room.
-    const READ_ONLY: [i32; 13] = [2, 5, 9, 11, 13, 18, 19, 23, 28, 34, 38, 48, 50];
+    /// map lookup and update, ktime, store bytes, l4 checksum, clone
+    /// redirect, VLAN push and pop, redirect, csum diff, get hash, change
+    /// tail, set hash, adjust room.
+    const READ_ONLY: [i32; 14] = [1, 2, 5, 9, 11, 13, 18, 19, 23, 28, 34, 38, 48, 50];
 
     /// The writes onto the stack of a program that the verifier refuses
     /// without `CAP_PERFMON` on 5.15 and 6.1 (6.1.21, 6.1.192): a narrow
@@ -634,6 +906,41 @@ mod tests {
         }
     }
 
+    /// Both maps in one program: each goes where its placeholder is, also
+    /// where the descriptor of one is the placeholder of the other.
+    #[test]
+    fn each_map_goes_where_its_placeholder_is() {
+        let spec = HookSpec {
+            learn: Some(learn(false, false)),
+            breakout: trunk_in(2),
+            ..HookSpec::new(Direction::Ingress)
+        };
+        let insns = program(&spec);
+        let maps = |insns: &[Insn]| -> Vec<i32> {
+            insns
+                .iter()
+                .filter(|i| i.code == LD | IMM | Size::DW as u8 && i.regs >> 4 == PSEUDO_MAP_FD)
+                .map(|i| i.imm)
+                .collect()
+        };
+        let before = maps(&insns);
+        assert!(before.contains(&MAP_LEARN) && before.contains(&MAP_ROUTERS6));
+        let mut with = insns.clone();
+        let fds = [(MAP_LEARN, MAP_ROUTERS6), (MAP_ROUTERS6, MAP_LEARN)];
+        assert_eq!(set_maps(&mut with, &fds), before.len());
+        let swapped: Vec<i32> = before
+            .iter()
+            .map(|&p| {
+                if p == MAP_LEARN {
+                    MAP_ROUTERS6
+                } else {
+                    MAP_LEARN
+                }
+            })
+            .collect();
+        assert_eq!(maps(&with), swapped);
+    }
+
     #[test]
     fn nothing_writes_into_a_spilled_slot() {
         // See `st8` in `frag`.
@@ -645,6 +952,212 @@ mod tests {
                 spec.name(),
                 conflicts.join("\n")
             );
+        }
+    }
+
+    /// The registers a helper reads (its arguments) and the bytes of the
+    /// stack it reads (pointer and length in registers; the keys and values
+    /// of the maps: their sizes by the placeholder in r1) or writes.
+    fn helper_args(helper: i32) -> usize {
+        match helper {
+            KTIME_GET_NS => 0,
+            SKB_VLAN_POP | GET_HASH_RECALC => 1,
+            MAP_LOOKUP_ELEM | REDIRECT | SET_HASH => 2,
+            CLONE_REDIRECT | SKB_VLAN_PUSH | SKB_CHANGE_TAIL => 3,
+            MAP_UPDATE_ELEM | SKB_LOAD_BYTES | SKB_ADJUST_ROOM => 4,
+            SKB_STORE_BYTES | L4_CSUM_REPLACE | CSUM_DIFF => 5,
+            other => panic!("helper {other}"),
+        }
+    }
+
+    /// What [`uninitialized_reads`] knows of a register: a place on the
+    /// stack, a constant, a map (its placeholder), or nothing.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reg {
+        Stack(i64),
+        Const(i64),
+        Map(i32),
+        Unknown,
+    }
+
+    /// The reads of registers or bytes of the stack that nothing wrote, on
+    /// any way through the program, every jump taken and not taken. The
+    /// verifier of kernels up to 6.12 follows those ways too where a
+    /// constant decides a jump (without `CAP_PERFMON`: as a speculative
+    /// execution might, see `emit_egress` in [`super::breakout_hook`]) and
+    /// refuses such a read on them.
+    fn uninitialized_reads(insns: &[Insn]) -> Vec<String> {
+        #[derive(Debug, Clone)]
+        struct State {
+            regs: [Option<Reg>; 11],
+            stack: [bool; 512],
+        }
+        let mut states: Vec<Option<State>> = vec![None; insns.len() + 1];
+        let mut regs = [None; 11];
+        regs[usize::from(R1)] = Some(Reg::Unknown);
+        regs[usize::from(R10)] = Some(Reg::Stack(0));
+        states[0] = Some(State {
+            regs,
+            stack: [false; 512],
+        });
+        let mut out = Vec::new();
+        for at in 0..insns.len() {
+            let Some(mut st) = states[at].take() else {
+                continue;
+            };
+            let i = insns[at];
+            let (dst, src) = (usize::from(i.regs & 0x0f), usize::from(i.regs >> 4));
+            let (class, op) = (i.code & 0x07, i.code & 0xf0);
+            let need = |st: &State, r: usize, out: &mut Vec<String>| {
+                if st.regs[r].is_none() {
+                    out.push(format!("at {at}: r{r} read before it is written"));
+                }
+            };
+            let bytes = |code: u8| -> i64 {
+                match code & 0x18 {
+                    0x10 => 1,
+                    0x08 => 2,
+                    0x00 => 4,
+                    _ => 8,
+                }
+            };
+            let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
+            let mut next = vec![at + 1];
+            // The bytes from `base` + `off` (a place on the stack), `len`.
+            let range = |st: &State, r: usize, off: i64, len: i64| -> Option<(usize, usize)> {
+                match st.regs[r] {
+                    Some(Reg::Stack(base)) => {
+                        let from = usize::try_from(512 + base + off).ok()?;
+                        Some((from, from + usize::try_from(len).ok()?))
+                    }
+                    _ => None,
+                }
+            };
+            match class {
+                LD => {
+                    st.regs[dst] = Some(if src == usize::from(PSEUDO_MAP_FD) {
+                        Reg::Map(i.imm)
+                    } else {
+                        Reg::Unknown
+                    });
+                    next = vec![at + 2];
+                }
+                LDX => {
+                    need(&st, src, &mut out);
+                    if let Some((from, end)) = range(&st, src, i64::from(i.off), bytes(i.code))
+                        && st.stack[from..end].iter().any(|b| !b)
+                    {
+                        out.push(format!(
+                            "at {at}: stack {} read before it is written",
+                            from as i64 - 512
+                        ));
+                    }
+                    st.regs[dst] = Some(Reg::Unknown);
+                }
+                ST | STX => {
+                    need(&st, dst, &mut out);
+                    if class == STX {
+                        need(&st, src, &mut out);
+                    }
+                    if let Some((from, end)) = range(&st, dst, i64::from(i.off), bytes(i.code)) {
+                        st.stack[from..end].fill(true);
+                    }
+                }
+                ALU | ALU64 => {
+                    if op != MOV {
+                        need(&st, dst, &mut out);
+                    }
+                    if i.code & X != 0 && op != END {
+                        need(&st, src, &mut out);
+                    }
+                    st.regs[dst] = Some(match (class, op, i.code & X != 0) {
+                        (ALU64, MOV, false) => Reg::Const(i64::from(i.imm)),
+                        (ALU64, MOV, true) => st.regs[src].unwrap_or(Reg::Unknown),
+                        (ALU64, ADD, false) => match st.regs[dst] {
+                            Some(Reg::Stack(o)) => Reg::Stack(o + i64::from(i.imm)),
+                            Some(Reg::Const(c)) => Reg::Const(c + i64::from(i.imm)),
+                            _ => Reg::Unknown,
+                        },
+                        _ => Reg::Unknown,
+                    });
+                }
+                _ if op == CALL => {
+                    for r in 1..=helper_args(i.imm) {
+                        need(&st, r, &mut out);
+                    }
+                    let len = |r: usize| match st.regs[r] {
+                        Some(Reg::Const(n)) => n,
+                        _ => 0,
+                    };
+                    let key = match st.regs[1] {
+                        Some(Reg::Map(MAP_LEARN)) => 12,
+                        _ => 8,
+                    };
+                    let reads: Vec<(usize, i64)> = match i.imm {
+                        SKB_STORE_BYTES | CSUM_DIFF => vec![(3, len(4))],
+                        MAP_LOOKUP_ELEM => vec![(2, key)],
+                        MAP_UPDATE_ELEM => vec![(2, key), (3, 8)],
+                        _ => Vec::new(),
+                    };
+                    for (r, n) in reads {
+                        match range(&st, r, 0, n) {
+                            Some((from, end)) if st.stack[from..end].iter().all(|b| *b) => {}
+                            _ => out.push(format!(
+                                "at {at}: helper {} reads what is not written",
+                                i.imm
+                            )),
+                        }
+                    }
+                    if i.imm == SKB_LOAD_BYTES
+                        && let Some((from, end)) = range(&st, 3, 0, len(4))
+                    {
+                        st.stack[from..end].fill(true);
+                    }
+                    st.regs[0] = Some(Reg::Unknown);
+                    for r in &mut st.regs[1..=5] {
+                        *r = None;
+                    }
+                }
+                _ if op == EXIT => {
+                    need(&st, 0, &mut out);
+                    next.clear();
+                }
+                _ if op == JA => next = vec![to],
+                _ => {
+                    need(&st, dst, &mut out);
+                    if i.code & X != 0 {
+                        need(&st, src, &mut out);
+                    }
+                    next.push(to);
+                }
+            }
+            for n in next {
+                match &mut states[n] {
+                    Some(there) => {
+                        for (a, b) in there.regs.iter_mut().zip(st.regs) {
+                            *a = match (*a, b) {
+                                (Some(x), Some(y)) if x == y => Some(x),
+                                (Some(_), Some(_)) => Some(Reg::Unknown),
+                                _ => None,
+                            };
+                        }
+                        for (a, b) in there.stack.iter_mut().zip(st.stack) {
+                            *a &= b;
+                        }
+                    }
+                    none => *none = Some(st.clone()),
+                }
+            }
+        }
+        out.dedup();
+        out
+    }
+
+    #[test]
+    fn every_way_reads_only_what_it_wrote() {
+        for spec in specs() {
+            let reads = uninitialized_reads(&program(&spec));
+            assert!(reads.is_empty(), "{}:\n{}", spec.name(), reads.join("\n"));
         }
     }
 
@@ -662,22 +1175,49 @@ mod tests {
         #[ignore = "needs CAP_BPF"]
         fn the_kernel_takes_the_programs() {
             use crate::sys::bpf::Map;
-            use crate::sys::hook::{LEARN_MAP, LEARN_MAP_SIZE};
+            use crate::sys::hook::{LEARN_MAP, LEARN_MAP_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE};
             let refused: Vec<String> = crate::sys::bpf::restricted(|| {
-                let maps = [
+                let learn = [
                     Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap(),
                     Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap(),
                 ];
+                let routers = [
+                    Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap(),
+                    Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap(),
+                ];
                 let mut refused = Vec::new();
                 for spec in specs() {
-                    let with: Vec<Option<BorrowedFd<'_>>> = if spec.learn.is_some() {
-                        assert!(load(&spec, None).is_err(), "no map");
-                        maps.iter().map(|m| Some(m.fd())).collect()
-                    } else {
-                        vec![None]
+                    let needs = (
+                        spec.learn.is_some(),
+                        breakout_hook::uses_routers6(&spec.breakout),
+                    );
+                    let all = Maps {
+                        learn: Some(learn[0].fd()),
+                        routers6: Some(routers[0].fd()),
                     };
-                    for map in with {
-                        if let Err(e) = load(&spec, map) {
+                    if needs.0 {
+                        let without = Maps { learn: None, ..all };
+                        assert!(load(&spec, without).is_err(), "no map");
+                    }
+                    if needs.1 {
+                        let without = Maps {
+                            routers6: None,
+                            ..all
+                        };
+                        assert!(load(&spec, without).is_err(), "no map");
+                    }
+                    let with: Vec<Maps<'_>> = if needs.0 || needs.1 {
+                        (0..2)
+                            .map(|k| Maps {
+                                learn: needs.0.then(|| learn[k].fd()),
+                                routers6: needs.1.then(|| routers[k].fd()),
+                            })
+                            .collect()
+                    } else {
+                        vec![Maps::default()]
+                    };
+                    for maps in with {
+                        if let Err(e) = load(&spec, maps) {
                             refused.push(format!("{}: {e}", spec.name()));
                         }
                     }

@@ -326,8 +326,10 @@ wait_for 30 "beta: the breakout of VLAN 20 is in place, out of $uplink" \
 check "beta: the daemon turned on forwarding on $uplink (ProtectKernelTunables, ReadWritePaths)" \
   test "$(forwarding)" = 1
 check "beta: and wrote down the value before" x beta "grep -q 'ipv4/conf/$uplink/forwarding' /var/lib/wanderlan/breakout-sysctl"
-check "beta: the nftables tables are there (the NAT modules load)" \
-  x beta "nft list table inet wanderlan-breakout >/dev/null && nft list table bridge wanderlan-breakout >/dev/null"
+check "beta: the nftables table is there (the NAT modules load), none of the bridge" \
+  x beta "nft list table inet wanderlan-breakout >/dev/null && ! nft list table bridge wanderlan-breakout 2>/dev/null"
+wait_for 30 "beta: the program of trunk0 sends VLAN 20 to its router (loaded under the unit)" \
+  x beta "tc filter show dev trunk0 ingress | grep -q ' bo=20'"
 x beta "systemctl stop wanderland"
 check "beta: after a stop forwarding on $uplink is off again" test "$(forwarding)" = 0
 check "beta: no breakout interface, table or rule is left" \
@@ -477,9 +479,13 @@ apt_get "beta: apt-get updates to $new_ver" beta install "$DEBS/wanderlan.deb"
 wait_for 30 "beta runs $new_ver" runs beta "$new_ver"
 after_change update
 # $prev_ver clamped the MSS in nftables (table bridge wanderlan); now the
-# program of the tunnel does, and that table is gone.
+# program of the tunnel does, and that table is gone. Its breakout sent the
+# frames to the router by the table bridge wanderlan-breakout; now the
+# program of trunk0 does.
 wait_for 30 "beta: no table bridge wanderlan any more, the program of its tunnel to alpha clamps (mss=)" \
   x beta "! nft list table bridge wanderlan 2>/dev/null && tc filter show dev \$(tun alpha) egress | grep -q ' mss=[0-9]*/[0-9]* '"
+wait_for 30 "beta: no table bridge wanderlan-breakout any more, the program of trunk0 sends VLAN 20 to its router" \
+  x beta "! nft list table bridge wanderlan-breakout 2>/dev/null && tc filter show dev trunk0 ingress | grep -q ' bo=20'"
 state=$(settled beta)
 show_state beta "$state" "what of wanderlan is on beta after the update"
 as_fresh "beta: the update left exactly what a fresh start of $new_ver builds" beta "$state"

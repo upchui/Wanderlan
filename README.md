@@ -109,19 +109,18 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   also the NAT modules of nftables, which the kernel loads by itself. The
   MSS clamping, the VLAN mappings, the split horizon of a site that passes
   VLANs on between servers, the broadcast DHCP replies, the splitting of
-  packets where fragments are lost and the clients behind NAT are small BPF
-  programs (see [MTU and MSS](#mtu-and-mss), [VLAN
-  mappings](#vlan-mappings), [Loops](#loops) and [Clients behind
-  NAT](#clients-behind-nat)): without BPF no MSS clamping, no mappings, no
-  passing VLANs on between servers, no clients behind NAT, and packets are
-  fragmented outside only. nftables serves skipping connection tracking and
-  the local breakout (a network of servers runs without it); nftables for bridges
-  (`CONFIG_NF_TABLES_BRIDGE`) only the breakout, which uses the bridge meta
-  of nftables (`nft_meta_bridge`) where there is one; without it (Raspberry
-  Pi kernels) its rules name the trunk ports instead. `wanderlan kernel`
-  checks a box (also before it is set up, e.g. a small board with the
-  kernel of its vendor) and says what it lacks and which way wanderlan
-  takes.
+  packets where fragments are lost, the clients behind NAT and which frames
+  go to the router of a local breakout are small BPF programs (see [MTU and
+  MSS](#mtu-and-mss), [VLAN mappings](#vlan-mappings), [Loops](#loops),
+  [Clients behind NAT](#clients-behind-nat) and [Local
+  breakout](#local-breakout)): without BPF no MSS clamping, no mappings, no
+  passing VLANs on between servers, no clients behind NAT, no local
+  breakout, and packets are fragmented outside only. nftables serves
+  skipping connection tracking and the local breakout (its marks and NAT; a
+  network of servers runs without it); nftables for bridges is not needed
+  (Raspberry Pi kernels, which lack parts of it, get the same breakout as
+  all others). `wanderlan kernel` checks a box (also before it is set up,
+  e.g. a small board with the kernel of its vendor) and says what it lacks.
 
 ## Installation
 
@@ -420,16 +419,20 @@ answers come back to them. Everything else keeps going through the tunnel:
 
 IPv6 breaks out only what goes **to a router of the VLAN**: the box learns
 its MAC address from its router advertisements and its neighbour
-advertisements (router flag). So devices of the VLAN with global addresses
-still reach each other directly, and until a router was seen IPv6 stays in
-the tunnel. The router's own public address breaks out too; add it to the
-exceptions if it must be reached through the tunnel.
+advertisements (router flag), for 2 hours from the first one (then anew
+from the next), and `wanderlan status` lists those it knows per VLAN. So
+devices of the VLAN with global addresses still reach each other directly,
+and until a router was seen IPv6 stays in the tunnel (also for a while
+after the service restarted: it learns them anew). The router's own public
+address breaks out too; add it to the exceptions if it must be reached
+through the tunnel.
 
-The rules find the segment and the VLAN of a frame by the bridge meta of
-nftables (`meta ibrname`, `meta ibrpvid`). A kernel without it (module
-`nft_meta_bridge`, not built into Raspberry Pi kernels) gets rules that
-name the trunk ports of the segment instead (and those whose native VLAN it
-is, for untagged frames); the log says so once.
+Which frames go to the router is decided by the BPF program of the trunk
+port as they come in, the routers of IPv6 are learned by the programs of
+the trunk ports and tunnels, and the programs of the tunnels, trunk ports
+and breakout ports keep the frames of the routers where they belong (see
+[How it works](#on-each-site)): the same on every kernel, Raspberry Pi
+kernels too.
 
 The **uplink** is the interface of the box's default route, or one chosen
 per VLAN (`uplink = "ens20"`, e.g. a second line; it needs a default route
@@ -1025,12 +1028,23 @@ once more before every start in case that could not run):
   with a static forwarding entry), `wlbo<vid>` its other end in the IP stack
   of the box (MAC `02:77:6c:…`, address `192.0.0.8/32`, the IPv4 dummy
   address of RFC 7600, as the sender of its ARP requests, so no real
-  address gets into the caches of the devices). The table `bridge
-  wanderlan-breakout` rewrites the destination MAC of the frames from the
-  trunk with a public destination to that of `wlbo<vid>`, so the bridge
-  delivers them there instead of to the tunnel, and keeps everything of the
-  breakout away from the tunnels; the table `inet wanderlan-breakout` marks
-  their connections, clamps the MSS and masquerades them. The answers find
+  address gets into the caches of the devices). The BPF program of the
+  trunk port rewrites the destination MAC of the frames that come in with a
+  public destination to that of `wlbo<vid>` (`bo=44`: the VLANs; IPv6 only
+  to a router of the VLAN, which it and the programs of the tunnels learn,
+  `gw6=44`, into a map of the daemon, `wl_rtr6`), so the bridge delivers
+  them there instead of to the tunnel; only once everything else of the
+  breakout is in place, and it stops before that goes. The programs of the
+  tunnels and trunk ports on the way out (`bodrop`) keep everything of the
+  breakout away from the tunnels (a frame for a router, even while its port
+  is gone, or one from its port), let only its answers, ARP and neighbour
+  discovery (and SSDP of its own UPnP) reach the trunk ports, and hide the
+  SSDP of the gateway of the network from a VLAN with UPnP of its own; that
+  of `wlbp<vid>` lets only the frames from a trunk port to its router
+  through. The table `inet wanderlan-breakout` marks their connections,
+  clamps the MSS and masquerades them; the table `bridge
+  wanderlan-breakout` of 1.1.x goes with the next reconcile, once the
+  programs are in place. The answers find
   `wlbo<vid>` by their mark (routing rules and tables of protocol 87, so the
   box never needs to know the addresses of the VLAN; a chosen uplink gets a
   table with its default route). Forwarding is switched on where it is
@@ -1052,11 +1066,12 @@ Everything it creates carries the interface alias `wanderlan` (a tunnel
 `wanderlan <peer>`); foreign interfaces are never touched (a foreign `br0`
 or `vx*` stops the
 configuration with an error). After a restart it adopts what is there
-without changes, but the programs that learn where the clients are: they
-write into the map of the daemon that loaded them (nothing is pinned), so a
-new daemon puts its own in their place. After a topology change it flushes
-the learned MAC addresses, again after 10 s and 30 s while the other sites
-follow.
+without changes, but the programs that use a map of the daemon that loaded
+them (those that learn where the clients are, those that learn the IPv6
+routers of a breakout or send IPv6 to them; nothing is pinned): a new
+daemon puts its own in their place, all that share a map. After a topology
+change it flushes the learned MAC addresses, again after 10 s and 30 s
+while the other sites follow.
 
 ### Synchronisation
 
@@ -1334,7 +1349,7 @@ and keeps trying.
 | `wanderlan apply [--network F] [--local F] [--timeout 60s]` | Apply files (default: those in `/etc/wanderlan`) |
 | `wanderlan confirm` / `wanderlan rollback` | Confirm or revert the pending change |
 | `wanderlan validate <network.toml> [--local <local.toml>]` | Check files without applying them |
-| `wanderlan kernel [--json]` | What this kernel has for wanderlan: each module (loaded, built in, loadable, missing) and the way each function takes here; without the daemon, also before setting up. Exit code 1 if wanderlan cannot run on it |
+| `wanderlan kernel [--json]` | What this kernel has for wanderlan: each module (loaded, built in, loadable, missing) and which function works here, and what it lacks where it does not; without the daemon, also before setting up. Exit code 1 if wanderlan cannot run on it |
 | `wanderlan init [--dir D]` / `wanderlan export` | Print or write the example configuration / print the running `network.toml` |
 | `wanderlan perf [--seconds N] [--json]` | What limits the throughput of this box: the load of the cores, receive queues and the RPS settings, split packets, connection tracking, with what helps |
 | `wanderlan speedtest <site> [--seconds N] [--json]` | Throughput to a peer both ways: TCP over the transport network and frames through the tunnel |
@@ -1362,8 +1377,8 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   again, or use `sudo`.
 * **"Operation not supported" or "No such file or directory" when creating
   interfaces or tables**: the kernel lacks a module (vendor kernels of small
-  boards often do). `wanderlan kernel` names what is missing and which way
-  wanderlan takes instead (the breakout without the bridge meta).
+  boards often do). `wanderlan kernel` names what is missing and what it
+  takes with it.
 * **"the split horizon needs BPF programs"** / **"the split horizon on vx…
   needs the BPF program of wanderlan"**: this site passes VLANs on between
   servers (see [Loops](#loops)), and its tunnels need their BPF programs
@@ -1414,7 +1429,10 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   box (a reset copy, a cloned machine). Reset this box and join again, or
   remove the other one.
 * **A breakout VLAN does not reach the internet**: `wanderlan breakout` says
-  where IPv4 and IPv6 leave, or why they go through the tunnel. A firewall
+  where IPv4 and IPv6 leave, or why they go through the tunnel, and which
+  IPv6 routers of the VLAN the box learned (none yet: IPv6 goes through the
+  tunnel until it sees one). `tc filter show dev <trunk> ingress` shows
+  `bo=<VLANs>` where the frames go to a router. A firewall
   on the box that drops forwarded traffic (ufw's default, Docker's `FORWARD`
   policy) must let the traffic from `wlbo*` out to the uplink; the status
   and the Breakout view (`7`) name such a chain. Where

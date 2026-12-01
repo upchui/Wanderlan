@@ -1,6 +1,6 @@
 //! [`BreakoutOps`] for Linux: rtnetlink for the uplinks, rules, routes,
 //! addresses and forwarding entries, `nft` for the tables, procfs for the
-//! sysctls.
+//! sysctls, the map of the programs for the IPv6 routers they learned.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -22,8 +22,8 @@ use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::{IpVersion, RouteMessageBuilder};
 
 use super::breakout::{
-    BreakoutOps, BreakoutSpec, BreakoutState, RouteSpec, RuleSpec, StaticFdb, TABLE, Uplink,
-    Uplinks, delete_script, nft_script, parse_tables, wanted,
+    BreakoutOps, BreakoutSpec, BreakoutState, RouteSpec, Router6, RuleSpec, StaticFdb, TABLE,
+    Uplink, Uplinks, delete_script, nft_script, parse_old_bridge, parse_tables, wanted,
 };
 use super::linux::LinuxSystem;
 use super::netlink::Netlink;
@@ -518,9 +518,11 @@ impl Netlink {
     }
 }
 
-/// `nft -j list tables`: the hash of the breakout tables.
-async fn nft_hash() -> SysResult<Option<String>> {
-    Ok(parse_tables(&list_tables().await?))
+/// `nft -j list tables`: the hash of the table of the breakout, and whether
+/// the table `bridge wanderlan-breakout` of 1.1.x is there.
+async fn nft_tables() -> SysResult<(Option<String>, bool)> {
+    let json = list_tables().await?;
+    Ok((parse_tables(&json), parse_old_bridge(&json)))
 }
 
 /// The hash of the table of the port mappings, if it is there.
@@ -558,8 +560,10 @@ impl BreakoutOps for LinuxSystem {
                 fdb.insert(entry);
             }
         }
+        let (nft, old_bridge) = nft_tables().await?;
         Ok(BreakoutState {
-            nft: nft_hash().await?,
+            nft,
+            old_bridge,
             upnp: upnp_hash().await?,
             rules: rules.into_iter().map(|(r, _)| r).collect(),
             routes: routes.into_iter().map(|(r, _)| r).collect(),
@@ -574,14 +578,10 @@ impl BreakoutOps for LinuxSystem {
     }
 
     async fn set_breakout(&self, specs: &[BreakoutSpec]) -> SysResult<()> {
-        let meta = self.bridge_meta();
-        let want = wanted(specs, meta);
-        // The sysctls first: a router forwards before frames reach it.
-        if let Err(e) = self.sysctls.apply(&want.sysctls) {
-            // Nothing goes to a router that cannot forward.
-            let _ = apply_script("delete nftables tables of the breakout", &delete_script()).await;
-            return Err(e);
-        }
+        let want = wanted(specs);
+        // The sysctls first: a router forwards before frames reach it (the
+        // programs that send them there follow only once this is done).
+        self.sysctls.apply(&want.sysctls)?;
         let names = self.net.link_flags().await?;
         let index_of = |name: &str| -> SysResult<u32> {
             names
@@ -616,11 +616,8 @@ impl BreakoutOps for LinuxSystem {
         for route in &want.routes {
             self.net.add_route(route, index_of(&route.dev)?).await?;
         }
-        for rule in &want.rules {
-            self.net.add_rule(rule).await?;
-        }
-        // The tables last; the port mappings in a table of their own, so
-        // that they change without the tables of the breakout.
+        // The port mappings in a table of their own, so that they change
+        // without the table of the breakout.
         if upnp_hash().await? != want.upnp {
             apply_script(
                 &format!("apply nftables table inet {}", super::breakout::UPNP_TABLE),
@@ -628,43 +625,45 @@ impl BreakoutOps for LinuxSystem {
             )
             .await?;
         }
+        // The table (and in its place the table of 1.1.x, in one go).
+        let (nft, old_bridge) = nft_tables().await?;
         if specs.is_empty() {
-            apply_script("delete nftables tables of the breakout", &delete_script()).await
-        } else if nft_hash().await? != want.nft {
-            let op = format!("apply nftables tables {TABLE} (bridge, inet)");
-            match apply_script(&op, &nft_script(specs, meta)).await {
-                // Without the bridge meta: the next round writes the
-                // tables without it.
-                Err(e) if meta && super::breakout::lacks_bridge_meta(&e.to_string()) => {
-                    self.no_bridge_meta
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    Err(SysError::new(
-                        op,
-                        "nftables of this kernel has no bridge meta (nft_meta_bridge; e.g. not built into Raspberry Pi kernels): the breakout names the trunk ports instead",
-                    ))
-                }
-                result => result,
+            if nft.is_some() || old_bridge {
+                apply_script(
+                    "delete the nftables table of the breakout",
+                    &delete_script(old_bridge),
+                )
+                .await?;
             }
-        } else {
-            Ok(())
+        } else if nft != want.nft || old_bridge {
+            apply_script(
+                &format!("apply nftables table inet {TABLE}"),
+                &nft_script(specs, old_bridge),
+            )
+            .await?;
         }
-    }
-
-    fn bridge_meta(&self) -> bool {
-        !self
-            .no_bridge_meta
-            .load(std::sync::atomic::Ordering::Relaxed)
+        // The routing rules last: with them the rest of a breakout is in
+        // place ([`BreakoutState::holds`]).
+        for rule in &want.rules {
+            self.net.add_rule(rule).await?;
+        }
+        Ok(())
     }
 
     async fn delete_breakout(&self) -> SysResult<()> {
         // Every step even if one fails (also one that reads): what is left
         // of the breakout must not stay after wanderlan.
         let mut errors = Vec::new();
-        // The tables first: no frame goes to a router any more. Deleting
-        // them is harmless without them.
-        if !matches!(nft_hash().await, Ok(None))
-            && let Err(e) =
-                apply_script("delete nftables tables of the breakout", &delete_script()).await
+        // The table first (and that of 1.1.x, which still sent frames to
+        // the routers). Deleting the table is harmless without it.
+        let tables = nft_tables().await;
+        let old_bridge = tables.as_ref().is_ok_and(|(_, old)| *old);
+        if !matches!(tables, Ok((None, false)))
+            && let Err(e) = apply_script(
+                "delete the nftables table of the breakout",
+                &delete_script(old_bridge),
+            )
+            .await
         {
             errors.push(e.to_string());
         }
@@ -704,15 +703,18 @@ impl BreakoutOps for LinuxSystem {
             Err(SysError::new("remove the breakout", errors.join("; ")))
         }
     }
+
+    async fn routers6(&self) -> SysResult<Vec<Router6>> {
+        self.net.routers6()
+    }
 }
 
 /// The static forwarding entry a breakout port has (from its name).
 fn expected_fdb(port: &str) -> Option<StaticFdb> {
-    let rest = port.strip_prefix(crate::breakout::PORT_PREFIX)?;
-    let (vid, segment) = match rest.split_once('s') {
-        Some((vid, segment)) => (vid.parse().ok()?, segment.parse().ok()?),
-        None => (rest.parse().ok()?, 0),
-    };
+    if !crate::breakout::is_port_name(port) {
+        return None;
+    }
+    let (segment, vid) = crate::breakout::parse_name(port)?;
     Some(StaticFdb {
         port: port.to_string(),
         mac: crate::breakout::mac(segment, vid),

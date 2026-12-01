@@ -150,10 +150,9 @@ pub enum Command {
         json: bool,
     },
     /// Check what this kernel has for wanderlan: the modules (loaded, built
-    /// in, loadable or missing) and the way each function takes here (e.g.
-    /// the local breakout without the bridge meta of nftables). Runs
-    /// without the daemon, also before setting up; exit code 1 if wanderlan
-    /// cannot run on this kernel.
+    /// in, loadable or missing) and which function works here, and what it
+    /// lacks where it does not. Runs without the daemon, also before setting
+    /// up; exit code 1 if wanderlan cannot run on this kernel.
     Kernel {
         /// Print JSON.
         #[arg(long)]
@@ -2674,7 +2673,10 @@ fn print_breakouts(st: &Status) {
                 format_rate(b.rx_bps),
                 format_rate(b.tx_bps)
             );
-        } else {
+            if b.ipv6.dev.is_some() {
+                println!("    {}", crate::tui::format::routers6(&b.routers6));
+            }
+        } else if b.ipv4.dev.is_some() || b.ipv6.dev.is_some() {
             println!("    {}: being set up", b.router);
         }
         if let Some(why) = &b.blocked {

@@ -12,13 +12,14 @@
 //!
 //! Per breakout VLAN of a segment (bridge) there is a veth pair:
 //! `wlbp<vid>` is a port of the bridge (only in that VLAN, untagged),
-//! `wlbo<vid>` its other end in the IP stack ("the router"). The bridge
-//! rewrites the destination MAC of the frames above to the one of the
-//! router (nftables, table `bridge wanderlan-breakout`), so its own lookup
-//! delivers them there. Their connections get a mark (table `inet
-//! wanderlan-breakout`), which brings the answers back to the router by a
-//! routing rule; the router finds the device by ARP or neighbour discovery
-//! itself, so the box never needs to know the addresses of the VLAN.
+//! `wlbo<vid>` its other end in the IP stack ("the router"). The BPF program
+//! of the trunk port rewrites the destination MAC of the frames above to the
+//! one of the router as they come in (see [`crate::datapath`]), so the
+//! bridge's own lookup delivers them there. Their connections get a mark
+//! (nftables, table `inet wanderlan-breakout`), which brings the answers
+//! back to the router by a routing rule; the router finds the device by ARP
+//! or neighbour discovery itself, so the box never needs to know the
+//! addresses of the VLAN.
 //!
 //! This module holds what the configuration, the desired state and the
 //! views share: names, addresses, marks and which destinations are public.
@@ -143,6 +144,18 @@ pub fn is_breakout_name(name: &str) -> bool {
     })
 }
 
+/// The segment and the VLAN of a breakout interface (either end), from its
+/// name ([`names`]).
+pub fn parse_name(name: &str) -> Option<(usize, u16)> {
+    let rest = name
+        .strip_prefix(ROUTER_PREFIX)
+        .or_else(|| name.strip_prefix(PORT_PREFIX))?;
+    match rest.split_once('s') {
+        Some((vid, segment)) => Some((segment.parse().ok()?, vid.parse().ok()?)),
+        None => Some((0, rest.parse().ok()?)),
+    }
+}
+
 /// True for the bridge port end of a breakout.
 pub fn is_port_name(name: &str) -> bool {
     is_breakout_name(name) && name.starts_with(PORT_PREFIX)
@@ -224,6 +237,9 @@ mod tests {
         assert!(is_breakout_name("wlbo10") && is_breakout_name("wlbp10s1"));
         assert!(!is_breakout_name("wlbond0") && !is_breakout_name("wl-ens20"));
         assert!(is_port_name("wlbp10") && !is_port_name("wlbo10"));
+        assert_eq!(parse_name("wlbp4094s2"), Some((2, 4094)));
+        assert_eq!(parse_name("wlbo10"), Some((0, 10)));
+        assert_eq!(parse_name("wlbond0"), None);
         assert_eq!(id(0, 10), Some(10));
         assert_eq!(id(1, 10), Some(4106));
         assert_eq!(id(16, 10), None);

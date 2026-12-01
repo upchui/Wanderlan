@@ -10,6 +10,62 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Local breakout: its bridge part in BPF
+
+- Which frames of a VLAN with a local breakout go to its router is decided
+  by the BPF program of the trunk port as they come in
+  (`tc filter show dev <trunk> ingress`: `wl i… bo=44`), instead of the
+  table `bridge wanderlan-breakout` of nftables: the same frames (unicast
+  from a trunk port in the VLAN, tagged or untagged in its native VLAN,
+  public IPv4 and IPv6 destinations but the exceptions, UPnP and NAT-PMP
+  where the box answers them) get the MAC address of the router. The same
+  drops in the programs of the tunnels, trunk ports and breakout ports on
+  the way out (`bodrop`): a frame for a router goes to its port and nowhere
+  else (also while its port is gone), nothing of a router enters a tunnel,
+  only its answers, ARP and neighbour discovery reach a trunk port, a
+  router gets only the frames for it from a trunk port, and a VLAN with UPnP
+  of its own does not see the SSDP of the gateway of the network, nor it
+  theirs. What is for the UPnP of the box (the SSDP of its router passes,
+  the searches reach it, the gateway of the network is hidden) holds while
+  its router gets frames, as the table of 1.1.x had it for the breakouts in
+  place.
+- The IPv6 routers of a VLAN are learned in the programs of its trunk ports
+  and tunnels (`gw6=44`), from their router advertisements and their
+  neighbour advertisements with the router flag, into a map of the daemon
+  (`wl_rtr6`), for 2 hours from the first one as before. `wanderlan status`,
+  `wanderlan breakout` and the details of the Breakout view (`7`) list them
+  per VLAN (MAC address, when seen first). A restart of the service forgets
+  them until their next advertisement, as before (the cleanup at the stop
+  deleted the sets).
+- A router gets frames only once everything else of its breakout is in
+  place (the table `inet wanderlan-breakout`, the routes, its address, its
+  forwarding entry, the sysctls), one round of the reconcile later; when a
+  breakout goes, its frames stop first, then its routes go, its veth pair
+  last. Where the table is gone (`nft flush ruleset`, a firewall started
+  anew), no frame goes to the routers from the next reconcile on, until it
+  is written anew. A program of the breakout that the kernel refuses holds
+  the rest of it, from that moment of the reconcile on: no router is set up
+  or taken down, no veth pair deleted, and it is all tried again with the
+  next reconcile. The teardown deletes the routers first (the programs of
+  the trunk ports go only after the tunnels), then the rest.
+- The status calls a breakout ready (`wanderlan breakout`: rates instead
+  of "being set up") once the programs of its trunk ports send frames to
+  its router, no longer as soon as its veth pair is there: not where a
+  filter of other software holds the place of the program. A kernel that
+  runs no BPF programs breaks out nothing: both families go through the
+  tunnel, and the status says why.
+- Raspberry Pi kernels without the bridge meta of nftables
+  (`nft_meta_bridge`) get the same path as all others: no variant that
+  names the trunk ports, no note in the log or the status, and
+  `WANDERLAND_NO_BRIDGE_META` is ignored. Nothing of the breakout needs
+  nftables for bridges any more; `wanderlan kernel` no longer checks for
+  it, names `nft_nat` among the modules of the breakout (NAT-PMP and the
+  port mappings use it), and names the local breakout among what the BPF
+  programs do; the status too.
+- The table `bridge wanderlan-breakout` of 1.1.x goes with the next
+  reconcile, after the programs are in place, in the same step that writes
+  the table `inet wanderlan-breakout` anew.
+
 ### Clients behind NAT in BPF
 
 - A tunnel through NAT sends from the tunnel port by its BPF program
