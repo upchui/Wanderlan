@@ -40,8 +40,13 @@ RUN mkdir -p crates/wanderlan-core/src crates/wanderland/src crates/wanderlan/sr
 
 FROM deps AS check
 COPY . .
+# The cache of target/ is shared by every build on the box (also of other
+# worktrees, whose outputs may be newer than these sources): the sources of
+# the workspace are made newer than anything in it, so cargo compiles them
+# anew (the dependencies stay cached).
 RUN --mount=type=cache,target=/src/target,id=wanderlan-target-check \
-    cargo fmt --all --check \
+    find crates -name '*.rs' -exec touch {} + \
+ && cargo fmt --all --check \
  && cargo clippy --workspace --all-targets --locked --offline -- -D warnings \
  && cargo test --workspace --locked --offline
 
@@ -57,8 +62,10 @@ ARG RUST_TARGET=""
 ARG WANDERLAN_VERSION=""
 ARG WANDERLAN_COMMIT=""
 COPY . .
+# (The sources made newer than the shared cache, as for `check`.)
 RUN --mount=type=cache,target=/src/target,id=wanderlan-target-build \
     set -eu; \
+    find crates -name '*.rs' -exec touch {} +; \
     target="${RUST_TARGET}"; \
     if [ -z "$target" ]; then \
       case "${TARGETARCH:-amd64}" in \
