@@ -138,6 +138,8 @@ async fn packets_are_split_on_the_tunnels_that_need_it() {
                 split: false,
                 dhcp: false,
                 mss: None,
+                nat: None,
+                learn: false,
                 frag: Some(1446),
             }),
         }]
@@ -294,6 +296,7 @@ async fn foreign_interfaces_are_not_touched() {
         index: 0,
         name: "br0".into(),
         kind: LinkKind::Bridge(BRIDGE_OPTIONS),
+        link_type: crate::sys::ARPHRD_ETHER,
         alias: None,
         master: None,
         admin_up: true,
@@ -314,6 +317,7 @@ async fn foreign_interfaces_are_not_touched() {
         index: 0,
         name: "vx-buero".into(),
         kind: LinkKind::Other("dummy".into()),
+        link_type: crate::sys::ARPHRD_ETHER,
         alias: None,
         master: None,
         admin_up: false,
@@ -337,6 +341,7 @@ async fn trunk_problems_are_reported() {
         index: 0,
         name: "vmbr0".into(),
         kind: LinkKind::Bridge(BRIDGE_OPTIONS),
+        link_type: crate::sys::ARPHRD_ETHER,
         alias: None,
         master: None,
         admin_up: true,
@@ -1111,6 +1116,8 @@ fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
             split: false,
             dhcp: false,
             mss: None,
+            nat: None,
+            learn: false,
             frag: None,
         }),
     }
@@ -1593,6 +1600,7 @@ async fn a_trunk_in_a_foreign_bridge_is_refused() {
         index: 0,
         name: "vmbr1".into(),
         kind: LinkKind::Bridge(BRIDGE_OPTIONS),
+        link_type: crate::sys::ARPHRD_ETHER,
         alias: None,
         master: None,
         admin_up: true,
@@ -1979,7 +1987,14 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
     let client = derive(&config_from(&network, "haus3"), &runtime);
     assert!(client.learn.rules.is_empty(), "a client learns nothing");
     let net = fresh();
-    run(&net, &client).await;
+    let changes = run(&net, &client).await;
+    // Its program holds the tunnel to its port before the tunnel comes up.
+    let at = |want: &dyn Fn(&Change) -> bool| changes.iter().position(want).unwrap();
+    let held = at(
+        &|c| matches!(c, Change::SetHook { dev, spec, .. } if dev == "vx-heim" && spec.nat == Some(51822)),
+    );
+    let up = at(&|c| matches!(c, Change::SetUp { name, up: true, .. } if name == "vx-heim"));
+    assert!(held < up, "{changes:#?}");
     let LinkKind::Vxlan(p) = net.link("vx-heim").unwrap().kind else {
         panic!("a VXLAN tunnel");
     };
@@ -2026,8 +2041,18 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
     );
     assert_eq!(server.learn.rules.len(), 1);
     let net = fresh();
+    let eth0 = net.link("eth0").unwrap().index;
+    let up = LinkUpdate {
+        up: Some(true),
+        ..LinkUpdate::default()
+    };
+    net.update_link(eth0, &up).await.unwrap();
+    net.add_ipv4("eth0");
     run(&net, &server).await;
-    assert!(net.state().calls.iter().any(|c| c == "set_learn 51822 1"));
+    // Its uplink learns where the client is, by the VNI of its tunnel.
+    let learn = net.hook("eth0", Direction::Ingress).and_then(|h| h.learn);
+    assert_eq!(learn.map(|l| l.ports), Some([(51822, [vni].into())].into()));
+    assert!(net.state().learn.is_none(), "no table: nothing to track");
     let index = net.link("vx-haus3").unwrap().index;
     assert!(!net.state().remotes.contains_key(&index));
 
@@ -2073,21 +2098,142 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
             .as_deref(),
         Some("10.8.0.12:51822")
     );
-    assert!(net.state().calls.iter().any(|c| c == "delete_learn"));
+    assert_eq!(net.tc("eth0"), IfTc::default(), "nothing to learn");
 
-    // The teardown removes the table too.
+    // The teardown removes the program of the uplink too.
+    run(&net, &learned).await;
+    assert!(net.hook("eth0", Direction::Ingress).is_some());
+    teardown(&net, |_| {}).await.unwrap();
+    assert_eq!(net.tc("eth0"), IfTc::default());
+}
+
+/// heim with haus3 as its client behind NAT (`runtime`), and a box whose
+/// uplink eth0 is up, with an address.
+async fn server_with_client(runtime: &Runtime) -> (FakeNet, Desired) {
+    let server = derive(&config_from(&with_client(), "heim"), runtime);
+    assert_eq!(server.learn.rules.len(), 1);
     let net = fresh();
+    let eth0 = net.link("eth0").unwrap().index;
+    let up = LinkUpdate {
+        up: Some(true),
+        ..LinkUpdate::default()
+    };
+    net.update_link(eth0, &up).await.unwrap();
+    net.add_ipv4("eth0");
+    (net, server)
+}
+
+#[tokio::test]
+async fn the_rules_of_an_older_version_go_once_the_programs_do_it() {
+    use crate::sys::tc::TcOps as _;
+    // As 1.1.x left it: the tunnel there, learning and the source port in
+    // the table ip wanderlan (with the exceptions of connection tracking).
+    let tracked = Runtime {
+        conntrack: true,
+        ..Runtime::default()
+    };
+    let (net, server) = server_with_client(&tracked).await;
     run(&net, &server).await;
-    let removed: Vec<String> = teardown(&net, |_| {})
-        .await
-        .unwrap()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert!(
-        removed.iter().any(|c| c.contains("table ip wanderlan")),
-        "{removed:?}"
+    for (name, direction) in [
+        ("eth0", Direction::Ingress),
+        ("vx-haus3", Direction::Egress),
+    ] {
+        let index = net.link(name).unwrap().index;
+        net.del_hook(index, direction).await.unwrap();
+    }
+    net.add_old_learn(&server.learn);
+    let changes = run(&net, &server).await;
+    let at = |want: &dyn Fn(&Change) -> bool| changes.iter().position(want).unwrap();
+    let learns = at(
+        &|c| matches!(c, Change::SetHook { dev, spec, .. } if dev == "eth0" && spec.learn.is_some()),
     );
+    let held = at(
+        &|c| matches!(c, Change::SetHook { dev, spec, .. } if dev == "vx-haus3" && spec.nat.is_some()),
+    );
+    let table = at(&|c| matches!(c, Change::SetLearn { .. }));
+    assert!(learns < table && held < table, "{changes:#?}");
+    // Only the exceptions are left.
+    let left = net.state().learn.unwrap();
+    assert!(left.holds(&server.learn), "{left:?}");
+    assert_eq!(left.table.notrack, [51822].into());
+    assert!(run(&net, &server).await.is_empty());
+    // Nothing to track: the table goes, also with what 1.1.x left.
+    let (net, server) = server_with_client(&Runtime::default()).await;
+    run(&net, &server).await;
+    net.add_old_learn(&server.learn);
+    assert_eq!(run(&net, &server).await, [Change::DeleteLearn]);
+}
+
+#[tokio::test]
+async fn a_restart_loads_the_programs_that_learn_anew() {
+    // A new daemon has a new map: the programs that learn into that of the
+    // daemon before are replaced; the others stay.
+    let (net, server) = server_with_client(&Runtime::default()).await;
+    run(&net, &server).await;
+    assert!(
+        net.hook("vx-haus3", Direction::Egress)
+            .is_some_and(|h| h.nat.is_some())
+    );
+    net.restart();
+    let changes = run(&net, &server).await;
+    assert!(
+        matches!(&changes[..], [Change::SetHook { dev, spec, old: Some(_) }] if dev == "eth0" && spec.learn.is_some()),
+        "{changes:#?}"
+    );
+    assert!(run(&net, &server).await.is_empty());
+    // The cleanup of another process removes the qdisc of the uplink too.
+    net.restart();
+    teardown(&net, |_| {}).await.unwrap();
+    assert_eq!(net.tc("eth0"), IfTc::default());
+}
+
+#[tokio::test]
+async fn a_classic_ingress_qdisc_keeps_the_programs_off() {
+    // On an uplink: no learning there, the rest runs.
+    let (net, server) = server_with_client(&Runtime::default()).await;
+    net.add_ingress_qdisc("eth0");
+    run(&net, &server).await;
+    let eth0 = net.tc("eth0");
+    assert!(
+        eth0.ingress_qdisc && !eth0.clsact && eth0.hooks.is_empty(),
+        "{eth0:?}"
+    );
+    assert!(net.link("vx-haus3").is_some(), "the rest is there");
+    assert!(run(&net, &server).await.is_empty());
+    // On a trunk port with VLAN mappings: an error that says why.
+    let net = fresh();
+    net.add_ingress_qdisc("ens19");
+    let err = reconcile(&net, &desired("haus3"), |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("but a classic ingress qdisc is on it (no clsact qdisc can be added)"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn an_uplink_that_goes_away_meanwhile_stops_nothing() {
+    let (net, server) = server_with_client(&Runtime::default()).await;
+    net.vanish_at_clsact("eth0");
+    run(&net, &server).await;
+    assert!(net.link("eth0").is_none());
+    assert!(net.link("vx-haus3").is_some(), "the rest is there");
+    assert!(run(&net, &server).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_filter_of_someone_else_on_an_uplink_is_left_alone() {
+    let (net, server) = server_with_client(&Runtime::default()).await;
+    net.add_foreign_at_slot("eth0", Direction::Ingress);
+    run(&net, &server).await;
+    assert!(net.hook("eth0", Direction::Ingress).is_none());
+    assert!(net.tc("eth0").taken.contains(&Direction::Ingress));
+    assert!(net.link("vx-haus3").is_some(), "the rest is there");
+    assert!(run(&net, &server).await.is_empty());
+    teardown(&net, |_| {}).await.unwrap();
+    assert!(net.tc("eth0").clsact, "the qdisc of the other filter stays");
 }
 
 #[tokio::test]

@@ -18,4 +18,18 @@ for s in site1 site2 site3 site4 site5 natc1 natc2; do
     x "$s" "[ -z \"\$(ip -o link show | grep -E ' wlb[op][0-9]')\" ] && ! nft list table inet wanderlan-breakout 2>/dev/null && ! ip rule show | grep -q 'proto 87'"
   check "$s: no tc filters on trunk0" \
     x "$s" "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ -z \"\$(tc filter show dev trunk0 egress 2>/dev/null)\" ]"
+  check "$s: no filter of wanderlan on any interface (the uplinks too)" \
+    x "$s" "! for d in \$(ls /sys/class/net); do tc filter show dev \$d ingress; tc filter show dev \$d egress; done 2>/dev/null | grep -qE ' wl[ -]'"
 done
+
+# The BPF programs and maps of wanderlan in the kernel, which all containers
+# share; listing them takes more than the sites may (CAP_SYS_ADMIN): a
+# privileged container of the same image.
+bpf_left() {
+  local all
+  all=$(docker run --rm --privileged --entrypoint sh "${TESTNODE_IMAGE:-wanderlan-testnode}" \
+    -c 'bpftool prog show && bpftool map show' 2>&1) || { echo "bpftool failed: $all"; return; }
+  grep -E 'name wl_' <<<"$all"
+}
+wait_for 10 "no BPF program or map of wanderlan is left in the kernel (no wl_learn)" \
+  eval '[ -z "$(bpf_left)" ]'

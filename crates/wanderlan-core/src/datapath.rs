@@ -16,18 +16,26 @@
 //! * The tunnels of a group of the split horizon ([`Desired::split`]): on
 //!   its egress, each drops the VLANs of the group that came in through
 //!   another tunnel of it ([`crate::sys::split`]).
+//! * A tunnel through NAT (in [`Desired::learn`]): on its egress, its
+//!   packets leave from the tunnel port ([`crate::sys::nat`]).
+//! * On a site with clients behind NAT ([`Desired::learn`]), every uplink
+//!   ([`uplinks`]): on its ingress, the keepalives of the clients tell where
+//!   they are ([`crate::sys::learn`]).
 //!
 //! An interface and direction with nothing to do gets no program. Where the
 //! kernel runs no BPF programs of wanderlan, nothing gets one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::breakout::is_breakout_name;
 use crate::desired::Desired;
-use crate::reconcile::Actual;
-use crate::sys::hook::{DhcpFrom, HookSpec, Mss, SplitFrom};
+use crate::reconcile::{Actual, is_owned};
+use crate::sys::hook::{DhcpFrom, HookSpec, Learn, Mss, SplitFrom};
 use crate::sys::nft::{MssRule, PortDir};
+use crate::sys::nft_ip::FixedRule;
 use crate::sys::tc::Direction;
-use crate::sys::vlan;
+use crate::sys::{ARPHRD_ETHER, ARPHRD_LOOPBACK, LinkKind, LinkState, vlan};
+use crate::topology::is_tunnel_name;
 
 /// The programs the desired state asks for, by interface and direction;
 /// only for interfaces that exist, never an empty one.
@@ -70,6 +78,27 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
                 .or_insert_with(|| HookSpec::new(Direction::Egress))
                 .frag = Some(*limit);
         }
+        let through_nat = FixedRule {
+            port: tunnel.params.port,
+            vni: tunnel.params.vni,
+        };
+        if desired.learn.fixed.contains(&through_nat) {
+            out.entry((tunnel.name.clone(), Direction::Egress))
+                .or_insert_with(|| HookSpec::new(Direction::Egress))
+                .nat = Some(through_nat.port);
+        }
+    }
+    // Where the tunnel packets of the clients behind NAT come in.
+    let ports = desired.learn.ports();
+    if !ports.is_empty() {
+        for link in uplinks(desired, actual) {
+            out.entry((link.name.clone(), Direction::Ingress))
+                .or_insert_with(|| HookSpec::new(Direction::Ingress))
+                .learn = Some(Learn {
+                l3: link.link_type != ARPHRD_ETHER,
+                ports: ports.clone(),
+            });
+        }
     }
     // The DHCP requests of a trunk ask for broadcast replies as they leave
     // through the other ports of its bridge: each copy with the tag the
@@ -111,6 +140,37 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
     }
     out.retain(|_, spec| !spec.is_empty());
     out
+}
+
+/// The interfaces the tunnel packets of the clients behind NAT may come in
+/// through: those up (and with a carrier) with an IPv4 address (the tunnel
+/// packets are for one of the box), but the loopback, not of wanderlan (its
+/// bridges, trunk ports, tunnels, breakouts) and no port of another (a
+/// bridge, a bond, a team, Open vSwitch: the packets come in through it; a
+/// VRF passes them on to its ports).
+pub fn uplinks<'a>(desired: &Desired, actual: &'a Actual) -> Vec<&'a LinkState> {
+    let ours = |link: &LinkState| {
+        is_owned(link)
+            || is_tunnel_name(&link.name)
+            || is_breakout_name(&link.name)
+            || desired.bridges().any(|b| b == link.name)
+            || desired.trunks.iter().any(|t| t.name == link.name)
+            || desired.tunnels.iter().any(|t| t.name == link.name)
+    };
+    let in_vrf = |master: u32| {
+        actual
+            .links
+            .values()
+            .any(|l| l.index == master && l.kind == LinkKind::Other("vrf".into()))
+    };
+    actual
+        .links
+        .values()
+        .filter(|l| l.admin_up && l.oper_up && l.link_type != ARPHRD_LOOPBACK)
+        .filter(|l| actual.ipv4.contains(&l.index))
+        .filter(|l| !ours(l))
+        .filter(|l| l.master.is_none_or(in_vrf))
+        .collect()
 }
 
 /// The split horizon on the way out of each tunnel there is: from each other
@@ -236,6 +296,7 @@ mod tests {
                     index: u32::try_from(i).unwrap() + 1,
                     name: name.to_string(),
                     kind: LinkKind::Other(String::new()),
+                    link_type: ARPHRD_ETHER,
                     alias: None,
                     master: None,
                     admin_up: true,
@@ -425,6 +486,124 @@ mod tests {
             hooks[&(a.to_string(), Direction::Egress)].split,
             [from(b, &[(10, 25), (30, 40)])]
         );
+    }
+
+    /// heim with haus3 as a client behind NAT.
+    fn with_client(site: &str) -> Desired {
+        let network = NETWORK.replacen(
+            "address = \"10.8.0.12\"",
+            "address = \"10.8.0.12\"\nuplink = \"heim\"",
+            1,
+        );
+        assert_ne!(network, NETWORK);
+        let local = format!("self = \"{site}\"\ntrunk = \"ens19\"\n");
+        let Loaded::Configured(cfg) = load(&network, &local).unwrap().loaded else {
+            panic!("configured");
+        };
+        derive(&cfg, &Runtime::default())
+    }
+
+    #[test]
+    fn a_tunnel_through_nat_sends_from_the_tunnel_port() {
+        let d = with_client("haus3");
+        let tunnel = &d.tunnels[0];
+        assert_eq!(tunnel.params.source_port, Some(51822));
+        let hooks = hooks(&d, &actual(&d, &[]));
+        let egress = &hooks[&(tunnel.name.clone(), Direction::Egress)];
+        assert_eq!(egress.nat, Some(51822));
+        assert!(
+            hooks.values().all(|spec| spec.learn.is_none()),
+            "a client learns nothing"
+        );
+        // Both ends: its server too, only on that tunnel.
+        let server = with_client("heim");
+        let nat: Vec<String> = super::hooks(&server, &actual(&server, &[]))
+            .into_iter()
+            .filter(|(_, spec)| spec.nat.is_some())
+            .map(|((name, _), _)| name)
+            .collect();
+        assert_eq!(nat, ["vx-haus3"]);
+    }
+
+    #[test]
+    fn the_uplinks_learn_where_the_clients_are() {
+        let d = with_client("heim");
+        let client = d.tunnels.iter().find(|t| t.peer_name == "haus3").unwrap();
+        let mut there = actual(&d, &[]);
+        fn add(there: &mut Actual, name: &str, kind: &str, link_type: u16, master: Option<&str>) {
+            let link = LinkState {
+                index: u32::try_from(there.links.len()).unwrap() + 100,
+                name: name.to_string(),
+                kind: LinkKind::Other(kind.into()),
+                link_type,
+                master: master.map(|m| there.links[m].index),
+                ..there.links["ens19"].clone()
+            };
+            there.links.insert(name.to_string(), link);
+        }
+        // ens19 is a port of br0 (ours); the tunnels are ours by name.
+        add(&mut there, "br0", "bridge", ARPHRD_ETHER, None);
+        there.links.get_mut("br0").unwrap().alias = Some(crate::desired::OWNER_ALIAS.into());
+        there.links.get_mut("ens19").unwrap().master = Some(there.links["br0"].index);
+        add(&mut there, "lo", "", ARPHRD_LOOPBACK, None);
+        add(&mut there, "eth0", "", ARPHRD_ETHER, None);
+        add(&mut there, "eth0.10", "vlan", ARPHRD_ETHER, None);
+        add(&mut there, "wg0", "wireguard", 0xfffe, None);
+        add(&mut there, "ppp0", "ppp", 512, None);
+        add(&mut there, "docker0", "bridge", ARPHRD_ETHER, None);
+        add(
+            &mut there,
+            "veth1a2b",
+            "veth",
+            ARPHRD_ETHER,
+            Some("docker0"),
+        );
+        add(&mut there, "bond0", "bond", ARPHRD_ETHER, None);
+        add(&mut there, "eth1", "", ARPHRD_ETHER, Some("bond0"));
+        add(&mut there, "eth2", "", ARPHRD_ETHER, Some("bond0"));
+        add(&mut there, "blue", "vrf", ARPHRD_ETHER, None);
+        add(&mut there, "eth3", "", ARPHRD_ETHER, Some("blue"));
+        add(&mut there, "eth4", "", ARPHRD_ETHER, None);
+        there.links.get_mut("eth4").unwrap().oper_up = false;
+        // A routed veth of a container (Calico): no address of the box.
+        add(&mut there, "cali1a2b3c", "veth", ARPHRD_ETHER, None);
+        // Everything but the bond slaves, the VRF itself and that veth
+        // has an IPv4 address (also ours: they are left out by that).
+        there.ipv4 = there
+            .links
+            .values()
+            .filter(|l| !["eth1", "eth2", "blue", "cali1a2b3c"].contains(&l.name.as_str()))
+            .map(|l| l.index)
+            .collect();
+        let hooks = hooks(&d, &there);
+        let learning: Vec<(&str, bool)> = hooks
+            .iter()
+            .filter_map(|((name, direction), spec)| {
+                let learn = spec.learn.as_ref()?;
+                assert_eq!(*direction, Direction::Ingress);
+                assert_eq!(
+                    learn.ports,
+                    BTreeMap::from([(51822, BTreeSet::from([client.params.vni]))])
+                );
+                Some((name.as_str(), learn.l3))
+            })
+            .collect();
+        assert_eq!(
+            learning,
+            [
+                ("bond0", false),
+                ("docker0", false),
+                ("eth0", false),
+                ("eth0.10", false),
+                ("eth3", false),
+                ("ppp0", true),
+                ("wg0", true),
+            ],
+            "not the loopback, a port of a bridge or bond (but a VRF), one without a carrier or address, nor ours"
+        );
+        // Without clients behind NAT: none.
+        let d = desired("heim");
+        assert!(super::hooks(&d, &there).values().all(|s| s.learn.is_none()));
     }
 
     #[test]

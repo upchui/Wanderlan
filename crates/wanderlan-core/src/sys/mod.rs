@@ -12,8 +12,10 @@ pub mod fake;
 pub mod frag;
 pub mod hook;
 pub mod hookgen;
+pub mod learn;
 pub mod linux;
 pub mod mss;
+pub mod nat;
 pub mod netlink;
 mod netlink_breakout;
 mod netlink_observe;
@@ -25,7 +27,7 @@ pub mod split;
 pub mod tc;
 pub mod vlan;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -96,6 +98,12 @@ pub struct VxlanParams {
 /// then).
 pub type TunnelRemotes = BTreeMap<u32, Vec<(Ipv4Addr, Option<u16>)>>;
 
+/// The type of the hardware address of an Ethernet interface (`ARPHRD_ETHER`,
+/// `link/ether` in `ip link`).
+pub const ARPHRD_ETHER: u16 = 1;
+/// That of the loopback interface (`ARPHRD_LOOPBACK`).
+pub const ARPHRD_LOOPBACK: u16 = 772;
+
 /// Kind of a link as far as wanderlan cares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkKind {
@@ -116,6 +124,10 @@ pub struct LinkState {
     pub name: String,
     /// Kind and kind-specific parameters.
     pub kind: LinkKind,
+    /// The type of its hardware address (`ARPHRD_…`): [`ARPHRD_ETHER`] for
+    /// Ethernet, others for interfaces of IP packets without an Ethernet
+    /// header (WireGuard, PPP, tunnels of IP), [`ARPHRD_LOOPBACK`].
+    pub link_type: u16,
     /// Interface alias; wanderlan marks its interfaces with [`crate::desired::OWNER_ALIAS`].
     pub alias: Option<String>,
     /// Index of the bridge (or other master) this link is attached to.
@@ -188,6 +200,9 @@ pub struct LinkUpdate {
 pub trait NetOps: Send + Sync {
     /// Lists all links.
     fn links(&self) -> impl Future<Output = SysResult<Vec<LinkState>>> + Send;
+
+    /// The interfaces with an IPv4 address, by index.
+    fn ipv4_links(&self) -> impl Future<Output = SysResult<BTreeSet<u32>>> + Send;
 
     /// Lists the VLAN entries of all bridge ports (and bridges), by index.
     fn port_vlans(&self) -> impl Future<Output = SysResult<BTreeMap<u32, PortVlans>>> + Send;

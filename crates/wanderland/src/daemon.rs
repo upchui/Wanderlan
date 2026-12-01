@@ -568,6 +568,9 @@ struct Controller {
     control_endpoints: BTreeMap<SiteId, SocketAddrV4>,
     /// When to read the learned tunnel endpoints of the clients next.
     learn_next: Instant,
+    /// When the last keepalive came from the endpoint each client uses
+    /// (as last read).
+    endpoint_seen: BTreeMap<SiteId, Instant>,
     /// A push to the uplink is running.
     pushing: bool,
     /// After a failed push: not before then again.
@@ -889,6 +892,7 @@ impl Controller {
             peer_keys: BTreeMap::new(),
             control_endpoints: BTreeMap::new(),
             learn_next: Instant::now(),
+            endpoint_seen: BTreeMap::new(),
             pushing: false,
             push_retry_at: Instant::now(),
             pushed: None,
@@ -2618,9 +2622,10 @@ impl Controller {
         }
     }
 
-    /// Reads where the tunnel packets of the clients come from (the sets of
-    /// table `ip wanderlan`) and points their tunnels there. Often while a
-    /// client tunnel waits for its endpoint, rarely once all are known.
+    /// Reads where the tunnel packets of the clients come from (the map the
+    /// BPF programs of the uplinks fill, see `wanderlan_core::sys::nft_ip`)
+    /// and points their tunnels there. Often while a client tunnel waits for
+    /// its endpoint, rarely once all are known.
     async fn learn_endpoints(&mut self) {
         let Some(desired) = self.derived().desired else {
             return;
@@ -2628,23 +2633,28 @@ impl Controller {
         if desired.learn.rules.is_empty() || Instant::now() < self.learn_next {
             if desired.learn.rules.is_empty() && !self.runtime.endpoints.is_empty() {
                 self.runtime.endpoints.clear();
+                self.endpoint_seen.clear();
             }
             return;
         }
-        let learned = match self.sys.learned().await {
-            Ok(l) => l,
+        let seen = match self.sys.learned().await {
+            Ok(seen) => seen,
             Err(e) => {
+                // (The text names the map; the error only says why.)
                 self.error_once(format!(
-                    "Cannot read where the clients are (table ip wanderlan): {e}"
+                    "Cannot read where the clients are (BPF map {}): {}",
+                    wanderlan_core::sys::nft_ip::LEARN_MAP,
+                    e.source
                 ));
                 self.learn_next = Instant::now() + LEARN_WAITING;
                 return;
             }
         };
+        let learned = wanderlan_core::sys::nft_ip::endpoints(&seen, &desired.learn.rules);
         let Some(network) = self.config.as_ref().map(|c| c.network.clone()) else {
             return;
         };
-        // The sets are named by the tunnels of the clients.
+        // The endpoints are named by the tunnels of the clients.
         let clients: Vec<(SiteId, &str)> = desired
             .learn
             .rules
@@ -2657,14 +2667,19 @@ impl Controller {
             })
             .collect();
         let mut endpoints = BTreeMap::new();
-        for (peer, set) in &clients {
+        for (peer, tunnel) in &clients {
             let control = self.control_endpoints.get(peer).map(|e| *e.ip());
-            match wanderlan_core::nat::choose_endpoint(
-                learned.get(*set).map_or(&[][..], Vec::as_slice),
-                control,
-            ) {
+            let of_client = learned.get(*tunnel).map_or(&[][..], Vec::as_slice);
+            match wanderlan_core::nat::choose_endpoint(of_client, control) {
                 Ok(addr) => {
                     endpoints.insert(*peer, addr);
+                    if let Some(at) = of_client
+                        .iter()
+                        .find(|l| l.addr == addr)
+                        .and_then(|l| Instant::now().checked_sub(l.age))
+                    {
+                        self.endpoint_seen.insert(*peer, at);
+                    }
                 }
                 Err(wanderlan_core::nat::NatProblem::OtherAddress(ip)) => {
                     self.error_once(format!(
@@ -2680,8 +2695,10 @@ impl Controller {
                 }
             }
         }
+        self.endpoint_seen
+            .retain(|peer, _| endpoints.contains_key(peer));
         // Often only while a client that answers waits for its endpoint (one
-        // that is gone for days costs no `nft` every few seconds).
+        // that is gone for days is not looked for every few seconds).
         let answers = |client: SiteId| {
             self.probes
                 .read()
@@ -6685,6 +6702,13 @@ impl Controller {
                     ),
                     vni,
                     endpoint: self.runtime.endpoints.get(&id).map(ToString::to_string),
+                    endpoint_age_secs: self
+                        .runtime
+                        .endpoints
+                        .contains_key(&id)
+                        .then(|| self.endpoint_seen.get(&id))
+                        .flatten()
+                        .map(|at| at.elapsed().as_secs()),
                     tuning: self.tuning.get(&id).map(|(t, _)| api::TuningStatus {
                         age_secs: history::now_ms().saturating_sub(t.since_ms) / 1000,
                         ..t.clone()
@@ -6868,7 +6892,7 @@ impl Controller {
         let mut out = Vec::new();
         if let Some(why) = self.sys.bpf_unavailable() {
             out.push(format!(
-                "BPF: no MSS clamping, no VLAN mappings, no split horizon where VLANs pass on between servers, no splitting of packets too large for the path, no broadcast DHCP replies ({why})"
+                "BPF: no MSS clamping, no VLAN mappings, no split horizon where VLANs pass on between servers, no splitting of packets too large for the path, no broadcast DHCP replies, no clients behind NAT ({why})"
             ));
         }
         if !self.sys.bridge_meta() {

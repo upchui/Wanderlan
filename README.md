@@ -108,13 +108,14 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   have them; the service loads them when it starts); for a local breakout
   also the NAT modules of nftables, which the kernel loads by itself. The
   MSS clamping, the VLAN mappings, the split horizon of a site that passes
-  VLANs on between servers, the broadcast DHCP replies and the splitting of
-  packets where fragments are lost are small BPF programs (see [MTU and
-  MSS](#mtu-and-mss), [VLAN mappings](#vlan-mappings) and [Loops](#loops)):
-  without BPF no MSS clamping, no mappings, no passing VLANs on between
-  servers, and packets are fragmented outside only. nftables serves the
-  clients behind NAT, skipping connection tracking and the local breakout
-  (a network of servers runs without it); nftables for bridges
+  VLANs on between servers, the broadcast DHCP replies, the splitting of
+  packets where fragments are lost and the clients behind NAT are small BPF
+  programs (see [MTU and MSS](#mtu-and-mss), [VLAN
+  mappings](#vlan-mappings), [Loops](#loops) and [Clients behind
+  NAT](#clients-behind-nat)): without BPF no MSS clamping, no mappings, no
+  passing VLANs on between servers, no clients behind NAT, and packets are
+  fragmented outside only. nftables serves skipping connection tracking and
+  the local breakout (a network of servers runs without it); nftables for bridges
   (`CONFIG_NF_TABLES_BRIDGE`) only the breakout, which uses the bridge meta
   of nftables (`nft_meta_bridge`) where there is one; without it (Raspberry
   Pi kernels) its rules name the trunk ports instead. `wanderlan kernel`
@@ -282,9 +283,16 @@ modes; there is nothing to set, the two daemons find out which one fits:
 * **`nat`** (where every client tunnel starts): the client may sit behind
   NAT. It sends from the tunnel port, and every 15 s a small keepalive frame
   through its tunnel; that keeps the NAT's mapping open and shows the server
-  which address and port the NAT uses for the client (nftables table
-  `ip wanderlan`). When the NAT changes the port (it forgot the mapping, the
-  router restarted), the server follows with the next keepalive, in place.
+  which address and port the NAT uses for the client (a BPF program on the
+  way in of each uplink of the server notes it in the kernel, the daemon
+  reads it there; `wanderlan status` and the peer details show it, with how
+  long ago the last keepalive came). An uplink is every interface that is
+  up, has an IPv4 address, is no port of a bridge, bond, team or Open
+  vSwitch (a port of a VRF is one) and is not wanderlan's own. Where a
+  classic `ingress` qdisc or a filter of other software is in the place of
+  the program, nothing is learned on that interface; the log says so once.
+  When the NAT changes the port (it forgot the mapping, the router
+  restarted), the server follows with the next keepalive, in place.
 * **`direct`**: the server reaches the client at its address (the same LAN,
   a public address, a VPN). It sends there directly, both ends from a source
   port per connection, which spreads the load over the receive queues and
@@ -965,12 +973,24 @@ once more before every start in case that could not run):
   clients and uplinks are ordinary ports, a tree that is loop-free by itself;
 * the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
   on every tunnel the VLANs both ends take part in;
-* on the trunk ports and the tunnels, at most one BPF program per
-  interface and direction, on its `clsact` qdisc (tc priority
-  `0xc200`, handle 1, direct action), that does everything wanderlan does
-  there: the VLAN mappings of a trunk port; on a tunnel, clamping the MSS of
-  TCP SYNs (both ways) and splitting the packets; on the way out of a
-  tunnel of a site that passes VLANs on between servers, its split horizon
+* on the trunk ports and the tunnels (and, on a site with clients behind
+  NAT, its uplinks), at most one BPF program per interface and direction,
+  on its `clsact` qdisc (tc priority `0xc200`, handle 1, direct action),
+  that does everything wanderlan does there: the VLAN mappings of a trunk
+  port; on a tunnel, clamping the MSS of TCP SYNs (both ways) and splitting
+  the packets; on the way out of a tunnel through NAT, its source port
+  (`nat=51822`: the VXLAN interface sends from the tunnel port or the port
+  above, as Linux includes the upper end of a port range since March 2026;
+  the program gives every packet a flow hash from which the kernel picks
+  the tunnel port); on the way in of every uplink (an interface that is up,
+  with an IPv4 address, not the loopback, not of wanderlan and no port of a
+  bridge, bond, team or Open vSwitch, but maybe of a VRF: the bridge or bond
+  itself; not where a classic `ingress` qdisc or a filter of other software
+  is in its place, which the log says once), the keepalives of the clients (`learn=51822`, `l3`
+  on one without an Ethernet header such as WireGuard or PPP): their source
+  address and port go into a map of the daemon (`wl_learn`, by tunnel port
+  and VNI, with the time of the last one); on the way out of a tunnel of a
+  site that passes VLANs on between servers, its split horizon
   (`split=2`: frames of the VLANs of its groups that came in through
   another tunnel of the group, here from two, go no further, see
   [Loops](#loops)); on the way out of
@@ -984,8 +1004,12 @@ once more before every start in case that could not run):
   vlan=20x,30x,130>30` (the direction, the hash of what it does, then each
   part: here the VLAN rules) or `wl e… mss=1406/1386 frag=1446`; `bpftool
   prog show` names the programs `wl_i_…` and `wl_e_…`. A filter of other
-  software in that place is left alone (the mappings of that port, or the
-  split horizon of that tunnel, then stop with an error that says so). The
+  software in that place, or a classic `ingress` qdisc instead of
+  `clsact`, is left alone (the mappings of that port, or the split horizon
+  of that tunnel, then stop with an error that says so). The qdisc goes
+  with the last program where nothing else is on it, on an uplink too:
+  an empty `clsact` qdisc other software added there goes with it (an empty
+  one does nothing, and wanderlan leaves nothing behind). The
   filters of older versions (flower rules recognised by their action cookie
   `wl:…`, `wl-vlan …`, `wl-frag-…`) are removed or replaced with the next
   reconcile, after the program is in place (flower rules that would run
@@ -1018,22 +1042,21 @@ once more before every start in case that could not run):
   `/proc/sys/net/ipv{4,6}/conf` for that, the rest of `/proc/sys` stays
   read-only. All of it runs in the kernel; only the breakout traffic is
   connection-tracked;
-* with client tunnels: the nftables table `ip wanderlan`. In `nat` mode both ends
-  send from the tunnel port: the VXLAN interface sends from it or the port
-  above (Linux includes the upper end of a port range since March 2026), and
-  a rule in output (chain `out`) puts the tunnel port back into the packets
-  of these tunnels (by their VNI). On the server a tunnel packet to the
-  tunnel port costs one compare of its inner ethertype (data frames always
-  carry a VLAN tag); only the keepalives of the clients go on and put their
-  source address and port into the set of their client (`ep-<tunnel>`,
-  recognised by the VNI).
+* where connection tracking is loaded and tunnel packets skip it
+  (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
+  rules. What 1.1.x had there besides (the rules `wl learn` with their sets
+  `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
+  next reconcile, after the programs that do it now are in place.
 
 Everything it creates carries the interface alias `wanderlan` (a tunnel
 `wanderlan <peer>`); foreign interfaces are never touched (a foreign `br0`
 or `vx*` stops the
 configuration with an error). After a restart it adopts what is there
-without changes. After a topology change it flushes the learned MAC
-addresses, again after 10 s and 30 s while the other sites follow.
+without changes, but the programs that learn where the clients are: they
+write into the map of the daemon that loaded them (nothing is pinned), so a
+new daemon puts its own in their place. After a topology change it flushes
+the learned MAC addresses, again after 10 s and 30 s while the other sites
+follow.
 
 ### Synchronisation
 
@@ -1229,9 +1252,9 @@ a blocked trunk port: `U`) or a confirmed change.
 `CAP_NET_ADMIN`, `CAP_NET_RAW` (for the keepalive frames of the client
 tunnels) and `CAP_BPF` (for the BPF programs on the interfaces: MSS
 clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP
-replies) as its only capabilities and a hardened unit. A program is released as soon as no
-interface uses it, and nothing of it is pinned, so a stop or the cleanup
-leaves none behind. systemd restarts
+replies, clients behind NAT) as its only capabilities and a hardened unit. A program is released as soon as no
+interface uses it, the map of the clients with the daemon, and nothing of
+them is pinned, so a stop or the cleanup leaves none behind. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
 same way. Only one daemon
@@ -1377,7 +1400,9 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
 * **"waiting for client … to connect"** on a server: no keepalive of the
   client arrived yet; UDP to the tunnel port (51822) must pass from the
   client to the server (a firewall in front of the server?). The client
-  sends one every 15 s once its own tunnel is up.
+  sends one every 15 s once its own tunnel is up. A server whose kernel runs
+  no BPF programs (`wanderlan status` says so under "Kernel") never sees
+  one.
 * **"identity not confirmed yet"**: the tunnel waits for an answer to the
   control probes with the neighbour's key; the probes do not get through
   (see above), or the neighbour runs an older version (update it).
@@ -1460,8 +1485,8 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   13 Mbit/s.
 * **The client opens every flow (`nat`).** A server never contacts a client
   in `nat` mode first, so clients work behind NAT; the server learns the
-  NAT's port from the client's keepalives in the kernel (nftables), so
-  nothing per packet runs in user space. A client that its server reaches
+  NAT's port from the client's keepalives in the kernel (the BPF programs of
+  its uplinks), so nothing per packet runs in user space. A client that its server reaches
   directly runs `direct`, like the servers among each other; the daemons
   find that out by themselves with a test frame (no setting).
 * **A site is a box with a key, not an address.** Every box has an X25519
@@ -1500,6 +1525,12 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   clamped: the local breakout keeps the MSS of the devices and lowers it only
   where its uplink itself is smaller (to the MTU of the route, e.g. PPPoE);
   no interface MTU is changed.
+* **Skipping connection tracking stays in nftables.** Everything else
+  wanderlan does to packets runs in its BPF programs, but no program of tc
+  can untrack a packet: connection tracking runs after tc in the hooks of
+  netfilter and keeps its entries by itself, and only a `notrack` rule
+  before it (raw priority) exempts a packet. So the table `ip wanderlan`
+  holds only those rules, where connection tracking is loaded.
 * **netlink everywhere except nftables**: links, bridges, VLANs, VXLAN with its FDB entry and tc
   use rtnetlink; nftables is driven through its JSON interface (the
   `nftables` crate, hence the dependency on the `nftables` package).

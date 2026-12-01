@@ -3106,6 +3106,12 @@ async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             _ => "its network is not known yet".to_string(),
         };
         println!("  interface {}; {sync}", p.port);
+        if let Some(at) = &p.endpoint {
+            match p.endpoint_age_secs {
+                Some(age) => println!("  tunnel packets from {at} (keepalive {age} s ago)"),
+                None => println!("  tunnel packets from {at}"),
+            }
+        }
         if let Some(why) = &p.down_reason {
             println!("  down: {why}");
         }

@@ -10,6 +10,49 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Clients behind NAT in BPF
+
+- A tunnel through NAT sends from the tunnel port by its BPF program
+  (`tc filter show dev <tunnel> egress`: `wl e… nat=51822`): the VXLAN
+  interface still has the tunnel port and the one above as its range, and
+  the program gives every packet a flow hash from which the kernel picks the
+  tunnel port, instead of the rule in nftables that rewrote the port
+  (`wl fixed`). Both ends of the tunnel, as before.
+- A server with clients behind NAT learns where they are on the way in of
+  each uplink (an interface that is up, with an IPv4 address, not the
+  loopback, not of wanderlan, no port of a bridge, bond, team or Open
+  vSwitch; a port of a VRF counts):
+  its program (`wl i… learn=51822`, `l3` on WireGuard, PPP and other
+  interfaces without an Ethernet header) puts the source address and port of
+  the keepalives of the clients, by tunnel port and VNI, into a map of the
+  daemon (`wl_learn`, with the time of the last one), instead of the rules
+  and sets of nftables (`wl learn`, `ep-<tunnel>`). The daemon reads the map
+  as it read the sets: the newest endpoint of a client from the address of
+  its control traffic wins, entries go after 90 s, at most 8 per client. A
+  filter of someone else in the place of the program on an uplink, or a
+  classic `ingress` qdisc there, is left alone (the log says so once); a
+  refused program, or one whose uplink went away meanwhile, does not stop
+  the rest. A classic `ingress` qdisc on a trunk port with VLAN mappings
+  (or a tunnel of the split horizon) stops with an error that says so.
+- Connection tracking exceptions (`notrack`) stay in nftables: no program
+  of tc can untrack a packet. The table `ip wanderlan` holds only those now;
+  what 1.1.x had there besides (`wl learn`, its gates and the sets `ep-…`,
+  `wl fixed`) goes with the next reconcile, after the programs that do it
+  now are in place, so the clients are learned and the tunnels send from
+  their port all along.
+- Nothing is pinned, so the programs a daemon before left learn into its
+  map: a new daemon (a restart without the cleanup) puts its own programs
+  that learn in their place; the others it adopts as before.
+- `wanderlan kernel` and the status name the clients behind NAT among what
+  the BPF programs do (nftables: connection tracking exceptions and the
+  local breakout). `wanderlan status` and the peer details of the terminal
+  UI show how long ago the last keepalive of a client came from the endpoint
+  in use.
+- The teardown and `wanderland --cleanup` remove the programs on the
+  uplinks too, and their clsact qdisc where nothing else is on it (an
+  empty one that other software added there goes too: it does nothing, and
+  wanderlan leaves nothing behind).
+
 ### Split horizon in the BPF programs of the tunnels
 
 - A site that passes VLANs on between servers keeps the split horizon of the

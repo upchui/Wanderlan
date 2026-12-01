@@ -470,7 +470,7 @@ mod tests {
                 many,
             ] {
                 for direction in [Direction::Ingress, Direction::Egress] {
-                    if let Err(e) = hookgen::load(&spec(direction, &rules)) {
+                    if let Err(e) = hookgen::load(&spec(direction, &rules), None) {
                         panic!("{} rules: {e}", rules.len());
                     }
                 }

@@ -316,9 +316,8 @@ fn functions(report: &Report) -> Vec<Function> {
         },
     ));
 
-    // nftables: the tunnel packets past connection tracking and the
-    // clients behind NAT (table `ip wanderlan`), the local breakout. A
-    // network of servers runs without it.
+    // nftables: the tunnel packets past connection tracking (table `ip
+    // wanderlan`), the local breakout. A network of servers runs without it.
     let (verdict, gone) = all(report, &["nf_tables"]);
     out.push(function(
         "nftables",
@@ -327,13 +326,13 @@ fn functions(report: &Report) -> Vec<Function> {
             Verdict::Missing => (
                 verdict,
                 format!(
-                    "{}: no connection tracking exceptions, no clients behind NAT, no local breakout",
+                    "{}: no connection tracking exceptions, no local breakout",
                     missing(&gone)
                 ),
             ),
             _ => (
                 verdict,
-                "connection tracking exceptions, clients behind NAT, local breakout".into(),
+                "connection tracking exceptions, local breakout".into(),
             ),
         },
     ));
@@ -341,7 +340,8 @@ fn functions(report: &Report) -> Vec<Function> {
     // The BPF programs on the interfaces (see `crate::sys::hook`): the MSS
     // clamping, the VLAN mappings, the split horizon of a site that passes
     // VLANs on between servers, splitting packets too large for a path that
-    // loses fragments, the broadcast DHCP replies.
+    // loses fragments, the broadcast DHCP replies, the clients behind NAT
+    // (learning where they are, the source port of their tunnels).
     let (mut verdict, mut gone) = all(report, &["sch_ingress", "cls_bpf"]);
     if option_off(report, "BPF_SYSCALL") {
         verdict = Verdict::Missing;
@@ -354,13 +354,13 @@ fn functions(report: &Report) -> Vec<Function> {
             Verdict::Missing => (
                 verdict,
                 format!(
-                    "{}: no MSS clamping, no VLAN mappings, no split horizon, no splitting of packets, no broadcast DHCP replies",
+                    "{}: no MSS clamping, no VLAN mappings, no split horizon, no splitting of packets, no broadcast DHCP replies, no clients behind NAT",
                     missing(&gone)
                 ),
             ),
             _ => (
                 verdict,
-                "MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies"
+                "MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies, clients behind NAT"
                     .into(),
             ),
         },
@@ -477,7 +477,7 @@ mod tests {
         assert_eq!(bpf.verdict, Verdict::Ok, "{}", bpf.text);
         assert_eq!(
             bpf.text,
-            "MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies"
+            "MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies, clients behind NAT"
         );
         // No NAT modules: no breakout, but wanderlan runs.
         assert_eq!(function(&r, "Local breakout").verdict, Verdict::Missing);
@@ -507,7 +507,7 @@ mod tests {
         );
         assert_eq!(
             function(&r, BPF).text,
-            "missing: BPF (CONFIG_BPF_SYSCALL): no MSS clamping, no VLAN mappings, no split horizon, no splitting of packets, no broadcast DHCP replies"
+            "missing: BPF (CONFIG_BPF_SYSCALL): no MSS clamping, no VLAN mappings, no split horizon, no splitting of packets, no broadcast DHCP replies, no clients behind NAT"
         );
         assert_eq!(function(&r, "nftables").verdict, Verdict::Missing);
     }

@@ -7,9 +7,10 @@
 //! packets (VXLAN). The server answers where they come from. For the
 //! tunnel, the client sends a keepalive frame every [`KEEPALIVE`] through
 //! it, also when its LAN is quiet: that keeps the mapping of its NAT open
-//! and tells the server (table `ip wanderlan`, see [`crate::sys::nft_ip`])
-//! which address and port the NAT uses for it. Both ends send from the
-//! tunnel port, so all packets of the tunnel are one UDP flow.
+//! and tells the server (the BPF programs of its uplinks, see
+//! [`crate::sys::nft_ip`]) which address and port the NAT uses for it. Both
+//! ends send from the tunnel port, so all packets of the tunnel are one UDP
+//! flow.
 //!
 //! **Direct** (`direct`): a client that its server reaches at the tunnel
 //! port from any port gets its tunnel packets there, from a port per flow,
@@ -65,7 +66,7 @@ pub fn choose_endpoint(
 ) -> Result<SocketAddrV4, NatProblem> {
     let newest = learned
         .iter()
-        .max_by_key(|l| l.expires)
+        .min_by_key(|l| l.age)
         .ok_or(NatProblem::Nothing)?;
     let Some(control) = control else {
         return Ok(newest.addr);
@@ -73,7 +74,7 @@ pub fn choose_endpoint(
     learned
         .iter()
         .filter(|l| *l.addr.ip() == control)
-        .max_by_key(|l| l.expires)
+        .min_by_key(|l| l.age)
         .map(|l| l.addr)
         .ok_or(NatProblem::OtherAddress(*newest.addr.ip()))
 }
@@ -173,10 +174,10 @@ mod tests {
         ));
     }
 
-    fn learned(addr: &str, expires: u64) -> Learned {
+    fn learned(addr: &str, age: u64) -> Learned {
         Learned {
             addr: addr.parse().unwrap(),
-            expires,
+            age: Duration::from_secs(age),
         }
     }
 
@@ -184,9 +185,9 @@ mod tests {
     fn the_newest_entry_from_the_control_address_wins() {
         assert_eq!(choose_endpoint(&[], None), Err(NatProblem::Nothing));
         let entries = [
-            learned("203.0.113.7:40001", 30),
-            learned("203.0.113.7:40500", 88),
-            learned("198.51.100.9:5000", 89),
+            learned("203.0.113.7:40001", 60),
+            learned("203.0.113.7:40500", 2),
+            learned("198.51.100.9:5000", 1),
         ];
         let control = "203.0.113.7".parse().ok();
         assert_eq!(

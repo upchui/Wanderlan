@@ -3,13 +3,16 @@
 //! [`super::hookgen`] from blocks such as the VLAN mappings,
 //! [`super::vlan`], splitting packets too large for the path,
 //! [`super::frag`], the split horizon of the tunnels, [`super::split`],
-//! broadcast DHCP replies, [`super::dhcp`], and clamping the TCP MSS,
-//! [`super::mss`]). The programs
+//! broadcast DHCP replies, [`super::dhcp`], clamping the TCP MSS,
+//! [`super::mss`], the source port of the tunnels through NAT,
+//! [`super::nat`], and learning where the clients behind NAT are,
+//! [`super::learn`]). The programs
 //! are assembled here, so no compiler for BPF is needed; their settings are
-//! immediates, one program per spec, loaded once. Little-endian hosts
+//! immediates, one program per spec, loaded once. The one map, that of the
+//! learned endpoints, belongs to the daemon ([`Map`]). Little-endian hosts
 //! (x86-64, arm64).
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 
 /// One eBPF instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,12 +49,14 @@ pub(super) const R9: u8 = 9;
 pub(super) const R10: u8 = 10;
 
 // Instruction classes, sizes, modes, operations.
+pub(super) const LD: u8 = 0x00;
 pub(super) const LDX: u8 = 0x01;
 pub(super) const ST: u8 = 0x02;
 pub(super) const STX: u8 = 0x03;
 pub(super) const ALU: u8 = 0x04;
 pub(super) const JMP: u8 = 0x05;
 pub(super) const ALU64: u8 = 0x07;
+pub(super) const IMM: u8 = 0x00;
 pub(super) const MEM: u8 = 0x60;
 pub(super) const K: u8 = 0x00;
 pub(super) const X: u8 = 0x08;
@@ -74,6 +79,9 @@ pub(super) const JLT: u8 = 0xa0;
 pub(super) const JLE: u8 = 0xb0;
 pub(super) const CALL: u8 = 0x80;
 pub(super) const EXIT: u8 = 0x90;
+/// The source register of a load of 64 bits (two instructions) whose
+/// immediate is the descriptor of a map: the kernel puts the map there.
+pub(super) const PSEUDO_MAP_FD: u8 = 1;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -139,6 +147,18 @@ impl Asm {
     /// same instruction turns host into network order.
     pub(super) fn swap16(&mut self, dst: u8) {
         self.push(ALU | END | TO_BE, dst, 0, 0, 16);
+    }
+
+    /// The same for the low 32 bits.
+    pub(super) fn swap32(&mut self, dst: u8) {
+        self.push(ALU | END | TO_BE, dst, 0, 0, 32);
+    }
+
+    /// `dst` = the map with the descriptor `fd` (two instructions; see
+    /// [`set_map`]).
+    pub(super) fn ld_map_fd(&mut self, dst: u8, fd: i32) {
+        self.push(LD | IMM | Size::DW as u8, dst, PSEUDO_MAP_FD, 0, fd);
+        self.push(0, 0, 0, 0, 0);
     }
 
     pub(super) fn ldx(&mut self, size: Size, dst: u8, src: u8, off: i16) {
@@ -226,8 +246,23 @@ impl Asm {
     }
 }
 
+/// Puts the map `fd` into every load of a map in `insns`
+/// ([`Asm::ld_map_fd`]): how many there are.
+pub(super) fn set_map(insns: &mut [Insn], fd: i32) -> usize {
+    let mut n = 0;
+    for insn in insns {
+        if insn.code == LD | IMM | Size::DW as u8 && insn.regs >> 4 == PSEUDO_MAP_FD {
+            insn.imm = fd;
+            n += 1;
+        }
+    }
+    n
+}
+
 // Fields of `struct __sk_buff`.
 pub(super) const SKB_LEN: i16 = 0;
+/// Whom the frame is for (`PACKET_HOST`, `PACKET_OTHERHOST` …).
+pub(super) const SKB_PKT_TYPE: i16 = 4;
 pub(super) const SKB_PROTOCOL: i16 = 16;
 /// The VLAN tag in the metadata (outgoing, the bridge's): whether there is
 /// one, its TCI, its protocol (network order).
@@ -246,6 +281,8 @@ pub(super) const SKB_DATA: i16 = 76;
 #[cfg(test)]
 pub(super) const SKB_DATA_END: i16 = 80;
 // Helpers.
+pub(super) const MAP_UPDATE_ELEM: i32 = 2;
+pub(super) const KTIME_GET_NS: i32 = 5;
 pub(super) const SKB_STORE_BYTES: i32 = 9;
 pub(super) const L4_CSUM_REPLACE: i32 = 11;
 pub(super) const CLONE_REDIRECT: i32 = 13;
@@ -254,7 +291,9 @@ pub(super) const SKB_VLAN_POP: i32 = 19;
 pub(super) const REDIRECT: i32 = 23;
 pub(super) const SKB_LOAD_BYTES: i32 = 26;
 pub(super) const CSUM_DIFF: i32 = 28;
+pub(super) const GET_HASH_RECALC: i32 = 34;
 pub(super) const SKB_CHANGE_TAIL: i32 = 38;
+pub(super) const SET_HASH: i32 = 48;
 pub(super) const SKB_ADJUST_ROOM: i32 = 50;
 // Return values.
 /// The frame passes, and no filter after this one sees it (the programs of
@@ -272,7 +311,13 @@ pub(super) const BPF_ADJ_ROOM_MAC: i32 = 1;
 
 // --- Loading ----------------------------------------------------------------
 
+const BPF_MAP_CREATE: libc::c_long = 0;
+const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
+const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
+const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
 const BPF_PROG_LOAD: libc::c_long = 5;
+const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
 /// Size of the part of `union bpf_attr` passed (the kernel takes a shorter
 /// or a longer one, the rest zero).
@@ -284,6 +329,143 @@ const LOG_SIZE: usize = 1 << 16;
 const BPF_LOG_STATS: u32 = 4;
 /// The lines of its statistics.
 const STATS: [&str; 3] = ["verification time", "stack depth", "processed "];
+
+/// The entries of a map: (key, value).
+pub type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// A map of the daemon (not pinned: it goes with the last descriptor, of
+/// the daemon or of a program that uses it).
+#[derive(Debug)]
+pub struct Map {
+    fd: OwnedFd,
+    key_size: usize,
+    value_size: usize,
+    max: u32,
+}
+
+impl Map {
+    /// Creates an LRU hash map named `name` (at most 15 characters) with
+    /// keys and values of these sizes and at most `max` entries.
+    #[allow(unsafe_code)]
+    pub fn lru_hash(name: &str, key_size: u32, value_size: u32, max: u32) -> Result<Self, String> {
+        let fail = |e: &dyn std::fmt::Display| format!("create the BPF map {name}: {e}");
+        raise_memlock();
+        let mut attr = [0u8; ATTR_SIZE];
+        put32(&mut attr, 0, BPF_MAP_TYPE_LRU_HASH);
+        put32(&mut attr, 4, key_size);
+        put32(&mut attr, 8, value_size);
+        put32(&mut attr, 12, max);
+        let bytes = &name.as_bytes()[..name.len().min(15)];
+        attr[28..28 + bytes.len()].copy_from_slice(bytes);
+        let fd = sys_bpf(BPF_MAP_CREATE, &mut attr).map_err(|e| fail(&e))?;
+        let fd = i32::try_from(fd).map_err(|e| fail(&e))?;
+        // SAFETY: the kernel just returned this descriptor; nobody else owns it.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(Self {
+            fd,
+            key_size: usize::try_from(key_size).map_err(|e| fail(&e))?,
+            value_size: usize::try_from(value_size).map_err(|e| fail(&e))?,
+            max,
+        })
+    }
+
+    /// Its descriptor, for [`super::hookgen::load`].
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    /// The attributes of a command on an element: the map, `key` (none: 0)
+    /// and the buffer `out` (the value, or the next key).
+    fn elem(&self, key: Option<&[u8]>, out: Option<&mut [u8]>) -> [u8; ATTR_SIZE] {
+        let mut attr = [0u8; ATTR_SIZE];
+        put32(
+            &mut attr,
+            0,
+            u32::try_from(self.fd.as_raw_fd()).unwrap_or(u32::MAX),
+        );
+        put64(&mut attr, 8, key.map_or(0, |k| k.as_ptr() as u64));
+        put64(&mut attr, 16, out.map_or(0, |o| o.as_mut_ptr() as u64));
+        attr
+    }
+
+    /// All entries: (key, value). One that comes or goes meanwhile may be
+    /// missing; none is listed twice.
+    pub fn entries(&self) -> Result<Entries, String> {
+        // (The caller names the map.)
+        let fail = |e: std::io::Error| e.to_string();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        let mut key: Option<Vec<u8>> = None;
+        // (Where the last key is deleted meanwhile, the kernel starts again
+        // from the first: a bound for a map that keeps changing.)
+        for _ in 0..u64::from(self.max) * 2 + 16 {
+            let mut next = vec![0u8; self.key_size];
+            let mut attr = self.elem(key.as_deref(), Some(&mut next));
+            match sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut attr) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
+                other => other.map_err(fail)?,
+            };
+            if seen.insert(next.clone()) {
+                let mut value = vec![0u8; self.value_size];
+                let mut attr = self.elem(Some(&next), Some(&mut value));
+                match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) {
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                    other => {
+                        other.map_err(fail)?;
+                        out.push((next.clone(), value));
+                    }
+                }
+            }
+            key = Some(next);
+        }
+        Ok(out)
+    }
+
+    /// Deletes the entry of `key` (none there: no error).
+    pub fn delete(&self, key: &[u8]) -> Result<(), String> {
+        if key.len() != self.key_size {
+            return Err(format!("a key of {} bytes for the BPF map", key.len()));
+        }
+        let mut attr = self.elem(Some(key), None);
+        match sys_bpf(BPF_MAP_DELETE_ELEM, &mut attr) {
+            Err(e) if e.raw_os_error() != Some(libc::ENOENT) => {
+                Err(format!("delete from the BPF map: {e}"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The id of a loaded program (as `tc filter show` and `bpftool` say it).
+pub fn prog_id(fd: BorrowedFd<'_>) -> Result<u32, String> {
+    // The start of `struct bpf_prog_info`: its type, its id.
+    let mut info = [0u8; 8];
+    let mut attr = [0u8; ATTR_SIZE];
+    put32(
+        &mut attr,
+        0,
+        u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?,
+    );
+    put32(&mut attr, 4, 8);
+    put64(&mut attr, 8, info.as_mut_ptr() as u64);
+    sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)
+        .map_err(|e| format!("read the id of a BPF program: {e}"))?;
+    Ok(u32::from_ne_bytes([info[4], info[5], info[6], info[7]]))
+}
+
+/// The system call `bpf(cmd, attr)`: what it returned.
+#[allow(unsafe_code)]
+fn sys_bpf(cmd: libc::c_long, attr: &mut [u8; ATTR_SIZE]) -> std::io::Result<libc::c_long> {
+    // SAFETY: `attr` is a zeroed `union bpf_attr` prefix of `ATTR_SIZE`
+    // bytes for `cmd`; the pointers in it refer to buffers of the caller
+    // that live for the duration of the call, of the sizes the command
+    // expects (those of the keys and values of the map, of the info).
+    let rc = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr.as_mut_ptr(), ATTR_SIZE) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(rc)
+}
 
 /// Loads a program of the type of tc classifiers (`SCHED_CLS`) into the
 /// kernel, named `name` (at most 15 characters). The error says why not, in
@@ -341,7 +523,6 @@ fn prog_load(
     name: &str,
     log: Option<(&mut Vec<u8>, u32)>,
 ) -> std::io::Result<OwnedFd> {
-    use std::os::fd::FromRawFd as _;
     let license = c"Dual MIT/GPL";
     let name = &name.as_bytes()[..name.len().min(15)];
     let mut attr = [0u8; ATTR_SIZE];
@@ -395,7 +576,6 @@ fn raise_memlock() {
 #[cfg(test)]
 #[allow(unsafe_code)]
 pub(super) fn test_run(prog: &OwnedFd, frame: &[u8]) -> Result<(u32, Vec<u8>), String> {
-    use std::os::fd::AsRawFd as _;
     const BPF_PROG_TEST_RUN: libc::c_long = 10;
     let mut out = vec![0u8; frame.len() + 512];
     let size = |n: usize| u32::try_from(n).map_err(|e| e.to_string());

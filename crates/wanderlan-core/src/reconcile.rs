@@ -37,6 +37,9 @@ pub struct Actual {
     pub links: BTreeMap<String, LinkState>,
     /// VLAN entries by link index.
     pub vlans: BTreeMap<u32, PortVlans>,
+    /// The links with an IPv4 address, by index (read only where clients
+    /// behind NAT are learned: the uplinks have one).
+    pub ipv4: BTreeSet<u32>,
     /// tc state of the links with a clsact qdisc, by index.
     pub tc: BTreeMap<u32, IfTc>,
     /// The nftables table `bridge wanderlan` of older versions, `None` if
@@ -63,23 +66,26 @@ pub struct Actual {
     /// Why this kernel runs no BPF programs of wanderlan
     /// ([`crate::sys::hook`]): no MSS clamping, no VLAN mappings, no split
     /// horizon of a site that passes VLANs on, no splitting of packets, no
-    /// broadcast DHCP replies.
+    /// broadcast DHCP replies, no clients behind NAT.
     pub bpf_unavailable: Option<String>,
 }
 
 impl Actual {
     /// Reads the current state from the system.
     pub async fn observe<N: System>(net: &N) -> Result<Self, SysError> {
-        Self::observe_with(net, None).await
+        Self::observe_with(net, None, false).await
     }
 
     /// Reads the current state. The kernel parts of the breakouts are read
     /// with `breakout` (the sysctls they set, see
     /// [`Desired::breakout_sysctls`]) or while interfaces of a breakout are
-    /// left; a site without one never pays for them.
+    /// left; a site without one never pays for them. The interfaces with an
+    /// IPv4 address only where `uplinks` are needed (clients behind NAT are
+    /// learned, see [`crate::datapath`]).
     pub async fn observe_with<N: System>(
         net: &N,
         breakout: Option<&[String]>,
+        uplinks: bool,
     ) -> Result<Self, SysError> {
         let links: BTreeMap<String, LinkState> = net
             .links()
@@ -102,6 +108,11 @@ impl Actual {
             }
         }
         let vlans = net.port_vlans().await?;
+        let ipv4 = if uplinks {
+            net.ipv4_links().await?
+        } else {
+            BTreeSet::new()
+        };
         let tc = net.tc_state().await?;
         // The table `bridge wanderlan` only holds what older versions left
         // (see `plan`): not read, it stays.
@@ -128,6 +139,7 @@ impl Actual {
         Ok(Self {
             links,
             vlans,
+            ipv4,
             tc,
             nft,
             vlan_stats_supported: net.vlan_stats_supported(),
@@ -186,7 +198,8 @@ pub enum Change {
         name: String,
         remote: Option<SocketAddrV4>,
     },
-    /// Write the rules that learn where the clients are.
+    /// Write the exceptions of connection tracking of the tunnels (table
+    /// `ip wanderlan`), and remove what older versions had there.
     SetLearn { table: LearnTable },
     /// Delete the table `ip wanderlan`.
     DeleteLearn,
@@ -380,38 +393,12 @@ impl fmt::Display for Change {
             ),
             Self::DeleteNftTable => write!(f, "Deleting nftables table bridge wanderlan"),
             Self::SetLearn { table } => {
-                let clients: Vec<&str> = table.rules.iter().map(|r| r.client.as_str()).collect();
-                let ports: BTreeSet<u16> = table
-                    .rules
-                    .iter()
-                    .map(|r| r.port)
-                    .chain(table.notrack.iter().copied())
-                    .chain(table.fixed.iter().map(|f| f.port))
-                    .collect();
-                let port = ports
-                    .iter()
-                    .map(u16::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let fixed = &table.fixed;
-                if clients.is_empty() && fixed.is_empty() {
-                    write!(
-                        f,
-                        "Letting the client tunnels on UDP {port} skip connection tracking (table ip wanderlan)"
-                    )
-                } else if clients.is_empty() {
-                    write!(
-                        f,
-                        "Sending the tunnel packets through NAT from UDP {port} ({} tunnel(s), table ip wanderlan)",
-                        fixed.len()
-                    )
-                } else {
-                    write!(
-                        f,
-                        "Learning where the clients are on UDP {port}: {}",
-                        clients.join(", ")
-                    )
-                }
+                let ports: Vec<String> = table.notrack.iter().map(u16::to_string).collect();
+                write!(
+                    f,
+                    "Letting the client tunnels on UDP {} skip connection tracking (table ip wanderlan)",
+                    ports.join(", ")
+                )
             }
             Self::DeleteLearn => write!(f, "Deleting nftables table ip wanderlan"),
             Self::CreateVeth { router, port, .. } => write!(
@@ -475,6 +462,16 @@ fn dropped(old: &HookName, new: Option<&HookSpec>) -> Vec<String> {
     if old.frag.is_some() && new.is_none_or(|n| n.frag.is_none()) {
         out.push("packets larger than the path are fragmented outside again".into());
     }
+    if let Some(port) = old.nat
+        && new.is_none_or(|n| n.nat.is_none())
+    {
+        out.push(format!(
+            "tunnel packets no longer leave from port {port} only"
+        ));
+    }
+    if old.learn && new.is_none_or(|n| n.learn.is_none()) {
+        out.push("keepalives of the clients behind NAT no longer tell where they are".into());
+    }
     out
 }
 
@@ -500,20 +497,35 @@ pub enum PlanError {
     #[error("VLAN mappings need BPF programs (cls_bpf), which this kernel does not run: {0}")]
     Vlan(String),
     /// A filter of someone else is in the place of the program a feature
-    /// needs (it is never replaced).
+    /// needs, or a classic `ingress` qdisc in the place of clsact (neither
+    /// is ever replaced).
     #[error(
-        "{what} on {dev} {} the BPF program of wanderlan for {} frames, but another filter is in its place (tc priority {:#x}, handle {}); remove it, wanderlan will not touch it",
+        "{what} on {dev} {} the BPF program of wanderlan for {} frames, but {}; remove it, wanderlan will not touch it",
         // "VLAN mappings need", "the split horizon needs".
         if what.ends_with('s') { "need" } else { "needs" },
         direction.frames(),
-        crate::sys::hook::HOOK_PRIO,
-        crate::sys::hook::HOOK_HANDLE
+        taken_by(*ingress_qdisc)
     )]
     HookTaken {
         dev: String,
         direction: Direction,
         what: &'static str,
+        /// A classic `ingress` qdisc, not a filter.
+        ingress_qdisc: bool,
     },
+}
+
+/// What keeps the programs of wanderlan off an interface, for texts.
+fn taken_by(ingress_qdisc: bool) -> String {
+    if ingress_qdisc {
+        "a classic ingress qdisc is on it (no clsact qdisc can be added)".into()
+    } else {
+        format!(
+            "another filter is in its place (tc priority {:#x}, handle {})",
+            crate::sys::hook::HOOK_PRIO,
+            crate::sys::hook::HOOK_HANDLE
+        )
+    }
 }
 
 /// Computes the changes needed to get from `actual` to `desired`.
@@ -952,15 +964,16 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     vlan_adds.retain(|c| !held(c));
     unisolate.retain(|c| !held(c));
 
-    // The table `ip wanderlan` follows the client tunnels.
-    let unwanted = desired.learn.is_empty();
+    // The table `ip wanderlan` holds the exceptions of connection tracking
+    // of the client tunnels; what older versions had there (learning where
+    // the clients are, the source port of the tunnels through NAT) goes
+    // once the programs that do it now are in place (below).
+    let exceptions = desired.learn.exceptions();
     let learn_changes = match &actual.learn {
-        Some(_) if unwanted => vec![Change::DeleteLearn],
-        _ if unwanted => Vec::new(),
+        Some(_) if exceptions.is_empty() => vec![Change::DeleteLearn],
+        _ if exceptions.is_empty() => Vec::new(),
         Some(have) if have.holds(&desired.learn) => Vec::new(),
-        _ => vec![Change::SetLearn {
-            table: desired.learn.clone(),
-        }],
+        _ => vec![Change::SetLearn { table: exceptions }],
     };
 
     // The breakouts first: a frame goes to a router only while it is there.
@@ -969,7 +982,6 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     out.extend(tunnel_changes);
     out.extend(bridge_changes);
     out.extend(creates);
-    out.extend(learn_changes);
     out.extend(settings);
     out.extend(vlan_dels);
     // After the VLANs that leave, before those that come: the programs in
@@ -981,8 +993,13 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     // all along (but on a trunk with VLAN rules, whose program comes after
     // it: a moment without the broadcast flag there). It goes before the
     // programs with VLAN rules: where it still translates VLANs, a frame
-    // would else be translated twice.
+    // would else be translated twice. The table `ip wanderlan` is written
+    // after the programs without VLAN rules too: the uplinks learn where
+    // the clients are, and the tunnels through NAT send from the tunnel
+    // port, before the rules of an older version that did it go. A tunnel
+    // comes up only after its program (the ups come last).
     out.extend(hook_changes.adds);
+    out.extend(learn_changes);
     out.extend(delete_table);
     out.extend(hook_changes.adds_vlan);
     out.extend(hook_changes.old);
@@ -1103,6 +1120,8 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
         if state.old_frag {
             tc.push(Change::DelOldFrag { dev: dev() });
         }
+        // The qdisc goes where nothing else is on it, also on an uplink
+        // (see `hooks::hook_changes`).
         if state.foreign == 0 && state.taken.is_empty() {
             tc.push(Change::DelClsact { dev: dev() });
         }
@@ -1322,8 +1341,8 @@ pub async fn reconcile<N: System>(
     mut log: impl FnMut(&Change),
 ) -> Result<Vec<Change>, ReconcileError> {
     let mut applied = Vec::new();
-    // The table `ip wanderlan` only concerns the clients behind NAT: the
-    // rest goes on without it.
+    // The table `ip wanderlan` only concerns connection tracking: the rest
+    // goes on without it.
     let is_nat = |c: &Change| matches!(c, Change::SetLearn { .. } | Change::DeleteLearn);
     let mut nat_failed: Option<SysError> = None;
     // The breakout only concerns the internet of its VLANs: the rest goes
@@ -1332,10 +1351,13 @@ pub async fn reconcile<N: System>(
     let mut breakout_failed: Option<SysError> = None;
     // A program the kernel refuses that neither maps VLANs nor keeps the
     // split horizon (it clamps the MSS, asks for broadcast DHCP replies,
-    // splits packets): the rest goes on without it, and it is tried again
-    // with the next reconcile.
+    // splits packets, holds a tunnel through NAT to its port, learns where
+    // the clients behind NAT are): the rest goes on without it, and it is
+    // tried again with the next reconcile.
     let mut hook_failed: Option<SysError> = None;
-    let mut refused: BTreeSet<(String, Direction)> = BTreeSet::new();
+    let mut refused = Refused::default();
+    // Clients behind NAT: the uplinks (and their addresses) are read.
+    let uplinks = !desired.learn.rules.is_empty();
     // The table of older versions that cannot be deleted: nothing of this
     // version is in it (its split horizon only drops more), so the rest
     // goes on, and it is tried again with the next reconcile.
@@ -1348,7 +1370,9 @@ pub async fn reconcile<N: System>(
         .flat_map(|b| [b.router.as_str(), b.port.as_str()])
         .collect();
     'rounds: for _ in 0..MAX_ROUNDS {
-        let mut actual = Actual::observe_with(net, breakout).await?;
+        let mut actual = Actual::observe_with(net, breakout, uplinks).await?;
+        // (Also when the plan stops with an error.)
+        note_left_out(&hooks::left_out(desired, &actual));
         let mut changes = plan(desired, &actual)?;
         if nat_failed.is_some() {
             changes.retain(|c| !is_nat(c));
@@ -1356,7 +1380,7 @@ pub async fn reconcile<N: System>(
         if breakout_failed.is_some() {
             changes.retain(|c| !is_breakout(c));
         }
-        changes.retain(|c| !is_refused(&refused, c));
+        changes.retain(|c| !refused.holds(c));
         if table_failed.is_some() {
             changes.retain(|c| !matches!(c, Change::DeleteNftTable));
         }
@@ -1395,7 +1419,7 @@ pub async fn reconcile<N: System>(
             };
         }
         for change in changes {
-            if (going(&change) && breakout_failed.is_some()) || is_refused(&refused, &change) {
+            if (going(&change) && breakout_failed.is_some()) || refused.holds(&change) {
                 continue;
             }
             log(&change);
@@ -1423,11 +1447,25 @@ pub async fn reconcile<N: System>(
                     table_failed = Some(e);
                     continue;
                 }
+                // Not a trunk port or tunnel of wanderlan (an uplink): the
+                // rest goes on, its programs are tried again with the next
+                // reconcile; one that went away meanwhile (a container, a
+                // dial-up connection) is no error at all.
+                Err(e) if tc_dev(&change).is_some_and(|dev| !is_port(desired, dev)) => {
+                    let dev = tc_dev(&change).unwrap_or_default().to_string();
+                    if net.links().await?.iter().any(|l| l.name == dev) {
+                        hook_failed = Some(e);
+                    } else {
+                        tracing::debug!("{dev} went away meanwhile: {e}");
+                    }
+                    refused.uplinks.insert(dev);
+                    continue;
+                }
                 Err(e) => match &change {
                     Change::SetHook { dev, spec, .. }
                         if spec.vlan.is_empty() && spec.split.is_empty() =>
                     {
-                        refused.insert((dev.clone(), spec.direction));
+                        refused.hooks.insert((dev.clone(), spec.direction));
                         hook_failed = Some(e);
                         continue;
                     }
@@ -1448,14 +1486,17 @@ pub async fn reconcile<N: System>(
                     }
                     _ => {}
                 }
-                actual = Actual::observe_with(net, breakout).await?;
+                actual = Actual::observe_with(net, breakout, uplinks).await?;
             }
             applied.push(change);
         }
     }
-    let mut pending = plan(desired, &Actual::observe_with(net, breakout).await?)?;
+    let mut pending = plan(
+        desired,
+        &Actual::observe_with(net, breakout, uplinks).await?,
+    )?;
     pending.retain(|c| {
-        !is_refused(&refused, c) && !(table_failed.is_some() && matches!(c, Change::DeleteNftTable))
+        !refused.holds(c) && !(table_failed.is_some() && matches!(c, Change::DeleteNftTable))
     });
     if pending.is_empty() {
         Ok(applied)
@@ -1465,21 +1506,53 @@ pub async fn reconcile<N: System>(
     }
 }
 
-/// A change for a program the kernel refused (`refused`: interface and
-/// direction): it is not tried again in this reconcile, and the filter of an
-/// older version that splits the packets stays where it was to be replaced.
-/// One that maps VLANs or keeps the split horizon is always tried (refused,
-/// it stops the reconcile).
-fn is_refused(refused: &BTreeSet<(String, Direction)>, change: &Change) -> bool {
-    match change {
-        Change::SetHook { dev, spec, .. } => {
-            spec.vlan.is_empty()
-                && spec.split.is_empty()
-                && refused.contains(&(dev.clone(), spec.direction))
+/// The changes of the programs that are not tried again in this reconcile.
+#[derive(Debug, Default)]
+struct Refused {
+    /// Programs the kernel refused (interface and direction): the filter of
+    /// an older version that splits the packets stays where it was to be
+    /// replaced. One that maps VLANs or keeps the split horizon is always
+    /// tried (refused, it stops the reconcile).
+    hooks: BTreeSet<(String, Direction)>,
+    /// Interfaces that are no trunk port or tunnel of wanderlan where a
+    /// change of the programs failed: nothing more there.
+    uplinks: BTreeSet<String>,
+}
+
+impl Refused {
+    /// The change is not tried again.
+    fn holds(&self, change: &Change) -> bool {
+        if tc_dev(change).is_some_and(|dev| self.uplinks.contains(dev)) {
+            return true;
         }
-        Change::DelOldFrag { dev } => refused.contains(&(dev.clone(), Direction::Egress)),
-        _ => false,
+        match change {
+            Change::SetHook { dev, spec, .. } => {
+                spec.vlan.is_empty()
+                    && spec.split.is_empty()
+                    && self.hooks.contains(&(dev.clone(), spec.direction))
+            }
+            Change::DelOldFrag { dev } => self.hooks.contains(&(dev.clone(), Direction::Egress)),
+            _ => false,
+        }
     }
+}
+
+/// The interface a change of the programs (or their qdisc) is on.
+fn tc_dev(change: &Change) -> Option<&str> {
+    match change {
+        Change::AddClsact { dev }
+        | Change::DelClsact { dev }
+        | Change::SetHook { dev, .. }
+        | Change::DelHook { dev, .. }
+        | Change::DelTcRule { dev, .. }
+        | Change::DelOldFrag { dev } => Some(dev),
+        _ => None,
+    }
+}
+
+/// `dev` is a trunk port or a tunnel of the desired state.
+fn is_port(desired: &Desired, dev: &str) -> bool {
+    desired.trunks.iter().any(|t| t.name == dev) || desired.tunnels.iter().any(|t| t.name == dev)
 }
 
 /// Logs that the table `bridge wanderlan` of older versions could not be
@@ -1498,6 +1571,22 @@ fn note_unread_table(why: Option<&str>) {
             );
         }
         *last = why.map(str::to_string);
+    }
+}
+
+/// Logs the programs a filter of someone else (or a classic ingress qdisc)
+/// keeps out (`left`, see [`hooks::left_out`]), each once: the rest goes on
+/// without them.
+fn note_left_out(left: &[String]) {
+    static LAST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *last != left {
+        for what in left.iter().filter(|w| !last.contains(w)) {
+            tracing::warn!("{what}");
+        }
+        *last = left.to_vec();
     }
 }
 
@@ -1638,6 +1727,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
     let actual = Actual {
         links,
         vlans: BTreeMap::new(),
+        ipv4: BTreeSet::new(),
         tc,
         nft,
         vlan_stats_supported: net.vlan_stats_supported(),

@@ -97,7 +97,10 @@ fn networks_add_up_and_the_later_one_gives_way() {
         trunk0.vlans.keys().copied().collect::<Vec<_>>(),
         [10, 20, 60]
     );
-    assert_eq!(box_.learn.gates(), [51822, 51830, 51840].into());
+    assert_eq!(
+        box_.learn.ports().into_keys().collect::<Vec<_>>(),
+        [51822, 51830, 51840]
+    );
     assert!(!merged.conflicts.contains_key("iso"));
     let lost = &merged.conflicts["lab"];
     assert!(lost[0].contains("VLANs 20 in bridge br0"), "{lost:?}");

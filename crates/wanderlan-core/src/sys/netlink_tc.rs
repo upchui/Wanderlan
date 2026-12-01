@@ -5,9 +5,17 @@
 //! programs; the oldest at a priority per VLAN, from VLAN 512 on at or
 //! after them), the BPF filters of the VLAN rules (at the place of the
 //! programs) and of splitting packets (before them).
+//!
+//! The programs that learn where the clients behind NAT are write into one
+//! map of the daemon ([`super::hook::LEARN_MAP`]), made with the first of
+//! them and kept while the daemon runs. Nothing is pinned: the programs a
+//! daemon before left write into its map, so a new daemon tells its own
+//! programs from those by their ids ([`HookState::own`]) and replaces the
+//! others that learn.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use rtnetlink::packet_core::{
@@ -20,9 +28,11 @@ use rtnetlink::packet_route::tc::{
     TcMessage, TcOption,
 };
 
+use super::bpf::Map;
 use super::frag::{self, FRAG_HANDLE, FRAG_PRIO};
-use super::hook::{self, HOOK_HANDLE, HOOK_PRIO, HookSpec};
+use super::hook::{self, HOOK_HANDLE, HOOK_PRIO, HookSpec, LEARN_MAP, LEARN_MAP_SIZE, LearnKey};
 use super::netlink::Netlink;
+use super::nft_ip::{ENDPOINT_TIMEOUT_SECS, Seen};
 use super::tc::{Direction, HookState, IfTc, TcOps, TcRule};
 use super::{SysError, SysResult, hookgen, vlan};
 
@@ -73,12 +83,32 @@ fn header(index: u32, handle: u32, parent: u32, info: u32) -> SysResult<TcMessag
     Ok(msg)
 }
 
+/// The size of a key of the map of the learned endpoints.
+const LEARN_KEY_SIZE: u32 = 12;
+const _: () = assert!(std::mem::size_of::<LearnKey>() == LEARN_KEY_SIZE as usize);
+/// The size of its values (the time of the last keepalive).
+const LEARN_VALUE_SIZE: u32 = 8;
+
+/// A program of wanderlan this daemon loaded.
+#[derive(Debug)]
+struct Program {
+    /// Its descriptor.
+    fd: OwnedFd,
+    /// Its id (as tc and `bpftool` say it), where the kernel told it.
+    id: Option<u32>,
+}
+
 /// The loaded programs of wanderlan (a filter keeps its own reference; a
-/// program no filter uses is released, see [`TcOps::tc_state`]).
+/// program no filter uses is released, see [`TcOps::tc_state`]) and the
+/// map of the learned endpoints.
 #[derive(Debug, Default)]
 pub(super) struct Programs {
     /// By the hash of their spec ([`HookSpec::hash`]).
-    hooks: BTreeMap<u32, OwnedFd>,
+    hooks: BTreeMap<u32, Program>,
+    /// The map the programs that learn write into: made with the first of
+    /// them, kept while the daemon runs (the endpoints stay when the last
+    /// program goes and another one comes).
+    learn: Option<Map>,
     /// Whether this kernel runs programs of wanderlan at all was found out
     /// (once, with the smallest program: [`super::bpf::probe`]).
     probed: bool,
@@ -89,16 +119,19 @@ pub(super) struct Programs {
 
 impl Programs {
     /// The descriptor of the program with the hash `hash`: loaded with
-    /// `load` once, kept while a filter uses it. Before the first program,
+    /// `load` once (with the map of the learned endpoints where it
+    /// `learns`), kept while a filter uses it. Before the first program,
     /// `probe` finds out whether this kernel runs any; its failure is
     /// remembered ([`TcOps::bpf_unavailable`]). A program the verifier
     /// refuses is an error of its own (its filter is missing, the others
-    /// work): it is loaded again the next time.
+    /// work): it is loaded again the next time. One that learns needs its id
+    /// (else it would look like one a daemon before left).
     fn fd(
         &mut self,
         hash: u32,
+        learns: bool,
         probe: impl FnOnce() -> Result<(), String>,
-        load: impl FnOnce() -> Result<OwnedFd, String>,
+        load: impl FnOnce(Option<BorrowedFd<'_>>) -> Result<OwnedFd, String>,
     ) -> Result<u32, String> {
         if !self.probed {
             self.probed = true;
@@ -109,14 +142,90 @@ impl Programs {
         if let Some(why) = &self.unavailable {
             return Err(why.clone());
         }
-        if let Some(fd) = self.hooks.get(&hash) {
-            return u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string());
+        if let Some(program) = self.hooks.get(&hash) {
+            return u32::try_from(program.fd.as_raw_fd()).map_err(|e| e.to_string());
         }
-        let fd = load()?;
+        if learns && self.learn.is_none() {
+            let map = Map::lru_hash(LEARN_MAP, LEARN_KEY_SIZE, LEARN_VALUE_SIZE, LEARN_MAP_SIZE)?;
+            self.learn = Some(map);
+        }
+        let fd = load(self.learn.as_ref().filter(|_| learns).map(Map::fd))?;
+        let id = match super::bpf::prog_id(fd.as_fd()) {
+            Ok(id) => Some(id),
+            Err(e) if learns => return Err(e),
+            Err(_) => None,
+        };
         let raw = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
-        self.hooks.insert(hash, fd);
+        self.hooks.insert(hash, Program { fd, id });
         Ok(raw)
     }
+
+    /// The ids of the programs this daemon loaded.
+    fn ids(&self) -> BTreeSet<u32> {
+        self.hooks.values().filter_map(|p| p.id).collect()
+    }
+
+    /// The keepalives in the map younger than `timeout`, `now` the time of
+    /// `CLOCK_MONOTONIC` in nanoseconds; the older ones are deleted (if that
+    /// fails, the next read tries again). None without the map.
+    fn learned(&self, now: u64, timeout: Duration) -> Result<Vec<Seen>, String> {
+        let Some(map) = &self.learn else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (key, value) in map.entries()? {
+            let (Some(key), Ok(at)) = (learn_key(&key), <[u8; 8]>::try_from(value.as_slice()))
+            else {
+                continue;
+            };
+            let age = Duration::from_nanos(now.saturating_sub(u64::from_ne_bytes(at)));
+            if age < timeout {
+                out.push(Seen { key, age });
+            } else {
+                let _ = map.delete(&key_bytes(&key));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A key of the map of the learned endpoints, from its bytes.
+fn learn_key(bytes: &[u8]) -> Option<LearnKey> {
+    let b: [u8; 12] = bytes.try_into().ok()?;
+    Some(LearnKey {
+        saddr: [b[0], b[1], b[2], b[3]],
+        sport: [b[4], b[5]],
+        dport: [b[6], b[7]],
+        vni: u32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
+    })
+}
+
+/// The bytes of a key, as the map has them.
+fn key_bytes(key: &LearnKey) -> [u8; 12] {
+    let mut out = [0; 12];
+    out[..4].copy_from_slice(&key.saddr);
+    out[4..6].copy_from_slice(&key.sport);
+    out[6..8].copy_from_slice(&key.dport);
+    out[8..].copy_from_slice(&key.vni.to_ne_bytes());
+    out
+}
+
+/// The time of `CLOCK_MONOTONIC` in nanoseconds (that of
+/// `bpf_ktime_get_ns`).
+#[allow(unsafe_code)]
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec for the call to write into.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
 }
 
 impl Netlink {
@@ -171,8 +280,21 @@ impl Netlink {
 
     /// The descriptor of the program for `spec` (see [`Programs::fd`]).
     fn program(&self, spec: &HookSpec) -> Result<u32, String> {
+        self.programs().fd(
+            spec.hash(),
+            spec.learn.is_some(),
+            super::bpf::probe,
+            |map| hookgen::load(spec, map),
+        )
+    }
+
+    /// The keepalives the programs of the uplinks saw within
+    /// [`ENDPOINT_TIMEOUT_SECS`] (see [`super::nft_ip::LearnOps::learned`]).
+    pub(super) fn learned(&self) -> SysResult<Vec<Seen>> {
+        let timeout = Duration::from_secs(ENDPOINT_TIMEOUT_SECS.into());
         self.programs()
-            .fd(spec.hash(), super::bpf::probe, || hookgen::load(spec))
+            .learned(monotonic_ns(), timeout)
+            .map_err(|e| SysError::new(format!("read the BPF map {LEARN_MAP}"), e))
     }
 
     /// Puts a BPF filter (`fd`, named `name`) at `prio`/`handle` in a
@@ -232,6 +354,17 @@ fn kind(msg: &TcMessage) -> Option<&str> {
     })
 }
 
+/// The id of the program of a BPF filter.
+fn bpf_id(msg: &TcMessage) -> Option<u32> {
+    msg.attributes.iter().find_map(|a| match a {
+        TcAttribute::Options(opts) => opts.iter().find_map(|o| match o {
+            TcOption::Bpf(TcFilterBpfOption::ProgId(id)) => Some(*id),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
 /// The name of a BPF filter.
 fn bpf_name(msg: &TcMessage) -> Option<&str> {
     if kind(msg) != Some("bpf") {
@@ -273,11 +406,29 @@ impl TcOps for Netlink {
                 NLM_F_DUMP,
             )
             .await?;
+        // The programs this daemon loaded (those of a daemon before are
+        // adopted, see the module doc).
+        let ids = self.programs().ids();
         let mut out = BTreeMap::new();
-        for q in qdiscs.iter().filter(|q| kind(q) == Some("clsact")) {
+        for q in &qdiscs {
             let Ok(index) = u32::try_from(q.header.index) else {
                 continue;
             };
+            // A classic ingress qdisc (SQM with an IFB, policing, the
+            // bandwidth plugin of a container network) has the handle of
+            // clsact: none can be added, nothing of ours can be there.
+            if kind(q) == Some("ingress") {
+                let state = IfTc {
+                    ingress_qdisc: true,
+                    taken: [Direction::Ingress, Direction::Egress].into(),
+                    ..IfTc::default()
+                };
+                out.insert(index, state);
+                continue;
+            }
+            if kind(q) != Some("clsact") {
+                continue;
+            }
             let mut state = IfTc {
                 clsact: true,
                 ..IfTc::default()
@@ -315,6 +466,7 @@ impl TcOps for Netlink {
                     // version (replaced in place), or a filter of someone
                     // else (never touched).
                     if (prio, handle) == (HOOK_PRIO, HOOK_HANDLE) {
+                        let own = bpf_id(&f).is_some_and(|id| ids.contains(&id));
                         let ours = name.and_then(|n| {
                             if let Some(parsed) = hook::parse_name(n) {
                                 // (Another direction than its name says:
@@ -323,11 +475,13 @@ impl TcOps for Netlink {
                                 return Some(HookState {
                                     hash,
                                     name: n.trim_end_matches('\0').to_string(),
+                                    own,
                                 });
                             }
                             vlan::parse_name(n).map(|_| HookState {
                                 hash: None,
                                 name: n.trim_end_matches('\0').to_string(),
+                                own: false,
                             })
                         });
                         match ours {
@@ -492,29 +646,57 @@ mod tests {
         assert_eq!(rule(512).legacy_prio(), HOOK_PRIO);
     }
 
+    #[test]
+    fn the_keys_of_the_map_read_back() {
+        let key = LearnKey {
+            saddr: [203, 0, 113, 7],
+            sport: 40001_u16.to_be_bytes(),
+            dport: 51822_u16.to_be_bytes(),
+            vni: 0x12_3456,
+        };
+        assert_eq!(learn_key(&key_bytes(&key)), Some(key));
+        assert_eq!(learn_key(&[0; 8]), None);
+        // As the kernel has the struct (repr(C), no padding).
+        assert_eq!(
+            &key_bytes(&key)[..8],
+            &[203, 0, 113, 7, 0x9c, 0x41, 0xca, 0x6e]
+        );
+        assert!(monotonic_ns() > 0);
+    }
+
     /// A program the verifier refuses is an error of its own, loaded again
     /// the next time; only the probe says that the kernel runs none.
     #[test]
     fn a_refused_program_is_not_a_kernel_without_programs() {
-        let fd =
-            || -> Result<OwnedFd, String> { Ok(std::fs::File::open("/dev/null").unwrap().into()) };
+        let fd = |_: Option<BorrowedFd<'_>>| -> Result<OwnedFd, String> {
+            Ok(std::fs::File::open("/dev/null").unwrap().into())
+        };
         let mut programs = Programs::default();
-        let refused = programs.fd(1, || Ok(()), || Err("refused by the verifier".into()));
+        let refused = programs.fd(
+            1,
+            false,
+            || Ok(()),
+            |_| Err("refused by the verifier".into()),
+        );
         assert_eq!(refused, Err("refused by the verifier".into()));
         assert_eq!(programs.unavailable, None);
-        assert!(programs.fd(2, || panic!("probed again"), fd).is_ok());
+        assert!(programs.fd(2, false, || panic!("probed again"), fd).is_ok());
         assert!(
-            programs.fd(1, || panic!("probed again"), fd).is_ok(),
+            programs.fd(1, false, || panic!("probed again"), fd).is_ok(),
             "loaded again"
         );
 
         let mut none = Programs::default();
         let no = || Err("no BPF".to_string());
-        assert_eq!(none.fd(1, no, || panic!("loaded")), Err("no BPF".into()));
         assert_eq!(
-            none.fd(2, || panic!("probed again"), || panic!("loaded")),
+            none.fd(1, true, no, |_| panic!("loaded")),
             Err("no BPF".into())
         );
+        assert_eq!(
+            none.fd(2, false, || panic!("probed again"), |_| panic!("loaded")),
+            Err("no BPF".into())
+        );
+        assert!(none.learn.is_none(), "no map without BPF");
         assert_eq!(none.unavailable.as_deref(), Some("no BPF"));
     }
 }

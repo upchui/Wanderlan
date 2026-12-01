@@ -1,6 +1,6 @@
 //! [`NetOps`] implemented with rtnetlink.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -208,6 +208,7 @@ fn parse_link(msg: &LinkMessage) -> LinkState {
         index: msg.header.index,
         name,
         kind: kind.unwrap_or(LinkKind::Other(kind_name)),
+        link_type: u16::from(msg.header.link_layer_type),
         alias: alias.filter(|a| !a.is_empty()),
         master,
         admin_up: msg.header.flags.contains(LinkFlags::Up),
@@ -382,6 +383,24 @@ impl NetOps for Netlink {
             .map_err(|e| SysError::new("list network interfaces", e))?
         {
             out.push(parse_link(&msg));
+        }
+        Ok(out)
+    }
+
+    async fn ipv4_links(&self) -> SysResult<BTreeSet<u32>> {
+        let _dump = self.dump_guard().await;
+        let mut request = self.handle.address().get();
+        request.message_mut().header.family = AddressFamily::Inet;
+        let mut stream = request.execute();
+        let mut out = BTreeSet::new();
+        while let Some(msg) = stream
+            .try_next()
+            .await
+            .map_err(|e| SysError::new("list IPv4 addresses", e))?
+        {
+            if msg.header.family == AddressFamily::Inet {
+                out.insert(msg.header.index);
+            }
         }
         Ok(out)
     }

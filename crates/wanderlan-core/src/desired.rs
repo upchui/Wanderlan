@@ -152,10 +152,11 @@ pub struct Desired {
     pub control_port: u16,
     /// Tunnels that cannot be built, by peer, with the reason.
     pub unbuilt: BTreeMap<SiteId, String>,
-    /// The table `ip wanderlan` (see [`crate::sys::nft_ip`]): the clients
-    /// whose endpoints are learned, the tunnel packets of the clients that
-    /// skip connection tracking (only where it is loaded), the tunnels
-    /// through NAT (their packets get the tunnel port as source port).
+    /// The clients behind NAT (see [`crate::sys::nft_ip`]): those whose
+    /// endpoints are learned (the BPF programs of the uplinks), the tunnels
+    /// through NAT (their programs send from the tunnel port, see
+    /// [`crate::datapath`]), and the tunnel packets that skip connection
+    /// tracking (only where it is loaded; the table `ip wanderlan`).
     pub learn: LearnTable,
     /// The local breakouts (see [`crate::breakout`]), one per segment with
     /// a tunnel and VLAN with a breakout.

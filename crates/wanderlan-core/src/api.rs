@@ -782,6 +782,10 @@ pub struct PeerStatus {
     /// For a client (behind NAT): where its tunnel packets come from.
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// How long ago the last keepalive of the client came from there (as
+    /// last read), seconds.
+    #[serde(default)]
+    pub endpoint_age_secs: Option<u64>,
     /// The optimization of the tunnel (whether spreading the receive work
     /// over the cores helps), the last or the running one.
     #[serde(default)]

@@ -71,10 +71,15 @@ pub struct FakeState {
     pub remotes: BTreeMap<u32, std::net::SocketAddrV4>,
     /// The table `ip wanderlan`, if it exists.
     pub learn: Option<super::nft_ip::LearnState>,
-    /// What its sets hold.
-    pub learned: BTreeMap<String, Vec<super::nft_ip::Learned>>,
+    /// What the map of the learned endpoints holds.
+    pub learned: Vec<super::nft_ip::Seen>,
     /// The other end of each veth, by index.
     pub peers: BTreeMap<u32, u32>,
+    /// The links with an IPv4 address, by index.
+    pub ipv4: BTreeSet<u32>,
+    /// A link that goes away when a clsact qdisc is added to it (as an
+    /// interface may between observing and applying).
+    pub vanishes: Option<String>,
     /// The kernel parts of the local breakout (sysctls: the values of the
     /// sysctls there are, by path).
     pub breakout: super::breakout::BreakoutState,
@@ -119,6 +124,7 @@ impl FakeNet {
                 index,
                 name: name.to_string(),
                 kind: LinkKind::Other(String::new()),
+                link_type: super::ARPHRD_ETHER,
                 alias: None,
                 master: None,
                 admin_up: false,
@@ -320,6 +326,7 @@ impl FakeNet {
                 HookState {
                     hash: None,
                     name: super::vlan::filter_name(direction, rules),
+                    own: false,
                 },
             );
         });
@@ -349,8 +356,53 @@ impl FakeNet {
         for t in s.tc.values_mut() {
             for hook in t.hooks.values_mut() {
                 hook.hash = parse_name(&hook.name).map(|n| n.hash);
+                hook.own = false;
             }
         }
+    }
+
+    /// Gives a link an IPv4 address.
+    pub fn add_ipv4(&self, name: &str) {
+        let mut s = self.lock();
+        if let Some(index) = s.links.values().find(|l| l.name == name).map(|l| l.index) {
+            s.ipv4.insert(index);
+        }
+    }
+
+    /// The link `name` goes away when a clsact qdisc is added to it.
+    pub fn vanish_at_clsact(&self, name: &str) {
+        self.lock().vanishes = Some(name.to_string());
+    }
+
+    /// A classic `ingress` qdisc on a link (in the place of clsact).
+    pub fn add_ingress_qdisc(&self, name: &str) {
+        let mut s = self.lock();
+        if let Some(index) = s.links.values().find(|l| l.name == name).map(|l| l.index) {
+            let entry = s.tc.entry(index).or_default();
+            entry.ingress_qdisc = true;
+            entry.taken = [Direction::Ingress, Direction::Egress].into();
+        }
+    }
+
+    /// The table `ip wanderlan` as 1.1.x wrote it for `table`: rules that
+    /// learn where its clients are (with their gates and sets) and rules
+    /// that fix the source port of its tunnels through NAT.
+    pub fn add_old_learn(&self, table: &super::nft_ip::LearnTable) {
+        self.lock().learn = Some(super::nft_ip::LearnState {
+            table: table.clone(),
+            gates: table.ports().into_keys().collect(),
+            sets: table
+                .rules
+                .iter()
+                .map(|r| format!("ep-{}", r.client))
+                .collect(),
+            learn_chain: true,
+        });
+    }
+
+    /// Keepalives in the map of the learned endpoints.
+    pub fn add_learned(&self, seen: &[super::nft_ip::Seen]) {
+        self.lock().learned.extend_from_slice(seen);
     }
 
     /// VLAN entries of a link by name.
@@ -388,6 +440,10 @@ impl NetOps for FakeNet {
         Ok(self.lock().links.values().cloned().collect())
     }
 
+    async fn ipv4_links(&self) -> SysResult<BTreeSet<u32>> {
+        Ok(self.lock().ipv4.clone())
+    }
+
     async fn port_vlans(&self) -> SysResult<BTreeMap<u32, PortVlans>> {
         Ok(self
             .lock()
@@ -416,6 +472,7 @@ impl NetOps for FakeNet {
                 index,
                 name: name.to_string(),
                 kind: LinkKind::Bridge(options),
+                link_type: super::ARPHRD_ETHER,
                 alias: None,
                 master: None,
                 admin_up: false,
@@ -478,6 +535,7 @@ impl NetOps for FakeNet {
                 index,
                 name: name.to_string(),
                 kind: LinkKind::Vxlan(*params),
+                link_type: super::ARPHRD_ETHER,
                 alias: None,
                 master: None,
                 admin_up: false,
@@ -550,6 +608,7 @@ impl NetOps for FakeNet {
                     index,
                     name: n.to_string(),
                     kind: LinkKind::Other("veth".into()),
+                    link_type: super::ARPHRD_ETHER,
                     alias: None,
                     master: None,
                     admin_up: false,
@@ -584,6 +643,7 @@ impl NetOps for FakeNet {
         s.tc.remove(&index);
         s.hooks.retain(|(i, _), _| *i != index);
         s.remotes.remove(&index);
+        s.ipv4.remove(&index);
         let ports: Vec<u32> = s
             .links
             .values()
@@ -726,7 +786,7 @@ impl TcOps for FakeNet {
             .lock()
             .tc
             .iter()
-            .filter(|(_, t)| t.clsact)
+            .filter(|(_, t)| t.clsact || t.ingress_qdisc)
             .map(|(k, v)| (*k, v.clone()))
             .collect())
     }
@@ -734,8 +794,14 @@ impl TcOps for FakeNet {
     async fn add_clsact(&self, index: u32) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("add_clsact #{index}"));
+        let name = s.links.get(&index).map(|l| l.name.clone());
+        if name.is_some() && name == s.vanishes {
+            s.links.remove(&index);
+            s.tc.remove(&index);
+            return Err(err("add clsact", "No such device"));
+        }
         let entry = s.tc.entry(index).or_default();
-        if entry.clsact {
+        if entry.clsact || entry.ingress_qdisc {
             return Err(err("add clsact", "File exists"));
         }
         entry.clsact = true;
@@ -797,6 +863,7 @@ impl TcOps for FakeNet {
             HookState {
                 hash: Some(spec.hash()),
                 name: spec.name(),
+                own: true,
             },
         );
         s.hooks.insert((index, spec.direction), spec.clone());
@@ -881,28 +948,13 @@ impl super::nft_ip::LearnOps for FakeNet {
 
     async fn set_learn(&self, table: &super::nft_ip::LearnTable) -> SysResult<()> {
         let mut s = self.lock();
-        let ports: Vec<String> = table
-            .rules
-            .iter()
-            .map(|r| r.port)
-            .chain(table.notrack.iter().copied())
-            .chain(table.fixed.iter().map(|f| f.port))
-            .collect::<BTreeSet<_>>()
-            .iter()
-            .map(u16::to_string)
-            .collect();
-        s.calls.push(format!(
-            "set_learn {} {}",
-            ports.join(","),
-            table.rules.len()
-        ));
-        let sets = table.sets();
-        s.learned
-            .retain(|client, _| sets.contains(&format!("ep-{client}")));
+        let ports: Vec<String> = table.notrack.iter().map(u16::to_string).collect();
+        s.calls.push(format!("set_learn {}", ports.join(",")));
+        // Like `nft`: the connection tracking exceptions, and nothing of
+        // older versions.
         s.learn = Some(super::nft_ip::LearnState {
-            table: table.clone(),
-            gates: table.gates(),
-            sets,
+            table: table.exceptions(),
+            ..super::nft_ip::LearnState::default()
         });
         Ok(())
     }
@@ -910,14 +962,13 @@ impl super::nft_ip::LearnOps for FakeNet {
     async fn delete_learn(&self) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push("delete_learn".into());
-        s.learned.clear();
         match s.learn.take() {
             Some(_) => Ok(()),
             None => Err(err("delete table", "No such file or directory")),
         }
     }
 
-    async fn learned(&self) -> SysResult<BTreeMap<String, Vec<super::nft_ip::Learned>>> {
+    async fn learned(&self) -> SysResult<Vec<super::nft_ip::Seen>> {
         Ok(self.lock().learned.clone())
     }
 }

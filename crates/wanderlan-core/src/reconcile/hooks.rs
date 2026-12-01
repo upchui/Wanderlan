@@ -9,7 +9,10 @@
 //! oldest layout from VLAN 512 on (a priority per VLAN) run after the
 //! program, or block its priority: they go first. A program whose filter
 //! says the hash of the wanted one stays as it is (also one a daemon before
-//! put there: nothing to do after a restart).
+//! put there: nothing to do after a restart), but one that learns where the
+//! clients behind NAT are: that one writes into the map of the daemon that
+//! loaded it, so a new daemon loads it anew (into its own map) and puts it
+//! in place of the old one.
 //!
 //! The programs without VLAN rules go in before the table `bridge
 //! wanderlan` of older versions goes (its split horizon, MSS clamping and
@@ -42,9 +45,9 @@ pub(super) struct HookChanges {
 /// The changes for the programs. `going`: links this plan deletes (they
 /// take their filters with them). A filter of someone else in the place of
 /// a program that maps VLANs or keeps the split horizon stops the plan; any
-/// other (MSS clamping, broadcast DHCP replies, splitting packets) is left
-/// out (and the filter of an older version that split the packets there
-/// stays).
+/// other (MSS clamping, broadcast DHCP replies, splitting packets, a tunnel
+/// through NAT, learning on an uplink) is left out ([`left_out`]; the filter
+/// of an older version that split the packets there stays).
 pub(super) fn hook_changes(
     desired: &Desired,
     actual: &Actual,
@@ -97,13 +100,17 @@ pub(super) fn hook_changes(
                             dev: dev(),
                             direction,
                             what,
+                            ingress_qdisc: state.ingress_qdisc,
                         });
                     }
                     frag_blocked |= spec.frag.is_some();
                 }
                 Some(spec) => {
                     stay += 1;
-                    if have.and_then(|h| h.hash) != Some(spec.hash()) {
+                    let same = have.and_then(|h| h.hash) == Some(spec.hash());
+                    // (Learning into the map of a daemon before.)
+                    let rebind = spec.learn.is_some() && !have.is_some_and(|h| h.own);
+                    if !same || rebind {
                         let set = Change::SetHook {
                             dev: dev(),
                             spec: spec.clone(),
@@ -152,7 +159,10 @@ pub(super) fn hook_changes(
             out.old.push(Change::DelOldFrag { dev: dev() });
         }
         // The qdisc goes with the last of ours, where nothing else is on
-        // it.
+        // it, on an uplink too: whether we added it cannot be told (a new
+        // daemon, `wanderland --cleanup`), so an empty clsact qdisc someone
+        // else added there goes with ours. An empty one does nothing, and
+        // wanderlan leaves nothing behind.
         if stay == 0
             && state.clsact
             && !state.nothing_ours()
@@ -164,4 +174,33 @@ pub(super) fn hook_changes(
         out.dels.extend(dels);
     }
     Ok(out)
+}
+
+/// The programs a filter of someone else in their place (or a classic
+/// ingress qdisc) keeps out that the rest goes on without (see
+/// [`hook_changes`]), for the log: "eth0 has a classic ingress qdisc (…),
+/// so this is not done there: what the program would do".
+pub(super) fn left_out(desired: &Desired, actual: &Actual) -> Vec<String> {
+    datapath::hooks(desired, actual)
+        .into_iter()
+        .filter(|(_, spec)| spec.vlan.is_empty() && spec.split.is_empty())
+        .filter_map(|((name, direction), spec)| {
+            let tc = actual
+                .links
+                .get(&name)
+                .and_then(|link| actual.tc.get(&link.index))
+                .filter(|tc| tc.taken.contains(&direction))?;
+            let why = if tc.ingress_qdisc {
+                format!("{name} has a classic ingress qdisc (no clsact qdisc can be added)")
+            } else {
+                format!(
+                    "On {name} another filter is in the place of the BPF program of wanderlan for {} frames (tc priority {:#x}, handle {})",
+                    direction.frames(),
+                    crate::sys::hook::HOOK_PRIO,
+                    crate::sys::hook::HOOK_HANDLE
+                )
+            };
+            Some(format!("{why}, so this is not done there: {}", spec.describe()))
+        })
+        .collect()
 }

@@ -265,7 +265,10 @@ fn vxlan_line(peer: &PeerStatus) -> Line<'static> {
         extra.push(format!("VNI {vni}"));
     }
     if let Some(at) = &peer.endpoint {
-        extra.push(format!("from {at}"));
+        match peer.endpoint_age_secs {
+            Some(age) => extra.push(format!("from {at} (keepalive {age} s ago)")),
+            None => extra.push(format!("from {at}")),
+        }
     }
     if !extra.is_empty() {
         spans.push(Span::styled(

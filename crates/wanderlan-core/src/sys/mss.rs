@@ -848,8 +848,8 @@ mod tests {
         fn syns_are_clamped_as_nftables_did() {
             let (ingress, egress) = restricted(|| {
                 (
-                    hookgen::load(&spec(Direction::Ingress)),
-                    hookgen::load(&spec(Direction::Egress)),
+                    hookgen::load(&spec(Direction::Ingress), None),
+                    hookgen::load(&spec(Direction::Egress), None),
                 )
             });
             let ingress = ingress.unwrap_or_else(|e| panic!("incoming: {e}"));

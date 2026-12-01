@@ -163,6 +163,10 @@ pub struct HookState {
     pub hash: Option<u32>,
     /// The name of the filter ([`HookSpec::name`]).
     pub name: String,
+    /// This daemon loaded the program (not one it found in place, which a
+    /// daemon before left: its program learns into the map of that one,
+    /// [`super::hook::LEARN_MAP`]).
+    pub own: bool,
 }
 
 impl HookState {
@@ -177,6 +181,9 @@ impl HookState {
 pub struct IfTc {
     /// The interface has a clsact qdisc.
     pub clsact: bool,
+    /// A classic `ingress` qdisc is in its place (the same handle): no
+    /// clsact qdisc can be added, so both directions are [`IfTc::taken`].
+    pub ingress_qdisc: bool,
     /// The programs of ours, by direction ([`super::hook`]).
     pub hooks: BTreeMap<Direction, HookState>,
     /// The filter of an older version that splits packets (`wl-frag-…` on
@@ -193,8 +200,8 @@ pub struct IfTc {
     /// Number of other filters on the clsact qdisc.
     pub foreign: usize,
     /// Directions where a filter of someone else is in the place of our
-    /// program ([`super::hook::HOOK_PRIO`], [`super::hook::HOOK_HANDLE`]):
-    /// it is never replaced.
+    /// program ([`super::hook::HOOK_PRIO`], [`super::hook::HOOK_HANDLE`]),
+    /// or both under a classic `ingress` qdisc: it is never replaced.
     pub taken: BTreeSet<Direction>,
 }
 
@@ -207,7 +214,8 @@ impl IfTc {
 
 /// tc operations: the clsact qdisc and wanderlan's filters on it.
 pub trait TcOps: Send + Sync {
-    /// tc state of all interfaces that have a clsact qdisc, by index.
+    /// tc state of all interfaces that have a clsact qdisc (or a classic
+    /// `ingress` qdisc in its place), by index.
     fn tc_state(&self) -> impl Future<Output = SysResult<BTreeMap<u32, IfTc>>> + Send;
 
     /// Adds a clsact qdisc.
@@ -237,7 +245,7 @@ pub trait TcOps: Send + Sync {
     /// Why this kernel runs no BPF programs of wanderlan (one could not be
     /// loaded, or tc has no `bpf` filter), once that turned out: no MSS
     /// clamping, no VLAN mappings, no splitting of packets, no broadcast
-    /// DHCP replies.
+    /// DHCP replies, no clients behind NAT.
     fn bpf_unavailable(&self) -> Option<String> {
         None
     }

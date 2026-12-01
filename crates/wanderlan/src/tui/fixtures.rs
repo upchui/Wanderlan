@@ -141,6 +141,7 @@ fn peer(name: &str, address: &str) -> PeerStatus {
         tunnel_reason: "direct: the servers reach each other".into(),
         vni: Some(0x12_3456),
         endpoint: None,
+        endpoint_age_secs: None,
     }
 }
 

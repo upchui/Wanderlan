@@ -5,7 +5,10 @@
 //! go: the next block, and `drop` (`TC_ACT_SHOT`). Nothing stays in a
 //! register from one block to the next. The blocks, in this order:
 //!
-//! * the split horizon of a tunnel, outgoing ([`super::split`]), the first:
+//! * learning where the clients behind NAT are, incoming on an uplink
+//!   ([`super::learn`]): alone there, it never changes a frame;
+//! * the split horizon of a tunnel, outgoing ([`super::split`]), the first
+//!   of a tunnel:
 //!   a frame it drops needs nothing more (no part, no Packet Too Big that
 //!   would teach the bridge a wrong port), and it matches the VLAN in the
 //!   bridge (before the VLAN rules translate it); the copies of the split
@@ -20,7 +23,14 @@
 //!   nftables saw it before a trunk translated it);
 //! * clamping the MSS of TCP SYNs on a tunnel ([`super::mss`]; the copies
 //!   of the split are fragments, never clamped);
+//! * the hash from which a tunnel through NAT picks its source port,
+//!   outgoing ([`super::nat`]): after every block that may still drop or
+//!   change the frame, for every part of the split;
 //! * the VLAN rules of a trunk port ([`super::vlan`]).
+//!
+//! The program of an uplink refers to the map of the learned endpoints: in
+//! the code a placeholder (so the program and its hash are the same for
+//! every daemon), the daemon's map put in where it is loaded ([`load`]).
 //!
 //! A frame the program lets pass leaves with `TC_ACT_UNSPEC`: the filters
 //! after ours (of other software) still see it. The packet is only written
@@ -39,17 +49,23 @@
 //! calls; immediates are sign-extended to 64 bits, so none is negative where
 //! it stands for a value of 32 bits.
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 
 use super::bpf::*;
 use super::hook::HookSpec;
-use super::{dhcp, frag, mss, split, vlan};
+use super::{dhcp, frag, learn, mss, nat, split, vlan};
 
-/// The program for `spec`.
+/// The program for `spec` (the map of the learned endpoints a placeholder,
+/// see [`load`]).
 pub fn program(spec: &HookSpec) -> Vec<Insn> {
     let mut a = Asm::default();
     let drop = a.label();
     a.mov(R6, R1);
+    if let Some(learn) = &spec.learn {
+        let next = a.label();
+        learn::emit(&mut a, learn, next);
+        a.bind(next);
+    }
     if !spec.split.is_empty() {
         let next = a.label();
         split::emit(&mut a, &spec.split, next, drop);
@@ -70,6 +86,9 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
         mss::emit(&mut a, clamp, spec.direction, next, drop);
         a.bind(next);
     }
+    if spec.nat.is_some() {
+        nat::emit(&mut a);
+    }
     if !spec.vlan.is_empty() {
         let next = a.label();
         vlan::emit(&mut a, &spec.vlan, next, drop);
@@ -89,9 +108,20 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
 }
 
 /// Loads the program for `spec` into the kernel, named
-/// [`HookSpec::program_name`]. The error says why not.
-pub fn load(spec: &HookSpec) -> Result<OwnedFd, String> {
-    super::bpf::load(&program(spec), &spec.program_name())
+/// [`HookSpec::program_name`], with `learn` the map of the learned
+/// endpoints ([`super::hook::LEARN_MAP`]; needed where the spec learns).
+/// The error says why not.
+pub fn load(spec: &HookSpec, learn: Option<BorrowedFd<'_>>) -> Result<OwnedFd, String> {
+    let mut insns = program(spec);
+    if spec.learn.is_some() {
+        let Some(map) = learn else {
+            return Err(
+                "load the BPF program: it learns where clients are, but has no map for that".into(),
+            );
+        };
+        set_map(&mut insns, map.as_raw_fd());
+    }
+    super::bpf::load(&insns, &spec.program_name())
 }
 
 /// The priority of the filter the tests put after ours.
@@ -123,11 +153,31 @@ pub(super) fn marker() -> Vec<Insn> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
-    use crate::sys::hook::{DhcpFrom, Mss, SplitFrom};
+    use crate::sys::hook::{DhcpFrom, Learn, Mss, SplitFrom};
     use crate::sys::tc::{Direction, TcAction};
 
     const MSS: Mss = Mss { v4: 1406, v6: 1386 };
+
+    /// Learning on an uplink: one tunnel port with one client, or several
+    /// ports with many (in ranges and alone).
+    fn learn(l3: bool, many: bool) -> Learn {
+        let ports: BTreeMap<u16, std::collections::BTreeSet<u32>> = if many {
+            (0..4u16)
+                .map(|k| {
+                    let vnis = (0..300u32)
+                        .map(|v| u32::from(k) << 20 | (v * (1 + v % 3)))
+                        .collect();
+                    (51820 + k * 7, vnis)
+                })
+                .collect()
+        } else {
+            [(51822, [0x12_3456].into())].into()
+        };
+        Learn { l3, ports }
+    }
 
     /// DHCP requests from two trunk ports, one of them in two VLANs.
     fn dhcp() -> Vec<DhcpFrom> {
@@ -239,6 +289,30 @@ mod tests {
                 dhcp: dhcp(),
                 ..HookSpec::new(Direction::Egress)
             });
+        }
+        // A tunnel through NAT: alone, and with every other block of a
+        // tunnel.
+        out.push(HookSpec {
+            nat: Some(51822),
+            ..HookSpec::new(Direction::Egress)
+        });
+        out.push(HookSpec {
+            split: split(true),
+            dhcp: dhcp(),
+            mss: Some(MSS),
+            nat: Some(51822),
+            frag: Some(1446),
+            ..HookSpec::new(Direction::Egress)
+        });
+        // An uplink: with and without Ethernet, one or several tunnel
+        // ports.
+        for l3 in [false, true] {
+            for many in [false, true] {
+                out.push(HookSpec {
+                    learn: Some(learn(l3, many)),
+                    ..HookSpec::new(Direction::Ingress)
+                });
+            }
         }
         // Every block.
         out.push(HookSpec {
@@ -402,9 +476,10 @@ mod tests {
     }
 
     /// The helpers that do not write onto the stack (they may read it):
-    /// store bytes, l4 checksum, clone redirect, VLAN push and pop,
-    /// redirect, csum diff, change tail, adjust room.
-    const READ_ONLY: [i32; 9] = [9, 11, 13, 18, 19, 23, 28, 38, 50];
+    /// map update, ktime, store bytes, l4 checksum, clone redirect, VLAN
+    /// push and pop, redirect, csum diff, get hash, change tail, set hash,
+    /// adjust room.
+    const READ_ONLY: [i32; 13] = [2, 5, 9, 11, 13, 18, 19, 23, 28, 34, 38, 48, 50];
 
     /// The writes onto the stack of a program that the verifier refuses
     /// without `CAP_PERFMON` on 5.15 and 6.1 (6.1.21, 6.1.192): a narrow
@@ -451,6 +526,11 @@ mod tests {
                     }
                 }
                 LDX => f.regs[dst] = Val::Unknown,
+                // A map (two instructions).
+                LD => {
+                    f.regs[dst] = Val::Unknown;
+                    next = vec![at + 2];
+                }
                 ALU64 if op == MOV => {
                     f.regs[dst] = if i.code & X == 0 {
                         Val::Const(i64::from(i.imm))
@@ -509,6 +589,51 @@ mod tests {
         out
     }
 
+    /// The map of an uplink's program is a placeholder in the code (one
+    /// load of a map, descriptor 0), so its hash, and with it the name the
+    /// daemon finds it by, is the same whatever the daemon's map; loading
+    /// puts the map in there and nowhere else. The block comes first and is
+    /// the same without Ethernet but for where the packet starts.
+    #[test]
+    fn the_map_goes_in_where_the_program_is_loaded() {
+        for many in [false, true] {
+            let spec = HookSpec {
+                learn: Some(learn(false, many)),
+                ..HookSpec::new(Direction::Ingress)
+            };
+            let insns = program(&spec);
+            let maps: Vec<usize> = (0..insns.len())
+                .filter(|&k| insns[k].code == LD | IMM | Size::DW as u8)
+                .collect();
+            assert_eq!(maps.len(), 1);
+            assert_eq!(insns[maps[0]].regs >> 4, PSEUDO_MAP_FD);
+            assert_eq!(insns[maps[0]].imm, 0);
+            for fd in [3, 17] {
+                let mut with = insns.clone();
+                assert_eq!(set_map(&mut with, fd), 1);
+                let changed: Vec<usize> =
+                    (0..insns.len()).filter(|&k| with[k] != insns[k]).collect();
+                assert_eq!(changed, maps);
+                assert_eq!(with[maps[0]].imm, fd);
+            }
+            // The protocol of the frame first.
+            assert_eq!(insns[1].off, SKB_PROTOCOL);
+            let l3 = program(&HookSpec {
+                learn: Some(learn(true, many)),
+                ..spec.clone()
+            });
+            assert_eq!(l3.len(), insns.len());
+            assert_ne!(
+                spec.hash(),
+                HookSpec {
+                    learn: Some(learn(true, many)),
+                    ..spec
+                }
+                .hash()
+            );
+        }
+    }
+
     #[test]
     fn nothing_writes_into_a_spilled_slot() {
         // See `st8` in `frag`.
@@ -531,20 +656,48 @@ mod tests {
         /// The verifier of the running kernel takes every program, also
         /// blocks together that no interface has yet (VLAN rules and
         /// splitting), with only the capabilities of the service (its rules
-        /// are stricter than for root).
+        /// are stricter than for root); those of the uplinks with any map
+        /// of the learned endpoints.
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn the_kernel_takes_the_programs() {
+            use crate::sys::bpf::Map;
+            use crate::sys::hook::{LEARN_MAP, LEARN_MAP_SIZE};
             let refused: Vec<String> = crate::sys::bpf::restricted(|| {
-                specs()
-                    .iter()
-                    .filter_map(|spec| load(spec).err().map(|e| format!("{}: {e}", spec.name())))
-                    .collect()
+                let maps = [
+                    Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap(),
+                    Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap(),
+                ];
+                let mut refused = Vec::new();
+                for spec in specs() {
+                    let with: Vec<Option<BorrowedFd<'_>>> = if spec.learn.is_some() {
+                        assert!(load(&spec, None).is_err(), "no map");
+                        maps.iter().map(|m| Some(m.fd())).collect()
+                    } else {
+                        vec![None]
+                    };
+                    for map in with {
+                        if let Err(e) = load(&spec, map) {
+                            refused.push(format!("{}: {e}", spec.name()));
+                        }
+                    }
+                }
+                refused
             });
             assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
-            if let Err(e) = crate::sys::bpf::load(&marker(), "test_marker") {
-                panic!("the marker of the tests: {e}");
-            }
+            // Every program has an id of its own (with the capabilities of
+            // the service).
+            let ids = crate::sys::bpf::restricted(|| {
+                use std::os::fd::AsFd as _;
+                let progs: Vec<OwnedFd> = (0..2)
+                    .map(|_| crate::sys::bpf::load(&marker(), "test_marker").unwrap())
+                    .collect();
+                progs
+                    .iter()
+                    .map(|p| crate::sys::bpf::prog_id(p.as_fd()).unwrap())
+                    .collect::<Vec<u32>>()
+            });
+            assert!(ids[0] > 0 && ids[1] > 0 && ids[0] != ids[1], "{ids:?}");
             // The probe of whether the kernel runs programs at all.
             if let Err(e) = crate::sys::bpf::restricted(crate::sys::bpf::probe) {
                 panic!("the probe: {e}");

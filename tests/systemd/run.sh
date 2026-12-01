@@ -121,9 +121,10 @@ expect_none() {
   fi
 }
 # Nothing of wanderlan is left on a host (wl-state: no bridge, tunnel,
-# breakout or VLAN interface, no clsact or tc filter on any interface, no
-# nftables table, rule, route, record, socket or daemon), and the kernel has
-# no BPF program or map of wanderlan that the hosts still running do not
+# breakout or VLAN interface, no clsact or tc filter on any interface, the
+# uplinks too, no nftables table, rule, route, record, socket or daemon),
+# and the kernel has no BPF program or map of wanderlan (wl_…, the map of
+# the clients behind NAT wl_learn too) that the hosts still running do not
 # use.
 leftovers() { x "$1" wl-state; bpf_orphans "$@"; }
 nothing_left() { # nothing_left <what> <host> [<host still running>...]
@@ -290,7 +291,7 @@ split_ids() { x beta "tc filter show dev \$(tun alpha) egress | sed -n 's/.* id 
 released() { [ -n "$1" ] && ! x beta "bpftool prog show id $1" >/dev/null 2>&1; }
 check "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
 wait_for 30 "beta splits IPv4 packets larger than 1446 bytes on its tunnel to alpha (BPF loaded)" \
-  x beta "tc filter show dev \$(tun alpha) egress | grep -qE ' wl e[0-9a-f]* (mss=[0-9]+/[0-9]+ )?frag=1446 '"
+  x beta "tc filter show dev \$(tun alpha) egress | grep -qE ' wl e[0-9a-f]* (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1446 '"
 ids=$(split_ids)
 check "the kernel has the program of the filter (id ${ids:-none})" \
   eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
@@ -301,7 +302,7 @@ check "beta stopped: no tunnel left, its program released" \
 nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta started again: it splits again (fragments inside)" \
-  x beta "tc filter show dev \$(tun alpha) egress | grep -qE ' wl e[0-9a-f]* (mss=[0-9]+/[0-9]+ )?frag=1446 '"
+  x beta "tc filter show dev \$(tun alpha) egress | grep -qE ' wl e[0-9a-f]* (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1446 '"
 ids=$(split_ids)
 check "the kernel has the program of the filter (id ${ids:-none})" \
   eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'

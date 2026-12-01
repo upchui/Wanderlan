@@ -5,7 +5,7 @@ use std::net::SocketAddrV4;
 
 use super::netlink::Netlink;
 use super::nft::{CachedNft, NftCli, NftOps, NftState};
-use super::nft_ip::{LearnCli, LearnOps, LearnState, LearnTable, Learned};
+use super::nft_ip::{LearnCli, LearnOps, LearnState, LearnTable, Seen};
 
 /// How long what was read of the table of older versions is trusted.
 const NFT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
@@ -22,7 +22,8 @@ pub struct LinuxSystem {
     pub net: Netlink,
     /// The nftables table of older versions (its reads are cached).
     pub nft: CachedNft<NftCli>,
-    /// Where the clients are (table `ip wanderlan`).
+    /// The table `ip wanderlan` (the map of where the clients are is
+    /// [`Netlink`]'s, with the programs that fill it).
     pub learn: LearnCli,
     /// The sysctls of the local breakout.
     pub sysctls: super::breakout::Sysctls,
@@ -49,6 +50,9 @@ impl LinuxSystem {
 impl NetOps for LinuxSystem {
     async fn links(&self) -> SysResult<Vec<LinkState>> {
         self.net.links().await
+    }
+    async fn ipv4_links(&self) -> SysResult<std::collections::BTreeSet<u32>> {
+        self.net.ipv4_links().await
     }
     async fn port_vlans(&self) -> SysResult<BTreeMap<u32, PortVlans>> {
         self.net.port_vlans().await
@@ -161,7 +165,7 @@ impl LearnOps for LinuxSystem {
     async fn delete_learn(&self) -> SysResult<()> {
         self.learn.delete_learn().await
     }
-    async fn learned(&self) -> SysResult<BTreeMap<String, Vec<Learned>>> {
-        self.learn.learned().await
+    async fn learned(&self) -> SysResult<Vec<Seen>> {
+        self.net.learned()
     }
 }

@@ -21,6 +21,8 @@
 //! program is in place; it runs before ours, so the two never act on the
 //! same frame).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::tc::{Direction, TcAction, TcRule};
 
 /// tc priority of the programs (that of the VLAN filters of older
@@ -56,9 +58,51 @@ pub struct HookSpec {
     /// outgoing: only frames that came in through another interface, not
     /// those the box sends itself, [`super::mss`]).
     pub mss: Option<Mss>,
+    /// The source port of the tunnel packets through NAT (outgoing frames
+    /// of a tunnel whose range is this port and the one above,
+    /// [`super::nat`]): every frame gets a hash from which the kernel picks
+    /// this port.
+    pub nat: Option<u16>,
+    /// Learning where the clients behind NAT are (incoming frames of an
+    /// uplink, [`super::learn`]).
+    pub learn: Option<Learn>,
     /// Split IPv4 packets larger than this many bytes (outgoing frames of a
     /// tunnel, [`super::frag`]).
     pub frag: Option<u16>,
+}
+
+/// The keepalives of the clients behind NAT that an uplink watches for, as
+/// the rules `wl learn …` of the table `ip wanderlan` did: per tunnel port
+/// the VNIs of the clients. A keepalive puts its source address and port
+/// into the map [`LEARN_MAP`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Learn {
+    /// The interface carries IP packets without an Ethernet header
+    /// (WireGuard, PPP, a tunnel of IP): they start at offset 0, not 14.
+    pub l3: bool,
+    /// The VNIs of the clients by tunnel port.
+    pub ports: BTreeMap<u16, BTreeSet<u32>>,
+}
+
+/// Name of the map of the learned endpoints (LRU hash, owned by the daemon,
+/// not pinned): key [`LearnKey`], value the time of the last keepalive (u64,
+/// nanoseconds of `CLOCK_MONOTONIC`, as `bpf_ktime_get_ns`).
+pub const LEARN_MAP: &str = "wl_learn";
+/// Entries of the map (the oldest go first when it is full).
+pub const LEARN_MAP_SIZE: u32 = 4096;
+
+/// The key of the map [`LEARN_MAP`] (12 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(C)]
+pub struct LearnKey {
+    /// Source address of the tunnel packet (as on the wire).
+    pub saddr: [u8; 4],
+    /// Its source port (as on the wire).
+    pub sport: [u8; 2],
+    /// Its destination port, the tunnel port (as on the wire).
+    pub dport: [u8; 2],
+    /// The VNI (in the byte order of the host).
+    pub vni: u32,
 }
 
 /// Where frames come from that a tunnel does not pass on (split horizon),
@@ -106,6 +150,8 @@ impl HookSpec {
             split: Vec::new(),
             dhcp: Vec::new(),
             mss: None,
+            nat: None,
+            learn: None,
             frag: None,
         }
     }
@@ -116,6 +162,8 @@ impl HookSpec {
             && self.split.is_empty()
             && self.dhcp.is_empty()
             && self.mss.is_none()
+            && self.nat.is_none()
+            && self.learn.is_none()
             && self.frag.is_none()
     }
 
@@ -155,6 +203,16 @@ impl HookSpec {
         }
         if let Some(mss) = self.mss {
             rest.push(format!("mss={}/{}", mss.v4, mss.v6));
+        }
+        if let Some(port) = self.nat {
+            rest.push(format!("nat={port}"));
+        }
+        if let Some(learn) = &self.learn {
+            let ports: Vec<String> = learn.ports.keys().map(ToString::to_string).collect();
+            rest.push(format!("learn={}", ports.join(",")));
+            if learn.l3 {
+                rest.push("l3".into());
+            }
         }
         if let Some(limit) = self.frag {
             rest.push(format!("frag={limit}"));
@@ -262,6 +320,18 @@ impl HookSpec {
                 mss.v4, mss.v6
             ));
         }
+        if let Some(port) = self.nat {
+            parts.push(format!(
+                "tunnel packets leave from port {port} (through NAT)"
+            ));
+        }
+        if let Some(learn) = &self.learn {
+            let ports: Vec<String> = learn.ports.keys().map(ToString::to_string).collect();
+            parts.push(format!(
+                "keepalives of the clients behind NAT to port {} tell where they are",
+                ports.join(", ")
+            ));
+        }
         if let Some(limit) = self.frag {
             parts.push(format!(
                 "IPv4 packets larger than {limit} bytes are split by this box"
@@ -290,6 +360,10 @@ pub struct HookName {
     pub dhcp: bool,
     /// The token `mss=<v4>/<v6>`.
     pub mss: Option<Mss>,
+    /// The token `nat=<port>`.
+    pub nat: Option<u16>,
+    /// The token `learn=`: learning where the clients behind NAT are.
+    pub learn: bool,
     /// The token `frag=`.
     pub frag: Option<u16>,
 }
@@ -318,6 +392,8 @@ pub fn parse_name(name: &str) -> Option<HookName> {
         split: false,
         dhcp: false,
         mss: None,
+        nat: None,
+        learn: false,
         frag: None,
     };
     for word in words {
@@ -334,6 +410,10 @@ pub fn parse_name(name: &str) -> Option<HookName> {
                     v6: v6.parse().ok()?,
                 })
             });
+        } else if let Some(port) = word.strip_prefix("nat=") {
+            out.nat = port.parse().ok();
+        } else if word.starts_with("learn=") {
+            out.learn = true;
         } else if let Some(limit) = word.strip_prefix("frag=") {
             out.frag = limit.parse().ok();
         }
@@ -353,6 +433,8 @@ pub fn parse_filter_name(name: &str) -> Option<HookName> {
             split: false,
             dhcp: false,
             mss: None,
+            nat: None,
+            learn: false,
             frag: None,
         })
     })
@@ -429,6 +511,8 @@ mod tests {
                 split: false,
                 dhcp: false,
                 mss: None,
+                nat: None,
+                learn: false,
                 frag: Some(1446),
             }
         );
@@ -463,6 +547,8 @@ mod tests {
                 split: false,
                 dhcp: false,
                 mss: None,
+                nat: None,
+                learn: false,
                 frag: None,
             })
         );
