@@ -73,6 +73,12 @@ pub struct HookSpec {
     /// Split IPv4 packets larger than this many bytes (outgoing frames of a
     /// tunnel, [`super::frag`]).
     pub frag: Option<u16>,
+    /// Count what the rare ways of the program do (frames split, Packet Too
+    /// Big sent, frames the VLAN rules drop) into the map of the daemon
+    /// ([`COUNT_MAP`]); the programs of the daemon do. Not in the name: the
+    /// code, and with it the hash, differs only where the program counts
+    /// something ([`super::hookgen::counts`]).
+    pub count: bool,
 }
 
 /// The keepalives of the clients behind NAT that an uplink watches for, as
@@ -192,6 +198,48 @@ pub const LEARN_MAP: &str = "wl_learn";
 /// Entries of the map (the oldest go first when it is full).
 pub const LEARN_MAP_SIZE: u32 = 4096;
 
+/// Name of the map of the counters of the programs (a hash with a value per
+/// CPU, owned by the daemon, not pinned): key the interface the program runs
+/// on (`__sk_buff.ifindex`, u32) and what it counted ([`Count`], u32), both
+/// in the byte order of the host; value how often (u64 per CPU, summed when
+/// read). Only the programs of the daemon that made it count into it.
+pub const COUNT_MAP: &str = "wl_count";
+/// Entries of the map (one or two per interface where something was
+/// counted; those of interfaces without a program of the daemon go).
+pub const COUNT_MAP_SIZE: u32 = 512;
+
+/// What the map [`COUNT_MAP`] counts per interface: the rare ways of the
+/// programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u32)]
+pub enum Count {
+    /// A frame split into parts (once, not per part; outgoing frames of a
+    /// tunnel, [`super::frag`]).
+    Split = 1,
+    /// An IPv6 packet too large answered with a Packet Too Big (outgoing
+    /// frames of a tunnel).
+    PacketTooBig = 2,
+    /// A frame a VLAN rule dropped as it came in (a trunk port: tagged with
+    /// a VLAN it reaches through a mapping, [`super::vlan`]).
+    MappedDropIn = 3,
+    /// A frame a VLAN rule dropped as it went out.
+    MappedDropOut = 4,
+}
+
+impl Count {
+    /// The kind of a key of the map.
+    pub fn from_u32(kind: u32) -> Option<Self> {
+        [
+            Self::Split,
+            Self::PacketTooBig,
+            Self::MappedDropIn,
+            Self::MappedDropOut,
+        ]
+        .into_iter()
+        .find(|c| *c as u32 == kind)
+    }
+}
+
 /// The key of the map [`LEARN_MAP`] (12 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(C)]
@@ -255,10 +303,12 @@ impl HookSpec {
             learn: None,
             breakout: BreakoutHook::default(),
             frag: None,
+            count: false,
         }
     }
 
-    /// True if the spec asks for nothing (no program).
+    /// True if the spec asks for nothing (no program; counting alone is
+    /// nothing).
     pub fn is_empty(&self) -> bool {
         self.vlan.is_empty()
             && self.split.is_empty()

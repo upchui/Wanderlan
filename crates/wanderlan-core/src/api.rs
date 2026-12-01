@@ -696,6 +696,24 @@ pub struct PortTraffic {
     pub tx_bps: u64,
     /// Counters.
     pub traffic: Traffic,
+    /// Frames the VLAN rules of its program dropped (tagged with a source
+    /// VLAN the port reaches through a mapping: they would merge with it),
+    /// since this daemon put the program in place. `None`: it has no such
+    /// rule, or the program is of a daemon before (not known until it
+    /// changes).
+    #[serde(default)]
+    pub mapped_drops: Option<u64>,
+}
+
+impl PortTraffic {
+    /// The frames dropped for the mappings, where there were any.
+    pub fn mapped_drops_note(&self) -> Option<String> {
+        let n = self.mapped_drops.filter(|n| *n > 0)?;
+        Some(format!(
+            "{n} frame{} tagged with a mapped source VLAN dropped",
+            if n == 1 { "" } else { "s" }
+        ))
+    }
 }
 
 /// Status of one direct peer.
@@ -747,6 +765,14 @@ pub struct PeerStatus {
     /// Why this box cannot split them where it should.
     #[serde(default)]
     pub split_error: Option<String>,
+    /// Frames split by this box (each once) since this daemon put the
+    /// program of the tunnel in place. `None`: it splits none, or the
+    /// program is of a daemon before (not known until it changes).
+    #[serde(default)]
+    pub split_frames: Option<u64>,
+    /// IPv6 packets too large answered with a Packet Too Big, the same way.
+    #[serde(default)]
+    pub ptb_sent: Option<u64>,
     /// Learned MAC addresses behind this port.
     pub macs: usize,
     /// Receive rate in bit/s.
@@ -820,6 +846,19 @@ impl PeerStatus {
             ),
             _ => None,
         }
+    }
+
+    /// How often this box split a frame and told an IPv6 sender the size
+    /// (with [`PeerStatus::fragments_note`]), where it splits: "frames split
+    /// 12, Packet Too Big sent 3" (`-`: not known).
+    pub fn split_counts(&self) -> Option<String> {
+        let limit = self.split_above?;
+        let n = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |n| n.to_string());
+        let mut out = format!("frames split {}", n(self.split_frames));
+        if limit >= 1280 {
+            out.push_str(&format!(", Packet Too Big sent {}", n(self.ptb_sent)));
+        }
+        Some(out)
     }
 }
 
@@ -1531,5 +1570,52 @@ mod tests {
         let text = serde_json::to_string(&resp).unwrap();
         assert_eq!(text, r#"{"id":4,"error":{"message":"nope"}}"#);
         assert_eq!(serde_json::from_str::<ServerMessage>(&text).unwrap(), resp);
+    }
+
+    /// What the programs counted: where this box splits, how often (`-`:
+    /// not known, a program of a daemon before or a daemon without
+    /// counters); the drops of a trunk only where there were any.
+    #[test]
+    fn the_counters_in_words() {
+        let peer = |more: &str| -> PeerStatus {
+            serde_json::from_str(&format!(
+                r#"{{"name":"a","address":"192.0.2.1","port":"vx-a","port_state":"up","reachable":true,"macs":0,"rx_bps":0,"tx_bps":0{more}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(peer("").split_counts(), None);
+        let counted = peer(r#","split_above":1446,"split_frames":12,"ptb_sent":3"#);
+        assert_eq!(
+            counted.split_counts().as_deref(),
+            Some("frames split 12, Packet Too Big sent 3")
+        );
+        assert_eq!(
+            peer(r#","split_above":1446"#).split_counts().as_deref(),
+            Some("frames split -, Packet Too Big sent -")
+        );
+        // Below the IPv6 minimum no Packet Too Big.
+        assert_eq!(
+            peer(r#","split_above":1000,"split_frames":0"#)
+                .split_counts()
+                .as_deref(),
+            Some("frames split 0")
+        );
+        let trunk = |mapped_drops| PortTraffic {
+            name: "ens19".into(),
+            rx_bps: 0,
+            tx_bps: 0,
+            traffic: Traffic::default(),
+            mapped_drops,
+        };
+        assert_eq!(trunk(None).mapped_drops_note(), None);
+        assert_eq!(trunk(Some(0)).mapped_drops_note(), None);
+        assert_eq!(
+            trunk(Some(1)).mapped_drops_note().as_deref(),
+            Some("1 frame tagged with a mapped source VLAN dropped")
+        );
+        assert_eq!(
+            trunk(Some(7)).mapped_drops_note().as_deref(),
+            Some("7 frames tagged with a mapped source VLAN dropped")
+        );
     }
 }

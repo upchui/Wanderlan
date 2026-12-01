@@ -11,9 +11,9 @@
 //! ([`super::speed`]). The programs
 //! are assembled here, so no compiler for BPF is needed; their settings are
 //! immediates, one program per spec, loaded once. The maps, of the learned
-//! endpoints and of the IPv6 routers of the breakouts, belong to the daemon,
-//! that of a speed test to the test ([`Map`]). Little-endian hosts (x86-64,
-//! arm64).
+//! endpoints, of the IPv6 routers of the breakouts and of the counters of
+//! the programs, belong to the daemon, that of a speed test to the test
+//! ([`Map`]). Little-endian hosts (x86-64, arm64).
 
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 
@@ -90,11 +90,13 @@ pub(super) const EXIT: u8 = 0x90;
 pub(super) const PSEUDO_MAP_FD: u8 = 1;
 /// The placeholders of the maps in the code ([`set_maps`]): the learned
 /// endpoints ([`super::hook::LEARN_MAP`]), the IPv6 routers of the
-/// breakouts ([`super::hook::ROUTERS6_MAP`]) and the counter of a speed
-/// test ([`super::speed`]).
+/// breakouts ([`super::hook::ROUTERS6_MAP`]), the counter of a speed test
+/// ([`super::speed`]) and the counters of the programs
+/// ([`super::hook::COUNT_MAP`]).
 pub(super) const MAP_LEARN: i32 = 0;
 pub(super) const MAP_ROUTERS6: i32 = 1;
 pub(super) const MAP_COUNT: i32 = 2;
+pub(super) const MAP_COUNTERS: i32 = 3;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -426,6 +428,7 @@ const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
 const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
 const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
 const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
@@ -478,6 +481,25 @@ impl Map {
             BPF_MAP_TYPE_PERCPU_ARRAY,
             name,
             (4, value_size, max),
+            Some(cpus),
+        )
+    }
+
+    /// Creates a hash with a value per CPU (`BPF_MAP_TYPE_PERCPU_HASH`)
+    /// named `name` (at most 15 characters), keys and values of these sizes,
+    /// at most `max` entries. A program adds to the value of the CPU it runs
+    /// on; a new entry is zero on the others.
+    pub fn percpu_hash(
+        name: &str,
+        key_size: u32,
+        value_size: u32,
+        max: u32,
+    ) -> Result<Self, String> {
+        let cpus = possible_cpus().map_err(|e| format!("create the BPF map {name}: {e}"))?;
+        Self::create(
+            BPF_MAP_TYPE_PERCPU_HASH,
+            name,
+            (key_size, value_size, max),
             Some(cpus),
         )
     }
@@ -875,6 +897,21 @@ pub(super) fn restricted<T: Send>(f: impl FnOnce() -> T + Send) -> T {
             Err(panic) => std::panic::resume_unwind(panic),
         }
     })
+}
+
+/// [`restricted`] for a test of tokio: the future of `test` on a runtime
+/// of its own, in that thread.
+#[cfg(test)]
+pub(super) fn restricted_async<F: std::future::Future<Output = ()>>(
+    test: impl FnOnce() -> F + Send,
+) {
+    restricted(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test());
+    });
 }
 
 #[cfg(test)]

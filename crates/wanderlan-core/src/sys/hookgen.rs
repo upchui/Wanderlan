@@ -44,6 +44,12 @@
 //! placeholders (so the program and its hash are the same for every
 //! daemon), the daemon's maps put in where it is loaded ([`load`]).
 //!
+//! The rare ways of the blocks count into a map of the daemon
+//! ([`HookSpec::count`], [`count`]): a frame split, a Packet Too Big sent,
+//! a frame the VLAN rules drop. The way of a frame that fits or that no rule
+//! drops stays as it was; the count costs a lookup and an update of the map
+//! (24 instructions, two helper calls).
+//!
 //! A frame the program lets pass leaves with `TC_ACT_UNSPEC`: the filters
 //! after ours (of other software) still see it. The packet is only written
 //! through helpers (`bpf_skb_store_bytes`, `bpf_l4_csum_replace`,
@@ -69,7 +75,8 @@
 use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 
 use super::bpf::*;
-use super::hook::HookSpec;
+use super::hook::{Count, HookSpec};
+use super::tc::{Direction, TcAction};
 use super::{breakout_hook, dhcp, frag, learn, mss, nat, split, vlan};
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -93,7 +100,7 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
     a.bind(next);
     if let Some(limit) = spec.frag {
         let next = a.label();
-        frag::emit(&mut a, limit, next, drop);
+        frag::emit(&mut a, limit, spec.count, next, drop);
         a.bind(next);
     }
     if !spec.dhcp.is_empty() {
@@ -111,7 +118,11 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
     }
     if !spec.vlan.is_empty() {
         let next = a.label();
-        vlan::emit(&mut a, &spec.vlan, next, drop);
+        let dropped = spec.count.then_some(match spec.direction {
+            Direction::Ingress => Count::MappedDropIn,
+            Direction::Egress => Count::MappedDropOut,
+        });
+        vlan::emit(&mut a, &spec.vlan, dropped, next, drop);
         a.bind(next);
     }
     let next = a.label();
@@ -130,6 +141,57 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
     a.finish()
 }
 
+/// Where [`count`] puts the key and the value of the map: below where the
+/// blocks after a split write (`breakout_hook` down to -128), so that no
+/// narrow store and no helper writes into these slots after its stores of
+/// 8 bytes (spills, see `st8` in [`super::frag`]).
+const S_COUNT_KEY: i16 = -136;
+const S_COUNT_VAL: i16 = -144;
+
+/// True if the program for `spec` counts something into the map of the
+/// counters ([`super::hook::COUNT_MAP`]): it counts, and splits packets or
+/// has VLAN rules that drop.
+pub fn counts(spec: &HookSpec) -> bool {
+    spec.count && (spec.frag.is_some() || spec.vlan.iter().any(|(_, a)| *a == TcAction::Drop))
+}
+
+/// One more in the counter `what` of the interface the program runs on
+/// (`__sk_buff.ifindex`: the program is the same on every interface), in
+/// the map of the counters (a placeholder, see [`load`]): the value of this
+/// CPU onto the stack, one added, written back with the helper (the program
+/// stores onto the stack only); a new entry starts with 1, a full map takes
+/// none. r6 the skb; r0 to r5 and the stack at [`S_COUNT_KEY`] and
+/// [`S_COUNT_VAL`] are used.
+pub(super) fn count(a: &mut Asm, what: Count) {
+    let new = a.label();
+    let update = a.label();
+    // The key: the interface in the low half, what in the high.
+    a.ldx(Size::W, R2, R6, SKB_IFINDEX);
+    a.movi(R3, what as i32);
+    a.alui(LSH, R3, 32);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S_COUNT_KEY, R2);
+    a.ld_map_fd(R1, MAP_COUNTERS);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S_COUNT_KEY));
+    a.call(MAP_LOOKUP_ELEM);
+    a.jmpi(JEQ, R0, 0, new);
+    a.ldx(Size::DW, R3, R0, 0);
+    a.alui(ADD, R3, 1);
+    a.stx(Size::DW, R10, S_COUNT_VAL, R3);
+    a.ja(update);
+    a.bind(new);
+    a.sti(Size::DW, R10, S_COUNT_VAL, 1);
+    a.bind(update);
+    a.ld_map_fd(R1, MAP_COUNTERS);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S_COUNT_KEY));
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(S_COUNT_VAL));
+    a.movi(R4, 0);
+    a.call(MAP_UPDATE_ELEM);
+}
+
 /// The maps of the daemon a program may use (each `None` where there is
 /// none yet).
 #[derive(Debug, Clone, Copy, Default)]
@@ -140,13 +202,16 @@ pub struct Maps<'a> {
     /// The IPv6 routers of the VLANs of the breakouts
     /// ([`super::hook::ROUTERS6_MAP`]).
     pub routers6: Option<BorrowedFd<'a>>,
+    /// The counters of the programs ([`super::hook::COUNT_MAP`]).
+    pub count: Option<BorrowedFd<'a>>,
 }
 
 /// Loads the program for `spec` into the kernel, named
 /// [`HookSpec::program_name`], with the daemon's `maps`: that of the
 /// learned endpoints where the spec learns where clients are, that of the
 /// IPv6 routers where it learns them or diverts IPv6 to them
-/// ([`breakout_hook::uses_routers6`]). The error says why not.
+/// ([`breakout_hook::uses_routers6`]), that of the counters where it counts
+/// ([`counts`]). The error says why not.
 pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, String> {
     let mut insns = program(spec);
     let mut fds = Vec::new();
@@ -166,6 +231,12 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, String> {
             );
         };
         fds.push((MAP_ROUTERS6, map.as_raw_fd()));
+    }
+    if counts(spec) {
+        let Some(map) = maps.count else {
+            return Err("load the BPF program: it counts, but has no map for that".into());
+        };
+        fds.push((MAP_COUNTERS, map.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load(&insns, &spec.program_name())
@@ -550,6 +621,17 @@ mod tests {
             breakout: every,
             ..HookSpec::new(Direction::Egress)
         });
+        // Those that split or drop for the VLAN rules, counting as the
+        // programs of the daemon do.
+        let counting: Vec<HookSpec> = out
+            .iter()
+            .map(|spec| HookSpec {
+                count: true,
+                ..spec.clone()
+            })
+            .filter(counts)
+            .collect();
+        out.extend(counting);
         out
     }
 
@@ -918,6 +1000,121 @@ mod tests {
         }
     }
 
+    /// What the programs count costs nothing where nothing is counted: a
+    /// counting program is the one without, its jumps aside, with the counts
+    /// put in (at the split, before a Packet Too Big leaves, at the frames
+    /// the VLAN rules drop), each with the map of the counters a placeholder
+    /// (the same program on every interface and for every daemon).
+    #[test]
+    fn counting_adds_only_the_counts() {
+        let counted = |spec: &HookSpec| -> Vec<Insn> {
+            program(&HookSpec {
+                count: true,
+                ..spec.clone()
+            })
+        };
+        // The instructions, but where the jumps go.
+        let ops = |insns: &[Insn]| -> Vec<(u8, u8, i16, i32)> {
+            insns
+                .iter()
+                .map(|i| {
+                    let jump = matches!(i.code & 0x07, JMP | JMP32);
+                    (i.code, i.regs, if jump { 0 } else { i.off }, i.imm)
+                })
+                .collect()
+        };
+        // A count (its kind in the second instruction).
+        let template = {
+            let mut a = Asm::default();
+            count(&mut a, Count::Split);
+            ops(&a.finish())
+        };
+        let count_at = |at: &[(u8, u8, i16, i32)]| -> Option<i32> {
+            let kind = at.get(1)?.3;
+            let mut expected = template.clone();
+            expected[1].3 = kind;
+            at.starts_with(&expected).then_some(kind)
+        };
+        let tunnel = HookSpec {
+            frag: Some(1446),
+            ..HookSpec::new(Direction::Egress)
+        };
+        let trunk = |direction| HookSpec {
+            vlan: vec![
+                (20, TcAction::Drop),
+                (30, TcAction::Drop),
+                (130, TcAction::Translate(30)),
+            ],
+            ..HookSpec::new(direction)
+        };
+        for (spec, kinds) in [
+            (tunnel.clone(), vec![Count::Split, Count::PacketTooBig]),
+            (
+                HookSpec {
+                    frag: Some(500),
+                    ..tunnel.clone()
+                },
+                vec![Count::Split],
+            ),
+            (trunk(Direction::Ingress), vec![Count::MappedDropIn]),
+            (trunk(Direction::Egress), vec![Count::MappedDropOut]),
+        ] {
+            let (plain, with) = (ops(&program(&spec)), ops(&counted(&spec)));
+            // Through both: the next instruction of the one without, or a
+            // count (at a VLAN drop with its jump on to the drop).
+            let (mut p, mut w, mut found) = (0, 0, Vec::new());
+            while w < with.len() {
+                if let Some(kind) = count_at(&with[w..]) {
+                    found.push(kind);
+                    w += template.len();
+                    if spec.frag.is_none() {
+                        assert_eq!(with[w].0, JMP | JA, "{}", spec.name());
+                        w += 1;
+                    }
+                    continue;
+                }
+                assert!(
+                    p < plain.len() && plain[p] == with[w],
+                    "{}: at {w} neither the program without counts nor a count",
+                    spec.name()
+                );
+                p += 1;
+                w += 1;
+            }
+            assert_eq!(p, plain.len(), "{}", spec.name());
+            let kinds: Vec<i32> = kinds.into_iter().map(|k| k as i32).collect();
+            assert_eq!(found, kinds, "{}", spec.name());
+        }
+        // Without anything to count: the same program, the same hash.
+        let mss = HookSpec {
+            mss: Some(MSS),
+            ..HookSpec::new(Direction::Egress)
+        };
+        let translate = HookSpec {
+            vlan: vec![(30, TcAction::Translate(130))],
+            ..HookSpec::new(Direction::Egress)
+        };
+        for spec in [mss, translate] {
+            let with = HookSpec {
+                count: true,
+                ..spec.clone()
+            };
+            assert!(!counts(&with));
+            assert_eq!(spec.hash(), with.hash());
+        }
+        // The map a placeholder, put in where it is loaded.
+        let mut with = counted(&tunnel);
+        assert_eq!(set_maps(&mut with, &[(MAP_COUNTERS, 17)]), 4);
+        assert_ne!(
+            tunnel.hash(),
+            HookSpec {
+                count: true,
+                ..tunnel.clone()
+            }
+            .hash()
+        );
+    }
+
     /// Both maps in one program: each goes where its placeholder is, also
     /// where the descriptor of one is the placeholder of the other.
     #[test]
@@ -1183,7 +1380,10 @@ mod tests {
         #[ignore = "needs CAP_BPF"]
         fn the_kernel_takes_the_programs() {
             use crate::sys::bpf::Map;
-            use crate::sys::hook::{LEARN_MAP, LEARN_MAP_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE};
+            use crate::sys::hook::{
+                COUNT_MAP, COUNT_MAP_SIZE, LEARN_MAP, LEARN_MAP_SIZE, ROUTERS6_MAP,
+                ROUTERS6_MAP_SIZE,
+            };
             let refused: Vec<String> = crate::sys::bpf::restricted(|| {
                 let learn = [
                     Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap(),
@@ -1193,15 +1393,21 @@ mod tests {
                     Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap(),
                     Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap(),
                 ];
+                let count = [
+                    Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE).unwrap(),
+                    Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE).unwrap(),
+                ];
                 let mut refused = Vec::new();
                 for spec in specs() {
                     let needs = (
                         spec.learn.is_some(),
                         breakout_hook::uses_routers6(&spec.breakout),
+                        counts(&spec),
                     );
                     let all = Maps {
                         learn: Some(learn[0].fd()),
                         routers6: Some(routers[0].fd()),
+                        count: Some(count[0].fd()),
                     };
                     if needs.0 {
                         let without = Maps { learn: None, ..all };
@@ -1214,11 +1420,16 @@ mod tests {
                         };
                         assert!(load(&spec, without).is_err(), "no map");
                     }
-                    let with: Vec<Maps<'_>> = if needs.0 || needs.1 {
+                    if needs.2 {
+                        let without = Maps { count: None, ..all };
+                        assert!(load(&spec, without).is_err(), "no map");
+                    }
+                    let with: Vec<Maps<'_>> = if needs.0 || needs.1 || needs.2 {
                         (0..2)
                             .map(|k| Maps {
                                 learn: needs.0.then(|| learn[k].fd()),
                                 routers6: needs.1.then(|| routers[k].fd()),
+                                count: needs.2.then(|| count[k].fd()),
                             })
                             .collect()
                     } else {

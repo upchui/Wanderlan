@@ -13,9 +13,11 @@
 //! the daemon that loaded it (learning where the clients behind NAT are,
 //! learning the IPv6 routers of a breakout or sending IPv6 to them): a new
 //! daemon loads each of them anew (with its own maps) and puts it in place
-//! of the old one, all that share a map, so that they see the same. The
-//! counter of a speed test a daemon stopped during the test left goes
-//! ([`crate::sys::speed`]).
+//! of the old one, all that share a map, so that they see the same. Not for
+//! the map of the counters: a program of a daemon before counts into its
+//! map, which nobody reads, until it changes (the status shows its counts
+//! as not known). The counter of a speed test a daemon stopped during the
+//! test left goes ([`crate::sys::speed`]).
 //!
 //! The programs without VLAN rules go in before the table `bridge
 //! wanderlan` of older versions goes (its split horizon, MSS clamping and

@@ -16,6 +16,12 @@
 //! pinned: the programs a daemon before left use its maps, so a new daemon
 //! tells its own programs from those by their ids ([`HookState::own`]) and
 //! replaces the others that use a map (all of them: they share it).
+//!
+//! The programs count their rare ways into a third map
+//! ([`hook::COUNT_MAP`]), by interface: the counters of an interface go with
+//! the last program of this daemon there. A program a daemon before left
+//! counts into the map of that one, which nobody reads; it is not replaced
+//! for that (its counts are not known until it changes).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
@@ -36,8 +42,8 @@ use super::bpf::Map;
 use super::breakout::Router6;
 use super::frag::{self, FRAG_HANDLE, FRAG_PRIO};
 use super::hook::{
-    self, HOOK_HANDLE, HOOK_PRIO, HookSpec, LEARN_MAP, LEARN_MAP_SIZE, LearnKey, ROUTERS6_MAP,
-    ROUTERS6_MAP_SIZE, ROUTERS6_TIMEOUT_SECS,
+    self, COUNT_MAP, COUNT_MAP_SIZE, Count, HOOK_HANDLE, HOOK_PRIO, HookSpec, LEARN_MAP,
+    LEARN_MAP_SIZE, LearnKey, ROUTERS6_MAP, ROUTERS6_MAP_SIZE, ROUTERS6_TIMEOUT_SECS,
 };
 use super::netlink::Netlink;
 use super::nft_ip::{ENDPOINT_TIMEOUT_SECS, Seen};
@@ -105,6 +111,9 @@ const LEARN_VALUE_SIZE: u32 = 8;
 /// The size of a key of the map of the IPv6 routers (`(id << 48) | MAC`)
 /// and of its values (the time it was seen first).
 const ROUTERS6_SIZE: u32 = 8;
+/// The size of a key of the map of the counters (interface, what) and of
+/// its values (per CPU).
+const COUNT_SIZE: u32 = 8;
 
 /// The maps of the daemon a program uses.
 #[derive(Debug, Clone, Copy, Default)]
@@ -113,6 +122,8 @@ struct Uses {
     learn: bool,
     /// The IPv6 routers of the breakouts ([`ROUTERS6_MAP`]).
     routers6: bool,
+    /// The counters ([`COUNT_MAP`]).
+    count: bool,
 }
 
 impl Uses {
@@ -120,9 +131,12 @@ impl Uses {
         Self {
             learn: spec.learn.is_some(),
             routers6: super::breakout_hook::uses_routers6(&spec.breakout),
+            count: hookgen::counts(spec),
         }
     }
 
+    /// It uses a map whose programs a new daemon loads anew (not that of
+    /// the counters: see the module doc).
     fn any(self) -> bool {
         self.learn || self.routers6
     }
@@ -150,6 +164,8 @@ pub(super) struct Programs {
     learn: Option<Map>,
     /// The map of the IPv6 routers of the breakouts, the same way.
     routers6: Option<Map>,
+    /// The map of the counters of the programs, the same way.
+    count: Option<Map>,
     /// Whether this kernel runs programs of wanderlan at all was found out
     /// (once, with the smallest program: [`super::bpf::probe`]).
     probed: bool,
@@ -166,7 +182,7 @@ impl Programs {
     /// program the verifier refuses is an error of its own (its filter is
     /// missing, the others work): it is loaded again the next time. One that
     /// uses a map needs its id (else it would look like one a daemon before
-    /// left).
+    /// left; one that only counts then just looks so in the status).
     fn fd(
         &mut self,
         hash: u32,
@@ -199,6 +215,10 @@ impl Programs {
             )?;
             self.routers6 = Some(map);
         }
+        if uses.count && self.count.is_none() {
+            let map = Map::percpu_hash(COUNT_MAP, COUNT_SIZE, COUNT_SIZE, COUNT_MAP_SIZE)?;
+            self.count = Some(map);
+        }
         let fd = load(hookgen::Maps {
             learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
             routers6: self
@@ -206,6 +226,7 @@ impl Programs {
                 .as_ref()
                 .filter(|_| uses.routers6)
                 .map(Map::fd),
+            count: self.count.as_ref().filter(|_| uses.count).map(Map::fd),
         })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -267,6 +288,49 @@ impl Programs {
         }
         Ok(out)
     }
+
+    /// What the programs counted, by interface and what, summed over the
+    /// CPUs. None without the map.
+    fn counts(&self) -> Result<BTreeMap<(u32, Count), u64>, String> {
+        let Some(map) = &self.count else {
+            return Ok(BTreeMap::new());
+        };
+        let mut out = BTreeMap::new();
+        for (key, values) in map.entries()? {
+            let Some(key) = count_key(&key) else {
+                continue;
+            };
+            let sum = values
+                .chunks(8)
+                .filter_map(|v| <[u8; 8]>::try_from(v).ok())
+                .map(u64::from_ne_bytes)
+                .fold(0, u64::saturating_add);
+            out.insert(key, sum);
+        }
+        Ok(out)
+    }
+
+    /// The counters of the interfaces not in `keep` go (if that fails, the
+    /// next time).
+    fn prune_counts(&self, keep: &BTreeSet<u32>) {
+        let Some(map) = &self.count else {
+            return;
+        };
+        for (key, _) in map.entries().unwrap_or_default() {
+            if count_key(&key).is_none_or(|(index, _)| !keep.contains(&index)) {
+                let _ = map.delete(&key);
+            }
+        }
+    }
+}
+
+/// The interface and what of a key of the map of the counters (as the
+/// program writes it: the interface in the low half of a u64 of the host,
+/// what in the high).
+fn count_key(bytes: &[u8]) -> Option<(u32, Count)> {
+    let key = u64::from_ne_bytes(bytes.try_into().ok()?);
+    let index = u32::try_from(key & 0xffff_ffff).ok()?;
+    Some((index, Count::from_u32(u32::try_from(key >> 32).ok()?)?))
 }
 
 /// The breakout and the MAC address of a key of the map of the IPv6 routers
@@ -389,16 +453,31 @@ impl Netlink {
     /// programs this daemon holds stay as they are (unlike
     /// [`TcOps::tc_state`], which runs with the reconciliation alone).
     pub async fn hook_name(&self, index: u32, direction: Direction) -> SysResult<Option<String>> {
+        Ok(self
+            .hook_state(index, direction)
+            .await?
+            .filter(|h| hook::parse_name(&h.name).is_some())
+            .map(|h| h.name))
+    }
+
+    /// The program of ours on interface `index` in `direction`, as
+    /// [`TcOps::tc_state`] tells it (also whether this daemon put it there:
+    /// then it counts into the map of this daemon), only read (see
+    /// [`Netlink::hook_name`]).
+    pub async fn hook_state(
+        &self,
+        index: u32,
+        direction: Direction,
+    ) -> SysResult<Option<HookState>> {
         let filters = self.dump_filters(index, direction).await?;
+        let ids = self.programs().ids();
         Ok(filters
             .iter()
             .filter(|f| {
                 ((f.header.info >> 16) as u16, u32::from(f.header.handle))
                     == (HOOK_PRIO, HOOK_HANDLE)
             })
-            .filter_map(bpf_name)
-            .find(|name| hook::parse_name(name).is_some())
-            .map(|name| name.trim_end_matches('\0').to_string()))
+            .find_map(|f| hook_state(f, direction, &ids)))
     }
 
     /// The IPv6 routers the programs of the breakouts learned that still
@@ -523,6 +602,30 @@ fn bpf_name(msg: &TcMessage) -> Option<&str> {
     })
 }
 
+/// The program of ours a filter in the place of the programs is
+/// ([`hook::parse_name`]; also the VLAN filter of an older version, replaced
+/// in place), `None` for a filter of someone else. `ids`: the programs this
+/// daemon loaded.
+fn hook_state(f: &TcMessage, direction: Direction, ids: &BTreeSet<u32>) -> Option<HookState> {
+    let name = bpf_name(f)?;
+    let own = bpf_id(f).is_some_and(|id| ids.contains(&id));
+    if let Some(parsed) = hook::parse_name(name) {
+        // (Another direction than its name says: ours all the same,
+        // replaced.)
+        let hash = (parsed.direction == direction).then_some(parsed.hash);
+        return Some(HookState {
+            hash,
+            name: name.trim_end_matches('\0').to_string(),
+            own,
+        });
+    }
+    vlan::parse_name(name).map(|_| HookState {
+        hash: None,
+        name: name.trim_end_matches('\0').to_string(),
+        own: false,
+    })
+}
+
 /// Finds the cookie of the first action of a flower filter.
 fn cookie(msg: &TcMessage) -> Option<&[u8]> {
     msg.attributes.iter().find_map(|a| match a {
@@ -610,25 +713,7 @@ impl TcOps for Netlink {
                     // version (replaced in place), or a filter of someone
                     // else (never touched).
                     if (prio, handle) == (HOOK_PRIO, HOOK_HANDLE) {
-                        let own = bpf_id(&f).is_some_and(|id| ids.contains(&id));
-                        let ours = name.and_then(|n| {
-                            if let Some(parsed) = hook::parse_name(n) {
-                                // (Another direction than its name says:
-                                // ours all the same, replaced.)
-                                let hash = (parsed.direction == direction).then_some(parsed.hash);
-                                return Some(HookState {
-                                    hash,
-                                    name: n.trim_end_matches('\0').to_string(),
-                                    own,
-                                });
-                            }
-                            vlan::parse_name(n).map(|_| HookState {
-                                hash: None,
-                                name: n.trim_end_matches('\0').to_string(),
-                                own: false,
-                            })
-                        });
-                        match ours {
+                        match hook_state(&f, direction, &ids) {
                             Some(hook) => {
                                 state.hooks.insert(direction, hook);
                             }
@@ -671,6 +756,14 @@ impl TcOps for Netlink {
             .flat_map(|t| t.hooks.values().filter_map(|h| h.hash))
             .collect();
         self.programs().hooks.retain(|hash, _| used.contains(hash));
+        // The counters go with the last program of this daemon on their
+        // interface (one made anew has another index).
+        let counting: BTreeSet<u32> = out
+            .iter()
+            .filter(|(_, t)| t.hooks.values().any(|h| h.own))
+            .map(|(index, _)| *index)
+            .collect();
+        self.programs().prune_counts(&counting);
         Ok(out)
     }
 
@@ -777,6 +870,12 @@ impl TcOps for Netlink {
     fn bpf_unavailable(&self) -> Option<String> {
         self.programs().unavailable.clone()
     }
+
+    async fn hook_counts(&self) -> SysResult<BTreeMap<(u32, Count), u64>> {
+        self.programs()
+            .counts()
+            .map_err(|e| SysError::new(format!("read the BPF map {COUNT_MAP}"), e))
+    }
 }
 
 #[cfg(test)]
@@ -832,6 +931,14 @@ mod tests {
             Some((4106, [0x00, 0x11, 0x22, 0x33, 0x44, 0x55]))
         );
         assert_eq!(router6_key(&[0; 4]), None);
+        // A counter as the program writes its key (`hookgen::count`): the
+        // interface in the low half, what in the high.
+        let key: u64 = (2 << 32) | 7;
+        assert_eq!(
+            count_key(&key.to_ne_bytes()),
+            Some((7, Count::PacketTooBig))
+        );
+        assert_eq!(count_key(&((9_u64 << 32) | 7).to_ne_bytes()), None);
     }
 
     /// A program the verifier refuses is an error of its own, loaded again
@@ -859,12 +966,13 @@ mod tests {
 
         let mut without = Programs::default();
         let no = || Err("no BPF".to_string());
-        let both = Uses {
+        let all = Uses {
             learn: true,
             routers6: true,
+            count: true,
         };
         assert_eq!(
-            without.fd(1, both, no, |_| panic!("loaded")),
+            without.fd(1, all, no, |_| panic!("loaded")),
             Err("no BPF".into())
         );
         assert_eq!(
@@ -872,7 +980,7 @@ mod tests {
             Err("no BPF".into())
         );
         assert!(
-            without.learn.is_none() && without.routers6.is_none(),
+            without.learn.is_none() && without.routers6.is_none() && without.count.is_none(),
             "no map without BPF"
         );
         assert_eq!(without.unavailable.as_deref(), Some("no BPF"));

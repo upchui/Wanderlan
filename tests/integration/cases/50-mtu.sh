@@ -110,6 +110,13 @@ check "c-site1 learned the size from site1 (path MTU 1446 to fd20::2)" \
   x c-site1 "ip -6 route get fd20::2 | grep -q 'mtu 1446'"
 x c-site1 "ip -6 addr del fd20::1/64 dev trunk0.20 2>/dev/null || true"
 x c-site2 "ip -6 addr del fd20::2/64 dev trunk0.20 2>/dev/null || true"
+# Its program counted both (the status, read first: see lib.sh).
+split=$(jqs site1 '.peers[] | select(.name == "site2") | .split_frames // 0')
+ptb=$(jqs site1 '.peers[] | select(.name == "site2") | .ptb_sent // 0')
+check "site1's status counts the frames it split ($split) and the Packet Too Big it sent ($ptb)" \
+  test "${split:-0}" -gt 0 -a "${ptb:-0}" -gt 0
+check "wanderlan status says so at the tunnel" \
+  x site1 "wanderlan status | grep -q '  frames split [1-9][0-9]*, Packet Too Big sent [1-9]'"
 
 # The path heals: the probes find it, the tunnel packets are fragmented
 # outside again.

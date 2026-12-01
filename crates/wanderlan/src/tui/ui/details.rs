@@ -393,6 +393,9 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             Span::styled(note, style),
         ]));
     }
+    if let Some(counts) = peer.split_counts() {
+        lines.push(Line::from(vec![label("Counted"), Span::raw(counts)]));
+    }
     if let Some(reason) = &peer.refused {
         lines.push(Line::from(vec![
             label("Refused"),

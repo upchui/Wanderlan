@@ -49,6 +49,10 @@ check "site5's client sees VLAN 130 tagged frames back (translated on egress)" \
 client_vlan c-site5 30 10.30.0.113/24
 x c-site5 "ip route del 10.30.0.0/24 dev trunk0.130 2>/dev/null; true"
 expect_no_ping c-site5 10.30.0.1 "tagged VLAN 30 at site5 is dropped (it would merge with VLAN 130)"
+drops=$(jqs site5 '.trunks[] | select(.name == "trunk0") | .mapped_drops // 0')
+check "site5's status counts the frames its trunk dropped ($drops)" test "${drops:-0}" -gt 0
+check "wanderlan status says so" \
+  x site5 "wanderlan status | grep -q '^Trunk trunk0: [1-9][0-9]* frames\? tagged with a mapped source VLAN dropped'"
 client_vlan_del c-site5 30
 client_vlan c-site5 130 10.30.0.13/24
 

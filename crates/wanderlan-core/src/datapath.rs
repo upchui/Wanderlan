@@ -30,7 +30,8 @@
 //!   frames leave.
 //!
 //! An interface and direction with nothing to do gets no program. Where the
-//! kernel runs no BPF programs of wanderlan, nothing gets one.
+//! kernel runs no BPF programs of wanderlan, nothing gets one. Every program
+//! counts its rare ways ([`crate::sys::hook::HookSpec::count`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -154,6 +155,11 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
             .breakout = part;
     }
     out.retain(|_, spec| !spec.is_empty());
+    // Every program counts what it splits and what its VLAN rules drop
+    // (the status shows it).
+    for spec in out.values_mut() {
+        spec.count = true;
+    }
     out
 }
 
@@ -612,6 +618,8 @@ mod tests {
         assert_eq!(ingress.frag, None);
         let split = &hooks[&(tunnel, Direction::Egress)];
         assert_eq!((split.vlan.len(), split.frag), (0, Some(1446)));
+        // What they split and drop is counted (the status shows it).
+        assert!(hooks.values().all(|spec| spec.count));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use super::nft_ip::{LearnCli, LearnOps, LearnState, LearnTable, Seen};
 
 /// How long what was read of the table of older versions is trusted.
 const NFT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
-use super::hook::HookSpec;
+use super::hook::{Count, HookSpec};
 use super::tc::{Direction, IfTc, TcOps, TcRule};
 use super::{
     BridgeOptions, LinkState, LinkUpdate, NetOps, PortVlans, SysResult, VlanFlags, VxlanParams,
@@ -140,6 +140,9 @@ impl TcOps for LinuxSystem {
     }
     fn bpf_unavailable(&self) -> Option<String> {
         self.net.bpf_unavailable()
+    }
+    async fn hook_counts(&self) -> SysResult<BTreeMap<(u32, Count), u64>> {
+        self.net.hook_counts().await
     }
 }
 

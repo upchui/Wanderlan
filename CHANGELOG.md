@@ -10,6 +10,27 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Counters of the BPF programs in the status
+
+- The programs count their rare ways per interface into a map of the
+  daemon (`wl_count`, a hash with a value per CPU): a frame split on the
+  way into a tunnel (once, not per part), an IPv6 Packet Too Big sent, a
+  frame a trunk port drops because it came tagged with a source VLAN the
+  trunk reaches through a mapping. `wanderlan status` shows them below the
+  note at a tunnel that splits (`frames split 12, Packet Too Big sent 3`)
+  and at a trunk that dropped any; `--json` as `split_frames`, `ptb_sent`
+  (peers) and `mapped_drops` (trunks); the terminal UI in the peer details
+  (`Counted`) and in the overview.
+- The way of a frame that fits or that no rule drops is the same as before;
+  a count costs a lookup and an update of the map (24 instructions, two
+  helper calls). The program takes the interface from the frame
+  (`__sk_buff.ifindex`), so it stays the same on every interface.
+- The counters run from when the daemon put the program in place and go
+  with its last program on the interface. After a restart of the daemon
+  they are not known (`-`, `null`) until the program changes: the program
+  in place counts into the map of the daemon before, and is not replaced
+  only for that (a restarted daemon still changes nothing).
+
 ### UPnP asks the neighbour table whether a device is still there
 
 - Whether a device with UPnP or NAT-PMP ports is still there, the kernel

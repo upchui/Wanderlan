@@ -13,7 +13,9 @@
 //! over the VLANs of its rules (a few comparisons also for many) and
 //! rewrites it (`bpf_skb_vlan_pop`, `bpf_skb_vlan_push`, its priority bits
 //! kept) or drops the frame. A frame without a tag, or with a VLAN no rule
-//! names, goes on untouched.
+//! names, goes on untouched. Where the program counts
+//! ([`super::hook::HookSpec::count`]), a frame a rule drops adds one to the
+//! counter of the port and direction first ([`super::hookgen::count`]).
 //!
 //! Older versions had a filter of their own per direction, at the place of
 //! the programs now, named after its rules: `wl-vlan i5a0c11f3 130>30 30x`
@@ -21,6 +23,7 @@
 //! that name and replaced in place.
 
 use super::bpf::*;
+use super::hook::Count;
 use super::tc::{Direction, TcAction, TcRule};
 
 const NAME_PREFIX: &str = "wl-vlan ";
@@ -95,10 +98,18 @@ pub fn parse_name(name: &str) -> Option<(Direction, u32)> {
 
 /// The block of the rules of a direction (sorted by VLAN, see
 /// [`rules_of`]; at least one), r6 the skb: a frame a rule drops goes to
-/// `drop`, every other one (rewritten or not) on to `next`. Nothing is
-/// left in the registers.
-pub(super) fn emit(a: &mut Asm, rules: &[(u16, TcAction)], next: Label, drop: Label) {
+/// `drop` (counted as `dropped` says), every other one (rewritten or not) on
+/// to `next`. Nothing is left in the registers.
+pub(super) fn emit(
+    a: &mut Asm,
+    rules: &[(u16, TcAction)],
+    dropped: Option<Count>,
+    next: Label,
+    drop: Label,
+) {
     let rewrite = a.label();
+    // Where the frames the rules drop go: counted first, or dropped.
+    let drops = if dropped.is_some() { a.label() } else { drop };
     // r7: the tag (TCI). Without one: untouched.
     a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
     a.jmpi(JEQ, R2, 0, next);
@@ -108,7 +119,7 @@ pub(super) fn emit(a: &mut Asm, rules: &[(u16, TcAction)], next: Label, drop: La
     let leaves: Vec<Label> = rules
         .iter()
         .map(|(_, action)| match action {
-            TcAction::Drop => drop,
+            TcAction::Drop => drops,
             TcAction::Translate(_) => a.label(),
         })
         .collect();
@@ -147,6 +158,13 @@ pub(super) fn emit(a: &mut Asm, rules: &[(u16, TcAction)], next: Label, drop: La
         a.jmpi(JNE, R0, 0, drop);
         a.ja(next);
     }
+    if let Some(what) = dropped
+        && a.is_used(drops)
+    {
+        a.bind(drops);
+        super::hookgen::count(a, what);
+        a.ja(drop);
+    }
 }
 
 /// The program of an older version (a filter of its own per direction,
@@ -157,7 +175,7 @@ pub(super) fn legacy_program(rules: &[(u16, TcAction)]) -> Vec<Insn> {
     let ok = a.label();
     let drop = a.label();
     a.mov(R6, R1);
-    emit(&mut a, rules, ok, drop);
+    emit(&mut a, rules, None, ok, drop);
     a.bind(drop);
     a.movi(R0, TC_ACT_SHOT);
     a.exit();
@@ -298,6 +316,7 @@ mod tests {
         use rtnetlink::LinkVlan;
 
         use super::*;
+        use crate::sys::bpf::restricted_async;
         use crate::sys::hook::{HOOK_HANDLE, HOOK_PRIO};
         use crate::sys::hookgen::{self, MARKED, MARKER_PRIO};
         use crate::sys::netlink::Netlink;
@@ -417,7 +436,9 @@ mod tests {
             socket(index(net, &format!("{parent}.{vid}")).await)
         }
 
-        /// The 8021q interfaces `<parent>.<vid>`, up.
+        /// The 8021q interfaces `<parent>.<vid>`, up, without IPv6 (an MTU
+        /// below its minimum): the frames of the tests are the only tagged
+        /// ones.
         async fn vlans(net: &Netlink, parent: &str, vids: &[u16]) {
             let p = index(net, parent).await;
             for vid in vids {
@@ -428,7 +449,13 @@ mod tests {
                     .execute()
                     .await
                     .unwrap();
-                up(net, index(net, &name).await).await;
+                let i = index(net, &name).await;
+                let mtu = LinkUpdate {
+                    mtu: Some(1000),
+                    ..LinkUpdate::default()
+                };
+                net.update_link(i, &mtu).await.unwrap();
+                up(net, i).await;
             }
         }
 
@@ -547,6 +574,54 @@ mod tests {
             assert_eq!(marks(&to1007), [6], "7 came in as 1007");
 
             net.delete_link(a).await.unwrap();
+        }
+
+        /// What the rules drop is counted by the port and direction, with
+        /// the capabilities of the service; what they translate or leave
+        /// alone not.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn drops_are_counted() {
+            restricted_async(|| async {
+                let net = Netlink::connect().unwrap();
+                let (a, b) = pair(&net, "wlda", "wldb").await;
+                vlans(&net, "wlda", &[30, 40, 130]).await;
+                vlans(&net, "wldb", &[30]).await;
+                // Entering wldb: tagged 30 dropped, 130 becomes 30; leaving
+                // wlda: 40 dropped.
+                net.add_clsact(a).await.unwrap();
+                net.add_clsact(b).await.unwrap();
+                let ingress = HookSpec {
+                    count: true,
+                    ..spec(
+                        Direction::Ingress,
+                        &[(30, TcAction::Drop), (130, TcAction::Translate(30))],
+                    )
+                };
+                let egress = HookSpec {
+                    count: true,
+                    ..spec(Direction::Egress, &[(40, TcAction::Drop)])
+                };
+                net.set_hook(b, &ingress).await.unwrap();
+                net.set_hook(a, &egress).await.unwrap();
+                let to30 = on(&net, "wldb", 30).await;
+                let from30 = on(&net, "wlda", 30).await;
+                send(&from30, &frame(1));
+                send(&from30, &frame(2));
+                send(&on(&net, "wlda", 130).await, &frame(3));
+                send_dropped(&on(&net, "wlda", 40).await, &frame(4));
+                send(&socket(a), &frame(5));
+                assert_eq!(marks(&to30), [3], "130 came in as 30, tagged 30 dropped");
+                assert_eq!(
+                    net.hook_counts().await.unwrap(),
+                    [
+                        ((a, Count::MappedDropOut), 1),
+                        ((b, Count::MappedDropIn), 2)
+                    ]
+                    .into()
+                );
+                net.delete_link(a).await.unwrap();
+            });
         }
 
         /// The filter of an older version in the place of the program

@@ -16,7 +16,7 @@ use std::fmt;
 use std::future::Future;
 
 use super::SysResult;
-use super::hook::{HookName, HookSpec};
+use super::hook::{Count, HookName, HookSpec};
 
 /// The tc priority of the flower rules of older versions (one priority per
 /// VLAN still older: [`TcRule::legacy_prio`]).
@@ -165,7 +165,8 @@ pub struct HookState {
     pub name: String,
     /// This daemon loaded the program (not one it found in place, which a
     /// daemon before left: its program learns into the map of that one,
-    /// [`super::hook::LEARN_MAP`]).
+    /// [`super::hook::LEARN_MAP`], and counts into its
+    /// [`super::hook::COUNT_MAP`]).
     pub own: bool,
 }
 
@@ -261,6 +262,12 @@ pub trait TcOps: Send + Sync {
     fn bpf_unavailable(&self) -> Option<String> {
         None
     }
+
+    /// What the programs this daemon put in place counted
+    /// ([`super::hook::COUNT_MAP`]), by interface index and what, summed
+    /// over the CPUs (an interface without an entry: nothing yet). Those a
+    /// daemon before put there count into its own map, not read.
+    fn hook_counts(&self) -> impl Future<Output = SysResult<BTreeMap<(u32, Count), u64>>> + Send;
 }
 
 #[cfg(test)]

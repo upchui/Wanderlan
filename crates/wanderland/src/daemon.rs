@@ -43,7 +43,7 @@ use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::nft::PortDir;
 use wanderlan_core::sys::nft_ip::LearnOps as _;
 use wanderlan_core::sys::observe::ObserveOps as _;
-use wanderlan_core::sys::tc::{Direction, TcOps as _};
+use wanderlan_core::sys::tc::{Direction, TcAction, TcOps as _};
 use wanderlan_core::sys::{LinkKind, NetOps as _};
 use wanderlan_core::topology::{self, ForwardingKey, TunnelKind};
 use wanderlan_core::view;
@@ -6563,6 +6563,7 @@ impl Controller {
         let me = cfg.self_site();
         let tunnels = topology::tunnels_for(&cfg.network, cfg.self_id());
         let direct: BTreeSet<SiteId> = tunnels.iter().map(|t| t.peer.id).collect();
+        let counted = self.counted(&desired, &links).await;
         let peers = tunnels
             .iter()
             .map(|t| {
@@ -6626,6 +6627,13 @@ impl Controller {
                     .get(&port)
                     .copied()
                     .filter(|_| split_error.is_none());
+                // (A Packet Too Big only where IPv6 may be that large.)
+                let split_count = |what, min: u16| {
+                    split_above
+                        .filter(|limit| *limit >= min)
+                        .and(link)
+                        .and_then(|l| counted(l.index, Direction::Egress, what))
+                };
                 PeerStatus {
                     name: cfg.network.label(id),
                     address: t.peer.address.to_string(),
@@ -6647,6 +6655,8 @@ impl Controller {
                     fragments_lost: probe.and_then(|p| p.fragments_lost),
                     split_above,
                     split_error,
+                    split_frames: split_count(hook::Count::Split, 0),
+                    ptb_sent: split_count(hook::Count::PacketTooBig, 1280),
                     macs,
                     rx_bps,
                     tx_bps,
@@ -6734,14 +6744,30 @@ impl Controller {
         let trunks: Vec<PortTraffic> = desired
             .trunks
             .iter()
-            .filter_map(|t| links.iter().find(|l| l.name == t.name))
-            .map(|l| {
+            .filter_map(|t| Some((t, links.iter().find(|l| l.name == t.name)?)))
+            .map(|(t, l)| {
                 let (rx_bps, tx_bps) = rates.get(&l.name).copied().unwrap_or_default();
+                // The frames its VLAN rules drop, both ways where they do
+                // (not known where one way is not).
+                let drops: Vec<Option<u64>> = [
+                    (Direction::Ingress, hook::Count::MappedDropIn),
+                    (Direction::Egress, hook::Count::MappedDropOut),
+                ]
+                .into_iter()
+                .filter(|(direction, _)| {
+                    t.tc.iter()
+                        .any(|r| r.direction == *direction && r.action == TcAction::Drop)
+                })
+                .map(|(direction, what)| counted(l.index, direction, what))
+                .collect();
                 PortTraffic {
                     name: l.name.clone(),
                     rx_bps,
                     tx_bps,
                     traffic: l.traffic,
+                    mapped_drops: (!drops.is_empty())
+                        .then(|| drops.into_iter().sum::<Option<u64>>())
+                        .flatten(),
                 }
             })
             .collect();
@@ -6928,6 +6954,49 @@ impl Controller {
             conflicts: self.conflicts.clone(),
             shared_switch: self.shared_switch_status(),
             kernel: self.kernel_notes(),
+        }
+    }
+
+    /// What the programs counted that the status shows (frames split,
+    /// Packet Too Big sent, frames the VLAN rules drop), as `counted(index,
+    /// direction, what)` says it: `None` where this daemon did not put the
+    /// program there (that of a daemon before counts into the map of that
+    /// one, until it changes).
+    async fn counted(
+        &self,
+        desired: &desired::Desired,
+        links: &[wanderlan_core::sys::LinkState],
+    ) -> impl Fn(u32, Direction, hook::Count) -> Option<u64> + use<> {
+        let counts = self.sys.hook_counts().await.unwrap_or_else(|e| {
+            debug!("{e}");
+            BTreeMap::new()
+        });
+        // Where something is counted: the tunnels that split, the trunk
+        // ports whose VLAN rules drop.
+        let places: BTreeSet<(&str, Direction)> = desired
+            .frag
+            .keys()
+            .map(|port| (port.as_str(), Direction::Egress))
+            .chain(desired.trunks.iter().flat_map(|t| {
+                t.tc.iter()
+                    .filter(|r| r.action == TcAction::Drop)
+                    .map(|r| (t.name.as_str(), r.direction))
+            }))
+            .collect();
+        let mut own = BTreeSet::new();
+        for (name, direction) in places {
+            let Some(link) = links.iter().find(|l| l.name == name) else {
+                continue;
+            };
+            if let Ok(Some(state)) = self.sys.net.hook_state(link.index, direction).await
+                && state.own
+            {
+                own.insert((link.index, direction));
+            }
+        }
+        move |index, direction, what| {
+            own.contains(&(index, direction))
+                .then(|| counts.get(&(index, what)).copied().unwrap_or(0))
         }
     }
 

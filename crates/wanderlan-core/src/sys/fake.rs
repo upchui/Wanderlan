@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use std::collections::BTreeSet;
 
-use super::hook::{HookSpec, parse_name};
+use super::hook::{Count, HookSpec, parse_name};
 use super::nft::{DhcpRule, MssRule, NftOps, NftState, SplitRule, VlanRule};
 use super::observe::{FdbEntry, FdbEvent, ObserveOps, VlanCounters};
 use super::tc::{Direction, HookState, IfTc, TcAction, TcOps, TcRule};
@@ -86,6 +86,9 @@ pub struct FakeState {
     pub uplinks: super::breakout::Uplinks,
     /// The IPv6 routers the programs learned.
     pub routers6: Vec<super::breakout::Router6>,
+    /// What the programs of this daemon counted, by index and what (those
+    /// of interfaces without a program of it go with the next tc state).
+    pub counts: BTreeMap<(u32, Count), u64>,
     /// Writing a sysctl fails (read-only, like in a container).
     pub sysctl_read_only: bool,
     /// A bridge asked for counters came without them.
@@ -373,10 +376,26 @@ impl FakeNet {
         self.with_tc(name, |t| t.old_speed = true);
     }
 
+    /// The program on `name` counts `n` more of `what` (as the kernel would:
+    /// only where this daemon put the program in place).
+    pub fn count(&self, name: &str, what: Count, n: u64) {
+        let mut s = self.lock();
+        let Some(index) = s.links.values().find(|l| l.name == name).map(|l| l.index) else {
+            return;
+        };
+        let own =
+            s.tc.get(&index)
+                .is_some_and(|t| t.hooks.values().any(|h| h.own));
+        if own {
+            *s.counts.entry((index, what)).or_default() += n;
+        }
+    }
+
     /// As a new daemon finds the programs: what their names say, nothing
-    /// it loaded itself.
+    /// it loaded itself, none of its counters.
     pub fn restart(&self) {
         let mut s = self.lock();
+        s.counts.clear();
         for t in s.tc.values_mut() {
             for hook in t.hooks.values_mut() {
                 hook.hash = parse_name(&hook.name).map(|n| n.hash);
@@ -803,12 +822,18 @@ impl NetOps for FakeNet {
 
 impl TcOps for FakeNet {
     async fn tc_state(&self) -> SysResult<BTreeMap<u32, IfTc>> {
-        if self.lock().tc_state_fails {
+        let mut s = self.lock();
+        if s.tc_state_fails {
             return Err(err("list tc filters", "Operation not supported"));
         }
-        Ok(self
-            .lock()
-            .tc
+        // The counters go with the last program of this daemon there.
+        let counting: BTreeSet<u32> =
+            s.tc.iter()
+                .filter(|(_, t)| t.hooks.values().any(|h| h.own))
+                .map(|(index, _)| *index)
+                .collect();
+        s.counts.retain(|(index, _), _| counting.contains(index));
+        Ok(s.tc
             .iter()
             .filter(|(_, t)| t.clsact || t.ingress_qdisc)
             .map(|(k, v)| (*k, v.clone()))
@@ -944,6 +969,10 @@ impl TcOps for FakeNet {
 
     fn bpf_unavailable(&self) -> Option<String> {
         self.lock().no_bpf.clone()
+    }
+
+    async fn hook_counts(&self) -> SysResult<BTreeMap<(u32, Count), u64>> {
+        Ok(self.lock().counts.clone())
     }
 }
 

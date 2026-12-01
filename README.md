@@ -394,6 +394,12 @@ the actions `vlan` and `gact`), in nftables, with VLAN interfaces of the
 trunk (8021q, `wlm…`) or in a BPF filter of their own (`wl-vlan …`); what
 they left is removed with the next reconcile.
 
+The program counts the frames it drops so: `wanderlan status` says `Trunk
+ens19: 12 frames tagged with a mapped source VLAN dropped` where there were
+any (the overview of the terminal UI too; `--json`: `mapped_drops` of the
+trunk, `null` where not known, as after a restart of the daemon until the
+program changes; see [MTU and MSS](#mtu-and-mss)).
+
 A site with mappings checks every 30 s whether its trunk and the trunk of a
 peer are in one switch network: a marker frame in the source VLAN through
 its tunnels that comes back at its trunk. There the switch sees every device
@@ -1008,7 +1014,10 @@ once more before every start in case that could not run):
   <interface> ingress|egress` shows it with what it does, `wl i…
   vlan=20x,30x,130>30` (the direction, the hash of what it does, then each
   part: here the VLAN rules) or `wl e… mss=1406/1386 frag=1446`; `bpftool
-  prog show` names the programs `wl_i_…` and `wl_e_…`. A filter of other
+  prog show` names the programs `wl_i_…` and `wl_e_…`. Frames split,
+  Packet Too Big sent and frames the VLAN rules drop are counted per
+  interface into a map of the daemon (`wl_count`, one value per CPU; the
+  status shows them). A filter of other
   software in that place, or a classic `ingress` qdisc instead of
   `clsact`, is left alone (the mappings of that port, or the split horizon
   of that tunnel, then stop with an error that says so). The qdisc goes
@@ -1172,6 +1181,16 @@ or TCP of a VM or container on the same host as the box whose checksum its
 network card still computes. A kernel without BPF (`wanderlan kernel`)
 fragments outside only; the status says so.
 
+The program counts what it does there, per tunnel: `wanderlan status` shows
+`frames split 12, Packet Too Big sent 3` below the note at the tunnel (the
+peer details of the terminal UI: `Counted`; `--json`: `split_frames`,
+`ptb_sent`), each frame once however many parts it became. The counters run
+from when the daemon put the program in place and go with it. After a
+restart of the daemon they are not known (`-`, `null`) until the program
+changes: the program in place still counts into the map of the daemon
+before, and is not replaced only for that. A frame that fits passes as
+before; a count costs a lookup and an update of a BPF map.
+
 The programs are checked on the kernels of Raspberry Pi OS (Pi 3/4/400/Zero
 2/CM4 and Pi 5; 5.15, 6.1, 6.6, 6.12, 6.18), Debian 12 and 13 and Ubuntu
 24.04 (arm64), each booted in QEMU with its own verifier and JIT, loaded
@@ -1331,7 +1350,7 @@ and keeps trying.
 
 | Command | Purpose |
 |---------|---------|
-| `wanderlan status [--json]` | This site, all known sites with role and link, the tunnel neighbours |
+| `wanderlan status [--json]` | This site, all known sites with role and link, the tunnel neighbours, what the BPF programs counted (frames split, Packet Too Big sent, frames dropped for the mappings) |
 | `wanderlan log [-f]` | Event log |
 | `wanderlan vlan <vid> [--json]` | Traffic of one VLAN on every port of this site now, its counters and MAC addresses |
 | `wanderlan invite [--name N] [--vlans V] [--native VID] [--map SOURCE:MAPPED]... [--changes server\|client\|both] [--valid DURATION\|never]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>` |

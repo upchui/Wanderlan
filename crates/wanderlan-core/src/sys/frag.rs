@@ -41,6 +41,11 @@
 //! multicast frame or sender, or UDP/TCP whose checksum the card still
 //! computes; not where the limit is below the IPv6 minimum of 1280.
 //!
+//! Where the program counts ([`super::hook::HookSpec::count`]), a frame
+//! split and a Packet Too Big sent each add one to their counter of the
+//! tunnel ([`super::hookgen::count`]): the frame once, not each part (the
+//! copies never get to the split).
+//!
 //! The frame is read with `bpf_skb_load_bytes` only, never directly
 //! (`data`, `data_end`): without `CAP_PERFMON` the verifier of 5.15 and of
 //! 6.1 before its later stable releases (Raspberry Pi OS 11) takes no
@@ -51,6 +56,7 @@
 //! `CAP_PERFMON`.
 
 use super::bpf::*;
+use super::hook::Count;
 use crate::mtu;
 
 /// The tc priority of the filter older versions had for this (on the egress
@@ -190,9 +196,9 @@ fn load_frame(a: &mut Asm, at: i32, to: i16, len: i32, failed: Label) {
 }
 
 /// The IPv6 branch (see the module doc): the frame becomes a Packet Too Big
-/// to its sender (the program ends with the result of `bpf_redirect`), or
-/// stays as it is (`ok`).
-fn ipv6(a: &mut Asm, l: i32, ok: Label, drop: Label) {
+/// to its sender (the program ends with the result of `bpf_redirect`;
+/// counted where `count`), or stays as it is (`ok`).
+fn ipv6(a: &mut Asm, l: i32, count: bool, ok: Label, drop: Label) {
     let not_icmp = a.label();
     let tcp = a.label();
     let l4 = a.label();
@@ -316,6 +322,9 @@ fn ipv6(a: &mut Asm, l: i32, ok: Label, drop: Label) {
     a.alui(XOR, R0, 0xffff);
     a.stx(Size::H, R10, S6_CSUM, R0);
     store(a, ETH + IP6 + 2, S6_CSUM, 2, drop);
+    if count {
+        super::hookgen::count(a, Count::PacketTooBig);
+    }
     // Back to the sender, as if it came out of the tunnel.
     a.ldx(Size::W, R1, R6, SKB_IFINDEX);
     a.movi(R2, BPF_F_INGRESS);
@@ -364,8 +373,9 @@ fn store_header(a: &mut Asm, failed: Label) {
 /// Nothing is left in the registers. Only blocks that decide the same for a
 /// copy as for its frame may come before it (the split horizon): the copies
 /// it sends go through the whole program again, are trimmed here and then
-/// meet every later block once, as every part does.
-pub(super) fn emit(a: &mut Asm, limit: u16, ok: Label, drop: Label) {
+/// meet every later block once, as every part does. With `count`, a frame
+/// split and a Packet Too Big sent are counted.
+pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label) {
     let l = i32::from(limit.max(MIN_LIMIT));
     // The payload of every part but the last: a multiple of 8.
     let chunk = (l - IP) & !7;
@@ -472,6 +482,9 @@ pub(super) fn emit(a: &mut Asm, limit: u16, ok: Label, drop: Label) {
     a.mov(R2, R7);
     a.alui(ADD, R2, -IP);
     a.jmpi(JGT, R2, parts * chunk, ok);
+    if count {
+        super::hookgen::count(a, Count::Split);
+    }
     for k in (1..parts).rev() {
         let skip = a.label();
         let size = a.label();
@@ -527,7 +540,7 @@ pub(super) fn emit(a: &mut Asm, limit: u16, ok: Label, drop: Label) {
 
     if with_v6 {
         a.bind(v6);
-        ipv6(a, l, ok, drop);
+        ipv6(a, l, count, ok, drop);
     }
 }
 
@@ -539,7 +552,7 @@ pub(super) fn legacy_program(limit: u16) -> Vec<Insn> {
     let ok = a.label();
     let drop = a.label();
     a.mov(R6, R1);
-    emit(&mut a, limit, ok, drop);
+    emit(&mut a, limit, false, ok, drop);
     // Parts left already: the rest with the wrong header is worth nothing.
     a.bind(drop);
     a.movi(R0, TC_ACT_SHOT);
@@ -625,7 +638,8 @@ mod tests {
 
         use super::super::{FRAG_HANDLE, FRAG_PRIO, MIN_LIMIT, filter_name, legacy_program};
         use super::spec;
-        use crate::sys::hook::parse_name;
+        use crate::sys::bpf::restricted_async;
+        use crate::sys::hook::{Count, HookSpec, parse_name};
         use crate::sys::hookgen::{self, MARKED, MARKER_PRIO};
         use crate::sys::netlink::Netlink;
         use crate::sys::tc::{Direction, IfTc, TcOps as _};
@@ -989,6 +1003,47 @@ mod tests {
             net.del_hook(a, Direction::Egress).await.unwrap();
             assert_eq!(limit(&tc(&net, a).await), None);
             net.delete_link(a).await.unwrap();
+        }
+
+        /// What the program counts, with the capabilities of the service: a
+        /// frame it splits once (not its parts), a Packet Too Big, by the
+        /// interface it runs on; a frame that fits nothing. The counters go
+        /// with the program.
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn splits_and_packet_too_big_are_counted() {
+            restricted_async(|| async {
+                let net = Netlink::connect().unwrap();
+                let (a, b) = pair(&net, "wlca", "wlcb").await;
+                let counting = HookSpec {
+                    count: true,
+                    ..spec(1446)
+                };
+                net.set_hook(a, &counting).await.unwrap();
+                let (tx, rx) = (socket(a), socket(b));
+                receive(&rx);
+                let sent = frame(1500, 17, true, None);
+                send(&tx, &sent);
+                let parts = receive(&rx);
+                assert_eq!(parts.len(), 2, "{:?}", shape(&parts));
+                assert_eq!(reassemble(&parts), sent[34..]);
+                send(&tx, &frame(1000, 17, true, None));
+                assert_eq!(receive(&rx).len(), 1);
+                send(&tx, &frame6(1500, 17, None));
+                assert_eq!(receive6(&tx, true).len(), 1, "one Packet Too Big");
+                let counts = net.hook_counts().await.unwrap();
+                assert_eq!(
+                    counts,
+                    [((a, Count::Split), 1), ((a, Count::PacketTooBig), 1)].into()
+                );
+                send(&tx, &sent);
+                assert_eq!(receive(&rx).len(), 2);
+                assert_eq!(net.hook_counts().await.unwrap()[&(a, Count::Split)], 2);
+                net.del_hook(a, Direction::Egress).await.unwrap();
+                net.tc_state().await.unwrap();
+                assert!(net.hook_counts().await.unwrap().is_empty());
+                net.delete_link(a).await.unwrap();
+            });
         }
 
         /// The filter of an older version (`wl-frag-…`, before the program,

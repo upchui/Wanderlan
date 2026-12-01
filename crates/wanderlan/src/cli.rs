@@ -3010,6 +3010,11 @@ async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     if st.invites > 0 {
         println!("{} open invitation(s) ({})", st.invites, wl("invite list"));
     }
+    for t in &st.trunks {
+        if let Some(note) = t.mapped_drops_note() {
+            println!("Trunk {}: {note}", t.name);
+        }
+    }
     if !st.breakout.is_empty() {
         println!("Local breakout ({}):", wl("breakout"));
         print_breakouts(&st);
@@ -3119,6 +3124,9 @@ async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         }
         if let Some(note) = p.fragments_note() {
             println!("  {note}");
+        }
+        if let Some(counts) = p.split_counts() {
+            println!("  {counts}");
         }
     }
     Ok(ExitCode::SUCCESS)

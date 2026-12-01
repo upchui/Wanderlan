@@ -5,7 +5,7 @@ use super::*;
 use crate::config::{Config, Loaded, load};
 use crate::desired::{BRIDGE_OPTIONS, Runtime, derive};
 use crate::sys::fake::FakeNet;
-use crate::sys::hook::{DhcpFrom, HookName, HookSpec, Mss, SplitFrom};
+use crate::sys::hook::{Count, DhcpFrom, HookName, HookSpec, Mss, SplitFrom};
 use crate::sys::tc::{Direction, IfTc, TcAction, TcRule};
 use crate::sys::{BridgeOptions, LinkKind, LinkState, NetOps, VlanFlags};
 
@@ -105,10 +105,12 @@ fn measured(site: &str, peer: &str, pmtu: u16) -> Desired {
     derive(&config_from(NETWORK, site), &runtime)
 }
 
-/// The program of a tunnel that splits packets larger than `limit`.
+/// The program of a tunnel that splits packets larger than `limit` (and
+/// counts, as those of the daemon do).
 fn split(limit: u16) -> HookSpec {
     HookSpec {
         frag: Some(limit),
+        count: true,
         ..HookSpec::new(Direction::Egress)
     }
 }
@@ -1108,6 +1110,7 @@ fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
         dev: "ens19".into(),
         spec: HookSpec {
             vlan: vlan.to_vec(),
+            count: true,
             ..HookSpec::new(direction)
         },
         old: Some(HookName {
@@ -1341,6 +1344,7 @@ async fn the_oldest_flower_rules_from_vlan_512_go_before_the_program() {
 async fn a_restart_finds_the_programs_in_place() {
     // A new daemon knows the programs only by the names of their filters:
     // the hash in them says they are as wanted.
+    use crate::sys::tc::TcOps as _;
     let net = fresh();
     let mut d = measured("haus3", "heim", 1400);
     d.frag.insert(d.tunnels[0].name.clone(), 1446);
@@ -1350,11 +1354,34 @@ async fn a_restart_finds_the_programs_in_place() {
         8,
         "both ways on the trunk and on each of the three tunnels"
     );
+    // Those that count do so into the map of the daemon before: not
+    // loaded anew for that (their counts are not known until they change).
+    let tunnel = d.tunnels[0].name.clone();
+    net.count(&tunnel, Count::Split, 3);
+    assert_eq!(net.hook_counts().await.unwrap().len(), 1);
     net.restart();
+    assert!(net.hook_counts().await.unwrap().is_empty());
     net.take_calls();
     let changes = run(&net, &d).await;
     assert!(changes.is_empty(), "{changes:#?}");
     assert!(net.take_calls().is_empty());
+    net.count(&tunnel, Count::Split, 3);
+    assert!(net.hook_counts().await.unwrap().is_empty());
+    // Changed, the program is this daemon's and counts into its map; the
+    // counters of an interface go with its last program.
+    d.frag.insert(tunnel.clone(), 1346);
+    run(&net, &d).await;
+    net.count(&tunnel, Count::Split, 2);
+    let index = net.link(&tunnel).unwrap().index;
+    assert_eq!(
+        net.hook_counts().await.unwrap(),
+        [((index, Count::Split), 2)].into()
+    );
+    for direction in [Direction::Ingress, Direction::Egress] {
+        net.del_hook(index, direction).await.unwrap();
+    }
+    net.tc_state().await.unwrap();
+    assert!(net.hook_counts().await.unwrap().is_empty());
 }
 
 #[tokio::test]

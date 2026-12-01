@@ -225,6 +225,15 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
             ]));
         }
     }
+    // What the VLAN rules of a trunk dropped (only where they did).
+    for t in &status.trunks {
+        if let Some(note) = t.mapped_drops_note() {
+            lines.push(Line::styled(
+                format!(" Trunk {}: {note}", t.name),
+                theme::dim(),
+            ));
+        }
+    }
     if !status.missing_ports.is_empty() {
         lines.push(Line::styled(
             format!(
