@@ -492,6 +492,12 @@ pub struct Tune {
     pub here: TuneSide,
     /// The peer.
     pub there: TuneSide,
+    /// The tunnel interface here, where `rps_tunnel` was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub here_tunnel: Option<TuneSide>,
+    /// That of the peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub there_tunnel: Option<TuneSide>,
 }
 
 /// What a calibration measured for one box.

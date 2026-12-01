@@ -2049,6 +2049,14 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// The setting `rps_tunnel` of this site, as it runs.
+    pub fn rps_tunnel(&self) -> wanderlan_core::config::RpsMode {
+        self.running
+            .as_ref()
+            .map(|r| r.local.rps_tunnel)
+            .unwrap_or_default()
+    }
+
     /// Opens the details of a peer and reads its VLANs.
     fn open_peer(&mut self, name: String, fx: &mut Vec<Effect>) {
         self.modal = Some(Modal::Peer { name, vlan: None });

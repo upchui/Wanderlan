@@ -1432,8 +1432,9 @@ pub async fn reconcile<N: System>(
     // tried again with the next reconcile.
     let mut hook_failed: Option<SysError> = None;
     let mut refused = Refused::default();
-    // Clients behind NAT: the uplinks (and their addresses) are read.
-    let uplinks = !desired.learn.rules.is_empty();
+    // Clients behind NAT, RPS on the tunnels: the uplinks (and their
+    // addresses) are read.
+    let uplinks = crate::datapath::wants_uplinks(desired);
     // The table of older versions that cannot be deleted: nothing of this
     // version is in it (its split horizon only drops more), so the rest
     // goes on, and it is tried again with the next reconcile.

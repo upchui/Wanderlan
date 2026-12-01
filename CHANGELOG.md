@@ -10,6 +10,66 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### RPS on the tunnel interfaces, also for the flows of a tunnel through NAT
+
+- New setting `rps_tunnel` (`off`, `on`, `auto`; default `off`; `wanderlan
+  settings rps-tunnel`, Settings `8` of the terminal UI, `local.toml`): RPS
+  on the receive queue of every tunnel interface (`vx…`), for the work
+  after a packet is unpacked (bridge, trunk, tc), spread by the flows
+  inside. A tunnel through NAT has one outer source port, so the receiving
+  box takes all its packets on one queue and one core, which neither more
+  queues nor `rps_transport` change; the unpacking stays on that core.
+- For it, the BPF program on the ingress of every uplink clears the flow
+  hash of the tunnel packets (IPv4, UDP to a tunnel port;
+  `bpf_set_hash_invalid`; `rehash=<port>` in the name of the filter), only
+  where `rps_tunnel` is not `off`: the kernel keeps a hash of layer 4 when
+  it unpacks a packet (`__iptunnel_pull_header`), so every frame of a
+  tunnel through NAT would keep that of its one outer flow, and RPS of the
+  tunnel interface would put them all on one core again. RPS of the
+  transport picked its core before tc ingress runs (`get_rps_cpu` in
+  `netif_receive_skb_internal`), so that stays; nothing between tc ingress
+  and the tunnel interface reads the hash, and the source port of a tunnel
+  through NAT is set on the egress of the tunnel, on other skbs.
+- `auto` is calibrated like `rps_transport = auto`: a second round of the
+  same measurements (the test frames are counted on the ingress of the
+  tunnel interface, after its RPS), right after the transport's and on top
+  of what it kept (about 30 s more; while the transport is measured, RPS of
+  the tunnel interfaces is off), kept per tunnel only where it brings at
+  least 10 % more. Not every combination of both (twice as long again; see
+  docs/OPEN-QUESTIONS.md). The speed test protocol has `rps-tunnel-on/off`
+  and `keep-rps-tunnel-on/off` for it; an older peer refuses them and its
+  tunnel interface is left as it is. `wanderlan tune` (`--json`:
+  `here_tunnel`, `there_tunnel`), the status and the terminal UI show both
+  rounds.
+- A transport that is a VLAN interface or a bond takes no RPS of its own
+  (its frames are handed on from the card they came in on, in
+  `__netif_receive_skb_core`, after that card's RPS): `rps_transport` now
+  sets the cards below it (`lower_*` in `/sys/class/net`, down to one that
+  is neither), and `wanderlan perf` reports their queues. Before, RPS was
+  set on the VLAN interface, where it did nothing, and a bond was skipped
+  for its 16 queues.
+- `wanderlan perf`: the finding of a tunnel through NAT that carries most
+  of the tunnel packets names `wanderlan settings rps-tunnel auto` (or
+  `on`) where it is off.
+- Not built: a third variant of the calibration that leaves the cores of
+  the card's receive interrupts out of the mask (docs/OPEN-QUESTIONS.md).
+- Tests: the planning (the block on every uplink with `on` and `auto`,
+  with or without learning, nothing else changed; none with `off`), the
+  settings in `local.toml`, VLAN interfaces and bonds resolved to their
+  cards, the new measurements of the protocol; the invariants of the
+  programs cover the block in both variants (alone, after learning, among
+  every other block). A kernel test runs the block between a hash set with
+  `bpf_set_hash` and a read of `__sk_buff.hash` (`BPF_PROG_TEST_RUN` gives
+  no hash back): a tunnel packet (also behind IP options, to either of two
+  ports) loses its hash, UDP to another port, TCP, IPv6 and a frame too
+  short keep it, the frame unchanged.
+- `scripts/bpf-cost.sh` (x86, kernel 7.3, core 4; ns per run, the empty
+  program 5–6; a new column: a tunnel packet of 1500 bytes to the port):
+  the block alone directly 5–6 (the floor; its own 46 instructions), with
+  the helpers 9–10, 13 on a tunnel packet (the helper that clears the
+  hash); after learning on the same uplink directly 6–7, with the helpers
+  10–17.
+
 ### A shaper on the tunnels
 
 - `shape` (`off`, `auto` or a rate like `500mbit`, `1.5gbit`; default

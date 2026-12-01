@@ -218,6 +218,7 @@ struct RawLocal {
     mss: Option<Spanned<i64>>,
     rps_transport: Option<Spanned<String>>,
     rps_trunk: Option<Spanned<String>>,
+    rps_tunnel: Option<Spanned<String>>,
     skip_conntrack: Option<Spanned<String>>,
     fragments: Option<Spanned<String>>,
     shape: Option<Spanned<String>>,
@@ -1473,6 +1474,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     }
     let rps_transport: RpsMode = choice(&mut lw, "rps_transport", raw.rps_transport);
     let rps_trunk: RpsMode = choice(&mut lw, "rps_trunk", raw.rps_trunk);
+    let rps_tunnel: RpsMode = choice(&mut lw, "rps_tunnel", raw.rps_tunnel);
     let skip_conntrack: ConntrackSkip = choice(&mut lw, "skip_conntrack", raw.skip_conntrack);
     let fragments: Fragments = choice(&mut lw, "fragments", raw.fragments);
     let shape: Shape = choice(&mut lw, "shape", raw.shape);
@@ -1485,6 +1487,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         mss,
         rps_transport,
         rps_trunk,
+        rps_tunnel,
         skip_conntrack,
         fragments,
         shape,

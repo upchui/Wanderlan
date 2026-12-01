@@ -216,6 +216,7 @@ impl Draft {
             local_setting!(mss);
             local_setting!(rps_transport);
             local_setting!(rps_trunk);
+            local_setting!(rps_tunnel);
             local_setting!(skip_conntrack);
             local_setting!(fragments);
             local_setting!(shape);
@@ -377,6 +378,7 @@ impl Draft {
                 + usize::from(l.mss != self.local.mss)
                 + usize::from(l.rps_transport != self.local.rps_transport)
                 + usize::from(l.rps_trunk != self.local.rps_trunk)
+                + usize::from(l.rps_tunnel != self.local.rps_tunnel)
                 + usize::from(l.skip_conntrack != self.local.skip_conntrack)
                 + usize::from(l.fragments != self.local.fragments)
                 + usize::from(l.shape != self.local.shape)

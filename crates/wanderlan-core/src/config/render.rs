@@ -296,6 +296,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     if local.rps_trunk != RpsMode::default() {
         let _ = writeln!(out, "rps_trunk = \"{}\"", local.rps_trunk.as_str());
     }
+    if local.rps_tunnel != RpsMode::default() {
+        let _ = writeln!(out, "rps_tunnel = \"{}\"", local.rps_tunnel.as_str());
+    }
     if local.skip_conntrack != ConntrackSkip::default() {
         let _ = writeln!(
             out,

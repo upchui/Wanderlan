@@ -1441,6 +1441,10 @@ pub enum SettingName {
     /// Spread the receive work of the trunk ports over the cores (RPS): off
     /// or on.
     RpsTrunk,
+    /// Spread the frames of the tunnel interfaces over the cores after they
+    /// are unpacked (RPS; the flows inside a tunnel through NAT): off, on,
+    /// or auto (measured with each peer).
+    RpsTunnel,
     /// Which tunnel packets skip connection tracking: clients (the client
     /// tunnels of a site with clients), all (on a server every tunnel), off.
     SkipConntrack,
@@ -1519,6 +1523,11 @@ async fn settings(
             default_mark(local.rps_trunk == config::RpsMode::default())
         );
         println!(
+            "rps-tunnel      {}{}",
+            local.rps_tunnel.label(),
+            default_mark(local.rps_tunnel == config::RpsMode::default())
+        );
+        println!(
             "skip-conntrack  {}{}",
             local.skip_conntrack.label(),
             default_mark(local.skip_conntrack == config::ConntrackSkip::default())
@@ -1572,7 +1581,7 @@ async fn settings(
             local.mss = number(u16::MAX)?;
             format!("The TCP MSS of this site is {shown}")
         }
-        SettingName::RpsTransport | SettingName::RpsTrunk => {
+        SettingName::RpsTransport | SettingName::RpsTrunk | SettingName::RpsTunnel => {
             let mode: config::RpsMode = if default {
                 config::RpsMode::default()
             } else {
@@ -1586,6 +1595,12 @@ async fn settings(
                 }
                 local.rps_trunk = mode;
                 format!("RPS on the trunk ports of this site: {}", mode.label())
+            } else if setting == SettingName::RpsTunnel {
+                local.rps_tunnel = mode;
+                format!(
+                    "RPS on the tunnel interfaces (after unpacking): {}",
+                    mode.label()
+                )
             } else {
                 local.rps_transport = mode;
                 format!(
@@ -2769,7 +2784,9 @@ async fn tune(socket: &Path, site: &str, json: bool) -> Result<ExitCode> {
     use wanderlan_core::api::{Tune, TuneParams, TuneSide};
     let client = connect(socket).await?;
     if !json {
-        println!("Measuring with RPS off and on, both ways (about 30 s) …");
+        println!(
+            "Measuring with RPS off and on, both ways (about 30 s; with rps-tunnel auto 30 s more) …"
+        );
     }
     let tune: Tune = client
         .call(Request::Tune(TuneParams {
@@ -2789,6 +2806,10 @@ async fn tune(socket: &Path, site: &str, json: bool) -> Result<ExitCode> {
             format_rate(side.on_bps)
         );
         match (side.rps, &side.why_not) {
+            // Not measured (only the tunnel interfaces were).
+            (None, Some(why)) if side.off_bps == 0 && side.on_bps == 0 => {
+                println!("  {who:<12} {nic}: unchanged, {why}");
+            }
             (Some(on), _) => println!(
                 "  {who:<12} {nic}: RPS {} ({measured})",
                 if on { "on" } else { "off" }
@@ -2803,6 +2824,11 @@ async fn tune(socket: &Path, site: &str, json: bool) -> Result<ExitCode> {
     println!("Receive work calibrated with \"{}\":", tune.peer);
     line("here", &tune.here);
     line(&tune.peer, &tune.there);
+    if let (Some(here), Some(there)) = (&tune.here_tunnel, &tune.there_tunnel) {
+        println!("The tunnel interfaces (after unpacking), on top of that:");
+        line("here", here);
+        line(&tune.peer, there);
+    }
     println!("RPS stays on only where it received at least 10 % more than without.");
     Ok(ExitCode::SUCCESS)
 }

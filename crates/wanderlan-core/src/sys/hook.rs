@@ -67,6 +67,10 @@ pub struct HookSpec {
     /// Learning where the clients behind NAT are (incoming frames of an
     /// uplink, [`super::learn`]).
     pub learn: Option<Learn>,
+    /// The flow hash of the tunnel packets is cleared as they come in, so
+    /// that RPS on the tunnel interfaces spreads them by the flows inside
+    /// (incoming frames of an uplink, [`super::rehash`]).
+    pub rehash: Option<TunnelPackets>,
     /// The parts of the local breakouts on this interface and direction
     /// ([`super::breakout_hook`]), as the table `bridge wanderlan-breakout`
     /// of nftables did them.
@@ -98,6 +102,17 @@ pub struct Learn {
     pub l3: bool,
     /// The VNIs of the clients by tunnel port.
     pub ports: BTreeMap<u16, BTreeSet<u32>>,
+}
+
+/// The tunnel packets a block of an uplink looks at as they come in: IPv4
+/// and UDP to these ports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelPackets {
+    /// The interface carries IP packets without an Ethernet header (see
+    /// [`Learn::l3`]).
+    pub l3: bool,
+    /// The tunnel ports of the box.
+    pub ports: BTreeSet<u16>,
 }
 
 /// What a program does for the local breakouts of its bridge (see the
@@ -307,6 +322,7 @@ impl HookSpec {
             mss: None,
             nat: None,
             learn: None,
+            rehash: None,
             breakout: BreakoutHook::default(),
             frag: None,
             count: false,
@@ -323,6 +339,7 @@ impl HookSpec {
             && self.mss.is_none()
             && self.nat.is_none()
             && self.learn.is_none()
+            && self.rehash.is_none()
             && self.breakout == BreakoutHook::default()
             && self.frag.is_none()
     }
@@ -391,6 +408,10 @@ impl HookSpec {
             if learn.l3 {
                 rest.push("l3".into());
             }
+        }
+        if let Some(rehash) = &self.rehash {
+            let ports: Vec<String> = rehash.ports.iter().map(ToString::to_string).collect();
+            rest.push(format!("rehash={}", ports.join(",")));
         }
         if let Some(limit) = self.frag {
             rest.push(format!("frag={limit}"));
@@ -526,6 +547,13 @@ impl HookSpec {
             let ports: Vec<String> = learn.ports.keys().map(ToString::to_string).collect();
             parts.push(format!(
                 "keepalives of the clients behind NAT to port {} tell where they are",
+                ports.join(", ")
+            ));
+        }
+        if let Some(rehash) = &self.rehash {
+            let ports: Vec<String> = rehash.ports.iter().map(ToString::to_string).collect();
+            parts.push(format!(
+                "tunnel packets to port {} are spread by the flows inside them (RPS of the tunnels)",
                 ports.join(", ")
             ));
         }

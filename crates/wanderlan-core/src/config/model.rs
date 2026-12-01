@@ -926,6 +926,10 @@ pub struct Local {
     /// RPS on the trunk ports (`auto` is not possible: a measurement
     /// between the boxes does not show their part).
     pub rps_trunk: RpsMode,
+    /// RPS on the tunnel interfaces (the frames after they are unpacked;
+    /// spreads the flows inside one tunnel through NAT, whose packets all
+    /// come in on one core).
+    pub rps_tunnel: RpsMode,
     /// Which tunnel packets skip connection tracking.
     pub skip_conntrack: ConntrackSkip,
     /// Where packets too large for the path are split.

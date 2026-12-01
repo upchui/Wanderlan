@@ -155,17 +155,25 @@ fn probes_line(app: &App, peer: &PeerStatus) -> Line<'static> {
 }
 
 /// The optimization of the tunnel (RPS measured with the peer, setting
-/// `rps_transport = auto`): running, or what it kept; `t` starts it again.
-/// With another setting: that.
-fn tuning_line(peer: &PeerStatus, mode: wanderlan_core::config::RpsMode) -> Line<'static> {
+/// `rps_transport` or `rps_tunnel` = `auto`): running, or what it kept; `t`
+/// starts it again. With other settings: those.
+fn tuning_line(
+    peer: &PeerStatus,
+    mode: wanderlan_core::config::RpsMode,
+    tunnel: wanderlan_core::config::RpsMode,
+) -> Line<'static> {
     use wanderlan_core::api::TuningState;
     use wanderlan_core::config::RpsMode;
     let again = Span::styled("   (t: optimize again)", theme::dim());
-    // Fixed by the setting here: only the peer's side may be measured.
-    if mode != RpsMode::Auto && peer.tuning.is_none() {
+    // Fixed by the settings here: only the peer's side may be measured.
+    if mode != RpsMode::Auto && tunnel != RpsMode::Auto && peer.tuning.is_none() {
+        let tunnel = match tunnel {
+            RpsMode::Off => String::new(),
+            other => format!(", tunnel {}", other.as_str()),
+        };
         return Line::from(vec![
             label("Tuning"),
-            Span::raw(format!("RPS transport {} (setting)", mode.as_str())),
+            Span::raw(format!("RPS transport {}{tunnel} (setting)", mode.as_str())),
             Span::styled(
                 "   (Settings 8: auto measures it; t: the peer's side)",
                 theme::dim(),
@@ -343,7 +351,7 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
                 peer.macs
             )),
         ]),
-        tuning_line(peer, app.rps_transport()),
+        tuning_line(peer, app.rps_transport(), app.rps_tunnel()),
         Line::from(vec![
             label("VLANs"),
             Span::raw(peer.vlans.clone()),

@@ -712,6 +712,16 @@ impl Form {
                 l.rps_trunk.as_str(),
             ),
             Field::choice(
+                "rps_tunnel",
+                "RPS tunnel",
+                "frames of the tunnel interfaces over the cores after unpacking: off, on, auto (measured)",
+                RpsMode::ALL
+                    .iter()
+                    .map(|m| m.as_str().to_string())
+                    .collect(),
+                l.rps_tunnel.as_str(),
+            ),
+            Field::choice(
                 "skip_conntrack",
                 "Skip conntrack",
                 "tunnel packets past connection tracking: clients, all (a server), off",
@@ -1242,6 +1252,7 @@ impl Form {
                 let mss = self.parse_mss();
                 let rps_transport = self.value("rps_transport").parse::<RpsMode>();
                 let rps_trunk = self.value("rps_trunk").parse::<RpsMode>();
+                let rps_tunnel = self.value("rps_tunnel").parse::<RpsMode>();
                 let skip_conntrack = self.value("skip_conntrack").parse::<ConntrackSkip>();
                 let fragments = self.value("fragments").parse::<Fragments>();
                 let shape = match self.value("shape").as_str() {
@@ -1257,6 +1268,7 @@ impl Form {
                 local.mss = mss?;
                 local.rps_transport = rps_transport.unwrap_or_default();
                 local.rps_trunk = rps_trunk.unwrap_or_default();
+                local.rps_tunnel = rps_tunnel.unwrap_or_default();
                 local.skip_conntrack = skip_conntrack.unwrap_or_default();
                 local.fragments = fragments.unwrap_or_default();
                 local.shape = shape.ok()?;
@@ -2024,6 +2036,7 @@ mod tests {
                 "mss",
                 "rps_transport",
                 "rps_trunk",
+                "rps_tunnel",
                 "skip_conntrack",
                 "fragments",
                 "shape"

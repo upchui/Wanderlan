@@ -558,6 +558,7 @@ pub(super) const SKB_LOAD_BYTES: i32 = 26;
 pub(super) const CSUM_DIFF: i32 = 28;
 pub(super) const GET_HASH_RECALC: i32 = 34;
 pub(super) const SKB_CHANGE_TAIL: i32 = 38;
+pub(super) const SET_HASH_INVALID: i32 = 41;
 pub(super) const SET_HASH: i32 = 48;
 pub(super) const SKB_ADJUST_ROOM: i32 = 50;
 // Return values.

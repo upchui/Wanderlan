@@ -110,12 +110,14 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     );
     local.rps_transport = RpsMode::Auto;
     local.rps_trunk = RpsMode::On;
+    local.rps_tunnel = RpsMode::Auto;
     local.skip_conntrack = ConntrackSkip::All;
     local.shape = Shape::Rate(1_500_000_000);
     let text = render_local(&local, Some(&network));
     for line in [
         "rps_transport = \"auto\"",
         "rps_trunk = \"on\"",
+        "rps_tunnel = \"auto\"",
         "skip_conntrack = \"all\"",
         "shape = \"1.5gbit\"",
     ] {

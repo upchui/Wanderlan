@@ -94,3 +94,22 @@ need a decision by the project owner.
 12. **Raspberry Pi OS 11** (bullseye) cannot run wanderlan with its own
     kernels (5.15, 6.1): they are built without the VLAN filtering of the
     bridge. Its kernels are still part of the BPF checks.
+13. **RPS without the cores of the card's interrupts** (not built). Where
+    RPS is on for a card (`rps_transport`) or the tunnel interfaces
+    (`rps_tunnel`), its mask holds every usable core, also the one that
+    takes the card's receive interrupts and runs its NAPI poll (the
+    unpacking of a tunnel packet runs there too). A third variant for the
+    calibration would leave those cores out (`/proc/interrupts` for the
+    queues of the card, `/proc/irq/<n>/effective_affinity_list`): the core
+    that is busiest anyway would hand on all of its frames. It needs a third
+    setting per card in the measurement and in what a card keeps, the
+    protocol of the speed test to ask a peer for it, and a calibration a
+    third longer; for a VLAN interface or a bond the interrupts of the cards
+    below, for a tunnel interface those of the transport. Worth it?
+14. **RPS of the tunnel interfaces is measured on top of the transport's**
+    (`rps_tunnel = "auto"`): a second round after the transport's, with
+    what that kept, not every combination of both (twice as long again).
+    The tunnel interface takes over only the work after the core of the
+    transport unpacked a packet, so its best setting should hardly depend
+    on the transport's; where it does, the calibration may keep a pair that
+    is not the best.

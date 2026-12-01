@@ -40,7 +40,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 12] = [
+pub const ROWS: [SettingRow; 13] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -82,6 +82,12 @@ pub const ROWS: [SettingRow; 12] = [
         label: "RPS trunk",
         scope: Scope::Local,
         help: "The same for the trunk ports (off or on; a measurement between the boxes cannot show their part). Compare with a speed test (S on a peer in the overview) before keeping it on.",
+    },
+    SettingRow {
+        key: "rps_tunnel",
+        label: "RPS tunnel",
+        scope: Scope::Local,
+        help: "Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS on each vx interface, by the flows inside the tunnel). A tunnel through NAT has one outer source port, so all its packets come in on one core of the transport, which RPS there cannot change; this spreads the rest of their work (bridge, trunk, tc) by their own flows. off: as the system has it. on: always. auto: measured with each peer on top of rps_transport (about 30 s more of full load). Costs a hand-off between cores per frame: worth it with several cores and a tunnel through NAT that carries most of the traffic.",
     },
     SettingRow {
         key: "skip_conntrack",
@@ -156,6 +162,7 @@ fn value(draft: &Draft, key: &str) -> String {
         ),
         "rps_transport" => l.rps_transport.label().to_string(),
         "rps_trunk" => l.rps_trunk.label().to_string(),
+        "rps_tunnel" => l.rps_tunnel.label().to_string(),
         "skip_conntrack" => l.skip_conntrack.label().to_string(),
         "fragments" => l.fragments.label().to_string(),
         "shape" => l.shape.label(),

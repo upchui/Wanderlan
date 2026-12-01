@@ -287,6 +287,21 @@ impl Link {
     }
 }
 
+/// What helps a tunnel through NAT that carries most of the tunnel packets,
+/// with the setting `rps_tunnel`.
+fn nat_fix(rps_tunnel: RpsMode) -> String {
+    let direct = "a client its server reaches from outside (a public address, a forwarded UDP port) runs the tunnel `direct`, with a port per flow, which also spreads the unpacking";
+    match rps_tunnel {
+        RpsMode::Off => format!(
+            "`wanderlan settings rps-tunnel auto` (measured with the peers, kept only where it helps) or `on`: RPS on the tunnel interfaces spreads the flows inside once they are unpacked (neither more queues nor RPS on the transport can, the unpacking itself stays on that core); {direct}"
+        ),
+        mode => format!(
+            "rps-tunnel = {} spreads the flows inside once they are unpacked; the unpacking itself stays on that core: {direct}",
+            mode.as_str()
+        ),
+    }
+}
+
 /// The driver of interface `name` (`virtio_net` in a VM).
 fn driver(name: &str) -> Option<String> {
     std::fs::read_link(format!("/sys/class/net/{name}/device/driver"))
@@ -391,10 +406,12 @@ pub struct Input {
     pub notrack: bool,
     /// The warning about bridge netfilter, if it is on.
     pub bridge_netfilter: Option<String>,
-    /// The settings `rps_transport` and `rps_trunk`.
+    /// The settings `rps_transport`, `rps_trunk` and `rps_tunnel`.
     pub rps_transport: RpsMode,
     /// See `rps_transport`.
     pub rps_trunk: RpsMode,
+    /// See `rps_transport`.
+    pub rps_tunnel: RpsMode,
     /// The setting `skip_conntrack`.
     pub skip_conntrack: ConntrackSkip,
     /// With the setting `shape` on: the system to read the shapers from,
@@ -517,8 +534,16 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let cpus = u32::try_from(tuning::online_cpus()).unwrap_or(1);
     let per_second = tunnel_packets / u64::from(seconds.max(1));
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let virtio: BTreeSet<&String> = input
+    // The NICs below a VLAN interface or bond of the transport: their queues
+    // and RPS are what counts (see `tuning::real_nics`).
+    let mut underlay: Vec<String> = input
         .underlay
+        .iter()
+        .flat_map(|n| tuning::real_nics(n))
+        .collect();
+    underlay.sort();
+    underlay.dedup();
+    let virtio: BTreeSet<&String> = underlay
         .iter()
         .chain(&input.trunks)
         .filter(|n| driver(n).as_deref() == Some("virtio_net"))
@@ -625,8 +650,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     // The receive queues, and what the settings say (and measured). A NIC
     // that is a trunk and carries tunnels too gets `rps_transport` (as the
     // daemon sets it).
-    let mut nics: Vec<(&String, RpsMode, &str)> = input
-        .underlay
+    let mut nics: Vec<(&String, RpsMode, &str)> = underlay
         .iter()
         .map(|n| (n, input.rps_transport, "rps-transport"))
         .chain(
@@ -736,9 +760,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
                 "The tunnel with \"{peer}\" runs through NAT and carried {} % of the tunnel packets: they all have one outer source port, so the receiving box takes them on one receive queue and one core",
                 packets * 100 / tunnel_packets.max(1)
             ),
-            fix: Some(
-                "a known limit: the flows inside cannot be spread before they are unpacked, so neither more queues nor RPS on the transport help; a client its server reaches from outside (a public address, a forwarded UDP port) runs the tunnel `direct`, with a port per flow".into(),
-            ),
+            fix: Some(nat_fix(input.rps_tunnel)),
         });
     }
 
@@ -954,6 +976,23 @@ mod tests {
         let snmp6 =
             parse_snmp("Ip6InReceives                   	20\nIp6ReasmFails                   	4\n");
         assert_eq!(snmp6.get("Ip6ReasmFails"), Some(&4));
+    }
+
+    #[test]
+    fn a_tunnel_through_nat_is_helped_by_rps_of_the_tunnels() {
+        let off = nat_fix(RpsMode::Off);
+        assert!(
+            off.contains("`wanderlan settings rps-tunnel auto`"),
+            "{off}"
+        );
+        for mode in [RpsMode::On, RpsMode::Auto] {
+            let set = nat_fix(mode);
+            assert!(!set.contains("wanderlan settings"), "{set}");
+            assert!(
+                set.contains(&format!("rps-tunnel = {}", mode.as_str())),
+                "{set}"
+            );
+        }
     }
 
     #[test]

@@ -6,7 +6,9 @@
 //! register from one block to the next. The blocks, in this order:
 //!
 //! * learning where the clients behind NAT are, incoming on an uplink
-//!   ([`super::learn`]): alone there, it never changes a frame;
+//!   ([`super::learn`]): it never changes a frame;
+//! * clearing the flow hash of the tunnel packets, incoming on an uplink
+//!   ([`super::rehash`]): it changes no byte of a frame either;
 //! * the split horizon of a tunnel, outgoing ([`super::split`]), the first
 //!   of a tunnel:
 //!   a frame it drops needs nothing more (no part, no Packet Too Big that
@@ -94,7 +96,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 use super::bpf::*;
 use super::hook::{Count, HookSpec};
 use super::tc::{Direction, TcAction};
-use super::{breakout_hook, dhcp, frag, learn, mss, nat, split, vlan};
+use super::{breakout_hook, dhcp, frag, learn, mss, nat, rehash, split, vlan};
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
 /// see [`load`]).
@@ -105,6 +107,11 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
     if let Some(learn) = &spec.learn {
         let next = a.label();
         learn::emit(&mut a, spec.access, learn, next);
+        a.bind(next);
+    }
+    if let Some(rehash) = &spec.rehash {
+        let next = a.label();
+        rehash::emit(&mut a, spec.access, rehash, next);
         a.bind(next);
     }
     if !spec.split.is_empty() {
@@ -293,7 +300,7 @@ mod tests {
 
     use super::*;
     use crate::sys::hook::{
-        BreakoutHook, BreakoutVlan, DhcpFrom, Divert, Learn, Mss, SplitFrom, ToPort,
+        BreakoutHook, BreakoutVlan, DhcpFrom, Divert, Learn, Mss, SplitFrom, ToPort, TunnelPackets,
     };
     use crate::sys::tc::{Direction, TcAction};
 
@@ -437,6 +444,17 @@ mod tests {
         Learn { l3, ports }
     }
 
+    /// Clearing the hash of the tunnel packets on an uplink: one tunnel
+    /// port, or several (those of the networks of the box).
+    fn rehash(l3: bool, many: bool) -> TunnelPackets {
+        let ports = if many {
+            [51822, 4789, 51832, 51842].into()
+        } else {
+            [51822].into()
+        };
+        TunnelPackets { l3, ports }
+    }
+
     /// DHCP requests from two trunk ports, one of them in two VLANs.
     fn dhcp() -> Vec<DhcpFrom> {
         [("ens19", 7, 30), ("ens19", 7, 40), ("ens20", 12, 30)]
@@ -570,6 +588,16 @@ mod tests {
                     learn: Some(learn(l3, many)),
                     ..HookSpec::new(Direction::Ingress)
                 });
+                // With RPS on the tunnels: alone, and after learning.
+                out.push(HookSpec {
+                    rehash: Some(rehash(l3, many)),
+                    ..HookSpec::new(Direction::Ingress)
+                });
+                out.push(HookSpec {
+                    learn: Some(learn(l3, many)),
+                    rehash: Some(rehash(l3, many)),
+                    ..HookSpec::new(Direction::Ingress)
+                });
             }
         }
         // The local breakouts: a trunk port (incoming: after its VLAN
@@ -635,6 +663,7 @@ mod tests {
             split: split(true),
             dhcp: dhcp(),
             mss: Some(MSS),
+            rehash: Some(rehash(false, true)),
             frag: Some(1446),
             breakout: every,
             ..HookSpec::new(Direction::Egress)
@@ -1063,8 +1092,8 @@ mod tests {
     /// The helpers that do not write onto the stack (they may read it):
     /// map lookup and update, ktime, store bytes, l4 checksum, clone
     /// redirect, VLAN push and pop, redirect, csum diff, get hash, change
-    /// tail, set hash, adjust room.
-    const READ_ONLY: [i32; 14] = [1, 2, 5, 9, 11, 13, 18, 19, 23, 28, 34, 38, 48, 50];
+    /// tail, clear the hash, set hash, adjust room.
+    const READ_ONLY: [i32; 15] = [1, 2, 5, 9, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50];
 
     /// The writes onto the stack of a program that the verifier refuses
     /// without `CAP_PERFMON` on 5.15 and 6.1 (6.1.21, 6.1.192): a narrow
@@ -1386,7 +1415,7 @@ mod tests {
     fn helper_args(helper: i32) -> usize {
         match helper {
             KTIME_GET_NS => 0,
-            SKB_VLAN_POP | GET_HASH_RECALC => 1,
+            SKB_VLAN_POP | GET_HASH_RECALC | SET_HASH_INVALID => 1,
             MAP_LOOKUP_ELEM | REDIRECT | SET_HASH => 2,
             CLONE_REDIRECT | SKB_VLAN_PUSH | SKB_CHANGE_TAIL => 3,
             MAP_UPDATE_ELEM | SKB_LOAD_BYTES | SKB_ADJUST_ROOM => 4,
@@ -2012,18 +2041,23 @@ mod tests {
 
         /// The frames: an ACK, a SYN (MSS 1460, SACK, timestamps, window
         /// scale), a small datagram, an IPv4 packet too large for a path of
-        /// 1500 bytes (1446 inside the tunnel) and a full IPv6 segment that
-        /// fits it.
+        /// 1500 bytes (1446 inside the tunnel), a full IPv6 segment that
+        /// fits it, and a tunnel packet as an uplink gets it (UDP to port
+        /// 51822, VXLAN, a full frame inside).
         pub(super) fn frames() -> Vec<(&'static str, Vec<u8>)> {
             let syn = [
                 2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7,
             ];
+            let mut tunnel = udp(1472);
+            tunnel[2..4].copy_from_slice(&51822u16.to_be_bytes());
+            tunnel[8..16].copy_from_slice(&[8, 0, 0, 0, 0x12, 0x34, 0x56, 0]);
             vec![
                 ("TCP ACK", v4(TCP, tcp(ACK, &TS, 0))),
                 ("TCP SYN, options", v4(TCP, tcp(SYN, &syn, 0))),
                 ("UDP 64 B", v4(UDP, udp(64))),
                 ("IPv4 1500 B (UDP)", v4(UDP, udp(1472))),
                 ("IPv6 TCP 1446 B", v6(TCP, tcp(ACK, &TS, 1374))),
+                ("tunnel packet 1500 B", v4(UDP, tunnel)),
             ]
         }
 
@@ -2092,6 +2126,21 @@ mod tests {
                     "learn, 4 ports of 300 clients (uplink, in)",
                     HookSpec {
                         learn: Some(learn(false, true)),
+                        ..ingress.clone()
+                    },
+                ),
+                (
+                    "rehash, 1 port (uplink, in)",
+                    HookSpec {
+                        rehash: Some(rehash(false, false)),
+                        ..ingress.clone()
+                    },
+                ),
+                (
+                    "learn + rehash, 1 client (uplink, in)",
+                    HookSpec {
+                        learn: Some(learn(false, false)),
+                        rehash: Some(rehash(false, false)),
                         ..ingress.clone()
                     },
                 ),

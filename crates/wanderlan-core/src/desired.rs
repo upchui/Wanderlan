@@ -127,6 +127,11 @@ pub struct TunnelSpec {
     pub vlans: PortVlans,
     /// The rate of its shaper in bit/s (`shape`), if it has one.
     pub shape: Option<u64>,
+    /// RPS may be on for its interface (`rps_tunnel` not `off`): the
+    /// uplinks clear the flow hash of the tunnel packets as they come in,
+    /// so that its frames are spread by their own flows once unpacked
+    /// ([`crate::sys::rehash`]).
+    pub rps: bool,
 }
 
 /// Everything wanderlan manages on one site.
@@ -475,6 +480,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             isolated: passing.isolated.contains(&peer),
             vlans: carried.iter().map(|v| (v, VlanFlags::TAGGED)).collect(),
             shape: shape_of(cfg, runtime, peer),
+            rps: cfg.local.rps_tunnel != crate::config::RpsMode::Off,
         });
     }
 

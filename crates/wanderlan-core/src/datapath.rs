@@ -21,6 +21,9 @@
 //! * On a site with clients behind NAT ([`Desired::learn`]), every uplink
 //!   ([`uplinks`]): on its ingress, the keepalives of the clients tell where
 //!   they are ([`crate::sys::learn`]).
+//! * Where RPS may be on for the tunnel interfaces (`rps_tunnel`,
+//!   [`TunnelSpec::rps`]), every uplink: on its ingress, the tunnel packets
+//!   lose their flow hash ([`crate::sys::rehash`]).
 //! * The local breakouts ([`Desired::breakout`], [`breakout_of`]), as the
 //!   table `bridge wanderlan-breakout` of 1.1.x did it: the trunk ports and
 //!   tunnels of a segment with a breakout learn the IPv6 routers of its
@@ -42,6 +45,7 @@ use crate::sys::bpf::Access;
 use crate::sys::breakout::{BreakoutSpec, keep_ranges};
 use crate::sys::hook::{
     BreakoutHook, BreakoutVlan, DhcpFrom, Divert, HookSpec, Learn, Mss, SplitFrom, ToPort,
+    TunnelPackets,
 };
 use crate::sys::nft::{MssRule, PortDir};
 use crate::sys::nft_ip::FixedRule;
@@ -131,6 +135,19 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
             });
         }
     }
+    // RPS on the tunnel interfaces: the tunnel packets come in without the
+    // hash of their outer flow.
+    let rehash = rehash_ports(desired);
+    if !rehash.is_empty() {
+        for link in uplinks(desired, actual) {
+            out.entry((link.name.clone(), Direction::Ingress))
+                .or_insert_with(|| HookSpec::new(Direction::Ingress))
+                .rehash = Some(TunnelPackets {
+                l3: link.link_type != ARPHRD_ETHER,
+                ports: rehash.clone(),
+            });
+        }
+    }
     // The DHCP requests of a trunk ask for broadcast replies as they leave
     // through the other ports of its bridge: each copy with the tag the
     // bridge gave it for its port, as the nftables rule of older versions
@@ -181,6 +198,23 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
         spec.count = true;
     }
     out
+}
+
+/// The tunnel ports whose packets lose their flow hash on the uplinks: those
+/// of the tunnels RPS may be on for ([`TunnelSpec::rps`]).
+fn rehash_ports(desired: &Desired) -> BTreeSet<u16> {
+    desired
+        .tunnels
+        .iter()
+        .filter(|t| t.rps)
+        .map(|t| t.params.port)
+        .collect()
+}
+
+/// True if the programs of the uplinks are wanted ([`uplinks`]): for
+/// clients behind NAT, or RPS on the tunnel interfaces.
+pub fn wants_uplinks(desired: &Desired) -> bool {
+    !desired.learn.rules.is_empty() || !rehash_ports(desired).is_empty()
 }
 
 /// The veth pair of `spec` is in place: both ends ours and veths, the port
@@ -917,6 +951,84 @@ mod tests {
         // Without clients behind NAT: none.
         let d = desired("heim");
         assert!(super::hooks(&d, &there).values().all(|s| s.learn.is_none()));
+    }
+
+    /// With `rps_tunnel` on (or `auto`), every uplink clears the hash of the
+    /// tunnel packets as they come in (with learning where the clients
+    /// are, in the same program); off, none does, and nothing else changes.
+    #[test]
+    fn the_uplinks_clear_the_hash_of_the_tunnel_packets_where_rps_of_the_tunnels_may_be_on() {
+        let with = |mode: &str| -> Desired {
+            let network = NETWORK.replacen(
+                "address = \"10.8.0.12\"",
+                "address = \"10.8.0.12\"\nuplink = \"heim\"",
+                1,
+            );
+            let local = format!("self = \"heim\"\ntrunk = \"ens19\"\nrps_tunnel = \"{mode}\"\n");
+            let Loaded::Configured(cfg) = load(&network, &local).unwrap().loaded else {
+                panic!("configured");
+            };
+            derive(&cfg, &Runtime::default())
+        };
+        let uplinks = |d: &Desired| -> Actual {
+            let mut there = actual(d, &["eth0", "wg0"]);
+            there.links.get_mut("wg0").unwrap().link_type = 0xfffe;
+            there.ipv4 = [there.links["eth0"].index, there.links["wg0"].index].into();
+            there
+        };
+        let off = with("off");
+        assert!(!off.tunnels.iter().any(|t| t.rps));
+        let before = hooks(&off, &uplinks(&off));
+        assert!(before.values().all(|s| s.rehash.is_none()));
+        assert!(wants_uplinks(&off), "the clients behind NAT still");
+        for mode in ["on", "auto"] {
+            let d = with(mode);
+            assert!(d.tunnels.iter().all(|t| t.rps), "{mode}");
+            let after = hooks(&d, &uplinks(&d));
+            let clearing: Vec<(&str, bool, Vec<u16>)> = after
+                .iter()
+                .filter_map(|((name, direction), spec)| {
+                    let rehash = spec.rehash.as_ref()?;
+                    assert_eq!(*direction, Direction::Ingress);
+                    assert!(spec.learn.is_some(), "with learning, one program");
+                    Some((
+                        name.as_str(),
+                        rehash.l3,
+                        rehash.ports.iter().copied().collect(),
+                    ))
+                })
+                .collect();
+            assert_eq!(
+                clearing,
+                [("eth0", false, vec![51822]), ("wg0", true, vec![51822])],
+                "{mode}"
+            );
+            // The rest as without it.
+            let rest: BTreeMap<_, _> = after
+                .into_iter()
+                .map(|(k, spec)| {
+                    (
+                        k,
+                        HookSpec {
+                            rehash: None,
+                            ..spec
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(rest, before, "{mode}");
+        }
+        // Without clients behind NAT the uplinks get a program for it alone.
+        let local = "self = \"heim\"\ntrunk = \"ens19\"\nrps_tunnel = \"on\"\n";
+        let Loaded::Configured(cfg) = load(NETWORK, local).unwrap().loaded else {
+            panic!("configured");
+        };
+        let d = derive(&cfg, &Runtime::default());
+        assert!(d.learn.rules.is_empty() && wants_uplinks(&d));
+        let alone = hooks(&d, &uplinks(&d));
+        let eth0 = &alone[&("eth0".to_string(), Direction::Ingress)];
+        assert!(eth0.learn.is_none() && eth0.rehash.is_some());
+        assert!(!wants_uplinks(&desired("heim")));
     }
 
     /// haus3 as a client of heim, breaking out VLAN 20 (untagged on its

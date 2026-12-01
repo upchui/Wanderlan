@@ -1,7 +1,7 @@
 //! Receive work spread over the CPUs (RPS), as the site's settings say:
 //! `rps_transport` for the interfaces the tunnel packets come in by,
-//! `rps_trunk` for the trunk ports (`off`, `on`, and for the transport
-//! `auto`).
+//! `rps_trunk` for the trunk ports, `rps_tunnel` for the tunnel interfaces
+//! (`off`, `on`, and for the transport and the tunnels `auto`).
 //!
 //! A NIC with one receive queue (a VM without multiqueue, many small boxes)
 //! does all the work of what it receives on one core: unpacking the tunnel
@@ -16,6 +16,19 @@
 //! a tunnel that is gone drops out. Only NICs with one queue, on a box with
 //! more than one core, where nobody set RPS before; the old value comes
 //! back when wanderlan stops, resets, or the setting goes back to `off`.
+//!
+//! A tunnel interface (`vx…`) has one receive queue: its frames, once
+//! unpacked, are handed on by `netif_receive_skb` of the GRO cells of the
+//! VXLAN driver, where RPS of that queue applies. Each has one tunnel, so
+//! its measurement is that of its peer alone. The uplinks clear the hash of
+//! the tunnel packets for it (`wanderlan_core::sys::rehash`): else the
+//! frames would keep that of their outer flow, one for a tunnel through NAT.
+//!
+//! RPS of a VLAN interface or a bond does nothing: their frames come in on
+//! the real NIC (where RPS picks the core) and are only handed on to them
+//! in `__netif_receive_skb_core`, without RPS. The settings for such a
+//! transport go to the NICs below it ([`real_nics`]: the lower interfaces,
+//! down to those that are neither).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -174,9 +187,21 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
 }
 
 /// What network `network` wants: `mode` for each of `nics` (its transport
-/// interfaces with `rps_transport`, its trunk ports with `rps_trunk`).
-/// Several networks on one NIC: `auto` before `on` before `off`.
+/// interfaces with `rps_transport`, its trunk ports with `rps_trunk`, its
+/// tunnel interfaces with `rps_tunnel`; a VLAN interface or bond stands for
+/// the NICs below it, [`real_nics`]). Several networks on one NIC: `auto`
+/// before `on` before `off`.
 pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
+    let mut real: BTreeMap<String, RpsMode> = BTreeMap::new();
+    for (name, mode) in nics {
+        for nic in real_nics(&name) {
+            let entry = real.entry(nic).or_insert(mode);
+            if rank(mode) > rank(*entry) {
+                *entry = mode;
+            }
+        }
+    }
+    let nics = real;
     with(|state| {
         let before: Vec<(String, u32)> = state
             .nics
@@ -187,11 +212,6 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
         let mut modes: BTreeMap<String, RpsMode> = BTreeMap::new();
         for wanted in state.wanted.values() {
             for (nic, mode) in wanted {
-                let rank = |m: RpsMode| match m {
-                    RpsMode::Off => 0,
-                    RpsMode::On => 1,
-                    RpsMode::Auto => 2,
-                };
                 let entry = modes.entry(nic.clone()).or_insert(*mode);
                 if rank(*mode) > rank(*entry) {
                     *entry = *mode;
@@ -269,6 +289,15 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
     });
 }
 
+/// Which of two settings of one NIC wins: `auto` before `on` before `off`.
+fn rank(mode: RpsMode) -> u8 {
+    match mode {
+        RpsMode::Off => 0,
+        RpsMode::On => 1,
+        RpsMode::Auto => 2,
+    }
+}
+
 /// The calibration of a NIC as the diagnosis shows it.
 #[derive(Debug, Clone)]
 pub struct Calibrated {
@@ -278,10 +307,15 @@ pub struct Calibrated {
     pub ago: Duration,
 }
 
-/// Why RPS of `nic` cannot be measured (switched for a measurement), if it
-/// cannot: the setting is not `auto`, several receive queues, one core, set
-/// by someone else, `/sys` read-only.
+/// Why RPS of `nic` (of every NIC below it, [`real_nics`]) cannot be
+/// measured (switched for a measurement), if it cannot: the setting is not
+/// `auto`, several receive queues, one core, set by someone else, `/sys`
+/// read-only.
 pub fn cannot(nic: &str) -> Option<String> {
+    real_nics(nic).iter().find_map(|real| cannot_one(real))
+}
+
+fn cannot_one(nic: &str) -> Option<String> {
     with(|state| match state.nics.get(nic) {
         Some(n) if n.mode == RpsMode::Auto => None,
         Some(n) => Some(format!("RPS of {nic} {FIXED} ({})", n.mode.as_str())),
@@ -296,7 +330,8 @@ pub fn cannot(nic: &str) -> Option<String> {
     .unwrap_or_else(|| Some("internal error".into()))
 }
 
-/// The mode the settings give `nic` (`off` if none).
+/// The mode the settings give `nic` (`off` if none; a real NIC, see
+/// [`real_nics`]).
 pub fn mode(nic: &str) -> RpsMode {
     with(|state| state.nics.get(nic).map_or(RpsMode::Off, |n| n.mode)).unwrap_or_default()
 }
@@ -344,13 +379,20 @@ fn write(path: &Path, value: &str) -> Result<(), String> {
     })
 }
 
-/// Sets RPS of `nic` for a measurement with `peer`, until `lease` ends (then
-/// back to what was decided). Only with `auto`, and not while a
-/// calibration with another peer measures on it.
+/// Sets RPS of `nic` (of every NIC below it, [`real_nics`]) for a
+/// measurement with `peer`, until `lease` ends (then back to what was
+/// decided). Only with `auto`, and not while a calibration with another
+/// peer measures on it.
 pub fn try_setting(nic: &str, peer: &str, on: bool, lease: Duration) -> Result<(), String> {
     if let Some(why) = cannot(nic) {
         return Err(why);
     }
+    real_nics(nic)
+        .iter()
+        .try_for_each(|real| try_setting_one(real, peer, on, lease))
+}
+
+fn try_setting_one(nic: &str, peer: &str, on: bool, lease: Duration) -> Result<(), String> {
     with(|state| {
         let entry = state.nics.get_mut(nic).ok_or("not looked after")?;
         if entry
@@ -375,13 +417,23 @@ pub fn try_setting(nic: &str, peer: &str, on: bool, lease: Duration) -> Result<(
     .unwrap_or_else(|| Err("internal error".into()))
 }
 
-/// What the tunnel to `peer` received through `nic` with RPS off and on:
-/// kept with the others of the NIC, which gets the setting all of them
-/// speak for (the measurement's own setting ends). Only with `auto`.
+/// What the tunnel to `peer` received through `nic` (every NIC below it,
+/// [`real_nics`]) with RPS off and on: kept with the others of the NIC,
+/// which gets the setting all of them speak for (the measurement's own
+/// setting ends). Only with `auto`. What the first of them decided.
 pub fn record(nic: &str, peer: &str, off_bps: u64, on_bps: u64) -> Result<Decision, String> {
     if let Some(why) = cannot(nic) {
         return Err(why);
     }
+    let mut first = None;
+    for real in real_nics(nic) {
+        let decided = record_one(&real, peer, off_bps, on_bps)?;
+        first.get_or_insert(decided);
+    }
+    first.ok_or_else(|| "internal error".into())
+}
+
+fn record_one(nic: &str, peer: &str, off_bps: u64, on_bps: u64) -> Result<Decision, String> {
     with(|state| {
         let entry = state.nics.get_mut(nic).ok_or("not looked after")?;
         entry.tunnels.insert(
@@ -439,7 +491,8 @@ pub fn expire_leases() {
     });
 }
 
-/// The calibration of `nic`, for the diagnosis.
+/// The calibration of `nic` (a real NIC, see [`real_nics`]), for the
+/// diagnosis.
 pub fn calibrated(nic: &str) -> Option<Calibrated> {
     with(|state| {
         let entry = state.nics.get(nic)?;
@@ -565,6 +618,52 @@ fn ifindex(nic: &str) -> Option<u32> {
         .ok()
 }
 
+/// The NICs where RPS of `nic` takes effect: below a VLAN interface or a
+/// bond (their `lower_*` in `/sys/class/net`, down to an interface that is
+/// neither), else `nic` itself. RPS of a VLAN interface or bond does
+/// nothing: the frames reach them only in `__netif_receive_skb_core` of
+/// the NIC they came in on (`vlan_do_receive`, the `rx_handler` of the bond),
+/// after its RPS. Where `/sys` does not show the lower ones (another network
+/// namespace), `nic` itself.
+pub fn real_nics(nic: &str) -> Vec<String> {
+    real_nics_in(Path::new(NET), nic, 0)
+}
+
+fn real_nics_in(net: &Path, nic: &str, depth: u8) -> Vec<String> {
+    let dir = net.join(nic);
+    let kind = std::fs::read_to_string(dir.join("uevent")).unwrap_or_default();
+    let stacked = kind
+        .lines()
+        .any(|l| l == "DEVTYPE=vlan" || l == "DEVTYPE=bond");
+    if !stacked || depth > 4 {
+        return vec![nic.to_string()];
+    }
+    let mut lower: Vec<String> = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .strip_prefix("lower_")
+                        .map(ToString::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    lower.sort();
+    if lower.is_empty() {
+        return vec![nic.to_string()];
+    }
+    let mut out: Vec<String> = lower
+        .iter()
+        .flat_map(|l| real_nics_in(net, l, depth + 1))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// True if RPS of `nic` is set (by anyone).
 pub fn rps_set(nic: &str) -> bool {
     std::fs::read_to_string(PathBuf::from(NET).join(nic).join("queues/rx-0/rps_cpus"))
@@ -657,6 +756,43 @@ mod tests {
         assert!(is_zero("0\n"));
         assert!(is_zero("00000000,00000000\n"));
         assert!(!is_zero("00000000,00000001"));
+    }
+
+    #[test]
+    fn the_settings_of_a_vlan_or_bond_go_to_the_nics_below() {
+        let net = std::env::temp_dir().join(format!("wl-tuning-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&net);
+        let dev = |name: &str, kind: Option<&str>, lower: &[&str]| {
+            let dir = net.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut uevent = format!("INTERFACE={name}\n");
+            if let Some(kind) = kind {
+                uevent.push_str(&format!("DEVTYPE={kind}\n"));
+            }
+            std::fs::write(dir.join("uevent"), uevent).unwrap();
+            for l in lower {
+                std::fs::create_dir_all(dir.join(format!("lower_{l}"))).unwrap();
+            }
+        };
+        dev("eth0", None, &[]);
+        dev("eth1", None, &[]);
+        dev("eth2", None, &[]);
+        dev("bond0", Some("bond"), &["eth1", "eth2"]);
+        dev("bond0.10", Some("vlan"), &["bond0"]);
+        dev("eth0.100", Some("vlan"), &["eth0"]);
+        dev("vmbr0", Some("bridge"), &["eth0"]);
+        dev("vlan5", Some("vlan"), &[]);
+        let real = |nic: &str| real_nics_in(&net, nic, 0);
+        assert_eq!(real("eth0"), ["eth0"]);
+        assert_eq!(real("eth0.100"), ["eth0"]);
+        assert_eq!(real("bond0"), ["eth1", "eth2"]);
+        assert_eq!(real("bond0.10"), ["eth1", "eth2"]);
+        // A bridge takes RPS itself (its frames go through
+        // netif_receive_skb again); one whose lower one is elsewhere stays.
+        assert_eq!(real("vmbr0"), ["vmbr0"]);
+        assert_eq!(real("vlan5"), ["vlan5"]);
+        assert_eq!(real("gone"), ["gone"]);
+        let _ = std::fs::remove_dir_all(&net);
     }
 
     #[test]

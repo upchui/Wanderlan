@@ -333,7 +333,7 @@ pub enum Input {
         /// Started by itself (not asked for).
         automatic: bool,
         /// What came out, or why not.
-        result: Result<crate::speedtest::Calibration, String>,
+        result: Result<Box<crate::speedtest::Calibration>, String>,
     },
     /// A peer calibrates the tunnel to this box: it set RPS here for a
     /// measurement, or kept the result here (or could not).
@@ -633,9 +633,9 @@ struct Controller {
     tunnels_up: BTreeSet<SiteId>,
     /// The peers with a tunnel in the configuration at the last reconcile.
     tunnel_peers: BTreeSet<SiteId>,
-    /// `rps_transport` at the last reconcile: going to `auto` calibrates
-    /// the tunnels that are up, not only new ones.
-    last_rps_transport: Option<config::RpsMode>,
+    /// `rps_transport` and `rps_tunnel` at the last reconcile: going to
+    /// `auto` calibrates the tunnels that are up, not only new ones.
+    last_rps_transport: Option<(config::RpsMode, config::RpsMode)>,
     /// One calibration at a time on this box (each loads its tunnel fully);
     /// the others wait for their turn.
     calibration_turn: Arc<tokio::sync::Semaphore>,
@@ -1238,6 +1238,10 @@ fn tuning_side(s: &crate::speedtest::Side) -> String {
     let nic = s.nic.as_deref().unwrap_or("?");
     let measured = crate::speedtest::summary(s.off_bps, s.on_bps);
     match (s.rps, s.card, &s.why_not) {
+        // Not measured (only the tunnel interfaces were).
+        (None, _, Some(why)) if s.off_bps == 0 && s.on_bps == 0 => {
+            format!("{nic} unchanged: {why}")
+        }
         (Some(on), Some(card), _) => {
             crate::speedtest::side_text(nic, on, (s.off_bps, s.on_bps), card)
         }
@@ -1245,6 +1249,12 @@ fn tuning_side(s: &crate::speedtest::Side) -> String {
         (None, _, Some(why)) => format!("{nic} unchanged: {why} ({measured})"),
         (None, _, None) => format!("{nic} unchanged ({measured})"),
     }
+}
+
+/// RPS of this site is measured with the peers (`rps_transport` or
+/// `rps_tunnel` is `auto`).
+fn auto_rps(local: &config::Local) -> bool {
+    local.rps_transport == config::RpsMode::Auto || local.rps_tunnel == config::RpsMode::Auto
 }
 
 /// One side of a calibration for the API.
@@ -2273,8 +2283,12 @@ impl Controller {
                 automatic,
                 result,
             } => {
-                // What the peer received from here (with what it keeps).
-                let up = result.as_ref().ok().map(|c| c.there.kept());
+                // What the peer received from here (with what it keeps;
+                // the tunnel's stage, where measured, came last).
+                let up = result
+                    .as_ref()
+                    .ok()
+                    .map(|c| c.there_tunnel.as_ref().unwrap_or(&c.there).kept());
                 self.calibrated(peer, automatic, result);
                 if let Some(bps) = up.filter(|bps| *bps > 0) {
                     self.measured_up(peer, bps).await;
@@ -4479,7 +4493,7 @@ impl Controller {
                 .send(Input::Calibrated {
                     peer,
                     automatic,
-                    result,
+                    result: result.map(Box::new),
                 })
                 .await;
         });
@@ -4527,7 +4541,7 @@ impl Controller {
         &mut self,
         peer: SiteId,
         automatic: bool,
-        result: Result<crate::speedtest::Calibration, String>,
+        result: Result<Box<crate::speedtest::Calibration>, String>,
     ) {
         if automatic {
             self.calibrations_waiting.remove(&peer);
@@ -4539,11 +4553,7 @@ impl Controller {
         // Asked by itself where this box does not measure, for the peer's
         // side: only what was measured counts (an older peer, one that is
         // not reachable yet, the settings at both ends are not news).
-        let quiet = automatic
-            && self
-                .config
-                .as_ref()
-                .is_none_or(|c| c.local.rps_transport != config::RpsMode::Auto);
+        let quiet = automatic && self.config.as_ref().is_none_or(|c| !auto_rps(&c.local));
         let status = |state, here, there, error| api::TuningStatus {
             state,
             by_peer: false,
@@ -4555,7 +4565,17 @@ impl Controller {
         };
         let tuning = match &result {
             Ok(c) => {
-                let (here, there) = (tuning_side(&c.here), tuning_side(&c.there));
+                let both = |side: &crate::speedtest::Side,
+                            tunnel: Option<&crate::speedtest::Side>| {
+                    let mut text = tuning_side(side);
+                    if let Some(tunnel) = tunnel {
+                        text.push_str("; ");
+                        text.push_str(&tuning_side(tunnel));
+                    }
+                    text
+                };
+                let here = both(&c.here, c.here_tunnel.as_ref());
+                let there = both(&c.there, c.there_tunnel.as_ref());
                 self.events.info(format!(
                     "Calibrated the receive work with \"{name}\": here {here}; there {there}"
                 ));
@@ -4604,10 +4624,13 @@ impl Controller {
         }
         if let Some((_, reply)) = self.tuning_waiters.remove(&peer) {
             let answer = result.map_err(ApiError::new).and_then(|c| {
+                let c = *c;
                 to_value(&api::Tune {
                     peer: name,
                     here: tune_side(c.here),
                     there: tune_side(c.there),
+                    here_tunnel: c.here_tunnel.map(tune_side),
+                    there_tunnel: c.there_tunnel.map(tune_side),
                 })
             });
             let _ = reply.send(answer);
@@ -4633,6 +4656,24 @@ impl Controller {
         match event {
             TunedBy::Measuring => self.tuning_running(peer, true),
             TunedBy::Kept(here) => {
+                self.tuning.insert(
+                    peer,
+                    (
+                        done(api::TuningState::Done, Some(here), None),
+                        Instant::now(),
+                    ),
+                );
+            }
+            // After the transport's result of the same calibration (no
+            // "running" of its own meanwhile): both.
+            TunedBy::KeptTunnel(tunnel) => {
+                let here = match self.tuning.get(&peer) {
+                    Some((t, _)) if t.state == api::TuningState::Done && t.by_peer => t
+                        .here
+                        .as_ref()
+                        .map_or_else(|| tunnel.clone(), |h| format!("{h}; {tunnel}")),
+                    _ => tunnel,
+                };
                 self.tuning.insert(
                     peer,
                     (
@@ -4719,6 +4760,7 @@ impl Controller {
         if let Some(cfg) = &self.config {
             input.rps_transport = cfg.local.rps_transport;
             input.rps_trunk = cfg.local.rps_trunk;
+            input.rps_tunnel = cfg.local.rps_tunnel;
             input.skip_conntrack = cfg.local.skip_conntrack;
         }
         if let Some(cfg) = &self.config {
@@ -5706,8 +5748,8 @@ impl Controller {
         self.update_port_map().await;
         self.update_switch_check(&desired);
         self.update_upnp(&desired);
-        // RPS as the settings say: the transport interfaces and the trunk
-        // ports (see `tuning`).
+        // RPS as the settings say: the transport interfaces, the trunk
+        // ports and the tunnel interfaces (see `tuning`).
         let mut rps: BTreeMap<String, config::RpsMode> = desired
             .trunks
             .iter()
@@ -5718,6 +5760,12 @@ impl Controller {
             self.underlay_nics
                 .iter()
                 .map(|n| (n.clone(), cfg.local.rps_transport)),
+        );
+        rps.extend(
+            desired
+                .tunnels
+                .iter()
+                .map(|t| (t.name.clone(), cfg.local.rps_tunnel)),
         );
         crate::tuning::want(&self.network, rps);
         self.calibrate_new_tunnels(&cfg, &desired);
@@ -5749,10 +5797,11 @@ impl Controller {
             &names(&mut self.tunnel_peers.difference(&configured)),
         );
         // Set to `auto` just now: the tunnels that are up are measured too.
-        let to_auto = cfg.local.rps_transport == config::RpsMode::Auto
-            && self
-                .last_rps_transport
-                .is_some_and(|m| m != config::RpsMode::Auto);
+        let auto = config::RpsMode::Auto;
+        let now = (cfg.local.rps_transport, cfg.local.rps_tunnel);
+        let to_auto = self
+            .last_rps_transport
+            .is_some_and(|(t, v)| (now.0 == auto && t != auto) || (now.1 == auto && v != auto));
         let new: Vec<SiteId> = if to_auto {
             self.calibration_tried.retain(|(_, p), _| !up.contains(p));
             up.iter().copied().collect()
@@ -5761,7 +5810,7 @@ impl Controller {
         };
         self.tunnels_up = up;
         self.tunnel_peers = configured;
-        self.last_rps_transport = Some(cfg.local.rps_transport);
+        self.last_rps_transport = Some(now);
         let me = self.own_id();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {
             let peer = tunnel.peer.id;

@@ -26,6 +26,7 @@ mod netlink_tc;
 pub mod nft;
 pub mod nft_ip;
 pub mod observe;
+pub mod rehash;
 pub mod shape;
 pub mod speed;
 pub mod split;
