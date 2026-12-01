@@ -1118,10 +1118,13 @@ or TCP of a VM or container on the same host as the box whose checksum its
 network card still computes. A kernel without BPF (`wanderlan kernel`)
 fragments outside only; the status says so.
 
-The program is checked on the kernels of Raspberry Pi OS (Pi 3/4/400/Zero
+The programs are checked on the kernels of Raspberry Pi OS (Pi 3/4/400/Zero
 2/CM4 and Pi 5; 5.15, 6.1, 6.6, 6.12, 6.18), Debian 12 and 13 and Ubuntu
-24.04 (arm64), each booted in QEMU with its own verifier and JIT:
-`scripts/pi-kernels.sh`.
+24.04 (arm64), each booted in QEMU with its own verifier and JIT, loaded
+with only the capabilities of the service: `scripts/pi-kernels.sh`. (The
+kernels of Raspberry Pi OS 11, 5.15 and 6.1, are built without the VLAN
+filtering of the bridge, which wanderlan needs; there only the programs are
+checked.)
 
 ### Performance
 

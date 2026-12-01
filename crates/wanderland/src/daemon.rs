@@ -6580,7 +6580,9 @@ impl Controller {
                     .mss
                     .iter()
                     .find(|r| r.port == port && r.dir == PortDir::Out && !r.ipv6)
-                    .map(|r| r.mss);
+                    .map(|r| r.mss)
+                    // (Clamped by the BPF programs: none without them.)
+                    .filter(|_| self.sys.bpf_unavailable().is_none());
                 let (rx_bps, tx_bps) = rates.get(&port).copied().unwrap_or_default();
                 let announce = probe.and_then(|p| p.announce);
                 let vni = desired

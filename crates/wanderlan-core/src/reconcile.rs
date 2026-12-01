@@ -1343,6 +1343,11 @@ pub async fn reconcile<N: System>(
     // on without it (and its VLANs go through the tunnel).
     let is_breakout = |c: &Change| matches!(c, Change::SetBreakout { .. } | Change::DeleteBreakout);
     let mut breakout_failed: Option<SysError> = None;
+    // A program the kernel refuses that maps no VLANs (it clamps the MSS,
+    // splits packets): the rest goes on without it, and it is tried again
+    // with the next reconcile.
+    let mut hook_failed: Option<SysError> = None;
+    let mut refused: BTreeSet<(String, Direction)> = BTreeSet::new();
     let sysctls = desired.breakout_sysctls();
     let breakout = (!desired.breakout.is_empty()).then_some(sysctls.as_slice());
     let wanted_pairs: BTreeSet<&str> = desired
@@ -1363,6 +1368,7 @@ pub async fn reconcile<N: System>(
         if breakout_failed.is_some() {
             changes.retain(|c| !is_breakout(c));
         }
+        changes.retain(|c| !is_refused(&refused, c));
         // The pair of a breakout that goes is deleted after the rules that
         // send frames to it, and only once they are gone: else frames for
         // its router would flood the tunnels.
@@ -1395,11 +1401,11 @@ pub async fn reconcile<N: System>(
                 (None, Some(e), _, _) => {
                     Err(SysError::new("read nftables table bridge wanderlan", e).into())
                 }
-                (None, None, None, None) => Ok(applied),
+                (None, None, None, None) => hook_failed.map_or(Ok(applied), |e| Err(e.into())),
             };
         }
         for change in changes {
-            if going(&change) && breakout_failed.is_some() {
+            if (going(&change) && breakout_failed.is_some()) || is_refused(&refused, &change) {
                 continue;
             }
             log(&change);
@@ -1430,7 +1436,14 @@ pub async fn reconcile<N: System>(
                     breakout_failed = Some(e);
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => match &change {
+                    Change::SetHook { dev, spec, .. } if spec.vlan.is_empty() => {
+                        refused.insert((dev.clone(), spec.direction));
+                        hook_failed = Some(e);
+                        continue;
+                    }
+                    _ => return Err(e.into()),
+                },
             }
             if changes_links(&change) {
                 match &change {
@@ -1451,12 +1464,24 @@ pub async fn reconcile<N: System>(
             applied.push(change);
         }
     }
-    let pending = plan(desired, &Actual::observe_with(net, breakout).await?)?;
+    let mut pending = plan(desired, &Actual::observe_with(net, breakout).await?)?;
+    pending.retain(|c| !is_refused(&refused, c));
     if pending.is_empty() {
         Ok(applied)
     } else {
         let list: Vec<String> = pending.iter().map(ToString::to_string).collect();
         Err(ReconcileError::NoConvergence(list.join("; ")))
+    }
+}
+
+/// A change for a program the kernel refused (`refused`: interface and
+/// direction): it is not tried again in this reconcile, and the filter of an
+/// older version that splits the packets stays where it was to be replaced.
+fn is_refused(refused: &BTreeSet<(String, Direction)>, change: &Change) -> bool {
+    match change {
+        Change::SetHook { dev, spec, .. } => refused.contains(&(dev.clone(), spec.direction)),
+        Change::DelOldFrag { dev } => refused.contains(&(dev.clone(), Direction::Egress)),
+        _ => false,
     }
 }
 

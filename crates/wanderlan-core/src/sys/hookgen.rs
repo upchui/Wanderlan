@@ -21,7 +21,11 @@
 //! capabilities of the service (`CAP_BPF`, not `CAP_PERFMON`): no variable
 //! offsets on the stack or added to packet pointers, and on 5.15 and early
 //! 6.1 (Raspberry Pi OS 11) no comparison of a packet pointer with
-//! `data_end`, so no direct packet access. No loops (unrolled), no tail
+//! `data_end`, so no direct packet access; and on 5.15 and 6.1 no narrow
+//! store and no write of a helper into an 8-byte slot of the stack that
+//! holds a spilled register: after a store of 8 bytes of a constant or
+//! bounded value, or (Debian 12) a narrow one at its start, also across the
+//! blocks (see `st8` in [`super::frag`]). No loops (unrolled), no tail
 //! calls; immediates are sign-extended to 64 bits, so none is negative where
 //! it stands for a value of 32 bits.
 
@@ -256,10 +260,18 @@ mod tests {
     fn packets_are_only_written_through_helpers() {
         // A store to memory (ST, STX, in any mode) goes to the stack (r10)
         // only: a direct write into the packet would make the verifier copy
-        // every cloned frame before the program runs.
+        // every cloned frame before the program runs. Nor is the packet read
+        // directly (see the module doc).
         for spec in specs() {
             for (at, insn) in program(&spec).iter().enumerate() {
                 let class = insn.code & 0x07;
+                assert!(
+                    class != LDX
+                        || insn.regs >> 4 != R6
+                        || ![SKB_DATA, SKB_DATA_END].contains(&insn.off),
+                    "{}: the packet read directly at {at}",
+                    spec.name()
+                );
                 if class == ST || class == STX {
                     assert_eq!(
                         insn.regs & 0x0f,
@@ -269,6 +281,146 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// What [`spill_conflicts`] knows of a register: a place on the stack
+    /// (r10 and this), a constant, or nothing.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Val {
+        Stack(i64),
+        Const(i64),
+        Unknown,
+    }
+
+    /// The state before an instruction, of all the runs that reach it: the
+    /// registers, and the 8-byte slots of the stack that may hold a spilled
+    /// register.
+    #[derive(Debug, Clone)]
+    struct Flow {
+        regs: [Val; 11],
+        spilled: std::collections::BTreeSet<i64>,
+    }
+
+    /// The helpers that do not write onto the stack (they may read it):
+    /// store bytes, l4 checksum, clone redirect, VLAN push and pop,
+    /// redirect, csum diff, change tail, adjust room.
+    const READ_ONLY: [i32; 9] = [9, 11, 13, 18, 19, 23, 28, 38, 50];
+
+    /// The writes onto the stack of a program that the verifier refuses
+    /// without `CAP_PERFMON` on 5.15 and 6.1 (6.1.21, 6.1.192): a narrow
+    /// store, or a write of a helper (byte by byte, `bpf_skb_load_bytes`),
+    /// into an 8-byte slot that may hold a spilled register. A slot holds
+    /// one after a store of 8 bytes (a bounded value is spilled; counted
+    /// for every store of 8 bytes here) or a narrow one at its start, until
+    /// a helper writes it. On every run through the program, all its
+    /// blocks: jumps go forward only, so one pass in order sees every
+    /// instruction after all that lead to it.
+    fn spill_conflicts(insns: &[Insn]) -> Vec<String> {
+        let mut flows: Vec<Option<Flow>> = vec![None; insns.len() + 1];
+        let mut regs = [Val::Unknown; 11];
+        regs[usize::from(R10)] = Val::Stack(0);
+        flows[0] = Some(Flow {
+            regs,
+            spilled: std::collections::BTreeSet::new(),
+        });
+        let mut out = Vec::new();
+        for at in 0..insns.len() {
+            let Some(mut f) = flows[at].take() else {
+                continue;
+            };
+            let i = insns[at];
+            let (dst, src) = (usize::from(i.regs & 0x0f), usize::from(i.regs >> 4));
+            let (class, op) = (i.code & 0x07, i.code & 0xf0);
+            let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
+            let mut next = vec![at + 1];
+            match class {
+                ST | STX => {
+                    let off = i64::from(i.off);
+                    let slot = off.div_euclid(8);
+                    if i.code & 0x18 == Size::DW as u8 {
+                        f.spilled.insert(slot);
+                    } else {
+                        if f.spilled.contains(&slot) {
+                            out.push(format!(
+                                "a narrow store at {at} into a spilled slot ({off})"
+                            ));
+                        }
+                        if off % 8 == 0 {
+                            f.spilled.insert(slot);
+                        }
+                    }
+                }
+                LDX => f.regs[dst] = Val::Unknown,
+                ALU64 if op == MOV => {
+                    f.regs[dst] = if i.code & X == 0 {
+                        Val::Const(i64::from(i.imm))
+                    } else {
+                        f.regs[src]
+                    };
+                }
+                ALU64 if op == ADD && i.code & X == 0 => {
+                    f.regs[dst] = match f.regs[dst] {
+                        Val::Stack(o) => Val::Stack(o + i64::from(i.imm)),
+                        Val::Const(c) => Val::Const(c + i64::from(i.imm)),
+                        Val::Unknown => Val::Unknown,
+                    };
+                }
+                ALU | ALU64 => f.regs[dst] = Val::Unknown,
+                _ if op == CALL => {
+                    if i.imm == SKB_LOAD_BYTES {
+                        match (f.regs[3], f.regs[4]) {
+                            (Val::Stack(off), Val::Const(len)) => {
+                                for slot in off.div_euclid(8)..=(off + len - 1).div_euclid(8) {
+                                    if f.spilled.remove(&slot) {
+                                        out.push(format!(
+                                            "a helper at {at} writes into a spilled slot ({})",
+                                            slot * 8
+                                        ));
+                                    }
+                                }
+                            }
+                            other => out.push(format!("a helper at {at} writes {other:?}")),
+                        }
+                    } else {
+                        assert!(READ_ONLY.contains(&i.imm), "helper {} at {at}", i.imm);
+                    }
+                    for r in &mut f.regs[..=5] {
+                        *r = Val::Unknown;
+                    }
+                }
+                _ if op == EXIT => next.clear(),
+                _ if op == JA => next = vec![to],
+                _ => next.push(to),
+            }
+            for n in next {
+                match &mut flows[n] {
+                    Some(there) => {
+                        for (a, b) in there.regs.iter_mut().zip(f.regs) {
+                            if *a != b {
+                                *a = Val::Unknown;
+                            }
+                        }
+                        there.spilled.extend(f.spilled.iter().copied());
+                    }
+                    none => *none = Some(f.clone()),
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn nothing_writes_into_a_spilled_slot() {
+        // See `st8` in `frag`.
+        for spec in specs() {
+            let conflicts = spill_conflicts(&program(&spec));
+            assert!(
+                conflicts.is_empty(),
+                "{}:\n{}",
+                spec.name(),
+                conflicts.join("\n")
+            );
         }
     }
 
@@ -294,6 +446,20 @@ mod tests {
             if let Err(e) = crate::sys::bpf::load(&marker(), "test_marker") {
                 panic!("the marker of the tests: {e}");
             }
+            // The probe of whether the kernel runs programs at all.
+            if let Err(e) = crate::sys::bpf::restricted(crate::sys::bpf::probe) {
+                panic!("the probe: {e}");
+            }
+        }
+
+        /// A refused program: the error says why, in the verifier's words.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_refused_program_says_why() {
+            let mut a = Asm::default();
+            a.exit();
+            let e = crate::sys::bpf::load(&a.finish(), "test_refused").unwrap_err();
+            assert!(e.contains("R0 !read_ok"), "{e}");
         }
     }
 }

@@ -10,6 +10,27 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The BPF programs load under the capabilities of the service everywhere
+
+- Fixed: on kernels up to 6.1 (Debian 12, and the 5.15 and 6.1 of Raspberry
+  Pi OS) the verifier refused the program that splits packets where it also
+  answers IPv6 (limits from 1280 bytes) under the capabilities of the
+  service (no `CAP_PERFMON`): 5.15 and early 6.1 refuse to compare packet
+  pointers, Debian's 6.1 a narrow store into an 8-byte stack slot that
+  holds a constant. The programs now read and write packets through
+  helpers only and never write into a slot that holds a constant; a test
+  checks that on every path. The tests load every program on every kernel
+  (`scripts/pi-kernels.sh`) with only these capabilities.
+- One program the kernel refuses no longer counts as "this kernel runs no
+  BPF programs" (which also stopped the VLAN mappings): whether it runs
+  them is decided once with a program that does nothing. A refused program fails its
+  own change, with the reason of the verifier in the log; one that maps no
+  VLANs (MSS clamping, splitting packets) does not stop the rest of the
+  reconcile (a filter of 1.1.x that splits the packets there stays), and it
+  is tried again with the next one.
+- The status shows no MSS on a kernel without BPF (nothing is clamped
+  there).
+
 ### MSS clamping in the BPF program of the tunnel
 
 - The BPF program of each tunnel clamps the MSS of TCP SYNs both ways

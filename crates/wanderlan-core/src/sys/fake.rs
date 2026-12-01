@@ -39,6 +39,8 @@ pub struct FakeState {
     pub vlan: BTreeSet<VlanRule>,
     /// Why this kernel runs no BPF programs.
     pub no_bpf: Option<String>,
+    /// The verifier refuses the programs that clamp the MSS.
+    pub refuse_mss: bool,
     /// The specs of the programs, by index and direction.
     pub hooks: BTreeMap<(u32, Direction), HookSpec>,
     /// nftables without bridge meta: tables that use it fail.
@@ -182,6 +184,12 @@ impl FakeNet {
     /// timeout).
     pub fn fail_nft_set_once(&self) {
         self.lock().fail_nft_set = true;
+    }
+
+    /// Behaves like a kernel whose verifier refuses the programs that clamp
+    /// the MSS (the others load).
+    pub fn refuse_mss_programs(&self) {
+        self.lock().refuse_mss = true;
     }
 
     /// Behaves like a kernel that runs no BPF programs.
@@ -752,6 +760,9 @@ impl TcOps for FakeNet {
         let op = "put the BPF program in place";
         if let Some(why) = &s.no_bpf {
             return Err(err(op, why));
+        }
+        if s.refuse_mss && spec.mss.is_some() {
+            return Err(err(op, "load the BPF program: Permission denied"));
         }
         let entry = s.tc.entry(index).or_default();
         if !entry.clsact {

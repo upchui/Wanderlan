@@ -79,9 +79,44 @@ fn header(index: u32, handle: u32, parent: u32, info: u32) -> SysResult<TcMessag
 pub(super) struct Programs {
     /// By the hash of their spec ([`HookSpec::hash`]).
     hooks: BTreeMap<u32, OwnedFd>,
-    /// Why this kernel runs none (loading failed, or tc has no `bpf`
-    /// filter).
+    /// Whether this kernel runs programs of wanderlan at all was found out
+    /// (once, with the smallest program: [`super::bpf::probe`]).
+    probed: bool,
+    /// Why this kernel runs none (the probe failed, or tc has no `bpf`
+    /// filter or `clsact` qdisc).
     unavailable: Option<String>,
+}
+
+impl Programs {
+    /// The descriptor of the program with the hash `hash`: loaded with
+    /// `load` once, kept while a filter uses it. Before the first program,
+    /// `probe` finds out whether this kernel runs any; its failure is
+    /// remembered ([`TcOps::bpf_unavailable`]). A program the verifier
+    /// refuses is an error of its own (its filter is missing, the others
+    /// work): it is loaded again the next time.
+    fn fd(
+        &mut self,
+        hash: u32,
+        probe: impl FnOnce() -> Result<(), String>,
+        load: impl FnOnce() -> Result<OwnedFd, String>,
+    ) -> Result<u32, String> {
+        if !self.probed {
+            self.probed = true;
+            if let Err(why) = probe() {
+                self.unavailable.get_or_insert(why);
+            }
+        }
+        if let Some(why) = &self.unavailable {
+            return Err(why.clone());
+        }
+        if let Some(fd) = self.hooks.get(&hash) {
+            return u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string());
+        }
+        let fd = load()?;
+        let raw = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
+        self.hooks.insert(hash, fd);
+        Ok(raw)
+    }
 }
 
 impl Netlink {
@@ -134,29 +169,10 @@ impl Netlink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The descriptor of the program for `spec`: loaded once, kept while a
-    /// filter uses it. The first failure is remembered: this kernel cannot
-    /// (see [`TcOps::bpf_unavailable`]).
+    /// The descriptor of the program for `spec` (see [`Programs::fd`]).
     fn program(&self, spec: &HookSpec) -> Result<u32, String> {
-        let mut programs = self.programs();
-        if let Some(why) = &programs.unavailable {
-            return Err(why.clone());
-        }
-        let hash = spec.hash();
-        if let Some(fd) = programs.hooks.get(&hash) {
-            return u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string());
-        }
-        match hookgen::load(spec) {
-            Ok(fd) => {
-                let raw = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
-                programs.hooks.insert(hash, fd);
-                Ok(raw)
-            }
-            Err(why) => {
-                programs.unavailable = Some(why.clone());
-                Err(why)
-            }
-        }
+        self.programs()
+            .fd(spec.hash(), super::bpf::probe, || hookgen::load(spec))
     }
 
     /// Puts a BPF filter (`fd`, named `name`) at `prio`/`handle` in a
@@ -474,5 +490,31 @@ mod tests {
         assert!(rule(4094).prio() < HOOK_PRIO);
         assert!(rule(511).legacy_prio() < HOOK_PRIO);
         assert_eq!(rule(512).legacy_prio(), HOOK_PRIO);
+    }
+
+    /// A program the verifier refuses is an error of its own, loaded again
+    /// the next time; only the probe says that the kernel runs none.
+    #[test]
+    fn a_refused_program_is_not_a_kernel_without_programs() {
+        let fd =
+            || -> Result<OwnedFd, String> { Ok(std::fs::File::open("/dev/null").unwrap().into()) };
+        let mut programs = Programs::default();
+        let refused = programs.fd(1, || Ok(()), || Err("refused by the verifier".into()));
+        assert_eq!(refused, Err("refused by the verifier".into()));
+        assert_eq!(programs.unavailable, None);
+        assert!(programs.fd(2, || panic!("probed again"), fd).is_ok());
+        assert!(
+            programs.fd(1, || panic!("probed again"), fd).is_ok(),
+            "loaded again"
+        );
+
+        let mut none = Programs::default();
+        let no = || Err("no BPF".to_string());
+        assert_eq!(none.fd(1, no, || panic!("loaded")), Err("no BPF".into()));
+        assert_eq!(
+            none.fd(2, || panic!("probed again"), || panic!("loaded")),
+            Err("no BPF".into())
+        );
+        assert_eq!(none.unavailable.as_deref(), Some("no BPF"));
     }
 }

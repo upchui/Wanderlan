@@ -38,6 +38,15 @@
 //! (UDP and ping fragmented, TCP with a smaller MSS). Not for an error, a
 //! multicast frame or sender, or UDP/TCP whose checksum the card still
 //! computes; not where the limit is below the IPv6 minimum of 1280.
+//!
+//! The frame is read with `bpf_skb_load_bytes` only, never directly
+//! (`data`, `data_end`): without `CAP_PERFMON` the verifier of 5.15 and of
+//! 6.1 before its later stable releases (Raspberry Pi OS 11) takes no
+//! comparison of a packet pointer with the end of the data. Several bytes of
+//! the stack are written with one store of 8 (`st8`), and such a slot is
+//! not written again in parts, not by a helper either, on any way through
+//! the program: the verifier of 5.15 and 6.1 refuses that without
+//! `CAP_PERFMON`.
 
 use super::bpf::*;
 use crate::mtu;
@@ -97,6 +106,38 @@ const S6_ETH_OUT: i16 = -176;
 const S6_ICMP: i16 = -184;
 const S6_L4: i16 = -192;
 const S6_CSUM: i16 = -200;
+/// A part of the message, for its checksum (a multiple of 4 bytes, as
+/// `bpf_csum_diff` takes them; the message, 1240 bytes, too).
+const S6_PART: i16 = -456;
+const S6_PART_LEN: i32 = 256;
+
+/// Writes `bytes` onto the stack at `at` (a multiple of 8) with one store.
+/// Not with two: the verifier of Debian 12 (6.1 from about 6.1.80 on)
+/// records a narrow store of a constant or bounded value at the start of an
+/// 8-byte slot as a spilled register, and without `CAP_PERFMON` refuses
+/// every narrow store into the rest of that slot after it ("attempt to
+/// corrupt spilled pointer on stack"; later kernels refuse that only for
+/// pointers). This store of a constant is such a spill itself, there and on
+/// 5.15: after it, on no way through the program (the blocks after this
+/// one too), may a narrow store or a helper (`bpf_skb_load_bytes`, which
+/// writes byte by byte) write into that slot. The answer below leaves only
+/// to `drop` or its end once it used `st8` (the test
+/// `nothing_writes_into_a_spilled_slot` of [`super::hookgen`] follows every
+/// way).
+fn st8(a: &mut Asm, at: i16, bytes: [u8; 8]) {
+    a.movi(
+        R2,
+        i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+    );
+    a.zext32(R2);
+    a.movi(
+        R3,
+        i32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+    );
+    a.alui(LSH, R3, 32);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, at, R2);
+}
 
 /// Copies `len` bytes (a multiple of 8) on the stack.
 fn copy8(a: &mut Asm, from: i16, to: i16, len: i16) {
@@ -193,65 +234,48 @@ fn ipv6(a: &mut Asm, l: i32, ok: Label, drop: Label) {
     a.call(SKB_LOAD_BYTES);
     a.jmpi(JNE, R0, 0, ok);
     copy8(a, S6_HDR + 8, S6_PSEUDO, 32);
-    a.sti(Size::W, R10, S6_PSEUDO + 32, 0);
+    // Its last 8 bytes in one store (see `st8`): the length of the payload
+    // as 32 bits, the next header.
     a.ldx(Size::H, R2, R10, S6_HDR + 4);
-    a.stx(Size::H, R10, S6_PSEUDO + 34, R2);
-    a.mov(R2, R7);
-    a.alui(LSH, R2, 24);
-    a.stx(Size::W, R10, S6_PSEUDO + 36, R2);
+    a.alui(LSH, R2, 16);
+    a.mov(R3, R7);
+    a.alui(LSH, R3, 56);
+    a.alu(OR, R2, R3);
+    a.stx(Size::DW, R10, S6_PSEUDO + 32, R2);
     csum_stack(a, S6_PSEUDO, 40, None);
     a.zext32(R0);
     fold16(a, R0, R1);
     a.ldx(Size::H, R3, R10, S6_L4);
     a.jmp(JEQ, R0, R3, ok);
 
-    // The answer: its pseudo header (from the original destination to its
-    // sender, ICMPv6 of 1240 bytes) and its sum.
+    // The answer. Its Ethernet header first: back to the sender (the
+    // addresses of the frame, swapped), and the last way on to `ok`; after
+    // the first `st8` only `drop` or the end (see `st8`).
     a.bind(answer);
-    copy8(a, S6_HDR + 24, S6_PSEUDO, 16);
-    copy8(a, S6_HDR + 8, S6_PSEUDO + 16, 16);
-    let message = u16::try_from(ICMP6 + QUOTE)
-        .unwrap_or_default()
-        .to_be_bytes();
-    a.sti(
-        Size::W,
-        R10,
-        S6_PSEUDO + 32,
-        i32::from_ne_bytes([0, 0, message[0], message[1]]),
-    );
-    a.sti(
-        Size::W,
-        R10,
-        S6_PSEUDO + 36,
-        i32::from_ne_bytes([0, 0, 0, 58]),
-    );
-    csum_stack(a, S6_PSEUDO, 40, None);
-    a.mov(R9, R0);
-    // Its headers: IPv6 (hop limit 64), ICMPv6 Packet Too Big with the
-    // limit, Ethernet back to the sender.
-    a.sti(Size::W, R10, S6_HDR, i32::from_ne_bytes([0x60, 0, 0, 0]));
-    a.sti(
-        Size::W,
-        R10,
-        S6_HDR + 4,
-        i32::from_ne_bytes([message[0], message[1], 58, 64]),
-    );
-    copy8(a, S6_PSEUDO, S6_HDR + 8, 32);
-    a.sti(Size::W, R10, S6_ICMP, i32::from_ne_bytes([2, 0, 0, 0]));
-    let mtu = u32::try_from(l).unwrap_or_default().to_be_bytes();
-    a.sti(Size::W, R10, S6_ICMP + 4, i32::from_ne_bytes(mtu));
-    for k in (0..6).step_by(2) {
-        a.ldx(Size::H, R2, R10, S6_ETH_IN + 6 + k);
-        a.stx(Size::H, R10, S6_ETH_OUT + k, R2);
-        a.ldx(Size::H, R2, R10, S6_ETH_IN + k);
-        a.stx(Size::H, R10, S6_ETH_OUT + 6 + k, R2);
-    }
+    load_frame(a, 6, S6_ETH_OUT, 6, ok);
+    load_frame(a, 0, S6_ETH_OUT + 6, 6, ok);
     a.sti(
         Size::H,
         R10,
         S6_ETH_OUT + 12,
         i32::from(i16::from_ne_bytes([0x86, 0xdd])),
     );
+    // Its pseudo header (from the original destination to its sender,
+    // ICMPv6 of 1240 bytes) and its sum.
+    copy8(a, S6_HDR + 24, S6_PSEUDO, 16);
+    copy8(a, S6_HDR + 8, S6_PSEUDO + 16, 16);
+    let [m0, m1] = u16::try_from(ICMP6 + QUOTE)
+        .unwrap_or_default()
+        .to_be_bytes();
+    st8(a, S6_PSEUDO + 32, [0, 0, m0, m1, 0, 0, 0, 58]);
+    csum_stack(a, S6_PSEUDO, 40, None);
+    a.mov(R9, R0);
+    // Its headers: IPv6 (hop limit 64), ICMPv6 Packet Too Big with the
+    // limit.
+    st8(a, S6_HDR, [0x60, 0, 0, 0, m0, m1, 58, 64]);
+    copy8(a, S6_PSEUDO, S6_HDR + 8, 32);
+    let [l0, l1, l2, l3] = u32::try_from(l).unwrap_or_default().to_be_bytes();
+    st8(a, S6_ICMP, [2, 0, 0, 0, l0, l1, l2, l3]);
     // The frame: its start quoted, room for the new headers.
     a.mov(R1, R6);
     a.movi(R2, ETH + QUOTE);
@@ -267,26 +291,17 @@ fn ipv6(a: &mut Asm, l: i32, ok: Label, drop: Label) {
     store(a, 0, S6_ETH_OUT, ETH, drop);
     store(a, ETH, S6_HDR, IP6, drop);
     store(a, ETH + IP6, S6_ICMP, ICMP6, drop);
-    // The checksum over the message, read from the frame (512 bytes at a
-    // time, what csum_diff takes).
+    // The checksum over the message, read from the frame onto the stack a
+    // part at a time (not read directly: see the module doc).
     let total = ETH + IP6 + ICMP6 + QUOTE;
-    a.mov(R1, R6);
-    a.movi(R2, total);
-    a.call(SKB_PULL_DATA);
-    a.jmpi(JNE, R0, 0, drop);
-    a.ldx(Size::W, R2, R6, SKB_DATA);
-    a.ldx(Size::W, R3, R6, SKB_DATA_END);
-    a.mov(R7, R2);
-    a.mov(R4, R2);
-    a.alui(ADD, R4, total);
-    a.jmp(JGT, R4, R3, drop);
     let mut at = ETH + IP6;
     while at < total {
-        let len = (total - at).min(512);
+        let len = (total - at).min(S6_PART_LEN);
+        load_frame(a, at, S6_PART, len, drop);
         a.movi(R1, 0);
         a.movi(R2, 0);
-        a.mov(R3, R7);
-        a.alui(ADD, R3, at);
+        a.mov(R3, R10);
+        a.alui(ADD, R3, i32::from(S6_PART));
         a.movi(R4, len);
         a.mov(R5, R9);
         a.call(CSUM_DIFF);
@@ -570,7 +585,7 @@ mod tests {
                 "the same block, other ends ({limit})"
             );
             let insns = program;
-            assert!(insns.len() < 400, "{} instructions", insns.len());
+            assert!(insns.len() < 500, "{} instructions", insns.len());
             // IPv6 is answered only where the limit is not below its minimum.
             let v6 = insns
                 .iter()

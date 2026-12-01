@@ -622,6 +622,38 @@ async fn without_nftables_the_rest_goes_on() {
 }
 
 #[tokio::test]
+async fn a_program_the_kernel_refuses_stops_only_itself() {
+    let net = fresh();
+    net.refuse_mss_programs();
+    let d = measured("heim", "buero", 1400);
+    let err = reconcile(&net, &d, |_| {})
+        .await
+        .expect_err("the refusal is reported");
+    assert!(err.to_string().contains("Permission denied"), "{err}");
+    // The rest is in place, without the programs of the tunnels.
+    assert!(net.link("vx-buero").expect("the tunnel exists").admin_up);
+    assert_eq!(net.vlans("ens19").len(), 41);
+    assert_eq!(net.hook("vx-buero", Direction::Egress), None);
+    // An old filter that splits the packets stays while its replacement is
+    // refused.
+    net.add_old_frag("vx-buero");
+    reconcile(&net, &d, |_| {})
+        .await
+        .expect_err("refused again");
+    assert!(net.tc("vx-buero").old_frag);
+    // Tried again with the next reconcile (and refused again).
+    net.take_calls();
+    reconcile(&net, &d, |_| {})
+        .await
+        .expect_err("refused again");
+    assert!(
+        net.take_calls()
+            .iter()
+            .any(|c| c.starts_with("set_hook") && c.contains("mss=")),
+    );
+}
+
+#[tokio::test]
 async fn the_teardown_removes_the_tunnels_before_the_split_horizon() {
     let net = fresh();
     let limited = format!(

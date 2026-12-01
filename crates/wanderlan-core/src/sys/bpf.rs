@@ -199,7 +199,11 @@ pub(super) const SKB_PROTOCOL: i16 = 16;
 pub(super) const SKB_INGRESS_IFINDEX: i16 = 36;
 pub(super) const SKB_IFINDEX: i16 = 40;
 pub(super) const SKB_GSO_SEGS: i16 = 164;
+/// The frame itself (`data`, `data_end`): for the tests that make sure no
+/// program reads it directly (see [`restricted`]).
+#[cfg(test)]
 pub(super) const SKB_DATA: i16 = 76;
+#[cfg(test)]
 pub(super) const SKB_DATA_END: i16 = 80;
 // Helpers.
 pub(super) const SKB_STORE_BYTES: i32 = 9;
@@ -209,7 +213,6 @@ pub(super) const REDIRECT: i32 = 23;
 pub(super) const SKB_LOAD_BYTES: i32 = 26;
 pub(super) const CSUM_DIFF: i32 = 28;
 pub(super) const SKB_CHANGE_TAIL: i32 = 38;
-pub(super) const SKB_PULL_DATA: i32 = 39;
 pub(super) const SKB_ADJUST_ROOM: i32 = 50;
 // Return values.
 /// The frame passes, and no filter after this one sees it (the programs of
@@ -233,29 +236,53 @@ const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
 /// or a longer one, the rest zero).
 const ATTR_SIZE: usize = 128;
 const LOG_SIZE: usize = 1 << 16;
+/// The verifier's log with its messages and statistics only: the reason
+/// it refused a program, on every kernel (with the trace of every
+/// instruction, level 1, the log of 6.1 lacks it).
+const BPF_LOG_STATS: u32 = 4;
+/// The lines of its statistics.
+const STATS: [&str; 3] = ["verification time", "stack depth", "processed "];
 
 /// Loads a program of the type of tc classifiers (`SCHED_CLS`) into the
-/// kernel, named `name` (at most 15 characters). The error says why not
-/// (with the end of the verifier's log, where it refused).
+/// kernel, named `name` (at most 15 characters). The error says why not, in
+/// the verifier's words (from a second attempt with its log on).
 pub fn load(insns: &[Insn], name: &str) -> Result<OwnedFd, String> {
     raise_memlock();
-    let insns: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
-    match prog_load(&insns, name, None) {
-        Ok(fd) => Ok(fd),
-        Err(e) => {
-            let mut log = vec![0u8; LOG_SIZE];
-            let _ = prog_load(&insns, name, Some(&mut log));
-            let text = String::from_utf8_lossy(&log);
-            let text = text.trim_end_matches('\0').trim();
-            let tail: Vec<&str> = text.lines().rev().take(4).collect();
-            if tail.is_empty() {
-                Err(format!("load the BPF program: {e}"))
-            } else {
-                let tail: Vec<&str> = tail.into_iter().rev().collect();
-                Err(format!("load the BPF program: {e} ({})", tail.join("; ")))
-            }
-        }
+    let code: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
+    let e = match prog_load(&code, name, None) {
+        Ok(fd) => return Ok(fd),
+        Err(e) => e,
+    };
+    let mut log = vec![0u8; LOG_SIZE];
+    let again = prog_load(&code, name, Some((&mut log, BPF_LOG_STATS)));
+    let text = String::from_utf8_lossy(&log);
+    let lines: Vec<&str> = text
+        .trim_end_matches('\0')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !STATS.iter().any(|s| l.starts_with(s)))
+        .collect();
+    let mut out = format!("load the BPF program: {e}");
+    if !lines.is_empty() {
+        let reason = lines[lines.len().saturating_sub(3)..].join("; ");
+        out.push_str(&format!(" ({reason})"));
     }
+    if again.is_ok() {
+        // Not used: a program the kernel takes only with the log on is a
+        // quirk to be found out.
+        out.push_str("; with the verifier's log on it was taken");
+    }
+    Err(out)
+}
+
+/// Whether this kernel runs BPF programs of wanderlan at all, with the
+/// capabilities of the caller: loads the smallest (`r0 = -1; exit`). The
+/// error says why not.
+pub fn probe() -> Result<(), String> {
+    let mut a = Asm::default();
+    a.movi(R0, TC_ACT_UNSPEC);
+    a.exit();
+    load(&a.finish(), "wl_probe").map(drop)
 }
 
 fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {
@@ -267,7 +294,11 @@ fn put64(attr: &mut [u8; ATTR_SIZE], at: usize, v: u64) {
 }
 
 #[allow(unsafe_code)]
-fn prog_load(insns: &[u8], name: &str, log: Option<&mut Vec<u8>>) -> std::io::Result<OwnedFd> {
+fn prog_load(
+    insns: &[u8],
+    name: &str,
+    log: Option<(&mut Vec<u8>, u32)>,
+) -> std::io::Result<OwnedFd> {
     use std::os::fd::FromRawFd as _;
     let license = c"Dual MIT/GPL";
     let name = &name.as_bytes()[..name.len().min(15)];
@@ -276,8 +307,8 @@ fn prog_load(insns: &[u8], name: &str, log: Option<&mut Vec<u8>>) -> std::io::Re
     put32(&mut attr, 4, u32::try_from(insns.len() / 8).unwrap_or(0));
     put64(&mut attr, 8, insns.as_ptr() as u64);
     put64(&mut attr, 16, license.as_ptr() as u64);
-    if let Some(log) = log {
-        put32(&mut attr, 24, 1);
+    if let Some((log, level)) = log {
+        put32(&mut attr, 24, level);
         put32(&mut attr, 28, u32::try_from(log.len()).unwrap_or(0));
         put64(&mut attr, 32, log.as_mut_ptr() as u64);
     }
