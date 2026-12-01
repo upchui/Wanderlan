@@ -58,6 +58,11 @@ need a decision by the project owner.
      (before: 64 per VLAN, refusing more), and the endpoints of the clients
      behind NAT one of 4096 (before: 8 per client): a flood of forged
      keepalives for one client could push out others.
+   * Learning where the clients behind NAT are looks at frames of up to
+     150 bytes only (the longest keepalive: Ethernet, IPv4 with 40 bytes of
+     options, UDP, VXLAN and the keepalive frame of 60 bytes), so that the
+     data of the tunnels costs it four instructions: a keepalive padded
+     beyond that on the way would not be learned (no NAT is known to pad).
 9. **Uplinks that come and go.** Where the clients behind NAT are is learned
    in the programs of the uplinks; a new uplink (a PPP or WireGuard
    interface that is built anew) gets its program with the next periodic

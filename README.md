@@ -1002,7 +1002,8 @@ once more before every start in case that could not run):
   bridge, bond, team or Open vSwitch, but maybe of a VRF: the bridge or bond
   itself; not where a classic `ingress` qdisc or a filter of other software
   is in its place, which the log says once), the keepalives of the clients (`learn=51822`, `l3`
-  on one without an Ethernet header such as WireGuard or PPP): their source
+  on one without an Ethernet header such as WireGuard or PPP; a frame longer
+  than a keepalive can be, 150 bytes, costs it a comparison): their source
   address and port go into a map of the daemon (`wl_learn`, by tunnel port
   and VNI, with the time of the last one); on the way out of a tunnel of a
   site that passes VLANs on between servers, its split horizon
@@ -1172,7 +1173,10 @@ without DF. If it gets no answer, it logs `Fragmented packets to "<peer>"
 are lost on the way` and from then on splits the IPv4 packets towards that
 peer itself: a packet larger than the path MTU − 54 (1446 bytes on a path
 of 1500) leaves as two IPv4 fragments (DF cleared, as VPN gateways do), each
-of which fits the tunnel; the destination puts them together. This runs in
+of which fits the tunnel; the destination puts them together. The fragments
+keep the hash of their flow, so the tunnel sends them from the source port of
+the flow's other packets (the same receive queue at the peer, no
+reordering). This runs in
 the kernel, in the BPF program on the tunnel interface (`tc filter show dev
 <tunnel> egress` shows `wl e… frag=1446`); a packet that fits costs one
 comparison. The status says it at the tunnel (`wanderlan status`, the peer

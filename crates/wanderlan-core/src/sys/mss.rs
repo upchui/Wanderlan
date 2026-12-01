@@ -37,7 +37,7 @@
 //! Outgoing, only frames the bridge forwards are clamped (they came in on
 //! an interface: `ingress_ifindex` is set): the forward hook never saw the
 //! frames of the box itself, such as the keepalives and probes it sends
-//! with AF_PACKET.
+//! with AF_PACKET. Those leave after the first two instructions.
 //!
 //! Where it differs, all harmless (the MSS fits the path of the tunnel):
 //!
@@ -49,7 +49,8 @@
 //!   gets a right checksum: nftables updates it as if the offset were even.
 //!
 //! A frame that is no SYN costs one `bpf_skb_load_bytes` of its headers and
-//! a few comparisons (one that is no IP three instructions). Only a SYN, a
+//! a few comparisons (one that is no IP three instructions; outgoing two
+//! more, for where it came in). Only a SYN, a
 //! frame with IPv4 options or IPv6 extension headers is looked at further
 //! (the options read one at a time onto the same place of the stack: no
 //! loops, no variable offsets on the stack). Not read directly (`data`,
@@ -137,6 +138,10 @@ pub(super) fn emit(a: &mut Asm, mss: Mss, direction: Direction, next: Label, dro
     let tcp = a.label();
     let found = a.label();
 
+    // Outgoing, a frame of the box itself goes on at once (it went on
+    // unchanged anyway, only later: no write comes before the checks of
+    // a SYN).
+    gate(a, direction, next);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     a.jmpi(JEQ, R2, be16(0x0800), v4);
     a.jmpi(JNE, R2, be16(0x86dd), next);
@@ -173,7 +178,6 @@ pub(super) fn emit(a: &mut Asm, mss: Mss, direction: Direction, next: Label, dro
     // From here on (SYNs, IPv4 options, IPv6 extension headers) every check
     // of nftables. IPv4 (TCP), its header on the stack: r9 the TCP header.
     a.bind(slow4);
-    gate(a, direction, next);
     a.ldx(Size::B, R2, R10, S_HDR);
     a.mov(R3, R2);
     a.alui(RSH, R3, 4);
@@ -201,7 +205,6 @@ pub(super) fn emit(a: &mut Asm, mss: Mss, direction: Direction, next: Label, dro
     // IPv6, its header on the stack: r7 the next header, r9 where it
     // starts.
     a.bind(slow6);
-    gate(a, direction, next);
     a.ldx(Size::B, R2, R10, S_HDR);
     a.alui(RSH, R2, 4);
     a.jmpi(JNE, R2, 6, next);
@@ -586,9 +589,10 @@ mod tests {
     }
 
     /// A frame that is no SYN leaves after one load of its headers and a few
-    /// instructions (one that is no IP after three); a SYN goes on to the
-    /// option and is clamped, IPv4 options and IPv6 extension headers are
-    /// looked at. Outgoing, a SYN of the box itself leaves before.
+    /// instructions (one that is no IP after three; outgoing two more); a
+    /// SYN goes on to the option and is clamped, IPv4 options and IPv6
+    /// extension headers are looked at. Outgoing, a frame of the box itself
+    /// leaves after two, a SYN too.
     #[test]
     fn frames_that_are_no_syn_leave_at_once() {
         let ack = tcp(1, FLAG_ACK, &mss_opt(1460), 0);
@@ -610,19 +614,20 @@ mod tests {
         for direction in [Direction::Ingress, Direction::Egress] {
             let insns = hookgen::program(&spec(direction));
             // The instructions of the block and 3 of the program (r6, the
-            // return value, exit).
+            // return value, exit); outgoing 2 for the gate.
+            let gate = if direction == Direction::Egress { 2 } else { 0 };
             let run = |frame: &[u8]| run(&insns, frame, 7);
-            assert_eq!(run(&arp), passed(3 + 3, 0), "no IP");
-            assert_eq!(run(&udp4), passed(11 + 3, 1), "IPv4, UDP");
+            assert_eq!(run(&arp), passed(gate + 3 + 3, 0), "no IP");
+            assert_eq!(run(&udp4), passed(gate + 11 + 3, 1), "IPv4, UDP");
             assert_eq!(
                 run(&frame4(&[], 0, ack.clone())),
-                passed(16 + 3, 1),
+                passed(gate + 16 + 3, 1),
                 "IPv4, TCP"
             );
-            assert_eq!(run(&udp6), passed(17 + 3, 1), "IPv6, UDP");
+            assert_eq!(run(&udp6), passed(gate + 17 + 3, 1), "IPv6, UDP");
             assert_eq!(
                 run(&frame6(&[], ack.clone())),
-                passed(15 + 3, 1),
+                passed(gate + 15 + 3, 1),
                 "IPv6, TCP"
             );
             // A frame too short for a TCP header: no more either.
@@ -641,8 +646,9 @@ mod tests {
             assert_eq!(run(&frame6(&dest, ack.clone())).map(|r| r.loads), Some(3));
         }
         let egress = hookgen::program(&spec(Direction::Egress));
-        let syn4 = frame4(&[], 0, syn.clone());
-        assert_eq!(run(&egress, &syn4, 0).map(|r| r.loads), Some(1));
+        for own in [frame4(&[], 0, syn.clone()), frame6(&dest, syn), arp] {
+            assert_eq!(run(&egress, &own, 0), passed(2 + 3, 0));
+        }
     }
 
     /// The block writes the frame through two helpers only and never reads

@@ -885,20 +885,42 @@ fn divert4(a: &mut Asm, divert: &[&Divert], next: Label) {
                 a.tree32(R2, &leaves, to_router);
             }
             // Its own gateway: TCP to the router address port 2869 (UPnP),
-            // UDP to port 5351 (NAT-PMP).
+            // UDP to port 5351 (NAT-PMP). First what that needs of the
+            // headers as they are, before the transport header is looked
+            // for (`l4` only adds `LATER` to the protocol): the protocol,
+            // the address of TCP, the port of UDP where the header has no
+            // options and the first load took it.
             a.bind(gateway);
             if d.upnp {
                 let tcp = a.label();
                 let udp = a.label();
+                let valid = a.label();
+                let tcp_first = a.label();
+                a.ldx(Size::B, R2, R10, S_HDR + 23);
+                a.jmpi(JEQ, R2, PROTO_TCP, tcp_first);
+                if d.natpmp {
+                    a.jmpi(JNE, R2, PROTO_UDP, skip);
+                    a.ldx(Size::B, R2, R10, S_HDR + 14);
+                    a.jmpi(JNE, R2, 0x45, valid);
+                    a.jmpi(JNE, R8, ETH + IP + TH, valid);
+                    a.ldx(Size::H, R2, R10, S_HDR + 36);
+                    a.jmpi(JNE, R2, be16(NATPMP_PORT), skip);
+                    a.ja(valid);
+                } else {
+                    a.ja(skip);
+                }
+                a.bind(tcp_first);
+                a.ldx(Size::W, R2, R10, S_HDR + 30);
+                a.jmp32i(JNE, R2, u32::from_le_bytes(ROUTER_ADDRESS.octets()), skip);
+                a.bind(valid);
                 l4(a, false, skip);
                 a.jmpi(JEQ, R2, PROTO_TCP, tcp);
                 if d.natpmp {
                     a.jmpi(JEQ, R2, PROTO_UDP, udp);
                 }
                 a.ja(skip);
+                // (TCP to the router address: looked at above.)
                 a.bind(tcp);
-                a.ldx(Size::W, R2, R10, S_HDR + 30);
-                a.jmp32i(JNE, R2, u32::from_le_bytes(ROUTER_ADDRESS.octets()), skip);
                 th(a, false, 2, Size::H, R2, skip);
                 a.jmpi(JEQ, R2, be16(IGD_PORT), to_router);
                 a.ja(skip);
@@ -1707,7 +1729,7 @@ mod tests {
                 0,
             ),
             ("IPv4 multicast", &trunk_in, 0, None, &mdns, pass, 9, 0),
-            ("IPv4 kept", &trunk_in, 0, None, &private, pass, 67, 1),
+            ("IPv4 kept", &trunk_in, 0, None, &private, pass, 43, 1),
             (
                 "IPv4 to the router",
                 &trunk_in,
@@ -2006,6 +2028,19 @@ mod tests {
                     true,
                 ),
                 ("NAT-PMP", None, udp4([10, 0, 0, 1], 5351), true),
+                (
+                    "NAT-PMP behind IP options",
+                    None,
+                    v4(
+                        GATEWAY,
+                        [10, 0, 0, 1],
+                        17,
+                        &[1, 1, 1, 1],
+                        0,
+                        &udp(5000, 5351),
+                    ),
+                    true,
+                ),
                 (
                     "NAT-PMP, a later fragment",
                     None,

@@ -41,13 +41,17 @@
 //! keepalive in fragments counted once whole (here its first fragment
 //! counts); on 5.15 before a later stable release nftables read a later
 //! fragment as if it began with UDP (no such fragment starts with the
-//! headers of a keepalive).
+//! headers of a keepalive); a frame longer than 150 bytes is not looked at
+//! (a keepalive padded beyond that on the way would be missed; no NAT is
+//! known to pad).
 //!
 //! It runs on every frame of the uplink, so it starts with what costs
-//! least: a frame that is no IPv4 leaves after two instructions; an IPv4
-//! one costs one `bpf_skb_load_bytes` of its headers (IP, UDP, VXLAN, the
-//! inner Ethernet header) and leaves after its destination port (13
-//! instructions in all for one tunnel port). Only a packet to a tunnel port
+//! least: a frame that is no IPv4 leaves after two instructions, one longer
+//! than a keepalive can be (150 bytes: Ethernet, IPv4 with 40 bytes of
+//! options, UDP, VXLAN and the keepalive frame of 60 bytes) after four; a
+//! shorter IPv4 one costs one `bpf_skb_load_bytes` of its headers (IP, UDP,
+//! VXLAN, the inner Ethernet header) and leaves after its destination port
+//! (15 instructions in all for one tunnel port). Only a packet to a tunnel port
 //! is looked at further, the header checksum and the map last. IP options
 //! cost a second load (and a third for more than 28 bytes of them): their
 //! words count for the checksum, and UDP starts after them.
@@ -75,6 +79,10 @@ const VXLAN_FLAGS: i32 = 0x08;
 const KEEPALIVE: u16 = 0x88b5;
 /// `skb->pkt_type` of a frame for another host.
 const PACKET_OTHERHOST: i32 = 3;
+/// The longest frame a keepalive comes in: Ethernet, IPv4 with the most
+/// options (60 bytes), UDP and VXLAN, the keepalive frame. A longer one is
+/// not looked at.
+const LONGEST: i32 = ETH + 60 + 8 + 8 + crate::nat::KEEPALIVE_LEN as i32;
 
 // The stack, at its bottom (every field aligned to its size). The key and
 // the value are written with stores of 8 bytes (spills of a register, see
@@ -170,6 +178,8 @@ pub(super) fn emit(a: &mut Asm, learn: &Learn, next: Label) {
     // keepalive). Without options, on unless to a tunnel port.
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     a.jmpi(JNE, R2, be16(0x0800), next);
+    a.ldx(Size::W, R2, R6, SKB_LEN);
+    a.jmpi(JGT, R2, LONGEST, next);
     a.movi(R2, off);
     load(a, S_HDR, IP + TAIL, next);
     a.ldx(Size::B, R2, R10, S_HDR);
@@ -652,6 +662,14 @@ mod tests {
                 },
                 learned.clone(),
             ),
+            case(
+                "longer than a keepalive can be",
+                Packet {
+                    padding: 151 - 110,
+                    ..keepalive.clone()
+                },
+                None,
+            ),
             Case {
                 what: "a header of 16 bytes",
                 frame: short,
@@ -885,8 +903,9 @@ mod tests {
     }
 
     /// What it costs: a frame that is no IPv4 leaves after two
-    /// instructions, an IPv4 packet to no tunnel port after one load of its
-    /// headers and 13 instructions (one tunnel port; 15 for two).
+    /// instructions, a longer one than a keepalive after four, an IPv4
+    /// packet to no tunnel port after one load of its headers and 15
+    /// instructions (one tunnel port; 17 for two).
     #[test]
     fn frames_that_are_no_keepalive_leave_at_once() {
         let one = HookSpec {
@@ -913,14 +932,17 @@ mod tests {
         tcp[23] = 6;
         // The instructions of the block and 3 of the program (r6, the
         // return value, exit).
-        for (spec, cost) in [(one, 13), (spec(false), 15)] {
+        let mut long = other.clone();
+        long.resize(151, 0);
+        for (spec, cost) in [(one, 15), (spec(false), 17)] {
             let insns = hookgen::program(&spec);
             let run = |frame: &[u8]| run(&insns, frame, &skb(frame, None));
             assert_eq!(run(&arp), passed(2 + 3, 0), "no IP");
+            assert_eq!(run(&long), passed(4 + 3, 0), "long");
             assert_eq!(run(&other), passed(cost + 3, 1), "UDP to another port");
             assert_eq!(run(&tcp), passed(cost + 3, 1), "TCP");
             // A packet too short for a keepalive: the load fails.
-            assert_eq!(run(&other[..60]), passed(9 + 3, 1), "short");
+            assert_eq!(run(&other[..60]), passed(11 + 3, 1), "short");
             // A keepalive: on to the map, and no further load.
             let keepalive = Packet::default().frame();
             assert_eq!(run(&keepalive).loads, 1);

@@ -23,8 +23,12 @@
 //! 15 into bit 31, makes 0 into 1 (for 0 the kernel would hash the MAC
 //! addresses instead) and sets it (`bpf_set_hash`: a software hash of layer
 //! 4, which `skb_get_hash` returns as it is, and the tunnel packet keeps).
-//! Flows keep hashes of their own (all bits but bit 31), for the queues of
-//! the uplink.
+//! A hash that has that form already (half of them) is left as it is: the
+//! frame has it once `bpf_get_hash_recalc` returned it, and the tunnel
+//! takes it as it is (only its flags of a hash of layer 4 and of software
+//! stay what they were; nothing between the program and the tunnel looks
+//! at them). Flows keep hashes of their own (all bits but bit 31), for the
+//! queues of the uplink.
 //!
 //! Every frame gets it: those the bridge forwards, those the box sends
 //! itself (the keepalives, through AF_PACKET: no gate on the interface a
@@ -35,9 +39,9 @@
 //! rule of older versions (table `ip wanderlan`, output hook, per tunnel
 //! through NAT: `udp sport P+1 @th,64,8 0x08 @th,96,24 <VNI> udp sport set
 //! P`): no packet leaves from P+1 any more, on no kernel. The port itself
-//! is not in the code: the block is the same for every tunnel. 10
-//! instructions per frame, two helpers that neither read nor write the
-//! packet.
+//! is not in the code: the block is the same for every tunnel. 8
+//! instructions and one helper per frame whose hash has the form already,
+//! else 15 to 17 and two helpers; none of them reads or writes the packet.
 
 use super::bpf::*;
 
@@ -45,11 +49,22 @@ use super::bpf::*;
 /// lower port of its range, r6 the skb: on to the instructions after it.
 /// Nothing is left in the registers.
 pub(super) fn emit(a: &mut Asm) {
+    let fix = a.label();
     let set = a.label();
+    let done = a.label();
     a.mov(R1, R6);
     a.call(GET_HASH_RECALC);
+    // A hash whose bit 31 is its bit 15 already, and not 0, stays as it is
+    // (setting it would not change it).
+    a.mov(R2, R0);
+    a.alui(RSH, R2, 16);
+    a.alu(XOR, R2, R0);
+    a.alui(AND, R2, 0x8000);
+    a.jmpi(JNE, R2, 0, fix);
+    a.jmpi(JNE, R0, 0, done);
     // r2: bit 15 of the hash as bit 31, then the other 31 bits. (Masks of
     // 31 bits: as immediates they are positive, nothing is sign-extended.)
+    a.bind(fix);
     a.mov(R2, R0);
     a.alui(AND, R2, 0x8000);
     a.alui(LSH, R2, 16);
@@ -60,6 +75,7 @@ pub(super) fn emit(a: &mut Asm) {
     a.bind(set);
     a.mov(R1, R6);
     a.call(SET_HASH);
+    a.bind(done);
 }
 
 #[cfg(test)]
@@ -99,7 +115,9 @@ mod tests {
                 (ALU64, MOV) => r[dst] = v,
                 (ALU64, AND) => r[dst] &= v,
                 (ALU64, OR) => r[dst] |= v,
+                (ALU64, XOR) => r[dst] ^= v,
                 (ALU64, LSH) => r[dst] <<= v,
+                (ALU64, RSH) => r[dst] >>= v,
                 (JMP, CALL) => {
                     match i.imm {
                         GET_HASH_RECALC => r[0] = u64::from(hash),
@@ -124,8 +142,8 @@ mod tests {
     }
 
     /// Every hash becomes one from which both formulas pick P; it differs
-    /// from the frame's own in bit 31 at most (0 becomes 1). 10
-    /// instructions per frame (11 for a hash 0).
+    /// from the frame's own in bit 31 at most (0 becomes 1). One that has
+    /// that form already is not set again: 8 instructions, else 15 to 17.
     #[test]
     fn every_frame_leaves_from_the_lower_port() {
         let insns = hookgen::program(&HookSpec {
@@ -145,15 +163,19 @@ mod tests {
         for hash in hashes {
             upper += usize::from(picked(hash, true) == PORT + 1);
             let (set, n) = run(&insns, hash);
-            let set = set.unwrap_or_else(|| panic!("{hash:#x}: no hash set"));
-            assert_eq!(picked(set, false), PORT, "{hash:#x}: up to 7.0");
-            assert_eq!(picked(set, true), PORT, "{hash:#x}: since 7.1");
+            let has = set.unwrap_or(hash);
+            assert_eq!(picked(has, false), PORT, "{hash:#x}: up to 7.0");
+            assert_eq!(picked(has, true), PORT, "{hash:#x}: since 7.1");
             // The block, and 3 of the program (r6, the return value, exit).
-            if hash & 0x7fff_ffff == 0 {
-                assert_eq!((set, n - 3), (1, 11), "{hash:#x}");
+            let formed = hash != 0 && (hash >> 31) == (hash >> 15) & 1;
+            if formed {
+                assert_eq!((set, n - 3), (None, 8), "{hash:#x}");
+            } else if hash & 0x7fff_ffff == 0 {
+                assert_eq!(set, Some(1), "{hash:#x}");
+                assert!((16..=17).contains(&(n - 3)), "{hash:#x}: {n}");
             } else {
-                assert_eq!(set & 0x7fff_ffff, hash & 0x7fff_ffff, "{hash:#x}");
-                assert_eq!(n - 3, 10, "{hash:#x}");
+                assert_eq!(set, Some(hash ^ 0x8000_0000), "{hash:#x}");
+                assert_eq!(n - 3, 15, "{hash:#x}");
             }
         }
         // Without it about half of them would leave from P+1 since 7.1.
@@ -425,6 +447,94 @@ mod tests {
                         "all of it: {got:?}"
                     );
                     assert!(got.iter().all(|(p, _)| *p == SPORT), "{got:?}");
+
+                    for link in [vx, a] {
+                        net.delete_link(link).await.unwrap();
+                    }
+                });
+            });
+        }
+
+        /// The parts of a packet split by the program of a tunnel (any
+        /// source port, one per flow: [`crate::sys::frag`]) leave from the
+        /// port of their flow, that of its packets that fit: they have its
+        /// hash, not one of their own headers (fragments: the addresses
+        /// alone).
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn the_parts_of_a_packet_leave_from_the_port_of_its_flow() {
+            /// An inner UDP frame of the flow from INNER and `port`, with
+            /// `payload` bytes.
+            fn udp(port: u16, payload: usize) -> Vec<u8> {
+                let mut f = inner(INNER, port, None);
+                f.truncate(14 + 20 + 8);
+                f.extend((0..payload).map(|i| (i % 251) as u8));
+                let len = |n: usize| u16::try_from(n).unwrap().to_be_bytes();
+                f[16..18].copy_from_slice(&len(20 + 8 + payload));
+                f[38..40].copy_from_slice(&len(8 + payload));
+                f
+            }
+            restricted(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let net = Netlink::connect().unwrap();
+                    net.create_veth("wlfa", "wlfb", [2, 0, 0, 0, 9, 5])
+                        .await
+                        .unwrap();
+                    let (a, b) = (index(&net, "wlfa").await, index(&net, "wlfb").await);
+                    up(&net, a).await;
+                    up(&net, b).await;
+                    net.handle()
+                        .address()
+                        .add(a, IpAddr::V4(LOCAL), 24)
+                        .execute()
+                        .await
+                        .unwrap();
+                    net.handle()
+                        .neighbours()
+                        .add(a, IpAddr::V4(REMOTE))
+                        .link_layer_address(&[2, 0, 0, 0, 9, 6])
+                        .execute()
+                        .await
+                        .unwrap();
+                    let params = VxlanParams {
+                        vni: 4243,
+                        port: DPORT,
+                        source_port: None,
+                    };
+                    net.create_vxlan("wlfvx", &params, 1450).await.unwrap();
+                    let vx = index(&net, "wlfvx").await;
+                    up(&net, vx).await;
+                    net.set_tunnel_remote(
+                        vx,
+                        "wlfvx",
+                        DPORT,
+                        Some(SocketAddrV4::new(REMOTE, DPORT)),
+                    )
+                    .await
+                    .unwrap();
+                    net.add_clsact(vx).await.unwrap();
+                    let spec = HookSpec {
+                        frag: Some(1000),
+                        ..HookSpec::new(Direction::Egress)
+                    };
+                    net.set_hook(vx, &spec).await.unwrap();
+                    let (tx, rx) = (socket(vx, false), socket(b, false));
+                    let mut ports = std::collections::BTreeSet::new();
+                    for flow in 0..8 {
+                        // A datagram that fits, then one in two parts.
+                        send(&tx, &udp(3000 + flow, 100));
+                        send(&tx, &udp(3000 + flow, 1300));
+                        let got = received(&rx, INNER);
+                        assert_eq!(got.len(), 3, "flow {flow}: {got:?}");
+                        assert!(got.iter().all(|(p, _)| *p == got[0].0), "{got:?}");
+                        ports.insert(got[0].0);
+                    }
+                    // (The flows themselves leave from ports of their own.)
+                    assert!(ports.len() > 1, "{ports:?}");
 
                     for link in [vx, a] {
                         net.delete_link(link).await.unwrap();

@@ -55,7 +55,9 @@
 //! through helpers (`bpf_skb_store_bytes`, `bpf_l4_csum_replace`,
 //! `bpf_skb_vlan_push` …), never directly: for a program that writes
 //! directly the verifier adds a prologue that copies every cloned frame
-//! (floods, taps) before it runs. The programs are loaded with only the
+//! (floods, taps) before it runs. A program stores into memory only on the
+//! stack and into a value of a map that a lookup found (the counter of a
+//! speed test). The programs are loaded with only the
 //! capabilities of the service (`CAP_BPF`, not `CAP_PERFMON`): no variable
 //! offsets on the stack or added to packet pointers, and on 5.15 and early
 //! 6.1 (Raspberry Pi OS 11) no comparison of a packet pointer with
@@ -158,8 +160,8 @@ pub fn counts(spec: &HookSpec) -> bool {
 /// One more in the counter `what` of the interface the program runs on
 /// (`__sk_buff.ifindex`: the program is the same on every interface), in
 /// the map of the counters (a placeholder, see [`load`]): the value of this
-/// CPU onto the stack, one added, written back with the helper (the program
-/// stores onto the stack only); a new entry starts with 1, a full map takes
+/// CPU onto the stack, one added, written back with the helper (one way for
+/// a value found and a new one); a new entry starts with 1, a full map takes
 /// none. r6 the skb; r0 to r5 and the stack at [`S_COUNT_KEY`] and
 /// [`S_COUNT_VAL`] are used.
 pub(super) fn count(a: &mut Asm, what: Count) {
@@ -823,30 +825,138 @@ mod tests {
         assert_eq!(ops(&both[..start]), ops(&first[..start]));
     }
 
+    /// What [`stray_stores`] knows of a register: the value a map lookup
+    /// returned (at that instruction) before it was compared with 0, that
+    /// value where it is not 0, or anything else.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Ptr {
+        MaybeNull(usize),
+        Value,
+        Other,
+    }
+
+    /// The stores to memory (ST, STX, in any mode) that go neither to the
+    /// stack (r10) nor to a value of a map: through the pointer
+    /// `bpf_map_lookup_elem` returned (or a copy), on the way where a
+    /// comparison found it not 0. On every way through the program.
+    fn stray_stores(insns: &[Insn]) -> Vec<String> {
+        let mut states: Vec<Option<[Ptr; 11]>> = vec![None; insns.len() + 1];
+        states[0] = Some([Ptr::Other; 11]);
+        let mut out = Vec::new();
+        for at in 0..insns.len() {
+            let Some(mut regs) = states[at].take() else {
+                continue;
+            };
+            let i = insns[at];
+            let (dst, src) = (usize::from(i.regs & 0x0f), usize::from(i.regs >> 4));
+            let (class, op) = (i.code & 0x07, i.code & 0xf0);
+            let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
+            // Where to go on, with the registers there.
+            let next: Vec<(usize, [Ptr; 11])> = match class {
+                ST | STX => {
+                    if dst != usize::from(R10) && regs[dst] != Ptr::Value {
+                        out.push(format!("a store at {at} through r{dst} ({:?})", regs[dst]));
+                    }
+                    vec![(at + 1, regs)]
+                }
+                LD => {
+                    regs[dst] = Ptr::Other;
+                    vec![(at + 2, regs)]
+                }
+                LDX => {
+                    regs[dst] = Ptr::Other;
+                    vec![(at + 1, regs)]
+                }
+                ALU | ALU64 => {
+                    regs[dst] = if class == ALU64 && op == MOV && i.code & X != 0 {
+                        regs[src]
+                    } else {
+                        Ptr::Other
+                    };
+                    vec![(at + 1, regs)]
+                }
+                _ if op == CALL => {
+                    regs[..=5].fill(Ptr::Other);
+                    if i.imm == MAP_LOOKUP_ELEM {
+                        regs[0] = Ptr::MaybeNull(at);
+                    }
+                    vec![(at + 1, regs)]
+                }
+                _ if op == EXIT => Vec::new(),
+                _ if op == JA => vec![(to, regs)],
+                _ => {
+                    // A comparison of a lookup's value with 0: not 0 on one
+                    // way (every copy of it), 0 on the other.
+                    let mut taken = regs;
+                    if let (JMP, JEQ | JNE, 0, 0, Ptr::MaybeNull(id)) =
+                        (class, op, i.code & X, i.imm, regs[dst])
+                    {
+                        let (zero, not) = if op == JEQ {
+                            (&mut taken, &mut regs)
+                        } else {
+                            (&mut regs, &mut taken)
+                        };
+                        for (z, n) in zero.iter_mut().zip(not.iter_mut()) {
+                            if *n == Ptr::MaybeNull(id) {
+                                *z = Ptr::Other;
+                                *n = Ptr::Value;
+                            }
+                        }
+                    }
+                    vec![(at + 1, regs), (to, taken)]
+                }
+            };
+            for (n, regs) in next {
+                match &mut states[n] {
+                    Some(there) => {
+                        for (a, b) in there.iter_mut().zip(regs) {
+                            if *a != b {
+                                *a = Ptr::Other;
+                            }
+                        }
+                    }
+                    none => *none = Some(regs),
+                }
+            }
+        }
+        out
+    }
+
     #[test]
     fn packets_are_only_written_through_helpers() {
-        // A store to memory (ST, STX, in any mode) goes to the stack (r10)
+        // A store to memory goes to the stack (r10) or to a value of a map
         // only: a direct write into the packet would make the verifier copy
         // every cloned frame before the program runs. Nor is the packet read
         // directly (see the module doc).
         for (what, insns) in programs() {
             for (at, insn) in insns.iter().enumerate() {
-                let class = insn.code & 0x07;
                 assert!(
-                    class != LDX
+                    insn.code & 0x07 != LDX
                         || insn.regs >> 4 != R6
                         || ![SKB_DATA, SKB_DATA_END].contains(&insn.off),
                     "{what}: the packet read directly at {at}"
                 );
-                if class == ST || class == STX {
-                    assert_eq!(
-                        insn.regs & 0x0f,
-                        R10,
-                        "{what}: a store at {at} not to the stack"
-                    );
-                }
             }
+            let stray = stray_stores(&insns);
+            assert!(stray.is_empty(), "{what}:\n{}", stray.join("\n"));
         }
+        // The check itself: a store through a lookup's value before it was
+        // compared with 0, or through the skb, is found; one after it not.
+        let mut a = Asm::default();
+        let done = a.label();
+        a.mov(R6, R1);
+        a.ld_map_fd(R1, MAP_COUNT);
+        a.mov(R2, R10);
+        a.call(MAP_LOOKUP_ELEM);
+        a.mov(R7, R0);
+        a.sti(Size::DW, R7, 0, 1);
+        a.jmpi(JEQ, R0, 0, done);
+        a.sti(Size::DW, R7, 0, 1);
+        a.bind(done);
+        a.sti(Size::W, R6, 0, 1);
+        a.exit();
+        let stray = stray_stores(&a.finish());
+        assert_eq!(stray.len(), 2, "{stray:?}");
     }
 
     /// What [`spill_conflicts`] knows of a register: a place on the stack
@@ -901,6 +1011,8 @@ mod tests {
             let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
             let mut next = vec![at + 1];
             match class {
+                // (A store into a value of a map: not the stack.)
+                ST | STX if dst != usize::from(R10) => {}
                 ST | STX => {
                     let off = i64::from(i.off);
                     let slot = off.div_euclid(8);

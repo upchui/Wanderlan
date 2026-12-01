@@ -10,6 +10,38 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Cheaper BPF blocks, and the parts of a split packet keep their flow
+
+- The blocks of the BPF programs take shortcuts that give the same verdict
+  and frame as before: the MSS clamp lets the frames of the box itself go
+  first, on the way out (5 instructions instead of about 19); learning
+  where the clients behind NAT are skips every frame longer than a
+  keepalive can be (150 bytes) before it reads a byte (docs/OPEN-QUESTIONS.md:
+  a keepalive padded beyond that would no longer be learned); the source
+  port through NAT leaves a flow hash that has the form already as it is
+  (no `bpf_set_hash` for half the flows; only the flags of the hash, of
+  layer 4 and of software, then stay what they were); the breakout of a
+  trunk looks at the protocol, the address of UPnP and the port of
+  NAT-PMP before it looks for the transport header of a frame to a local
+  address (24 instructions less for most of them); the counter of a speed
+  test adds one through the pointer of its map lookup instead of a second
+  helper call (the programs store into memory only on the stack and into a
+  value of a map that a lookup found; the tests check that on every way).
+- Fix: the parts of an IPv4 packet the tunnel splits keep the hash of its
+  flow (`bpf_get_hash_recalc` before the first header is written). Before,
+  the tunnel computed the hash of each part from its fragment header (the
+  addresses alone), so the parts left from another source port than the
+  rest of the flow, reached the peer on another receive queue and could be
+  reordered against the packets of the flow around them. A kernel test
+  checks the ports.
+- `scripts/bpf-cost.sh` before and after, one session, core 4 (x86,
+  kernel 7.3; ns per run, repeated runs; the empty program 4): learning
+  on a frame of 1500 bytes 9 → 5 (the floor), the breakout of a trunk
+  for UDP to a local address 16 → 13, everything a tunnel can have 20–21
+  → 18–21; the MSS clamp (frames forwarded from a trunk) and NAT (a frame
+  with a hash) stay at 9–10 and 5, the first run of NAT on a frame without
+  a hash (the flow dissector) at 65–70.
+
 ### `wanderlan perf` sees drops, steal and the VM
 
 - `wanderlan tune` (and the calibration of `rps_transport = auto`)

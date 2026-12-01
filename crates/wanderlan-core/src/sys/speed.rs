@@ -54,10 +54,9 @@ const ENODEV: i32 = 19;
 const ETH: i32 = 14;
 /// What the program reads: the IPv4 header, UDP, the magic.
 const READ: i32 = 32;
-/// Where it puts that on the stack, then the key and the value of the map.
+/// Where it puts that on the stack, then the key of the map.
 const S_HDR: i16 = -32;
 const S_KEY: i16 = -40;
-const S_VAL: i16 = -48;
 /// Offsets in what it read.
 const PROTOCOL: i16 = 9;
 const DPORT: i16 = 22;
@@ -96,8 +95,9 @@ pub(super) fn program(magic: [u8; 4]) -> Vec<Insn> {
     a.jmpi(JNE, R2, be16(TEST_PORT), pass);
     a.ldx(Size::W, R2, R10, S_HDR + MAGIC);
     a.jmp32i(JNE, R2, u32::from_ne_bytes(magic), pass);
-    // One more in the value of this CPU (key 0): written through the
-    // helper, nothing is stored but onto the stack.
+    // One more in the value of this CPU (key 0), written where the lookup
+    // found it (a value of a map: besides the stack the only memory a
+    // program writes).
     a.sti(Size::DW, R10, S_KEY, 0);
     a.ld_map_fd(R1, MAP_COUNT);
     a.mov(R2, R10);
@@ -106,14 +106,7 @@ pub(super) fn program(magic: [u8; 4]) -> Vec<Insn> {
     a.jmpi(JEQ, R0, 0, pass);
     a.ldx(Size::DW, R3, R0, 0);
     a.alui(ADD, R3, 1);
-    a.stx(Size::DW, R10, S_VAL, R3);
-    a.ld_map_fd(R1, MAP_COUNT);
-    a.mov(R2, R10);
-    a.alui(ADD, R2, i32::from(S_KEY));
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(S_VAL));
-    a.movi(R4, 0);
-    a.call(MAP_UPDATE_ELEM);
+    a.stx(Size::DW, R0, 0, R3);
     // Every frame on to the program of wanderlan.
     a.bind(pass);
     a.movi(R0, TC_ACT_UNSPEC);

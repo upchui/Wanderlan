@@ -30,7 +30,11 @@
 //! (`bpf_skb_change_tail`). What is left is the first part. The frame is
 //! only cut at its end and a copy only before its part: kernels before 6.6
 //! (Raspberry Pi OS 11: 5.15, 6.1) cannot cut the end of a frame that lost
-//! bytes before its payload.
+//! bytes before its payload. Before the first header is written, the frame
+//! gets the hash of its flow (`bpf_get_hash_recalc`, from the header of the
+//! packet): the parts keep it, so the tunnel sends them from the source
+//! port of the flow, not from one of the fragments' own hash (addresses
+//! only), and they are not reordered against the packets of the flow.
 //!
 //! IPv6 may only be split by its sender. An IPv6 packet too large is
 //! answered as an IPv6 router answers it: the frame itself becomes an
@@ -485,6 +489,14 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     if count {
         super::hookgen::count(a, Count::Split);
     }
+    // The hash of the flow, while the header is still that of the packet
+    // (computed where the frame has none yet): every part keeps it (the
+    // copies with the frame), so the tunnel sends them from the source port
+    // of their flow, as the packets of the flow before and after them.
+    // Computed for the fragments, it would be another (of the addresses
+    // alone).
+    a.mov(R1, R6);
+    a.call(GET_HASH_RECALC);
     for k in (1..parts).rev() {
         let skip = a.label();
         let size = a.label();
