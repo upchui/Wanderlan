@@ -7,11 +7,13 @@
 //! [`super::mss`], the source port of the tunnels through NAT,
 //! [`super::nat`], learning where the clients behind NAT are,
 //! [`super::learn`], and the bridge part of the local breakouts,
-//! [`super::breakout_hook`]). The programs
+//! [`super::breakout_hook`]), and the counter of a speed test
+//! ([`super::speed`]). The programs
 //! are assembled here, so no compiler for BPF is needed; their settings are
 //! immediates, one program per spec, loaded once. The maps, of the learned
-//! endpoints and of the IPv6 routers of the breakouts, belong to the daemon
-//! ([`Map`]). Little-endian hosts (x86-64, arm64).
+//! endpoints and of the IPv6 routers of the breakouts, belong to the daemon,
+//! that of a speed test to the test ([`Map`]). Little-endian hosts (x86-64,
+//! arm64).
 
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 
@@ -87,10 +89,12 @@ pub(super) const EXIT: u8 = 0x90;
 /// immediate is the descriptor of a map: the kernel puts the map there.
 pub(super) const PSEUDO_MAP_FD: u8 = 1;
 /// The placeholders of the maps in the code ([`set_maps`]): the learned
-/// endpoints ([`super::hook::LEARN_MAP`]) and the IPv6 routers of the
-/// breakouts ([`super::hook::ROUTERS6_MAP`]).
+/// endpoints ([`super::hook::LEARN_MAP`]), the IPv6 routers of the
+/// breakouts ([`super::hook::ROUTERS6_MAP`]) and the counter of a speed
+/// test ([`super::speed`]).
 pub(super) const MAP_LEARN: i32 = 0;
 pub(super) const MAP_ROUTERS6: i32 = 1;
+pub(super) const MAP_COUNT: i32 = 2;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -422,6 +426,7 @@ const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
 const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
 const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
 /// Size of the part of `union bpf_attr` passed (the kernel takes a shorter
@@ -438,25 +443,56 @@ const STATS: [&str; 3] = ["verification time", "stack depth", "processed "];
 /// The entries of a map: (key, value).
 pub type Entries = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// A map of the daemon (not pinned: it goes with the last descriptor, of
-/// the daemon or of a program that uses it).
+/// A map of the daemon or of a speed test (not pinned: it goes with the
+/// last descriptor, of its owner or of a program that uses it).
 #[derive(Debug)]
 pub struct Map {
     fd: OwnedFd,
     key_size: usize,
     value_size: usize,
     max: u32,
+    /// A map with a value per CPU: how many CPUs the kernel copies a value
+    /// for ([`possible_cpus`]).
+    cpus: Option<usize>,
 }
 
 impl Map {
     /// Creates an LRU hash map named `name` (at most 15 characters) with
     /// keys and values of these sizes and at most `max` entries.
-    #[allow(unsafe_code)]
     pub fn lru_hash(name: &str, key_size: u32, value_size: u32, max: u32) -> Result<Self, String> {
+        Self::create(
+            BPF_MAP_TYPE_LRU_HASH,
+            name,
+            (key_size, value_size, max),
+            None,
+        )
+    }
+
+    /// Creates an array with a value per CPU (`BPF_MAP_TYPE_PERCPU_ARRAY`)
+    /// named `name` (at most 15 characters): `max` entries (keys `0..max`,
+    /// u32) of values of `value_size` bytes, all zero. A program adds to the
+    /// value of the CPU it runs on, without atomic operations.
+    pub fn percpu_array(name: &str, value_size: u32, max: u32) -> Result<Self, String> {
+        let cpus = possible_cpus().map_err(|e| format!("create the BPF map {name}: {e}"))?;
+        Self::create(
+            BPF_MAP_TYPE_PERCPU_ARRAY,
+            name,
+            (4, value_size, max),
+            Some(cpus),
+        )
+    }
+
+    #[allow(unsafe_code)]
+    fn create(
+        kind: u32,
+        name: &str,
+        (key_size, value_size, max): (u32, u32, u32),
+        cpus: Option<usize>,
+    ) -> Result<Self, String> {
         let fail = |e: &dyn std::fmt::Display| format!("create the BPF map {name}: {e}");
         raise_memlock();
         let mut attr = [0u8; ATTR_SIZE];
-        put32(&mut attr, 0, BPF_MAP_TYPE_LRU_HASH);
+        put32(&mut attr, 0, kind);
         put32(&mut attr, 4, key_size);
         put32(&mut attr, 8, value_size);
         put32(&mut attr, 12, max);
@@ -471,7 +507,17 @@ impl Map {
             key_size: usize::try_from(key_size).map_err(|e| fail(&e))?,
             value_size: usize::try_from(value_size).map_err(|e| fail(&e))?,
             max,
+            cpus,
         })
+    }
+
+    /// The bytes the kernel copies for the value of a key: of a map with a
+    /// value per CPU those of every possible CPU, each padded to 8 bytes.
+    fn value_len(&self) -> usize {
+        match self.cpus {
+            Some(cpus) => cpus * self.value_size.next_multiple_of(8),
+            None => self.value_size,
+        }
     }
 
     /// Its descriptor, for [`super::hookgen::load`].
@@ -493,8 +539,9 @@ impl Map {
         attr
     }
 
-    /// All entries: (key, value). One that comes or goes meanwhile may be
-    /// missing; none is listed twice.
+    /// All entries: (key, value; of a map with a value per CPU those of
+    /// every CPU, see [`Map::value_len`]). One that comes or goes meanwhile
+    /// may be missing; none is listed twice.
     pub fn entries(&self) -> Result<Entries, String> {
         // (The caller names the map.)
         let fail = |e: std::io::Error| e.to_string();
@@ -511,7 +558,7 @@ impl Map {
                 other => other.map_err(fail)?,
             };
             if seen.insert(next.clone()) {
-                let mut value = vec![0u8; self.value_size];
+                let mut value = vec![0u8; self.value_len()];
                 let mut attr = self.elem(Some(&next), Some(&mut value));
                 match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) {
                     Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
@@ -540,12 +587,27 @@ impl Map {
         }
     }
 
+    /// The values of `key` of every possible CPU, of a map with a value per
+    /// CPU.
+    pub fn per_cpu(&self, key: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        if self.cpus.is_none() || key.len() != self.key_size {
+            return Err("no such key in a BPF map with a value per CPU".into());
+        }
+        let mut values = vec![0u8; self.value_len()];
+        let mut attr = self.elem(Some(key), Some(&mut values));
+        sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr).map_err(|e| format!("read the BPF map: {e}"))?;
+        Ok(values
+            .chunks(self.value_size.next_multiple_of(8))
+            .map(|v| v[..self.value_size].to_vec())
+            .collect())
+    }
+
     /// Sets the entry of `key` to `value` (the tests: an entry of their
     /// own).
     #[cfg(test)]
     pub(super) fn update(&self, key: &[u8], value: &[u8]) -> Result<(), String> {
         const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
-        if key.len() != self.key_size || value.len() != self.value_size {
+        if key.len() != self.key_size || value.len() != self.value_len() {
             return Err("a key or value of the wrong size for the BPF map".into());
         }
         let mut value = value.to_vec();
@@ -571,6 +633,30 @@ pub fn prog_id(fd: BorrowedFd<'_>) -> Result<u32, String> {
     sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)
         .map_err(|e| format!("read the id of a BPF program: {e}"))?;
     Ok(u32::from_ne_bytes([info[4], info[5], info[6], info[7]]))
+}
+
+/// How many CPUs the kernel copies a value for in a map with a value per
+/// CPU: those that are possible (`/sys/devices/system/cpu/possible`, such
+/// as `0-3`), counted up to the highest (more than the kernel copies only
+/// where there are gaps, which it leaves zero).
+pub fn possible_cpus() -> Result<usize, String> {
+    let path = "/sys/devices/system/cpu/possible";
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    cpus_up_to(&text).ok_or_else(|| format!("{path} says {text:?}"))
+}
+
+/// One more than the highest CPU of a list such as `0-3,8`.
+fn cpus_up_to(list: &str) -> Option<usize> {
+    let mut highest = None;
+    for part in list.trim().split(',') {
+        let (from, to) = part.split_once('-').unwrap_or((part, part));
+        let (from, to): (usize, usize) = (from.parse().ok()?, to.parse().ok()?);
+        if from > to {
+            return None;
+        }
+        highest = highest.max(Some(to));
+    }
+    highest.map(|h| h + 1)
 }
 
 /// The system call `bpf(cmd, attr)`: what it returned.
@@ -789,4 +875,20 @@ pub(super) fn restricted<T: Send>(f: impl FnOnce() -> T + Send) -> T {
             Err(panic) => std::panic::resume_unwind(panic),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The buffer for the values of every CPU is never too small (the
+    /// kernel writes one value per possible CPU into it).
+    #[test]
+    fn the_possible_cpus_are_counted_up_to_the_highest() {
+        assert_eq!(cpus_up_to("0-3\n"), Some(4));
+        assert_eq!(cpus_up_to("0"), Some(1));
+        assert_eq!(cpus_up_to("0-1,4-5"), Some(6));
+        assert_eq!(cpus_up_to(""), None);
+        assert_eq!(cpus_up_to("3-1"), None);
+    }
 }

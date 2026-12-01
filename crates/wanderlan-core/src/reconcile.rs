@@ -258,6 +258,8 @@ pub enum Change {
     DelTcRule { dev: String, rule: TcRule },
     /// Remove the filter an older version had for splitting packets.
     DelOldFrag { dev: String },
+    /// Remove the counter of a speed test a stopped daemon left.
+    DelOldSpeed { dev: String },
     /// Delete the nftables table `bridge wanderlan` of older versions.
     DeleteNftTable,
 }
@@ -389,6 +391,10 @@ impl fmt::Display for Change {
             Self::DelOldFrag { dev } => write!(
                 f,
                 "On {dev}: no longer the filter that splits packets (a filter of an older version)"
+            ),
+            Self::DelOldSpeed { dev } => write!(
+                f,
+                "On {dev}: no longer the counter of a speed test (left by a daemon stopped during the test)"
             ),
             Self::DeleteNftTable => write!(f, "Deleting nftables table bridge wanderlan"),
             Self::SetLearn { table } => {
@@ -1121,6 +1127,9 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
         if state.old_frag {
             tc.push(Change::DelOldFrag { dev: dev() });
         }
+        if state.old_speed {
+            tc.push(Change::DelOldSpeed { dev: dev() });
+        }
         // The qdisc goes where nothing else is on it, also on an uplink
         // (see `hooks::hook_changes`).
         if state.foreign == 0 && state.taken.is_empty() {
@@ -1308,6 +1317,7 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
             net.del_hook(index_of(dev)?, *direction).await?;
         }
         Change::DelOldFrag { dev } => net.del_old_frag(index_of(dev)?).await?,
+        Change::DelOldSpeed { dev } => net.del_old_speed(index_of(dev)?).await?,
         Change::DeleteNftTable => net.delete_table().await?,
         Change::SetLearn { table } => net.set_learn(table).await?,
         Change::DeleteLearn => net.delete_learn().await?,
@@ -1567,7 +1577,8 @@ fn tc_dev(change: &Change) -> Option<&str> {
         | Change::SetHook { dev, .. }
         | Change::DelHook { dev, .. }
         | Change::DelTcRule { dev, .. }
-        | Change::DelOldFrag { dev } => Some(dev),
+        | Change::DelOldFrag { dev }
+        | Change::DelOldSpeed { dev } => Some(dev),
         _ => None,
     }
 }

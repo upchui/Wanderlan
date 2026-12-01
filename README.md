@@ -1235,7 +1235,12 @@ the transport network, and frames through the tunnel (full ones and,
 where they are split, ones that fit), with the busiest core of the
 receiver. The frames are untagged IPv4/UDP in 64 flows, like real traffic:
 the bridge of the peer drops them at the tunnel port, they never reach a
-LAN. Towards a client, start it on the client (also `wanderlan tune`).
+LAN. The receiver counts them before, in a small BPF program on the
+ingress of its tunnel interface that is there only while the test runs
+(`tc filter show dev <tunnel> ingress`: `wl speed …`, right before the
+program of wanderlan), so counting costs it next to nothing; without BPF a
+packet socket counts them. Towards a client, start it on the client (also
+`wanderlan tune`).
 
 ### Loops
 

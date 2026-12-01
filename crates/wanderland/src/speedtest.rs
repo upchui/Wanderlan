@@ -16,11 +16,11 @@
 //! * `tcp-up`: C sends for `<seconds>`, then closes its side; S answers
 //!   `<bytes> <micros> <core> <share>`.
 //! * `tcp-down`: S sends for `<seconds>`, then closes.
-//! * `tunnel-up`: S opens a tap on its tunnel interface to C and answers
-//!   `READY`; C sends frames through its tunnel interface for `<seconds>`,
-//!   then `DONE`; S answers `<arrived> <core> <share>`.
-//! * `tunnel-down`: C has a tap open; S sends frames for `<seconds>` and
-//!   answers `<sent> <micros>`.
+//! * `tunnel-up`: S starts counting on its tunnel interface to C and
+//!   answers `READY`; C sends frames through its tunnel interface for
+//!   `<seconds>`, then `DONE`; S answers `<arrived> <core> <share>`.
+//! * `tunnel-down`: C counts; S sends frames for `<seconds>` and answers
+//!   `<sent> <micros>`.
 //! * `rps-on`, `rps-off`: S sets RPS of the interface the tunnel to C comes
 //!   in by, for a measurement ([`LEASE`]); answers `OK <interface>` or
 //!   `ERR <why>`.
@@ -30,11 +30,16 @@
 //! The frames are untagged IPv4/UDP to port 9 with the magic of the test at
 //! the start of the payload, in [`FLOWS`] flows (source ports): the tunnel
 //! packets of a flow get a source port of their own, as those of real
-//! traffic do. The bridge of the receiver drops them at the tunnel port (no
-//! VLAN), the tap counts them before (in the kernel, also those it has no
-//! room for). They are sent as fast as the sender can: what arrives per
-//! second is what the way takes. `<core> <share>`: the busiest core of the
-//! receiver and its share of network work (softirq) in percent.
+//! traffic do. The receiver counts them in a BPF program on the ingress of
+//! its tunnel interface, before the bridge ([`speed::Counter`]: no frame is
+//! queued anywhere, the count is summed up at the end), and the bridge
+//! drops them at the tunnel port (no VLAN). Where that program cannot be
+//! put in place (no BPF), a tap counts them (AF_PACKET with a filter in the
+//! kernel: every frame is queued into a socket, or counted as dropped, which
+//! loads the receiver more). They are sent as fast as the sender can: what
+//! arrives per second is what the way takes. `<core> <share>`: the busiest
+//! core of the receiver and its share of network work (softirq) in
+//! percent.
 //!
 //! A calibration ([`calibrate`]) measures both ways with RPS off and on, on
 //! both boxes, a few times each; each box keeps the setting it received
@@ -52,10 +57,11 @@ use tokio::io::{
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::Instant;
-use tracing::info;
+use tracing::{debug, info};
 use wanderlan_core::api::{SpeedRun, Speedtest};
 use wanderlan_core::identity::{PairKeys, SiteId};
 use wanderlan_core::mtu;
+use wanderlan_core::sys::speed;
 
 use crate::perf::CpuTimes;
 use crate::rawframe::{Sender, TEST_PORT, Tap};
@@ -329,6 +335,40 @@ fn send_until(
     Ok(sent)
 }
 
+/// Counts the test frames with a magic that arrive at a tunnel interface:
+/// in a BPF program, or where none can be put in place, with a tap.
+enum Counter {
+    Bpf(speed::Counter),
+    Tap(Tap),
+}
+
+impl Counter {
+    /// Starts counting the frames with `magic` on `tunnel`. Another test
+    /// counting there is refused (busy).
+    async fn start(tunnel: &str, magic: [u8; 4]) -> Result<Self> {
+        match speed::Counter::start(tunnel, magic).await {
+            Ok(counter) => Ok(Self::Bpf(counter)),
+            Err(speed::StartError::Busy) => bail!("{BUSY_TEXT} on {tunnel}"),
+            Err(speed::StartError::Unavailable(why)) => {
+                debug!("Counting with a tap instead: {why}");
+                let tunnel = tunnel.to_string();
+                let tap =
+                    tokio::task::spawn_blocking(move || Tap::open_test(&tunnel, magic)).await??;
+                tap.taken()?;
+                Ok(Self::Tap(tap))
+            }
+        }
+    }
+
+    /// The frames counted since the start; the counter is gone.
+    async fn stop(self) -> Result<u64> {
+        match self {
+            Self::Bpf(counter) => counter.stop().await.map_err(anyhow::Error::msg),
+            Self::Tap(tap) => Ok(tap.taken()?),
+        }
+    }
+}
+
 /// Reads until the other side closes (within `limit`): the bytes and the
 /// time from the first one.
 async fn receive<R: AsyncRead + Unpin>(reader: &mut R, limit: Duration) -> Result<(u64, Duration)> {
@@ -479,9 +519,7 @@ where
         }
         What::TunnelUp => {
             let tunnel = keyed.tunnel.clone().context("no tunnel to that site")?;
-            let magic = ask.magic;
-            let tap = tokio::task::spawn_blocking(move || Tap::open_test(&tunnel, magic)).await??;
-            tap.taken()?;
+            let counter = Counter::start(&tunnel, ask.magic).await?;
             let before = CpuTimes::now();
             write.write_all(reply("READY".into()).as_bytes()).await?;
             let line = read_line(reader, ask.duration() + TIMEOUT).await?;
@@ -489,7 +527,7 @@ where
                 bail!("{from} did not finish the speed test");
             }
             tokio::time::sleep(SETTLE).await;
-            let arrived = tap.taken()?;
+            let arrived = counter.stop().await?;
             let core = CpuTimes::now().busiest_since(&before);
             Some(format!("{arrived} {}", core_text(core)))
         }
@@ -791,14 +829,12 @@ impl Peer {
                 .context("no count")?;
             (sent, arrived, took, parse_core(parts))
         } else {
-            let tunnel = self.tunnel.clone();
-            let tap = tokio::task::spawn_blocking(move || Tap::open_test(&tunnel, magic)).await??;
-            tap.taken()?;
+            let counter = Counter::start(&self.tunnel, magic).await?;
             let before = CpuTimes::now();
             let mut conn = self.connect(&ask).await?;
             let text = self.reply(&mut conn, ask.duration() + TIMEOUT).await?;
             tokio::time::sleep(SETTLE).await;
-            let arrived = tap.taken()?;
+            let arrived = counter.stop().await?;
             let core = CpuTimes::now()
                 .busiest_since(&before)
                 .map(|(c, s, _)| (c, s));
@@ -1132,7 +1168,7 @@ mod tests {
             Ask::parse("tcp-up 5 9000 01020304".split_whitespace()),
             None
         );
-        // One frame per flow, where the filter of the tap looks.
+        // One frame per flow, where the counter looks.
         let all = frames(1464, [1, 2, 3, 4]);
         assert_eq!(all.len(), usize::from(FLOWS));
         let f = &all[5];

@@ -10,6 +10,22 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The speed test counts in BPF
+
+- The receiver of the frames of `wanderlan speedtest` (and of the
+  measurements of `wanderlan tune`) counts them in a small BPF program on
+  the ingress of its tunnel interface, right before the program of
+  wanderlan, into a map with a value per CPU (`tc filter show dev <tunnel>
+  ingress`: `wl speed <magic>`, only while a test runs). Before, a packet
+  socket (AF_PACKET) took every test frame into its queue, which loaded the
+  receiver during the measurement. The frames still go on to the bridge,
+  which drops them; `arrived` is what arrived, as before. Without BPF the
+  packet socket counts them.
+- A test on a tunnel without a clsact qdisc adds one and removes it again.
+  A counter a daemon stopped during a test left is removed by the next
+  reconcile and by `wanderland --cleanup`, and never keeps a qdisc from
+  going.
+
 ### The datapath in BPF: what stays, and what it costs
 
 - What wanderlan does to the frames in the bridge now runs in its BPF

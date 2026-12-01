@@ -368,6 +368,11 @@ impl FakeNet {
         self.with_tc(name, |t| t.old_frag = true);
     }
 
+    /// The counter of a speed test a stopped daemon left.
+    pub fn add_old_speed(&self, name: &str) {
+        self.with_tc(name, |t| t.old_speed = true);
+    }
+
     /// As a new daemon finds the programs: what their names say, nothing
     /// it loaded itself.
     pub fn restart(&self) {
@@ -926,6 +931,15 @@ impl TcOps for FakeNet {
                 "No such file or directory",
             )),
         }
+    }
+
+    async fn del_old_speed(&self, index: u32) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("del_old_speed #{index}"));
+        if let Some(entry) = s.tc.get_mut(&index) {
+            entry.old_speed = false;
+        }
+        Ok(())
     }
 
     fn bpf_unavailable(&self) -> Option<String> {

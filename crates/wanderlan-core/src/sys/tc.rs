@@ -189,6 +189,11 @@ pub struct IfTc {
     /// The filter of an older version that splits packets (`wl-frag-…` on
     /// the egress, [`super::frag::FRAG_PRIO`]): it is removed.
     pub old_frag: bool,
+    /// The counter of a speed test that this process does not hold (`wl
+    /// speed …` on the ingress, [`super::speed::SPEED_PRIO`]; a daemon
+    /// stopped during a test left it): it is removed. That of a test running
+    /// here counts as a filter of someone else ([`IfTc::foreign`]).
+    pub old_speed: bool,
     /// Flower rules of an older version, recognised by their cookie: they
     /// are removed, after the programs are in place (they run before them).
     pub old: Vec<TcRule>,
@@ -208,7 +213,11 @@ pub struct IfTc {
 impl IfTc {
     /// True if nothing of wanderlan's is on the qdisc.
     pub fn nothing_ours(&self) -> bool {
-        self.hooks.is_empty() && !self.old_frag && self.old.is_empty() && self.old_late.is_empty()
+        self.hooks.is_empty()
+            && !self.old_frag
+            && !self.old_speed
+            && self.old.is_empty()
+            && self.old_late.is_empty()
     }
 }
 
@@ -241,6 +250,9 @@ pub trait TcOps: Send + Sync {
 
     /// Removes the filter of an older version that splits packets.
     fn del_old_frag(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Removes the counter of a speed test a stopped daemon left.
+    fn del_old_speed(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Why this kernel runs no BPF programs of wanderlan (one could not be
     /// loaded, or tc has no `bpf` filter), once that turned out: no MSS

@@ -553,6 +553,23 @@ mod tests {
         out
     }
 
+    /// Every program of [`specs`] with its name, and the counter of a speed
+    /// test ([`crate::sys::speed`]; a magic above 2^31 too): the rules of
+    /// the module doc hold for all of them.
+    fn programs() -> Vec<(String, Vec<Insn>)> {
+        let mut out: Vec<(String, Vec<Insn>)> = specs()
+            .into_iter()
+            .map(|spec| (spec.name(), program(&spec)))
+            .collect();
+        for magic in [[1, 2, 3, 4], [0xde, 0xad, 0xbe, 0xef]] {
+            out.push((
+                format!("speed {magic:02x?}"),
+                crate::sys::speed::program(magic),
+            ));
+        }
+        out
+    }
+
     /// The return values the program sets (`mov r0, imm`).
     fn returns(insns: &[Insn]) -> Vec<i32> {
         insns
@@ -566,8 +583,7 @@ mod tests {
     fn every_instruction_is_reached() {
         // The verifier refuses a program with an instruction no way leads
         // to ("unreachable insn"). The jumps go forward only, so one pass.
-        for spec in specs() {
-            let insns = program(&spec);
+        for (what, insns) in programs() {
             let mut reached = vec![false; insns.len()];
             reached[0] = true;
             let mut at = 0;
@@ -600,16 +616,14 @@ mod tests {
                 at += width;
             }
             if let Some(at) = reached.iter().position(|r| !r) {
-                panic!("{}: instruction {at} is never reached", spec.name());
+                panic!("{what}: instruction {at} is never reached");
             }
         }
     }
 
     #[test]
     fn programs_are_whole_and_never_say_ok() {
-        for spec in specs() {
-            let insns = program(&spec);
-            let what = spec.name();
+        for (what, insns) in programs() {
             assert_eq!(insns[0].bytes()[..2], [ALU64 | MOV | X, (R1 << 4) | R6]);
             assert_eq!(insns.last().map(|i| i.code), Some(JMP | EXIT), "{what}");
             for (at, insn) in insns.iter().enumerate() {
@@ -707,22 +721,20 @@ mod tests {
         // only: a direct write into the packet would make the verifier copy
         // every cloned frame before the program runs. Nor is the packet read
         // directly (see the module doc).
-        for spec in specs() {
-            for (at, insn) in program(&spec).iter().enumerate() {
+        for (what, insns) in programs() {
+            for (at, insn) in insns.iter().enumerate() {
                 let class = insn.code & 0x07;
                 assert!(
                     class != LDX
                         || insn.regs >> 4 != R6
                         || ![SKB_DATA, SKB_DATA_END].contains(&insn.off),
-                    "{}: the packet read directly at {at}",
-                    spec.name()
+                    "{what}: the packet read directly at {at}"
                 );
                 if class == ST || class == STX {
                     assert_eq!(
                         insn.regs & 0x0f,
                         R10,
-                        "{}: a store at {at} not to the stack",
-                        spec.name()
+                        "{what}: a store at {at} not to the stack"
                     );
                 }
             }
@@ -944,14 +956,9 @@ mod tests {
     #[test]
     fn nothing_writes_into_a_spilled_slot() {
         // See `st8` in `frag`.
-        for spec in specs() {
-            let conflicts = spill_conflicts(&program(&spec));
-            assert!(
-                conflicts.is_empty(),
-                "{}:\n{}",
-                spec.name(),
-                conflicts.join("\n")
-            );
+        for (what, insns) in programs() {
+            let conflicts = spill_conflicts(&insns);
+            assert!(conflicts.is_empty(), "{what}:\n{}", conflicts.join("\n"));
         }
     }
 
@@ -1091,6 +1098,7 @@ mod tests {
                     };
                     let key = match st.regs[1] {
                         Some(Reg::Map(MAP_LEARN)) => 12,
+                        Some(Reg::Map(MAP_COUNT)) => 4,
                         _ => 8,
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
@@ -1155,9 +1163,9 @@ mod tests {
 
     #[test]
     fn every_way_reads_only_what_it_wrote() {
-        for spec in specs() {
-            let reads = uninitialized_reads(&program(&spec));
-            assert!(reads.is_empty(), "{}:\n{}", spec.name(), reads.join("\n"));
+        for (what, insns) in programs() {
+            let reads = uninitialized_reads(&insns);
+            assert!(reads.is_empty(), "{what}:\n{}", reads.join("\n"));
         }
     }
 

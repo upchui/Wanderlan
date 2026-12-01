@@ -13,7 +13,9 @@
 //! the daemon that loaded it (learning where the clients behind NAT are,
 //! learning the IPv6 routers of a breakout or sending IPv6 to them): a new
 //! daemon loads each of them anew (with its own maps) and puts it in place
-//! of the old one, all that share a map, so that they see the same.
+//! of the old one, all that share a map, so that they see the same. The
+//! counter of a speed test a daemon stopped during the test left goes
+//! ([`crate::sys::speed`]).
 //!
 //! The programs without VLAN rules go in before the table `bridge
 //! wanderlan` of older versions goes (its split horizon, MSS clamping and
@@ -160,6 +162,10 @@ pub(super) fn hook_changes(
         // (Where nothing of ours can split, the old filter still does.)
         if state.old_frag && !frag_blocked {
             out.old.push(Change::DelOldFrag { dev: dev() });
+        }
+        // The counter of a speed test a stopped daemon left.
+        if state.old_speed {
+            out.old.push(Change::DelOldSpeed { dev: dev() });
         }
         // The qdisc goes with the last of ours, where nothing else is on
         // it, on an uplink too: whether we added it cannot be told (a new

@@ -135,6 +135,9 @@ impl TcOps for LinuxSystem {
     async fn del_old_frag(&self, index: u32) -> SysResult<()> {
         self.net.del_old_frag(index).await
     }
+    async fn del_old_speed(&self, index: u32) -> SysResult<()> {
+        self.net.del_old_speed(index).await
+    }
     fn bpf_unavailable(&self) -> Option<String> {
         self.net.bpf_unavailable()
     }

@@ -4,7 +4,9 @@
 //! replaced: flower rules (at [`super::tc::TC_PRIO_BASE`], before the
 //! programs; the oldest at a priority per VLAN, from VLAN 512 on at or
 //! after them), the BPF filters of the VLAN rules (at the place of the
-//! programs) and of splitting packets (before them).
+//! programs) and of splitting packets (before them), and the counter of a
+//! speed test ([`super::speed`], right before the program on the ingress of
+//! a tunnel): one a daemon stopped during a test left is removed.
 //!
 //! The programs that learn where the clients behind NAT are write into one
 //! map of the daemon ([`super::hook::LEARN_MAP`]), those of the local
@@ -39,11 +41,17 @@ use super::hook::{
 };
 use super::netlink::Netlink;
 use super::nft_ip::{ENDPOINT_TIMEOUT_SECS, Seen};
+use super::speed::{self, SPEED_HANDLE, SPEED_PRIO};
 use super::tc::{Direction, HookState, IfTc, TcOps, TcRule};
 use super::{SysError, SysResult, hookgen, vlan};
 
+/// `ENOENT`: what the kernel answers for a filter that is not there.
+const ENOENT: i32 = 2;
+/// `ENODEV`: the interface is gone.
+const ENODEV: i32 = 19;
+
 /// The errno of a netlink error, if `e` is one.
-fn errno(e: &SysError) -> Option<i32> {
+pub(super) fn errno(e: &SysError) -> Option<i32> {
     match e.source.downcast_ref::<rtnetlink::Error>()? {
         rtnetlink::Error::NetlinkError(msg) => msg.code.map(|c| -c.get()),
         _ => None,
@@ -450,6 +458,37 @@ impl Netlink {
             .await
             .map(drop)
     }
+
+    /// Removes the counter of a speed test from interface `index` (one
+    /// that is gone, also with its interface, is no error).
+    pub(super) async fn del_speed(&self, index: u32) -> SysResult<()> {
+        let op = "remove the counter of a speed test";
+        let place = (SPEED_PRIO, SPEED_HANDLE);
+        match self.del_bpf(op, index, Direction::Ingress, place).await {
+            Err(e) if matches!(errno(&e), Some(ENOENT | ENODEV)) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// The filters of interface `index` in `direction`: their place
+    /// (priority, handle) and the name of a BPF filter.
+    pub(super) async fn filters(
+        &self,
+        index: u32,
+        direction: Direction,
+    ) -> SysResult<Vec<((u16, u32), Option<String>)>> {
+        Ok(self
+            .dump_filters(index, direction)
+            .await?
+            .iter()
+            .filter(|f| kind(f).is_some() && f.header.handle != TcHandle::UNSPEC)
+            .map(|f| {
+                let place = ((f.header.info >> 16) as u16, u32::from(f.header.handle));
+                let name = bpf_name(f).map(|n| n.trim_end_matches('\0').to_string());
+                (place, name)
+            })
+            .collect())
+    }
 }
 
 fn kind(msg: &TcMessage) -> Option<&str> {
@@ -606,6 +645,20 @@ impl TcOps for Netlink {
                         state.old_frag = true;
                         continue;
                     }
+                    // The counter of a speed test: of one running here (left
+                    // alone, it keeps the qdisc as a filter of someone else
+                    // would), or one a daemon stopped during a test left.
+                    if direction == Direction::Ingress
+                        && (prio, handle) == (SPEED_PRIO, SPEED_HANDLE)
+                        && name.is_some_and(speed::is_name)
+                    {
+                        if bpf_id(&f).is_some_and(speed::is_live) {
+                            state.foreign += 1;
+                        } else {
+                            state.old_speed = true;
+                        }
+                        continue;
+                    }
                     state.foreign += 1;
                 }
             }
@@ -715,6 +768,10 @@ impl TcOps for Netlink {
             (FRAG_PRIO, FRAG_HANDLE),
         )
         .await
+    }
+
+    async fn del_old_speed(&self, index: u32) -> SysResult<()> {
+        self.del_speed(index).await
     }
 
     fn bpf_unavailable(&self) -> Option<String> {

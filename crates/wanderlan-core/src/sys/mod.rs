@@ -24,6 +24,7 @@ mod netlink_tc;
 pub mod nft;
 pub mod nft_ip;
 pub mod observe;
+pub mod speed;
 pub mod split;
 pub mod tc;
 pub mod vlan;

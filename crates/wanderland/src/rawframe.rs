@@ -2,7 +2,8 @@
 //! of the client tunnels and the marker of the switch check, receiving the
 //! test frame of the server, the marker and DHCP (while a trunk is in one
 //! switch network with a peer), asking the devices with UPnP ports of a
-//! breakout by ARP whether they are still there.
+//! breakout by ARP whether they are still there; the frames of a speed test
+//! (sent, and counted where no BPF program can count them).
 //!
 //! The sending socket has protocol 0: the kernel never copies a received
 //! frame to it. The receiving one ([`Tap`]) is open only for a test (a few
@@ -271,7 +272,7 @@ pub fn arp_reply(frame: &[u8]) -> Option<(Ipv4Addr, [u8; 6])> {
 }
 
 /// The UDP port of the test frames of a speed test (discard).
-pub const TEST_PORT: u16 = 9;
+pub const TEST_PORT: u16 = wanderlan_core::sys::speed::TEST_PORT;
 
 /// The test frames of a speed test: IPv4 (header of 20 bytes, as built),
 /// UDP to [`TEST_PORT`], `magic` at the start of the payload; the first 64
@@ -333,7 +334,8 @@ impl Tap {
     }
 
     /// Opens the tap on `ifname` for the test frames of a speed test with
-    /// `magic`.
+    /// `magic` (where the BPF program of `wanderlan_core::sys::speed`
+    /// cannot count them).
     pub fn open_test(ifname: &str, magic: [u8; 4]) -> io::Result<Self> {
         Self::open_with(ifname, test_program(magic))
     }

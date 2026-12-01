@@ -1231,6 +1231,35 @@ async fn the_split_filter_of_an_older_version_goes_after_the_program() {
 }
 
 #[tokio::test]
+async fn the_counter_of_a_speed_test_a_stopped_daemon_left_goes() {
+    // Nothing else of ours on the tunnel: the qdisc goes with it.
+    let net = fresh();
+    let mut d = desired("heim");
+    run(&net, &d).await;
+    net.add_old_speed("vx-buero");
+    let dev = || "vx-buero".to_string();
+    assert_eq!(
+        run(&net, &d).await,
+        [
+            Change::DelOldSpeed { dev: dev() },
+            Change::DelClsact { dev: dev() }
+        ]
+    );
+    assert_eq!(net.tc("vx-buero"), IfTc::default());
+    // With a program of ours: the counter alone.
+    d.frag.insert("vx-buero".into(), 1446);
+    run(&net, &d).await;
+    net.add_old_speed("vx-buero");
+    assert_eq!(run(&net, &d).await, [Change::DelOldSpeed { dev: dev() }]);
+    let tc = net.tc("vx-buero");
+    assert!(tc.clsact && tc.hooks.len() == 1 && !tc.old_speed);
+    // `wanderland --cleanup`, where the interface stays: both go.
+    net.add_old_speed("ens19");
+    teardown(&net, |_| {}).await.unwrap();
+    assert_eq!(net.tc("ens19"), IfTc::default());
+}
+
+#[tokio::test]
 async fn a_filter_of_someone_else_in_our_place_is_never_replaced() {
     // The mappings need it: an error, and the mapped VLAN never reaches
     // the trunk as it is.
