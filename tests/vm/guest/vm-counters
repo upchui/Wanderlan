@@ -1,0 +1,74 @@
+#!/bin/bash
+# vm-counters: the counters of this guest that tests/vm/run compares before
+# and after a measurement, one "<key>\t<value>" per line (raw counters, the
+# runner takes the differences):
+#   cpu/<cpu>/<field>         /proc/stat in ticks (user nice system idle
+#                             iowait irq softirq steal)
+#   softnet/<cpu>/<field>     /proc/net/softnet_stat: processed, dropped,
+#                             squeezed (time_squeeze), rps (received_rps),
+#                             flow_limit
+#   softirq/<name>/<cpu>      /proc/softirqs, NET_RX and NET_TX
+#   irq/<dev>:<queue>/<cpu>   /proc/interrupts of the virtio NICs (by the
+#                             name of their interface)
+#   link/<dev>/<rx|tx>_<field>  `ip -s -j link`
+#   qdisc/<dev>/<kind>@<parent>/<field>  `tc -s -j qdisc` (drops, requeues,
+#                             overlimits)
+#   ethtool/<dev>/<stat>      `ethtool -S` of the virtio NICs (per queue)
+#   nstat/<name>              `nstat -asz` (absolute, history untouched)
+set -uo pipefail
+
+awk '/^cpu[0-9]/ {
+  split("user nice system idle iowait irq softirq steal", f, " ")
+  for (i = 1; i <= 8; i++) printf "cpu/%s/%s\t%s\n", $1, f[i], $(i + 1)
+}' /proc/stat
+
+n=0
+while read -r -a f; do
+  # The 13th column (newer kernels) is the CPU; older ones: the row.
+  cpu=$n
+  [ "${#f[@]}" -ge 13 ] && cpu=$((16#${f[12]}))
+  printf 'softnet/cpu%d/processed\t%d\nsoftnet/cpu%d/dropped\t%d\nsoftnet/cpu%d/squeezed\t%d\n' \
+    "$cpu" "$((16#${f[0]}))" "$cpu" "$((16#${f[1]}))" "$cpu" "$((16#${f[2]}))"
+  [ "${#f[@]}" -ge 11 ] &&
+    printf 'softnet/cpu%d/rps\t%d\nsoftnet/cpu%d/flow_limit\t%d\n' \
+      "$cpu" "$((16#${f[9]}))" "$cpu" "$((16#${f[10]}))"
+  n=$((n + 1))
+done </proc/net/softnet_stat
+
+awk 'NR == 1 { for (i = 1; i <= NF; i++) cpu[i] = tolower($i); next }
+  $1 == "NET_RX:" || $1 == "NET_TX:" {
+    name = substr($1, 1, length($1) - 1)
+    for (i = 2; i <= NF; i++) printf "softirq/%s/%s\t%s\n", name, cpu[i - 1], $i
+  }' /proc/softirqs
+
+# The virtio devices of the NICs: virtio<N> -> eth<M>.
+map=""
+for d in /sys/class/net/*/device; do
+  [ -e "$d" ] || continue
+  dev=${d#/sys/class/net/}
+  dev=${dev%/device}
+  map+="$(basename "$(readlink -f "$d")")=$dev "
+done
+awk -v map="$map" 'BEGIN { k = split(map, pairs, " ")
+    for (j = 1; j <= k; j++) { split(pairs[j], kv, "="); dev[kv[1]] = kv[2] } }
+  NR == 1 { ncpu = NF; for (i = 1; i <= NF; i++) cpu[i] = tolower($i); next }
+  $NF ~ /^virtio[0-9]+-(input|output)\.[0-9]+$/ {
+    split($NF, p, "-"); name = (p[1] in dev ? dev[p[1]] : p[1]) ":" p[2]
+    for (i = 2; i <= ncpu + 1; i++) printf "irq/%s/%s\t%s\n", name, cpu[i - 1], $i
+  }' /proc/interrupts
+
+ip -s -j link | jq -r '.[] | .ifname as $i | (.stats64 // {}) | to_entries[]
+  | .key as $dir | (.value | to_entries[] | select(.value | type == "number")
+  | "link/\($i)/\($dir)_\(.key)\t\(.value)")'
+
+tc -s -j qdisc 2>/dev/null | jq -r '.[] | "qdisc/\(.dev)/\(.kind)@\(.parent // "root")" as $k
+  | "\($k)/drops\t\(.drops // 0)", "\($k)/requeues\t\(.requeues // 0)", "\($k)/overlimits\t\(.overlimits // 0)"'
+
+for d in /sys/class/net/*; do
+  dev=${d##*/}
+  [ "$(basename "$(readlink -f "$d/device/driver" 2>/dev/null)")" = virtio_net ] || continue
+  ethtool -S "$dev" 2>/dev/null | awk -v d="$dev" -F: 'NR > 1 && $2 ~ /^ *[0-9]+ *$/ {
+    gsub(/^ +| +$/, "", $1); gsub(/ /, "", $2); printf "ethtool/%s/%s\t%s\n", d, $1, $2 }'
+done
+
+nstat -asz 2>/dev/null | awk '$1 !~ /^#/ && NF >= 2 { printf "nstat/%s\t%s\n", $1, $2 }'

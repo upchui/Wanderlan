@@ -1,0 +1,614 @@
+#!/usr/bin/env bash
+# The benchmark with virtual machines (scripts/vm-bench.sh starts it): runs
+# in the container of the stage `host` of tests/vm/Dockerfile, which stands
+# in for the hypervisor. Its network namespace holds the bridges and taps;
+# four VMs on KVM boot the guest image (/images: disk.qcow2, vmlinuz,
+# initrd.img), each from its own copy-on-write overlay:
+#
+#   dev-a ── brA ── site-a ═══ brT (transport) ═══ site-b ── brB ── dev-b
+#   (VLAN 20)       server     VXLAN direct        client           (VLAN 20)
+#
+#   site-a, site-b  VCPUS vCPUs (-cpu CPU), 1 GiB, virtio-net-pci with vhost,
+#                   QUEUES queues and receive rings of RX_RING entries: eth0
+#                   the transport (10.152.0.1, .2), eth1 the trunk
+#   dev-a, dev-b    DEV_VCPUS vCPUs (-cpu host), one NIC on the trunk bridge
+#                   of their site, VLAN 20 tagged (10.20.0.1, .2)
+#
+# The guests run systemd and the real wanderland.service. site-a starts a
+# network (`wanderlan new`), invites site-b, site-b joins, site-a takes it
+# online: site-b is a client of site-a, its tunnel runs direct once tested.
+# The guests are driven through their QEMU guest agent (tests/vm/qga), never
+# through the network measured.
+#
+# ENDPOINT=box: the iperf3 server runs on site-b itself, at its transport
+# address, like a server reached through its own tunnel: VLAN 20 and the
+# transport are one L2 network (brB bridges VLAN 20 untagged into brT),
+# dev-a has an address of the transport network in VLAN 20. site-b receives
+# the data twice on eth0 (in the tunnel, then plain through its trunk, brB
+# and brT) and sends it once on eth1.
+#
+# Measured from dev-a through the tunnel (iperf3, JSON): TCP -P 1, -P 4,
+# -P 8, -R; UDP with 1400 B datagrams at UDP_RATES. Before and after each
+# run the counters of every guest (tests/vm/guest/vm-counters) and of the
+# host (taps, bridges, the threads of QEMU, its CPUs); their differences go
+# to the raw data, tests/vm/report writes the report.
+#
+# Environment (scripts/vm-bench.sh sets them):
+#   NAME        report /out/<NAME>.md, raw data /out/<NAME>/
+#   VCPUS QUEUES CPU ENDPOINT(dev|box) RX_RING ROUNDS DURATION UDP_RATES
+#   DEV_VCPUS
+#   PIN         auto (default) or off: vCPUs pinned to host CPUs
+#   CPUS        the host CPUs to place the VMs on, e.g. 4-15 (default: all
+#               the container may use at the start)
+#   LABEL VERSION REF HOST_DOCKER  for the report
+#   HOST_UID HOST_GID  owner of what is written to /out
+#   KEEP=1      keep the VMs running at the end (the container waits)
+set -euo pipefail
+
+NAME=${NAME:?}
+VCPUS=${VCPUS:-2}
+QUEUES=${QUEUES:-1}
+CPU=${CPU:-qemu64}
+ENDPOINT=${ENDPOINT:-dev}
+ROUNDS=${ROUNDS:-3}
+DURATION=${DURATION:-30}
+UDP_RATES=${UDP_RATES:-1G 2G 4G}
+DEV_VCPUS=${DEV_VCPUS:-1}
+PIN=${PIN:-auto}
+MEM=${MEM:-1024}
+RX_RING=${RX_RING:-256}
+TCP_TESTS=${TCP_TESTS:-P1 P4 P8 R}
+
+VMDIR=/run/vm
+RAW=/out/$NAME
+REPORT=/out/$NAME.md
+VMS=(site-a site-b dev-a dev-b)
+SITES=(site-a site-b)
+declare -A PID
+mkdir -p "$VMDIR"
+rm -rf "$RAW"
+mkdir -p "$RAW/iperf" "$RAW/counters"
+RESULTS=$RAW/results.tsv # round, metric, unit, value
+DELTAS=$RAW/deltas.tsv   # round, test, place, key, delta
+FAILURES=$RAW/failures.txt
+NOTES=$RAW/notes.txt
+: >"$RESULTS"
+: >"$DELTAS"
+: >"$FAILURES"
+: >"$NOTES"
+
+log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
+fail_note() { echo "$*" >>"$FAILURES"; log "FAILED: $*"; }
+note() { echo "$*" >>"$NOTES"; log "$*"; }
+
+cleanup() {
+  local code=$?
+  if [ "${KEEP:-0}" = 1 ] && [ "$code" = 0 ]; then
+    log "KEEP=1: the VMs keep running (docker exec into this container; stop it to end)"
+    sleep infinity &
+    wait $! || true
+  fi
+  for vm in "${VMS[@]}"; do
+    [ -f "$VMDIR/$vm.pid" ] && kill "$(cat "$VMDIR/$vm.pid")" 2>/dev/null || true
+  done
+  sleep 1
+  pkill -9 -f qemu-system 2>/dev/null || true
+  [ -z "${HOST_UID:-}" ] || chown -R "$HOST_UID:${HOST_GID:-$HOST_UID}" "$RAW" "$REPORT" 2>/dev/null || true
+  exit "$code"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# vm <name> <shell command>: runs it in the guest (stdin is not read).
+vm() { qga "$VMDIR/$1.qga" exec "$2" </dev/null; }
+# vmt <seconds> <name> <shell command>: the same with a time limit.
+vmt() { qga "$VMDIR/$2.qga" exec -t "$1" "$3" </dev/null; }
+
+# wait_until <seconds> <what> <command...>: retries until it succeeds.
+wait_until() {
+  local timeout=$1 what=$2 start=$SECONDS
+  shift 2
+  until "$@" >/dev/null 2>&1; do
+    if ((SECONDS - start >= timeout)); then
+      log "timed out after ${timeout} s waiting for: $what"
+      return 1
+    fi
+    sleep 1
+  done
+  log "$what ($((SECONDS - start)) s)"
+}
+
+give_up() {
+  local s
+  for s in "${SITES[@]}"; do
+    echo "----- $s: journal of wanderland -----" >&2
+    vm "$s" "journalctl -u wanderland -b --no-pager -o short-monotonic | tail -n 50; wanderlan status 2>&1 | head -n 40" >&2 || true
+  done
+  exit 1
+}
+
+# ---- the host: bridges and taps --------------------------------------------
+
+log "Host: kernel $(uname -r), $(nproc --all) CPUs; VMs: sites $VCPUS vCPUs (-cpu $CPU), $QUEUES queue(s); endpoint $ENDPOINT"
+[ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "no /dev/kvm in the container" >&2; exit 1; }
+# Docker may start the container with a narrower affinity than its cpuset
+# (a power daemon that keeps daemons off some cores, e.g. intel_lpmd): the
+# VMs get all of the cpuset, the pinning below places them.
+cpuset=$(cat /sys/fs/cgroup/cpuset.cpus.effective 2>/dev/null || true)
+[ -z "$cpuset" ] || taskset -apc "$cpuset" $$ >/dev/null 2>&1 || true
+
+declare -A TAP_BRIDGE=([tA0]=brT [tB0]=brT [tA1]=brA [tB1]=brB [tDA]=brA [tDB]=brB)
+declare -A TAP_OF=([site-a]="tA0 tA1" [site-b]="tB0 tB1" [dev-a]=tDA [dev-b]=tDB)
+for br in brT brA brB; do
+  ip link add "$br" type bridge stp_state 0 forward_delay 0
+  ip link set "$br" up
+done
+for vm in "${VMS[@]}"; do
+  q=1
+  [[ $vm == site* ]] && q=$QUEUES
+  for tap in ${TAP_OF[$vm]}; do
+    if ((q > 1)); then
+      ip tuntap add dev "$tap" mode tap multi_queue
+    else
+      ip tuntap add dev "$tap" mode tap
+    fi
+    ip link set "$tap" master "${TAP_BRIDGE[$tap]}" up
+  done
+done
+if [ "$ENDPOINT" = box ]; then
+  # VLAN 20 of site-b's trunk and the transport: one L2 network.
+  ip link set brB type bridge vlan_filtering 1
+  ip link add vB type veth peer name vT
+  ip link set vB master brB up
+  ip link set vT master brT up
+  for p in tB1 tDB; do bridge vlan add dev "$p" vid 20; done
+  bridge vlan del dev vB vid 1
+  bridge vlan add dev vB vid 20 pvid untagged
+fi
+
+# ---- the VMs ---------------------------------------------------------------
+
+mac() { printf '52:54:00:00:%02x:%02x' "$1" "$2"; }
+declare -A VMNUM=([site-a]=1 [site-b]=2 [dev-a]=3 [dev-b]=4)
+start_vm() {
+  local vm=$1 n=${VMNUM[$1]} cpus=$DEV_VCPUS cpu=host q=1 ring=256 nic=0 tap args=()
+  if [[ $vm == site* ]]; then
+    cpus=$VCPUS
+    cpu=$CPU
+    q=$QUEUES
+    ring=$RX_RING
+  fi
+  qemu-img create -q -f qcow2 -F qcow2 -b /images/disk.qcow2 "$VMDIR/$vm.qcow2"
+  for tap in ${TAP_OF[$vm]}; do
+    if ((q > 1)); then
+      args+=(-netdev "tap,id=n$nic,ifname=$tap,script=no,downscript=no,vhost=on,queues=$q"
+        -device "virtio-net-pci,netdev=n$nic,mac=$(mac "$n" "$nic"),mq=on,vectors=$((2 * q + 2)),rx_queue_size=$ring,romfile=")
+    else
+      args+=(-netdev "tap,id=n$nic,ifname=$tap,script=no,downscript=no,vhost=on"
+        -device "virtio-net-pci,netdev=n$nic,mac=$(mac "$n" "$nic"),rx_queue_size=$ring,romfile=")
+    fi
+    nic=$((nic + 1))
+  done
+  qemu-system-x86_64 -name "$vm,debug-threads=on" -machine pc,accel=kvm -cpu "$cpu" \
+    -smp "$cpus,sockets=1,cores=$cpus,threads=1" -m "$MEM" \
+    -nodefaults -no-user-config -display none -vga none \
+    -kernel /images/vmlinuz -initrd /images/initrd.img \
+    -append "root=/dev/vda rw console=ttyS0,115200 net.ifnames=0 systemd.hostname=$vm quiet" \
+    -drive "file=$VMDIR/$vm.qcow2,if=virtio,format=qcow2,cache=unsafe" \
+    -serial "file:$RAW/console-$vm.log" \
+    -chardev "socket,id=qga,path=$VMDIR/$vm.qga,server=on,wait=off" \
+    -qmp "unix:$VMDIR/$vm.qmp,server=on,wait=off" \
+    -device virtio-serial-pci -device virtserialport,chardev=qga,name=org.qemu.guest_agent.0 \
+    "${args[@]}" -pidfile "$VMDIR/$vm.pid" -daemonize
+  PID[$vm]=$(cat "$VMDIR/$vm.pid")
+}
+
+log "Booting ${VMS[*]}"
+for vm in "${VMS[@]}"; do start_vm "$vm"; done
+booted() { qga "$VMDIR/$1.qga" ping 2 && vmt 10 "$1" "systemctl is-system-running | grep -qE '^(running|degraded)\$'"; }
+for vm in "${VMS[@]}"; do
+  wait_until 180 "$vm booted" booted "$vm" || { tail -n 30 "$RAW/console-$vm.log" >&2; exit 1; }
+done
+
+# ---- pinning ---------------------------------------------------------------
+
+# The vCPUs of the sites go to host CPUs of one kind (the same maximum
+# frequency: on a hybrid CPU not one site on a P-core, the other on an
+# E-core), site-a in the first half of that kind, site-b in the second; those
+# of the devs to the fastest CPUs left; everything else of QEMU (its main
+# loop, the vhost workers) to all CPUs left.
+declare -A VCPU_CPUS
+HELPER_CPUS=""
+PIN_TEXT=""
+plan_pinning() {
+  local allowed=() c freq kinds best="" need=$((2 * VCPUS)) i rest=() fast=()
+  [ "$PIN" = off ] && { PIN_TEXT="not pinned (PIN=off)"; return; }
+  read -r -a allowed < <(echo "${CPUS:-$(taskset -pc $$ | sed 's/.*: //')}" | tr ',' '\n' |
+    awk -F- '{ if (NF == 2) for (i = $1; i <= $2; i++) printf "%d ", i; else printf "%d ", $1 } END { print "" }')
+  if ((need + 4 > ${#allowed[@]})); then
+    PIN_TEXT="not pinned: $need vCPUs of the sites and the rest do not fit on ${#allowed[@]} host CPUs"
+    return
+  fi
+  kinds=$(for c in "${allowed[@]}"; do
+    freq=$(cat "/sys/devices/system/cpu/cpu$c/cpufreq/cpuinfo_max_freq" 2>/dev/null || echo 0)
+    echo "$freq $c"
+  done | sort -k1,1nr -k2,2n)
+  # The kind with the most CPUs that holds both sites (ties: the faster).
+  best=$(awk '{ n[$1]++; l[$1] = l[$1] " " $2 } END { for (f in n) print n[f], f, l[f] }' <<<"$kinds" |
+    sort -k1,1nr -k2,2nr | awk -v need="$need" '$1 >= need { $1 = ""; print; exit }')
+  if [ -z "$best" ]; then
+    PIN_TEXT="not pinned: no $need host CPUs of one kind"
+    return
+  fi
+  read -r -a best <<<"$best"
+  local kind=("${best[@]:1}") half
+  half=$((${#kind[@]} / 2))
+  ((half >= VCPUS)) || half=$VCPUS
+  for ((i = 0; i < VCPUS; i++)); do
+    VCPU_CPUS[site-a,$i]=${kind[$i]}
+    VCPU_CPUS[site-b,$i]=${kind[$((half + i))]}
+  done
+  local used=" ${kind[*]:0:VCPUS} ${kind[*]:half:VCPUS} "
+  while read -r _ c; do
+    [[ $used == *" $c "* ]] || fast+=("$c")
+  done <<<"$kinds"
+  # The devs get CPUs of their own only where at least 4 are left for the
+  # vhost workers; else they share those.
+  local devs=yes
+  if ((${#fast[@]} - 2 * DEV_VCPUS >= 4)); then
+    for ((i = 0; i < DEV_VCPUS; i++)); do
+      VCPU_CPUS[dev-a,$i]=${fast[$((2 * i))]}
+      VCPU_CPUS[dev-b,$i]=${fast[$((2 * i + 1))]}
+    done
+    rest=("${fast[@]:$((2 * DEV_VCPUS))}")
+  else
+    devs=""
+    rest=("${fast[@]}")
+  fi
+  HELPER_CPUS=$(printf '%s\n' "${rest[@]}" | sort -n | paste -sd, -)
+  PIN_TEXT=$(for vm in "${VMS[@]}"; do
+    n=$VCPUS
+    if [[ $vm == dev* ]]; then
+      [ -n "$devs" ] || continue
+      n=$DEV_VCPUS
+    fi
+    printf '%s vCPUs on host CPUs %s; ' "$vm" "$(for ((i = 0; i < n; i++)); do printf '%s,' "${VCPU_CPUS[$vm,$i]}"; done | sed 's/,$//')"
+  done)
+  if [ -n "$devs" ]; then
+    PIN_TEXT+="QEMU and vhost threads on $HELPER_CPUS"
+  else
+    PIN_TEXT+="the vCPUs of dev-a and dev-b, QEMU and vhost threads share $HELPER_CPUS"
+  fi
+}
+pin() {
+  [ -n "$HELPER_CPUS" ] || return 0
+  local vm t comm n
+  for vm in "${VMS[@]}"; do
+    taskset -apc "$HELPER_CPUS" "${PID[$vm]}" >/dev/null 2>&1 || true
+    for t in /proc/"${PID[$vm]}"/task/*; do
+      comm=$(cat "$t/comm" 2>/dev/null) || continue
+      if [[ $comm =~ ^CPU\ ([0-9]+)/KVM$ ]] && [ -n "${VCPU_CPUS[$vm,${BASH_REMATCH[1]}]:-}" ]; then
+        n=${BASH_REMATCH[1]}
+        taskset -pc "${VCPU_CPUS[$vm,$n]}" "${t##*/}" >/dev/null 2>&1 || true
+      fi
+    done
+  done
+}
+# pinned: every vCPU is still where pin put it (a change of the cpuset of
+# the container, e.g. by a power daemon, resets the affinities).
+pinned() {
+  [ -n "$HELPER_CPUS" ] || return 0
+  local vm t comm
+  for vm in "${VMS[@]}"; do
+    for t in /proc/"${PID[$vm]}"/task/*; do
+      comm=$(cat "$t/comm" 2>/dev/null) || continue
+      [[ $comm =~ ^CPU\ ([0-9]+)/KVM$ ]] && [ -n "${VCPU_CPUS[$vm,${BASH_REMATCH[1]}]:-}" ] || continue
+      [ "$(taskset -pc "${t##*/}" | sed 's/.*: //')" = "${VCPU_CPUS[$vm,${BASH_REMATCH[1]}]}" ] || return 1
+    done
+  done
+}
+plan_pinning
+pin
+log "Pinning: $PIN_TEXT"
+
+# ---- wanderlan ---------------------------------------------------------------
+
+log "Configuring the guests"
+vm site-a "ip addr add 10.152.0.1/24 dev eth0 && ip link set eth0 up && ip link set eth1 up"
+vm site-b "ip addr add 10.152.0.2/24 dev eth0 && ip link set eth0 up && ip link set eth1 up"
+DEVA_ADDRS="10.20.0.1/24"
+SERVER=dev-b
+SERVER_ADDR=10.20.0.2
+if [ "$ENDPOINT" = box ]; then
+  DEVA_ADDRS="10.20.0.1/24 10.152.0.21/24"
+  SERVER=site-b
+  SERVER_ADDR=10.152.0.2
+fi
+for d in "dev-a:$DEVA_ADDRS" "dev-b:10.20.0.2/24"; do
+  vm "${d%%:*}" "ip link set eth0 up && ip link add link eth0 name eth0.20 type vlan id 20 &&
+    for a in ${d#*:}; do ip addr add \$a dev eth0.20; done && ip link set eth0.20 up"
+done
+# The UDP runs ask for socket buffers of 4 MiB (-w): the receiver, one vCPU
+# that also does the softirq work, must not lose datagrams in its socket
+# before the sites do.
+for vm in "${VMS[@]}"; do
+  vm "$vm" "sysctl -qw net.core.rmem_max=8388608 net.core.wmem_max=8388608"
+done
+for s in "${SITES[@]}"; do
+  wait_until 60 "$s: wanderland answers" vm "$s" "wanderlan status --json" || give_up
+done
+vm site-a "wanderlan new --name site-a --address 10.152.0.1 --trunk eth1 --vlans 20 --confirm" >"$RAW/setup.log" 2>&1 ||
+  { cat "$RAW/setup.log" >&2; give_up; }
+code=$(vm site-a "wanderlan invite" 2>>"$RAW/setup.log" | awk '$1 == "wanderlan" && $2 == "join" { print $4; exit }')
+[ -n "$code" ] || { echo "site-a made no invitation" >&2; give_up; }
+vm site-b "wanderlan join 10.152.0.1 $code --name site-b --trunk eth1" >>"$RAW/setup.log" 2>&1 ||
+  { cat "$RAW/setup.log" >&2; give_up; }
+vm site-a "wanderlan online site-b --confirm" >>"$RAW/setup.log" 2>&1 || { cat "$RAW/setup.log" >&2; give_up; }
+
+# ready <site>: its peer confirmed, the tunnel up and direct, the MSS clamped
+# (after the first path MTU measurement).
+ready() {
+  vm "$1" "wanderlan status --json" | jq -e '[.peers[] | .identity_state == "confirmed" and .port_state == "up"
+    and .mss != null and .tunnel == "direct"] | length > 0 and all' >/dev/null
+}
+for s in "${SITES[@]}"; do
+  wait_until 300 "$s: peer confirmed, tunnel up and direct, MSS clamped" ready "$s" || give_up
+done
+wait_until 60 "dev-a reaches $SERVER_ADDR ($SERVER) through the tunnel" \
+  vm dev-a "ping -c 2 -i 0.2 -W 1 $SERVER_ADDR" || give_up
+
+# Lines of the journal that describe system changes (as
+# tests/integration/lib.sh).
+CHANGE_RE='Creating|Adding VLANs|Removing VLANs|Deleting|Attaching|Bringing|Isolating|Removing isolation|Setting|clsact|On [a-z0-9.]+: '
+changes() {
+  local s n=0 c
+  for s in "${SITES[@]}"; do
+    c=$(vm "$s" "journalctl -u wanderland -b --no-pager -o cat | grep -cE '$CHANGE_RE'" || true)
+    n=$((n + ${c:-0}))
+  done
+  echo "$n"
+}
+settle() {
+  local start=$SECONDS before after
+  before=$(changes)
+  while true; do
+    sleep 15
+    after=$(changes)
+    [ "$after" = "$before" ] && return 0
+    ((SECONDS - start < 180)) || return 1
+    before=$after
+  done
+}
+log "Waiting until the daemons change nothing any more"
+settle || { echo "the daemons keep changing the system" >&2; give_up; }
+changes_before=$(changes)
+
+# What is measured: the tunnel, the datapath, the NICs.
+for vm in "${VMS[@]}"; do
+  vm "$vm" "uname -r; echo; ip -d -s link; echo; ip addr; echo; for d in /sys/class/net/eth*; do
+      d=\${d##*/}; echo \"== \$d\"; ethtool -l \$d; ethtool -g \$d; ethtool -k \$d | grep -E 'segmentation|receive-offload|checksumming|scatter'; done;
+      echo; tc -s qdisc; echo; nproc; grep -m1 'model name' /proc/cpuinfo; grep -m1 flags /proc/cpuinfo" \
+    >"$RAW/setup-$vm.txt" 2>&1 || true
+  # The rings as QEMU has them (the guest may report other sizes).
+  for path in $(qga "$VMDIR/$vm.qmp" qmp x-query-virtio 2>/dev/null |
+    jq -r '.[] | select(.name == "virtio-net") | .path'); do
+    for q in 0 1; do
+      qga "$VMDIR/$vm.qmp" qmp x-query-virtio-queue-status "{\"path\": \"$path\", \"queue\": $q}" 2>/dev/null |
+        jq -r --arg p "$path" --argjson q "$q" '"vring \($p) queue \($q) (\(if $q == 0 then "rx" else "tx" end)): \(."vring-num")"'
+    done
+  done >>"$RAW/setup-$vm.txt" || true
+done
+for s in "${SITES[@]}"; do
+  vm "$s" "wanderlan status --json" >"$RAW/status-$s.json" 2>/dev/null || true
+  vm "$s" "wanderlan status; echo; bpftool net show; echo; for d in \$(ls /sys/class/net); do
+      tc filter show dev \$d ingress 2>/dev/null | sed \"s/^/\$d ingress: /\"; tc filter show dev \$d egress 2>/dev/null | sed \"s/^/\$d egress: /\"; done;
+      echo; nft list ruleset; echo; cat /etc/wanderlan/network.toml /etc/wanderlan/local.toml" \
+    >>"$RAW/setup-$s.txt" 2>&1 || true
+done
+
+# ---- counters --------------------------------------------------------------
+
+CLK=$(getconf CLK_TCK)
+# host_counters: the counters of the host, as vm-counters prints them:
+#   link/<dev>/<field>     the taps, bridges and veths of this namespace
+#   thread/<vm>/<kind>     CPU ticks of the QEMU threads: vcpu<n>, vhost-<tid>
+#                          (the vhost workers), other (the rest summed)
+#   hostcpu/<cpu>/<field>  /proc/stat of the host
+#   clock/ms               the wall clock
+host_counters() {
+  local vm t comm ticks other kind
+  ip -s -j link | jq -r '.[] | .ifname as $i | (.stats64 // {}) | to_entries[]
+    | .key as $dir | (.value | to_entries[] | select(.value | type == "number")
+    | "link/\($i)/\($dir)_\(.key)\t\(.value)")'
+  for vm in "${VMS[@]}"; do
+    other=0
+    for t in /proc/"${PID[$vm]}"/task/*; do
+      comm=$(cat "$t/comm" 2>/dev/null) || continue
+      # utime and stime: fields 14 and 15, after the ")" of the name.
+      ticks=$(sed 's/.*) //' "$t/stat" 2>/dev/null | awk '{ print $12 + $13 }') || continue
+      if [[ $comm =~ ^CPU\ ([0-9]+)/KVM$ ]]; then
+        kind=vcpu${BASH_REMATCH[1]}
+      elif [[ $comm == vhost-* ]]; then
+        kind=vhost-${t##*/}
+      else
+        other=$((other + ticks))
+        continue
+      fi
+      printf 'thread/%s/%s\t%s\n' "$vm" "$kind" "$ticks"
+    done
+    printf 'thread/%s/other\t%s\n' "$vm" "$other"
+  done
+  awk '/^cpu[0-9]/ {
+    split("user nice system idle iowait irq softirq steal", f, " ")
+    for (i = 1; i <= 8; i++) printf "hostcpu/%s/%s\t%s\n", $1, f[i], $(i + 1)
+  }' /proc/stat
+  printf 'clock/ms\t%s\n' "$(($(date +%s%N) / 1000000))"
+}
+
+# snapshot <file prefix>: the counters of every guest and the host, at about
+# the same moment.
+snapshot() {
+  local vm pids=()
+  for vm in "${VMS[@]}"; do
+    vm "$vm" vm-counters >"$1-$vm.txt" 2>/dev/null &
+    pids+=($!)
+  done
+  host_counters >"$1-host.txt"
+  wait "${pids[@]}" || true
+}
+
+# deltas <round> <test> <prefix before> <prefix after>: the differences
+# into deltas.tsv. The counters of softnet_stat are 32 bits.
+deltas() {
+  local place
+  for place in "${VMS[@]}" host; do
+    awk -F'\t' -v r="$1" -v t="$2" -v p="$place" '
+      NR == FNR { b[$1] = $2; next }
+      ($1 in b) { d = $2 - b[$1]; if (d < 0 && $1 ~ /^softnet\//) d += 4294967296
+                  printf "%s\t%s\t%s\t%s\t%s\n", r, t, p, $1, d }' \
+      "$3-$place.txt" "$4-$place.txt" >>"$DELTAS"
+  done
+}
+
+# ---- measurements ----------------------------------------------------------
+
+ROUND=0
+record() { printf '%s\t%s\t%s\t%s\n' "$ROUND" "$1" "$2" "$3" >>"$RESULTS"; }
+
+# iperf <file> <iperf3 client arguments...>: one run from dev-a against a
+# fresh server on $SERVER, the JSON in <file>.
+iperf() {
+  local file=$1 _
+  shift
+  for _ in 1 2 3; do
+    vm "$SERVER" "pkill -x iperf3; sleep 0.2; iperf3 -s -1 -D -J" >/dev/null 2>&1 || true
+    sleep 0.5
+    if vmt $((DURATION + 90)) dev-a "iperf3 -c $SERVER_ADDR $* -J --get-server-output" >"$file" 2>"$file.err" &&
+      jq -e .end.sum_received "$file" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  fail_note "round $ROUND: iperf3 $*: $(jq -r '.error // empty' "$file" 2>/dev/null || head -c 200 "$file.err")"
+  return 1
+}
+
+# keep_pinned: while a run measures, puts the vCPUs back within a second
+# when something moved them (a power daemon that changes the cpuset of the
+# container resets the affinities, e.g. intel_lpmd); a line in repinned
+# each time.
+keep_pinned() {
+  [ -n "$HELPER_CPUS" ] || return 0
+  trap - EXIT INT TERM
+  while sleep 1; do
+    pinned || { pin; echo moved >>"$RAW/repinned"; }
+  done
+}
+
+# measure <test> <kind: tcp|udp> <iperf3 arguments...>
+measure() {
+  local test=$1 kind=$2 slug file before after keeper repinned
+  shift 2
+  slug=$(tr -c 'A-Za-z0-9.\n' - <<<"$test")
+  file="$RAW/iperf/$ROUND-$slug.json"
+  before="$RAW/counters/$ROUND-$slug-before"
+  after="$RAW/counters/$ROUND-$slug-after"
+  log "round $ROUND: $test"
+  vm "$SERVER" "pkill -x iperf3" >/dev/null 2>&1 || true
+  pin
+  snapshot "$before"
+  keep_pinned &
+  keeper=$!
+  if ! iperf "$file" "$@"; then
+    kill "$keeper" 2>/dev/null || true
+    wait "$keeper" 2>/dev/null || true
+    record "$test" Gbit/s fail
+    return
+  fi
+  kill "$keeper" 2>/dev/null || true
+  wait "$keeper" 2>/dev/null || true
+  snapshot "$after"
+  repinned=$(grep -c . "$RAW/repinned" 2>/dev/null || true)
+  if [ "${repinned:-0}" -gt 0 ]; then
+    note "round $ROUND, $test: the vCPUs were moved $repinned times (the cpuset of the container changed, now $(cat /sys/fs/cgroup/cpuset.cpus.effective 2>/dev/null)) and pinned again within a second"
+    rm -f "$RAW/repinned"
+  fi
+  deltas "$ROUND" "$test" "$before" "$after"
+  if [ "$kind" = tcp ]; then
+    record "$test" Gbit/s "$(jq '.end.sum_received.bits_per_second / 1e9' "$file")"
+    record "$test: retransmits" segments "$(jq '.end.sum_sent.retransmits // 0' "$file")"
+    # Per segment sent (bytes / MSS), the omitted first second not, like
+    # the retransmits (nstat in the report counts the whole run).
+    record "$test: retransmits per 1000 segments" ‰ "$(jq '(.end.sum_sent.retransmits // 0) * 1000
+      / ((.end.sum_sent.bytes / (.start.tcp_mss_default // 1448)) | if . > 0 then . else 1 end)' "$file")"
+    # The seconds of the sender (with -R: the server's), the omitted one not.
+    jq -r '(if .start.test_start.reverse == 1 then .server_output_json.intervals else .intervals end) // []
+      | map(select(.sum.omitted != true) | (.sum.retransmits // 0))
+      | "\(map(select(. > 0)) | length)\t\(max // 0)"' "$file" | {
+      IFS=$'\t' read -r secs most
+      record "$test: seconds with retransmits" s "$secs"
+      record "$test: most retransmits in one second" segments "$most"
+    }
+  else
+    record "$test: received" Mbit/s "$(jq '.end.sum_received.bits_per_second / 1e6' "$file")"
+    record "$test: lost" % "$(jq '.end.sum_received.lost_percent // .end.sum.lost_percent' "$file")"
+  fi
+  sleep 2
+}
+
+round() {
+  local t rate
+  for t in $TCP_TESTS; do
+    case "$t" in
+      P1) measure "TCP -P 1" tcp -t "$DURATION" -O 1 ;;
+      P4) measure "TCP -P 4" tcp -P 4 -t "$DURATION" -O 1 ;;
+      P8) measure "TCP -P 8" tcp -P 8 -t "$DURATION" -O 1 ;;
+      R) measure "TCP -R" tcp -R -t "$DURATION" -O 1 ;;
+      R4) measure "TCP -R -P 4" tcp -R -P 4 -t "$DURATION" -O 1 ;;
+      *) echo "unknown TCP test $t" >&2; exit 2 ;;
+    esac
+  done
+  for rate in $UDP_RATES; do
+    measure "UDP 1400 B at $rate" udp -u -b "$rate" -l 1400 -w 4M -t "$DURATION"
+  done
+}
+
+log "Warming up (not counted)"
+iperf "$RAW/iperf/warmup.json" -t 3 || true
+load_before=$(cut -d' ' -f1-3 /proc/loadavg)
+started=$SECONDS
+for ((ROUND = 1; ROUND <= ROUNDS; ROUND++)); do
+  round
+done
+measured=$((SECONDS - started))
+load_after=$(cut -d' ' -f1-3 /proc/loadavg)
+changes_during=$(($(changes) - changes_before))
+
+# ---- report ----------------------------------------------------------------
+
+for s in "${SITES[@]}"; do
+  vm "$s" "journalctl -u wanderland -b --no-pager -o short-monotonic" >"$RAW/journal-$s.txt" 2>&1 || true
+done
+for vm in "${VMS[@]}"; do
+  vm "$vm" "dmesg | tail -n 100" >"$RAW/dmesg-$vm.txt" 2>&1 || true
+done
+peer=$(jq -c '.peers[0] | {pmtu, mss, tunnel, tunnel_reason, vni, split_above}' "$RAW/status-site-b.json" 2>/dev/null || echo '{}')
+cpu_model=$(sed -n 's/^model name\s*: //p' /proc/cpuinfo | head -n 1)
+jq -n \
+  --arg name "$NAME" --arg label "${LABEL:-}" --arg version "${VERSION:-}" --arg ref "${REF:-}" \
+  --argjson vcpus "$VCPUS" --argjson queues "$QUEUES" --arg cpu "$CPU" --arg endpoint "$ENDPOINT" \
+  --argjson dev_vcpus "$DEV_VCPUS" --argjson mem "$MEM" --argjson rx_ring "$RX_RING" \
+  --argjson rounds "$ROUNDS" --argjson duration "$DURATION" --arg udp_rates "$UDP_RATES" \
+  --arg pinning "$PIN_TEXT" --arg host_kernel "$(uname -r)" --arg host_cpu "$cpu_model" \
+  --argjson host_cpus "$(nproc --all)" \
+  --arg governor "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)" \
+  --arg docker "${HOST_DOCKER:-}" --arg host_note "${HOST_NOTE:-}" --arg qemu "$(qemu-system-x86_64 --version | head -n 1)" \
+  --arg guest_kernel "$(vm site-a 'uname -r')" --arg wanderland "$(vm site-a 'wanderland --version' | head -n 1)" \
+  --arg iperf "$(vm dev-a 'iperf3 --version' | head -n 1 | cut -d' ' -f1-2)" \
+  --argjson peer "$peer" --arg server "$SERVER" --arg server_addr "$SERVER_ADDR" \
+  --argjson measured "$measured" --arg load_before "$load_before" --arg load_after "$load_after" \
+  --argjson changes "$changes_during" --argjson clk "$CLK" \
+  --arg date "$(date -u '+%Y-%m-%d %H:%M UTC')" \
+  '$ARGS.named' >"$RAW/meta.json"
+report "$RAW" >"$REPORT"
+cat "$REPORT"

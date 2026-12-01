@@ -10,6 +10,43 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A benchmark with virtual machines
+
+- `scripts/vm-bench.sh` measures the datapath in VMs like a Proxmox setup:
+  four VMs on KVM (QEMU in a container, the host's bridges and taps in its
+  network namespace; virtio-net with vhost, one queue and the CPU model
+  `qemu64` by default), each booting Debian 13 with systemd, the real
+  service and the .deb of the commit (an ext4 image made with `mke2fs -d`,
+  a copy-on-write overlay per VM; built in Docker, cached per commit). A
+  server and its client (tunnel direct) with a device in VLAN 20 behind
+  each; iperf3 through the tunnel (TCP -P 1, -P 4, -P 8, -R; UDP at a few
+  rates), three rounds. The guests are driven through the QEMU guest
+  agent, never through the network measured; the vCPUs are pinned to host
+  CPUs of one kind where they fit.
+- Variants: `--vcpus`, `--queues` (multiqueue), `--cpu host`, `--rx-ring`
+  (the receive ring of the NICs: 256, QEMU's default, or 1024, what Proxmox
+  sets from machine version 7.1), `--endpoint-on-box` (the iperf3 server
+  on the client box itself, at its transport address: VLAN 20 and the
+  transport one L2 network, so the box receives the data twice), `--ref
+  <commit>`.
+- Before and after every run it reads the counters of every guest (the
+  backlog per CPU, the CPU time per CPU, interfaces, qdiscs, the queues of
+  the NICs and their interrupts, nstat) and of the host (its taps: TX
+  dropped = the guest did not take the frames; the CPU time of the vCPU
+  and vhost threads). The report (`target/vm-bench/<name>.md`) has the
+  median and spread of every measurement, the retransmits per segment and
+  per second, and the drops by place.
+- Measured on 9b87767 (x86 laptop, kernel 7.3, guests Debian 13 with
+  6.12; device to device through the tunnel, TCP with 1 / 4 / 8 flows,
+  Gbit/s): 2 vCPUs with one queue 6.7 / 7.8 / 7.6; with 2 queues 7.4 /
+  8.0 / 8.7; CPU type host 8.0 / 8.0 / 6.0; a receive ring of 1024
+  9.5 / 9.8 / 8.7; 4 vCPUs with one queue 7.4 / 9.6 / 9.4, with 4 queues
+  7.0 / 8.6 / 9.8; 8 vCPUs with 8 queues 9.4 / 10.8 / 11.8 (UDP at 4
+  Gbit/s: 31 % lost with 2 vCPUs, 0.1 % with 8). The retransmits (1–4
+  per 1000 segments) come in every variant from frames the host's tap
+  could not hand to the receiving box (its ring full): more cores and
+  queues raise the throughput, not the retransmits.
+
 ### Cheaper BPF blocks, and the parts of a split packet keep their flow
 
 - The blocks of the BPF programs take shortcuts that give the same verdict

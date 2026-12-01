@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""qga: commands in a VM through its QEMU guest agent (virtio-serial), so the
+runner (tests/vm/run) needs no network to the guests and adds no traffic to
+the one measured.
+
+  qga <socket> ping [<seconds>]        wait until the agent answers
+  qga <socket> exec [-i] [-t <seconds>] <shell command>
+                                       run it with /bin/sh -c; its stdout and
+                                       stderr here, its exit code as ours
+                                       (-i: our stdin goes to the command)
+  qga <qmp socket> qmp <command> [<arguments as JSON>]
+                                       a command of QEMU's monitor (QMP), its
+                                       answer as JSON
+
+One client per socket at a time (the agent serves one connection): a lock
+file next to the socket serializes them.
+"""
+import base64
+import fcntl
+import json
+import os
+import socket
+import sys
+import time
+
+
+class Agent:
+    def __init__(self, path, timeout):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        self.sock.connect(path)
+        self.buf = b""
+        self.sync()
+
+    def send(self, cmd, args=None):
+        msg = {"execute": cmd}
+        if args is not None:
+            msg["arguments"] = args
+        self.sock.sendall(json.dumps(msg).encode() + b"\n")
+
+    def reply(self):
+        while True:
+            while b"\n" not in self.buf:
+                data = self.sock.recv(65536)
+                if not data:
+                    raise ConnectionError("the guest agent closed the connection")
+                self.buf += data
+            line, self.buf = self.buf.split(b"\n", 1)
+            line = line.strip(b"\xff \r\t")
+            if not line:
+                continue
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+
+    def sync(self):
+        # Answers of an earlier, interrupted client may still come: skip
+        # until the answer to this sync.
+        token = int.from_bytes(os.urandom(4), "big") & 0x7FFFFFFF
+        self.send("guest-sync-delimited", {"id": token})
+        while True:
+            r = self.reply()
+            if r.get("return") == token:
+                return
+
+    def call(self, cmd, args=None):
+        self.send(cmd, args)
+        r = self.reply()
+        while "event" in r:  # (QMP: events may come before the answer)
+            r = self.reply()
+        if "error" in r:
+            raise RuntimeError(f"{cmd}: {r['error'].get('desc', r['error'])}")
+        return r.get("return")
+
+
+def locked(path):
+    f = open(path + ".lock", "a")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def ping(path, seconds):
+    deadline = time.time() + seconds
+    while True:
+        try:
+            with locked(path):
+                Agent(path, 3).call("guest-ping")
+            return 0
+        except (OSError, ConnectionError, RuntimeError, TimeoutError):
+            if time.time() >= deadline:
+                print(f"no answer from the guest agent at {path} within {seconds} s", file=sys.stderr)
+                return 1
+            time.sleep(1)
+
+
+def qmp(path, cmd, args):
+    """One command of QEMU's monitor (QMP), its answer as JSON."""
+    with locked(path):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(10)
+        sock.connect(path)
+        conn = Agent.__new__(Agent)
+        conn.sock, conn.buf = sock, b""
+        conn.reply()  # the greeting
+        conn.call("qmp_capabilities")
+        print(json.dumps(conn.call(cmd, args)))
+    return 0
+
+
+def run(path, command, seconds, stdin):
+    with locked(path):
+        agent = Agent(path, 30)
+        args = {"path": "/bin/sh", "arg": ["-c", command], "capture-output": True}
+        if stdin:
+            args["input-data"] = base64.b64encode(stdin).decode()
+        pid = agent.call("guest-exec", args)["pid"]
+        deadline = time.time() + seconds
+        pause = 0.02
+        while True:
+            st = agent.call("guest-exec-status", {"pid": pid})
+            if st.get("exited"):
+                break
+            if time.time() >= deadline:
+                print(f"timed out after {seconds} s: {command}", file=sys.stderr)
+                return 124
+            time.sleep(pause)
+            pause = min(pause * 2, 0.5)
+    sys.stdout.buffer.write(base64.b64decode(st.get("out-data", "")))
+    sys.stderr.buffer.write(base64.b64decode(st.get("err-data", "")))
+    if st.get("out-truncated") or st.get("err-truncated"):
+        print("(output truncated by the guest agent)", file=sys.stderr)
+    if "signal" in st:
+        return 128 + st["signal"]
+    return st.get("exitcode", 1)
+
+
+def main(argv):
+    if len(argv) < 3:
+        print(__doc__, file=sys.stderr)
+        return 2
+    path, what, rest = argv[1], argv[2], argv[3:]
+    if what == "ping":
+        return ping(path, float(rest[0]) if rest else 60)
+    if what == "qmp" and rest:
+        return qmp(path, rest[0], json.loads(rest[1]) if len(rest) > 1 else None)
+    if what == "exec":
+        seconds, stdin = 600.0, b""
+        while rest[:1] in (["-t"], ["-i"]):
+            if rest[0] == "-i":
+                stdin, rest = sys.stdin.buffer.read(), rest[1:]
+            else:
+                seconds, rest = float(rest[1]), rest[2:]
+        if len(rest) != 1:
+            print("exec takes one shell command", file=sys.stderr)
+            return 2
+        sys.stdout.flush()
+        return run(path, rest[0], seconds, stdin)
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

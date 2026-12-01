@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""report <raw dir>: the Markdown report of tests/vm/run on stdout, from
+meta.json, results.tsv (round, metric, unit, value) and deltas.tsv (round,
+test, place, key, difference of the counter over the run; keys as
+tests/vm/guest/vm-counters and host_counters in tests/vm/run print them).
+
+Every counter is shown as the median over the rounds of its difference in
+one run; the measurements themselves with each run, median and spread
+((max - min) / median)."""
+import collections
+import json
+import re
+import statistics
+import sys
+
+RAW = sys.argv[1]
+META = json.load(open(f"{RAW}/meta.json"))
+ROUNDS = META["rounds"]
+CLK = META.get("clk", 100)
+VMS = ["site-a", "site-b", "dev-a", "dev-b"]
+TAPS = [
+    ("tA0", "site-a eth0 (transport)"),
+    ("tA1", "site-a eth1 (trunk)"),
+    ("tB0", "site-b eth0 (transport)"),
+    ("tB1", "site-b eth1 (trunk)"),
+    ("tDA", "dev-a eth0"),
+    ("tDB", "dev-b eth0"),
+]
+
+# ---- data -------------------------------------------------------------------
+
+results = collections.OrderedDict()  # metric -> (unit, {round: value})
+for line in open(f"{RAW}/results.tsv"):
+    r, metric, unit, value = line.rstrip("\n").split("\t")
+    results.setdefault(metric, (unit, {}))[1][r] = value
+
+tests = []  # in the order measured
+deltas = collections.defaultdict(dict)  # (test, place, key) -> {round: value}
+keys_of = collections.defaultdict(set)  # place -> keys
+for line in open(f"{RAW}/deltas.tsv"):
+    r, test, place, key, value = line.rstrip("\n").split("\t")
+    if test not in tests:
+        tests.append(test)
+    deltas[(test, place, key)][r] = float(value)
+    keys_of[place].add(key)
+rounds_of = collections.defaultdict(set)
+for (test, _, _), vals in deltas.items():
+    rounds_of[test].update(vals)
+
+
+def median(values):
+    values = [v for v in values if v is not None]
+    return statistics.median(values) if values else None
+
+
+def med(test, place, key):
+    return median(deltas.get((test, place, key), {}).values())
+
+
+def med_sum(test, place, pred):
+    """The median over the rounds of the sum of the matching counters."""
+    keys = [k for k in keys_of[place] if pred(k)]
+    if not keys:
+        return None
+    sums = []
+    for r in rounds_of[test]:
+        sums.append(sum(deltas.get((test, place, k), {}).get(r, 0) for k in keys))
+    return median(sums)
+
+
+def per_round(test, place, fn):
+    """The median over the rounds of fn(round)."""
+    return median([fn(r) for r in rounds_of[test]])
+
+
+def d(test, place, key, r):
+    return deltas.get((test, place, key), {}).get(r, 0)
+
+
+def num(v):
+    if v is None:
+        return "–"
+    if abs(v) >= 1e6:
+        return f"{v / 1e6:.1f}M"
+    if abs(v) >= 10000:
+        return f"{v / 1000:.0f}k"
+    if v == int(v):
+        return f"{int(v)}"
+    return f"{v:.1f}"
+
+
+def keynum(k):
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", k)]
+
+
+def table(head, rows):
+    out = ["| " + " | ".join(head) + " |", "|" + "|".join(["---"] + ["---:"] * (len(head) - 1)) + "|"]
+    out += ["| " + " | ".join(row) + " |" for row in rows]
+    return "\n".join(out)
+
+
+# ---- the measurements ----------------------------------------------------------
+
+
+def fmt(v, unit):
+    if unit == "Gbit/s":
+        return f"{v:.2f}"
+    if unit == "Mbit/s":
+        return f"{v:.1f}" if v < 100 else f"{v:.0f}"
+    if unit in ("‰", "%"):
+        return f"{v:.2f}"
+    return f"{v:.0f}"
+
+
+def results_table():
+    head = ["Measurement", "Unit"] + [f"Run {r}" for r in range(1, ROUNDS + 1)] + ["Median", "Spread"]
+    rows = []
+    for metric, (unit, vals) in results.items():
+        row = [metric, unit]
+        xs = []
+        for r in range(1, ROUNDS + 1):
+            v = vals.get(str(r), "")
+            try:
+                x = float(v)
+                xs.append(x)
+                row.append(fmt(x, unit))
+            except ValueError:
+                row.append(v or "–")
+        if xs:
+            m = statistics.median(xs)
+            row.append(f"**{fmt(m, unit)}**")
+            row.append(f"{(max(xs) - min(xs)) / m * 100:.1f} %" if len(xs) > 1 and m else "–")
+        else:
+            row += ["–", "–"]
+        rows.append(row)
+    return table(head, rows)
+
+
+def result_median(metric):
+    unit, vals = results.get(metric, ("", {}))
+    xs = []
+    for v in vals.values():
+        try:
+            xs.append(float(v))
+        except ValueError:
+            pass
+    return statistics.median(xs) if xs else None
+
+
+# ---- drops by place -----------------------------------------------------------
+
+DROP_LINK = ("rx_dropped", "tx_dropped", "rx_errors", "tx_errors", "rx_over_errors", "rx_missed_errors",
+             "rx_missed", "rx_nohandler", "tx_carrier_errors")
+
+
+def drop_rows():
+    """(place, what, test -> median, always shown) of every counter of a drop."""
+    rows = []
+    for tap, what in TAPS:
+        for f, note in (("tx_dropped", "TX dropped (not taken by the guest)"), ("rx_dropped", "RX dropped")):
+            rows.append(("host", f"tap {tap}, {what}: {note}", lambda t, k=f"link/{tap}/{f}": med(t, "host", k), True))
+    for key in sorted(keys_of["host"], key=keynum):
+        m = re.match(r"link/([^/]+)/(.+)$", key)
+        if m and m.group(1) not in dict(TAPS) and m.group(2) in DROP_LINK:
+            rows.append(("host", f"{m.group(1)}: {m.group(2)}", lambda t, k=key: med(t, "host", k), False))
+    for vm in VMS:
+        site = vm.startswith("site")
+        rows.append((vm, "backlog (softnet_stat): dropped",
+                     lambda t, vm=vm: med_sum(t, vm, lambda k: k.startswith("softnet/") and k.endswith("/dropped")), True))
+        rows.append((vm, "backlog (softnet_stat): time_squeeze",
+                     lambda t, vm=vm: med_sum(t, vm, lambda k: k.startswith("softnet/") and k.endswith("/squeezed")), site))
+        rows.append((vm, "backlog (softnet_stat): flow_limit",
+                     lambda t, vm=vm: med_sum(t, vm, lambda k: k.startswith("softnet/") and k.endswith("/flow_limit")), False))
+        for key in sorted(keys_of[vm], key=keynum):
+            m = re.match(r"link/([^/]+)/(.+)$", key)
+            if m and m.group(1) != "lo" and m.group(2) in DROP_LINK:
+                rows.append((vm, f"{m.group(1)}: {m.group(2)}", lambda t, vm=vm, k=key: med(t, vm, k), False))
+            m = re.match(r"ethtool/([^/]+)/(.*drop.*|.*err.*)$", key)
+            if m:
+                rows.append((vm, f"{m.group(1)}: {m.group(2)} (ethtool)", lambda t, vm=vm, k=key: med(t, vm, k), False))
+            # (Not mq: it sums the qdiscs of its queues.)
+            m = re.match(r"qdisc/([^/]+)/([^/]+)/(drops|requeues)$", key)
+            if m and not m.group(2).startswith("mq@"):
+                rows.append((vm, f"{m.group(1)}: qdisc {m.group(2)} {m.group(3)}", lambda t, vm=vm, k=key: med(t, vm, k), False))
+        for key in ("nstat/TcpExtTCPBacklogDrop", "nstat/TcpExtTCPRcvQDrop", "nstat/TcpExtTCPZeroWindowDrop",
+                    "nstat/UdpRcvbufErrors", "nstat/UdpInErrors", "nstat/IpReasmFails", "nstat/TcpExtListenDrops"):
+            if key in keys_of[vm]:
+                rows.append((vm, key[len("nstat/"):], lambda t, vm=vm, k=key: med(t, vm, k), False))
+    return rows
+
+
+def drops_table(rows):
+    out = []
+    for place, what, fn, always in rows:
+        vals = [fn(t) for t in tests]
+        if always or any(v for v in vals):
+            out.append([place, what] + [num(v) for v in vals])
+    return table(["Place", "Counter"] + tests, out)
+
+
+def summary(rows):
+    lines = []
+    for t in tests:
+        parts = []
+        if result_median(t) is not None:
+            parts.append(f"{result_median(t):.2f} Gbit/s")
+            rp = result_median(f"{t}: retransmits per 1000 segments")
+            if rp is not None:
+                parts.append(f"{rp:.2f} ‰ retransmitted")
+            most = result_median(f"{t}: most retransmits in one second")
+            if most:
+                parts.append(f"up to {most:.0f} retransmits in one second")
+        else:
+            rx = result_median(f"{t}: received")
+            lost = result_median(f"{t}: lost")
+            if rx is not None:
+                parts.append(f"{rx:.0f} Mbit/s received, {lost:.2f} % lost")
+        drops = []
+        for place, what, fn, _ in rows:
+            if "squeeze" in what or "requeues" in what:
+                continue
+            v = fn(t)
+            if v:
+                drops.append((v, f"{place} {what}"))
+        drops.sort(reverse=True)
+        where = "; ".join(f"{w} {num(v)}" for v, w in drops[:4]) or "no drops counted anywhere"
+        lines.append(f"- **{t}**: {', '.join(parts)}. Drops per run: {where}.")
+    return "\n".join(lines)
+
+
+# ---- CPUs ---------------------------------------------------------------------
+
+CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
+
+
+def cpu_table():
+    """softirq % / busy % of every guest CPU (median over the rounds)."""
+    rows = []
+    for vm in VMS:
+        cpus = sorted({k.split("/")[1] for k in keys_of[vm] if k.startswith("cpu/")}, key=keynum)
+        for c in cpus:
+            row = [f"{vm} {c}"]
+            for t in tests:
+                def share(r, fields, c=c, t=t):
+                    total = sum(d(t, vm, f"cpu/{c}/{f}", r) for f in CPU_FIELDS)
+                    return sum(d(t, vm, f"cpu/{c}/{f}", r) for f in fields) * 100 / total if total else None
+                si = per_round(t, vm, lambda r: share(r, ("softirq",)))
+                busy = per_round(t, vm, lambda r: share(r, ("user", "nice", "system", "irq", "softirq")))
+                steal = per_round(t, vm, lambda r: share(r, ("steal",)))
+                cell = "–" if si is None else f"{si:.0f} / {busy:.0f}"
+                if steal and steal >= 1:
+                    cell += f" (st {steal:.0f})"
+                row.append(cell)
+            rows.append(row)
+    return table(["Guest CPU"] + tests, rows)
+
+
+def processed_table():
+    """Packets processed per guest CPU (softnet_stat) and their share."""
+    rows = []
+    for vm in VMS:
+        cpus = sorted({k.split("/")[1] for k in keys_of[vm] if k.startswith("softnet/")}, key=keynum)
+        for c in cpus:
+            row = [f"{vm} {c}"]
+            for t in tests:
+                n = med(t, vm, f"softnet/{c}/processed")
+                share = per_round(t, vm, lambda r, c=c, t=t: (
+                    d(t, vm, f"softnet/{c}/processed", r) * 100 /
+                    (sum(d(t, vm, f"softnet/{x}/processed", r) for x in cpus) or 1)))
+                row.append("–" if n is None else f"{num(n)} ({share:.0f} %)")
+            rows.append(row)
+    return table(["Guest CPU (packets, share)"] + tests, rows)
+
+
+def irq_table():
+    """The interrupts of the receive queues of the sites' NICs per CPU."""
+    rows = []
+    for vm in ("site-a", "site-b"):
+        names = sorted({k.split("/")[1] for k in keys_of[vm] if k.startswith("irq/") and ":input." in k}, key=keynum)
+        for n in names:
+            cpus = sorted({k.split("/")[2] for k in keys_of[vm] if k.startswith(f"irq/{n}/")}, key=keynum)
+            row = [f"{vm} {n}"]
+            for t in tests:
+                row.append(" / ".join(num(med(t, vm, f"irq/{n}/{c}")) for c in cpus))
+            rows.append(row)
+    return table(["Queue (interrupts on cpu0 / cpu1 / …)"] + tests, rows) if rows else ""
+
+
+def thread_table():
+    """CPU time of the QEMU threads, in % of one host CPU."""
+    rows = []
+    for vm in VMS:
+        keys = {k for k in keys_of["host"] if k.startswith(f"thread/{vm}/")}
+        vcpus = sorted((k for k in keys if "/vcpu" in k), key=keynum)
+        vhost = sorted(k for k in keys if "/vhost-" in k)
+
+        def pct(t, fn):
+            def one(r):
+                ms = d(t, "host", "clock/ms", r)
+                return fn(r) / CLK * 100 / (ms / 1000) if ms else None
+            return per_round(t, "host", one)
+
+        for k in vcpus:
+            rows.append([f"{vm} vCPU {k.rsplit('vcpu', 1)[1]}"] +
+                        [num(pct(t, lambda r, k=k: d(t, "host", k, r))) for t in tests])
+        if vhost:
+            rows.append([f"{vm} vhost" + (f" ({len(vhost)} workers, summed)" if len(vhost) > 1 else "")] +
+                        [num(pct(t, lambda r: sum(d(t, "host", k, r) for k in vhost))) for t in tests])
+            if len(vhost) > 1:
+                rows.append([f"{vm} vhost (busiest worker)"] +
+                            [num(pct(t, lambda r: max(d(t, "host", k, r) for k in vhost))) for t in tests])
+        rows.append([f"{vm} QEMU, other threads"] +
+                    [num(pct(t, lambda r, k=f"thread/{vm}/other": d(t, "host", k, r))) for t in tests])
+    return table(["Thread (% of one host CPU)"] + tests, rows)
+
+
+NSTAT = ("TcpOutSegs", "TcpRetransSegs", "TcpExtTCPLostRetransmit", "TcpExtTCPSACKReorder",
+         "TcpExtTCPBacklogDrop", "TcpExtTCPLossProbes", "TcpExtTCPTimeouts", "TcpExtTCPSpuriousRTOs",
+         "TcpExtTCPOFOQueue", "TcpExtTCPRcvQDrop", "UdpInDatagrams", "UdpRcvbufErrors", "UdpInErrors",
+         "IpReasmReqds", "IpReasmFails", "IpFragCreates")
+
+
+def nstat_table():
+    rows = []
+    endpoints = {"dev-a", META.get("server", "dev-b")}
+    for vm in VMS:
+        for n in NSTAT:
+            key = f"nstat/{n}"
+            vals = [med(t, vm, key) for t in tests]
+            always = vm in endpoints and n in ("TcpOutSegs", "TcpRetransSegs")
+            if always or any(v for v in vals):
+                rows.append([vm, n] + [num(v) for v in vals])
+    return table(["Guest", "Counter"] + tests, rows)
+
+
+def guest_rings():
+    """The rings of site-b's eth0 as its guest sees them (ethtool -g)."""
+    try:
+        text = open(f"{RAW}/setup-site-b.txt").read()
+    except OSError:
+        return ""
+    out = []
+    found = re.search(r"vring \S+ queue 0 \(rx\): (\d+)\n.*?queue 1 \(tx\): (\d+)", text, re.S)
+    if found:
+        out.append(f"QEMU's vrings RX {found.group(1)}, TX {found.group(2)}")
+    found = re.search(r"== eth0\n.*?Current hardware settings:\s*RX:\s*(\d+).*?TX:\s*(\d+)", text, re.S)
+    if found:
+        out.append(f"the guest's ethtool -g: RX {found.group(1)}, TX {found.group(2)}")
+    return f" ({'; '.join(out)})" if out else ""
+
+
+# ---- the report -----------------------------------------------------------------
+
+m = META
+peer = m.get("peer") or {}
+title = f"VM benchmark of {m['ref'] or 'the working tree'} ({m['label']}, wanderlan {m['version']})"
+RX_RING = m.get("rx_ring", 256)
+variant = (f"sites {m['vcpus']} vCPUs, -cpu {m['cpu']}, {m['queues']} queue{'s' if m['queues'] > 1 else ''}"
+           + (f", rx ring {RX_RING}" if RX_RING != 256 else "")
+           + (", iperf3 server on site-b (--endpoint-on-box)" if m["endpoint"] == "box" else ""))
+rows = drop_rows()
+print(f"# {title}: {variant}")
+print()
+print(f"- Date: {m['date']}; `{m['wanderland']}`; {m['iperf']}")
+print(f"- Host: kernel {m['host_kernel']}; CPU {m['host_cpu']}, {m['host_cpus']} CPUs; governor {m['governor']}; "
+      f"Docker {m['docker']}; {m['qemu']}" + (f"; {m['host_note']}" if m.get("host_note") else ""))
+print(f"- VMs (KVM, machine pc, virtio-net-pci with vhost=on): site-a (server) and site-b (client) {m['vcpus']} vCPUs "
+      f"-cpu {m['cpu']}, {m['mem']} MiB, NICs with {m['queues']} queue{'s' if m['queues'] > 1 else ''}"
+      f"{' (mq, ' + str(2 * m['queues'] + 2) + ' vectors)' if m['queues'] > 1 else ''}, rx_queue_size "
+      f"{RX_RING}{guest_rings()}; dev-a and dev-b "
+      f"{m['dev_vcpus']} vCPU{'s' if m['dev_vcpus'] > 1 else ''} -cpu host. Guests: Debian 13, kernel {m['guest_kernel']}")
+print(f"- Pinning: {m['pinning']}")
+if m["endpoint"] == "box":
+    print(f"- Path: dev-a (VLAN 20) → site-a → VXLAN → site-b br0 → its trunk → the host bridge → site-b's own eth0, "
+          f"iperf3 server at {m['server_addr']} (VLAN 20 and the transport are one L2 network)")
+else:
+    print(f"- Path: dev-a (VLAN 20) → site-a trunk → br0 → VXLAN → site-b → br0 → trunk → dev-b ({m['server_addr']})")
+print(f"- Tunnel: {peer.get('tunnel', '?')} ({peer.get('tunnel_reason', '')}), path MTU {peer.get('pmtu')}, "
+      f"MSS {peer.get('mss')}")
+print(f"- {m['rounds']} rounds in {m['measured']} s; {m['duration']} s per iperf3 run (TCP: 1 s more, omitted); "
+      f"load average before {m['load_before']}, after {m['load_after']}")
+if m["changes"]:
+    print(f"- **The daemons changed the system {m['changes']} times while measuring.**")
+else:
+    print("- The daemons changed nothing while measuring.")
+print()
+print("## Summary (medians)")
+print()
+print(summary(rows))
+print()
+print("## Measurements")
+print()
+print(results_table())
+print()
+print("Spread: (max − min) / median over the runs. Retransmits, per 1000 segments (bytes sent / MSS) and per "
+      "second: from iperf3 on the sender (with -R the server), without the omitted first second (slow start); "
+      "nstat below counts the whole run.")
+for name, head in (("failures.txt", "Failures"), ("notes.txt", "Notes")):
+    try:
+        text = open(f"{RAW}/{name}").read().strip()
+    except OSError:
+        text = ""
+    if text:
+        print()
+        print(f"### {head}")
+        print()
+        print("\n".join(f"- {line}" for line in text.splitlines()))
+print()
+print("## Drops by place (median per run)")
+print()
+print("Host taps: TX is towards the guest (dropped: its receive ring was full, the guest did not keep up), "
+      "RX from it. Shown: the taps and backlogs always, everything else where it counted.")
+print()
+print(drops_table(rows))
+print()
+print("## Guest CPUs (softirq % / busy %, median per run)")
+print()
+print("Busy: user, nice, system, irq and softirq; st: steal.")
+print()
+print(cpu_table())
+print()
+print("### Packets processed per guest CPU (softnet_stat, median per run)")
+print()
+print(processed_table())
+q = irq_table()
+if q:
+    print()
+    print("### Interrupts of the receive queues (median per run)")
+    print()
+    print(q)
+print()
+print("## Host threads (% of one host CPU, median per run)")
+print()
+print(thread_table())
+print()
+print("## TCP, UDP and IP counters (nstat, median per run)")
+print()
+print(nstat_table())
+print()
+print(f"Raw data (iperf3 JSON, counters before and after each run, their differences in deltas.tsv, consoles, "
+      f"journals, the datapath in setup-*.txt): target/vm-bench/{m['name']}/")

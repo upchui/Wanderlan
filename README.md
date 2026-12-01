@@ -1295,6 +1295,13 @@ core, and every drop on the way; per measurement it says whether the
 difference stands out of the noise. `scripts/bpf-cost.sh` gives what each
 block of the BPF programs costs per packet on the kernel of the box.
 
+`scripts/vm-bench.sh` measures in VMs on KVM like a Proxmox setup (QEMU in
+a container, virtio-net with vhost; one queue, receive rings of 256 and the
+CPU model `qemu64` unless `--queues`, `--vcpus`, `--rx-ring 1024` or `--cpu
+host` say otherwise; with `--endpoint-on-box` the receiver is the box
+itself) and shows where packets are dropped: in the backlog of a guest, at
+its interfaces, or at the tap of the host when a guest does not keep up.
+
 #### Measuring and setting up a VM
 
 Measure between devices behind the trunks, not on the boxes: an iperf3 on a
@@ -1700,6 +1707,7 @@ scripts/systemd-test.sh       # the daemon under systemd with the hardened unit
 scripts/kernel-tests.sh       # the BPF programs with real frames on this machine's kernel
 scripts/pi-kernels.sh         # the same on Raspberry Pi OS, Debian and Ubuntu kernels (QEMU, arm64)
 scripts/bench.sh              # throughput, packets per second, CPU and drops of two sites; A/B: --ref A --ref B
+scripts/vm-bench.sh           # the same in VMs on KVM, like Proxmox: where packets are dropped
 scripts/bpf-cost.sh           # ns per packet of each block of the BPF programs on this machine's kernel
 ```
 
