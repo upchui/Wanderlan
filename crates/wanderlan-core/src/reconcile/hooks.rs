@@ -33,9 +33,9 @@ pub(super) struct HookChanges {
 
 /// The changes for the programs. `going`: links this plan deletes (they
 /// take their filters with them). A filter of someone else in the place of
-/// a program that maps VLANs stops the plan; one of a tunnel (MSS
-/// clamping, splitting packets) is left out (and the filter of an older
-/// version that split them there stays).
+/// a program that maps VLANs stops the plan; one that maps none (MSS
+/// clamping, broadcast DHCP replies, splitting packets) is left out (and
+/// the filter of an older version that split them there stays).
 pub(super) fn hook_changes(
     desired: &Desired,
     actual: &Actual,

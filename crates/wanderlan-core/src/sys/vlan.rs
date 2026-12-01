@@ -27,13 +27,6 @@ const NAME_PREFIX: &str = "wl-vlan ";
 /// What tc keeps of a filter's name.
 const NAME_MAX: usize = 255;
 
-// Fields of `struct __sk_buff` and helpers.
-const SKB_VLAN_PRESENT: i16 = 20;
-const SKB_VLAN_TCI: i16 = 24;
-const SKB_VLAN_PROTO: i16 = 28;
-const SKB_VLAN_PUSH: i32 = 18;
-const SKB_VLAN_POP: i32 = 19;
-
 /// The rules of one direction: (VLAN ID, action), sorted.
 pub fn rules_of(direction: Direction, rules: &[TcRule]) -> Vec<(u16, TcAction)> {
     let mut out: Vec<(u16, TcAction)> = rules

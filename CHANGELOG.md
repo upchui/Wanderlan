@@ -10,6 +10,21 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Broadcast DHCP replies in the BPF programs
+
+- The DHCP requests of a trunk in one switch network with a peer ask for
+  broadcast replies in the BPF programs of the other ports of its bridge
+  (the tunnels and further trunk ports), as they leave there
+  (`tc filter show dev <port> egress`: `wl e… dhcp=ens19.30`), instead of
+  the rules in nftables (`wl dhcp-bcast`). The same behaviour on the ports of
+  wanderlan: the same requests (to the broadcast address, from that trunk
+  in that VLAN) get the broadcast flag and no UDP checksum.
+- The rules of 1.1.x go with the next reconcile, after the programs are in
+  place, so the requests ask for broadcast replies all along.
+- nftables now only holds the split horizon of a site that passes VLANs on
+  between servers. `wanderlan kernel` says so, and names the broadcast DHCP
+  replies among what the BPF programs do; the status too.
+
 ### The BPF programs load under the capabilities of the service everywhere
 
 - Fixed: on kernels up to 6.1 (Debian 12, and the 5.15 and 6.1 of Raspberry

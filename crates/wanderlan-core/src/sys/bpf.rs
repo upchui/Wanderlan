@@ -2,7 +2,8 @@
 //! per interface and direction ([`super::hook`], put together by
 //! [`super::hookgen`] from blocks such as the VLAN mappings,
 //! [`super::vlan`], splitting packets too large for the path,
-//! [`super::frag`], and clamping the TCP MSS, [`super::mss`]). The programs
+//! [`super::frag`], broadcast DHCP replies, [`super::dhcp`], and clamping
+//! the TCP MSS, [`super::mss`]). The programs
 //! are assembled here, so no compiler for BPF is needed; their settings are
 //! immediates, one program per spec, loaded once. Little-endian hosts
 //! (x86-64, arm64).
@@ -194,6 +195,11 @@ impl Asm {
 // Fields of `struct __sk_buff`.
 pub(super) const SKB_LEN: i16 = 0;
 pub(super) const SKB_PROTOCOL: i16 = 16;
+/// The VLAN tag in the metadata (outgoing, the bridge's): whether there is
+/// one, its TCI, its protocol (network order).
+pub(super) const SKB_VLAN_PRESENT: i16 = 20;
+pub(super) const SKB_VLAN_TCI: i16 = 24;
+pub(super) const SKB_VLAN_PROTO: i16 = 28;
 /// The interface the frame came in on (`skb_iif`); 0 for a frame of the box
 /// itself.
 pub(super) const SKB_INGRESS_IFINDEX: i16 = 36;
@@ -209,6 +215,8 @@ pub(super) const SKB_DATA_END: i16 = 80;
 pub(super) const SKB_STORE_BYTES: i32 = 9;
 pub(super) const L4_CSUM_REPLACE: i32 = 11;
 pub(super) const CLONE_REDIRECT: i32 = 13;
+pub(super) const SKB_VLAN_PUSH: i32 = 18;
+pub(super) const SKB_VLAN_POP: i32 = 19;
 pub(super) const REDIRECT: i32 = 23;
 pub(super) const SKB_LOAD_BYTES: i32 = 26;
 pub(super) const CSUM_DIFF: i32 = 28;

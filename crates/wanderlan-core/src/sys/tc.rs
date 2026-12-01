@@ -235,8 +235,9 @@ pub trait TcOps: Send + Sync {
     fn del_old_frag(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Why this kernel runs no BPF programs of wanderlan (one could not be
-    /// loaded, or tc has no `bpf` filter), once that turned out: no VLAN
-    /// mappings, no splitting of packets.
+    /// loaded, or tc has no `bpf` filter), once that turned out: no MSS
+    /// clamping, no VLAN mappings, no splitting of packets, no broadcast
+    /// DHCP replies.
     fn bpf_unavailable(&self) -> Option<String> {
         None
     }

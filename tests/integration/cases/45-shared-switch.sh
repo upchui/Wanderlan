@@ -35,7 +35,12 @@ shared_switch_is() {
   [ "$(jqs site5 '[.shared_switch[] | "\(.trunk) \(.vid) \(.local) \(.broadcast) \(.lost | join(","))"] | join(";")')" = "$1" ]
 }
 no_warning() { ! x site5 "wanderlan status | grep -q WARNING"; }
-dhcp_rule() { x site5 "nft list chain bridge wanderlan forward | grep 'iifname \"trunk0\" vlan id 30 ' | grep -q 'ip daddr 255.255.255.255 udp dport 67 @th,144,16 set 0x8000 udp checksum set 0'"; }
+# The requests from trunk0 in VLAN 30 ask for broadcast replies as they
+# leave through the tunnel to site2 (its BPF program).
+dhcp_rule() { x site5 "tc filter show dev \$(tun site2) egress | grep -q ' dhcp=trunk0.30'"; }
+# On site5 no program asks for broadcast replies, nor a rule in nftables.
+NO_DHCP_RULE="! for d in \$(ls /sys/class/net); do tc filter show dev \$d ingress; tc filter show dev \$d egress; done 2>/dev/null | grep -q ' dhcp=' &&
+  ! nft list chain bridge wanderlan forward 2>/dev/null | grep -q 'udp dport 67'"
 # bootp_request <xid byte>: a DHCP request of client 02:00:00:00:13:30 from
 # VLAN 130 at site5, to the broadcast address as a client without an
 # address sends it (from an address of its own: the switch learns no
@@ -51,7 +56,7 @@ wait_for 60 "site5 finds trunk0 in one switch network with a peer for VLAN 30 (1
   shared_switch_is "trunk0 30 130 false "
 check "site5 notes it in its status, no warning" \
   x site5 "wanderlan status | grep -q 'Note: Trunk trunk0 is in one switch network with a peer: VLAN 30 (130 here) also arrives unmapped' && ! wanderlan status | grep -q WARNING"
-check "site5 leaves DHCP alone" x site5 "! nft list chain bridge wanderlan forward | grep -q 'udp dport 67'"
+check "site5 leaves DHCP alone" x site5 "$NO_DHCP_RULE"
 
 x c-site5 "ip link add link trunk0.130 name dh0 type macvlan mode bridge; ip addr add 10.99.0.2/24 dev dh0; ip link set dh0 up"
 for xid in 01 02 03; do bootp_request "$xid"; done
@@ -59,7 +64,8 @@ wait_for 30 "three unanswered DHCP requests from VLAN 130: they ask for broadcas
 check "still no warning (the broadcast replies may arrive)" no_warning
 check "the status says so" shared_switch_is "trunk0 30 130 true "
 
-# The watch learns of the rule after the reconcile: then three more.
+# The watch learns after the reconcile that they ask for broadcast
+# replies: then three more.
 sleep 6
 x site2 "rm -f /tmp/dhcp.txt; (timeout 30 tcpdump -nvvli trunk0 -c 1 'vlan 30 and udp dst port 67' > /tmp/dhcp.txt 2>/dev/null) & sleep 1"
 for xid in 04 05 06; do bootp_request "$xid"; done
@@ -74,4 +80,4 @@ docker rm -f "$SWITCH" >/dev/null 2>&1
 wait_for 150 "without the switch, site5 is alone again (three checks without the marker)" \
   shared_switch_is ""
 check "no warning, and DHCP goes as it is" \
-  x site5 "! wanderlan status | grep -q WARNING && ! nft list chain bridge wanderlan forward | grep -q 'udp dport 67'"
+  x site5 "! wanderlan status | grep -q WARNING && $NO_DHCP_RULE"

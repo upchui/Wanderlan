@@ -42,6 +42,11 @@ pub struct HookSpec {
     /// The VLAN rules of a trunk port in this direction, sorted by VLAN ID
     /// ([`super::vlan::rules_of`]).
     pub vlan: Vec<(u16, TcAction)>,
+    /// DHCP requests to the broadcast address that came in through a trunk
+    /// port in a VLAN ask for broadcast replies when they leave here
+    /// (outgoing frames of the other ports of its bridge, [`super::dhcp`]),
+    /// sorted.
+    pub dhcp: Vec<DhcpFrom>,
     /// Clamp the MSS of TCP SYNs (frames of a tunnel, both directions;
     /// outgoing: only frames that came in through another interface, not
     /// those the box sends itself, [`super::mss`]).
@@ -49,6 +54,19 @@ pub struct HookSpec {
     /// Split IPv4 packets larger than this many bytes (outgoing frames of a
     /// tunnel, [`super::frag`]).
     pub frag: Option<u16>,
+}
+
+/// Where DHCP requests come from that ask for broadcast replies: a trunk
+/// port and the VLAN in the bridge (the source VLAN of a mapping), as the
+/// rules `wl dhcp-bcast iif <port> vlan <vid>` of nftables did.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DhcpFrom {
+    /// Name of the trunk port.
+    pub port: String,
+    /// Its interface index (what the program compares).
+    pub ifindex: u32,
+    /// The VLAN in the bridge.
+    pub vid: u16,
 }
 
 /// The largest MSS a TCP SYN (or SYN-ACK) may carry, per IP version: a
@@ -67,6 +85,7 @@ impl HookSpec {
         Self {
             direction,
             vlan: Vec::new(),
+            dhcp: Vec::new(),
             mss: None,
             frag: None,
         }
@@ -74,7 +93,7 @@ impl HookSpec {
 
     /// True if the spec asks for nothing (no program).
     pub fn is_empty(&self) -> bool {
-        self.vlan.is_empty() && self.mss.is_none() && self.frag.is_none()
+        self.vlan.is_empty() && self.dhcp.is_empty() && self.mss.is_none() && self.frag.is_none()
     }
 
     /// The hash identifying the program: FNV-1a over the direction, what
@@ -98,24 +117,34 @@ impl HookSpec {
     pub fn tokens(&self) -> String {
         // Before them: prefix, direction and hash, a space.
         let head = NAME_PREFIX.len() + 1 + 8 + 1;
-        let mut out = String::new();
-        let mut push = |token: String| {
-            let sep = usize::from(!out.is_empty());
-            if head + out.len() + sep + token.len() <= NAME_MAX {
-                if sep == 1 {
-                    out.push(' ');
-                }
-                out.push_str(&token);
-            }
-        };
+        // The tokens after the VLAN rules (short ones).
+        let mut rest = Vec::new();
+        if !self.dhcp.is_empty() {
+            let from: Vec<String> = self
+                .dhcp
+                .iter()
+                .map(|d| format!("{}.{}", d.port, d.vid))
+                .collect();
+            rest.push(format!("dhcp={}", from.join(",")));
+        }
+        if let Some(mss) = self.mss {
+            rest.push(format!("mss={}/{}", mss.v4, mss.v6));
+        }
+        if let Some(limit) = self.frag {
+            rest.push(format!("frag={limit}"));
+        }
+        let mut tokens = Vec::new();
         if !self.vlan.is_empty() {
+            // As many rules as leave room for the other tokens.
+            let others: usize = rest.iter().map(|t| t.len() + 1).sum();
+            let room = NAME_MAX.saturating_sub(head + others);
             let mut token = String::from("vlan=");
             for (i, (vid, action)) in self.vlan.iter().enumerate() {
                 let rule = match action {
                     TcAction::Translate(to) => format!("{vid}>{to}"),
                     TcAction::Drop => format!("{vid}x"),
                 };
-                if head + token.len() + rule.len() + 1 > NAME_MAX {
+                if token.len() + usize::from(i > 0) + rule.len() > room {
                     break;
                 }
                 if i > 0 {
@@ -123,13 +152,20 @@ impl HookSpec {
                 }
                 token.push_str(&rule);
             }
-            push(token);
+            tokens.push(token);
         }
-        if let Some(mss) = self.mss {
-            push(format!("mss={}/{}", mss.v4, mss.v6));
-        }
-        if let Some(limit) = self.frag {
-            push(format!("frag={limit}"));
+        tokens.extend(rest);
+        // (A token that does not fit any more is left out: the hash still
+        // tells the programs apart.)
+        let mut out = String::new();
+        for token in tokens {
+            let sep = usize::from(!out.is_empty());
+            if head + out.len() + sep + token.len() <= NAME_MAX {
+                if sep == 1 {
+                    out.push(' ');
+                }
+                out.push_str(&token);
+            }
         }
         out
     }
@@ -170,6 +206,12 @@ impl HookSpec {
                 .to_string()
             })
             .collect();
+        for d in &self.dhcp {
+            parts.push(format!(
+                "DHCP broadcasts from {} in VLAN {} ask for broadcast replies",
+                d.port, d.vid
+            ));
+        }
         if let Some(mss) = self.mss {
             parts.push(format!(
                 "TCP SYNs clamped to MSS {} (IPv4) and {} (IPv6)",
@@ -198,6 +240,8 @@ pub struct HookName {
     pub hash: u32,
     /// The token `vlan=`: VLAN rules.
     pub vlan: bool,
+    /// The token `dhcp=`: DHCP requests ask for broadcast replies.
+    pub dhcp: bool,
     /// The token `mss=<v4>/<v6>`.
     pub mss: Option<Mss>,
     /// The token `frag=`.
@@ -225,12 +269,15 @@ pub fn parse_name(name: &str) -> Option<HookName> {
         direction,
         hash,
         vlan: false,
+        dhcp: false,
         mss: None,
         frag: None,
     };
     for word in words {
         if word.starts_with("vlan=") {
             out.vlan = true;
+        } else if word.starts_with("dhcp=") {
+            out.dhcp = true;
         } else if let Some(mss) = word.strip_prefix("mss=") {
             out.mss = mss.split_once('/').and_then(|(v4, v6)| {
                 Some(Mss {
@@ -254,6 +301,7 @@ pub fn parse_filter_name(name: &str) -> Option<HookName> {
             direction,
             hash,
             vlan: true,
+            dhcp: false,
             mss: None,
             frag: None,
         })
@@ -328,6 +376,7 @@ mod tests {
                 direction: Direction::Ingress,
                 hash: spec.hash(),
                 vlan: true,
+                dhcp: false,
                 mss: None,
                 frag: Some(1446),
             }
@@ -360,6 +409,7 @@ mod tests {
                 direction: Direction::Egress,
                 hash: 0x1234_abcd,
                 vlan: true,
+                dhcp: false,
                 mss: None,
                 frag: None,
             })
@@ -415,6 +465,19 @@ mod tests {
         assert!(name.len() <= NAME_MAX, "{}", name.len());
         assert_eq!(parse_name(&name).unwrap().hash, spec.hash());
         assert!(name.contains("vlan=1>1001,2>1002"));
+        // The VLAN rules leave room for the other tokens.
+        let both = HookSpec {
+            dhcp: vec![DhcpFrom {
+                port: "ens20".into(),
+                ifindex: 7,
+                vid: 30,
+            }],
+            ..spec.clone()
+        };
+        let name = both.name();
+        assert!(name.len() <= NAME_MAX, "{}", name.len());
+        assert!(name.ends_with(" dhcp=ens20.30 frag=1446"), "{name}");
+        assert!(parse_name(&name).unwrap().dhcp);
     }
 
     #[test]

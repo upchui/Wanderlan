@@ -1,21 +1,21 @@
 //! Where a site passes VLANs on between server tunnels the split horizon,
-//! and where both sites of a VLAN mapping are in one switch network
-//! broadcast DHCP replies, with nftables (table `bridge wanderlan`).
+//! with nftables (table `bridge wanderlan`).
 //!
 //! The rules are applied through the JSON interface of nftables (`nft -j`),
 //! using the `nftables` crate. Every rule carries a comment that encodes it,
-//! e.g. `wl dhcp-bcast iif ens19 vlan 14`, so the current state can be read
-//! back and compared without parsing expressions.
+//! e.g. `wl split 1a2b3c4d5e6f7a8b`, so the current state can be read back
+//! and compared without parsing expressions.
 //!
 //! Every bridged frame of the host passes the base chain, so it holds as
-//! little as possible: the split horizon (sets) and the DHCP rules.
+//! little as possible: the split horizon (sets).
 //!
 //! Older versions put more here: the MSS clamping of the tunnels ([`MssRule`],
 //! a gate in the base chain that sent TCP SYNs to the chain [`MSS_CHAIN`]),
-//! and on kernels without the tc action `vlan` the VLAN translation of the
-//! trunks ([`VlanRule`], two more base chains). They are still read, so that
-//! the next table goes in without them: the BPF programs of the interfaces
-//! do both now ([`super::mss`], [`super::vlan`]).
+//! the broadcast DHCP replies ([`DhcpRule`], in the base chain), and on
+//! kernels without the tc action `vlan` the VLAN translation of the trunks
+//! ([`VlanRule`], two more base chains). They are still read, so that the
+//! next table goes in without them: the BPF programs of the interfaces do
+//! all of it now ([`super::mss`], [`super::dhcp`], [`super::vlan`]).
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -26,8 +26,7 @@ use std::time::{Duration, Instant};
 
 use nftables::batch::Batch;
 use nftables::expr::{
-    Expression, Meta, MetaKey, NamedExpression, Payload, PayloadBase, PayloadField, PayloadRaw,
-    Range, SetItem,
+    Expression, Meta, MetaKey, NamedExpression, Payload, PayloadField, Range, SetItem,
 };
 use nftables::helper;
 use nftables::schema::{Chain, NfListObject, NfObject, Rule, Table};
@@ -251,13 +250,17 @@ impl fmt::Display for SplitRule {
 /// binds a device to one port (DHCP snooping) may then send a reply meant
 /// for it to the wrong port; a broadcast reaches every port.
 ///
-/// The rule sets the flags field and clears the UDP checksum: a raw change
-/// of the payload keeps the old checksum, and zero means none (IPv4). Only
-/// requests to the broadcast address: those a client sends without an
-/// address (from a raw socket, the checksum complete). A renewal goes to
-/// its server by unicast, from an ordinary socket whose checksum the NIC
-/// may still have to finish (it would come out wrong), and its reply comes
-/// by unicast anyway.
+/// The requests get the flag and no UDP checksum (the old one no longer
+/// fits, and zero means none in IPv4). Only requests to the broadcast
+/// address: those a client sends without an address (from a raw socket, the
+/// checksum complete). A renewal goes to its server by unicast, from an
+/// ordinary socket whose checksum the NIC may still have to finish (it
+/// would come out wrong), and its reply comes by unicast anyway.
+///
+/// The BPF programs of the other ports of the bridge of `port` do it, as the
+/// requests leave there ([`crate::datapath`], [`super::dhcp`]); older
+/// versions had a rule in this table (`wl dhcp-bcast iif <port> vlan
+/// <vid>`), which is still read (so that it goes).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DhcpRule {
     /// Trunk interface the requests enter through.
@@ -265,12 +268,6 @@ pub struct DhcpRule {
     /// The VLAN in the bridge (the source VLAN of the mapping).
     pub vid: u16,
 }
-
-/// Offset of the BOOTP flags in bits from the UDP header (8 bytes UDP header,
-/// then op, htype, hlen, hops, xid, secs: 10 bytes).
-const BOOTP_FLAGS_BITS: u32 = (8 + 10) * 8;
-/// The broadcast flag (the other bits must be zero, RFC 2131).
-const BOOTP_BROADCAST: u32 = 0x8000;
 
 impl DhcpRule {
     /// The comment that identifies the rule.
@@ -296,53 +293,6 @@ impl DhcpRule {
             return None;
         }
         Some(Self { port, vid })
-    }
-
-    fn statements(&self) -> Vec<Statement<'static>> {
-        let field = |protocol: &'static str, field: &'static str| {
-            Expression::Named(NamedExpression::Payload(Payload::PayloadField(
-                PayloadField {
-                    protocol: Cow::Borrowed(protocol),
-                    field: Cow::Borrowed(field),
-                },
-            )))
-        };
-        let is = |left: Expression<'static>, right: Expression<'static>| {
-            Statement::Match(Match {
-                left,
-                right,
-                op: Operator::EQ,
-            })
-        };
-        let meta = |key| Expression::Named(NamedExpression::Meta(Meta { key }));
-        vec![
-            is(
-                meta(MetaKey::Iifname),
-                Expression::String(Cow::Owned(self.port.clone())),
-            ),
-            is(field("vlan", "id"), Expression::Number(u32::from(self.vid))),
-            is(
-                meta(MetaKey::Protocol),
-                Expression::String(Cow::Borrowed("ip")),
-            ),
-            is(
-                field("ip", "daddr"),
-                Expression::String(Cow::Borrowed("255.255.255.255")),
-            ),
-            is(field("udp", "dport"), Expression::Number(67)),
-            Statement::Mangle(Mangle {
-                key: Expression::Named(NamedExpression::Payload(Payload::PayloadRaw(PayloadRaw {
-                    base: PayloadBase::TH,
-                    offset: BOOTP_FLAGS_BITS,
-                    len: 16,
-                }))),
-                value: Expression::Number(BOOTP_BROADCAST),
-            }),
-            Statement::Mangle(Mangle {
-                key: field("udp", "checksum"),
-                value: Expression::Number(0),
-            }),
-        ]
     }
 }
 
@@ -444,15 +394,16 @@ impl fmt::Display for VlanRule {
     }
 }
 
-/// The table as read back: the comments of the split horizon rules, the
-/// DHCP rules, and the MSS and VLAN rules of older versions.
+/// The table as read back: the comments of the split horizon rules, and
+/// the MSS, DHCP and VLAN rules of older versions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NftState {
     /// MSS clamping of an older version (none is written any more).
     pub mss: BTreeSet<MssRule>,
     /// [`SplitRule::comment`] of every split horizon rule.
     pub split: BTreeSet<String>,
-    /// Broadcast DHCP replies.
+    /// Broadcast DHCP replies of an older version (none is written any
+    /// more).
     pub dhcp: BTreeSet<DhcpRule>,
     /// VLAN translation (only without the tc action `vlan`).
     pub vlan: BTreeSet<VlanRule>,
@@ -460,15 +411,11 @@ pub struct NftState {
 
 impl NftState {
     /// The state the given rules produce.
-    pub fn of(
-        split: &BTreeSet<SplitRule>,
-        dhcp: &BTreeSet<DhcpRule>,
-        vlan: &BTreeSet<VlanRule>,
-    ) -> Self {
+    pub fn of(split: &BTreeSet<SplitRule>, vlan: &BTreeSet<VlanRule>) -> Self {
         Self {
             mss: BTreeSet::new(),
             split: split.iter().map(SplitRule::comment).collect(),
-            dhcp: dhcp.clone(),
+            dhcp: BTreeSet::new(),
             vlan: vlan.clone(),
         }
     }
@@ -488,7 +435,6 @@ pub trait NftOps: Send + Sync {
     fn set_nft_rules(
         &self,
         split: &BTreeSet<SplitRule>,
-        dhcp: &BTreeSet<DhcpRule>,
         vlan: &BTreeSet<VlanRule>,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
@@ -511,7 +457,6 @@ fn table() -> Table<'static> {
 /// Builds the transaction that replaces the table contents.
 pub fn replace_batch(
     split: &BTreeSet<SplitRule>,
-    dhcp: &BTreeSet<DhcpRule>,
     vlan: &BTreeSet<VlanRule>,
 ) -> nftables::schema::Nftables<'static> {
     let mut batch = Batch::new();
@@ -539,20 +484,9 @@ pub fn replace_batch(
     };
     batch.add(NfListObject::Chain(mss_chain()));
     batch.delete(NfListObject::Chain(mss_chain()));
-    // The split horizon first.
+    // The split horizon (the DHCP rules of older versions go with the
+    // flush).
     for rule in split {
-        batch.add(NfListObject::Rule(Rule {
-            family: NfFamily::Bridge,
-            table: Cow::Borrowed(TABLE),
-            chain: Cow::Borrowed(CHAIN),
-            expr: Cow::Owned(rule.statements()),
-            comment: Some(Cow::Owned(rule.comment())),
-            ..Rule::default()
-        }));
-    }
-    // DHCP requests ask for broadcast replies (a frame matches no verdict
-    // here and goes on).
-    for rule in dhcp {
         batch.add(NfListObject::Rule(Rule {
             family: NfFamily::Bridge,
             table: Cow::Borrowed(TABLE),
@@ -660,12 +594,11 @@ impl NftOps for NftCli {
     async fn set_nft_rules(
         &self,
         split: &BTreeSet<SplitRule>,
-        dhcp: &BTreeSet<DhcpRule>,
         vlan: &BTreeSet<VlanRule>,
     ) -> SysResult<()> {
         timed(
             "apply nftables table bridge wanderlan",
-            helper::apply_ruleset_async(&replace_batch(split, dhcp, vlan)),
+            helper::apply_ruleset_async(&replace_batch(split, vlan)),
         )
         .await
     }
@@ -681,11 +614,12 @@ impl NftOps for NftCli {
     }
 }
 
-/// The state from the rules of the table, as (chain, comment). The MSS rules
-/// of older versions are read as they are (the gate before them, or one in
-/// the base chain of a still older version, says only that they are there);
-/// they, and anything not in the place this version puts it, yield a state
-/// that never matches the desired one, so the table is written anew.
+/// The state from the rules of the table, as (chain, comment). The MSS and
+/// DHCP rules of older versions are read as they are (the gate before the
+/// MSS rules, or one in the base chain of a still older version, says only
+/// that they are there); they, and anything not in the place this version
+/// puts it, yield a state that never matches the desired one, so the table
+/// is written anew.
 fn parse_rules(rules: &[(&str, &str)]) -> NftState {
     let mut mss = BTreeSet::new();
     let mut split = BTreeSet::new();
@@ -795,15 +729,10 @@ impl<N: NftOps + Sync> NftOps for CachedNft<N> {
     async fn set_nft_rules(
         &self,
         split: &BTreeSet<SplitRule>,
-        dhcp: &BTreeSet<DhcpRule>,
         vlan: &BTreeSet<VlanRule>,
     ) -> SysResult<()> {
-        let result = self.inner.set_nft_rules(split, dhcp, vlan).await;
-        self.store(
-            result
-                .is_ok()
-                .then(|| Some(NftState::of(split, dhcp, vlan))),
-        );
+        let result = self.inner.set_nft_rules(split, vlan).await;
+        self.store(result.is_ok().then(|| Some(NftState::of(split, vlan))));
         result
     }
 
@@ -834,12 +763,9 @@ mod tests {
 
     #[test]
     fn the_table_is_replaced_without_mss_clamping() {
-        let json = serde_json::to_string(&replace_batch(
-            &BTreeSet::from([split()]),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-        ))
-        .unwrap();
+        let json =
+            serde_json::to_string(&replace_batch(&BTreeSet::from([split()]), &BTreeSet::new()))
+                .unwrap();
         for needle in [
             r#""family":"bridge""#,
             r#""flush":{"table""#,
@@ -875,7 +801,7 @@ mod tests {
         let old = parse_rules(&[(CHAIN, GATE), (MSS_CHAIN, &comment)]);
         assert_eq!(old.mss, BTreeSet::from([rule]));
         // This version wants none: the table is written anew.
-        let want = NftState::of(&BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new());
+        let want = NftState::of(&BTreeSet::new(), &BTreeSet::new());
         assert_ne!(old, want);
         // Older still: the MSS rule in the base chain; a gate without
         // rules, a rule without the gate.
@@ -902,7 +828,6 @@ mod tests {
         async fn set_nft_rules(
             &self,
             _: &BTreeSet<SplitRule>,
-            _: &BTreeSet<DhcpRule>,
             _: &BTreeSet<VlanRule>,
         ) -> SysResult<()> {
             Ok(())
@@ -925,18 +850,11 @@ mod tests {
             1
         );
         // A write is remembered.
-        let dhcp = BTreeSet::from([DhcpRule {
-            port: "ens19".into(),
-            vid: 14,
-        }]);
         cached
-            .set_nft_rules(&BTreeSet::new(), &dhcp, &BTreeSet::new())
+            .set_nft_rules(&BTreeSet::new(), &BTreeSet::new())
             .await
             .unwrap();
-        assert_eq!(
-            cached.nft_state().await.unwrap(),
-            Some(NftState::of(&BTreeSet::new(), &dhcp, &BTreeSet::new()))
-        );
+        assert_eq!(cached.nft_state().await.unwrap(), Some(NftState::default()));
         cached.delete_table().await.unwrap();
         assert_eq!(cached.nft_state().await.unwrap(), None);
         assert_eq!(
@@ -965,12 +883,9 @@ mod tests {
 
     #[test]
     fn split_horizon_rules_drop_between_their_ports() {
-        let json = serde_json::to_string(&replace_batch(
-            &BTreeSet::from([split()]),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-        ))
-        .unwrap();
+        let json =
+            serde_json::to_string(&replace_batch(&BTreeSet::from([split()]), &BTreeSet::new()))
+                .unwrap();
         for needle in [
             r#"{"match":{"left":{"meta":{"key":"iifname"}},"right":{"set":["vx-a","vx-b"]},"op":"=="}}"#,
             r#"{"match":{"left":{"meta":{"key":"oifname"}},"right":{"set":["vx-a","vx-b"]},"op":"=="}}"#,
@@ -998,11 +913,7 @@ mod tests {
     async fn split_horizon_rules_are_read_back_every_time() {
         let cached = CachedNft::new(Counting::default(), Duration::from_secs(60));
         cached
-            .set_nft_rules(
-                &BTreeSet::from([split()]),
-                &BTreeSet::new(),
-                &BTreeSet::new(),
-            )
+            .set_nft_rules(&BTreeSet::from([split()]), &BTreeSet::new())
             .await
             .unwrap();
         // The write is remembered, but with split horizon rules the next
@@ -1018,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn dhcp_rules_set_the_broadcast_flag_and_are_read_back() {
+    fn the_dhcp_rules_of_an_older_version_are_read_so_that_they_go() {
         let rule = DhcpRule {
             port: "ens19".into(),
             vid: 14,
@@ -1029,30 +940,22 @@ mod tests {
             DhcpRule::from_comment("wl dhcp-bcast iif ens19 vlan x"),
             None
         );
-        let split = BTreeSet::new();
-        let dhcp = BTreeSet::from([rule.clone()]);
-        let json = serde_json::to_string(&replace_batch(&split, &dhcp, &BTreeSet::new())).unwrap();
-        for needle in [
-            r#"{"match":{"left":{"meta":{"key":"iifname"}},"right":"ens19","op":"=="}}"#,
-            r#"{"match":{"left":{"payload":{"protocol":"vlan","field":"id"}},"right":14,"op":"=="}}"#,
-            r#"{"match":{"left":{"payload":{"protocol":"udp","field":"dport"}},"right":67,"op":"=="}}"#,
-            r#"{"mangle":{"key":{"payload":{"base":"th","offset":144,"len":16}},"value":32768}}"#,
-            r#"{"mangle":{"key":{"payload":{"protocol":"udp","field":"checksum"}},"value":0}}"#,
-            r#""comment":"wl dhcp-bcast iif ens19 vlan 14""#,
-        ] {
-            assert!(json.contains(needle), "{needle} missing in {json}");
-        }
-        // Read back from the base chain; anywhere else the table is written
-        // anew.
+        // Read back from the base chain (from anywhere else the table is
+        // written anew all the same).
         let comment = rule.comment();
-        assert_eq!(
-            parse_rules(&[(CHAIN, &comment)]),
-            NftState::of(&split, &dhcp, &BTreeSet::new())
-        );
-        assert_ne!(
-            parse_rules(&[(MSS_CHAIN, &comment)]),
-            NftState::of(&split, &dhcp, &BTreeSet::new())
-        );
+        let old = parse_rules(&[(CHAIN, &comment)]);
+        assert_eq!(old.dhcp, BTreeSet::from([rule]));
+        // The BPF programs do it: the table is written anew without it, or
+        // goes.
+        let want = NftState::of(&BTreeSet::from([split()]), &BTreeSet::new());
+        assert_ne!(old, want);
+        assert!(!old.is_empty());
+        let json =
+            serde_json::to_string(&replace_batch(&BTreeSet::from([split()]), &BTreeSet::new()))
+                .unwrap();
+        for needle in ["dhcp-bcast", "dport", "checksum"] {
+            assert!(!json.contains(needle), "{needle} in {json}");
+        }
     }
 
     #[test]
@@ -1084,8 +987,8 @@ mod tests {
         }
         assert_eq!(VlanRule::from_comment("wl vlan eth1"), None);
         assert_eq!(VlanRule::from_comment("wl vlan eth1 i11x more"), None);
-        let (split, dhcp) = (BTreeSet::new(), BTreeSet::new());
-        let json = serde_json::to_string(&replace_batch(&split, &dhcp, &vlan)).unwrap();
+        let split = BTreeSet::new();
+        let json = serde_json::to_string(&replace_batch(&split, &vlan)).unwrap();
         for needle in [
             r#""name":"pre""#,
             r#""hook":"prerouting","prio":-300"#,
@@ -1104,13 +1007,13 @@ mod tests {
         let translate = json.find(r#""comment":"wl vlan eth1 i111>11""#);
         assert!(drop.is_some() && drop < translate, "{json}");
         // Without VLAN rules, no chains for them.
-        let json = serde_json::to_string(&replace_batch(&split, &dhcp, &BTreeSet::new())).unwrap();
+        let json = serde_json::to_string(&replace_batch(&split, &BTreeSet::new())).unwrap();
         assert!(!json.contains("prerouting"), "{json}");
         // Read back from their chains; anywhere else the table is written
         // anew.
         let read: Vec<(&str, String)> = vlan.iter().map(|r| (r.chain(), r.comment())).collect();
         let read: Vec<(&str, &str)> = read.iter().map(|(c, r)| (*c, r.as_str())).collect();
-        let want = NftState::of(&split, &dhcp, &vlan);
+        let want = NftState::of(&split, &vlan);
         assert_eq!(parse_rules(&read), want);
         assert_ne!(
             parse_rules(&[(POST_CHAIN, "wl vlan eth1 i11x")]),

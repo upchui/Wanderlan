@@ -6868,7 +6868,7 @@ impl Controller {
         let mut out = Vec::new();
         if let Some(why) = self.sys.bpf_unavailable() {
             out.push(format!(
-                "BPF: no MSS clamping, no VLAN mappings, no splitting of packets too large for the path ({why})"
+                "BPF: no MSS clamping, no VLAN mappings, no splitting of packets too large for the path, no broadcast DHCP replies ({why})"
             ));
         }
         if !self.sys.bridge_meta() {

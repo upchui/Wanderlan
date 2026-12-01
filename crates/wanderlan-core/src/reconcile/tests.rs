@@ -5,7 +5,7 @@ use super::*;
 use crate::config::{Config, Loaded, load};
 use crate::desired::{BRIDGE_OPTIONS, Runtime, derive};
 use crate::sys::fake::FakeNet;
-use crate::sys::hook::{HookName, HookSpec, Mss};
+use crate::sys::hook::{DhcpFrom, HookName, HookSpec, Mss};
 use crate::sys::tc::{Direction, IfTc, TcAction, TcRule};
 use crate::sys::{BridgeOptions, LinkKind, LinkState, NetOps, VlanFlags};
 
@@ -135,6 +135,7 @@ async fn packets_are_split_on_the_tunnels_that_need_it() {
                 direction: Direction::Egress,
                 hash: before.hash(),
                 vlan: false,
+                dhcp: false,
                 mss: None,
                 frag: Some(1446),
             }),
@@ -755,6 +756,30 @@ fn the_programs_are_described_as_the_filters_before() {
         del(Direction::Egress, name(&clamp)),
         "On ens19: TCP SYNs no longer clamped; packets larger than the path are fragmented outside again"
     );
+    // The DHCP requests of another trunk port.
+    let dhcp = HookSpec {
+        dhcp: vec![DhcpFrom {
+            port: "ens20".into(),
+            ifindex: 3,
+            vid: 30,
+        }],
+        ..split(1446)
+    };
+    assert_eq!(
+        set(&dhcp, None),
+        "On ens19: DHCP broadcasts from ens20 in VLAN 30 ask for broadcast replies; IPv4 packets larger than 1446 bytes are split by this box"
+    );
+    assert_eq!(
+        set(&split(1446), name(&dhcp)),
+        format!(
+            "{}; DHCP broadcasts no longer ask for broadcast replies",
+            set(&split(1446), None)
+        )
+    );
+    assert_eq!(
+        del(Direction::Egress, name(&dhcp)),
+        "On ens19: DHCP broadcasts no longer ask for broadcast replies; packets larger than the path are fragmented outside again"
+    );
     // The VLAN filter of an older version, and a name not known.
     let old = crate::sys::hook::parse_filter_name("wl-vlan e1234abcd 30>130");
     assert_eq!(
@@ -998,6 +1023,7 @@ fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
             direction,
             hash: crate::sys::vlan::hash(vlan),
             vlan: true,
+            dhcp: false,
             mss: None,
             frag: None,
         }),
@@ -1278,7 +1304,7 @@ async fn clamped_in_nftables(d: &Desired) -> FakeNet {
     let mut without = d.clone();
     without.mss.clear();
     run(&net, &without).await;
-    net.add_old_nft(&d.mss, &BTreeSet::new());
+    net.add_old_nft(&d.mss, &BTreeSet::new(), &BTreeSet::new());
     net
 }
 
@@ -1329,6 +1355,58 @@ async fn the_mss_rules_of_an_older_version_go_after_the_programs() {
 }
 
 #[tokio::test]
+async fn the_dhcp_rules_of_an_older_version_go_after_the_programs() {
+    // buero maps VLAN 30 to 130 on its trunk, and its DHCP requests from
+    // there ask for broadcast replies; it passes VLANs on between heim and
+    // haus3 (the table keeps the split horizon). An older version had the
+    // DHCP rule in the table.
+    let network = format!(
+        "{NETWORK}\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n\n[[map]]\nsite = \"buero\"\nlocal = 130\nshared = 30\n"
+    );
+    let cfg = config_from(&network, "buero");
+    let runtime = Runtime {
+        dhcp_broadcast: BTreeSet::from([("ens19".to_string(), 30)]),
+        ..Runtime::default()
+    };
+    let d = derive(&cfg, &runtime);
+    assert!(!d.split.is_empty() && !d.dhcp.is_empty());
+    let net = fresh();
+    run(&net, &derive(&cfg, &Runtime::default())).await;
+    net.add_old_nft(&BTreeSet::new(), &d.dhcp, &BTreeSet::new());
+    let changes = run(&net, &d).await;
+    let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
+    // The programs first: the requests ask for broadcast replies all along.
+    let programs = changes
+        .iter()
+        .rposition(|c| matches!(c, Change::SetHook { spec, .. } if !spec.dhcp.is_empty()))
+        .expect("the programs");
+    let table = changes
+        .iter()
+        .position(|c| matches!(c, Change::SetNft { .. }))
+        .expect("the table anew");
+    assert!(programs < table, "{text:#?}");
+    assert!(!text[table].contains("DHCP"), "{}", text[table]);
+    let state = net.state();
+    assert!(state.nft_table && state.dhcp.is_empty());
+    assert_eq!(state.split, d.split, "the split horizon stays");
+    // Every tunnel of the bridge, on the way out.
+    let index = net.link("ens19").unwrap().index;
+    for tunnel in &d.tunnels {
+        assert_eq!(
+            net.hook(&tunnel.name, Direction::Egress).map(|s| s.dhcp),
+            Some(vec![DhcpFrom {
+                port: "ens19".into(),
+                ifindex: index,
+                vid: 30,
+            }]),
+            "{}",
+            tunnel.name
+        );
+    }
+    assert!(run(&net, &d).await.is_empty(), "once");
+}
+
+#[tokio::test]
 async fn the_vlan_rules_of_an_older_version_in_nftables_go_before_the_programs() {
     // haus3 maps VLANs; an older version translated them in nftables. Those
     // rules go first, else a frame would be translated twice.
@@ -1345,7 +1423,7 @@ async fn the_vlan_rules_of_an_older_version_in_nftables_go_before_the_programs()
         rule(Direction::Egress, 30, TcAction::Translate(130)),
     ]);
     let net = fresh();
-    net.add_old_nft(&BTreeSet::new(), &old);
+    net.add_old_nft(&BTreeSet::new(), &BTreeSet::new(), &old);
     let changes = run(&net, &desired("haus3")).await;
     let table = changes
         .iter()

@@ -107,15 +107,15 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor kernels
   have them; the service loads them when it starts); for a local breakout
   also the NAT modules of nftables, which the kernel loads by itself. The
-  MSS clamping, the VLAN mappings and the splitting of packets where
-  fragments are lost are small BPF programs (see [MTU and MSS](#mtu-and-mss)
-  and [VLAN mappings](#vlan-mappings)): without BPF no MSS clamping, no
-  mappings, and packets are fragmented outside only. The breakout uses the
-  bridge meta of nftables (`nft_meta_bridge`) where there is one; without it
-  (Raspberry Pi kernels) its rules name the trunk ports instead. `wanderlan
-  kernel` checks a box (also before it is set up, e.g. a small board with
-  the kernel of its vendor) and says what it lacks and which way wanderlan
-  takes.
+  MSS clamping, the VLAN mappings, the broadcast DHCP replies and the
+  splitting of packets where fragments are lost are small BPF programs (see
+  [MTU and MSS](#mtu-and-mss) and [VLAN mappings](#vlan-mappings)): without
+  BPF no MSS clamping, no mappings, and packets are fragmented outside
+  only. The breakout uses the bridge meta of nftables (`nft_meta_bridge`)
+  where there is one; without it (Raspberry Pi kernels) its rules name the
+  trunk ports instead. `wanderlan kernel` checks a box (also before it is
+  set up, e.g. a small board with the kernel of its vendor) and says what it
+  lacks and which way wanderlan takes.
 
 ## Installation
 
@@ -960,14 +960,17 @@ once more before every start in case that could not run):
   clients and uplinks are ordinary ports, a tree that is loop-free by itself;
 * the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
   on every tunnel the VLANs both ends take part in;
-* on the trunk ports and the tunnels, at most one BPF program per interface
-  and direction, on its `clsact` qdisc (tc priority `0xc200`, handle 1,
-  direct action), that does everything wanderlan does there: the VLAN
-  mappings of a trunk port; on a tunnel, clamping the MSS of TCP SYNs (both
-  ways) and splitting the packets. What it does is constants in its code, so
-  a frame it has nothing to do with leaves after a comparison or two, and
-  goes on to the filters after it (of other software); a change loads a new
-  program that replaces the old one in place. `tc filter show dev
+* on the trunk ports and the tunnels, at most one BPF program per
+  interface and direction, on its `clsact` qdisc (tc priority
+  `0xc200`, handle 1, direct action), that does everything wanderlan does
+  there: the VLAN mappings of a trunk port; on a tunnel, clamping the MSS of
+  TCP SYNs (both ways) and splitting the packets; on the way out of the
+  other ports of the bridge of a trunk in one switch network with a peer,
+  the broadcast flag in its DHCP requests (`dhcp=ens19.30`, see
+  Troubleshooting, "DHCP replies get lost"). What it does is constants in
+  its code, so a frame it has nothing to do with leaves after a comparison
+  or two, and goes on to the filters after it (of other software); a change
+  loads a new program that replaces the old one in place. `tc filter show dev
   <interface> ingress|egress` shows it with what it does, `wl i…
   vlan=20x,30x,130>30` (the direction, the hash of what it does, then each
   part: here the VLAN rules) or `wl e… mss=1406/1386 frag=1446`; `bpftool
@@ -978,10 +981,10 @@ once more before every start in case that could not run):
   removed or replaced with the next reconcile, after the program is in place
   (flower rules that would run after it before);
 * where needed, the nftables table `bridge wanderlan`: the split horizon of
-  a site that passes VLANs on between servers (see [Loops](#loops)) and the
-  broadcast DHCP replies of a trunk in one switch network with a peer.
-  Older versions clamped the MSS there (chain `wl-mss`): those rules go
-  with the next reconcile, after the programs are in place;
+  a site that passes VLANs on between servers (see [Loops](#loops)). Older
+  versions clamped the MSS there (chain `wl-mss`) and set the broadcast
+  flag of DHCP requests (`wl dhcp-bcast`): those rules go with the next
+  reconcile, after the programs are in place;
 * with a [local breakout](#local-breakout), per VLAN and segment a veth
   pair: `wlbp<vid>` is a port of the bridge (only in that VLAN, untagged,
   with a static forwarding entry), `wlbo<vid>` its other end in the IP stack
@@ -1209,10 +1212,10 @@ a blocked trunk port: `U`) or a confirmed change.
 `wanderland` runs as the systemd service `wanderland`, as root with
 `CAP_NET_ADMIN`, `CAP_NET_RAW` (for the keepalive frames of the client
 tunnels) and `CAP_BPF` (for the BPF programs on the interfaces: MSS
-clamping, VLAN mappings, splitting packets) as its only capabilities and a
-hardened unit. A program is released as soon as no interface uses it, and
-nothing of it is pinned, so a stop or the cleanup leaves none behind.
-systemd restarts
+clamping, VLAN mappings, splitting packets, broadcast DHCP replies) as its
+only capabilities and a hardened unit. A program is released as soon as no
+interface uses it, and nothing of it is pinned, so a stop or the cleanup
+leaves none behind. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
 same way. Only one daemon
@@ -1389,13 +1392,15 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   port security) may send its DHCP replies to the wrong port; devices lose
   their address one by one. While a trunk is shared, wanderlan watches the
   DHCP of the mapped VLAN: once a device's requests go unanswered 3 times in
-  a row, the requests from there ask for broadcast replies (nftables rule
-  `wl dhcp-bcast`, until the trunk is alone again); only if they stay
-  unanswered all the same, it warns. Turn those features off for these
-  VLANs, or keep the trunks in separate networks. A DHCP server on this
-  site's own LAN that answers by unicast is invisible to wanderlan: there,
-  requests may count as unanswered although they are not (no harm beyond
-  the broadcast replies and the warning).
+  a row, the requests from there ask for broadcast replies (the BPF programs
+  of the other ports of its bridge set the flag as they leave: `tc filter
+  show dev <tunnel> egress` shows `dhcp=<trunk>.<source VLAN>`; until the
+  trunk is alone again); only if they stay unanswered all the same, it
+  warns. Turn those features off for these VLANs, or keep the trunks in
+  separate networks. A DHCP server on this site's own LAN that answers by
+  unicast is invisible to wanderlan: there, requests may count as
+  unanswered although they are not (no harm beyond the broadcast replies
+  and the warning).
 * **A port is BLOCKED**: the loop guard found a loop through another layer-2
   path between sites; remove it, then `wanderlan unblock <site>` (or the
   port; `u` on the peer in the terminal UI, `U` for a trunk port).

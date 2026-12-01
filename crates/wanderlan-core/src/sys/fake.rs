@@ -33,7 +33,7 @@ pub struct FakeState {
     pub mss: BTreeSet<MssRule>,
     /// Split horizon rules (in the same table).
     pub split: BTreeSet<SplitRule>,
-    /// Broadcast DHCP rules (in the same table).
+    /// Broadcast DHCP rules an older version left in it.
     pub dhcp: BTreeSet<DhcpRule>,
     /// VLAN translation rules (in the same table).
     pub vlan: BTreeSet<VlanRule>,
@@ -207,12 +207,18 @@ impl FakeNet {
         self.lock().vlan.clone()
     }
 
-    /// The nftables table as an older version left it, with its MSS and
-    /// VLAN rules.
-    pub fn add_old_nft(&self, mss: &BTreeSet<MssRule>, vlan: &BTreeSet<VlanRule>) {
+    /// The nftables table as an older version left it, with its MSS, DHCP
+    /// and VLAN rules.
+    pub fn add_old_nft(
+        &self,
+        mss: &BTreeSet<MssRule>,
+        dhcp: &BTreeSet<DhcpRule>,
+        vlan: &BTreeSet<VlanRule>,
+    ) {
         let mut s = self.lock();
         s.nft_table = true;
         s.mss.clone_from(mss);
+        s.dhcp.clone_from(dhcp);
         s.vlan.clone_from(vlan);
     }
 
@@ -835,14 +841,14 @@ impl NftOps for FakeNet {
         }
         Ok(s.nft_table.then(|| NftState {
             mss: s.mss.clone(),
-            ..NftState::of(&s.split, &s.dhcp, &s.vlan)
+            dhcp: s.dhcp.clone(),
+            ..NftState::of(&s.split, &s.vlan)
         }))
     }
 
     async fn set_nft_rules(
         &self,
         split: &BTreeSet<SplitRule>,
-        dhcp: &BTreeSet<DhcpRule>,
         vlan: &BTreeSet<VlanRule>,
     ) -> SysResult<()> {
         let mut s = self.lock();
@@ -852,16 +858,12 @@ impl NftOps for FakeNet {
         if std::mem::take(&mut s.fail_nft_set) {
             return Err(err("apply nftables table", "timed out after 30s"));
         }
-        s.calls.push(format!(
-            "set_nft_rules {} {} {}",
-            split.len(),
-            dhcp.len(),
-            vlan.len()
-        ));
+        s.calls
+            .push(format!("set_nft_rules {} {}", split.len(), vlan.len()));
         s.nft_table = true;
         s.mss.clear();
+        s.dhcp.clear();
         s.split = split.clone();
-        s.dhcp = dhcp.clone();
         s.vlan = vlan.clone();
         Ok(())
     }

@@ -316,7 +316,7 @@ fn functions(report: &Report) -> Vec<Function> {
         },
     ));
 
-    // The split horizon and the DHCP replies.
+    // The split horizon.
     let (mut verdict, mut gone) = all(report, &["nf_tables"]);
     if option_off(report, "NF_TABLES_BRIDGE") {
         verdict = Verdict::Missing;
@@ -327,16 +327,13 @@ fn functions(report: &Report) -> Vec<Function> {
         true,
         match verdict {
             Verdict::Missing => (verdict, missing(&gone)),
-            _ => (
-                verdict,
-                "split horizon, DHCP replies (table bridge wanderlan)".into(),
-            ),
+            _ => (verdict, "split horizon (table bridge wanderlan)".into()),
         },
     ));
 
-    // The BPF programs of the tunnels and the trunk ports (see
-    // `crate::sys::hook`): the MSS clamping, the VLAN mappings, splitting
-    // packets too large for a path that loses fragments.
+    // The BPF programs on the interfaces (see `crate::sys::hook`): the MSS
+    // clamping, the VLAN mappings, splitting packets too large for a path
+    // that loses fragments, the broadcast DHCP replies.
     let (mut verdict, mut gone) = all(report, &["sch_ingress", "cls_bpf"]);
     if option_off(report, "BPF_SYSCALL") {
         verdict = Verdict::Missing;
@@ -349,13 +346,13 @@ fn functions(report: &Report) -> Vec<Function> {
             Verdict::Missing => (
                 verdict,
                 format!(
-                    "{}: no MSS clamping, no VLAN mappings, no splitting of packets",
+                    "{}: no MSS clamping, no VLAN mappings, no splitting of packets, no broadcast DHCP replies",
                     missing(&gone)
                 ),
             ),
             _ => (
                 verdict,
-                "MSS clamping, VLAN mappings, splitting packets".into(),
+                "MSS clamping, VLAN mappings, splitting packets, broadcast DHCP replies".into(),
             ),
         },
     ));
@@ -464,7 +461,10 @@ mod tests {
         assert!(r.runs(), "{:?}", r.missing());
         let bpf = function(&r, BPF);
         assert_eq!(bpf.verdict, Verdict::Ok, "{}", bpf.text);
-        assert_eq!(bpf.text, "MSS clamping, VLAN mappings, splitting packets");
+        assert_eq!(
+            bpf.text,
+            "MSS clamping, VLAN mappings, splitting packets, broadcast DHCP replies"
+        );
         // No NAT modules: no breakout, but wanderlan runs.
         assert_eq!(function(&r, "Local breakout").verdict, Verdict::Missing);
         assert!(r.config.is_none());
@@ -492,7 +492,7 @@ mod tests {
         );
         assert_eq!(
             function(&r, BPF).text,
-            "missing: BPF (CONFIG_BPF_SYSCALL): no MSS clamping, no VLAN mappings, no splitting of packets"
+            "missing: BPF (CONFIG_BPF_SYSCALL): no MSS clamping, no VLAN mappings, no splitting of packets, no broadcast DHCP replies"
         );
     }
 

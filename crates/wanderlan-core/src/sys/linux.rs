@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddrV4;
 
 use super::netlink::Netlink;
-use super::nft::{CachedNft, DhcpRule, NftCli, NftOps, NftState, SplitRule, VlanRule};
+use super::nft::{CachedNft, NftCli, NftOps, NftState, SplitRule, VlanRule};
 use super::nft_ip::{LearnCli, LearnOps, LearnState, LearnTable, Learned};
 
 /// How long the rules read from nftables are trusted.
@@ -149,10 +149,9 @@ impl NftOps for LinuxSystem {
     async fn set_nft_rules(
         &self,
         split: &BTreeSet<SplitRule>,
-        dhcp: &BTreeSet<DhcpRule>,
         vlan: &BTreeSet<VlanRule>,
     ) -> SysResult<()> {
-        self.nft.set_nft_rules(split, dhcp, vlan).await
+        self.nft.set_nft_rules(split, vlan).await
     }
     async fn delete_table(&self) -> SysResult<()> {
         self.nft.delete_table().await

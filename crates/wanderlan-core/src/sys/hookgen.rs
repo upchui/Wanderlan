@@ -8,6 +8,9 @@
 //! * splitting packets on a tunnel ([`super::frag`]), the first: the copies
 //!   it sends go through the whole program again and are trimmed to their
 //!   part there first, so every later block meets every part once;
+//! * broadcast DHCP replies, outgoing ([`super::dhcp`]): before the VLAN
+//!   rules, as it matches the VLAN in the bridge (the forward hook of
+//!   nftables saw it before a trunk translated it);
 //! * clamping the MSS of TCP SYNs on a tunnel ([`super::mss`]; the copies
 //!   of the split are fragments, never clamped);
 //! * the VLAN rules of a trunk port ([`super::vlan`]).
@@ -33,7 +36,7 @@ use std::os::fd::OwnedFd;
 
 use super::bpf::*;
 use super::hook::HookSpec;
-use super::{frag, mss, vlan};
+use super::{dhcp, frag, mss, vlan};
 
 /// The program for `spec`.
 pub fn program(spec: &HookSpec) -> Vec<Insn> {
@@ -43,6 +46,11 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
     if let Some(limit) = spec.frag {
         let next = a.label();
         frag::emit(&mut a, limit, next, drop);
+        a.bind(next);
+    }
+    if !spec.dhcp.is_empty() {
+        let next = a.label();
+        dhcp::emit(&mut a, &spec.dhcp, next);
         a.bind(next);
     }
     if let Some(clamp) = spec.mss {
@@ -104,10 +112,22 @@ pub(super) fn marker() -> Vec<Insn> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::hook::Mss;
+    use crate::sys::hook::{DhcpFrom, Mss};
     use crate::sys::tc::{Direction, TcAction};
 
     const MSS: Mss = Mss { v4: 1406, v6: 1386 };
+
+    /// DHCP requests from two trunk ports, one of them in two VLANs.
+    fn dhcp() -> Vec<DhcpFrom> {
+        [("ens19", 7, 30), ("ens19", 7, 40), ("ens20", 12, 30)]
+            .into_iter()
+            .map(|(port, ifindex, vid)| DhcpFrom {
+                port: port.into(),
+                ifindex,
+                vid,
+            })
+            .collect()
+    }
 
     fn specs() -> Vec<HookSpec> {
         let many: Vec<(u16, TcAction)> = (1..=300)
@@ -156,10 +176,26 @@ mod tests {
                 frag: Some(limit),
                 ..HookSpec::new(Direction::Egress)
             });
+            // A tunnel to a site whose switch sees a mapped VLAN twice.
+            out.push(HookSpec {
+                dhcp: dhcp(),
+                mss: Some(MSS),
+                frag: Some(limit),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        // The outgoing frames of a trunk port in such a switch.
+        for vlan in [vec![(30, TcAction::Translate(130))], many] {
+            out.push(HookSpec {
+                vlan,
+                dhcp: dhcp(),
+                ..HookSpec::new(Direction::Egress)
+            });
         }
         // Every block.
         out.push(HookSpec {
             vlan: vec![(30, TcAction::Translate(130)), (40, TcAction::Drop)],
+            dhcp: dhcp(),
             mss: Some(MSS),
             frag: Some(1446),
             ..HookSpec::new(Direction::Egress)

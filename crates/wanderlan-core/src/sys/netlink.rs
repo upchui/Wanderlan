@@ -46,7 +46,7 @@ pub struct Netlink {
     no_vlan_stats: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The task running the connection, until someone takes it to watch it.
     connection: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    /// The BPF programs of wanderlan (VLAN rules, splitting packets), and
+    /// The BPF programs of wanderlan (one per interface and direction), and
     /// why they cannot be loaded.
     pub(super) programs: std::sync::Arc<std::sync::Mutex<super::netlink_tc::Programs>>,
 }

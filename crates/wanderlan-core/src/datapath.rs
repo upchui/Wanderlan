@@ -4,6 +4,11 @@
 //!
 //! * A trunk port with VLAN mappings: its rules per direction
 //!   ([`crate::sys::vlan`]).
+//! * The other ports of the bridge of a trunk port whose DHCP requests ask
+//!   for broadcast replies ([`Desired::dhcp`]): the trunk ports and tunnels
+//!   there set the broadcast flag of those requests as they leave
+//!   ([`crate::sys::dhcp`]). Not the breakout ports: they carry their VLAN
+//!   untagged, and only copies that leave tagged ask (as with nftables).
 //! * Every tunnel with an MSS: clamping TCP SYNs both ways, to the MSS of
 //!   the rules of [`Desired::mss`] ([`crate::sys::mss`]).
 //! * A tunnel towards a peer whose path loses fragments: splitting packets
@@ -16,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::desired::Desired;
 use crate::reconcile::Actual;
-use crate::sys::hook::{HookSpec, Mss};
+use crate::sys::hook::{DhcpFrom, HookSpec, Mss};
 use crate::sys::nft::{MssRule, PortDir};
 use crate::sys::tc::Direction;
 use crate::sys::vlan;
@@ -63,8 +68,53 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
                 .frag = Some(*limit);
         }
     }
+    // The DHCP requests of a trunk ask for broadcast replies as they leave
+    // through the other ports of its bridge: each copy with the tag the
+    // bridge gave it for its port, as the nftables rule of older versions
+    // saw them (in the forward hook).
+    for rule in &desired.dhcp {
+        let Some(trunk) = desired.trunks.iter().find(|t| t.name == rule.port) else {
+            continue;
+        };
+        let Some(link) = actual.links.get(&trunk.name) else {
+            continue;
+        };
+        let from = DhcpFrom {
+            port: trunk.name.clone(),
+            ifindex: link.index,
+            vid: rule.vid,
+        };
+        for port in ports_of(desired, &trunk.bridge) {
+            if port != trunk.name && actual.links.contains_key(port) {
+                out.entry((port.to_string(), Direction::Egress))
+                    .or_insert_with(|| HookSpec::new(Direction::Egress))
+                    .dhcp
+                    .push(from.clone());
+            }
+        }
+    }
+    for spec in out.values_mut() {
+        spec.dhcp.sort();
+    }
     out.retain(|_, spec| !spec.is_empty());
     out
+}
+
+/// The ports of `bridge` in the desired state that carry VLANs tagged: its
+/// trunk ports and its tunnels (the bridge end of a breakout is a port of
+/// its VLAN untagged).
+fn ports_of<'a>(desired: &'a Desired, bridge: &'a str) -> impl Iterator<Item = &'a str> {
+    let trunks = desired
+        .trunks
+        .iter()
+        .filter(move |t| t.bridge == bridge)
+        .map(|t| t.name.as_str());
+    let tunnels = desired
+        .tunnels
+        .iter()
+        .filter(move |t| t.bridge == bridge)
+        .map(|t| t.name.as_str());
+    trunks.chain(tunnels)
 }
 
 /// The MSS of the rules of `port` in `dir`, for IPv4 and IPv6; `None`
@@ -196,6 +246,62 @@ mod tests {
             (Some(Mss { v4: 1406, v6: 1386 }), Some(1446)),
             "one program does both"
         );
+    }
+
+    #[test]
+    fn dhcp_requests_of_a_trunk_ask_for_broadcast_replies_on_the_other_ports() {
+        // haus3 maps VLAN 30 to 130 on ens19, as a client of heim with a
+        // breakout of VLAN 20 in br0.
+        let network = NETWORK.replace(
+            "# uplink = \"heim\"             # would make haus3 a client of heim",
+            "uplink = \"heim\"\nbreakout = { 20 = {} }",
+        );
+        assert_ne!(network, NETWORK);
+        let local = "self = \"haus3\"\ntrunk = \"ens19\"\n";
+        let Loaded::Configured(cfg) = load(&network, local).unwrap().loaded else {
+            panic!("configured");
+        };
+        let runtime = Runtime {
+            dhcp_broadcast: BTreeSet::from([("ens19".to_string(), 30)]),
+            ..Runtime::default()
+        };
+        let mut d = derive(&cfg, &runtime);
+        // A further trunk port of br0, and one with a bridge of its own.
+        let mut other = d.trunks[0].clone();
+        other.tc.clear();
+        other.name = "ens20".into();
+        d.trunks.push(other.clone());
+        other.name = "ens21".into();
+        other.bridge = "wl-ens21".into();
+        d.trunks.push(other);
+        let tunnel = d.tunnels[0].name.clone();
+        let breakout = d.breakout[0].port.clone();
+        let there = actual(&d, &[breakout.as_str()]);
+        let from = DhcpFrom {
+            port: "ens19".into(),
+            ifindex: there.links["ens19"].index,
+            vid: 30,
+        };
+        let dhcp: Vec<(String, Direction, Vec<DhcpFrom>)> = hooks(&d, &there)
+            .into_iter()
+            .filter(|(_, spec)| !spec.dhcp.is_empty())
+            .map(|((name, direction), spec)| (name, direction, spec.dhcp))
+            .collect();
+        let mut want: Vec<(String, Direction, Vec<DhcpFrom>)> = [tunnel.as_str(), "ens20"]
+            .into_iter()
+            .map(|name| (name.to_string(), Direction::Egress, vec![from.clone()]))
+            .collect();
+        want.sort();
+        assert_eq!(
+            dhcp, want,
+            "not on ens19 itself, not on the breakout port (untagged), not in another bridge"
+        );
+        // Only on the ports there are, and only while the trunk is there.
+        let mut gone = there.clone();
+        gone.links.remove(&tunnel);
+        assert!(!hooks(&d, &gone).contains_key(&(tunnel, Direction::Egress)));
+        gone.links.remove("ens19");
+        assert!(hooks(&d, &gone).values().all(|spec| spec.dhcp.is_empty()));
     }
 
     #[test]
