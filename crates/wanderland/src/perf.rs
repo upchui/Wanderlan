@@ -2,12 +2,16 @@
 //! of its cores during a speed test.
 //!
 //! Watched for a few seconds: the share of each core spent on network work
-//! (softirq, from `/proc/stat`), the tunnel packets split outside (IP
-//! fragments, from `/proc/net/snmp`) and the tunnel traffic. Looked at once:
-//! the receive queues of the NICs the traffic comes in at, the path MTU to
-//! the peers, connection tracking and bridge netfilter.
+//! (softirq), in hard interrupts and waiting for the hypervisor (steal, all
+//! from `/proc/stat`), the backlogs of the cores (`/proc/net/softnet_stat`),
+//! the drops of the transport, trunk and tunnel interfaces, the tunnel
+//! packets split outside and put together (IP fragments, `/proc/net/snmp`,
+//! `/proc/net/snmp6`), the TCP segments of the box itself and the tunnel
+//! traffic. Looked at once: the receive queues of the NICs the traffic
+//! comes in at, the path MTU to the peers, connection tracking, bridge
+//! netfilter and the CPU type of a VM.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use wanderlan_core::api::{Finding, FindingLevel, Perf};
@@ -20,10 +24,51 @@ use crate::tuning;
 const BUSY_CORE: u32 = 70;
 /// Tunnel packets per second below which the load says little.
 const LITTLE_TRAFFIC: u64 = 2000;
+/// A core that waits at least this share for the hypervisor (steal) loses
+/// throughput.
+const STEAL: u32 = 5;
+/// A core spending at least this share in hard interrupts is worth naming.
+const BUSY_IRQ: u32 = 10;
+/// The TCP segments of the box itself, in percent of the tunnel packets,
+/// from which it is an endpoint worth naming.
+const ENDPOINT: u64 = 30;
+/// Incoming packets an interface drops in the window that count as lost
+/// only above this (and above one in a thousand received): the kernel
+/// counts frames no protocol takes as dropped too (LLDP on a bridge port,
+/// unknown ethertypes), a few now and then.
+const RX_DROPPED: u64 = 10;
+/// TCP segments sent again in the window from which they count as losses
+/// (and at least one in a thousand sent).
+const RETRANSMITS: u64 = 10;
+/// Flags a generic CPU type of a VM lacks that cost per packet: PCID and
+/// INVPCID spare flushing the TLB at every system call and interrupt under
+/// PTI, AES-NI and AVX speed up the crypto.
+const CPU_FLAGS: [&str; 4] = ["pcid", "invpcid", "aes", "avx"];
+/// The model names of the generic CPU types of QEMU (qemu64, kvm64), in
+/// lower case.
+const GENERIC_CPUS: [&str; 7] = [
+    "qemu virtual cpu",
+    "common kvm processor",
+    "common 32-bit kvm processor",
+    "qemu64",
+    "qemu32",
+    "kvm64",
+    "kvm32",
+];
 
-/// Time and network work (softirq) per core, in clock ticks.
+/// Clock ticks of one core: all, hard interrupts, network work (softirq)
+/// and time the hypervisor gave to others (steal).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Ticks {
+    total: u64,
+    irq: u64,
+    softirq: u64,
+    steal: u64,
+}
+
+/// Time per core, in clock ticks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CpuTimes(BTreeMap<u32, (u64, u64)>);
+pub struct CpuTimes(BTreeMap<u32, Ticks>);
 
 impl CpuTimes {
     /// Now, from `/proc/stat`.
@@ -50,7 +95,13 @@ impl CpuTimes {
             if values.len() < 7 {
                 continue;
             }
-            out.insert(cpu, (values.iter().sum(), values[6]));
+            let ticks = Ticks {
+                total: values.iter().sum(),
+                irq: values[5],
+                softirq: values[6],
+                steal: values.get(7).copied().unwrap_or(0),
+            };
+            out.insert(cpu, ticks);
         }
         Self(out)
     }
@@ -58,64 +109,265 @@ impl CpuTimes {
     /// The busiest core since `before` (its number and its share of network
     /// work in percent) and the share of all cores.
     pub fn busiest_since(&self, before: &Self) -> Option<(u32, u32, u32)> {
-        let mut busiest: Option<(u32, u32)> = None;
-        let (mut soft, mut total) = (0u64, 0u64);
-        for (cpu, (t1, s1)) in &self.0 {
-            let Some((t0, s0)) = before.0.get(cpu) else {
+        self.most_since(before, |t| t.softirq)
+    }
+
+    /// The core with the largest share of `what` since `before` (its number
+    /// and the share in percent) and the share of all cores.
+    fn most_since(&self, before: &Self, what: fn(&Ticks) -> u64) -> Option<(u32, u32, u32)> {
+        let mut most: Option<(u32, u32)> = None;
+        let (mut part, mut total) = (0u64, 0u64);
+        for (cpu, now) in &self.0 {
+            let Some(then) = before.0.get(cpu) else {
                 continue;
             };
-            let (dt, ds) = (t1.saturating_sub(*t0), s1.saturating_sub(*s0));
+            let dt = now.total.saturating_sub(then.total);
+            let dp = what(now).saturating_sub(what(then));
             if dt == 0 {
                 continue;
             }
-            soft += ds;
+            part += dp;
             total += dt;
-            let share = u32::try_from(ds * 100 / dt).unwrap_or(100);
-            if busiest.is_none_or(|(_, b)| share > b) {
-                busiest = Some((*cpu, share));
+            let share = u32::try_from(dp * 100 / dt).unwrap_or(100);
+            if most.is_none_or(|(_, m)| share > m) {
+                most = Some((*cpu, share));
             }
         }
-        let (cpu, share) = busiest?;
+        let (cpu, share) = most?;
         Some((
             cpu,
             share,
-            u32::try_from(soft * 100 / total.max(1)).unwrap_or(100),
+            u32::try_from(part * 100 / total.max(1)).unwrap_or(100),
         ))
     }
 }
 
-/// IP fragments made (`FragCreates`) and to be put together (`ReasmReqds`).
-pub fn fragments() -> (u64, u64) {
-    std::fs::read_to_string("/proc/net/snmp")
-        .map(|s| parse_fragments(&s))
-        .unwrap_or_default()
+/// Per core: the packets dropped because its backlog was full and the
+/// times its network work ran out of budget (`time_squeeze`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Softnet(BTreeMap<u32, (u32, u32)>);
+
+impl Softnet {
+    /// Now, from `/proc/net/softnet_stat`.
+    fn now() -> Self {
+        std::fs::read_to_string("/proc/net/softnet_stat")
+            .map(|s| Self::parse(&s))
+            .unwrap_or_default()
+    }
+
+    /// One line per online core, in hex: processed, dropped, time_squeeze,
+    /// …; the 13th column is the core (older kernels: the line).
+    fn parse(text: &str) -> Self {
+        let mut out = BTreeMap::new();
+        for (index, line) in text.lines().enumerate() {
+            let columns: Vec<u32> = line
+                .split_whitespace()
+                .map_while(|c| u32::from_str_radix(c, 16).ok())
+                .collect();
+            if columns.len() < 3 {
+                continue;
+            }
+            let cpu = columns
+                .get(12)
+                .copied()
+                .unwrap_or_else(|| u32::try_from(index).unwrap_or(u32::MAX));
+            out.insert(cpu, (columns[1], columns[2]));
+        }
+        Self(out)
+    }
+
+    /// The cores with drops or squeezes since `before`: core, dropped,
+    /// squeezed (the counters have 32 bits and wrap).
+    fn since(&self, before: &Self) -> Vec<(u32, u32, u32)> {
+        self.0
+            .iter()
+            .filter_map(|(cpu, (dropped, squeezed))| {
+                let (d0, s0) = before.0.get(cpu)?;
+                let (d, s) = (dropped.wrapping_sub(*d0), squeezed.wrapping_sub(*s0));
+                (d > 0 || s > 0).then_some((*cpu, d, s))
+            })
+            .collect()
+    }
 }
 
-fn parse_fragments(text: &str) -> (u64, u64) {
-    let ip: Vec<&str> = text.lines().filter(|l| l.starts_with("Ip:")).collect();
-    let [names, values] = ip.as_slice() else {
-        return (0, 0);
+/// The counters of `/proc/net/snmp` and `/proc/net/snmp6` (without IPv6
+/// only the former).
+fn snmp() -> BTreeMap<String, u64> {
+    ["/proc/net/snmp", "/proc/net/snmp6"]
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .flat_map(|text| parse_snmp(&text))
+        .collect()
+}
+
+/// Pairs of lines `Ip: <names>` and `Ip: <values>` (`/proc/net/snmp`), as
+/// `Ip.<name>`, and lines `<name> <value>` (`/proc/net/snmp6`).
+fn parse_snmp(text: &str) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    let mut names: Option<(&str, &str)> = None;
+    for line in text.lines() {
+        if let Some((group, rest)) = line.split_once(':') {
+            match names.take() {
+                Some((g, n)) if g == group => {
+                    for (name, value) in n.split_whitespace().zip(rest.split_whitespace()) {
+                        if let Ok(value) = value.parse() {
+                            out.insert(format!("{group}.{name}"), value);
+                        }
+                    }
+                }
+                _ => names = Some((group, rest)),
+            }
+        } else if let [name, value] = line.split_whitespace().collect::<Vec<_>>()[..]
+            && let Ok(value) = value.parse()
+        {
+            out.insert(name.to_string(), value);
+        }
+    }
+    out
+}
+
+/// The counters of an interface `perf` compares (`statistics/*`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Link {
+    rx: u64,
+    tx: u64,
+    rx_dropped: u64,
+    tx_dropped: u64,
+    /// Missed by the card (`rx_missed_errors`, `rx_fifo_errors`): its ring
+    /// was full.
+    missed: u64,
+}
+
+impl Link {
+    /// Those of interface `name` now (none: it is not there).
+    fn now(name: &str) -> Option<Self> {
+        let read = |what: &str| {
+            std::fs::read_to_string(format!("/sys/class/net/{name}/statistics/{what}"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        };
+        let or_zero = |what: &str| read(what).unwrap_or(0);
+        Some(Self {
+            rx: read("rx_packets")?,
+            tx: or_zero("tx_packets"),
+            rx_dropped: or_zero("rx_dropped"),
+            tx_dropped: or_zero("tx_dropped"),
+            missed: or_zero("rx_missed_errors") + or_zero("rx_fifo_errors"),
+        })
+    }
+
+    /// What was counted since `before`.
+    fn since(self, before: Self) -> Self {
+        Self {
+            rx: self.rx.saturating_sub(before.rx),
+            tx: self.tx.saturating_sub(before.tx),
+            rx_dropped: self.rx_dropped.saturating_sub(before.rx_dropped),
+            tx_dropped: self.tx_dropped.saturating_sub(before.tx_dropped),
+            missed: self.missed.saturating_sub(before.missed),
+        }
+    }
+
+    /// The incoming packets dropped that count as lost (see
+    /// [`RX_DROPPED`]), without those the backlogs of the cores dropped
+    /// (`backlog`, counted there too: softnet_stat names them).
+    fn rx_lost(self, backlog: u64) -> u64 {
+        let rx = self.rx_dropped.saturating_sub(backlog);
+        if rx > RX_DROPPED.max(self.rx / 1000) {
+            rx
+        } else {
+            0
+        }
+    }
+
+    /// The packets it lost: see [`Link::rx_lost`].
+    fn lost(self, backlog: u64) -> u64 {
+        self.rx_lost(backlog) + self.tx_dropped + self.missed
+    }
+}
+
+/// The driver of interface `name` (`virtio_net` in a VM).
+fn driver(name: &str) -> Option<String> {
+    std::fs::read_link(format!("/sys/class/net/{name}/device/driver"))
+        .ok()?
+        .file_name()?
+        .to_str()
+        .map(String::from)
+}
+
+/// What `net.core.netdev_max_backlog` should be raised to: 4096, or twice
+/// what it is where that is more already.
+fn more_backlog() -> u64 {
+    std::fs::read_to_string("/proc/sys/net/core/netdev_max_backlog")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(4096, |now| (now * 2).max(4096))
+}
+
+/// `core 1`, `cores 0, 2`.
+fn cores(list: &[u32]) -> String {
+    let numbers: Vec<String> = list.iter().map(u32::to_string).collect();
+    match numbers.as_slice() {
+        [one] => format!("core {one}"),
+        _ => format!("cores {}", numbers.join(", ")),
+    }
+}
+
+/// The model name and the flags of the first CPU in `/proc/cpuinfo`.
+fn cpu_flags(cpuinfo: &str) -> (&str, BTreeSet<&str>) {
+    let field = |key: &str| {
+        cpuinfo
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                (k.trim() == key).then(|| v.trim())
+            })
+            .unwrap_or_default()
     };
-    let pairs: BTreeMap<&str, u64> = names
-        .split_whitespace()
-        .zip(values.split_whitespace())
-        .filter_map(|(n, v)| Some((n, v.parse().ok()?)))
-        .collect();
     (
-        pairs.get("FragCreates").copied().unwrap_or(0),
-        pairs.get("ReasmReqds").copied().unwrap_or(0),
+        field("model name"),
+        field("flags").split_whitespace().collect(),
     )
 }
 
-/// Packets received and sent by interface `name`.
-pub fn packets(name: &str) -> (u64, u64) {
-    let read = |what: &str| {
-        std::fs::read_to_string(format!("/sys/class/net/{name}/statistics/{what}"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-    };
-    (read("rx_packets"), read("tx_packets"))
+/// A VM (`hypervisor` flag) whose CPU type hides features of the host that
+/// cost per packet: a generic model (qemu64, kvm64), or no PCID while the
+/// kernel isolates its page tables (PTI, from the `meltdown` file of the
+/// vulnerabilities).
+fn vm_cpu(cpuinfo: &str, meltdown: &str) -> Option<Finding> {
+    let (model, flags) = cpu_flags(cpuinfo);
+    if !flags.contains("hypervisor") {
+        return None;
+    }
+    let missing: Vec<&str> = CPU_FLAGS
+        .into_iter()
+        .filter(|f| !flags.contains(f))
+        .collect();
+    let lower = model.to_lowercase();
+    let generic = GENERIC_CPUS.iter().any(|m| lower.contains(m));
+    let tlb = meltdown.contains("PTI") && !flags.contains("pcid");
+    if missing.is_empty() || !(generic || tlb) {
+        return None;
+    }
+    Some(Finding {
+        level: FindingLevel::Hint,
+        text: format!(
+            "The CPU of this VM (\"{model}\") lacks {}: {}",
+            missing.join(", "),
+            if tlb {
+                "with PTI every system call and interrupt flushes the TLB, which costs per packet"
+            } else {
+                "a generic CPU type that hides features of the host"
+            }
+        ),
+        fix: Some(format!(
+            "in Proxmox CPU type `host` (Hardware → Processors → Type){}",
+            if missing.contains(&"aes") {
+                ", at least x86-64-v2-AES"
+            } else {
+                ""
+            }
+        )),
+    })
 }
 
 /// What `perf` looks at besides the counters.
@@ -127,6 +379,8 @@ pub struct Input {
     pub underlay: Vec<String>,
     /// The tunnel interfaces.
     pub tunnels: Vec<String>,
+    /// The tunnels through NAT (one outer source port), interface → peer.
+    pub nat_tunnels: BTreeMap<String, String>,
     /// Peer → measured path MTU.
     pub pmtu: BTreeMap<String, u16>,
     /// Connection tracking is loaded.
@@ -145,21 +399,51 @@ pub struct Input {
 
 /// Watches for `seconds` and says what it found.
 pub async fn run(input: Input, seconds: u32) -> Perf {
-    let count = |tunnels: &[String]| {
-        tunnels
+    let names: BTreeSet<String> = input
+        .underlay
+        .iter()
+        .chain(&input.trunks)
+        .chain(&input.tunnels)
+        .cloned()
+        .collect();
+    let links_now = || -> BTreeMap<String, Link> {
+        names
             .iter()
-            .map(|t| {
-                let (rx, tx) = packets(t);
-                rx + tx
-            })
-            .sum::<u64>()
+            .filter_map(|n| Some((n.clone(), Link::now(n)?)))
+            .collect()
     };
-    let (cpu0, frag0, packets0) = (CpuTimes::now(), fragments(), count(&input.tunnels));
+    // The TCP of a speed test runs between the boxes themselves.
+    let tests0 = crate::speedtest::tests();
+    let (cpu0, softnet0, snmp0, links0) = (CpuTimes::now(), Softnet::now(), snmp(), links_now());
     tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
-    let (cpu1, frag1, packets1) = (CpuTimes::now(), fragments(), count(&input.tunnels));
+    let tests1 = crate::speedtest::tests();
+    let testing = tests0.0 || tests1.0 || tests0.1 != tests1.1;
+    let (cpu1, softnet1, snmp1, links1) = (CpuTimes::now(), Softnet::now(), snmp(), links_now());
+    // What was counted while watching.
+    let links: BTreeMap<String, Link> = links1
+        .into_iter()
+        .filter_map(|(n, now)| {
+            let before = *links0.get(&n)?;
+            Some((n, now.since(before)))
+        })
+        .collect();
+    let delta = |key: &str| {
+        let at = |snmp: &BTreeMap<String, u64>| snmp.get(key).copied().unwrap_or(0);
+        at(&snmp1).saturating_sub(at(&snmp0))
+    };
+    let carried = |tunnel: &String| links.get(tunnel).map_or(0, |l| l.rx + l.tx);
+    let tunnel_packets: u64 = input.tunnels.iter().map(carried).sum();
     let mut findings = Vec::new();
     let cpus = u32::try_from(tuning::online_cpus()).unwrap_or(1);
-    let per_second = packets1.saturating_sub(packets0) / u64::from(seconds.max(1));
+    let per_second = tunnel_packets / u64::from(seconds.max(1));
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let virtio: BTreeSet<&String> = input
+        .underlay
+        .iter()
+        .chain(&input.trunks)
+        .filter(|n| driver(n).as_deref() == Some("virtio_net"))
+        .collect();
+    let vm = cpu_flags(&cpuinfo).1.contains("hypervisor") || !virtio.is_empty();
 
     // The cores.
     match cpu1.busiest_since(&cpu0) {
@@ -190,6 +474,73 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         }),
         None => {}
     }
+    if let Some((cpu, share, all)) = cpu1.most_since(&cpu0, |t| t.steal)
+        && share >= STEAL
+    {
+        findings.push(Finding {
+            level: FindingLevel::Problem,
+            text: format!(
+                "Core {cpu} waited {share} % of the time for the hypervisor while watching (steal; all cores {all} %): it gives the vCPUs of this VM to others"
+            ),
+            fix: Some(
+                "fewer busy VMs on the host, the vCPUs pinned to host cores of their own (Proxmox: CPU affinity), no CPU limit on this VM".into(),
+            ),
+        });
+    }
+    if let Some((cpu, share, all)) = cpu1.most_since(&cpu0, |t| t.irq)
+        && share >= BUSY_IRQ
+    {
+        findings.push(Finding {
+            level: FindingLevel::Hint,
+            text: format!("Core {cpu} spends {share} % in hard interrupts (all cores {all} %)"),
+            fix: Some(format!(
+                "more queues spread them (in a Proxmox VM \"Multiqueue\" = {cpus}); in a VM every interrupt is costly, and RPS adds interrupts between the cores"
+            )),
+        });
+    }
+
+    // The backlogs of the cores.
+    let backlog_to = more_backlog();
+    let backlog = softnet1.since(&softnet0);
+    let dropped: u64 = backlog.iter().map(|(_, d, _)| u64::from(*d)).sum();
+    let squeezed: u64 = backlog.iter().map(|(_, _, s)| u64::from(*s)).sum();
+    let link_lost: u64 = links.values().map(|l| l.lost(dropped)).sum();
+    if dropped > 0 {
+        let at: Vec<u32> = backlog
+            .iter()
+            .filter(|(_, d, _)| *d > 0)
+            .map(|(c, _, _)| *c)
+            .collect();
+        findings.push(Finding {
+            level: FindingLevel::Problem,
+            text: format!(
+                "{dropped} packets dropped while watching because the backlog of {} was full (softnet_stat)",
+                cores(&at)
+            ),
+            fix: Some(format!(
+                "`sysctl -w net.core.netdev_max_backlog={backlog_to}`, and the work on more cores (more queues, RPS)"
+            )),
+        });
+    }
+    // Under load a round runs out of time now and then anyway: worth naming
+    // where packets are lost.
+    if squeezed > 0 && dropped + link_lost > 0 {
+        let at: Vec<u32> = backlog
+            .iter()
+            .filter(|(_, _, s)| *s > 0)
+            .map(|(c, _, _)| *c)
+            .collect();
+        findings.push(Finding {
+            level: FindingLevel::Hint,
+            text: format!(
+                "The network work of {} ran out of budget {squeezed} times while watching (time_squeeze): more packets waited than one round may take",
+                cores(&at)
+            ),
+            fix: Some(
+                "`sysctl -w net.core.netdev_budget=600 net.core.netdev_budget_usecs=4000` lets a round take more; more cores (queues) take load off".into(),
+            ),
+        });
+    }
 
     // The receive queues, and what the settings say (and measured). A NIC
     // that is a trunk and carries tunnels too gets `rps_transport` (as the
@@ -213,8 +564,13 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             continue;
         };
         let n = queues.len();
-        let multiqueue =
-            format!("more queues: in a Proxmox VM \"Multiqueue\" = {cpus} on this network device");
+        let multiqueue = if virtio.contains(nic) {
+            format!(
+                "more queues: it is a virtio device of a VM, in Proxmox \"Multiqueue\" = {cpus} on it (Hardware → Network Device → Advanced)"
+            )
+        } else {
+            format!("more queues: in a Proxmox VM \"Multiqueue\" = {cpus} on this network device")
+        };
         if n > 1 || cpus < 2 {
             findings.push(Finding {
                 level: FindingLevel::Ok,
@@ -285,9 +641,62 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         });
     }
 
+    // A tunnel through NAT is one UDP flow: one receive queue, one core.
+    if per_second >= LITTLE_TRAFFIC
+        && let Some((peer, packets)) = input
+            .nat_tunnels
+            .iter()
+            .map(|(tunnel, peer)| (peer, carried(tunnel)))
+            .max_by_key(|(_, packets)| *packets)
+        && packets * 2 > tunnel_packets
+    {
+        findings.push(Finding {
+            level: FindingLevel::Hint,
+            text: format!(
+                "The tunnel with \"{peer}\" runs through NAT and carried {} % of the tunnel packets: they all have one outer source port, so the receiving box takes them on one receive queue and one core",
+                packets * 100 / tunnel_packets.max(1)
+            ),
+            fix: Some(
+                "a known limit: the flows inside cannot be spread before they are unpacked, so neither more queues nor RPS on the transport help; a client its server reaches from outside (a public address, a forwarded UDP port) runs the tunnel `direct`, with a port per flow".into(),
+            ),
+        });
+    }
+
+    // Drops of the interfaces.
+    for (nic, l) in &links {
+        if l.lost(dropped) == 0 {
+            continue;
+        }
+        let parts: Vec<String> = [
+            (l.rx_lost(dropped), "incoming"),
+            (l.tx_dropped, "outgoing"),
+            (l.missed, "missed by the card (its ring was full)"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        findings.push(Finding {
+            level: FindingLevel::Problem,
+            text: format!(
+                "{nic} dropped packets while watching: {}",
+                parts.join(", ")
+            ),
+            fix: Some(if l.missed > 0 {
+                format!(
+                    "a larger receive ring (`ethtool -G {nic} rx <n>`, the most in `ethtool -g {nic}`) and more queues"
+                )
+            } else {
+                format!(
+                    "`sysctl -w net.core.netdev_max_backlog={backlog_to}`, and the work on more cores (more queues, RPS)"
+                )
+            }),
+        });
+    }
+
     // Split outside.
-    let made = frag1.0.saturating_sub(frag0.0);
-    let joined = frag1.1.saturating_sub(frag0.1);
+    let made = delta("Ip.FragCreates") + delta("Ip6FragCreates");
+    let joined = delta("Ip.ReasmReqds") + delta("Ip6ReasmReqds");
     for (peer, pmtu) in &input.pmtu {
         if *pmtu >= mtu::PROBE_MAX {
             continue;
@@ -306,16 +715,38 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     }
     if made + joined > 0 {
         findings.push(Finding {
-            level: if (made + joined) * 10 > packets1.saturating_sub(packets0) {
+            level: if (made + joined) * 10 > tunnel_packets {
                 FindingLevel::Problem
             } else {
                 FindingLevel::Hint
             },
             text: format!(
-                "{made} IP fragments made and {joined} put together while watching (tunnel packets: {})",
-                packets1.saturating_sub(packets0)
+                "{made} IP fragments made and {joined} put together while watching (tunnel packets: {tunnel_packets})"
             ),
             fix: Some("a larger transport MTU (see above)".into()),
+        });
+    }
+    let failed = delta("Ip.ReasmFails") + delta("Ip6ReasmFails");
+    if failed > 0 {
+        let timed_out = delta("Ip.ReasmTimeout") + delta("Ip6ReasmTimeout");
+        findings.push(Finding {
+            level: FindingLevel::Problem,
+            text: format!(
+                "Putting fragments together failed {failed} times while watching ({timed_out} timed out: a part never came), and those packets are lost"
+            ),
+            fix: Some("a larger transport MTU, so that nothing is split (see above)".into()),
+        });
+    }
+
+    // An endpoint on the box itself.
+    let segments = delta("Tcp.InSegs") + delta("Tcp.OutSegs");
+    if !testing && per_second >= LITTLE_TRAFFIC && segments * 100 > tunnel_packets * ENDPOINT {
+        findings.push(Finding {
+            level: FindingLevel::Hint,
+            text: format!(
+                "This box itself sent and received {segments} TCP segments while watching ({tunnel_packets} tunnel packets): an iperf3 or other endpoint on the box costs it twice, as router and as endpoint of every segment"
+            ),
+            fix: Some("measure from a device behind the trunk".into()),
         });
     }
 
@@ -349,6 +780,43 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             fix: None,
         });
     }
+
+    // The VM, and what was lost.
+    let meltdown = std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/meltdown")
+        .unwrap_or_default();
+    findings.extend(vm_cpu(&cpuinfo, &meltdown));
+    let retransmits = delta("Tcp.RetransSegs");
+    let mut lost = Vec::new();
+    if link_lost > 0 {
+        lost.push(format!("{link_lost} dropped at the interfaces"));
+    }
+    if dropped > 0 {
+        lost.push(format!("{dropped} at the backlog"));
+    }
+    if retransmits >= RETRANSMITS && retransmits * 1000 >= delta("Tcp.OutSegs") {
+        lost.push(format!("{retransmits} TCP segments of this box sent again"));
+    }
+    if !lost.is_empty() {
+        findings.push(Finding {
+            level: FindingLevel::Hint,
+            text: format!(
+                "Packets were lost while watching ({}): TCP with CUBIC (the default) slows down hard at each loss",
+                lost.join(", ")
+            ),
+            fix: Some(
+                "the senders (the end devices, not wanderlan) can use BBR, which does not: `sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr`".into(),
+            ),
+        });
+        if vm {
+            findings.push(Finding {
+                level: FindingLevel::Hint,
+                text: "This box is a VM: packets are often dropped at the tap device of the host already, which it does not see".into(),
+                fix: Some(format!(
+                    "on the Proxmox host `ip -s link show tap<vmid>i<n>` (TX drops there: the guest did not take them in time); a receive ring of 1024 (`qm showcmd <vmid> --pretty | grep rx_queue_size`), \"Multiqueue\" = {cpus}, CPU type host"
+                )),
+            });
+        }
+    }
     findings.sort_by_key(|f| f.level);
     Perf { seconds, findings }
 }
@@ -358,16 +826,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_busiest_core_and_the_fragments_are_read() {
+    fn the_busiest_core_and_the_steal_are_read() {
         let before = CpuTimes::parse(
             "cpu  10 0 10 100 0 0 10 0 0 0\ncpu0 5 0 5 50 0 0 0 0 0 0\ncpu1 5 0 5 50 0 0 10 0 0 0\nintr 1",
         );
         let after = CpuTimes::parse(
-            "cpu  10 0 10 100 0 0 10 0 0 0\ncpu0 5 0 5 140 0 0 10 0 0 0\ncpu1 5 0 5 60 0 0 100 0 0 0\n",
+            "cpu  10 0 10 100 0 0 10 0 0 0\ncpu0 5 0 5 130 0 0 10 10 0 0\ncpu1 5 0 5 60 0 0 100 0 0 0\n",
         );
-        // cpu0: 10 of 100 ticks, cpu1: 90 of 100.
+        // cpu0: 10 of 100 ticks network work and 10 stolen, cpu1: 90 of 100.
         assert_eq!(after.busiest_since(&before), Some((1, 90, 50)));
-        let snmp = "Ip: Forwarding DefaultTTL InReceives ReasmReqds ReasmOKs FragCreates\nIp: 1 64 100 7 3 12\nIcmp: InMsgs\nIcmp: 0\n";
-        assert_eq!(parse_fragments(snmp), (12, 7));
+        assert_eq!(after.most_since(&before, |t| t.steal), Some((0, 10, 5)));
+        // softnet_stat: the core in the 13th column, the counters wrap.
+        let softnet = |dropped: &str, squeezed: &str| {
+            Softnet::parse(&format!(
+                "0000ff00 {dropped} {squeezed} 0 0 0 0 0 0 0 0 0 00000000\n00000010 00000000 00000000 0 0 0 0 0 0 0 0 0 00000002\n"
+            ))
+        };
+        let (s0, s1) = (
+            softnet("ffffffff", "00000001"),
+            softnet("00000001", "00000004"),
+        );
+        assert_eq!(s1.since(&s0), [(0, 2, 3)]);
+        assert_eq!(
+            Softnet::parse("00000001 00000002 00000003\n").0,
+            BTreeMap::from([(0, (2, 3))])
+        );
+    }
+
+    #[test]
+    fn the_counters_of_snmp_and_snmp6_are_read() {
+        let snmp = "Ip: Forwarding DefaultTTL InReceives ReasmTimeout ReasmReqds ReasmFails FragCreates\nIp: 1 64 100 2 7 3 12\nIcmp: InMsgs\nIcmp: 0\nTcp: RtoMin MaxConn InSegs OutSegs RetransSegs\nTcp: 200 -1 500 400 9\n";
+        let counters = parse_snmp(snmp);
+        assert_eq!(counters.get("Ip.FragCreates"), Some(&12));
+        assert_eq!(counters.get("Ip.ReasmFails"), Some(&3));
+        assert_eq!(counters.get("Tcp.RetransSegs"), Some(&9));
+        assert_eq!(counters.get("Tcp.MaxConn"), None);
+        let snmp6 =
+            parse_snmp("Ip6InReceives                   	20\nIp6ReasmFails                   	4\n");
+        assert_eq!(snmp6.get("Ip6ReasmFails"), Some(&4));
+    }
+
+    #[test]
+    fn a_generic_cpu_type_of_a_vm_is_named() {
+        let cpuinfo = |model: &str, flags: &str| {
+            format!(
+                "processor\t: 0\nmodel name\t: {model}\nflags\t\t: fpu sse2 {flags}\n\nprocessor\t: 1\n"
+            )
+        };
+        let qemu = cpuinfo("QEMU Virtual CPU version 2.5+", "hypervisor lahf_lm");
+        let found = vm_cpu(&qemu, "Mitigation: PTI\n").map(|f| f.text);
+        assert_eq!(
+            found.as_deref(),
+            Some(
+                "The CPU of this VM (\"QEMU Virtual CPU version 2.5+\") lacks pcid, invpcid, aes, avx: with PTI every system call and interrupt flushes the TLB, which costs per packet"
+            )
+        );
+        // AMD: no PTI, but still a generic type.
+        assert!(vm_cpu(&qemu, "Not affected\n").is_some());
+        let host = cpuinfo(
+            "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz",
+            "pcid invpcid aes avx avx2 hypervisor",
+        );
+        assert_eq!(vm_cpu(&host, "Mitigation: PTI\n"), None);
+        // Not a VM.
+        let bare = cpuinfo("QEMU Virtual CPU version 2.5+", "lahf_lm");
+        assert_eq!(vm_cpu(&bare, "Mitigation: PTI\n"), None);
     }
 }

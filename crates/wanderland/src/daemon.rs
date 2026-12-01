@@ -265,6 +265,14 @@ pub enum Input {
         /// Where the decision goes.
         reply: oneshot::Sender<sync_net::PushAnswer>,
     },
+    /// The path MTU to a peer measured now (a calibration that waited asks
+    /// again: right after a tunnel comes up it is not measured yet).
+    PmtuOf {
+        /// The peer.
+        peer: SiteId,
+        /// Where it goes.
+        reply: oneshot::Sender<Option<u16>>,
+    },
     /// The uplink answered a push of this site's network.
     Pushed {
         /// The uplink.
@@ -2241,6 +2249,9 @@ impl Controller {
                 result,
             } => self.calibrated(peer, automatic, result),
             Input::TunedBy { peer, event } => self.tuned_by(peer, event),
+            Input::PmtuOf { peer, reply } => {
+                let _ = reply.send(self.runtime.pmtu.get(&peer).copied());
+            }
             Input::Api { request, reply } => {
                 let result = self.api(request).await;
                 let _ = reply.send(result);
@@ -4370,8 +4381,18 @@ impl Controller {
                         debug!("Calibration with \"{name}\" not needed: one by hand measured it");
                         return;
                     }
-                    crate::speedtest::calibrate(target.clone(), nic.clone(), Some(inputs.clone()))
+                    // The frames that fit the path as it is measured now.
+                    let mut target = target.clone();
+                    let (pmtu, now) = oneshot::channel();
+                    if inputs
+                        .send(Input::PmtuOf { peer, reply: pmtu })
                         .await
+                        .is_ok()
+                        && let Ok(pmtu) = now.await
+                    {
+                        target.pmtu = pmtu;
+                    }
+                    crate::speedtest::calibrate(target, nic.clone(), Some(inputs.clone())).await
                 };
                 match &result {
                     Err(why) if crate::speedtest::is_busy(why) && waited < waits => {
@@ -4596,6 +4617,12 @@ impl Controller {
                 .map(|t| t.name.clone())
                 .collect();
             input.tunnels = desired.tunnels.iter().map(|t| t.name.clone()).collect();
+            input.nat_tunnels = desired
+                .tunnels
+                .iter()
+                .filter(|t| t.params.source_port.is_some())
+                .map(|t| (t.name.clone(), t.peer_name.clone()))
+                .collect();
             input.notrack = !desired.learn.notrack.is_empty();
             input.pmtu = self
                 .runtime

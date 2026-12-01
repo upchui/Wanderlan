@@ -42,12 +42,12 @@
 //! percent.
 //!
 //! A calibration ([`calibrate`]) measures both ways with RPS off and on, on
-//! both boxes, a few times each; each box keeps the setting it received
-//! more with (on only if clearly more).
+//! both boxes, a few times each, with frames that fit the path; each box
+//! keeps the setting it received more with (on only if clearly more).
 
 use std::net::SocketAddrV4;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -111,6 +111,8 @@ pub fn is_busy(why: &str) -> bool {
 
 /// One test at a time on a box (it would measure the other one too).
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// Tests begun on this box so far.
+static BEGUN: AtomicU64 = AtomicU64::new(0);
 
 /// This box runs a test; given back when dropped.
 struct Busy;
@@ -119,7 +121,10 @@ impl Busy {
     fn take() -> Option<Self> {
         BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| Self)
+            .map(|_| {
+                BEGUN.fetch_add(1, Ordering::AcqRel);
+                Self
+            })
     }
 }
 
@@ -127,6 +132,12 @@ impl Drop for Busy {
     fn drop(&mut self) {
         BUSY.store(false, Ordering::Release);
     }
+}
+
+/// Whether a speed test or calibration runs on this box (as either side),
+/// and how many have begun so far: one ran in between when that changed.
+pub fn tests() -> (bool, u64) {
+    (BUSY.load(Ordering::Acquire), BEGUN.load(Ordering::Acquire))
 }
 
 /// What is measured (or set).
@@ -893,14 +904,9 @@ pub async fn run(peer: Peer, seconds: u32) -> Result<Speedtest, String> {
         );
     }
     let mut sizes = vec![FRAME_MAX];
-    if let Some(pmtu) = peer.pmtu
-        && pmtu < mtu::PROBE_MAX
-    {
-        // What fits: the path minus the outer IP, UDP and VXLAN headers.
-        let fits = pmtu.saturating_sub(mtu::OUTER_IP + mtu::UDP + mtu::VXLAN);
-        if (FRAME_MIN..FRAME_MAX).contains(&fits) {
-            sizes.push(fits);
-        }
+    let fits = fitting_frame(peer.pmtu);
+    if fits != FRAME_MAX {
+        sizes.push(fits);
     }
     for size in sizes {
         for up in [true, false] {
@@ -920,13 +926,26 @@ pub async fn run(peer: Peer, seconds: u32) -> Result<Speedtest, String> {
     })
 }
 
-/// One measurement of a calibration: what arrived (bit/s). Tried twice; a
+/// The largest test frame that crosses the path to a peer whole: a full
+/// one, or where the path MTU is below [`mtu::PROBE_MAX`] the path minus the
+/// outer IP, UDP and VXLAN headers (full frames are split outside there).
+fn fitting_frame(pmtu: Option<u16>) -> u16 {
+    pmtu.filter(|pmtu| *pmtu < mtu::PROBE_MAX)
+        .map(|pmtu| pmtu.saturating_sub(mtu::OUTER_IP + mtu::UDP + mtu::VXLAN))
+        .filter(|fits| (FRAME_MIN..FRAME_MAX).contains(fits))
+        .unwrap_or(FRAME_MAX)
+}
+
+/// One measurement of a calibration: what arrived (bit/s), with frames that
+/// fit the path (split ones would all land on one core of the receiver: RPS
+/// spreads IP fragments by their addresses only). Tried twice; a
 /// measurement that fails does not count as nothing arriving.
 async fn measure(peer: &Peer, up: bool) -> Result<u64, String> {
-    match peer.tunnel(up, RUN_SECONDS, FRAME_MAX).await {
+    let size = fitting_frame(peer.pmtu);
+    match peer.tunnel(up, RUN_SECONDS, size).await {
         Ok(run) => Ok(run.bits_per_second),
         Err(_) => peer
-            .tunnel(up, RUN_SECONDS, FRAME_MAX)
+            .tunnel(up, RUN_SECONDS, size)
             .await
             .map(|run| run.bits_per_second)
             .map_err(|e| format!("a measurement failed: {e:#}")),
@@ -1187,6 +1206,10 @@ mod tests {
         assert_eq!((folded & 0xffff) + (folded >> 16), 0xffff);
         assert_ne!(all[0][34..36], all[1][34..36]);
         assert_eq!(rate(1_000_000, Duration::from_secs(1)), 8_000_000);
+        // Frames that fit the path: 1400 - 20 IP - 8 UDP - 8 VXLAN.
+        assert_eq!(fitting_frame(Some(1400)), 1364);
+        assert_eq!(fitting_frame(Some(mtu::PROBE_MAX)), FRAME_MAX);
+        assert_eq!(fitting_frame(None), FRAME_MAX);
     }
 
     #[test]

@@ -10,6 +10,40 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `wanderlan perf` sees drops, steal and the VM
+
+- `wanderlan tune` (and the calibration of `rps_transport = auto`)
+  measures with frames that fit the path, like the speed test: where the
+  path MTU is below 1550, the full frames it used were split outside, and
+  RPS spreads IP fragments by their addresses only, so all of them landed
+  on one core and the measurement spoke against RPS. Older peers take
+  these sizes already (the speed test sends them). A calibration that
+  waited for the tunnel asks for the path MTU as measured by then (right
+  after a tunnel comes up it is not measured yet).
+- `wanderlan perf` also watches, over its window: drops of the backlog
+  of each core (`/proc/net/softnet_stat`) and its time squeezes (named
+  only where packets are lost: under load a round runs out of time now
+  and then anyway), steal time (a problem from 5 % of a core) and hard
+  interrupts (from 10 %), the drops of the transport, trunk and tunnel
+  interfaces (`rx_dropped`, `tx_dropped`, `rx_missed_errors`,
+  `rx_fifo_errors`; incoming drops only above 10 and one in a thousand,
+  as the kernel counts frames no protocol takes as dropped too, and
+  without those of the backlogs, named there already), failed and timed
+  out reassemblies (IPv4 and IPv6; IPv6 fragments now count next to the
+  IPv4 ones), the TCP segments and retransmits of the box itself.
+- New findings: a tunnel through NAT that carries most of the tunnel
+  packets (one outer source port: one receive queue and one core at the
+  receiver, which neither more queues nor RPS change); an endpoint on the
+  box (its TCP segments over 30 % of the tunnel packets: measure from a
+  device behind the trunk; not while a speed test runs on the box, whose
+  TCP runs between the boxes); a generic CPU type of a VM (QEMU Virtual CPU,
+  kvm64, or no PCID under PTI: CPU type `host`); on losses BBR at the
+  senders and, in a VM, the tap device of the host, a receive ring of 1024,
+  Multiqueue and CPU type `host`. A one-queue virtio device names Proxmox
+  "Multiqueue" as the fix. qdisc drops are not read: nothing in wanderlan
+  reads qdisc statistics yet.
+- README: "Measuring and setting up a VM" in Performance.
+
 ### A benchmark that can tell
 
 - `scripts/bench.sh --ref A --ref B` compares two commits in one session:

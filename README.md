@@ -1221,14 +1221,18 @@ them only change the box itself:
   tunnel packets, the bridge, filters. RPS spreads that over the cores. On
   real hardware it can double the throughput; in a VM every hand-off
   between cores is an expensive interrupt, and with two vCPUs it cost a
-  third (measured: 450-520 instead of 750 Mbit/s, many retransmits). `on`
-  spreads it on the interfaces the tunnel packets come in by. `auto`
-  measures it: whenever a tunnel comes up (the client towards its uplink,
-  between servers the one with the smaller identity starts; each tunnel at
-  most every 10 minutes by itself), both boxes measure their receive rate
-  through it with RPS off and on, three times each (about 30 s of full load
-  on the transport). A card carries the tunnels to several peers and RPS is
-  one setting of the card: each tunnel's measurement is kept, and the card
+  third (measured: 450-520 instead of 750 Mbit/s, many retransmits; that
+  was before the calibration used frames that fit the path, with frames
+  split outside, and is to be measured again). `on` spreads it on the
+  interfaces the tunnel packets come in by. `auto` measures it: whenever a
+  tunnel comes up (the client towards its uplink, between servers the one
+  with the smaller identity starts; each tunnel at most every 10 minutes by
+  itself), both boxes measure their receive rate through it with RPS off
+  and on, three times each (about 30 s of full load on the transport),
+  with frames that fit the path (where full ones would be split outside,
+  their parts would all land on one core: RPS spreads IP fragments by
+  their addresses only). A card carries the tunnels to several peers and
+  RPS is one setting of the card: each tunnel's measurement is kept, and the card
   keeps RPS on only if it brings at least 10 % more over all its tunnels
   and no tunnel loses more than 10 %; a tunnel that is down does not count
   meanwhile, one that is removed drops out. Each box decides for itself
@@ -1260,7 +1264,13 @@ LAN: jumbo frames on the switch, the Proxmox bridge and the VM network
 device), an MTU of at least 1554 avoids it.
 
 `wanderlan perf` watches the box for a few seconds (best during a transfer)
-and names what limits it, with what helps. `wanderlan speedtest <site>`
+and names what limits it, with what helps: the network work, hard
+interrupts and steal time of each core, every drop it can see (the backlogs
+of the cores, the transport, trunk and tunnel interfaces, fragments that
+were never put together), lost TCP segments of the box, the receive queues,
+a tunnel through NAT that carries most of the traffic (its packets all go
+to one queue and one core of the receiver), an endpoint on the box itself
+and the CPU type of a VM. `wanderlan speedtest <site>`
 measures the throughput to a peer both ways: TCP between the boxes over
 the transport network, and frames through the tunnel (full ones and,
 where they are split, ones that fit), with the busiest core of the
@@ -1280,6 +1290,37 @@ several flows, packets per second with small UDP datagrams in several flows
 core, and every drop on the way; per measurement it says whether the
 difference stands out of the noise. `scripts/bpf-cost.sh` gives what each
 block of the BPF programs costs per packet on the kernel of the box.
+
+#### Measuring and setting up a VM
+
+Measure between devices behind the trunks, not on the boxes: an iperf3 on a
+box itself costs it every segment twice (as router and as endpoint), and
+the box shares its cores with it. During such a transfer `wanderlan perf`
+on both boxes names what limits them; `wanderlan speedtest <site>`
+measures the tunnel between the boxes alone; `wanderlan tune <site>`
+measures RPS off and on again.
+
+In a Proxmox VM most of the limits are the VM's:
+
+* **Multiqueue** = number of vCPUs on each network device (Hardware →
+  Network Device → Advanced): with one queue, one vCPU takes every packet.
+* **CPU type `host`** (Hardware → Processors → Type; at least
+  `x86-64-v2-AES` where the VM moves between different hosts): the generic
+  types (`kvm64`, `qemu64`, "QEMU Virtual CPU") lack AES-NI, AVX and PCID;
+  without PCID every system call and interrupt flushes the TLB under PTI.
+* **A receive ring of 1024**: Proxmox gives the virtio devices one from
+  machine version 7.1 on; `qm showcmd <vmid> --pretty | grep queue_size`
+  shows it. With an older machine type: a newer one, or `qm set <vmid>
+  -args '-global virtio-net-pci.rx_queue_size=1024'`. The transmit ring
+  stays at 256 with the tap backend (QEMU takes no more there).
+* **The tap device on the host**: `ip -s link show tap<vmid>i<n>` (`net0`
+  is `i0`). TX drops there are packets the guest did not take in time; the
+  VM does not see them, only the retransmits they cause.
+* **vhost** on (the default for virtio): the host's kernel moves the
+  packets, not QEMU.
+* **BBR at the endpoints**: on the devices that send (not the boxes),
+  `net.core.default_qdisc=fq` and `net.ipv4.tcp_congestion_control=bbr`.
+  CUBIC slows down hard at every single drop, BBR does not.
 
 ### Loops
 
