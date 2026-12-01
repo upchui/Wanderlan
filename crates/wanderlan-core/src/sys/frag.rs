@@ -3,16 +3,15 @@
 //! A frame whose tunnel packet would be larger than the path MTU is
 //! normally fragmented outside: the VXLAN interface sends without DF, the
 //! peer puts the fragments together. Some paths lose fragments (a NAT, a
-//! firewall, a provider). Towards such a peer a small program on the egress
-//! of its tunnel interface (tc clsact, `cls_bpf` in direct action) splits an
-//! IPv4 packet that does not fit into IPv4 fragments that each fit, DF
-//! cleared (as VPN gateways do); the destination host puts them together.
-//! No tunnel packet needs fragmenting outside any more.
+//! firewall, a provider). Towards such a peer a block ([`emit`], the first)
+//! of the program on the egress of its tunnel interface ([`super::hook`])
+//! splits an IPv4 packet that does not fit into IPv4 fragments that each
+//! fit, DF cleared (as VPN gateways do); the destination host puts them
+//! together. No tunnel packet needs fragmenting outside any more.
 //!
 //! It runs in the kernel: a frame that fits costs one comparison. The
-//! program is assembled here (no compiler for BPF needed), with the limit
-//! as a constant: one program per limit, loaded once. What it leaves as it
-//! is (fragmented outside as before):
+//! limit is a constant of the code. What it leaves as it is (fragmented
+//! outside as before):
 //!
 //! * frames with the VLAN tag in the frame, GSO packets;
 //! * IPv4 with options;
@@ -23,12 +22,13 @@
 //!
 //! The split, from the last part to the first: the header is made that of
 //! the part, a copy of the frame goes to the egress of the same interface
-//! (`bpf_clone_redirect`), where the program removes the payload before
-//! the part (`bpf_skb_adjust_room`) and it leaves; the frame itself loses
-//! that part at its end (`bpf_skb_change_tail`). What is left is the first
-//! part. The frame is only cut at its end and a copy only before its part:
-//! kernels before 6.6 (Raspberry Pi OS 11: 5.15, 6.1) cannot cut the end
-//! of a frame that lost bytes before its payload.
+//! (`bpf_clone_redirect`), where the whole program runs again and this
+//! block, the first, removes the payload before the part
+//! (`bpf_skb_adjust_room`); the frame itself loses that part at its end
+//! (`bpf_skb_change_tail`). What is left is the first part. The frame is
+//! only cut at its end and a copy only before its part: kernels before 6.6
+//! (Raspberry Pi OS 11: 5.15, 6.1) cannot cut the end of a frame that lost
+//! bytes before its payload.
 //!
 //! IPv6 may only be split by its sender. An IPv6 packet too large is
 //! answered as an IPv6 router answers it: the frame itself becomes an
@@ -39,17 +39,16 @@
 //! multicast frame or sender, or UDP/TCP whose checksum the card still
 //! computes; not where the limit is below the IPv6 minimum of 1280.
 
-use std::os::fd::OwnedFd;
-
 use super::bpf::*;
 use crate::mtu;
 
-/// The tc priority of the filter (on the egress of tunnel interfaces; the
-/// VLAN rules of the trunks have [`super::tc::TC_PRIO_BASE`]).
+/// The tc priority of the filter older versions had for this (on the egress
+/// of tunnel interfaces; before the programs now, so the two never act on
+/// one frame: it is removed once the program is in place).
 pub const FRAG_PRIO: u16 = 0xC100;
 /// Its handle.
 pub const FRAG_HANDLE: u32 = 1;
-/// Start of the name of the filter (the limit follows).
+/// Start of its name (the limit follows).
 const NAME_PREFIX: &str = "wl-frag-";
 /// Bytes between the inner IP packet and the tunnel packet on the path:
 /// outer IPv4, UDP, VXLAN, inner Ethernet with a VLAN tag.
@@ -63,12 +62,12 @@ pub fn limit_for_pmtu(pmtu: u16) -> Option<u16> {
     (pmtu < mtu::PROBE_MAX).then(|| pmtu.saturating_sub(OVERHEAD).max(MIN_LIMIT))
 }
 
-/// The name of the filter for `limit` (`tc filter show` shows it).
+/// The name of the filter of an older version for `limit`.
 pub fn filter_name(limit: u16) -> String {
     format!("{NAME_PREFIX}{limit}")
 }
 
-/// The limit of a filter of ours, by its name.
+/// The limit of a filter of an older version, by its name.
 pub fn limit_of(name: &str) -> Option<u16> {
     name.trim_end_matches('\0')
         .strip_prefix(NAME_PREFIX)?
@@ -148,7 +147,8 @@ fn load_frame(a: &mut Asm, at: i32, to: i16, len: i32, failed: Label) {
 }
 
 /// The IPv6 branch (see the module doc): the frame becomes a Packet Too Big
-/// to its sender, or stays as it is (`ok`).
+/// to its sender (the program ends with the result of `bpf_redirect`), or
+/// stays as it is (`ok`).
 fn ipv6(a: &mut Asm, l: i32, ok: Label, drop: Label) {
     let not_icmp = a.label();
     let tcp = a.label();
@@ -341,14 +341,16 @@ fn store_header(a: &mut Asm, failed: Label) {
     a.jmpi(JNE, R0, 0, failed);
 }
 
-/// The program for packets larger than `limit` bytes (IP packet).
-pub fn program(limit: u16) -> Vec<Insn> {
+/// The block for packets larger than `limit` bytes (IP packet), r6 the
+/// skb: on to `ok` with the frame (split, the first part, or as it was);
+/// to `drop` where a part left already and the rest cannot be made right.
+/// Nothing is left in the registers. It must be the first block: the copies
+/// it sends go through the whole program again, are trimmed here and then
+/// meet every later block once, as every part does.
+pub(super) fn emit(a: &mut Asm, limit: u16, ok: Label, drop: Label) {
     let l = i32::from(limit.max(MIN_LIMIT));
     // The payload of every part but the last: a multiple of 8.
     let chunk = (l - IP) & !7;
-    let mut a = Asm::default();
-    let ok = a.label();
-    let drop = a.label();
     let whole = a.label();
     let trailer = a.label();
     let split = a.label();
@@ -356,8 +358,7 @@ pub fn program(limit: u16) -> Vec<Insn> {
     // IPv6 is answered only where the limit is not below its minimum.
     let with_v6 = l >= IPV6_MIN_MTU;
 
-    // r6: the skb. A frame that fits leaves at once.
-    a.mov(R6, R1);
+    // A frame that fits goes on at once.
     a.ldx(Size::W, R2, R6, SKB_LEN);
     a.jmpi(JLE, R2, ETH + l, ok);
     a.ldx(Size::W, R2, R6, SKB_GSO_SEGS);
@@ -437,7 +438,7 @@ pub fn program(limit: u16) -> Vec<Insn> {
         a.zext32(R2);
         a.alu(ADD, R2, R3);
     }
-    fold16(&mut a, R2, R3);
+    fold16(a, R2, R3);
     a.ldx(Size::H, R3, R10, UDP_CHECK);
     a.jmp(JEQ, R2, R3, ok);
 
@@ -481,7 +482,7 @@ pub fn program(limit: u16) -> Vec<Insn> {
         a.alu(OR, R2, R4);
         a.swap16(R2);
         a.stx(Size::H, R10, HDR + 6, R2);
-        store_header(&mut a, drop);
+        store_header(a, drop);
         a.mov(R1, R6);
         a.ldx(Size::W, R2, R6, SKB_IFINDEX);
         a.movi(R3, 0);
@@ -503,14 +504,24 @@ pub fn program(limit: u16) -> Vec<Insn> {
     a.alui(OR, R2, 0x2000);
     a.swap16(R2);
     a.stx(Size::H, R10, HDR + 6, R2);
-    store_header(&mut a, drop);
+    store_header(a, drop);
     a.ja(ok);
 
     if with_v6 {
         a.bind(v6);
-        ipv6(&mut a, l, ok, drop);
+        ipv6(a, l, ok, drop);
     }
+}
 
+/// The program of an older version (a filter of its own, `TC_ACT_OK` at
+/// the end): for the tests of the migration.
+#[cfg(test)]
+pub(super) fn legacy_program(limit: u16) -> Vec<Insn> {
+    let mut a = Asm::default();
+    let ok = a.label();
+    let drop = a.label();
+    a.mov(R6, R1);
+    emit(&mut a, limit, ok, drop);
     // Parts left already: the rest with the wrong header is worth nothing.
     a.bind(drop);
     a.movi(R0, TC_ACT_SHOT);
@@ -521,14 +532,12 @@ pub fn program(limit: u16) -> Vec<Insn> {
     a.finish()
 }
 
-/// Loads the program for `limit` into the kernel. The error says why not.
-pub fn load(limit: u16) -> Result<OwnedFd, String> {
-    super::bpf::load(&program(limit), "wl_frag")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::hook::HookSpec;
+    use crate::sys::hookgen;
+    use crate::sys::tc::Direction;
 
     #[test]
     fn the_limit_follows_the_path() {
@@ -543,10 +552,24 @@ mod tests {
         assert_eq!(limit_of("other"), None);
     }
 
+    fn spec(limit: u16) -> HookSpec {
+        HookSpec {
+            frag: Some(limit),
+            ..HookSpec::new(Direction::Egress)
+        }
+    }
+
     #[test]
     fn the_program_is_whole() {
         for limit in [MIN_LIMIT, 1346, 1446] {
-            let insns = program(limit);
+            let program = hookgen::program(&spec(limit));
+            let legacy = legacy_program(limit);
+            assert_eq!(
+                program.len(),
+                legacy.len(),
+                "the same block, other ends ({limit})"
+            );
+            let insns = program;
             assert!(insns.len() < 400, "{} instructions", insns.len());
             // IPv6 is answered only where the limit is not below its minimum.
             let v6 = insns
@@ -570,7 +593,7 @@ mod tests {
             assert_eq!(insns[2].imm, 14 + i32::from(limit));
         }
         // Little-endian: destination register in the low nibble.
-        let first = program(1446)[0];
+        let first = hookgen::program(&spec(1446))[0];
         assert_eq!(first.bytes()[..2], [ALU64 | MOV | X, (R1 << 4) | R6]);
     }
 
@@ -582,9 +605,12 @@ mod tests {
     mod in_kernel {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
-        use super::super::{MIN_LIMIT, load};
+        use super::super::{FRAG_HANDLE, FRAG_PRIO, MIN_LIMIT, filter_name, legacy_program};
+        use super::spec;
+        use crate::sys::hook::parse_name;
+        use crate::sys::hookgen::{self, MARKED, MARKER_PRIO};
         use crate::sys::netlink::Netlink;
-        use crate::sys::tc::TcOps as _;
+        use crate::sys::tc::{Direction, IfTc, TcOps as _};
         use crate::sys::{LinkUpdate, NetOps as _};
 
         const SRC: [u8; 4] = [10, 99, 0, 1];
@@ -784,23 +810,22 @@ mod tests {
         #[ignore = "needs CAP_BPF"]
         fn the_kernel_takes_the_program() {
             for limit in [MIN_LIMIT, 1346, 1446] {
-                if let Err(e) = load(limit) {
+                if let Err(e) = hookgen::load(&spec(limit)) {
                     panic!("limit {limit}: {e}");
+                }
+                if let Err(e) = crate::sys::bpf::load(&legacy_program(limit), "wl_frag") {
+                    panic!("limit {limit}, the program of older versions: {e}");
                 }
             }
         }
 
-        /// Frames through a veth pair with the filter on one end.
-        #[tokio::test]
-        #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
-        async fn large_packets_leave_in_parts() {
-            let net = Netlink::connect().unwrap();
-            net.create_veth("wlfa", "wlfb", [2, 0, 0, 0, 0, 1])
-                .await
-                .unwrap();
+        /// A veth pair `<a>`/`<b>`, both ends up, a clsact qdisc on `<a>`:
+        /// their indexes.
+        async fn pair(net: &Netlink, a: &str, b: &str) -> (u32, u32) {
+            net.create_veth(a, b, [2, 0, 0, 0, 0, 1]).await.unwrap();
             let links = net.links().await.unwrap();
             let index = |n: &str| links.iter().find(|l| l.name == n).unwrap().index;
-            let (a, b) = (index("wlfa"), index("wlfb"));
+            let (a, b) = (index(a), index(b));
             for i in [a, b] {
                 let up = LinkUpdate {
                     up: Some(true),
@@ -809,11 +834,41 @@ mod tests {
                 net.update_link(i, &up).await.unwrap();
             }
             net.add_clsact(a).await.unwrap();
-            net.set_frag(a, 1000).await.unwrap();
-            assert_eq!(
-                net.tc_state().await.unwrap().get(&a).and_then(|t| t.frag),
-                Some(1000)
-            );
+            (a, b)
+        }
+
+        /// What tc says of interface `index`.
+        async fn tc(net: &Netlink, index: u32) -> IfTc {
+            net.tc_state()
+                .await
+                .unwrap()
+                .get(&index)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        /// The limit of the program on the egress, by the name of its
+        /// filter.
+        fn limit(tc: &IfTc) -> Option<u16> {
+            tc.hooks
+                .get(&Direction::Egress)
+                .and_then(|h| parse_name(&h.name))
+                .and_then(|n| n.frag)
+        }
+
+        /// The lengths of the frames of parts (for a message).
+        fn shape(parts: &[Vec<u8>]) -> Vec<usize> {
+            parts.iter().map(Vec::len).collect()
+        }
+
+        /// Frames through a veth pair with the program on one end.
+        #[tokio::test]
+        #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
+        async fn large_packets_leave_in_parts() {
+            let net = Netlink::connect().unwrap();
+            let (a, b) = pair(&net, "wlfa", "wlfb").await;
+            net.set_hook(a, &spec(1000)).await.unwrap();
+            assert_eq!(limit(&tc(&net, a).await), Some(1000));
             let (tx, rx) = (socket(a), socket(b));
             receive(&rx);
 
@@ -851,7 +906,7 @@ mod tests {
 
             // IPv6 too large: a Packet Too Big back to the sender, the
             // packet goes no further.
-            net.set_frag(a, 1446).await.unwrap();
+            net.set_hook(a, &spec(1446)).await.unwrap();
             let big = frame6(1500, 17, None);
             send(&tx, &big);
             assert!(receive6(&rx, false).is_empty(), "the packet is not sent on");
@@ -892,7 +947,7 @@ mod tests {
             assert!(receive6(&tx, true).is_empty());
 
             // A small limit: three parts, a fragment split again.
-            net.set_frag(a, 600).await.unwrap();
+            net.set_hook(a, &spec(600)).await.unwrap();
             let sent = frame(1500, 1, false, None);
             send(&tx, &sent);
             let parts = receive(&rx);
@@ -913,11 +968,82 @@ mod tests {
             assert!(parts.iter().all(|p| p.len() <= 14 + 600), "{shape:?}");
             assert_eq!(reassemble(&parts), sent[34..]);
 
-            net.del_frag(a).await.unwrap();
-            assert_eq!(
-                net.tc_state().await.unwrap().get(&a).and_then(|t| t.frag),
-                None
+            net.del_hook(a, Direction::Egress).await.unwrap();
+            assert_eq!(limit(&tc(&net, a).await), None);
+            net.delete_link(a).await.unwrap();
+        }
+
+        /// The filter of an older version (`wl-frag-…`, before the program,
+        /// at the end `TC_ACT_OK`) splits alone while it is there: a packet
+        /// is never split twice. Once it is gone the program splits, and a
+        /// filter of someone else after ours sees every part
+        /// (`TC_ACT_UNSPEC`).
+        #[tokio::test]
+        #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
+        async fn the_old_filter_splits_until_it_goes() {
+            let net = Netlink::connect().unwrap();
+            let (a, b) = pair(&net, "wlga", "wlgb").await;
+            let old = crate::sys::bpf::load(&legacy_program(1000), "wl_frag").unwrap();
+            net.set_bpf(
+                "put the filter of an older version",
+                a,
+                Direction::Egress,
+                (FRAG_PRIO, FRAG_HANDLE),
+                u32::try_from(old.as_raw_fd()).unwrap(),
+                filter_name(1000),
+            )
+            .await
+            .unwrap();
+            let marker = crate::sys::bpf::load(&hookgen::marker(), "test_marker").unwrap();
+            net.set_bpf(
+                "put the marker",
+                a,
+                Direction::Egress,
+                (MARKER_PRIO, 1),
+                u32::try_from(marker.as_raw_fd()).unwrap(),
+                "test marker".into(),
+            )
+            .await
+            .unwrap();
+            net.set_hook(a, &spec(600)).await.unwrap();
+            let state = tc(&net, a).await;
+            assert!(state.old_frag, "the old filter is seen");
+            assert_eq!((limit(&state), state.foreign), (Some(600), 1));
+            let (tx, rx) = (socket(a), socket(b));
+            receive(&rx);
+
+            // Split once, by the old filter (limit 1000); the program after
+            // it and the marker never see the parts.
+            let sent = frame(1500, 17, true, None);
+            send(&tx, &sent);
+            let parts = receive(&rx);
+            assert_eq!(parts.len(), 2, "{:?}", shape(&parts));
+            assert!(parts.iter().all(|p| p[11] != MARKED), "nothing after it");
+            assert_eq!(reassemble(&parts), sent[34..]);
+
+            // The old filter gone: the program splits (limit 600), every
+            // part passes the marker.
+            net.del_old_frag(a).await.unwrap();
+            let state = tc(&net, a).await;
+            assert!(!state.old_frag);
+            assert_eq!(limit(&state), Some(600));
+            drop(old);
+            send(&tx, &sent);
+            let parts = receive(&rx);
+            assert_eq!(parts.len(), 3, "{:?}", shape(&parts));
+            assert!(
+                parts.iter().all(|p| p.len() <= 14 + 600),
+                "{:?}",
+                shape(&parts)
             );
+            assert!(parts.iter().all(|p| p[11] == MARKED), "seen after ours");
+            assert_eq!(reassemble(&parts), sent[34..]);
+            // A frame that fits: as it is, on to the marker.
+            let small = frame(500, 17, true, None);
+            send(&tx, &small);
+            let got = receive(&rx);
+            assert_eq!(got.len(), 1);
+            assert_eq!((got[0][11], &got[0][12..]), (MARKED, &small[12..]));
             net.delete_link(a).await.unwrap();
         }
     }

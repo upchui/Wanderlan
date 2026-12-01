@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the kernel tests of wanderlan-core (every test below a module
-# `in_kernel`: the BPF programs that split packets and map VLANs,
-# crates/wanderlan-core/src/sys/frag.rs and vlan.rs) on arm64 kernels, each
+# `in_kernel`: the BPF programs of the interfaces,
+# crates/wanderlan-core/src/sys/hookgen.rs with their blocks that split
+# packets and map VLANs, frag.rs and vlan.rs) on arm64 kernels, each
 # booted in QEMU: Raspberry Pi OS, Debian and Ubuntu. Their verifier, their
 # JIT, real frames. Downloads the kernel packages once (Docker volume
 # wanderlan-pi-kernels); tests/pi/boot-kernels says which kernels there are.

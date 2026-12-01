@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Boots arm64 kernels in QEMU and runs the kernel tests of wanderlan-core on
 # each: every test below a module `in_kernel` (filter `::in_kernel::`), e.g.
-# the BPF programs that split packets (crates/wanderlan-core/src/sys/frag.rs)
-# and map VLANs (vlan.rs) through that kernel's verifier and JIT and real
-# frames through veth pairs. Runs in the image of the stage `pikernel` (see
-# scripts/pi-kernels.sh), with the test binary at /kernel-tests and a cache
-# for the packages at /cache.
+# the BPF programs of the interfaces (crates/wanderlan-core/src/sys/hookgen.rs,
+# with their blocks that split packets, frag.rs, and map VLANs, vlan.rs)
+# through that kernel's verifier and JIT and real frames through veth pairs.
+# Runs in the image of the stage `pikernel` (see scripts/pi-kernels.sh), with
+# the test binary at /kernel-tests and a cache for the packages at /cache.
 #
 # A kernel is <series>:<variant>:
 #   6.18:v8, 6.18:2712   Raspberry Pi OS 12+ (v8: Pi 3/4/400/Zero 2/CM4,

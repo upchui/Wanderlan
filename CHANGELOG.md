@@ -10,6 +10,31 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### One BPF program per interface and direction
+
+- Every interface wanderlan acts on gets at most one BPF program per
+  direction, which does everything wanderlan does there: the VLAN mappings
+  of a trunk port, splitting the packets on a tunnel. What it does is
+  constants in its code; a change replaces it in place. `tc filter show`
+  names it with what it does (`wl i… vlan=20x,30x,130>30`, `wl e…
+  frag=1446`), `bpftool prog show` as `wl_i_…`/`wl_e_…`. The same behaviour
+  as before.
+- A frame the program has nothing to do with goes on to the filters after
+  it (of other software): it no longer ends the classification.
+- The filters of 1.1.x (`wl-vlan …`, `wl-frag-…`) and the flower rules of
+  older versions go with the next reconcile, after the program is in place
+  (the oldest flower rules, a tc priority per VLAN, from VLAN 512 on
+  before: they would run after it), so no frame is translated or split
+  twice and none goes without. A daemon that starts again finds its
+  programs in place and changes nothing.
+- A filter of someone else in the place of the program is never replaced:
+  the VLAN mappings of that port stop with an error that names it;
+  splitting packets is left out there (a `wl-frag-…` filter of 1.1.x there
+  stays and splits).
+- Fixed: on a box in several networks only the tunnels of the first network
+  split the packets towards a path that loses fragments; those of the
+  others now do too.
+
 ### Checks before the datapath moves to BPF
 
 - The systemd test updates from the previous version and downgrades back

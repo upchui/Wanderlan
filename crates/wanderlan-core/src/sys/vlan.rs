@@ -4,33 +4,25 @@
 //! (the mapped VLAN of the trunk to the VLAN of the network) and where it
 //! leaves (back), and drops a tagged frame whose VLAN the mapping already
 //! stands for (it would merge with it). The rules come from the desired
-//! state ([`TcRule`], per direction); a program per direction and port on
-//! its clsact qdisc (`cls_bpf` in direct action) carries them out.
+//! state ([`TcRule`], per direction); they are a block ([`emit`]) of the
+//! program of the port and direction ([`super::hook`]).
 //!
 //! The VLAN tag is in the metadata of the frame there: the receive path
 //! takes it out of the frame before the ingress hook, the bridge puts it
-//! there for the egress. The program looks the VLAN ID up in a decision tree
+//! there for the egress. The block looks the VLAN ID up in a decision tree
 //! over the VLANs of its rules (a few comparisons also for many) and
 //! rewrites it (`bpf_skb_vlan_pop`, `bpf_skb_vlan_push`, its priority bits
 //! kept) or drops the frame. A frame without a tag, or with a VLAN no rule
-//! names, passes untouched.
+//! names, goes on untouched.
 //!
-//! The rules of a direction are the constants of its program: one program
-//! per rule set, loaded once (see [`super::bpf`]). The filter's name says
-//! them (`tc filter show`): `wl-vlan i5a0c11f3 130>30 30x`, the direction,
-//! a hash of the rules (what is compared), and the rules themselves.
-
-use std::os::fd::OwnedFd;
+//! Older versions had a filter of their own per direction, at the place of
+//! the programs now, named after its rules: `wl-vlan i5a0c11f3 130>30 30x`
+//! (the direction, a hash of the rules, the rules). It is recognised by
+//! that name and replaced in place.
 
 use super::bpf::*;
 use super::tc::{Direction, TcAction, TcRule};
 
-/// The tc priority of the filters (old flower rules used
-/// [`super::tc::TC_PRIO_BASE`] with another protocol, which tc does not
-/// allow at one priority).
-pub const VLAN_PRIO: u16 = 0xC200;
-/// Their handle.
-pub const VLAN_HANDLE: u32 = 1;
 const NAME_PREFIX: &str = "wl-vlan ";
 /// What tc keeps of a filter's name.
 const NAME_MAX: usize = 255;
@@ -54,7 +46,8 @@ pub fn rules_of(direction: Direction, rules: &[TcRule]) -> Vec<(u16, TcAction)> 
     out
 }
 
-/// The hash that identifies a rule set (FNV-1a over the rules).
+/// The hash in the name of a filter of an older version (FNV-1a over the
+/// rules).
 pub fn hash(rules: &[(u16, TcAction)]) -> u32 {
     let mut h = 0x811c_9dc5_u32;
     for (vid, action) in rules {
@@ -76,7 +69,8 @@ fn dir_char(direction: Direction) -> char {
     }
 }
 
-/// The name of the filter of a direction with these rules.
+/// The name an older version gave the filter of a direction with these
+/// rules.
 pub fn filter_name(direction: Direction, rules: &[(u16, TcAction)]) -> String {
     let mut name = format!("{NAME_PREFIX}{}{:08x}", dir_char(direction), hash(rules));
     for (vid, action) in rules {
@@ -92,7 +86,8 @@ pub fn filter_name(direction: Direction, rules: &[(u16, TcAction)]) -> String {
     name
 }
 
-/// The direction and the hash of the rules of a filter of ours, by its name.
+/// The direction and the hash of the rules of a filter of an older
+/// version, by its name.
 pub fn parse_name(name: &str) -> Option<(Direction, u32)> {
     let rest = name.trim_end_matches('\0').strip_prefix(NAME_PREFIX)?;
     let word = rest.split(' ').next()?;
@@ -124,17 +119,15 @@ fn tree(a: &mut Asm, rules: &[(u16, TcAction)], leaves: &[Label], none: Label) {
     tree(a, &rules[mid + 1..], &leaves[mid + 1..], none);
 }
 
-/// The program of a direction with these rules (sorted by VLAN, see
-/// [`rules_of`]).
-pub fn program(rules: &[(u16, TcAction)]) -> Vec<Insn> {
-    let mut a = Asm::default();
-    let ok = a.label();
-    let drop = a.label();
+/// The block of the rules of a direction (sorted by VLAN, see
+/// [`rules_of`]; at least one), r6 the skb: a frame a rule drops goes to
+/// `drop`, every other one (rewritten or not) on to `next`. Nothing is
+/// left in the registers.
+pub(super) fn emit(a: &mut Asm, rules: &[(u16, TcAction)], next: Label, drop: Label) {
     let rewrite = a.label();
-    // r6: the skb; r7: the tag (TCI). Without one: untouched.
-    a.mov(R6, R1);
+    // r7: the tag (TCI). Without one: untouched.
     a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
-    a.jmpi(JEQ, R2, 0, ok);
+    a.jmpi(JEQ, R2, 0, next);
     a.ldx(Size::W, R7, R6, SKB_VLAN_TCI);
     a.mov(R2, R7);
     a.alui(AND, R2, 0x0fff);
@@ -145,7 +138,7 @@ pub fn program(rules: &[(u16, TcAction)]) -> Vec<Insn> {
             TcAction::Translate(_) => a.label(),
         })
         .collect();
-    tree(&mut a, rules, &leaves, ok);
+    tree(a, rules, &leaves, next);
     // A translation: r8 = the new tag, its priority bits kept.
     for ((_, action), leaf) in rules.iter().zip(&leaves) {
         if let TcAction::Translate(to) = action {
@@ -157,7 +150,7 @@ pub fn program(rules: &[(u16, TcAction)]) -> Vec<Insn> {
         }
     }
     // (Only where a rule translates: the verifier takes no code that is
-    // never reached.)
+    // never reached.) A frame in the wrong VLAN is worse than none.
     if rules
         .iter()
         .any(|(_, action)| matches!(action, TcAction::Translate(_)))
@@ -172,9 +165,19 @@ pub fn program(rules: &[(u16, TcAction)]) -> Vec<Insn> {
         a.mov(R3, R8);
         a.call(SKB_VLAN_PUSH);
         a.jmpi(JNE, R0, 0, drop);
-        a.ja(ok);
+        a.ja(next);
     }
-    // A frame in the wrong VLAN is worse than none.
+}
+
+/// The program of an older version (a filter of its own per direction,
+/// `TC_ACT_OK` at the end): for the tests of the migration.
+#[cfg(test)]
+pub(super) fn legacy_program(rules: &[(u16, TcAction)]) -> Vec<Insn> {
+    let mut a = Asm::default();
+    let ok = a.label();
+    let drop = a.label();
+    a.mov(R6, R1);
+    emit(&mut a, rules, ok, drop);
     a.bind(drop);
     a.movi(R0, TC_ACT_SHOT);
     a.exit();
@@ -184,15 +187,11 @@ pub fn program(rules: &[(u16, TcAction)]) -> Vec<Insn> {
     a.finish()
 }
 
-/// Loads the program for these rules into the kernel. The error says why
-/// not.
-pub fn load(rules: &[(u16, TcAction)]) -> Result<OwnedFd, String> {
-    super::bpf::load(&program(rules), "wl_vlan")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::hook::HookSpec;
+    use crate::sys::hookgen;
 
     fn rule(direction: Direction, vid: u16, action: TcAction) -> TcRule {
         TcRule {
@@ -235,11 +234,12 @@ mod tests {
         assert_eq!(parse_name(&name), Some((Direction::Egress, hash(&many))));
     }
 
-    /// Runs the decision tree of a program for VLAN `vid`: the label it
-    /// reaches, as the index of the rule (`None`: no rule).
-    fn lookup(insns: &[Insn], vid: u16) -> Option<usize> {
-        // The tree starts after the 6 instructions of the head and ends
-        // with the jump to `ok` (or to a leaf); follow its comparisons.
+    /// Runs the decision tree of a program for VLAN `vid`: the
+    /// instruction it reaches (`None`: `none`, no rule).
+    fn lookup(insns: &[Insn], vid: u16, none: usize) -> Option<usize> {
+        // The tree starts after the 6 instructions of the head (r6 = the
+        // skb, the tag) and ends with the jump to `none` (or to a leaf);
+        // follow its comparisons.
         let mut pc = 6;
         loop {
             let i = insns[pc];
@@ -261,11 +261,8 @@ mod tests {
             if op == JEQ {
                 return Some(target);
             }
-            if op == JA {
-                // `ok` is the last two instructions.
-                if target == insns.len() - 2 {
-                    return None;
-                }
+            if op == JA && target == none {
+                return None;
             }
             pc = target;
         }
@@ -277,22 +274,36 @@ mod tests {
             let rules: Vec<(u16, TcAction)> = (0..n)
                 .map(|k| (10 + 3 * k, TcAction::Translate(2000 + k)))
                 .collect();
-            let insns = program(&rules);
-            assert_eq!(insns.last().map(|i| i.code), Some(JMP | EXIT));
-            let mut leaves = std::collections::BTreeSet::new();
-            for (vid, _) in &rules {
-                let leaf = lookup(&insns, *vid).unwrap_or_else(|| panic!("{vid} of {n} not found"));
-                assert!(leaves.insert(leaf), "two rules share a leaf");
-            }
-            for vid in [1u16, 11, 12, 4094] {
-                assert_eq!(lookup(&insns, vid), None, "{vid} of {n}");
-            }
-            // Every jump stays in the program.
-            for (at, insn) in insns.iter().enumerate() {
-                let op = insn.code & 0xf0;
-                if insn.code & 0x07 == JMP && op != CALL && op != EXIT {
-                    let target = i64::try_from(at).unwrap() + 1 + i64::from(insn.off);
-                    assert!((0..i64::try_from(insns.len()).unwrap()).contains(&target));
+            let spec = HookSpec {
+                vlan: rules.clone(),
+                ..HookSpec::new(Direction::Ingress)
+            };
+            let program = hookgen::program(&spec);
+            // Where a frame no rule names goes on: the end of the block,
+            // the end of the program here.
+            let end = program
+                .iter()
+                .position(|i| i.code == ALU64 | MOV | K && i.imm == TC_ACT_UNSPEC)
+                .unwrap();
+            let legacy = legacy_program(&rules);
+            for (insns, none) in [(&program, end), (&legacy, legacy.len() - 2)] {
+                assert_eq!(insns.last().map(|i| i.code), Some(JMP | EXIT));
+                let mut leaves = std::collections::BTreeSet::new();
+                for (vid, _) in &rules {
+                    let leaf = lookup(insns, *vid, none)
+                        .unwrap_or_else(|| panic!("{vid} of {n} not found"));
+                    assert!(leaves.insert(leaf), "two rules share a leaf");
+                }
+                for vid in [1u16, 11, 12, 4094] {
+                    assert_eq!(lookup(insns, vid, none), None, "{vid} of {n}");
+                }
+                // Every jump stays in the program.
+                for (at, insn) in insns.iter().enumerate() {
+                    let op = insn.code & 0xf0;
+                    if insn.code & 0x07 == JMP && op != CALL && op != EXIT {
+                        let target = i64::try_from(at).unwrap() + 1 + i64::from(insn.off);
+                        assert!((0..i64::try_from(insns.len()).unwrap()).contains(&target));
+                    }
                 }
             }
         }
@@ -307,6 +318,8 @@ mod tests {
         use rtnetlink::LinkVlan;
 
         use super::*;
+        use crate::sys::hook::{HOOK_HANDLE, HOOK_PRIO};
+        use crate::sys::hookgen::{self, MARKED, MARKER_PRIO};
         use crate::sys::netlink::Netlink;
         use crate::sys::tc::TcOps as _;
         use crate::sys::{LinkUpdate, NetOps as _};
@@ -369,8 +382,19 @@ mod tests {
             );
         }
 
-        /// The marks of the frames from SRC that arrive within the timeout.
-        fn marks(fd: &OwnedFd) -> Vec<u8> {
+        /// Sends a frame that is dropped on its way out (the kernel says
+        /// so: ENOBUFS).
+        fn send_dropped(fd: &OwnedFd, frame: &[u8]) {
+            // SAFETY: the frame lives for the call.
+            unsafe {
+                libc::send(fd.as_raw_fd(), frame.as_ptr().cast(), frame.len(), 0);
+            }
+        }
+
+        /// The frames from SRC that arrive within the timeout: their mark,
+        /// and whether the filter after ours marked them
+        /// ([`hookgen::marker`]).
+        fn arrived(fd: &OwnedFd) -> Vec<(u8, bool)> {
             let mut out = Vec::new();
             loop {
                 let mut buf = vec![0u8; 2048];
@@ -379,10 +403,15 @@ mod tests {
                     unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
                 let Ok(n) = usize::try_from(n) else { break };
                 if n >= 74 && buf[12..14] == [8, 0] && buf[26..30] == SRC {
-                    out.push(buf[73]);
+                    out.push((buf[73], buf[11] == MARKED));
                 }
             }
             out
+        }
+
+        /// The marks of the frames from SRC that arrive within the timeout.
+        fn marks(fd: &OwnedFd) -> Vec<u8> {
+            arrived(fd).into_iter().map(|(mark, _)| mark).collect()
         }
 
         async fn up(net: &Netlink, index: u32) {
@@ -423,6 +452,22 @@ mod tests {
             }
         }
 
+        /// A veth pair `<a>`/`<b>`, both ends up: their indexes.
+        async fn pair(net: &Netlink, a: &str, b: &str) -> (u32, u32) {
+            net.create_veth(a, b, [2, 0, 0, 0, 0, 1]).await.unwrap();
+            let (a, b) = (index(net, a).await, index(net, b).await);
+            up(net, a).await;
+            up(net, b).await;
+            (a, b)
+        }
+
+        fn spec(direction: Direction, rules: &[(u16, TcAction)]) -> HookSpec {
+            HookSpec {
+                vlan: rules.to_vec(),
+                ..HookSpec::new(direction)
+            }
+        }
+
         /// The verifier of the running kernel takes it.
         #[test]
         #[ignore = "needs CAP_BPF"]
@@ -444,8 +489,13 @@ mod tests {
                 vec![(30, TcAction::Drop)],
                 many,
             ] {
-                if let Err(e) = load(&rules) {
-                    panic!("{} rules: {e}", rules.len());
+                for direction in [Direction::Ingress, Direction::Egress] {
+                    if let Err(e) = hookgen::load(&spec(direction, &rules)) {
+                        panic!("{} rules: {e}", rules.len());
+                    }
+                }
+                if let Err(e) = crate::sys::bpf::load(&legacy_program(&rules), "wl_vlan") {
+                    panic!("{} rules, the program of older versions: {e}", rules.len());
                 }
             }
         }
@@ -458,23 +508,24 @@ mod tests {
         #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
         async fn tags_are_rewritten_and_dropped() {
             let net = Netlink::connect().unwrap();
-            net.create_veth("wlva", "wlvb", [2, 0, 0, 0, 0, 1])
-                .await
-                .unwrap();
-            let (a, b) = (index(&net, "wlva").await, index(&net, "wlvb").await);
-            up(&net, a).await;
-            up(&net, b).await;
+            let (a, b) = pair(&net, "wlva", "wlvb").await;
             vlans(&net, "wlva", &[30, 40, 50, 130, 7]).await;
             vlans(&net, "wlvb", &[30, 40, 50, 130, 7, 1007]).await;
 
             // Leaving wlva: 30 becomes 130, 40 is dropped, 50 passes.
             net.add_clsact(a).await.unwrap();
-            let egress = vec![(30, TcAction::Translate(130)), (40, TcAction::Drop)];
-            net.set_vlan(a, Direction::Egress, &egress).await.unwrap();
+            let egress = spec(
+                Direction::Egress,
+                &[(30, TcAction::Translate(130)), (40, TcAction::Drop)],
+            );
+            net.set_hook(a, &egress).await.unwrap();
             let state = net.tc_state().await.unwrap();
             assert_eq!(
-                state.get(&a).and_then(|t| t.vlan.get(&Direction::Egress)),
-                Some(&hash(&egress))
+                state
+                    .get(&a)
+                    .and_then(|t| t.hooks.get(&Direction::Egress))
+                    .and_then(|h| h.hash),
+                Some(egress.hash())
             );
             let (to30, to130, to40, to50) = (
                 on(&net, "wlvb", 30).await,
@@ -483,13 +534,7 @@ mod tests {
                 on(&net, "wlvb", 50).await,
             );
             send(&on(&net, "wlva", 30).await, &frame(1));
-            // Dropped on its way out: the kernel says so (ENOBUFS).
-            let dropped = on(&net, "wlva", 40).await;
-            // SAFETY: the frame lives for the call.
-            unsafe {
-                let f = frame(2);
-                libc::send(dropped.as_raw_fd(), f.as_ptr().cast(), f.len(), 0);
-            }
+            send_dropped(&on(&net, "wlva", 40).await, &frame(2));
             send(&on(&net, "wlva", 50).await, &frame(3));
             let plain = socket(b);
             send(&socket(a), &frame(4));
@@ -498,12 +543,12 @@ mod tests {
             assert!(marks(&to40).is_empty(), "40 dropped");
             assert_eq!(marks(&to50), [3], "50 untouched");
             assert!(marks(&plain).contains(&4), "untagged untouched");
-            net.del_vlan(a, Direction::Egress).await.unwrap();
+            net.del_hook(a, Direction::Egress).await.unwrap();
 
             // Entering wlvb: 130 becomes 30.
             net.add_clsact(b).await.unwrap();
-            let ingress = vec![(130, TcAction::Translate(30))];
-            net.set_vlan(b, Direction::Ingress, &ingress).await.unwrap();
+            let ingress = spec(Direction::Ingress, &[(130, TcAction::Translate(30))]);
+            net.set_hook(b, &ingress).await.unwrap();
             send(&on(&net, "wlva", 130).await, &frame(5));
             assert_eq!(marks(&to30), [5], "130 came in as 30");
             assert!(marks(&to130).is_empty());
@@ -512,11 +557,106 @@ mod tests {
             let many: Vec<(u16, TcAction)> = (1..=300)
                 .map(|v| (v, TcAction::Translate(v + 1000)))
                 .collect();
-            net.set_vlan(b, Direction::Ingress, &many).await.unwrap();
+            net.set_hook(b, &spec(Direction::Ingress, &many))
+                .await
+                .unwrap();
             let to1007 = on(&net, "wlvb", 1007).await;
             send(&on(&net, "wlva", 7).await, &frame(6));
             assert_eq!(marks(&to1007), [6], "7 came in as 1007");
 
+            net.delete_link(a).await.unwrap();
+        }
+
+        /// The filter of an older version in the place of the program
+        /// (`wl-vlan …`, at the end `TC_ACT_OK`) is replaced in place: a
+        /// frame is never translated twice. A filter of someone else after
+        /// ours sees the frames the program lets pass (`TC_ACT_UNSPEC`).
+        #[tokio::test]
+        #[ignore = "needs CAP_NET_ADMIN and CAP_BPF"]
+        async fn the_old_filter_is_replaced_and_filters_after_ours_see_the_frames() {
+            let net = Netlink::connect().unwrap();
+            let (a, b) = pair(&net, "wlma", "wlmb").await;
+            vlans(&net, "wlma", &[30, 40]).await;
+            vlans(&net, "wlmb", &[40, 130, 230]).await;
+            net.add_clsact(a).await.unwrap();
+            // Leaving wlma: 30 becomes 130, 40 is dropped; a frame
+            // translated twice would arrive in 230.
+            let rules = [
+                (30, TcAction::Translate(130)),
+                (40, TcAction::Drop),
+                (130, TcAction::Translate(230)),
+            ];
+            let old = crate::sys::bpf::load(&legacy_program(&rules), "wl_vlan").unwrap();
+            net.set_bpf(
+                "put the filter of an older version",
+                a,
+                Direction::Egress,
+                (HOOK_PRIO, HOOK_HANDLE),
+                u32::try_from(old.as_raw_fd()).unwrap(),
+                filter_name(Direction::Egress, &rules),
+            )
+            .await
+            .unwrap();
+            let marker = crate::sys::bpf::load(&hookgen::marker(), "test_marker").unwrap();
+            net.set_bpf(
+                "put the marker",
+                a,
+                Direction::Egress,
+                (MARKER_PRIO, 1),
+                u32::try_from(marker.as_raw_fd()).unwrap(),
+                "test marker".into(),
+            )
+            .await
+            .unwrap();
+            let state = net.tc_state().await.unwrap()[&a].clone();
+            assert_eq!(
+                state.hooks.get(&Direction::Egress).map(|h| h.hash),
+                Some(None),
+                "the filter of an older version, in our place"
+            );
+            assert_eq!(state.foreign, 1, "the marker");
+            let (to40, to130, to230) = (
+                on(&net, "wlmb", 40).await,
+                on(&net, "wlmb", 130).await,
+                on(&net, "wlmb", 230).await,
+            );
+            send(&on(&net, "wlma", 30).await, &frame(1));
+            assert_eq!(
+                arrived(&to130),
+                [(1, false)],
+                "30 left as 130; the old filter ends the classification (the marker never saw it)"
+            );
+            assert!(arrived(&to230).is_empty());
+
+            // The program in its place.
+            let program = spec(Direction::Egress, &rules);
+            net.set_hook(a, &program).await.unwrap();
+            let state = net.tc_state().await.unwrap()[&a].clone();
+            assert_eq!(
+                state.hooks.get(&Direction::Egress).and_then(|h| h.hash),
+                Some(program.hash())
+            );
+            assert_eq!(
+                (state.foreign, state.taken.len()),
+                (1, 0),
+                "replaced in place: the program and the marker"
+            );
+            drop(old);
+            send(&on(&net, "wlma", 30).await, &frame(2));
+            send_dropped(&on(&net, "wlma", 40).await, &frame(3));
+            let plain = socket(b);
+            send(&socket(a), &frame(4));
+            assert_eq!(
+                arrived(&to130),
+                [(2, true)],
+                "30 left as 130, once, and the marker after ours saw it"
+            );
+            assert!(arrived(&to230).is_empty(), "never translated twice");
+            assert!(arrived(&to40).is_empty(), "40 dropped");
+            assert!(
+                arrived(&plain).contains(&(4, true)),
+                "untagged: untouched, on to the marker"
+            );
             net.delete_link(a).await.unwrap();
         }
     }

@@ -1,0 +1,389 @@
+//! One BPF program per interface and direction.
+//!
+//! Every interface wanderlan acts on in the kernel (a trunk port, a tunnel)
+//! gets at most one program per direction on its clsact qdisc, at
+//! [`HOOK_PRIO`]/[`HOOK_HANDLE`]. The program does all that the desired
+//! state asks of that interface and direction (the [`HookSpec`]): the VLAN
+//! rules of a trunk ([`super::vlan`]), splitting packets on a tunnel
+//! ([`super::frag`]), and so on. Its settings are constants in the code, so
+//! a frame no rule concerns leaves after a comparison or two, and a change
+//! loads a new program that replaces the old one in place (one atomic
+//! replace of the filter).
+//!
+//! The filter is recognised by its name, which carries the hash of the
+//! program (its spec and its code) and, readable for `tc filter show`, what
+//! it does: `wl i1a2b3c4d vlan=20x,30x,130>30` (incoming frames of a trunk),
+//! `wl e5e6f7a8b frag=1446` (outgoing frames of a tunnel). The program
+//! itself is named `wl_i_1a2b3c4d` (`bpftool prog show`).
+//!
+//! Older versions had a filter per feature: `wl-vlan …` at the same place
+//! (replaced in place) and `wl-frag-<limit>` at `0xC100` (removed once the
+//! program is in place; it runs before ours, so the two never act on the
+//! same frame).
+
+use super::tc::{Direction, TcAction, TcRule};
+
+/// tc priority of the programs (that of the VLAN filters of older
+/// versions: an old one is replaced in place).
+pub const HOOK_PRIO: u16 = 0xC200;
+/// tc handle of the programs.
+pub const HOOK_HANDLE: u32 = 1;
+/// Start of the filter names.
+const NAME_PREFIX: &str = "wl ";
+/// Longest filter name (the rest of the tokens is cut off; the hash still
+/// identifies the spec).
+const NAME_MAX: usize = 255;
+
+/// What the program of one interface and direction does. Empty: no program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookSpec {
+    /// Incoming or outgoing frames.
+    pub direction: Direction,
+    /// The VLAN rules of a trunk port in this direction, sorted by VLAN ID
+    /// ([`super::vlan::rules_of`]).
+    pub vlan: Vec<(u16, TcAction)>,
+    /// Split IPv4 packets larger than this many bytes (outgoing frames of a
+    /// tunnel, [`super::frag`]).
+    pub frag: Option<u16>,
+}
+
+impl HookSpec {
+    /// A spec that does nothing.
+    pub fn new(direction: Direction) -> Self {
+        Self {
+            direction,
+            vlan: Vec::new(),
+            frag: None,
+        }
+    }
+
+    /// True if the spec asks for nothing (no program).
+    pub fn is_empty(&self) -> bool {
+        self.vlan.is_empty() && self.frag.is_none()
+    }
+
+    /// The hash identifying the program: FNV-1a over the direction, what
+    /// the name says ([`HookSpec::tokens`]) and its instructions. Another
+    /// spec or other code (a newer version) gives another hash, so a
+    /// program in place is replaced exactly when it differs.
+    pub fn hash(&self) -> u32 {
+        let mut h = Fnv::default();
+        h.u8(dir_char(self.direction) as u8);
+        self.tokens().bytes().for_each(|b| h.u8(b));
+        h.u8(0);
+        for insn in super::hookgen::program(self) {
+            insn.bytes().into_iter().for_each(|b| h.u8(b));
+        }
+        h.0
+    }
+
+    /// What the program does, as the name of its filter says it after the
+    /// hash: the features as tokens, in a fixed order, as many as fit the
+    /// name (255 bytes).
+    pub fn tokens(&self) -> String {
+        // Before them: prefix, direction and hash, a space.
+        let head = NAME_PREFIX.len() + 1 + 8 + 1;
+        let mut out = String::new();
+        let mut push = |token: String| {
+            let sep = usize::from(!out.is_empty());
+            if head + out.len() + sep + token.len() <= NAME_MAX {
+                if sep == 1 {
+                    out.push(' ');
+                }
+                out.push_str(&token);
+            }
+        };
+        if !self.vlan.is_empty() {
+            let mut token = String::from("vlan=");
+            for (i, (vid, action)) in self.vlan.iter().enumerate() {
+                let rule = match action {
+                    TcAction::Translate(to) => format!("{vid}>{to}"),
+                    TcAction::Drop => format!("{vid}x"),
+                };
+                if head + token.len() + rule.len() + 1 > NAME_MAX {
+                    break;
+                }
+                if i > 0 {
+                    token.push(',');
+                }
+                token.push_str(&rule);
+            }
+            push(token);
+        }
+        if let Some(limit) = self.frag {
+            push(format!("frag={limit}"));
+        }
+        out
+    }
+
+    /// The name of the filter: prefix, direction and hash, then
+    /// [`HookSpec::tokens`].
+    pub fn name(&self) -> String {
+        let mut name = format!(
+            "{NAME_PREFIX}{}{:08x}",
+            dir_char(self.direction),
+            self.hash()
+        );
+        let tokens = self.tokens();
+        if !tokens.is_empty() {
+            name.push(' ');
+            name.push_str(&tokens);
+        }
+        name
+    }
+
+    /// The name of the program (at most 15 characters): `wl_i_<hash>`.
+    pub fn program_name(&self) -> String {
+        format!("wl_{}_{:08x}", dir_char(self.direction), self.hash())
+    }
+
+    /// What the program does, for the log: "VLAN rules: …; IPv4 packets
+    /// larger than 1446 bytes are split by this box".
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = self
+            .vlan
+            .iter()
+            .map(|(vid, action)| {
+                TcRule {
+                    direction: self.direction,
+                    vid: *vid,
+                    action: *action,
+                }
+                .to_string()
+            })
+            .collect();
+        if let Some(limit) = self.frag {
+            parts.push(format!(
+                "IPv4 packets larger than {limit} bytes are split by this box"
+            ));
+        }
+        if parts.is_empty() {
+            return "nothing".into();
+        }
+        parts.join("; ")
+    }
+}
+
+/// A filter of ours as its name tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookName {
+    /// Incoming or outgoing frames.
+    pub direction: Direction,
+    /// The hash of the program ([`HookSpec::hash`]; of a `wl-vlan` filter
+    /// the hash of its rules, [`super::vlan::hash`]).
+    pub hash: u32,
+    /// The token `vlan=`: VLAN rules.
+    pub vlan: bool,
+    /// The token `frag=`.
+    pub frag: Option<u16>,
+}
+
+/// Reads the name of a filter of ours ([`HookSpec::name`]); `None` for any
+/// other name (also `wl-vlan …` and `wl-frag-…` of older versions). Tokens
+/// it does not know are skipped.
+pub fn parse_name(name: &str) -> Option<HookName> {
+    let rest = name.trim_end_matches('\0').strip_prefix(NAME_PREFIX)?;
+    let mut words = rest.split(' ');
+    let head = words.next()?;
+    let direction = match head.chars().next()? {
+        'i' => Direction::Ingress,
+        'e' => Direction::Egress,
+        _ => return None,
+    };
+    let hex = head.get(1..)?;
+    if hex.len() != 8 {
+        return None;
+    }
+    let hash = u32::from_str_radix(hex, 16).ok()?;
+    let mut out = HookName {
+        direction,
+        hash,
+        vlan: false,
+        frag: None,
+    };
+    for word in words {
+        if word.starts_with("vlan=") {
+            out.vlan = true;
+        } else if let Some(limit) = word.strip_prefix("frag=") {
+            out.frag = limit.parse().ok();
+        }
+    }
+    Some(out)
+}
+
+/// What a filter in the place of the programs does, by its name: one of
+/// ours ([`parse_name`]) or the VLAN filter of an older version
+/// (`wl-vlan …`: VLAN rules). `None` for any other name.
+pub fn parse_filter_name(name: &str) -> Option<HookName> {
+    parse_name(name).or_else(|| {
+        super::vlan::parse_name(name).map(|(direction, hash)| HookName {
+            direction,
+            hash,
+            vlan: true,
+            frag: None,
+        })
+    })
+}
+
+fn dir_char(direction: Direction) -> char {
+    match direction {
+        Direction::Ingress => 'i',
+        Direction::Egress => 'e',
+    }
+}
+
+/// FNV-1a, 32 bits.
+struct Fnv(u32);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Self(0x811c_9dc5)
+    }
+}
+
+impl Fnv {
+    fn u8(&mut self, b: u8) {
+        self.0 = (self.0 ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trunk_in() -> HookSpec {
+        HookSpec {
+            vlan: vec![
+                (20, TcAction::Drop),
+                (30, TcAction::Drop),
+                (130, TcAction::Translate(30)),
+            ],
+            ..HookSpec::new(Direction::Ingress)
+        }
+    }
+
+    #[test]
+    fn names_carry_direction_hash_and_features() {
+        let spec = trunk_in();
+        let name = spec.name();
+        assert_eq!(name, format!("wl i{:08x} vlan=20x,30x,130>30", spec.hash()));
+        assert_eq!(spec.tokens(), "vlan=20x,30x,130>30");
+        let tunnel = HookSpec {
+            frag: Some(1446),
+            ..HookSpec::new(Direction::Egress)
+        };
+        assert_eq!(
+            tunnel.name(),
+            format!("wl e{:08x} frag=1446", tunnel.hash())
+        );
+        assert_eq!(tunnel.program_name().len(), 13);
+        assert!(tunnel.program_name().starts_with("wl_e_"));
+    }
+
+    #[test]
+    fn names_are_read_back() {
+        let spec = HookSpec {
+            frag: Some(1446),
+            ..trunk_in()
+        };
+        let parsed = parse_name(&format!("{}\0", spec.name())).unwrap();
+        assert_eq!(
+            parsed,
+            HookName {
+                direction: Direction::Ingress,
+                hash: spec.hash(),
+                vlan: true,
+                frag: Some(1446),
+            }
+        );
+        // Tokens of later versions are skipped.
+        let later = parse_name(&format!("wl e{:08x} future=1 frag=1300", 7)).unwrap();
+        assert_eq!((later.vlan, later.frag), (false, Some(1300)));
+        for other in [
+            "wl-vlan i1234abcd 130>30",
+            "wl-frag-1446",
+            "wl x1234abcd",
+            "wl i12",
+        ] {
+            assert_eq!(parse_name(other), None, "{other}");
+        }
+        // The VLAN filter of an older version in our place: VLAN rules.
+        assert_eq!(
+            parse_filter_name("wl-vlan e1234abcd 30>130"),
+            Some(HookName {
+                direction: Direction::Egress,
+                hash: 0x1234_abcd,
+                vlan: true,
+                frag: None,
+            })
+        );
+        assert_eq!(parse_filter_name(&spec.name()), Some(parsed));
+        assert_eq!(parse_filter_name("wl-frag-1446"), None);
+    }
+
+    #[test]
+    fn the_hash_tells_specs_apart() {
+        let a = trunk_in();
+        let mut b = trunk_in();
+        assert_eq!(a.hash(), b.hash());
+        b.vlan[2].1 = TcAction::Translate(31);
+        assert_ne!(a.hash(), b.hash());
+        let mut c = trunk_in();
+        c.direction = Direction::Egress;
+        assert_ne!(a.hash(), c.hash());
+        let d = HookSpec {
+            frag: Some(1446),
+            ..trunk_in()
+        };
+        assert_ne!(a.hash(), d.hash());
+        assert!(HookSpec::new(Direction::Egress).is_empty());
+        assert!(!d.is_empty());
+        // What the name cannot say any more (cut off) still counts: the
+        // code differs.
+        let many = |last: u16| HookSpec {
+            vlan: (1..=300)
+                .map(|v| {
+                    (
+                        v,
+                        TcAction::Translate(if v == 300 { last } else { v + 1000 }),
+                    )
+                })
+                .collect(),
+            ..HookSpec::new(Direction::Ingress)
+        };
+        assert_eq!(many(1300).tokens(), many(1301).tokens());
+        assert_ne!(many(1300).hash(), many(1301).hash());
+    }
+
+    #[test]
+    fn long_names_are_cut_off() {
+        let spec = HookSpec {
+            vlan: (1..=300)
+                .map(|v| (v, TcAction::Translate(v + 1000)))
+                .collect(),
+            frag: Some(1446),
+            ..HookSpec::new(Direction::Egress)
+        };
+        let name = spec.name();
+        assert!(name.len() <= NAME_MAX, "{}", name.len());
+        assert_eq!(parse_name(&name).unwrap().hash, spec.hash());
+        assert!(name.contains("vlan=1>1001,2>1002"));
+    }
+
+    #[test]
+    fn the_log_says_what_the_program_does() {
+        let spec = HookSpec {
+            frag: Some(1446),
+            ..HookSpec::new(Direction::Egress)
+        };
+        assert_eq!(
+            spec.describe(),
+            "IPv4 packets larger than 1446 bytes are split by this box"
+        );
+        assert!(
+            trunk_in()
+                .describe()
+                .contains("translate mapped VLAN 130 to source VLAN 30")
+        );
+    }
+}

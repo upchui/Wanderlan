@@ -283,24 +283,32 @@ done
 healthy
 
 begin "Splitting packets under the hardened unit (CAP_BPF, the call bpf), and taken down"
-# The programs of the kernel (all containers share it): those of wanderlan.
-programs() { x beta "bpftool prog show 2>/dev/null | grep -c 'name wl_frag'" || true; }
+# The ids of the programs of beta's tunnel to alpha (`tc filter show` says
+# them); released: the kernel has no program with that id any more (it
+# never uses an id again).
+split_ids() { x beta "tc filter show dev \$(tun alpha) egress | sed -n 's/.* id \([0-9][0-9]*\) .*/\1/p'"; }
+released() { [ -n "$1" ] && ! x beta "bpftool prog show id $1" >/dev/null 2>&1; }
 check "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
 wait_for 30 "beta splits IPv4 packets larger than 1446 bytes on its tunnel to alpha (BPF loaded)" \
-  x beta "tc filter show dev \$(tun alpha) egress | grep -q 'wl-frag-1446'"
-check "the kernel has the program ($(programs))" test "$(programs)" = 1
+  x beta "tc filter show dev \$(tun alpha) egress | grep -q ' wl e[0-9a-f]* frag=1446 '"
+ids=$(split_ids)
+check "the kernel has the program of the filter (id ${ids:-none})" \
+  eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
 wait_for 20 "VLAN 20: the clients reach each other with the split" ping_ok
 x beta "systemctl stop wanderland"
-check "beta stopped: no tunnel and no program left" \
-  eval '[ -z "$(x beta "ip -o link show type vxlan")" ] && [ "$(programs)" = 0 ]'
+check "beta stopped: no tunnel left, its program released" \
+  eval '[ -z "$(x beta "ip -o link show type vxlan")" ] && released "$ids"'
 nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta started again: it splits again (fragments inside)" \
-  x beta "tc filter show dev \$(tun alpha) egress | grep -q 'wl-frag-1446'"
+  x beta "tc filter show dev \$(tun alpha) egress | grep -q ' wl e[0-9a-f]* frag=1446 '"
+ids=$(split_ids)
+check "the kernel has the program of the filter (id ${ids:-none})" \
+  eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
 check "beta: fragments auto again" x beta "wanderlan settings fragments default --confirm"
 wait_for 30 "beta no longer splits them (the path keeps the fragments)" \
-  x beta "! tc filter show dev \$(tun alpha) egress | grep -q wl-frag && ! tc qdisc show dev \$(tun alpha) | grep -q clsact"
-wait_for 30 "the program is released while beta runs on" eval '[ "$(programs)" = 0 ]'
+  x beta "! tc filter show dev \$(tun alpha) egress | grep -q 'frag=\|wl-frag' && ! tc qdisc show dev \$(tun alpha) | grep -q clsact"
+wait_for 30 "the program is released while beta runs on" released "$ids"
 wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
 healthy
 

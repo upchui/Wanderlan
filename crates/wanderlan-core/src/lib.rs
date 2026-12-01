@@ -8,6 +8,7 @@
 pub mod api;
 pub mod breakout;
 pub mod config;
+pub mod datapath;
 pub mod desired;
 pub mod forwarding;
 pub mod identity;

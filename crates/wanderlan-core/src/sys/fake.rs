@@ -9,9 +9,10 @@ use std::sync::{Mutex, MutexGuard};
 
 use std::collections::BTreeSet;
 
+use super::hook::{HookSpec, parse_name};
 use super::nft::{DhcpRule, MssRule, NftOps, NftState, SplitRule, VlanRule};
 use super::observe::{FdbEntry, FdbEvent, ObserveOps, VlanCounters};
-use super::tc::{IfTc, TcOps, TcRule};
+use super::tc::{Direction, HookState, IfTc, TcAction, TcOps, TcRule};
 use super::{
     BridgeOptions, LinkKind, LinkState, LinkUpdate, NetOps, PortVlans, SysError, SysResult,
     VlanFlags, VxlanParams,
@@ -36,8 +37,8 @@ pub struct FakeState {
     pub vlan: BTreeSet<VlanRule>,
     /// Why this kernel runs no BPF programs.
     pub no_bpf: Option<String>,
-    /// The rules of the VLAN filters, by index and direction.
-    pub vlan_rules: BTreeMap<u32, BTreeMap<super::tc::Direction, Vec<(u16, super::tc::TcAction)>>>,
+    /// The specs of the programs, by index and direction.
+    pub hooks: BTreeMap<(u32, Direction), HookSpec>,
     /// nftables without bridge meta: tables that use it fail.
     pub no_bridge_meta: bool,
     /// A table of the breakout failed for that.
@@ -250,24 +251,73 @@ impl FakeNet {
         }
     }
 
-    /// The rules of the VLAN filter of a link in a direction.
-    pub fn vlan_rules(
-        &self,
-        name: &str,
-        direction: super::tc::Direction,
-    ) -> Option<Vec<(u16, super::tc::TcAction)>> {
+    /// The spec of the program of a link in a direction.
+    pub fn hook(&self, name: &str, direction: Direction) -> Option<HookSpec> {
         let s = self.lock();
         let index = s.links.values().find(|l| l.name == name)?.index;
-        s.vlan_rules.get(&index)?.get(&direction).cloned()
+        s.hooks.get(&(index, direction)).cloned()
     }
 
-    /// Adds a foreign filter (not created by wanderlan) to a link.
-    pub fn add_foreign_filter(&self, name: &str) {
+    /// The tc state of a link by name, to change (with a clsact qdisc).
+    fn with_tc(&self, name: &str, change: impl FnOnce(&mut IfTc)) {
         let mut s = self.lock();
         if let Some(index) = s.links.values().find(|l| l.name == name).map(|l| l.index) {
             let entry = s.tc.entry(index).or_default();
             entry.clsact = true;
-            entry.foreign += 1;
+            change(entry);
+        }
+    }
+
+    /// Adds a foreign filter (not created by wanderlan) to a link.
+    pub fn add_foreign_filter(&self, name: &str) {
+        self.with_tc(name, |t| t.foreign += 1);
+    }
+
+    /// A filter of someone else in the place of our program.
+    pub fn add_foreign_at_slot(&self, name: &str, direction: Direction) {
+        self.with_tc(name, |t| {
+            t.taken.insert(direction);
+        });
+    }
+
+    /// The VLAN filter an older version left in the place of our program.
+    pub fn add_old_vlan(&self, name: &str, direction: Direction, rules: &[(u16, TcAction)]) {
+        self.with_tc(name, |t| {
+            t.hooks.insert(
+                direction,
+                HookState {
+                    hash: None,
+                    name: super::vlan::filter_name(direction, rules),
+                },
+            );
+        });
+    }
+
+    /// A flower rule of the oldest layout (a priority per VLAN,
+    /// [`TcRule::legacy_prio`]) on a link.
+    pub fn add_oldest_rule(&self, name: &str, rule: TcRule) {
+        self.with_tc(name, |t| {
+            if rule.legacy_prio() < super::hook::HOOK_PRIO {
+                t.old.push(rule);
+            } else {
+                t.old_late.push(rule);
+            }
+        });
+    }
+
+    /// The filter an older version left that splits packets.
+    pub fn add_old_frag(&self, name: &str) {
+        self.with_tc(name, |t| t.old_frag = true);
+    }
+
+    /// As a new daemon finds the programs: what their names say, nothing
+    /// it loaded itself.
+    pub fn restart(&self) {
+        let mut s = self.lock();
+        for t in s.tc.values_mut() {
+            for hook in t.hooks.values_mut() {
+                hook.hash = parse_name(&hook.name).map(|n| n.hash);
+            }
         }
     }
 
@@ -495,10 +545,12 @@ impl NetOps for FakeNet {
             s.peers.remove(&peer);
             s.links.remove(&peer);
             s.vlans.remove(&peer);
+            s.tc.remove(&peer);
+            s.hooks.retain(|(i, _), _| *i != peer);
         }
         s.vlans.remove(&index);
         s.tc.remove(&index);
-        s.vlan_rules.remove(&index);
+        s.hooks.retain(|(i, _), _| *i != index);
         s.remotes.remove(&index);
         let ports: Vec<u32> = s
             .links
@@ -661,7 +713,7 @@ impl TcOps for FakeNet {
     async fn del_clsact(&self, index: u32) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("del_clsact #{index}"));
-        s.vlan_rules.remove(&index);
+        s.hooks.retain(|(i, _), _| *i != index);
         match s.tc.remove(&index) {
             Some(t) if t.clsact => Ok(()),
             _ => Err(err("del clsact", "No such file or directory")),
@@ -673,80 +725,78 @@ impl TcOps for FakeNet {
         s.calls
             .push(format!("del_tc_rule #{index} {}", rule.cookie()));
         let entry = s.tc.entry(index).or_default();
-        let before = entry.old.len();
-        entry
-            .old
-            .retain(|r| !(r.direction == rule.direction && r.handle() == rule.handle()));
-        if entry.old.len() == before {
+        let before = entry.old.len() + entry.old_late.len();
+        let other = |r: &TcRule| !(r.direction == rule.direction && r.handle() == rule.handle());
+        entry.old.retain(other);
+        entry.old_late.retain(other);
+        if entry.old.len() + entry.old_late.len() == before {
             return Err(err("del tc rule", "No such file or directory"));
         }
         Ok(())
     }
 
-    async fn set_vlan(
-        &self,
-        index: u32,
-        direction: super::tc::Direction,
-        rules: &[(u16, super::tc::TcAction)],
-    ) -> SysResult<()> {
+    async fn set_hook(&self, index: u32, spec: &HookSpec) -> SysResult<()> {
         let mut s = self.lock();
-        s.calls.push(format!(
-            "set_vlan #{index} {}",
-            super::vlan::filter_name(direction, rules)
-        ));
+        s.calls.push(format!("set_hook #{index} {}", spec.name()));
+        let op = "put the BPF program in place";
         if let Some(why) = &s.no_bpf {
-            return Err(err("put the VLAN rules in place", why));
+            return Err(err(op, why));
         }
         let entry = s.tc.entry(index).or_default();
         if !entry.clsact {
-            return Err(err("put the VLAN rules in place", "no clsact qdisc"));
+            return Err(err(op, "no clsact qdisc"));
         }
-        entry.vlan.insert(direction, super::vlan::hash(rules));
-        s.vlan_rules
-            .entry(index)
-            .or_default()
-            .insert(direction, rules.to_vec());
+        if entry.taken.contains(&spec.direction) {
+            return Err(err(op, "a filter of someone else is there"));
+        }
+        // Like the kernel: no BPF filter at a priority with flower rules.
+        if entry
+            .old_late
+            .iter()
+            .any(|r| r.direction == spec.direction && r.legacy_prio() == super::hook::HOOK_PRIO)
+        {
+            return Err(err(op, "Invalid argument"));
+        }
+        entry.hooks.insert(
+            spec.direction,
+            HookState {
+                hash: Some(spec.hash()),
+                name: spec.name(),
+            },
+        );
+        s.hooks.insert((index, spec.direction), spec.clone());
         Ok(())
     }
 
-    async fn del_vlan(&self, index: u32, direction: super::tc::Direction) -> SysResult<()> {
+    async fn del_hook(&self, index: u32, direction: Direction) -> SysResult<()> {
         let mut s = self.lock();
-        s.calls.push(format!("del_vlan #{index} {direction:?}"));
-        if let Some(rules) = s.vlan_rules.get_mut(&index) {
-            rules.remove(&direction);
-        }
+        let dir = match direction {
+            Direction::Ingress => "ingress",
+            Direction::Egress => "egress",
+        };
+        s.calls.push(format!("del_hook #{index} {dir}"));
+        s.hooks.remove(&(index, direction));
         let removed =
             s.tc.get_mut(&index)
-                .and_then(|entry| entry.vlan.remove(&direction));
+                .and_then(|entry| entry.hooks.remove(&direction));
         match removed {
             Some(_) => Ok(()),
-            None => Err(err("remove VLAN rules", "No such file or directory")),
+            None => Err(err("remove the BPF program", "No such file or directory")),
         }
     }
 
-    async fn set_frag(&self, index: u32, limit: u16) -> SysResult<()> {
+    async fn del_old_frag(&self, index: u32) -> SysResult<()> {
         let mut s = self.lock();
-        s.calls.push(format!("set_frag #{index} {limit}"));
-        if let Some(why) = &s.no_bpf {
-            return Err(err("split packets", why));
-        }
-        let entry = s.tc.entry(index).or_default();
-        if !entry.clsact {
-            return Err(err("split packets", "no clsact qdisc"));
-        }
-        entry.frag = Some(limit);
-        Ok(())
-    }
-
-    async fn del_frag(&self, index: u32) -> SysResult<()> {
-        let mut s = self.lock();
-        s.calls.push(format!("del_frag #{index}"));
+        s.calls.push(format!("del_old_frag #{index}"));
         match s.tc.get_mut(&index) {
-            Some(entry) if entry.frag.is_some() => {
-                entry.frag = None;
+            Some(entry) if entry.old_frag => {
+                entry.old_frag = false;
                 Ok(())
             }
-            _ => Err(err("no longer split packets", "No such file or directory")),
+            _ => Err(err(
+                "remove the filter of an older version that splits packets",
+                "No such file or directory",
+            )),
         }
     }
 

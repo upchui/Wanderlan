@@ -5,6 +5,7 @@ use super::*;
 use crate::config::{Config, Loaded, load};
 use crate::desired::{BRIDGE_OPTIONS, Runtime, derive};
 use crate::sys::fake::FakeNet;
+use crate::sys::hook::{HookName, HookSpec};
 use crate::sys::tc::{Direction, IfTc, TcAction, TcRule};
 use crate::sys::{BridgeOptions, LinkKind, LinkState, NetOps, VlanFlags};
 
@@ -97,6 +98,14 @@ async fn second_run_changes_nothing() {
     assert!(net.take_calls().is_empty());
 }
 
+/// The program of a tunnel that splits packets larger than `limit`.
+fn split(limit: u16) -> HookSpec {
+    HookSpec {
+        frag: Some(limit),
+        ..HookSpec::new(Direction::Egress)
+    }
+}
+
 #[tokio::test]
 async fn packets_are_split_on_the_tunnels_that_need_it() {
     let net = fresh();
@@ -104,19 +113,26 @@ async fn packets_are_split_on_the_tunnels_that_need_it() {
     d.frag.insert("vx-buero".into(), 1446);
     run(&net, &d).await;
     let index = net.link("vx-buero").unwrap().index;
-    let frag = |net: &FakeNet| net.state().tc.get(&index).and_then(|t| t.frag);
+    let frag = |net: &FakeNet| net.hook("vx-buero", Direction::Egress).and_then(|s| s.frag);
     assert_eq!(frag(&net), Some(1446));
     assert!(run(&net, &d).await.is_empty(), "in place: nothing to do");
-    // Another path: the filter is replaced, the qdisc stays.
+    // Another path: the program is replaced, the qdisc stays.
+    let before = split(1446);
     d.frag.insert("vx-buero".into(), 1346);
     assert_eq!(
         run(&net, &d).await,
-        vec![Change::SetFrag {
+        vec![Change::SetHook {
             dev: "vx-buero".into(),
-            limit: 1346
+            spec: split(1346),
+            old: Some(HookName {
+                direction: Direction::Egress,
+                hash: before.hash(),
+                vlan: false,
+                frag: Some(1446),
+            }),
         }]
     );
-    // No longer needed: the filter and its qdisc go.
+    // No longer needed: the program and its qdisc go.
     d.frag.clear();
     run(&net, &d).await;
     assert_eq!(frag(&net), None);
@@ -624,6 +640,76 @@ async fn the_teardown_removes_the_tunnels_before_the_split_horizon() {
 }
 
 #[test]
+fn the_programs_are_described_as_the_filters_before() {
+    let dev = || "ens19".to_string();
+    let rules = vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)];
+    let vlan = HookSpec {
+        vlan: rules,
+        ..HookSpec::new(Direction::Ingress)
+    };
+    let set = |spec: &HookSpec, old: Option<HookName>| {
+        Change::SetHook {
+            dev: dev(),
+            spec: spec.clone(),
+            old,
+        }
+        .to_string()
+    };
+    // One feature: the words of its filter of before.
+    assert_eq!(
+        set(&vlan, None),
+        "On ens19: translate mapped VLAN 130 to source VLAN 30 (incoming); drop incoming frames tagged with VLAN 30 (here source VLAN 30 is reached through a mapped VLAN)"
+    );
+    assert_eq!(
+        set(&split(1446), None),
+        "On ens19: IPv4 packets larger than 1446 bytes are split by this box"
+    );
+    // What the new program no longer does is said as before.
+    let name = |spec: &HookSpec| crate::sys::hook::parse_name(&spec.name());
+    let both = HookSpec {
+        frag: Some(1446),
+        ..vlan.clone()
+    };
+    assert_eq!(
+        set(&vlan, name(&both)),
+        format!(
+            "{}; packets larger than the path are fragmented outside again",
+            set(&vlan, None)
+        )
+    );
+    let del = |direction, old: Option<HookName>| {
+        Change::DelHook {
+            dev: dev(),
+            direction,
+            old,
+        }
+        .to_string()
+    };
+    assert_eq!(
+        del(Direction::Ingress, name(&vlan)),
+        "On ens19: no VLAN rules for incoming frames any more"
+    );
+    assert_eq!(
+        del(Direction::Egress, name(&split(1446))),
+        "On ens19: packets larger than the path are fragmented outside again"
+    );
+    assert_eq!(
+        del(Direction::Ingress, name(&both)),
+        "On ens19: no VLAN rules for incoming frames any more; packets larger than the path are fragmented outside again"
+    );
+    // The VLAN filter of an older version, and a name not known.
+    let old = crate::sys::hook::parse_filter_name("wl-vlan e1234abcd 30>130");
+    assert_eq!(
+        del(Direction::Egress, old),
+        "On ens19: no VLAN rules for outgoing frames any more"
+    );
+    assert_eq!(
+        del(Direction::Egress, None),
+        "On ens19: nothing of wanderlan for outgoing frames any more"
+    );
+}
+
+#[test]
 fn change_descriptions_are_readable() {
     let c = Change::AddVlans {
         port: "ens19".into(),
@@ -675,7 +761,9 @@ fn forwarding_key_reflects_tunnels() {
 
 /// The VLAN rules of a trunk port in a direction, as the fake keeps them.
 fn rules(net: &FakeNet, direction: Direction) -> Vec<(u16, TcAction)> {
-    net.vlan_rules("ens19", direction).unwrap_or_default()
+    net.hook("ens19", direction)
+        .map(|spec| spec.vlan)
+        .unwrap_or_default()
 }
 
 #[tokio::test]
@@ -716,12 +804,17 @@ async fn what_an_older_version_left_for_the_mappings_goes() {
     );
     net.add_old_subif("wlm1a2b3c.130");
     let changes = run(&net, &desired("haus3")).await;
-    assert!(
-        changes
-            .iter()
-            .any(|c| matches!(c, Change::DelTcRule { .. })),
-        "{changes:#?}"
-    );
+    // The program first: the flower rule runs before it and ends the
+    // classification, so the two never act on one frame.
+    let program = changes
+        .iter()
+        .position(|c| matches!(c, Change::SetHook { dev, .. } if dev == "ens19"))
+        .expect("the program");
+    let old = changes
+        .iter()
+        .position(|c| matches!(c, Change::DelTcRule { .. }))
+        .expect("the flower rule goes");
+    assert!(program < old, "{changes:#?}");
     assert!(net.tc("ens19").old.is_empty());
     assert!(net.link("wlm1a2b3c.130").is_none());
     assert_eq!(
@@ -775,7 +868,7 @@ async fn removing_the_mapping_removes_rules_and_qdisc() {
     let d = derive(&config_from(&network, "haus3"), &Runtime::default());
     run(&net, &d).await;
     assert_eq!(rules(&net, Direction::Ingress), [(20, TcAction::Drop)]);
-    assert!(!net.tc("ens19").vlan.contains_key(&Direction::Egress));
+    assert!(!net.tc("ens19").hooks.contains_key(&Direction::Egress));
     // No mapping at all: nothing left.
     let network = network.replace(
         "[[map]]\nsite = \"haus3\"\nlocal = \"native\"\nshared = 20\n",
@@ -799,7 +892,7 @@ async fn a_mapped_vlan_reaches_the_trunk_only_after_its_rules() {
     let changes = run(&net, &derived(&after)).await;
     let rules = changes
         .iter()
-        .position(|c| matches!(c, Change::SetVlan { .. }))
+        .position(|c| matches!(c, Change::SetHook { .. }))
         .expect("the rules");
     let vlan = changes
         .iter()
@@ -814,7 +907,7 @@ async fn a_mapped_vlan_reaches_the_trunk_only_after_its_rules() {
         .expect("the VLAN");
     let rules = changes
         .iter()
-        .position(|c| matches!(c, Change::DelVlan { .. }))
+        .position(|c| matches!(c, Change::DelHook { .. }))
         .expect("the rules");
     assert!(vlan < rules, "{changes:#?}");
 }
@@ -826,12 +919,233 @@ async fn foreign_filters_are_kept() {
     run(&net, &desired("haus3")).await;
     let tc = net.tc("ens19");
     assert_eq!(tc.foreign, 1);
-    assert_eq!(tc.vlan.len(), 2);
+    assert_eq!(tc.hooks.len(), 2);
     teardown(&net, |_| {}).await.unwrap();
     let tc = net.tc("ens19");
     assert!(tc.clsact, "the clsact qdisc is still used by someone else");
-    assert!(tc.vlan.is_empty());
+    assert!(tc.hooks.is_empty());
     assert_eq!(tc.foreign, 1);
+}
+
+/// The program of a trunk port in a direction with these rules, in place
+/// of the VLAN filter of an older version with the same rules.
+fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
+    Change::SetHook {
+        dev: "ens19".into(),
+        spec: HookSpec {
+            vlan: vlan.to_vec(),
+            ..HookSpec::new(direction)
+        },
+        old: Some(HookName {
+            direction,
+            hash: crate::sys::vlan::hash(vlan),
+            vlan: true,
+            frag: None,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn the_vlan_filters_of_an_older_version_are_replaced_in_place() {
+    let net = fresh();
+    let ingress = [
+        (20, TcAction::Drop),
+        (30, TcAction::Drop),
+        (130, TcAction::Translate(30)),
+    ];
+    let egress = [(30, TcAction::Translate(130))];
+    net.add_old_vlan("ens19", Direction::Ingress, &ingress);
+    net.add_old_vlan("ens19", Direction::Egress, &egress);
+    let changes = run(&net, &desired("haus3")).await;
+    let tc: Vec<&Change> = changes
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                Change::AddClsact { .. }
+                    | Change::DelClsact { .. }
+                    | Change::SetHook { .. }
+                    | Change::DelHook { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        tc,
+        [
+            &trunk_hook(Direction::Ingress, &ingress),
+            &trunk_hook(Direction::Egress, &egress)
+        ],
+        "in place: no qdisc, nothing removed first"
+    );
+    let calls: Vec<String> = net
+        .take_calls()
+        .into_iter()
+        .filter(|c| c.contains("hook") || c.contains("clsact"))
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls.iter().all(|c| c.starts_with("set_hook #1 wl ")),
+        "{calls:?}"
+    );
+    assert_eq!(rules(&net, Direction::Ingress), ingress);
+    assert!(run(&net, &desired("haus3")).await.is_empty(), "once");
+
+    // Without a mapping an old filter just goes, and its qdisc with it.
+    let net = fresh();
+    net.add_old_vlan("ens19", Direction::Ingress, &ingress);
+    run(&net, &desired("heim")).await;
+    assert_eq!(net.tc("ens19"), IfTc::default());
+}
+
+#[tokio::test]
+async fn the_split_filter_of_an_older_version_goes_after_the_program() {
+    let net = fresh();
+    let mut d = desired("heim");
+    run(&net, &d).await;
+    net.add_old_frag("vx-buero");
+    d.frag.insert("vx-buero".into(), 1446);
+    let changes = run(&net, &d).await;
+    let tc: Vec<&Change> = changes
+        .iter()
+        .filter(|c| c.to_string().starts_with("On ") || c.to_string().contains("clsact"))
+        .collect();
+    assert_eq!(
+        tc,
+        [
+            &Change::SetHook {
+                dev: "vx-buero".into(),
+                spec: split(1446),
+                old: None,
+            },
+            &Change::DelOldFrag {
+                dev: "vx-buero".into()
+            }
+        ],
+        "the program first: the old filter runs before it and ends the classification"
+    );
+    let tc = net.tc("vx-buero");
+    assert!(!tc.old_frag);
+    assert_eq!(
+        net.hook("vx-buero", Direction::Egress).and_then(|s| s.frag),
+        Some(1446)
+    );
+    assert!(run(&net, &d).await.is_empty());
+
+    // No longer wanted: the old filter and the qdisc go.
+    d.frag.clear();
+    run(&net, &d).await;
+    net.add_old_frag("vx-buero");
+    let changes = run(&net, &d).await;
+    assert_eq!(
+        changes,
+        [
+            Change::DelOldFrag {
+                dev: "vx-buero".into()
+            },
+            Change::DelClsact {
+                dev: "vx-buero".into()
+            }
+        ]
+    );
+    assert_eq!(net.tc("vx-buero"), IfTc::default());
+}
+
+#[tokio::test]
+async fn a_filter_of_someone_else_in_our_place_is_never_replaced() {
+    // The mappings need it: an error, and the mapped VLAN never reaches
+    // the trunk as it is.
+    let net = fresh();
+    net.add_foreign_at_slot("ens19", Direction::Egress);
+    let err = reconcile(&net, &desired("haus3"), |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ReconcileError::Plan(PlanError::HookTaken {
+                ref dev,
+                direction: Direction::Egress,
+                ..
+            }) if dev == "ens19"
+        ),
+        "{err}"
+    );
+    let text = err.to_string();
+    assert!(
+        text.contains("VLAN mappings on ens19") && text.contains("0xc200"),
+        "{text}"
+    );
+    assert!(!net.vlans("ens19").contains_key(&130));
+    assert_eq!(net.tc("ens19").taken.len(), 1, "never touched");
+
+    // Splitting packets is left out; the filter of an older version that
+    // splits them there stays (nothing of ours can).
+    let net = fresh();
+    let mut d = desired("heim");
+    run(&net, &d).await;
+    net.add_foreign_at_slot("vx-buero", Direction::Egress);
+    net.add_old_frag("vx-buero");
+    d.frag.insert("vx-buero".into(), 1446);
+    assert!(run(&net, &d).await.is_empty());
+    let tc = net.tc("vx-buero");
+    assert!(tc.clsact && tc.hooks.is_empty() && tc.taken.len() == 1 && tc.old_frag);
+    // The tunnel goes with all its filters; nothing is tried on them.
+    net.take_calls();
+    teardown(&net, |_| {}).await.unwrap();
+    assert!(net.link("vx-buero").is_none());
+    assert!(
+        net.take_calls()
+            .iter()
+            .all(|c| !c.contains("hook") && !c.contains("clsact") && !c.contains("frag")),
+        "only links deleted"
+    );
+}
+
+#[tokio::test]
+async fn the_oldest_flower_rules_from_vlan_512_go_before_the_program() {
+    // One priority per VLAN (0xc000 + VLAN): VLAN 512 is in the place of
+    // the program (a BPF filter cannot go there while it is), later ones
+    // would run after it. Those go first; the earlier ones after it, as
+    // the flower rules of other versions.
+    let net = fresh();
+    let rule = |vid| TcRule {
+        direction: Direction::Ingress,
+        vid,
+        action: TcAction::Translate(30),
+    };
+    net.add_oldest_rule("ens19", rule(130));
+    net.add_oldest_rule("ens19", rule(512));
+    let tc = net.tc("ens19");
+    assert_eq!((tc.old.len(), tc.old_late.len()), (1, 1));
+    let changes = run(&net, &desired("haus3")).await;
+    let at = |wanted: &dyn Fn(&Change) -> bool| changes.iter().position(wanted).unwrap();
+    let late = at(&|c| matches!(c, Change::DelTcRule { rule, .. } if rule.vid == 512));
+    let program =
+        at(&|c| matches!(c, Change::SetHook { spec, .. } if spec.direction == Direction::Ingress));
+    let early = at(&|c| matches!(c, Change::DelTcRule { rule, .. } if rule.vid == 130));
+    assert!(late < program && program < early, "{changes:#?}");
+    let tc = net.tc("ens19");
+    assert!(tc.old.is_empty() && tc.old_late.is_empty() && tc.hooks.len() == 2);
+}
+
+#[tokio::test]
+async fn a_restart_finds_the_programs_in_place() {
+    // A new daemon knows the programs only by the names of their filters:
+    // the hash in them says they are as wanted.
+    let net = fresh();
+    let mut d = desired("haus3");
+    d.frag.insert(d.tunnels[0].name.clone(), 1446);
+    run(&net, &d).await;
+    assert_eq!(
+        net.state().hooks.len(),
+        3,
+        "both ways on the trunk, a tunnel"
+    );
+    net.restart();
+    net.take_calls();
+    let changes = run(&net, &d).await;
+    assert!(changes.is_empty(), "{changes:#?}");
+    assert!(net.take_calls().is_empty());
 }
 
 #[tokio::test]
@@ -841,6 +1155,27 @@ async fn teardown_removes_translation_rules() {
     teardown(&net, |_| {}).await.unwrap();
     assert_eq!(net.tc("ens19"), IfTc::default());
     assert!(net.link("br0").is_none());
+}
+
+#[tokio::test]
+async fn teardown_removes_what_older_versions_left_on_the_trunk() {
+    let net = fresh();
+    run(&net, &desired("heim")).await;
+    net.add_old_vlan(
+        "ens19",
+        Direction::Egress,
+        &[(30, TcAction::Translate(130))],
+    );
+    net.add_old_rule(
+        "ens19",
+        TcRule {
+            direction: Direction::Ingress,
+            vid: 130,
+            action: TcAction::Translate(30),
+        },
+    );
+    teardown(&net, |_| {}).await.unwrap();
+    assert_eq!(net.tc("ens19"), IfTc::default());
 }
 
 #[tokio::test]

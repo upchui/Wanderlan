@@ -46,7 +46,7 @@ x site5 "wl-daemon start"
 wait_eq 90 "site5 fetched the network from site2 (revision $want, 5 sites)" "$want 5" \
   jqs site5 '"\(.revision) \(.sites | length)"'
 check "site5 has its mappings again (VLAN rules from the synced network)" \
-  x site5 "tc filter show dev trunk0 ingress | grep -q 'wl-vlan i.* 130>30'"
+  x site5 "tc filter show dev trunk0 ingress | grep -q ' wl i[0-9a-f]* vlan=.*130>30'"
 expect_ping c-site5 10.30.0.1 "mapped VLAN 130 at site5 reaches VLAN 30 at site1 again"
 
 # Back to VLANs 10-50 for the remaining cases.

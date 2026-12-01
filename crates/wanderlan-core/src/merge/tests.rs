@@ -216,3 +216,41 @@ fn a_lost_trunk_port_is_no_port_of_the_breakout_either() {
     assert_eq!(b.trunks, ["trunk3"]);
     assert!(b.untagged.is_empty());
 }
+
+#[test]
+fn the_tunnels_of_every_network_keep_their_split() {
+    // The box splits the packets towards a peer of each network; a tunnel
+    // a later network loses takes its split along.
+    let mut home = network(51822, "trunk0", "br0", &[10, 20], &["a"]);
+    home.frag.insert("vxa".into(), 1446);
+    let mut iso = network(51830, "trunk1", "wl-trunk1", &[20], &["xa", "xb"]);
+    iso.frag.insert("vxxa".into(), 1346);
+    iso.frag.insert("vxxb".into(), 1400);
+    let merged = merge(&[("default", &home), ("iso", &iso)]).unwrap();
+    assert_eq!(
+        merged.desired.frag,
+        [
+            ("vxa".to_string(), 1446),
+            ("vxxa".to_string(), 1346),
+            ("vxxb".to_string(), 1400)
+        ]
+        .into()
+    );
+    // The same tunnel name: the first network's tunnel and split stay.
+    let mut twin = network(51840, "trunk2", "wl-trunk2", &[30], &["a"]);
+    twin.frag.insert("vxa".into(), 1300);
+    let merged = merge(&[("default", &home), ("twin", &twin)]).unwrap();
+    assert_eq!(merged.desired.frag, [("vxa".to_string(), 1446)].into());
+    // A segment without a trunk port: its tunnels go, and their split.
+    let mut mapped = home.clone();
+    mapped.trunks[0].tc = vec![TcRule {
+        direction: Direction::Ingress,
+        vid: 30,
+        action: TcAction::Translate(130),
+    }];
+    let mut lab = network(51850, "trunk0", "wl-trunk0", &[60], &["la"]);
+    lab.frag.insert("vxla".into(), 1446);
+    let merged = merge(&[("default", &mapped), ("lab", &lab)]).unwrap();
+    assert!(merged.desired.tunnels.iter().all(|t| t.name != "vxla"));
+    assert_eq!(merged.desired.frag, [("vxa".to_string(), 1446)].into());
+}

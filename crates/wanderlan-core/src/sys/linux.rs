@@ -9,7 +9,8 @@ use super::nft_ip::{LearnCli, LearnOps, LearnState, LearnTable, Learned};
 
 /// How long the MSS rules read from nftables are trusted.
 const NFT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
-use super::tc::{Direction, IfTc, TcAction, TcOps, TcRule};
+use super::hook::HookSpec;
+use super::tc::{Direction, IfTc, TcOps, TcRule};
 use super::{
     BridgeOptions, LinkState, LinkUpdate, NetOps, PortVlans, SysResult, VlanFlags, VxlanParams,
 };
@@ -127,22 +128,14 @@ impl TcOps for LinuxSystem {
     async fn del_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {
         self.net.del_tc_rule(index, rule).await
     }
-    async fn set_vlan(
-        &self,
-        index: u32,
-        direction: Direction,
-        rules: &[(u16, TcAction)],
-    ) -> SysResult<()> {
-        self.net.set_vlan(index, direction, rules).await
+    async fn set_hook(&self, index: u32, spec: &HookSpec) -> SysResult<()> {
+        self.net.set_hook(index, spec).await
     }
-    async fn del_vlan(&self, index: u32, direction: Direction) -> SysResult<()> {
-        self.net.del_vlan(index, direction).await
+    async fn del_hook(&self, index: u32, direction: Direction) -> SysResult<()> {
+        self.net.del_hook(index, direction).await
     }
-    async fn set_frag(&self, index: u32, limit: u16) -> SysResult<()> {
-        self.net.set_frag(index, limit).await
-    }
-    async fn del_frag(&self, index: u32) -> SysResult<()> {
-        self.net.del_frag(index).await
+    async fn del_old_frag(&self, index: u32) -> SysResult<()> {
+        self.net.del_old_frag(index).await
     }
     fn bpf_unavailable(&self) -> Option<String> {
         self.net.bpf_unavailable()

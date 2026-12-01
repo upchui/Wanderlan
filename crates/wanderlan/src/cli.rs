@@ -151,9 +151,9 @@ pub enum Command {
     },
     /// Check what this kernel has for wanderlan: the modules (loaded, built
     /// in, loadable or missing) and the way each function takes here (e.g.
-    /// VLAN mappings in nftables without the tc action vlan). Runs without
-    /// the daemon, also before setting up; exit code 1 if wanderlan cannot
-    /// run on this kernel.
+    /// the local breakout without the bridge meta of nftables). Runs
+    /// without the daemon, also before setting up; exit code 1 if wanderlan
+    /// cannot run on this kernel.
     Kernel {
         /// Print JSON.
         #[arg(long)]

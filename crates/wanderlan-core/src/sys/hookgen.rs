@@ -1,0 +1,241 @@
+//! The program of one interface and direction ([`super::hook`]), put
+//! together from the blocks its spec asks for.
+//!
+//! Every block gets the skb in r6 (set once at the start) and two places to
+//! go: the next block, and `drop` (`TC_ACT_SHOT`). Nothing stays in a
+//! register from one block to the next. The blocks, in this order:
+//!
+//! * splitting packets on a tunnel ([`super::frag`]), the first: the copies
+//!   it sends go through the whole program again and are trimmed to their
+//!   part there first, so every later block meets every part once;
+//! * the VLAN rules of a trunk port ([`super::vlan`]).
+//!
+//! A frame the program lets pass leaves with `TC_ACT_UNSPEC`: the filters
+//! after ours (of other software) still see it. The packet is only written
+//! through helpers (`bpf_skb_store_bytes`, `bpf_skb_vlan_push` …), never
+//! directly: for a program that writes directly the verifier adds a
+//! prologue that copies every cloned frame (floods, taps) before it runs.
+
+use std::os::fd::OwnedFd;
+
+use super::bpf::*;
+use super::hook::HookSpec;
+use super::{frag, vlan};
+
+/// The program for `spec`.
+pub fn program(spec: &HookSpec) -> Vec<Insn> {
+    let mut a = Asm::default();
+    let drop = a.label();
+    a.mov(R6, R1);
+    if let Some(limit) = spec.frag {
+        let next = a.label();
+        frag::emit(&mut a, limit, next, drop);
+        a.bind(next);
+    }
+    if !spec.vlan.is_empty() {
+        let next = a.label();
+        vlan::emit(&mut a, &spec.vlan, next, drop);
+        a.bind(next);
+    }
+    // Nothing (more) to do: on to the filters after ours.
+    a.movi(R0, TC_ACT_UNSPEC);
+    a.exit();
+    // (Only where a block drops: the verifier takes no code that is never
+    // reached.)
+    if a.is_used(drop) {
+        a.bind(drop);
+        a.movi(R0, TC_ACT_SHOT);
+        a.exit();
+    }
+    a.finish()
+}
+
+/// Loads the program for `spec` into the kernel, named
+/// [`HookSpec::program_name`]. The error says why not.
+pub fn load(spec: &HookSpec) -> Result<OwnedFd, String> {
+    super::bpf::load(&program(spec), &spec.program_name())
+}
+
+/// The priority of the filter the tests put after ours.
+#[cfg(test)]
+pub(super) const MARKER_PRIO: u16 = super::hook::HOOK_PRIO + 0x100;
+/// What it writes into the last byte of the source MAC of every frame it
+/// sees.
+#[cfg(test)]
+pub(super) const MARKED: u8 = 0x77;
+
+/// The program of the tests' filter after ours: it marks every frame it
+/// sees ([`MARKED`]) and lets it pass.
+#[cfg(test)]
+pub(super) fn marker() -> Vec<Insn> {
+    let mut a = Asm::default();
+    a.mov(R6, R1);
+    a.sti(Size::B, R10, -8, i32::from(MARKED));
+    a.mov(R1, R6);
+    a.movi(R2, 11);
+    a.mov(R3, R10);
+    a.alui(ADD, R3, -8);
+    a.movi(R4, 1);
+    a.movi(R5, 0);
+    a.call(SKB_STORE_BYTES);
+    a.movi(R0, TC_ACT_OK);
+    a.exit();
+    a.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::tc::{Direction, TcAction};
+
+    fn specs() -> Vec<HookSpec> {
+        let many: Vec<(u16, TcAction)> = (1..=300)
+            .map(|v| {
+                (
+                    v,
+                    if v % 7 == 0 {
+                        TcAction::Drop
+                    } else {
+                        TcAction::Translate(v + 1000)
+                    },
+                )
+            })
+            .collect();
+        let mut out = Vec::new();
+        for direction in [Direction::Ingress, Direction::Egress] {
+            for vlan in [
+                vec![(30, TcAction::Translate(130))],
+                vec![(20, TcAction::Drop), (30, TcAction::Drop)],
+                many.clone(),
+            ] {
+                out.push(HookSpec {
+                    vlan,
+                    ..HookSpec::new(direction)
+                });
+            }
+        }
+        for limit in [500, 1346, 1446] {
+            out.push(HookSpec {
+                frag: Some(limit),
+                ..HookSpec::new(Direction::Egress)
+            });
+            out.push(HookSpec {
+                vlan: vec![(30, TcAction::Translate(130)), (40, TcAction::Drop)],
+                frag: Some(limit),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
+        out
+    }
+
+    /// The return values the program sets (`mov r0, imm`).
+    fn returns(insns: &[Insn]) -> Vec<i32> {
+        insns
+            .iter()
+            .filter(|i| i.code == ALU64 | MOV | K && i.regs & 0x0f == R0)
+            .map(|i| i.imm)
+            .collect()
+    }
+
+    #[test]
+    fn programs_are_whole_and_never_say_ok() {
+        for spec in specs() {
+            let insns = program(&spec);
+            let what = spec.name();
+            assert_eq!(insns[0].bytes()[..2], [ALU64 | MOV | X, (R1 << 4) | R6]);
+            assert_eq!(insns.last().map(|i| i.code), Some(JMP | EXIT), "{what}");
+            for (at, insn) in insns.iter().enumerate() {
+                let op = insn.code & 0xf0;
+                if insn.code & 0x07 == JMP && op != CALL && op != EXIT {
+                    let target = i64::try_from(at).unwrap() + 1 + i64::from(insn.off);
+                    assert!(
+                        (0..i64::try_from(insns.len()).unwrap()).contains(&target),
+                        "{what}: jump at {at} leaves the program"
+                    );
+                }
+            }
+            // Pass on (UNSPEC) or drop: never end the classification with
+            // OK (the filters after ours would not see the frame).
+            let returns = returns(&insns);
+            assert!(returns.contains(&TC_ACT_UNSPEC), "{what}");
+            assert!(
+                returns
+                    .iter()
+                    .all(|r| [TC_ACT_UNSPEC, TC_ACT_SHOT].contains(r)),
+                "{what}: {returns:?}"
+            );
+        }
+        // Nothing to do: pass on, no unreachable drop.
+        let empty = program(&HookSpec::new(Direction::Ingress));
+        assert_eq!(returns(&empty), [TC_ACT_UNSPEC]);
+        assert_eq!(empty.len(), 3);
+    }
+
+    #[test]
+    fn splitting_comes_first() {
+        // Its copies run through the program again: whatever comes after it
+        // acts once on every part, never twice on a copy.
+        let both = HookSpec {
+            vlan: vec![(30, TcAction::Translate(130))],
+            frag: Some(1446),
+            ..HookSpec::new(Direction::Egress)
+        };
+        let alone = HookSpec {
+            vlan: Vec::new(),
+            ..both.clone()
+        };
+        // The program of the split alone, but its end, starts the other
+        // (the same instructions; the jumps to the drop at the end go
+        // further).
+        let ops = |insns: &[Insn]| -> Vec<(u8, u8, i32)> {
+            insns.iter().map(|i| (i.code, i.regs, i.imm)).collect()
+        };
+        let both = program(&both);
+        let frag = program(&alone);
+        let start = frag.len() - 4;
+        assert_eq!(ops(&both[..start]), ops(&frag[..start]));
+        assert!(both.len() > frag.len());
+    }
+
+    #[test]
+    fn packets_are_only_written_through_helpers() {
+        // A store to memory (ST, STX in mode MEM) goes to the stack (r10)
+        // only: a direct write into the packet would make the verifier copy
+        // every cloned frame before the program runs.
+        for spec in specs() {
+            for (at, insn) in program(&spec).iter().enumerate() {
+                let class = insn.code & 0x07;
+                if (class == ST || class == STX) && insn.code & 0xe0 == MEM {
+                    assert_eq!(
+                        insn.regs & 0x0f,
+                        R10,
+                        "{}: a store at {at} not to the stack",
+                        spec.name()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The tests that need a real kernel (see the tests of
+    /// [`crate::sys::frag`]).
+    mod in_kernel {
+        use super::*;
+
+        /// The verifier of the running kernel takes every program, also
+        /// blocks together that no interface has yet (VLAN rules and
+        /// splitting).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_kernel_takes_the_programs() {
+            for spec in specs() {
+                if let Err(e) = load(&spec) {
+                    panic!("{}: {e}", spec.name());
+                }
+            }
+            if let Err(e) = crate::sys::bpf::load(&marker(), "test_marker") {
+                panic!("the marker of the tests: {e}");
+            }
+        }
+    }
+}

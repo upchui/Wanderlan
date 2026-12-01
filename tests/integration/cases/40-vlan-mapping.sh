@@ -20,13 +20,14 @@ done
 
 wait_eq 20 "site5: trunk0 has VLAN 20 as untagged PVID" "10-19,20:pu,21-50" \
   vlan_summary site5 trunk0
-# The rules are BPF programs on the trunk port (their names say them).
+# The rules are part of the BPF program of the trunk port per direction
+# (the names of their filters say them).
 check "site5: incoming VLAN 130 is translated to 30, tagged 20 and 30 are dropped (BPF)" \
-  x site5 "tc filter show dev trunk0 ingress | grep -q 'bpf.*wl-vlan i[0-9a-f]* 20x 30x 130>30'"
+  x site5 "tc filter show dev trunk0 ingress | grep -q 'bpf.* wl i[0-9a-f]* vlan=20x,30x,130>30 '"
 check "site5: outgoing VLAN 30 is translated back to 130 (BPF)" \
-  x site5 "tc filter show dev trunk0 egress | grep -q 'bpf.*wl-vlan e[0-9a-f]* 30>130'"
-check "site5: one filter per direction, nothing else in tc" \
-  x site5 "[ \"\$(tc filter show dev trunk0 ingress | grep -c 'wl-vlan')\" = 1 ] && ! tc filter show dev trunk0 ingress | grep -q flower"
+  x site5 "tc filter show dev trunk0 egress | grep -q 'bpf.* wl e[0-9a-f]* vlan=30>130 '"
+check "site5: one program per direction, nothing else in tc" \
+  x site5 "[ \"\$(tc filter show dev trunk0 ingress | grep -c ' wl i')\" = 1 ] && ! tc filter show dev trunk0 ingress | grep -q 'flower\|wl-vlan'"
 check "site2 (no mappings) has no tc rules" x site2 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ]"
 
 # Native mapping: an untagged client at site5 is in VLAN 20 everywhere.
@@ -54,16 +55,19 @@ client_vlan c-site5 130 10.30.0.13/24
 # What an older version left (a restart without teardown): its flower rule
 # in tc (at an earlier priority than the BPF filter, so it gets the frames
 # first) and its VLAN interface of a mapping (8021q, `wlm…`). The next
-# reconcile takes both away.
+# reconcile takes both away. The daemon is held while they are put there
+# and seen (its round every few seconds would take them away before).
+x site5 'kill -STOP "$(cat /run/wanderland.pid)"'
 x site5 "tc filter add dev trunk0 ingress prio 49152 protocol 802.1Q handle 130 flower vlan_id 130 action vlan modify id 30 cookie \$(printf 'wl:i130>30' | od -An -tx1 | tr -d ' \\n')"
 x site5 "ip link add link trunk0 name wlm1a2b3c.130 type vlan id 130 && ip link set wlm1a2b3c.130 alias wanderlan"
 check "site5 carries the leftovers of an older version" \
   x site5 "tc filter show dev trunk0 ingress | grep -q flower && ip link show wlm1a2b3c.130 >/dev/null"
+x site5 'kill -CONT "$(cat /run/wanderland.pid)"'
 x site5 "wl-daemon reload"
 wait_for 30 "site5: the flower rule and the VLAN interface of an older version are gone" \
   x site5 "! tc filter show dev trunk0 ingress | grep -q flower && ! ip link show wlm1a2b3c.130 >/dev/null 2>&1"
 check "site5: the BPF filters are still in place" \
-  x site5 "tc filter show dev trunk0 ingress | grep -q 'wl-vlan i' && tc filter show dev trunk0 egress | grep -q 'wl-vlan e'"
+  x site5 "tc filter show dev trunk0 ingress | grep -q ' wl i[0-9a-f]* vlan=' && tc filter show dev trunk0 egress | grep -q ' wl e[0-9a-f]* vlan='"
 expect_ping c-site5 10.30.0.1 "mapped VLAN 130 at site5 reaches VLAN 30 at site1 again"
 
 # Conflicting mappings are rejected.

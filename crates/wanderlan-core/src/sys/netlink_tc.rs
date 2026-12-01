@@ -1,7 +1,10 @@
 //! [`TcOps`] implemented with raw rtnetlink tc messages: the clsact qdisc,
-//! wanderlan's BPF filters (the VLAN mappings of the trunks, see
-//! [`super::vlan`]; splitting packets on tunnels, see [`super::frag`]) and
-//! the flower rules older versions left (only removed).
+//! wanderlan's BPF programs (one per interface and direction, see
+//! [`super::hook`]) and the filters older versions left, removed or
+//! replaced: flower rules (at [`super::tc::TC_PRIO_BASE`], before the
+//! programs; the oldest at a priority per VLAN, from VLAN 512 on at or
+//! after them), the BPF filters of the VLAN rules (at the place of the
+//! programs) and of splitting packets (before them).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsRawFd as _, OwnedFd};
@@ -18,10 +21,10 @@ use rtnetlink::packet_route::tc::{
 };
 
 use super::frag::{self, FRAG_HANDLE, FRAG_PRIO};
+use super::hook::{self, HOOK_HANDLE, HOOK_PRIO, HookSpec};
 use super::netlink::Netlink;
-use super::tc::{Direction, IfTc, TcAction, TcOps, TcRule};
-use super::vlan::{self, VLAN_HANDLE, VLAN_PRIO};
-use super::{SysError, SysResult};
+use super::tc::{Direction, HookState, IfTc, TcOps, TcRule};
+use super::{SysError, SysResult, hookgen, vlan};
 
 /// The errno of a netlink error, if `e` is one.
 fn errno(e: &SysError) -> Option<i32> {
@@ -74,10 +77,8 @@ fn header(index: u32, handle: u32, parent: u32, info: u32) -> SysResult<TcMessag
 /// program no filter uses is released, see [`TcOps::tc_state`]).
 #[derive(Debug, Default)]
 pub(super) struct Programs {
-    /// Splitting packets, by limit.
-    frag: BTreeMap<u16, OwnedFd>,
-    /// VLAN rules, by the hash of their rules.
-    vlan: BTreeMap<u32, OwnedFd>,
+    /// By the hash of their spec ([`HookSpec::hash`]).
+    hooks: BTreeMap<u32, OwnedFd>,
     /// Why this kernel runs none (loading failed, or tc has no `bpf`
     /// filter).
     unavailable: Option<String>,
@@ -133,26 +134,22 @@ impl Netlink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The descriptor of a program: loaded once (`load`), kept while a
+    /// The descriptor of the program for `spec`: loaded once, kept while a
     /// filter uses it. The first failure is remembered: this kernel cannot
     /// (see [`TcOps::bpf_unavailable`]).
-    fn program<K: Ord + Copy>(
-        &self,
-        table: impl Fn(&mut Programs) -> &mut BTreeMap<K, OwnedFd>,
-        key: K,
-        load: impl FnOnce() -> Result<OwnedFd, String>,
-    ) -> Result<u32, String> {
+    fn program(&self, spec: &HookSpec) -> Result<u32, String> {
         let mut programs = self.programs();
         if let Some(why) = &programs.unavailable {
             return Err(why.clone());
         }
-        if let Some(fd) = table(&mut programs).get(&key) {
+        let hash = spec.hash();
+        if let Some(fd) = programs.hooks.get(&hash) {
             return u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string());
         }
-        match load() {
+        match hookgen::load(spec) {
             Ok(fd) => {
                 let raw = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
-                table(&mut programs).insert(key, fd);
+                programs.hooks.insert(hash, fd);
                 Ok(raw)
             }
             Err(why) => {
@@ -164,7 +161,7 @@ impl Netlink {
 
     /// Puts a BPF filter (`fd`, named `name`) at `prio`/`handle` in a
     /// direction of interface `index`, replacing one there.
-    async fn set_bpf(
+    pub(super) async fn set_bpf(
         &self,
         op: &str,
         index: u32,
@@ -197,7 +194,7 @@ impl Netlink {
         result.map(drop)
     }
 
-    async fn del_bpf(
+    pub(super) async fn del_bpf(
         &self,
         op: &str,
         index: u32,
@@ -284,43 +281,68 @@ impl TcOps for Netlink {
                     }
                     seen.push((prio, handle));
                     let name = bpf_name(&f);
-                    if prio == VLAN_PRIO
-                        && let Some((dir, hash)) = name.and_then(vlan::parse_name)
-                        && dir == direction
+                    // A flower rule of an older version, by its cookie (the
+                    // oldest had a priority per VLAN: from VLAN 512 on at or
+                    // after our place).
+                    if let Some(rule) = cookie(&f).and_then(TcRule::from_cookie)
+                        && rule.direction == direction
+                        && (prio == rule.prio() || prio == rule.legacy_prio())
                     {
-                        state.vlan.insert(direction, hash);
+                        if prio < HOOK_PRIO {
+                            state.old.push(rule);
+                        } else {
+                            state.old_late.push(rule);
+                        }
+                        continue;
+                    }
+                    // Our place: our program, the VLAN filter of an older
+                    // version (replaced in place), or a filter of someone
+                    // else (never touched).
+                    if (prio, handle) == (HOOK_PRIO, HOOK_HANDLE) {
+                        let ours = name.and_then(|n| {
+                            if let Some(parsed) = hook::parse_name(n) {
+                                // (Another direction than its name says:
+                                // ours all the same, replaced.)
+                                let hash = (parsed.direction == direction).then_some(parsed.hash);
+                                return Some(HookState {
+                                    hash,
+                                    name: n.trim_end_matches('\0').to_string(),
+                                });
+                            }
+                            vlan::parse_name(n).map(|_| HookState {
+                                hash: None,
+                                name: n.trim_end_matches('\0').to_string(),
+                            })
+                        });
+                        match ours {
+                            Some(hook) => {
+                                state.hooks.insert(direction, hook);
+                            }
+                            None => {
+                                state.taken.insert(direction);
+                            }
+                        }
                         continue;
                     }
                     if direction == Direction::Egress
-                        && prio == FRAG_PRIO
-                        && let Some(limit) = name.and_then(frag::limit_of)
+                        && (prio, handle) == (FRAG_PRIO, FRAG_HANDLE)
+                        && name.and_then(frag::limit_of).is_some()
                     {
-                        state.frag = Some(limit);
+                        state.old_frag = true;
                         continue;
                     }
-                    match cookie(&f).and_then(TcRule::from_cookie) {
-                        Some(rule)
-                            if rule.direction == direction
-                                && (prio == rule.prio() || prio == rule.legacy_prio()) =>
-                        {
-                            state.old.push(rule);
-                        }
-                        _ => state.foreign += 1,
-                    }
+                    state.foreign += 1;
                 }
             }
             out.insert(index, state);
         }
         // A program no filter uses any more is released (a filter keeps
         // its own reference; one wanted again is loaded again).
-        let frag: BTreeSet<u16> = out.values().filter_map(|t| t.frag).collect();
-        let vlan: BTreeSet<u32> = out
+        let used: BTreeSet<u32> = out
             .values()
-            .flat_map(|t| t.vlan.values().copied())
+            .flat_map(|t| t.hooks.values().filter_map(|h| h.hash))
             .collect();
-        let mut programs = self.programs();
-        programs.frag.retain(|limit, _| frag.contains(limit));
-        programs.vlan.retain(|hash, _| vlan.contains(hash));
+        self.programs().hooks.retain(|hash, _| used.contains(hash));
         Ok(out)
     }
 
@@ -387,62 +409,32 @@ impl TcOps for Netlink {
         }
     }
 
-    async fn set_vlan(
-        &self,
-        index: u32,
-        direction: Direction,
-        rules: &[(u16, TcAction)],
-    ) -> SysResult<()> {
+    async fn set_hook(&self, index: u32, spec: &HookSpec) -> SysResult<()> {
         let op = format!(
-            "put the VLAN rules of {} in place",
-            match direction {
-                Direction::Ingress => "incoming frames",
-                Direction::Egress => "outgoing frames",
-            }
+            "put the BPF program for {} frames in place",
+            spec.direction.frames()
         );
-        let fd = self
-            .program(|p| &mut p.vlan, vlan::hash(rules), || vlan::load(rules))
-            .map_err(|e| SysError::new(&op, e))?;
+        let fd = self.program(spec).map_err(|e| SysError::new(&op, e))?;
         self.set_bpf(
             &op,
             index,
-            direction,
-            (VLAN_PRIO, VLAN_HANDLE),
+            spec.direction,
+            (HOOK_PRIO, HOOK_HANDLE),
             fd,
-            vlan::filter_name(direction, rules),
+            spec.name(),
         )
         .await
     }
 
-    async fn del_vlan(&self, index: u32, direction: Direction) -> SysResult<()> {
+    async fn del_hook(&self, index: u32, direction: Direction) -> SysResult<()> {
+        let op = format!("remove the BPF program for {} frames", direction.frames());
+        self.del_bpf(&op, index, direction, (HOOK_PRIO, HOOK_HANDLE))
+            .await
+    }
+
+    async fn del_old_frag(&self, index: u32) -> SysResult<()> {
         self.del_bpf(
-            "remove VLAN rules",
-            index,
-            direction,
-            (VLAN_PRIO, VLAN_HANDLE),
-        )
-        .await
-    }
-
-    async fn set_frag(&self, index: u32, limit: u16) -> SysResult<()> {
-        let op = format!("split packets larger than {limit} bytes");
-        let fd = self
-            .program(|p| &mut p.frag, limit, || frag::load(limit))
-            .map_err(|e| SysError::new(&op, e))?;
-        self.set_bpf(
-            &op,
-            index,
-            Direction::Egress,
-            (FRAG_PRIO, FRAG_HANDLE),
-            fd,
-            frag::filter_name(limit),
-        )
-        .await
-    }
-
-    async fn del_frag(&self, index: u32) -> SysResult<()> {
-        self.del_bpf(
-            "no longer split packets",
+            "remove the filter of an older version that splits packets",
             index,
             Direction::Egress,
             (FRAG_PRIO, FRAG_HANDLE),
@@ -465,9 +457,22 @@ mod tests {
         let i = info(0xC000 + 30);
         assert_eq!(i >> 16, 0xC000 + 30);
         assert_eq!((i & 0xFFFF) as u16, ETH_P_8021Q.to_be());
-        let b = bpf_info(VLAN_PRIO);
-        assert_eq!(b >> 16, u32::from(VLAN_PRIO));
+        let b = bpf_info(HOOK_PRIO);
+        assert_eq!(b >> 16, u32::from(HOOK_PRIO));
         assert_eq!((b & 0xFFFF) as u16, ETH_P_ALL.to_be());
-        assert_ne!(VLAN_PRIO, TC_PRIO_BASE, "not with the old flower rules");
+        assert_ne!(HOOK_PRIO, TC_PRIO_BASE, "not with the old flower rules");
+        // The old filters that end the classification run before ours: the
+        // flower rules and the filter that split packets. The oldest flower
+        // rules (a priority per VLAN) only up to VLAN 511: VLAN 512 is at
+        // our place, the rest after it (they go before ours is put there).
+        const { assert!(TC_PRIO_BASE < HOOK_PRIO && FRAG_PRIO < HOOK_PRIO) };
+        let rule = |vid| TcRule {
+            direction: Direction::Ingress,
+            vid,
+            action: crate::sys::tc::TcAction::Drop,
+        };
+        assert!(rule(4094).prio() < HOOK_PRIO);
+        assert!(rule(511).legacy_prio() < HOOK_PRIO);
+        assert_eq!(rule(512).legacy_prio(), HOOK_PRIO);
     }
 }

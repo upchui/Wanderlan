@@ -367,18 +367,19 @@ source first: `map = { 30 = "native", 40 = 140 }`. On the command line
 `--map SOURCE:MAPPED` (e.g. `30:130`: source VLAN 30 is VLAN 130 on the new
 site's trunk) name the source VLAN first too.
 
-The translation is one way on every kernel: a small BPF program per
-direction on the clsact qdisc of the trunk port (`tc filter show dev <trunk>
-ingress` shows `wl-vlan i… 20x 30x 130>30`: tagged 20 and 30 dropped,
-incoming 130 becomes 30; egress `wl-vlan e… 30>130`). It looks the VLAN ID
-up in a decision tree (a few comparisons also for many mappings), rewrites
-it with its priority bits kept, or drops the frame; a trunk without
-mappings gets none. It runs on standard, Raspberry Pi (checked on Pi OS
-5.15 to 6.18, `scripts/pi-kernels.sh`) and vendor kernels alike. Without
-BPF there are no mappings (the status and `wanderlan kernel` say why).
-Earlier versions translated in tc (flower and the actions `vlan` and
-`gact`), in nftables or with VLAN interfaces of the trunk (8021q, `wlm…`);
-what they left is removed with the next reconcile.
+The translation is one way on every kernel: part of the BPF program of the
+trunk port in each direction (see [How it works](#how-it-works); `tc filter
+show dev <trunk> ingress` shows `wl i… vlan=20x,30x,130>30`: tagged 20 and
+30 dropped, incoming 130 becomes 30; egress `wl e… vlan=30>130`). It looks
+the VLAN ID up in a decision tree (a few comparisons also for many
+mappings), rewrites it with its priority bits kept, or drops the frame; a
+trunk without mappings gets none. It runs on standard, Raspberry Pi
+(checked on Pi OS 5.15 to 6.18, `scripts/pi-kernels.sh`) and vendor
+kernels alike. Without BPF there are no mappings (the status and
+`wanderlan kernel` say why). Earlier versions translated in tc (flower and
+the actions `vlan` and `gact`), in nftables, with VLAN interfaces of the
+trunk (8021q, `wlm…`) or in a BPF filter of their own (`wl-vlan …`); what
+they left is removed with the next reconcile.
 
 A site with mappings checks every 30 s whether its trunk and the trunk of a
 peer are in one switch network: a marker frame in the source VLAN through
@@ -958,11 +959,23 @@ once more before every start in case that could not run):
   clients and uplinks are ordinary ports, a tree that is loop-free by itself;
 * the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
   on every tunnel the VLANs both ends take part in;
-* tc `clsact` filters on the trunk for translations (recognised by their
-  action cookie `wl:…`), all in one flower priority per direction
-  (`0xc000`, handle = VLAN ID), so a frame costs one lookup however many
-  translations there are; on a kernel without the tc action `vlan` the same
-  rules in the chains `pre` and `post` of the nftables table below;
+* on the trunk ports and the tunnels, at most one BPF program per interface
+  and direction, on its `clsact` qdisc (tc priority `0xc200`, handle 1,
+  direct action), that does everything wanderlan does there: the VLAN
+  mappings of a trunk port, splitting the packets on a tunnel. What it
+  does is constants in its code, so a frame it has nothing to do with
+  leaves after a comparison or two, and goes on to the filters after it
+  (of other software); a change loads a new program that replaces the old
+  one in place. `tc filter show dev <interface> ingress|egress` shows it
+  with what it does, `wl i… vlan=20x,30x,130>30` (the direction, the hash
+  of what it does, then each part: here the VLAN rules) or `wl e…
+  frag=1446`; `bpftool prog show` names the programs `wl_i_…` and
+  `wl_e_…`. A filter of other software in that place is left alone (the
+  mappings of that port then stop with an error that says so). The
+  filters of older versions (flower rules recognised by their action
+  cookie `wl:…`, `wl-vlan …`, `wl-frag-…`) are removed or replaced with
+  the next reconcile, after the program is in place (flower rules that
+  would run after it before);
 * the nftables table `bridge wanderlan` for MSS clamping: every bridged
   frame of the host passes one rule there, only TCP SYNs go on to the MSS
   rules (chain `wl-mss`);
@@ -1078,8 +1091,8 @@ are lost on the way` and from then on splits the IPv4 packets towards that
 peer itself: a packet larger than the path MTU − 54 (1446 bytes on a path
 of 1500) leaves as two IPv4 fragments (DF cleared, as VPN gateways do), each
 of which fits the tunnel; the destination puts them together. This runs in
-the kernel, a small BPF program on the tunnel interface (`tc filter show dev
-<tunnel> egress` shows `wl-frag-1446`); a packet that fits costs one
+the kernel, in the BPF program on the tunnel interface (`tc filter show dev
+<tunnel> egress` shows `wl e… frag=1446`); a packet that fits costs one
 comparison. The status says it at the tunnel (`wanderlan status`, the peer
 details of the terminal UI), and the log when the path heals. The setting
 `fragments` decides it per box (`wanderlan settings fragments …`, Settings

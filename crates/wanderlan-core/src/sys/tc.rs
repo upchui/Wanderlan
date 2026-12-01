@@ -2,18 +2,21 @@
 //!
 //! The desired state gives the rules of a trunk port ([`TcRule`]: rewrite a
 //! VLAN ID where a frame enters or leaves, or drop a tagged frame). They are
-//! carried out by BPF programs on its clsact qdisc, one per direction
-//! ([`super::vlan`]), on every kernel. Older versions put each rule into a
-//! flower filter of its own (recognised by an action cookie such as
-//! `wl:i130>30`, at [`TC_PRIO_BASE`] or one priority per VLAN): those are
-//! only found and removed. On tunnel interfaces wanderlan may put the
-//! filter that splits packets too large for the path ([`super::frag`]).
+//! carried out, on every kernel, by the BPF program of the port and
+//! direction on its clsact qdisc ([`super::hook`]), which on a tunnel
+//! interface may also split packets too large for the path
+//! ([`super::frag`]). Older versions put each rule into a flower filter of
+//! its own (recognised by an action cookie such as `wl:i130>30`, at
+//! [`TC_PRIO_BASE`] or one priority per VLAN), and had a filter of its own
+//! for the VLAN rules of a direction and for splitting packets: those are
+//! only found and removed (or replaced).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 
 use super::SysResult;
+use super::hook::{HookName, HookSpec};
 
 /// The tc priority of the flower rules of older versions (one priority per
 /// VLAN still older: [`TcRule::legacy_prio`]).
@@ -37,6 +40,16 @@ pub enum Direction {
     Ingress,
     /// Frames sent on the trunk (shared → local).
     Egress,
+}
+
+impl Direction {
+    /// "incoming" or "outgoing" (frames), for texts.
+    pub fn frames(self) -> &'static str {
+        match self {
+            Self::Ingress => "incoming",
+            Self::Egress => "outgoing",
+        }
+    }
 }
 
 /// What a rule does with a matching frame.
@@ -141,28 +154,54 @@ impl fmt::Display for TcRule {
     }
 }
 
+/// The program of ours in one direction of an interface, as tc tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookState {
+    /// The hash of its spec ([`HookSpec::hash`], from the name of the
+    /// filter); `None`: the VLAN filter of an older version (`wl-vlan …`)
+    /// in its place, replaced in place.
+    pub hash: Option<u32>,
+    /// The name of the filter ([`HookSpec::name`]).
+    pub name: String,
+}
+
+impl HookState {
+    /// What the program does, as the name of its filter says it.
+    pub fn what(&self) -> Option<HookName> {
+        super::hook::parse_filter_name(&self.name)
+    }
+}
+
 /// tc state of one interface as far as wanderlan cares.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IfTc {
     /// The interface has a clsact qdisc.
     pub clsact: bool,
-    /// The VLAN filters: per direction the hash of their rules (see
-    /// [`super::vlan::hash`]).
-    pub vlan: BTreeMap<Direction, u32>,
+    /// The programs of ours, by direction ([`super::hook`]).
+    pub hooks: BTreeMap<Direction, HookState>,
+    /// The filter of an older version that splits packets (`wl-frag-…` on
+    /// the egress, [`super::frag::FRAG_PRIO`]): it is removed.
+    pub old_frag: bool,
     /// Flower rules of an older version, recognised by their cookie: they
-    /// are removed.
+    /// are removed, after the programs are in place (they run before them).
     pub old: Vec<TcRule>,
+    /// Flower rules of the oldest layout (one priority per VLAN,
+    /// [`TcRule::legacy_prio`]) at or after the place of the programs (VLAN
+    /// 512 and up): they run after the program, or block its priority, so
+    /// they are removed before it is put in place.
+    pub old_late: Vec<TcRule>,
     /// Number of other filters on the clsact qdisc.
     pub foreign: usize,
-    /// The filter that splits IPv4 packets larger than this (egress of a
-    /// tunnel interface, see [`super::frag`]).
-    pub frag: Option<u16>,
+    /// Directions where a filter of someone else is in the place of our
+    /// program ([`super::hook::HOOK_PRIO`], [`super::hook::HOOK_HANDLE`]):
+    /// it is never replaced.
+    pub taken: BTreeSet<Direction>,
 }
 
 impl IfTc {
     /// True if nothing of wanderlan's is on the qdisc.
     pub fn nothing_ours(&self) -> bool {
-        self.vlan.is_empty() && self.old.is_empty() && self.frag.is_none()
+        self.hooks.is_empty() && !self.old_frag && self.old.is_empty() && self.old_late.is_empty()
     }
 }
 
@@ -180,30 +219,20 @@ pub trait TcOps: Send + Sync {
     /// Removes a flower rule of an older version.
     fn del_tc_rule(&self, index: u32, rule: &TcRule) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Puts the VLAN filter of a direction with these rules (sorted, see
-    /// [`super::vlan::rules_of`]) on interface `index`, replacing one with
-    /// other rules. The interface has a clsact qdisc.
-    fn set_vlan(
-        &self,
-        index: u32,
-        direction: Direction,
-        rules: &[(u16, TcAction)],
-    ) -> impl Future<Output = SysResult<()>> + Send;
+    /// Puts the program for `spec` on interface `index` (in the direction of
+    /// the spec), replacing the one there in place (or a filter of an older
+    /// version there). The interface has a clsact qdisc.
+    fn set_hook(&self, index: u32, spec: &HookSpec) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Removes the VLAN filter of a direction.
-    fn del_vlan(
+    /// Removes the program of a direction.
+    fn del_hook(
         &self,
         index: u32,
         direction: Direction,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Puts the filter that splits IPv4 packets larger than `limit` bytes
-    /// on the egress of interface `index` (replacing one for another
-    /// limit; see [`super::frag`]). The interface has a clsact qdisc.
-    fn set_frag(&self, index: u32, limit: u16) -> impl Future<Output = SysResult<()>> + Send;
-
-    /// Removes that filter.
-    fn del_frag(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
+    /// Removes the filter of an older version that splits packets.
+    fn del_old_frag(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Why this kernel runs no BPF programs of wanderlan (one could not be
     /// loaded, or tc has no `bpf` filter), once that turned out: no VLAN

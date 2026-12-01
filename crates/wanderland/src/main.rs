@@ -55,9 +55,9 @@ pub struct Args {
     /// only prints a hint: the daemon normally runs as a systemd service.
     #[arg(long)]
     pub foreground: bool,
-    /// Remove everything a daemon left behind (bridges, tunnels, rules, the
-    /// kernel's GRE fallback devices) and exit. systemd runs it after every
-    /// end of the service; refused while a daemon runs.
+    /// Remove everything a daemon left behind (bridges, tunnels, BPF
+    /// programs, rules) and exit. systemd runs it after every end of the
+    /// service; refused while a daemon runs.
     #[arg(long)]
     pub cleanup: bool,
 }

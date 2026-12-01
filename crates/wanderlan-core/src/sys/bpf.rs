@@ -1,8 +1,10 @@
-//! A small eBPF assembler and the loader of the programs of wanderlan:
-//! splitting packets too large for the path ([`super::frag`]) and the VLAN
-//! mappings ([`super::vlan`]). The programs are assembled here, so no
-//! compiler for BPF is needed; their constants are immediates, one program
-//! per variant, loaded once. Little-endian hosts (x86-64, arm64).
+//! A small eBPF assembler and the loader of the programs of wanderlan: one
+//! per interface and direction ([`super::hook`], put together by
+//! [`super::hookgen`] from blocks such as the VLAN mappings,
+//! [`super::vlan`], and splitting packets too large for the path,
+//! [`super::frag`]). The programs are assembled here, so no compiler for
+//! BPF is needed; their settings are immediates, one program per spec,
+//! loaded once. Little-endian hosts (x86-64, arm64).
 
 use std::os::fd::OwnedFd;
 
@@ -171,6 +173,12 @@ impl Asm {
         self.push(JMP | EXIT, 0, 0, 0, 0);
     }
 
+    /// True if a jump goes to `label` (the verifier takes no code that is
+    /// never reached).
+    pub(super) fn is_used(&self, label: Label) -> bool {
+        self.jumps.iter().any(|(_, l)| l.0 == label.0)
+    }
+
     /// The instructions, jumps resolved.
     pub(super) fn finish(mut self) -> Vec<Insn> {
         for (at, label) in std::mem::take(&mut self.jumps) {
@@ -199,8 +207,14 @@ pub(super) const SKB_CHANGE_TAIL: i32 = 38;
 pub(super) const SKB_PULL_DATA: i32 = 39;
 pub(super) const SKB_ADJUST_ROOM: i32 = 50;
 // Return values.
+/// The frame passes, and no filter after this one sees it (the programs of
+/// older versions; the tests).
+#[cfg(test)]
 pub(super) const TC_ACT_OK: i32 = 0;
 pub(super) const TC_ACT_SHOT: i32 = 2;
+/// Nothing to say: the filters after this one (of other software) see the
+/// frame, then it passes.
+pub(super) const TC_ACT_UNSPEC: i32 = -1;
 /// `bpf_redirect` to the ingress of the interface.
 pub(super) const BPF_F_INGRESS: i32 = 1;
 /// `bpf_skb_adjust_room` right after the Ethernet header.

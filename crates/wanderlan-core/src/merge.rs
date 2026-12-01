@@ -19,8 +19,8 @@
 //!   the box.
 //!
 //! The rest (tunnels, MSS clamping, split horizon, broadcast DHCP replies,
-//! the learn table) only adds up: the names of the tunnels differ between
-//! the networks.
+//! the learn table, the tunnels whose packets the box splits) only adds up:
+//! the names of the tunnels differ between the networks.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -360,6 +360,7 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         out.tunnels.extend(part.tunnels);
         out.tunnels.sort_by(|a, b| a.name.cmp(&b.name));
         out.mss.extend(part.mss);
+        out.frag.extend(part.frag);
         out.split.extend(part.split);
         out.dhcp.extend(part.dhcp);
         out.learn.extend(&part.learn);
@@ -406,6 +407,7 @@ fn drop_tunnels(part: &mut Desired, names: &BTreeSet<String>) {
     part.learn.rules.retain(|r| !names.contains(&r.client));
     part.learn.fixed.retain(|f| !vnis.contains(&f.vni));
     part.mss.retain(|m| !names.contains(&m.port));
+    part.frag.retain(|name, _| !names.contains(name));
     part.split = std::mem::take(&mut part.split)
         .into_iter()
         .filter_map(|mut rule| {
