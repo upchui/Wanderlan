@@ -42,9 +42,23 @@ pub struct HookSpec {
     /// The VLAN rules of a trunk port in this direction, sorted by VLAN ID
     /// ([`super::vlan::rules_of`]).
     pub vlan: Vec<(u16, TcAction)>,
+    /// Clamp the MSS of TCP SYNs (frames of a tunnel, both directions;
+    /// outgoing: only frames that came in through another interface, not
+    /// those the box sends itself, [`super::mss`]).
+    pub mss: Option<Mss>,
     /// Split IPv4 packets larger than this many bytes (outgoing frames of a
     /// tunnel, [`super::frag`]).
     pub frag: Option<u16>,
+}
+
+/// The largest MSS a TCP SYN (or SYN-ACK) may carry, per IP version: a
+/// larger one is lowered to it, as the `maxseg` rules of nftables did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mss {
+    /// IPv4.
+    pub v4: u16,
+    /// IPv6.
+    pub v6: u16,
 }
 
 impl HookSpec {
@@ -53,13 +67,14 @@ impl HookSpec {
         Self {
             direction,
             vlan: Vec::new(),
+            mss: None,
             frag: None,
         }
     }
 
     /// True if the spec asks for nothing (no program).
     pub fn is_empty(&self) -> bool {
-        self.vlan.is_empty() && self.frag.is_none()
+        self.vlan.is_empty() && self.mss.is_none() && self.frag.is_none()
     }
 
     /// The hash identifying the program: FNV-1a over the direction, what
@@ -110,6 +125,9 @@ impl HookSpec {
             }
             push(token);
         }
+        if let Some(mss) = self.mss {
+            push(format!("mss={}/{}", mss.v4, mss.v6));
+        }
         if let Some(limit) = self.frag {
             push(format!("frag={limit}"));
         }
@@ -152,6 +170,12 @@ impl HookSpec {
                 .to_string()
             })
             .collect();
+        if let Some(mss) = self.mss {
+            parts.push(format!(
+                "TCP SYNs clamped to MSS {} (IPv4) and {} (IPv6)",
+                mss.v4, mss.v6
+            ));
+        }
         if let Some(limit) = self.frag {
             parts.push(format!(
                 "IPv4 packets larger than {limit} bytes are split by this box"
@@ -174,6 +198,8 @@ pub struct HookName {
     pub hash: u32,
     /// The token `vlan=`: VLAN rules.
     pub vlan: bool,
+    /// The token `mss=<v4>/<v6>`.
+    pub mss: Option<Mss>,
     /// The token `frag=`.
     pub frag: Option<u16>,
 }
@@ -199,11 +225,19 @@ pub fn parse_name(name: &str) -> Option<HookName> {
         direction,
         hash,
         vlan: false,
+        mss: None,
         frag: None,
     };
     for word in words {
         if word.starts_with("vlan=") {
             out.vlan = true;
+        } else if let Some(mss) = word.strip_prefix("mss=") {
+            out.mss = mss.split_once('/').and_then(|(v4, v6)| {
+                Some(Mss {
+                    v4: v4.parse().ok()?,
+                    v6: v6.parse().ok()?,
+                })
+            });
         } else if let Some(limit) = word.strip_prefix("frag=") {
             out.frag = limit.parse().ok();
         }
@@ -220,6 +254,7 @@ pub fn parse_filter_name(name: &str) -> Option<HookName> {
             direction,
             hash,
             vlan: true,
+            mss: None,
             frag: None,
         })
     })
@@ -293,12 +328,23 @@ mod tests {
                 direction: Direction::Ingress,
                 hash: spec.hash(),
                 vlan: true,
+                mss: None,
                 frag: Some(1446),
             }
         );
         // Tokens of later versions are skipped.
         let later = parse_name(&format!("wl e{:08x} future=1 frag=1300", 7)).unwrap();
         assert_eq!((later.vlan, later.frag), (false, Some(1300)));
+        let tunnel = HookSpec {
+            mss: Some(Mss { v4: 1406, v6: 1386 }),
+            frag: Some(1446),
+            ..HookSpec::new(Direction::Egress)
+        };
+        assert!(tunnel.name().ends_with(" mss=1406/1386 frag=1446"));
+        assert_eq!(
+            parse_name(&tunnel.name()).unwrap().mss,
+            Some(Mss { v4: 1406, v6: 1386 })
+        );
         for other in [
             "wl-vlan i1234abcd 130>30",
             "wl-frag-1446",
@@ -314,6 +360,7 @@ mod tests {
                 direction: Direction::Egress,
                 hash: 0x1234_abcd,
                 vlan: true,
+                mss: None,
                 frag: None,
             })
         );

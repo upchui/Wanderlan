@@ -8,19 +8,28 @@
 //! * splitting packets on a tunnel ([`super::frag`]), the first: the copies
 //!   it sends go through the whole program again and are trimmed to their
 //!   part there first, so every later block meets every part once;
+//! * clamping the MSS of TCP SYNs on a tunnel ([`super::mss`]; the copies
+//!   of the split are fragments, never clamped);
 //! * the VLAN rules of a trunk port ([`super::vlan`]).
 //!
 //! A frame the program lets pass leaves with `TC_ACT_UNSPEC`: the filters
 //! after ours (of other software) still see it. The packet is only written
-//! through helpers (`bpf_skb_store_bytes`, `bpf_skb_vlan_push` …), never
-//! directly: for a program that writes directly the verifier adds a
-//! prologue that copies every cloned frame (floods, taps) before it runs.
+//! through helpers (`bpf_skb_store_bytes`, `bpf_l4_csum_replace`,
+//! `bpf_skb_vlan_push` …), never directly: for a program that writes
+//! directly the verifier adds a prologue that copies every cloned frame
+//! (floods, taps) before it runs. The programs are loaded with only the
+//! capabilities of the service (`CAP_BPF`, not `CAP_PERFMON`): no variable
+//! offsets on the stack or added to packet pointers, and on 5.15 and early
+//! 6.1 (Raspberry Pi OS 11) no comparison of a packet pointer with
+//! `data_end`, so no direct packet access. No loops (unrolled), no tail
+//! calls; immediates are sign-extended to 64 bits, so none is negative where
+//! it stands for a value of 32 bits.
 
 use std::os::fd::OwnedFd;
 
 use super::bpf::*;
 use super::hook::HookSpec;
-use super::{frag, vlan};
+use super::{frag, mss, vlan};
 
 /// The program for `spec`.
 pub fn program(spec: &HookSpec) -> Vec<Insn> {
@@ -30,6 +39,11 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
     if let Some(limit) = spec.frag {
         let next = a.label();
         frag::emit(&mut a, limit, next, drop);
+        a.bind(next);
+    }
+    if let Some(clamp) = spec.mss {
+        let next = a.label();
+        mss::emit(&mut a, clamp, spec.direction, next, drop);
         a.bind(next);
     }
     if !spec.vlan.is_empty() {
@@ -86,7 +100,10 @@ pub(super) fn marker() -> Vec<Insn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::hook::Mss;
     use crate::sys::tc::{Direction, TcAction};
+
+    const MSS: Mss = Mss { v4: 1406, v6: 1386 };
 
     fn specs() -> Vec<HookSpec> {
         let many: Vec<(u16, TcAction)> = (1..=300)
@@ -113,9 +130,20 @@ mod tests {
                     ..HookSpec::new(direction)
                 });
             }
+            // A tunnel: the MSS clamped (incoming, outgoing).
+            out.push(HookSpec {
+                mss: Some(MSS),
+                ..HookSpec::new(direction)
+            });
         }
         for limit in [500, 1346, 1446] {
             out.push(HookSpec {
+                frag: Some(limit),
+                ..HookSpec::new(Direction::Egress)
+            });
+            // The outgoing frames of a tunnel: split, the MSS clamped.
+            out.push(HookSpec {
+                mss: Some(MSS),
                 frag: Some(limit),
                 ..HookSpec::new(Direction::Egress)
             });
@@ -125,6 +153,13 @@ mod tests {
                 ..HookSpec::new(Direction::Egress)
             });
         }
+        // Every block.
+        out.push(HookSpec {
+            vlan: vec![(30, TcAction::Translate(130)), (40, TcAction::Drop)],
+            mss: Some(MSS),
+            frag: Some(1446),
+            ..HookSpec::new(Direction::Egress)
+        });
         out
     }
 
@@ -152,7 +187,20 @@ mod tests {
                         (0..i64::try_from(insns.len()).unwrap()).contains(&target),
                         "{what}: jump at {at} leaves the program"
                     );
+                    // Forward only: no loops.
+                    assert!(insn.off >= 0, "{what}: jump back at {at}");
+                    // A comparison of 64 bits with a negative immediate
+                    // (sign-extended) is one with a value of 32 bits gone
+                    // wrong.
+                    if op != JA && insn.code & X == 0 {
+                        assert!(insn.imm >= 0, "{what}: comparison at {at}");
+                    }
                 }
+                if insn.code & 0x07 == ALU64 && [AND, OR, XOR].contains(&op) && insn.code & X == 0 {
+                    assert!(insn.imm >= 0, "{what}: mask at {at}");
+                }
+                // No tail calls (bpf_tail_call).
+                assert_ne!((insn.code, insn.imm), (JMP | CALL, 12), "{what}");
             }
             // Pass on (UNSPEC) or drop: never end the classification with
             // OK (the filters after ours would not see the frame).
@@ -175,37 +223,44 @@ mod tests {
     fn splitting_comes_first() {
         // Its copies run through the program again: whatever comes after it
         // acts once on every part, never twice on a copy.
-        let both = HookSpec {
-            vlan: vec![(30, TcAction::Translate(130))],
+        let alone = HookSpec {
             frag: Some(1446),
             ..HookSpec::new(Direction::Egress)
         };
-        let alone = HookSpec {
-            vlan: Vec::new(),
-            ..both.clone()
-        };
+        let after = [
+            HookSpec {
+                vlan: vec![(30, TcAction::Translate(130))],
+                ..alone.clone()
+            },
+            HookSpec {
+                mss: Some(MSS),
+                ..alone.clone()
+            },
+        ];
         // The program of the split alone, but its end, starts the other
         // (the same instructions; the jumps to the drop at the end go
         // further).
         let ops = |insns: &[Insn]| -> Vec<(u8, u8, i32)> {
             insns.iter().map(|i| (i.code, i.regs, i.imm)).collect()
         };
-        let both = program(&both);
         let frag = program(&alone);
         let start = frag.len() - 4;
-        assert_eq!(ops(&both[..start]), ops(&frag[..start]));
-        assert!(both.len() > frag.len());
+        for both in after {
+            let both = program(&both);
+            assert_eq!(ops(&both[..start]), ops(&frag[..start]));
+            assert!(both.len() > frag.len());
+        }
     }
 
     #[test]
     fn packets_are_only_written_through_helpers() {
-        // A store to memory (ST, STX in mode MEM) goes to the stack (r10)
+        // A store to memory (ST, STX, in any mode) goes to the stack (r10)
         // only: a direct write into the packet would make the verifier copy
         // every cloned frame before the program runs.
         for spec in specs() {
             for (at, insn) in program(&spec).iter().enumerate() {
                 let class = insn.code & 0x07;
-                if (class == ST || class == STX) && insn.code & 0xe0 == MEM {
+                if class == ST || class == STX {
                     assert_eq!(
                         insn.regs & 0x0f,
                         R10,
@@ -224,15 +279,18 @@ mod tests {
 
         /// The verifier of the running kernel takes every program, also
         /// blocks together that no interface has yet (VLAN rules and
-        /// splitting).
+        /// splitting), with only the capabilities of the service (its rules
+        /// are stricter than for root).
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn the_kernel_takes_the_programs() {
-            for spec in specs() {
-                if let Err(e) = load(&spec) {
-                    panic!("{}: {e}", spec.name());
-                }
-            }
+            let refused: Vec<String> = crate::sys::bpf::restricted(|| {
+                specs()
+                    .iter()
+                    .filter_map(|spec| load(spec).err().map(|e| format!("{}: {e}", spec.name())))
+                    .collect()
+            });
+            assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
             if let Err(e) = crate::sys::bpf::load(&marker(), "test_marker") {
                 panic!("the marker of the tests: {e}");
             }

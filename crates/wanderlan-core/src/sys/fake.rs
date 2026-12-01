@@ -27,8 +27,10 @@ pub struct FakeState {
     pub vlans: BTreeMap<u32, PortVlans>,
     /// tc state by index.
     pub tc: BTreeMap<u32, IfTc>,
-    /// MSS rules; `None` if the nftables table does not exist.
-    pub mss: Option<BTreeSet<MssRule>>,
+    /// The nftables table exists.
+    pub nft_table: bool,
+    /// MSS rules an older version left in it.
+    pub mss: BTreeSet<MssRule>,
     /// Split horizon rules (in the same table).
     pub split: BTreeSet<SplitRule>,
     /// Broadcast DHCP rules (in the same table).
@@ -195,6 +197,15 @@ impl FakeNet {
     /// The VLAN rules in nftables.
     pub fn nft_vlan(&self) -> BTreeSet<VlanRule> {
         self.lock().vlan.clone()
+    }
+
+    /// The nftables table as an older version left it, with its MSS and
+    /// VLAN rules.
+    pub fn add_old_nft(&self, mss: &BTreeSet<MssRule>, vlan: &BTreeSet<VlanRule>) {
+        let mut s = self.lock();
+        s.nft_table = true;
+        s.mss.clone_from(mss);
+        s.vlan.clone_from(vlan);
     }
 
     /// Sets what [`super::breakout::BreakoutOps::uplinks`] reports.
@@ -811,14 +822,14 @@ impl NftOps for FakeNet {
         if s.no_nft {
             return Err(err("list nftables tables", "nft: command not found"));
         }
-        Ok(s.mss
-            .as_ref()
-            .map(|mss| NftState::of(mss, &s.split, &s.dhcp, &s.vlan)))
+        Ok(s.nft_table.then(|| NftState {
+            mss: s.mss.clone(),
+            ..NftState::of(&s.split, &s.dhcp, &s.vlan)
+        }))
     }
 
     async fn set_nft_rules(
         &self,
-        rules: &BTreeSet<MssRule>,
         split: &BTreeSet<SplitRule>,
         dhcp: &BTreeSet<DhcpRule>,
         vlan: &BTreeSet<VlanRule>,
@@ -831,13 +842,13 @@ impl NftOps for FakeNet {
             return Err(err("apply nftables table", "timed out after 30s"));
         }
         s.calls.push(format!(
-            "set_nft_rules {} {} {} {}",
-            rules.len(),
+            "set_nft_rules {} {} {}",
             split.len(),
             dhcp.len(),
             vlan.len()
         ));
-        s.mss = Some(rules.clone());
+        s.nft_table = true;
+        s.mss.clear();
         s.split = split.clone();
         s.dhcp = dhcp.clone();
         s.vlan = vlan.clone();
@@ -853,10 +864,11 @@ impl NftOps for FakeNet {
                 "Device or resource busy",
             ));
         }
+        s.mss.clear();
         s.split.clear();
         s.dhcp.clear();
         s.vlan.clear();
-        if s.mss.take().is_none() {
+        if !std::mem::take(&mut s.nft_table) {
             return Err(err("delete table", "No such file or directory"));
         }
         Ok(())

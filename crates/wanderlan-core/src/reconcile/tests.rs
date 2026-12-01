@@ -5,7 +5,7 @@ use super::*;
 use crate::config::{Config, Loaded, load};
 use crate::desired::{BRIDGE_OPTIONS, Runtime, derive};
 use crate::sys::fake::FakeNet;
-use crate::sys::hook::{HookName, HookSpec};
+use crate::sys::hook::{HookName, HookSpec, Mss};
 use crate::sys::tc::{Direction, IfTc, TcAction, TcRule};
 use crate::sys::{BridgeOptions, LinkKind, LinkState, NetOps, VlanFlags};
 
@@ -98,6 +98,13 @@ async fn second_run_changes_nothing() {
     assert!(net.take_calls().is_empty());
 }
 
+/// The desired state of `site` with the path MTU to `peer` measured.
+fn measured(site: &str, peer: &str, pmtu: u16) -> Desired {
+    let mut runtime = Runtime::default();
+    runtime.pmtu.insert(peer.into(), pmtu);
+    derive(&config_from(NETWORK, site), &runtime)
+}
+
 /// The program of a tunnel that splits packets larger than `limit`.
 fn split(limit: u16) -> HookSpec {
     HookSpec {
@@ -128,6 +135,7 @@ async fn packets_are_split_on_the_tunnels_that_need_it() {
                 direction: Direction::Egress,
                 hash: before.hash(),
                 vlan: false,
+                mss: None,
                 frag: Some(1446),
             }),
         }]
@@ -379,10 +387,7 @@ async fn a_failing_step_does_not_stop_the_teardown() {
         &derive(&config_from(&limited, "buero"), &Runtime::default()),
     )
     .await;
-    assert!(
-        net.state().mss.is_some(),
-        "the split horizon needs the table"
-    );
+    assert!(net.state().nft_table, "the split horizon needs the table");
     net.fail_nft_delete();
     net.take_calls();
     let err = teardown(&net, |_| {}).await.unwrap_err().to_string();
@@ -588,17 +593,21 @@ async fn new_vlans_reach_the_ports_only_after_the_split_horizon_covers_them() {
 }
 
 #[tokio::test]
-async fn without_nftables_only_the_mss_clamping_is_missing() {
+async fn without_nftables_the_rest_goes_on() {
     let net = fresh();
     net.without_nft();
-    let err = reconcile(&net, &desired("heim"), |_| {})
+    let err = reconcile(&net, &measured("heim", "buero", 1400), |_| {})
         .await
         .expect_err("the error is reported");
     assert!(err.to_string().contains("nft"), "{err}");
-    // Everything else is in place: the tunnels are up.
+    // Everything else is in place: the tunnels are up, and clamp the MSS.
     let buero = net.link("vx-buero").expect("the tunnel exists");
     assert!(buero.admin_up);
     assert_eq!(net.vlans("ens19").len(), 41);
+    assert_eq!(
+        net.hook("vx-buero", Direction::Egress).and_then(|s| s.mss),
+        Some(Mss { v4: 1306, v6: 1286 })
+    );
     // With a split horizon it is a hard stop: no loops without the rules.
     let limited = format!(
         "{NETWORK}\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n"
@@ -696,6 +705,23 @@ fn the_programs_are_described_as_the_filters_before() {
     assert_eq!(
         del(Direction::Ingress, name(&both)),
         "On ens19: no VLAN rules for incoming frames any more; packets larger than the path are fragmented outside again"
+    );
+    // The MSS of a tunnel.
+    let clamp = HookSpec {
+        mss: Some(Mss { v4: 1406, v6: 1386 }),
+        ..split(1446)
+    };
+    assert_eq!(
+        set(&clamp, None),
+        "On ens19: TCP SYNs clamped to MSS 1406 (IPv4) and 1386 (IPv6); IPv4 packets larger than 1446 bytes are split by this box"
+    );
+    assert_eq!(
+        set(&split(1446), name(&clamp)),
+        format!("{}; TCP SYNs no longer clamped", set(&split(1446), None))
+    );
+    assert_eq!(
+        del(Direction::Egress, name(&clamp)),
+        "On ens19: TCP SYNs no longer clamped; packets larger than the path are fragmented outside again"
     );
     // The VLAN filter of an older version, and a name not known.
     let old = crate::sys::hook::parse_filter_name("wl-vlan e1234abcd 30>130");
@@ -940,6 +966,7 @@ fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
             direction,
             hash: crate::sys::vlan::hash(vlan),
             vlan: true,
+            mss: None,
             frag: None,
         }),
     }
@@ -1133,13 +1160,13 @@ async fn a_restart_finds_the_programs_in_place() {
     // A new daemon knows the programs only by the names of their filters:
     // the hash in them says they are as wanted.
     let net = fresh();
-    let mut d = desired("haus3");
+    let mut d = measured("haus3", "heim", 1400);
     d.frag.insert(d.tunnels[0].name.clone(), 1446);
     run(&net, &d).await;
     assert_eq!(
         net.state().hooks.len(),
-        3,
-        "both ways on the trunk, a tunnel"
+        8,
+        "both ways on the trunk and on each of the three tunnels"
     );
     net.restart();
     net.take_calls();
@@ -1179,24 +1206,129 @@ async fn teardown_removes_what_older_versions_left_on_the_trunk() {
 }
 
 #[tokio::test]
-async fn mss_rules_follow_measurements() {
+async fn mss_clamping_follows_measurements() {
     let net = fresh();
     run(&net, &desired("heim")).await;
-    assert_eq!(net.state().mss, None, "no measurement, no table");
-    let mut runtime = Runtime::default();
-    runtime.pmtu.insert("buero".into(), 1400);
-    let d = derive(&config_from(NETWORK, "heim"), &runtime);
+    assert!(net.state().hooks.is_empty(), "no measurement, no clamping");
+    // The tunnels without a measurement take the smallest measured path.
+    let d = measured("heim", "buero", 1400);
     let changes = run(&net, &d).await;
-    assert_eq!(changes.len(), 1);
-    assert!(
-        changes[0]
-            .to_string()
-            .starts_with("Setting TCP MSS clamping")
+    let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        text.iter()
+            .filter(|t| t.ends_with(": TCP SYNs clamped to MSS 1306 (IPv4) and 1286 (IPv6)"))
+            .count(),
+        6,
+        "both ways on each of the three tunnels: {text:#?}"
     );
-    assert_eq!(net.state().mss.unwrap().len(), 12);
+    assert!(
+        changes
+            .iter()
+            .all(|c| matches!(c, Change::AddClsact { .. } | Change::SetHook { .. })),
+        "nothing in nftables: {text:#?}"
+    );
+    assert!(!net.state().nft_table);
+    for direction in [Direction::Ingress, Direction::Egress] {
+        assert_eq!(
+            net.hook("vx-haus2", direction).and_then(|s| s.mss),
+            Some(Mss { v4: 1306, v6: 1286 })
+        );
+    }
     assert!(run(&net, &d).await.is_empty());
     teardown(&net, |_| {}).await.unwrap();
-    assert_eq!(net.state().mss, None);
+    assert!(net.state().hooks.is_empty());
+}
+
+/// A box as 1.1.x left it for `d`: the MSS rules in nftables, no program
+/// for them.
+async fn clamped_in_nftables(d: &Desired) -> FakeNet {
+    let net = fresh();
+    let mut without = d.clone();
+    without.mss.clear();
+    run(&net, &without).await;
+    net.add_old_nft(&d.mss, &BTreeSet::new());
+    net
+}
+
+#[tokio::test]
+async fn the_mss_rules_of_an_older_version_go_after_the_programs() {
+    // buero passes VLANs on between heim and haus3: the table keeps the
+    // split horizon.
+    let limited = format!(
+        "{NETWORK}\n[[tunnel]]\nbetween = [\"heim\", \"haus3\"]\nvlans = \"10-39,41-50\"\n"
+    );
+    let mut runtime = Runtime::default();
+    runtime.pmtu.insert("heim".into(), 1400);
+    let d = derive(&config_from(&limited, "buero"), &runtime);
+    assert!(!d.split.is_empty() && !d.mss.is_empty());
+    let net = clamped_in_nftables(&d).await;
+    let changes = run(&net, &d).await;
+    let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
+    // The programs first: SYNs are clamped all along.
+    let programs = changes
+        .iter()
+        .rposition(|c| matches!(c, Change::SetHook { .. }))
+        .expect("the programs");
+    let table = changes
+        .iter()
+        .position(|c| matches!(c, Change::SetNft { .. }))
+        .expect("the table anew");
+    assert!(programs < table, "{text:#?}");
+    assert!(!text[table].contains("MSS"), "{}", text[table]);
+    let state = net.state();
+    assert!(state.nft_table && state.mss.is_empty());
+    assert_eq!(state.split, d.split, "the split horizon stays");
+    assert!(run(&net, &d).await.is_empty(), "once");
+
+    // Nothing else in the table: it goes, after the programs too.
+    let d = measured("heim", "buero", 1400);
+    let net = clamped_in_nftables(&d).await;
+    let changes = run(&net, &d).await;
+    let programs = changes
+        .iter()
+        .rposition(|c| matches!(c, Change::SetHook { .. }))
+        .expect("the programs");
+    let table = changes
+        .iter()
+        .position(|c| matches!(c, Change::DeleteNftTable))
+        .expect("the table goes");
+    assert!(programs < table, "{changes:#?}");
+    assert!(!net.state().nft_table);
+}
+
+#[tokio::test]
+async fn the_vlan_rules_of_an_older_version_in_nftables_go_before_the_programs() {
+    // haus3 maps VLANs; an older version translated them in nftables. Those
+    // rules go first, else a frame would be translated twice.
+    let rule = |direction, vid, action| crate::sys::nft::VlanRule {
+        port: "ens19".into(),
+        rule: TcRule {
+            direction,
+            vid,
+            action,
+        },
+    };
+    let old = BTreeSet::from([
+        rule(Direction::Ingress, 130, TcAction::Translate(30)),
+        rule(Direction::Egress, 30, TcAction::Translate(130)),
+    ]);
+    let net = fresh();
+    net.add_old_nft(&BTreeSet::new(), &old);
+    let changes = run(&net, &desired("haus3")).await;
+    let table = changes
+        .iter()
+        .position(|c| matches!(c, Change::DeleteNftTable))
+        .expect("the table goes");
+    let programs = changes
+        .iter()
+        .position(|c| matches!(c, Change::AddClsact { .. } | Change::SetHook { .. }))
+        .expect("the programs");
+    assert!(table < programs, "{changes:#?}");
+    assert!(net.nft_vlan().is_empty() && !net.state().nft_table);
+    assert_eq!(
+        rules(&net, Direction::Egress),
+        [(30, TcAction::Translate(130))]
+    );
 }
 
 fn config_with_local(local: &str) -> Config {

@@ -1,10 +1,11 @@
 //! A small eBPF assembler and the loader of the programs of wanderlan: one
 //! per interface and direction ([`super::hook`], put together by
 //! [`super::hookgen`] from blocks such as the VLAN mappings,
-//! [`super::vlan`], and splitting packets too large for the path,
-//! [`super::frag`]). The programs are assembled here, so no compiler for
-//! BPF is needed; their settings are immediates, one program per spec,
-//! loaded once. Little-endian hosts (x86-64, arm64).
+//! [`super::vlan`], splitting packets too large for the path,
+//! [`super::frag`], and clamping the TCP MSS, [`super::mss`]). The programs
+//! are assembled here, so no compiler for BPF is needed; their settings are
+//! immediates, one program per spec, loaded once. Little-endian hosts
+//! (x86-64, arm64).
 
 use std::os::fd::OwnedFd;
 
@@ -193,12 +194,16 @@ impl Asm {
 // Fields of `struct __sk_buff`.
 pub(super) const SKB_LEN: i16 = 0;
 pub(super) const SKB_PROTOCOL: i16 = 16;
+/// The interface the frame came in on (`skb_iif`); 0 for a frame of the box
+/// itself.
+pub(super) const SKB_INGRESS_IFINDEX: i16 = 36;
 pub(super) const SKB_IFINDEX: i16 = 40;
 pub(super) const SKB_GSO_SEGS: i16 = 164;
 pub(super) const SKB_DATA: i16 = 76;
 pub(super) const SKB_DATA_END: i16 = 80;
 // Helpers.
 pub(super) const SKB_STORE_BYTES: i32 = 9;
+pub(super) const L4_CSUM_REPLACE: i32 = 11;
 pub(super) const CLONE_REDIRECT: i32 = 13;
 pub(super) const REDIRECT: i32 = 23;
 pub(super) const SKB_LOAD_BYTES: i32 = 26;
@@ -253,18 +258,20 @@ pub fn load(insns: &[Insn], name: &str) -> Result<OwnedFd, String> {
     }
 }
 
+fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {
+    attr[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+}
+
+fn put64(attr: &mut [u8; ATTR_SIZE], at: usize, v: u64) {
+    attr[at..at + 8].copy_from_slice(&v.to_ne_bytes());
+}
+
 #[allow(unsafe_code)]
 fn prog_load(insns: &[u8], name: &str, log: Option<&mut Vec<u8>>) -> std::io::Result<OwnedFd> {
     use std::os::fd::FromRawFd as _;
     let license = c"Dual MIT/GPL";
     let name = &name.as_bytes()[..name.len().min(15)];
     let mut attr = [0u8; ATTR_SIZE];
-    let put32 = |attr: &mut [u8; ATTR_SIZE], at: usize, v: u32| {
-        attr[at..at + 4].copy_from_slice(&v.to_ne_bytes());
-    };
-    let put64 = |attr: &mut [u8; ATTR_SIZE], at: usize, v: u64| {
-        attr[at..at + 8].copy_from_slice(&v.to_ne_bytes());
-    };
     put32(&mut attr, 0, BPF_PROG_TYPE_SCHED_CLS);
     put32(&mut attr, 4, u32::try_from(insns.len() / 8).unwrap_or(0));
     put64(&mut attr, 8, insns.as_ptr() as u64);
@@ -305,4 +312,87 @@ fn raise_memlock() {
             libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const limit);
         }
     }
+}
+
+// --- For the tests ----------------------------------------------------------
+
+/// Runs the program `prog` once on `frame` (`BPF_PROG_TEST_RUN`: a frame of
+/// its own, as if it came in on no interface; `ingress_ifindex` 0): what it
+/// returned, and the frame as it left.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(super) fn test_run(prog: &OwnedFd, frame: &[u8]) -> Result<(u32, Vec<u8>), String> {
+    use std::os::fd::AsRawFd as _;
+    const BPF_PROG_TEST_RUN: libc::c_long = 10;
+    let mut out = vec![0u8; frame.len() + 512];
+    let size = |n: usize| u32::try_from(n).map_err(|e| e.to_string());
+    let mut attr = [0u8; ATTR_SIZE];
+    put32(
+        &mut attr,
+        0,
+        u32::try_from(prog.as_raw_fd()).map_err(|e| e.to_string())?,
+    );
+    put32(&mut attr, 8, size(frame.len())?);
+    put32(&mut attr, 12, size(out.len())?);
+    put64(&mut attr, 16, frame.as_ptr() as u64);
+    put64(&mut attr, 24, out.as_mut_ptr() as u64);
+    put32(&mut attr, 32, 1);
+    // SAFETY: `attr` is a zeroed `union bpf_attr` prefix for
+    // BPF_PROG_TEST_RUN; the frame and the buffer for the result live for the
+    // duration of the call, with their sizes. The kernel writes the return
+    // value and the size of the result back into `attr`.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_PROG_TEST_RUN,
+            attr.as_mut_ptr(),
+            ATTR_SIZE,
+        )
+    };
+    if rc < 0 {
+        return Err(format!(
+            "BPF_PROG_TEST_RUN: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let get32 =
+        |at: usize| u32::from_ne_bytes([attr[at], attr[at + 1], attr[at + 2], attr[at + 3]]);
+    out.truncate(usize::try_from(get32(12)).map_err(|e| e.to_string())?);
+    Ok((get32(4), out))
+}
+
+/// Runs `f` in a thread of its own that has only the capabilities of the
+/// service (`CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_BPF`; capabilities belong
+/// to a thread): the verifier is stricter without `CAP_PERFMON` and
+/// `CAP_SYS_ADMIN` (no variable offsets on the stack or added to a packet
+/// pointer, no uninitialised stack; before 6.1.y and on 5.15 no comparison
+/// of a packet pointer with `data_end`, so no direct packet access), also
+/// where the tests run as root with all of them (the kernels in QEMU).
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(super) fn restricted<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    const VERSION_3: u32 = 0x2008_0522;
+    const CAPS: u64 = 1 << 12 | 1 << 13 | 1 << 39;
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(|| {
+            let header = [VERSION_3, 0];
+            // Effective, permitted, inheritable: the low 32 bits, the high.
+            let (low, high) = ((CAPS & 0xffff_ffff) as u32, (CAPS >> 32) as u32);
+            let data = [low, low, 0, high, high, 0];
+            // SAFETY: a capability header and two data structs (version 3)
+            // that live for the call; it changes this thread only (pid 0).
+            let rc = unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), data.as_ptr()) };
+            assert_eq!(
+                rc,
+                0,
+                "keep only CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF: {}",
+                std::io::Error::last_os_error()
+            );
+            f()
+        });
+        match thread.join() {
+            Ok(out) => out,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
 }

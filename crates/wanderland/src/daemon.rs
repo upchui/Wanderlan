@@ -39,12 +39,12 @@ use wanderlan_core::policy;
 use wanderlan_core::reconcile::{self, Change};
 use wanderlan_core::sync::{self, Version};
 use wanderlan_core::sys::breakout::{BreakoutOps as _, Egress};
+use wanderlan_core::sys::hook;
 use wanderlan_core::sys::linux::LinuxSystem;
-use wanderlan_core::sys::nft::NftOps as _;
 use wanderlan_core::sys::nft::PortDir;
 use wanderlan_core::sys::nft_ip::LearnOps as _;
 use wanderlan_core::sys::observe::ObserveOps as _;
-use wanderlan_core::sys::tc::TcOps as _;
+use wanderlan_core::sys::tc::{Direction, TcOps as _};
 use wanderlan_core::sys::{LinkKind, NetOps as _};
 use wanderlan_core::topology::{self, ForwardingKey, TunnelKind};
 use wanderlan_core::view;
@@ -1567,24 +1567,44 @@ impl Controller {
         self.set_config(Some(cfg));
     }
 
-    /// Takes the MSS rules left by a previous run as preliminary
-    /// measurements, so that a restart does not remove and re-add them.
+    /// Takes the MSS a previous run left on the tunnels as preliminary
+    /// measurements, so that a restart does not change it back and forth:
+    /// the IPv4 MSS in the name of the outgoing program of a tunnel
+    /// (`mss=1406/1386`), else that of the nftables rules of 1.1.x.
     async fn seed_measurements(&mut self) {
         let Some(cfg) = &self.config else { return };
         if cfg.mss().is_some() {
             return;
         }
-        let Ok(Some(rules)) = self.sys.nft_state().await.map(|s| s.map(|s| s.mss)) else {
+        let Ok(actual) = reconcile::Actual::observe(&self.sys).await else {
             return;
         };
+        let mut clamped: BTreeMap<&str, u16> = actual
+            .nft
+            .iter()
+            .flat_map(|nft| &nft.mss)
+            .filter(|r| r.dir == PortDir::Out && !r.ipv6)
+            .map(|r| (r.port.as_str(), r.mss))
+            .collect();
+        for link in actual.links.values() {
+            let mss = actual
+                .tc
+                .get(&link.index)
+                .and_then(|tc| tc.hooks.get(&Direction::Egress))
+                .and_then(|state| hook::parse_name(&state.name))
+                .and_then(|name| name.mss);
+            if let Some(mss) = mss {
+                clamped.insert(link.name.as_str(), mss.v4);
+            }
+        }
         let peers = self.direct_peers();
-        for rule in rules.iter().filter(|r| r.dir == PortDir::Out && !r.ipv6) {
-            if let Some(peer) = topology::peer_of(&cfg.network, self.tag, &rule.port)
+        for (port, mss) in clamped {
+            if let Some(peer) = topology::peer_of(&cfg.network, self.tag, port)
                 && peers.contains_key(&peer.id)
             {
                 self.runtime.pmtu.insert(
                     peer.id,
-                    rule.mss.saturating_add(wanderlan_core::mtu::MSS_OVERHEAD),
+                    mss.saturating_add(wanderlan_core::mtu::MSS_OVERHEAD),
                 );
             }
         }
@@ -6846,7 +6866,7 @@ impl Controller {
         let mut out = Vec::new();
         if let Some(why) = self.sys.bpf_unavailable() {
             out.push(format!(
-                "BPF: no VLAN mappings, no splitting of packets too large for the path ({why})"
+                "BPF: no MSS clamping, no VLAN mappings, no splitting of packets too large for the path ({why})"
             ));
         }
         if !self.sys.bridge_meta() {

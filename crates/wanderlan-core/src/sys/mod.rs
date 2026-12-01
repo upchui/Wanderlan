@@ -12,6 +12,7 @@ pub mod frag;
 pub mod hook;
 pub mod hookgen;
 pub mod linux;
+pub mod mss;
 pub mod netlink;
 mod netlink_breakout;
 mod netlink_observe;

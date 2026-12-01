@@ -136,7 +136,8 @@ pub struct Desired {
     pub tunnels: Vec<TunnelSpec>,
     /// Address of the site in the network.
     pub local_address: Ipv4Addr,
-    /// TCP MSS clamping rules (nftables).
+    /// TCP MSS clamping rules (the BPF programs of the tunnels,
+    /// [`crate::datapath`]).
     pub mss: BTreeSet<MssRule>,
     /// Split horizon in nftables instead of `isolated` ports, where this
     /// site passes VLANs on between server tunnels (see [`forwarding`]).

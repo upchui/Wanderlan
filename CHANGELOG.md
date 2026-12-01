@@ -10,6 +10,39 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### MSS clamping in the BPF program of the tunnel
+
+- The BPF program of each tunnel clamps the MSS of TCP SYNs both ways
+  (`tc filter show`: `wl i… mss=1406/1386`, `wl e… mss=1406/1386`),
+  instead of the rules in nftables (table `bridge wanderlan`, chain
+  `wl-mss`). The same values as before, for the same packets: SYNs and
+  SYN-ACKs with a larger MSS, entering or leaving the tunnel, IPv4 and IPv6.
+- The rules of 1.1.x go with the next reconcile, after the programs are in
+  place, so SYNs are clamped all along (where the table still holds VLAN
+  rules of an older version, it goes first, so no frame is translated
+  twice). A daemon that starts again reads the MSS back from the names of
+  the programs (or from the rules of 1.1.x) and changes nothing.
+- Also clamped now (harmless: the value fits the tunnel): SYNs that arrive
+  through a tunnel for the box itself, and the packets the box routes into
+  the bridge. The SYNs the box sends itself are not, as before.
+- Other small differences: an MSS option at an odd offset gets a correct
+  checksum (nftables got it wrong); IPv6 with an authentication header is
+  not clamped (as with nftables), nor is IPv6 with more than 8 extension
+  headers before TCP.
+- `nft` is no longer needed for the MSS: nftables only holds the split
+  horizon of a site that passes VLANs on between servers and the broadcast
+  DHCP replies.
+- A kernel without BPF no longer clamps the MSS. `wanderlan kernel` names
+  BPF as required: one function "BPF programs on the interfaces" (MSS
+  clamping, VLAN mappings, splitting packets) instead of the two optional
+  ones before; the status says it too.
+- Measured (`scripts/bench.sh`, x86, Docker, right after 1.1.8 on the same
+  box): TCP through the tunnel within 2 % of before; the tunnel speed test
+  with 1464-byte frames 7 % lower. The program reads the headers of every
+  packet with one helper call (direct reads are refused by the verifier of
+  some kernels under the capabilities of the service); with
+  `bpf_stats_enabled` a run costs about 65 ns there.
+
 ### One BPF program per interface and direction
 
 - Every interface wanderlan acts on gets at most one BPF program per

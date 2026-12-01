@@ -12,14 +12,12 @@ wait_for 90 "site1 measured a path MTU of 1400 to site5 (direct tunnel)" \
   x site1 "grep -q 'Path MTU to \"site5\" is 1400 bytes' /var/log/wanderland.log"
 wait_for 90 "site1 measured the full 1500-byte underlay MTU to site2" \
   x site1 "grep -q 'Path MTU to \"site2\" is 1500 bytes (TCP MSS 1406)' /var/log/wanderland.log"
-wait_for 30 "site5 clamps the MSS to 1306 on the tunnel to site2" \
-  x site5 "nft list table bridge wanderlan | grep -q \"oifname \\\"\$(tun site2)\\\" .*maxseg size set 1306\""
-check "site5 clamps IPv6 TCP to 1286" \
-  x site5 "nft list table bridge wanderlan | grep -q \"meta protocol ip6 oifname \\\"\$(tun site2)\\\" .*maxseg size set 1286\""
-check "site2 clamps SYNs from site5 to 1306 as well" \
-  x site2 "nft list table bridge wanderlan | grep -q \"iifname \\\"\$(tun site5)\\\" .*maxseg size set 1306\""
-check "every bridged frame passes one rule: only TCP SYNs go on to the MSS rules" \
-  x site5 "nft list chain bridge wanderlan forward | grep -q 'tcp flags.*jump wl-mss' && ! nft list chain bridge wanderlan forward | grep -q maxseg && nft list chain bridge wanderlan wl-mss | grep -q 'maxseg size set 1306'"
+wait_for 30 "site5 clamps the MSS to 1306 (IPv6: 1286) on the tunnel to site2" \
+  x site5 "tc filter show dev \$(tun site2) egress | grep -q ' wl e[0-9a-f]* mss=1306/1286'"
+check "site2 clamps SYNs from site5 to 1306 (IPv6: 1286) as well" \
+  x site2 "tc filter show dev \$(tun site5) ingress | grep -q ' wl i[0-9a-f]* mss=1306/1286'"
+check "no MSS rule in nftables" \
+  x site5 "! nft list ruleset | grep -q maxseg"
 
 # Large TCP transfer between the untagged client at site5 (VLAN 20) and site1's client.
 x c-site5 "head -c 100M /dev/urandom > /tmp/data && sha256sum < /tmp/data | cut -d' ' -f1 > /tmp/data.sha"
@@ -88,8 +86,8 @@ begin "Splitting: where fragments are lost, the box splits the IPv4 packets itse
 x router "nft add table ip wlfrag && nft add chain ip wlfrag pre '{ type filter hook prerouting priority -450; }' && nft add rule ip wlfrag pre ip saddr ${ADDR[site1]} ip daddr ${ADDR[site2]} ip frag-off and 0x1fff != 0 drop"
 wait_for 60 "site1 finds the fragments to site2 lost (a full frame without DF)" \
   x site1 "grep -q 'Fragmented packets to \"site2\" are lost on the way' /var/log/wanderland.log"
-wait_for 30 "site1 splits IPv4 packets larger than 1446 bytes on its tunnel to site2 (BPF)" \
-  x site1 "tc filter show dev \$(tun site2) egress | grep -q ' wl e[0-9a-f]* frag=1446 '"
+wait_for 30 "site1 splits IPv4 packets larger than 1446 bytes on its tunnel to site2 (BPF, the program that clamps the MSS)" \
+  x site1 "tc filter show dev \$(tun site2) egress | grep -q ' wl e[0-9a-f]* mss=1406/1386 frag=1446 '"
 check "site1 says so in its status" \
   x site1 "wanderlan status | grep -q 'IPv4 packets larger than 1446 bytes are split by this box'"
 reasm_host=$(x c-site2 "nstat -az IpReasmOKs | awk '/IpReasmOKs/ {print \$2}'")
@@ -118,5 +116,5 @@ x c-site2 "ip -6 addr del fd20::2/64 dev trunk0.20 2>/dev/null || true"
 x router "nft delete table ip wlfrag"
 wait_for 60 "site1 finds the fragments to site2 arriving again" \
   x site1 "grep -q 'Fragmented packets to \"site2\" arrive again' /var/log/wanderland.log"
-wait_for 30 "site1 no longer splits them (program and clsact qdisc gone)" \
-  x site1 "! tc filter show dev \$(tun site2) egress | grep -q 'frag=\|wl-frag' && ! tc qdisc show dev \$(tun site2) | grep -q clsact"
+wait_for 30 "site1 no longer splits them (its program only clamps the MSS)" \
+  x site1 "! tc filter show dev \$(tun site2) egress | grep -q 'frag=\|wl-frag' && tc filter show dev \$(tun site2) egress | grep -q ' mss=1406/1386'"

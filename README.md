@@ -103,18 +103,19 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   * **Clients** only need to reach their server, outgoing: TCP and UDP to
     its control port, UDP to its tunnel port. A client may sit behind NAT,
     several behind the same one (see [Clients behind NAT](#clients-behind-nat)).
-* The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf`
-  and `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor
-  kernels have them; the service loads them when it starts); for a local
-  breakout also the NAT modules of nftables, which the kernel loads by
-  itself. The VLAN mappings and the splitting of packets where fragments
-  are lost are small BPF programs (see [VLAN mappings](#vlan-mappings) and
-  [MTU and MSS](#mtu-and-mss)): without BPF no mappings, and packets are
-  fragmented outside only. The breakout uses the bridge meta of nftables
-  (`nft_meta_bridge`) where there is one; without it (Raspberry Pi kernels)
-  its rules name the trunk ports instead. `wanderlan kernel` checks a box
-  (also before it is set up, e.g. a small board with the kernel of its
-  vendor) and says what it lacks and which way wanderlan takes.
+* The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf` and
+  `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor kernels
+  have them; the service loads them when it starts); for a local breakout
+  also the NAT modules of nftables, which the kernel loads by itself. The
+  MSS clamping, the VLAN mappings and the splitting of packets where
+  fragments are lost are small BPF programs (see [MTU and MSS](#mtu-and-mss)
+  and [VLAN mappings](#vlan-mappings)): without BPF no MSS clamping, no
+  mappings, and packets are fragmented outside only. The breakout uses the
+  bridge meta of nftables (`nft_meta_bridge`) where there is one; without it
+  (Raspberry Pi kernels) its rules name the trunk ports instead. `wanderlan
+  kernel` checks a box (also before it is set up, e.g. a small board with
+  the kernel of its vendor) and says what it lacks and which way wanderlan
+  takes.
 
 ## Installation
 
@@ -962,23 +963,25 @@ once more before every start in case that could not run):
 * on the trunk ports and the tunnels, at most one BPF program per interface
   and direction, on its `clsact` qdisc (tc priority `0xc200`, handle 1,
   direct action), that does everything wanderlan does there: the VLAN
-  mappings of a trunk port, splitting the packets on a tunnel. What it
-  does is constants in its code, so a frame it has nothing to do with
-  leaves after a comparison or two, and goes on to the filters after it
-  (of other software); a change loads a new program that replaces the old
-  one in place. `tc filter show dev <interface> ingress|egress` shows it
-  with what it does, `wl i… vlan=20x,30x,130>30` (the direction, the hash
-  of what it does, then each part: here the VLAN rules) or `wl e…
-  frag=1446`; `bpftool prog show` names the programs `wl_i_…` and
-  `wl_e_…`. A filter of other software in that place is left alone (the
-  mappings of that port then stop with an error that says so). The
-  filters of older versions (flower rules recognised by their action
-  cookie `wl:…`, `wl-vlan …`, `wl-frag-…`) are removed or replaced with
-  the next reconcile, after the program is in place (flower rules that
-  would run after it before);
-* the nftables table `bridge wanderlan` for MSS clamping: every bridged
-  frame of the host passes one rule there, only TCP SYNs go on to the MSS
-  rules (chain `wl-mss`);
+  mappings of a trunk port; on a tunnel, clamping the MSS of TCP SYNs (both
+  ways) and splitting the packets. What it does is constants in its code, so
+  a frame it has nothing to do with leaves after a comparison or two, and
+  goes on to the filters after it (of other software); a change loads a new
+  program that replaces the old one in place. `tc filter show dev
+  <interface> ingress|egress` shows it with what it does, `wl i…
+  vlan=20x,30x,130>30` (the direction, the hash of what it does, then each
+  part: here the VLAN rules) or `wl e… mss=1406/1386 frag=1446`; `bpftool
+  prog show` names the programs `wl_i_…` and `wl_e_…`. A filter of other
+  software in that place is left alone (the mappings of that port then stop
+  with an error that says so). The filters of older versions (flower rules
+  recognised by their action cookie `wl:…`, `wl-vlan …`, `wl-frag-…`) are
+  removed or replaced with the next reconcile, after the program is in place
+  (flower rules that would run after it before);
+* where needed, the nftables table `bridge wanderlan`: the split horizon of
+  a site that passes VLANs on between servers (see [Loops](#loops)) and the
+  broadcast DHCP replies of a trunk in one switch network with a peer.
+  Older versions clamped the MSS there (chain `wl-mss`): those rules go
+  with the next reconcile, after the programs are in place;
 * with a [local breakout](#local-breakout), per VLAN and segment a veth
   pair: `wlbp<vid>` is a port of the bridge (only in that VLAN, untagged,
   with a static forwarding entry), `wlbo<vid>` its other end in the IP stack
@@ -1070,14 +1073,20 @@ edit is put onto it (if both changed the same, the edit is kept as
 
 The daemon measures the path MTU to every neighbour by binary search with UDP
 probes that have the DF bit set: at start, every `mtu_probe_interval` and
-when a neighbour becomes reachable again. TCP SYNs entering or leaving a
-tunnel port are clamped to
+when a neighbour becomes reachable again. TCP SYNs (and SYN-ACKs) entering
+or leaving a tunnel port are clamped to
 
 `MSS = path MTU − 20 (outer IP) − 8 (UDP) − 8 (VXLAN) − 18 (Ethernet + VLAN tag) − 40 (inner IP + TCP)`
 
 (IPv6: 20 bytes less; ports without a measurement use the smallest measured
-path). Larger packets still arrive, also with DF set: the tunnel packets are
-fragmented on the way (no DF outside) and put together at the other end.
+path). The BPF program of the tunnel does it, both ways (`tc filter show dev
+<tunnel> ingress|egress` shows `mss=1406/1386`, IPv4/IPv6). SYNs that
+arrive through a tunnel for the box itself and the packets the box routes
+into the bridge are clamped too (harmless: the value fits the tunnel); the
+SYNs the box sends itself are not. A kernel without BPF (`wanderlan
+kernel`) clamps nothing. Larger packets still arrive, also with DF set: the
+tunnel packets are fragmented on the way (no DF outside) and put together
+at the other end.
 
 MSS clamping only reaches TCP that the box sees in the clear. UDP (a VPN of
 the devices such as IPsec/ESP or WireGuard, QUIC, video calls) and ping have
@@ -1196,11 +1205,11 @@ a blocked trunk port: `U`) or a confirmed change.
 
 `wanderland` runs as the systemd service `wanderland`, as root with
 `CAP_NET_ADMIN`, `CAP_NET_RAW` (for the keepalive frames of the client
-tunnels) and `CAP_BPF` (for splitting packets where fragments are lost) as
-its only capabilities and a hardened unit. The BPF program that splits them
-hangs only on the tunnel interfaces and goes with them; it is released as
-soon as no tunnel uses it, and nothing of it is pinned, so a stop or the
-cleanup leaves none behind. systemd restarts
+tunnels) and `CAP_BPF` (for the BPF programs on the interfaces: MSS
+clamping, VLAN mappings, splitting packets) as its only capabilities and a
+hardened unit. A program is released as soon as no interface uses it, and
+nothing of it is pinned, so a stop or the cleanup leaves none behind.
+systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
 same way. Only one daemon
@@ -1464,8 +1473,7 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   no interface MTU is changed.
 * **netlink everywhere except nftables**: links, bridges, VLANs, VXLAN with its FDB entry and tc
   use rtnetlink; nftables is driven through its JSON interface (the
-  `nftables` crate, hence the dependency on the `nftables` package; a test
-  guards a workaround for swapped `<`/`>` in its 0.6.3 release).
+  `nftables` crate, hence the dependency on the `nftables` package).
 * **The history for the graphs lives in the daemon**: an hour of samples
   per tunnel and trunk port in memory (a few tens of KB each), fetched by
   the terminal UI once and then only what is new (`history` request).

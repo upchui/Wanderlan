@@ -316,7 +316,7 @@ fn functions(report: &Report) -> Vec<Function> {
         },
     ));
 
-    // The split horizon, the MSS clamping and the DHCP replies.
+    // The split horizon and the DHCP replies.
     let (mut verdict, mut gone) = all(report, &["nf_tables"]);
     if option_off(report, "NF_TABLES_BRIDGE") {
         verdict = Verdict::Missing;
@@ -329,32 +329,33 @@ fn functions(report: &Report) -> Vec<Function> {
             Verdict::Missing => (verdict, missing(&gone)),
             _ => (
                 verdict,
-                "split horizon, MSS clamping, DHCP replies (table bridge wanderlan)".into(),
+                "split horizon, DHCP replies (table bridge wanderlan)".into(),
             ),
         },
     ));
 
-    // Packets too large for a path that loses fragments, split by the box
-    // (`fragments`, see `crate::sys::frag`).
+    // The BPF programs of the tunnels and the trunk ports (see
+    // `crate::sys::hook`): the MSS clamping, the VLAN mappings, splitting
+    // packets too large for a path that loses fragments.
     let (mut verdict, mut gone) = all(report, &["sch_ingress", "cls_bpf"]);
     if option_off(report, "BPF_SYSCALL") {
         verdict = Verdict::Missing;
         gone.push("BPF (CONFIG_BPF_SYSCALL)".into());
     }
     out.push(function(
-        "Splitting large packets",
-        false,
+        "BPF programs on the interfaces",
+        true,
         match verdict {
             Verdict::Missing => (
                 verdict,
                 format!(
-                    "{}: packets larger than the path are fragmented outside only",
+                    "{}: no MSS clamping, no VLAN mappings, no splitting of packets",
                     missing(&gone)
                 ),
             ),
             _ => (
                 verdict,
-                "BPF on the tunnel interfaces, where fragments are lost on the way".into(),
+                "MSS clamping, VLAN mappings, splitting packets".into(),
             ),
         },
     ));
@@ -370,28 +371,6 @@ fn functions(report: &Report) -> Vec<Function> {
                 format!("{}: set skip_conntrack = \"off\"", missing(&gone)),
             ),
             _ => (verdict, "notrack for the tunnel packets".into()),
-        },
-    ));
-
-    // The VLAN mappings: BPF programs on the trunk ports.
-    let (mut verdict, mut gone) = all(report, &["sch_ingress", "cls_bpf"]);
-    if option_off(report, "BPF_SYSCALL") {
-        verdict = Verdict::Missing;
-        gone.push("BPF (CONFIG_BPF_SYSCALL)".into());
-    }
-    out.push(function(
-        "VLAN mappings",
-        false,
-        match verdict {
-            Verdict::Missing => (
-                verdict,
-                format!("{}: no VLAN mappings on this kernel", missing(&gone)),
-            ),
-            Verdict::Unknown => (
-                verdict,
-                "BPF on the trunk ports, if its modules are there".into(),
-            ),
-            _ => (verdict, "BPF on the trunk ports".into()),
         },
     ));
 
@@ -459,8 +438,11 @@ mod tests {
         report.functions.iter().find(|f| f.name == name).unwrap()
     }
 
+    /// The function that needs BPF.
+    const BPF: &str = "BPF programs on the interfaces";
+
     #[test]
-    fn a_vendor_kernel_maps_vlans_in_bpf() {
+    fn a_vendor_kernel_runs_the_bpf_programs() {
         let t = Tree::new("vendor", "6.1.99-rockchip");
         t.write(
             "proc/modules",
@@ -480,8 +462,9 @@ mod tests {
         assert_eq!(r.have("veth"), Have::BuiltIn);
         assert_eq!(r.have("vxlan"), Have::Loadable);
         assert!(r.runs(), "{:?}", r.missing());
-        let mappings = function(&r, "VLAN mappings");
-        assert_eq!(mappings.verdict, Verdict::Ok, "{}", mappings.text);
+        let bpf = function(&r, BPF);
+        assert_eq!(bpf.verdict, Verdict::Ok, "{}", bpf.text);
+        assert_eq!(bpf.text, "MSS clamping, VLAN mappings, splitting packets");
         // No NAT modules: no breakout, but wanderlan runs.
         assert_eq!(function(&r, "Local breakout").verdict, Verdict::Missing);
         assert!(r.config.is_none());
@@ -498,20 +481,18 @@ mod tests {
         assert_eq!(r.config.as_deref(), Some("/boot/config-5.15.0-custom"));
         assert_eq!(r.have("bridge"), Have::BuiltIn);
         assert_eq!(r.have("vxlan"), Have::Unknown, "m, but no list of modules");
-        // Without VLAN filtering the bridge cannot do it.
-        assert!(!r.runs());
+        // Without VLAN filtering the bridge cannot do it, without BPF no
+        // MSS clamping: wanderlan does not run.
+        let missing: Vec<&str> = r.missing().iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(missing, ["Bridge and tunnels", BPF]);
         assert!(
             function(&r, "Bridge and tunnels")
                 .text
                 .contains("BRIDGE_VLAN_FILTERING")
         );
-        // Without BPF: no mappings, no splitting.
-        let mappings = function(&r, "VLAN mappings");
-        assert_eq!(mappings.verdict, Verdict::Missing, "{}", mappings.text);
-        assert!(mappings.text.contains("CONFIG_BPF_SYSCALL"));
         assert_eq!(
-            function(&r, "Splitting large packets").verdict,
-            Verdict::Missing
+            function(&r, BPF).text,
+            "missing: BPF (CONFIG_BPF_SYSCALL): no MSS clamping, no VLAN mappings, no splitting of packets"
         );
     }
 
@@ -528,7 +509,7 @@ mod tests {
         assert_eq!(r.have("bridge"), Have::Unknown);
         assert_eq!(r.have("cls_bpf"), Have::Unknown);
         // cls_bpf unknown: unknown, not impossible.
-        let mappings = function(&r, "VLAN mappings");
-        assert_eq!(mappings.verdict, Verdict::Unknown, "{}", mappings.text);
+        let bpf = function(&r, BPF);
+        assert_eq!(bpf.verdict, Verdict::Unknown, "{}", bpf.text);
     }
 }

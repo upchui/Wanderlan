@@ -33,9 +33,9 @@ TimeoutStopSec=30s
 # Runs as root but with CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF as its only
 # capabilities (CAP_NET_RAW and AF_PACKET: a client behind NAT sends a
 # keepalive frame through its tunnel, so that its NAT stays open; CAP_BPF
-# and the call bpf: where fragments are lost on the way, a small program on
-# the tunnel interface splits the IPv4 packets too large for the path;
-# kernels before 5.11 count it against the locked memory).
+# and the call bpf: the BPF programs on the interfaces clamp the TCP MSS,
+# map VLANs and split the IPv4 packets too large for the path; kernels
+# before 5.11 count them against the locked memory).
 User=root
 Group=wanderlan
 UMask=0007

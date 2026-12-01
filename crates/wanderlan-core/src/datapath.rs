@@ -4,17 +4,20 @@
 //!
 //! * A trunk port with VLAN mappings: its rules per direction
 //!   ([`crate::sys::vlan`]).
+//! * Every tunnel with an MSS: clamping TCP SYNs both ways, to the MSS of
+//!   the rules of [`Desired::mss`] ([`crate::sys::mss`]).
 //! * A tunnel towards a peer whose path loses fragments: splitting packets
 //!   on its egress ([`crate::sys::frag`]).
 //!
 //! An interface and direction with nothing to do gets no program. Where the
 //! kernel runs no BPF programs of wanderlan, nothing gets one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::desired::Desired;
 use crate::reconcile::Actual;
-use crate::sys::hook::HookSpec;
+use crate::sys::hook::{HookSpec, Mss};
+use crate::sys::nft::{MssRule, PortDir};
 use crate::sys::tc::Direction;
 use crate::sys::vlan;
 
@@ -44,6 +47,16 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
         .iter()
         .filter(|t| actual.links.contains_key(&t.name))
     {
+        for (direction, dir) in [
+            (Direction::Ingress, PortDir::In),
+            (Direction::Egress, PortDir::Out),
+        ] {
+            if let Some(mss) = mss_of(&desired.mss, &tunnel.name, dir) {
+                out.entry((tunnel.name.clone(), direction))
+                    .or_insert_with(|| HookSpec::new(direction))
+                    .mss = Some(mss);
+            }
+        }
         if let Some(limit) = desired.frag.get(&tunnel.name) {
             out.entry((tunnel.name.clone(), Direction::Egress))
                 .or_insert_with(|| HookSpec::new(Direction::Egress))
@@ -52,6 +65,27 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
     }
     out.retain(|_, spec| !spec.is_empty());
     out
+}
+
+/// The MSS of the rules of `port` in `dir`, for IPv4 and IPv6; `None`
+/// without them (the rules always come for both).
+fn mss_of(rules: &BTreeSet<MssRule>, port: &str, dir: PortDir) -> Option<Mss> {
+    let of = |ipv6| {
+        rules
+            .iter()
+            .find(|r| r.port == port && r.dir == dir && r.ipv6 == ipv6)
+            .map(|r| r.mss)
+    };
+    match (of(false), of(true)) {
+        (Some(v4), Some(v6)) => Some(Mss { v4, v6 }),
+        (v4, v6) => {
+            debug_assert!(
+                v4.is_none() && v6.is_none(),
+                "MSS rules of {port} for one IP version only"
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +165,37 @@ mod tests {
         assert_eq!(ingress.frag, None);
         let split = &hooks[&(tunnel, Direction::Egress)];
         assert_eq!((split.vlan.len(), split.frag), (0, Some(1446)));
+    }
+
+    #[test]
+    fn tunnels_clamp_both_ways() {
+        let mut d = desired("heim");
+        let tunnel = d.tunnels[0].name.clone();
+        // Other values each way, to tell them apart.
+        for (dir, v4) in [(PortDir::In, 1306), (PortDir::Out, 1406)] {
+            for ipv6 in [false, true] {
+                d.mss.insert(MssRule {
+                    port: tunnel.clone(),
+                    dir,
+                    ipv6,
+                    mss: if ipv6 { v4 - 20 } else { v4 },
+                });
+            }
+        }
+        d.frag.insert(tunnel.clone(), 1446);
+        let hooks = hooks(&d, &actual(&d, &[]));
+        assert_eq!(hooks.len(), 2, "only that tunnel has an MSS: {hooks:?}");
+        let ingress = &hooks[&(tunnel.clone(), Direction::Ingress)];
+        assert_eq!(
+            (ingress.mss, ingress.frag),
+            (Some(Mss { v4: 1306, v6: 1286 }), None)
+        );
+        let egress = &hooks[&(tunnel, Direction::Egress)];
+        assert_eq!(
+            (egress.mss, egress.frag),
+            (Some(Mss { v4: 1406, v6: 1386 }), Some(1446)),
+            "one program does both"
+        );
     }
 
     #[test]

@@ -1,21 +1,21 @@
-//! TCP MSS clamping, where a site passes VLANs on between server tunnels
-//! the split horizon, and where both sites of a VLAN mapping are in one
-//! switch network broadcast DHCP replies, with nftables (table `bridge
-//! wanderlan`).
+//! Where a site passes VLANs on between server tunnels the split horizon,
+//! and where both sites of a VLAN mapping are in one switch network
+//! broadcast DHCP replies, with nftables (table `bridge wanderlan`).
 //!
 //! The rules are applied through the JSON interface of nftables (`nft -j`),
 //! using the `nftables` crate. Every rule carries a comment that encodes it,
-//! e.g. `wl mss oif vx-hub2 ip 1318`, so the current state can be read back
-//! and compared without parsing expressions.
+//! e.g. `wl dhcp-bcast iif ens19 vlan 14`, so the current state can be read
+//! back and compared without parsing expressions.
 //!
 //! Every bridged frame of the host passes the base chain, so it holds as
-//! little as possible: the split horizon (sets) and one gate that sends TCP
-//! SYNs to the chain with the MSS rules. All other frames leave after it.
+//! little as possible: the split horizon (sets) and the DHCP rules.
 //!
-//! Older versions put the VLAN translation of the trunks here too on kernels
-//! without the tc action `vlan` ([`VlanRule`], two more base chains): they
-//! are still read, so that the next table goes in without them (the VLAN
-//! rules are BPF programs now, see [`super::vlan`]).
+//! Older versions put more here: the MSS clamping of the tunnels ([`MssRule`],
+//! a gate in the base chain that sent TCP SYNs to the chain [`MSS_CHAIN`]),
+//! and on kernels without the tc action `vlan` the VLAN translation of the
+//! trunks ([`VlanRule`], two more base chains). They are still read, so that
+//! the next table goes in without them: the BPF programs of the interfaces
+//! do both now ([`super::mss`], [`super::vlan`]).
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -27,30 +27,26 @@ use std::time::{Duration, Instant};
 use nftables::batch::Batch;
 use nftables::expr::{
     Expression, Meta, MetaKey, NamedExpression, Payload, PayloadBase, PayloadField, PayloadRaw,
-    Range, SetItem, TcpOption,
+    Range, SetItem,
 };
 use nftables::helper;
 use nftables::schema::{Chain, NfListObject, NfObject, Rule, Table};
-use nftables::stmt::{JumpTarget, Mangle, Match, Operator, Statement};
+use nftables::stmt::{Mangle, Match, Operator, Statement};
 use nftables::types::{NfChainPolicy, NfChainType, NfFamily, NfHook};
 use sha2::{Digest, Sha256};
 
 use super::tc::{COOKIE_PREFIX, Direction, TcAction, TcRule};
 use super::{SysError, SysResult};
 
-/// The `>` operator. nftables 0.6.3 serialises `Operator::LT` as `">"` and
-/// `Operator::GT` as `"<"` (the names are swapped in the crate); the test
-/// `batch_json_contains_the_expected_rule` checks the JSON so that a fix in
-/// the crate is noticed.
-const GREATER_THAN: Operator = Operator::LT;
-
 /// Name of the nftables table (family bridge).
 pub const TABLE: &str = "wanderlan";
 /// Name of the base chain in that table (hook forward).
 pub const CHAIN: &str = "forward";
-/// Name of the chain with the MSS rules, reached only by TCP SYNs.
+/// Name of the chain with the MSS rules of older versions, reached only by
+/// TCP SYNs.
 pub const MSS_CHAIN: &str = "wl-mss";
-/// Comment of the rule that sends TCP SYNs to [`MSS_CHAIN`].
+/// Comment of the rule of older versions that sent TCP SYNs to
+/// [`MSS_CHAIN`].
 const GATE: &str = "wl mss gate";
 /// The base chain of the VLAN translation of incoming frames (hook
 /// prerouting: before the VLAN filter of the bridge).
@@ -74,7 +70,9 @@ pub enum PortDir {
 }
 
 /// One MSS clamping rule: TCP SYNs with a larger MSS that enter or leave
-/// through `port` get their MSS lowered to `mss`.
+/// through `port` get their MSS lowered to `mss`. The BPF programs of the
+/// tunnels do it ([`crate::datapath`]); older versions had the rules in this
+/// table, where they are still read (so that they go).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MssRule {
     /// Tunnel interface.
@@ -129,43 +127,6 @@ impl MssRule {
             ipv6,
             mss,
         })
-    }
-
-    fn statements(&self) -> Vec<Statement<'static>> {
-        let iface_key = match self.dir {
-            PortDir::In => MetaKey::Iifname,
-            PortDir::Out => MetaKey::Oifname,
-        };
-        let maxseg = || {
-            Expression::Named(NamedExpression::TcpOption(TcpOption {
-                name: Cow::Borrowed("maxseg"),
-                field: Some(Cow::Borrowed("size")),
-            }))
-        };
-        vec![
-            Statement::Match(Match {
-                left: Expression::Named(NamedExpression::Meta(Meta {
-                    key: MetaKey::Protocol,
-                })),
-                right: Expression::String(Cow::Borrowed(if self.ipv6 { "ip6" } else { "ip" })),
-                op: Operator::EQ,
-            }),
-            Statement::Match(Match {
-                left: Expression::Named(NamedExpression::Meta(Meta { key: iface_key })),
-                right: Expression::String(Cow::Owned(self.port.clone())),
-                op: Operator::EQ,
-            }),
-            syn(),
-            Statement::Match(Match {
-                left: maxseg(),
-                right: Expression::Number(u32::from(self.mss)),
-                op: GREATER_THAN,
-            }),
-            Statement::Mangle(Mangle {
-                key: maxseg(),
-                value: Expression::Number(u32::from(self.mss)),
-            }),
-        ]
     }
 }
 
@@ -483,11 +444,11 @@ impl fmt::Display for VlanRule {
     }
 }
 
-/// The table as read back: the MSS rules, the comments of the split horizon
-/// rules, the DHCP rules and the VLAN rules.
+/// The table as read back: the comments of the split horizon rules, the
+/// DHCP rules, and the MSS and VLAN rules of older versions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NftState {
-    /// MSS clamping.
+    /// MSS clamping of an older version (none is written any more).
     pub mss: BTreeSet<MssRule>,
     /// [`SplitRule::comment`] of every split horizon rule.
     pub split: BTreeSet<String>,
@@ -500,13 +461,12 @@ pub struct NftState {
 impl NftState {
     /// The state the given rules produce.
     pub fn of(
-        mss: &BTreeSet<MssRule>,
         split: &BTreeSet<SplitRule>,
         dhcp: &BTreeSet<DhcpRule>,
         vlan: &BTreeSet<VlanRule>,
     ) -> Self {
         Self {
-            mss: mss.clone(),
+            mss: BTreeSet::new(),
             split: split.iter().map(SplitRule::comment).collect(),
             dhcp: dhcp.clone(),
             vlan: vlan.clone(),
@@ -527,7 +487,6 @@ pub trait NftOps: Send + Sync {
     /// Replaces the table contents with the given rules in one transaction.
     fn set_nft_rules(
         &self,
-        mss: &BTreeSet<MssRule>,
         split: &BTreeSet<SplitRule>,
         dhcp: &BTreeSet<DhcpRule>,
         vlan: &BTreeSet<VlanRule>,
@@ -551,7 +510,6 @@ fn table() -> Table<'static> {
 
 /// Builds the transaction that replaces the table contents.
 pub fn replace_batch(
-    rules: &BTreeSet<MssRule>,
     split: &BTreeSet<SplitRule>,
     dhcp: &BTreeSet<DhcpRule>,
     vlan: &BTreeSet<VlanRule>,
@@ -571,13 +529,17 @@ pub fn replace_batch(
         policy: Some(NfChainPolicy::Accept),
         ..Chain::default()
     }));
-    batch.add(NfListObject::Chain(Chain {
+    // The chain of the MSS rules of older versions goes (the flush left it
+    // empty; adding it first makes the delete work where there is none).
+    let mss_chain = || Chain {
         family: NfFamily::Bridge,
         table: Cow::Borrowed(TABLE),
         name: Cow::Borrowed(MSS_CHAIN),
         ..Chain::default()
-    }));
-    // The split horizon first: what is dropped needs no clamping.
+    };
+    batch.add(NfListObject::Chain(mss_chain()));
+    batch.delete(NfListObject::Chain(mss_chain()));
+    // The split horizon first.
     for rule in split {
         batch.add(NfListObject::Rule(Rule {
             family: NfFamily::Bridge,
@@ -595,33 +557,6 @@ pub fn replace_batch(
             family: NfFamily::Bridge,
             table: Cow::Borrowed(TABLE),
             chain: Cow::Borrowed(CHAIN),
-            expr: Cow::Owned(rule.statements()),
-            comment: Some(Cow::Owned(rule.comment())),
-            ..Rule::default()
-        }));
-    }
-    // Only TCP SYNs go on to the MSS rules (one rule per port, direction
-    // and IP version); every other frame stops here.
-    if !rules.is_empty() {
-        batch.add(NfListObject::Rule(Rule {
-            family: NfFamily::Bridge,
-            table: Cow::Borrowed(TABLE),
-            chain: Cow::Borrowed(CHAIN),
-            expr: Cow::Owned(vec![
-                syn(),
-                Statement::Jump(JumpTarget {
-                    target: Cow::Borrowed(MSS_CHAIN),
-                }),
-            ]),
-            comment: Some(Cow::Borrowed(GATE)),
-            ..Rule::default()
-        }));
-    }
-    for rule in rules {
-        batch.add(NfListObject::Rule(Rule {
-            family: NfFamily::Bridge,
-            table: Cow::Borrowed(TABLE),
-            chain: Cow::Borrowed(MSS_CHAIN),
             expr: Cow::Owned(rule.statements()),
             comment: Some(Cow::Owned(rule.comment())),
             ..Rule::default()
@@ -660,20 +595,6 @@ pub fn replace_batch(
         }
     }
     batch.to_nftables()
-}
-
-/// `tcp flags syn`: a TCP SYN (also a SYN-ACK).
-fn syn() -> Statement<'static> {
-    Statement::Match(Match {
-        left: Expression::Named(NamedExpression::Payload(Payload::PayloadField(
-            PayloadField {
-                protocol: Cow::Borrowed("tcp"),
-                field: Cow::Borrowed("flags"),
-            },
-        ))),
-        right: Expression::String(Cow::Borrowed("syn")),
-        op: Operator::IN,
-    })
 }
 
 fn nft_error(op: &str, e: impl std::error::Error + Send + Sync + 'static) -> SysError {
@@ -738,14 +659,13 @@ impl NftOps for NftCli {
 
     async fn set_nft_rules(
         &self,
-        rules: &BTreeSet<MssRule>,
         split: &BTreeSet<SplitRule>,
         dhcp: &BTreeSet<DhcpRule>,
         vlan: &BTreeSet<VlanRule>,
     ) -> SysResult<()> {
         timed(
             "apply nftables table bridge wanderlan",
-            helper::apply_ruleset_async(&replace_batch(rules, split, dhcp, vlan)),
+            helper::apply_ruleset_async(&replace_batch(split, dhcp, vlan)),
         )
         .await
     }
@@ -761,10 +681,11 @@ impl NftOps for NftCli {
     }
 }
 
-/// The state from the rules of the table, as (chain, comment). Anything not
-/// in the place this version puts it (an MSS rule in the base chain of an
-/// older version, a missing gate, an unknown rule) yields a state that never
-/// matches the desired one, so the table is written anew.
+/// The state from the rules of the table, as (chain, comment). The MSS rules
+/// of older versions are read as they are (the gate before them, or one in
+/// the base chain of a still older version, says only that they are there);
+/// they, and anything not in the place this version puts it, yield a state
+/// that never matches the desired one, so the table is written anew.
 fn parse_rules(rules: &[(&str, &str)]) -> NftState {
     let mut mss = BTreeSet::new();
     let mut split = BTreeSet::new();
@@ -793,7 +714,7 @@ fn parse_rules(rules: &[(&str, &str)]) -> NftState {
             _ => misplaced = true,
         }
     }
-    if misplaced || gate == mss.is_empty() {
+    if misplaced || (gate && mss.is_empty()) {
         mss.insert(MssRule {
             port: String::from("?"),
             dir: PortDir::In,
@@ -873,16 +794,15 @@ impl<N: NftOps + Sync> NftOps for CachedNft<N> {
 
     async fn set_nft_rules(
         &self,
-        rules: &BTreeSet<MssRule>,
         split: &BTreeSet<SplitRule>,
         dhcp: &BTreeSet<DhcpRule>,
         vlan: &BTreeSet<VlanRule>,
     ) -> SysResult<()> {
-        let result = self.inner.set_nft_rules(rules, split, dhcp, vlan).await;
+        let result = self.inner.set_nft_rules(split, dhcp, vlan).await;
         self.store(
             result
                 .is_ok()
-                .then(|| Some(NftState::of(rules, split, dhcp, vlan))),
+                .then(|| Some(NftState::of(split, dhcp, vlan))),
         );
         result
     }
@@ -913,16 +833,9 @@ mod tests {
     }
 
     #[test]
-    fn batch_json_contains_the_expected_rule() {
-        let rules = BTreeSet::from([MssRule {
-            port: "vx-hub2".into(),
-            dir: PortDir::Out,
-            ipv6: false,
-            mss: 1318,
-        }]);
+    fn the_table_is_replaced_without_mss_clamping() {
         let json = serde_json::to_string(&replace_batch(
-            &rules,
-            &BTreeSet::new(),
+            &BTreeSet::from([split()]),
             &BTreeSet::new(),
             &BTreeSet::new(),
         ))
@@ -931,54 +844,47 @@ mod tests {
             r#""family":"bridge""#,
             r#""flush":{"table""#,
             r#""hook":"forward""#,
-            r#""tcp option":{"name":"maxseg","field":"size"}"#,
-            r#"{"match":{"left":{"tcp option":{"name":"maxseg","field":"size"}},"right":1318,"op":">"}}"#,
-            r#""mangle""#,
-            r#""comment":"wl mss oif vx-hub2 ip 1318""#,
-            r#""oifname""#,
-            // Only TCP SYNs reach the MSS rules.
-            r#""chain":"wl-mss""#,
-            r#"{"jump":{"target":"wl-mss"}}"#,
-            r#""comment":"wl mss gate""#,
         ] {
             assert!(json.contains(needle), "{needle} missing in {json}");
         }
-        // No gate without MSS rules.
-        let json = serde_json::to_string(&replace_batch(
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-        ))
-        .unwrap();
-        assert!(!json.contains("wl mss gate"), "{json}");
+        // The BPF programs of the tunnels clamp the MSS: no gate, no rule
+        // for it; the chain of older versions is deleted (after it is
+        // added, so that the delete works where there is none).
+        for needle in ["wl mss", "maxseg", "jump"] {
+            assert!(!json.contains(needle), "{needle} in {json}");
+        }
+        assert!(
+            json.contains(
+                r#"{"delete":{"chain":{"family":"bridge","table":"wanderlan","name":"wl-mss"}}}"#
+            ),
+            "{json}"
+        );
     }
 
     #[test]
-    fn the_table_of_an_older_version_is_written_anew() {
+    fn the_mss_rules_of_an_older_version_are_read_so_that_they_go() {
         let rule = MssRule {
             port: "vx-a".into(),
-            dir: PortDir::In,
+            dir: PortDir::Out,
             ipv6: false,
             mss: 1318,
         };
         let comment = rule.comment();
-        let want = NftState::of(
-            &BTreeSet::from([rule]),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-        );
-        // This version: the gate in the base chain, the rule behind it.
-        let now = parse_rules(&[(CHAIN, GATE), (MSS_CHAIN, &comment)]);
-        assert_eq!(now, want);
-        // An older version: the MSS rule in the base chain, no gate.
+        // 1.1.x: the gate in the base chain, the rules behind it. Read as
+        // they are (a restarted daemon takes the path MTU from them).
+        let old = parse_rules(&[(CHAIN, GATE), (MSS_CHAIN, &comment)]);
+        assert_eq!(old.mss, BTreeSet::from([rule]));
+        // This version wants none: the table is written anew.
+        let want = NftState::of(&BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new());
+        assert_ne!(old, want);
+        // Older still: the MSS rule in the base chain; a gate without
+        // rules, a rule without the gate.
         assert_ne!(parse_rules(&[(CHAIN, &comment)]), want);
-        // A gate without rules, a rule without the gate.
+        assert_ne!(parse_rules(&[(CHAIN, GATE)]), want);
         assert_ne!(parse_rules(&[(MSS_CHAIN, &comment)]), want);
-        assert!(!parse_rules(&[(CHAIN, GATE)]).is_empty());
         // Nothing: the empty state.
-        assert!(parse_rules(&[]).is_empty());
+        assert_eq!(parse_rules(&[]), want);
+        assert!(want.is_empty());
     }
 
     /// Counts the reads of the rules.
@@ -995,7 +901,6 @@ mod tests {
         }
         async fn set_nft_rules(
             &self,
-            _: &BTreeSet<MssRule>,
             _: &BTreeSet<SplitRule>,
             _: &BTreeSet<DhcpRule>,
             _: &BTreeSet<VlanRule>,
@@ -1020,24 +925,17 @@ mod tests {
             1
         );
         // A write is remembered.
-        let rules = BTreeSet::from([MssRule {
-            port: "vx-a".into(),
-            dir: PortDir::In,
-            ipv6: false,
-            mss: 1318,
+        let dhcp = BTreeSet::from([DhcpRule {
+            port: "ens19".into(),
+            vid: 14,
         }]);
         cached
-            .set_nft_rules(&rules, &BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new())
+            .set_nft_rules(&BTreeSet::new(), &dhcp, &BTreeSet::new())
             .await
             .unwrap();
         assert_eq!(
             cached.nft_state().await.unwrap(),
-            Some(NftState::of(
-                &rules,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
-                &BTreeSet::new()
-            ))
+            Some(NftState::of(&BTreeSet::new(), &dhcp, &BTreeSet::new()))
         );
         cached.delete_table().await.unwrap();
         assert_eq!(cached.nft_state().await.unwrap(), None);
@@ -1068,7 +966,6 @@ mod tests {
     #[test]
     fn split_horizon_rules_drop_between_their_ports() {
         let json = serde_json::to_string(&replace_batch(
-            &BTreeSet::new(),
             &BTreeSet::from([split()]),
             &BTreeSet::new(),
             &BTreeSet::new(),
@@ -1102,7 +999,6 @@ mod tests {
         let cached = CachedNft::new(Counting::default(), Duration::from_secs(60));
         cached
             .set_nft_rules(
-                &BTreeSet::new(),
                 &BTreeSet::from([split()]),
                 &BTreeSet::new(),
                 &BTreeSet::new(),
@@ -1133,10 +1029,9 @@ mod tests {
             DhcpRule::from_comment("wl dhcp-bcast iif ens19 vlan x"),
             None
         );
-        let (mss, split) = (BTreeSet::new(), BTreeSet::new());
+        let split = BTreeSet::new();
         let dhcp = BTreeSet::from([rule.clone()]);
-        let json =
-            serde_json::to_string(&replace_batch(&mss, &split, &dhcp, &BTreeSet::new())).unwrap();
+        let json = serde_json::to_string(&replace_batch(&split, &dhcp, &BTreeSet::new())).unwrap();
         for needle in [
             r#"{"match":{"left":{"meta":{"key":"iifname"}},"right":"ens19","op":"=="}}"#,
             r#"{"match":{"left":{"payload":{"protocol":"vlan","field":"id"}},"right":14,"op":"=="}}"#,
@@ -1152,11 +1047,11 @@ mod tests {
         let comment = rule.comment();
         assert_eq!(
             parse_rules(&[(CHAIN, &comment)]),
-            NftState::of(&mss, &split, &dhcp, &BTreeSet::new())
+            NftState::of(&split, &dhcp, &BTreeSet::new())
         );
         assert_ne!(
             parse_rules(&[(MSS_CHAIN, &comment)]),
-            NftState::of(&mss, &split, &dhcp, &BTreeSet::new())
+            NftState::of(&split, &dhcp, &BTreeSet::new())
         );
     }
 
@@ -1189,8 +1084,8 @@ mod tests {
         }
         assert_eq!(VlanRule::from_comment("wl vlan eth1"), None);
         assert_eq!(VlanRule::from_comment("wl vlan eth1 i11x more"), None);
-        let (mss, split, dhcp) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        let json = serde_json::to_string(&replace_batch(&mss, &split, &dhcp, &vlan)).unwrap();
+        let (split, dhcp) = (BTreeSet::new(), BTreeSet::new());
+        let json = serde_json::to_string(&replace_batch(&split, &dhcp, &vlan)).unwrap();
         for needle in [
             r#""name":"pre""#,
             r#""hook":"prerouting","prio":-300"#,
@@ -1209,14 +1104,13 @@ mod tests {
         let translate = json.find(r#""comment":"wl vlan eth1 i111>11""#);
         assert!(drop.is_some() && drop < translate, "{json}");
         // Without VLAN rules, no chains for them.
-        let json =
-            serde_json::to_string(&replace_batch(&mss, &split, &dhcp, &BTreeSet::new())).unwrap();
+        let json = serde_json::to_string(&replace_batch(&split, &dhcp, &BTreeSet::new())).unwrap();
         assert!(!json.contains("prerouting"), "{json}");
         // Read back from their chains; anywhere else the table is written
         // anew.
         let read: Vec<(&str, String)> = vlan.iter().map(|r| (r.chain(), r.comment())).collect();
         let read: Vec<(&str, &str)> = read.iter().map(|(c, r)| (*c, r.as_str())).collect();
-        let want = NftState::of(&mss, &split, &dhcp, &vlan);
+        let want = NftState::of(&split, &dhcp, &vlan);
         assert_eq!(parse_rules(&read), want);
         assert_ne!(
             parse_rules(&[(POST_CHAIN, "wl vlan eth1 i11x")]),
