@@ -10,6 +10,39 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A shaper on the tunnels
+
+- `shape` (`off`, `auto` or a rate like `500mbit`, `1.5gbit`; default
+  `off`), a new setting of each site (`wanderlan settings shape`, Settings
+  `8`, `local.toml`): a `cake` root qdisc on every tunnel interface,
+  `bandwidth <rate> besteffort nonat`, handle `574c:`. Where a buffer on the
+  way overflows (the tap device of a busy VM host towards the receiving VM:
+  TCP retransmit storms that more cores or queues do not cure), the queue is
+  then in this box, where cake drops early and per flow, or marks with ECN
+  where both endpoints negotiated it. It costs a little of the peak
+  throughput. The rate counts the frames in the tunnel as the speed test
+  does, no overhead.
+- `auto`: 90 % of the latest measurement through each tunnel towards its
+  peer (`wanderlan speedtest`, `wanderlan tune` or the calibration of
+  `rps_transport = auto`, started on either box: the box that measures
+  tells the peer, with a new request `measured` of the speed test that an
+  older peer refuses without harm; kept while the daemon runs). A tunnel
+  not measured yet has none, and the status says how to measure it. While
+  a test sends frames through a tunnel, from either side, its shaper is
+  lifted (it would measure the shaper) and comes back 10 s after.
+- Through the reconcile like the rest: put in place, its rate changed in
+  place, removed with `off` and with its tunnel; the BPF programs on the
+  clsact qdisc of the tunnel stay as they are. A root qdisc of someone else
+  on a tunnel is never replaced or removed (the log and the status say
+  so). Without `sch_cake` (`wanderlan kernel` checks it) the setting has
+  no effect and the log and the status say so; the start does not warn
+  about it where the setting is off.
+- `wanderlan status` (and the details of a peer in the terminal UI) shows
+  each tunnel's shaper: its rate, what it dropped and marked with ECN (from
+  cake's statistics), or why there is none; `wanderlan perf` what it
+  dropped and marked while watching, and where packets were lost without a
+  shaper it names `shape auto`.
+
 ### The BPF programs read and write the frames directly, CAP_PERFMON only while loading
 
 - Every BPF program of the interfaces comes in two variants with the same

@@ -106,7 +106,8 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
 * The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf` and
   `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor kernels
   have them; the service loads them when it starts); for a local breakout
-  also the NAT modules of nftables, which the kernel loads by itself. The
+  also the NAT modules of nftables, and for the setting `shape` the module
+  `sch_cake`, which the kernel loads by itself. The
   MSS clamping, the VLAN mappings, the split horizon of a site that passes
   VLANs on between servers, the broadcast DHCP replies, the splitting of
   packets where fragments are lost, the clients behind NAT and which frames
@@ -935,6 +936,7 @@ was not restarted in between.
 | `rps_trunk` (local) | `"off"` | The same for the trunk ports: `"off"` or `"on"`. |
 | `skip_conntrack` (local) | `"clients"` | Which tunnel packets skip connection tracking where it is loaded: `"clients"` (on a site with clients those that come in at its tunnel port, from clients and servers alike), `"all"` (on a server every tunnel packet, both ways), `"off"`. |
 | `fragments` (local) | `"auto"` | Where IPv4 packets too large for the path are split: `"auto"` (by this box towards the peers whose path loses fragments, else the tunnel packets outside), `"inside"` (by this box towards every peer whose path is smaller than a full frame), `"outside"`. See [MTU and MSS](#mtu-and-mss). |
+| `shape` (local) | `"off"` | A shaper (`cake`) on every tunnel of this site: `"off"`, `"auto"` (90 % of what was measured through each tunnel towards its peer) or a rate such as `"500mbit"`, `"1.5gbit"`. See [Performance](#performance). |
 
 Every file is checked when it is loaded or applied; problems are reported
 with file and line:
@@ -1082,7 +1084,12 @@ once more before every start in case that could not run):
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules. What 1.1.x had there besides (the rules `wl learn` with their sets
   `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
-  next reconcile, after the programs that do it now are in place.
+  next reconcile, after the programs that do it now are in place;
+* with `shape` (see [Performance](#performance)): a `cake` root qdisc on
+  each tunnel interface, handle `574c:` (`tc qdisc show dev <tunnel>`:
+  `qdisc cake 574c: root … bandwidth … besteffort … nonat`). It goes with
+  the tunnel, and with `shape = "off"`; a root qdisc with another handle
+  is someone else's and is never replaced or removed.
 
 Everything it creates carries the interface alias `wanderlan` (a tunnel
 `wanderlan <peer>`); foreign interfaces are never touched (a foreign `br0`
@@ -1220,7 +1227,7 @@ checked.)
 
 ### Performance
 
-What limits the throughput is mostly the box, not the tunnel. Three
+What limits the throughput is mostly the box, not the tunnel. Four
 settings of each site (`wanderlan settings`, Settings `8`) tune it; all of
 them only change the box itself:
 
@@ -1256,6 +1263,40 @@ them only change the box itself:
   there is no `auto`: compare with `wanderlan speedtest`.
 * **`skip_conntrack`** (`clients`, `all`, `off`; default `clients`): see
   "Clients behind NAT".
+* **`shape`** (`off`, `auto` or a rate like `500mbit`, `1.5gbit`; default
+  `off`): a shaper on every tunnel of this site, slightly below what the
+  tunnel carries. Where a buffer on the way is the bottleneck (the tap
+  device of a busy VM host towards the receiving VM, a slow uplink), TCP
+  with CUBIC fills it until it overflows, and the losses come in bursts:
+  retransmit storms that more cores or queues do not cure. With a shaper
+  the queue is in this box instead: a `cake` qdisc on the tunnel interface
+  (`bandwidth <rate> besteffort nonat`) queues per flow and, with COBALT
+  (CoDel's way), drops early and few; where both endpoints of a connection
+  negotiated ECN it marks the packets instead of dropping them (wanderlan
+  cannot switch ECN on: that is up to the end devices). It costs a little
+  of the peak throughput (the rate is below the capacity, and each packet
+  goes through the qdisc). `auto` shapes each tunnel to 90 % of what was
+  measured through it towards its peer: by `wanderlan speedtest <site>` or
+  `wanderlan tune <site>` (and the calibration of `rps_transport = auto`)
+  started on either box (the box that measures tells the peer what it
+  received; an older peer does not take that); the latest measurement
+  counts, kept while the daemon runs. A tunnel not measured yet has no
+  shaper (the status says `not measured yet`); towards a client, start the
+  test on the client. While a test sends through a tunnel, from either
+  side, its shaper is lifted (else the test would measure the shaper),
+  and it comes back 10 s after. A fixed rate shapes every tunnel alike.
+  The rate counts the frames in the tunnel as they leave the interface
+  (Ethernet frames without the VLAN tag the tunnel adds, as the speed test
+  counts them), with no overhead for the outer headers (no `overhead`
+  keyword; with full frames the tunnel packets are about 3 % larger: IP,
+  UDP and VXLAN around each frame).
+  The BPF programs of the tunnel run before the qdisc; both stay as they
+  are when the other changes. Where the kernel has no cake (module
+  `sch_cake`; `wanderlan kernel`), the setting has no effect, and the log
+  and the status say so; a root qdisc of someone else on a tunnel is left
+  alone (the log and the status say that too). `wanderlan status` shows
+  each tunnel's shaper with what it dropped and marked, `wanderlan perf`
+  what it dropped and marked while watching.
 
 RPS only touches cards with one receive queue, on a box with more than one
 core, where nobody set it before; the old value comes back when the
@@ -1412,7 +1453,7 @@ clicked.
 | `5` | Log: live events in local time (`t`: UTC), filter by level (`l`), site (`p`) and text (`/`). |
 | `6` | Setup: new network or join; on a configured site invite (`i`), open invitations (`I`) and reset (`R`). |
 | `7` | Breakout: the [local breakouts](#local-breakout) of all sites, grouped by tunnel (server → client), per VLAN, with uplink and exceptions; for this site where IPv4 and IPv6 leave now (or why they go through the tunnel) and the traffic, above it the uplinks of this box. New (`n`), edit (`Enter`; `Enter` on the uplink lists the interfaces of this box to choose from), remove (`d`), search (`/`), one tunnel after the other (`f`). With UPnP on, the column `UPNP` and the detail lines show the ports its devices opened. |
-| `8` | Settings of this host only (this site, trunk, commit timeout, path MTU check, MSS, its ports, RPS transport, RPS trunk, skip conntrack, and what the kernel lacks and which way wanderlan takes instead), each with an explanation, the trunk of every tunnel, and the role and rights of this site. `Enter` on a trunk lists the interfaces of the host to choose from (`Space`, `m`: main port). Saved, a setting (also a trunk) is applied at once, not kept in the draft; `c` keeps it. |
+| `8` | Settings of this host only (this site, trunk, commit timeout, path MTU check, MSS, its ports, RPS transport, RPS trunk, skip conntrack, fragments, shape, and what the kernel lacks and which way wanderlan takes instead), each with an explanation, the trunk of every tunnel, and the role and rights of this site. `Enter` on a trunk lists the interfaces of the host to choose from (`Space`, `m`: main port). Saved, a setting (also a trunk) is applied at once, not kept in the draft; `c` keeps it. |
 
 Changes of the network are collected in a draft (the settings of this host
 and its trunk ports are applied when saved); the status line says how many it holds,
@@ -1451,7 +1492,7 @@ and keeps trying.
 | `wanderlan site vlans <name> <vlans\|default>` | The VLANs of a site |
 | `wanderlan vlans <vlans\|all>` | The VLANs of the network |
 | `wanderlan map add <client> <source> <mapped\|native>` / `wanderlan map del <site> <source>` | VLAN mappings: source VLAN = mapped VLAN on the trunk of a client |
-| `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`, `rps-transport`, `rps-trunk`, `skip-conntrack`, `fragments`): shown, or one changed. Only this site's: every site sets its own |
+| `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`, `rps-transport`, `rps-trunk`, `skip-conntrack`, `fragments`, `shape`): shown, or one changed. Only this site's: every site sets its own |
 | `wanderlan trunk <site> <interfaces\|default>` | Trunk ports of the tunnel to a site, or (this site's name) of the default trunk; several separated by commas |
 | `wanderlan own-vlans <site> <vlans\|none>` | Own VLANs of a site (trunk and its own clients only) |
 | `wanderlan tunnel-vlans <site> <site> <vlans\|all\|none>` | The most the tunnel between two sites carries |

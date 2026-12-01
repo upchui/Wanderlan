@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::BRIDGE_NAME;
-use crate::config::{Config, ConntrackSkip, Fragments, LocalVid, NATIVE_VID, Network, TunnelMode};
+use crate::config::{
+    Config, ConntrackSkip, Fragments, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT, SHAPE_MIN,
+    Shape, TunnelMode,
+};
 use crate::forwarding;
 use crate::identity::{PeerIdentity, SiteId};
 use crate::mtu;
@@ -122,6 +125,8 @@ pub struct TunnelSpec {
     pub down_reason: Option<String>,
     /// VLAN membership: the VLANs both ends take part in.
     pub vlans: PortVlans,
+    /// The rate of its shaper in bit/s (`shape`), if it has one.
+    pub shape: Option<u64>,
 }
 
 /// Everything wanderlan manages on one site.
@@ -267,6 +272,14 @@ pub struct Runtime {
     /// The ports the devices of a breakout with UPnP opened, by its number
     /// ([`crate::breakout::id`]).
     pub upnp: BTreeMap<u16, Vec<crate::upnp::PortMapping>>,
+    /// What the latest speed test or calibration measured through the
+    /// tunnel to a peer towards it (bit/s of the frames in the tunnel): the
+    /// capacity `shape = "auto"` shapes below.
+    pub measured_up: BTreeMap<SiteId, u64>,
+    /// The peers whose tunnel is measured right now (a speed test or a
+    /// calibration, by either side): no shaper on it meanwhile, else the
+    /// measurement would see the shaper's rate, not the tunnel's.
+    pub unshaped: BTreeSet<SiteId>,
 }
 
 impl Runtime {
@@ -461,6 +474,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             remote,
             isolated: passing.isolated.contains(&peer),
             vlans: carried.iter().map(|v| (v, VlanFlags::TAGGED)).collect(),
+            shape: shape_of(cfg, runtime, peer),
         });
     }
 
@@ -967,6 +981,27 @@ fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTree
         .collect()
 }
 
+/// The rate (bit/s) of the shaper of the tunnel to `peer` (see
+/// [`crate::sys::shape`]): the one of `shape`, or with `auto`
+/// [`SHAPE_AUTO_PERCENT`] of what was measured towards the peer (none
+/// before). None while the tunnel is measured.
+pub fn shape_of(cfg: &Config, runtime: &Runtime, peer: SiteId) -> Option<u64> {
+    if runtime.unshaped.contains(&peer) {
+        return None;
+    }
+    match cfg.local.shape {
+        Shape::Off => None,
+        Shape::Rate(bps) => Some(bps),
+        Shape::Auto => runtime.measured_up.get(&peer).copied().and_then(auto_shape),
+    }
+}
+
+/// The rate `shape = "auto"` shapes a tunnel to that carries `measured`
+/// (bit/s): [`SHAPE_AUTO_PERCENT`] of it, none where that is too little.
+pub fn auto_shape(measured: u64) -> Option<u64> {
+    Some(measured / 100 * SHAPE_AUTO_PERCENT).filter(|bps| *bps >= SHAPE_MIN)
+}
+
 /// VLAN membership and translation rules of the trunk.
 ///
 /// * A native mapping makes the shared VLAN the untagged VLAN of the trunk.
@@ -1193,6 +1228,42 @@ mod tests {
         // outside: never.
         cfg.local.fragments = Fragments::Outside;
         assert!(derive(&cfg, &runtime).frag.is_empty());
+    }
+
+    #[test]
+    fn the_tunnels_are_shaped_as_the_site_says() {
+        let mut cfg = config("heim");
+        let id = |name: &str| cfg.network.named(name).next().unwrap().id;
+        let (buero, haus3) = (id("buero"), id("haus3"));
+        let mut runtime = Runtime {
+            measured_up: [(buero, 500_000_000)].into(),
+            ..Runtime::default()
+        };
+        let shapes = |cfg: &Config, runtime: &Runtime| -> BTreeMap<String, Option<u64>> {
+            derive(cfg, runtime)
+                .tunnels
+                .iter()
+                .map(|t| (t.peer_name.clone(), t.shape))
+                .collect()
+        };
+        assert!(shapes(&cfg, &runtime).values().all(Option::is_none), "off");
+        cfg.local.shape = Shape::Rate(100_000_000);
+        assert!(
+            shapes(&cfg, &runtime)
+                .values()
+                .all(|s| *s == Some(100_000_000))
+        );
+        // auto: 90 % of what was measured; a tunnel not measured has none.
+        cfg.local.shape = Shape::Auto;
+        let auto = shapes(&cfg, &runtime);
+        assert_eq!(auto["buero"], Some(450_000_000));
+        assert_eq!(auto["haus3"], None);
+        // While a tunnel is measured: none on it.
+        runtime.unshaped.insert(buero);
+        assert_eq!(shapes(&cfg, &runtime)["buero"], None);
+        runtime.unshaped.clear();
+        runtime.measured_up.insert(haus3, 1000);
+        assert_eq!(shapes(&cfg, &runtime)["haus3"], None, "too little to shape");
     }
 
     #[test]

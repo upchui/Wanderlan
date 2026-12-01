@@ -608,6 +608,124 @@ impl std::str::FromStr for Fragments {
     }
 }
 
+/// A shaper on each tunnel of this site (`shape`): a `cake` qdisc slightly
+/// below the tunnel's capacity keeps the queue in this box, where it drops
+/// (or marks with ECN) early and fairly per flow, instead of a buffer on
+/// the way that overflows (see [`crate::sys::shape`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Shape {
+    /// No shaper (the queue is wherever the path has it).
+    #[default]
+    Off,
+    /// [`SHAPE_AUTO_PERCENT`] of what was measured through each tunnel
+    /// towards its peer (a speed test, a calibration); a tunnel not measured
+    /// yet has none.
+    Auto,
+    /// The same rate on every tunnel, in bit/s of the frames in it.
+    Rate(u64),
+}
+
+/// The share of the measured capacity `shape = "auto"` shapes to, percent.
+pub const SHAPE_AUTO_PERCENT: u64 = 90;
+/// The lowest rate of a shaper (bit/s).
+pub const SHAPE_MIN: u64 = 1000;
+
+impl Shape {
+    /// For displays.
+    pub fn label(self) -> String {
+        match self {
+            Self::Off => "off".into(),
+            Self::Auto => format!("auto ({SHAPE_AUTO_PERCENT} % of the measured rate)"),
+            Self::Rate(bps) => format!("{} (every tunnel)", format_rate(bps)),
+        }
+    }
+}
+
+impl fmt::Display for Shape {
+    /// Its value in `local.toml`: `off`, `auto` or a rate (`500mbit`).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Auto => f.write_str("auto"),
+            Self::Rate(bps) => f.write_str(&format_rate(*bps)),
+        }
+    }
+}
+
+impl std::str::FromStr for Shape {
+    type Err = String;
+
+    /// `off`, `auto` or a rate (`500mbit`, `1.5gbit`; also the labels).
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        let word = text.split(" (").next().unwrap_or(text);
+        match word {
+            "off" => return Ok(Self::Off),
+            "auto" => return Ok(Self::Auto),
+            _ => {}
+        }
+        match parse_rate(word) {
+            Some(bps) if bps >= SHAPE_MIN => Ok(Self::Rate(bps)),
+            Some(_) => Err(format!("\"{text}\" is below the lowest rate, 1kbit")),
+            None => Err(format!(
+                "\"{text}\" is not off, auto or a rate like 500mbit or 1.5gbit"
+            )),
+        }
+    }
+}
+
+/// The units of a rate, in bit/s, the largest first.
+const RATE_UNITS: [(&str, u64); 5] = [
+    ("tbit", 1_000_000_000_000),
+    ("gbit", 1_000_000_000),
+    ("mbit", 1_000_000),
+    ("kbit", 1_000),
+    ("bit", 1),
+];
+
+/// A rate as tc writes it: a number (up to three decimals) and `bit`,
+/// `kbit`, `mbit`, `gbit` or `tbit` (any case, `/s` allowed): bit/s.
+pub fn parse_rate(text: &str) -> Option<u64> {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text.strip_suffix("/s").unwrap_or(&text);
+    let (number, scale) = RATE_UNITS
+        .iter()
+        .find_map(|(unit, scale)| Some((text.strip_suffix(unit)?.trim_end(), *scale)))?;
+    let (whole, part) = number.split_once('.').unwrap_or((number, ""));
+    if whole.is_empty()
+        || part.len() > 3
+        || !(whole.chars().chain(part.chars())).all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let thousandths: u64 = format!("{part:0<3}").parse().ok()?;
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(thousandths)?
+        .checked_mul(scale)
+        .map(|v| v / 1000)
+}
+
+/// A rate in bit/s as [`parse_rate`] reads it, in the largest unit it can
+/// be said in exactly with up to three decimals: `500mbit`, `1.5gbit`.
+pub fn format_rate(bps: u64) -> String {
+    for (unit, scale) in RATE_UNITS {
+        let thousandths = u128::from(bps) * 1000 / u128::from(scale);
+        if bps >= scale && thousandths * u128::from(scale) == u128::from(bps) * 1000 {
+            let (whole, part) = (thousandths / 1000, thousandths % 1000);
+            return if part == 0 {
+                format!("{whole}{unit}")
+            } else {
+                let part = format!("{part:03}");
+                format!("{whole}.{}{unit}", part.trim_end_matches('0'))
+            };
+        }
+    }
+    format!("{bps}bit")
+}
+
 /// The ports of one site; `None`: the default of the network.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct SitePorts {
@@ -812,6 +930,8 @@ pub struct Local {
     pub skip_conntrack: ConntrackSkip,
     /// Where packets too large for the path are split.
     pub fragments: Fragments,
+    /// The shaper on the tunnels.
+    pub shape: Shape,
 }
 
 impl Local {
@@ -1104,5 +1224,59 @@ mod tests {
         network.rename_site(id("old"), "older");
         assert_eq!(network.sites[0].uplink, Some(id("older")));
         assert!(network.site(id("older")).is_some());
+    }
+
+    #[test]
+    fn rates_read_and_write_as_tc_has_them() {
+        for (text, bps) in [
+            ("500mbit", 500_000_000),
+            ("1.5gbit", 1_500_000_000),
+            ("100Mbit", 100_000_000),
+            ("2 Gbit/s", 2_000_000_000),
+            ("64kbit", 64_000),
+            ("1234.567kbit", 1_234_567),
+            ("999bit", 999),
+            ("0.25gbit", 250_000_000),
+        ] {
+            assert_eq!(parse_rate(text), Some(bps), "{text}");
+            assert_eq!(parse_rate(&format_rate(bps)), Some(bps), "{text}");
+        }
+        assert_eq!(format_rate(1_500_000_000), "1.5gbit");
+        assert_eq!(format_rate(500_000_000), "500mbit");
+        assert_eq!(format_rate(250_000_000), "250mbit");
+        assert_eq!(format_rate(1_234_567), "1234.567kbit");
+        for wrong in [
+            "",
+            "500",
+            "mbit",
+            "1.2345gbit",
+            "-5mbit",
+            "5 mbits",
+            "1e3mbit",
+            ".5gbit",
+        ] {
+            assert_eq!(parse_rate(wrong), None, "{wrong}");
+        }
+        assert_eq!(parse_rate("99999999999tbit"), None, "too large");
+
+        assert_eq!("off".parse::<Shape>(), Ok(Shape::Off));
+        assert_eq!("auto".parse::<Shape>(), Ok(Shape::Auto));
+        assert_eq!(" 1.5gbit ".parse::<Shape>(), Ok(Shape::Rate(1_500_000_000)));
+        for shape in [Shape::Off, Shape::Auto, Shape::Rate(100_000_000)] {
+            assert_eq!(shape.to_string().parse::<Shape>(), Ok(shape));
+            assert_eq!(shape.label().parse::<Shape>(), Ok(shape), "the label too");
+        }
+        assert!(
+            "500bit"
+                .parse::<Shape>()
+                .unwrap_err()
+                .contains("lowest rate")
+        );
+        assert!(
+            "fast"
+                .parse::<Shape>()
+                .unwrap_err()
+                .contains("not off, auto or a rate")
+        );
     }
 }

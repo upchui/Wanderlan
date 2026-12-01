@@ -6,6 +6,7 @@ use std::net::SocketAddrV4;
 use super::netlink::Netlink;
 use super::nft::{CachedNft, NftCli, NftOps, NftState};
 use super::nft_ip::{LearnCli, LearnOps, LearnState, LearnTable, Seen};
+use super::shape::{ShapeOps, ShapeState};
 
 /// How long what was read of the table of older versions is trusted.
 const NFT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
@@ -152,6 +153,18 @@ impl TcOps for LinuxSystem {
     }
     async fn hook_counts(&self) -> SysResult<BTreeMap<(u32, Count), u64>> {
         self.net.hook_counts().await
+    }
+}
+
+impl ShapeOps for LinuxSystem {
+    async fn shape_state(&self) -> ShapeState {
+        self.net.shape_state().await
+    }
+    async fn set_shaper(&self, index: u32, bps: u64) -> SysResult<()> {
+        self.net.set_shaper(index, bps).await
+    }
+    async fn del_shaper(&self, index: u32) -> SysResult<()> {
+        self.net.del_shaper(index).await
     }
 }
 

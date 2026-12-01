@@ -2743,3 +2743,130 @@ async fn without_writable_sysctls_a_family_breaks_out_only_if_forwarding_is_on()
         on.breakout[0].sysctls
     );
 }
+
+/// The desired state of heim with every tunnel shaped to `rate` (bit/s),
+/// and a program on the egress of vx-buero (it splits packets).
+fn shaped(rate: Option<u64>) -> Desired {
+    let mut d = desired("heim");
+    for t in &mut d.tunnels {
+        t.shape = rate;
+    }
+    d.frag.insert("vx-buero".into(), 1446);
+    d
+}
+
+/// The rate (bytes/s) of wanderlan's cake on a link.
+fn cake(net: &FakeNet, name: &str) -> Option<u64> {
+    net.root(name)
+        .filter(crate::sys::shape::RootQdisc::ours)
+        .and_then(|r| r.rate)
+}
+
+#[tokio::test]
+async fn the_tunnels_get_a_shaper_and_lose_it_again() {
+    let net = fresh();
+    let mut d = shaped(Some(100_000_000));
+    run(&net, &d).await;
+    for t in &d.tunnels {
+        assert_eq!(cake(&net, &t.name), Some(12_500_000), "{}", t.name);
+    }
+    let program = net.hook("vx-buero", Direction::Egress);
+    assert!(program.is_some());
+    assert!(run(&net, &d).await.is_empty(), "in place: nothing to do");
+    // Another rate: changed in place; the program and its qdisc stay.
+    d.tunnels
+        .iter_mut()
+        .find(|t| t.name == "vx-buero")
+        .unwrap()
+        .shape = Some(200_000_000);
+    assert_eq!(
+        run(&net, &d).await,
+        vec![Change::SetShaper {
+            dev: "vx-buero".into(),
+            rate: 200_000_000
+        }]
+    );
+    assert_eq!(cake(&net, "vx-buero"), Some(25_000_000));
+    assert_eq!(net.hook("vx-buero", Direction::Egress), program);
+    // Off: the shapers go, the program and its qdisc stay.
+    let changes = run(&net, &shaped(None)).await;
+    assert_eq!(
+        changes,
+        d.tunnels
+            .iter()
+            .map(|t| Change::DelShaper {
+                dev: t.name.clone()
+            })
+            .collect::<Vec<_>>()
+    );
+    assert!(net.state().roots.is_empty());
+    assert!(net.tc("vx-buero").clsact);
+    assert_eq!(net.hook("vx-buero", Direction::Egress), program);
+    // A tunnel that goes takes its shaper along.
+    run(&net, &d).await;
+    assert!(teardown(&net, |_| {}).await.is_ok());
+    assert!(net.state().roots.is_empty());
+}
+
+#[tokio::test]
+async fn a_root_qdisc_of_someone_else_is_left_alone() {
+    let net = fresh();
+    run(&net, &shaped(None)).await;
+    net.add_foreign_root("vx-buero", "fq_codel", 0x1_0000);
+    // A cake of someone else is someone else's too (another handle).
+    net.add_foreign_root("vx-haus2", "cake", 0x8001_0000);
+    let d = shaped(Some(100_000_000));
+    let changes = run(&net, &d).await;
+    assert_eq!(
+        changes,
+        vec![Change::SetShaper {
+            dev: "vx-haus3".into(),
+            rate: 100_000_000
+        }]
+    );
+    assert_eq!(net.root("vx-buero").unwrap().kind, "fq_codel");
+    assert_eq!(net.root("vx-haus2").unwrap().handle, 0x8001_0000);
+    let actual = Actual::observe(&net).await.unwrap();
+    let left = shape::left_out(&d, &actual);
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(
+        left[0].starts_with("vx-buero: a root qdisc of someone else is on it (fq_codel 1:)"),
+        "{left:?}"
+    );
+    // Off: only ours goes.
+    assert_eq!(
+        run(&net, &shaped(None)).await,
+        vec![Change::DelShaper {
+            dev: "vx-haus3".into()
+        }]
+    );
+    assert_eq!(net.root("vx-buero").unwrap().kind, "fq_codel");
+    assert_eq!(net.root("vx-haus2").unwrap().handle, 0x8001_0000);
+}
+
+#[tokio::test]
+async fn without_cake_the_tunnels_run_unshaped() {
+    let net = fresh();
+    net.without_cake();
+    let d = shaped(Some(100_000_000));
+    // Tried, then left out: no error.
+    run(&net, &d).await;
+    assert!(net.state().roots.is_empty());
+    assert!(net.link("vx-buero").unwrap().admin_up);
+    net.take_calls();
+    assert!(run(&net, &d).await.is_empty());
+    assert!(net.take_calls().is_empty(), "not tried again");
+    let left = shape::left_out(&d, &Actual::observe(&net).await.unwrap());
+    assert_eq!(
+        left,
+        ["The tunnels are not shaped: no cake (the setting shape has no effect)"]
+    );
+    assert!(
+        Change::SetShaper {
+            dev: "vx-buero".into(),
+            rate: 1_500_000_000
+        }
+        .to_string()
+        .contains("Shaping vx-buero to 1.5gbit")
+    );
+}

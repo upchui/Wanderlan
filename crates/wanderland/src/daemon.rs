@@ -43,6 +43,7 @@ use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::nft::PortDir;
 use wanderlan_core::sys::nft_ip::LearnOps as _;
 use wanderlan_core::sys::observe::ObserveOps as _;
+use wanderlan_core::sys::shape::ShapeOps as _;
 use wanderlan_core::sys::tc::{Direction, TcAction, TcOps as _};
 use wanderlan_core::sys::{LinkKind, NetOps as _};
 use wanderlan_core::topology::{self, ForwardingKey, TunnelKind};
@@ -342,6 +343,27 @@ pub enum Input {
         /// What happened.
         event: crate::speedtest::TunedBy,
     },
+    /// A measurement through the tunnel to a peer begins: its shaper goes
+    /// meanwhile (see `shaping`); `ready` hears when it is gone.
+    Unshape {
+        /// The peer.
+        peer: SiteId,
+        /// Told when the shaper is gone.
+        ready: oneshot::Sender<()>,
+    },
+    /// That measurement ended (the shaper comes back a little later).
+    Reshape {
+        /// The peer.
+        peer: SiteId,
+    },
+    /// A speed test or calibration (of this box, or of the peer) measured
+    /// what the tunnel to a peer carries towards it (bit/s).
+    MeasuredUp {
+        /// The peer.
+        peer: SiteId,
+        /// What it carries.
+        bps: u64,
+    },
     /// SIGHUP: the files were changed by hand.
     Reload,
     /// The inviting site answered our join request.
@@ -628,6 +650,8 @@ struct Controller {
     /// Who waits for an optimization started by hand: for its end, or
     /// (detached) only until it measures.
     tuning_waiters: BTreeMap<SiteId, (bool, ApiReply)>,
+    /// The shapers lifted while their tunnel is measured.
+    lifts: crate::shaping::Lifts,
     /// The trunks in one switch network with a peer, by mapped VLAN (see
     /// [`shared_switch`]).
     shared: BTreeMap<(String, u16), SharedState>,
@@ -921,6 +945,7 @@ impl Controller {
             calibration_tried: BTreeMap::new(),
             tuning: BTreeMap::new(),
             tuning_waiters: BTreeMap::new(),
+            lifts: crate::shaping::Lifts::default(),
             shared: BTreeMap::new(),
             former_binds: Vec::new(),
             last_bind: None,
@@ -2247,8 +2272,24 @@ impl Controller {
                 peer,
                 automatic,
                 result,
-            } => self.calibrated(peer, automatic, result),
+            } => {
+                // What the peer received from here (with what it keeps).
+                let up = result.as_ref().ok().map(|c| c.there.kept());
+                self.calibrated(peer, automatic, result);
+                if let Some(bps) = up.filter(|bps| *bps > 0) {
+                    self.measured_up(peer, bps).await;
+                }
+            }
             Input::TunedBy { peer, event } => self.tuned_by(peer, event),
+            Input::Unshape { peer, ready } => {
+                self.lifts.lift(peer);
+                if self.runtime.unshaped.insert(peer) && self.shaping() {
+                    self.reconcile().await;
+                }
+                let _ = ready.send(());
+            }
+            Input::Reshape { peer } => self.lifts.release(peer),
+            Input::MeasuredUp { peer, bps } => self.measured_up(peer, bps).await,
             Input::PmtuOf { peer, reply } => {
                 let _ = reply.send(self.runtime.pmtu.get(&peer).copied());
             }
@@ -2737,6 +2778,16 @@ impl Controller {
     async fn every_second(&mut self) {
         // Settings of RPS for a measurement that ran out.
         crate::tuning::expire_leases();
+        // The shapers lifted for a measurement come back.
+        let back = self.lifts.expired();
+        if !back.is_empty() {
+            for peer in &back {
+                self.runtime.unshaped.remove(peer);
+            }
+            if self.shaping() {
+                self.reconcile().await;
+            }
+        }
         // A peer that stopped measuring (gone, restarted).
         for (t, news) in self.tuning.values_mut() {
             if t.state == api::TuningState::Running && t.by_peer && news.elapsed() > TUNING_SILENT {
@@ -4235,12 +4286,25 @@ impl Controller {
             .seconds
             .unwrap_or(api::SPEEDTEST_SECONDS)
             .clamp(1, api::SPEEDTEST_MAX_SECONDS);
+        let inputs = self.inputs.clone();
         tokio::spawn(async move {
             let result = match peer {
-                Ok(peer) => crate::speedtest::run(peer, seconds)
-                    .await
-                    .map_err(ApiError::new)
-                    .and_then(|r| to_value(&r)),
+                Ok(peer) => {
+                    // Its shaper is lifted meanwhile; what the tunnel
+                    // carried towards the peer is what `auto` shapes below.
+                    let id = peer.id;
+                    let lifted = crate::shaping::Lifted::take(&inputs, id).await;
+                    let result = crate::speedtest::run(peer, seconds).await;
+                    drop(lifted);
+                    if let Some(bps) = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|r| crate::shaping::measured(r, true))
+                    {
+                        let _ = inputs.send(Input::MeasuredUp { peer: id, bps }).await;
+                    }
+                    result.map_err(ApiError::new).and_then(|r| to_value(&r))
+                }
                 Err(e) => Err(e),
             };
             let _ = reply.send(result);
@@ -4589,6 +4653,55 @@ impl Controller {
         }
     }
 
+    /// The setting `shape` is on.
+    fn shaping(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|c| c.local.shape != config::Shape::Off)
+    }
+
+    /// The shaper of tunnel `t`, as far as this daemon knows it.
+    fn shaper_of(&self, cfg: &Config, t: &topology::Tunnel<'_>) -> crate::shaping::Tunnel {
+        let id = t.peer.id;
+        let name = cfg.network.label(id);
+        crate::shaping::Tunnel {
+            port: t.ifname(self.tag),
+            peer: name.clone(),
+            setting: cfg.local.shape,
+            measured: self.runtime.measured_up.get(&id).copied(),
+            lifted: self.runtime.unshaped.contains(&id),
+            // A client measures the tunnel to its server.
+            hint: if t.kind == TunnelKind::Client {
+                format!("`wanderlan speedtest {}` on \"{name}\"", cfg.self_name())
+            } else {
+                format!("`wanderlan speedtest {name}` or `wanderlan tune {name}`")
+            },
+        }
+    }
+
+    /// What the tunnel to `peer` carries towards it, as measured: with
+    /// `shape = "auto"` its shaper follows.
+    async fn measured_up(&mut self, peer: SiteId, bps: u64) {
+        let old = self.runtime.measured_up.insert(peer, bps);
+        let auto = self
+            .config
+            .as_ref()
+            .is_some_and(|c| c.local.shape == config::Shape::Auto);
+        if !auto || old == Some(bps) {
+            return;
+        }
+        self.events.info(format!(
+            "The tunnel to \"{}\" carries {} towards it (measured): {}",
+            self.peer_label(peer),
+            config::format_rate(bps),
+            desired::auto_shape(bps).map_or_else(
+                || "too little to shape".to_string(),
+                |rate| format!("shaped to {} (shape = auto)", config::format_rate(rate))
+            )
+        ));
+        self.reconcile().await;
+    }
+
     /// What limits the throughput of this box, in a task of its own (it
     /// watches for a few seconds).
     fn start_perf(
@@ -4624,6 +4737,13 @@ impl Controller {
                 .map(|t| (t.name.clone(), t.peer_name.clone()))
                 .collect();
             input.notrack = !desired.learn.notrack.is_empty();
+            if self.shaping() {
+                let tunnels = topology::tunnels_for(&cfg.network, cfg.self_id())
+                    .iter()
+                    .map(|t| self.shaper_of(cfg, t))
+                    .collect();
+                input.shapers = Some((self.sys.clone(), tunnels));
+            }
             input.pmtu = self
                 .runtime
                 .pmtu
@@ -6592,6 +6712,12 @@ impl Controller {
         let tunnels = topology::tunnels_for(&cfg.network, cfg.self_id());
         let direct: BTreeSet<SiteId> = tunnels.iter().map(|t| t.peer.id).collect();
         let counted = self.counted(&desired, &links).await;
+        // The shapers of the tunnels, read where the setting is on.
+        let shapes = if self.shaping() {
+            Some(self.sys.shape_state().await)
+        } else {
+            None
+        };
         let peers = tunnels
             .iter()
             .map(|t| {
@@ -6662,7 +6788,11 @@ impl Controller {
                         .and(link)
                         .and_then(|l| counted(l.index, Direction::Egress, what))
                 };
+                let shaper = shapes
+                    .as_ref()
+                    .map(|state| self.shaper_of(cfg, t).status(state, link.map(|l| l.index)));
                 PeerStatus {
+                    shaper,
                     name: cfg.network.label(id),
                     address: t.peer.address.to_string(),
                     port,
@@ -6981,8 +7111,14 @@ impl Controller {
             networks: self.host.networks(),
             conflicts: self.conflicts.clone(),
             shared_switch: self.shared_switch_status(),
-            kernel: self.kernel_notes(),
             bpf_access: self.sys.bpf_access(),
+            kernel: {
+                let mut notes = self.kernel_notes();
+                if let Some(why) = shapes.as_ref().and_then(|s| s.unavailable.as_ref()) {
+                    notes.push(format!("Shaper: {why}: the setting shape has no effect"));
+                }
+                notes
+            },
         }
     }
 
@@ -7058,7 +7194,11 @@ fn check_kernel() -> Option<String> {
         report
             .functions
             .iter()
-            .filter(|f| f.verdict == wanderlan_core::kernel::Verdict::Missing)
+            // (No cake matters only with the setting shape: the status says it then.)
+            .filter(|f| {
+                f.verdict == wanderlan_core::kernel::Verdict::Missing
+                    && f.name != wanderlan_core::kernel::SHAPER
+            })
             .map(|f| format!("{}: {}", f.name, f.text))
             .collect()
     });

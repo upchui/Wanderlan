@@ -816,6 +816,52 @@ pub struct PeerStatus {
     /// over the cores helps), the last or the running one.
     #[serde(default)]
     pub tuning: Option<TuningStatus>,
+    /// The shaper of the tunnel (`shape`), where the setting is not `off`.
+    #[serde(default)]
+    pub shaper: Option<ShaperStatus>,
+}
+
+/// The shaper of a tunnel (`shape`, see [`crate::sys::shape`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShaperStatus {
+    /// The rate it shapes to (bit/s of the frames in the tunnel), where it
+    /// is in place.
+    #[serde(default)]
+    pub rate_bps: Option<u64>,
+    /// Why there is none (not measured yet, a root qdisc of someone else, a
+    /// kernel without cake), or how it got its rate.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Packets it dropped since it was put in place.
+    #[serde(default)]
+    pub drops: Option<u64>,
+    /// Packets it marked with ECN instead of dropping them, the same way.
+    #[serde(default)]
+    pub ecn_marks: Option<u64>,
+}
+
+impl ShaperStatus {
+    /// In words: "cake at 450mbit (90 % of 500mbit measured); 12 packets
+    /// dropped, 340 marked with ECN", or why there is none.
+    pub fn text(&self) -> String {
+        let Some(bps) = self.rate_bps else {
+            return format!("none: {}", self.note.as_deref().unwrap_or("-"));
+        };
+        let mut out = format!("cake at {}", crate::config::format_rate(bps));
+        if let Some(note) = &self.note {
+            out.push_str(&format!(" ({note})"));
+        }
+        match (self.drops, self.ecn_marks) {
+            (Some(drops), Some(marks)) => {
+                out.push_str(&format!(
+                    "; {drops} packets dropped, {marks} marked with ECN"
+                ));
+            }
+            (Some(drops), None) => out.push_str(&format!("; {drops} packets dropped")),
+            _ => {}
+        }
+        out
+    }
 }
 
 impl PeerStatus {

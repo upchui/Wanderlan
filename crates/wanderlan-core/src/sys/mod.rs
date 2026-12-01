@@ -21,10 +21,12 @@ pub mod nat;
 pub mod netlink;
 mod netlink_breakout;
 mod netlink_observe;
+mod netlink_shape;
 mod netlink_tc;
 pub mod nft;
 pub mod nft_ip;
 pub mod observe;
+pub mod shape;
 pub mod speed;
 pub mod split;
 pub mod switch_check;
@@ -321,7 +323,13 @@ pub trait NetOps: Send + Sync {
 
 /// Everything the daemon needs from the system.
 pub trait System:
-    NetOps + tc::TcOps + nft::NftOps + observe::ObserveOps + nft_ip::LearnOps + breakout::BreakoutOps
+    NetOps
+    + tc::TcOps
+    + nft::NftOps
+    + observe::ObserveOps
+    + nft_ip::LearnOps
+    + breakout::BreakoutOps
+    + shape::ShapeOps
 {
 }
 
@@ -332,6 +340,7 @@ impl<T> System for T where
         + observe::ObserveOps
         + nft_ip::LearnOps
         + breakout::BreakoutOps
+        + shape::ShapeOps
 {
 }
 

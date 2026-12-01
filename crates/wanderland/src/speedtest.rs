@@ -26,6 +26,15 @@
 //!   `ERR <why>`.
 //! * `keep-rps-on`, `keep-rps-off` (with `<off bit/s>/<on bit/s>` after the
 //!   magic): S keeps that setting, as measured; answers like `rps-on`.
+//! * `measured` (with `<down bit/s>/<up bit/s>` after the magic): what the
+//!   client's test or calibration measured through the tunnel; S keeps the
+//!   down part as what its tunnel to C carries towards C (its shaper with
+//!   `shape = "auto"`, see [`crate::shaping`]); answers `OK`. Neither box is
+//!   busy for it. An older S refuses it, which changes nothing.
+//!
+//! While frames go through the tunnel to a peer (`tunnel-up` asked here,
+//! `tunnel-down` served), the shaper of that tunnel is lifted (see
+//! [`crate::shaping`]): the test measures the tunnel, not the shaper.
 //!
 //! The frames are untagged IPv4/UDP to port 9 with the magic of the test at
 //! the start of the payload, in [`FLOWS`] flows (source ports): the tunnel
@@ -149,10 +158,11 @@ enum What {
     TunnelDown,
     Rps(bool),
     KeepRps(bool),
+    Measured,
 }
 
 impl What {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::TcpUp,
         Self::TcpDown,
         Self::TunnelUp,
@@ -161,6 +171,7 @@ impl What {
         Self::Rps(false),
         Self::KeepRps(true),
         Self::KeepRps(false),
+        Self::Measured,
     ];
 
     fn name(self) -> &'static str {
@@ -173,6 +184,7 @@ impl What {
             Self::Rps(false) => "rps-off",
             Self::KeepRps(true) => "keep-rps-on",
             Self::KeepRps(false) => "keep-rps-off",
+            Self::Measured => "measured",
         }
     }
 
@@ -188,7 +200,8 @@ struct Ask {
     seconds: u32,
     size: u16,
     magic: [u8; 4],
-    /// What was measured (`<off bit/s>/<on bit/s>`, `keep-rps-*` only).
+    /// What was measured (`<off bit/s>/<on bit/s>` with `keep-rps-*`,
+    /// `<down bit/s>/<up bit/s>` of the client with `measured`).
     note: Option<(u64, u64)>,
 }
 
@@ -506,6 +519,21 @@ where
         ]);
         format!("{} {}\n{text}", hex_encode(&tag), text.len())
     };
+    // What the client measured: kept, nothing to measure here.
+    if ask.what == What::Measured {
+        if let Some((down, _)) = ask.note.filter(|(down, _)| *down > 0) {
+            let _ = inputs
+                .send(crate::daemon::Input::MeasuredUp {
+                    peer: client,
+                    bps: down,
+                })
+                .await;
+        }
+        write.write_all(reply("GO".into()).as_bytes()).await?;
+        write.write_all(reply("OK".into()).as_bytes()).await?;
+        write.shutdown().await?;
+        return Ok(());
+    }
     // Only a request with the right tag makes this box busy.
     let Some(busy) = Busy::take() else {
         write
@@ -545,10 +573,14 @@ where
         What::TunnelDown => {
             let tunnel = keyed.tunnel.clone().context("no tunnel to that site")?;
             let (frames, seconds) = (frames(ask.size, ask.magic), ask.seconds);
+            let lifted = crate::shaping::Lifted::take(inputs, client).await;
             let (sent, took) =
                 tokio::task::spawn_blocking(move || blast(&tunnel, &frames, seconds)).await??;
+            drop(lifted);
             Some(format!("{sent} {}", took.as_micros()))
         }
+        // (Answered above.)
+        What::Measured => None,
         What::Rps(on) | What::KeepRps(on) => {
             let result = match &keyed.underlay {
                 None => Err("no transport interface to that site known".to_string()),
@@ -770,6 +802,26 @@ impl Peer {
         )
     }
 
+    /// Tells the peer what was measured through the tunnel (bit/s, `down`
+    /// from it, `up` to it): its shaper follows with `shape = "auto"`. An
+    /// older peer does not know it, which changes nothing.
+    async fn report(&self, down: u64, up: u64) {
+        let ask = Ask {
+            what: What::Measured,
+            seconds: 1,
+            size: FRAME_MAX,
+            magic: [0; 4],
+            note: Some((down, up)),
+        };
+        let told = async {
+            let mut conn = self.connect(&ask).await?;
+            self.reply(&mut conn, TIMEOUT).await
+        };
+        if let Err(e) = told.await {
+            debug!("\"{}\" was not told what was measured: {e:#}", self.name);
+        }
+    }
+
     async fn tcp(&self, up: bool, seconds: u32) -> Result<SpeedRun> {
         let ask = Ask {
             what: if up { What::TcpUp } else { What::TcpDown },
@@ -917,13 +969,18 @@ pub async fn run(peer: Peer, seconds: u32) -> Result<Speedtest, String> {
             );
         }
     }
-    Ok(Speedtest {
+    let test = Speedtest {
         peer: peer.name.clone(),
         address: peer.control.ip().to_string(),
         seconds,
         pmtu: peer.pmtu,
         runs,
-    })
+    };
+    if let Some(down) = crate::shaping::measured(&test, false) {
+        let up = crate::shaping::measured(&test, true).unwrap_or(0);
+        peer.report(down, up).await;
+    }
+    Ok(test)
 }
 
 /// The largest test frame that crosses the path to a peer whole: a full
@@ -967,6 +1024,18 @@ pub struct Side {
     pub why_not: Option<String>,
     /// What its NIC keeps from all of its tunnels.
     pub card: Option<crate::tuning::Decision>,
+}
+
+impl Side {
+    /// What it received with the setting its NIC keeps (bit/s): with RPS on
+    /// or off as kept, else (nothing could be changed) the more of both.
+    pub fn kept(&self) -> u64 {
+        match self.rps {
+            Some(true) => self.on_bps,
+            Some(false) => self.off_bps,
+            None => self.off_bps.max(self.on_bps),
+        }
+    }
 }
 
 /// What a box keeps, in words: the NIC's setting, what this tunnel
@@ -1082,11 +1151,16 @@ pub async fn calibrate(
             peer.name
         ));
     }
-    if let Some(inputs) = started {
+    if let Some(inputs) = &started {
         let _ = inputs
             .send(crate::daemon::Input::TuningStarted { peer: peer.id })
             .await;
     }
+    // The shaper of the tunnel is lifted while it is measured.
+    let lifted = match &started {
+        Some(inputs) => Some(crate::shaping::Lifted::take(inputs, peer.id).await),
+        None => None,
+    };
     // [off, on] × runs: what this box received (down) and the peer (up).
     let mut down = [[0u64; RUNS]; 2];
     let mut up = [[0u64; RUNS]; 2];
@@ -1106,6 +1180,7 @@ pub async fn calibrate(
             down[i][run] = measure(&peer, false).await?;
         }
     }
+    drop(lifted);
     let [mut down_off, mut down_on] = down;
     let [mut up_off, mut up_on] = up;
     let (here_off, here_on) = (median(&mut down_off), median(&mut down_on));
@@ -1155,6 +1230,7 @@ pub async fn calibrate(
             Err(e) => there.why_not = Some(format!("{e:#}")),
         }
     }
+    peer.report(here.kept(), there.kept()).await;
     Ok(Calibration { here, there })
 }
 

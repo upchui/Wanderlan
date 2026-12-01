@@ -91,6 +91,12 @@ pub struct FakeState {
     pub counts: BTreeMap<(u32, Count), u64>,
     /// Writing a sysctl fails (read-only, like in a container).
     pub sysctl_read_only: bool,
+    /// The root qdiscs other than the default, by index.
+    pub roots: BTreeMap<u32, super::shape::RootQdisc>,
+    /// The kernel has no cake.
+    pub no_cake: bool,
+    /// That turned out (a cake was asked for).
+    pub cake_missing: bool,
     /// A bridge asked for counters came without them.
     vlan_stats_missed: bool,
     next_index: u32,
@@ -273,6 +279,32 @@ impl FakeNet {
     /// The value of a sysctl.
     pub fn sysctl(&self, path: &str) -> Option<String> {
         self.lock().breakout.sysctls.get(path).cloned()
+    }
+
+    /// A root qdisc of someone else on a link (by name).
+    pub fn add_foreign_root(&self, name: &str, kind: &str, handle: u32) {
+        let mut s = self.lock();
+        if let Some(index) = s.links.values().find(|l| l.name == name).map(|l| l.index) {
+            let root = super::shape::RootQdisc {
+                kind: kind.into(),
+                handle,
+                rate: None,
+                counts: super::shape::QdiscCounts::default(),
+            };
+            s.roots.insert(index, root);
+        }
+    }
+
+    /// The root qdisc of a link (by name), other than the default.
+    pub fn root(&self, name: &str) -> Option<super::shape::RootQdisc> {
+        let s = self.lock();
+        let index = s.links.values().find(|l| l.name == name)?.index;
+        s.roots.get(&index).cloned()
+    }
+
+    /// Behaves like a kernel without cake.
+    pub fn without_cake(&self) {
+        self.lock().no_cake = true;
     }
 
     /// Returns a copy of the current state.
@@ -697,6 +729,7 @@ impl NetOps for FakeNet {
         }
         s.vlans.remove(&index);
         s.tc.remove(&index);
+        s.roots.remove(&index);
         s.hooks.retain(|(i, _), _| *i != index);
         s.remotes.remove(&index);
         s.ipv4.remove(&index);
@@ -1090,6 +1123,51 @@ impl ObserveOps for FakeNet {
         Ok(s.routes
             .get(&dst)
             .and_then(|name| s.links.values().find(|l| l.name == *name).map(|l| l.index)))
+    }
+}
+
+impl super::shape::ShapeOps for FakeNet {
+    async fn shape_state(&self) -> super::shape::ShapeState {
+        let s = self.lock();
+        super::shape::ShapeState {
+            roots: s.roots.clone(),
+            error: None,
+            unavailable: s.cake_missing.then(|| "no cake".to_string()),
+        }
+    }
+
+    async fn set_shaper(&self, index: u32, bps: u64) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("set_shaper #{index} {bps}"));
+        if s.no_cake {
+            s.cake_missing = true;
+            return Err(err("set shaper", "No such file or directory"));
+        }
+        if !s.links.contains_key(&index) {
+            return Err(err("set shaper", "No such device"));
+        }
+        if s.roots.get(&index).is_some_and(|r| !r.ours()) {
+            return Err(err("set shaper", "a root qdisc of someone else replaced"));
+        }
+        let counts = s.roots.get(&index).map(|r| r.counts).unwrap_or_default();
+        let root = super::shape::RootQdisc {
+            kind: super::shape::CAKE_KIND.into(),
+            handle: super::shape::CAKE_HANDLE,
+            rate: Some(super::shape::cake_rate(bps)),
+            counts,
+        };
+        s.roots.insert(index, root);
+        Ok(())
+    }
+
+    async fn del_shaper(&self, index: u32) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("del_shaper #{index}"));
+        // (One of someone else stays.)
+        if s.roots.get(&index).is_some_and(|r| r.ours()) {
+            s.roots.remove(&index);
+        }
+        Ok(())
     }
 }
 

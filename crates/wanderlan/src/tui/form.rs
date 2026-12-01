@@ -14,7 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::{
     Changes, ConntrackSkip, Diagnostic, FieldPath, Fragments, LocalVid, Network, RpsMode, Severity,
-    Site, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
+    Shape, Site, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::policy;
@@ -731,6 +731,12 @@ impl Form {
                     .collect(),
                 l.fragments.as_str(),
             ),
+            Field::text(
+                "shape",
+                "Shape",
+                "a shaper on every tunnel: off, auto (90 % of what was measured), or a rate like 500mbit",
+                l.shape.to_string(),
+            ),
         ];
         Self::new(FormKind::Local, "This host (local.toml)", fields, draft)
     }
@@ -1238,6 +1244,13 @@ impl Form {
                 let rps_trunk = self.value("rps_trunk").parse::<RpsMode>();
                 let skip_conntrack = self.value("skip_conntrack").parse::<ConntrackSkip>();
                 let fragments = self.value("fragments").parse::<Fragments>();
+                let shape = match self.value("shape").as_str() {
+                    "" => Ok(Shape::default()),
+                    text => text.parse::<Shape>(),
+                };
+                if let Err(e) = &shape {
+                    self.set_error("shape", e.clone());
+                }
                 let local = &mut candidate.local;
                 local.commit_timeout = timeout?;
                 local.mtu_probe_interval = interval?;
@@ -1246,6 +1259,7 @@ impl Form {
                 local.rps_trunk = rps_trunk.unwrap_or_default();
                 local.skip_conntrack = skip_conntrack.unwrap_or_default();
                 local.fragments = fragments.unwrap_or_default();
+                local.shape = shape.ok()?;
             }
             FormKind::Breakout(old) => {
                 if let Some((site, vid)) = &old {
@@ -2011,7 +2025,8 @@ mod tests {
                 "rps_transport",
                 "rps_trunk",
                 "skip_conntrack",
-                "fragments"
+                "fragments",
+                "shape"
             ]
         );
     }

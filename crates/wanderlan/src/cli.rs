@@ -1448,6 +1448,10 @@ pub enum SettingName {
     /// box towards the peers whose path loses fragments, else the tunnel
     /// packets outside), inside (by this box towards every peer), outside.
     Fragments,
+    /// A shaper (cake) on every tunnel: off, auto (90 % of what a speed
+    /// test or calibration measured towards the peer), or a rate such as
+    /// 500mbit.
+    Shape,
 }
 
 /// `wanderlan settings`: shows the settings of this site or changes one,
@@ -1523,6 +1527,11 @@ async fn settings(
             "fragments       {}{}",
             local.fragments.label(),
             default_mark(local.fragments == config::Fragments::default())
+        );
+        println!(
+            "shape           {}{}",
+            local.shape.label(),
+            default_mark(local.shape == config::Shape::default())
         );
         return Ok(ExitCode::SUCCESS);
     };
@@ -1608,6 +1617,21 @@ async fn settings(
                 "Packets too large for the path are split: {}",
                 where_.label()
             )
+        }
+        SettingName::Shape => {
+            let shape: config::Shape = if default {
+                config::Shape::default()
+            } else {
+                value.parse().map_err(|e: String| anyhow!(e))?
+            };
+            local.shape = shape;
+            match shape {
+                config::Shape::Auto => format!(
+                    "The tunnels of this site are shaped: {} (a tunnel not measured yet is not: `wanderlan speedtest <site>`)",
+                    shape.label()
+                ),
+                _ => format!("The tunnels of this site are shaped: {}", shape.label()),
+            }
         }
         SettingName::ControlPort | SettingName::TunnelPort => {
             let port = number(if setting == SettingName::TunnelPort {
@@ -3135,6 +3159,9 @@ async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         }
         if let Some(counts) = p.split_counts() {
             println!("  {counts}");
+        }
+        if let Some(shaper) = &p.shaper {
+            println!("  shaper: {}", shaper.text());
         }
     }
     Ok(ExitCode::SUCCESS)

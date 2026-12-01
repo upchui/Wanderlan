@@ -1,0 +1,250 @@
+//! The shaper of the tunnels (setting `shape`): a `cake` root qdisc on a
+//! tunnel interface, `bandwidth <rate> besteffort nonat`.
+//!
+//! Where a buffer on the way to a peer is the bottleneck (the tap device of
+//! a busy VM host, a slow uplink), TCP fills it until it overflows, and the
+//! losses come in bursts (CUBIC overshoots, retransmits). A shaper slightly
+//! below the tunnel's capacity moves that queue into this box: cake queues
+//! per flow and drops early (COBALT, CoDel's way), or marks with ECN where
+//! both endpoints of a connection negotiated it. The rate counts the frames
+//! in the tunnel as they leave the interface (inner Ethernet frames without
+//! the VLAN tag the tunnel adds), as the speed test measures them: no
+//! overhead is configured (no `overhead`, `atm` or `mpu` keyword), cake's
+//! default without one.
+//!
+//! wanderlan knows its own qdisc by its handle ([`CAKE_HANDLE`], `574c:`,
+//! "WL") and kind: any other root qdisc but the kernel's default (handle 0)
+//! is someone else's and is never replaced or removed. The BPF programs of
+//! the tunnel run on the egress of its `clsact` qdisc, before the root
+//! qdisc: both are independent of each other.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+
+use rtnetlink::packet_core::{DefaultNla, NLA_TYPE_MASK};
+
+use super::SysResult;
+
+/// The handle of wanderlan's cake qdisc (`574c:`).
+pub const CAKE_HANDLE: u32 = 0x574c_0000;
+/// The kind of the qdisc.
+pub const CAKE_KIND: &str = "cake";
+
+/// `TCA_CAKE_BASE_RATE64` (`include/uapi/linux/pkt_sched.h`): the rate in
+/// bytes per second (u64; 0: no shaping).
+pub const TCA_CAKE_BASE_RATE64: u16 = 2;
+/// `TCA_CAKE_DIFFSERV_MODE` (u32).
+pub const TCA_CAKE_DIFFSERV_MODE: u16 = 3;
+/// `TCA_CAKE_NAT` (u32, 0 or 1).
+pub const TCA_CAKE_NAT: u16 = 11;
+/// `CAKE_DIFFSERV_BESTEFFORT`: one tin for all traffic.
+pub const CAKE_DIFFSERV_BESTEFFORT: u32 = 3;
+/// `TCA_CAKE_STATS_TIN_STATS` (in cake's statistics, `TCA_STATS_APP`): a
+/// nest of the tins, each a nest of its own (type: its number from 1).
+const TCA_CAKE_STATS_TIN_STATS: u16 = 10;
+/// `TCA_CAKE_TIN_STATS_ECN_MARKED_PACKETS` (u32).
+const TCA_CAKE_TIN_STATS_ECN_MARKED_PACKETS: u16 = 8;
+
+/// What a root qdisc counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QdiscCounts {
+    /// Packets dropped (`TCA_STATS_QUEUE`).
+    pub drops: u64,
+    /// Packets cake marked with ECN instead of dropping them (its
+    /// statistics, summed over its tins); `None` for other qdiscs.
+    pub ecn_marks: Option<u64>,
+}
+
+/// The root qdisc of an interface, other than the kernel's default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootQdisc {
+    /// Its kind (`cake`, `fq_codel`, `htb`, …).
+    pub kind: String,
+    /// Its handle (`major << 16`).
+    pub handle: u32,
+    /// For cake: its rate in bytes per second (0: no shaping).
+    pub rate: Option<u64>,
+    /// What it counted.
+    pub counts: QdiscCounts,
+}
+
+impl RootQdisc {
+    /// It is wanderlan's ([`CAKE_HANDLE`], cake).
+    pub fn ours(&self) -> bool {
+        self.kind == CAKE_KIND && self.handle == CAKE_HANDLE
+    }
+
+    /// As tc names it: `fq_codel 1:`.
+    pub fn describe(&self) -> String {
+        format!("{} {:x}:", self.kind, self.handle >> 16)
+    }
+}
+
+/// The root qdiscs of the interfaces, as far as the shaper cares.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShapeState {
+    /// The root qdiscs other than the kernel's default (handle 0), by
+    /// interface index.
+    pub roots: BTreeMap<u32, RootQdisc>,
+    /// Why they could not be read: nothing of the shapers is changed then.
+    pub error: Option<String>,
+    /// Why this kernel has no cake (module `sch_cake`), once that turned
+    /// out: no shaper is put in place.
+    pub unavailable: Option<String>,
+}
+
+/// Operations on the shapers.
+pub trait ShapeOps: Send + Sync {
+    /// The root qdiscs (a failure to read them is in the state).
+    fn shape_state(&self) -> impl Future<Output = ShapeState> + Send;
+
+    /// Puts wanderlan's cake on interface `index` with `bps` (bit/s), or
+    /// changes the rate of the one there. The interface has no root qdisc
+    /// of someone else.
+    fn set_shaper(&self, index: u32, bps: u64) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Removes wanderlan's cake from interface `index` (the kernel's
+    /// default comes back); where none of ours is the root, nothing (a
+    /// root qdisc of someone else stays).
+    fn del_shaper(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
+}
+
+/// The rate cake takes (bytes per second) for `bps` bit/s.
+pub fn cake_rate(bps: u64) -> u64 {
+    bps / 8
+}
+
+/// The options (`TCA_OPTIONS`) of wanderlan's cake at `bps` bit/s:
+/// `bandwidth`, `besteffort` and, with `nat`, `nonat` (cake's default; a
+/// kernel whose cake cannot reach connection tracking refuses the
+/// attribute, so it is left out there).
+pub fn cake_options(bps: u64, nat: bool) -> Vec<DefaultNla> {
+    let mut out = vec![
+        DefaultNla::new(TCA_CAKE_BASE_RATE64, cake_rate(bps).to_ne_bytes().to_vec()),
+        DefaultNla::new(
+            TCA_CAKE_DIFFSERV_MODE,
+            CAKE_DIFFSERV_BESTEFFORT.to_ne_bytes().to_vec(),
+        ),
+    ];
+    if nat {
+        out.push(DefaultNla::new(TCA_CAKE_NAT, 0_u32.to_ne_bytes().to_vec()));
+    }
+    out
+}
+
+/// The attributes in `nested` (type without its flags, value), up to the
+/// first that is cut off.
+fn attributes(mut nested: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let len = usize::from(u16::from_ne_bytes([*nested.first()?, *nested.get(1)?]));
+        let kind = u16::from_ne_bytes([*nested.get(2)?, *nested.get(3)?]) & NLA_TYPE_MASK;
+        let value = nested.get(4..len)?;
+        nested = nested.get(len.next_multiple_of(4)..).unwrap_or_default();
+        Some((kind, value))
+    })
+}
+
+/// The value of attribute `kind` among the attributes `nested`.
+fn find(nested: &[u8], kind: u16) -> Option<&[u8]> {
+    attributes(nested).find(|(k, _)| *k == kind).map(|(_, v)| v)
+}
+
+/// The rate (bytes per second) in the options of a cake qdisc as the kernel
+/// dumps them (the attributes inside `TCA_OPTIONS`).
+pub fn rate_of(options: &[u8]) -> Option<u64> {
+    let value = find(options, TCA_CAKE_BASE_RATE64)?;
+    Some(u64::from_ne_bytes(value.get(..8)?.try_into().ok()?))
+}
+
+/// The packets cake marked with ECN, summed over its tins, from its
+/// statistics (the attributes inside `TCA_STATS_APP`).
+pub fn ecn_marks_of(stats: &[u8]) -> Option<u64> {
+    let tins = find(stats, TCA_CAKE_STATS_TIN_STATS)?;
+    let mut sum = 0;
+    for (_, tin) in attributes(tins) {
+        let marks = find(tin, TCA_CAKE_TIN_STATS_ECN_MARKED_PACKETS)?;
+        sum += u64::from(u32::from_ne_bytes(marks.get(..4)?.try_into().ok()?));
+    }
+    Some(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use rtnetlink::packet_core::{Emitable as _, Nla};
+
+    use super::*;
+
+    /// The bytes of attributes as netlink carries them.
+    fn bytes(nlas: &[DefaultNla]) -> Vec<u8> {
+        let mut out = vec![0; nlas.buffer_len()];
+        nlas.emit(&mut out);
+        out
+    }
+
+    fn u16s(v: u16) -> [u8; 2] {
+        v.to_ne_bytes()
+    }
+
+    /// `bandwidth 100mbit besteffort nonat` as tc sends it: the rate in
+    /// bytes per second (u64), the diffserv mode 3, NAT 0; each attribute a
+    /// header of length and type, its value padded to 4 bytes.
+    #[test]
+    fn the_options_of_cake_are_those_of_tc() {
+        let options = cake_options(100_000_000, true);
+        let mut want = Vec::new();
+        want.extend(u16s(12));
+        want.extend(u16s(2)); // TCA_CAKE_BASE_RATE64
+        want.extend(12_500_000_u64.to_ne_bytes());
+        want.extend(u16s(8));
+        want.extend(u16s(3)); // TCA_CAKE_DIFFSERV_MODE
+        want.extend(3_u32.to_ne_bytes()); // CAKE_DIFFSERV_BESTEFFORT
+        want.extend(u16s(8));
+        want.extend(u16s(11)); // TCA_CAKE_NAT
+        want.extend(0_u32.to_ne_bytes());
+        assert_eq!(bytes(&options), want);
+        // Without NAT (a cake without connection tracking): the same less
+        // the last attribute.
+        assert_eq!(bytes(&cake_options(100_000_000, false)), want[..20]);
+        // The rate as the kernel dumps it back.
+        assert_eq!(rate_of(&want), Some(12_500_000));
+        assert_eq!(rate_of(&want[12..]), None, "no rate");
+        assert_eq!(cake_rate(1_500_000_000), 187_500_000);
+        assert!(options.iter().all(|o| !o.is_nested()));
+    }
+
+    #[test]
+    fn the_ecn_marks_are_summed_over_the_tins() {
+        // A tin: packets sent (2), dropped (4), marked (8).
+        let tin = |marks: u32| {
+            bytes(&[
+                DefaultNla::new(2, 100_u32.to_ne_bytes().to_vec()),
+                DefaultNla::new(4, 7_u32.to_ne_bytes().to_vec()),
+                DefaultNla::new(8, marks.to_ne_bytes().to_vec()),
+            ])
+        };
+        let tins = bytes(&[DefaultNla::new(1, tin(5)), DefaultNla::new(2, tin(11))]);
+        let stats = bytes(&[
+            // TCA_CAKE_STATS_CAPACITY_ESTIMATE64, the memory used.
+            DefaultNla::new(2, 1_u64.to_ne_bytes().to_vec()),
+            DefaultNla::new(4, 9_u32.to_ne_bytes().to_vec()),
+            DefaultNla::new(10, tins),
+        ]);
+        assert_eq!(ecn_marks_of(&stats), Some(16));
+        assert_eq!(ecn_marks_of(&stats[..12]), None, "no tins");
+    }
+
+    #[test]
+    fn ours_is_known_by_handle_and_kind() {
+        let root = |kind: &str, handle| RootQdisc {
+            kind: kind.into(),
+            handle,
+            rate: None,
+            counts: QdiscCounts::default(),
+        };
+        assert!(root("cake", CAKE_HANDLE).ours());
+        assert!(!root("cake", 0x8001_0000).ours(), "a cake of someone else");
+        assert!(!root("fq_codel", CAKE_HANDLE).ours());
+        assert_eq!(root("cake", CAKE_HANDLE).describe(), "cake 574c:");
+        assert_eq!(root("htb", 0x1_0000).describe(), "htb 1:");
+    }
+}

@@ -12,7 +12,7 @@ expression: render(&app)
 "│ │    #  INTERFACE       KIND      STATE MTU   NOTE                         │ █"
 "│ │[ ]    br-lan          bridge    up    1500  a bridge                     │ █"
 "│ │[ ]    ens18           physical  up    1500  tunnels to buero             │ █"
-"│ │[x] 2  ens19           physical  up    1500                               │ █"
+"│ │[x] 2  ens19           physical  up    1500                               │ ║"
 "│ │[ ]    eth1            physical  down  1500  in br-lan                    │ ║"
 "│ │[x] 1  ens20                                 not on this host (now)       │ ║"
 "│ │ other:                   an interface that is not there yet              │ ║"

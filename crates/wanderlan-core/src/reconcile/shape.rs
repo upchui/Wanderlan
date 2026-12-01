@@ -1,0 +1,77 @@
+//! The shapers of the tunnels in the plan ([`crate::sys::shape`]):
+//! wanderlan's cake on every tunnel with a rate, at that rate (changed in
+//! place), and removed from those without one; a tunnel that goes takes
+//! its own along. A root qdisc of someone else on a tunnel is never
+//! touched: its shaper is left out ([`left_out`]). The programs of the
+//! tunnel (its clsact qdisc) are not part of it: they stay as they are.
+
+use std::collections::BTreeSet;
+
+use super::{Actual, Change, is_owned};
+use crate::desired::Desired;
+use crate::sys::shape::cake_rate;
+use crate::topology::is_tunnel_name;
+
+/// The changes of the shapers. `going`: links this plan deletes.
+pub(super) fn shape_changes(
+    desired: &Desired,
+    actual: &Actual,
+    going: &BTreeSet<String>,
+) -> Vec<Change> {
+    let state = &actual.shape;
+    // Not read: nothing changes (a root qdisc may be someone else's).
+    if state.error.is_some() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for link in actual.links.values() {
+        if going.contains(&link.name) || !is_owned(link) || !is_tunnel_name(&link.name) {
+            continue;
+        }
+        let want = desired
+            .tunnels
+            .iter()
+            .find(|t| t.name == link.name)
+            .and_then(|t| t.shape);
+        let dev = || link.name.clone();
+        match (want, state.roots.get(&link.index)) {
+            // Someone else's: left alone.
+            (_, Some(root)) if !root.ours() => {}
+            (Some(bps), Some(root)) if root.rate == Some(cake_rate(bps)) => {}
+            // A kernel without cake.
+            (Some(_), None) if state.unavailable.is_some() => {}
+            (Some(rate), _) => out.push(Change::SetShaper { dev: dev(), rate }),
+            (None, Some(_)) => out.push(Change::DelShaper { dev: dev() }),
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+/// The shapers that are left out, and why, for the log: where a root
+/// qdisc of someone else is on the tunnel, or the kernel has no cake.
+pub(super) fn left_out(desired: &Desired, actual: &Actual) -> Vec<String> {
+    let shaped = desired.tunnels.iter().filter(|t| t.shape.is_some());
+    let mut out: Vec<String> = shaped
+        .clone()
+        .filter_map(|t| {
+            let link = actual.links.get(&t.name)?;
+            let root = actual.shape.roots.get(&link.index)?;
+            (!root.ours()).then(|| {
+                format!(
+                    "{}: a root qdisc of someone else is on it ({}); its shaper (shape) is left out, wanderlan will not touch it",
+                    t.name,
+                    root.describe()
+                )
+            })
+        })
+        .collect();
+    if let Some(why) = &actual.shape.unavailable
+        && shaped.count() > 0
+    {
+        out.push(format!(
+            "The tunnels are not shaped: {why} (the setting shape has no effect)"
+        ));
+    }
+    out
+}

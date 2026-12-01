@@ -9,6 +9,8 @@ MODULES=(bridge 8021q vxlan sch_ingress cls_bpf nf_tables veth)
 # nft_meta_bridge for that of 1.1.x, which the systemd test updates from);
 # built in on some kernels.
 NAT_MODULES=(nf_conntrack nf_nat nft_masq nft_chain_nat nft_nat nft_ct nft_meta_bridge)
+# For the shaper of the tunnels (setting shape); the case skips it without.
+NAT_MODULES+=(sch_cake)
 
 modprobe_host() { # modprobe_host <modprobe arguments...>
   if [ "${GITHUB_ACTIONS:-}" = true ]; then

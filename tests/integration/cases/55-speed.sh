@@ -67,3 +67,54 @@ if x site1 "test -e /proc/sys/net/netfilter/nf_conntrack_max"; then
 else
   info "connection tracking not loaded here: no notrack rules expected"
 fi
+
+# The shaper (shape): cake on every tunnel of site1 at the rate set, its rate
+# changed in place, gone with off; a root qdisc of someone else stays. auto:
+# 90 % of what the speed test above measured (site5 too: site1 told it).
+peer_json() { # peer_json <site> <peer> <jq filter>: true if it holds
+  x "$1" "wanderlan status --json | jq -e '.peers[] | select(.name == \"$2\") | $3'"
+}
+vx=$(x site1 "wanderlan status --json | jq -r '.peers[] | select(.name == \"site5\") | .port'")
+if x site1 "tc qdisc add dev lo root handle 99: cake && tc qdisc del dev lo root"; then
+  check "site1: shape 100mbit" x site1 "wanderlan settings shape 100mbit --confirm"
+  check "the setting is in local.toml" x site1 "grep -qx 'shape = \"100mbit\"' /etc/wanderlan/local.toml"
+  wait_for 20 "cake 574c: on $vx at 100Mbit, besteffort, nonat" \
+    x site1 "tc qdisc show dev $vx root | grep -q 'cake 574c: root .*bandwidth 100Mbit besteffort .*nonat'"
+  check "the status shows the shaper" peer_json site1 site5 '.shaper.rate_bps == 100000000'
+  check "the clsact qdisc of the programs is there too" x site1 "tc qdisc show dev $vx | grep -q clsact"
+  check "site1: shape 200mbit" x site1 "wanderlan settings shape 200mbit --confirm"
+  wait_for 20 "its rate changes in place" \
+    x site1 "tc qdisc show dev $vx root | grep -q 'cake 574c: root .*bandwidth 200Mbit'"
+  check "the clsact qdisc stays" x site1 "tc qdisc show dev $vx | grep -q clsact"
+  perf=$(x site1 "wanderlan perf --seconds 1" 2>&1)
+  check "perf names the shaper" grep -q "(${vx}): shaped to 200mbit (cake, shape = 200mbit)" <<<"$perf"
+  check "site1: shape off" x site1 "wanderlan settings shape off --confirm"
+  wait_for 20 "the shaper is gone, the clsact qdisc stays" \
+    x site1 "! tc qdisc show dev $vx | grep -q cake && tc qdisc show dev $vx | grep -q clsact"
+
+  x site1 "tc qdisc replace dev $vx root handle 1: pfifo"
+  check "site1: shape 100mbit, with a root qdisc of someone else on $vx" \
+    x site1 "wanderlan settings shape 100mbit --confirm"
+  wait_for 20 "the status says it is left alone" \
+    peer_json site1 site5 '.shaper.note | test("someone else")'
+  check "the root qdisc of someone else stays" x site1 "tc qdisc show dev $vx root | grep -q 'pfifo 1: root'"
+  x site1 "tc qdisc del dev $vx root"
+  wait_for 20 "without it, the shaper comes" \
+    x site1 "tc qdisc show dev $vx root | grep -q 'cake 574c: root'"
+
+  check "site1: shape auto" x site1 "wanderlan settings shape auto --confirm"
+  wait_for 20 "auto: 90 % of what the speed test to site5 measured" \
+    peer_json site1 site5 '(.shaper.note | test("^90 % of")) and .shaper.rate_bps > 0'
+  check "a tunnel not measured yet has none, and the status says how to measure it" \
+    x site1 "wanderlan status --json | jq -e '[.peers[].shaper.note // \"\" | test(\"not measured yet\")] | any'"
+  check "site5: shape auto" x site5 "wanderlan settings shape auto --confirm"
+  wait_for 20 "site5 shapes its tunnel to site1 by what site1 measured and told it" \
+    peer_json site5 site1 '.shaper.rate_bps > 0'
+  for s in site1 site5; do
+    x "$s" "wanderlan settings shape default --confirm" >/dev/null
+  done
+  wait_for 20 "the shapers are gone again" \
+    eval '! x site1 "tc qdisc show | grep -q \"cake 574c:\"" && ! x site5 "tc qdisc show | grep -q \"cake 574c:\""'
+else
+  info "this kernel has no cake (sch_cake): no shaper expected"
+fi

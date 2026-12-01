@@ -396,6 +396,17 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
     if let Some(counts) = peer.split_counts() {
         lines.push(Line::from(vec![label("Counted"), Span::raw(counts)]));
     }
+    if let Some(shaper) = &peer.shaper {
+        let style = if shaper.rate_bps.is_some() {
+            theme::dim()
+        } else {
+            theme::warn()
+        };
+        lines.push(Line::from(vec![
+            label("Shaper"),
+            Span::styled(shaper.text(), style),
+        ]));
+    }
     if let Some(reason) = &peer.refused {
         lines.push(Line::from(vec![
             label("Refused"),

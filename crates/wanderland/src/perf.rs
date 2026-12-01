@@ -15,8 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use wanderlan_core::api::{Finding, FindingLevel, Perf};
-use wanderlan_core::config::{ConntrackSkip, RpsMode};
+use wanderlan_core::config::{ConntrackSkip, RpsMode, format_rate};
 use wanderlan_core::mtu;
+use wanderlan_core::sys::linux::LinuxSystem;
+use wanderlan_core::sys::shape::{ShapeOps as _, ShapeState};
 
 use crate::tuning;
 
@@ -395,6 +397,82 @@ pub struct Input {
     pub rps_trunk: RpsMode,
     /// The setting `skip_conntrack`.
     pub skip_conntrack: ConntrackSkip,
+    /// With the setting `shape` on: the system to read the shapers from,
+    /// and the tunnels.
+    pub shapers: Option<(LinuxSystem, Vec<crate::shaping::Tunnel>)>,
+}
+
+/// The root qdiscs, and the interface of each tunnel (with the setting
+/// `shape` on).
+async fn read_shapes(
+    shapers: Option<&(LinuxSystem, Vec<crate::shaping::Tunnel>)>,
+) -> Option<(ShapeState, BTreeMap<String, u32>)> {
+    let (sys, tunnels) = shapers?;
+    let state = sys.shape_state().await;
+    let indexes = tunnels
+        .iter()
+        .filter_map(|t| {
+            let index = std::fs::read_to_string(format!("/sys/class/net/{}/ifindex", t.port));
+            Some((t.port.clone(), index.ok()?.trim().parse().ok()?))
+        })
+        .collect();
+    Some((state, indexes))
+}
+
+/// What the shapers of the tunnels did while watching (`before`, `after`:
+/// [`read_shapes`]), or why a tunnel has none.
+fn shaper_findings(
+    tunnels: &[crate::shaping::Tunnel],
+    (before, indexes): &(ShapeState, BTreeMap<String, u32>),
+    (after, _): &(ShapeState, BTreeMap<String, u32>),
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for t in tunnels {
+        let index = indexes.get(&t.port).copied();
+        let status = t.status(after, index);
+        let counts = |s: &ShapeState| {
+            index
+                .and_then(|i| s.roots.get(&i))
+                .filter(|r| r.ours())
+                .map(|r| r.counts)
+        };
+        let tunnel = format!("Tunnel to \"{}\" ({})", t.peer, t.port);
+        match (status.rate_bps, counts(before), counts(after)) {
+            (Some(bps), Some(a), Some(b)) => {
+                let drops = b.drops.saturating_sub(a.drops);
+                let marks = b
+                    .ecn_marks
+                    .zip(a.ecn_marks)
+                    .map(|(b, a)| b.saturating_sub(a));
+                let what = match marks {
+                    _ if drops == 0 && marks.unwrap_or(0) == 0 => {
+                        "nothing dropped or marked".to_string()
+                    }
+                    Some(marks) => format!("{drops} packets dropped, {marks} marked with ECN"),
+                    None => format!("{drops} packets dropped (ECN marks not known)"),
+                };
+                out.push(Finding {
+                    level: FindingLevel::Ok,
+                    text: format!(
+                        "{tunnel}: shaped to {} (cake, shape = {}); while watching {what}",
+                        format_rate(bps),
+                        t.setting
+                    ),
+                    fix: None,
+                });
+            }
+            _ => out.push(Finding {
+                level: FindingLevel::Hint,
+                text: format!(
+                    "{tunnel}: no shaper (shape = {}): {}",
+                    t.setting,
+                    status.note.unwrap_or_default()
+                ),
+                fix: None,
+            }),
+        }
+    }
+    out
 }
 
 /// Watches for `seconds` and says what it found.
@@ -414,8 +492,10 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     };
     // The TCP of a speed test runs between the boxes themselves.
     let tests0 = crate::speedtest::tests();
+    let shapes0 = read_shapes(input.shapers.as_ref()).await;
     let (cpu0, softnet0, snmp0, links0) = (CpuTimes::now(), Softnet::now(), snmp(), links_now());
     tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
+    let shapes1 = read_shapes(input.shapers.as_ref()).await;
     let tests1 = crate::speedtest::tests();
     let testing = tests0.0 || tests1.0 || tests0.1 != tests1.1;
     let (cpu1, softnet1, snmp1, links1) = (CpuTimes::now(), Softnet::now(), snmp(), links_now());
@@ -781,6 +861,11 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         });
     }
 
+    // The shapers of the tunnels.
+    if let (Some((_, tunnels)), Some(before), Some(after)) = (&input.shapers, &shapes0, &shapes1) {
+        findings.extend(shaper_findings(tunnels, before, after));
+    }
+
     // The VM, and what was lost.
     let meltdown = std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/meltdown")
         .unwrap_or_default();
@@ -803,9 +888,14 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
                 "Packets were lost while watching ({}): TCP with CUBIC (the default) slows down hard at each loss",
                 lost.join(", ")
             ),
-            fix: Some(
-                "the senders (the end devices, not wanderlan) can use BBR, which does not: `sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr`".into(),
-            ),
+            fix: Some(format!(
+                "the senders (the end devices, not wanderlan) can use BBR, which does not: `sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr`{}",
+                if input.shapers.is_none() {
+                    "; where a buffer on the way overflows (retransmits in bursts, e.g. a VM on a busy host), `wanderlan settings shape auto` and a `wanderlan speedtest <site>` put a shaper slightly below the tunnel's capacity: the queue is then in this box, where cake drops early and per flow"
+                } else {
+                    ""
+                }
+            )),
         });
         if vm {
             findings.push(Finding {
@@ -891,5 +981,49 @@ mod tests {
         // Not a VM.
         let bare = cpuinfo("QEMU Virtual CPU version 2.5+", "lahf_lm");
         assert_eq!(vm_cpu(&bare, "Mitigation: PTI\n"), None);
+    }
+
+    /// What the shapers dropped and marked while watching, or why a tunnel
+    /// has none.
+    #[test]
+    fn the_shapers_are_watched() {
+        use wanderlan_core::config::Shape;
+        use wanderlan_core::sys::shape::{CAKE_HANDLE, QdiscCounts, RootQdisc};
+        let tunnel = |port: &str, peer: &str| crate::shaping::Tunnel {
+            port: port.into(),
+            peer: peer.into(),
+            setting: Shape::Auto,
+            measured: None,
+            lifted: false,
+            hint: format!("`wanderlan speedtest {peer}`"),
+        };
+        let cake = |drops, marks| RootQdisc {
+            kind: "cake".into(),
+            handle: CAKE_HANDLE,
+            rate: Some(12_500_000),
+            counts: QdiscCounts {
+                drops,
+                ecn_marks: Some(marks),
+            },
+        };
+        let state = |drops, marks| ShapeState {
+            roots: [(4, cake(drops, marks))].into(),
+            ..ShapeState::default()
+        };
+        let indexes: BTreeMap<String, u32> = [("vxa".to_string(), 4)].into();
+        let tunnels = [tunnel("vxa", "a"), tunnel("vxb", "b")];
+        let found = shaper_findings(
+            &tunnels,
+            &(state(10, 5), indexes.clone()),
+            &(state(13, 9), indexes),
+        );
+        let texts: Vec<&str> = found.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Tunnel to \"a\" (vxa): shaped to 100mbit (cake, shape = auto); while watching 3 packets dropped, 4 marked with ECN",
+                "Tunnel to \"b\" (vxb): no shaper (shape = auto): not measured yet (`wanderlan speedtest b`)",
+            ]
+        );
     }
 }

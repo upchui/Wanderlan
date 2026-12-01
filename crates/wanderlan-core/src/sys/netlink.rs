@@ -51,6 +51,8 @@ pub struct Netlink {
     /// The BPF programs of wanderlan (one per interface and direction), and
     /// why they cannot be loaded.
     pub(super) programs: std::sync::Arc<std::sync::Mutex<super::netlink_tc::Programs>>,
+    /// Why there is no cake for the shapers, once that turned out.
+    pub(super) cake_missing: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Netlink {
@@ -66,6 +68,7 @@ impl Netlink {
             no_vlan_stats: std::sync::Arc::default(),
             connection: std::sync::Arc::new(std::sync::Mutex::new(Some(task))),
             programs: std::sync::Arc::default(),
+            cake_missing: std::sync::Arc::default(),
         })
     }
 

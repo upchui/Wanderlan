@@ -391,7 +391,7 @@ pub(super) fn monotonic_ns() -> u64 {
 impl Netlink {
     /// Sends a request and collects the replies, turning netlink errors into
     /// [`SysError`]s.
-    async fn tc_request(
+    pub(super) async fn tc_request(
         &self,
         op: &str,
         msg: RouteNetlinkMessage,

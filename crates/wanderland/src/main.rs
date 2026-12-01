@@ -20,6 +20,7 @@ mod perf;
 mod probe;
 mod random;
 mod rawframe;
+mod shaping;
 mod shared_switch;
 mod sockopt;
 mod speedtest;

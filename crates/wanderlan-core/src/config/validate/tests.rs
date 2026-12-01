@@ -97,7 +97,7 @@ fn render_roundtrip_is_identical() {
 
 #[test]
 fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
-    use crate::config::{ConntrackSkip, RpsMode};
+    use crate::config::{ConntrackSkip, RpsMode, Shape};
     let network = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
     let mut local = crate::config::parse_local(EXAMPLE_LOCAL, Some(&network))
         .unwrap()
@@ -105,17 +105,19 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     // The defaults are not written.
     let text = render_local(&local, Some(&network));
     assert!(
-        !text.contains("rps_") && !text.contains("skip_conntrack"),
+        !text.contains("rps_") && !text.contains("skip_conntrack") && !text.contains("shape"),
         "{text}"
     );
     local.rps_transport = RpsMode::Auto;
     local.rps_trunk = RpsMode::On;
     local.skip_conntrack = ConntrackSkip::All;
+    local.shape = Shape::Rate(1_500_000_000);
     let text = render_local(&local, Some(&network));
     for line in [
         "rps_transport = \"auto\"",
         "rps_trunk = \"on\"",
         "skip_conntrack = \"all\"",
+        "shape = \"1.5gbit\"",
     ] {
         assert!(text.contains(line), "{line} in {text}");
     }
@@ -133,6 +135,16 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         diags.iter().any(|d| d
             .message
             .contains("rps_transport: \"sometimes\" is not off, on or auto")),
+        "{diags:?}"
+    );
+    let wrong = format!("{EXAMPLE_LOCAL}shape = \"fast\"\n");
+    let Err(diags) = crate::config::parse_local(&wrong, Some(&network)) else {
+        panic!("an unknown value is an error");
+    };
+    assert!(
+        diags.iter().any(|d| d
+            .message
+            .contains("shape: \"fast\" is not off, auto or a rate")),
         "{diags:?}"
     );
 }

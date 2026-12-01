@@ -20,6 +20,7 @@ use crate::sys::breakout::{BreakoutSpec, BreakoutState};
 use crate::sys::hook::{BreakoutHook, HookName, HookSpec};
 use crate::sys::nft::NftState;
 use crate::sys::nft_ip::{LearnState, LearnTable};
+use crate::sys::shape::ShapeState;
 use crate::sys::tc::{Direction, IfTc, SwitchFilter, TcRule};
 use crate::sys::{
     BridgeOptions, LinkKind, LinkState, LinkUpdate, PortVlans, SysError, System, VlanFlags,
@@ -28,6 +29,7 @@ use crate::sys::{
 use crate::topology::{LEGACY_TUNNEL_PREFIX, is_tunnel_name};
 
 mod hooks;
+mod shape;
 
 /// Maximum number of observe/plan/apply rounds before giving up.
 pub const MAX_ROUNDS: usize = 8;
@@ -73,6 +75,8 @@ pub struct Actual {
     /// The specs whose direct variant the kernel refused (by the hash of
     /// that variant): they get the helper variant.
     pub direct_refused: BTreeSet<u32>,
+    /// The root qdiscs (the shapers of the tunnels, [`crate::sys::shape`]).
+    pub shape: ShapeState,
 }
 
 impl Actual {
@@ -160,6 +164,7 @@ impl Actual {
                 _ => Access::Helper,
             },
             direct_refused: net.direct_refused(),
+            shape: net.shape_state().await,
         })
     }
 
@@ -278,6 +283,11 @@ pub enum Change {
     DelSwitch { dev: String, filter: SwitchFilter },
     /// Delete the nftables table `bridge wanderlan` of older versions.
     DeleteNftTable,
+    /// Put wanderlan's cake on a tunnel at `rate` (bit/s), or change the
+    /// rate of the one there ([`crate::sys::shape`]).
+    SetShaper { dev: String, rate: u64 },
+    /// Remove wanderlan's cake from a tunnel.
+    DelShaper { dev: String },
 }
 
 fn vid_list(vids: impl IntoIterator<Item = u16>) -> String {
@@ -439,6 +449,12 @@ impl fmt::Display for Change {
                 "Removing the local breakout (nftables table inet {}, routing rules, sysctls)",
                 crate::sys::breakout::TABLE
             ),
+            Self::SetShaper { dev, rate } => write!(
+                f,
+                "Shaping {dev} to {} (cake, besteffort)",
+                crate::config::format_rate(*rate)
+            ),
+            Self::DelShaper { dev } => write!(f, "Removing the shaper (cake) from {dev}"),
         }
     }
 }
@@ -940,6 +956,7 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
         .filter(|name| !name.is_empty())
         .collect();
     let hook_changes = hooks::hook_changes(desired, actual, &going)?;
+    let shape_changes = shape::shape_changes(desired, actual, &going);
     // The table `bridge wanderlan` holds nothing this version wants: what
     // older versions left there (the split horizon, MSS, DHCP and VLAN
     // rules of 1.1.x) goes. Not read, it stays.
@@ -1030,6 +1047,8 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     out.extend(breakout_changes);
     out.extend(vlan_adds);
     out.extend(unisolate);
+    // A tunnel is shaped before it comes up.
+    out.extend(shape_changes);
     out.extend(ups);
     Ok(out)
 }
@@ -1358,6 +1377,8 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         Change::CreateVeth { router, port, mac } => net.create_veth(router, port, *mac).await?,
         Change::SetBreakout { specs } => net.set_breakout(specs).await?,
         Change::DeleteBreakout => net.delete_breakout().await?,
+        Change::SetShaper { dev, rate } => net.set_shaper(index_of(dev)?, *rate).await?,
+        Change::DelShaper { dev } => net.del_shaper(index_of(dev)?).await?,
     }
     Ok(())
 }
@@ -1417,6 +1438,11 @@ pub async fn reconcile<N: System>(
     // version is in it (its split horizon only drops more), so the rest
     // goes on, and it is tried again with the next reconcile.
     let mut table_failed: Option<SysError> = None;
+    // A shaper only concerns the queue of its tunnel: the rest goes on
+    // without it (where the kernel has no cake, that is no error: the next
+    // round leaves the shapers out and says why).
+    let is_shaper = |c: &Change| matches!(c, Change::SetShaper { .. } | Change::DelShaper { .. });
+    let mut shaper_failed: Option<SysError> = None;
     let sysctls = desired.breakout_sysctls();
     let breakout = (!desired.breakout.is_empty()).then_some(sysctls.as_slice());
     let wanted_pairs: BTreeSet<&str> = desired
@@ -1427,10 +1453,15 @@ pub async fn reconcile<N: System>(
     'rounds: for _ in 0..MAX_ROUNDS {
         let mut actual = Actual::observe_with(net, breakout, uplinks).await?;
         // (Also when the plan stops with an error.)
-        note_left_out(&hooks::left_out(desired, &actual));
+        let mut left = hooks::left_out(desired, &actual);
+        left.extend(shape::left_out(desired, &actual));
+        note_left_out(&left);
         let mut changes = plan(desired, &actual)?;
         if nat_failed.is_some() {
             changes.retain(|c| !is_nat(c));
+        }
+        if shaper_failed.is_some() {
+            changes.retain(|c| !is_shaper(c));
         }
         if breakout_failed.is_some() {
             changes.retain(|c| !is_breakout(c));
@@ -1465,9 +1496,10 @@ pub async fn reconcile<N: System>(
                     .map(|e| SysError::new("read the local breakout", e))
             });
             note_unread_table(actual.nft_error.as_deref());
+            let shaper_failed = shaper_failed.filter(|_| actual.shape.unavailable.is_none());
             return match (nat_failed, breakout_error) {
                 (Some(e), _) | (None, Some(e)) => Err(e.into()),
-                (None, None) => match hook_failed.or(table_failed) {
+                (None, None) => match hook_failed.or(table_failed).or(shaper_failed) {
                     Some(e) => Err(e.into()),
                     None => Ok(applied),
                 },
@@ -1501,6 +1533,10 @@ pub async fn reconcile<N: System>(
                 }
                 Err(e) if matches!(change, Change::DeleteNftTable) => {
                     table_failed = Some(e);
+                    continue;
+                }
+                Err(e) if is_shaper(&change) => {
+                    shaper_failed = Some(e);
                     continue;
                 }
                 // Not a trunk port or tunnel of wanderlan (an uplink, a
@@ -1562,7 +1598,9 @@ pub async fn reconcile<N: System>(
         &Actual::observe_with(net, breakout, uplinks).await?,
     )?;
     pending.retain(|c| {
-        !refused.holds(c) && !(table_failed.is_some() && matches!(c, Change::DeleteNftTable))
+        !refused.holds(c)
+            && !(table_failed.is_some() && matches!(c, Change::DeleteNftTable))
+            && !(shaper_failed.is_some() && is_shaper(c))
     });
     if pending.is_empty() {
         Ok(applied)
@@ -1808,6 +1846,8 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         bpf_unavailable: None,
         access: Access::Helper,
         direct_refused: BTreeSet::new(),
+        // (The tunnels take their shapers along.)
+        shape: ShapeState::default(),
     };
     Ok((actual, problems))
 }

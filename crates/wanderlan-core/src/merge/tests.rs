@@ -31,6 +31,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
             enabled: true,
             down_reason: None,
             vlans: vlans.clone(),
+            shape: None,
         })
         .collect();
     Desired {

@@ -770,7 +770,7 @@ fn settings_open_the_form_at_the_chosen_setting() {
     }
     // The ports (after the tuning of this host): the own entry of this site.
     app.update(key(KeyCode::Esc));
-    app.settings_selected = 9;
+    app.settings_selected = 10;
     app.update(key(KeyCode::Enter));
     assert!(
         matches!(&app.modal, Some(Modal::Form(f)) if f.kind == FormKind::OwnPorts(id("heim"))),

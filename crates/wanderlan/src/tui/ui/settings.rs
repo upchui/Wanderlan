@@ -40,7 +40,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 11] = [
+pub const ROWS: [SettingRow; 12] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -94,6 +94,12 @@ pub const ROWS: [SettingRow; 11] = [
         label: "Fragments",
         scope: Scope::Local,
         help: "Where an IPv4 packet too large for the path to a peer is split (TCP is clamped; UDP, ESP of a VPN or a ping are not). outside: the tunnel packet is fragmented on the way and put together by the peer. inside: this box splits the packet itself (in the kernel, DF cleared), the destination puts it together; for paths that lose fragments (some NATs, firewalls, providers). auto: inside towards the peers where the probes find fragments lost, else outside. IPv6 may only be split by its sender: inside, a sender of a packet too large is told the size (ICMPv6 Packet Too Big) and sends smaller. TCP needs none of it, it is clamped.",
+    },
+    SettingRow {
+        key: "shape",
+        label: "Shape",
+        scope: Scope::Local,
+        help: "A shaper (cake) on every tunnel, slightly below what the tunnel carries: the queue is then in this box, where cake drops early and per flow (or marks with ECN where both ends of a connection use it), instead of a buffer on the way that overflows (TCP retransmits in bursts, e.g. VMs on a busy host). off. auto: 90 % of what a speed test or optimization measured towards each peer (S, t on a peer in the overview); a tunnel not measured yet has none. Or a rate like 500mbit for every tunnel. It costs a little of the peak throughput.",
     },
     SettingRow {
         key: "control_port",
@@ -152,6 +158,7 @@ fn value(draft: &Draft, key: &str) -> String {
         "rps_trunk" => l.rps_trunk.label().to_string(),
         "skip_conntrack" => l.skip_conntrack.label().to_string(),
         "fragments" => l.fragments.label().to_string(),
+        "shape" => l.shape.label(),
         "self" => draft
             .local
             .self_id

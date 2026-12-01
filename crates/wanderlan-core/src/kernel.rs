@@ -109,7 +109,12 @@ pub const MODULES: &[(&str, &str)] = &[
     ("nft_fib_inet", "NFT_FIB_INET"),
     ("nft_fib_ipv4", "NFT_FIB_IPV4"),
     ("nft_fib_ipv6", "NFT_FIB_IPV6"),
+    ("sch_cake", "NET_SCH_CAKE"),
 ];
+
+/// The function of the shapers (`shape`): only of use where the setting is
+/// on, so the daemon names it missing only then.
+pub const SHAPER: &str = "Shaper of the tunnels";
 
 /// Kernel options without a module of their own that wanderlan needs.
 const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "BPF_SYSCALL"];
@@ -452,6 +457,20 @@ fn functions(report: &Report) -> Vec<Function> {
             _ => (verdict, "NAT, masquerading, policy routing".into()),
         },
     ));
+
+    // The shapers of the tunnels (`shape`): cake as their root qdisc.
+    let (verdict, gone) = all(report, &["sch_cake"]);
+    out.push(function(
+        SHAPER,
+        false,
+        match verdict {
+            Verdict::Missing => (
+                verdict,
+                format!("{}: the setting shape has no effect", missing(&gone)),
+            ),
+            _ => (verdict, "cake on the tunnels (shape)".into()),
+        },
+    ));
     out
 }
 
@@ -519,8 +538,13 @@ mod tests {
             bpf.text,
             "MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies, clients behind NAT, local breakout"
         );
-        // No NAT modules: no breakout, but wanderlan runs.
+        // No NAT modules: no breakout, but wanderlan runs; no cake: no
+        // shapers.
         assert_eq!(function(&r, "Local breakout").verdict, Verdict::Missing);
+        assert_eq!(
+            function(&r, SHAPER).text,
+            "missing: sch_cake: the setting shape has no effect"
+        );
         assert!(r.config.is_none());
     }
 
