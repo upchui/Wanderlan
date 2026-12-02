@@ -4528,6 +4528,14 @@ impl Controller {
                         failed += 1;
                         debug!("Calibration with \"{name}\" failed ({why}); trying again");
                     }
+                    // (Its transport's stage kept what it measured; the last
+                    // attempt's result stays where they all fail.)
+                    Ok(c) if failed + 1 < attempts && c.tunnel_failed.is_some() => {
+                        failed += 1;
+                        debug!(
+                            "Calibration with \"{name}\": its tunnel interfaces failed; trying again"
+                        );
+                    }
                     _ => break result,
                 }
                 tokio::time::sleep(CALIBRATE_RETRY).await;

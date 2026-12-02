@@ -494,11 +494,12 @@ impl Netlink {
     }
 
     /// The descriptor of the program for `spec` (see [`Programs::fd`]),
-    /// and the spec it was loaded for: where the verifier refuses the
-    /// direct variant ([`Access::Direct`]), the helper one instead (the
-    /// reason in the log, once, and in [`TcOps::bpf_access`]; the next time
-    /// at once). Any other failure (no memory for the moment,
-    /// `CAP_PERFMON` not raised) is an error: tried again the next time.
+    /// and the spec it was loaded for: where the kernel refuses the direct
+    /// variant ([`Access::Direct`], [`super::bpf::LoadError::refused`]),
+    /// the helper one instead (the reason in the log, once, and in
+    /// [`TcOps::bpf_access`]; the next time at once). A failure of the
+    /// moment (no memory, `CAP_PERFMON` not raised) is an error: tried
+    /// again the next time.
     fn program(&self, spec: &HookSpec) -> Result<(u32, HookSpec), String> {
         let mut programs = self.programs();
         let direct = spec.access == Access::Direct;
@@ -522,7 +523,7 @@ impl Netlink {
             };
             let what = format!("{} frames, {}", spec.direction.frames(), spec.describe());
             tracing::warn!(
-                "The verifier refused the BPF program for {what} that reads and writes them directly ({why}); it gets the one with helpers"
+                "The kernel refused the BPF program for {what} that reads and writes them directly ({why}); it gets the one with helpers"
             );
             programs
                 .refused

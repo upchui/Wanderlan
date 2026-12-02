@@ -885,12 +885,20 @@ impl LoadError {
         }
     }
 
-    /// The verifier refused the program (`EACCES`, `EINVAL`; `E2BIG`: too
-    /// complex for it): it refuses it again, another program may pass. Any
-    /// other failure is one of the moment (no memory, `RLIMIT_MEMLOCK`, a
-    /// capability): the same program may pass the next time.
+    /// The kernel refused the program (the verifier: `EACCES`, `EINVAL`,
+    /// `E2BIG` where it is too complex for it; or else, e.g. a JIT that
+    /// cannot compile it): it refuses it again, another program may pass.
+    /// A failure of the moment is none: no memory (`ENOMEM`, `EAGAIN`,
+    /// `EBUSY`, `EINTR`), `EPERM` (before 5.11 `RLIMIT_MEMLOCK`, or a
+    /// capability), or the kernel not asked at all (`CAP_PERFMON` not
+    /// raised): the same program may pass the next time.
     pub fn refused(&self) -> bool {
-        matches!(self.errno, Some(libc::EACCES | libc::EINVAL | libc::E2BIG))
+        self.errno.is_some_and(|errno| {
+            !matches!(
+                errno,
+                libc::ENOMEM | libc::EAGAIN | libc::EBUSY | libc::EINTR | libc::EPERM
+            )
+        })
     }
 }
 

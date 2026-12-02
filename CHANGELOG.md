@@ -27,10 +27,12 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - `CAP_PERFMON` is raised while a program is loaded only where it reads
   the frame directly; programs that only map VLANs, set the hash for NAT
   or split packets keep the verifier's hardening against Spectre.
-- Only a refusal of the verifier (`EACCES`, `EINVAL`, `E2BIG`) puts a
-  program on its variant with helpers for the rest of the run; a failure
-  of the moment (memory, `CAP_PERFMON` not raised) is tried again with
-  the next reconcile.
+- Only a refusal of the kernel (the verifier's, or a JIT that cannot
+  compile the program) puts a program on its variant with helpers for the
+  rest of the run; a failure of the moment (`ENOMEM`, `EAGAIN`, `EBUSY`,
+  `EINTR`, `EPERM`, `CAP_PERFMON` not raised) is tried again with the next
+  reconcile. A move whose new program cannot be loaded no longer logs a
+  move.
 - A pin of a TCX link is removed only where its link is gone (detached,
   its interface deleted). A failed query, or a live link that this
   network namespace does not list, leaves it alone: daemons in different
@@ -102,7 +104,8 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - A calibration whose stage of the tunnel interfaces fails keeps what the
   stage of the transport kept on both boxes (before, it ended without a
   result): the tunnel interfaces show as unchanged with why, and `auto`
-  takes the rate of the transport's stage. While the transport is
+  takes the rate of the transport's stage. An automatic calibration is
+  tried again then, as one that failed as a whole. While the transport is
   measured, RPS of the tunnel interfaces stays off here and at the peer for
   the whole stage (its lease is renewed; before, it could run out after
   60 s and the rest was measured with it on).

@@ -1593,16 +1593,20 @@ pub async fn reconcile<N: System>(
             if (frozen && breakout_failed.is_some()) || refused.holds(&change) {
                 continue;
             }
-            log(&change);
             // The new program of a move that takes the old one away first,
-            // loaded before it goes: where that fails, the old one stays,
-            // and the move fails as the new one would.
-            let (failing, result) = match &first {
-                Some(set @ Change::SetHook { spec, .. }) => match net.load_hook(spec) {
-                    Ok(()) => (&change, apply(net, &actual, &change).await),
-                    Err(e) => (set, Err(e)),
-                },
-                _ => (&change, apply(net, &actual, &change).await),
+            // loaded before it goes: where that fails, the old one stays
+            // (and the log says nothing of a move), and the move fails as
+            // the new one would.
+            let loaded = match &first {
+                Some(Change::SetHook { spec, .. }) => net.load_hook(spec),
+                _ => Ok(()),
+            };
+            let (failing, result) = match (loaded, &first) {
+                (Err(e), Some(set)) => (set, Err(e)),
+                _ => {
+                    log(&change);
+                    (&change, apply(net, &actual, &change).await)
+                }
             };
             match result {
                 Ok(()) => {}
