@@ -16,8 +16,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 target=aarch64-unknown-linux-musl
-bin=$(scripts/cargo.sh test -p wanderlan-core --lib --locked --target "$target" --no-run 2>&1 |
-  tr -d '\r' | sed -n "s|.*Executable.*(\(target/$target/[^)]*\)).*|\1|p" | head -n 1)
+# The output of the build first: in a pipe, a failed build would end the
+# script without a word (set -e, pipefail).
+if ! out=$(scripts/cargo.sh test -p wanderlan-core --lib --locked --target "$target" --no-run 2>&1); then
+  printf '%s\n' "$out" | tail -n 40 >&2
+  echo "building the test binary failed" >&2
+  exit 1
+fi
+bin=$(printf '%s\n' "$out" | tr -d '\r' |
+  sed -n "s|.*Executable.*(\(target/$target/[^)]*\)).*|\1|p" | head -n 1)
 [ -n "$bin" ] && [ -f "$bin" ] || { echo "the test binary for $target was not built" >&2; exit 1; }
 docker build -q -f docker/Dockerfile --target pikernel -t wanderlan-pikernel . >/dev/null
 docker volume create wanderlan-pi-kernels >/dev/null

@@ -10,9 +10,16 @@
 # land in the repository (one volume per checkout: cargo goes by the times
 # of the files, and a worktree's newer outputs would pass for this one's).
 # Other kernels: scripts/pi-kernels.sh.
-# Usage: scripts/kernel-tests.sh [<more arguments for the test binary>...]
+# Usage: scripts/kernel-tests.sh [<test filters or other arguments for the test binary>...]
+#   default: ::in_kernel:: (all of them)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The test binary runs a test that matches any of its filters, so
+# ::in_kernel:: next to the caller's filters would run all of them again.
+# It is not needed then: --ignored runs only the ignored tests, and those
+# are all below a module `in_kernel`.
+filters=("$@")
+[ $# -gt 0 ] || filters=(::in_kernel::)
 docker build -q -f docker/Dockerfile --target base -t wanderlan-base . >/dev/null
 docker volume create wanderlan-cargo-registry >/dev/null
 volume="wanderlan-kernel-target-$(pwd | sha256sum | cut -c1-8)"
@@ -26,6 +33,6 @@ docker run --rm -t --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON \
   -v wanderlan-cargo-registry:/cargo -v "$volume":/target -v "$bpffs":/sys/fs/bpf \
   -v "$PWD":/src -w /src \
   wanderlan-base sh -c 'status=0
-    cargo test -p wanderlan-core --lib --locked -- --ignored --test-threads=1 ::in_kernel:: "$@" || status=$?
+    cargo test -p wanderlan-core --lib --locked -- --ignored --test-threads=1 "$@" || status=$?
     find /cargo -user 0 -exec chown "$OWNER" {} +
-    exit $status' sh "$@"
+    exit $status' sh "${filters[@]}"

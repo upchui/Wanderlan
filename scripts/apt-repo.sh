@@ -17,6 +17,10 @@
 # KEEP_FOREVER ("0.1.0 1.0.7"; a Debian revision like the old 0.1.0-1 is
 # ignored), stay forever. Builds of the old scheme (0.2.0+57.gc256ea5-1) are
 # older than every 1.x and go first.
+#
+# A new package that is not newer than every one of its architecture in the
+# pool (other than a tagged release) fails the run before anything is
+# written.
 set -euo pipefail
 
 pages="${1:?usage: apt-repo.sh <pages-dir> <deb>...}"
@@ -29,19 +33,6 @@ forever=" ${KEEP_FOREVER:-} "
 
 pool="$pages/apt/pool/main/w/wanderlan"
 mkdir -p "$pool"
-# A published file never changes: apt clients that already know its hash
-# would reject it. Adding the same version again (a re-run) keeps the
-# published file.
-for deb in "$@"; do
-  name=$(basename "$deb")
-  if [ ! -e "$pool/$name" ]; then
-    cp -v "$deb" "$pool/"
-  elif cmp -s "$deb" "$pool/$name"; then
-    echo "$name is already published"
-  else
-    echo "warning: $name is already published with different content; the published file stays" >&2
-  fi
-done
 
 # Reads versions (one per line) and prints them newest first, in dpkg order.
 newest_first() {
@@ -61,6 +52,45 @@ newest_first() {
   if [ "${#sorted[@]}" -gt 0 ]; then printf '%s\n' "${sorted[@]}"; fi
 }
 
+# The versions in the pool for architecture $1, newest first.
+in_pool() {
+  find "$pool" -maxdepth 1 -name "wanderlan_*_$1.deb" -printf '%f\n' \
+    | sed -n "s/^wanderlan_\(.*\)_$1\.deb\$/\1/p" | newest_first
+}
+
+# Versions never go back: a new package must be newer than every package of
+# its architecture in the pool. apt never takes an older one as an update,
+# so the sites would stay on the newest published version (a version of
+# scripts/version.sh that went back, a build of an older commit). Only a
+# tagged release (KEEP_FOREVER) may come again: the release run publishes
+# its tag, maybe after newer commits. Checked before anything is written.
+for deb in "$@"; do
+  name=$(basename "$deb")
+  [ ! -e "$pool/$name" ] || continue
+  v=$(dpkg-deb -f "$deb" Version)
+  arch=$(dpkg-deb -f "$deb" Architecture)
+  case "$forever" in *" ${v%-*} "*) continue ;; esac
+  newest=$(in_pool "$arch" | sed -n 1p)
+  if [ -n "$newest" ] && ! dpkg --compare-versions "$v" gt "$newest"; then
+    echo "error: $name ($v) is not newer than $newest, the newest $arch package in the repository; nothing was published" >&2
+    exit 1
+  fi
+done
+
+# A published file never changes: apt clients that already know its hash
+# would reject it. Adding the same version again (a re-run) keeps the
+# published file.
+for deb in "$@"; do
+  name=$(basename "$deb")
+  if [ ! -e "$pool/$name" ]; then
+    cp -v "$deb" "$pool/"
+  elif cmp -s "$deb" "$pool/$name"; then
+    echo "$name is already published"
+  else
+    echo "warning: $name is already published with different content; the published file stays" >&2
+  fi
+done
+
 for arch in amd64 arm64; do
   n=0
   while read -r v; do
@@ -69,8 +99,7 @@ for arch in amd64 arm64; do
     if [ "$n" -gt "$keep" ]; then
       rm -v "$pool/wanderlan_${v}_${arch}.deb"
     fi
-  done < <(find "$pool" -maxdepth 1 -name "wanderlan_*_${arch}.deb" -printf '%f\n' \
-             | sed -n "s/^wanderlan_\(.*\)_${arch}\.deb\$/\1/p" | newest_first)
+  done < <(in_pool "$arch")
 done
 
 export GNUPGHOME

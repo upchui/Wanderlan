@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Prints the version of the checked-out commit: the version in Cargo.toml
-# with its last number raised by the commits since that line last changed.
-# The commit that sets "1.0.0" is 1.0.0, the next commit 1.0.1, and so on;
-# setting "1.1.0" starts over at 1.1.0. Without git, or in a shallow clone,
-# it prints the version of Cargo.toml as it is (with a warning).
+# (in [workspace.package]) with its last number raised by the commits since
+# the commit that set it. The commit that sets "1.0.0" is 1.0.0, the next
+# commit 1.0.1, and so on; setting "1.1.0" starts over at 1.1.0. Other
+# changes to Cargo.toml, other lines `version = …` too (a table
+# [workspace.dependencies.x]), count like any commit: the version never
+# goes back. Without git, or in a shallow clone, it prints the version of
+# Cargo.toml as it is (with a warning).
 # With --commit it prints the short commit instead (7 characters, with
 # "-modified" if tracked files have changes), or nothing without git.
 # With --ref the version (or commit) of another commit, from git alone: the
@@ -42,10 +45,16 @@ if [ "$want_commit" = true ]; then
   echo "$commit"
   exit 0
 fi
+# The version in [workspace.package] of the Cargo.toml on stdin.
+wsver() { sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' | head -n 1; }
 if [ -n "$ref" ]; then
-  base=$(git show "$ref:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -n 1)
+  base=$(git show "$ref:Cargo.toml" | wsver)
 else
-  base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+  base=$(wsver < Cargo.toml)
+fi
+if [ -z "$base" ]; then
+  echo "error: Cargo.toml has no version in [workspace.package]" >&2
+  exit 1
 fi
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
   echo "warning: not a git checkout; the version is that of Cargo.toml" >&2
@@ -58,7 +67,13 @@ if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
   exit 0
 fi
 ref="${ref:-HEAD}"
-since=$(git log -1 --format=%H -G '^version = ' "$ref" -- Cargo.toml)
+# The commit that set the version: from the newest commit to Cargo.toml
+# back, the last one that still has it.
+since=""
+while read -r c; do
+  [ "$(git show "$c:Cargo.toml" 2>/dev/null | wsver)" = "$base" ] || break
+  since=$c
+done < <(git log --format=%H "$ref" -- Cargo.toml)
 if [ -z "$since" ]; then
   echo "$base"
   exit 0

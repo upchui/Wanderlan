@@ -9,6 +9,10 @@ if [ "$1" = "configure" ]; then
     mkdir -p /var/lib/wanderlan
     chown root:wanderlan /var/lib/wanderlan
     chmod 0750 /var/lib/wanderlan
+    # The configuration files are not in the package (the daemon rewrites
+    # them; it writes them at its first start), but the directory must be
+    # there: the unit makes it writable (ReadWritePaths) and fails without it.
+    mkdir -p /etc/wanderlan
 fi
 
 #DEBHELPER#

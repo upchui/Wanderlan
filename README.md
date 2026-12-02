@@ -147,8 +147,9 @@ sites to the same version. Older builds kept the shared configuration under anot
 name; the first start of a new build moves it to `network.toml`.
 
 The package installs the daemon `wanderland` (systemd service, enabled and
-started), the terminal UI and command line `wanderlan`, empty configuration
-files in `/etc/wanderlan/`, examples in `/usr/share/doc/wanderlan/examples/`
+started), the terminal UI and command line `wanderlan`, the directory
+`/etc/wanderlan/` (the daemon writes empty configuration files there at its
+first start), examples in `/usr/share/doc/wanderlan/examples/`
 and the group `wanderlan`. Its members can use `wanderlan` without root:
 
 ```
@@ -1763,8 +1764,9 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   switches; an empty VLAN list means all VLANs plus native.
 * **Joining with invitation codes**: the inviting site adds the new site with
   the address the request came from, so no address has to be typed. Codes
-  work once and do not expire; they travel in clear text through the trusted
-  transport network.
+  work once and are valid for a day unless the invitation says otherwise
+  (`--valid`); they travel in clear text through the trusted transport
+  network.
 * **Changes must be confirmed**, so nobody locks themselves out through the
   tunnel they are changing.
 * **UDP probes instead of ICMP** for reachability and path MTU (DF set via

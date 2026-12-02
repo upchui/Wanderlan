@@ -10,6 +10,37 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The configuration files are no conffiles any more; versions never go back
+
+- The package no longer ships `/etc/wanderlan/network.toml` and
+  `local.toml`. dpkg treated them as conffiles, but the daemon rewrites
+  them all the time: a change to the templates would have made every
+  configured site ask about them on update, and the answer "install the
+  package maintainer's version" would have replaced the live network with
+  an empty one. The package now only creates `/etc/wanderlan`, and the
+  daemon writes the files at its first start.
+- Existing installations keep their files as they are: dpkg leaves them in
+  place as obsolete conffiles, without a prompt, and removes them on purge.
+  A downgrade to an older package may ask about them once; keep the
+  current version there.
+- `apt purge wanderlan` now removes everything in `/etc/wanderlan` that
+  wanderlan wrote (also `network.toml.v0`, files left half written, the
+  old `mesh.toml`) and the directory itself if nothing else is in it.
+- The unit creates `/etc/wanderlan` again if it is missing
+  (`ConfigurationDirectory=`), so the service no longer fails to start
+  without it.
+- A version number can no longer go back: only the version in
+  `[workspace.package]` of Cargo.toml starts the count anew, not any line
+  `version = ` in it. The APT repository refuses a package that is not
+  newer than the newest one of its architecture (tagged releases
+  excepted) and publishes nothing then.
+- Scripts: `scripts/pi-kernels.sh` shows why the build of its test binary
+  failed instead of ending without a word, `scripts/kernel-tests.sh` with
+  filters runs only the kernel tests they name, and `scripts/cargo.sh`
+  works on a fresh Docker volume.
+- Invitation codes: the README now says that they are valid for a day
+  unless the invitation says otherwise (`--valid`).
+
 ### A move between TCX and cls_bpf never leaves a port without its program
 
 - A program that moves between a TCX link and a filter of `cls_bpf` (a

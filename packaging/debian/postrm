@@ -3,13 +3,21 @@ set -e
 
 if [ "$1" = "purge" ]; then
     rm -rf /var/lib/wanderlan
-    # The further networks of the box (not conffiles of the package).
+    # The further networks of the box.
     rm -rf /etc/wanderlan/networks
-    # What the daemon kept next to the files: rejected and unapplied edits, the forms of
-    # older versions, changes that could not be put together.
-    rm -f /etc/wanderlan/*.rejected /etc/wanderlan/*.edited \
-        /etc/wanderlan/network.toml.v1 \
-        /etc/wanderlan/network.toml.v2 /etc/wanderlan/network.toml.lost-*
+    # The files of the default network (the daemon writes them, they are not
+    # in the package; older packages had them as conffiles, which dpkg
+    # removes itself), what the daemon kept next to them (rejected and
+    # unapplied edits, the forms of older versions, changes that could not
+    # be put together), files it was writing (.<name>.tmp) and those of
+    # older versions (mesh.toml).
+    rm -f /etc/wanderlan/network.toml /etc/wanderlan/local.toml \
+        /etc/wanderlan/*.rejected /etc/wanderlan/*.edited \
+        /etc/wanderlan/network.toml.v* /etc/wanderlan/network.toml.lost-* \
+        /etc/wanderlan/.network.toml*.tmp /etc/wanderlan/.local.toml*.tmp \
+        /etc/wanderlan/mesh.toml*
+    # Whatever else is in it stays, and with it the directory.
+    rmdir /etc/wanderlan 2>/dev/null || true
 fi
 
 #DEBHELPER#

@@ -44,11 +44,13 @@ each other through an existing transport network such as a VPN."""
 section = "net"
 priority = "optional"
 depends = "nftables"
+# Nothing in /etc/wanderlan: dpkg would treat the files there as conffiles,
+# but the daemon rewrites them all the time. It writes them at its first
+# start (the templates in packaging/etc are built into it); postinst only
+# creates the directory.
 assets = [
     ["target/release/wanderland", "usr/bin/", "755"],
     ["target/release/wanderlan", "usr/bin/", "755"],
-    ["../../packaging/etc/network.toml", "etc/wanderlan/network.toml", "644"],
-    ["../../packaging/etc/local.toml", "etc/wanderlan/local.toml", "644"],
     ["../../packaging/examples/network.toml", "usr/share/doc/wanderlan/examples/network.toml", "644"],
     ["../../packaging/examples/local.toml", "usr/share/doc/wanderlan/examples/local.toml", "644"],
     ["../../README.md", "usr/share/doc/wanderlan/README.md", "644"],

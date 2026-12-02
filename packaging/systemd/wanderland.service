@@ -67,6 +67,11 @@ RuntimeDirectory=wanderlan
 RuntimeDirectoryMode=0750
 StateDirectory=wanderlan
 StateDirectoryMode=0750
+# /etc/wanderlan, made by postinst; if it is gone, systemd makes it again
+# (0755, like postinst) before ReadWritePaths below, which fails without it.
+# An existing one keeps its owner and mode. The daemon writes the files in
+# it at its first start.
+ConfigurationDirectory=wanderlan
 ProtectSystem=strict
 # The local breakout turns on forwarding (on its interfaces and uplinks, and
 # for IPv6) while it is configured, and puts it back afterwards; the rest of

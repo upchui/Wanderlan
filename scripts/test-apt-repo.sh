@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests scripts/apt-repo.sh in the aptrepo image: dummy packages for commit
 # builds and tagged releases are published in several rounds with a throwaway
-# signing key; the test checks retention, the indices and the signatures.
+# signing key; the test checks retention, that versions never go back, the
+# indices and the signatures.
 # Usage: scripts/test-apt-repo.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -89,6 +90,17 @@ cmp -s "$work/rebuilt/wanderlan_1.0.12_amd64.deb" "$pool/wanderlan_1.0.12_amd64.
 publish "$work/rebuilt/wanderlan_1.0.12_amd64.deb"
 [ "$before" = "$(cd "$pool" && sha256sum ./*)" ] || fail "a rebuilt package replaced the published one"
 echo "republishing OK: published files never change"
+
+# A version older than the newest in the pool (1.0.3 after 1.0.12, not
+# tagged) fails, and the repository stays as it was.
+before=$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)
+older=$(mkdeb 1.0.3 amd64)
+if (cd "$work" && /w/scripts/apt-repo.sh pages "$older") > "$work/publish.log" 2>&1; then
+  fail "publishing 1.0.3 after 1.0.12 succeeded"
+fi
+grep -q 'is not newer than 1.0.12' "$work/publish.log" || { cat "$work/publish.log" >&2; fail "no reason given for the refusal"; }
+[ "$before" = "$(cd "$pages" && find . -type f -exec sha256sum {} + | sort)" ] || fail "a refused version changed the repository"
+echo "versions OK: an older version is refused"
 
 # Signatures, checked in a keyring that holds only the exported public key.
 verify_home="$work/verify"
