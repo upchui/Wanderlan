@@ -38,7 +38,8 @@ pub struct LoopReport {
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 /// Starts watching the FDB. If the watch cannot be set up or ends, it is set
-/// up again after a short delay, so the loop guard never stays silent.
+/// up again after a short delay, so the loop guard never stays silent. It
+/// ends when the controller is gone (the watch of the ports closes).
 pub fn spawn(
     sys: &LinuxSystem,
     ports: watch::Receiver<PortMap>,
@@ -58,9 +59,23 @@ pub fn spawn(
                         info!("Loop guard is watching the bridge again");
                         failing = false;
                     }
-                    while let Some(event) = events.recv().await {
-                        if !handle(&mut guards, event, &mut ports, &mut map, &inputs).await {
-                            return;
+                    loop {
+                        tokio::select! {
+                            // The ports first: an event is judged with them.
+                            biased;
+                            changed = ports.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                map = ports.borrow_and_update().clone();
+                                guards.retain(|b, _| map.bridges.contains(b));
+                            }
+                            event = events.recv() => {
+                                let Some(event) = event else { break };
+                                if !handle(&mut guards, event, &map, &inputs).await {
+                                    return;
+                                }
+                            }
                         }
                     }
                     warn!("The FDB watch of the loop guard ended; restarting it");
@@ -73,7 +88,15 @@ pub fn spawn(
                 }
             }
             guards.clear();
-            tokio::time::sleep(RESTART_DELAY).await;
+            tokio::select! {
+                () = tokio::time::sleep(RESTART_DELAY) => {}
+                changed = ports.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    map = ports.borrow_and_update().clone();
+                }
+            }
         }
     })
 }
@@ -82,8 +105,7 @@ pub fn spawn(
 async fn handle(
     guards: &mut BTreeMap<u32, LoopGuard>,
     event: FdbEvent,
-    ports: &mut watch::Receiver<PortMap>,
-    map: &mut PortMap,
+    map: &PortMap,
     inputs: &mpsc::Sender<Input>,
 ) -> bool {
     let entry = match event {
@@ -98,12 +120,6 @@ async fn handle(
             return true;
         }
     };
-    // A copy of the ports only when they changed, not for every event.
-    if ports.has_changed().unwrap_or(false) {
-        *map = ports.borrow_and_update().clone();
-        guards.retain(|b, _| map.bridges.contains(b));
-    }
-    let map = &*map;
     let Some(bridge) = entry.bridge.filter(|b| map.bridges.contains(b)) else {
         return true;
     };
@@ -165,8 +181,6 @@ mod tests {
 
     /// A MAC that keeps moving between `a` and `b` of bridge 1.
     async fn moves(map: PortMap, a: u32, b: u32) -> Option<String> {
-        let (_tx, mut rx) = watch::channel(map);
-        let mut map = rx.borrow_and_update().clone();
         let (inputs, mut out) = mpsc::channel(4);
         let mut guards = BTreeMap::new();
         for i in 0..30 {
@@ -178,14 +192,7 @@ mod tests {
                 permanent: false,
                 updated_secs: None,
             };
-            handle(
-                &mut guards,
-                FdbEvent::Learned(entry),
-                &mut rx,
-                &mut map,
-                &inputs,
-            )
-            .await;
+            handle(&mut guards, FdbEvent::Learned(entry), &map, &inputs).await;
         }
         match out.try_recv() {
             Ok(Input::Loop(report)) => Some(report.port),

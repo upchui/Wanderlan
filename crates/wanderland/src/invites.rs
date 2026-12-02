@@ -6,7 +6,6 @@
 //! waits for the new site to come up), it is reserved; if the join is rolled
 //! back it becomes usable again. Expired ones are removed.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
@@ -193,20 +192,17 @@ impl Invites {
         self.taken = None;
     }
 
+    /// Readable by root only from the start: the codes let sites in.
     fn save(&self) -> Result<()> {
         let text = serde_json::to_string_pretty(&self.list).context("cannot encode invitations")?;
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("cannot create {}", dir.display()))?;
-        }
-        crate::files::write_atomic(&self.path, &format!("{text}\n"))?;
-        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("cannot protect {}", self.path.display()))
+        crate::files::write_private(&self.path, &format!("{text}\n"))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     fn temp(name: &str) -> PathBuf {

@@ -4,14 +4,17 @@
 //! configuration, except while a change made by editing the files is
 //! pending. A copy of the last confirmed files is kept in the state
 //! directory, together with a marker for such pending file changes, so that
-//! a restart during a pending change falls back to the confirmed state.
+//! a restart during a pending change falls back to the confirmed state; so
+//! does a restart with files that do not load (a crash between writing the
+//! two).
 
 use std::path::{Path, PathBuf};
 
-/// The `network.toml` shipped by the package (written back on reset, so that
-/// dpkg sees the conffile unchanged).
+/// The `network.toml` of a site that is not configured. The package does
+/// not ship the files: the daemon writes the templates where they are
+/// missing, and back on reset.
 const TEMPLATE_NETWORK: &str = include_str!("../../../packaging/etc/network.toml");
-/// The `local.toml` shipped by the package.
+/// The `local.toml` of a site that is not configured.
 const TEMPLATE_LOCAL: &str = include_str!("../../../packaging/etc/local.toml");
 /// Name of `network.toml` (and of its `[network]` table) in older versions.
 const OLD_NAME: &str = "mesh";
@@ -339,6 +342,21 @@ impl Paths {
         self.config_dir.join(format!("network.toml.v{format}"))
     }
 
+    /// Writes the templates where `network.toml` or `local.toml` is missing
+    /// (a first start: the package does not ship them); files that exist
+    /// stay as they are.
+    pub fn ensure_files(&self) -> Result<()> {
+        for (path, template) in [
+            (self.network(), TEMPLATE_NETWORK),
+            (self.local(), TEMPLATE_LOCAL),
+        ] {
+            if !path.exists() {
+                write_atomic(&path, template)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The network of the confirmed copy in the state directory, if it has
     /// one: what was in effect last (the files may have been edited since).
     pub fn confirmed_network(&self) -> Option<wanderlan_core::config::Network> {
@@ -414,6 +432,29 @@ impl Paths {
         Ok(true)
     }
 
+    /// Puts the confirmed copy back if the files are not `valid` (network,
+    /// local) but the copy is: a crash between writing the two files, or an
+    /// edit that does not load. The files are kept as `*.rejected`. True if
+    /// the copy was put back; else the files stay as they are.
+    pub fn fall_back_to_confirmed(&self, valid: impl Fn(&str, &str) -> bool) -> Result<bool> {
+        let (network, local) = self.read()?;
+        if valid(&network, &local) {
+            return Ok(false);
+        }
+        let dir = self.confirmed_dir();
+        if !dir.join("network.toml").exists() {
+            return Ok(false);
+        }
+        let saved = (
+            read_optional(&dir.join("network.toml"))?,
+            read_optional(&dir.join("local.toml"))?,
+        );
+        if !valid(&saved.0, &saved.1) {
+            return Ok(false);
+        }
+        self.restore_confirmed()
+    }
+
     /// Keeps edits of the files that were not applied (they differ from the
     /// confirmed copy) as `<file>.edited`, before the daemon writes the
     /// files again; returns the files kept.
@@ -434,12 +475,10 @@ impl Paths {
         Ok(kept)
     }
 
-    /// Marks that the files contain an unconfirmed change.
+    /// Marks that the files contain an unconfirmed change (on the disk
+    /// before the change is applied).
     pub fn set_marker(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.state_dir)
-            .with_context(|| format!("cannot create {}", self.state_dir.display()))?;
-        std::fs::write(self.marker(), b"pending\n")
-            .with_context(|| format!("cannot write {}", self.marker().display()))
+        write_atomic(&self.marker(), "pending\n")
     }
 
     /// Removes the marker.
@@ -485,10 +524,11 @@ impl Paths {
     }
 
     /// Back to the state after installation: the configuration files become
-    /// the package templates again; the contents of the state directory
-    /// (confirmed copies, marker, invitations) and rejected files are
-    /// removed. The state directory itself stays: under systemd it is the
-    /// unit's `StateDirectory` and its parent (`/var/lib`) is read-only.
+    /// the templates again; the contents of the state directory (confirmed
+    /// copies, marker, invitations) and the files kept aside next to the
+    /// configuration files are removed. The state directory itself stays:
+    /// under systemd it is the unit's `StateDirectory` and its parent
+    /// (`/var/lib`) is read-only.
     pub fn reset(&self) -> Result<()> {
         let mut errors: Vec<String> = Vec::new();
         let mut attempt = |result: Result<()>| {
@@ -496,16 +536,21 @@ impl Paths {
                 errors.push(format!("{e:#}"));
             }
         };
+        // The confirmed copy first: after a crash in the middle the start
+        // must not bring it back (the templates do not load, it would fall
+        // back to the copy).
+        let confirmed = self.confirmed_dir();
+        match std::fs::remove_dir_all(&confirmed) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                attempt(Err(e).with_context(|| format!("cannot remove {}", confirmed.display())))
+            }
+        }
         attempt(write_atomic(&self.network(), TEMPLATE_NETWORK));
         attempt(write_atomic(&self.local(), TEMPLATE_LOCAL));
-        for name in [
-            "network.toml.rejected",
-            "local.toml.rejected",
-            "network.toml.v0",
-            "network.toml.v1",
-            "network.toml.v2",
-        ] {
-            attempt(remove_optional(&self.config_dir.join(name)));
+        for path in self.kept_aside_files() {
+            attempt(remove_optional(&path));
         }
         match std::fs::read_dir(&self.state_dir) {
             Ok(entries) => {
@@ -534,6 +579,22 @@ impl Paths {
         }
     }
 
+    /// The files kept aside next to the configuration files (see
+    /// [`kept_aside`]). Files only: the configuration directory of the
+    /// default network holds those of the other networks too.
+    fn kept_aside_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&self.config_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
+            .filter(|e| kept_aside(&e.file_name().to_string_lossy()))
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        files
+    }
+
     /// What a reset should have removed but is still there.
     pub fn leftovers(&self) -> Vec<String> {
         let mut left = Vec::new();
@@ -542,8 +603,20 @@ impl Paths {
             (self.local(), TEMPLATE_LOCAL),
         ] {
             if std::fs::read_to_string(&path).ok().as_deref() != Some(template) {
-                left.push(format!("{} is not the package template", path.display()));
+                left.push(format!("{} is not the template", path.display()));
             }
+        }
+        let aside: Vec<String> = self
+            .kept_aside_files()
+            .iter()
+            .filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        if !aside.is_empty() {
+            left.push(format!(
+                "{} still contains {}",
+                self.config_dir.display(),
+                aside.join(", ")
+            ));
         }
         if let Ok(entries) = std::fs::read_dir(&self.state_dir) {
             let names: Vec<String> = entries
@@ -561,6 +634,26 @@ impl Paths {
         }
         left
     }
+}
+
+/// A file the daemon puts next to the configuration files, removed on reset:
+/// `*.rejected`, `*.edited`, `network.toml.lost-<revision>`,
+/// `network.toml.v<format>` and the temporary files of [`write_atomic`].
+fn kept_aside(name: &str) -> bool {
+    if let Some(file) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")) {
+        return file.starts_with("network.toml") || file.starts_with("local.toml");
+    }
+    if matches!(name, "local.toml.rejected" | "local.toml.edited") {
+        return true;
+    }
+    let Some(suffix) = name.strip_prefix("network.toml.") else {
+        return false;
+    };
+    matches!(suffix, "rejected" | "edited")
+        || suffix.starts_with("lost-")
+        || suffix
+            .strip_prefix('v')
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// False for the unconfigured package template of older versions (it is
@@ -839,11 +932,29 @@ mod tests {
         std::fs::write(paths.local(), "self = \"a\"").unwrap();
         std::fs::write(paths.config_dir.join("network.toml.rejected"), "x").unwrap();
         std::fs::write(paths.old_format_copy(1), "[[site]]").unwrap();
+        // What else the daemon puts there, and a write cut short.
+        let aside = [
+            "local.toml.edited",
+            "network.toml.lost-7",
+            ".network.toml.tmp",
+            "network.toml.v0",
+        ];
+        for name in aside {
+            std::fs::write(paths.config_dir.join(name), "x").unwrap();
+        }
+        // The other networks of the box stay.
+        let other = paths.config_dir.join(NETWORKS_DIR).join("lab");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("network.toml.rejected"), "x").unwrap();
         paths.save_copy().unwrap();
         paths.set_marker().unwrap();
         std::fs::write(paths.invites(), "[]").unwrap();
         paths.create_identity().unwrap();
         paths.reset().unwrap();
+        for name in aside {
+            assert!(!paths.config_dir.join(name).exists(), "{name}");
+        }
+        assert!(other.join("network.toml.rejected").exists());
         assert_eq!(
             std::fs::read_to_string(paths.network()).unwrap(),
             TEMPLATE_NETWORK
@@ -857,7 +968,53 @@ mod tests {
         assert!(paths.state_dir.exists(), "the state directory itself stays");
         assert_eq!(std::fs::read_dir(&paths.state_dir).unwrap().count(), 0);
         assert_eq!(paths.leftovers(), Vec::<String>::new());
+        // One that is still there is named.
+        std::fs::write(paths.config_dir.join("local.toml.rejected"), "x").unwrap();
+        let left = paths.leftovers();
+        assert!(
+            left.len() == 1 && left[0].ends_with("still contains local.toml.rejected"),
+            "{left:?}"
+        );
         paths.reset().unwrap();
+        assert_eq!(paths.leftovers(), Vec::<String>::new());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn missing_files_get_the_templates_and_broken_ones_the_confirmed_copy() {
+        let (base, paths) = temp_paths("fall-back");
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        let valid = |network: &str, local: &str| network.starts_with("good") && local == "good";
+        // A first start: the templates, and nothing to fall back to.
+        paths.ensure_files().unwrap();
+        assert_eq!(read(paths.network()), TEMPLATE_NETWORK);
+        assert_eq!(read(paths.local()), TEMPLATE_LOCAL);
+        assert!(!paths.fall_back_to_confirmed(valid).unwrap());
+        // Confirmed; then a crash between writing the two files.
+        std::fs::write(paths.network(), "good 1").unwrap();
+        std::fs::write(paths.local(), "good").unwrap();
+        paths.save_copy().unwrap();
+        assert!(
+            !paths.fall_back_to_confirmed(valid).unwrap(),
+            "valid files stay"
+        );
+        std::fs::write(paths.network(), "half 2").unwrap();
+        assert!(paths.fall_back_to_confirmed(valid).unwrap());
+        assert_eq!(read(paths.network()), "good 1");
+        assert_eq!(
+            read(paths.config_dir.join("network.toml.rejected")),
+            "half 2"
+        );
+        assert!(!paths.config_dir.join("local.toml.rejected").exists());
+        // Files that exist are not touched; a missing one gets its template.
+        std::fs::remove_file(paths.local()).unwrap();
+        paths.ensure_files().unwrap();
+        assert_eq!(read(paths.network()), "good 1");
+        assert_eq!(read(paths.local()), TEMPLATE_LOCAL);
+        // A confirmed copy that is not valid either: nothing changes.
+        std::fs::write(paths.confirmed_dir().join("local.toml"), "bad").unwrap();
+        assert!(!paths.fall_back_to_confirmed(valid).unwrap());
+        assert_eq!(read(paths.local()), TEMPLATE_LOCAL);
         std::fs::remove_dir_all(base).unwrap();
     }
 

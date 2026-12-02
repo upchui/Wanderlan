@@ -51,25 +51,42 @@ pub const KEEPALIVE_MAC: [u8; 6] = [0x02, 0x77, 0x6c, 0x00, 0x00, 0x01];
 pub enum NatProblem {
     /// Nothing learned (yet).
     Nothing,
+    /// The client has a key but has not answered a challenge yet: where
+    /// its control traffic comes from is not proven, and a keepalive alone
+    /// proves nothing.
+    Unconfirmed,
     /// The tunnel packets come from another address than the client's
     /// control traffic.
     OtherAddress(Ipv4Addr),
 }
 
+/// Where the authenticated control traffic of a client comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// It cannot be known: the client has no key (and answers no
+    /// challenge).
+    Unknown,
+    /// The client has a key, but has not answered a challenge yet (since
+    /// the start of the daemon).
+    Unconfirmed,
+    /// It answered a challenge from this address.
+    At(Ipv4Addr),
+}
+
 /// The endpoint to send a client's tunnel packets to: the most recently
 /// refreshed entry, from the address its authenticated control traffic
-/// comes from (if that is known). The port cannot be authenticated; the
-/// address must match.
-pub fn choose_endpoint(
-    learned: &[Learned],
-    control: Option<Ipv4Addr>,
-) -> Result<SocketAddrV4, NatProblem> {
+/// comes from. The port cannot be authenticated; the address must match.
+/// Only a client without a key gets the newest entry from anywhere (the
+/// keepalives are not authenticated).
+pub fn choose_endpoint(learned: &[Learned], control: Control) -> Result<SocketAddrV4, NatProblem> {
     let newest = learned
         .iter()
         .min_by_key(|l| l.age)
         .ok_or(NatProblem::Nothing)?;
-    let Some(control) = control else {
-        return Ok(newest.addr);
+    let control = match control {
+        Control::Unknown => return Ok(newest.addr),
+        Control::Unconfirmed => return Err(NatProblem::Unconfirmed),
+        Control::At(ip) => ip,
     };
     learned
         .iter()
@@ -183,21 +200,30 @@ mod tests {
 
     #[test]
     fn the_newest_entry_from_the_control_address_wins() {
-        assert_eq!(choose_endpoint(&[], None), Err(NatProblem::Nothing));
+        assert_eq!(
+            choose_endpoint(&[], Control::Unknown),
+            Err(NatProblem::Nothing)
+        );
         let entries = [
             learned("203.0.113.7:40001", 60),
             learned("203.0.113.7:40500", 2),
             learned("198.51.100.9:5000", 1),
         ];
-        let control = "203.0.113.7".parse().ok();
+        let control = Control::At("203.0.113.7".parse().unwrap());
         assert_eq!(
             choose_endpoint(&entries, control),
             Ok("203.0.113.7:40500".parse().unwrap())
         );
-        // Without a known control address: the newest.
+        // A client without a key: the newest.
         assert_eq!(
-            choose_endpoint(&entries, None),
+            choose_endpoint(&entries, Control::Unknown),
             Ok("198.51.100.9:5000".parse().unwrap())
+        );
+        // A client with a key that has not answered a challenge yet: none
+        // (anyone can send a keepalive).
+        assert_eq!(
+            choose_endpoint(&entries, Control::Unconfirmed),
+            Err(NatProblem::Unconfirmed)
         );
         // Only another address: not used.
         assert_eq!(

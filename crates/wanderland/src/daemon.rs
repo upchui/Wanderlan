@@ -522,6 +522,10 @@ struct Controller {
     rejected: Rejected,
     /// Clients whose last change was refused here, with the reason.
     refused: BTreeMap<SiteId, Refusal>,
+    /// The last push of each client that was refused here: the hash and the
+    /// length of its text, why, and when. The same text again within
+    /// [`REJECT_TTL`] gets the same answer without being read again.
+    refused_push: BTreeMap<SiteId, (u64, usize, String, Instant)>,
     /// Since when the uplink has not taken over a change of this site.
     diverged_since: Option<Instant>,
     /// Why the last change of this site was not taken over by its uplink.
@@ -844,7 +848,7 @@ impl Controller {
         let (switch_tx, switch_rx) = watch::channel(shared_switch::Targets::default());
         let (upnp_tx, upnp_rx) = watch::channel(crate::upnp::Targets::default());
         let (upnp_closes, upnp_closes_rx) = mpsc::channel(8);
-        let services = vec![
+        let services = Services(vec![
             (
                 "probes",
                 probe::spawn(
@@ -868,7 +872,7 @@ impl Controller {
                 "UPnP",
                 crate::upnp::spawn(upnp_rx, inputs_tx.clone(), upnp_closes_rx),
             ),
-        ];
+        ]);
         let invites = Invites::load(paths.invites());
         let upnp_saved = crate::upnp::load(&paths.upnp());
         // What was measured before the restart: `shape = "auto"` has its
@@ -910,6 +914,7 @@ impl Controller {
             inputs: inputs_tx.clone(),
             rejected: Rejected::default(),
             refused: BTreeMap::new(),
+            refused_push: BTreeMap::new(),
             diverged_since: None,
             sync_problem: None,
             expected: BTreeMap::new(),
@@ -989,12 +994,13 @@ impl Controller {
     }
 
     /// The controller's loop; ends only when one of its services stopped
-    /// (they never should), with why.
+    /// (they never should), with why. Its services end with it, also when
+    /// it is aborted (its network removed).
     async fn run(
         mut self,
         mut inputs: mpsc::Receiver<Input>,
         mut probe_events: mpsc::Receiver<ProbeEvent>,
-        mut services: Vec<(&'static str, JoinHandle<()>)>,
+        mut services: Services,
         reconcile_interval: u64,
     ) -> anyhow::Error {
         self.startup();
@@ -1039,10 +1045,8 @@ impl Controller {
                     }
                     self.flush_bridges().await;
                 }
-                (name, why) = first_finished(&mut services) => {
-                    for (_, task) in &services {
-                        task.abort();
-                    }
+                // (The others end with `services`.)
+                (name, why) = first_finished(&mut services.0) => {
                     return anyhow::anyhow!("its {name} service stopped ({why})");
                 }
             }
@@ -1102,6 +1106,7 @@ async fn remove_network(
         .map_err(|_| ApiError::new(format!("network \"{name}\" does not answer")))??;
     let mut report: ResetReport = serde_json::from_value(value).map_err(api_err)?;
     let handle = networks.remove(at);
+    // Its services end with it (see `Services`).
     handle.task.abort();
     registry.remove(name);
     shared.host.remove_network(name).await;
@@ -1358,6 +1363,43 @@ fn owned_bridges(links: &[wanderlan_core::sys::LinkState]) -> Vec<(u32, String)>
         .collect()
 }
 
+/// The services of a network, by name. They end with its controller, also
+/// when that is aborted (the network is removed): a dropped `JoinHandle`
+/// would leave them running.
+struct Services(Vec<(&'static str, JoinHandle<()>)>);
+
+/// How long the services of a controller that is gone have to end by
+/// themselves before they are aborted.
+const SERVICES_GRACE: Duration = Duration::from_secs(10);
+
+impl Drop for Services {
+    /// Each ends by itself once its channel from the controller is closed,
+    /// and ends its own tasks then (aborted at once, it would leave them
+    /// running: the socket of the probes, the listeners at former ports).
+    /// What still runs after [`SERVICES_GRACE`] is aborted.
+    fn drop(&mut self) {
+        let tasks: Vec<_> = self.0.drain(..).filter(|(_, t)| !t.is_finished()).collect();
+        if tasks.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            for (_, task) in &tasks {
+                task.abort();
+            }
+            return;
+        };
+        runtime.spawn(async move {
+            let until = Instant::now() + SERVICES_GRACE;
+            for (name, mut task) in tasks {
+                if tokio::time::timeout_at(until, &mut task).await.is_err() {
+                    debug!("The {name} service of a network that is gone did not end; aborting it");
+                    task.abort();
+                }
+            }
+        });
+    }
+}
+
 /// Waits until one of the background services ends (they never should).
 /// Must not be polled again after it returned.
 async fn first_finished(tasks: &mut [(&'static str, JoinHandle<()>)]) -> (&'static str, String) {
@@ -1459,11 +1501,16 @@ fn invalid(diagnostics: Vec<Diagnostic>) -> ApiError {
 
 impl Controller {
     /// Loads the configuration at startup. A file change that was pending
-    /// when the daemon stopped is rolled back first.
+    /// when the daemon stopped is rolled back first, as are files that do
+    /// not load while the confirmed copy does.
     fn startup(&mut self) {
         match self.paths.migrate() {
             Ok(moved) => moved.into_iter().for_each(|m| self.events.info(m)),
             Err(e) => self.events.error(format!("{e:#}")),
+        }
+        // (The package does not ship them.)
+        if let Err(e) = self.paths.ensure_files() {
+            self.events.error(format!("{e:#}"));
         }
         if self.paths.marker_exists() {
             match self.paths.restore_confirmed() {
@@ -1473,6 +1520,8 @@ impl Controller {
                 Ok(false) => self.paths.clear_marker(),
                 Err(e) => self.events.error(format!("{e:#}")),
             }
+        } else {
+            self.fall_back_to_confirmed();
         }
         match self.paths.load_identity() {
             Ok(identity) => self.identity = identity.map(Arc::new),
@@ -1507,6 +1556,43 @@ impl Controller {
         self.confirmed = cfg.clone();
         self.set_config(cfg);
         self.claim_identity();
+    }
+
+    /// Files that do not load while the confirmed copy does (a crash
+    /// between writing the two files, an edit by hand that is not valid):
+    /// the copy is put back, the files are kept as `*.rejected`.
+    fn fall_back_to_confirmed(&self) {
+        let known = self.paths.confirmed_network();
+        // Why the files do not load (they are checked first).
+        let why = std::cell::RefCell::new(None::<String>);
+        let label = |file: ConfigFile| match file {
+            ConfigFile::Network => self.paths.network().display().to_string(),
+            ConfigFile::Local => self.paths.local().display().to_string(),
+        };
+        let valid = |network: &str, local: &str| {
+            let problem = match self.load_input(network, local, known.as_ref()) {
+                Ok((Loaded::Configured(_), _)) => return true,
+                Ok((Loaded::Unconfigured { .. }, _)) => {
+                    format!("{} does not set `self`", self.paths.local().display())
+                }
+                Err(diags) => diags.iter().find(|d| d.is_error()).map_or_else(
+                    || "they are not valid".to_string(),
+                    |d| d.display_with(&label(d.file)).to_string(),
+                ),
+            };
+            why.borrow_mut().get_or_insert(problem);
+            false
+        };
+        match self.paths.fall_back_to_confirmed(valid) {
+            Ok(true) => {
+                let why = why.into_inner().unwrap_or_default();
+                self.events.warn(format!(
+                    "The configuration files could not be read ({why}); the confirmed copy was restored, the files are kept as network.toml.rejected and local.toml.rejected (where they differed from it)"
+                ));
+            }
+            Ok(false) => {}
+            Err(e) => self.events.error(format!("{e:#}")),
+        }
     }
 
     /// True if `network` (the files) is `confirmed` edited by hand: another
@@ -2852,7 +2938,15 @@ impl Controller {
             .collect();
         let mut endpoints = BTreeMap::new();
         for (peer, tunnel) in &clients {
-            let control = self.control_endpoints.get(peer).map(|e| *e.ip());
+            // A client with a key proves where it is with a challenge first
+            // (empty after every start): a keepalive proves nothing.
+            let control = match self.control_endpoints.get(peer) {
+                Some(at) => wanderlan_core::nat::Control::At(*at.ip()),
+                None if self.peer_keys.contains_key(peer) => {
+                    wanderlan_core::nat::Control::Unconfirmed
+                }
+                None => wanderlan_core::nat::Control::Unknown,
+            };
             let of_client = learned.get(*tunnel).map_or(&[][..], Vec::as_slice);
             match wanderlan_core::nat::choose_endpoint(of_client, control) {
                 Ok(addr) => {
@@ -2871,8 +2965,20 @@ impl Controller {
                         network.label(*peer)
                     ));
                 }
-                // Nothing learned (yet, or expired): the last endpoint stays.
-                Err(wanderlan_core::nat::NatProblem::Nothing) => {
+                // Nothing learned (yet, or expired), or not proven yet (the
+                // client answers a challenge within seconds): the last
+                // endpoint stays, also the one a tunnel that ran before the
+                // start kept.
+                Err(
+                    problem @ (wanderlan_core::nat::NatProblem::Nothing
+                    | wanderlan_core::nat::NatProblem::Unconfirmed),
+                ) => {
+                    if problem == wanderlan_core::nat::NatProblem::Unconfirmed {
+                        debug!(
+                            "Client \"{}\" has not answered a challenge yet; its tunnel packets are not followed until then",
+                            network.label(*peer)
+                        );
+                    }
                     if let Some(addr) = self.runtime.endpoints.get(peer) {
                         endpoints.insert(*peer, *addr);
                     }
@@ -3438,6 +3544,44 @@ impl Controller {
     /// client may change), if nothing else is pending.
     async fn pushed_to_us(&mut self, peer: SiteId, text: String) -> sync_net::PushAnswer {
         let now = Instant::now();
+        // Busy (tried again later), or no client with a key: the text is not
+        // read at all.
+        if self.pending.is_some() || self.fetching {
+            return sync_net::PushAnswer::Busy;
+        }
+        if !self.peer_keys.contains_key(&peer) {
+            return sync_net::PushAnswer::Refused("not a client with a key".into());
+        }
+        // A refused change comes again every few seconds: the same answer
+        // at once, without reading it, warning or publishing again.
+        let hash = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::hash::DefaultHasher::new();
+            text.hash(&mut hasher);
+            hasher.finish()
+        };
+        let len = text.len();
+        if let Some((h, l, reason, at)) = self.refused_push.get(&peer)
+            && (*h, *l) == (hash, len)
+            && now.duration_since(*at) < REJECT_TTL
+        {
+            return sync_net::PushAnswer::Refused(reason.clone());
+        }
+        let answer = self.take_pushed(peer, text, now).await;
+        if let sync_net::PushAnswer::Refused(reason) = &answer {
+            self.refused_push
+                .insert(peer, (hash, len, reason.clone(), now));
+        }
+        answer
+    }
+
+    /// The rest of [`Self::pushed_to_us`]: the text is read.
+    async fn take_pushed(
+        &mut self,
+        peer: SiteId,
+        text: String,
+        now: Instant,
+    ) -> sync_net::PushAnswer {
         // Another change than the one that could not be applied: no pause.
         let pushed = config::parse_network(&text).ok().and_then(|p| p.network);
         let other = match (self.sync_failed.get(&peer), &pushed) {
@@ -3448,15 +3592,9 @@ impl Controller {
             self.sync_failed.remove(&peer);
             self.fetch_backoff.remove(&peer);
         }
-        // Busy, or the last attempt failed a moment ago (tried again later).
-        if self.pending.is_some()
-            || self.fetching
-            || self.fetch_backoff.get(&peer).is_some_and(|t| *t > now)
-        {
+        // The last attempt failed a moment ago (tried again later).
+        if self.fetch_backoff.get(&peer).is_some_and(|t| *t > now) {
             return sync_net::PushAnswer::Busy;
-        }
-        if !self.peer_keys.contains_key(&peer) {
-            return sync_net::PushAnswer::Refused("not a client with a key".into());
         }
         // A change rolled back or refused here is not taken over again.
         if let Some(network) = pushed
@@ -4159,6 +4297,14 @@ impl Controller {
         let Some(confirmed) = self.confirmed.clone() else {
             return error("this site is not part of a network".into());
         };
+        // A code in use by a join that is still running is no wrong code:
+        // not counted, and asked again (that join may fail).
+        if self.invites.is_reserved(&request.code) {
+            debug!("The site at {from} joins with the invitation another site is joining with");
+            return JoinReply::Retry {
+                message: "a site is joining with this invitation right now; it works again if that join fails".into(),
+            };
+        }
         let Some(invite) = self.invites.find_free(&request.code, now_secs()).cloned() else {
             failures.push_back(now);
             self.events.warn(format!(
@@ -4306,8 +4452,17 @@ impl Controller {
         let now = Instant::now();
         self.join_nonces
             .retain(|_, (_, at)| now.duration_since(*at) < JOIN_PROOF_TIMEOUT);
+        // Without an identity (it could not be loaded) no proof can be
+        // checked: refused, else anyone with an invitation could pose as a
+        // site. (Not counted as a wrong code: the fault is here.)
         let Some(me) = self.identity.clone() else {
-            return Ok(());
+            self.events.warn(format!(
+                "The box at {from} joins with the identity {} of a site, but this site has no identity to check its proof with",
+                id.fingerprint()
+            ));
+            return Err(JoinReply::Error {
+                message: "this site has no identity yet (see its log); it cannot check the identity of the joining box".into(),
+            });
         };
         let Some(proof) = &request.proof else {
             let nonce = crate::random::bytes::<16>().map_err(|e| JoinReply::Error {
@@ -5200,10 +5355,30 @@ impl Controller {
         self.flushes.clear();
         self.invites.clear();
         self.join_failures.clear();
+        self.join_nonces.clear();
         self.refused.clear();
+        self.refused_push.clear();
         self.diverged_since = None;
         self.sync_problem = None;
         self.expected.clear();
+        self.renamed_from = None;
+        // (`set_config(None)` put every peer in grace: none after a reset.)
+        self.grace_added.clear();
+        self.next_lineage = None;
+        self.reload_wanted = false;
+        self.last_repeated = None;
+        self.forward_drops.clear();
+        // Where the clients are, and what went to the uplink. (A fetch, a
+        // push or a join still running answers into the flags; they stay.)
+        self.control_endpoints.clear();
+        self.endpoint_seen.clear();
+        self.pushed = None;
+        self.push_refused = None;
+        self.push_taken = None;
+        self.push_first_since = None;
+        self.push_retry_at = Instant::now();
+        // Nothing that ran before the start applies any more.
+        self.direct_before = None;
         if let Ok(mut fdb) = self.fdb_cache.lock() {
             *fdb = None;
         }
@@ -5214,9 +5389,8 @@ impl Controller {
         if let Ok(mut t) = self.probes.write() {
             t.clear();
         }
-        if let Ok(mut r) = self.rates.write() {
-            r.clear();
-        }
+        // (The rates belong to every network of the box; the statistics
+        // replace them every few seconds.)
         self.publish();
         let mut problems = Vec::new();
         let removed = match self.host.reset(&self.network, |c| info!("{c}")).await {

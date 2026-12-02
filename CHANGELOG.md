@@ -10,6 +10,52 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A removed network leaves nothing running; a reset leaves nothing behind; a crash while writing breaks nothing
+
+- `wanderlan networks remove` stopped the network but not all of its
+  services: its loop guard went on watching the bridges until the daemon
+  stopped. Every service of a network now ends with it; each first ends
+  by itself and closes its sockets, what still runs after 10 s is stopped.
+- `wanderlan reset` also removes `network.toml.edited`, `local.toml.edited`,
+  `network.toml.lost-<revision>`, every `network.toml.v<n>` and the
+  temporary files of a write cut short, and its report names a file that
+  is still there. The files of the other networks stay. It also forgets
+  what the daemon kept of the old network in memory: where its clients
+  were, what went to the uplink, a rename, the proofs asked of joining
+  boxes.
+- A server whose own identity cannot be loaded refuses a box that joins
+  with the identity of an existing site ("this site has no identity yet").
+  Before, it let it in without the proof that it holds that key.
+- A server follows the tunnel packets of a client with a key only from
+  the address where the client answered a challenge of its probes. Before,
+  after every start of the server, the newest keepalive from any address
+  counted, and keepalives are not authenticated. After a restart of the
+  server, the tunnel of a client behind NAT waits for that challenge: up
+  to about 7 s after the server listens again (the client probes every
+  5 s). A tunnel the restart left in place keeps its endpoint meanwhile.
+- A box that joins with a code another site is joining with right now
+  hears "a site is joining with this invitation right now; it works again
+  if that join fails" and asks again for 30 s. Before, it heard "unknown,
+  expired or already used", and the attempt counted toward the limit of 5
+  wrong codes per minute.
+- A server reads a change pushed by a client only once it is not busy and
+  the client has a key. The same refused change sent again within ten
+  minutes gets the same answer at once: it is not read again, and there is
+  no new warning or status.
+- A crash between writing `network.toml` and `local.toml` (a confirmed
+  change, the site claiming its identity) left files that do not load
+  together, and the site came up unconfigured. Now, at the start, files
+  that do not load are replaced by the confirmed copy if that loads; the
+  files are kept as `network.toml.rejected` and `local.toml.rejected`
+  where they differ, and the log says why. This changes what an invalid
+  edit by hand does at a restart: the site keeps running on the confirmed
+  configuration, and the edit is kept as `.rejected`. Before, the site
+  came up unconfigured.
+- The daemon writes the templates of `network.toml` and `local.toml` where
+  they are missing (the package no longer ships them). The marker of a
+  pending file change reaches the disk before the change is applied, and
+  `invites.json` is readable by root only from the moment it is created.
+
 ### Copies of old probes change nothing; NAT-PMP costs less; a push ends in time
 
 - A probe request counts only if it is newer than every request of its
