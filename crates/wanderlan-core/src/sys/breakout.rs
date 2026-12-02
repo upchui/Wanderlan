@@ -32,13 +32,20 @@
 //! every packet (tc runs before the ingress hook of nftables). What stays
 //! on the full way: fragments, packets with IP options or larger than the
 //! MTU of the way out, and the end of a connection (FIN, RST); a flow that
-//! idles for 30 s or whose route changes goes back to it too. A change of
-//! the table (an exception, an uplink, a breakout, UPnP, the setting)
-//! writes it anew in one transaction, and its flowtable with it: every flow
-//! takes the full way again, so the new rules see its next packet (no
-//! flush of connection tracking is needed). Connections that took the fast
-//! path pass the rules of other firewalls of the box no more, though, until
-//! they end or idle: the one real difference.
+//! idles for 30 s goes back to it too, and one out of a point-to-point
+//! uplink whose route changes. Out of an Ethernet uplink and to the router
+//! a flow sends to the MAC address of the next hop, past the routes and the
+//! neighbour table, so the kernel never notices a new gateway: the table
+//! names the next hops ([`BreakoutSpec::next_hops`]), and a new gateway or
+//! a new MAC address of it writes the table anew like any other change of
+//! it (the next round notices it, within one interval of the
+//! reconciliation). A change of the table (an exception, an uplink or its
+//! gateway, a breakout, UPnP, the setting) writes it anew in one
+//! transaction, and its flowtable with it: every flow takes the full way
+//! again, so the new rules see its next packet (no flush of connection
+//! tracking is needed). Connections that took the fast path pass the rules
+//! of other firewalls of the box no more, though, until they end or idle:
+//! the one real difference.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -141,6 +148,12 @@ pub struct BreakoutSpec {
     /// box's, so every breakout has the same (the table has it for all of
     /// them if one has it).
     pub fastpath: bool,
+    /// The next hops of the families that break out, as "uplink gateway
+    /// MAC address" (`eth1 192.0.2.1 52:54:00:12:34:56`; without the MAC
+    /// address while the box knows none; none out of a point-to-point
+    /// uplink). The fast path sends to the MAC address, past routing: the
+    /// table names them, so that a new one writes it anew.
+    pub next_hops: Vec<String>,
 }
 
 impl BreakoutSpec {
@@ -506,6 +519,17 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     // rules as they are now.
     let fastpath = fastpath_devices(specs);
     if !fastpath.is_empty() {
+        // Its flows send to the MAC address of the next hop, which no route
+        // or neighbour change reaches: with them in the hash, a new one
+        // writes the table anew.
+        let hops: BTreeSet<&str> = specs
+            .iter()
+            .flat_map(|s| s.next_hops.iter().map(String::as_str))
+            .collect();
+        if !hops.is_empty() {
+            let hops: Vec<&str> = hops.into_iter().collect();
+            let _ = writeln!(out, "  # the fast path sends via: {}", hops.join(", "));
+        }
         let _ = writeln!(out, "  flowtable {FLOWTABLE} {{");
         out.push_str("    hook ingress priority 0\n");
         let _ = writeln!(
@@ -954,6 +978,11 @@ pub struct Uplink {
     pub default4: Option<Option<Ipv4Addr>>,
     /// The same for IPv6.
     pub default6: Option<Option<Ipv6Addr>>,
+    /// The MAC address of the gateway of `default4`, from a usable entry of
+    /// the neighbour table (reachable, stale, delay, probe, permanent).
+    pub gateway_mac4: Option<[u8; 6]>,
+    /// The same for `default6`.
+    pub gateway_mac6: Option<[u8; 6]>,
 }
 
 /// The kernel parts of the breakout.
@@ -1226,6 +1255,7 @@ mod tests {
             natpmp: true,
             mappings: Vec::new(),
             fastpath: false,
+            next_hops: vec!["ens18 192.0.2.1 52:54:00:00:00:01".into()],
         }
     }
 
@@ -1432,6 +1462,11 @@ mod tests {
         });
         let b = spec(44);
         let slow = nft_body(&[a.clone(), b.clone()]);
+        // Without the fast path the next hops are not in the table (nor in
+        // its hash).
+        let mut nowhere = [a.clone(), b.clone()];
+        nowhere.iter_mut().for_each(|s| s.next_hops.clear());
+        assert_eq!(nft_body(&nowhere), slow);
         a.fastpath = true;
         let specs = [
             a,
@@ -1442,18 +1477,27 @@ mod tests {
         ];
         let body = nft_body(&specs);
         // Each interface once, sorted; after the other forward chains, the
-        // connections of the devices only, once established.
+        // connections of the devices only, once established; the next hops
+        // (each once) in a comment.
         for needle in [
-            "  flowtable ft {\n    hook ingress priority 0\n    devices = { \"ens18\", \"wg0\", \"wlbo10\", \"wlbo44\" }\n  }\n",
+            "  # the fast path sends via: ens18 192.0.2.1 52:54:00:00:00:01\n  flowtable ft {\n    hook ingress priority 0\n    devices = { \"ens18\", \"wg0\", \"wlbo10\", \"wlbo44\" }\n  }\n",
             "    type filter hook forward priority 100; policy accept;\n",
             "    iifname @routers ct mark and 0xffff0000 == 0x57420000 ct state established meta l4proto { tcp, udp } flow add @ft\n",
         ] {
             assert!(body.contains(needle), "{needle}\n{body}");
         }
-        for needle in ["flowtable", "flow add", "priority 100"] {
+        for needle in ["flowtable", "flow add", "priority 100", "sends via"] {
             assert!(!slow.contains(needle), "{needle}\n{slow}");
         }
         assert_ne!(nft_hash(&slow), nft_hash(&body));
+        // A new MAC address of the gateway: the table is written anew (and
+        // its flows take the full way again).
+        let mut moved = specs.clone();
+        moved[1].next_hops = vec!["ens18 192.0.2.1 52:54:00:00:00:02".into()];
+        assert_ne!(wanted(&moved).nft, wanted(&specs).nft);
+        assert!(nft_script(&moved, false).contains(
+            "sends via: ens18 192.0.2.1 52:54:00:00:00:01, ens18 192.0.2.1 52:54:00:00:00:02\n"
+        ));
         // The way back of the fast path by the router as the interface out,
         // per family that breaks out.
         let state = wanted(&specs);

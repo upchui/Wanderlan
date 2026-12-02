@@ -23,6 +23,13 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   may be full, `ethtool --show-tunnels`), tunnel offloads offered but off
   (`ethtool -K`), a virtio device of a VM whose host does not segment for
   it (a guest kernel 6.18.y or 7.1+; in Proxmox `host-tunnel=1`).
+- A card that segments tunnel packets only without an outer UDP checksum
+  is reported as segmenting, with the note that wanderlan leaves the
+  checksum off on its tunnels. `ethtool -K` is advised only where it
+  helps: a VLAN interface, bond or bridge asks for the tunnel offloads
+  also where the card below lacks them (`off [requested on]`), and a
+  Raspberry Pi or NanoPi R2S with a VLAN uplink is told it has no tunnel
+  offloads, as without the VLAN.
 - Read with the ethtool ioctls and ethtool's generic netlink, by hand: no
   new dependency, no capability. `wanderlan perf --json` has it in
   `offloads`; an older daemon sends none, an older client ignores it.
@@ -42,10 +49,18 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   to a peer is not known yet. A tunnel keeps what it was made with until
   it is made anew (every stop removes the tunnels), also when its
   underlay changes.
-- Sites with older versions work with it as before: IPv4 takes tunnel
-  packets with and without a checksum alike.
+- Sites with older versions work with it: IPv4 takes tunnel packets with
+  and without a checksum alike. Only the ECN of tagged inner IPv6 packets
+  from a newer site is left to the kernel at an older one (which loses it
+  for tagged frames), as before for every packet with a UDP checksum.
 - The ECN of the outer header also reaches an inner IPv6 packet in a
   tunnel packet with a UDP checksum (the checksum is updated with it).
+- Not where the network card segments tunnel packets only without an
+  outer UDP checksum (`tx-udp_tnl-segmentation` without
+  `tx-udp_tnl-csum-segmentation`, also a virtio device whose host offers
+  only that): with it the CPU would segment them instead of the card.
+  What the cards take over is read again every 10 minutes; a tunnel keeps
+  what it was made with.
 
 ### The local breakout takes a fast path for its connections
 
@@ -71,6 +86,12 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   `nf_flow_table_inet` and `nft_flow_offload`, which `wanderlan kernel`
   lists; without them the breakout works as before. Up to kernel 6.15 a
   flowtable that lost an interface which came back is written anew.
+- A connection in the fast path sends straight to the MAC address of the
+  gateway, past routing, so the kernel would not notice a new one: a new
+  gateway of the uplink (by DHCP, a new default route) or a new MAC
+  address of it (another router with the same address) writes the table
+  anew within one round of the reconciliation, and every connection takes
+  the full way to the new one at once.
 
 ### A tunnel that is measured keeps its mode until the measurement ends
 

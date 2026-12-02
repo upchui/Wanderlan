@@ -80,6 +80,10 @@ const GRACE: Duration = Duration::from_secs(300);
 /// How old the links, the routes of the tunnels and the rest the status
 /// reads of the kernel may be (every client of the API asks every second).
 const KERNEL_TTL: Duration = Duration::from_secs(1);
+/// How old what the network cards below an interface take over may be for
+/// the outer UDP checksum of the tunnels by it (it rarely changes; reading
+/// it takes a few ioctls per card).
+const CARDS_TTL: Duration = Duration::from_secs(600);
 /// First line of a client's view when its last change was refused; the
 /// reason follows. A TOML comment, so older daemons simply ignore it.
 const REFUSED_MARKER: &str = "# wanderlan: not taken over: ";
@@ -448,6 +452,10 @@ struct Controller {
     links_cache: std::sync::Mutex<Option<(Instant, Links)>>,
     /// The interfaces the tunnel packets leave by, as asked last.
     routes_cache: std::sync::Mutex<Routes>,
+    /// Whether the tunnels by an Ethernet interface carry an outer UDP
+    /// checksum ([`crate::offload::outer_csum`]), by its name, with when
+    /// that was read.
+    csum_cache: std::sync::Mutex<BTreeMap<String, (Instant, bool)>>,
     /// What the status read of the kernel last.
     kernel_cache: std::sync::Mutex<Option<Arc<KernelView>>>,
     /// What the peers get of the confirmed network.
@@ -790,6 +798,7 @@ impl Controller {
             derived: std::sync::Mutex::new(None),
             links_cache: std::sync::Mutex::new(None),
             routes_cache: std::sync::Mutex::new(BTreeMap::new()),
+            csum_cache: std::sync::Mutex::new(BTreeMap::new()),
             kernel_cache: std::sync::Mutex::new(None),
             view_cache: ViewCache::default(),
             reconcile_interval: Duration::from_secs(shared.reconcile_interval),
@@ -3526,7 +3535,8 @@ impl Controller {
     /// these interfaces (the tunnel packets come in by them too), and the
     /// peers for which it is an Ethernet interface (their tunnels get a UDP
     /// checksum, see `TunnelSpec::udp_csum`; not through WireGuard, PPP or
-    /// tun, whose interfaces carry IP packets).
+    /// tun, whose interfaces carry IP packets, nor where the cards below it
+    /// segment tunnel packets only without one: [`Self::outer_csum`]).
     async fn underlay(
         &self,
         cfg: &Config,
@@ -3561,6 +3571,10 @@ impl Controller {
             let Some(link) = links.iter().find(|l| l.index == index) else {
                 continue;
             };
+            // An outer UDP checksum over Ethernet, unless it would take the
+            // segmenting from the cards.
+            let csum =
+                link.link_type == wanderlan_core::sys::ARPHRD_ETHER && self.outer_csum(&link.name);
             for peer in peers {
                 if cfg.network.site(peer).is_none() {
                     continue;
@@ -3569,12 +3583,32 @@ impl Controller {
                 if let Ok(mtu) = u16::try_from(link.mtu) {
                     mtus.insert(peer, mtu);
                 }
-                if link.link_type == wanderlan_core::sys::ARPHRD_ETHER {
+                if csum {
                     ether.insert(peer);
                 }
             }
         }
         (mtus, names, ether)
+    }
+
+    /// Whether the tunnels that leave by Ethernet interface `dev` carry an
+    /// outer UDP checksum: not where the cards below it segment tunnel
+    /// packets only without one ([`crate::offload::outer_csum`]), as read at
+    /// most [`CARDS_TTL`] ago.
+    fn outer_csum(&self, dev: &str) -> bool {
+        let lock = || {
+            self.csum_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some((_, on)) = lock().get(dev).filter(|(at, _)| at.elapsed() < CARDS_TTL) {
+            return *on;
+        }
+        let on = crate::offload::outer_csum(dev);
+        let mut cache = lock();
+        cache.retain(|_, (at, _)| at.elapsed() < CARDS_TTL);
+        cache.insert(dev.to_string(), (Instant::now(), on));
+        on
     }
 
     /// Interface index → the peers whose tunnel leaves through it, as the

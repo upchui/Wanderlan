@@ -12,7 +12,7 @@ use rtnetlink::packet_core::{
 use rtnetlink::packet_route::address::{AddressAttribute, AddressFlags, AddressScope};
 use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags, State};
 use rtnetlink::packet_route::neighbour::{
-    NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState,
+    NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState,
 };
 use rtnetlink::packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteVia,
@@ -267,6 +267,57 @@ impl Netlink {
                         IpAddr::V4(g) => Some(g),
                         IpAddr::V6(_) => None,
                     }));
+                }
+            }
+        }
+        // The MAC addresses of the gateways (the fast path of a breakout
+        // sends to them, see `BreakoutSpec::next_hops`): both neighbour
+        // tables (ARP and IPv6), entries that are usable.
+        {
+            let _dump = self.dump_guard().await;
+            let mut stream = self.handle().neighbours().get().execute();
+            while let Some(msg) = stream
+                .try_next()
+                .await
+                .map_err(|e| SysError::new("list neighbours", e))?
+            {
+                let Some(uplink) = by_index.get_mut(&msg.header.ifindex) else {
+                    continue;
+                };
+                if !matches!(
+                    msg.header.state,
+                    NeighbourState::Reachable
+                        | NeighbourState::Stale
+                        | NeighbourState::Delay
+                        | NeighbourState::Probe
+                        | NeighbourState::Permanent
+                ) {
+                    continue;
+                }
+                let mut address = None;
+                let mut mac = None;
+                for attr in &msg.attributes {
+                    match attr {
+                        NeighbourAttribute::Destination(NeighbourAddress::Inet(a)) => {
+                            address = Some(IpAddr::V4(*a));
+                        }
+                        NeighbourAttribute::Destination(NeighbourAddress::Inet6(a)) => {
+                            address = Some(IpAddr::V6(*a));
+                        }
+                        NeighbourAttribute::LinkLayerAddress(m) => {
+                            mac = <[u8; 6]>::try_from(m.as_slice()).ok();
+                        }
+                        _ => {}
+                    }
+                }
+                match address {
+                    Some(IpAddr::V4(a)) if uplink.default4 == Some(Some(a)) => {
+                        uplink.gateway_mac4 = mac;
+                    }
+                    Some(IpAddr::V6(a)) if uplink.default6 == Some(Some(a)) => {
+                        uplink.gateway_mac6 = mac;
+                    }
+                    _ => {}
                 }
             }
         }

@@ -9,7 +9,8 @@
 //! tables from ethtool's generic netlink (`ETHTOOL_MSG_TUNNEL_INFO_GET`),
 //! both by hand. Every VXLAN socket announces its port to the cards that
 //! keep such a table (ice, i40e, mlx5, some ixgbe): wanderlan has nothing to
-//! set, only to look.
+//! set, only to look. The daemon looks too, for the outer UDP checksum of
+//! the tunnels ([`outer_csum`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -77,6 +78,10 @@ const UDP_TUNNEL_VXLAN: u32 = 0;
 pub struct Feature {
     /// The driver offers it (`ethtool -k` without `[fixed]`).
     pub available: bool,
+    /// It is asked for (on unless switched off by hand). On a VLAN
+    /// interface, bond or bridge, a feature asked for but not on is one the
+    /// cards below lack (`off [requested on]`).
+    pub requested: bool,
     /// It is on.
     pub active: bool,
 }
@@ -96,10 +101,15 @@ impl Features {
                 .enumerate()
                 .filter_map(|(i, name)| {
                     let at = i / 32 * 16;
-                    let (available, active) = (u32_at(blocks, at)?, u32_at(blocks, at + 8)?);
+                    let (available, requested, active) = (
+                        u32_at(blocks, at)?,
+                        u32_at(blocks, at + 4)?,
+                        u32_at(blocks, at + 8)?,
+                    );
                     let bit = 1u32 << (i % 32);
                     let feature = Feature {
                         available: available & bit != 0,
+                        requested: requested & bit != 0,
                         active: active & bit != 0,
                     };
                     Some((name, feature))
@@ -260,7 +270,7 @@ fn kind(dev: &str) -> Option<Kind> {
 /// The network cards below `dev` (those with a device in `/sys`): itself,
 /// those below a VLAN interface or bond (`tuning::real_nics`), and the ports
 /// of a bridge that are cards (or bonds and VLAN interfaces of cards).
-fn nics_below(dev: &str) -> Vec<String> {
+pub fn nics_below(dev: &str) -> Vec<String> {
     let mut out: Vec<String> = tuning::real_nics(dev)
         .into_iter()
         .flat_map(|n| match std::fs::read_dir(format!("{NET}/{n}/brif")) {
@@ -336,6 +346,51 @@ pub fn features(dev: &str) -> Result<Features, String> {
     put_u32(&mut state, 4, blocks);
     call(&mut state, "ETHTOOL_GFEATURES")?;
     Ok(Features::parse(strings(&names[12..]), &state[8..]))
+}
+
+/// Whether cards segment tunnel packets, without and with an outer UDP
+/// checksum (`cards`: per card `tx-udp_tnl-segmentation` and
+/// `tx-udp_tnl-csum-segmentation`): all of them do, and the interface above
+/// them passes it on (`upper`: its `tx-udp_tnl-segmentation`; `None`: the
+/// interface is the card).
+fn segmentation(cards: &[(Feature, Feature)], upper: Option<Feature>) -> (bool, bool) {
+    let passed = upper.is_none_or(|f| f.active);
+    let all =
+        |f: fn(&(Feature, Feature)) -> bool| passed && !cards.is_empty() && cards.iter().all(f);
+    (all(|c| c.0.active), all(|c| c.1.active))
+}
+
+/// True where cards segment tunnel packets only without an outer UDP
+/// checksum ([`segmentation`]): wanderlan leaves the checksum off on the
+/// tunnels through them, which keeps the segmenting in the cards (with
+/// the checksum the CPU would segment).
+pub fn plain_tso_only(cards: &[(Feature, Feature)], upper: Option<Feature>) -> bool {
+    let (tso, csum_tso) = segmentation(cards, upper);
+    tso && !csum_tso
+}
+
+/// Whether the tunnels that leave by Ethernet interface `dev` carry an outer
+/// UDP checksum: yes, unless the cards below it segment tunnel packets only
+/// without one ([`plain_tso_only`]), as read now; yes where that cannot be
+/// read.
+pub fn outer_csum(dev: &str) -> bool {
+    let nics = nics_below(dev);
+    if nics.is_empty() {
+        return true;
+    }
+    let read = |name: &str| features(name).map(|f| (f.get(TUNNEL_TSO), f.get(TUNNEL_CSUM_TSO)));
+    let Ok(cards) = nics.iter().map(|n| read(n)).collect::<Result<Vec<_>, _>>() else {
+        return true;
+    };
+    let upper = if nics.len() == 1 && nics[0] == dev {
+        None
+    } else {
+        match read(dev) {
+            Ok((tso, _)) => Some(tso),
+            Err(_) => return true,
+        }
+    };
+    !plain_tso_only(&cards, upper)
 }
 
 /// The strings of `ETHTOOL_GSTRINGS`: [`ETH_GSTRING_LEN`] bytes each, up to
@@ -626,7 +681,7 @@ struct Merged {
 impl Merged {
     fn of(nics: &[Nic], upper_tso: Option<Feature>, port: u16) -> Self {
         let all = |f: fn(&Nic) -> bool| !nics.is_empty() && nics.iter().all(f);
-        let passed = upper_tso.is_none_or(|f| f.active);
+        let (tunnel_tso, tunnel_csum_tso) = segmentation(&segmenting(nics), upper_tso);
         let known: Vec<Option<bool>> = nics
             .iter()
             .filter_map(|n| match &n.ports {
@@ -643,13 +698,20 @@ impl Merged {
             None
         };
         Self {
-            tunnel_tso: passed && all(|n| n.tunnel_tso.active),
-            tunnel_csum_tso: passed && all(|n| n.tunnel_csum_tso.active),
+            tunnel_tso,
+            tunnel_csum_tso,
             port_known,
             rx_csum: all(|n| n.rx_csum),
             rx_queues: nics.iter().filter_map(|n| n.rx_queues).min(),
         }
     }
+}
+
+/// What [`segmentation`] looks at of `nics`.
+fn segmenting(nics: &[Nic]) -> Vec<(Feature, Feature)> {
+    nics.iter()
+        .map(|n| (n.tunnel_tso, n.tunnel_csum_tso))
+        .collect()
 }
 
 /// The drivers of `nics`, each once.
@@ -777,7 +839,10 @@ fn nics_finding(
     // What the cards do, and what keeps them from more (text, fix).
     let mut done: Vec<String> = Vec::new();
     let mut hints: Vec<(String, String)> = Vec::new();
-    // Offered, but off: `ethtool -K` per interface.
+    // Offered, but off: `ethtool -K` per card. Above them (a VLAN
+    // interface, bond or bridge) only where it was switched off by hand and
+    // the cards have it: one asked for but not on there is one the cards
+    // lack, which no `ethtool -K` of it changes.
     let mut off: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for n in nics {
         for (feature, name) in [(n.tunnel_tso, TUNNEL_TSO), (n.port_offload, PORT_OFFLOAD)] {
@@ -788,10 +853,17 @@ fn nics_finding(
     }
     if let Some(f) = u.upper_tso
         && f.available
+        && !f.requested
         && !f.active
+        && nics.iter().all(|n| n.tunnel_tso.active)
     {
         off.entry(&u.interface).or_default().push(TUNNEL_TSO);
     }
+    // Over Ethernet the tunnels carry an outer UDP checksum, so the cards
+    // segment their packets where they do so with one; where they segment
+    // only without one, wanderlan leaves it off (`outer_csum`).
+    let plain_only = plain_tso_only(&segmenting(nics), u.upper_tso);
+    let segments = m.tunnel_csum_tso || plain_only;
     let version = kernel.map_or_else(
         || "this kernel".to_string(),
         |(a, b)| format!("Linux {a}.{b}"),
@@ -800,14 +872,16 @@ fn nics_finding(
     // (no tunnel checksum offload for packets that are not segmented).
     let lacks_fix = matches!(kernel, Some((6, 17) | (7, 0)));
     let newer_kernel = "a kernel 6.18.y or 7.1+ (6.17 and 7.0 lack the fix for the checksums of virtio tunnel packets)";
-    if m.tunnel_tso {
+    if segments {
         let mut text = if virtio {
             "the host segments the tunnel packets (`host-tunnel`)".to_string()
         } else {
             "the card segments tunnel packets".to_string()
         };
-        if !m.tunnel_csum_tso {
-            text.push_str(" (not with an outer UDP checksum)");
+        if plain_only {
+            text.push_str(
+                " only without an outer UDP checksum, so wanderlan leaves the checksum off on its tunnels",
+            );
         }
         done.push(text);
         if virtio && lacks_fix {
@@ -872,9 +946,9 @@ fn nics_finding(
                     ""
                 }
             );
-            // One sentence with the segmenting.
+            // One sentence with the segmenting (unless that says more).
             match done.first_mut() {
-                Some(first) if m.tunnel_tso => *first = format!("{first}, {text}"),
+                Some(first) if segments && !plain_only => *first = format!("{first}, {text}"),
                 _ => done.push(format!("the card {text}")),
             }
         }
@@ -923,6 +997,7 @@ mod tests {
     fn the_offloads_are_explained_per_interface() {
         let on = Feature {
             available: true,
+            requested: true,
             active: true,
         };
         let card = |driver: &str, tso: bool, ports: Option<Vec<(u16, u32)>>| Nic {
@@ -965,6 +1040,37 @@ mod tests {
                 (6, 12),
                 FindingLevel::Ok,
                 "eth0 (rk_gmac-dwmac): no tunnel offloads: the CPU segments and checksums the tunnel packets, as on most small boards",
+                None,
+            ),
+            (
+                // A VLAN interface asks for them, the card below lacks them:
+                // no `ethtool -K eth0.10`, which would change nothing.
+                "a VLAN interface of a small board",
+                Underlay {
+                    upper_tso: Some(Feature {
+                        available: true,
+                        requested: true,
+                        active: false,
+                    }),
+                    ..underlay("eth0.10", Kind::Nics(vec![card("bcmgenet", false, None)]))
+                },
+                (6, 12),
+                FindingLevel::Ok,
+                "eth0.10 (eth0: bcmgenet): no tunnel offloads: the CPU segments and checksums the tunnel packets, as on most small boards",
+                None,
+            ),
+            (
+                "a card that segments only without the outer checksum",
+                underlay(
+                    "eth0",
+                    Kind::Nics(vec![Nic {
+                        tunnel_csum_tso: Feature::default(),
+                        ..card("ixgbe", true, None)
+                    }]),
+                ),
+                (6, 12),
+                FindingLevel::Ok,
+                "eth0 (ixgbe): the card segments tunnel packets only without an outer UDP checksum, so wanderlan leaves the checksum off on its tunnels",
                 None,
             ),
             (
@@ -1055,6 +1161,29 @@ mod tests {
         );
     }
 
+    /// The rule of the daemon for the outer UDP checksum, which `perf`
+    /// explains.
+    #[test]
+    fn the_outer_checksum_stays_off_only_where_it_would_cost_the_segmenting() {
+        let on = Feature {
+            available: true,
+            requested: true,
+            active: true,
+        };
+        let off = Feature::default();
+        // The cards (tunnel TSO, also with the checksum) and the interface
+        // above them: no card (a veth), both, neither, only without it, a
+        // bond with one card that segments only without it.
+        assert!(!plain_tso_only(&[], None));
+        assert!(!plain_tso_only(&[(on, on)], None));
+        assert!(!plain_tso_only(&[(off, off)], None));
+        assert!(plain_tso_only(&[(on, off)], None));
+        assert!(plain_tso_only(&[(on, on), (on, off)], None));
+        // A VLAN interface that does not pass it on: the CPU segments
+        // either way.
+        assert!(!plain_tso_only(&[(on, off)], Some(off)));
+    }
+
     /// The answers of the kernel, from fixed bytes.
     #[test]
     fn the_answers_of_the_kernel_are_read() {
@@ -1068,7 +1197,7 @@ mod tests {
             names[i * ETH_GSTRING_LEN..][..name.len()].copy_from_slice(name.as_bytes());
         }
         let mut blocks = Vec::new();
-        for word in [0b101u32, 0b101, 0b001, 0] {
+        for word in [0b101u32, 0b100, 0b001, 0] {
             blocks.extend_from_slice(&word.to_ne_bytes());
         }
         let features = Features::parse(strings(&names), &blocks);
@@ -1076,13 +1205,16 @@ mod tests {
             features.get(TUNNEL_TSO),
             Feature {
                 available: true,
+                requested: false,
                 active: true
             }
         );
+        // `off [requested on]`.
         assert_eq!(
             features.get(PORT_OFFLOAD),
             Feature {
                 available: true,
+                requested: true,
                 active: false
             }
         );

@@ -490,8 +490,8 @@ the BPF programs still see every packet, and the ports opened by UPnP or
 NAT-PMP never take it. The trade-off: such a connection passes the other
 firewall rules of the box no more until it ends or has been idle for 30 s,
 so a rule added meanwhile reaches it only then. A change of the breakout (an
-exception, the uplink, UPnP) or of the setting takes every connection back
-to the full way at once. It needs `nf_flow_table_inet` and
+exception, the uplink or its gateway, UPnP) or of the setting takes every
+connection back to the full way at once. It needs `nf_flow_table_inet` and
 `nft_flow_offload` (`wanderlan kernel`); `wanderlan breakout` says whether
 it is on, and why not. `breakout_fastpath = "off"` in `local.toml`
 (`wanderlan settings breakout-fastpath off`, or Settings `8`) turns it off.
@@ -1533,7 +1533,9 @@ for it; `wanderlan perf` shows what applies (see below).
   the sum over the whole packet from the card's check of it, so the inner
   TCP checksum costs no pass over the data of its own. Through WireGuard,
   PPP or tun the tunnels are made without one: WireGuard would compute it
-  in software and gain nothing.
+  in software and gain nothing. So they are where the cards segment tunnel
+  packets only without one (`tx-udp_tnl-segmentation` on,
+  `tx-udp_tnl-csum-segmentation` off): with it the CPU would segment them.
 * **The fast path of a [local breakout](#local-breakout)** (an nftables
   flowtable) forwards established connections past connection tracking,
   routing and filtering, in software: a veth pair is on the way, and no

@@ -1108,6 +1108,7 @@ mod tests {
             v6: vec!["2001:db8::2".parse().unwrap()],
             default4: Some(Some("192.0.2.1".parse().unwrap())),
             default6: Some(Some("2001:db8::1".parse().unwrap())),
+            gateway_mac4: Some([0x52, 0x54, 0, 0, 0, 1]),
             ..Uplink::default()
         };
         let runtime = Runtime {
@@ -1123,6 +1124,11 @@ mod tests {
         let vids: Vec<u16> = d.breakout.iter().map(|s| s.vid).collect();
         assert_eq!(vids, [20, 30, 40]);
         assert!(d.breakout.iter().all(|s| s.v4.is_ok() && s.v6.is_ok()));
+        // The gateways the fast path sends to (no neighbour entry for IPv6).
+        assert_eq!(
+            d.breakout[0].next_hops,
+            ["eth0 192.0.2.1 52:54:00:00:00:01", "eth0 2001:db8::1"]
+        );
         let ready = &d.breakout[..2];
         let names: Vec<&str> = ready
             .iter()

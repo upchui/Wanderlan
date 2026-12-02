@@ -1,7 +1,7 @@
 //! Desired system state derived from the configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 
 use crate::BRIDGE_NAME;
 use crate::config::{
@@ -119,9 +119,11 @@ pub struct TunnelSpec {
     /// sum over the whole packet, so the checksum of the inner TCP or UDP
     /// needs no pass over the data of its own. Not through an interface of
     /// IP packets (WireGuard, PPP, tun): WireGuard would compute it in
-    /// software, and gains nothing on the way in. Older versions send none;
-    /// either end takes tunnel packets with and without one (IPv4). Set
-    /// only when the tunnel is made (see [`crate::reconcile`]).
+    /// software, and gains nothing on the way in. Nor where the cards below
+    /// segment tunnel packets only without one: with it, the CPU would
+    /// segment them. Older versions send none; either end takes tunnel
+    /// packets with and without one (IPv4). Set only when the tunnel is
+    /// made (see [`crate::reconcile`]).
     pub udp_csum: bool,
     /// Where the tunnel sends to; `None` until a client behind NAT has
     /// shown where its packets come from.
@@ -246,7 +248,8 @@ pub struct Runtime {
     /// The peers whose tunnel leaves by an Ethernet interface (as the kernel
     /// routes its packets now): their tunnels get a UDP checksum
     /// ([`TunnelSpec::udp_csum`]). Not those through an interface of IP
-    /// packets (WireGuard, PPP, tun), nor those whose route is not known.
+    /// packets (WireGuard, PPP, tun), nor those whose route is not known,
+    /// nor those whose cards segment tunnel packets only without one.
     pub underlay_ether: BTreeSet<SiteId>,
     /// VNIs of the tunnels to peers whose identity is known (both sites
     /// have one, the keys derive from them); the others use a VNI from the
@@ -691,6 +694,10 @@ fn breakouts(
             let v4 = check(false);
             let v6 = check(true);
             let sysctls = breakout_sysctls(&v4, &v6, &router, &port, runtime);
+            let next_hops = [(false, &v4), (true, &v6)]
+                .into_iter()
+                .filter_map(|(v6, e)| next_hop(v6, e.as_ref().ok()?, &runtime.uplinks))
+                .collect();
             // Where the VLAN is the native one, its frames come untagged.
             let untagged = trunks
                 .iter()
@@ -718,6 +725,7 @@ fn breakouts(
                     Vec::new()
                 },
                 fastpath: runtime.breakout_fastpath,
+                next_hops,
             });
         }
     }
@@ -775,6 +783,28 @@ fn egress(v6: bool, uplink: Option<&str>, uplinks: &Uplinks) -> Result<Egress, S
             "{dev} has no {family} default route (an uplink needs one of its own, with any metric)"
         )),
     }
+}
+
+/// The next hop of a family that leaves by `egress`, as the table of the
+/// breakout names it ([`BreakoutSpec::next_hops`]): the gateway of the
+/// default route of the uplink, with its MAC address where the box knows
+/// it; none straight out of a point-to-point uplink.
+fn next_hop(v6: bool, egress: &Egress, uplinks: &Uplinks) -> Option<String> {
+    let dev = egress.dev();
+    let info = uplinks.by_name.get(dev)?;
+    let (default, mac) = if v6 {
+        (info.default6.flatten().map(IpAddr::V6), info.gateway_mac6)
+    } else {
+        (info.default4.flatten().map(IpAddr::V4), info.gateway_mac4)
+    };
+    let gateway = match egress {
+        Egress::Main { .. } => default?,
+        Egress::Fixed { gateway, .. } => (*gateway)?,
+    };
+    Some(match mac.filter(|_| default == Some(gateway)) {
+        Some(mac) => format!("{dev} {gateway} {}", crate::breakout::mac_text(&mac)),
+        None => format!("{dev} {gateway}"),
+    })
 }
 
 /// Whether the box can forward a family for the router `router` leaving by
