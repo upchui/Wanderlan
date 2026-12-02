@@ -10,6 +10,53 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### ECN through the tunnels: a CE set on the way reaches the frame
+
+- The kernel combines the ECN of the outer and the inner header when it
+  unpacks a VXLAN packet (RFC 6040: an outer CE makes an inner ECT packet
+  CE, an outer ECT(1) makes an inner ECT(0) ECT(1), an inner Not-ECT
+  packet under CE is dropped) only for untagged inner frames, and every
+  frame through a tunnel of wanderlan has a VLAN tag. A kernel test
+  (`ecn.rs`; VXLAN over a veth pair, a bridge with VLAN filtering, frames
+  in VLANs 20 to 23, IPv4 and IPv6, every outer and inner ECN) shows it
+  the same on every kernel tested (x86 7.3; with `scripts/pi-kernels.sh`
+  5.15, 6.1 of Raspberry Pi OS 11 and Debian 12, 6.6, 6.8 of Ubuntu 24.04,
+  6.12, 6.18): of 96 unpackings 16 not as RFC 6040 says, all of tagged
+  frames (an outer CE or ECT(1) not taken in 12 times, an inner Not-ECT
+  packet under CE passed on 4 times; the VLAN and the rest of the frame
+  untouched). The way into the tunnel works: the inner ECN goes outside
+  (CE as ECT(0)) for a tagged frame too, through the bridge and sent on the
+  VXLAN interface directly. So where a queue on the path marks instead of
+  dropping, its CE was lost: the senders did not slow down, and the queue
+  filled until it dropped.
+- A new block of the BPF program on the ingress of every uplink (on every
+  box with tunnels; `ecn` in the name of the filter, no setting: it only
+  does what the kernel does for untagged frames) does the combination for
+  a tunnel packet (IPv4, UDP to a tunnel port, no options, no fragment)
+  with ECN bits outside and a tag (802.1Q or 802.1ad) inside with IPv4 or
+  IPv6 behind it, and then clears the outer ECN bits, so that a kernel that
+  does it one day finds nothing left to do. The checksums with
+  `bpf_l3_csum_replace` (outer and inner IPv4; the sum over the packet stays
+  the same, so a UDP checksum and the NIC's stay right), an inner IPv6 byte
+  with `BPF_F_RECOMPUTE_CSUM` and only without a UDP checksum (the tunnels
+  send none). Two tags: the outer bits cleared only. A frame without ECN
+  bits outside costs reading its first two bytes. Nothing on the way out.
+  The upstream gap and what is not handled: docs/OPEN-QUESTIONS.md.
+- Tests: the kernel test above, then with the block on the uplink in both
+  variants: every inner frame as RFC 6040 says, in its VLAN, nothing else
+  changed (the IPv4 checksum right); the planning (on every uplink of a box
+  with tunnels, also alone, none without tunnels); the invariants of the
+  programs with the block in both variants (alone, after learning and
+  clearing the hash, among every other block); four tunnel packets with
+  ECN in the frames on which both variants must agree.
+- `scripts/bpf-cost.sh` (x86, kernel 7.3, core 4; ns per run, the empty
+  program 4; a new column, a tunnel packet with CE outside around a tagged
+  IPv4 ECT(0) frame, which the first run writes): the block alone directly
+  5 on every frame without ECN bits outside (IPv4 or not), with the helpers
+  9 on IPv4, 5 on IPv6; writing (the first run on a fresh frame, the empty
+  program 18) directly 53, with the helpers 78. An uplink with learning,
+  the hash cleared and ECN: directly 6–7, with the helpers 16–23.
+
 ### RPS on the tunnel interfaces, also for the flows of a tunnel through NAT
 
 - New setting `rps_tunnel` (`off`, `on`, `auto`; default `off`; `wanderlan

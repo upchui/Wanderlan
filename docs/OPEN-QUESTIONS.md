@@ -113,3 +113,19 @@ need a decision by the project owner.
     transport unpacked a packet, so its best setting should hardly depend
     on the transport's; where it does, the calibration may keep a pair that
     is not the best.
+15. **ECN of VXLAN for tagged frames, upstream.** The kernel combines the
+    ECN of the outer and the inner header when it unpacks a VXLAN packet
+    (`vxlan_rcv`, `IP_ECN_decapsulate`) only for an untagged inner frame:
+    for one with a VLAN tag (every frame through a tunnel of wanderlan) an
+    outer CE is lost, an outer ECT(1) does not reach it, an inner Not-ECT
+    packet under CE is not dropped (`crates/wanderlan-core/src/sys/ecn.rs`,
+    its kernel test, on every kernel tested). The way in works: the inner
+    ECN goes outside for a tagged frame too. wanderlan does the combination
+    in the BPF program of the uplinks and clears the outer ECN bits, so a
+    kernel that does it one day finds nothing left to do. Should this go
+    upstream (the network header of a tagged frame at its IP header in
+    `vxlan_rcv`, or `IP_ECN_decapsulate` past the tag)? Not handled: an
+    outer header with IP options, fragments of tunnel packets (their ECN
+    must stay the same in every fragment), an inner IPv6 packet under a UDP
+    checksum (the tunnels send none), outer IPv6 (the tunnels run over
+    IPv4).

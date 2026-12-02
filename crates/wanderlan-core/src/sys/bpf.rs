@@ -549,6 +549,7 @@ pub(super) const MAP_LOOKUP_ELEM: i32 = 1;
 pub(super) const MAP_UPDATE_ELEM: i32 = 2;
 pub(super) const KTIME_GET_NS: i32 = 5;
 pub(super) const SKB_STORE_BYTES: i32 = 9;
+pub(super) const L3_CSUM_REPLACE: i32 = 10;
 pub(super) const L4_CSUM_REPLACE: i32 = 11;
 pub(super) const CLONE_REDIRECT: i32 = 13;
 pub(super) const SKB_VLAN_PUSH: i32 = 18;

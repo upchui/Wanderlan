@@ -9,6 +9,10 @@
 //!   ([`super::learn`]): it never changes a frame;
 //! * clearing the flow hash of the tunnel packets, incoming on an uplink
 //!   ([`super::rehash`]): it changes no byte of a frame either;
+//! * the ECN of the tunnel packets into their tagged inner frames, incoming
+//!   on an uplink ([`super::ecn`]): last there, it may write the outer and
+//!   the inner IP header (and drop an inner Not-ECT packet the outer CE
+//!   marked);
 //! * the split horizon of a tunnel, outgoing ([`super::split`]), the first
 //!   of a tunnel:
 //!   a frame it drops needs nothing more (no part, no Packet Too Big that
@@ -96,7 +100,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 use super::bpf::*;
 use super::hook::{Count, HookSpec};
 use super::tc::{Direction, TcAction};
-use super::{breakout_hook, dhcp, frag, learn, mss, nat, rehash, split, vlan};
+use super::{breakout_hook, dhcp, ecn, frag, learn, mss, nat, rehash, split, vlan};
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
 /// see [`load`]).
@@ -112,6 +116,11 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
     if let Some(rehash) = &spec.rehash {
         let next = a.label();
         rehash::emit(&mut a, spec.access, rehash, next);
+        a.bind(next);
+    }
+    if let Some(ecn) = &spec.ecn {
+        let next = a.label();
+        ecn::emit(&mut a, spec.access, ecn, next, drop);
         a.bind(next);
     }
     if !spec.split.is_empty() {
@@ -598,6 +607,18 @@ mod tests {
                     rehash: Some(rehash(l3, many)),
                     ..HookSpec::new(Direction::Ingress)
                 });
+                // ECN into the tagged frames: alone (every uplink of a box
+                // with tunnels), and after the others.
+                out.push(HookSpec {
+                    ecn: Some(rehash(l3, many)),
+                    ..HookSpec::new(Direction::Ingress)
+                });
+                out.push(HookSpec {
+                    learn: Some(learn(l3, many)),
+                    rehash: Some(rehash(l3, many)),
+                    ecn: Some(rehash(l3, many)),
+                    ..HookSpec::new(Direction::Ingress)
+                });
             }
         }
         // The local breakouts: a trunk port (incoming: after its VLAN
@@ -664,6 +685,7 @@ mod tests {
             dhcp: dhcp(),
             mss: Some(MSS),
             rehash: Some(rehash(false, true)),
+            ecn: Some(rehash(false, true)),
             frag: Some(1446),
             breakout: every,
             ..HookSpec::new(Direction::Egress)
@@ -1092,8 +1114,8 @@ mod tests {
     /// The helpers that do not write onto the stack (they may read it):
     /// map lookup and update, ktime, store bytes, l4 checksum, clone
     /// redirect, VLAN push and pop, redirect, csum diff, get hash, change
-    /// tail, clear the hash, set hash, adjust room.
-    const READ_ONLY: [i32; 15] = [1, 2, 5, 9, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50];
+    /// tail, clear the hash, set hash, adjust room, l3 checksum.
+    const READ_ONLY: [i32; 16] = [1, 2, 5, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50];
 
     /// The writes onto the stack of a program that the verifier refuses
     /// without `CAP_PERFMON` on 5.15 and 6.1 (6.1.21, 6.1.192): a narrow
@@ -1419,7 +1441,7 @@ mod tests {
             MAP_LOOKUP_ELEM | REDIRECT | SET_HASH => 2,
             CLONE_REDIRECT | SKB_VLAN_PUSH | SKB_CHANGE_TAIL => 3,
             MAP_UPDATE_ELEM | SKB_LOAD_BYTES | SKB_ADJUST_ROOM => 4,
-            SKB_STORE_BYTES | L4_CSUM_REPLACE | CSUM_DIFF => 5,
+            SKB_STORE_BYTES | L3_CSUM_REPLACE | L4_CSUM_REPLACE | CSUM_DIFF => 5,
             other => panic!("helper {other}"),
         }
     }
@@ -1854,6 +1876,61 @@ mod tests {
             out.push(with("802.1Q in the frame", udp4.clone(), &|f| {
                 f.splice(12..12, [0x81, 0, 0, 30]);
             }));
+            // Tunnel packets with ECN bits outside, a tagged frame inside
+            // (to port 51822, no UDP checksum): CE around IPv4 ECT(0) and
+            // around Not-ECT (dropped), ECT(1) around IPv6 ECT(0), CE around
+            // two tags.
+            let tos = |f: &mut Vec<u8>, ip: usize, ecn: u8| {
+                f[ip + 1] = (f[ip + 1] & !3) | ecn;
+                f[ip + 10..ip + 12].fill(0);
+                let mut sum: u32 = f[ip..ip + 20]
+                    .chunks(2)
+                    .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+                    .sum();
+                while sum > 0xffff {
+                    sum = (sum & 0xffff) + (sum >> 16);
+                }
+                f[ip + 10..ip + 12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+            };
+            let tunnel = |outer: u8, inner: Vec<u8>| -> Vec<u8> {
+                let mut l4 = udp(0);
+                l4[2..4].copy_from_slice(&51822u16.to_be_bytes());
+                l4.extend_from_slice(&[8, 0, 0, 0, 0x12, 0x34, 0x56, 0]);
+                l4.extend(inner);
+                let len = u16::try_from(l4.len()).unwrap();
+                l4[4..6].copy_from_slice(&len.to_be_bytes());
+                let mut f = v4(17, l4);
+                f[40..42].fill(0);
+                tos(&mut f, 14, outer);
+                f
+            };
+            let tagged = |mut f: Vec<u8>, tags: &[[u8; 4]]| -> Vec<u8> {
+                for tag in tags.iter().rev() {
+                    f.splice(12..12, *tag);
+                }
+                f
+            };
+            let q30 = [0x81, 0, 0, 30];
+            let mut ect0 = udp4.clone();
+            tos(&mut ect0, 14, 2);
+            let mut v6ect0 = v6(17, udp(64));
+            v6ect0[15] |= 2 << 4;
+            out.push((
+                "tunnel: CE around tagged IPv4 ECT(0)".into(),
+                tunnel(3, tagged(ect0.clone(), &[q30])),
+            ));
+            out.push((
+                "tunnel: CE around tagged IPv4 Not-ECT".into(),
+                tunnel(3, tagged(udp4.clone(), &[q30])),
+            ));
+            out.push((
+                "tunnel: ECT(1) around tagged IPv6 ECT(0)".into(),
+                tunnel(1, tagged(v6ect0, &[[0x88, 0xa8, 0, 40]])),
+            ));
+            out.push((
+                "tunnel: CE around two tags".into(),
+                tunnel(3, tagged(ect0, &[[0x88, 0xa8, 0, 40], q30])),
+            ));
             out
         }
 
@@ -2042,8 +2119,9 @@ mod tests {
         /// The frames: an ACK, a SYN (MSS 1460, SACK, timestamps, window
         /// scale), a small datagram, an IPv4 packet too large for a path of
         /// 1500 bytes (1446 inside the tunnel), a full IPv6 segment that
-        /// fits it, and a tunnel packet as an uplink gets it (UDP to port
-        /// 51822, VXLAN, a full frame inside).
+        /// fits it, and tunnel packets as an uplink gets them (UDP to port
+        /// 51822, VXLAN, a full frame inside; one with CE outside around a
+        /// tagged IPv4 ECT(0) frame, which the first run writes).
         pub(super) fn frames() -> Vec<(&'static str, Vec<u8>)> {
             let syn = [
                 2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7,
@@ -2051,6 +2129,25 @@ mod tests {
             let mut tunnel = udp(1472);
             tunnel[2..4].copy_from_slice(&51822u16.to_be_bytes());
             tunnel[8..16].copy_from_slice(&[8, 0, 0, 0, 0x12, 0x34, 0x56, 0]);
+            // The ECN bits of the IPv4 header at `ip`, its checksum anew.
+            let ecn = |f: &mut Vec<u8>, ip: usize, ecn: u8| {
+                f[ip + 1] = (f[ip + 1] & !3) | ecn;
+                f[ip + 10..ip + 12].fill(0);
+                let sum = checksum(&[&f[ip..ip + 20]]);
+                f[ip + 10..ip + 12].copy_from_slice(&sum.to_be_bytes());
+            };
+            let mut inner = v4(UDP, udp(1400));
+            ecn(&mut inner, 14, 2);
+            inner.splice(12..12, [0x81, 0, 0, 30]);
+            let mut marked = udp(0);
+            marked[2..4].copy_from_slice(&51822u16.to_be_bytes());
+            marked.extend_from_slice(&[8, 0, 0, 0, 0x12, 0x34, 0x56, 0]);
+            marked.extend(inner);
+            let len = u16::try_from(marked.len()).unwrap();
+            marked[4..6].copy_from_slice(&len.to_be_bytes());
+            let mut marked = v4(UDP, marked);
+            marked[40..42].fill(0);
+            ecn(&mut marked, 14, 3);
             vec![
                 ("TCP ACK", v4(TCP, tcp(ACK, &TS, 0))),
                 ("TCP SYN, options", v4(TCP, tcp(SYN, &syn, 0))),
@@ -2058,6 +2155,7 @@ mod tests {
                 ("IPv4 1500 B (UDP)", v4(UDP, udp(1472))),
                 ("IPv6 TCP 1446 B", v6(TCP, tcp(ACK, &TS, 1374))),
                 ("tunnel packet 1500 B", v4(UDP, tunnel)),
+                ("tunnel packet, CE", marked),
             ]
         }
 
@@ -2141,6 +2239,22 @@ mod tests {
                     HookSpec {
                         learn: Some(learn(false, false)),
                         rehash: Some(rehash(false, false)),
+                        ..ingress.clone()
+                    },
+                ),
+                (
+                    "ECN, 1 port (uplink, in)",
+                    HookSpec {
+                        ecn: Some(rehash(false, false)),
+                        ..ingress.clone()
+                    },
+                ),
+                (
+                    "learn + rehash + ECN, 1 client (uplink, in)",
+                    HookSpec {
+                        learn: Some(learn(false, false)),
+                        rehash: Some(rehash(false, false)),
+                        ecn: Some(rehash(false, false)),
                         ..ingress.clone()
                     },
                 ),

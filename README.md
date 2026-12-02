@@ -991,8 +991,8 @@ once more before every start in case that could not run):
   clients and uplinks are ordinary ports, a tree that is loop-free by itself;
 * the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
   on every tunnel the VLANs both ends take part in;
-* on the trunk ports and the tunnels (and, on a site with clients behind
-  NAT, its uplinks), at most one BPF program per interface and direction,
+* on the trunk ports, the tunnels and the uplinks, at most one BPF program
+  per interface and direction,
   on its `clsact` qdisc (tc priority `0xc200`, handle 1, direct action),
   that does everything wanderlan does there: the VLAN mappings of a trunk
   port; on a tunnel, clamping the MSS of TCP SYNs (both ways) and splitting
@@ -1008,8 +1008,18 @@ once more before every start in case that could not run):
   on one without an Ethernet header such as WireGuard or PPP; a frame longer
   than a keepalive can be, 150 bytes, costs it a comparison): their source
   address and port go into a map of the daemon (`wl_learn`, by tunnel port
-  and VNI, with the time of the last one); on the way out of a tunnel of a
-  site that passes VLANs on between servers, its split horizon
+  and VNI, with the time of the last one); there too, with `rps_tunnel`,
+  the flow hash of the tunnel packets is cleared (`rehash=51822`, see
+  [Performance](#performance)), and on every box with tunnels the ECN of
+  a tunnel packet reaches the tagged frame inside (`ecn`: the kernel
+  combines the ECN of the outer and the inner header as RFC 6040 says only
+  for untagged frames, and every frame through a tunnel has a tag; so a CE
+  that a queue on the way set outside goes into the IPv4 or IPv6 header
+  behind the tag, an outer ECT(1) makes an inner ECT(0) ECT(1), an inner
+  Not-ECT packet under CE is dropped, and the outer ECN bits are cleared;
+  a frame without ECN bits outside costs it reading two bytes; on the way
+  into the tunnel the kernel takes the inner ECN outside already); on the
+  way out of a tunnel of a site that passes VLANs on between servers, its split horizon
   (`split=2`: frames of the VLANs of its groups that came in through
   another tunnel of the group, here from two, go no further, see
   [Loops](#loops)); on the way out of
@@ -1726,7 +1736,8 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
 * **The datapath in BPF programs of our own.** What wanderlan does to the
   frames in the bridge (VLAN mappings, the split horizon, MSS clamping,
   broadcast DHCP replies, splitting packets, the fixed source port through
-  NAT, learning where the clients are, the bridge part of a local breakout)
+  NAT, learning where the clients are, the ECN of the tunnel packets for
+  the tagged frames inside, the bridge part of a local breakout)
   runs in one tc program per interface and direction, assembled by
   wanderlan itself (no compiler, no BTF), its settings as constants: a
   frame nothing concerns costs a few instructions, and it works the same on

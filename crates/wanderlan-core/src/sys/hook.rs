@@ -71,6 +71,10 @@ pub struct HookSpec {
     /// that RPS on the tunnel interfaces spreads them by the flows inside
     /// (incoming frames of an uplink, [`super::rehash`]).
     pub rehash: Option<TunnelPackets>,
+    /// The ECN of the outer header of the tunnel packets goes into their
+    /// tagged inner frames as they come in, as the kernel does for untagged
+    /// ones (incoming frames of an uplink, [`super::ecn`]).
+    pub ecn: Option<TunnelPackets>,
     /// The parts of the local breakouts on this interface and direction
     /// ([`super::breakout_hook`]), as the table `bridge wanderlan-breakout`
     /// of nftables did them.
@@ -323,6 +327,7 @@ impl HookSpec {
             nat: None,
             learn: None,
             rehash: None,
+            ecn: None,
             breakout: BreakoutHook::default(),
             frag: None,
             count: false,
@@ -340,6 +345,7 @@ impl HookSpec {
             && self.nat.is_none()
             && self.learn.is_none()
             && self.rehash.is_none()
+            && self.ecn.is_none()
             && self.breakout == BreakoutHook::default()
             && self.frag.is_none()
     }
@@ -412,6 +418,9 @@ impl HookSpec {
         if let Some(rehash) = &self.rehash {
             let ports: Vec<String> = rehash.ports.iter().map(ToString::to_string).collect();
             rest.push(format!("rehash={}", ports.join(",")));
+        }
+        if self.ecn.is_some() {
+            rest.push("ecn".into());
         }
         if let Some(limit) = self.frag {
             rest.push(format!("frag={limit}"));
@@ -554,6 +563,13 @@ impl HookSpec {
             let ports: Vec<String> = rehash.ports.iter().map(ToString::to_string).collect();
             parts.push(format!(
                 "tunnel packets to port {} are spread by the flows inside them (RPS of the tunnels)",
+                ports.join(", ")
+            ));
+        }
+        if let Some(ecn) = &self.ecn {
+            let ports: Vec<String> = ecn.ports.iter().map(ToString::to_string).collect();
+            parts.push(format!(
+                "the ECN of tunnel packets to port {} reaches their tagged frames",
                 ports.join(", ")
             ));
         }

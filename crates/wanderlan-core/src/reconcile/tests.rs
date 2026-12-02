@@ -2187,7 +2187,10 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
             .as_deref(),
         Some("10.8.0.12:51822")
     );
-    assert_eq!(net.tc("eth0"), IfTc::default(), "nothing to learn");
+    // Nothing to learn: the program of the uplink carries the ECN of the
+    // tunnel packets only.
+    let eth0 = net.hook("eth0", Direction::Ingress).unwrap();
+    assert!(eth0.learn.is_none() && eth0.ecn.is_some(), "{eth0:?}");
 
     // The teardown removes the program of the uplink too.
     run(&net, &learned).await;

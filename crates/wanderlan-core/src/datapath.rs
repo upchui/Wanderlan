@@ -24,6 +24,9 @@
 //! * Where RPS may be on for the tunnel interfaces (`rps_tunnel`,
 //!   [`TunnelSpec::rps`]), every uplink: on its ingress, the tunnel packets
 //!   lose their flow hash ([`crate::sys::rehash`]).
+//! * On a box with tunnels, every uplink: on its ingress, the ECN of the
+//!   tunnel packets reaches their tagged inner frames
+//!   ([`crate::sys::ecn`]).
 //! * The local breakouts ([`Desired::breakout`], [`breakout_of`]), as the
 //!   table `bridge wanderlan-breakout` of 1.1.x did it: the trunk ports and
 //!   tunnels of a segment with a breakout learn the IPv6 routers of its
@@ -148,6 +151,19 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
             });
         }
     }
+    // The ECN of the tunnel packets into their tagged frames (every frame
+    // through a tunnel has a tag).
+    let ecn = tunnel_ports(desired);
+    if !ecn.is_empty() {
+        for link in uplinks(desired, actual) {
+            out.entry((link.name.clone(), Direction::Ingress))
+                .or_insert_with(|| HookSpec::new(Direction::Ingress))
+                .ecn = Some(TunnelPackets {
+                l3: link.link_type != ARPHRD_ETHER,
+                ports: ecn.clone(),
+            });
+        }
+    }
     // The DHCP requests of a trunk ask for broadcast replies as they leave
     // through the other ports of its bridge: each copy with the tag the
     // bridge gave it for its port, as the nftables rule of older versions
@@ -211,10 +227,16 @@ fn rehash_ports(desired: &Desired) -> BTreeSet<u16> {
         .collect()
 }
 
-/// True if the programs of the uplinks are wanted ([`uplinks`]): for
-/// clients behind NAT, or RPS on the tunnel interfaces.
+/// The tunnel ports of the box (those of its tunnels).
+fn tunnel_ports(desired: &Desired) -> BTreeSet<u16> {
+    desired.tunnels.iter().map(|t| t.params.port).collect()
+}
+
+/// True if the programs of the uplinks are wanted ([`uplinks`]): on a box
+/// with tunnels (ECN, and RPS on the tunnel interfaces), for clients behind
+/// NAT.
 pub fn wants_uplinks(desired: &Desired) -> bool {
-    !desired.learn.rules.is_empty() || !rehash_ports(desired).is_empty()
+    !desired.learn.rules.is_empty() || !tunnel_ports(desired).is_empty()
 }
 
 /// The veth pair of `spec` is in place: both ends ours and veths, the port
@@ -1028,7 +1050,42 @@ mod tests {
         let alone = hooks(&d, &uplinks(&d));
         let eth0 = &alone[&("eth0".to_string(), Direction::Ingress)];
         assert!(eth0.learn.is_none() && eth0.rehash.is_some());
-        assert!(!wants_uplinks(&desired("heim")));
+    }
+
+    /// On a box with tunnels every uplink carries the ECN of the tunnel
+    /// packets into their tagged frames (with whatever else it does); on one
+    /// without, the uplinks get nothing.
+    #[test]
+    fn the_uplinks_carry_the_ecn_of_the_tunnel_packets() {
+        let d = desired("heim");
+        assert!(!d.tunnels.is_empty() && wants_uplinks(&d));
+        let mut there = actual(&d, &["eth0", "wg0"]);
+        there.links.get_mut("wg0").unwrap().link_type = 0xfffe;
+        there.ipv4 = [there.links["eth0"].index, there.links["wg0"].index].into();
+        let hooks = hooks(&d, &there);
+        let ecn: Vec<(&str, bool, Vec<u16>)> = hooks
+            .iter()
+            .filter_map(|((name, direction), spec)| {
+                let ecn = spec.ecn.as_ref()?;
+                assert_eq!(*direction, Direction::Ingress);
+                Some((name.as_str(), ecn.l3, ecn.ports.iter().copied().collect()))
+            })
+            .collect();
+        assert_eq!(
+            ecn,
+            [("eth0", false, vec![51822]), ("wg0", true, vec![51822])]
+        );
+        let alone = &hooks[&("eth0".to_string(), Direction::Ingress)];
+        assert!(alone.learn.is_none() && alone.rehash.is_none());
+        // Without tunnels: nothing on the uplinks.
+        let mut none = d.clone();
+        none.tunnels.clear();
+        assert!(!wants_uplinks(&none));
+        assert!(
+            super::hooks(&none, &there)
+                .values()
+                .all(|s| s.ecn.is_none())
+        );
     }
 
     /// haus3 as a client of heim, breaking out VLAN 20 (untagged on its
