@@ -7,9 +7,11 @@
 //! the tunnel's (and `auto` would then shape ever lower): while a speed
 //! test or calibration sends through a tunnel, from this box or from the
 //! peer, its shaper is lifted ([`Lifted`]), and it comes back
-//! [`LIFT_GRACE`] after the last measurement.
+//! [`LIFT_GRACE`] after the last measurement. What was measured is kept for
+//! the next start ([`load`], [`save`]).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -30,30 +32,37 @@ const LIFT_GRACE: Duration = Duration::from_secs(10);
 /// How long a measurement waits for the shaper to go.
 const LIFT_WAIT: Duration = Duration::from_secs(5);
 
-/// The shapers lifted while their tunnel is measured, until when.
+/// The shapers lifted while their tunnel is measured: how many
+/// measurements hold each, and until when.
 #[derive(Debug, Default)]
-pub struct Lifts(BTreeMap<SiteId, Instant>);
+pub struct Lifts(BTreeMap<SiteId, (usize, Instant)>);
 
 impl Lifts {
     /// A measurement of the tunnel to `peer` begins.
     pub fn lift(&mut self, peer: SiteId) {
-        self.0.insert(peer, Instant::now() + LIFT_MAX);
+        let now = Instant::now();
+        let (holders, until) = self.0.entry(peer).or_insert((0, now));
+        *holders += 1;
+        *until = now + LIFT_MAX;
     }
 
-    /// It ended: the shaper comes back after [`LIFT_GRACE`].
+    /// One ended: once none holds it any more, the shaper comes back after
+    /// [`LIFT_GRACE`].
     pub fn release(&mut self, peer: SiteId) {
-        if let Some(until) = self.0.get_mut(&peer) {
-            *until = (Instant::now() + LIFT_GRACE).min(*until);
+        if let Some((holders, until)) = self.0.get_mut(&peer) {
+            *holders = holders.saturating_sub(1);
+            if *holders == 0 {
+                *until = (Instant::now() + LIFT_GRACE).min(*until);
+            }
         }
     }
 
-    /// The peers whose shaper comes back now.
-    pub fn expired(&mut self) -> Vec<SiteId> {
-        let now = Instant::now();
+    /// The peers whose shaper comes back at `now`.
+    pub fn expired(&mut self, now: Instant) -> Vec<SiteId> {
         let back: Vec<SiteId> = self
             .0
             .iter()
-            .filter(|(_, until)| **until <= now)
+            .filter(|(_, (_, until))| *until <= now)
             .map(|(peer, _)| *peer)
             .collect();
         for peer in &back {
@@ -68,19 +77,27 @@ impl Lifts {
 pub struct Lifted {
     peer: SiteId,
     inputs: mpsc::Sender<Input>,
+    gone: bool,
 }
 
 impl Lifted {
     /// Lifts it, and waits (a moment at most) until it is gone.
     pub async fn take(inputs: &mpsc::Sender<Input>, peer: SiteId) -> Self {
         let (ready, gone) = oneshot::channel();
-        if inputs.send(Input::Unshape { peer, ready }).await.is_ok() {
-            let _ = tokio::time::timeout(LIFT_WAIT, gone).await;
-        }
+        let gone = inputs.send(Input::Unshape { peer, ready }).await.is_ok()
+            && matches!(tokio::time::timeout(LIFT_WAIT, gone).await, Ok(Ok(true)));
         Self {
             peer,
             inputs: inputs.clone(),
+            gone,
         }
+    }
+
+    /// The shaper is gone (or there was none): what is measured meanwhile is
+    /// the tunnel's rate, not the shaper's. Else (it could not be removed,
+    /// or not in time) `auto` must not take it.
+    pub fn gone(&self) -> bool {
+        self.gone
     }
 }
 
@@ -101,6 +118,27 @@ pub fn measured(test: &Speedtest, up: bool) -> Option<u64> {
         .filter_map(|r| Some((r.frame?, r.bits_per_second)))
         .min_by_key(|(frame, _)| *frame)
         .map(|(_, bps)| bps)
+}
+
+/// What was measured through the tunnels towards each peer (bit/s), as
+/// kept in `path` (nothing where it is missing or unreadable).
+pub fn load(path: &Path) -> BTreeMap<SiteId, u64> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Keeps it in `path` for the next start (removes the file where nothing
+/// was measured).
+pub fn save(path: &Path, measured: &BTreeMap<SiteId, u64>) -> anyhow::Result<()> {
+    if measured.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    crate::files::write_atomic(path, &serde_json::to_string_pretty(measured)?)
 }
 
 /// The shaper of one tunnel, as far as the status tells it.
@@ -200,6 +238,39 @@ mod tests {
             Some(600),
             "where the fitting failed"
         );
+    }
+
+    #[test]
+    fn the_shaper_stays_lifted_while_any_measurement_runs() {
+        let peer = SiteId::provisional("b");
+        let after_grace = || Instant::now() + LIFT_GRACE + Duration::from_secs(1);
+        let mut lifts = Lifts::default();
+        lifts.lift(peer);
+        lifts.lift(peer);
+        lifts.release(peer);
+        assert!(
+            lifts.expired(after_grace()).is_empty(),
+            "one still measures"
+        );
+        lifts.release(peer);
+        assert!(lifts.expired(Instant::now()).is_empty(), "the grace");
+        assert_eq!(lifts.expired(after_grace()), [peer]);
+    }
+
+    #[test]
+    fn what_was_measured_is_kept_for_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("wl-measured-{}", std::process::id()));
+        let path = dir.join("measured.json");
+        let measured = BTreeMap::from([
+            (SiteId::provisional("b"), 450_000_000),
+            (SiteId::provisional("c"), 90_000_000),
+        ]);
+        save(&path, &measured).unwrap();
+        assert_eq!(load(&path), measured);
+        save(&path, &BTreeMap::new()).unwrap();
+        assert!(!path.exists(), "nothing measured: no file");
+        assert!(load(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

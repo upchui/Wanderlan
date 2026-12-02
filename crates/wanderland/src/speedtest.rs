@@ -20,7 +20,8 @@
 //!   answers `READY`; C sends frames through its tunnel interface for
 //!   `<seconds>`, then `DONE`; S answers `<arrived> <core> <share>`.
 //! * `tunnel-down`: C counts; S sends frames for `<seconds>` and answers
-//!   `<sent> <micros>`.
+//!   `<sent> <micros>` (`ERR <why>` where the shaper of its tunnel could
+//!   not be lifted: C would measure the shaper).
 //! * `rps-on`, `rps-off`: S sets RPS of the interface the tunnel to C comes
 //!   in by, for a measurement ([`LEASE`]); answers `OK <interface>` or
 //!   `ERR <why>`.
@@ -38,7 +39,8 @@
 //!
 //! While frames go through the tunnel to a peer (`tunnel-up` asked here,
 //! `tunnel-down` served), the shaper of that tunnel is lifted (see
-//! [`crate::shaping`]): the test measures the tunnel, not the shaper.
+//! [`crate::shaping`]): the test measures the tunnel, not the shaper. What
+//! was measured with it in place is not taken for `shape = "auto"`.
 //!
 //! The frames are untagged IPv4/UDP to port 9 with the magic of the test at
 //! the start of the payload, in [`FLOWS`] flows (source ports): the tunnel
@@ -78,7 +80,7 @@ use tokio::io::{
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::Instant;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use wanderlan_core::api::{SpeedRun, Speedtest};
 use wanderlan_core::identity::{PairKeys, SiteId};
 use wanderlan_core::mtu;
@@ -116,6 +118,9 @@ const CHUNK: usize = 64 * 1024;
 
 /// What a box answers while it runs another test.
 const BUSY_TEXT: &str = "another speed test is running";
+/// What a box answers that cannot send through its tunnel without its
+/// shaper.
+const SHAPER_STAYS: &str = "the shaper of its tunnel could not be lifted";
 /// How often a client asks again while the peer is busy, and the pause.
 const BUSY_TRIES: u32 = 20;
 const BUSY_PAUSE: Duration = Duration::from_millis(250);
@@ -621,10 +626,15 @@ where
             let tunnel = keyed.tunnel.clone().context("no tunnel to that site")?;
             let (frames, seconds) = (frames(ask.size, ask.magic), ask.seconds);
             let lifted = crate::shaping::Lifted::take(inputs, client).await;
-            let (sent, took) =
-                tokio::task::spawn_blocking(move || blast(&tunnel, &frames, seconds)).await??;
-            drop(lifted);
-            Some(format!("{sent} {}", took.as_micros()))
+            if lifted.gone() {
+                let (sent, took) =
+                    tokio::task::spawn_blocking(move || blast(&tunnel, &frames, seconds)).await??;
+                drop(lifted);
+                Some(format!("{sent} {}", took.as_micros()))
+            } else {
+                // The peer would measure the shaper (and keep its rate).
+                Some(format!("ERR {SHAPER_STAYS}"))
+            }
         }
         // (Answered above.)
         What::Measured => None,
@@ -960,6 +970,9 @@ impl Peer {
             let before = CpuTimes::now();
             let mut conn = self.connect(&ask).await?;
             let text = self.reply(&mut conn, ask.duration() + TIMEOUT).await?;
+            if let Some(why) = text.strip_prefix("ERR ") {
+                bail!("\"{}\": {why}", self.name);
+            }
             tokio::time::sleep(SETTLE).await;
             let arrived = counter.stop().await?;
             let core = CpuTimes::now()
@@ -1006,10 +1019,22 @@ fn failed(frame: Option<u16>, up: bool, error: &anyhow::Error) -> SpeedRun {
 }
 
 /// The speed test with `peer`: TCP and full frames through the tunnel both
-/// ways, and frames that fit the path where full ones are split.
-pub async fn run(peer: Peer, seconds: u32) -> Result<Speedtest, String> {
+/// ways, and frames that fit the path where full ones are split. With
+/// `inputs` (the daemon) the shaper of the tunnel is lifted meanwhile, and
+/// what the tunnel carried towards the peer is what `shape = "auto"` shapes
+/// below.
+pub async fn run(
+    peer: Peer,
+    seconds: u32,
+    inputs: Option<tokio::sync::mpsc::Sender<crate::daemon::Input>>,
+) -> Result<Speedtest, String> {
     let Some(_busy) = Busy::take() else {
         return Err("another speed test is running on this box".into());
+    };
+    // Only now: a test refused as busy must not end the lift of another.
+    let lifted = match &inputs {
+        Some(inputs) => Some(crate::shaping::Lifted::take(inputs, peer.id).await),
+        None => None,
     };
     let mut runs = Vec::new();
     for up in [true, false] {
@@ -1033,6 +1058,8 @@ pub async fn run(peer: Peer, seconds: u32) -> Result<Speedtest, String> {
             );
         }
     }
+    let gone = lifted.as_ref().is_some_and(crate::shaping::Lifted::gone);
+    drop(lifted);
     let test = Speedtest {
         peer: peer.name.clone(),
         address: peer.control.ip().to_string(),
@@ -1040,6 +1067,19 @@ pub async fn run(peer: Peer, seconds: u32) -> Result<Speedtest, String> {
         pmtu: peer.pmtu,
         runs,
     };
+    if let (Some(inputs), Some(bps)) = (&inputs, crate::shaping::measured(&test, true)) {
+        if gone {
+            let _ = inputs
+                .send(crate::daemon::Input::MeasuredUp { peer: peer.id, bps })
+                .await;
+        } else {
+            warn!(
+                "The shaper of the tunnel to \"{}\" could not be lifted for the speed test: what it carried is not taken for shape = auto",
+                peer.name
+            );
+        }
+    }
+    // (The peer lifted its own shaper for what it sent, or refused.)
     if let Some(down) = crate::shaping::measured(&test, false) {
         let up = crate::shaping::measured(&test, true).unwrap_or(0);
         peer.report(down, up).await;
@@ -1155,6 +1195,10 @@ pub struct Calibration {
     pub here_tunnel: Option<Side>,
     /// That of the peer.
     pub there_tunnel: Option<Side>,
+    /// What the tunnel carried towards the peer with the settings kept
+    /// (bit/s), for `shape = "auto"` here: none where nothing was measured,
+    /// or where the shaper here could not be lifted meanwhile.
+    pub measured_up: Option<u64>,
 }
 
 /// The middle of the measurements.
@@ -1185,7 +1229,7 @@ pub fn summary(off_bps: u64, on_bps: u64) -> String {
 /// What can be changed for a stage of a calibration: the interface here and
 /// why not, the one of the peer and why not. Asking the peer sets RPS there
 /// off for a moment ([`LEASE`]); that of its tunnel interface stays so for
-/// the transport's stage.
+/// the transport's stage ([`hold_off`]).
 struct Can {
     here: Option<String>,
     here_why: Option<String>,
@@ -1231,16 +1275,42 @@ async fn can(peer: &Peer, stage: Stage, nic: Option<String>) -> Result<Can, Stri
     })
 }
 
+/// Keeps RPS of `off` off for another [`LEASE`], here and there where it
+/// was set off ([`can`]): the stage before it takes longer than one lease.
+async fn hold_off(peer: &Peer, off: &Can) {
+    if let (Some(nic), None) = (&off.here, &off.here_why)
+        && let Err(why) = crate::tuning::try_setting(nic, &peer.id.to_string(), false, LEASE)
+    {
+        debug!("RPS of {nic} not kept off: {why}");
+    }
+    if off.there_why.is_none() {
+        match peer.rps(Stage::Tunnel, false, None).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(why)) => debug!("RPS at \"{}\" not kept off: {why}", peer.name),
+            Err(e) => debug!("RPS at \"{}\" not kept off: {e:#}", peer.name),
+        }
+    }
+}
+
 /// Measures RPS of `stage` off and on, here and there where `can` says so,
 /// both ways, [`RUNS`] times each (alternating, so that a change of the
 /// load hits both alike): what each box received with it off and on
-/// (medians, bit/s), and what each keeps.
-async fn measure_stage(peer: &Peer, stage: Stage, can: Can) -> Result<(Side, Side), String> {
+/// (medians, bit/s), and what each keeps. RPS of `off` (the tunnel
+/// interfaces while the transport is measured) stays off meanwhile.
+async fn measure_stage(
+    peer: &Peer,
+    stage: Stage,
+    can: Can,
+    off: Option<&Can>,
+) -> Result<(Side, Side), String> {
     // [off, on] × runs: what this box received (down) and the peer (up).
     let mut down = [[0u64; RUNS]; 2];
     let mut up = [[0u64; RUNS]; 2];
     for run in 0..RUNS {
         for (i, on) in [false, true].into_iter().enumerate() {
+            if let Some(off) = off {
+                hold_off(peer, off).await;
+            }
             if let (Some(nic), None) = (&can.here, &can.here_why) {
                 crate::tuning::try_setting(nic, &peer.id.to_string(), on, LEASE)?;
             }
@@ -1325,8 +1395,10 @@ fn unmeasured(nic: Option<String>, why: Option<String>) -> Side {
 /// keeps what it received more with. About 30 s of full load. Then the
 /// same for the tunnel interfaces, where `rps_tunnel` is `auto` at either
 /// end (about 30 s more), on top of what the transport kept; while the
-/// transport is measured, RPS of the tunnel interfaces is off. `started`
-/// hears when the measurements begin (not if nothing can be changed).
+/// transport is measured, RPS of the tunnel interfaces is off. Where the
+/// tunnel interfaces fail, what the transport kept stands (their sides
+/// unmeasured, with why). `started` hears when the measurements begin (not
+/// if nothing can be changed).
 pub async fn calibrate(
     peer: Peer,
     nic: Option<String>,
@@ -1371,30 +1443,58 @@ pub async fn calibrate(
             unmeasured(transport.there, transport.there_why),
         )
     } else {
-        measure_stage(&peer, Stage::Transport, transport).await?
+        measure_stage(&peer, Stage::Transport, transport, Some(&tunnel)).await?
     };
+    let mut measured_tunnel = false;
     let (here_tunnel, there_tunnel) = if tunnel.neither() {
         (None, None)
     } else {
-        let (h, t) = measure_stage(&peer, Stage::Tunnel, tunnel).await?;
-        (Some(h), Some(t))
+        let (here_nic, there_nic) = (tunnel.here.clone(), tunnel.there.clone());
+        match measure_stage(&peer, Stage::Tunnel, tunnel, None).await {
+            Ok((h, t)) => {
+                measured_tunnel = true;
+                (Some(h), Some(t))
+            }
+            // What the transport's stage kept stays, on both boxes.
+            Err(why) => {
+                warn!(
+                    "The tunnel interfaces with \"{}\" were not calibrated: {why}",
+                    peer.name
+                );
+                (
+                    Some(unmeasured(here_nic, Some(why.clone()))),
+                    Some(unmeasured(there_nic, Some(why))),
+                )
+            }
+        }
     };
+    let gone = lifted.as_ref().is_some_and(crate::shaping::Lifted::gone);
     drop(lifted);
     // What the tunnel carries with the settings kept (the tunnel's stage
     // came last, on top of the transport's), for the shapers of both ends.
     let kept = match (&here_tunnel, &there_tunnel) {
-        (Some(h), Some(t)) => Some((h.kept(), t.kept())),
+        (Some(h), Some(t)) if measured_tunnel => Some((h.kept(), t.kept())),
         _ if measured_transport => Some((here.kept(), there.kept())),
         _ => None,
     };
+    // (What the peer sent: it lifted its own shaper for it, or refused.)
     if let Some((down, up)) = kept {
         peer.report(down, up).await;
+    }
+    let mut measured_up = kept.map(|(_, up)| up).filter(|bps| *bps > 0);
+    if measured_up.is_some() && !gone {
+        warn!(
+            "The shaper of the tunnel to \"{}\" could not be lifted for the calibration: what it carried is not taken for shape = auto",
+            peer.name
+        );
+        measured_up = None;
     }
     Ok(Calibration {
         here,
         there,
         here_tunnel,
         there_tunnel,
+        measured_up,
     })
 }
 

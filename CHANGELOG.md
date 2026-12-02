@@ -10,6 +10,45 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The shaper stays lifted while any measurement runs, and what was measured survives a restart
+
+- A shaper lifted for a measurement comes back 10 s after the last one
+  that holds it, not after the first that ends: the lifts of a tunnel are
+  counted. A speed test asked for while a calibration runs (refused as
+  busy) no longer brings the shaper back in the middle of it; it lifts it
+  only once it runs. Before, `shape = auto` could take the shaper's rate
+  and shape about 10 % lower with each such test.
+- A test measures only once the shaper is really gone: no cake of
+  wanderlan on the tunnel interface after the reconcile. Where it is still
+  there (the reconcile failed, or it took more than 5 s), what the test
+  measured is not taken for `auto` (the log says so), and a peer asked to
+  send frames through its tunnel for a test refuses (`ERR`) instead of
+  sending through its shaper.
+- What was measured through each tunnel towards its peer is kept in
+  `measured.json` in the state directory and read at the start: after a
+  restart (an update) `auto` shapes at once instead of waiting for the
+  next measurement. Peers no longer in the network drop out of it; a reset
+  removes it.
+- A calibration whose stage of the tunnel interfaces fails keeps what the
+  stage of the transport kept on both boxes (before, it ended without a
+  result): the tunnel interfaces show as unchanged with why, and `auto`
+  takes the rate of the transport's stage. While the transport is
+  measured, RPS of the tunnel interfaces stays off here and at the peer for
+  the whole stage (its lease is renewed; before, it could run out after
+  60 s and the rest was measured with it on).
+- A tunnel interface built anew under its name (a change between direct
+  and through NAT, another port) keeps its measurements and what was
+  decided for RPS, and gets that setting again; before, it fell back to
+  off without a new calibration.
+- The status of a calibration started by the peer shows the result of the
+  tunnel interface together with the transport's only for the same
+  calibration; with `rps_transport` fixed here it no longer grows by one
+  entry per calibration.
+- A tunnel not measured yet names `wanderlan tune <site>` as a way to
+  measure it only where `rps_transport` or `rps_tunnel` is `auto` here
+  (with RPS fixed at both ends, the defaults, it measures nothing); the
+  help of the setting and the README say so too.
+
 ### The BPF programs hang on TCX links where the kernel has them
 
 - On kernels with TCX (Linux 6.6 and later; Debian 13, Ubuntu 24.04,

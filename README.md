@@ -1337,15 +1337,20 @@ them only change the box itself:
   cannot switch ECN on: that is up to the end devices). It costs a little
   of the peak throughput (the rate is below the capacity, and each packet
   goes through the qdisc). `auto` shapes each tunnel to 90 % of what was
-  measured through it towards its peer: by `wanderlan speedtest <site>` or
-  `wanderlan tune <site>` (and the calibration of `rps_transport = auto`)
-  started on either box (the box that measures tells the peer what it
-  received; an older peer does not take that); the latest measurement
-  counts, kept while the daemon runs. A tunnel not measured yet has no
-  shaper (the status says `not measured yet`); towards a client, start the
-  test on the client. While a test sends through a tunnel, from either
+  measured through it towards its peer: by `wanderlan speedtest <site>`
+  started on either box, and by the calibration where `rps_transport` or
+  `rps_tunnel` is `auto` (also `wanderlan tune <site>`; with RPS fixed at
+  both ends, the defaults, it measures nothing) (the box that measures
+  tells the peer what it received; an older peer does not take that); the
+  latest measurement counts, kept for the next start of the daemon
+  (`measured.json` in the state directory). A tunnel not measured yet has
+  no shaper (the status says `not measured yet`); towards a client, start
+  the test on the client. While a test sends through a tunnel, from either
   side, its shaper is lifted (else the test would measure the shaper),
-  and it comes back 10 s after. A fixed rate shapes every tunnel alike.
+  and it comes back 10 s after the last test. Where it cannot be lifted
+  (or not within 5 s), what the test measured is not taken (the log says
+  so), and a peer that cannot lift its own refuses to send for the test. A
+  fixed rate shapes every tunnel alike.
   The rate counts the frames in the tunnel as they leave the interface
   (Ethernet frames without the VLAN tag the tunnel adds, as the speed test
   counts them), with no overhead for the outer headers (no `overhead`

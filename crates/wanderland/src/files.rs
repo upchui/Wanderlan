@@ -251,6 +251,12 @@ impl Paths {
         self.state_dir.join("upnp.json")
     }
 
+    /// What was measured through the tunnels towards each peer (the rate
+    /// of `shape = "auto"`), for the next start.
+    pub fn measured(&self) -> PathBuf {
+        self.state_dir.join("measured.json")
+    }
+
     fn confirmed_dir(&self) -> PathBuf {
         self.state_dir.join("confirmed")
     }

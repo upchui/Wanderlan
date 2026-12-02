@@ -105,7 +105,7 @@ pub const ROWS: [SettingRow; 13] = [
         key: "shape",
         label: "Shape",
         scope: Scope::Local,
-        help: "A shaper (cake) on every tunnel, slightly below what the tunnel carries: the queue is then in this box, where cake drops early and per flow (or marks with ECN where both ends of a connection use it), instead of a buffer on the way that overflows (TCP retransmits in bursts, e.g. VMs on a busy host). off. auto: 90 % of what a speed test or optimization measured towards each peer (S, t on a peer in the overview); a tunnel not measured yet has none. Or a rate like 500mbit for every tunnel. It costs a little of the peak throughput.",
+        help: "A shaper (cake) on every tunnel, slightly below what the tunnel carries: the queue is then in this box, where cake drops early and per flow (or marks with ECN where both ends of a connection use it), instead of a buffer on the way that overflows (TCP retransmits in bursts, e.g. VMs on a busy host). off. auto: 90 % of what a speed test measured towards each peer (S on a peer in the overview; an optimization, t, measures it too where RPS is auto), kept across restarts; a tunnel not measured yet has none. Or a rate like 500mbit for every tunnel. It costs a little of the peak throughput.",
     },
     SettingRow {
         key: "control_port",

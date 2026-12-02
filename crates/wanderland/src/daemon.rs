@@ -348,8 +348,9 @@ pub enum Input {
     Unshape {
         /// The peer.
         peer: SiteId,
-        /// Told when the shaper is gone.
-        ready: oneshot::Sender<()>,
+        /// Told when the shaper is gone (true), or that it is still there
+        /// (false: the measurement would see its rate).
+        ready: oneshot::Sender<bool>,
     },
     /// That measurement ended (the shaper comes back a little later).
     Reshape {
@@ -650,6 +651,8 @@ struct Controller {
     /// Who waits for an optimization started by hand: for its end, or
     /// (detached) only until it measures.
     tuning_waiters: BTreeMap<SiteId, (bool, ApiReply)>,
+    /// What the calibrations of the peers kept here of the transport.
+    kept_here: KeptHere,
     /// The shapers lifted while their tunnel is measured.
     lifts: crate::shaping::Lifts,
     /// The trunks in one switch network with a peer, by mapped VLAN (see
@@ -863,6 +866,12 @@ impl Controller {
         ];
         let invites = Invites::load(paths.invites());
         let upnp_saved = crate::upnp::load(&paths.upnp());
+        // What was measured before the restart: `shape = "auto"` has its
+        // rate at once.
+        let runtime = Runtime {
+            measured_up: crate::shaping::load(&paths.measured()),
+            ..Runtime::default()
+        };
         let ctl = Controller {
             sys: shared.sys.clone(),
             host: shared.host.clone(),
@@ -878,7 +887,7 @@ impl Controller {
             confirmed: None,
             config: None,
             pending: None,
-            runtime: Runtime::default(),
+            runtime,
             applied_key: None,
             last_error: None,
             flushes: BTreeSet::new(),
@@ -950,6 +959,7 @@ impl Controller {
             calibration_tried: BTreeMap::new(),
             tuning: BTreeMap::new(),
             tuning_waiters: BTreeMap::new(),
+            kept_here: KeptHere::default(),
             lifts: crate::shaping::Lifts::default(),
             shared: BTreeMap::new(),
             former_binds: Vec::new(),
@@ -1243,6 +1253,35 @@ const CALIBRATE_RETRY: Duration = Duration::from_secs(30);
 /// A peer that optimizes the tunnel to this box and says nothing for so
 /// long has stopped.
 const TUNING_SILENT: Duration = Duration::from_secs(90);
+/// A calibration takes about this long at most: the result of the tunnel
+/// interface comes within it after the transport's of the same one.
+const CALIBRATION_SPAN: Duration = Duration::from_secs(120);
+
+/// What the calibrations of the peers kept here of the transport, and
+/// when: the tunnel interface's result of the same calibration comes right
+/// after it, and the status shows both.
+#[derive(Debug, Default)]
+struct KeptHere(BTreeMap<SiteId, (String, Instant)>);
+
+impl KeptHere {
+    /// The transport's result of a calibration by `peer`, in words.
+    fn transport(&mut self, peer: SiteId, text: String, now: Instant) -> String {
+        self.0.insert(peer, (text.clone(), now));
+        text
+    }
+
+    /// The tunnel interface's: with the transport's of the same calibration
+    /// (younger than [`CALIBRATION_SPAN`], once), else alone (the transport
+    /// here is fixed by the setting: none of it comes).
+    fn tunnel(&mut self, peer: SiteId, text: String, now: Instant) -> String {
+        match self.0.remove(&peer) {
+            Some((transport, at)) if now.duration_since(at) < CALIBRATION_SPAN => {
+                format!("{transport}; {text}")
+            }
+            _ => text,
+        }
+    }
+}
 
 /// What a calibration found for one box, in words.
 fn tuning_side(s: &crate::speedtest::Side) -> String {
@@ -2301,12 +2340,9 @@ impl Controller {
             } => {
                 // What the peer received from here (with what it keeps;
                 // the tunnel's stage, where measured, came last).
-                let up = result
-                    .as_ref()
-                    .ok()
-                    .map(|c| c.there_tunnel.as_ref().unwrap_or(&c.there).kept());
+                let up = result.as_ref().ok().and_then(|c| c.measured_up);
                 self.calibrated(peer, automatic, result);
-                if let Some(bps) = up.filter(|bps| *bps > 0) {
+                if let Some(bps) = up {
                     self.measured_up(peer, bps).await;
                 }
             }
@@ -2316,7 +2352,8 @@ impl Controller {
                 if self.runtime.unshaped.insert(peer) && self.shaping() {
                     self.reconcile().await;
                 }
-                let _ = ready.send(());
+                let gone = self.shaper_gone(peer).await;
+                let _ = ready.send(gone);
             }
             Input::Reshape { peer } => self.lifts.release(peer),
             Input::MeasuredUp { peer, bps } => self.measured_up(peer, bps).await,
@@ -2809,7 +2846,7 @@ impl Controller {
         // Settings of RPS for a measurement that ran out.
         crate::tuning::expire_leases();
         // The shapers lifted for a measurement come back.
-        let back = self.lifts.expired();
+        let back = self.lifts.expired(Instant::now());
         if !back.is_empty() {
             for peer in &back {
                 self.runtime.unshaped.remove(peer);
@@ -4319,22 +4356,12 @@ impl Controller {
         let inputs = self.inputs.clone();
         tokio::spawn(async move {
             let result = match peer {
-                Ok(peer) => {
-                    // Its shaper is lifted meanwhile; what the tunnel
-                    // carried towards the peer is what `auto` shapes below.
-                    let id = peer.id;
-                    let lifted = crate::shaping::Lifted::take(&inputs, id).await;
-                    let result = crate::speedtest::run(peer, seconds).await;
-                    drop(lifted);
-                    if let Some(bps) = result
-                        .as_ref()
-                        .ok()
-                        .and_then(|r| crate::shaping::measured(r, true))
-                    {
-                        let _ = inputs.send(Input::MeasuredUp { peer: id, bps }).await;
-                    }
-                    result.map_err(ApiError::new).and_then(|r| to_value(&r))
-                }
+                // Its shaper is lifted meanwhile; what the tunnel carried
+                // towards the peer is what `auto` shapes below.
+                Ok(peer) => crate::speedtest::run(peer, seconds, Some(inputs))
+                    .await
+                    .map_err(ApiError::new)
+                    .and_then(|r| to_value(&r)),
                 Err(e) => Err(e),
             };
             let _ = reply.send(result);
@@ -4672,6 +4699,7 @@ impl Controller {
         match event {
             TunedBy::Measuring => self.tuning_running(peer, true),
             TunedBy::Kept(here) => {
+                let here = self.kept_here.transport(peer, here, Instant::now());
                 self.tuning.insert(
                     peer,
                     (
@@ -4680,16 +4708,8 @@ impl Controller {
                     ),
                 );
             }
-            // After the transport's result of the same calibration (no
-            // "running" of its own meanwhile): both.
             TunedBy::KeptTunnel(tunnel) => {
-                let here = match self.tuning.get(&peer) {
-                    Some((t, _)) if t.state == api::TuningState::Done && t.by_peer => t
-                        .here
-                        .as_ref()
-                        .map_or_else(|| tunnel.clone(), |h| format!("{h}; {tunnel}")),
-                    _ => tunnel,
-                };
+                let here = self.kept_here.tunnel(peer, tunnel, Instant::now());
                 self.tuning.insert(
                     peer,
                     (
@@ -4727,24 +4747,56 @@ impl Controller {
             setting: cfg.local.shape,
             measured: self.runtime.measured_up.get(&id).copied(),
             lifted: self.runtime.unshaped.contains(&id),
-            // A client measures the tunnel to its server.
+            // A client measures the tunnel to its server. `tune` measures
+            // nothing where RPS is fixed at both ends (the defaults): only
+            // where it is `auto` here (the peer's setting is not known).
             hint: if t.kind == TunnelKind::Client {
                 format!("`wanderlan speedtest {}` on \"{name}\"", cfg.self_name())
-            } else {
+            } else if auto_rps(&cfg.local) {
                 format!("`wanderlan speedtest {name}` or `wanderlan tune {name}`")
+            } else {
+                format!("`wanderlan speedtest {name}`")
             },
         }
     }
 
+    /// The tunnel to `peer` has no shaper of this box now: `shape` is off,
+    /// or its interface has no cake of wanderlan as root qdisc (none of the
+    /// tunnel either). False where that cannot be read.
+    async fn shaper_gone(&self, peer: SiteId) -> bool {
+        let Some(cfg) = self.config.as_ref().filter(|_| self.shaping()) else {
+            return true;
+        };
+        let Some(tunnel) = topology::tunnels_for(&cfg.network, cfg.self_id())
+            .into_iter()
+            .find(|t| t.peer.id == peer)
+        else {
+            return true;
+        };
+        let port = tunnel.ifname(self.tag);
+        let Ok(links) = self.sys.links().await else {
+            return false;
+        };
+        let Some(link) = links.iter().find(|l| l.name == port) else {
+            return true;
+        };
+        let state = self.sys.shape_state().await;
+        state.error.is_none() && !state.roots.get(&link.index).is_some_and(|r| r.ours())
+    }
+
     /// What the tunnel to `peer` carries towards it, as measured: with
-    /// `shape = "auto"` its shaper follows.
+    /// `shape = "auto"` its shaper follows. Kept for the next start.
     async fn measured_up(&mut self, peer: SiteId, bps: u64) {
         let old = self.runtime.measured_up.insert(peer, bps);
+        if old == Some(bps) {
+            return;
+        }
+        self.save_measured();
         let auto = self
             .config
             .as_ref()
             .is_some_and(|c| c.local.shape == config::Shape::Auto);
-        if !auto || old == Some(bps) {
+        if !auto {
             return;
         }
         self.events.info(format!(
@@ -5056,6 +5108,7 @@ impl Controller {
         self.bridges.clear();
         self.conflicts.clear();
         self.runtime = Runtime::default();
+        self.save_measured();
         self.clear_upnp(true);
         self.applied_key = None;
         self.last_error = None;
@@ -5148,6 +5201,7 @@ impl Controller {
             waiting.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.tuning.clear();
+        self.kept_here = KeptHere::default();
         for (_, (_, reply)) in std::mem::take(&mut self.tuning_waiters) {
             let _ = reply.send(Err(ApiError::new("the site was reset")));
         }
@@ -6057,6 +6111,23 @@ impl Controller {
                 "Cannot keep the UPnP ports for the next start in {}: {e:#}",
                 path.display()
             )),
+        }
+    }
+
+    /// Writes `measured.json`: what was measured through the tunnels to the
+    /// peers still in the network (the others are dropped), for the next
+    /// start; removed where nothing is left.
+    fn save_measured(&mut self) {
+        let network = self.config.as_ref().map(|c| &c.network);
+        self.runtime
+            .measured_up
+            .retain(|peer, _| network.is_some_and(|n| n.site(*peer).is_some()));
+        let path = self.paths.measured();
+        if let Err(e) = crate::shaping::save(&path, &self.runtime.measured_up) {
+            self.error_once(format!(
+                "Cannot keep what was measured through the tunnels for the next start in {}: {e:#}",
+                path.display()
+            ));
         }
     }
 
@@ -7359,6 +7430,38 @@ mod tests {
         rejected.insert("cc".into(), start + REJECT_TTL * 2, false);
         rejected.retry();
         assert_eq!(rejected.active(start + REJECT_TTL * 2).len(), 1);
+    }
+
+    #[test]
+    fn the_tunnel_result_of_a_peer_joins_only_the_transport_result_of_its_calibration() {
+        let (peer, now) = (SiteId::provisional("b"), Instant::now());
+        let mut kept = KeptHere::default();
+        // The transport is fixed here: each calibration's alone.
+        assert_eq!(
+            kept.tunnel(peer, "vxb RPS on (1)".into(), now),
+            "vxb RPS on (1)"
+        );
+        assert_eq!(
+            kept.tunnel(peer, "vxb RPS off (2)".into(), now),
+            "vxb RPS off (2)"
+        );
+        // Right after the transport's of the same calibration: both, once.
+        kept.transport(peer, "eth0 RPS on (3)".into(), now);
+        assert_eq!(
+            kept.tunnel(peer, "vxb RPS on (4)".into(), now),
+            "eth0 RPS on (3); vxb RPS on (4)"
+        );
+        assert_eq!(
+            kept.tunnel(peer, "vxb RPS on (5)".into(), now),
+            "vxb RPS on (5)"
+        );
+        // One from long before belongs to another calibration.
+        kept.transport(peer, "eth0 RPS on (6)".into(), now);
+        let later = now + CALIBRATION_SPAN;
+        assert_eq!(
+            kept.tunnel(peer, "vxb RPS on (7)".into(), later),
+            "vxb RPS on (7)"
+        );
     }
 
     #[test]

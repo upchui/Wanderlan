@@ -56,8 +56,9 @@ const CPUS_ISOLATED: &str = "/sys/devices/system/cpu/isolated";
 struct Nic {
     /// The `rps_cpus` file of its one receive queue.
     path: PathBuf,
-    /// Its interface index: an interface of the same name made anew is
-    /// another NIC.
+    /// Its interface index: an interface of the same name made anew has
+    /// another one (its old value is then that of the new one, see
+    /// [`want`]).
     ifindex: u32,
     /// Its value before wanderlan touched it (no CPU).
     original: String,
@@ -218,14 +219,28 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
                 }
             }
         }
-        // A NIC that is gone or was made anew: nothing to put back on it
-        // (a new one starts as it is).
-        state.nics.retain(|name, nic| {
-            let same = ifindex(name) == Some(nic.ifindex);
-            if !same {
-                debug!("{name} is gone or new: RPS of it no longer looked after");
+        // A NIC that is gone: nothing to put back on it. One made anew (a
+        // tunnel interface built again for another mode or port) keeps what
+        // was measured and decided, and gets it again; its old value is
+        // that of the new one.
+        state.nics.retain(|name, nic| match ifindex(name) {
+            Some(index) if index == nic.ifindex => true,
+            Some(_) => match prepare(name) {
+                Ok(new) => {
+                    debug!("{name} was made anew: RPS of it as before");
+                    nic.path = new.path;
+                    nic.ifindex = new.ifindex;
+                    nic.original = new.original;
+                    nic.apply(name);
+                    true
+                }
+                // (Said below, where it is wanted.)
+                Err(_) => false,
+            },
+            None => {
+                debug!("{name} is gone: RPS of it no longer looked after");
+                false
             }
-            same
         });
         // Back to what it was where nothing wants RPS any more.
         let gone: Vec<String> = state

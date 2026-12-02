@@ -279,7 +279,8 @@ pub struct Runtime {
     pub upnp: BTreeMap<u16, Vec<crate::upnp::PortMapping>>,
     /// What the latest speed test or calibration measured through the
     /// tunnel to a peer towards it (bit/s of the frames in the tunnel): the
-    /// capacity `shape = "auto"` shapes below.
+    /// capacity `shape = "auto"` shapes below. The daemon keeps it for its
+    /// next start.
     pub measured_up: BTreeMap<SiteId, u64>,
     /// The peers whose tunnel is measured right now (a speed test or a
     /// calibration, by either side): no shaper on it meanwhile, else the
