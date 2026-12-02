@@ -1,0 +1,704 @@
+//! The command line of `wanderlan`: its subcommands and their arguments.
+
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use wanderlan_core::api::{self, SiteRules};
+
+/// Environment variable that chooses the network ([`Args::net`]).
+const NET_ENV: &str = "WANDERLAN_NET";
+
+/// Command line of `wanderlan`. Without a subcommand the interactive
+/// terminal UI starts.
+#[derive(Debug, Parser)]
+#[command(name = "wanderlan", version = wanderlan_core::version_line(), about)]
+pub struct Args {
+    /// Socket of the daemon.
+    #[arg(long, global = true, env = api::SOCKET_ENV, default_value = api::SOCKET_PATH)]
+    pub socket: PathBuf,
+    /// The network of this box to work on (`wanderlan networks` lists
+    /// them); without it the default network.
+    #[arg(long = "net", global = true, env = NET_ENV, value_name = "NAME")]
+    pub net: Option<String>,
+    /// Enable mouse support in the terminal UI.
+    #[arg(long)]
+    pub mouse: bool,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+/// Subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Show the state of this site and its peers.
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a network.toml (and optionally a local.toml) for errors.
+    Validate {
+        /// The network.toml to check.
+        file: PathBuf,
+        /// A local.toml to check together with the network.
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
+    /// Apply a configuration; it is rolled back unless confirmed in time.
+    ///
+    /// Without --network/--local the files in /etc/wanderlan are applied.
+    Apply {
+        /// network.toml to apply.
+        #[arg(long)]
+        network: Option<PathBuf>,
+        /// local.toml to apply (default: the running one).
+        #[arg(long)]
+        local: Option<PathBuf>,
+        /// Time to confirm, e.g. 60s (default: commit_timeout).
+        #[arg(long, value_parser = humantime::parse_duration)]
+        timeout: Option<Duration>,
+    },
+    /// Make the pending change permanent.
+    Confirm,
+    /// Revert the pending change now.
+    Rollback,
+    /// Write an example network.toml and local.toml.
+    Init {
+        /// Directory to write the files to; prints them if omitted.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Overwrite existing files.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the running network.toml (on a client: its part of the network).
+    Export,
+    /// Show the live traffic of one VLAN on every port of this site and
+    /// the MAC addresses in it.
+    Vlan {
+        /// The VLAN of the network (the source VLAN), e.g. 20, or `native`
+        /// (the untagged traffic).
+        vid: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-enable a port shut down by the loop guard (a confirmed change
+    /// does that too).
+    Unblock {
+        /// The site whose tunnel it is, or the port (a tunnel interface or a
+        /// trunk port).
+        port: String,
+    },
+    /// Show the event log.
+    Log {
+        /// Keep printing new events.
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Measure the path MTU to all peers now.
+    Probe,
+    /// Look at what limits the throughput of this box: the load of the
+    /// cores, the receive queues, the path MTU, connection tracking. Best
+    /// during a transfer (e.g. a speed test from another shell).
+    Perf {
+        /// How long to watch.
+        #[arg(long, default_value_t = wanderlan_core::api::PERF_SECONDS)]
+        seconds: u32,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check what this kernel has for wanderlan: the modules (loaded, built
+    /// in, loadable or missing) and which function works here, and what it
+    /// lacks where it does not. Runs without the daemon, also before setting
+    /// up; exit code 1 if wanderlan cannot run on this kernel.
+    Kernel {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure with a peer whether spreading the receive work over the cores
+    /// (RPS) helps, on both boxes, and keep the better setting (about 30 s
+    /// of full load; done by itself whenever a tunnel comes up).
+    Tune {
+        /// The peer.
+        site: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure the throughput to a peer: TCP between the boxes over the
+    /// transport network, and frames through the tunnel, both ways. Towards
+    /// a client behind NAT, start it on the client.
+    Speedtest {
+        /// The peer.
+        site: String,
+        /// Seconds per measurement (at most 10).
+        #[arg(long, default_value_t = wanderlan_core::api::SPEEDTEST_SECONDS)]
+        seconds: u32,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invite a new site: prints the command to run there.
+    ///
+    /// Works on every site of the network. The code can be used once and is
+    /// valid for a day (see --valid), or until it is deleted.
+    Invite {
+        #[command(subcommand)]
+        action: Option<InviteAction>,
+        #[command(flatten)]
+        rules: RuleArgs,
+    },
+    /// Take a site online: its tunnels come up (sites that joined with an
+    /// invitation start offline).
+    Online {
+        /// The site.
+        site: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Take a site offline: its tunnels go down until it is online again.
+    Offline {
+        /// The site.
+        site: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Set who changes the tunnel of a client to its server: its VLANs,
+    /// mappings, the VLANs of that tunnel, breakouts and online state.
+    /// "server": only its server, "client": only the client, "both". Its
+    /// address, its server and removing it stay with its server.
+    ///
+    /// Example: `wanderlan manage buero both` lets "buero" change its tunnel
+    /// too.
+    Manage {
+        /// The site (a client).
+        site: String,
+        /// "server", "client" or "both"; without it: who does now.
+        #[arg(value_parser = ["server", "client", "both"])]
+        changes: Option<String>,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Rename a site: this site always, a client of this site too.
+    /// Everything that names it follows, on every site.
+    ///
+    /// Example: `wanderlan rename site5 lab`.
+    Rename {
+        /// The site.
+        site: String,
+        /// Its new name (a-z, 0-9 and -, at most 12 characters).
+        new_name: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Make a site a server (connected with the other servers) or a client
+    /// of another site (its only tunnel leads there).
+    ///
+    /// Examples: `wanderlan role marcel client alex`, `wanderlan role dc server`.
+    Role {
+        /// The site.
+        site: String,
+        /// "server" or "client".
+        #[arg(value_parser = ["server", "client"])]
+        role: String,
+        /// For "client": its server, the site it is plugged into.
+        #[arg(value_name = "SERVER")]
+        uplink: Option<String>,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Set the own VLANs of a site: on its trunk and towards its own clients
+    /// only, never towards its server. A site may always set its own.
+    ///
+    /// Example: `wanderlan own-vlans site2 50,60-70`, `wanderlan own-vlans site2 none`.
+    #[command(name = "own-vlans")]
+    OwnVlans {
+        /// The site.
+        site: String,
+        /// VLANs, e.g. 50,60-70, or "none".
+        vlans: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// The local internet breakout of VLANs of a client: their public IPv4
+    /// and IPv6 destinations leave through that site's own uplink
+    /// (masqueraded) instead of the tunnel to its server; private
+    /// destinations and the exceptions still go through the tunnel. "off":
+    /// all through the tunnel again. A server breaks out nothing (the
+    /// gateways are there). Without arguments: the breakouts of this site.
+    ///
+    /// Examples: `wanderlan breakout office 10,20 on`,
+    /// `wanderlan breakout office 20 on --uplink ens20 --except 203.0.113.0/24`,
+    /// `wanderlan breakout office 20 off`.
+    Breakout {
+        /// The site (none: show the breakouts of this site).
+        site: Option<String>,
+        /// VLANs (in the network), e.g. 10,20 or 10-20.
+        vlans: Option<String>,
+        /// "on" or "off".
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+        /// The interface of that site the VLANs leave by; "auto": the one
+        /// of its default route.
+        #[arg(long)]
+        uplink: Option<String>,
+        /// Destinations that still go through the tunnel, e.g.
+        /// 203.0.113.0/24,2001:db8::/32; "none": no exceptions.
+        #[arg(long)]
+        except: Option<String>,
+        /// Whether the devices of the VLANs may open ports on the uplink
+        /// themselves, so the internet reaches them there (UPnP and
+        /// NAT-PMP, answered by the box; IPv4): "on" or "off".
+        #[arg(long, value_parser = ["on", "off"])]
+        upnp: Option<String>,
+        /// With UPnP: NAT-PMP too ("on", the default) or UPnP alone ("off";
+        /// NAT-PMP takes the sender address on trust, UDP: one device can
+        /// open a port to another).
+        #[arg(long, value_parser = ["on", "off"])]
+        natpmp: Option<String>,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Limit the VLANs of the tunnel between two sites (on top of the VLANs
+    /// both take part in), or lift the limit ("all"). "none": the tunnel
+    /// carries no VLAN.
+    ///
+    /// Example: `wanderlan tunnel-vlans server2 server3 30-40`.
+    #[command(name = "tunnel-vlans")]
+    TunnelVlans {
+        /// One end of the tunnel.
+        site: String,
+        /// The other end.
+        other: String,
+        /// VLANs, e.g. 30-40; "all" (no limit) or "none".
+        vlans: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Sites by hand: add one, remove one, or set its VLANs. A new site
+    /// usually joins with an invitation instead (`wanderlan invite`).
+    ///
+    /// Examples: `wanderlan site add lab 10.8.0.5 --server hq --vlans 10,20`,
+    /// `wanderlan site vlans lab default`, `wanderlan site remove lab`.
+    Site {
+        #[command(subcommand)]
+        action: SiteAction,
+    },
+    /// Set the VLANs of the network: every site takes part in them unless
+    /// it has VLANs of its own (`wanderlan site vlans`).
+    ///
+    /// Example: `wanderlan vlans native,10-50`, `wanderlan vlans all`.
+    Vlans {
+        /// VLANs, e.g. native,10-50, or "all" (every VLAN and the untagged
+        /// traffic).
+        vlans: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// VLAN mappings: a VLAN of the network (the source VLAN) has another
+    /// ID on the trunk of one site (the mapped VLAN), or is untagged there
+    /// ("native").
+    ///
+    /// Examples: `wanderlan map add lab 30 native`,
+    /// `wanderlan map add office 20 120`, `wanderlan map del lab 30`.
+    Map {
+        #[command(subcommand)]
+        action: MapAction,
+    },
+    /// The settings of this site: shown, or one of them changed. They change
+    /// this site only; every site sets its own.
+    ///
+    /// Example: `wanderlan settings`, `wanderlan settings commit-timeout 2m`,
+    /// `wanderlan settings control-port 52821 --confirm`.
+    Settings {
+        /// The setting to change; without it all are shown.
+        setting: Option<SettingName>,
+        /// Its value, or "default" (the network's).
+        value: Option<String>,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// The trunk ports: of the tunnel to a site (a segment of its own on this
+    /// site; "default": the default trunk again), or with this site's own
+    /// name the ports of the default trunk. Several ports separated by
+    /// commas are bridged like the ports of a switch.
+    ///
+    /// Example: `wanderlan trunk lab ens21,ens22`, `wanderlan trunk hq ens19,ens20`.
+    Trunk {
+        /// The site at the other end of the tunnel, or this site.
+        site: String,
+        /// Local interfaces (e.g. ens20 or ens20,ens21), or "default".
+        interface: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Start a new network with this site as its first site, like the
+    /// setup in `wanderlan`; other sites join with `wanderlan invite`.
+    ///
+    /// Example: `wanderlan new --trunk ens19 --confirm`.
+    New {
+        /// Name of this site (default: the host name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Its IPv4 address in the transport network (default: that of a
+        /// VPN interface, else another one, the one of the default route
+        /// last).
+        #[arg(long)]
+        address: Option<Ipv4Addr>,
+        /// Interface carrying the VLANs (default: the only interface that
+        /// carries neither the transport network nor the default route).
+        #[arg(long)]
+        trunk: Option<String>,
+        /// VLANs of the network, e.g. native,10-50 (default: all of them and
+        /// the untagged traffic).
+        #[arg(long)]
+        vlans: Option<String>,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Join an existing network with an invitation.
+    ///
+    /// Run on a new site: `wanderlan join <address> <code>` as printed by
+    /// `wanderlan invite` on any site of the network.
+    Join {
+        /// Address of the site that created the invitation (`ip` or `ip:port`).
+        target: String,
+        /// The invitation code.
+        code: String,
+        /// Name of this site (default: the host name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Interface carrying the VLANs (default: the only interface that
+        /// leads neither to the inviting site nor to the default route).
+        #[arg(long)]
+        trunk: Option<String>,
+    },
+    /// Remove everything wanderlan set up on this site: bridge, tunnels,
+    /// rules, configuration and invitations. The site is unconfigured again.
+    Reset {
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// The networks of this box: one box can take part in several
+    /// networks, each with its own sites, identity and ports.
+    Networks {
+        #[command(subcommand)]
+        action: Option<NetworksAction>,
+    },
+    /// The ports the devices opened at the breakouts of this site (UPnP,
+    /// NAT-PMP), and closing them.
+    Upnp {
+        #[command(subcommand)]
+        action: Option<UpnpAction>,
+    },
+}
+
+/// What `wanderlan upnp` does.
+#[derive(Debug, Subcommand)]
+pub enum UpnpAction {
+    /// List the ports, their devices and whether those are there (the
+    /// default).
+    List,
+    /// Close a port (`wanderlan upnp close 44 tcp 18080`) or every port of
+    /// a device (`wanderlan upnp close 44 10.44.0.3`). A device that still
+    /// wants one asks for it again; for good: `--upnp off`.
+    Close {
+        /// The VLAN of the breakout.
+        vlan: u16,
+        /// `tcp` or `udp`, or the address of a device.
+        what: String,
+        /// The port outside (with `tcp` or `udp`).
+        port: Option<u16>,
+    },
+}
+
+/// What `wanderlan networks` does.
+#[derive(Debug, Subcommand)]
+pub enum NetworksAction {
+    /// List the networks (the default).
+    List,
+    /// Add a network, unconfigured: then `wanderlan --net <name>` (the
+    /// setup wizard starts it) or `wanderlan --net <name> join ...`.
+    Add {
+        /// Its name: lowercase letters, digits and -.
+        name: String,
+    },
+    /// Reset a network on this box and remove it.
+    Remove {
+        /// Its name.
+        name: String,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// Rules for the site that joins with a new invitation.
+#[derive(Debug, clap::Args)]
+pub struct RuleArgs {
+    /// Name of the new site (default: its host name).
+    #[arg(long)]
+    name: Option<String>,
+    /// VLANs of the new site, e.g. native,10-50 (default: the network's).
+    #[arg(long)]
+    vlans: Option<String>,
+    /// Source VLAN for the untagged traffic of the new site.
+    #[arg(long)]
+    native: Option<u16>,
+    /// Mapping SOURCE:MAPPED, e.g. 30:130: source VLAN 30 is VLAN 130 on the
+    /// new site's trunk (repeatable).
+    #[arg(long = "map", value_name = "SOURCE:MAPPED", value_parser = parse_translation)]
+    maps: Vec<api::Translation>,
+    /// Who changes the tunnel of the new site later: "server" (only this
+    /// site, the default), "client" (only the new site) or "both".
+    #[arg(long, value_parser = ["server", "client", "both"])]
+    changes: Option<String>,
+    /// How long the invitation is valid, e.g. 2h or 7d, or "never" (until
+    /// it is used or deleted). Default: 24h.
+    #[arg(long, value_name = "DURATION", value_parser = parse_validity)]
+    valid: Option<u64>,
+}
+
+impl RuleArgs {
+    pub(super) fn into_rules(self) -> SiteRules {
+        SiteRules {
+            name: self.name,
+            vlans: self.vlans,
+            native: self.native,
+            translations: self.maps,
+            changes: self.changes.as_deref().and_then(|c| c.parse().ok()),
+            valid_secs: self.valid,
+            ..SiteRules::default()
+        }
+    }
+}
+
+/// `never` (0) or a duration of at least a minute, in seconds.
+pub fn parse_validity(text: &str) -> Result<u64, String> {
+    if text.trim() == "never" {
+        return Ok(0);
+    }
+    let d = humantime::parse_duration(text.trim())
+        .map_err(|e| format!("\"{text}\" is not a duration like 2h or 7d, nor \"never\": {e}"))?;
+    if d < Duration::from_secs(60) {
+        return Err(format!("\"{text}\" is shorter than a minute"));
+    }
+    Ok(d.as_secs())
+}
+
+/// `SOURCE:MAPPED`: the source VLAN first, as everywhere.
+fn parse_translation(text: &str) -> Result<api::Translation, String> {
+    let (shared, local) = text
+        .split_once(':')
+        .ok_or_else(|| format!("\"{text}\" is not SOURCE:MAPPED, e.g. 30:130"))?;
+    let vid = |v: &str| {
+        v.trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|v| (1..=4094).contains(v))
+            .ok_or_else(|| format!("\"{v}\" is not a VLAN ID (1-4094)"))
+    };
+    Ok(api::Translation {
+        local: vid(local)?,
+        shared: vid(shared)?,
+    })
+}
+
+/// What `wanderlan site` does.
+#[derive(Debug, Subcommand)]
+pub enum SiteAction {
+    /// Add a site by hand: online right away and managed by this site.
+    Add {
+        /// Its name (a-z, 0-9 and -, at most 12 characters).
+        name: String,
+        /// The IPv4 address the other sites reach it at.
+        address: Ipv4Addr,
+        /// The site it is a client of (its only tunnel leads there); "none":
+        /// a server. Default: this site.
+        #[arg(long)]
+        server: Option<String>,
+        /// Its VLANs, e.g. 10,20; default: those of the network.
+        #[arg(long)]
+        vlans: Option<String>,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Remove a site with its VLAN mappings and tunnel limits (not while
+    /// it has clients).
+    #[command(alias = "rm", alias = "delete")]
+    Remove {
+        /// The site.
+        name: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Set the VLANs of a site; "default": those of the network.
+    Vlans {
+        /// The site.
+        name: String,
+        /// VLANs, e.g. 10,20 or native,30-40, or "default".
+        vlans: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Set the address a site is reached at in the transport network (its
+    /// server decides; a server: every server).
+    Address {
+        /// The site.
+        name: String,
+        /// Its IPv4 address in the transport network (e.g. the VPN).
+        address: std::net::Ipv4Addr,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+/// What `wanderlan map` does.
+#[derive(Debug, Subcommand)]
+pub enum MapAction {
+    /// Add a mapping, or change the mapped VLAN of a source VLAN.
+    Add {
+        /// The client whose trunk uses another VLAN ID (the end of its
+        /// tunnel; a server has the VLANs of the network).
+        site: String,
+        /// The VLAN in the network (one of the VLANs of the site).
+        #[arg(value_parser = clap::value_parser!(u16).range(1..=4094))]
+        source: u16,
+        /// Its ID on the trunk of the site, or "native" (untagged there).
+        mapped: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Delete the mapping of a source VLAN at a site.
+    #[command(alias = "delete", alias = "remove", alias = "rm")]
+    Del {
+        /// The site.
+        site: String,
+        /// The source VLAN of the mapping.
+        #[arg(value_parser = clap::value_parser!(u16).range(1..=4094))]
+        source: u16,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+/// What `wanderlan invite` does.
+#[derive(Debug, Subcommand)]
+pub enum InviteAction {
+    /// List the open invitations of this site.
+    List,
+    /// Delete an open invitation.
+    Delete {
+        /// The code.
+        code: String,
+    },
+}
+
+/// A setting of this site (`wanderlan settings <name> <value>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SettingName {
+    /// Time to confirm a change on this site (10s to 1h).
+    CommitTimeout,
+    /// How often this site measures the path MTU (at least 10s).
+    MtuCheck,
+    /// A fixed TCP MSS on this site's tunnels (536-1460).
+    Mss,
+    /// UDP and TCP port of this site's daemon.
+    ControlPort,
+    /// UDP port of this site's tunnels.
+    TunnelPort,
+    /// Spread the receive work of the interfaces the tunnel packets come in
+    /// by over the cores (RPS): off, on, or auto (measured with each peer).
+    RpsTransport,
+    /// Spread the receive work of the trunk ports over the cores (RPS): off
+    /// or on.
+    RpsTrunk,
+    /// Spread the frames of the tunnel interfaces over the cores after they
+    /// are unpacked (RPS; the flows inside a tunnel through NAT): off, on,
+    /// or auto (measured with each peer).
+    RpsTunnel,
+    /// Which tunnel packets skip connection tracking: clients (the client
+    /// tunnels of a site with clients), all (on a server every tunnel), off.
+    SkipConntrack,
+    /// Where IPv4 packets too large for the path are split: auto (by this
+    /// box towards the peers whose path loses fragments, else the tunnel
+    /// packets outside), inside (by this box towards every peer), outside.
+    Fragments,
+    /// A shaper (cake) on every tunnel: off, auto (90 % of what a speed
+    /// test or calibration measured towards the peer), or a rate such as
+    /// 500mbit.
+    Shape,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Option<Command> {
+        Args::try_parse_from(std::iter::once("wanderlan").chain(args.iter().copied()))
+            .map(|a| a.command)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    #[test]
+    fn the_site_vlan_and_map_commands_parse() {
+        Args::command().debug_assert();
+        assert!(matches!(
+            parse(&["site", "add", "lab", "10.8.0.5", "--server", "hq", "--vlans", "10,20"]),
+            Some(Command::Site { action: SiteAction::Add { name, server: Some(s), vlans: Some(_), .. } })
+                if name == "lab" && s == "hq"
+        ));
+        assert!(matches!(
+            parse(&["site", "rm", "lab", "--confirm"]),
+            Some(Command::Site {
+                action: SiteAction::Remove { confirm: true, .. }
+            })
+        ));
+        assert!(matches!(
+            parse(&["map", "add", "lab", "30", "native"]),
+            Some(Command::Map {
+                action: MapAction::Add { source: 30, .. }
+            })
+        ));
+        assert!(matches!(
+            parse(&["vlans", "all"]),
+            Some(Command::Vlans { .. })
+        ));
+        for wrong in [
+            &["site", "add", "lab", "lab.example"][..],
+            &["map", "del", "lab", "5000"],
+        ] {
+            assert!(
+                Args::try_parse_from(std::iter::once("wanderlan").chain(wrong.iter().copied()))
+                    .is_err(),
+                "{wrong:?}"
+            );
+        }
+    }
+}

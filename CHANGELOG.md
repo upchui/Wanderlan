@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The command line in modules
+
+- The command line of `wanderlan` (`cli.rs`, 3 600 lines) is split into
+  modules: the arguments, editing and applying the configuration, one
+  module per group of commands (`cli/cmd/*`), and `report.rs` for the
+  text the command line and the terminal UI share. Nothing changes in
+  what it does.
+
 ### Network managers leave wanderlan's interfaces alone; a trunk with the box's address is warned about
 
 - The package brings drop-ins for NetworkManager

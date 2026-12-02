@@ -1,0 +1,364 @@
+//! Looking at this site: `wanderlan status` and `wanderlan vlan`.
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use anyhow::{Result, anyhow};
+use wanderlan_core::api::{
+    self, MacEntry, PortState, Request, Status, VlanPortTraffic, VlanTraffic,
+};
+use wanderlan_core::config;
+
+use super::breakout::print_breakouts;
+use crate::cli::{connect, role_text, wl};
+use crate::report::{program_lines, rate};
+use crate::tui::format::bytes;
+
+pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
+    let client = connect(socket).await?;
+    let st: Status = client.call(Request::Status).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&st)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    // A site with clients of its own is their server.
+    let serves = |name: &str| st.sites.iter().any(|s| s.uplink.as_deref() == Some(name));
+    let own_role = st.sites.iter().find(|s| s.is_self).map_or_else(
+        || role_text(None, false),
+        |s| role_text(s.uplink.as_deref(), serves(&s.name)),
+    );
+    match &st.site {
+        Some(site) => println!(
+            "Site {site} ({}){}, address {}, trunk {}, VLANs {}",
+            own_role,
+            if st.online { "" } else { " (OFFLINE)" },
+            st.address.as_deref().unwrap_or("?"),
+            if st.trunk_ports.is_empty() {
+                st.trunk.clone().unwrap_or_else(|| "?".into())
+            } else {
+                st.trunk_ports.join(", ")
+            },
+            st.vlans.as_deref().unwrap_or("?"),
+        ),
+        None => println!(
+            "This site is not configured yet: run {} to start a new network, or {} with an invitation.",
+            wl(""),
+            wl("join <address> <code>")
+        ),
+    }
+    if st.network != api::DEFAULT_NETWORK {
+        println!("Network {} of this box (tag {})", st.network, st.tag);
+    }
+    let others: Vec<&str> = st
+        .networks
+        .iter()
+        .map(String::as_str)
+        .filter(|n| *n != st.network)
+        .collect();
+    if !others.is_empty() {
+        println!(
+            "Other networks on this box: {} (`wanderlan --net <name> status`)",
+            others.join(", ")
+        );
+    }
+    for conflict in &st.conflicts {
+        println!("LEFT OUT (another network of this box has it): {conflict}");
+    }
+    if let Some(id) = &st.site_id {
+        println!("Identity of this box: {id}");
+    }
+    println!(
+        "Network revision {} ({})",
+        st.revision,
+        short(&st.fingerprint)
+    );
+    if let Some(p) = &st.pending {
+        println!(
+            "PENDING CHANGE: rolled back in {} s unless confirmed ({})",
+            p.remaining_secs,
+            wl("confirm")
+        );
+    }
+    if let Some(e) = &st.last_error {
+        println!("ERROR: {e}");
+    }
+    if let Some(problem) = &st.sync_problem {
+        println!("WARNING: {problem}");
+    }
+    for warning in st.shared_switch.iter().filter_map(|s| s.warning()) {
+        println!("WARNING: {warning}");
+    }
+    for note in wanderlan_core::api::SharedSwitch::notes(&st.shared_switch) {
+        println!("Note: {note}");
+    }
+    for peer in &st.peers {
+        let Some(t) = peer
+            .tuning
+            .as_ref()
+            .filter(|t| t.state == wanderlan_core::api::TuningState::Running)
+        else {
+            continue;
+        };
+        let who = if t.by_peer {
+            format!("{} is optimizing the tunnel to this site", peer.name)
+        } else {
+            format!("Optimizing the tunnel to {}", peer.name)
+        };
+        println!(
+            "{who}: RPS off/on, both ways, {} s of ~{} s (full load on the transport meanwhile)",
+            t.age_secs,
+            wanderlan_core::api::TUNING_SECONDS
+        );
+    }
+    if st.invites > 0 {
+        println!("{} open invitation(s) ({})", st.invites, wl("invite list"));
+    }
+    for t in &st.trunks {
+        if let Some(note) = t.mapped_drops_note() {
+            println!("Trunk {}: {note}", t.name);
+        }
+    }
+    if !st.breakout.is_empty() {
+        println!("Local breakout ({}):", wl("breakout"));
+        print_breakouts(&st);
+    }
+    if !st.sites.is_empty() {
+        println!(
+            "\n{:<12} {:<15} {:<9} {:<26} LINK",
+            "SITE", "ADDRESS", "ID", "ROLE"
+        );
+        // Servers, each with its clients below.
+        let pairs: Vec<(&str, Option<&str>)> = st
+            .sites
+            .iter()
+            .map(|s| (s.name.as_str(), s.uplink.as_deref()))
+            .collect();
+        for (i, depth) in wanderlan_core::topology::tree_order_by(&pairs) {
+            let s = &st.sites[i];
+            let link = if s.is_self {
+                "this site".to_string()
+            } else if let Some(hop) = &s.via {
+                format!("via {hop}")
+            } else if s.direct {
+                "tunnel".to_string()
+            } else {
+                "-".to_string()
+            };
+            println!(
+                "{:<12} {:<15} {:<9} {:<26} {link}",
+                wanderlan_core::topology::tree_name(&s.name, depth),
+                s.address,
+                s.id.as_deref().unwrap_or("-"),
+                role_text(s.uplink.as_deref(), serves(&s.name))
+            );
+        }
+    }
+    if st.peers.is_empty() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "\n{:<12} {:<15} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  VLANS",
+        "PEER", "ADDRESS", "PORT", "SYNC", "REPLY", "RTT", "PMTU", "MSS", "MACS", "RX", "TX"
+    );
+    for p in &st.peers {
+        let sync = match p.in_sync {
+            Some(true) => "yes",
+            Some(false) => "NO",
+            None => "-",
+        };
+        println!(
+            "{:<12} {:<15} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  {}",
+            p.name,
+            p.address,
+            port_state(p.port_state),
+            sync,
+            p.last_reply_secs.map_or("-".into(), |s| format!("{s}s")),
+            p.rtt_ms.map_or("-".into(), |r| format!("{r:.1}ms")),
+            p.pmtu.map_or("-".into(), |v| v.to_string()),
+            p.mss.map_or("-".into(), |v| v.to_string()),
+            p.macs,
+            rate(p.rx_bps),
+            rate(p.tx_bps),
+            p.vlans,
+        );
+    }
+    for p in st.peers.iter().filter(|p| p.refused.is_some()) {
+        println!(
+            "CHANGE REFUSED from {}: {}",
+            p.name,
+            p.refused.as_deref().unwrap_or_default()
+        );
+    }
+    for p in st.peers.iter().filter(|p| p.sync_error.is_some()) {
+        println!(
+            "SYNC FAILED from {}: {}",
+            p.name,
+            p.sync_error.as_deref().unwrap_or_default()
+        );
+    }
+    for note in &st.kernel {
+        println!("Kernel: {note}");
+    }
+    if let Some(access) = &st.bpf_access {
+        println!("BPF programs: the frames are {}", access.summary());
+        for program in &access.fallbacks {
+            println!("  with helpers: {program}");
+        }
+    }
+    if let Some(attach) = &st.bpf_attach {
+        let way = if attach.tcx {
+            "TCX links"
+        } else {
+            "filters of cls_bpf"
+        };
+        println!("BPF programs: on {way} ({})", attach.why);
+    }
+    for line in program_lines(&st.bpf_programs) {
+        println!("{line}");
+    }
+    println!();
+    for p in &st.peers {
+        let how = if p.tunnel_reason.is_empty() {
+            p.tunnel.to_string()
+        } else {
+            p.tunnel_reason.clone()
+        };
+        println!("Tunnel to {}: VXLAN {how}", p.name);
+        let sync = match (p.in_sync, p.revision) {
+            (Some(true), _) => "the same network as here".to_string(),
+            (Some(false), Some(r)) => format!(
+                "network revision {r} (here {}): not the same yet",
+                st.revision
+            ),
+            _ => "its network is not known yet".to_string(),
+        };
+        println!("  interface {}; {sync}", p.port);
+        if let Some(at) = &p.endpoint {
+            match p.endpoint_age_secs {
+                Some(age) => println!("  tunnel packets from {at} (keepalive {age} s ago)"),
+                None => println!("  tunnel packets from {at}"),
+            }
+        }
+        if let Some(why) = &p.down_reason {
+            println!("  down: {why}");
+        }
+        if let Some(note) = p.fragments_note() {
+            println!("  {note}");
+        }
+        if let Some(counts) = p.split_counts() {
+            println!("  {counts}");
+        }
+        if let Some(shaper) = &p.shaper {
+            println!("  shaper: {}", shaper.text());
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn short(fingerprint: &str) -> &str {
+    fingerprint.get(..12).unwrap_or(fingerprint)
+}
+
+fn port_state(s: PortState) -> &'static str {
+    match s {
+        PortState::Up => "up",
+        PortState::Down => "down",
+        PortState::Blocked => "BLOCKED",
+        PortState::Missing => "missing",
+        PortState::Offline => "offline",
+    }
+}
+
+/// `wanderlan vlan <vid>`: the traffic of one VLAN per port and its MACs.
+pub(crate) async fn vlan(socket: &Path, vid: &str, json: bool) -> Result<ExitCode> {
+    let vid = match vid.trim() {
+        "native" => config::NATIVE_VID,
+        text => text
+            .parse::<u16>()
+            .ok()
+            .filter(|v| (config::VID_MIN..=config::VID_MAX).contains(v))
+            .ok_or_else(|| {
+                anyhow!(
+                    "{text}: a VLAN ID between {} and {}, or native",
+                    config::VID_MIN,
+                    config::VID_MAX
+                )
+            })?,
+    };
+    let client = connect(socket).await?;
+    let mut traffic: VlanTraffic = client.call(Request::VlanTraffic).await?;
+    // The daemon counts per VLAN only while someone asks: without rates yet,
+    // ask again once it has measured (two of its 2 s samples).
+    let measured = traffic.ports.iter().any(|p| p.rx_bps > 0 || p.tx_bps > 0);
+    if traffic.available && !measured {
+        if !json {
+            eprintln!("Measuring the traffic for 4 s ...");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
+        traffic = client.call(Request::VlanTraffic).await?;
+    }
+    let macs: Vec<MacEntry> = client.call(Request::MacTable).await?;
+    let ports: Vec<&VlanPortTraffic> = traffic.ports.iter().filter(|p| p.vid == vid).collect();
+    let macs: Vec<&MacEntry> = macs.iter().filter(|m| m.vlan == Some(vid)).collect();
+    // No traffic per VLAN, or the VLAN on no port: a failure, in JSON too.
+    let failed = traffic.note.is_some() || ports.is_empty();
+    if json {
+        let out = serde_json::json!({
+            "vid": vid,
+            "available": traffic.available,
+            "note": traffic.note,
+            "ports": ports,
+            "macs": macs,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(if failed {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
+    if let Some(note) = &traffic.note {
+        println!("No traffic per VLAN: {note}.");
+        return Ok(ExitCode::FAILURE);
+    }
+    if ports.is_empty() {
+        println!("VLAN {vid} is on no port of this site.");
+        return Ok(ExitCode::FAILURE);
+    }
+    println!("VLAN {vid} (in: from the port into the bridge, out: from the bridge to the port)");
+    println!(
+        "{:<16} {:>11} {:>11} {:>10} {:>10} {:>21}  MACS",
+        "PORT", "IN", "OUT", "RECEIVED", "SENT", "PACKETS IN/OUT"
+    );
+    // A tunnel by the site it leads to (its interface is named by the
+    // identity of that site).
+    let shown = |port: &str| {
+        ports
+            .iter()
+            .find(|p| p.port == port)
+            .and_then(|p| p.peer.clone())
+            .unwrap_or_else(|| port.to_string())
+    };
+    for p in &ports {
+        let name = match &p.peer {
+            Some(peer) => peer.clone(),
+            None => format!("{} (trunk)", p.port),
+        };
+        let count = macs.iter().filter(|m| m.port == p.port).count();
+        println!(
+            "{name:<16} {:>11} {:>11} {:>10} {:>10} {:>21}  {count}",
+            rate(p.rx_bps),
+            rate(p.tx_bps),
+            bytes(p.rx_bytes),
+            bytes(p.tx_bytes),
+            format!("{} / {}", p.rx_packets, p.tx_packets),
+        );
+    }
+    if !macs.is_empty() {
+        println!("MAC addresses in VLAN {vid}:");
+        for m in &macs {
+            println!("  {} on {}", m.mac, shown(&m.port));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

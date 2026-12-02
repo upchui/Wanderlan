@@ -1,0 +1,309 @@
+//! `wanderlan breakout` and `wanderlan upnp`: the local internet breakout
+//! of clients and the ports the devices opened there.
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use anyhow::{Result, anyhow, bail};
+use wanderlan_core::api::{self, Request, Status};
+use wanderlan_core::config;
+
+use crate::cli::args::UpnpAction;
+use crate::cli::connect;
+use crate::cli::edit::{Edit, edit_network};
+use crate::report::format_rate;
+
+/// `wanderlan breakout`: the local breakout of VLANs of a client, or
+/// without arguments the breakouts of this site.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn breakout(
+    socket: &Path,
+    site: Option<String>,
+    vlans: Option<String>,
+    state: Option<String>,
+    uplink: Option<String>,
+    except: Option<String>,
+    upnp: Option<String>,
+    natpmp: Option<String>,
+    confirm: bool,
+) -> Result<ExitCode> {
+    if site.is_none()
+        && uplink.is_none()
+        && except.is_none()
+        && upnp.is_none()
+        && natpmp.is_none()
+        && !confirm
+    {
+        return show_breakout(socket).await;
+    }
+    let upnp = upnp.map(|u| u == "on");
+    let natpmp = natpmp.map(|u| u == "on");
+    // Half a command does not fall back to showing them.
+    let (Some(site), Some(vlans), Some(state)) = (site, vlans, state) else {
+        bail!("give the site, the VLANs and on or off, e.g. `wanderlan breakout office 10,20 on`");
+    };
+    let vlans: config::VlanSet = vlans.parse().map_err(|e| anyhow!("{vlans}: {e}"))?;
+    let except = except.map(|text| parse_except(&text)).transpose()?;
+    let uplink = uplink.map(|u| {
+        let u = u.trim().to_string();
+        (!u.is_empty() && u != "auto").then_some(u)
+    });
+    edit_network(socket, confirm, |network, known| {
+        let id = known.find(&site)?;
+        let Some(entry) = network.site_mut(id) else {
+            bail!("there is no site \"{site}\"");
+        };
+        // A server is where the gateways are: it breaks out nothing.
+        if state != "off" && entry.uplink.is_none() {
+            bail!(
+                "{0} is a server: its devices reach the internet through their own gateway; only clients break out (wanderlan role {0} client <site> makes it one)",
+                entry.name
+            );
+        }
+        let before = entry.breakout.clone();
+        for vid in vlans.iter() {
+            if state == "off" {
+                entry.breakout.remove(&vid);
+                continue;
+            }
+            let b = entry.breakout.entry(vid).or_default();
+            if let Some(uplink) = &uplink {
+                b.uplink.clone_from(uplink);
+            }
+            if let Some(except) = &except {
+                b.except.clone_from(except);
+            }
+            if let Some(upnp) = upnp {
+                b.upnp = upnp;
+            }
+            if let Some(natpmp) = natpmp {
+                b.natpmp = natpmp;
+            }
+        }
+        if entry.breakout == before {
+            return Ok(Edit::Nothing(format!(
+                "Nothing to change for {}.",
+                entry.name
+            )));
+        }
+        Ok(Edit::Done(if entry.breakout.is_empty() {
+            format!("{} has no local breakout", entry.name)
+        } else {
+            let list: config::VlanSet = entry.breakout.keys().copied().collect();
+            format!(
+                "{} breaks out VLANs {list} to the internet through its own uplink",
+                entry.name
+            )
+        }))
+    })
+    .await
+}
+
+/// `wanderlan upnp`.
+pub(crate) async fn upnp(socket: &Path, action: Option<UpnpAction>) -> Result<ExitCode> {
+    let client = connect(socket).await?;
+    let st: Status = client.call(Request::Status).await?;
+    let with: Vec<&api::BreakoutStatus> = st.breakout.iter().filter(|b| b.upnp.is_some()).collect();
+    match action.unwrap_or(UpnpAction::List) {
+        UpnpAction::List => {
+            if with.is_empty() {
+                println!(
+                    "No breakout of this site has UPnP. Example: wanderlan breakout {} 44 on --upnp on",
+                    st.site.as_deref().unwrap_or("<site>")
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            for b in with {
+                println!("VLAN {} ({}):", b.vid, b.router);
+                let Some(u) = &b.upnp else { continue };
+                for line in crate::tui::format::upnp_lines(u, now) {
+                    println!("  {line}");
+                }
+                for d in &u.devices {
+                    let state = d.missing_since.map_or_else(
+                        || "there".to_string(),
+                        |t| {
+                            format!(
+                                "not seen for {}",
+                                api::duration_words(now.saturating_sub(t))
+                            )
+                        },
+                    );
+                    println!(
+                        "  device {} ({}): {state}",
+                        d.address,
+                        d.mac.as_deref().unwrap_or("MAC not known yet")
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        UpnpAction::Close { vlan, what, port } => {
+            let routers: Vec<String> = with
+                .iter()
+                .filter(|b| b.vid == vlan)
+                .map(|b| b.router.clone())
+                .collect();
+            if routers.is_empty() {
+                bail!("VLAN {vlan} of this site has no breakout with UPnP");
+            }
+            let (port, device) = match (wanderlan_core::upnp::Proto::parse(&what), port) {
+                (Some(proto), Some(port)) => (Some((proto, port)), None),
+                (Some(_), None) => {
+                    bail!("give the port too, e.g. wanderlan upnp close {vlan} {what} 18080")
+                }
+                (None, None) => {
+                    let address: std::net::Ipv4Addr = what
+                        .parse()
+                        .map_err(|_| anyhow!("{what}: neither tcp, udp nor an IPv4 address"))?;
+                    (None, Some(address.to_string()))
+                }
+                (None, Some(_)) => bail!("{what}: tcp or udp before the port"),
+            };
+            let mut closed = Vec::new();
+            for router in routers {
+                let answer: api::UpnpClosed = client
+                    .call(Request::UpnpClose(api::UpnpCloseParams {
+                        router,
+                        port,
+                        device: device.clone(),
+                    }))
+                    .await?;
+                closed.extend(answer.closed);
+            }
+            if closed.is_empty() {
+                println!("Nothing to close: no such port at VLAN {vlan}.");
+                return Ok(ExitCode::FAILURE);
+            }
+            for m in &closed {
+                println!(
+                    "Closed {} {} → {}:{}",
+                    m.proto.upper(),
+                    m.external,
+                    m.client,
+                    m.port
+                );
+            }
+            println!("A device that still wants a port asks for it again; for good: --upnp off.");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// `--except`: networks or addresses separated by commas, or "none".
+fn parse_except(text: &str) -> Result<std::collections::BTreeSet<wanderlan_core::breakout::IpNet>> {
+    if matches!(text.trim(), "" | "none") {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    text.split(',')
+        .map(|part| {
+            wanderlan_core::breakout::parse_net(part).ok_or_else(|| {
+                anyhow!(
+                    "\"{}\" is not an address or a network like 203.0.113.0/24",
+                    part.trim()
+                )
+            })
+        })
+        .collect()
+}
+
+/// One family of a breakout in words.
+fn breakout_family(f: &api::BreakoutFamily) -> String {
+    match (&f.dev, &f.reason) {
+        (Some(dev), _) => match &f.gateway {
+            Some(g) if g != "direct" => format!("out of {dev} via {g}"),
+            _ => format!("out of {dev}"),
+        },
+        (None, Some(why)) => format!("through the tunnel ({why})"),
+        (None, None) => "through the tunnel".into(),
+    }
+}
+
+/// The breakout lines of `wanderlan status` and `wanderlan breakout`.
+pub(crate) fn print_breakouts(st: &Status) {
+    for b in &st.breakout {
+        let segment = if b.bridge == wanderlan_core::BRIDGE_NAME {
+            String::new()
+        } else {
+            format!(" ({})", b.bridge)
+        };
+        println!(
+            "  VLAN {}{segment}: IPv4 {}, IPv6 {}{}",
+            b.vid,
+            breakout_family(&b.ipv4),
+            breakout_family(&b.ipv6),
+            if b.except.is_empty() {
+                String::new()
+            } else {
+                format!(", except {}", b.except.join(", "))
+            }
+        );
+        if b.ready {
+            println!(
+                "    {}: {} out, {} back",
+                b.router,
+                format_rate(b.rx_bps),
+                format_rate(b.tx_bps)
+            );
+            if b.ipv6.dev.is_some() {
+                println!("    {}", crate::tui::format::routers6(&b.routers6));
+            }
+        } else if b.ipv4.dev.is_some() || b.ipv6.dev.is_some() {
+            println!("    {}: being set up", b.router);
+        }
+        if let Some(why) = &b.blocked {
+            println!("    WARNING: {why}");
+        }
+        if let Some(upnp) = &b.upnp {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            for line in crate::tui::format::upnp_lines(upnp, now) {
+                println!("    {line}");
+            }
+        }
+    }
+}
+
+/// `wanderlan breakout` without arguments.
+async fn show_breakout(socket: &Path) -> Result<ExitCode> {
+    let client = connect(socket).await?;
+    let st: Status = client.call(Request::Status).await?;
+    if st.breakout.is_empty() {
+        println!(
+            "This site has no local breakout. Example: wanderlan breakout {} 10 on",
+            st.site.as_deref().unwrap_or("<site>")
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "Local breakout of {}:",
+        st.site.as_deref().unwrap_or("this site")
+    );
+    print_breakouts(&st);
+    if !st.uplinks.is_empty() {
+        println!("\nUplinks of this box:");
+        for u in st
+            .uplinks
+            .iter()
+            .filter(|u| u.gateway4.is_some() || u.gateway6.is_some())
+        {
+            let mark = match (u.default4, u.default6) {
+                (true, true) => " (default route)",
+                (true, false) => " (IPv4 default route)",
+                (false, true) => " (IPv6 default route)",
+                (false, false) => "",
+            };
+            println!(
+                "  {}{mark}: {}{}",
+                u.name,
+                u.addresses.join(", "),
+                if u.up { "" } else { " (down)" }
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

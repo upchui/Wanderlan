@@ -1,0 +1,13 @@
+//! The subcommands, by what they work on.
+
+pub(super) mod breakout;
+pub(super) mod files;
+pub(super) mod inspect;
+pub(super) mod invite;
+pub(super) mod join;
+pub(super) mod log;
+pub(super) mod measure;
+pub(super) mod networks;
+pub(super) mod settings;
+pub(super) mod sites;
+pub(super) mod system;
