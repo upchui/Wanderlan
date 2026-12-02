@@ -12,6 +12,7 @@ mod direct;
 mod events;
 mod fdb_guard;
 mod files;
+mod former;
 mod history;
 mod host;
 mod invites;

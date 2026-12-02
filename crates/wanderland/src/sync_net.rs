@@ -41,6 +41,7 @@ use wanderlan_core::identity::{PairKeys, SiteId, TAG_LEN};
 use wanderlan_core::join::{JoinReply, JoinRequest};
 
 use crate::daemon::Input;
+use crate::former::Formers;
 
 /// Largest accepted network.toml.
 const MAX_SIZE: u64 = 1024 * 1024;
@@ -160,7 +161,7 @@ pub fn spawn(offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) -> Join
 
 async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
     // The listeners of former control ports, serving on.
-    let mut formers: Vec<(SocketAddrV4, JoinHandle<()>)> = Vec::new();
+    let mut formers = Formers::default();
     loop {
         let current = offer.borrow_and_update().clone();
         retire_formers(&mut formers, &current).await;
@@ -211,7 +212,7 @@ async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
         let next = offer.borrow().clone();
         if next.former.contains(&bind) && next.bind.is_some_and(|b| b.port() != bind.port()) {
             let (offer, inputs) = (offer.clone(), inputs.clone());
-            formers.push((
+            formers.push(
                 bind,
                 tokio::spawn(async move {
                     loop {
@@ -219,28 +220,18 @@ async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
                         accept(accepted, &slots, &per_address, &offer, &inputs).await;
                     }
                 }),
-            ));
+            );
         }
     }
-    for (_, task) in formers {
-        task.abort();
-    }
+    // (The listeners at the former control ports close with `formers`.)
 }
 
 /// Closes the listeners of former ports the offer no longer keeps, and one
 /// at the port to bind now (moved back), before that is bound.
-async fn retire_formers(formers: &mut Vec<(SocketAddrV4, JoinHandle<()>)>, offer: &Offer) {
+async fn retire_formers(formers: &mut Formers, offer: &Offer) {
     let port = offer.bind.map(|b| b.port());
-    let mut i = 0;
-    while i < formers.len() {
-        let addr = formers[i].0;
-        if offer.former.contains(&addr) && Some(addr.port()) != port {
-            i += 1;
-            continue;
-        }
-        let (_, task) = formers.swap_remove(i);
-        task.abort();
-        let _ = task.await;
+    let keep = |addr: SocketAddrV4| offer.former.contains(&addr) && Some(addr.port()) != port;
+    for addr in formers.retire(keep).await {
         debug!("No longer serving the configuration at the former port {addr}");
     }
 }

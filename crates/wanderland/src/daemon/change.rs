@@ -1,0 +1,769 @@
+//! Changes of the configuration: checked, applied, confirmed or rolled back;
+//! and the reset of a network.
+
+use wanderlan_core::api::{Applied, ConfigTexts, Confirmed, Validation};
+use wanderlan_core::config::{Diagnostic, unified_diff};
+use wanderlan_core::merge3;
+use wanderlan_core::policy;
+use wanderlan_core::sync;
+
+use super::sync::Refusal;
+use super::*;
+
+/// Shortest accepted confirmation timeout.
+const MIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Loads both texts; returns the configuration or the diagnostics.
+fn load_texts(network: &str, local: &str) -> Result<(Loaded, Vec<Diagnostic>), Vec<Diagnostic>> {
+    config::load(network, local).map(|o| (o.loaded, o.warnings))
+}
+
+fn invalid(diagnostics: Vec<Diagnostic>) -> ApiError {
+    let errors = diagnostics.iter().filter(|d| d.is_error()).count();
+    ApiError {
+        message: format!("the configuration is invalid ({errors} errors)"),
+        diagnostics,
+    }
+}
+
+impl Controller {
+    /// Gives this site ports no other network of the box takes if its own
+    /// are taken (a new network, a join); true if it changed them.
+    pub(super) fn choose_free_ports(&self, cfg: &mut Config) -> bool {
+        let taken = self.host.ports_of_others(&self.network);
+        let uses = |control: u16, tunnel: u16| {
+            [control, tunnel, tunnel.saturating_add(1)]
+                .iter()
+                .any(|p| taken.contains(p))
+        };
+        let me = cfg.self_id();
+        let control = cfg.network.control_port_of(me);
+        if !uses(control, cfg.network.tunnel_port_of(me)) {
+            return false;
+        }
+        // In steps of 10: easy to read in a firewall.
+        let Some(port) = (1..=500u16)
+            .filter_map(|k| control.checked_add(k * 10))
+            .filter(|p| *p < 65000)
+            .find(|p| !uses(*p, config::tunnel_port_for(*p)))
+        else {
+            return false;
+        };
+        let Some(site) = cfg.network.site_mut(me) else {
+            return false;
+        };
+        site.ports.control = Some(port);
+        site.ports.tunnel = None;
+        self.events.info(format!(
+            "Another network of this box has UDP/TCP {control}: this site takes port {port} (and {} for its tunnels) in network \"{}\"",
+            config::tunnel_port_for(port),
+            self.network
+        ));
+        true
+    }
+
+    /// Back to the state after installation: everything wanderlan created is
+    /// removed, the configuration files become the templates again and the
+    /// state (confirmed copies, invitations) is deleted. Every step runs even
+    /// if an earlier one fails; the end state is checked afterwards.
+    pub(super) async fn reset(&mut self) -> Result<ResetReport, ApiError> {
+        if self.joining {
+            return Err(ApiError::new(
+                "a join is in progress; wait until it has finished",
+            ));
+        }
+        self.pending = None;
+        self.confirmed = None;
+        self.set_config(None);
+        // Nothing of the box is this network's any more.
+        self.bridges.clear();
+        self.conflicts.clear();
+        self.runtime = Runtime::default();
+        self.save_measured();
+        self.keep_direct();
+        self.clear_upnp(true);
+        self.applied_key = None;
+        self.last_error = None;
+        // Nothing the sync knew, also not what went to the uplink.
+        // (`set_config(None)` put every peer in grace: none after a reset.)
+        self.sync = SyncState::new(Instant::now());
+        self.flushes.clear();
+        self.invites.clear();
+        self.join_failures.clear();
+        self.join_nonces.clear();
+        self.reload_wanted = false;
+        self.last_repeated = None;
+        self.forward_drops.clear();
+        // Where the clients are. (A fetch, a push or a join still running
+        // answers into the flags; they stay.)
+        self.control_endpoints.clear();
+        self.endpoint_seen.clear();
+        // Nothing that ran before the start applies any more.
+        self.direct_before = None;
+        if let Ok(mut fdb) = self.fdb_cache.lock() {
+            *fdb = None;
+        }
+        if let Ok(mut d) = self.derived.lock() {
+            *d = None;
+        }
+        self.seed_links(None);
+        if let Ok(mut k) = self.kernel_cache.lock() {
+            *k = None;
+        }
+        self.view_cache = ViewCache::default();
+        self.generation += 1;
+        if let Ok(mut t) = self.probes.write() {
+            t.clear();
+        }
+        // (The rates belong to every network of the box; the statistics
+        // replace them every few seconds.)
+        self.publish();
+        let mut problems = Vec::new();
+        let removed = match self.host.reset(&self.network, |c| info!("{c}")).await {
+            Ok(changes) => changes.len(),
+            Err(e) => {
+                problems.push(format!("removing the interfaces and rules failed: {e}"));
+                0
+            }
+        };
+        // The box becomes a new box: a join afterwards gets a new identity.
+        self.identity = None;
+        if let Err(e) = self.paths.reset() {
+            problems.push(format!("{e:#}"));
+        }
+        // What other networks of the box have stays.
+        let alone = !self.host.others_configured(&self.network).await;
+        self.forget_tunnels();
+        match reconcile::Actual::observe(&self.sys).await {
+            Ok(_) if !alone => {}
+            Ok(actual) => {
+                let left: Vec<String> = reconcile::plan_teardown(&actual)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                if !left.is_empty() {
+                    problems.push(format!("still present: {}", left.join("; ")));
+                }
+            }
+            Err(e) => problems.push(format!("cannot check the interfaces: {e}")),
+        }
+        problems.extend(self.paths.leftovers());
+        if problems.is_empty() {
+            self.events.warn(format!(
+                "Reset: the bridge, the tunnels and all rules were removed ({removed} changes), the configuration and the invitations deleted; this site is unconfigured again. Other sites still list it until it is removed there (Sites, d)."
+            ));
+        } else {
+            self.events
+                .error(format!("Reset incomplete: {}", problems.join("; ")));
+        }
+        Ok(ResetReport { removed, problems })
+    }
+
+    /// The network has no tunnels any more (a reset): RPS of its NICs back
+    /// (where no other network of the box wants it), their measurements
+    /// and optimizations gone, no switch check of its trunks.
+    fn forget_tunnels(&mut self) {
+        crate::tuning::want(&self.network, BTreeMap::new());
+        let removed: BTreeSet<String> = self
+            .tunnel_peers
+            .iter()
+            .chain(&self.tunnels_up)
+            .map(ToString::to_string)
+            .collect();
+        crate::tuning::tunnels(&BTreeSet::new(), &BTreeSet::new(), &removed);
+        self.tunnels_up.clear();
+        self.tunnel_peers.clear();
+        self.last_rps_transport = None;
+        self.calibration_tried.clear();
+        for (_, waiting) in std::mem::take(&mut self.calibrations_waiting) {
+            waiting.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.tuning.clear();
+        self.kept_here = KeptHere::default();
+        for (_, (_, reply)) in std::mem::take(&mut self.tuning_waiters) {
+            let _ = reply.send(Err(ApiError::new("the site was reset")));
+        }
+        self.underlay_nics.clear();
+        self.underlay_by_peer.clear();
+        self.shared.clear();
+        self.runtime.dhcp_broadcast.clear();
+        self.switch_check
+            .send_replace(shared_switch::Targets::default());
+    }
+
+    pub(super) fn config_texts(&self) -> ConfigTexts {
+        match &self.config {
+            Some(cfg) => ConfigTexts {
+                configured: true,
+                network: render_network(&cfg.network),
+                local: render_local(&cfg.local, Some(&cfg.network)),
+                revision: cfg.network.revision,
+                fingerprint: config::fingerprint(&cfg.network),
+            },
+            None => ConfigTexts {
+                configured: false,
+                network: String::new(),
+                local: self.paths.read().map(|(_, l)| l).unwrap_or_default(),
+                revision: 0,
+                fingerprint: String::new(),
+            },
+        }
+    }
+
+    fn diff_against_running(&self, cfg: &Config) -> String {
+        let (old_network, old_local) = self.config.as_ref().map_or_else(
+            || (String::new(), String::new()),
+            |c| {
+                (
+                    render_network(&c.network),
+                    render_local(&c.local, Some(&c.network)),
+                )
+            },
+        );
+        let mut diff = unified_diff(
+            "running/network.toml",
+            &old_network,
+            "new/network.toml",
+            &render_network(&cfg.network),
+        );
+        diff.push_str(&unified_diff(
+            "running/local.toml",
+            &old_local,
+            "new/local.toml",
+            &render_local(&cfg.local, Some(&cfg.network)),
+        ));
+        diff
+    }
+
+    /// Loads texts given by a user. A `network.toml` written without the
+    /// `id` lines (an older form, by hand) has the identities of `known`
+    /// (the confirmed network); a `local.toml` naming this site by its
+    /// identity then finds it. Errors keep the lines of the texts as given.
+    pub(super) fn load_input(
+        &self,
+        network: &str,
+        local: &str,
+        known: Option<&Network>,
+    ) -> Result<(Loaded, Vec<Diagnostic>), Vec<Diagnostic>> {
+        let first = load_texts(network, local);
+        let Err(diags) = first else {
+            return first;
+        };
+        let fixed = known.and_then(|known| {
+            let mut parsed = config::parse_network(network).ok()?.network?;
+            let before = parsed.clone();
+            keep_ids(known, &mut parsed, &mut config::Local::default());
+            (parsed != before).then(|| render_network(&parsed))
+        });
+        match fixed.map(|text| load_texts(&text, local)) {
+            Some(Ok(loaded)) => Ok(loaded),
+            _ => Err(diags),
+        }
+    }
+
+    /// Trunk ports that carry the box itself (as the last round saw the
+    /// interfaces), before they are attached: a warning each.
+    fn trunk_warnings(&self, cfg: &Config) -> Vec<Diagnostic> {
+        let lists = std::iter::once(("trunk".to_string(), &cfg.local.trunk)).chain(
+            cfg.local
+                .tunnel_trunks
+                .iter()
+                .map(|(site, ports)| (format!("tunnels.{site}.trunk"), ports)),
+        );
+        let mut warnings = Vec::new();
+        for (path, ports) in lists {
+            let problems = crate::trunk_check::trunk_problems(
+                ports,
+                &self.runtime.uplinks,
+                &self.underlay_nics,
+            );
+            warnings.extend(problems.into_iter().map(|p| {
+                Diagnostic::warning(ConfigFile::Local, config::FieldPath::local(&path), p)
+            }));
+        }
+        warnings
+    }
+
+    pub(super) fn validate(&self, input: &ConfigInput) -> Validation {
+        let known = self.confirmed.as_ref().map(|c| &c.network);
+        match self.load_input(&input.network, &input.local, known) {
+            Ok((Loaded::Configured(cfg), mut warnings)) => {
+                warnings.extend(self.trunk_warnings(&cfg));
+                Validation {
+                    valid: true,
+                    diagnostics: warnings,
+                    diff: self.diff_against_running(&cfg),
+                }
+            }
+            Ok((Loaded::Unconfigured { .. }, warnings)) => Validation {
+                valid: false,
+                diagnostics: warnings,
+                diff: String::new(),
+            },
+            Err(diagnostics) => Validation {
+                valid: false,
+                diagnostics,
+                diff: String::new(),
+            },
+        }
+    }
+
+    pub(super) fn candidate(&self, input: &ConfigInput) -> Result<Config, ApiError> {
+        let known = self.confirmed.as_ref().map(|c| &c.network);
+        match self.load_input(&input.network, &input.local, known) {
+            Ok((Loaded::Configured(cfg), _)) => Ok(cfg),
+            Ok((Loaded::Unconfigured { .. }, _)) => Err(ApiError::new(
+                "local.toml does not set `self`; the configuration is incomplete",
+            )),
+            Err(diags) => Err(invalid(diags)),
+        }
+    }
+
+    /// Applies a configuration and starts the confirmation timer.
+    pub(super) async fn apply(
+        &mut self,
+        mut cfg: Config,
+        source: ChangeSource,
+        peer: Option<SiteId>,
+        timeout: Option<Duration>,
+        base_revision: Option<u64>,
+        from_files: bool,
+    ) -> Result<Applied, ApiError> {
+        let lineage = self.sync.next_lineage.take();
+        if self.pending.is_some() {
+            return Err(ApiError::new(
+                "another change is waiting for confirmation; confirm or roll it back first",
+            ));
+        }
+        // Identities are not edited by hand: a local change (also the first
+        // configuration) keeps those of the confirmed network and carries the
+        // identity of this box in its own entry, whatever the editor wrote.
+        if source == ChangeSource::Local {
+            if let Some(confirmed) = &self.confirmed {
+                keep_ids(&confirmed.network, &mut cfg.network, &mut cfg.local);
+            }
+            if let Some(identity) = self.ensure_identity() {
+                sync::claim_own_id(&mut cfg.network, &mut cfg.local, identity.id());
+            }
+        }
+        if let Some(base) = base_revision {
+            self.check_base(base, &cfg)?;
+        }
+        if source == ChangeSource::Local
+            && let Some(confirmed) = &self.confirmed
+        {
+            policy::check_edit(&confirmed.network, &cfg.network, confirmed.self_id())
+                .map_err(ApiError::new)?;
+        }
+        if source == ChangeSource::Local {
+            // The first configuration takes ports no other network of the
+            // box has (a later change of them is checked below).
+            if self.confirmed.is_none() && self.choose_free_ports(&mut cfg) {
+                cfg.network.revision = config::next_revision(cfg.network.revision);
+            }
+            // What another network of the box has stays its own: a change
+            // here does not take it (a synced one is applied, and the
+            // status tells what it lost).
+            let wanted = desired::derive_in(&self.scope(), &cfg, &self.runtime);
+            let lost = self.host.check(&self.network, &wanted).await;
+            if !lost.is_empty() {
+                return Err(ApiError::new(format!(
+                    "another network of this box has it: {}",
+                    lost.join("; ")
+                )));
+            }
+        }
+        let mut warnings: Vec<Diagnostic> = config::validate(&cfg.network, Some(&cfg.local))
+            .into_iter()
+            .filter(|d| !d.is_error())
+            .collect();
+        // The review shows them with the change it applies.
+        warnings.extend(self.trunk_warnings(&cfg));
+        let diff = self.diff_against_running(&cfg);
+        // Within the range of commit_timeout: a huge value from the API
+        // would never roll back (or overflow the deadline).
+        let timeout = timeout
+            .unwrap_or(cfg.commit_timeout())
+            .clamp(MIN_TIMEOUT, config::COMMIT_TIMEOUT_RANGE.1);
+        let fingerprint = config::fingerprint(&cfg.network);
+        let previous = self.config.clone();
+        // Before it is applied: a restart while it is (even one it causes)
+        // starts from the confirmed copy, not from the edit.
+        if from_files && let Err(e) = self.paths.set_marker() {
+            warn!("{e:#}");
+        }
+        self.set_config(Some(cfg));
+        let changes = match self.reconcile_once().await {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_config(previous);
+                self.reconcile().await;
+                if from_files {
+                    let _ = self.paths.restore_confirmed();
+                }
+                return Err(ApiError::new(format!(
+                    "cannot apply the configuration: {e}; the previous state was restored"
+                )));
+            }
+        };
+        let (who, label) = match &source {
+            ChangeSource::Local => ("A local change".to_string(), None),
+            ChangeSource::Sync { peer } => (
+                format!("The configuration from \"{peer}\""),
+                Some(peer.clone()),
+            ),
+            ChangeSource::Join { site } => (format!("The new site \"{site}\""), Some(site.clone())),
+        };
+        self.pending = Some(Pending {
+            previous,
+            deadline: Instant::now() + timeout,
+            applied_at: std::time::Instant::now(),
+            source,
+            peer,
+            from_files,
+            fingerprint,
+            lineage,
+            announced: None,
+            graced: std::mem::take(&mut self.sync.grace_added),
+        });
+        self.events.emit(
+            Level::Info,
+            label.as_deref(),
+            format!(
+                "{who} was applied ({} system changes); it is rolled back unless confirmed within {} s",
+                changes.len(),
+                timeout.as_secs()
+            ),
+        );
+        Ok(Applied {
+            confirm_within_secs: timeout.as_secs(),
+            diff,
+            changes: changes.iter().map(ToString::to_string).collect(),
+            warnings,
+        })
+    }
+
+    /// Refuses a local change that is based on an outdated revision.
+    fn check_base(&self, base: u64, cfg: &Config) -> Result<(), ApiError> {
+        if let Some(c) = &self.confirmed
+            && c.network.revision > base
+        {
+            return Err(ApiError::new(format!(
+                "the configuration changed meanwhile (now revision {}, your change is based on {base}); reload it and try again",
+                c.network.revision
+            )));
+        }
+        // What a peer would have if it were up to date: a client of this
+        // site its view, any other peer the whole of what this site knows.
+        let me = cfg.self_id();
+        let expected = |network: &Network, peer: SiteId| {
+            let client = network.site(peer).is_some_and(|s| s.uplink == Some(me));
+            if client {
+                config::fingerprint(&view::view_for(network, peer))
+            } else {
+                config::fingerprint(network)
+            }
+        };
+        // Only peers that stay peers (same identity and address) and answer
+        // now count; a site of another or an old network must not block a
+        // change.
+        let current = self.direct_peers();
+        let relevant: BTreeSet<SiteId> = topology::tunnels_for(&cfg.network, me)
+            .into_iter()
+            .filter(|t| current.get(&t.peer.id) == Some(&t.peer.address))
+            .map(|t| t.peer.id)
+            .collect();
+        let base_network = self.confirmed.as_ref().map(|c| &c.network);
+        let newer = self.probes.read().ok().and_then(|t| {
+            t.iter()
+                .filter(|(name, p)| p.reachable && relevant.contains(*name))
+                .filter_map(|(name, p)| p.announce.map(|a| (*name, a)))
+                .find(|(name, a)| {
+                    let theirs = fingerprint_hex(&a.fingerprint);
+                    // A peer with the content this change is based on (only
+                    // a higher revision number) does not make it outdated.
+                    a.revision > base
+                        && theirs != expected(&cfg.network, *name)
+                        && base_network.is_none_or(|m| theirs != expected(m, *name))
+                })
+        });
+        if let Some((peer, a)) = newer {
+            // It came, but cannot be applied here: waiting would not help.
+            if let Some(failed) = self
+                .sync
+                .sync_failed
+                .get(&peer)
+                .filter(|f| f.revision == a.revision)
+            {
+                return Err(ApiError::new(format!(
+                    "peer \"{}\" has revision {}, which cannot be applied here: {}; changes here wait until it can be (it is tried again by itself)",
+                    cfg.network.label(peer),
+                    a.revision,
+                    failed.why
+                )));
+            }
+            return Err(ApiError::new(format!(
+                "peer \"{}\" has a newer network configuration (revision {}); wait for the sync, reload and try again",
+                cfg.network.label(peer),
+                a.revision
+            )));
+        }
+        Ok(())
+    }
+
+    /// Makes the pending change permanent.
+    pub(super) fn confirm(&mut self, user: bool) -> Result<Confirmed, ApiError> {
+        let Some(pending) = self.pending.take() else {
+            return Err(ApiError::new("there is no change to confirm"));
+        };
+        let Some(mut cfg) = self.config.clone() else {
+            return Err(ApiError::new("there is no configuration"));
+        };
+        if pending.source == ChangeSource::Local {
+            let previous_version = self.confirmed.as_ref().map(|c| Version::of(&c.network));
+            let changed = previous_version
+                .as_ref()
+                .is_none_or(|v| v.fingerprint != config::fingerprint(&cfg.network));
+            if changed {
+                let base = previous_version.map_or(0, |v| v.revision);
+                // A revision written by hand counts, within a step: one near
+                // the end of the range would leave the sync only the
+                // fingerprint (the files hold at most an i64). Above what a
+                // server or the uplink announces: a change made there
+                // meanwhile does not get the same revision.
+                let wanted = cfg
+                    .network
+                    .revision
+                    .max(self.upstream_revision())
+                    .min(base.saturating_add(config::MAX_REVISION_STEP));
+                cfg.network.revision = config::next_revision(base.max(wanted));
+            }
+            // What did not fit before may fit now; what was rolled back or
+            // refused stays so.
+            self.sync.rejected.retry();
+            // A change of its own: the last refusal is history.
+            self.sync.sync_problem = None;
+            self.sync.own_change_up = true;
+        }
+        // The invitation is used up before the new site is written down: a
+        // crash in between loses the code rather than letting it in twice.
+        if matches!(pending.source, ChangeSource::Join { .. }) {
+            match self.invites.consume_reserved() {
+                Ok(Some(code)) => self
+                    .events
+                    .info(format!("Invitation {} is used up", api::code_start(&code))),
+                Ok(None) => {}
+                Err(e) => self.events.error(format!("{e:#}")),
+            }
+        }
+        // Edited by hand meanwhile (a SIGHUP waits): the edit goes onto this
+        // change, read with that SIGHUP; else it is kept aside.
+        let carried = if self.reload_wanted && !pending.from_files {
+            self.edit_onto(pending.previous.as_ref(), &cfg)
+        } else {
+            None
+        };
+        if carried.is_none() {
+            self.keep_edits();
+        }
+        if let Err(e) = self.paths.write_confirmed(&cfg) {
+            // /etc does not run ahead of what is in effect (written in part).
+            if let Some(previous) = &self.confirmed
+                && let Err(again) = self.paths.write_confirmed(previous)
+            {
+                self.events.error(format!("{again:#}"));
+            }
+            self.pending = Some(pending);
+            return Err(ApiError::new(format!(
+                "cannot write the configuration files: {e:#}"
+            )));
+        }
+        self.paths.clear_marker();
+        if let Some(edit) = carried.filter(|e| *e != cfg)
+            && let Err(e) = self.paths.write_files(&edit)
+        {
+            self.events.error(format!("{e:#}"));
+        }
+        self.follow_lineage(&cfg.network, pending.lineage.clone());
+        // Peers it removed get the new network only from now on (until now
+        // the confirmed one was offered): their grace starts here.
+        let until = Instant::now() + GRACE;
+        for name in &pending.graced {
+            if let Some((_, t)) = self.sync.grace.get_mut(name) {
+                *t = until;
+            }
+        }
+        self.confirmed = Some(cfg.clone());
+        self.set_config(Some(cfg.clone()));
+        // A change the user confirmed lifts the blocks of the loop guard
+        // (it may have fixed the loop); an automatic confirmation does not.
+        if user {
+            self.runtime.blocked.clear();
+        }
+        if user {
+            self.events.info(format!(
+                "Change confirmed; network revision {} is in effect",
+                cfg.network.revision
+            ));
+        }
+        Ok(Confirmed {
+            revision: cfg.network.revision,
+        })
+    }
+
+    /// Edits of the files not applied yet are kept aside before the daemon
+    /// writes them again (not those of a change from the files waiting for
+    /// confirmation: they are what is written).
+    pub(super) fn keep_edits(&mut self) {
+        if self.paths.marker_exists() {
+            return;
+        }
+        match self.paths.keep_edits() {
+            Ok(kept) if kept.is_empty() => {}
+            Ok(kept) => {
+                let kept: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
+                self.events.warn(format!(
+                    "The configuration files were edited, but the edit was not applied; a confirmed change replaces them, the edit is kept in {} (to apply it, merge it into the files and run `wanderlan apply`)",
+                    kept.join(", ")
+                ));
+            }
+            Err(e) => self.events.error(format!("{e:#}")),
+        }
+    }
+
+    /// The files as edited by hand while a change waited (made from
+    /// `previous`, the SIGHUP waits): that edit put onto the change `now`,
+    /// what the files are to hold for that SIGHUP. `now` itself if they
+    /// hold `previous` (in another form); `None` if the edit does not go
+    /// together with the change (it is kept aside then).
+    fn edit_onto(&self, previous: Option<&Config>, now: &Config) -> Option<Config> {
+        let previous = previous?;
+        let (network, local) = self.paths.read().ok()?;
+        let Ok((Loaded::Configured(mut edit), _)) =
+            self.load_input(&network, &local, Some(&previous.network))
+        else {
+            return None;
+        };
+        keep_ids(&previous.network, &mut edit.network, &mut edit.local);
+        let mut out = now.clone();
+        if config::fingerprint(&edit.network) != config::fingerprint(&previous.network) {
+            let m = merge3::merge3(&previous.network, &edit.network, &now.network);
+            if !m.conflicts.is_empty() {
+                return None;
+            }
+            out.network = m.network;
+            out.network.revision = now.network.revision;
+        }
+        if edit.local != previous.local {
+            wanderlan_core::rename::follow_rekeys(&previous.network, &now.network, &mut edit.local);
+            out.local = edit.local;
+        }
+        let valid = !config::validate(&out.network, Some(&out.local))
+            .iter()
+            .any(Diagnostic::is_error);
+        valid.then_some(out)
+    }
+
+    /// Reverts the pending change.
+    pub(super) async fn rollback(&mut self, reason: &str) -> Result<(), ApiError> {
+        let Some(pending) = self.pending.take() else {
+            return Err(ApiError::new("there is no change to roll back"));
+        };
+        let peer = match &pending.source {
+            ChangeSource::Sync { peer } => {
+                self.reject(pending.fingerprint.clone());
+                if let Some(announced) = &pending.announced {
+                    self.reject(announced.clone());
+                }
+                // A change of a client of this site: the client learns that
+                // it was rolled back (else it sends it again at once).
+                let me = pending.previous.as_ref().map(Config::self_id);
+                let name = pending.previous.as_ref().map(|c| c.self_name().to_string());
+                if let Some(id) = pending.peer
+                    && pending.previous.as_ref().is_some_and(|c| {
+                        c.network
+                            .site(id)
+                            .is_some_and(|s| s.uplink.is_some() && s.uplink == me)
+                    })
+                {
+                    self.sync.relayed.remove(&id);
+                    self.sync.refused.insert(
+                        id,
+                        Refusal {
+                            reason: format!(
+                                "it was rolled back at \"{}\": {reason}",
+                                name.unwrap_or_default()
+                            ),
+                            fingerprint: pending.announced.clone(),
+                            at: std::time::Instant::now(),
+                        },
+                    );
+                }
+                Some(peer.clone())
+            }
+            ChangeSource::Join { site } => {
+                if let Err(e) = self.invites.release() {
+                    self.events.error(format!("{e:#}"));
+                }
+                // The uplink took the new site already (it was asked before
+                // the site was answered): it learns that the site goes again,
+                // else it gives it back with its next network.
+                if self.has_uplink()
+                    && self.sync.pushed.as_deref() == Some(pending.fingerprint.as_str())
+                {
+                    self.sync.ancestry = self.sync.ancestry.child(&pending.fingerprint);
+                    self.sync.own_change_up = true;
+                    self.sync.pushed = None;
+                }
+                // A site that was there before only wanted to hang off this
+                // site after joining again here.
+                let before = pending
+                    .previous
+                    .as_ref()
+                    .and_then(|c| Some((c, c.network.site(pending.peer?)?)))
+                    .map(|(c, s)| s.uplink.map(|up| c.network.label(up)));
+                let text = match before {
+                    Some(Some(up)) => format!(
+                        "Site \"{site}\" did not come up through this site in time; it stays a client of \"{up}\" and the invitation can be used again"
+                    ),
+                    Some(None) => format!(
+                        "Site \"{site}\" did not come up through this site in time; it stays a server and the invitation can be used again"
+                    ),
+                    None => format!(
+                        "The new site \"{site}\" did not come up in time; it was removed again and its invitation can be used again"
+                    ),
+                };
+                self.events.emit(Level::Warn, Some(site), text);
+                Some(site.clone())
+            }
+            ChangeSource::Local => None,
+        };
+        let had_previous = pending.previous.is_some();
+        self.set_config(pending.previous);
+        if had_previous {
+            self.reconcile().await;
+        } else {
+            // Nothing before: what this network built goes, not what the
+            // other networks of the box have.
+            self.bridges.clear();
+            self.conflicts.clear();
+            if let Err(e) = self.host.reset(&self.network, |c| info!("{c}")).await {
+                self.events.error(format!("cleanup failed: {e}"));
+            }
+        }
+        if pending.from_files {
+            match self.paths.restore_confirmed() {
+                Ok(_) => self.events.info(
+                    "The confirmed configuration files were restored; the rejected ones are kept as *.rejected",
+                ),
+                Err(e) => self.events.error(format!("{e:#}")),
+            }
+        }
+        self.events.emit(
+            Level::Warn,
+            peer.as_deref(),
+            format!("Rolled back to the previous configuration: {reason}"),
+        );
+        Ok(())
+    }
+}

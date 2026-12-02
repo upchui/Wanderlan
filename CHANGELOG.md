@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The daemon in modules
+
+- The controller of the daemon is split by topic into modules (sync, join,
+  change, status, calibration, publish); what the sync knows is kept
+  together and a reset starts it anew in one step. Nothing changes in what
+  the daemon does.
+- The probes and the sync keep serving at former control ports with the
+  same code; those listeners now also end when their service is aborted.
+
 ### The terminal UI in modules
 
 - The logic of the terminal UI (`tui/app.rs`, about 5 000 lines) is split

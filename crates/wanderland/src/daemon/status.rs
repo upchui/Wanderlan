@@ -1,0 +1,748 @@
+//! The status of a network for the API, with what it reads of the kernel.
+
+use wanderlan_core::api::{
+    BreakoutFamily, BreakoutStatus, PeerStatus, PendingChange, PortState, PortTraffic, SiteState,
+    SiteSummary, Status, UplinkStatus,
+};
+use wanderlan_core::sys::breakout::Egress;
+use wanderlan_core::sys::shape::ShapeOps as _;
+use wanderlan_core::sys::tc::TcAction;
+
+use super::*;
+
+/// How old the FDB snapshot used for the status may be.
+const FDB_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// What the status reads of the kernel besides the links, shared by the
+/// requests of [`KERNEL_TTL`] and read again after a reconcile that changed
+/// something.
+pub(super) struct KernelView {
+    at: Instant,
+    /// [`Host::applied_count`] before it was read.
+    applied: u64,
+    /// The programs of wanderlan in place, by interface index and
+    /// direction, on TCX (true) or a filter.
+    programs: Vec<(u32, Direction, bool, wanderlan_core::sys::tc::HookState)>,
+    /// What they counted.
+    counts: BTreeMap<(u32, hook::Count), u64>,
+    /// The shapers of the tunnels (read where asked for).
+    shapes: Option<wanderlan_core::sys::shape::ShapeState>,
+    /// The IPv6 routers the programs learned (read where asked for).
+    routers6: Option<Vec<wanderlan_core::sys::breakout::Router6>>,
+}
+
+impl KernelView {
+    /// The program of ours on interface `index` in `direction`, as
+    /// `hook_state` tells it: on TCX before one on a filter (it runs
+    /// first).
+    fn hook(
+        &self,
+        index: u32,
+        direction: Direction,
+    ) -> Option<&wanderlan_core::sys::tc::HookState> {
+        let mut there = self
+            .programs
+            .iter()
+            .filter(|(i, d, ..)| (*i, *d) == (index, direction));
+        there
+            .clone()
+            .find(|(_, _, tcx, _)| *tcx)
+            .or_else(|| there.next())
+            .map(|(.., state)| state)
+    }
+}
+
+/// Why a tunnel runs as it does, for the status.
+fn tunnel_reason(
+    t: &topology::Tunnel<'_>,
+    runtime: &desired::Runtime,
+    test: Option<probe::DirectTest>,
+    port: u16,
+) -> String {
+    let peer = &t.peer.name;
+    let id = t.peer.id;
+    let test = test.unwrap_or_default();
+    let next = test.next.map(|at| {
+        let secs = at
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs();
+        if secs >= 120 {
+            format!("; next test in {} min", secs / 60)
+        } else {
+            format!("; next test in {secs} s")
+        }
+    });
+    match t.kind {
+        TunnelKind::Server => "direct: the servers reach each other".to_string(),
+        TunnelKind::Client => match runtime.direct.get(&id) {
+            Some(ip) => format!("direct: reached at {ip}:{port}"),
+            None if test.tested => format!(
+                "nat: not reachable from here at UDP {port} (behind NAT or a firewall); it opens the flows"
+            ),
+            None => "nat: not tested yet (a client tests once it is connected)".to_string(),
+        },
+        TunnelKind::Uplink => {
+            if runtime.uplink_direct {
+                format!("direct: \"{peer}\" reaches this site at UDP {port}")
+            } else if test.reached {
+                format!("nat: reached at UDP {port}, waiting for \"{peer}\" to run direct")
+            } else if test.tested {
+                format!(
+                    "nat: \"{peer}\" cannot reach this site at UDP {port} (NAT or a firewall){}",
+                    next.unwrap_or_default()
+                )
+            } else {
+                "nat: not tested yet".to_string()
+            }
+        }
+    }
+}
+
+impl Controller {
+    pub(super) async fn status(&self) -> Status {
+        let links = self.links(KERNEL_TTL).await.unwrap_or_default();
+        let macs_per_port = self.macs_per_port().await;
+        let derived = self.derived();
+        let probes = self.probes.read().map(|t| t.clone()).unwrap_or_default();
+        let rates = self.rates.read().map(|r| r.clone()).unwrap_or_default();
+        let confirmed_fp = derived
+            .confirmed
+            .as_ref()
+            .map(|v| v.fingerprint.clone())
+            .unwrap_or_default();
+        let pending = self.pending.as_ref().map(|p| PendingChange {
+            remaining_secs: p
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs(),
+            source: p.source.clone(),
+        });
+        let blocked: Vec<String> = self.runtime.blocked.iter().cloned().collect();
+        let Some(cfg) = &self.config else {
+            let view = self.kernel_view(false, false).await;
+            return Status {
+                version: wanderlan_core::version_line().into(),
+                state: SiteState::Unconfigured,
+                site: None,
+                address: None,
+                online: false,
+                trunk: None,
+                vlans: None,
+                revision: 0,
+                fingerprint: String::new(),
+                local_fingerprint: String::new(),
+                pending,
+                last_error: self.last_error.clone(),
+                peers: Vec::new(),
+                sites: Vec::new(),
+                blocked,
+                invites: 0,
+                trunk_traffic: None,
+                trunks: Vec::new(),
+                trunk_ports: Vec::new(),
+                missing_ports: Vec::new(),
+                sync_problem: None,
+                site_id: self.own_id().map(|id| id.to_string()),
+                breakout: Vec::new(),
+                uplinks: Vec::new(),
+                network: self.network.clone(),
+                tag: self.tag,
+                networks: self.host.networks(),
+                conflicts: Vec::new(),
+                shared_switch: Vec::new(),
+                kernel: self.kernel_notes(),
+                bpf_access: self.sys.bpf_access(),
+                bpf_attach: self.sys.bpf_attach(),
+                bpf_programs: self.bpf_programs(&links, &view),
+            };
+        };
+        let desired = derived
+            .desired
+            .clone()
+            .unwrap_or_else(|| Arc::new(desired::derive(cfg, &self.runtime)));
+        let me = cfg.self_site();
+        let tunnels = topology::tunnels_for(&cfg.network, cfg.self_id());
+        let direct: BTreeSet<SiteId> = tunnels.iter().map(|t| t.peer.id).collect();
+        // (IPv6 routers learned only where IPv6 breaks out.)
+        let wants_routers6 = desired.breakout.iter().any(|b| b.v6.is_ok());
+        let view = self.kernel_view(self.shaping(), wants_routers6).await;
+        let counted = self.counted(&desired, &links, &view);
+        // The shapers of the tunnels, read where the setting is on.
+        let shapes = view.shapes.as_ref().filter(|_| self.shaping());
+        let peers = tunnels
+            .iter()
+            .map(|t| {
+                let port = t.ifname(self.tag);
+                let link = links.iter().find(|l| l.name == port);
+                let self_online = me.is_none_or(|s| s.online);
+                let port_state = if self.runtime.blocked.contains(&port) {
+                    PortState::Blocked
+                } else if !self_online || !t.peer.online {
+                    PortState::Offline
+                } else {
+                    match link {
+                        None => PortState::Missing,
+                        Some(l) if l.admin_up => PortState::Up,
+                        Some(_) => PortState::Down,
+                    }
+                };
+                let macs = link.map_or(0, |l| macs_per_port.get(&l.index).copied().unwrap_or(0));
+                let id = t.peer.id;
+                let probe = probes.get(&id);
+                let mss = desired
+                    .mss
+                    .iter()
+                    .find(|r| r.port == port && r.dir == PortDir::Out && !r.ipv6)
+                    .map(|r| r.mss)
+                    // (Clamped by the BPF programs: none without them.)
+                    .filter(|_| self.sys.bpf_unavailable().is_none());
+                let (rx_bps, tx_bps) = rates.get(&port).copied().unwrap_or_default();
+                let announce = probe.and_then(|p| p.announce);
+                let vni = desired
+                    .tunnels
+                    .iter()
+                    .find(|d| d.name == port)
+                    .map(|d| d.params.vni);
+                let vlans = desired
+                    .tunnels
+                    .iter()
+                    .find(|d| d.name == port)
+                    .map(|d| {
+                        d.vlans
+                            .keys()
+                            .copied()
+                            .collect::<config::VlanSet>()
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let down_reason = desired
+                    .tunnels
+                    .iter()
+                    .find(|d| d.name == port)
+                    .and_then(|d| d.down_reason.clone())
+                    .or_else(|| desired.unbuilt.get(&id).cloned());
+                // Packets split by this box before the tunnel, or why not.
+                let split_error = desired
+                    .frag
+                    .contains_key(&port)
+                    .then(|| self.sys.bpf_unavailable())
+                    .flatten();
+                let split_above = desired
+                    .frag
+                    .get(&port)
+                    .copied()
+                    .filter(|_| split_error.is_none());
+                // (A Packet Too Big only where IPv6 may be that large.)
+                let split_count = |what, min: u16| {
+                    split_above
+                        .filter(|limit| *limit >= min)
+                        .and(link)
+                        .and_then(|l| counted(l.index, Direction::Egress, what))
+                };
+                let shaper = shapes
+                    .as_ref()
+                    .map(|state| self.shaper_of(cfg, t).status(state, link.map(|l| l.index)));
+                PeerStatus {
+                    shaper,
+                    name: cfg.network.label(id),
+                    address: t.peer.address.to_string(),
+                    port,
+                    port_state,
+                    vlans,
+                    trunk: cfg.trunk_ports_for(id).join("+"),
+                    reachable: probe.is_some_and(|p| p.reachable),
+                    last_reply_secs: probe
+                        .and_then(|p| p.last_reply)
+                        .and_then(|r| r.elapsed().ok())
+                        .map(|d| d.as_secs()),
+                    // The last answer's, only while it answers.
+                    rtt_ms: probe.filter(|p| p.reachable).and_then(|p| p.rtt_ms),
+                    rtt_stats: probe.and_then(probe::PeerProbe::rtt_stats),
+                    traffic: link.map(|l| l.traffic).unwrap_or_default(),
+                    pmtu: probe.and_then(|p| p.pmtu),
+                    mss,
+                    fragments_lost: probe.and_then(|p| p.fragments_lost),
+                    split_above,
+                    split_error,
+                    split_frames: split_count(hook::Count::Split, 0),
+                    ptb_sent: split_count(hook::Count::PacketTooBig, 1280),
+                    macs,
+                    rx_bps,
+                    tx_bps,
+                    revision: announce.map(|a| a.revision),
+                    in_sync: announce.map(|a| {
+                        let theirs = fingerprint_hex(&a.fingerprint);
+                        if t.kind == TunnelKind::Client {
+                            self.sync
+                                .expected
+                                .get(&id)
+                                .is_some_and(|v| v.fingerprint == theirs)
+                        } else {
+                            theirs == confirmed_fp
+                        }
+                    }),
+                    refused: self.sync.refused.get(&id).map(|r| r.reason.clone()),
+                    sync_error: self.sync.sync_failed.get(&id).map(|f| {
+                        format!(
+                            "its configuration (revision {}) cannot be applied here: {}",
+                            f.revision, f.why
+                        )
+                    }),
+                    identity: t.peer.own_id().map(|id| id.fingerprint()),
+                    identity_state: self.peer_keys.contains_key(&id).then(|| {
+                        self.runtime
+                            .identity
+                            .get(&id)
+                            .copied()
+                            .unwrap_or_default()
+                            .into()
+                    }),
+                    down_reason,
+                    tunnel: self.runtime.mode(t),
+                    tunnel_reason: tunnel_reason(
+                        t,
+                        &self.runtime,
+                        probe.and_then(|p| p.direct_test),
+                        // A client is tested at its port, this site at its own.
+                        if t.kind == TunnelKind::Client {
+                            self.runtime.tunnel_port_of(&cfg.network, id)
+                        } else {
+                            desired.tunnel_port
+                        },
+                    ),
+                    vni,
+                    endpoint: self.runtime.endpoints.get(&id).map(ToString::to_string),
+                    endpoint_age_secs: self
+                        .runtime
+                        .endpoints
+                        .contains_key(&id)
+                        .then(|| self.endpoint_seen.get(&id))
+                        .flatten()
+                        .map(|at| at.elapsed().as_secs()),
+                    tuning: self.tuning.get(&id).map(|(t, _)| api::TuningStatus {
+                        age_secs: history::now_ms().saturating_sub(t.since_ms) / 1000,
+                        ..t.clone()
+                    }),
+                }
+            })
+            .collect();
+        let sites = cfg
+            .network
+            .sites
+            .iter()
+            .map(|s| SiteSummary {
+                name: cfg.network.label(s.id),
+                address: s.address.to_string(),
+                vlans: {
+                    // Own VLANs (towards its own clients only) with a "+".
+                    let own = cfg.network.own_vlans(s);
+                    let vlans = cfg.network.effective_vlans(s);
+                    if own.is_empty() {
+                        vlans.to_string()
+                    } else {
+                        format!("{vlans} +{own}")
+                    }
+                },
+                online: s.online,
+                is_self: s.id == cfg.self_id(),
+                direct: direct.contains(&s.id),
+                uplink: s.uplink.map(|up| cfg.network.label(up)),
+                id: s.own_id().map(|id| id.fingerprint()),
+                via: topology::via(&cfg.network, cfg.self_id(), s.id).map(|v| cfg.network.label(v)),
+            })
+            .collect();
+        let trunks: Vec<PortTraffic> = desired
+            .trunks
+            .iter()
+            .filter_map(|t| Some((t, links.iter().find(|l| l.name == t.name)?)))
+            .map(|(t, l)| {
+                let (rx_bps, tx_bps) = rates.get(&l.name).copied().unwrap_or_default();
+                // The frames its VLAN rules drop, both ways where they do
+                // (not known where one way is not).
+                let drops: Vec<Option<u64>> = [
+                    (Direction::Ingress, hook::Count::MappedDropIn),
+                    (Direction::Egress, hook::Count::MappedDropOut),
+                ]
+                .into_iter()
+                .filter(|(direction, _)| {
+                    t.tc.iter()
+                        .any(|r| r.direction == *direction && r.action == TcAction::Drop)
+                })
+                .map(|(direction, what)| counted(l.index, direction, what))
+                .collect();
+                PortTraffic {
+                    name: l.name.clone(),
+                    rx_bps,
+                    tx_bps,
+                    traffic: l.traffic,
+                    mapped_drops: (!drops.is_empty())
+                        .then(|| drops.into_iter().sum::<Option<u64>>())
+                        .flatten(),
+                }
+            })
+            .collect();
+        let family = |r: &Result<Egress, String>| match r {
+            Ok(egress) => BreakoutFamily {
+                dev: Some(egress.dev().to_string()),
+                gateway: match egress {
+                    Egress::Fixed {
+                        gateway: Some(g), ..
+                    } => Some(g.to_string()),
+                    Egress::Fixed { gateway: None, .. } => Some("direct".into()),
+                    Egress::Main { .. } => None,
+                },
+                reason: None,
+            },
+            Err(why) => BreakoutFamily {
+                reason: Some(why.clone()),
+                ..BreakoutFamily::default()
+            },
+        };
+        // The IPv6 routers the programs learned (only where IPv6 breaks out).
+        let routers6 = if wants_routers6 {
+            view.routers6.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        };
+        // The VLANs the programs of the trunk ports of the segments with a
+        // breakout send to their routers (as their names say).
+        let mut diverted: BTreeMap<&str, Vec<u16>> = BTreeMap::new();
+        for trunk in desired
+            .trunks
+            .iter()
+            .filter(|t| desired.breakout.iter().any(|b| b.bridge == t.bridge))
+        {
+            if let Some(link) = links.iter().find(|l| l.name == trunk.name) {
+                // (Its name where it is one of a program: as `hook_name`.)
+                let name = view
+                    .hook(link.index, Direction::Ingress)
+                    .filter(|h| hook::parse_name(&h.name).is_some())
+                    .map_or("", |h| h.name.as_str());
+                diverted.insert(
+                    trunk.name.as_str(),
+                    wanderlan_core::datapath::diverted_vlans(name),
+                );
+            }
+        }
+        let breakout = desired
+            .breakout
+            .iter()
+            .map(|b| {
+                let router = links.iter().find(|l| l.name == b.router);
+                let mut learned: Vec<&wanderlan_core::sys::breakout::Router6> =
+                    routers6.iter().filter(|r| r.id == b.id).collect();
+                learned.sort_by_key(|r| r.age);
+                let port = links.iter().find(|l| l.name == b.port);
+                let (rx_bps, tx_bps) = rates.get(&b.router).copied().unwrap_or_default();
+                BreakoutStatus {
+                    vid: b.vid,
+                    bridge: b.bridge.clone(),
+                    router: b.router.clone(),
+                    uplink: me
+                        .and_then(|s| s.breakout.get(&b.vid))
+                        .and_then(|c| c.uplink.clone()),
+                    except: b.except.iter().map(ToString::to_string).collect(),
+                    ipv4: family(&b.v4),
+                    ipv6: family(&b.v6),
+                    // Frames go to its router: the pair is in place, and
+                    // the program of each trunk port of its segment there
+                    // is sends them (which it does only while everything
+                    // else of it is in place).
+                    ready: router.is_some_and(|l| l.admin_up)
+                        && port.is_some_and(|l| l.admin_up && l.master.is_some())
+                        && b.active()
+                        && {
+                            let mut trunks = desired
+                                .trunks
+                                .iter()
+                                .filter(|t| t.bridge == b.bridge)
+                                .filter_map(|t| diverted.get(t.name.as_str()))
+                                .peekable();
+                            trunks.peek().is_some() && trunks.all(|vids| vids.contains(&b.vid))
+                        },
+                    blocked: (!self.forward_drops.is_empty()).then(|| {
+                        format!(
+                            "{} drops forwarded packets (its policy): it must accept those of {} (e.g. Docker: DOCKER-USER, ufw: route allow)",
+                            self.forward_drops.join(", "),
+                            b.router
+                        )
+                    }),
+                    rx_bps,
+                    tx_bps,
+                    traffic: router.map(|l| l.traffic).unwrap_or_default(),
+                    upnp: b
+                        .upnp
+                        .then(|| self.upnp_status.get(&b.router).cloned().unwrap_or_default()),
+                    routers6: learned
+                        .iter()
+                        .map(|r| api::Router6 {
+                            mac: wanderlan_core::breakout::mac_text(&r.mac),
+                            age_secs: r.age.as_secs(),
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let trunk_names: BTreeSet<&str> = desired.trunks.iter().map(|t| t.name.as_str()).collect();
+        // The trunk ports of the other networks of the box are none either.
+        let box_trunks = self.host.trunk_ports();
+        let uplinks = &self.runtime.uplinks;
+        let uplinks: Vec<UplinkStatus> = uplinks
+            .by_name
+            .iter()
+            .filter(|(name, _)| {
+                name.as_str() != "lo"
+                    && !trunk_names.contains(name.as_str())
+                    && !box_trunks.contains(name.as_str())
+                    && !links
+                        .iter()
+                        .any(|l| l.name == **name && reconcile::is_owned(l))
+            })
+            .map(|(name, u)| UplinkStatus {
+                name: name.clone(),
+                up: u.up,
+                addresses: u
+                    .v4
+                    .iter()
+                    .map(ToString::to_string)
+                    .chain(u.v6.iter().map(ToString::to_string))
+                    .collect(),
+                gateway4: u
+                    .default4
+                    .map(|g| g.map_or_else(|| "direct".to_string(), |g| g.to_string())),
+                gateway6: u
+                    .default6
+                    .map(|g| g.map_or_else(|| "direct".to_string(), |g| g.to_string())),
+                default4: uplinks.auto4.as_deref() == Some(name.as_str()),
+                default6: uplinks.auto6.as_deref() == Some(name.as_str()),
+                pointopoint: u.pointopoint,
+            })
+            .collect();
+        Status {
+            version: wanderlan_core::version_line().into(),
+            state: if self.last_error.is_some() {
+                SiteState::Error
+            } else {
+                SiteState::Running
+            },
+            site: Some(cfg.self_name().to_string()),
+            address: me.map(|s| s.address.to_string()),
+            online: me.is_none_or(|s| s.online),
+            trunk: Some(cfg.trunk().to_string()),
+            vlans: me.map(|s| cfg.network.effective_vlans(s).to_string()),
+            revision: cfg.network.revision,
+            fingerprint: derived.fingerprint.clone(),
+            local_fingerprint: config::local_fingerprint(&cfg.local),
+            pending,
+            last_error: self.last_error.clone(),
+            peers,
+            sites,
+            blocked,
+            invites: self.invites.list().len(),
+            trunk_traffic: trunks.first().cloned(),
+            trunks,
+            sync_problem: self.sync.sync_problem.clone(),
+            trunk_ports: cfg.local.trunk.clone(),
+            missing_ports: desired
+                .trunks
+                .iter()
+                .filter(|t| !links.iter().any(|l| l.name == t.name))
+                .map(|t| t.name.clone())
+                .collect(),
+            site_id: self.own_id().map(|id| id.to_string()),
+            breakout,
+            uplinks,
+            network: self.network.clone(),
+            tag: self.tag,
+            networks: self.host.networks(),
+            conflicts: self.conflicts.clone(),
+            shared_switch: self.shared_switch_status(),
+            bpf_access: self.sys.bpf_access(),
+            kernel: {
+                let mut notes = self.kernel_notes();
+                if let Some(why) = shapes.as_ref().and_then(|s| s.unavailable.as_ref()) {
+                    notes.push(format!("Shaper: {why}: the setting shape has no effect"));
+                }
+                notes
+            },
+            bpf_attach: self.sys.bpf_attach(),
+            bpf_programs: self.bpf_programs(&links, &view),
+        }
+    }
+
+    /// What the status reads of the kernel besides the links, at most
+    /// [`KERNEL_TTL`] old and never from before a reconcile that changed
+    /// something; with the shapers (`shapes`) and the IPv6 routers the
+    /// programs learned (`routers6`) where asked for.
+    async fn kernel_view(&self, shapes: bool, routers6: bool) -> Arc<KernelView> {
+        let applied = self.host.applied_count();
+        let cached = self
+            .kernel_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|v| {
+                v.at.elapsed() < KERNEL_TTL
+                    && v.applied == applied
+                    && (!shapes || v.shapes.is_some())
+                    && (!routers6 || v.routers6.is_some())
+            })
+            .cloned();
+        if let Some(view) = cached {
+            return view;
+        }
+        let at = Instant::now();
+        let programs = self.sys.net.programs_in_place().await.unwrap_or_else(|e| {
+            debug!("{e}");
+            Vec::new()
+        });
+        let counts = self.sys.hook_counts().await.unwrap_or_else(|e| {
+            debug!("{e}");
+            BTreeMap::new()
+        });
+        let shapes = if shapes {
+            Some(self.sys.shape_state().await)
+        } else {
+            None
+        };
+        let routers6 = if routers6 {
+            Some(self.sys.routers6().await.unwrap_or_else(|e| {
+                debug!("{e}");
+                Vec::new()
+            }))
+        } else {
+            None
+        };
+        let view = Arc::new(KernelView {
+            at,
+            applied,
+            programs,
+            counts,
+            shapes,
+            routers6,
+        });
+        *self
+            .kernel_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view.clone());
+        view
+    }
+
+    /// The BPF programs of wanderlan on the interfaces of the box (`links`),
+    /// on TCX links and on filters, for the status (as `view` holds them).
+    fn bpf_programs(
+        &self,
+        links: &[wanderlan_core::sys::LinkState],
+        view: &KernelView,
+    ) -> Vec<api::BpfProgram> {
+        let mut out: Vec<api::BpfProgram> = view
+            .programs
+            .iter()
+            .filter_map(|&(index, direction, tcx, ref state)| {
+                let link = links.iter().find(|l| l.index == index)?;
+                Some(api::BpfProgram {
+                    interface: link.name.clone(),
+                    direction: match direction {
+                        Direction::Ingress => "ingress",
+                        Direction::Egress => "egress",
+                    }
+                    .into(),
+                    attach: if tcx { "tcx" } else { "cls_bpf" }.into(),
+                    program: state
+                        .hash
+                        .map(|hash| hook::program_name(direction, hash))
+                        .unwrap_or_default(),
+                    name: state.name.clone(),
+                    own: state.own,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.interface, &a.direction).cmp(&(&b.interface, &b.direction)));
+        out
+    }
+
+    /// What the programs counted that the status shows (frames split,
+    /// Packet Too Big sent, frames the VLAN rules drop), as `counted(index,
+    /// direction, what)` says it: `None` where this daemon did not put the
+    /// program there (that of a daemon before counts into the map of that
+    /// one, until it changes). As `view` holds them.
+    fn counted(
+        &self,
+        desired: &desired::Desired,
+        links: &[wanderlan_core::sys::LinkState],
+        view: &KernelView,
+    ) -> impl Fn(u32, Direction, hook::Count) -> Option<u64> + use<> {
+        let counts = view.counts.clone();
+        // Where something is counted: the tunnels that split, the trunk
+        // ports whose VLAN rules drop.
+        let places: BTreeSet<(&str, Direction)> = desired
+            .frag
+            .keys()
+            .map(|port| (port.as_str(), Direction::Egress))
+            .chain(desired.trunks.iter().flat_map(|t| {
+                t.tc.iter()
+                    .filter(|r| r.action == TcAction::Drop)
+                    .map(|r| (t.name.as_str(), r.direction))
+            }))
+            .collect();
+        let mut own = BTreeSet::new();
+        for (name, direction) in places {
+            let Some(link) = links.iter().find(|l| l.name == name) else {
+                continue;
+            };
+            if view
+                .hook(link.index, direction)
+                .is_some_and(|state| state.own)
+            {
+                own.insert((link.index, direction));
+            }
+        }
+        move |index, direction, what| {
+            own.contains(&(index, direction))
+                .then(|| counts.get(&(index, what)).copied().unwrap_or(0))
+        }
+    }
+
+    /// What the kernel lacks and the way wanderlan takes instead: what the
+    /// system found out while setting up, the functions the check at the
+    /// start found missing, and its hints (what else on the box gets in the
+    /// way, e.g. dhcpcd).
+    fn kernel_notes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(why) = self.sys.bpf_unavailable() {
+            out.push(format!(
+                "BPF: no MSS clamping, no VLAN mappings, no split horizon where VLANs pass on between servers, no splitting of packets too large for the path, no broadcast DHCP replies, no clients behind NAT, no local breakout ({why})"
+            ));
+        }
+        if let Some((missing, hints)) = KERNEL_MISSING.get() {
+            out.extend(missing.iter().chain(hints).cloned());
+        }
+        out
+    }
+
+    /// MAC addresses per bridge port (learned ones), at most
+    /// `FDB_CACHE_TTL` old: the FDB can be large and the status is asked
+    /// for every second.
+    async fn macs_per_port(&self) -> MacCounts {
+        let cached = self
+            .fdb_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < FDB_CACHE_TTL)
+            .map(|(_, counts)| counts.clone());
+        if let Some(counts) = cached {
+            return counts;
+        }
+        let fdb = self.sys.fdb().await.unwrap_or_default();
+        self.count_macs(&fdb)
+    }
+
+    /// The trunks in one switch network with a peer, for the status.
+    fn shared_switch_status(&self) -> Vec<api::SharedSwitch> {
+        self.shared
+            .iter()
+            .map(|(key, state)| state.status(key, self.runtime.dhcp_broadcast.contains(key)))
+            .collect()
+    }
+}

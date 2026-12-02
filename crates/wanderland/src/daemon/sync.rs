@@ -1,0 +1,1151 @@
+//! The configuration sync of a network: a newer network a peer announces is
+//! fetched (from a server or the uplink) or merged (the changes of a
+//! client), a client sends its changes to its uplink, and [`SyncState`]
+//! keeps what the sync knows between its rounds.
+
+use wanderlan_core::config::{Diagnostic, render_network_wire};
+use wanderlan_core::merge3;
+use wanderlan_core::policy;
+use wanderlan_core::sync;
+
+use super::*;
+
+/// Wait time after a failed fetch before trying the same peer again.
+const FETCH_BACKOFF: Duration = Duration::from_secs(30);
+/// The longest pause before a configuration that could not be applied
+/// here is tried again (the pause doubles from [`FETCH_BACKOFF`]).
+const FETCH_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// A configuration of a peer that could not be applied here.
+#[derive(Debug, Clone)]
+pub(super) struct SyncFailed {
+    /// Its revision.
+    pub(super) revision: u64,
+    /// Why not (the last time).
+    pub(super) why: String,
+    /// Tries in a row.
+    failures: u32,
+}
+/// How long a rejected configuration is not fetched again.
+const REJECT_TTL: Duration = Duration::from_secs(600);
+/// How long a client waits after a push that failed (no answer).
+const PUSH_RETRY: Duration = Duration::from_secs(5);
+/// How long a client waits for its uplink to take over a change before it
+/// asks whether the uplink refused it.
+const RESYNC_AFTER: Duration = Duration::from_secs(15);
+
+/// How long a client with a key may announce another network than its view
+/// without sending it before its server counts its revision on (it does not
+/// know it is a client here: made one while it was away).
+const NUDGE_AFTER: Duration = Duration::from_secs(30);
+
+/// Why the last change of a client was refused here, and when.
+#[derive(Debug, Clone)]
+pub(super) struct Refusal {
+    pub(super) reason: String,
+    /// The fingerprint of the refused network, if known.
+    pub(super) fingerprint: Option<String>,
+    /// On the clock of the probe table (compared with its announces).
+    pub(super) at: std::time::Instant,
+}
+
+/// Fingerprints of configurations that were rejected and are not fetched
+/// again for [`REJECT_TTL`]; after that they get another chance. Those that
+/// did not fit this site (`retry`) get it with the next change made here.
+#[derive(Debug, Default)]
+pub(super) struct Rejected(BTreeMap<String, (Instant, bool)>);
+
+impl Rejected {
+    fn insert(&mut self, fingerprint: String, now: Instant, retry: bool) {
+        self.0.retain(|_, (until, _)| *until > now);
+        self.0.insert(fingerprint, (now + REJECT_TTL, retry));
+    }
+
+    /// The fingerprints still rejected at `now`.
+    fn active(&self, now: Instant) -> BTreeSet<String> {
+        self.0
+            .iter()
+            .filter(|(_, (until, _))| *until > now)
+            .map(|(fp, _)| fp.clone())
+            .collect()
+    }
+
+    /// A change made here may make those fit that did not.
+    pub(super) fn retry(&mut self) {
+        self.0.retain(|_, (_, retry)| !*retry);
+    }
+}
+
+/// What became of a network taken over from a peer.
+#[derive(Debug)]
+enum TakeOver {
+    /// Applied (or there was nothing to do).
+    Applied,
+    /// Not taken over; the client learns why.
+    Refused(String),
+    /// Could not be applied now; tried again later.
+    Failed(String),
+}
+
+/// What the configuration sync knows: what this site keeps from its peers,
+/// what it sent its uplink and how that went. A reset starts it anew
+/// ([`SyncState::new`]); the flags of a fetch, a push or a join running stay
+/// in the controller (their tasks answer into them).
+pub(super) struct SyncState {
+    /// Fingerprints not to fetch again, until when.
+    pub(super) rejected: Rejected,
+    /// Clients whose last change was refused here, with the reason.
+    pub(super) refused: BTreeMap<SiteId, Refusal>,
+    /// The last push of each client that was refused here: the hash and the
+    /// length of its text, why, and when. The same text again within
+    /// [`REJECT_TTL`] gets the same answer without being read again.
+    pub(super) refused_push: BTreeMap<SiteId, (u64, usize, String, Instant)>,
+    /// Since when the uplink has not taken over a change of this site.
+    pub(super) diverged_since: Option<Instant>,
+    /// Why the last change of this site was not taken over by its uplink.
+    pub(super) sync_problem: Option<String>,
+    /// The version each client of this site should have (its view).
+    pub(super) expected: BTreeMap<SiteId, Version>,
+    /// The name this site had before it was renamed last. Its uplink may
+    /// give it back (a newer network of the uplink that does not have the
+    /// rename yet wins, like for every change of this site).
+    pub(super) renamed_from: Option<String>,
+    pub(super) fetch_backoff: BTreeMap<SiteId, Instant>,
+    /// The configurations of peers that could not be applied here (until one
+    /// can, or they have another).
+    pub(super) sync_failed: BTreeMap<SiteId, SyncFailed>,
+    pub(super) grace: BTreeMap<SiteId, (Ipv4Addr, Instant)>,
+    /// The keys of the peers in `grace`: with them they still fetch the new
+    /// network (authenticated), e.g. a server that became a client of
+    /// another site learns so from its old peers.
+    pub(super) grace_keys: BTreeMap<SiteId, PeerKeys>,
+    /// The peers the last configuration change put in grace (taken by the
+    /// pending change it makes).
+    pub(super) grace_added: Vec<SiteId>,
+    /// Changes of clients of this site (by client, their fingerprint) that
+    /// this client passed on and its uplink has not taken over yet: if the
+    /// uplink refuses, so does this site, and the client learns why.
+    pub(super) relayed: BTreeMap<SiteId, String>,
+    /// A change made on this site itself (not passed on from a client) is
+    /// in what the uplink has not taken over yet: a refusal may be about it.
+    pub(super) own_change_up: bool,
+    /// Since when the uplink has a newer network while this site sends it
+    /// its change first (else the newer network replaces it).
+    pub(super) push_first_since: Option<Instant>,
+    /// What the uplink announced when it took over the push of this site,
+    /// and when: until it confirms the change it still announces that one,
+    /// which would undo the change here (for a while).
+    pub(super) push_taken: Option<(String, Instant)>,
+    /// The networks confirmed here last: the bases of a three-way merge.
+    pub(super) known: merge3::Known,
+    /// What the confirmed network was made from.
+    pub(super) ancestry: Ancestry,
+    /// The fingerprint of the confirmed network if it holds a change made
+    /// here (or put together here) that others may not have.
+    pub(super) own_change: Option<String>,
+    /// Where the next change applied comes from (set by a takeover).
+    pub(super) next_lineage: Option<Lineage>,
+    /// Clients with a key that announce another network than their view and
+    /// send nothing: that network, since when, and whether this site counted
+    /// its revision on for them.
+    pub(super) silent_clients: BTreeMap<SiteId, (String, Instant, bool)>,
+    /// After a failed push: not before then again.
+    pub(super) push_retry_at: Instant,
+    /// The fingerprint of the network last pushed to the uplink.
+    pub(super) pushed: Option<String>,
+    /// The uplink refused that push: the fingerprint and why (its view may
+    /// not say so, e.g. after a restart there).
+    pub(super) push_refused: Option<(String, String)>,
+}
+
+impl SyncState {
+    /// Nothing known yet (the start, a reset): a push may go at once (`now`).
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            rejected: Rejected::default(),
+            refused: BTreeMap::new(),
+            refused_push: BTreeMap::new(),
+            diverged_since: None,
+            sync_problem: None,
+            expected: BTreeMap::new(),
+            renamed_from: None,
+            fetch_backoff: BTreeMap::new(),
+            sync_failed: BTreeMap::new(),
+            grace: BTreeMap::new(),
+            grace_keys: BTreeMap::new(),
+            grace_added: Vec::new(),
+            relayed: BTreeMap::new(),
+            own_change_up: false,
+            push_first_since: None,
+            push_taken: None,
+            known: merge3::Known::default(),
+            ancestry: Ancestry::default(),
+            own_change: None,
+            next_lineage: None,
+            silent_clients: BTreeMap::new(),
+            push_retry_at: now,
+            pushed: None,
+            push_refused: None,
+        }
+    }
+}
+
+impl Controller {
+    /// Fetches a newer network from a peer, if one announces it: from a server
+    /// or the uplink (replacing the own network), otherwise the changes of a
+    /// client (merged into the own network).
+    pub(super) fn maybe_sync(&mut self) {
+        if self.pending.is_some() || self.fetching || self.reload_wanted {
+            return;
+        }
+        let Some(confirmed) = &self.confirmed else {
+            return;
+        };
+        let me = confirmed.self_id();
+        let ours = match self.derived().confirmed {
+            Some(v) => v,
+            None => Version::of(&confirmed.network),
+        };
+        let tunnels: Vec<(SiteId, TunnelKind)> = topology::tunnels_for(&confirmed.network, me)
+            .into_iter()
+            .map(|t| (t.peer.id, t.kind))
+            .collect();
+        let now = Instant::now();
+        let table = self.probes.read().map(|t| t.clone()).unwrap_or_default();
+        let rejected = self.sync.rejected.active(now);
+        let mut upstream: Vec<(SiteId, Version)> = Vec::new();
+        let mut client_changes: Option<(SiteId, Version)> = None;
+        let mut adopt: Option<(SiteId, u64)> = None;
+        let mut resync: Option<SiteId> = None;
+        let mut push: Option<SiteId> = None;
+        let mut nudge: Option<(SiteId, u64)> = None;
+        let mut in_sync_again: Vec<SiteId> = Vec::new();
+        // A change of this site (or of its clients) the uplink may not have.
+        let unsent = self.sync.own_change_up || !self.sync.relayed.is_empty();
+        for (name, kind) in &tunnels {
+            let Some(probe) = table.get(name) else {
+                continue;
+            };
+            let Some(announce) = probe.announce else {
+                continue;
+            };
+            // A configuration that could not be applied here is settled
+            // once the peer has another one, or ours: its pause ends (once;
+            // a failure after that pauses again).
+            if self.sync.sync_failed.get(name).is_some_and(|f| {
+                f.revision != announce.revision
+                    || fingerprint_hex(&announce.fingerprint) == ours.fingerprint
+            }) {
+                self.sync.sync_failed.remove(name);
+                self.sync.fetch_backoff.remove(name);
+            }
+            if self.sync.fetch_backoff.get(name).is_some_and(|t| *t > now) {
+                continue;
+            }
+            // A revision that no network.toml can hold, or a jump far
+            // ahead (written by hand somewhere), is not adopted.
+            if announce.revision > config::MAX_REVISION
+                || announce.revision > ours.revision.saturating_add(config::MAX_REVISION_STEP)
+            {
+                continue;
+            }
+            let theirs = Version {
+                revision: announce.revision,
+                fingerprint: fingerprint_hex(&announce.fingerprint),
+            };
+            match kind {
+                TunnelKind::Server | TunnelKind::Uplink
+                    if theirs.fingerprint == ours.fingerprint =>
+                {
+                    // Same content, only a newer revision number: no fetch.
+                    if theirs.revision > ours.revision && adopt.is_none() {
+                        adopt = Some((*name, theirs.revision));
+                    }
+                    if *kind == TunnelKind::Uplink {
+                        self.sync.diverged_since = None;
+                        // The uplink has what this site passed on.
+                        self.sync.relayed.clear();
+                        self.sync.own_change_up = false;
+                    }
+                }
+                _ if rejected.contains(&theirs.fingerprint) => {}
+                TunnelKind::Server => upstream.push((*name, theirs)),
+                // The uplink has the last word on what this site knows, after
+                // it got what this site changed (for a while: one that does
+                // not answer pushes does not hold the sync up).
+                TunnelKind::Uplink if theirs.revision > ours.revision => {
+                    self.sync.diverged_since = None;
+                    let since = *self.sync.push_first_since.get_or_insert(now);
+                    let first = unsent
+                        && self.peer_keys.contains_key(name)
+                        && probe.reachable
+                        && now.duration_since(since) < RESYNC_AFTER;
+                    if !first || self.sync.pushed.as_deref() == Some(ours.fingerprint.as_str()) {
+                        // Taken over there a moment ago: what it announces
+                        // is from before (it confirms the change soon).
+                        let taken = self.sync.push_taken.as_ref().is_some_and(|(fp, at)| {
+                            *fp == theirs.fingerprint && now.duration_since(*at) < RESYNC_AFTER
+                        });
+                        if !self.pushing && !taken {
+                            upstream.push((*name, theirs));
+                        }
+                    } else {
+                        push = Some(*name);
+                    }
+                }
+                TunnelKind::Uplink => {
+                    // A change of this site that the uplink has not taken
+                    // over (yet): sent to it at once (its uplink never
+                    // fetches from a client with a key), and after a while
+                    // ask whether it refused it.
+                    let since = *self.sync.diverged_since.get_or_insert(now);
+                    if self.peer_keys.contains_key(name)
+                        && probe.reachable
+                        && self.sync.pushed.as_deref() != Some(ours.fingerprint.as_str())
+                    {
+                        push = Some(*name);
+                    }
+                    if probe.reachable && now.duration_since(since) >= RESYNC_AFTER {
+                        resync = Some(*name);
+                    }
+                }
+                TunnelKind::Client => {
+                    let Some(expected) = self.sync.expected.get(name) else {
+                        continue;
+                    };
+                    if theirs.fingerprint == expected.fingerprint {
+                        self.sync.silent_clients.remove(name);
+                        // Back in sync only by an announce made after a
+                        // refusal: a pushed change arrives before the
+                        // client's next probe announces it.
+                        if self
+                            .sync
+                            .refused
+                            .get(name)
+                            .is_none_or(|r| probe.announced_at.is_some_and(|t| t > r.at))
+                        {
+                            in_sync_again.push(*name);
+                        }
+                    } else if theirs.revision < expected.revision {
+                        // It fetches its view.
+                        self.sync.silent_clients.remove(name);
+                    } else if !self.peer_keys.contains_key(name) {
+                        if client_changes.is_none() {
+                            client_changes = Some((*name, theirs));
+                        }
+                    } else {
+                        // A client with a key sends its changes itself. One
+                        // that does not for a while does not know it is a
+                        // client here (made one while it was away, it takes
+                        // this site for a server): with a revision above its
+                        // own it fetches its view (once per network of it).
+                        let entry = self
+                            .sync
+                            .silent_clients
+                            .entry(*name)
+                            .or_insert_with(|| (theirs.fingerprint.clone(), now, false));
+                        if entry.0 != theirs.fingerprint {
+                            *entry = (theirs.fingerprint.clone(), now, false);
+                        }
+                        if !entry.2 && now.duration_since(entry.1) >= NUDGE_AFTER && nudge.is_none()
+                        {
+                            entry.2 = true;
+                            nudge = Some((*name, theirs.revision));
+                        }
+                    }
+                }
+            }
+        }
+        // A client that is in sync again has nothing refused any more.
+        let mut republish = false;
+        for name in in_sync_again {
+            republish |= self.sync.refused.remove(&name).is_some();
+        }
+        if republish {
+            self.publish();
+        }
+        if let Some((peer, revision)) = adopt {
+            self.adopt_revision(peer, revision);
+            return;
+        }
+        if let Some((peer, revision)) = nudge {
+            let label = self.peer_label(peer);
+            self.events.emit(
+                Level::Info,
+                Some(&label),
+                format!(
+                    "Client \"{label}\" has another network (revision {revision}) and does not send it; this site counts its revision on, so that it fetches its view"
+                ),
+            );
+            self.adopt_revision(peer, config::next_revision(revision.max(ours.revision)));
+            return;
+        }
+        if !unsent || !upstream.is_empty() {
+            self.sync.push_first_since = None;
+        }
+        if let Some(peer) = push.filter(|_| {
+            !self.pushing && upstream.is_empty() && Instant::now() >= self.sync.push_retry_at
+        }) {
+            self.push_to(peer, &ours.fingerprint);
+        }
+        // Not asked while the uplink decides on a push: its answer could be
+        // older than its decision. A refusal is fetched right after it.
+        if self.pushing {
+            resync = None;
+        }
+        // Newer versions from servers or the uplink first, then changes of
+        // a client, then the question whether the uplink refused ours.
+        let chosen = sync::choose(
+            &ours,
+            upstream.iter().map(|(n, v)| (*n, v.clone())),
+            &rejected,
+        )
+        .map(|(n, v)| (n, Some(v), FetchMode::Replace))
+        .or_else(|| client_changes.map(|(n, v)| (n, Some(v), FetchMode::Merge)))
+        .or_else(|| resync.map(|n| (n, None, FetchMode::Resync)));
+        let Some((peer, version, mode)) = chosen else {
+            return;
+        };
+        let Some(target) = self.control_target(peer) else {
+            return;
+        };
+        let label = self.peer_label(peer);
+        match (&mode, version) {
+            (FetchMode::Merge, Some(v)) => self.events.emit(
+                Level::Info,
+                Some(&label),
+                format!(
+                    "Client \"{label}\" has changes (revision {}, here: {}); fetching them",
+                    v.revision, ours.revision
+                ),
+            ),
+            (FetchMode::Resync, _) => {
+                // Asked again only after another wait.
+                self.sync.diverged_since = Some(now);
+                debug!("Asking \"{label}\" whether it took over the change of this site");
+            }
+            (_, Some(v)) => self.events.emit(
+                Level::Info,
+                Some(&label),
+                format!(
+                    "Peer \"{label}\" has network revision {} (here: {}); fetching it",
+                    v.revision, ours.revision
+                ),
+            ),
+            (_, None) => {}
+        }
+        self.fetching = true;
+        let inputs = self.inputs.clone();
+        // Authenticated where both know each other's identity.
+        let keyed = self.own_id().zip(self.peer_keys.get(&peer).cloned());
+        tokio::spawn(async move {
+            let result = match keyed {
+                Some((me, k)) => sync_net::fetch_sync(target, me, k.id, &k.keys).await,
+                None => sync_net::fetch(target).await,
+            }
+            .map_err(|e| format!("{e:#}"));
+            let _ = inputs.send(Input::Fetched { peer, mode, result }).await;
+        });
+    }
+
+    /// Where the daemon of `peer` listens: the control port its probes say
+    /// it uses now, else where its authenticated probes come from (it may
+    /// just have moved to another port, which this site learns only with
+    /// its network), else its control port in the network.
+    pub(super) fn control_target(&self, peer: SiteId) -> Option<SocketAddrV4> {
+        let cfg = self.confirmed.as_ref()?;
+        let addr = *self.direct_peers().get(&peer)?;
+        if let Some((control, _)) = self.runtime.peer_ports.get(&peer) {
+            return Some(SocketAddrV4::new(addr, *control));
+        }
+        let seen = self
+            .probes
+            .read()
+            .ok()
+            .and_then(|t| t.get(&peer).and_then(|p| p.control_at))
+            .filter(|at| *at.ip() == addr);
+        Some(seen.unwrap_or_else(|| SocketAddrV4::new(addr, cfg.network.control_port_of(peer))))
+    }
+
+    /// Sends this site's network to its uplink (`SYNC` with a body).
+    fn push_to(&mut self, peer: SiteId, fingerprint: &str) {
+        let Some(target) = self.control_target(peer) else {
+            return;
+        };
+        let Some(cfg) = &self.confirmed else { return };
+        let (Some(me), Some(k)) = (self.own_id(), self.peer_keys.get(&peer).cloned()) else {
+            return;
+        };
+        let text = with_base(render_network_wire(&cfg.network), &self.sync.ancestry);
+        self.pushing = true;
+        self.sync.pushed = Some(fingerprint.to_string());
+        debug!(
+            "Sending the changes of this site to \"{}\"",
+            self.peer_label(peer)
+        );
+        let inputs = self.inputs.clone();
+        tokio::spawn(async move {
+            let result = sync_net::push_sync(target, me, k.id, &k.keys, &text)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = inputs.send(Input::Pushed { peer, result }).await;
+        });
+    }
+
+    /// Remembers a fingerprint that is not fetched again for a while.
+    pub(super) fn reject(&mut self, fingerprint: String) {
+        self.sync
+            .rejected
+            .insert(fingerprint, Instant::now(), false);
+    }
+
+    /// The highest revision a server peer or the uplink announces (within a
+    /// step of the confirmed one).
+    pub(super) fn upstream_revision(&self) -> u64 {
+        let Some(cfg) = &self.confirmed else {
+            return 0;
+        };
+        let limit = cfg
+            .network
+            .revision
+            .saturating_add(config::MAX_REVISION_STEP);
+        let upstream: BTreeSet<SiteId> = topology::tunnels_for(&cfg.network, cfg.self_id())
+            .into_iter()
+            .filter(|t| matches!(t.kind, TunnelKind::Server | TunnelKind::Uplink))
+            .map(|t| t.peer.id)
+            .collect();
+        self.probes.read().map_or(0, |t| {
+            t.iter()
+                .filter(|(id, p)| p.reachable && upstream.contains(*id))
+                .filter_map(|(_, p)| p.announce.map(|a| a.revision))
+                .filter(|r| *r <= limit)
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
+    /// Takes over a newer revision number with the same content, without a
+    /// fetch, an apply or a countdown.
+    fn adopt_revision(&mut self, peer: SiteId, revision: u64) {
+        let Some(mut cfg) = self.confirmed.clone() else {
+            return;
+        };
+        cfg.network.revision = revision;
+        self.keep_edits();
+        if let Err(e) = self.paths.write_confirmed(&cfg) {
+            let message = format!("cannot write the configuration files: {e:#}");
+            if self.last_repeated.as_deref() != Some(message.as_str()) {
+                warn!("{message}");
+                self.last_repeated = Some(message);
+            }
+            return;
+        }
+        debug!(
+            "Peer \"{}\" has revision {revision} with the same content; taken over",
+            self.peer_label(peer)
+        );
+        self.follow_lineage(&cfg.network, None);
+        self.confirmed = Some(cfg.clone());
+        self.set_config(Some(cfg));
+    }
+
+    pub(super) async fn fetched(
+        &mut self,
+        peer: SiteId,
+        mode: FetchMode,
+        result: Result<String, String>,
+    ) {
+        self.fetching = false;
+        let text = match result {
+            Ok(t) => t,
+            Err(e) => {
+                self.sync
+                    .fetch_backoff
+                    .insert(peer, Instant::now() + FETCH_BACKOFF);
+                let label = self.peer_label(peer);
+                self.events.emit(
+                    Level::Warn,
+                    Some(&label),
+                    format!("Cannot fetch the configuration from \"{label}\": {e}"),
+                );
+                return;
+            }
+        };
+        // A change was applied here meanwhile: fetched again once it is
+        // confirmed or rolled back (taking it over now would only fail, after
+        // telling that it replaces that change).
+        if self.pending.is_some() {
+            return;
+        }
+        self.take_over(peer, mode, text).await;
+    }
+
+    /// A client pushed its network: taken over like a fetched one (what the
+    /// client may change), if nothing else is pending.
+    pub(super) async fn pushed_to_us(
+        &mut self,
+        peer: SiteId,
+        text: String,
+    ) -> sync_net::PushAnswer {
+        let now = Instant::now();
+        // Busy (tried again later), or no client with a key: the text is not
+        // read at all.
+        if self.pending.is_some() || self.fetching {
+            return sync_net::PushAnswer::Busy;
+        }
+        if !self.peer_keys.contains_key(&peer) {
+            return sync_net::PushAnswer::Refused("not a client with a key".into());
+        }
+        // A refused change comes again every few seconds: the same answer
+        // at once, without reading it, warning or publishing again.
+        let hash = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::hash::DefaultHasher::new();
+            text.hash(&mut hasher);
+            hasher.finish()
+        };
+        let len = text.len();
+        if let Some((h, l, reason, at)) = self.sync.refused_push.get(&peer)
+            && (*h, *l) == (hash, len)
+            && now.duration_since(*at) < REJECT_TTL
+        {
+            return sync_net::PushAnswer::Refused(reason.clone());
+        }
+        let answer = self.take_pushed(peer, text, now).await;
+        if let sync_net::PushAnswer::Refused(reason) = &answer {
+            self.sync
+                .refused_push
+                .insert(peer, (hash, len, reason.clone(), now));
+        }
+        answer
+    }
+
+    /// The rest of [`Self::pushed_to_us`]: the text is read.
+    async fn take_pushed(
+        &mut self,
+        peer: SiteId,
+        text: String,
+        now: Instant,
+    ) -> sync_net::PushAnswer {
+        // Another change than the one that could not be applied: no pause.
+        let pushed = config::parse_network(&text).ok().and_then(|p| p.network);
+        let other = match (self.sync.sync_failed.get(&peer), &pushed) {
+            (Some(failed), Some(network)) => failed.revision != network.revision,
+            _ => false,
+        };
+        if other {
+            self.sync.sync_failed.remove(&peer);
+            self.sync.fetch_backoff.remove(&peer);
+        }
+        // The last attempt failed a moment ago (tried again later).
+        if self.sync.fetch_backoff.get(&peer).is_some_and(|t| *t > now) {
+            return sync_net::PushAnswer::Busy;
+        }
+        // A change rolled back or refused here is not taken over again.
+        if let Some(network) = pushed
+            && self
+                .sync
+                .rejected
+                .active(now)
+                .contains(&config::fingerprint(&network))
+        {
+            let reason = self.sync.refused.get(&peer).map_or_else(
+                || "it was rolled back or refused here".to_string(),
+                |r| r.reason.clone(),
+            );
+            return sync_net::PushAnswer::Refused(reason);
+        }
+        let label = self.peer_label(peer);
+        self.events.emit(
+            Level::Info,
+            Some(&label),
+            format!("Client \"{label}\" sent changes"),
+        );
+        // It is not silent.
+        self.sync.silent_clients.remove(&peer);
+        match self.take_over(peer, FetchMode::Merge, text).await {
+            TakeOver::Applied => sync_net::PushAnswer::Ok,
+            TakeOver::Refused(reason) => sync_net::PushAnswer::Refused(reason),
+            // Sent again soon.
+            TakeOver::Failed(why) => {
+                debug!("The change of client \"{label}\" is not applied now: {why}");
+                sync_net::PushAnswer::Busy
+            }
+        }
+    }
+
+    /// A change of client `peer` is not taken over: the client learns why
+    /// (in the answer to its push, with its next fetch).
+    fn refuse_client(
+        &mut self,
+        peer: SiteId,
+        fingerprint: Option<String>,
+        reason: String,
+    ) -> TakeOver {
+        if let Some(fingerprint) = &fingerprint {
+            self.reject(fingerprint.clone());
+        }
+        let label = self.peer_label(peer);
+        self.events.emit(
+            Level::Warn,
+            Some(&label),
+            format!("Not taking over the changes of client \"{label}\": {reason}"),
+        );
+        self.sync.refused.insert(
+            peer,
+            Refusal {
+                reason: reason.clone(),
+                fingerprint: fingerprint.clone(),
+                at: std::time::Instant::now(),
+            },
+        );
+        self.publish();
+        TakeOver::Refused(reason)
+    }
+
+    /// The uplink answered the push of this site's network.
+    pub(super) fn push_answered(
+        &mut self,
+        peer: SiteId,
+        result: Result<sync_net::PushAnswer, String>,
+    ) {
+        self.pushing = false;
+        let id = peer;
+        let peer = self.peer_label(peer);
+        match result {
+            Ok(sync_net::PushAnswer::Ok) => {
+                debug!("\"{peer}\" took over the change of this site");
+                let announced = self.probes.read().ok().and_then(|t| {
+                    let a = t.get(&id)?.announce?;
+                    Some(fingerprint_hex(&a.fingerprint))
+                });
+                self.sync.push_taken = announced.map(|fp| (fp, Instant::now()));
+            }
+            // Pushed again soon.
+            // Pushed again in a moment (not every second while it is busy).
+            Ok(sync_net::PushAnswer::Busy) => {
+                self.sync.pushed = None;
+                self.sync.push_retry_at = Instant::now() + PUSH_RETRY;
+            }
+            // The uplink's view says why (`refused`): fetched at once, its
+            // configuration applies again.
+            Ok(sync_net::PushAnswer::Refused(reason)) => {
+                debug!("\"{peer}\" refused the change of this site: {reason}");
+                self.sync.push_refused = self.sync.pushed.clone().map(|fp| (fp, reason.clone()));
+                self.sync.diverged_since = Instant::now().checked_sub(RESYNC_AFTER);
+            }
+            Err(e) => {
+                self.sync.pushed = None;
+                self.sync.push_retry_at = Instant::now() + PUSH_RETRY;
+                self.events.emit(
+                    Level::Warn,
+                    Some(&peer),
+                    format!("Cannot send the changes of this site to \"{peer}\": {e}"),
+                );
+            }
+        }
+    }
+
+    /// True if this site is a client (it has an uplink).
+    pub(super) fn has_uplink(&self) -> bool {
+        self.confirmed
+            .as_ref()
+            .and_then(Config::self_site)
+            .is_some_and(|s| s.uplink.is_some())
+    }
+
+    /// Why the uplink refused this site's change (its view says so, or its
+    /// answer to the push did): none if it refused another network than
+    /// this site has now (it changed again since, that one is sent).
+    fn refusal_of_ours(&self, text: &str) -> Option<String> {
+        let ours = self
+            .confirmed
+            .as_ref()
+            .map(|c| config::fingerprint(&c.network));
+        // The answer to the push counts too.
+        let answered = || {
+            self.sync
+                .push_refused
+                .as_ref()
+                .filter(|(fp, _)| Some(fp) == ours.as_ref())
+                .map(|(_, reason)| reason.clone())
+        };
+        let Some(reason) = refusal(text) else {
+            return answered();
+        };
+        match header(text, REFUSED_FP_MARKER) {
+            Some(fp) if Some(fp.trim()) != ours.as_deref() => answered(),
+            _ => Some(reason.to_string()),
+        }
+    }
+
+    /// The uplink refused the change of this site: its configuration
+    /// applies again.
+    fn uplink_refused(&mut self, peer: &str, reason: &str) {
+        self.events.emit(
+            Level::Warn,
+            Some(peer),
+            format!(
+                "The change of this site was not taken over by \"{peer}\": {reason}; its configuration applies again"
+            ),
+        );
+        self.sync.sync_problem = Some(format!(
+            "Your change was not taken over by \"{peer}\": {reason}"
+        ));
+        self.sync.diverged_since = None;
+        self.sync.push_refused = None;
+        // Only changes of its clients in it: refused here too, so they are
+        // not merged and passed on again (they learn why). With a change of
+        // its own in it the refusal may be about that one: the clients'
+        // changes are passed on again by themselves.
+        let relayed = std::mem::take(&mut self.sync.relayed);
+        if !std::mem::take(&mut self.sync.own_change_up) {
+            for (client, fingerprint) in relayed {
+                self.refuse_client(
+                    client,
+                    Some(fingerprint),
+                    format!("\"{peer}\" refused it: {reason}"),
+                );
+            }
+        }
+    }
+
+    /// A newer network of a server (`theirs`, made from `ancestry`) and a
+    /// change of this site it lacks: put together (`Some`), or why not
+    /// (`Err`: this site's change is lost). `None`: nothing of this site is
+    /// lost. A client takes what its uplink has (it sent its changes first).
+    fn concurrent(
+        &self,
+        theirs: &Network,
+        ancestry: &Ancestry,
+        local: &config::Local,
+    ) -> Result<Option<merge3::Merge3>, String> {
+        let Some(ours) = &self.confirmed else {
+            return Ok(None);
+        };
+        if self.has_uplink() {
+            return Ok(None);
+        }
+        let own =
+            self.sync.own_change.as_deref() == Some(config::fingerprint(&ours.network).as_str());
+        match merge3::on_replace(
+            (&ours.network, &self.sync.ancestry),
+            own,
+            &self.sync.known,
+            (theirs, ancestry),
+        ) {
+            merge3::Replace::Take => Ok(None),
+            merge3::Replace::Loses => Err(if ancestry.is_empty() {
+                "it does not tell what it was made from".to_string()
+            } else {
+                "where both started from is not known here (any more)".to_string()
+            }),
+            merge3::Replace::Merged(m) => {
+                // The change of this site (with what it took over from the
+                // sites below it) must be one they may make in theirs too,
+                // and both together must make a network.
+                policy::check_relayed(theirs, &m.network, ours.self_id())?;
+                if let Some(e) = config::validate(&m.network, Some(local))
+                    .into_iter()
+                    .find(Diagnostic::is_error)
+                {
+                    return Err(format!("together they are not valid: {}", e.message));
+                }
+                Ok(Some(m))
+            }
+        }
+    }
+
+    /// The change of this site that a newer network replaces: kept in a
+    /// file next to `network.toml`, with a warning.
+    fn keep_lost(&mut self, peer: &str, why: &str) {
+        let Some(ours) = &self.confirmed else { return };
+        let path = self
+            .paths
+            .network()
+            .with_extension(format!("toml.lost-{}", ours.network.revision));
+        let kept = match std::fs::write(&path, render_network(&ours.network)) {
+            Ok(()) => format!("it is kept in {}", path.display()),
+            Err(e) => format!("it could not be kept ({e})"),
+        };
+        self.events.emit(
+            Level::Warn,
+            Some(peer),
+            format!(
+                "The newer configuration from \"{peer}\" replaces a change made here that it does not have ({why}); {kept}"
+            ),
+        );
+    }
+
+    /// Takes over a network from `peer` (fetched, or pushed by a client).
+    async fn take_over(&mut self, id: SiteId, mode: FetchMode, text: String) -> TakeOver {
+        let Some(local) = self.confirmed.as_ref().map(|c| c.local.clone()) else {
+            return TakeOver::Failed("this site is not configured".into());
+        };
+        let peer = self.peer_label(id);
+        // A name the text does not have (the view of a client lacks the
+        // sites it does not see) is one this site knows.
+        let context = self.confirmed.as_ref().map(|c| c.network.clone());
+        let parsed = match config::parse_network_in(&text, context.as_ref()) {
+            Ok(p) => p.network,
+            Err(diags) => {
+                let msg = diags.first().map_or_else(String::new, ToString::to_string);
+                if mode == FetchMode::Merge {
+                    return self.refuse_client(id, None, format!("it cannot be read: {msg}"));
+                }
+                self.events.emit(
+                    Level::Warn,
+                    Some(&peer),
+                    format!("The configuration from \"{peer}\" cannot be read: {msg}"),
+                );
+                self.sync
+                    .fetch_backoff
+                    .insert(id, Instant::now() + FETCH_BACKOFF);
+                return TakeOver::Failed(msg);
+            }
+        };
+        let Some(network) = parsed else {
+            if mode == FetchMode::Merge {
+                return self.refuse_client(id, None, "it is empty".into());
+            }
+            // Nothing in it (e.g. only comments): not again every second.
+            self.sync
+                .fetch_backoff
+                .insert(id, Instant::now() + FETCH_BACKOFF);
+            return TakeOver::Failed("empty".into());
+        };
+        let fingerprint = config::fingerprint(&network);
+        // As the peer announces it (a merge or an identity claimed here
+        // gives the result another one).
+        let announced = network.revision;
+        let mut lineage = None;
+        let network = match mode {
+            FetchMode::Merge => {
+                let Some(own) = self.confirmed.as_ref().map(|c| c.network.clone()) else {
+                    return TakeOver::Failed("this site is not configured".into());
+                };
+                // Changed from an older view than the client gets now: its
+                // changes onto the current one.
+                let network = match merge3::rebase_view(
+                    &self.sync.known,
+                    &own,
+                    id,
+                    &network,
+                    &ancestry_of(&text),
+                ) {
+                    Some(m) => {
+                        if !m.conflicts.is_empty() {
+                            self.events.emit(
+                                Level::Warn,
+                                Some(&peer),
+                                format!(
+                                    "Client \"{peer}\" changed an older state of the network; where it changed what was changed here meanwhile, this site's is kept: {}",
+                                    m.conflicts.join(", ")
+                                ),
+                            );
+                        }
+                        m.network
+                    }
+                    None => network,
+                };
+                match view::merge(&own, &network, id) {
+                    Ok(merged) => {
+                        for (_, old, new) in wanderlan_core::rename::renames(&own, &merged.network)
+                        {
+                            self.events.emit(
+                                Level::Info,
+                                Some(&new),
+                                format!("Site \"{old}\" is now called \"{new}\""),
+                            );
+                        }
+                        merged.network
+                    }
+                    Err(e) => return self.refuse_client(id, Some(fingerprint), e),
+                }
+            }
+            FetchMode::Resync => {
+                let Some(reason) = self.refusal_of_ours(&text) else {
+                    // Not refused: the uplink may still take it over. A
+                    // change for an uplink with a key is sent again (it may
+                    // have forgotten a refusal, e.g. by a restart).
+                    self.sync.pushed = None;
+                    return TakeOver::Applied;
+                };
+                self.uplink_refused(&peer, &reason);
+                network
+            }
+            FetchMode::Replace => {
+                // Fetched because it was announced newer: what came must be.
+                let ours = self.confirmed.as_ref().map(|c| Version::of(&c.network));
+                if ours.is_some_and(|o| !Version::of(&network).is_newer_than(&o)) {
+                    debug!("The configuration fetched from \"{peer}\" is not newer; not used");
+                    self.sync
+                        .fetch_backoff
+                        .insert(id, Instant::now() + FETCH_BACKOFF);
+                    return TakeOver::Applied;
+                }
+                // The uplink refused what this site sent: it learns why.
+                if self.has_uplink()
+                    && let Some(reason) = self.refusal_of_ours(&text)
+                {
+                    self.uplink_refused(&peer, &reason);
+                }
+                // What the uplink has now replaces what this site passed on.
+                self.sync.relayed.clear();
+                self.sync.own_change_up = false;
+                self.sync.push_first_since = None;
+                let theirs = ancestry_of(&text);
+                lineage = Some(Lineage {
+                    source: fingerprint.clone(),
+                    ancestry: theirs.clone(),
+                    own: false,
+                });
+                // Another server changed it while this site did: both
+                // changes, else this site's is kept aside.
+                match self.concurrent(&network, &theirs, &local) {
+                    Ok(None) => network,
+                    Ok(Some(m)) => {
+                        let ours_fp = self
+                            .confirmed
+                            .as_ref()
+                            .map(|c| config::fingerprint(&c.network))
+                            .unwrap_or_default();
+                        lineage = Some(Lineage {
+                            source: config::fingerprint(&m.network),
+                            ancestry: Ancestry::joined(
+                                (&fingerprint, &theirs),
+                                (&ours_fp, &self.sync.ancestry),
+                            ),
+                            own: true,
+                        });
+                        let mut text = format!(
+                            "\"{peer}\" and this site changed the network at the same time; both changes are kept"
+                        );
+                        if !m.conflicts.is_empty() {
+                            text.push_str(&format!(
+                                "; where both changed the same, \"{peer}\"'s is kept: {}",
+                                m.conflicts.join(", ")
+                            ));
+                        }
+                        self.events.emit(Level::Warn, Some(&peer), text);
+                        m.network
+                    }
+                    Err(why) => {
+                        self.keep_lost(&peer, &why);
+                        network
+                    }
+                }
+            }
+        };
+        let previous = self.confirmed.as_ref().map(|c| c.network.clone());
+        // This site's own name back: its change was refused (Resync), or the
+        // uplink's newer network does not have the rename yet.
+        let me = self.confirmed.as_ref().map(Config::self_id);
+        let taken_back = mode == FetchMode::Resync
+            || self.sync.renamed_from.as_deref().is_some_and(|old| {
+                me.and_then(|me| network.site(me))
+                    .is_some_and(|s| s.name == old)
+            });
+        match sync::accept(
+            network,
+            &local,
+            previous.as_ref(),
+            taken_back,
+            self.own_id(),
+        ) {
+            Err(e) if mode == FetchMode::Merge => {
+                self.refuse_client(id, Some(fingerprint), e.to_string())
+            }
+            Err(e) => {
+                self.sync.rejected.insert(fingerprint, Instant::now(), true);
+                self.events.emit(
+                    Level::Warn,
+                    Some(&peer),
+                    format!("Not using the configuration from \"{peer}\": {e}"),
+                );
+                TakeOver::Failed(e.to_string())
+            }
+            Ok(cfg) => {
+                if mode == FetchMode::Merge {
+                    self.sync.refused.remove(&id);
+                }
+                let source = ChangeSource::Sync { peer: peer.clone() };
+                self.sync.next_lineage = lineage;
+                let revision = announced;
+                let result = self.apply(cfg, source, Some(id), None, None, false).await;
+                // What was announced is rejected too on a rollback (an
+                // identity claimed here makes the result differ from it).
+                if result.is_ok()
+                    && let Some(p) = &mut self.pending
+                {
+                    p.announced = Some(fingerprint.clone());
+                }
+                // A client's change this site passes on to its own uplink.
+                let has_uplink = self
+                    .confirmed
+                    .as_ref()
+                    .and_then(|c| c.self_site())
+                    .is_some_and(|s| s.uplink.is_some());
+                if result.is_ok() && mode == FetchMode::Merge && has_uplink {
+                    self.sync.relayed.insert(id, fingerprint.clone());
+                }
+                if let Err(e) = result {
+                    // Possibly transient (e.g. a busy kernel): again later,
+                    // the same one less and less often (every try changes
+                    // the box and takes it back).
+                    let failed = self.sync.sync_failed.entry(id).or_insert(SyncFailed {
+                        revision,
+                        why: String::new(),
+                        failures: 0,
+                    });
+                    if failed.revision != revision {
+                        failed.revision = revision;
+                        failed.failures = 0;
+                    }
+                    let news = failed.failures == 0 || failed.why != e.message;
+                    failed.why.clone_from(&e.message);
+                    failed.failures = failed.failures.saturating_add(1);
+                    let pause = FETCH_BACKOFF
+                        .saturating_mul(1 << failed.failures.saturating_sub(1).min(5))
+                        .min(FETCH_BACKOFF_MAX);
+                    self.sync.fetch_backoff.insert(id, Instant::now() + pause);
+                    let text = format!(
+                        "Cannot apply the configuration from \"{peer}\" (revision {revision}): {}; again in {} s",
+                        e.message,
+                        pause.as_secs()
+                    );
+                    if news {
+                        self.events.emit(Level::Warn, Some(&peer), text);
+                    } else {
+                        debug!("{text}");
+                    }
+                    return TakeOver::Failed(e.message);
+                }
+                self.sync.sync_failed.remove(&id);
+                TakeOver::Applied
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_configuration_gets_another_chance_later() {
+        let start = Instant::now();
+        let mut rejected = Rejected::default();
+        rejected.insert("aa".into(), start, false);
+        assert!(rejected.active(start).contains("aa"));
+        assert!(rejected.active(start + REJECT_TTL / 2).contains("aa"));
+        assert!(rejected.active(start + REJECT_TTL).is_empty());
+        // Expired entries are dropped when the next one is added.
+        rejected.insert("bb".into(), start + REJECT_TTL * 2, true);
+        assert_eq!(rejected.0.len(), 1);
+        // One that did not fit gets its chance with a change made here.
+        rejected.insert("cc".into(), start + REJECT_TTL * 2, false);
+        rejected.retry();
+        assert_eq!(rejected.active(start + REJECT_TTL * 2).len(), 1);
+    }
+}

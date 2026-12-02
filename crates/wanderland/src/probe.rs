@@ -51,6 +51,8 @@ use wanderlan_core::identity::{Identity, PairKeys, PeerIdentity, SiteId};
 use wanderlan_core::mtu::{self, wire, wire2};
 use wanderlan_core::nat;
 
+use crate::former::Formers;
+
 /// Interval between reachability/RTT probes.
 pub const RTT_INTERVAL: Duration = Duration::from_secs(5);
 /// Timeout of a reachability probe.
@@ -586,7 +588,7 @@ async fn run(
     history: crate::history::SharedHistory,
 ) {
     // The sockets of former control ports, answering on.
-    let mut formers: Vec<Former> = Vec::new();
+    let mut formers = Formers::default();
     // This run as its requests show it: one nonce, one count of sequence
     // numbers and when it began, for every socket of the control port. A
     // peer takes the requests from another port (or a socket opened again)
@@ -715,42 +717,26 @@ async fn run(
             info!(
                 "Still answering at the former control port {bind} until every peer uses the new one"
             );
-            formers.push(Former {
-                addr: bind,
-                task: tokio::spawn(answer_former(
+            formers.push(
+                bind,
+                tokio::spawn(answer_former(
                     socket,
                     config.clone(),
                     nonce_now.subscribe(),
                     former_seq.clone(),
                 )),
-            });
+            );
         }
     }
-    for former in formers {
-        former.task.abort();
-    }
-}
-
-/// A socket of a former control port of this daemon.
-struct Former {
-    addr: SocketAddrV4,
-    task: JoinHandle<()>,
+    // (The sockets of the former control ports close with `formers`.)
 }
 
 /// Closes the former sockets the configuration no longer keeps, and one at
 /// the port to bind now (moved back), before that is bound.
-async fn retire_formers(formers: &mut Vec<Former>, config: &ProbeConfig) {
+async fn retire_formers(formers: &mut Formers, config: &ProbeConfig) {
     let port = config.bind.map(|b| b.port());
-    let mut i = 0;
-    while i < formers.len() {
-        let addr = formers[i].addr;
-        if config.former.contains(&addr) && Some(addr.port()) != port {
-            i += 1;
-            continue;
-        }
-        let former = formers.swap_remove(i);
-        former.task.abort();
-        let _ = former.task.await;
+    let keep = |addr: SocketAddrV4| config.former.contains(&addr) && Some(addr.port()) != port;
+    for addr in formers.retire(keep).await {
         info!("No longer answering at the former control port {addr}");
     }
 }
