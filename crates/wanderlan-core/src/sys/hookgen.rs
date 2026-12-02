@@ -78,9 +78,10 @@
 //! check. The daemon decides the variant at its start ([`super::caps`]).
 //!
 //! The programs are loaded with only the capabilities of the service
-//! (`CAP_BPF`; `CAP_PERFMON` only for the direct variant on kernels that
-//! take it only so): no variable offsets on the stack or added to packet
-//! pointers, and on 5.15 and early 6.1 (Raspberry Pi OS 11) no comparison
+//! (`CAP_BPF`; `CAP_PERFMON` only for a direct variant that reads the frame
+//! directly, on kernels that take that only so): no variable offsets on
+//! the stack or added to packet pointers, and on 5.15 and early 6.1
+//! (Raspberry Pi OS 11) no comparison
 //! of a packet pointer with `data_end` without `CAP_PERFMON`, so no direct
 //! packet access; and on 5.15 and 6.1 no narrow
 //! store and no write of a helper into an 8-byte slot of the stack that
@@ -244,35 +245,39 @@ pub struct Maps<'a> {
 /// learned endpoints where the spec learns where clients are, that of the
 /// IPv6 routers where it learns them or diverts IPv6 to them
 /// ([`breakout_hook::uses_routers6`]), that of the counters where it counts
-/// ([`counts`]). The error says why not.
-pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, String> {
+/// ([`counts`]). `CAP_PERFMON` is raised while it is verified only where
+/// its code gets at the frame directly ([`reads_direct`]; without it the
+/// verifier hardens the program against Spectre). The error says why not.
+pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
     let mut insns = program(spec);
     let mut fds = Vec::new();
     if spec.learn.is_some() {
         let Some(map) = maps.learn else {
-            return Err(
+            return Err(LoadError::other(
                 "load the BPF program: it learns where clients are, but has no map for that".into(),
-            );
+            ));
         };
         fds.push((MAP_LEARN, map.as_raw_fd()));
     }
     if breakout_hook::uses_routers6(&spec.breakout) {
         let Some(map) = maps.routers6 else {
-            return Err(
+            return Err(LoadError::other(
                 "load the BPF program: it learns the IPv6 routers of a local breakout, but has no map for them"
                     .into(),
-            );
+            ));
         };
         fds.push((MAP_ROUTERS6, map.as_raw_fd()));
     }
     if counts(spec) {
         let Some(map) = maps.count else {
-            return Err("load the BPF program: it counts, but has no map for that".into());
+            return Err(LoadError::other(
+                "load the BPF program: it counts, but has no map for that".into(),
+            ));
         };
         fds.push((MAP_COUNTERS, map.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
-    let perfmon = super::caps::raise_for(spec.access);
+    let perfmon = super::caps::raise_for(spec.access) && reads_direct(&insns);
     super::bpf::load_with(&insns, &spec.program_name(), perfmon)
 }
 
@@ -1056,6 +1061,24 @@ mod tests {
     }
 
     #[test]
+    fn perfmon_only_where_the_frame_is_read_directly() {
+        // The direct variant of a spec whose blocks never read the frame
+        // directly is the code of the helper one: no CAP_PERFMON for it.
+        let reads = |spec: HookSpec, access| reads_direct(&program(&HookSpec { access, ..spec }));
+        let vlan = HookSpec {
+            vlan: vec![(30, TcAction::Translate(130))],
+            ..HookSpec::new(Direction::Egress)
+        };
+        let mss = HookSpec {
+            mss: Some(MSS),
+            ..HookSpec::new(Direction::Egress)
+        };
+        assert!(!reads(vlan, Access::Direct));
+        assert!(reads(mss.clone(), Access::Direct));
+        assert!(!reads(mss, Access::Helper));
+    }
+
+    #[test]
     fn packets_are_only_written_through_helpers() {
         // A store to memory goes to the stack (r10) or to a value of a map
         // only: a direct write into the packet would make the verifier copy
@@ -1745,13 +1768,7 @@ mod tests {
                         ..spec
                     })
                 })
-                .filter(|insns| {
-                    insns.iter().any(|i| {
-                        i.code == LDX | MEM | Size::W as u8
-                            && i.off == SKB_DATA
-                            && i.regs >> 4 == R6
-                    })
-                })
+                .filter(|insns| reads_direct(insns))
                 .count();
             match &probe {
                 Ok(()) => assert!(without.is_empty(), "refused:\n{}", without.join("\n")),
@@ -1989,14 +2006,16 @@ mod tests {
             );
         }
 
-        /// A refused program: the error says why, in the verifier's words.
+        /// A refused program: the error says why, in the verifier's words,
+        /// and that the verifier refused it.
         #[test]
         #[ignore = "needs CAP_BPF"]
         fn a_refused_program_says_why() {
             let mut a = Asm::default();
             a.exit();
-            let e = crate::sys::bpf::load(&a.finish(), "test_refused").unwrap_err();
-            assert!(e.contains("R0 !read_ok"), "{e}");
+            let e = crate::sys::bpf::load_with(&a.finish(), "test_refused", false).unwrap_err();
+            assert!(e.message.contains("R0 !read_ok"), "{e}");
+            assert!(e.refused(), "{e:?}");
         }
     }
 

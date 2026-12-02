@@ -127,6 +127,9 @@ impl TcOps for LinuxSystem {
     async fn del_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {
         self.net.del_tc_rule(index, rule).await
     }
+    fn load_hook(&self, spec: &HookSpec) -> SysResult<()> {
+        self.net.load_hook(spec)
+    }
     async fn set_hook(&self, index: u32, spec: &HookSpec) -> SysResult<()> {
         self.net.set_hook(index, spec).await
     }

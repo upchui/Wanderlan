@@ -738,8 +738,8 @@ mod tests {
         /// speed test is), found again by a new daemon (by its pins, what
         /// it does by the file of the names) and replaced from there with
         /// the pinned program as the old one, a pin of an interface that is
-        /// gone or of another index removed, nothing left after the
-        /// cleanup. Older kernels: the probe of the daemon says why not
+        /// gone removed, one of a link of another interface left alone,
+        /// nothing left after the cleanup. Older kernels: the probe of the daemon says why not
         /// (cls_bpf there). The line `BPF attach on …` says which way the
         /// daemon takes here (scripts/pi-kernels.sh shows it per kernel).
         #[test]
@@ -853,9 +853,11 @@ mod tests {
                 );
                 assert!(new.tc_state().await.unwrap()[&a].tcx[&Direction::Egress].own);
 
-                // Stale pins: one of an index whose interface has no such
-                // link (that of wlta under it), those of an interface that
-                // is gone. Both go; the link of wlta stays.
+                // Stale pins, those of an interface that is gone, go. One
+                // whose link is alive but of another interface (that of
+                // wlta under the index of wltc, as a daemon in another
+                // network namespace may have pinned it) is left alone, and
+                // so is the link of wlta.
                 let (c, _) = pair(&net, "wltc", "wltd").await;
                 let ingress = spec(Direction::Ingress, &[(40, TcAction::Drop)]);
                 new.set_tcx_hook(c, &ingress).await.unwrap();
@@ -867,12 +869,13 @@ mod tests {
                 let state = new.tc_state().await.unwrap();
                 assert!(!state.contains_key(&c), "{state:?}");
                 for path in [
-                    wrong,
                     tcx::link_path(&dir, c, Direction::Ingress),
                     tcx::prog_path(&dir, c, Direction::Ingress),
                 ] {
                     assert!(!path.exists(), "{} left", path.display());
                 }
+                assert!(wrong.exists(), "left alone");
+                std::fs::remove_file(&wrong).unwrap();
                 assert!(state[&a].tcx.contains_key(&Direction::Egress));
                 send(&on(&net, "wlta", 30).await, &frame(6));
                 assert_eq!(marks(&to130), [6]);

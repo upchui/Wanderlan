@@ -37,14 +37,19 @@
 //! router MAC is written again, a part of a split packet fits), but the
 //! VLAN rules: translated twice, a frame of a mapped VLAN would be
 //! dropped, or with mappings in a chain (130 > 30, 30 > 20) land in
-//! another VLAN. So a program moves at once (make before break: the new
-//! one first, the old one right after) where they do not both translate
-//! VLANs, else the old one goes first (break before make: a gap of the two
-//! calls, a millisecond or so, in which the frames of that port and
-//! direction pass without the rules, so a few frames of a mapped VLAN may
-//! leave untranslated, which their bridge VLANs mostly drop). The filters
-//! of older versions that translate VLANs (flower rules, `wl-vlan`) go
-//! before a TCX program as well (they would run after it).
+//! another VLAN; and a block that matches the VLAN of a frame (the split
+//! horizon, the drops of a breakout, broadcast DHCP replies) would see one
+//! the other program translated already. So a program moves at once (make
+//! before break: the new one first, the old one right after) where
+//! neither translates VLANs, else the old one goes first (break before
+//! make). A program on TCX known only by its hash ([`HookState::known`])
+//! may translate them. The reconcile loads the new program before the old
+//! one goes (the verifier, the maps; where that fails, the old one stays),
+//! so the gap is that of the two calls, a millisecond or so, in which the
+//! frames of that port and direction pass without a program: a few frames
+//! of a mapped VLAN may leave untranslated, which their bridge VLANs mostly
+//! drop. The filters of older versions that translate VLANs (flower rules,
+//! `wl-vlan`) go before a TCX program as well (they would run after it).
 
 use std::collections::BTreeSet;
 
@@ -171,10 +176,11 @@ pub(super) fn hook_changes(
                         &mut sets_vlan
                     };
                     match (set, other) {
-                        // Both translate VLANs (one not known may): the old
-                        // one first (see the module doc).
+                        // One of them translates VLANs (one not known may):
+                        // the old one first (see the module doc).
                         (Some(set), Some(other))
-                            if !spec.vlan.is_empty() && other.what().is_none_or(|old| old.vlan) =>
+                            if !spec.vlan.is_empty()
+                                || other.known().is_none_or(|old| old.vlan) =>
                         {
                             list.push(leave(other, true));
                             list.push(set);

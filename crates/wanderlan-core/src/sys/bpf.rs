@@ -423,6 +423,18 @@ pub(super) fn bounds(a: &mut Asm, ptr: u8, at: i32, len: i32, (end, last): (u8, 
     a.jmp(JLE, last, end, ok);
 }
 
+/// True if `insns` get at the frame directly: they load `data` or
+/// `data_end` of the skb in r6 (only [`bounds`] does). The direct variant
+/// of a spec without a block that does is the code of the helper one, which
+/// every verifier takes without `CAP_PERFMON`.
+pub(super) fn reads_direct(insns: &[Insn]) -> bool {
+    insns.iter().any(|i| {
+        i.code == LDX | MEM | Size::W as u8
+            && i.regs >> 4 == R6
+            && (i.off == SKB_DATA || i.off == SKB_DATA_END)
+    })
+}
+
 /// `bpf_skb_load_bytes` of `len` bytes from `at` of the frame onto the
 /// stack at `to`; on to `failed` where the frame is shorter (the helper
 /// clears the bytes then). r0 to r4 used.
@@ -854,10 +866,60 @@ pub(super) fn sys_bpf(
     Ok(rc)
 }
 
+/// Why a program was not loaded ([`load_with`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadError {
+    /// The error of `BPF_PROG_LOAD` (`None`: not called, e.g.
+    /// `CAP_PERFMON` could not be raised).
+    pub errno: Option<i32>,
+    /// What happened, in the verifier's words where it said something.
+    pub message: String,
+}
+
+impl LoadError {
+    /// A failure before the kernel was asked.
+    pub(super) fn other(message: String) -> Self {
+        Self {
+            errno: None,
+            message,
+        }
+    }
+
+    /// The verifier refused the program (`EACCES`, `EINVAL`; `E2BIG`: too
+    /// complex for it): it refuses it again, another program may pass. Any
+    /// other failure is one of the moment (no memory, `RLIMIT_MEMLOCK`, a
+    /// capability): the same program may pass the next time.
+    pub fn refused(&self) -> bool {
+        matches!(self.errno, Some(libc::EACCES | libc::EINVAL | libc::E2BIG))
+    }
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Loads a program of the type of tc classifiers (`SCHED_CLS`) into the
 /// kernel, named `name` (at most 15 characters). The error says why not, in
 /// the verifier's words (from a second attempt with its log on).
 pub fn load(insns: &[Insn], name: &str) -> Result<OwnedFd, String> {
+    load_with(insns, name, false).map_err(|e| e.message)
+}
+
+/// [`load`], with `CAP_PERFMON` raised into the effective set of this thread
+/// while the kernel verifies the program where `perfmon` (it must be
+/// permitted: [`super::caps`]), and lowered right after. The error tells a
+/// refusal of the verifier from other failures ([`LoadError::refused`]).
+pub fn load_with(insns: &[Insn], name: &str, perfmon: bool) -> Result<OwnedFd, LoadError> {
+    let _raised = if perfmon {
+        Some(
+            super::caps::raise_perfmon()
+                .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?,
+        )
+    } else {
+        None
+    };
     raise_memlock();
     let code: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
     let e = match prog_load(&code, name, None) {
@@ -883,19 +945,10 @@ pub fn load(insns: &[Insn], name: &str) -> Result<OwnedFd, String> {
         // quirk to be found out.
         out.push_str("; with the verifier's log on it was taken");
     }
-    Err(out)
-}
-
-/// [`load`], with `CAP_PERFMON` raised into the effective set of this thread
-/// while the kernel verifies the program where `perfmon` (it must be
-/// permitted: [`super::caps`]), and lowered right after.
-pub fn load_with(insns: &[Insn], name: &str, perfmon: bool) -> Result<OwnedFd, String> {
-    let _raised = if perfmon {
-        Some(super::caps::raise_perfmon().map_err(|e| format!("load the BPF program: {e}"))?)
-    } else {
-        None
-    };
-    load(insns, name)
+    Err(LoadError {
+        errno: e.raw_os_error(),
+        message: out,
+    })
 }
 
 /// Whether this kernel runs BPF programs of wanderlan at all, with the
@@ -935,7 +988,9 @@ pub(super) fn direct_probe_program() -> Vec<Insn> {
 /// `CAP_PERFMON` raised while it verifies where `perfmon`. The error says
 /// why not, in the verifier's words.
 pub fn probe_direct(perfmon: bool) -> Result<(), String> {
-    load_with(&direct_probe_program(), "wl_probe_direct", perfmon).map(drop)
+    load_with(&direct_probe_program(), "wl_probe_direct", perfmon)
+        .map(drop)
+        .map_err(|e| e.message)
 }
 
 pub(super) fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {

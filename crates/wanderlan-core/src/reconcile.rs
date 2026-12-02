@@ -1584,7 +1584,8 @@ pub async fn reconcile<N: System>(
                 },
             };
         }
-        for change in changes {
+        let first = loaded_first(&changes);
+        for (change, first) in changes.into_iter().zip(first) {
             // (A program of the breakout that failed earlier in this round
             // holds the rest back at once: a router keeps its routes while a
             // program may still send it frames.)
@@ -1593,7 +1594,17 @@ pub async fn reconcile<N: System>(
                 continue;
             }
             log(&change);
-            match apply(net, &actual, &change).await {
+            // The new program of a move that takes the old one away first,
+            // loaded before it goes: where that fails, the old one stays,
+            // and the move fails as the new one would.
+            let (failing, result) = match &first {
+                Some(set @ Change::SetHook { spec, .. }) => match net.load_hook(spec) {
+                    Ok(()) => (&change, apply(net, &actual, &change).await),
+                    Err(e) => (set, Err(e)),
+                },
+                _ => (&change, apply(net, &actual, &change).await),
+            };
+            match result {
                 Ok(()) => {}
                 // The kernel turned out to run no BPF programs: the next
                 // round says why (VLAN mappings, the split horizon) or goes
@@ -1605,19 +1616,19 @@ pub async fn reconcile<N: System>(
                 // A TCX link failed: the next round puts the programs on
                 // filters of cls_bpf (those on TCX links move there).
                 Err(_) if actual.tcx && !net.tcx() => continue 'rounds,
-                Err(e) if is_nat(&change) => {
+                Err(e) if is_nat(failing) => {
                     nat_failed = Some(e);
                     continue;
                 }
-                Err(e) if is_breakout(&change) => {
+                Err(e) if is_breakout(failing) => {
                     breakout_failed = Some(e);
                     continue;
                 }
-                Err(e) if matches!(change, Change::DeleteNftTable) => {
+                Err(e) if matches!(failing, Change::DeleteNftTable) => {
                     table_failed = Some(e);
                     continue;
                 }
-                Err(e) if is_shaper(&change) => {
+                Err(e) if is_shaper(failing) => {
                     shaper_failed = Some(e);
                     continue;
                 }
@@ -1626,8 +1637,8 @@ pub async fn reconcile<N: System>(
                 // again with the next reconcile; one that went away
                 // meanwhile (a container, a dial-up connection) is no error
                 // at all.
-                Err(e) if tc_dev(&change).is_some_and(|dev| !is_port(desired, dev)) => {
-                    let dev = tc_dev(&change).unwrap_or_default().to_string();
+                Err(e) if tc_dev(failing).is_some_and(|dev| !is_port(desired, dev)) => {
+                    let dev = tc_dev(failing).unwrap_or_default().to_string();
                     if is_breakout_name(&dev) {
                         // What may reach a router is not in place there.
                         breakout_failed = Some(e);
@@ -1639,7 +1650,7 @@ pub async fn reconcile<N: System>(
                     refused.uplinks.insert(dev);
                     continue;
                 }
-                Err(e) => match &change {
+                Err(e) => match failing {
                     Change::SetHook { dev, spec, old, .. }
                         if spec.vlan.is_empty() && spec.split.is_empty() =>
                     {
@@ -1697,8 +1708,9 @@ pub async fn reconcile<N: System>(
 struct Refused {
     /// Programs the kernel refused (interface and direction): the filter of
     /// an older version that splits the packets stays where it was to be
-    /// replaced. One that maps VLANs or keeps the split horizon is always
-    /// tried (refused, it stops the reconcile).
+    /// replaced, and so does a program on the other way that was to move.
+    /// One that maps VLANs or keeps the split horizon is always tried
+    /// (refused, it stops the reconcile).
     hooks: BTreeSet<(String, Direction)>,
     /// Interfaces that are no trunk port or tunnel of wanderlan where a
     /// change of the programs failed: nothing more there.
@@ -1718,9 +1730,46 @@ impl Refused {
                     && self.hooks.contains(&(dev.clone(), spec.direction))
             }
             Change::DelOldFrag { dev } => self.hooks.contains(&(dev.clone(), Direction::Egress)),
+            Change::DelHook {
+                dev,
+                direction,
+                moved: true,
+                ..
+            } => self.hooks.contains(&(dev.clone(), *direction)),
             _ => false,
         }
     }
+}
+
+/// For each change, the [`Change::SetHook`] whose program is loaded before
+/// it: that of a move that takes the old program away first (a
+/// [`Change::DelHook`] with `moved`, the program of the same interface and
+/// direction put in place after it; see [`hooks`]). Where it cannot be
+/// loaded, the old one stays; and the gap of the move is that of the two
+/// calls, without the verifier.
+fn loaded_first(changes: &[Change]) -> Vec<Option<Change>> {
+    changes
+        .iter()
+        .enumerate()
+        .map(|(at, change)| {
+            let Change::DelHook {
+                dev,
+                direction,
+                moved: true,
+                ..
+            } = change
+            else {
+                return None;
+            };
+            changes[at + 1..]
+                .iter()
+                .find(|c| {
+                    matches!(c, Change::SetHook { dev: d, spec, .. }
+                        if d == dev && spec.direction == *direction)
+                })
+                .cloned()
+        })
+        .collect()
 }
 
 /// The interface a change of the programs (or their qdisc) is on.

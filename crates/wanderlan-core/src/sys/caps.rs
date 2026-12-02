@@ -15,8 +15,9 @@
 //! * the kernel takes direct access without `CAP_PERFMON`: dropped for good
 //!   (from the permitted set too), [`BpfWay::Direct`];
 //! * only with it: kept permitted, raised into the effective set of the
-//!   thread that loads a program, around the call that loads it
-//!   ([`raise_perfmon`]), [`BpfWay::DirectPerfmon`];
+//!   thread that loads a program whose code reads the frame directly,
+//!   around the call that loads it ([`raise_perfmon`]; a program without
+//!   such a block keeps the hardening), [`BpfWay::DirectPerfmon`];
 //! * not even then, or the service lacks it (an override of the unit),
 //!   or `WANDERLAN_BPF_ACCESS=helper`: dropped, [`BpfWay::Helper`].
 //!
@@ -228,7 +229,8 @@ pub fn access() -> Access {
 }
 
 /// True if `CAP_PERFMON` is to be raised while a program of `access` is
-/// loaded ([`BpfWay::DirectPerfmon`]).
+/// loaded ([`BpfWay::DirectPerfmon`]), where its code reads the frame
+/// directly ([`super::hookgen::load`]).
 pub fn raise_for(access: Access) -> bool {
     access == Access::Direct && decided().is_some_and(|d| d.way == BpfWay::DirectPerfmon)
 }

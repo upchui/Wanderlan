@@ -2935,7 +2935,7 @@ async fn on_tcx_the_programs_need_no_qdisc_and_stay_over_a_restart() {
 }
 
 #[tokio::test]
-async fn a_program_moves_to_tcx_at_once_unless_both_translate_vlans() {
+async fn a_program_moves_to_tcx_at_once_unless_vlans_are_translated() {
     let net = fresh();
     let d = measured("haus3", "heim", 1400);
     run(&net, &d).await;
@@ -3030,6 +3030,98 @@ async fn a_program_moves_to_tcx_at_once_unless_both_translate_vlans() {
         );
     }
     assert!(run(&net, &d).await.is_empty(), "once");
+}
+
+#[tokio::test]
+async fn the_old_program_goes_first_where_one_may_translate_vlans() {
+    // From TCX links to filters: the tunnel wants no VLAN rules, the
+    // trunk does.
+    let net = fresh();
+    net.set_tcx(true);
+    let d = measured("haus3", "heim", 1400);
+    run(&net, &d).await;
+    net.set_tcx(false);
+    let mut actual = Actual::observe(&net).await.unwrap();
+    // The programs of the tunnel known only by their hash (the names of
+    // the daemon before that put them there are gone): they may translate.
+    let tunnel = net.link("vx-heim").unwrap().index;
+    for (direction, hook) in &mut actual.tc.get_mut(&tunnel).unwrap().tcx {
+        hook.name = crate::sys::hook::short_name(*direction, hook.hash.unwrap());
+    }
+    // One on the trunk that translates none: the new one does.
+    let trunk = net.link("ens19").unwrap().index;
+    let old = HookSpec {
+        mss: Some(Mss { v4: 1406, v6: 1386 }),
+        ..HookSpec::new(Direction::Egress)
+    };
+    actual.tc.get_mut(&trunk).unwrap().tcx.insert(
+        Direction::Egress,
+        crate::sys::tc::HookState {
+            hash: Some(old.hash()),
+            name: old.name(),
+            own: true,
+        },
+    );
+    let changes = plan(&d, &actual).unwrap();
+    for (dev, direction) in [
+        ("vx-heim", Direction::Ingress),
+        ("vx-heim", Direction::Egress),
+        ("ens19", Direction::Egress),
+    ] {
+        let on = tc_on(&changes, dev);
+        let leave = on
+            .iter()
+            .position(|c| leaves(c, dev, direction, true))
+            .unwrap_or_else(|| panic!("{on:#?}"));
+        assert!(sets(on[leave + 1], dev, direction, false), "{on:#?}");
+    }
+}
+
+#[tokio::test]
+async fn a_move_loads_the_new_program_before_the_old_one_goes() {
+    // From filters to TCX links: the trunk translates VLANs, its old
+    // programs go first.
+    let d = measured("haus3", "heim", 1400);
+    let net = fresh();
+    run(&net, &d).await;
+    net.set_tcx(true);
+    net.take_calls();
+    run(&net, &d).await;
+    let calls = net.take_calls();
+    let trunk = net.link("ens19").unwrap().index;
+    let name = net.tcx_hook("ens19", Direction::Ingress).unwrap().name();
+    let at = |call: String| {
+        calls
+            .iter()
+            .position(|c| *c == call)
+            .unwrap_or_else(|| panic!("{call}: {calls:#?}"))
+    };
+    let load = at(format!("load_hook {name}"));
+    let del = at(format!("del_hook #{trunk} ingress"));
+    let set = at(format!("set_tcx_hook #{trunk} {name}"));
+    assert!(load < del && set == del + 1, "{calls:#?}");
+
+    // Where it cannot be loaded, the old one stays.
+    let net = fresh();
+    run(&net, &d).await;
+    net.set_tcx(true);
+    net.refuse_vlan_programs();
+    net.take_calls();
+    assert!(reconcile(&net, &d, |_| {}).await.is_err());
+    let calls = net.take_calls();
+    let trunk = net.link("ens19").unwrap().index;
+    assert!(
+        calls.iter().any(|c| c.starts_with("load_hook ")),
+        "{calls:#?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with(&format!("del_hook #{trunk} "))),
+        "{calls:#?}"
+    );
+    let tc = net.tc("ens19");
+    assert!(tc.hooks.len() == 2 && tc.tcx.is_empty(), "{tc:?}");
 }
 
 #[tokio::test]

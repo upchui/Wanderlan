@@ -46,6 +46,8 @@ pub struct FakeState {
     /// The verifier refuses the programs with parts of a local breakout on
     /// these interfaces.
     pub refuse_breakout: BTreeSet<String>,
+    /// The verifier refuses the programs with VLAN rules.
+    pub refuse_vlan: bool,
     /// The specs of the programs, by index and direction.
     pub hooks: BTreeMap<(u32, Direction), HookSpec>,
     /// The specs of the programs on TCX links, by index and direction.
@@ -213,6 +215,12 @@ impl FakeNet {
     /// the split horizon (the others load).
     pub fn refuse_split_programs(&self) {
         self.lock().refuse_split = true;
+    }
+
+    /// Behaves like a kernel whose verifier refuses the programs with VLAN
+    /// rules (the others load).
+    pub fn refuse_vlan_programs(&self) {
+        self.lock().refuse_vlan = true;
     }
 
     /// Behaves like a kernel whose verifier refuses the programs with parts
@@ -897,6 +905,25 @@ impl NetOps for FakeNet {
     }
 }
 
+impl FakeState {
+    /// Why the program for `spec` on interface `index` (`None`: not known
+    /// yet) cannot be loaded.
+    fn load_error(&self, index: Option<u32>, spec: &HookSpec) -> Option<&str> {
+        if let Some(why) = &self.no_bpf {
+            return Some(why);
+        }
+        let refuse_breakout = spec.breakout != super::hook::BreakoutHook::default()
+            && index
+                .and_then(|index| self.links.get(&index))
+                .is_some_and(|l| self.refuse_breakout.contains(&l.name));
+        ((self.refuse_mss && spec.mss.is_some())
+            || (self.refuse_split && !spec.split.is_empty())
+            || (self.refuse_vlan && !spec.vlan.is_empty())
+            || refuse_breakout)
+            .then_some("load the BPF program: Permission denied")
+    }
+}
+
 impl TcOps for FakeNet {
     async fn tc_state(&self) -> SysResult<BTreeMap<u32, IfTc>> {
         let mut s = self.lock();
@@ -969,22 +996,21 @@ impl TcOps for FakeNet {
         Ok(())
     }
 
+    fn load_hook(&self, spec: &HookSpec) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("load_hook {}", spec.name()));
+        match s.load_error(None, spec) {
+            Some(why) => Err(err("put the BPF program in place", why)),
+            None => Ok(()),
+        }
+    }
+
     async fn set_hook(&self, index: u32, spec: &HookSpec) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("set_hook #{index} {}", spec.name()));
         let op = "put the BPF program in place";
-        if let Some(why) = &s.no_bpf {
+        if let Some(why) = s.load_error(Some(index), spec) {
             return Err(err(op, why));
-        }
-        let refuse_breakout = spec.breakout != super::hook::BreakoutHook::default()
-            && s.links
-                .get(&index)
-                .is_some_and(|l| s.refuse_breakout.contains(&l.name));
-        if (s.refuse_mss && spec.mss.is_some())
-            || (s.refuse_split && !spec.split.is_empty())
-            || refuse_breakout
-        {
-            return Err(err(op, "load the BPF program: Permission denied"));
         }
         let entry = s.tc.entry(index).or_default();
         if !entry.clsact {
@@ -1045,15 +1071,8 @@ impl TcOps for FakeNet {
         if !s.links.contains_key(&index) {
             return Err(err(op, "No such device"));
         }
-        let refuse_breakout = spec.breakout != super::hook::BreakoutHook::default()
-            && s.links
-                .get(&index)
-                .is_some_and(|l| s.refuse_breakout.contains(&l.name));
-        if (s.refuse_mss && spec.mss.is_some())
-            || (s.refuse_split && !spec.split.is_empty())
-            || refuse_breakout
-        {
-            return Err(err(op, "load the BPF program: Permission denied"));
+        if let Some(why) = s.load_error(Some(index), spec) {
+            return Err(err(op, why));
         }
         s.tc.entry(index).or_default().tcx.insert(
             spec.direction,

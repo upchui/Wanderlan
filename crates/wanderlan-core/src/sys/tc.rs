@@ -180,6 +180,16 @@ impl HookState {
     pub fn what(&self) -> Option<HookName> {
         super::hook::parse_filter_name(&self.name)
     }
+
+    /// [`HookState::what`] where the name says what the program does: not
+    /// where it is only [`super::hook::short_name`] (a program on TCX known
+    /// only by its hash, as the names of the daemon that put it there are
+    /// gone). Such a program may do anything, VLAN rules too.
+    pub fn known(&self) -> Option<HookName> {
+        self.what().filter(|what| {
+            self.name.trim_end_matches('\0') != super::hook::short_name(what.direction, what.hash)
+        })
+    }
 }
 
 /// tc state of one interface as far as wanderlan cares.
@@ -257,6 +267,12 @@ pub trait TcOps: Send + Sync {
 
     /// Removes a flower rule of an older version.
     fn del_tc_rule(&self, index: u32, rule: &TcRule) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Loads the program for `spec` (the verifier, the maps it uses), as
+    /// [`TcOps::set_hook`] and [`TcOps::set_tcx_hook`] do, which then take
+    /// the loaded one: a move that takes the old program away first loads
+    /// the new one before (see [`crate::reconcile`]).
+    fn load_hook(&self, spec: &HookSpec) -> SysResult<()>;
 
     /// Puts the program for `spec` on interface `index` (in the direction of
     /// the spec), replacing the one there in place (or a filter of an older

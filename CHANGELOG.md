@@ -10,6 +10,37 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A move between TCX and cls_bpf never leaves a port without its program
+
+- A program that moves between a TCX link and a filter of `cls_bpf` (a
+  daemon before decided otherwise, TCX failed, an update onto a kernel
+  with TCX) is loaded and verified before the old one goes: where that
+  fails, the old one stays, and the gap of a move that takes the old one
+  away first is that of the two calls, without the verifier. Before, a
+  port with VLAN mappings could be left without any program.
+- The old program goes first whenever either of the two translates VLANs,
+  or the old one on a TCX link is known only by its hash (the names in
+  `/run/wanderlan/tcx-names` missing): no program sees a VLAN the other
+  one translated already. Before, such an unknown program counted as one
+  without VLAN rules, and a frame of a mapped VLAN could be translated
+  twice.
+- `CAP_PERFMON` is raised while a program is loaded only where it reads
+  the frame directly; programs that only map VLANs, set the hash for NAT
+  or split packets keep the verifier's hardening against Spectre.
+- Only a refusal of the verifier (`EACCES`, `EINVAL`, `E2BIG`) puts a
+  program on its variant with helpers for the rest of the run; a failure
+  of the moment (memory, `CAP_PERFMON` not raised) is tried again with
+  the next reconcile.
+- A pin of a TCX link is removed only where its link is gone (detached,
+  its interface deleted). A failed query, or a live link that this
+  network namespace does not list, leaves it alone: daemons in different
+  network namespaces that share one BPF file system no longer detach each
+  other's programs, at the start or at the cleanup (where their pins
+  collide, the second one takes `cls_bpf`). An interface that vanishes
+  during an update (`ENOLINK`, `ENXIO`) no longer moves all programs to
+  `cls_bpf`, and a failed pin of the program after its link is in place
+  is only a warning.
+
 ### The benchmarks report on every host and see the changes on TCX
 
 - `scripts/bench.sh` writes its report on a box without cpufreq or

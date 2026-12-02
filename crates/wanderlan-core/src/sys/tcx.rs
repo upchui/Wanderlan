@@ -19,13 +19,18 @@
 //! * **Checked before use.** A pin is used only where its link is a TCX
 //!   link of that interface and direction that the kernel lists there (its
 //!   id among the links `BPF_PROG_QUERY` names on that interface, in the
-//!   network namespace of the daemon). The pin of an interface that is gone
-//!   (its link detached with it) or of an index another interface has now
-//!   is removed, which releases its link; nothing is ever attached through
-//!   it.
+//!   network namespace of the daemon); nothing is ever attached through
+//!   another. The pin of a link that is gone or detached (its interface
+//!   went, the link with it) is stale: removed. Any other is left alone,
+//!   its link too: one alive that is not listed there may be that of a
+//!   daemon in another network namespace that pins into the same BPF file
+//!   system (the same name, the index of its own interface), and one that
+//!   cannot be checked (the query failed) may be ours. Where such a pin is
+//!   in the way of a new one, TCX fails ([`failed`]).
 //! * **Replaced in place.** A new program goes into the link with
 //!   `BPF_LINK_UPDATE` (atomic; `BPF_F_REPLACE` with the pinned program
-//!   where it is the one in place), its pin follows.
+//!   where it is the one in place), its pin follows (one that fails costs
+//!   only a warning: the program is in place).
 //! * **Order.** A new link goes last among the TCX programs of its hook
 //!   (after those of other software that are there). TCX programs run
 //!   before the filters of tc on the same hook, and `TC_ACT_UNSPEC` (what
@@ -43,7 +48,8 @@
 //!   the smallest program on the loopback interface, pinned, opened again
 //!   and checked, removed) passes; else cls_bpf, with the reason. A TCX
 //!   link that fails later puts every program on cls_bpf for the rest of
-//!   the run ([`failed`]).
+//!   the run ([`failed`]); not where its interface went away meanwhile
+//!   ([`gone`]).
 
 use std::ffi::CString;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
@@ -557,17 +563,78 @@ pub struct Pinned {
     pub prog: Option<(u32, String)>,
 }
 
-/// The link pinned for interface `index` in `direction`, where it is a TCX
-/// link of that interface and direction that the kernel lists there. The
-/// pins of any other (stale: its interface gone, or another one with that
-/// index now) are removed where `clean`, which releases its link.
-/// `Ok(None)`: none.
-fn open_link(
-    dir: &Path,
+/// The interface or the link is gone (an error of the kernel for it:
+/// `ENODEV`, `ENXIO`, `ENOLINK`).
+pub fn gone(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENODEV | libc::ENXIO | libc::ENOLINK)
+    )
+}
+
+/// What the pin of a link is ([`verdict`]).
+#[derive(Debug)]
+enum Verdict {
+    /// The link of the program of wanderlan there.
+    Ours(LinkInfo),
+    /// Stale: its link is gone or detached (its interface went).
+    Stale,
+    /// Not known as ours: left alone, why.
+    Left(std::io::Error),
+}
+
+/// What the pin of a link of interface `index` in `direction` is, by what
+/// the kernel says of the link (`info`) and the links this network
+/// namespace lists on that hook (`listed`, asked only where it matters). A
+/// pin is stale only where its link is gone or detached. One alive is ours
+/// only where it is listed here; any other may be that of a daemon in
+/// another network namespace that pins into the same BPF file system (the
+/// same name, the index of its own interface), or cannot be checked now
+/// (the query failed): left alone.
+fn verdict(
     index: u32,
     direction: Direction,
-    clean: bool,
-) -> std::io::Result<Option<(OwnedFd, LinkInfo)>> {
+    info: std::io::Result<LinkInfo>,
+    listed: impl FnOnce() -> std::io::Result<Vec<u32>>,
+) -> Verdict {
+    let info = match info {
+        Ok(info) => info,
+        Err(e) if gone(&e) || e.raw_os_error() == Some(libc::ENOENT) => return Verdict::Stale,
+        Err(e) => return Verdict::Left(e),
+    };
+    if info.kind == BPF_LINK_TYPE_TCX && info.ifindex == 0 {
+        return Verdict::Stale;
+    }
+    if !info.is_of(index, direction) {
+        return Verdict::Left(std::io::Error::other(format!(
+            "not a TCX link of interface {index} for {} frames ({info:?})",
+            direction.frames()
+        )));
+    }
+    match listed() {
+        Ok(links) if links.contains(&info.id) => Verdict::Ours(info),
+        Ok(_) => Verdict::Left(std::io::Error::other(format!(
+            "this network namespace does not list its link {} on interface {index}",
+            info.id
+        ))),
+        Err(e) => Verdict::Left(e),
+    }
+}
+
+/// The link pinned for an interface and direction ([`open_link`]).
+#[derive(Debug)]
+enum Found {
+    /// None there (a stale pin is removed where `clean`).
+    None,
+    /// The link of the program of wanderlan there.
+    Ours(OwnedFd, LinkInfo),
+    /// A pin left alone, why (see [`verdict`]).
+    Left(std::io::Error),
+}
+
+/// The link pinned for interface `index` in `direction` ([`verdict`]).
+/// Stale pins are removed where `clean`, which releases their link.
+fn open_link(dir: &Path, index: u32, direction: Direction, clean: bool) -> std::io::Result<Found> {
     let at = link_path(dir, index, direction);
     let link = match get(&at) {
         Ok(link) => link,
@@ -576,22 +643,24 @@ fn open_link(
             if clean {
                 unpin(&prog_path(dir, index, direction))?;
             }
-            return Ok(None);
+            return Ok(Found::None);
         }
         Err(e) => return Err(e),
     };
-    let info = link_info(link.as_fd());
-    let listed =
-        |info: &LinkInfo| query(index, direction).is_ok_and(|(_, links)| links.contains(&info.id));
-    match info {
-        Ok(info) if info.is_of(index, direction) && listed(&info) => Ok(Some((link, info))),
-        _ => {
+    let listed = || query(index, direction).map(|(_, links)| links);
+    match verdict(index, direction, link_info(link.as_fd()), listed) {
+        Verdict::Ours(info) => Ok(Found::Ours(link, info)),
+        Verdict::Stale => {
             if clean {
-                tracing::debug!("TCX: the pin {} is stale ({info:?}), removed", at.display());
+                tracing::debug!("TCX: the pin {} is stale, removed", at.display());
                 unpin(&at)?;
                 unpin(&prog_path(dir, index, direction))?;
             }
-            Ok(None)
+            Ok(Found::None)
+        }
+        Verdict::Left(why) => {
+            tracing::debug!("TCX: the pin {} is left alone: {why}", at.display());
+            Ok(Found::Left(why))
         }
     }
 }
@@ -639,7 +708,7 @@ pub fn pinned(dir: &Path, clean: bool) -> Result<Vec<Pinned>, String> {
     let mut out = Vec::new();
     for (index, direction) in places {
         let fail = |e: std::io::Error| format!("read the TCX pins of interface {index}: {e}");
-        let Some((_, link)) = open_link(dir, index, direction, clean).map_err(fail)? else {
+        let Found::Ours(_, link) = open_link(dir, index, direction, clean).map_err(fail)? else {
             continue;
         };
         let prog = pinned_prog(dir, index, direction, &link);
@@ -656,7 +725,9 @@ pub fn pinned(dir: &Path, clean: bool) -> Result<Vec<Pinned>, String> {
 /// The pinned link of interface `index` in `direction`, where there is one
 /// (see [`open_link`]; only read).
 pub fn pinned_one(dir: &Path, index: u32, direction: Direction) -> Option<Pinned> {
-    let (_, link) = open_link(dir, index, direction, false).ok()??;
+    let Ok(Found::Ours(_, link)) = open_link(dir, index, direction, false) else {
+        return None;
+    };
     let prog = pinned_prog(dir, index, direction, &link);
     Some(Pinned {
         index,
@@ -669,7 +740,9 @@ pub fn pinned_one(dir: &Path, index: u32, direction: Direction) -> Option<Pinned
 /// Puts the program `prog` on interface `index` in `direction` through a
 /// TCX link pinned in `dir`: into the link there (`BPF_LINK_UPDATE`, with
 /// the pinned program as the old one where it is the one in place), or a
-/// new link (last on the hook), pinned. Then the pin of the program.
+/// new link (last on the hook), pinned. Then the pin of the program (where
+/// that fails, the program is in place all the same: a warning). A pin
+/// there that is not ours ([`verdict`]) is in the way: an error.
 pub fn set(
     dir: &Path,
     index: u32,
@@ -679,39 +752,59 @@ pub fn set(
     make_dir(dir).map_err(std::io::Error::other)?;
     let at = prog_path(dir, index, direction);
     match open_link(dir, index, direction, true)? {
-        Some((link, info)) => {
+        Found::Ours(link, info) => {
             let old = get(&at)
                 .ok()
                 .filter(|p| prog_info(p.as_fd()).is_ok_and(|(id, _)| id == info.prog_id));
             link_update(link.as_fd(), prog, old.as_ref().map(|p| p.as_fd()))?;
         }
-        None => {
+        Found::None => {
             let link = link_create(index, direction, prog, None)?;
             // (Not pinned, it goes with its descriptor.)
             pin(link.as_fd(), &link_path(dir, index, direction))?;
         }
+        // (The interface is not there in this network namespace.)
+        Found::Left(why) if gone(&why) => return Err(why),
+        Found::Left(why) => {
+            return Err(std::io::Error::other(format!(
+                "the pin {} is not one of wanderlan in this network namespace ({why}): \
+                 of a daemon in another network namespace on the same BPF file system, \
+                 or of something else; left alone",
+                link_path(dir, index, direction).display()
+            )));
+        }
     }
-    unpin(&at)?;
-    pin(prog, &at)
+    // (Without it the program is not known: the next look puts it there
+    // again.)
+    if let Err(e) = unpin(&at).and_then(|()| pin(prog, &at)) {
+        tracing::warn!(
+            "TCX: the program on interface {index} for {} frames is in place, but its pin {} failed: {e}",
+            direction.frames(),
+            at.display()
+        );
+    }
+    Ok(())
 }
 
 /// Removes the program of wanderlan on interface `index` in `direction`
 /// from TCX: its link is detached (also while something else still holds
-/// it), its pins go. One that is not there is no error.
+/// it), its pins go. One that is not there is no error, nor a pin that is
+/// not ours ([`verdict`]): left alone.
 pub fn remove(dir: &Path, index: u32, direction: Direction) -> std::io::Result<()> {
-    let at = link_path(dir, index, direction);
-    if let Ok(link) = get(&at)
-        && link_info(link.as_fd()).is_ok_and(|i| i.kind == BPF_LINK_TYPE_TCX)
-    {
+    // (A stale pin goes on the way.)
+    if let Found::Ours(link, _) = open_link(dir, index, direction, true)? {
         link_detach(link.as_fd())?;
+        unpin(&link_path(dir, index, direction))?;
+        unpin(&prog_path(dir, index, direction))?;
     }
-    unpin(&at)?;
-    unpin(&prog_path(dir, index, direction))
+    Ok(())
 }
 
-/// Removes every pin in `dir` (detaching the links of wanderlan), then the
-/// directory where it is empty and `rmdir`: what `wanderland --cleanup`
-/// leaves of TCX is nothing. The number of programs removed.
+/// Removes the pins in `dir` that are ours or stale (detaching the links of
+/// wanderlan; those of a daemon in another network namespace stay, see
+/// [`verdict`]), then the directory where it is empty and `rmdir`: what
+/// `wanderland --cleanup` leaves of TCX is nothing. The number of programs
+/// removed.
 pub fn clear(dir: &Path, rmdir: bool) -> Result<usize, String> {
     let mut removed = 0;
     for pinned in pinned(dir, true)? {
@@ -767,12 +860,15 @@ pub fn attach_before_main(
     direction: Direction,
     prog: BorrowedFd<'_>,
 ) -> std::io::Result<OwnedFd> {
-    let main = open_link(&dir(), index, direction, false).ok().flatten();
+    let main = match open_link(&dir(), index, direction, false) {
+        Ok(Found::Ours(link, _)) => Some(link),
+        _ => None,
+    };
     link_create(
         index,
         direction,
         prog,
-        Some(main.as_ref().map(|(link, _)| link.as_fd())),
+        Some(main.as_ref().map(|link| link.as_fd())),
     )
 }
 
@@ -803,6 +899,48 @@ mod tests {
         assert_eq!(parse_pin("x-i"), None);
         // (No dots: the BPF file system refuses them.)
         assert!(!link_path(dir, 1, Direction::Egress).to_string_lossy()[22..].contains('.'));
+    }
+
+    /// A pin is stale only where its link is gone or detached; an alive one
+    /// not listed here (a daemon in another network namespace on the same
+    /// BPF file system) or not checked is left alone.
+    #[test]
+    fn only_the_pin_of_a_link_gone_is_stale() {
+        let link = LinkInfo {
+            kind: BPF_LINK_TYPE_TCX,
+            id: 9,
+            prog_id: 4,
+            ifindex: 7,
+            attach_type: BPF_TCX_INGRESS,
+        };
+        let ingress = Direction::Ingress;
+        let here = |links: Vec<u32>| move || Ok(links);
+        let not_asked = || -> std::io::Result<Vec<u32>> { panic!("asked") };
+        fn errno<T>(e: i32) -> std::io::Result<T> {
+            Err(std::io::Error::from_raw_os_error(e))
+        }
+        assert!(matches!(
+            verdict(7, ingress, Ok(link), here(vec![3, 9])),
+            Verdict::Ours(l) if l == link
+        ));
+        let detached = LinkInfo { ifindex: 0, ..link };
+        assert!(matches!(
+            verdict(7, ingress, Ok(detached), not_asked),
+            Verdict::Stale
+        ));
+        assert!(matches!(
+            verdict(7, ingress, errno(libc::ENOENT), not_asked),
+            Verdict::Stale
+        ));
+        for left in [
+            verdict(7, ingress, Ok(link), here(vec![3])),
+            verdict(7, ingress, Ok(link), || errno(libc::ENOSPC)),
+            verdict(8, ingress, Ok(link), not_asked),
+            verdict(7, Direction::Egress, Ok(link), not_asked),
+            verdict(7, ingress, errno(libc::EPERM), not_asked),
+        ] {
+            assert!(matches!(left, Verdict::Left(_)), "{left:?}");
+        }
     }
 
     #[test]

@@ -180,9 +180,9 @@ pub(super) struct Programs {
     /// Why this kernel runs none (the probe failed, or tc has no `bpf`
     /// filter or `clsact` qdisc).
     unavailable: Option<String>,
-    /// The specs whose direct variant the kernel refused, by the hash of
+    /// The specs whose direct variant the verifier refused, by the hash of
     /// that variant: what the program does and why (they get the helper
-    /// variant, see [`Netlink::program`]).
+    /// variant for the rest of the run, see [`Netlink::program`]).
     refused: BTreeMap<u32, String>,
     /// The names ([`HookSpec::name`]) of the programs this daemon loaded,
     /// by hash, and of those on TCX links a daemon before loaded (from
@@ -494,35 +494,40 @@ impl Netlink {
     }
 
     /// The descriptor of the program for `spec` (see [`Programs::fd`]),
-    /// and the spec it was loaded for: where the kernel refuses the direct
-    /// variant ([`Access::Direct`]), the helper one instead (the reason in
-    /// the log, once, and in [`TcOps::bpf_access`]; the next time at once).
+    /// and the spec it was loaded for: where the verifier refuses the
+    /// direct variant ([`Access::Direct`]), the helper one instead (the
+    /// reason in the log, once, and in [`TcOps::bpf_access`]; the next time
+    /// at once). Any other failure (no memory for the moment,
+    /// `CAP_PERFMON` not raised) is an error: tried again the next time.
     fn program(&self, spec: &HookSpec) -> Result<(u32, HookSpec), String> {
         let mut programs = self.programs();
-        let mut refused = None;
         let direct = spec.access == Access::Direct;
-        let fd = programs.fd(spec.hash(), Uses::of(spec), super::bpf::probe, |maps| {
-            hookgen::load(spec, maps).inspect_err(|e| {
-                if direct {
-                    refused = Some(e.clone());
+        if !(direct && programs.refused.contains_key(&spec.hash())) {
+            let mut refused = None;
+            let fd = programs.fd(spec.hash(), Uses::of(spec), super::bpf::probe, |maps| {
+                hookgen::load(spec, maps).map_err(|e| {
+                    if direct && e.refused() {
+                        refused = Some(e.message.clone());
+                    }
+                    e.message
+                })
+            });
+            let why = match (fd, refused) {
+                (Ok(fd), _) => {
+                    programs.names.insert(spec.hash(), spec.name());
+                    return Ok((fd, spec.clone()));
                 }
-            })
-        });
-        let why = match (fd, refused) {
-            (Ok(fd), _) => {
-                programs.names.insert(spec.hash(), spec.name());
-                return Ok((fd, spec.clone()));
-            }
-            (Err(e), None) => return Err(e),
-            (Err(_), Some(why)) => why,
-        };
-        let what = format!("{} frames, {}", spec.direction.frames(), spec.describe());
-        tracing::warn!(
-            "The kernel refused the BPF program for {what} that reads and writes them directly ({why}); it gets the one with helpers"
-        );
-        programs
-            .refused
-            .insert(spec.hash(), format!("{what}: {why}"));
+                (Err(e), None) => return Err(e),
+                (Err(_), Some(why)) => why,
+            };
+            let what = format!("{} frames, {}", spec.direction.frames(), spec.describe());
+            tracing::warn!(
+                "The verifier refused the BPF program for {what} that reads and writes them directly ({why}); it gets the one with helpers"
+            );
+            programs
+                .refused
+                .insert(spec.hash(), format!("{what}: {why}"));
+        }
         let helper = HookSpec {
             access: Access::Helper,
             ..spec.clone()
@@ -531,7 +536,7 @@ impl Netlink {
             helper.hash(),
             Uses::of(&helper),
             super::bpf::probe,
-            |maps| hookgen::load(&helper, maps),
+            |maps| hookgen::load(&helper, maps).map_err(|e| e.message),
         )?;
         programs.names.insert(helper.hash(), helper.name());
         Ok((fd, helper))
@@ -1015,6 +1020,17 @@ impl TcOps for Netlink {
         }
     }
 
+    fn load_hook(&self, spec: &HookSpec) -> SysResult<()> {
+        let op = format!(
+            "put the BPF program for {} frames in place",
+            spec.direction.frames()
+        );
+        // (Kept loaded for the change that puts it in place.)
+        self.program(spec)
+            .map(drop)
+            .map_err(|e| SysError::new(op, e))
+    }
+
     async fn set_hook(&self, index: u32, spec: &HookSpec) -> SysResult<()> {
         let op = format!(
             "put the BPF program for {} frames in place",
@@ -1057,7 +1073,7 @@ impl TcOps for Netlink {
                 Ok(())
             }
             // (The interface went away meanwhile: no failure of TCX.)
-            Err(e) if e.raw_os_error() == Some(ENODEV) => Err(SysError::new(&op, e)),
+            Err(e) if tcx::gone(&e) => Err(SysError::new(&op, e)),
             Err(e) => {
                 tcx::failed(&format!("{op} on interface {index}: {e}"));
                 Err(SysError::new(&op, e))
