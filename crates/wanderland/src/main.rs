@@ -8,6 +8,7 @@
 
 mod api_server;
 mod daemon;
+mod direct;
 mod events;
 mod fdb_guard;
 mod files;

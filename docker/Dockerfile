@@ -43,8 +43,9 @@ COPY . .
 # The cache of target/ is shared by every build on the box (also of other
 # worktrees, whose outputs may be newer than these sources): the sources of
 # the workspace are made newer than anything in it, so cargo compiles them
-# anew (the dependencies stay cached).
-RUN --mount=type=cache,target=/src/target,id=wanderlan-target-check \
+# anew (the dependencies stay cached). One build at a time takes it
+# (sharing=locked): two at once could test each other's binaries.
+RUN --mount=type=cache,target=/src/target,id=wanderlan-target-check,sharing=locked \
     find crates -name '*.rs' -exec touch {} + \
  && cargo fmt --all --check \
  && cargo clippy --workspace --all-targets --locked --offline -- -D warnings \
@@ -63,7 +64,7 @@ ARG WANDERLAN_VERSION=""
 ARG WANDERLAN_COMMIT=""
 COPY . .
 # (The sources made newer than the shared cache, as for `check`.)
-RUN --mount=type=cache,target=/src/target,id=wanderlan-target-build \
+RUN --mount=type=cache,target=/src/target,id=wanderlan-target-build,sharing=locked \
     set -eu; \
     find crates -name '*.rs' -exec touch {} +; \
     target="${RUST_TARGET}"; \

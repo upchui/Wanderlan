@@ -257,6 +257,12 @@ impl Paths {
         self.state_dir.join("measured.json")
     }
 
+    /// Which client tunnels ran direct (see `crate::direct`), for the next
+    /// start.
+    pub fn direct(&self) -> PathBuf {
+        self.state_dir.join("direct.json")
+    }
+
     fn confirmed_dir(&self) -> PathBuf {
         self.state_dir.join("confirmed")
     }

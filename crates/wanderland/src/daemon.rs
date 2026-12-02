@@ -489,6 +489,11 @@ struct Controller {
     /// another network has one of them).
     has_ports: bool,
     paths: Paths,
+    /// What ran direct before this start, until the first configuration
+    /// takes it ([`Self::seed_direct`]).
+    direct_before: Option<crate::direct::Direct>,
+    /// What `direct.json` holds now.
+    direct_kept: crate::direct::Direct,
     events: Arc<EventLog>,
     /// The confirmed configuration (on disk, announced to peers).
     confirmed: Option<Config>,
@@ -882,6 +887,8 @@ impl Controller {
             conflicts: Vec::new(),
             waiting: false,
             has_ports: true,
+            direct_before: Some(crate::direct::load(&paths.direct())),
+            direct_kept: crate::direct::Direct::default(),
             paths,
             events: events.clone(),
             confirmed: None,
@@ -1776,6 +1783,28 @@ impl Controller {
         self.publish();
     }
 
+    /// What ran direct before a stop that took the tunnels away: direct
+    /// again at once where the tunnel ports are the same (the tests tell
+    /// otherwise, as without a restart; see [`crate::direct`]). Once, with
+    /// the first configuration, before anything is published: the probes
+    /// start their tests with it.
+    fn seed_direct(&mut self) {
+        if self.config.is_none() {
+            return;
+        }
+        let Some(before) = self.direct_before.take() else {
+            return;
+        };
+        let (own, clients) = self.tunnel_ports();
+        let uplink = self.uplink_id().zip(own);
+        let (direct, uplink_direct) = before.still(&clients, uplink);
+        for (peer, ip) in direct {
+            self.runtime.direct.entry(peer).or_insert(ip);
+        }
+        self.runtime.uplink_direct |= uplink_direct;
+        self.direct_kept = before;
+    }
+
     /// Loads and validates the files (logs problems), with the identities
     /// of `known` for files
     /// written without them.
@@ -1970,6 +1999,7 @@ impl Controller {
             .blocked
             .retain(|port| ifnames.contains(port) || trunk_ports.contains(port));
         self.update_keys();
+        self.seed_direct();
         self.publish();
     }
 
@@ -2300,6 +2330,45 @@ impl Controller {
             k.fingerprint = fingerprint;
             changed
         });
+        self.keep_direct();
+    }
+
+    /// Keeps which client tunnels run direct for the next start, where it
+    /// changed (see [`crate::direct`]).
+    fn keep_direct(&mut self) {
+        if self.direct_before.is_some() {
+            return;
+        }
+        let (own, clients) = self.tunnel_ports();
+        let now = crate::direct::Direct {
+            clients: self
+                .runtime
+                .direct
+                .iter()
+                .filter_map(|(id, ip)| Some((*id, (*ip, *clients.get(id)?))))
+                .collect(),
+            uplink: self
+                .runtime
+                .uplink_direct
+                .then(|| self.uplink_id().zip(own))
+                .flatten(),
+        };
+        if now == self.direct_kept {
+            return;
+        }
+        let path = self.paths.direct();
+        match crate::direct::save(&path, &now) {
+            Ok(()) => self.direct_kept = now,
+            Err(e) => self.error_once(format!(
+                "Cannot keep which tunnels run direct for the next start in {}: {e:#}",
+                path.display()
+            )),
+        }
+    }
+
+    /// The server of this site, if it is a client.
+    fn uplink_id(&self) -> Option<SiteId> {
+        self.config.as_ref()?.self_site()?.uplink
     }
 
     async fn handle(&mut self, input: Input) {
@@ -5117,6 +5186,7 @@ impl Controller {
         self.conflicts.clear();
         self.runtime = Runtime::default();
         self.save_measured();
+        self.keep_direct();
         self.clear_upnp(true);
         self.applied_key = None;
         self.last_error = None;

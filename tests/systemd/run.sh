@@ -44,9 +44,15 @@ annotate() { # annotate <title> <text> [error|notice]
   done
 }
 check() {
-  local what="$1"
+  local what="$1" out
   shift
-  if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi
+  if out=$("$@" 2>&1); then
+    pass "$what"
+  else
+    fail "$what"
+    # What the command said, so that a failure tells why.
+    [ -z "$out" ] || tail -n 5 <<<"$out" | sed 's/^/          /'
+  fi
 }
 wait_for() {
   local secs="$1" what="$2"
@@ -493,7 +499,10 @@ wait_for 30 "VLAN 20 works between $new_ver (alpha) and $prev_ver (beta)" ping_o
 x c-alpha "ip link add link trunk0 name trunk0.30 type vlan id 30 && ip addr add 10.30.0.1/24 dev trunk0.30 && ip link set trunk0.30 up"
 x c-beta "ip link add link trunk0 name trunk0.130 type vlan id 130 && ip addr add 10.30.0.2/24 dev trunk0.130 && ip link set trunk0.130 up"
 check "alpha maps VLAN 30 to 130 at beta" x alpha "wanderlan map add beta 30 130 --confirm"
-check "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
+# Tried again for a while: the change of alpha may still wait for its
+# confirmation at beta, and the previous version may still test its tunnel
+# after its start (it then makes it anew).
+wait_for 30 "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
 x beta "ip route replace default via 10.8.0.254"
 check "alpha lets beta break out VLAN 20" x alpha "wanderlan breakout beta 20 on --confirm"
 wait_for 60 "beta ($prev_ver): the mapping on trunk0 both ways, the split on its tunnel, the breakout" features

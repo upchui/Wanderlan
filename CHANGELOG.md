@@ -10,6 +10,23 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A restart no longer takes direct client tunnels through NAT for a while
+
+- A daemon that stops removes its tunnels. A server that started again
+  (a restart of the service, an update) knew no client tunnel that ran
+  direct: it answered the client's probes without "direct", the client
+  went through NAT, and only its next test, some 20 s later, brought it
+  back. Each change made the tunnel anew on both ends. A restart of a
+  client did the same from its side. Which client tunnels run direct is
+  now kept in `direct.json` in the state directory and taken again at
+  the start where the tunnel ports are still the same; the tests go on
+  as before and take a tunnel through NAT where it is no longer reached
+  directly. `wanderlan reset` removes the file.
+- Builds and tests: the cache of `target/` that every build on the box
+  shares is taken by one build at a time, so two builds at once (two
+  worktrees) can no longer test each other's binaries. A failed check of
+  the systemd test shows what its command said.
+
 ### Who may take a new site online is said right; a refused setting comes back
 
 - `wanderlan invite`, `wanderlan join` and the terminal UI say who may
