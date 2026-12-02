@@ -179,7 +179,8 @@ A file of the same name in `/etc/NetworkManager/conf.d` or
 `/etc/systemd/network` replaces a drop-in.
 dhcpcd (Raspberry Pi OS 11) has no such directory, and the package does not
 edit `/etc/dhcpcd.conf`: where dhcpcd runs for all interfaces, `wanderlan
-kernel`, the log and the status name the `denyinterfaces` line to add there.
+kernel`, the log and the status name the `denyinterfaces` line to add there
+(without `br0`, where the box's own address may be).
 
 ## Quick start: a second site in your network
 

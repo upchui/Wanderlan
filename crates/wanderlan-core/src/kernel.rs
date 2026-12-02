@@ -396,13 +396,15 @@ pub fn check(root: &Path) -> Report {
 const DHCPCD_PIDS: &[&str] = &["run/dhcpcd/pid", "run/dhcpcd.pid"];
 
 /// The names of wanderlan's interfaces as globs of fnmatch(3), as dhcpcd
-/// takes them (`denyinterfaces`; `packaging/networkd` names the same but
-/// `br0`): the bridges (`br0`, `wl-<trunk>`), the tunnels (`v`, the tag of
+/// takes them (`denyinterfaces`; the same as `packaging/networkd`): the
+/// bridges of further trunks (`wl-<trunk>`), the tunnels (`v`, the tag of
 /// the network and the start of the peer's identity; `vx-<name>` towards a
-/// peer of an older version) and both ends of the breakouts.
+/// peer of an older version) and both ends of the breakouts. Not `br0`: the
+/// box's own address may live there (its trunk port's, moved to the bridge),
+/// and dhcpcd leaves a bridge alone unless it is named in its
+/// configuration, as it is then on purpose.
 fn interface_globs() -> Vec<String> {
     vec![
-        crate::BRIDGE_NAME.to_string(),
         format!("{}*", crate::desired::SEGMENT_PREFIX),
         format!(
             "v[a-z0-9]{}",
@@ -418,7 +420,6 @@ fn interface_globs() -> Vec<String> {
 fn interface_samples() -> Vec<String> {
     let (router, port) = crate::breakout::names(1, 10);
     vec![
-        crate::BRIDGE_NAME.to_string(),
         crate::desired::bridge_for("eth1", ""),
         format!(
             "v{}{}",
@@ -463,7 +464,7 @@ fn dhcpcd_hint(root: &Path) -> Option<String> {
         return None;
     }
     Some(format!(
-        "dhcpcd runs and would ask for addresses on wanderlan's bridges and tunnels: add `denyinterfaces {}` to /etc/dhcpcd.conf and restart dhcpcd",
+        "dhcpcd runs and would ask for addresses on wanderlan's tunnels and breakouts: add `denyinterfaces {}` to /etc/dhcpcd.conf and restart dhcpcd",
         interface_globs().join(" ")
     ))
 }
@@ -824,10 +825,16 @@ mod tests {
         let (_, rest) = hints[0].split_once('`').unwrap();
         let (line, _) = rest.split_once('`').unwrap();
         assert!(
-            line.starts_with("denyinterfaces br0 wl-* v[a-z0-9][a-z2-7]"),
+            line.starts_with("denyinterfaces wl-* v[a-z0-9][a-z2-7]"),
             "{line}"
         );
         t.write("etc/dhcpcd.conf", &format!("hostname\n{line}\n"));
+        assert_eq!(check(&t.0).hints, Vec::<String>::new());
+        // `br0` left to dhcpcd (the box's address there): no hint.
+        t.write(
+            "etc/dhcpcd.conf",
+            &format!("hostname\ninterface br0\n{line}\n"),
+        );
         assert_eq!(check(&t.0).hints, Vec::<String>::new());
     }
 }

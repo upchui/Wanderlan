@@ -78,7 +78,8 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - Where dhcpcd runs for all interfaces (Raspberry Pi OS 11) and
   `/etc/dhcpcd.conf` does not keep it off wanderlan's interfaces,
   `wanderlan kernel`, the log and the status name the `denyinterfaces`
-  line to add. The package does not edit the file.
+  line to add, without `br0`, where the box's own address may be. The
+  package does not edit the file.
 - A trunk port that has the box's addresses, its default route or the
   tunnel packets is warned about before it is attached to the bridge: in
   the review of a change, in the answer of `wanderlan` to an applied
