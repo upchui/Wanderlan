@@ -97,6 +97,9 @@ const PUSH_RETRY: Duration = Duration::from_secs(5);
 const RESYNC_AFTER: Duration = Duration::from_secs(15);
 /// How old the FDB snapshot used for the status may be.
 const FDB_CACHE_TTL: Duration = Duration::from_secs(5);
+/// How old the links, the routes of the tunnels and the rest the status
+/// reads of the kernel may be (every client of the API asks every second).
+const KERNEL_TTL: Duration = Duration::from_secs(1);
 /// First line of a client's view when its last change was refused; the
 /// reason follows. A TOML comment, so older daemons simply ignore it.
 const REFUSED_MARKER: &str = "# wanderlan: not taken over: ";
@@ -426,6 +429,11 @@ struct Pending {
 type MacCounts = Arc<BTreeMap<u32, usize>>;
 /// Where the answer to an API request goes.
 type ApiReply = oneshot::Sender<Result<serde_json::Value, ApiError>>;
+/// The links of the box, by index.
+type Links = Arc<Vec<wanderlan_core::sys::LinkState>>;
+/// The interface the tunnel packets leave by (`None`: no route), by where
+/// they go and from, and when that was asked.
+type Routes = BTreeMap<(Ipv4Addr, Option<Ipv4Addr>), (Instant, Option<u32>)>;
 
 /// Derived from the configuration and the runtime state; computed again
 /// only when one of them changed (the status is asked for every second).
@@ -438,6 +446,94 @@ struct Derived {
     fingerprint: String,
     /// Version of the confirmed configuration.
     confirmed: Option<Version>,
+}
+
+/// What the status reads of the kernel besides the links, shared by the
+/// requests of [`KERNEL_TTL`] and read again after a reconcile that changed
+/// something.
+struct KernelView {
+    at: Instant,
+    /// [`Host::applied_count`] before it was read.
+    applied: u64,
+    /// The programs of wanderlan in place, by interface index and
+    /// direction, on TCX (true) or a filter.
+    programs: Vec<(u32, Direction, bool, wanderlan_core::sys::tc::HookState)>,
+    /// What they counted.
+    counts: BTreeMap<(u32, hook::Count), u64>,
+    /// The shapers of the tunnels (read where asked for).
+    shapes: Option<wanderlan_core::sys::shape::ShapeState>,
+    /// The IPv6 routers the programs learned (read where asked for).
+    routers6: Option<Vec<wanderlan_core::sys::breakout::Router6>>,
+}
+
+impl KernelView {
+    /// The program of ours on interface `index` in `direction`, as
+    /// `hook_state` tells it: on TCX before one on a filter (it runs
+    /// first).
+    fn hook(
+        &self,
+        index: u32,
+        direction: Direction,
+    ) -> Option<&wanderlan_core::sys::tc::HookState> {
+        let mut there = self
+            .programs
+            .iter()
+            .filter(|(i, d, ..)| (*i, *d) == (index, direction));
+        there
+            .clone()
+            .find(|(_, _, tcx, _)| *tcx)
+            .or_else(|| there.next())
+            .map(|(.., state)| state)
+    }
+}
+
+/// What the peers get of the confirmed network, made once per network and
+/// what it was made from: [`Controller::publish`] runs often, and the view
+/// of a client costs much with many sites. A refusal goes before a view
+/// afterwards (it is none of the network's).
+#[derive(Default)]
+struct ViewCache {
+    /// The network, what it was made from, and its version (the rest is of
+    /// them). The network itself: its fingerprint leaves out the revision.
+    key: Option<(Network, Ancestry, Version)>,
+    /// What the views were made from.
+    base: Ancestry,
+    /// The network as the servers and the uplink get it.
+    own: String,
+    /// The version and the text of the view of each client, once asked for.
+    views: BTreeMap<SiteId, (Version, String)>,
+}
+
+impl ViewCache {
+    /// The version of `network`, made from `ancestry`; the views start over
+    /// where either is another than theirs.
+    fn keep(&mut self, network: &Network, ancestry: &Ancestry) -> Version {
+        if let Some((n, a, version)) = &self.key
+            && n == network
+            && a == ancestry
+        {
+            return version.clone();
+        }
+        let version = Version::of(network);
+        *self = Self {
+            base: ancestry.child(&version.fingerprint),
+            own: with_base(render_network_wire(network), ancestry),
+            key: Some((network.clone(), ancestry.clone(), version.clone())),
+            views: BTreeMap::new(),
+        };
+        version
+    }
+
+    /// The version and the text of the view of client `site` of `network`
+    /// (that of [`ViewCache::keep`]). Made from the whole network: a site
+    /// that took it for a server's sees whether it holds its changes.
+    fn view(&mut self, network: &Network, site: SiteId) -> &(Version, String) {
+        let base = &self.base;
+        self.views.entry(site).or_insert_with(|| {
+            let v = view::view_for(network, site);
+            (Version::of(&v), with_base(render_network_wire(&v), base))
+        })
+    }
 }
 
 /// A mapped VLAN that also arrives as it is at its trunk (see
@@ -543,6 +639,16 @@ struct Controller {
     config_id: u64,
     /// What the status needs from the configuration, until it changes.
     derived: std::sync::Mutex<Option<Derived>>,
+    /// The links as read last, or as the last reconcile saw them.
+    links_cache: std::sync::Mutex<Option<(Instant, Links)>>,
+    /// The interfaces the tunnel packets leave by, as asked last.
+    routes_cache: std::sync::Mutex<Routes>,
+    /// What the status read of the kernel last.
+    kernel_cache: std::sync::Mutex<Option<Arc<KernelView>>>,
+    /// What the peers get of the confirmed network.
+    view_cache: ViewCache,
+    /// How often the network is reconciled.
+    reconcile_interval: Duration,
     fetching: bool,
     fetch_backoff: BTreeMap<SiteId, Instant>,
     /// The configurations of peers that could not be applied here (until one
@@ -922,6 +1028,11 @@ impl Controller {
             fdb_cache: std::sync::Mutex::new(None),
             config_id: 0,
             derived: std::sync::Mutex::new(None),
+            links_cache: std::sync::Mutex::new(None),
+            routes_cache: std::sync::Mutex::new(BTreeMap::new()),
+            kernel_cache: std::sync::Mutex::new(None),
+            view_cache: ViewCache::default(),
+            reconcile_interval: Duration::from_secs(shared.reconcile_interval),
             fetching: false,
             fetch_backoff: BTreeMap::new(),
             sync_failed: BTreeMap::new(),
@@ -2201,9 +2312,9 @@ impl Controller {
                 .map(|t| t.peer.id)
                 .collect()
         });
-        let version = |m: &Network| Announce {
-            revision: m.revision,
-            fingerprint: fingerprint_bytes(&config::fingerprint(m)),
+        let version = |v: &Version| Announce {
+            revision: v.revision,
+            fingerprint: fingerprint_bytes(&v.fingerprint),
         };
         // Servers and the uplink get what this site knows; a client (of
         // this site, or one in grace that became a client elsewhere) and a
@@ -2216,9 +2327,8 @@ impl Controller {
             None => Announce::default(),
             Some(c) => {
                 // Peers get the network in the form every version reads,
-                // with what it was made from.
-                let own = with_base(render_network_wire(&c.network), &self.ancestry);
-                let view_base = self.ancestry.child(&config::fingerprint(&c.network));
+                // with what it was made from (made once per network).
+                let own_version = self.view_cache.keep(&c.network, &self.ancestry);
                 let uplink = c.self_site().and_then(|s| s.uplink);
                 for (name, addr) in peers.iter().chain(responders.iter()) {
                     // By address only what no current peer has: a former
@@ -2229,13 +2339,10 @@ impl Controller {
                         .site(*name)
                         .is_none_or(|s| s.uplink.is_some() && Some(*name) != uplink);
                     if client {
-                        let v = view::view_for(&c.network, *name);
-                        announce_to.insert(*name, version(&v));
-                        expected.insert(*name, Version::of(&v));
+                        let (v, wire) = self.view_cache.view(&c.network, *name);
+                        announce_to.insert(*name, version(v));
+                        expected.insert(*name, v.clone());
                         // A refused change: the client learns why.
-                        // Made from the whole network: a site that took it for
-                        // a server's sees whether it holds its changes.
-                        let wire = with_base(render_network_wire(&v), &view_base);
                         let text = match self.refused.get(name) {
                             Some(r) => format!(
                                 "{REFUSED_MARKER}{}\n{}{wire}",
@@ -2244,20 +2351,21 @@ impl Controller {
                                     format!("{REFUSED_FP_MARKER}{fp}\n")
                                 }),
                             ),
-                            None => wire,
+                            None => wire.clone(),
                         };
                         texts.insert(*name, text.clone());
                         if by_address {
                             views.insert(*addr, text);
                         }
                     } else {
+                        let own = &self.view_cache.own;
                         texts.insert(*name, own.clone());
                         if by_address {
                             views.insert(*addr, own.clone());
                         }
                     }
                 }
-                version(&c.network)
+                version(&own_version)
             }
         };
         self.expected = expected;
@@ -5385,6 +5493,11 @@ impl Controller {
         if let Ok(mut d) = self.derived.lock() {
             *d = None;
         }
+        self.seed_links(None);
+        if let Ok(mut k) = self.kernel_cache.lock() {
+            *k = None;
+        }
+        self.view_cache = ViewCache::default();
         self.generation += 1;
         if let Ok(mut t) = self.probes.write() {
             t.clear();
@@ -6010,7 +6123,11 @@ impl Controller {
             .reconcile(&self.network, Some(desired.clone()), |c| {
                 events.info(c.to_string());
             })
-            .await?;
+            .await;
+        // The links the host saw last serve the rest of the round; after a
+        // failure (which may have changed some all the same) none do.
+        self.seed_links(applied.as_ref().ok().and_then(|a| a.links.clone()));
+        let applied = applied?;
         // The box waits for another network: nothing was applied.
         self.waiting = applied.waiting;
         if applied.waiting {
@@ -6702,7 +6819,7 @@ impl Controller {
 
     /// Tells the loop guard which interfaces are bridges and tunnel ports.
     async fn update_port_map(&self) {
-        let Ok(links) = self.sys.links().await else {
+        let Ok(links) = self.links(KERNEL_TTL).await else {
             return;
         };
         let bridges: BTreeSet<u32> = self
@@ -6745,10 +6862,41 @@ impl Controller {
         });
     }
 
+    /// The links of the box, at most `max_age` old: the reconcile, the
+    /// loop guard, the status and the API all ask for them, and a
+    /// reconcile leaves those it saw last.
+    async fn links(&self, max_age: Duration) -> wanderlan_core::sys::SysResult<Links> {
+        let cached = self
+            .links_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < max_age)
+            .map(|(_, links)| links.clone());
+        if let Some(links) = cached {
+            return Ok(links);
+        }
+        let mut links = self.sys.links().await?;
+        // (As the host gives those of a reconcile.)
+        links.sort_by_key(|l| l.index);
+        let links = Arc::new(links);
+        self.seed_links(Some(links.clone()));
+        Ok(links)
+    }
+
+    /// Keeps `links` as read now (`None`: forgets those kept).
+    fn seed_links(&self, links: Option<Links>) {
+        *self
+            .links_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            links.map(|l| (Instant::now(), l));
+    }
+
     // ---- status --------------------------------------------------------------
 
     async fn interfaces(&self) -> Result<Vec<Interface>, ApiError> {
-        let links = self.sys.links().await.map_err(api_err)?;
+        let links = self.links(KERNEL_TTL).await.map_err(api_err)?;
         let carries: BTreeMap<u32, Vec<String>> = self
             .tunnel_interfaces()
             .await
@@ -6773,9 +6921,21 @@ impl Controller {
         if by_index.is_empty() {
             return (mtus, names);
         }
-        let Ok(links) = self.sys.links().await else {
+        // (Those the last reconcile saw: an interface towards the peers
+        // rarely changes. One they do not know yet, a VPN that came up, is
+        // read now.)
+        let Ok(mut links) = self.links(self.reconcile_interval).await else {
             return (mtus, names);
         };
+        if by_index
+            .keys()
+            .any(|index| !links.iter().any(|l| l.index == *index))
+        {
+            let Ok(now) = self.links(Duration::ZERO).await else {
+                return (mtus, names);
+            };
+            links = now;
+        }
         for (index, peers) in by_index {
             let Some(link) = links.iter().find(|l| l.index == index) else {
                 continue;
@@ -6802,14 +6962,52 @@ impl Controller {
             return out;
         };
         let local = cfg.self_site().map(|s| s.address);
+        // Once per address (the clients behind one NAT share it).
+        let mut routes: BTreeMap<Ipv4Addr, Option<u32>> = BTreeMap::new();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {
-            match self.sys.output_interface(tunnel.peer.address, local).await {
-                Ok(Some(index)) => out.entry(index).or_default().push(tunnel.peer.id),
-                Ok(None) => {}
-                Err(e) => debug!("{e}"),
+            let address = tunnel.peer.address;
+            let index = match routes.get(&address) {
+                Some(index) => *index,
+                None => {
+                    let index = self.route(address, local).await;
+                    routes.insert(address, index);
+                    index
+                }
+            };
+            if let Some(index) = index {
+                out.entry(index).or_default().push(tunnel.peer.id);
             }
         }
         out
+    }
+
+    /// The index of the interface packets to `address` from `local` leave
+    /// by, at most [`KERNEL_TTL`] old (`None`: no route, or it cannot be
+    /// read).
+    async fn route(&self, address: Ipv4Addr, local: Option<Ipv4Addr>) -> Option<u32> {
+        let lock = || {
+            self.routes_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some((_, index)) = lock()
+            .get(&(address, local))
+            .filter(|(at, _)| at.elapsed() < KERNEL_TTL)
+        {
+            return *index;
+        }
+        match self.sys.output_interface(address, local).await {
+            Ok(index) => {
+                let mut routes = lock();
+                routes.retain(|_, (at, _)| at.elapsed() < KERNEL_TTL);
+                routes.insert((address, local), (Instant::now(), index));
+                index
+            }
+            Err(e) => {
+                debug!("{e}");
+                None
+            }
+        }
     }
 
     /// The traffic per VLAN on the ports of our bridges.
@@ -6861,7 +7059,7 @@ impl Controller {
     }
 
     async fn vlan_traffic(&self) -> Result<VlanTraffic, ApiError> {
-        let links = self.sys.links().await.map_err(api_err)?;
+        let links = self.links(KERNEL_TTL).await.map_err(api_err)?;
         let bridges = self.own_bridges(&links);
         let without: Vec<&str> = links
             .iter()
@@ -7003,7 +7201,7 @@ impl Controller {
     }
 
     async fn mac_table(&self) -> Result<Vec<MacEntry>, ApiError> {
-        let links = self.sys.links().await.map_err(api_err)?;
+        let links = self.links(KERNEL_TTL).await.map_err(api_err)?;
         let fdb = self.sys.fdb().await.map_err(api_err)?;
         // Fresh anyway: the status gets the counts from it too.
         self.count_macs(&fdb);
@@ -7038,8 +7236,66 @@ impl Controller {
         Ok(out)
     }
 
+    /// What the status reads of the kernel besides the links, at most
+    /// [`KERNEL_TTL`] old and never from before a reconcile that changed
+    /// something; with the shapers (`shapes`) and the IPv6 routers the
+    /// programs learned (`routers6`) where asked for.
+    async fn kernel_view(&self, shapes: bool, routers6: bool) -> Arc<KernelView> {
+        let applied = self.host.applied_count();
+        let cached = self
+            .kernel_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|v| {
+                v.at.elapsed() < KERNEL_TTL
+                    && v.applied == applied
+                    && (!shapes || v.shapes.is_some())
+                    && (!routers6 || v.routers6.is_some())
+            })
+            .cloned();
+        if let Some(view) = cached {
+            return view;
+        }
+        let at = Instant::now();
+        let programs = self.sys.net.programs_in_place().await.unwrap_or_else(|e| {
+            debug!("{e}");
+            Vec::new()
+        });
+        let counts = self.sys.hook_counts().await.unwrap_or_else(|e| {
+            debug!("{e}");
+            BTreeMap::new()
+        });
+        let shapes = if shapes {
+            Some(self.sys.shape_state().await)
+        } else {
+            None
+        };
+        let routers6 = if routers6 {
+            Some(self.sys.routers6().await.unwrap_or_else(|e| {
+                debug!("{e}");
+                Vec::new()
+            }))
+        } else {
+            None
+        };
+        let view = Arc::new(KernelView {
+            at,
+            applied,
+            programs,
+            counts,
+            shapes,
+            routers6,
+        });
+        *self
+            .kernel_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view.clone());
+        view
+    }
+
     async fn status(&self) -> Status {
-        let links = self.sys.links().await.unwrap_or_default();
+        let links = self.links(KERNEL_TTL).await.unwrap_or_default();
         let macs_per_port = self.macs_per_port().await;
         let derived = self.derived();
         let probes = self.probes.read().map(|t| t.clone()).unwrap_or_default();
@@ -7058,6 +7314,7 @@ impl Controller {
         });
         let blocked: Vec<String> = self.runtime.blocked.iter().cloned().collect();
         let Some(cfg) = &self.config else {
+            let view = self.kernel_view(false, false).await;
             return Status {
                 version: wanderlan_core::version_line().into(),
                 state: SiteState::Unconfigured,
@@ -7091,7 +7348,7 @@ impl Controller {
                 kernel: self.kernel_notes(),
                 bpf_access: self.sys.bpf_access(),
                 bpf_attach: self.sys.bpf_attach(),
-                bpf_programs: self.bpf_programs(&links).await,
+                bpf_programs: self.bpf_programs(&links, &view),
             };
         };
         let desired = derived
@@ -7101,13 +7358,12 @@ impl Controller {
         let me = cfg.self_site();
         let tunnels = topology::tunnels_for(&cfg.network, cfg.self_id());
         let direct: BTreeSet<SiteId> = tunnels.iter().map(|t| t.peer.id).collect();
-        let counted = self.counted(&desired, &links).await;
+        // (IPv6 routers learned only where IPv6 breaks out.)
+        let wants_routers6 = desired.breakout.iter().any(|b| b.v6.is_ok());
+        let view = self.kernel_view(self.shaping(), wants_routers6).await;
+        let counted = self.counted(&desired, &links, &view);
         // The shapers of the tunnels, read where the setting is on.
-        let shapes = if self.shaping() {
-            Some(self.sys.shape_state().await)
-        } else {
-            None
-        };
+        let shapes = view.shapes.as_ref().filter(|_| self.shaping());
         let peers = tunnels
             .iter()
             .map(|t| {
@@ -7337,13 +7593,10 @@ impl Controller {
             },
         };
         // The IPv6 routers the programs learned (only where IPv6 breaks out).
-        let routers6 = if desired.breakout.iter().any(|b| b.v6.is_ok()) {
-            self.sys.routers6().await.unwrap_or_else(|e| {
-                debug!("{e}");
-                Vec::new()
-            })
+        let routers6 = if wants_routers6 {
+            view.routers6.as_deref().unwrap_or_default()
         } else {
-            Vec::new()
+            &[]
         };
         // The VLANs the programs of the trunk ports of the segments with a
         // breakout send to their routers (as their names say).
@@ -7354,17 +7607,14 @@ impl Controller {
             .filter(|t| desired.breakout.iter().any(|b| b.bridge == t.bridge))
         {
             if let Some(link) = links.iter().find(|l| l.name == trunk.name) {
-                let name = self
-                    .sys
-                    .net
-                    .hook_name(link.index, Direction::Ingress)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
+                // (Its name where it is one of a program: as `hook_name`.)
+                let name = view
+                    .hook(link.index, Direction::Ingress)
+                    .filter(|h| hook::parse_name(&h.name).is_some())
+                    .map_or("", |h| h.name.as_str());
                 diverted.insert(
                     trunk.name.as_str(),
-                    wanderlan_core::datapath::diverted_vlans(&name),
+                    wanderlan_core::datapath::diverted_vlans(name),
                 );
             }
         }
@@ -7510,20 +7760,21 @@ impl Controller {
                 notes
             },
             bpf_attach: self.sys.bpf_attach(),
-            bpf_programs: self.bpf_programs(&links).await,
+            bpf_programs: self.bpf_programs(&links, &view),
         }
     }
 
     /// The BPF programs of wanderlan on the interfaces of the box (`links`),
-    /// on TCX links and on filters, for the status.
-    async fn bpf_programs(&self, links: &[wanderlan_core::sys::LinkState]) -> Vec<api::BpfProgram> {
-        let programs = self.sys.net.programs_in_place().await.unwrap_or_else(|e| {
-            debug!("{e}");
-            Vec::new()
-        });
-        let mut out: Vec<api::BpfProgram> = programs
-            .into_iter()
-            .filter_map(|(index, direction, tcx, state)| {
+    /// on TCX links and on filters, for the status (as `view` holds them).
+    fn bpf_programs(
+        &self,
+        links: &[wanderlan_core::sys::LinkState],
+        view: &KernelView,
+    ) -> Vec<api::BpfProgram> {
+        let mut out: Vec<api::BpfProgram> = view
+            .programs
+            .iter()
+            .filter_map(|&(index, direction, tcx, ref state)| {
                 let link = links.iter().find(|l| l.index == index)?;
                 Some(api::BpfProgram {
                     interface: link.name.clone(),
@@ -7537,7 +7788,7 @@ impl Controller {
                         .hash
                         .map(|hash| hook::program_name(direction, hash))
                         .unwrap_or_default(),
-                    name: state.name,
+                    name: state.name.clone(),
                     own: state.own,
                 })
             })
@@ -7550,16 +7801,14 @@ impl Controller {
     /// Packet Too Big sent, frames the VLAN rules drop), as `counted(index,
     /// direction, what)` says it: `None` where this daemon did not put the
     /// program there (that of a daemon before counts into the map of that
-    /// one, until it changes).
-    async fn counted(
+    /// one, until it changes). As `view` holds them.
+    fn counted(
         &self,
         desired: &desired::Desired,
         links: &[wanderlan_core::sys::LinkState],
+        view: &KernelView,
     ) -> impl Fn(u32, Direction, hook::Count) -> Option<u64> + use<> {
-        let counts = self.sys.hook_counts().await.unwrap_or_else(|e| {
-            debug!("{e}");
-            BTreeMap::new()
-        });
+        let counts = view.counts.clone();
         // Where something is counted: the tunnels that split, the trunk
         // ports whose VLAN rules drop.
         let places: BTreeSet<(&str, Direction)> = desired
@@ -7577,8 +7826,9 @@ impl Controller {
             let Some(link) = links.iter().find(|l| l.name == name) else {
                 continue;
             };
-            if let Ok(Some(state)) = self.sys.net.hook_state(link.index, direction).await
-                && state.own
+            if view
+                .hook(link.index, direction)
+                .is_some_and(|state| state.own)
             {
                 own.insert((link.index, direction));
             }
@@ -7665,6 +7915,40 @@ mod tests {
         assert_eq!(refusal(&format!("[network]\n{REFUSED_MARKER}no\n")), None);
         // It is a TOML comment: the view still parses.
         assert!(wanderlan_core::config::parse_network(&view).is_ok());
+    }
+
+    #[test]
+    fn the_views_kept_are_those_made_anew() {
+        let text = "[network]\nvlans = \"10\"\nrevision = 3\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\nserver = \"a\"\n\n[site.c]\naddress = \"10.0.0.3\"\nserver = \"b\"\n\n[site.d]\naddress = \"10.0.0.4\"\nserver = \"a\"\n";
+        let network = config::parse_network(text).unwrap().network.unwrap();
+        // The same content at another revision (the same fingerprint), from
+        // something else, without a site.
+        let later = Network {
+            revision: 4,
+            ..network.clone()
+        };
+        let mut smaller = later.clone();
+        smaller.sites.retain(|s| s.name != "c");
+        let ancestry = Ancestry::parse(&"ab".repeat(32));
+        let mut cache = ViewCache::default();
+        for (network, ancestry) in [
+            (&network, &Ancestry::default()),
+            (&network, &Ancestry::default()),
+            (&later, &Ancestry::default()),
+            (&later, &ancestry),
+            (&smaller, &ancestry),
+        ] {
+            assert_eq!(cache.keep(network, ancestry), Version::of(network));
+            assert_eq!(cache.own, with_base(render_network_wire(network), ancestry));
+            let base = ancestry.child(&config::fingerprint(network));
+            let gone = SiteId::provisional("gone");
+            for site in network.sites.iter().map(|s| s.id).chain([gone]) {
+                let v = view::view_for(network, site);
+                let fresh = (Version::of(&v), with_base(render_network_wire(&v), &base));
+                assert_eq!(*cache.view(network, site), fresh);
+                assert_eq!(*cache.view(network, site), fresh, "kept");
+            }
+        }
     }
 
     #[test]

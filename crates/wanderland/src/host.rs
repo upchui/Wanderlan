@@ -11,14 +11,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, watch};
 use wanderlan_core::desired::Desired;
 use wanderlan_core::merge::{self, Merged};
 use wanderlan_core::reconcile::{self, Change, PlanError, ReconcileError};
-use wanderlan_core::sys::SysError;
 use wanderlan_core::sys::linux::LinuxSystem;
+use wanderlan_core::sys::{LinkState, SysError};
 
 /// How long one reconcile may take (a hanging kernel or nft call must not
 /// block the daemon, and with it the API and the rollback deadlines).
@@ -38,6 +39,9 @@ pub struct Applied {
     pub ports: bool,
     /// Nothing was done: the box waits for another network.
     pub waiting: bool,
+    /// The links as the reconcile saw them last, with nothing left to do
+    /// (by index; `None`: nothing was reconciled).
+    pub links: Option<Arc<Vec<LinkState>>>,
 }
 
 impl Applied {
@@ -48,6 +52,7 @@ impl Applied {
             conflicts: Vec::new(),
             ports: true,
             waiting: true,
+            links: None,
         }
     }
 }
@@ -66,6 +71,9 @@ pub struct Host {
     trunks: std::sync::Mutex<BTreeMap<String, Vec<String>>>,
     /// Counts the reconciles that changed the box.
     applied: watch::Sender<u64>,
+    /// Counts the reconciles that made a change (also one that failed
+    /// after its first): what was read of the box before is old.
+    changed: AtomicU64,
 }
 
 struct State {
@@ -86,12 +94,26 @@ impl Host {
             ports: std::sync::Mutex::new(BTreeMap::new()),
             trunks: std::sync::Mutex::new(BTreeMap::new()),
             applied: watch::Sender::new(0),
+            changed: AtomicU64::new(0),
         })
     }
 
     /// Tells when the box was changed (by any network).
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.applied.subscribe()
+    }
+
+    /// How many reconciles made a change so far (by any network): what was
+    /// read of the box at another count is old.
+    pub fn applied_count(&self) -> u64 {
+        self.changed.load(Ordering::Relaxed)
+    }
+
+    /// Counts a reconcile that made a change (`changed`).
+    fn count(&self, changed: AtomicBool) {
+        if changed.into_inner() {
+            self.changed.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn order(&self) -> Vec<String> {
@@ -216,8 +238,15 @@ impl Host {
         if self.order().iter().any(|n| !state.wants.contains_key(n)) {
             return Ok(Applied::waiting());
         }
-        self.apply(&state.wants, network, desired.as_deref(), on_change)
-            .await
+        let changed = AtomicBool::new(false);
+        let result = self
+            .apply(&state.wants, network, desired.as_deref(), |c: &Change| {
+                changed.store(true, Ordering::Relaxed);
+                on_change(c);
+            })
+            .await;
+        self.count(changed);
+        result
     }
 
     fn note_ports(&self, network: &str, desired: Option<&Desired>) {
@@ -283,7 +312,7 @@ impl Host {
             };
             let result = tokio::time::timeout(
                 RECONCILE_TIMEOUT,
-                reconcile::reconcile(&self.sys, &merged.desired, &on_change),
+                reconcile::reconcile_seen(&self.sys, &merged.desired, &on_change),
             )
             .await
             .map_err(|_| {
@@ -299,7 +328,7 @@ impl Host {
                 .find(|n| wants.get(*n).is_some_and(Option::is_some) && Some(*n) != order.first())
                 .cloned();
             match result {
-                Ok(changes) => {
+                Ok((changes, actual)) => {
                     self.applied.send_modify(|g| *g += 1);
                     if let Some(e) = own_error {
                         return Err(ReconcileError::Plan(e));
@@ -315,6 +344,7 @@ impl Host {
                         conflicts: merged.conflicts.get(network).cloned().unwrap_or_default(),
                         ports: merged.has_ports(network),
                         waiting: false,
+                        links: Some(Arc::new(by_index(actual.links))),
                     });
                 }
                 // Only a plan that cannot be reached is tried without a
@@ -387,14 +417,30 @@ impl Host {
         state.wants.insert(network.to_string(), None);
         self.note_ports(network, None);
         let others = state.wants.iter().any(|(n, d)| n != network && d.is_some());
-        let changes = if others {
-            let applied = self.apply(&state.wants, network, None, on_change).await?;
-            applied.changes
-        } else {
-            let changes = reconcile::teardown(&self.sys, on_change).await?;
-            self.applied.send_modify(|g| *g += 1);
-            changes
+        let changed = AtomicBool::new(false);
+        let on_change = |c: &Change| {
+            changed.store(true, Ordering::Relaxed);
+            on_change(c);
         };
-        Ok(changes)
+        let result = if others {
+            self.apply(&state.wants, network, None, on_change)
+                .await
+                .map(|applied| applied.changes)
+        } else {
+            let result = reconcile::teardown(&self.sys, on_change).await;
+            if result.is_ok() {
+                self.applied.send_modify(|g| *g += 1);
+            }
+            result
+        };
+        self.count(changed);
+        result
     }
+}
+
+/// The links of a reconcile by index, as the kernel lists them.
+fn by_index(links: BTreeMap<String, LinkState>) -> Vec<LinkState> {
+    let mut links: Vec<LinkState> = links.into_values().collect();
+    links.sort_by_key(|l| l.index);
+    links
 }

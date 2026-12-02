@@ -10,6 +10,23 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The status costs less with many clients; a reconcile reads the links once
+
+- The status reads the BPF programs, their counters, the shapers and the
+  IPv6 routers of a breakout at most once a second, for every client of
+  the API together, and again at once after a reconcile changed
+  something. Whether a counter belongs to this daemon and which VLANs
+  break out come from that one read, not from a netlink request per port.
+- A reconcile keeps the links it saw last: the loop guard, the status and
+  the API take them from there, so a round reads the links once (where
+  the routes to the peers lead to an interface it does not know, it reads
+  them again). The routes to the peers are asked once per address and
+  kept for a second; clients behind one NAT share one.
+- The network a peer gets, and the view of each client, are made once per
+  confirmed network and what it was made from, not every time the probes
+  and the sync are told something. With many clients this was the
+  costliest part of the daemon.
+
 ### Frames with an 802.1ad tag pass the VLAN mappings untouched; a reconcile looks only at wanderlan's interfaces
 
 - The VLAN mappings of a trunk port act on 802.1Q tags only, as the
