@@ -510,6 +510,27 @@ fn listening_ports() -> BTreeSet<u16> {
     out
 }
 
+/// How long a look at the ports the box listens on serves the requests.
+const LISTENING_FOR: Duration = Duration::from_secs(1);
+
+/// The last look at the ports the box listens on, for every gateway.
+static LISTENING: Mutex<Option<(Instant, Arc<BTreeSet<u16>>)>> = Mutex::new(None);
+
+/// [`listening_ports`] as of at most [`LISTENING_FOR`] ago: every request
+/// of a device needs them, and a flood of requests would read `/proc` each
+/// time.
+fn listening_recent() -> Arc<BTreeSet<u16>> {
+    let mut last = lock(&LISTENING);
+    if let Some((at, ports)) = &*last
+        && at.elapsed() < LISTENING_FOR
+    {
+        return ports.clone();
+    }
+    let ports = Arc::new(listening_ports());
+    *last = Some((Instant::now(), ports.clone()));
+    ports
+}
+
 /// The ports no device of `router` gets: those of the box, those it listens
 /// on, and those of the other gateways on the same uplink.
 fn reserved_for(
@@ -615,7 +636,7 @@ impl Shared {
     /// one lock of the ports of all gateways. The device that asks is
     /// there.
     fn with_table<R>(&self, requester: Ipv4Addr, f: impl FnOnce(&mut Context<'_>) -> R) -> R {
-        let listening = listening_ports();
+        let listening = listening_recent();
         let now = now();
         let (result, change) = {
             let mut claims = lock(&self.claims);
@@ -654,6 +675,8 @@ fn take_up(target: &Target, state: &Mutex<State>, claims: &Claims) {
     let Some(saved) = &target.restore else {
         return;
     };
+    // Looked at anew (once per start, not per request): no saved port may
+    // take one something on the box listens on by now.
     let listening = listening_ports();
     let now = now();
     let mut claims = lock(claims);
@@ -1130,8 +1153,13 @@ async fn serve_natpmp(socket: UdpSocket, shared: Shared) {
         let SocketAddr::V4(from) = from else {
             continue;
         };
-        let epoch = u32::try_from(shared.started.elapsed().as_secs()).unwrap_or(u32::MAX);
         let packet = &buf[..n];
+        // No version and opcode, or an answer (bit 7 of the opcode): never
+        // answered, so not worth the table (any device may send them).
+        if packet.get(1).is_none_or(|op| op & 0x80 != 0) {
+            continue;
+        }
+        let epoch = u32::try_from(shared.started.elapsed().as_secs()).unwrap_or(u32::MAX);
         let answer = shared.with_table(*from.ip(), |ctx| upnp::natpmp(packet, ctx, epoch));
         if let Some(answer) = answer {
             let _ = socket.send_to(&answer, from).await;

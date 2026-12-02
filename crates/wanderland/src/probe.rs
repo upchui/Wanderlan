@@ -31,11 +31,15 @@
 //! socket keeps answering (see [`ProbeConfig::former`]), so that a peer that
 //! still sends there (a client behind NAT, which is never contacted first)
 //! learns the new ports.
+//!
+//! What a request says counts only if it is newer than every request of the
+//! peer before it (see [`Fresh`]): a copy of an old one, sent again by
+//! anyone, gets the same answer but changes nothing here.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
@@ -87,6 +91,18 @@ const TEST_LATER: Duration = Duration::from_secs(30);
 const TEST_FAILURES: u32 = 2;
 /// A server sends at most one test frame per client this often.
 const TEST_MIN_GAP: Duration = Duration::from_secs(20);
+/// How long the run of a peer's daemon that counts must be quiet before
+/// requests with another nonce count (it started again): two probe
+/// intervals.
+const NONCE_SWITCH: Duration = Duration::from_secs(2 * RTT_INTERVAL.as_secs());
+/// Replaced runs kept per peer: copies of their requests never count again.
+const OLD_NONCES: usize = 8;
+/// The requests from a former control port count their sequence numbers
+/// from here (the second lane, see [`Fresh`]).
+const FORMER_SEQ: u32 = 0x8000_0000;
+/// From this sequence number on the probes begin a new run (another nonce,
+/// from 1 again): the first lane never reaches the second.
+const SEQ_RENEW: u32 = 0x7000_0000;
 
 /// The keys towards one peer whose identity is known.
 #[derive(Debug, Clone)]
@@ -379,16 +395,110 @@ struct Answer {
     flags: u8,
 }
 
+/// The run of a peer's daemon whose requests count.
+struct Run {
+    nonce: wire2::Nonce,
+    /// The highest sequence number taken per lane (`seq >> 31`): the socket
+    /// of its control port counts from 1, a former one from [`FORMER_SEQ`].
+    top: [Option<u32>; 2],
+    /// When a request of this run counted last.
+    fresh_at: Instant,
+}
+
+impl Run {
+    fn new(nonce: wire2::Nonce, seq: u32, now: Instant) -> Self {
+        let mut top = [None; 2];
+        top[lane(seq)] = Some(seq);
+        Self {
+            nonce,
+            top,
+            fresh_at: now,
+        }
+    }
+}
+
+/// The lane of a sequence number (see [`Run::top`]).
+fn lane(seq: u32) -> usize {
+    usize::from(seq >= FORMER_SEQ)
+}
+
+/// Which requests of one peer count. Nonce and sequence number lie under
+/// the tag of a request, but a copy sent again (by anyone) has them too: so
+/// only the run of its daemon that counts takes effect, and only with a
+/// sequence number above every one before it. Each request has a number of
+/// its own (a probe tried again takes the next), so a copy of the last one
+/// is stale too, as is a request overtaken on the way (a probe of the path
+/// MTU waits for the socket, an RTT probe leaves meanwhile): the newer one
+/// said the same. Another nonce counts once the run that counts has been
+/// quiet for [`NONCE_SWITCH`] (the daemon started again); until then the
+/// run that still sends wins, and the runs it replaced never count again.
+/// A daemon keeps its nonce over another control port (see [`run`]).
+///
+/// What is left open: right after this daemon starts nothing is known, and
+/// a copy of an old run sent steadily from then on counts as the run for as
+/// long as it has requests of that run to send. A run counter under the tag
+/// of a request extension would close that; left for later.
+#[derive(Default)]
+struct Fresh {
+    run: Option<Run>,
+    /// The runs replaced, the last first (at most [`OLD_NONCES`]).
+    old: VecDeque<wire2::Nonce>,
+}
+
+/// How a verified request stands against those before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// Newer than every one before it: what it says counts.
+    Fresh,
+    /// The first of a new run of the peer's daemon: it started again.
+    Restarted,
+    /// A copy, or out of date: answered alike, but it changes nothing.
+    Stale,
+}
+
+impl Fresh {
+    fn check(&mut self, nonce: wire2::Nonce, seq: u32, now: Instant) -> Seen {
+        if self.old.contains(&nonce) {
+            return Seen::Stale;
+        }
+        let Some(run) = &mut self.run else {
+            self.run = Some(Run::new(nonce, seq, now));
+            return Seen::Fresh;
+        };
+        if run.nonce == nonce {
+            let top = &mut run.top[lane(seq)];
+            if top.is_some_and(|t| seq <= t) {
+                return Seen::Stale;
+            }
+            *top = Some(seq);
+            run.fresh_at = now;
+            return Seen::Fresh;
+        }
+        if now.saturating_duration_since(run.fresh_at) < NONCE_SWITCH {
+            return Seen::Stale;
+        }
+        self.old.push_front(run.nonce);
+        self.old.truncate(OLD_NONCES);
+        self.run = Some(Run::new(nonce, seq, now));
+        Seen::Restarted
+    }
+}
+
 struct Shared {
     socket: Arc<UdpSocket>,
     /// Held while a probe of the path MTU leaves (with DF), and while the
     /// socket sends one without (see [`send_fragmented`]).
     df: tokio::sync::Mutex<()>,
     pending: Mutex<HashMap<PendingKey, Waiter>>,
-    seq: AtomicU32,
+    /// The sequence numbers of this run's requests, over every socket of
+    /// the control port (see [`run`]).
+    seq: Arc<AtomicU32>,
     config: watch::Receiver<ProbeConfig>,
     /// The nonce of this run, in every version 2 request.
     nonce: wire2::Nonce,
+    /// When this run began: a peer that took the run before it takes this
+    /// one once that one has been quiet for [`NONCE_SWITCH`].
+    began: Instant,
     /// Keys for identities claimed in requests of peers whose identity this
     /// site does not know yet (bounded).
     claimed: Mutex<HashMap<SiteId, Option<Arc<PairKeys>>>>,
@@ -404,9 +514,8 @@ struct Shared {
     tests: Mutex<HashMap<SiteId, (Ipv4Addr, Instant, wire2::Nonce)>>,
     /// What was last reported per peer as [`ProbeEvent::Direct`].
     reported: Mutex<HashMap<SiteId, Option<Ipv4Addr>>>,
-    /// The nonce of the last verified request per peer: a new one means
-    /// that its daemon started again.
-    nonces: Mutex<HashMap<SiteId, wire2::Nonce>>,
+    /// Which requests of each peer count (kept over another socket).
+    fresh: Arc<Mutex<HashMap<SiteId, Fresh>>>,
     /// The round trips of the last hour, for the graphs.
     history: crate::history::SharedHistory,
 }
@@ -427,9 +536,16 @@ impl Shared {
         if let Ok(mut m) = self.reported.lock() {
             m.retain(|n, _| keep(n));
         }
-        if let Ok(mut m) = self.nonces.lock() {
+        if let Ok(mut m) = self.fresh.lock() {
             m.retain(|n, _| keep(n));
         }
+    }
+
+    /// How the verified request of `peer` stands against those before it.
+    fn seen(&self, peer: SiteId, request: &wire2::Request) -> Seen {
+        let mut fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = fresh.entry(peer).or_default();
+        fresh.check(request.nonce, request.seq, Instant::now())
     }
 
     /// The keys towards a peer that claims `id`, derived once.
@@ -471,10 +587,19 @@ async fn run(
 ) {
     // The sockets of former control ports, answering on.
     let mut formers: Vec<Former> = Vec::new();
-    // The nonce of the socket in use: the former ones send their requests
-    // with it too (with their own, a peer would take every one of them for
-    // a restart of this daemon).
+    // This run as its requests show it: one nonce, one count of sequence
+    // numbers and when it began, for every socket of the control port. A
+    // peer takes the requests from another port (or a socket opened again)
+    // at once; with another nonce only after NONCE_SWITCH (see `Fresh`).
+    let mut own: Option<(wire2::Nonce, Arc<AtomicU32>, Instant)> = None;
+    // The former sockets send their requests with the nonce too (with their
+    // own, a peer would take every one of them for a restart of this
+    // daemon), and count their sequence numbers in the second lane, all of
+    // them on from where the last one was.
     let (nonce_now, _) = watch::channel([0u8; wire2::NONCE_LEN]);
+    let former_seq = Arc::new(AtomicU32::new(FORMER_SEQ));
+    // Which requests of each peer count, also after another socket here.
+    let fresh: Arc<Mutex<HashMap<SiteId, Fresh>>> = Arc::default();
     loop {
         let current = config.borrow_and_update().clone();
         retire_formers(&mut formers, &current).await;
@@ -496,10 +621,16 @@ async fn run(
             }
         };
         info!("Listening for control probes on {bind} (UDP)");
-        let nonce = crate::random::bytes::<{ wire2::NONCE_LEN }>().unwrap_or_else(|e| {
-            warn!("{e:#}; the probes of this run use a fixed nonce");
-            [0; wire2::NONCE_LEN]
-        });
+        let (nonce, seq, began) = match own.take() {
+            Some(run) if run.1.load(Ordering::Relaxed) < SEQ_RENEW => run,
+            before => {
+                if before.is_some() {
+                    info!("The control probes begin a new run (their sequence numbers ran out)");
+                }
+                (new_nonce(), Arc::new(AtomicU32::new(1)), Instant::now())
+            }
+        };
+        own = Some((nonce, seq.clone(), began));
         nonce_now.send_replace(nonce);
         let avoid = config.borrow().own_ports();
         let test_socket = match test_socket(&avoid).await {
@@ -517,16 +648,17 @@ async fn run(
             socket,
             df: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
-            seq: AtomicU32::new(1),
+            seq,
             config: config.clone(),
             nonce,
+            began,
             claimed: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
             test_socket,
             tests: Mutex::new(HashMap::new()),
             reported: Mutex::new(HashMap::new()),
-            nonces: Mutex::new(HashMap::new()),
+            fresh: fresh.clone(),
             history: history.clone(),
         });
         let receiver = tokio::spawn(receive(shared.clone(), table.clone(), events.clone()));
@@ -552,7 +684,9 @@ async fn run(
                 }
                 () = tokio::time::sleep(SUPERVISE) => {}
             }
-            if gone || receiver.is_finished() {
+            // Sequence numbers running out: a new run, before the peers
+            // would take them for copies.
+            if gone || receiver.is_finished() || shared.seq.load(Ordering::Relaxed) >= SEQ_RENEW {
                 break;
             }
         }
@@ -583,7 +717,12 @@ async fn run(
             );
             formers.push(Former {
                 addr: bind,
-                task: tokio::spawn(answer_former(socket, config.clone(), nonce_now.subscribe())),
+                task: tokio::spawn(answer_former(
+                    socket,
+                    config.clone(),
+                    nonce_now.subscribe(),
+                    former_seq.clone(),
+                )),
             });
         }
     }
@@ -628,10 +767,10 @@ async fn answer_former(
     socket: Arc<UdpSocket>,
     config: watch::Receiver<ProbeConfig>,
     nonce: watch::Receiver<wire2::Nonce>,
+    seq: Arc<AtomicU32>,
 ) {
     let mut buf = vec![0u8; 65536];
     let mut nudged: HashMap<SiteId, Instant> = HashMap::new();
-    let mut seq: u32 = 0x8000_0000;
     loop {
         let (n, from) = match socket.recv_from(&mut buf).await {
             Ok(r) => r,
@@ -644,14 +783,7 @@ async fn answer_former(
         let SocketAddr::V4(from) = from else { continue };
         let Some(packet) = buf.get(..n) else { continue };
         let nonce = *nonce.borrow();
-        let answers = former_answer(
-            &config.borrow(),
-            packet,
-            from,
-            &nonce,
-            &mut nudged,
-            &mut seq,
-        );
+        let answers = former_answer(&config.borrow(), packet, from, &nonce, &mut nudged, &seq);
         for answer in answers {
             if let Err(e) = socket.send_to(&answer, from).await {
                 debug!("cannot answer probe from {from} at a former port: {e}");
@@ -669,7 +801,7 @@ fn former_answer(
     from: SocketAddrV4,
     nonce: &wire2::Nonce,
     nudged: &mut HashMap<SiteId, Instant>,
-    seq: &mut u32,
+    seq: &AtomicU32,
 ) -> Vec<Vec<u8>> {
     if let Some(wire::Probe::Request { seq, len, .. }) = wire::decode(packet) {
         return cfg
@@ -704,9 +836,8 @@ fn former_answer(
         .is_none_or(|at| now.duration_since(*at) >= FORMER_NUDGE);
     if due && cfg.ports.is_some() {
         nudged.insert(peer, now);
-        *seq = seq.wrapping_add(1);
         out.push(wire2::request(
-            *seq,
+            seq.fetch_add(1, Ordering::Relaxed),
             RTT_SIZE,
             0,
             &announce,
@@ -736,6 +867,19 @@ async fn test_socket(avoid: &[u16]) -> std::io::Result<UdpSocket> {
         std::io::ErrorKind::AddrInUse,
         "no free port besides those of this site",
     ))
+}
+
+/// The nonce of a new run. Without random bytes one from the clock: a
+/// fixed one would make the next run's requests copies of this one's.
+fn new_nonce() -> wire2::Nonce {
+    crate::random::bytes::<{ wire2::NONCE_LEN }>().unwrap_or_else(|e| {
+        warn!("{e:#}; the probes of this run use a nonce from the clock");
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_be_bytes()
+    })
 }
 
 async fn bind_socket(bind: SocketAddrV4) -> anyhow::Result<UdpSocket> {
@@ -904,21 +1048,37 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                             .ok()
                             .and_then(|e| e.get(&peer).copied())
                             .is_none_or(|e| e.ip() == from.ip());
-                    if passive
-                        && verified
-                        && at_endpoint
-                        && serve_direct(&shared, &table, &events, peer, from, &request, &keys).await
-                    {
-                        flags |= wire2::FLAG_DIRECT;
+                    // And a copy of an old request changes nothing: what it
+                    // says counts only if it is newer than every one before
+                    // it (see `Fresh`). The answer is the same either way
+                    // (the peer measures with it).
+                    let counts = direct && verified && at_endpoint;
+                    let seen = counts.then(|| shared.seen(peer, &request));
+                    let fresh = matches!(seen, Some(Seen::Fresh | Seen::Restarted));
+                    // A client is told how its tunnel runs also in the answer
+                    // to a copy (without the flag it would go through NAT),
+                    // but a copy gets no test frame and reports nothing.
+                    if passive && verified && at_endpoint {
+                        let reached = if fresh {
+                            serve_direct(&shared, &table, &events, peer, from, &request, &keys)
+                                .await
+                        } else {
+                            reached_now(&shared, peer, from, &request).is_some()
+                        };
+                        if reached {
+                            flags |= wire2::FLAG_DIRECT;
+                        }
                     }
                     let reply = wire2::reply(&request, flags, &announce_self, &me.0.id(), &keys);
                     if let Err(e) = shared.socket.send_to(&reply, from).await {
                         debug!("cannot answer probe from {from}: {e}");
                     }
-                    if direct && verified && at_endpoint {
+                    if fresh {
                         note_announce(&table, &events, peer, request.announce);
                         note_request(&table, &events, peer, wire2::ports(packet, &keys));
-                        note_nonce(&shared, &events, peer, request.nonce);
+                        if seen == Some(Seen::Restarted) {
+                            let _ = events.try_send(ProbeEvent::Restarted { peer });
+                        }
                         if !passive && let Ok(mut t) = table.write() {
                             t.entry(peer).or_default().control_at = Some(from);
                         }
@@ -1004,24 +1164,6 @@ fn note_request(
     }
 }
 
-/// Notes the nonce of a verified request of `peer`: another one than
-/// before means that its daemon started again.
-fn note_nonce(
-    shared: &Shared,
-    events: &mpsc::Sender<ProbeEvent>,
-    peer: SiteId,
-    nonce: wire2::Nonce,
-) {
-    let Ok(mut nonces) = shared.nonces.lock() else {
-        return;
-    };
-    if let Some(before) = nonces.insert(peer, nonce)
-        && before != nonce
-    {
-        let _ = events.try_send(ProbeEvent::Restarted { peer });
-    }
-}
-
 /// A verified request of a client of this site: sends the test frame it
 /// asks for and follows what it says about the last one. Returns whether
 /// the tunnel to it runs direct now: the client says that the test frame
@@ -1080,11 +1222,7 @@ async fn serve_direct(
             ),
         }
     }
-    // What runs direct stays so while the client still says that it is
-    // reached from the same address (after a restart of this daemon too).
-    let ip = *from.ip();
-    let claimed = request.flags & wire2::FLAG_REACHED != 0;
-    let at = (claimed && (tested == Some(ip) || running == Some(ip))).then_some(ip);
+    let at = reached_at(request, from, tested, running);
     if let Ok(mut t) = table.write() {
         t.entry(peer).or_default().direct_test = Some(DirectTest {
             tested: tested.is_some() || running.is_some(),
@@ -1096,6 +1234,39 @@ async fn serve_direct(
         report_direct(shared, events, peer, at);
     }
     at.is_some()
+}
+
+/// Where the tunnel to a client runs direct by its request from `from`: at
+/// that address if the client says that the last test frame reached it,
+/// and that went there (`tested`). What runs direct (`running`) stays so
+/// while the client still says that it is reached from the same address
+/// (after a restart of this daemon too).
+fn reached_at(
+    request: &wire2::Request,
+    from: SocketAddrV4,
+    tested: Option<Ipv4Addr>,
+    running: Option<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
+    let ip = *from.ip();
+    let claimed = request.flags & wire2::FLAG_REACHED != 0;
+    (claimed && (tested == Some(ip) || running == Some(ip))).then_some(ip)
+}
+
+/// [`reached_at`] with what is known now, for a request that is not fresh:
+/// no test frame, nothing noted or reported.
+fn reached_now(
+    shared: &Shared,
+    peer: SiteId,
+    from: SocketAddrV4,
+    request: &wire2::Request,
+) -> Option<Ipv4Addr> {
+    let running = shared.config.borrow().direct.get(&peer).copied();
+    let tested = shared
+        .tests
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&peer).map(|(ip, ..)| *ip));
+    reached_at(request, from, tested, running)
 }
 
 /// Tells the controller how a client tunnel runs now (once per change; a
@@ -1398,7 +1569,17 @@ async fn probe_peer(
             .clone()
             .filter(|u| u.peer == name);
         match (&uplink, test.as_mut()) {
-            (Some(u), None) => test = Some(UplinkTest::new(u.direct)),
+            (Some(u), None) => {
+                // A server that had the requests of the run before this one
+                // (this daemon just started again) takes this run's only
+                // once that one has been quiet for NONCE_SWITCH (see
+                // `Fresh`): no test frame comes before, and a test without
+                // one waits long for the next.
+                let taken = shared.began + NONCE_SWITCH + Duration::from_secs(1);
+                let mut t = UplinkTest::new(u.direct);
+                t.next = t.next.max(taken);
+                test = Some(t);
+            }
             // Another tunnel port of this site: what was found holds no more.
             (Some(u), Some(t)) if test_port != Some(u.port) => t.restart(Instant::now()),
             (None, Some(_)) => test = None,
@@ -1956,16 +2137,17 @@ mod tests {
             socket: Arc::new(socket),
             df: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
-            seq: AtomicU32::new(1),
+            seq: Arc::new(AtomicU32::new(1)),
             config: rx,
             nonce: crate::random::bytes().unwrap(),
+            began: Instant::now(),
             claimed: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
             candidates: Mutex::new(HashMap::new()),
             test_socket: None,
             tests: Mutex::new(HashMap::new()),
             reported: Mutex::new(HashMap::new()),
-            nonces: Mutex::new(HashMap::new()),
+            fresh: Arc::default(),
             history: std::sync::Arc::default(),
         });
         let table: ProbeTable = Arc::new(RwLock::new(BTreeMap::new()));
@@ -2067,6 +2249,40 @@ mod tests {
         t.answer(0, now);
         assert!(!t.direct());
         assert_eq!(t.next, now + TEST_MIN_GAP + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn only_requests_newer_than_all_before_count() {
+        let a = [1; wire2::NONCE_LEN];
+        let b = [2; wire2::NONCE_LEN];
+        let c = [3; wire2::NONCE_LEN];
+        let t0 = Instant::now();
+        let mut f = Fresh::default();
+        assert_eq!(f.check(a, 5, t0), Seen::Fresh);
+        // The number must grow; a copy of the last one is stale too.
+        assert_eq!(f.check(a, 5, t0), Seen::Stale);
+        assert_eq!(f.check(a, 4, t0), Seen::Stale);
+        assert_eq!(f.check(a, 6, t0), Seen::Fresh);
+        // A former control port counts in a lane of its own.
+        assert_eq!(f.check(a, FORMER_SEQ + 1, t0), Seen::Fresh);
+        assert_eq!(f.check(a, 7, t0), Seen::Fresh);
+        assert_eq!(f.check(a, FORMER_SEQ + 1, t0), Seen::Stale);
+        assert_eq!(f.check(a, FORMER_SEQ + 2, t0), Seen::Fresh);
+        // Another nonce while the run that counts still sends: stale.
+        let t1 = t0 + NONCE_SWITCH - Duration::from_secs(1);
+        assert_eq!(f.check(b, 1, t1), Seen::Stale);
+        assert_eq!(f.check(a, 8, t1), Seen::Fresh);
+        // Its copies do not keep it: after a quiet NONCE_SWITCH the new run
+        // counts.
+        let t2 = t1 + NONCE_SWITCH;
+        assert_eq!(f.check(a, 8, t2 - Duration::from_secs(1)), Seen::Stale);
+        assert_eq!(f.check(b, 2, t2), Seen::Restarted);
+        assert_eq!(f.check(b, 3, t2), Seen::Fresh);
+        // The run replaced never counts again, even after a long quiet.
+        let t3 = t2 + 10 * NONCE_SWITCH;
+        assert_eq!(f.check(a, 100, t3), Seen::Stale);
+        assert_eq!(f.check(c, 1, t3), Seen::Restarted);
+        assert_eq!(f.check(b, 4, t3 + NONCE_SWITCH), Seen::Stale);
     }
 
     #[test]

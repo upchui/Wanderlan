@@ -52,6 +52,12 @@ pub(crate) const LINE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_LINE: u64 = 4096;
 /// Time the controller may take to answer a join request.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest one authenticated exchange may take from this side, whatever
+/// it does: as long as its steps may take together (the connection, the
+/// server's `OK`, its decision on a push and the answer), also for a server
+/// that stops reading a push.
+const EXCHANGE_TIMEOUT: Duration =
+    Duration::from_secs(4 * TIMEOUT.as_secs() + JOIN_TIMEOUT.as_secs());
 /// Connections served at the same time at most; more are closed at once.
 const MAX_CONNECTIONS: usize = 64;
 /// Connections from one address at the same time at most (clients behind
@@ -577,8 +583,25 @@ pub async fn push_sync(
         .map(|text| PushAnswer::parse(&text))
 }
 
-/// One authenticated exchange: `body` there, the answer back.
+/// One authenticated exchange: `body` there, the answer back, within
+/// [`EXCHANGE_TIMEOUT`] (a push or a fetch that hangs holds back the next).
 async fn exchange(
+    peer: SocketAddrV4,
+    me: SiteId,
+    expect: SiteId,
+    keys: &PairKeys,
+    body: &str,
+) -> Result<String> {
+    tokio::time::timeout(
+        EXCHANGE_TIMEOUT,
+        exchange_steps(peer, me, expect, keys, body),
+    )
+    .await
+    .with_context(|| format!("timeout while exchanging with {peer}"))?
+}
+
+/// The steps of [`exchange`].
+async fn exchange_steps(
     peer: SocketAddrV4,
     me: SiteId,
     expect: SiteId,

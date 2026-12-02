@@ -10,6 +10,33 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Copies of old probes change nothing; NAT-PMP costs less; a push ends in time
+
+- A probe request counts only if it is newer than every request of its
+  peer before it. A copy of an old one, sent again from the transport
+  network, still gets its answer: the round trip and the path MTU are
+  measured with it, and a client is still told whether its tunnel runs
+  direct. But it no longer moves the peer's ports back, sets where its
+  daemon listens, gets a test frame or counts as a restart.
+- A request with another nonce (the peer's daemon started again) counts
+  once the run before it has been quiet for 10 seconds: a peer's new
+  ports after a restart, and the restart itself, are taken up to 10 s
+  later than before. A daemon keeps its nonce when its control port
+  moves, so its peers still follow a new port at once. A client that
+  just started makes its first test of the direct tunnel after these 10
+  seconds, when its server sends the test frame.
+- Right after a daemon starts it knows nothing of its peers: a copy of
+  an old run sent from then on could count for as long as the copy
+  lasts. A run counter in the requests would close that; it is left for
+  later.
+- NAT-PMP: an answer, or a datagram too short to have an opcode, is
+  dropped before it reaches the table, and the ports the box listens on
+  are read at most once a second. A device in a breakout VLAN can no
+  longer keep the daemon busy reading `/proc` with a flood to UDP 5351.
+- A sync exchange (a push to the server, a fetch) ends after 70 seconds
+  at the latest: a server that accepts but stops reading no longer holds
+  back this site's pushes and resyncs for minutes.
+
 ### A restart no longer takes direct client tunnels through NAT for a while
 
 - A daemon that stops removes its tunnels. A server that started again
