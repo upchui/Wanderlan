@@ -85,7 +85,7 @@ pub struct Actual {
 impl Actual {
     /// Reads the current state from the system.
     pub async fn observe<N: System>(net: &N) -> Result<Self, SysError> {
-        Self::observe_with(net, None, false).await
+        Self::observe_with(net, None, false, None).await
     }
 
     /// Reads the current state. The kernel parts of the breakouts are read
@@ -93,11 +93,15 @@ impl Actual {
     /// [`Desired::breakout_sysctls`]) or while interfaces of a breakout are
     /// left; a site without one never pays for them. The interfaces with an
     /// IPv4 address only where `uplinks` are needed (clients behind NAT are
-    /// learned, see [`crate::datapath`]).
+    /// learned, see [`crate::datapath`]). The tc state of the interfaces
+    /// wanderlan may put programs on ([`tc_places`]: those of `places`, the
+    /// trunk ports, and its own) and of those where something of it is
+    /// ([`crate::sys::tc::TcOps::tc_state_in`]); `None`: of every interface.
     pub async fn observe_with<N: System>(
         net: &N,
         breakout: Option<&[String]>,
         uplinks: bool,
+        places: Option<&BTreeSet<String>>,
     ) -> Result<Self, SysError> {
         let links: BTreeMap<String, LinkState> = net
             .links()
@@ -107,9 +111,11 @@ impl Actual {
             .collect();
         // The kernel names the port only where it is not the interface's.
         // A change that did not finish leaves the old address first: it is
-        // set anew (which removes the others).
+        // set anew (which removes the others). Only those of our tunnels:
+        // those of other software (flannel, Cilium) are none of ours, and
+        // one that goes meanwhile stops nothing.
         let mut remotes = BTreeMap::new();
-        for l in links.values() {
+        for l in links.values().filter(|l| is_owned(l)) {
             if let LinkKind::Vxlan(params) = l.kind
                 && let Some((address, port)) = net.tunnel_remote(l.index).await?
             {
@@ -125,7 +131,10 @@ impl Actual {
         } else {
             BTreeSet::new()
         };
-        let tc = net.tc_state().await?;
+        let tc = match places {
+            Some(places) => net.tc_state_in(&tc_places(&links, places, &ipv4)).await?,
+            None => net.tc_state().await?,
+        };
         // The table `bridge wanderlan` only holds what older versions left
         // (see `plan`): not read, it stays.
         let (nft, nft_error) = match net.nft_state().await {
@@ -184,6 +193,36 @@ impl Actual {
 /// Returns true if wanderlan created this link.
 pub fn is_owned(link: &LinkState) -> bool {
     crate::desired::is_owner_alias(link.alias.as_deref())
+}
+
+/// The interfaces wanderlan may put a program on (see
+/// [`crate::datapath::hooks`]), by index: its own (bridges, tunnels,
+/// breakouts) and those named so, the ports of its bridges, `places` (the
+/// trunk ports) and `uplinks` (the interfaces with an IPv4 address, where
+/// they are read). The tc state of no other is read in a reconcile but
+/// where something of wanderlan's was found ([`Actual::observe_with`]).
+fn tc_places(
+    links: &BTreeMap<String, LinkState>,
+    places: &BTreeSet<String>,
+    uplinks: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    let bridges: BTreeSet<u32> = links
+        .values()
+        .filter(|l| is_owned(l) && matches!(l.kind, LinkKind::Bridge(_)))
+        .map(|l| l.index)
+        .collect();
+    links
+        .values()
+        .filter(|l| {
+            is_owned(l)
+                || is_tunnel_name(&l.name)
+                || is_breakout_name(&l.name)
+                || places.contains(&l.name)
+                || uplinks.contains(&l.index)
+                || l.master.is_some_and(|m| bridges.contains(&m))
+        })
+        .map(|l| l.index)
+        .collect()
 }
 
 /// One change to the system.
@@ -1489,8 +1528,21 @@ fn changes_links(change: &Change) -> bool {
 pub async fn reconcile<N: System>(
     net: &N,
     desired: &Desired,
-    mut log: impl FnMut(&Change),
+    log: impl FnMut(&Change),
 ) -> Result<Vec<Change>, ReconcileError> {
+    reconcile_seen(net, desired, log)
+        .await
+        .map(|(applied, _)| applied)
+}
+
+/// [`reconcile`], and the state it saw last, in which nothing was left to
+/// do (the tc state of the interfaces of wanderlan and of those where
+/// something of it is: [`Actual::observe_with`] with the trunk ports).
+pub async fn reconcile_seen<N: System>(
+    net: &N,
+    desired: &Desired,
+    mut log: impl FnMut(&Change),
+) -> Result<(Vec<Change>, Actual), ReconcileError> {
     let mut applied = Vec::new();
     // The table `ip wanderlan` only concerns connection tracking: the rest
     // goes on without it.
@@ -1529,8 +1581,10 @@ pub async fn reconcile<N: System>(
         .iter()
         .flat_map(|b| [b.router.as_str(), b.port.as_str()])
         .collect();
+    let trunks: BTreeSet<String> = desired.trunks.iter().map(|t| t.name.clone()).collect();
+    let observe = || Actual::observe_with(net, breakout, uplinks, Some(&trunks));
     'rounds: for _ in 0..MAX_ROUNDS {
-        let mut actual = Actual::observe_with(net, breakout, uplinks).await?;
+        let mut actual = observe().await?;
         // (Also when the plan stops with an error.)
         let mut left = hooks::left_out(desired, &actual);
         left.extend(shape::left_out(desired, &actual));
@@ -1580,7 +1634,7 @@ pub async fn reconcile<N: System>(
                 (Some(e), _) | (None, Some(e)) => Err(e.into()),
                 (None, None) => match hook_failed.or(table_failed).or(shaper_failed) {
                     Some(e) => Err(e.into()),
-                    None => Ok(applied),
+                    None => Ok((applied, actual)),
                 },
             };
         }
@@ -1685,22 +1739,20 @@ pub async fn reconcile<N: System>(
                     }
                     _ => {}
                 }
-                actual = Actual::observe_with(net, breakout, uplinks).await?;
+                actual = observe().await?;
             }
             applied.push(change);
         }
     }
-    let mut pending = plan(
-        desired,
-        &Actual::observe_with(net, breakout, uplinks).await?,
-    )?;
+    let actual = observe().await?;
+    let mut pending = plan(desired, &actual)?;
     pending.retain(|c| {
         !refused.holds(c)
             && !(table_failed.is_some() && matches!(c, Change::DeleteNftTable))
             && !(shaper_failed.is_some() && is_shaper(c))
     });
     if pending.is_empty() {
-        Ok(applied)
+        Ok((applied, actual))
     } else {
         let list: Vec<String> = pending.iter().map(ToString::to_string).collect();
         Err(ReconcileError::NoConvergence(list.join("; ")))

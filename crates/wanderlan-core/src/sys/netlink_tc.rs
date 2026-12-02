@@ -29,10 +29,16 @@
 //! ([`super::tcx`]): [`TcOps::tc_state`] reads their pins too
 //! ([`IfTc::tcx`]), [`TcOps::set_tcx_hook`] and [`TcOps::del_tcx_hook`] put
 //! them there and take them away.
+//!
+//! A reconcile reads the filters of the interfaces it may put programs on
+//! and of those where something of ours was found ([`TcOps::tc_state_in`]);
+//! those of every interface with a clsact qdisc only the first time in a
+//! process and every ten minutes ([`TcScan`]). A host with containers has
+//! hundreds of such qdiscs of other software.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use rtnetlink::packet_core::{
@@ -191,6 +197,63 @@ pub(super) struct Programs {
     names: BTreeMap<u32, String>,
     /// [`Programs::names`] were read from [`tcx::names_file`].
     names_read: bool,
+    /// Which interfaces a reconcile reads the filters of.
+    scan: TcScan,
+}
+
+/// How often [`TcOps::tc_state_in`] reads the filters of every interface
+/// with a clsact qdisc all the same.
+const FULL_SCAN: Duration = Duration::from_secs(600);
+
+/// Which interfaces [`TcOps::tc_state_in`] reads the filters of: every one
+/// with a clsact qdisc the first time in a process and every
+/// [`FULL_SCAN`], else those asked for and those where something of ours
+/// was found ([`IfTc::anything_ours`]), until nothing of it is left. So
+/// what older versions left on an interface that is no longer one of
+/// wanderlan's (a trunk port before, an uplink) is found and removed, and
+/// the filters of the many qdiscs of other software (containers) are not
+/// read every time.
+#[derive(Debug, Default)]
+struct TcScan {
+    /// When the filters of every interface were read last.
+    full_at: Option<Instant>,
+    /// The interfaces where something of ours was found.
+    ours: BTreeSet<u32>,
+}
+
+impl TcScan {
+    /// Whether the filters of every interface are read at `now`.
+    fn full_due(&self, now: Instant) -> bool {
+        self.full_at
+            .is_none_or(|at| now.duration_since(at) >= FULL_SCAN)
+    }
+
+    /// The interfaces whose filters are read at `now`, of those `wanted`
+    /// (`None`: all): those and [`TcScan::ours`]; all (`None`) where that
+    /// is due.
+    fn reading(&self, now: Instant, wanted: Option<&BTreeSet<u32>>) -> Option<BTreeSet<u32>> {
+        wanted
+            .filter(|_| !self.full_due(now))
+            .map(|wanted| wanted | &self.ours)
+    }
+
+    /// What a read found (`read`, of the interfaces with a clsact qdisc
+    /// now, `clsact`; of all of them at `full`): one with something of ours
+    /// stays in [`TcScan::ours`] (or comes in), one with nothing goes, and
+    /// so does one without a clsact qdisc.
+    fn found(&mut self, full: Option<Instant>, clsact: &BTreeSet<u32>, read: &BTreeMap<u32, IfTc>) {
+        if full.is_some() {
+            self.full_at = full;
+        }
+        self.ours.retain(|index| clsact.contains(index));
+        for (index, tc) in read {
+            if tc.anything_ours() {
+                self.ours.insert(*index);
+            } else {
+                self.ours.remove(index);
+            }
+        }
+    }
 }
 
 impl Programs {
@@ -501,11 +564,12 @@ impl Netlink {
     /// moment (no memory, `CAP_PERFMON` not raised) is an error: tried
     /// again the next time.
     fn program(&self, spec: &HookSpec) -> Result<(u32, HookSpec), String> {
+        let hash = spec.hash();
         let mut programs = self.programs();
         let direct = spec.access == Access::Direct;
-        if !(direct && programs.refused.contains_key(&spec.hash())) {
+        if !(direct && programs.refused.contains_key(&hash)) {
             let mut refused = None;
-            let fd = programs.fd(spec.hash(), Uses::of(spec), super::bpf::probe, |maps| {
+            let fd = programs.fd(hash, Uses::of(spec), super::bpf::probe, |maps| {
                 hookgen::load(spec, maps).map_err(|e| {
                     if direct && e.refused() {
                         refused = Some(e.message.clone());
@@ -515,7 +579,7 @@ impl Netlink {
             });
             let why = match (fd, refused) {
                 (Ok(fd), _) => {
-                    programs.names.insert(spec.hash(), spec.name());
+                    programs.names.insert(hash, spec.name());
                     return Ok((fd, spec.clone()));
                 }
                 (Err(e), None) => return Err(e),
@@ -525,21 +589,17 @@ impl Netlink {
             tracing::warn!(
                 "The kernel refused the BPF program for {what} that reads and writes them directly ({why}); it gets the one with helpers"
             );
-            programs
-                .refused
-                .insert(spec.hash(), format!("{what}: {why}"));
+            programs.refused.insert(hash, format!("{what}: {why}"));
         }
         let helper = HookSpec {
             access: Access::Helper,
             ..spec.clone()
         };
-        let fd = programs.fd(
-            helper.hash(),
-            Uses::of(&helper),
-            super::bpf::probe,
-            |maps| hookgen::load(&helper, maps).map_err(|e| e.message),
-        )?;
-        programs.names.insert(helper.hash(), helper.name());
+        let helper_hash = helper.hash();
+        let fd = programs.fd(helper_hash, Uses::of(&helper), super::bpf::probe, |maps| {
+            hookgen::load(&helper, maps).map_err(|e| e.message)
+        })?;
+        programs.names.insert(helper_hash, helper.name());
         Ok((fd, helper))
     }
 
@@ -584,19 +644,23 @@ impl Netlink {
 
     /// The programs of wanderlan on the interfaces, for the status: by
     /// interface index and direction, on TCX (true) or a filter, and what
-    /// they are. Only read (stale pins stay for the reconcile).
+    /// they are. Only read (stale pins stay for the reconcile): the filters
+    /// of the interfaces where the reconcile found something of ours, of
+    /// all where it reads them all next ([`TcScan`]).
     pub async fn programs_in_place(&self) -> SysResult<Vec<(u32, Direction, bool, HookState)>> {
         let mut out = Vec::new();
         let pinned = tcx::pinned(&tcx::dir(), false)
             .map_err(|e| SysError::new("read the TCX links of wanderlan", e))?;
-        {
+        let read = {
             let mut programs = self.programs();
             programs.read_names();
             let ids = programs.ids();
             for p in &pinned {
                 out.push((p.index, p.direction, true, programs.tcx_state(p, &ids)));
             }
-        }
+            let scan = &programs.scan;
+            (!scan.full_due(Instant::now())).then(|| scan.ours.clone())
+        };
         let qdiscs = self
             .tc_request(
                 "list qdiscs",
@@ -608,6 +672,9 @@ impl Netlink {
             let Ok(index) = u32::try_from(q.header.index) else {
                 continue;
             };
+            if read.as_ref().is_some_and(|read| !read.contains(&index)) {
+                continue;
+            }
             for direction in [Direction::Ingress, Direction::Egress] {
                 if let Some(state) = self.hook_filter(index, direction).await? {
                     out.push((index, direction, false, state));
@@ -795,8 +862,10 @@ fn cookie(msg: &TcMessage) -> Option<&[u8]> {
     })
 }
 
-impl TcOps for Netlink {
-    async fn tc_state(&self) -> SysResult<BTreeMap<u32, IfTc>> {
+impl Netlink {
+    /// [`TcOps::tc_state`] (`wanted`: `None`), [`TcOps::tc_state_in`] (the
+    /// filters of the interfaces [`TcScan`] says).
+    async fn tc_state_of(&self, wanted: Option<&BTreeSet<u32>>) -> SysResult<BTreeMap<u32, IfTc>> {
         let qdiscs = self
             .tc_request(
                 "list qdiscs",
@@ -807,6 +876,9 @@ impl TcOps for Netlink {
         // The programs this daemon loaded (those of a daemon before are
         // adopted, see the module doc).
         let ids = self.programs().ids();
+        let now = Instant::now();
+        let read = self.programs().scan.reading(now, wanted);
+        let mut clsact = BTreeSet::new();
         let mut out = BTreeMap::new();
         for q in &qdiscs {
             let Ok(index) = u32::try_from(q.header.index) else {
@@ -825,6 +897,11 @@ impl TcOps for Netlink {
                 continue;
             }
             if kind(q) != Some("clsact") {
+                continue;
+            }
+            clsact.insert(index);
+            // (Not read: left out, not one with an empty qdisc.)
+            if read.as_ref().is_some_and(|read| !read.contains(&index)) {
                 continue;
             }
             let mut state = IfTc {
@@ -915,6 +992,8 @@ impl TcOps for Netlink {
             }
             out.insert(index, state);
         }
+        let full = read.is_none().then_some(now);
+        self.programs().scan.found(full, &clsact, &out);
         // The programs on TCX links, by their pins (those of interfaces that
         // are gone, or of an index another interface has now, go).
         let pinned = tcx::pinned(&tcx::dir(), true)
@@ -956,6 +1035,16 @@ impl TcOps for Netlink {
             .collect();
         self.programs().prune_counts(&counting);
         Ok(out)
+    }
+}
+
+impl TcOps for Netlink {
+    async fn tc_state(&self) -> SysResult<BTreeMap<u32, IfTc>> {
+        self.tc_state_of(None).await
+    }
+
+    async fn tc_state_in(&self, wanted: &BTreeSet<u32>) -> SysResult<BTreeMap<u32, IfTc>> {
+        self.tc_state_of(Some(wanted)).await
     }
 
     async fn add_clsact(&self, index: u32) -> SysResult<()> {
@@ -1198,6 +1287,49 @@ mod tests {
             Some((7, Count::PacketTooBig))
         );
         assert_eq!(count_key(&((9_u64 << 32) | 7).to_ne_bytes()), None);
+    }
+
+    /// A reconcile reads the filters of every interface now and then, else
+    /// those it asks for and those where something of ours is, until it is
+    /// gone.
+    #[test]
+    fn the_filters_of_other_interfaces_are_read_now_and_then() {
+        let mut scan = TcScan::default();
+        let t = Instant::now();
+        let wanted: BTreeSet<u32> = [2, 3].into();
+        assert_eq!(scan.reading(t, Some(&wanted)), None, "the first time: all");
+        // A filter of an older version on 2 (asked for) and on 7 (a trunk
+        // port before), on 9 a filter of someone else.
+        let ours = IfTc {
+            clsact: true,
+            old_frag: true,
+            ..IfTc::default()
+        };
+        let theirs = IfTc {
+            clsact: true,
+            foreign: 1,
+            ..IfTc::default()
+        };
+        let mut clsact: BTreeSet<u32> = [2, 7, 9].into();
+        scan.found(
+            Some(t),
+            &clsact,
+            &[(2, ours.clone()), (7, ours), (9, theirs.clone())].into(),
+        );
+        let later = t + Duration::from_secs(60);
+        assert_eq!(scan.reading(later, Some(&wanted)), Some([2, 3, 7].into()));
+        // Removed from 7: only those asked for; 2 is gone with its qdisc.
+        scan.found(None, &clsact, &[(7, theirs)].into());
+        clsact.remove(&2);
+        scan.found(None, &clsact, &BTreeMap::new());
+        assert_eq!(scan.reading(later, Some(&wanted)), Some(wanted.clone()));
+        // All are read where all are asked for (the teardown), and ten
+        // minutes after the last time.
+        assert_eq!(scan.reading(later, None), None);
+        let again = t + FULL_SCAN;
+        assert_eq!(scan.reading(again, Some(&wanted)), None);
+        scan.found(Some(again), &clsact, &BTreeMap::new());
+        assert!(scan.reading(again, Some(&wanted)).is_some());
     }
 
     /// A program the verifier refuses is an error of its own, loaded again

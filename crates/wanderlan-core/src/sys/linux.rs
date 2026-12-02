@@ -118,6 +118,12 @@ impl TcOps for LinuxSystem {
     async fn tc_state(&self) -> SysResult<BTreeMap<u32, IfTc>> {
         self.net.tc_state().await
     }
+    async fn tc_state_in(
+        &self,
+        wanted: &std::collections::BTreeSet<u32>,
+    ) -> SysResult<BTreeMap<u32, IfTc>> {
+        self.net.tc_state_in(wanted).await
+    }
     async fn add_clsact(&self, index: u32) -> SysResult<()> {
         self.net.add_clsact(index).await
     }

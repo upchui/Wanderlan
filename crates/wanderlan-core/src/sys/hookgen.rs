@@ -106,6 +106,14 @@ use super::{breakout_hook, dhcp, ecn, frag, learn, mss, nat, rehash, split, vlan
 /// The program for `spec` (the map of the learned endpoints a placeholder,
 /// see [`load`]).
 pub fn program(spec: &HookSpec) -> Vec<Insn> {
+    assemble(spec).finish()
+}
+
+/// The program for `spec`, its jumps not yet resolved: those of a large
+/// config may not reach (the exceptions of many breakouts,
+/// [`Asm::try_finish`]). The same spec gives the same code, always (the
+/// hash of a spec is memoized, [`HookSpec::hash`]).
+pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let mut a = Asm::default();
     let drop = a.label();
     a.mov(R6, R1);
@@ -172,7 +180,7 @@ pub fn program(spec: &HookSpec) -> Vec<Insn> {
         a.movi(R0, TC_ACT_SHOT);
         a.exit();
     }
-    a.finish()
+    a
 }
 
 /// Where [`count`] puts the key and the value of the map: below where the
@@ -247,9 +255,12 @@ pub struct Maps<'a> {
 /// ([`breakout_hook::uses_routers6`]), that of the counters where it counts
 /// ([`counts`]). `CAP_PERFMON` is raised while it is verified only where
 /// its code gets at the frame directly ([`reads_direct`]; without it the
-/// verifier hardens the program against Spectre). The error says why not.
+/// verifier hardens the program against Spectre). The error says why not,
+/// also where the program is too large for the jumps of BPF.
 pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
-    let mut insns = program(spec);
+    let mut insns = assemble(spec)
+        .try_finish()
+        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
     let mut fds = Vec::new();
     if spec.learn.is_some() {
         let Some(map) = maps.learn else {
@@ -1076,6 +1087,77 @@ mod tests {
         assert!(!reads(vlan, Access::Direct));
         assert!(reads(mss.clone(), Access::Direct));
         assert!(!reads(mss, Access::Helper));
+    }
+
+    /// The jumps of BPF reach 32767 instructions, and the size of the
+    /// program of a trunk port grows with its VLANs that break out (each
+    /// with up to [`crate::breakout::MAX_EXCEPT`] exceptions per family,
+    /// about 2300 instructions): a dozen of them with the most fit; twice
+    /// as many do not, and the load says so (before the kernel is asked)
+    /// instead of jumping elsewhere.
+    #[test]
+    fn a_program_too_large_for_its_jumps_is_refused() {
+        let (keep4, keep6) = keep(crate::breakout::MAX_EXCEPT as u32);
+        let spec = |vlans: u16, access| {
+            let divert: Vec<Divert> = (0..vlans)
+                .map(|k| Divert {
+                    vlan: BreakoutVlan {
+                        vid: 10 + k,
+                        id: k + 1,
+                    },
+                    mac: [2, 0, 0, 0, 0xb0, u8::try_from(k).unwrap()],
+                    keep4: Some(keep4.clone()),
+                    keep6: Some(keep6.clone()),
+                    upnp: true,
+                    natpmp: true,
+                })
+                .collect();
+            HookSpec {
+                vlan: vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)],
+                breakout: BreakoutHook {
+                    untagged_vid: Some(10),
+                    learn6: divert.iter().map(|d| d.vlan).collect(),
+                    divert,
+                    ..BreakoutHook::default()
+                },
+                access,
+                ..HookSpec::new(Direction::Ingress)
+            }
+        };
+        for access in Access::ALL {
+            let insns = assemble(&spec(12, access)).try_finish().unwrap();
+            for (at, insn) in insns.iter().enumerate() {
+                let op = insn.code & 0xf0;
+                if (insn.code & 0x07 == JMP && op != CALL && op != EXIT)
+                    || insn.code & 0x07 == JMP32
+                {
+                    let target = i64::try_from(at).unwrap() + 1 + i64::from(insn.off);
+                    assert!(
+                        (0..i64::try_from(insns.len()).unwrap()).contains(&target),
+                        "{access:?}: jump at {at}"
+                    );
+                }
+            }
+            let why = load(&spec(24, access), Maps::default()).unwrap_err();
+            assert!(
+                why.errno.is_none() && why.message.contains("too many for BPF"),
+                "{why}"
+            );
+        }
+        // A jump over 40 000 instructions, one to a place never set.
+        let mut a = Asm::default();
+        let end = a.label();
+        a.ja(end);
+        for _ in 0..40_000 {
+            a.movi(R0, 0);
+        }
+        a.bind(end);
+        a.exit();
+        assert!(a.try_finish().is_err());
+        let mut a = Asm::default();
+        let nowhere = a.label();
+        a.ja(nowhere);
+        assert!(a.try_finish().is_err());
     }
 
     #[test]

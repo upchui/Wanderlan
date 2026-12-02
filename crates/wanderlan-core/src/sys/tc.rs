@@ -251,6 +251,13 @@ impl IfTc {
             && self.old.is_empty()
             && self.old_late.is_empty()
     }
+
+    /// True if anything of wanderlan's is on the qdisc: also the filters of
+    /// the switch check this process holds (which [`IfTc::nothing_ours`]
+    /// counts as someone else's; the teardown removes them).
+    pub fn anything_ours(&self) -> bool {
+        !self.nothing_ours() || !self.held_switch.is_empty()
+    }
 }
 
 /// tc operations: the clsact qdisc and wanderlan's filters on it.
@@ -258,6 +265,33 @@ pub trait TcOps: Send + Sync {
     /// tc state of all interfaces that have a clsact qdisc (or a classic
     /// `ingress` qdisc in its place), by index.
     fn tc_state(&self) -> impl Future<Output = SysResult<BTreeMap<u32, IfTc>>> + Send;
+
+    /// [`TcOps::tc_state`] of the interfaces of `wanted` and of those where
+    /// something of wanderlan's is ([`IfTc::anything_ours`]), as a reconcile
+    /// needs it: on a host with hundreds of qdiscs of other software
+    /// (containers) their filters are not read every time. Every interface
+    /// with a classic `ingress` qdisc is there, and every one with a
+    /// program on a TCX link. One left out has nothing of ours: the plan
+    /// never sees the clsact qdisc of someone else as an empty one of ours.
+    /// This default reads all and leaves the rest out; netlink reads the
+    /// filters of the others only now and then, which finds what an older
+    /// version left on an interface that is no longer wanderlan's (see
+    /// [`super::netlink_tc`]).
+    fn tc_state_in(
+        &self,
+        wanted: &BTreeSet<u32>,
+    ) -> impl Future<Output = SysResult<BTreeMap<u32, IfTc>>> + Send {
+        async move {
+            let mut all = self.tc_state().await?;
+            all.retain(|index, tc| {
+                wanted.contains(index)
+                    || tc.ingress_qdisc
+                    || tc.anything_ours()
+                    || !tc.tcx.is_empty()
+            });
+            Ok(all)
+        }
+    }
 
     /// Adds a clsact qdisc.
     fn add_clsact(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;

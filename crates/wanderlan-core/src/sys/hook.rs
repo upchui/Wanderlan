@@ -21,7 +21,8 @@
 //! program is in place; it runs before ours, so the two never act on the
 //! same frame).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Mutex, PoisonError};
 
 use super::bpf::Access;
 use super::tc::{Direction, TcAction, TcRule};
@@ -36,6 +37,11 @@ const NAME_PREFIX: &str = "wl ";
 /// Longest filter name (the rest of the tokens is cut off; the hash still
 /// identifies the spec).
 const NAME_MAX: usize = 255;
+/// How many hashes of specs are remembered ([`HookSpec::hash`]): those of
+/// all the programs of a box, many times over.
+const HASHES_KEPT: usize = 256;
+/// The hashes of the specs asked for last, the latest first.
+static HASHES: Mutex<VecDeque<(HookSpec, u32)>> = Mutex::new(VecDeque::new());
 
 /// What the program of one interface and direction does. Empty: no program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,14 +359,47 @@ impl HookSpec {
     /// The hash identifying the program: FNV-1a over the direction, what
     /// the name says ([`HookSpec::tokens`]) and its instructions. Another
     /// spec or other code (a newer version) gives another hash, so a
-    /// program in place is replaced exactly when it differs.
+    /// program in place is replaced exactly when it differs. Remembered for
+    /// the last [`HASHES_KEPT`] specs: a reconcile asks for that of each
+    /// spec several times a round, and the code of a spec never changes
+    /// ([`super::hookgen::assemble`] depends on nothing else).
     pub fn hash(&self) -> u32 {
+        let lock = || HASHES.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut kept = lock();
+            if let Some(at) = kept.iter().position(|(spec, _)| spec == self)
+                && let Some(hit) = kept.remove(at)
+            {
+                let hash = hit.1;
+                kept.push_front(hit);
+                return hash;
+            }
+        }
+        // (Assembled without the lock: that of a large spec takes a while.)
+        let hash = self.hash_of_code();
+        let mut kept = lock();
+        if !kept.iter().any(|(spec, _)| spec == self) {
+            kept.push_front((self.clone(), hash));
+            kept.truncate(HASHES_KEPT);
+        }
+        hash
+    }
+
+    /// [`HookSpec::hash`], computed. A program too large for the jumps of
+    /// BPF is never loaded ([`super::hookgen::load`]): its hash is that of
+    /// the reason.
+    fn hash_of_code(&self) -> u32 {
         let mut h = Fnv::default();
         h.u8(dir_char(self.direction) as u8);
         self.tokens().bytes().for_each(|b| h.u8(b));
         h.u8(0);
-        for insn in super::hookgen::program(self) {
-            insn.bytes().into_iter().for_each(|b| h.u8(b));
+        match super::hookgen::assemble(self).try_finish() {
+            Ok(insns) => {
+                for insn in insns {
+                    insn.bytes().into_iter().for_each(|b| h.u8(b));
+                }
+            }
+            Err(why) => why.bytes().for_each(|b| h.u8(b)),
         }
         h.0
     }

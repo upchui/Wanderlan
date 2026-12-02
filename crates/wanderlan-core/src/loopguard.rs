@@ -19,6 +19,12 @@ pub const THRESHOLD: usize = 20;
 /// After a detection, further detections are suppressed for this long so
 /// that the remaining frames of the loop do not shut down more ports.
 pub const HOLD_OFF: Duration = Duration::from_secs(30);
+/// An address not learned anew for this long is forgotten: the deletions
+/// from the FDB that forget it ([`LoopGuard::forget`]) can be lost (a full
+/// channel), and the tracks would only grow.
+const IDLE: Duration = Duration::from_secs(600);
+/// How often the idle addresses are looked for.
+const PRUNE_EVERY: Duration = Duration::from_secs(60);
 
 /// One observed move of a MAC address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +48,12 @@ pub struct LoopDetected {
     pub moves: Vec<Move>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Track {
     port: u32,
     moves: VecDeque<Move>,
+    /// When it was learned last.
+    seen: Instant,
 }
 
 /// Detects MAC flapping that involves tunnel ports.
@@ -55,6 +63,8 @@ pub struct LoopGuard {
     threshold: usize,
     macs: HashMap<([u8; 6], Option<u16>), Track>,
     quiet_until: Option<Instant>,
+    /// When the idle addresses were last looked for.
+    pruned_at: Option<Instant>,
 }
 
 impl Default for LoopGuard {
@@ -71,13 +81,15 @@ impl LoopGuard {
             threshold: threshold.max(1),
             macs: HashMap::new(),
             quiet_until: None,
+            pruned_at: None,
         }
     }
 
     /// Records that `mac` in `vlan` is now learned on `port`. `is_tunnel`
     /// tells whether a port is a tunnel; moves count if at least one
     /// of the two ports is a tunnel (trunk to tunnel, tunnel to tunnel).
-    /// Returns a detection when the threshold is hit.
+    /// Returns a detection when the threshold is hit. Addresses not learned
+    /// for a while are forgotten here.
     pub fn learned(
         &mut self,
         now: Instant,
@@ -86,11 +98,21 @@ impl LoopGuard {
         port: u32,
         is_tunnel: impl Fn(u32) -> bool,
     ) -> Option<LoopDetected> {
+        if self
+            .pruned_at
+            .is_none_or(|at| now.duration_since(at) >= PRUNE_EVERY)
+        {
+            self.pruned_at = Some(now);
+            self.macs
+                .retain(|_, track| now.duration_since(track.seen) < IDLE);
+        }
         let window = self.window;
         let track = self.macs.entry((mac, vlan)).or_insert(Track {
             port,
             moves: VecDeque::new(),
+            seen: now,
         });
+        track.seen = now;
         while track
             .moves
             .front()
@@ -288,6 +310,23 @@ mod tests {
         g.learned(t, MAC, None, GT_A, tunnel);
         let later = t + Duration::from_secs(5);
         assert!(g.learned(later, MAC, None, GT_B, tunnel).is_none());
+    }
+
+    #[test]
+    fn idle_addresses_are_forgotten() {
+        let mut g = LoopGuard::default();
+        let t = Instant::now();
+        let other = [2, 0, 0, 0, 0, 2];
+        g.learned(t, MAC, Some(20), GT_A, tunnel);
+        g.learned(t + Duration::from_secs(300), other, Some(20), GT_A, tunnel);
+        assert_eq!(g.macs.len(), 2);
+        // Eleven minutes after it was learned (its deletion from the FDB
+        // lost): the first goes, the other one stays.
+        g.learned(t + Duration::from_secs(660), other, Some(20), GT_B, tunnel);
+        assert_eq!(
+            g.macs.keys().copied().collect::<Vec<_>>(),
+            [(other, Some(20))]
+        );
     }
 
     #[test]

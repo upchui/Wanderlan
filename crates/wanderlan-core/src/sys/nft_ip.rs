@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nftables::helper;
 use tokio::io::AsyncWriteExt as _;
@@ -384,46 +384,66 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
     Some(state)
 }
 
-/// How long the state read from (or written to) the table is trusted.
-const STATE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long the state read from (or written to) the table is trusted while
+/// the table is there (or not) as it was.
+const STATE_TTL: Duration = Duration::from_secs(120);
+/// How long it is trusted without a look whether the table is there: `nft
+/// flush ruleset` (a reload of nftables.service) removes it.
+const CHECK_TTL: Duration = Duration::from_secs(5);
 
-/// The state as last read or written (`None`: no table), and when.
-type CachedState = (std::time::Instant, Option<LearnState>);
+/// The state as last read or written (`None`: no table), when, and when it
+/// was last seen that the table is there (or not) as it says.
+type CachedState = (Instant, Instant, Option<LearnState>);
 
 /// The table with the `nft` binary ([`LearnOps`] but the map). The state is
 /// remembered for a while (every reconcile asks for it, and a read runs
-/// `nft` twice).
+/// `nft` twice), with a look at the list of the tables (one run of `nft`)
+/// every few seconds.
 #[derive(Debug, Clone, Default)]
 pub struct LearnCli {
     cache: std::sync::Arc<std::sync::Mutex<Option<CachedState>>>,
 }
 
 impl LearnCli {
-    fn cached(&self) -> Option<Option<LearnState>> {
-        let guard = self
-            .cache
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<CachedState>> {
+        self.cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < STATE_TTL)
-            .map(|(_, state)| state.clone())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn store(&self, state: Option<Option<LearnState>>) {
-        let mut guard = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = state.map(|s| (std::time::Instant::now(), s));
+        let now = Instant::now();
+        *self.lock() = state.map(|s| (now, now, s));
     }
 
     /// What the table holds, or `None` without it.
     pub async fn learn_state(&self) -> SysResult<Option<LearnState>> {
-        if let Some(state) = self.cached() {
-            return Ok(state);
-        }
-        let state = list().await?.as_deref().and_then(parse_state);
+        let now = Instant::now();
+        let cached = self.lock().clone();
+        let there = match cached {
+            Some((_, checked_at, state)) if now.duration_since(checked_at) < CHECK_TTL => {
+                return Ok(state);
+            }
+            Some((full_at, _, state)) => {
+                let there = present().await?;
+                if there == state.is_some() && now.duration_since(full_at) < STATE_TTL {
+                    // (Unless it was read or written meanwhile.)
+                    if let Some((at, checked_at, _)) = self.lock().as_mut()
+                        && *at == full_at
+                    {
+                        *checked_at = now;
+                    }
+                    return Ok(state);
+                }
+                there
+            }
+            None => present().await?,
+        };
+        let state = if there {
+            parse_state(&read_table().await?)
+        } else {
+            None
+        };
         self.store(Some(state.clone()));
         Ok(state)
     }
@@ -458,19 +478,28 @@ impl LearnCli {
     }
 }
 
+/// The table as JSON, `None` without it.
 async fn list() -> SysResult<Option<String>> {
+    if !present().await? {
+        return Ok(None);
+    }
+    read_table().await.map(Some)
+}
+
+/// Whether the table is there.
+async fn present() -> SysResult<bool> {
     let tables =
         helper::get_current_ruleset_raw_async(helper::DEFAULT_NFT, ["list", "tables", "ip"])
             .await
             .map_err(|e| SysError::new("list nftables tables", e))?;
-    if !tables.contains(&format!("\"name\": \"{TABLE}\""))
-        && !tables.contains(&format!("\"name\":\"{TABLE}\""))
-    {
-        return Ok(None);
-    }
+    Ok(tables.contains(&format!("\"name\": \"{TABLE}\""))
+        || tables.contains(&format!("\"name\":\"{TABLE}\"")))
+}
+
+/// The table as JSON (it is there).
+async fn read_table() -> SysResult<String> {
     helper::get_current_ruleset_raw_async(helper::DEFAULT_NFT, ["list", "table", "ip", TABLE])
         .await
-        .map(Some)
         .map_err(|e| SysError::new("list nftables table ip wanderlan", e))
 }
 

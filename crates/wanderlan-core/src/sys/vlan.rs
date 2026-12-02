@@ -12,8 +12,10 @@
 //! there for the egress. The block looks the VLAN ID up in a decision tree
 //! over the VLANs of its rules (a few comparisons also for many) and
 //! rewrites it (`bpf_skb_vlan_pop`, `bpf_skb_vlan_push`, its priority bits
-//! kept) or drops the frame. A frame without a tag, or with a VLAN no rule
-//! names, goes on untouched. Where the program counts
+//! kept) or drops the frame. A frame without a tag, with an 802.1ad tag
+//! (a service tag, as the flower rules of older versions matched only
+//! 802.1Q), or with a VLAN no rule names, goes on untouched. Where the
+//! program counts
 //! ([`super::hook::HookSpec::count`]), a frame a rule drops adds one to the
 //! counter of the port and direction first ([`super::hookgen::count`]).
 //!
@@ -29,6 +31,9 @@ use super::tc::{Direction, TcAction, TcRule};
 const NAME_PREFIX: &str = "wl-vlan ";
 /// What tc keeps of a filter's name.
 const NAME_MAX: usize = 255;
+/// The protocol of the tags the rules act on (802.1Q; that of `__sk_buff`
+/// is in network order).
+const ETH_P_8021Q: u16 = 0x8100;
 
 /// The rules of one direction: (VLAN ID, action), sorted.
 pub fn rules_of(direction: Direction, rules: &[TcRule]) -> Vec<(u16, TcAction)> {
@@ -110,9 +115,12 @@ pub(super) fn emit(
     let rewrite = a.label();
     // Where the frames the rules drop go: counted first, or dropped.
     let drops = if dropped.is_some() { a.label() } else { drop };
-    // r7: the tag (TCI). Without one: untouched.
+    // r7: the tag (TCI). Without one, or with one of 802.1ad (a service
+    // tag, not that of a VLAN of the bridge): untouched.
     a.ldx(Size::W, R2, R6, SKB_VLAN_PRESENT);
     a.jmpi(JEQ, R2, 0, next);
+    a.ldx(Size::W, R2, R6, SKB_VLAN_PROTO);
+    a.jmpi(JNE, R2, i32::from(ETH_P_8021Q.to_be()), next);
     a.ldx(Size::W, R7, R6, SKB_VLAN_TCI);
     a.mov(R2, R7);
     a.alui(AND, R2, 0x0fff);
@@ -235,10 +243,10 @@ mod tests {
     /// Runs the decision tree of a program for VLAN `vid`: the
     /// instruction it reaches (`None`: `none`, no rule).
     fn lookup(insns: &[Insn], vid: u16, none: usize) -> Option<usize> {
-        // The tree starts after the 6 instructions of the head (r6 = the
-        // skb, the tag) and ends with the jump to `none` (or to a leaf);
-        // follow its comparisons.
-        let mut pc = 6;
+        // The tree starts after the 8 instructions of the head (r6 = the
+        // skb, the tag and its protocol) and ends with the jump to `none`
+        // (or to a leaf); follow its comparisons.
+        let mut pc = 8;
         loop {
             let i = insns[pc];
             let class = i.code & 0x07;
@@ -316,7 +324,7 @@ mod tests {
         use rtnetlink::LinkVlan;
 
         use super::*;
-        use crate::sys::bpf::{restricted, restricted_async};
+        use crate::sys::bpf::{restricted, restricted_async, test_run};
         use crate::sys::hook::{HOOK_HANDLE, HOOK_PRIO};
         use crate::sys::hookgen::{self, MARKED, MARKER_PRIO};
         use crate::sys::netlink::Netlink;
@@ -505,6 +513,46 @@ mod tests {
                 }
                 if let Err(e) = crate::sys::bpf::load(&legacy_program(&rules), "wl_vlan") {
                     panic!("{} rules, the program of older versions: {e}", rules.len());
+                }
+            }
+        }
+
+        /// The program for `spec`, the frame tagged first (`tag`: protocol
+        /// and TCI, in its metadata as the bridge leaves it; a test run's
+        /// frame has none there).
+        fn tagged_first(spec: &HookSpec, tag: Option<(u16, u16)>) -> Vec<Insn> {
+            let mut a = Asm::default();
+            if let Some((proto, tci)) = tag {
+                a.mov(R6, R1);
+                a.movi(R2, i32::from(proto.to_be()));
+                a.movi(R3, i32::from(tci));
+                a.call(SKB_VLAN_PUSH);
+                a.mov(R1, R6);
+            }
+            let mut insns = a.finish();
+            insns.extend(hookgen::program(spec));
+            insns
+        }
+
+        /// Only the tags of 802.1Q count (`BPF_PROG_TEST_RUN`): a frame
+        /// with an 802.1ad tag of a VLAN a rule drops passes untouched, as
+        /// it did the flower rules of older versions.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn an_802_1ad_tag_passes_untouched() {
+            let drop30 = spec(Direction::Egress, &[(30, TcAction::Drop)]);
+            for (what, tag, want) in [
+                ("802.1Q", Some((0x8100, 30)), TC_ACT_SHOT as u32),
+                ("802.1ad", Some((0x88a8, 30)), TC_ACT_UNSPEC as u32),
+            ] {
+                let prog =
+                    restricted(|| crate::sys::bpf::load(&tagged_first(&drop30, tag), "test_vlan"))
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let sent = frame(1);
+                let (ret, out) = test_run(&prog, &sent).unwrap();
+                assert_eq!(ret, want, "{what}");
+                if ret != TC_ACT_SHOT as u32 {
+                    assert_eq!(out, sent, "{what}: as it was");
                 }
             }
         }

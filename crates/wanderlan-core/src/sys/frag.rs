@@ -30,7 +30,12 @@
 //! (`bpf_skb_change_tail`). What is left is the first part. The frame is
 //! only cut at its end and a copy only before its part: kernels before 6.6
 //! (Raspberry Pi OS 11: 5.15, 6.1) cannot cut the end of a frame that lost
-//! bytes before its payload. Before the first header is written, the frame
+//! bytes before its payload. A copy is told by its fragment offset and by
+//! what it carries before its part: exactly the payload of the parts
+//! before it (a multiple of the payload of a part). Any other frame longer
+//! than its packet has a trailer (padding, the FCS a card left; a fragment
+//! may have one too): the trailer is cut first, and the packet is split
+//! as any other. Before the first header is written, the frame
 //! gets the hash of its flow (`bpf_get_hash_recalc`, from the header of the
 //! packet): the parts keep it, so the tunnel sends them from the source
 //! port of the flow, not from one of the fragments' own hash (addresses
@@ -383,18 +388,23 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     let l = i32::from(limit.max(MIN_LIMIT));
     // The payload of every part but the last: a multiple of 8.
     let chunk = (l - IP) & !7;
+    // At most what fits the tunnel interface (1500 bytes).
+    let parts = (1500 - IP + chunk - 1) / chunk;
     let whole = a.label();
+    let copy = a.label();
     let trailer = a.label();
     let split = a.label();
     let v6 = a.label();
     // IPv6 is answered only where the limit is not below its minimum.
     let with_v6 = l >= IPV6_MIN_MTU;
 
-    // A frame that fits goes on at once.
+    // A frame that fits goes on at once, and so does a GSO packet (cut
+    // into segments later; by its size: the count of segments of one from
+    // a tap, vhost or veth may still be 0 here).
     a.ldx(Size::W, R2, R6, SKB_LEN);
     a.jmpi(JLE, R2, ETH + l, ok);
-    a.ldx(Size::W, R2, R6, SKB_GSO_SEGS);
-    a.jmpi(JGT, R2, 1, ok);
+    a.ldx(Size::W, R2, R6, SKB_GSO_SIZE);
+    a.jmpi(JNE, R2, 0, ok);
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     if with_v6 {
         a.jmpi(JEQ, R2, i32::from(0x86ddu16.to_be()), v6);
@@ -415,28 +425,43 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     a.swap16(R7);
     a.ldx(Size::H, R8, R10, HDR + 6);
     a.swap16(R8);
-    // A frame longer than its packet: a copy made below (its header says
-    // the part, a fragment, whose payload is the end of the frame: the
-    // payload before it goes), or a trailer (cut).
+    // A frame longer than its packet (r2 its end): a copy made below, or
+    // one with a trailer. A copy is a fragment whose header says its part,
+    // the end of the frame, after exactly the payload of the parts before
+    // it (k of them): that goes.
     a.mov(R2, R7);
     a.alui(ADD, R2, ETH);
     a.ldx(Size::W, R3, R6, SKB_LEN);
     a.jmp(JGE, R2, R3, whole);
-    a.mov(R4, R8);
-    a.alui(AND, R4, 0x3fff);
-    a.jmpi(JEQ, R4, 0, trailer);
-    a.alu(SUB, R2, R3);
-    a.mov(R1, R6);
-    a.movi(R3, 0);
-    a.movi(R4, 0);
-    a.call(SKB_ADJUST_ROOM);
-    a.jmpi(JNE, R0, 0, drop);
-    a.ja(ok);
+    // (Only where there are copies: the verifier takes no code that is
+    // never reached.)
+    if parts > 1 {
+        a.mov(R4, R8);
+        a.alui(AND, R4, 0x1fff);
+        a.jmpi(JEQ, R4, 0, trailer);
+        a.mov(R4, R3);
+        a.alu(SUB, R4, R2);
+        for k in 1..parts {
+            a.jmpi(JEQ, R4, k * chunk, copy);
+        }
+        a.ja(trailer);
+        a.bind(copy);
+        a.alu(SUB, R2, R3);
+        a.mov(R1, R6);
+        a.movi(R3, 0);
+        a.movi(R4, 0);
+        a.call(SKB_ADJUST_ROOM);
+        a.jmpi(JNE, R0, 0, drop);
+        a.ja(ok);
+    }
+    // Anything else after the packet (padding, the FCS a card left, also
+    // behind a fragment) is cut, before anything else is done to the frame
+    // (see the module doc); then it is a packet as any other.
     a.bind(trailer);
     a.mov(R1, R6);
     a.movi(R3, 0);
     a.call(SKB_CHANGE_TAIL);
-    a.ja(ok);
+    a.jmpi(JNE, R0, 0, ok);
     a.bind(whole);
     a.jmpi(JLE, R7, l, ok);
     a.mov(R2, R8);
@@ -481,8 +506,6 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     // cut the end of a frame that lost bytes before (its transport header
     // stays behind).
     a.bind(split);
-    // At most what fits the tunnel interface (1500 bytes).
-    let parts = (1500 - IP + chunk - 1) / chunk;
     a.mov(R2, R7);
     a.alui(ADD, R2, -IP);
     a.jmpi(JGT, R2, parts * chunk, ok);
@@ -825,6 +848,12 @@ mod tests {
         /// The packet put together from its parts, in any order: every part
         /// but the last with MF.
         fn reassemble(parts: &[Vec<u8>]) -> Vec<u8> {
+            reassemble_of(parts, false)
+        }
+
+        /// [`reassemble`], the last part with the MF of the packet split
+        /// (`more`: a fragment that more of its datagram follow).
+        fn reassemble_of(parts: &[Vec<u8>], more: bool) -> Vec<u8> {
             let mut payload = Vec::new();
             for p in parts {
                 let ip = &p[14..34];
@@ -842,11 +871,17 @@ mod tests {
             for p in parts {
                 assert_eq!(
                     p[20] & 0x20 == 0,
-                    offset(p) == end,
+                    offset(p) == end && !more,
                     "MF but on the last part"
                 );
             }
             payload
+        }
+
+        /// `frame` with a trailer after its packet (as padding or the FCS a
+        /// card left).
+        fn with_trailer(frame: &[u8]) -> Vec<u8> {
+            [frame, &[0xde, 0xad, 0xbe, 0xef]].concat()
         }
 
         /// The verifier of the running kernel takes it.
@@ -928,6 +963,17 @@ mod tests {
             );
             let first = parts.iter().find(|p| offset(p) == 0).unwrap();
             assert_eq!(first.len(), 14 + 20 + 976, "the first part fills the limit");
+            assert_eq!(reassemble(&parts), sent[34..]);
+            // The same with a trailer (sent where the MTU leaves room for
+            // it): cut, then split as well.
+            let mtu = LinkUpdate {
+                mtu: Some(1600),
+                ..LinkUpdate::default()
+            };
+            net.update_link(a, &mtu).await.unwrap();
+            send(&tx, &with_trailer(&sent));
+            let parts = receive(&rx);
+            assert_eq!(parts.len(), 2, "{:?}", shape(&parts));
             assert_eq!(reassemble(&parts), sent[34..]);
 
             // A frame that fits passes as it is.
@@ -1011,6 +1057,20 @@ mod tests {
             assert_eq!(parts.len(), 3, "{shape:?}");
             assert!(parts.iter().all(|p| p.len() <= 14 + 600), "{shape:?}");
             assert_eq!(reassemble(&parts), sent[34..]);
+            // A fragment (more of its datagram follow) with a trailer: no
+            // copy of a split (that has an offset and nothing after its
+            // part), cut and split the same.
+            let mut fragment = sent.clone();
+            fragment[20] |= 0x20;
+            fragment[24..26].copy_from_slice(&[0, 0]);
+            let c = checksum(&fragment[14..34]);
+            fragment[24..26].copy_from_slice(&c.to_be_bytes());
+            send(&tx, &with_trailer(&fragment));
+            let parts = receive(&rx);
+            let lengths: Vec<usize> = parts.iter().map(Vec::len).collect();
+            assert_eq!(parts.len(), 3, "{lengths:?}");
+            assert!(lengths.iter().all(|l| *l <= 14 + 600), "{lengths:?}");
+            assert_eq!(reassemble_of(&parts, true), fragment[34..]);
 
             net.del_hook(a, Direction::Egress).await.unwrap();
             assert_eq!(limit(&tc(&net, a).await), None);

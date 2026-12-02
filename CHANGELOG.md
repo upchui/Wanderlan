@@ -10,6 +10,45 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Frames with an 802.1ad tag pass the VLAN mappings untouched; a reconcile looks only at wanderlan's interfaces
+
+- The VLAN mappings of a trunk port act on 802.1Q tags only, as the
+  flower rules of older versions did. A frame with an 802.1ad (QinQ)
+  service tag of a mapped VLAN was translated or dropped; it now passes
+  untouched.
+- Splitting packets too large for the path tells its own copies from
+  frames with a trailer (padding, the FCS a card left) exactly: a copy has
+  a fragment offset and carries exactly the payload of the parts before
+  its own. A real fragment with a trailer was cut right after its IP
+  header and corrupted; a packet with a trailer was never split. Both are
+  now cut to their packet and split as any other. GSO packets are told by
+  their segment size, as those of a tap, vhost or veth may not count their
+  segments yet.
+- The programs with VLAN mappings and those that split packets change
+  with this, so their hash changes: the update replaces them in place.
+  The other programs stay as they are.
+- A program too large for the jumps of BPF (many VLANs that break out,
+  each with hundreds of exceptions) is refused with a reason before it is
+  loaded, and the reconcile reports it. Before, its jumps were cut short
+  silently.
+- A reconcile reads the tc filters only of wanderlan's interfaces (trunk
+  ports, tunnels, breakouts, the ports of its bridges, the uplinks) and of
+  those where something of it was found; those of every interface the
+  first time after a start and every ten minutes, which finds what older
+  versions left on an interface that is no longer wanderlan's. Hosts with
+  hundreds of container interfaces no longer pay for all their filters in
+  every round. It asks only its own VXLAN interfaces where they send to:
+  one of flannel or Cilium that goes away meanwhile no longer stops it.
+  The hash of a program is computed once per spec, not several times per
+  round.
+- The table `ip wanderlan` is looked for every five seconds: after `nft
+  flush ruleset` (a reload of nftables.service) its exceptions of
+  connection tracking come back within seconds, not minutes.
+- The loop guard forgets addresses not learned for ten minutes, also
+  where the deletions from the FDB were lost: it no longer grows.
+- `wanderlan kernel` names `nft_fib_ipv4` for skipping connection
+  tracking (its rule matches the local addresses with `fib`).
+
 ### A removed network leaves nothing running; a reset leaves nothing behind; a crash while writing breaks nothing
 
 - `wanderlan networks remove` stopped the network but not all of its

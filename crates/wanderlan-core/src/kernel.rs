@@ -480,8 +480,9 @@ fn functions(report: &Report) -> Vec<Function> {
         },
     ));
 
-    // Tunnel packets past connection tracking (`skip_conntrack`).
-    let (verdict, gone) = all(report, &["nft_ct"]);
+    // Tunnel packets past connection tracking (`skip_conntrack`): `notrack`
+    // for those to an address of the box (`fib daddr type local`).
+    let (verdict, gone) = all(report, &["nft_ct", "nft_fib_ipv4"]);
     out.push(function(
         "Skipping connection tracking",
         false,

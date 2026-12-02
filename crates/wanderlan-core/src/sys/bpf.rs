@@ -336,14 +336,48 @@ impl Asm {
         self.jumps.iter().any(|(_, l)| l.0 == label.0)
     }
 
-    /// The instructions, jumps resolved.
+    /// The instructions, jumps resolved, of a program whose size the config
+    /// does not decide: a jump too far or to a place never bound is a
+    /// mistake of the code, which the tests find ([`Asm::try_finish`] for
+    /// the others).
     pub(super) fn finish(mut self) -> Vec<Insn> {
-        for (at, label) in std::mem::take(&mut self.jumps) {
-            let target = self.labels[label.0].unwrap_or(self.insns.len());
-            let off = i64::try_from(target).unwrap_or(0) - i64::try_from(at).unwrap_or(0) - 1;
-            self.insns[at].off = i16::try_from(off).unwrap_or(i16::MAX);
-        }
+        let resolved = self.resolve();
+        debug_assert!(resolved.is_ok(), "{resolved:?}");
         self.insns
+    }
+
+    /// The instructions, jumps resolved; an error where a jump does not
+    /// reach its place (an offset of 16 bits: the programs of some configs
+    /// are that large) or goes to a place never bound.
+    pub(super) fn try_finish(mut self) -> Result<Vec<Insn>, String> {
+        self.resolve()?;
+        Ok(self.insns)
+    }
+
+    /// Puts the offsets into the jumps (one too far as far as it goes, one
+    /// to nowhere to the end): the first that does not fit.
+    fn resolve(&mut self) -> Result<(), String> {
+        let mut wrong = None;
+        let len = self.insns.len();
+        for (at, label) in std::mem::take(&mut self.jumps) {
+            let target = self.labels[label.0].unwrap_or_else(|| {
+                wrong.get_or_insert_with(|| {
+                    format!("the jump at instruction {at} goes to a place never set")
+                });
+                len
+            });
+            let off = i64::try_from(target).unwrap_or(0) - i64::try_from(at).unwrap_or(0) - 1;
+            self.insns[at].off = i16::try_from(off).unwrap_or_else(|_| {
+                wrong.get_or_insert_with(|| {
+                    format!(
+                        "the program has {len} instructions, too many for BPF: a jump over {off} of them (at most {})",
+                        i16::MAX
+                    )
+                });
+                i16::MAX
+            });
+        }
+        wrong.map_or(Ok(()), Err)
     }
 }
 
@@ -551,7 +585,8 @@ pub(super) const SKB_VLAN_PROTO: i16 = 28;
 /// itself.
 pub(super) const SKB_INGRESS_IFINDEX: i16 = 36;
 pub(super) const SKB_IFINDEX: i16 = 40;
-pub(super) const SKB_GSO_SEGS: i16 = 164;
+/// The size of the segments of a GSO packet (0: none; Linux 5.7 on).
+pub(super) const SKB_GSO_SIZE: i16 = 176;
 /// The frame itself: where its linear part starts and ends (`data`,
 /// `data_end`; [`Access::Direct`]).
 pub(super) const SKB_DATA: i16 = 76;
