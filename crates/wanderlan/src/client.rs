@@ -54,7 +54,9 @@ pub enum ClientError {
     Protocol(String),
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<ResponseEnvelope>>>>;
+/// The waiting requests by id. A reply the client cannot read reaches its
+/// request as the reason, so that it does not wait forever.
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<ResponseEnvelope, String>>>>>;
 
 /// A connection to the daemon. Cheap to clone; requests can be issued
 /// concurrently.
@@ -106,13 +108,32 @@ impl Client {
                             // version, say, that does not know it) and cannot
                             // tell which one: every waiting request gets it.
                             for (_, tx) in pending.drain() {
-                                let _ = tx.send(resp.clone());
+                                let _ = tx.send(Ok(resp.clone()));
                             }
                         } else if let Some(tx) = pending.remove(&resp.id) {
-                            let _ = tx.send(resp);
+                            let _ = tx.send(Ok(resp));
                         }
                     }
-                    Err(_) => {}
+                    Err(e) => match serde_json::from_str::<serde_json::Value>(&line) {
+                        // A reply of a shape this client does not know: its
+                        // request gets the reason instead of waiting forever.
+                        Ok(value) => {
+                            let id = value.get("id").and_then(serde_json::Value::as_u64);
+                            if let Some(id) = id
+                                && let Some(tx) = reader_pending.lock().await.remove(&id)
+                            {
+                                let _ = tx.send(Err(e.to_string()));
+                            }
+                            // Without an id: an event of a kind this client
+                            // does not know.
+                        }
+                        // Not JSON at all: no telling whose reply it was.
+                        Err(_) => {
+                            for (_, tx) in reader_pending.lock().await.drain() {
+                                let _ = tx.send(Err(format!("a line that is not JSON: {e}")));
+                            }
+                        }
+                    },
                 }
             }
             // Dropping the senders wakes all waiting requests with `Closed`.
@@ -156,7 +177,10 @@ impl Client {
                 return Err(ClientError::Closed);
             }
         }
-        let resp = rx.await.map_err(|_| ClientError::Closed)?;
+        let resp = rx
+            .await
+            .map_err(|_| ClientError::Closed)?
+            .map_err(ClientError::Protocol)?;
         if let Some(err) = resp.error {
             return Err(ClientError::Api(err));
         }

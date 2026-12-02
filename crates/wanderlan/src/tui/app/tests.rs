@@ -898,6 +898,42 @@ fn a_setting_is_applied_when_saved_and_the_draft_keeps_its_edits() {
     );
 }
 
+/// A setting the daemon refuses comes back in its form, with the input and
+/// the reason.
+#[test]
+fn a_refused_setting_comes_back_in_its_form() {
+    let mut app = connected();
+    app.update(ch('8'));
+    app.update(key(KeyCode::Down));
+    app.update(key(KeyCode::Down));
+    app.update(key(KeyCode::Enter));
+    for c in "2m".chars() {
+        app.update(ch(c));
+    }
+    let fx = app.update(key(KeyCode::Enter));
+    assert!(app.modal.is_none(), "{:?}", app.message);
+    let Some(Request::Apply(params)) = requests(&fx).into_iter().next() else {
+        panic!("an apply: {fx:?}");
+    };
+    app.update(Msg::Response {
+        request: Request::Apply(params.clone()),
+        result: Err(ClientError::Api(ApiError::new(
+            "network lab of this box uses control port 51830",
+        ))),
+    });
+    let Some(Modal::Form(form)) = &app.modal else {
+        panic!("the form again: {:?}", app.modal);
+    };
+    assert_eq!(form.field("commit_timeout").map(|f| f.value()), Some("2m"));
+    assert!(
+        form.notes
+            .iter()
+            .any(|n| n.message.contains("uses control port 51830")),
+        "{:?}",
+        form.notes
+    );
+}
+
 #[test]
 fn several_trunk_ports_with_a_main_port() {
     let mut app = connected();

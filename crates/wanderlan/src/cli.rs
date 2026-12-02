@@ -16,9 +16,9 @@ use wanderlan_core::api::{
 };
 use wanderlan_core::config::{self, ConfigFile, Severity};
 use wanderlan_core::identity::SiteId;
-use wanderlan_core::join;
+use wanderlan_core::{join, policy};
 
-use crate::client::Client;
+use crate::client::{Client, ClientError};
 use crate::hostinfo;
 use crate::tui::{self, TuiOptions};
 
@@ -1209,10 +1209,19 @@ async fn invite(socket: &Path, action: Option<InviteAction>, rules: RuleArgs) ->
             println!("    {}\n", inv.command);
             println!("Rules for the new site: {}.", inv.rules.summary());
             let name = inv.rules.name.as_deref().unwrap_or("<site>");
-            println!(
-                "It starts offline; take it online with {}.",
-                wl(&format!("online {name} --confirm"))
-            );
+            // Who may is what the invitation gives the new site.
+            let online = wl(&format!("online {name} --confirm"));
+            match inv.rules.changes() {
+                config::Changes::Server => {
+                    println!("It starts offline; take it online here with {online}.");
+                }
+                config::Changes::Client => println!(
+                    "It starts offline; only the new site may take itself online: there, after joining, with {online}."
+                ),
+                config::Changes::Both => println!(
+                    "It starts offline; take it online here, or on the new site after joining, with {online}."
+                ),
+            }
             println!(
                 "The code works once and is {} ({}).",
                 validity(&inv),
@@ -1359,11 +1368,20 @@ async fn join_network(
             // A new site starts offline: its tunnels come up once a site
             // that may takes it online.
             if !st.online {
-                let net = chosen_network().map_or_else(String::new, |n| format!("--net {n} "));
-                println!(
-                    "It starts offline: on \"{}\" run `wanderlan {net}online {} --confirm` to bring its tunnels up.",
-                    joined.via, joined.site
-                );
+                let online = wl(&format!("online {} --confirm", joined.site));
+                match online_sides(&client).await {
+                    Some((true, false)) => {
+                        println!("It starts offline: run {online} here to bring its tunnels up.");
+                    }
+                    Some((true, true)) => println!(
+                        "It starts offline: run {online} here or on \"{}\" to bring its tunnels up.",
+                        joined.via
+                    ),
+                    _ => println!(
+                        "It starts offline: on \"{}\" run {online} to bring its tunnels up.",
+                        joined.via
+                    ),
+                }
             }
             return Ok(ExitCode::SUCCESS);
         }
@@ -1373,6 +1391,20 @@ async fn join_network(
         wl("status"),
         wl("log")
     )
+}
+
+/// Who may take this site online after it joined, by its running
+/// configuration: (this site, its server); `None` if that is not known.
+async fn online_sides(client: &Client) -> Option<(bool, bool)> {
+    let running: ConfigTexts = client.call(Request::GetConfig).await.ok()?;
+    let (network, local) = running_config(&running).ok()?;
+    let me = local.self_id?;
+    let site = network.site(me)?;
+    let server = policy::server_of(&network, site)?;
+    Some((
+        policy::may_change(&network, site, me),
+        policy::may_change(&network, site, server),
+    ))
 }
 
 /// Waits until no automatic change (a site joining, a synchronised change)
@@ -3343,6 +3375,8 @@ async fn vlan(socket: &Path, vid: &str, json: bool) -> Result<ExitCode> {
     let macs: Vec<MacEntry> = client.call(Request::MacTable).await?;
     let ports: Vec<&VlanPortTraffic> = traffic.ports.iter().filter(|p| p.vid == vid).collect();
     let macs: Vec<&MacEntry> = macs.iter().filter(|m| m.vlan == Some(vid)).collect();
+    // No traffic per VLAN, or the VLAN on no port: a failure, in JSON too.
+    let failed = traffic.note.is_some() || ports.is_empty();
     if json {
         let out = serde_json::json!({
             "vid": vid,
@@ -3352,7 +3386,11 @@ async fn vlan(socket: &Path, vid: &str, json: bool) -> Result<ExitCode> {
             "macs": macs,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
-        return Ok(ExitCode::SUCCESS);
+        return Ok(if failed {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        });
     }
     if let Some(note) = &traffic.note {
         println!("No traffic per VLAN: {note}.");
@@ -3406,18 +3444,92 @@ pub fn rate(bps: u64) -> String {
 }
 
 async fn log(socket: &Path, follow: bool) -> Result<ExitCode> {
+    let network = chosen_network();
     let (client, mut events) = Client::connect(socket).await?;
-    let client = client.for_network(chosen_network());
+    let client = client.for_network(network.clone());
     let history: Vec<Event> = client.call(Request::Subscribe).await?;
+    // Kept, though not called again: the events end with the connection.
+    let mut _client = client;
+    let mut seen = Seen::default();
     for e in &history {
         print_event(e);
+        seen.note(e);
     }
-    if follow {
+    if !follow {
+        return Ok(ExitCode::SUCCESS);
+    }
+    loop {
         while let Some(e) = events.recv().await {
             print_event(&e);
+            seen.note(&e);
+        }
+        // The daemon restarted or stopped: wait for it, as `journalctl -f`
+        // does; Ctrl-C ends it.
+        eprintln!("The connection to the daemon was closed; waiting for it …");
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let again = async {
+                let (client, events) = Client::connect(socket).await?;
+                let client = client.for_network(network.clone());
+                let history: Vec<Event> = client.call(Request::Subscribe).await?;
+                Ok::<_, ClientError>((client, events, history))
+            };
+            match again.await {
+                Ok((new_client, new_events, history)) => {
+                    // What it remembers from before is printed already.
+                    for e in history.iter().filter(|e| seen.is_new(e)) {
+                        print_event(e);
+                    }
+                    (_client, events) = (new_client, new_events);
+                    eprintln!("Connected again.");
+                    break;
+                }
+                // No permission, or the network is gone: waiting does not
+                // help.
+                Err(e @ (ClientError::PermissionDenied { .. } | ClientError::Api(_))) => {
+                    return Err(e.into());
+                }
+                Err(_) => {}
+            }
         }
     }
-    Ok(ExitCode::SUCCESS)
+}
+
+/// The events `wanderlan log -f` printed, so that the history of a daemon
+/// it connects to again prints only what is new. Events have no sequence
+/// number: those of the last millisecond are told apart by what they say.
+#[derive(Debug, Default)]
+struct Seen {
+    last_ms: u64,
+    at_last: Vec<(Level, Option<String>, String)>,
+}
+
+impl Seen {
+    /// Notes `e` as printed.
+    fn note(&mut self, e: &Event) {
+        if e.time_ms > self.last_ms {
+            self.last_ms = e.time_ms;
+            self.at_last.clear();
+        }
+        if e.time_ms == self.last_ms {
+            self.at_last
+                .push((e.level, e.peer.clone(), e.message.clone()));
+        }
+    }
+
+    /// True if `e` was not printed yet; it is noted as printed then.
+    fn is_new(&mut self, e: &Event) -> bool {
+        let new = e.time_ms > self.last_ms
+            || (e.time_ms == self.last_ms
+                && !self
+                    .at_last
+                    .iter()
+                    .any(|(l, p, m)| *l == e.level && *p == e.peer && *m == e.message));
+        if new {
+            self.note(e);
+        }
+        new
+    }
 }
 
 fn print_event(e: &Event) {
@@ -3444,6 +3556,36 @@ mod tests {
         Args::try_parse_from(std::iter::once("wanderlan").chain(args.iter().copied()))
             .map(|a| a.command)
             .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    /// After a reconnect, the history prints only what was not printed:
+    /// later events, and those of the last millisecond not seen yet.
+    #[test]
+    fn the_history_after_a_reconnect_prints_only_the_new_events() {
+        let event = |time_ms, message: &str| Event {
+            time_ms,
+            level: Level::Info,
+            peer: Some("hq".into()),
+            message: message.into(),
+        };
+        let mut seen = Seen::default();
+        for e in [event(5, "a"), event(7, "b"), event(7, "c")] {
+            seen.note(&e);
+        }
+        let history = [
+            event(5, "a"),
+            event(7, "b"),
+            event(7, "c"),
+            event(7, "d"),
+            event(9, "e"),
+        ];
+        let new: Vec<&str> = history
+            .iter()
+            .filter(|e| seen.is_new(e))
+            .map(|e| e.message.as_str())
+            .collect();
+        assert_eq!(new, ["d", "e"]);
+        assert!(!seen.is_new(&event(9, "e")));
     }
 
     #[test]

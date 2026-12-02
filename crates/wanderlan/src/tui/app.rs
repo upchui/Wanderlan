@@ -701,6 +701,17 @@ fn applies_at_once(kind: &FormKind) -> bool {
     matches!(kind, FormKind::Local | FormKind::OwnPorts(_))
 }
 
+/// What became of a setting that was saved (see [`App::apply_setting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingApply {
+    /// Sent to the daemon: the window closes, the answer tells the rest.
+    Sent,
+    /// Nothing to apply: the window closes.
+    Unchanged,
+    /// Not now (offline, busy, a change waits): the window stays open.
+    NotNow,
+}
+
 /// Moves a selection in a list of `count` rows: Up/Down (j/k) one row,
 /// PgUp/PgDn a `page`, Home/End to the ends. `None` if `code` does not
 /// move.
@@ -787,6 +798,9 @@ pub struct App {
     select_invite: Option<String>,
     /// The invitation form while its request runs (back if refused).
     invite_pending: Option<Form>,
+    /// The form of a setting while its apply runs (back if refused), or
+    /// refused while another window was open (back when it opens again).
+    setting_pending: Option<Form>,
     /// The last measurement (`P`, `S`).
     pub measurement: Option<Measurement>,
     /// The traffic and round trips the daemon recorded (the graphs).
@@ -828,6 +842,9 @@ pub struct App {
     apply_when_settled: bool,
     /// A join to this site ended; the next configuration tells how.
     join_ended: Option<String>,
+    /// This site joined (via, site): the configuration it runs tells who
+    /// may take it online.
+    joined_hint: Option<(String, String)>,
     wizard_offered: bool,
     in_flight: InFlight,
     seen: Option<(u64, String, bool, SiteState)>,
@@ -871,6 +888,7 @@ impl App {
             networks: Vec::new(),
             select_invite: None,
             invite_pending: None,
+            setting_pending: None,
             measurement: None,
             recorded: HistoryStore::default(),
             recorded_error: None,
@@ -889,6 +907,7 @@ impl App {
             restore_draft: None,
             apply_when_settled: false,
             join_ended: None,
+            joined_hint: None,
             wizard_offered: false,
             in_flight: InFlight::default(),
             seen: None,
@@ -1021,6 +1040,19 @@ impl App {
                 self.modal = Some(Modal::Form(form));
             } else {
                 self.invite_pending = Some(form);
+            }
+        }
+        if self.setting_applying()
+            && let Some(mut form) = self.setting_pending.take()
+        {
+            form.set_note_error(
+                "the connection to the daemon was lost: check whether the setting was applied before saving it again"
+                    .into(),
+            );
+            if self.modal.as_ref().is_none_or(Modal::loses_nothing) {
+                self.modal = Some(Modal::Form(form));
+            } else {
+                self.setting_pending = Some(form);
             }
         }
         if self.attempts == 1 || self.attempts.is_multiple_of(5) {
@@ -1686,26 +1718,39 @@ impl App {
         }
         self.apply_if_settled(fx);
         if let Some(site) = self.join_ended.take() {
+            let me = self.me();
+            // Online or not, and whether this site may take it online: with
+            // "only the client" only the new site may.
             let joined = self
                 .running
                 .as_ref()
                 .and_then(|r| r.network.as_ref())
-                .and_then(|n| n.find(&site).ok())
-                .map(|s| s.online);
+                .and_then(|n| {
+                    let entry = n.find(&site).ok()?;
+                    let may = me.is_none_or(|me| policy::may_change(n, entry, me));
+                    Some((entry.online, may))
+                });
             match joined {
-                Some(false) => self.say(
+                Some((false, true)) => self.say(
                     MessageKind::Success,
                     format!(
                         "{site} joined. It starts offline: o on it in the Overview takes it online (then Enter and c)."
                     ),
                 ),
-                Some(true) => self.say(MessageKind::Success, format!("{site} joined.")),
+                Some((false, false)) => self.say(
+                    MessageKind::Success,
+                    format!(
+                        "{site} joined. It starts offline: only the new site may take itself online (there: o on {site} in the Overview, then Enter and c)."
+                    ),
+                ),
+                Some((true, _)) => self.say(MessageKind::Success, format!("{site} joined.")),
                 None => self.say(
                     MessageKind::Info,
                     format!("The join of {site} did not complete (it did not answer in time); its code works again."),
                 ),
             }
         }
+        self.say_joined_hint();
         if configured && std::mem::take(&mut self.invite_after_setup) {
             self.modal = None;
             self.invite();
@@ -1788,6 +1833,9 @@ impl App {
     }
 
     fn on_applied(&mut self, applied: Applied, fx: &mut Vec<Effect>) {
+        if self.setting_applying() {
+            self.setting_pending = None;
+        }
         self.busy = None;
         let secs = applied.confirm_within_secs;
         let mut origin = Origin::Draft;
@@ -1808,6 +1856,7 @@ impl App {
     }
 
     fn on_apply_failed(&mut self, error: ClientError, fx: &mut Vec<Effect>) {
+        let setting = self.setting_applying();
         self.busy = None;
         self.applied_draft = None;
         // Refused because the configuration moved on: the new one, so that
@@ -1817,6 +1866,25 @@ impl App {
             ClientError::Api(e) => e,
             other => ApiError::new(other.to_string()),
         };
+        // A setting: its form comes back with the reason, over a window
+        // that loses nothing; else when the setting opens again.
+        if setting && let Some(mut form) = self.setting_pending.take() {
+            form.set_note_error(error.message.clone());
+            form.notes
+                .extend(error.diagnostics.iter().filter(|d| d.is_error()).cloned());
+            if self.modal.as_ref().is_none_or(Modal::loses_nothing) {
+                self.modal = Some(Modal::Form(form));
+            } else {
+                self.setting_pending = Some(form);
+                self.say(
+                    MessageKind::Error,
+                    format!(
+                        "The setting was refused: {error}; opening the setting again shows your input."
+                    ),
+                );
+            }
+            return;
+        }
         match &mut self.modal {
             Some(Modal::Review(review)) => review.state = ReviewState::Failed(error),
             _ => self.say(MessageKind::Error, format!("apply failed: {error}")),
@@ -2287,14 +2355,59 @@ impl App {
         self.say(
             MessageKind::Success,
             format!(
-                "Joined via {via} as {site} ({} sites); confirmed automatically as soon as {via} answers. {site} starts offline: its tunnel stays down until {via} takes it online (there: o on {site} in the Overview, then Enter and c).",
+                "Joined via {via} as {site} ({} sites); confirmed automatically as soon as {via} answers.",
                 joined.sites,
                 via = joined.via,
                 site = joined.site,
             ),
         );
+        // Who may take it online the configuration (requested now) tells.
+        self.joined_hint = Some((joined.via.clone(), joined.site.clone()));
         self.request_status(fx);
         self.request_config(fx);
+    }
+
+    /// Once the configuration of a site that just joined here arrived: who
+    /// may take it online, this site, its server or both (see
+    /// [`policy::may_change`]).
+    fn say_joined_hint(&mut self) {
+        let Some((via, site)) = &self.joined_hint else {
+            return;
+        };
+        let Some(running) = self.running.as_ref() else {
+            return;
+        };
+        let (Some(network), Some(me)) = (running.network.as_ref(), running.local.self_id) else {
+            // An answer from before the join: the next one tells.
+            return;
+        };
+        let entry = network.site(me);
+        let sides = entry.and_then(|entry| {
+            let server = policy::server_of(network, entry)?;
+            Some((
+                entry.online,
+                policy::may_change(network, entry, me),
+                policy::may_change(network, entry, server),
+            ))
+        });
+        let how = format!("o on {site} in the Overview, then Enter and c");
+        let text = match sides {
+            Some((false, true, false)) => Some(format!(
+                "{site} starts offline: its tunnel stays down until it is taken online here ({how})."
+            )),
+            Some((false, true, true)) => Some(format!(
+                "{site} starts offline: its tunnel stays down until it is taken online, here or on {via} ({how})."
+            )),
+            Some((false, false, _)) => Some(format!(
+                "{site} starts offline: its tunnel stays down until {via} takes it online (there: {how})."
+            )),
+            // Online already, or not a client (another network since).
+            _ => None,
+        };
+        self.joined_hint = None;
+        if let Some(text) = text {
+            self.say(MessageKind::Success, text);
+        }
     }
 
     fn ask_reset(&mut self) {
@@ -3543,7 +3656,7 @@ impl App {
             }
             KeyCode::Enter => match picker.apply(draft) {
                 Ok(new) => {
-                    if self.apply_setting(&new, fx) {
+                    if self.apply_setting(&new, fx) != SettingApply::NotNow {
                         return None;
                     }
                 }
@@ -3653,10 +3766,16 @@ impl App {
                 }
             }
             FormEvent::Submit if applies_at_once(&form.kind) => {
-                if let Some(new) = form.submit(draft)
-                    && self.apply_setting(&new, fx)
-                {
-                    return None;
+                if let Some(new) = form.submit(draft) {
+                    match self.apply_setting(&new, fx) {
+                        // Kept until the daemon answers: a refusal brings it back.
+                        SettingApply::Sent => {
+                            self.setting_pending = Some(form);
+                            return None;
+                        }
+                        SettingApply::Unchanged => return None,
+                        SettingApply::NotNow => {}
+                    }
                 }
             }
             FormEvent::Submit => {
@@ -3774,11 +3893,11 @@ impl App {
 
     /// Applies a setting of this host at once (like `wanderlan settings`):
     /// `new` is the running configuration with that change, the draft keeps
-    /// its own edits. It must be confirmed (c) like every change. False,
+    /// its own edits. It must be confirmed (c) like every change. Not now,
     /// with a message, if it cannot be applied now (the form stays open).
-    fn apply_setting(&mut self, new: &Draft, fx: &mut Vec<Effect>) -> bool {
+    fn apply_setting(&mut self, new: &Draft, fx: &mut Vec<Effect>) -> SettingApply {
         if self.refuse_offline() {
-            return false;
+            return SettingApply::NotNow;
         }
         if let Some(p) = self.pending() {
             let text = format!(
@@ -3786,18 +3905,27 @@ impl App {
                 p.remaining_secs
             );
             self.say(MessageKind::Error, text);
-            return false;
+            return SettingApply::NotNow;
         }
         if self.busy.is_some() {
             self.say(MessageKind::Info, "Still busy; try again in a moment.");
-            return false;
+            return SettingApply::NotNow;
         }
         if self.running.as_ref().is_some_and(|r| !new.differs_from(r)) {
             self.say(MessageKind::Info, "Unchanged.");
-            return true;
+            return SettingApply::Unchanged;
         }
+        // The answer is about this one, not about one refused before.
+        self.setting_pending = None;
         self.send_apply(new.network_text(), new.local_text(), new.base_revision, fx);
-        true
+        SettingApply::Sent
+    }
+
+    /// True if the apply that runs is that of a setting (see
+    /// [`App::apply_setting`]), not that of a review.
+    fn setting_applying(&self) -> bool {
+        self.busy == Some(Busy::Applying)
+            && !matches!(&self.modal, Some(Modal::Review(r)) if r.state == ReviewState::Applying)
     }
 
     fn on_answer(&mut self, action: AskAction, fx: &mut Vec<Effect>) {
@@ -4304,9 +4432,23 @@ impl App {
                         else {
                             return;
                         };
-                        let mut form = match row.scope {
+                        let fresh = match row.scope {
                             Scope::Local => Form::local(&running, row.key),
                             Scope::OwnSite => Form::own_ports(&running),
+                        };
+                        // A refused one comes back as it was.
+                        let mut form = match self.setting_pending.take() {
+                            Some(p)
+                                if !self.setting_applying()
+                                    && p.kind == fresh.kind
+                                    && p.title == fresh.title =>
+                            {
+                                p
+                            }
+                            other => {
+                                self.setting_pending = other;
+                                fresh
+                            }
                         };
                         form.focus_on(row.key);
                         self.modal = Some(Modal::Form(form));

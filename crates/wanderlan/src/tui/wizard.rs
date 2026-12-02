@@ -94,6 +94,16 @@ pub enum Action {
     Join,
 }
 
+/// The trunk the user chose, by name: the list is read again, and an
+/// interface that appears meanwhile may sort in above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrunkChoice {
+    /// An interface of the list.
+    Interface(String),
+    /// The last entry: "type a name".
+    Manual,
+}
+
 /// State of the wizard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wizard {
@@ -106,11 +116,9 @@ pub struct Wizard {
     /// The suggested name (from the host name); a name equal to it may get a
     /// suffix when joining if it is taken.
     pub default_name: String,
-    /// Selected entry of the interface list; one past the last entry means
-    /// "type a name".
-    pub trunk_selected: usize,
-    /// The user moved the selection (otherwise the suggestion is used).
-    pub trunk_touched: bool,
+    /// The entry of the interface list the user chose (otherwise the
+    /// suggestion is used).
+    pub trunk_chosen: Option<TrunkChoice>,
     /// Interfaces that carry the transport traffic; not suggested as trunk.
     pub transport: Vec<String>,
     /// Manually entered trunk name.
@@ -143,8 +151,7 @@ impl Wizard {
             step: Step::Welcome,
             name: TextInput::default(),
             default_name: String::new(),
-            trunk_selected: 0,
-            trunk_touched: false,
+            trunk_chosen: None,
             transport: Vec::new(),
             trunk_manual: TextInput::default(),
             address: TextInput::default(),
@@ -200,12 +207,19 @@ impl Wizard {
 
     /// Index of the selected trunk entry: the user's choice, or the first
     /// interface that can be a trunk (physical, VLAN, bond, not in another
-    /// bridge) and does not carry the transport traffic.
+    /// bridge) and does not carry the transport traffic. A chosen interface
+    /// that is gone falls back to that.
     pub fn trunk_index(&self, interfaces: &[Interface]) -> usize {
-        if self.trunk_touched {
-            return self.trunk_selected;
-        }
         let list = trunk_candidates(interfaces);
+        match &self.trunk_chosen {
+            Some(TrunkChoice::Manual) => return list.len(),
+            Some(TrunkChoice::Interface(name)) => {
+                if let Some(i) = list.iter().position(|i| i.name == *name) {
+                    return i;
+                }
+            }
+            None => {}
+        }
         let usable = |i: &&Interface| !self.transport.contains(&i.name);
         list.iter()
             .position(|i| usable(i) && i.is_trunk_candidate())
@@ -381,21 +395,23 @@ impl Wizard {
     }
 
     fn trunk_key(&mut self, key: &KeyEvent, interfaces: &[Interface]) -> Option<Action> {
-        let entries = trunk_candidates(interfaces).len() + 1;
+        let list = trunk_candidates(interfaces);
+        let entries = list.len() + 1;
         let current = self.trunk_index(interfaces);
+        let index = match key.code {
+            KeyCode::Up => Some(current.min(entries - 1).saturating_sub(1)),
+            KeyCode::Down => Some((current + 1).min(entries - 1)),
+            _ => None,
+        };
+        if let Some(index) = index {
+            // By name: the entry past the interfaces is "type a name".
+            self.trunk_chosen = Some(list.get(index).map_or(TrunkChoice::Manual, |i| {
+                TrunkChoice::Interface(i.name.clone())
+            }));
+            self.error = None;
+            return Some(Action::None);
+        }
         match key.code {
-            KeyCode::Up => {
-                self.trunk_selected = current.min(entries - 1).saturating_sub(1);
-                self.trunk_touched = true;
-                self.error = None;
-                Some(Action::None)
-            }
-            KeyCode::Down => {
-                self.trunk_selected = (current + 1).min(entries - 1);
-                self.trunk_touched = true;
-                self.error = None;
-                Some(Action::None)
-            }
             KeyCode::Enter => Some(match self.check_trunk(interfaces) {
                 Ok(()) => self.go(self.next()),
                 Err(e) => {
@@ -681,12 +697,17 @@ mod tests {
     fn the_transport_interface_is_not_accepted_as_trunk() {
         let mut w = new_network();
         w.step = Step::Trunk;
-        w.trunk_touched = true;
-        w.trunk_selected = trunk_candidates(&fixtures::interfaces())
-            .iter()
-            .position(|i| i.name == "ens18")
-            .unwrap();
+        // Above the suggestion (ens19).
+        press(&mut w, KeyCode::Up);
         assert_eq!(w.trunk(&fixtures::interfaces()), "ens18");
+        // Read again with an interface that sorts in above it: the choice
+        // stays.
+        let mut more = fixtures::interfaces();
+        more.push(Interface {
+            name: "ens10".into(),
+            ..more[2].clone()
+        });
+        assert_eq!(w.trunk(&more), "ens18");
         press(&mut w, KeyCode::Enter);
         assert_eq!(w.step, Step::Trunk);
         assert!(

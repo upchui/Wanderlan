@@ -10,6 +10,30 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Who may take a new site online is said right; a refused setting comes back
+
+- `wanderlan invite`, `wanderlan join` and the terminal UI say who may
+  take a new site online: the inviting site, the new site itself (an
+  invitation with "only the client"), or either of them. Before, they
+  always named the inviting site, which with "only the client" may not.
+- A setting of the terminal UI that the daemon refuses (a control port
+  that another network of the box uses, say) comes back in its form, with
+  what was typed and the reason. Where another window with input is open,
+  the setting shows it once it is opened again. Before, the input was lost.
+- `wanderlan log -f` waits for the daemon when it restarts and goes on
+  with the new events, without printing again what it printed. Before, it
+  ended without a word and with exit status 0. Without permission, or when
+  the network is gone, it ends with an error.
+- `wanderlan vlan --json` exits with 1 where the text exits with 1 (no
+  traffic per VLAN, or the VLAN on no port of this site); the JSON is
+  printed as before. Scripts that took the exit status 0 for granted see
+  the failure now.
+- The setup wizard keeps the trunk it was given by name: an interface that
+  appears while it runs and sorts above it no longer makes it set up
+  another one.
+- An answer of the daemon that the CLI or the terminal UI cannot read
+  ends its request with an error instead of leaving it waiting forever.
+
 ### The configuration files are no conffiles any more; versions never go back
 
 - The package no longer ships `/etc/wanderlan/network.toml` and
