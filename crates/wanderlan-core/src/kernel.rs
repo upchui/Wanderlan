@@ -7,7 +7,9 @@
 //! (`/boot/config-<release>` or `/proc/config.gz`). It needs no root and no
 //! daemon, so a box can be checked before it is set up. As root,
 //! `wanderlan kernel` also loads the small BPF program with which the
-//! daemon decides how its programs get at the frames ([`access`]).
+//! daemon decides how its programs get at the frames ([`access`]). Its
+//! hints name what else on the box gets in wanderlan's way (a dhcpcd that
+//! would ask for addresses on wanderlan's interfaces).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -222,6 +224,10 @@ pub struct Report {
     /// and on filters; `wanderlan kernel` as root).
     #[serde(default)]
     pub programs: Vec<crate::api::BpfProgram>,
+    /// What else on the box gets in wanderlan's way, and what to do about
+    /// it (see [`dhcpcd_hint`]).
+    #[serde(default)]
+    pub hints: Vec<String>,
 }
 
 impl Report {
@@ -378,9 +384,156 @@ pub fn check(root: &Path) -> Report {
         config: config.map(|(from, _)| from),
         functions: Vec::new(),
         programs: Vec::new(),
+        hints: dhcpcd_hint(root).into_iter().collect(),
     };
     report.functions = functions(&report);
     report
+}
+
+/// Where a dhcpcd for every interface (not one started for a single
+/// interface, as ifupdown does) keeps its PID: version 9 on, and before
+/// (8 on Raspberry Pi OS 11).
+const DHCPCD_PIDS: &[&str] = &["run/dhcpcd/pid", "run/dhcpcd.pid"];
+
+/// The names of wanderlan's interfaces as globs of fnmatch(3), as dhcpcd
+/// takes them (`denyinterfaces`; `packaging/networkd` names the same but
+/// `br0`): the bridges (`br0`, `wl-<trunk>`), the tunnels (`v`, the tag of
+/// the network and the start of the peer's identity; `vx-<name>` towards a
+/// peer of an older version) and both ends of the breakouts.
+fn interface_globs() -> Vec<String> {
+    vec![
+        crate::BRIDGE_NAME.to_string(),
+        format!("{}*", crate::desired::SEGMENT_PREFIX),
+        format!(
+            "v[a-z0-9]{}",
+            "[a-z2-7]".repeat(crate::identity::IFNAME_PART_LEN)
+        ),
+        format!("{}*", crate::topology::TUNNEL_PREFIX),
+        format!("{}[0-9]*", crate::breakout::ROUTER_PREFIX),
+        format!("{}[0-9]*", crate::breakout::PORT_PREFIX),
+    ]
+}
+
+/// A name of each kind of [`interface_globs`].
+fn interface_samples() -> Vec<String> {
+    let (router, port) = crate::breakout::names(1, 10);
+    vec![
+        crate::BRIDGE_NAME.to_string(),
+        crate::desired::bridge_for("eth1", ""),
+        format!(
+            "v{}{}",
+            crate::topology::DEFAULT_TAG,
+            "a".repeat(crate::identity::IFNAME_PART_LEN)
+        ),
+        format!("{}lab", crate::topology::TUNNEL_PREFIX),
+        router,
+        port,
+    ]
+}
+
+/// A hint if a dhcpcd for every interface runs and `/etc/dhcpcd.conf` does
+/// not keep it off wanderlan's interfaces (`denyinterfaces`, or an
+/// `allowinterfaces` that leaves them out): it would ask for addresses on
+/// them, and through the router end of a breakout get one of the network
+/// with its default route. (It leaves bridges alone unless they are named
+/// in its configuration; tunnels and veth ends not.)
+fn dhcpcd_hint(root: &Path) -> Option<String> {
+    if !DHCPCD_PIDS.iter().any(|p| root.join(p).exists()) {
+        return None;
+    }
+    let conf = std::fs::read_to_string(root.join("etc/dhcpcd.conf")).unwrap_or_default();
+    // Each a list of patterns, separated by spaces or commas; several lines
+    // add up.
+    let (mut allow, mut deny) = (Vec::new(), Vec::new());
+    for line in conf.lines() {
+        let mut words = line
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|w| !w.is_empty());
+        match words.next() {
+            Some("allowinterfaces") => allow.extend(words),
+            Some("denyinterfaces") => deny.extend(words),
+            _ => {}
+        }
+    }
+    let kept_off = |name: &String| {
+        deny.iter().any(|p| glob_match(p, name))
+            || (!allow.is_empty() && !allow.iter().any(|p| glob_match(p, name)))
+    };
+    if interface_samples().iter().all(kept_off) {
+        return None;
+    }
+    Some(format!(
+        "dhcpcd runs and would ask for addresses on wanderlan's bridges and tunnels: add `denyinterfaces {}` to /etc/dhcpcd.conf and restart dhcpcd",
+        interface_globs().join(" ")
+    ))
+}
+
+/// True if `name` matches the glob `pattern` as fnmatch(3) without flags
+/// matches it: `*`, `?` and classes (`[a-z2-7]`, `[!0-9]`).
+fn glob_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    let (mut pi, mut ni) = (0, 0);
+    // After the last `*`: where the pattern goes on, and from which
+    // character of the name it was tried.
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        let step = match p.get(pi) {
+            Some('*') => {
+                star = Some((pi + 1, ni));
+                pi += 1;
+                continue;
+            }
+            Some('?') => Some(1),
+            Some('[') => class(&p[pi..], n[ni]),
+            Some(c) => (*c == n[ni]).then_some(1),
+            None => None,
+        };
+        match (step, star) {
+            (Some(len), _) => {
+                pi += len;
+                ni += 1;
+            }
+            // The `*` takes one character more.
+            (None, Some((after, from))) => {
+                star = Some((after, from + 1));
+                pi = after;
+                ni = from + 1;
+            }
+            (None, None) => return false,
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+/// The length of the class at the start of `p` (`[…]`) if it takes `c`.
+fn class(p: &[char], c: char) -> Option<usize> {
+    let mut i = 1;
+    let negated = matches!(p.get(i), Some('!' | '^'));
+    if negated {
+        i += 1;
+    }
+    let (mut hit, mut first) = (false, true);
+    loop {
+        // Not closed: no class (fnmatch takes the `[` as it is; no name of
+        // an interface has one).
+        let from = *p.get(i)?;
+        if from == ']' && !first {
+            break;
+        }
+        first = false;
+        match (p.get(i + 1), p.get(i + 2)) {
+            (Some('-'), Some(to)) if *to != ']' => {
+                hit |= (from..=*to).contains(&c);
+                i += 3;
+            }
+            _ => {
+                hit |= from == c;
+                i += 1;
+            }
+        }
+    }
+    (hit != negated).then_some(i + 1)
 }
 
 /// The verdict of modules that are all needed.
@@ -655,5 +808,26 @@ mod tests {
         // cls_bpf unknown: unknown, not impossible.
         let bpf = function(&r, BPF);
         assert_eq!(bpf.verdict, Verdict::Unknown, "{}", bpf.text);
+    }
+
+    #[test]
+    fn a_dhcpcd_for_every_interface_is_told_to_keep_off() {
+        let t = Tree::new("dhcpcd", "6.12.0");
+        t.write("run/dhcpcd/pid", "812\n");
+        t.write(
+            "etc/dhcpcd.conf",
+            "hostname\nclientid\ninterface eth0\nstatic ip_address=192.168.1.5/24\n",
+        );
+        let hints = check(&t.0).hints;
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        // What the hint says to add is enough.
+        let (_, rest) = hints[0].split_once('`').unwrap();
+        let (line, _) = rest.split_once('`').unwrap();
+        assert!(
+            line.starts_with("denyinterfaces br0 wl-* v[a-z0-9][a-z2-7]"),
+            "{line}"
+        );
+        t.write("etc/dhcpcd.conf", &format!("hostname\n{line}\n"));
+        assert_eq!(check(&t.0).hints, Vec::<String>::new());
     }
 }

@@ -149,7 +149,10 @@ name; the first start of a new build moves it to `network.toml`.
 The package installs the daemon `wanderland` (systemd service, enabled and
 started), the terminal UI and command line `wanderlan`, the directory
 `/etc/wanderlan/` (the daemon writes empty configuration files there at its
-first start), examples in `/usr/share/doc/wanderlan/examples/`
+first start), examples in `/usr/share/doc/wanderlan/examples/`, two
+drop-ins that keep the network managers off wanderlan's interfaces
+(`/usr/lib/NetworkManager/conf.d/90-wanderlan.conf`,
+`/usr/lib/systemd/network/10-wanderlan.network`, see below)
 and the group `wanderlan`. Its members can use `wanderlan` without root:
 
 ```
@@ -161,6 +164,22 @@ stop, an update, a crash), everything wanderlan set up is removed, and a
 start builds it anew; an update restarts the service. `sudo apt remove
 wanderlan` removes everything as well and keeps the configuration for a
 later installation; `sudo apt purge wanderlan` removes that too.
+
+NetworkManager and systemd-networkd leave the interfaces wanderlan makes
+alone: the drop-ins mark the bridges of further trunks (`wl-*`), the
+tunnels and both ends of the breakouts (`wlbo*`, `wlbp*`) unmanaged, from
+the next start of the manager on (no reload at installation).
+NetworkManager's patterns cannot tell the tunnels named after identities
+from other names of 15 characters, so its drop-in names only `vx-*` of
+them; it leaves the others alone anyway, as ports of a bridge it did not
+make. Neither drop-in names `br0`: an own `br0` of the admin, made by
+NetworkManager or networkd, keeps its configuration (and the box its
+management access); both leave a `br0` that wanderlan made alone anyway.
+A file of the same name in `/etc/NetworkManager/conf.d` or
+`/etc/systemd/network` replaces a drop-in.
+dhcpcd (Raspberry Pi OS 11) has no such directory, and the package does not
+edit `/etc/dhcpcd.conf`: where dhcpcd runs for all interfaces, `wanderlan
+kernel`, the log and the status name the `denyinterfaces` line to add there.
 
 ## Quick start: a second site in your network
 

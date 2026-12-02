@@ -701,6 +701,9 @@ struct Controller {
     joining: bool,
     /// The last error of a step retried every second, logged once.
     last_repeated: Option<String>,
+    /// The trunk ports that carry the box itself, as warned last (see
+    /// `trunk_check`): warned once per text.
+    last_trunk_warning: Option<String>,
     /// The identity of this box, once it has one (created when first
     /// needed: configured, joining, or the first change applied).
     identity: Option<Arc<Identity>>,
@@ -1055,6 +1058,7 @@ impl Controller {
             join_nonces: BTreeMap::new(),
             joining: false,
             last_repeated: None,
+            last_trunk_warning: None,
             identity: None,
             keyring: None,
             peer_keys: BTreeMap::new(),
@@ -1121,7 +1125,7 @@ impl Controller {
             warn!("{warning}");
             self.events.warn(warning);
         }
-        if let Some(warning) = check_kernel() {
+        for warning in check_kernel() {
             warn!("{warning}");
             self.events.warn(warning);
         }
@@ -5648,14 +5652,40 @@ impl Controller {
         }
     }
 
+    /// Trunk ports that carry the box itself (as the last round saw the
+    /// interfaces), before they are attached: a warning each.
+    fn trunk_warnings(&self, cfg: &Config) -> Vec<Diagnostic> {
+        let lists = std::iter::once(("trunk".to_string(), &cfg.local.trunk)).chain(
+            cfg.local
+                .tunnel_trunks
+                .iter()
+                .map(|(site, ports)| (format!("tunnels.{site}.trunk"), ports)),
+        );
+        let mut warnings = Vec::new();
+        for (path, ports) in lists {
+            let problems = crate::trunk_check::trunk_problems(
+                ports,
+                &self.runtime.uplinks,
+                &self.underlay_nics,
+            );
+            warnings.extend(problems.into_iter().map(|p| {
+                Diagnostic::warning(ConfigFile::Local, config::FieldPath::local(&path), p)
+            }));
+        }
+        warnings
+    }
+
     fn validate(&self, input: &ConfigInput) -> Validation {
         let known = self.confirmed.as_ref().map(|c| &c.network);
         match self.load_input(&input.network, &input.local, known) {
-            Ok((Loaded::Configured(cfg), warnings)) => Validation {
-                valid: true,
-                diagnostics: warnings,
-                diff: self.diff_against_running(&cfg),
-            },
+            Ok((Loaded::Configured(cfg), mut warnings)) => {
+                warnings.extend(self.trunk_warnings(&cfg));
+                Validation {
+                    valid: true,
+                    diagnostics: warnings,
+                    diff: self.diff_against_running(&cfg),
+                }
+            }
             Ok((Loaded::Unconfigured { .. }, warnings)) => Validation {
                 valid: false,
                 diagnostics: warnings,
@@ -5734,10 +5764,12 @@ impl Controller {
                 )));
             }
         }
-        let warnings: Vec<Diagnostic> = config::validate(&cfg.network, Some(&cfg.local))
+        let mut warnings: Vec<Diagnostic> = config::validate(&cfg.network, Some(&cfg.local))
             .into_iter()
             .filter(|d| !d.is_error())
             .collect();
+        // The review shows them with the change it applies.
+        warnings.extend(self.trunk_warnings(&cfg));
         let diff = self.diff_against_running(&cfg);
         // Within the range of commit_timeout: a huge value from the API
         // would never roll back (or overflow the deadline).
@@ -6113,6 +6145,30 @@ impl Controller {
             self.publish();
         }
         self.refresh_breakout(&cfg).await;
+        // A trunk port with the box's address, default route or tunnel
+        // packets, seen before it is attached: once per text (again when it
+        // comes back after being gone).
+        let trunks: Vec<String> = std::iter::once(&cfg.local.trunk)
+            .chain(cfg.local.tunnel_trunks.values())
+            .flatten()
+            .cloned()
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
+        let problems =
+            crate::trunk_check::trunk_problems(&trunks, &self.runtime.uplinks, &self.underlay_nics);
+        let trunk_warning = (!problems.is_empty()).then(|| {
+            let mut text = problems.join("; ");
+            text[..1].make_ascii_uppercase();
+            text
+        });
+        if trunk_warning != self.last_trunk_warning {
+            if let Some(text) = &trunk_warning {
+                warn!("{text}");
+                self.events.warn(text.clone());
+            }
+            self.last_trunk_warning = trunk_warning;
+        }
         let desired = Arc::new(desired::derive_in(&self.scope(), &cfg, &self.runtime));
         for (peer, reason) in &desired.unbuilt {
             let peer = cfg.network.label(*peer);
@@ -7840,8 +7896,9 @@ impl Controller {
     }
 
     /// What the kernel lacks and the way wanderlan takes instead: what the
-    /// system found out while setting up, and the functions the check at
-    /// the start found missing.
+    /// system found out while setting up, the functions the check at the
+    /// start found missing, and its hints (what else on the box gets in the
+    /// way, e.g. dhcpcd).
     fn kernel_notes(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(why) = self.sys.bpf_unavailable() {
@@ -7849,23 +7906,27 @@ impl Controller {
                 "BPF: no MSS clamping, no VLAN mappings, no split horizon where VLANs pass on between servers, no splitting of packets too large for the path, no broadcast DHCP replies, no clients behind NAT, no local breakout ({why})"
             ));
         }
-        out.extend(KERNEL_MISSING.get().into_iter().flatten().cloned());
+        if let Some((missing, hints)) = KERNEL_MISSING.get() {
+            out.extend(missing.iter().chain(hints).cloned());
+        }
         out
     }
 }
 
 /// The functions of wanderlan the kernel check at the start found missing
-/// (`<function>: <what is missing>`), once per run of the daemon.
-static KERNEL_MISSING: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+/// (`<function>: <what is missing>`) and its hints, once per run of the
+/// daemon.
+static KERNEL_MISSING: std::sync::OnceLock<(Vec<String>, Vec<String>)> = std::sync::OnceLock::new();
 
 /// Checks the kernel once per run of the daemon: what is missing, as a
-/// warning (with the modules), and for the status.
-fn check_kernel() -> Option<String> {
+/// warning (with the modules), and for the status; each hint of the check
+/// as a warning of its own.
+fn check_kernel() -> Vec<String> {
     let mut first = false;
-    let missing = KERNEL_MISSING.get_or_init(|| {
+    let (missing, hints) = KERNEL_MISSING.get_or_init(|| {
         first = true;
         let report = wanderlan_core::kernel::report();
-        report
+        let missing = report
             .functions
             .iter()
             // (No cake matters only with the setting shape: the status says it then.)
@@ -7874,14 +7935,19 @@ fn check_kernel() -> Option<String> {
                     && f.name != wanderlan_core::kernel::SHAPER
             })
             .map(|f| format!("{}: {}", f.name, f.text))
-            .collect()
+            .collect();
+        (missing, report.hints)
     });
-    (first && !missing.is_empty()).then(|| {
+    if !first {
+        return Vec::new();
+    }
+    let lacks = (!missing.is_empty()).then(|| {
         format!(
             "The kernel lacks what wanderlan needs for: {} (see `wanderlan kernel`)",
             missing.join("; ")
         )
-    })
+    });
+    lacks.into_iter().chain(hints.iter().cloned()).collect()
 }
 
 #[cfg(test)]

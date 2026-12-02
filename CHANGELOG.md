@@ -10,6 +10,31 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Network managers leave wanderlan's interfaces alone; a trunk with the box's address is warned about
+
+- The package brings drop-ins for NetworkManager
+  (`/usr/lib/NetworkManager/conf.d/90-wanderlan.conf`) and
+  systemd-networkd (`/usr/lib/systemd/network/10-wanderlan.network`): the
+  bridges of further trunks, the tunnels and both ends of the breakouts
+  are unmanaged there. A catch-all of an image no longer puts DHCP on
+  them. They take effect at the manager's next start; a file of the same
+  name in /etc replaces them.
+- Neither names `br0`: an admin's own `br0` keeps its configuration, and
+  the box its management access. NetworkManager's patterns cannot tell
+  the tunnels named after identities from other names of 15 characters,
+  so it gets only the fixed prefixes; it leaves those tunnels alone
+  anyway.
+- Where dhcpcd runs for all interfaces (Raspberry Pi OS 11) and
+  `/etc/dhcpcd.conf` does not keep it off wanderlan's interfaces,
+  `wanderlan kernel`, the log and the status name the `denyinterfaces`
+  line to add. The package does not edit the file.
+- A trunk port that has the box's addresses, its default route or the
+  tunnel packets is warned about before it is attached to the bridge: in
+  the review of a change, in the answer of `wanderlan` to an applied
+  change, and once in the log. As a bridge port it carries none of that,
+  and the box may be cut off until an unconfirmed change rolls back. A
+  warning, not an error.
+
 ### The status costs less with many clients; a reconcile reads the links once
 
 - The status reads the BPF programs, their counters, the shapers and the

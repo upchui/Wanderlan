@@ -2622,6 +2622,11 @@ pub fn kernel_lines(report: &wanderlan_core::kernel::Report) -> Vec<String> {
         out.push("BPF programs of wanderlan:".into());
         out.extend(program_lines(&report.programs));
     }
+    if !report.hints.is_empty() {
+        out.push(String::new());
+        out.push("Also on this box:".into());
+        out.extend(report.hints.iter().map(|h| format!("  {h}")));
+    }
     out.push(String::new());
     let missing = report.missing();
     out.push(if missing.is_empty() {

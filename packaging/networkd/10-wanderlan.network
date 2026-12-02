@@ -1,0 +1,29 @@
+# systemd-networkd leaves wanderlan's interfaces alone (package wanderlan,
+# /usr/lib/systemd/network/10-wanderlan.network).
+#
+# The daemon wanderland makes and removes them by itself: the bridges of
+# further trunks (wl-<trunk>), the tunnels (v, the tag of the network and
+# 13 characters of base32; vx-<name> towards peers of older versions) and
+# both ends of the local breakouts (veth pairs wlbo<VLAN> and wlbp<VLAN>).
+# networkd applies the first .network file that matches an interface, in
+# the order of their names in all directories together: this one comes
+# before the catch-alls of images and generators (Name=*, Type=ether),
+# which would put DHCP on them. Name= takes shell globs (fnmatch), so the
+# tunnels are named exactly.
+#
+# Not named here: br0, the bridge of the default trunk. An admin's own br0
+# (a .network file of its own) would lose its configuration, and the box
+# its management access with it. networkd leaves an interface that no
+# .network file matches alone anyway.
+#
+# A file of the same name in /etc/systemd/network replaces this one (a link
+# to /dev/null switches it off).
+#
+# No reload at installation: this takes effect when systemd-networkd starts
+# next (or with `networkctl reload`); until then it treats wanderlan's
+# interfaces as it did before.
+[Match]
+Name=wl-* vx-* wlbo[0-9]* wlbp[0-9]* v[a-z0-9][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7]
+
+[Link]
+Unmanaged=yes

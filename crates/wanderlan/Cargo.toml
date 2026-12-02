@@ -54,6 +54,11 @@ assets = [
     ["../../packaging/examples/network.toml", "usr/share/doc/wanderlan/examples/network.toml", "644"],
     ["../../packaging/examples/local.toml", "usr/share/doc/wanderlan/examples/local.toml", "644"],
     ["../../README.md", "usr/share/doc/wanderlan/README.md", "644"],
+    # NetworkManager and systemd-networkd leave wanderlan's interfaces alone
+    # (read at their next start; nothing in /etc: the admin overrides them
+    # there with files of the same name).
+    ["../../packaging/networkmanager/90-wanderlan.conf", "usr/lib/NetworkManager/conf.d/90-wanderlan.conf", "644"],
+    ["../../packaging/networkd/10-wanderlan.network", "usr/lib/systemd/network/10-wanderlan.network", "644"],
 ]
 maintainer-scripts = "../../packaging/debian/"
 systemd-units = { unit-name = "wanderland", unit-scripts = "../../packaging/systemd/", enable = true, start = true, restart-after-upgrade = true }
