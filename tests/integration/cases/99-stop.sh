@@ -20,10 +20,8 @@ for s in site1 site2 site3 site4 site5 natc1 natc2; do
     x "$s" "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ -z \"\$(tc filter show dev trunk0 egress 2>/dev/null)\" ]"
   check "$s: no filter of wanderlan on any interface (the uplinks too)" \
     x "$s" "! for d in \$(ls /sys/class/net); do tc filter show dev \$d ingress; tc filter show dev \$d egress; done 2>/dev/null | grep -qE ' wl[ -]'"
-  # (Without a BPF file system the sites take cls_bpf; a pin of a TCX link
-  # would be in /sys/fs/bpf/wanderlan.)
-  check "$s: no pinned TCX link of wanderlan" \
-    x "$s" "[ -z \"\$(ls -A /sys/fs/bpf/wanderlan 2>/dev/null)\" ]"
+  # (No check of the pins of TCX links: without a BPF file system the sites
+  # take cls_bpf. tests/systemd checks them.)
 done
 
 # The BPF programs and maps of wanderlan in the kernel, which all containers

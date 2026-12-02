@@ -375,8 +375,11 @@ if m["endpoint"] == "box":
           f"iperf3 server at {m['server_addr']} (VLAN 20 and the transport are one L2 network)")
 else:
     print(f"- Path: dev-a (VLAN 20) → site-a trunk → br0 → VXLAN → site-b → br0 → trunk → dev-b ({m['server_addr']})")
-print(f"- Tunnel: {peer.get('tunnel', '?')} ({peer.get('tunnel_reason', '')}), path MTU {peer.get('pmtu')}, "
-      f"MSS {peer.get('mss')}")
+if peer:
+    print(f"- Tunnel: {peer.get('tunnel', '?')} ({peer.get('tunnel_reason', '')}), path MTU {peer.get('pmtu')}, "
+          f"MSS {peer.get('mss')}")
+else:
+    print("- Tunnel: unknown (no status of site-b with its peer, see status-site-b.json)")
 print(f"- {m['rounds']} rounds in {m['measured']} s; {m['duration']} s per iperf3 run (TCP: 1 s more, omitted); "
       f"load average before {m['load_before']}, after {m['load_after']}")
 if m["changes"]:

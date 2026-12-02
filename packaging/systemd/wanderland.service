@@ -48,10 +48,13 @@ TimeoutStopSec=30s
 # MSS, map VLANs, keep the split horizon, split the IPv4 packets too large
 # for the path and let DHCP requests ask for broadcast replies; kernels
 # before 5.11 count them against the locked memory). CAP_PERFMON never
-# stays in the effective set: the daemon lowers it at its start, drops it
-# for good where the kernel takes the programs that read the frames
-# directly without it, and else raises it only while it loads such a
-# program (5.15 and early 6.1 need it for that; see `wanderlan status`).
+# stays in the effective set of a thread of the daemon: it lowers it at its
+# start, drops it for good where the kernel takes the programs that read
+# the frames directly without it (or they go through helpers; then nobody
+# has it), and else keeps it permitted and raises it only while it loads
+# such a program (5.15 and early 6.1 need it for that; see `wanderlan
+# status`); there the processes it starts (nft, as root) have it in their
+# effective set.
 User=root
 Group=wanderlan
 UMask=0007

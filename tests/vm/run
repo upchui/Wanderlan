@@ -309,6 +309,19 @@ pinned() {
 }
 plan_pinning
 pin
+# Before Linux 6.4 the vhost workers are kernel threads (vhost-<pid of
+# QEMU>), not tasks of QEMU: then pin leaves them where the kernel puts them
+# and host_counters does not see them.
+vhost=0
+for vm in "${VMS[@]}"; do
+  for t in /proc/"${PID[$vm]}"/task/*; do
+    if [[ $(cat "$t/comm" 2>/dev/null) == vhost-* ]]; then vhost=$((vhost + 1)); fi
+  done
+done
+if [ "$vhost" = 0 ]; then
+  note "No vhost worker among the threads of QEMU (host kernel $(uname -r)): before Linux 6.4 they are kernel threads, so they are not pinned and not counted (no vhost row under Host threads)"
+  [ -z "$HELPER_CPUS" ] || PIN_TEXT+=" (the vhost workers not: kernel threads before Linux 6.4, see Notes)"
+fi
 log "Pinning: $PIN_TEXT"
 
 # ---- wanderlan ---------------------------------------------------------------
@@ -358,8 +371,9 @@ wait_until 60 "dev-a reaches $SERVER_ADDR ($SERVER) through the tunnel" \
   vm dev-a "ping -c 2 -i 0.2 -W 1 $SERVER_ADDR" || give_up
 
 # Lines of the journal that describe system changes (as
-# tests/integration/lib.sh).
-CHANGE_RE='Creating|Adding VLANs|Removing VLANs|Deleting|Attaching|Bringing|Isolating|Removing isolation|Setting|clsact|On [a-z0-9.]+: '
+# tests/integration/lib.sh; also the programs on TCX, "On <dev> (TCX): …",
+# and the shaper).
+CHANGE_RE='Creating|Adding VLANs|Removing VLANs|Deleting|Attaching|Bringing|Isolating|Removing isolation|Setting|clsact|On [^ ]+( \(TCX\))?: |Shaping |Removing the shaper'
 changes() {
   local s n=0 c
   for s in "${SITES[@]}"; do
@@ -592,8 +606,10 @@ done
 for vm in "${VMS[@]}"; do
   vm "$vm" "dmesg | tail -n 100" >"$RAW/dmesg-$vm.txt" 2>&1 || true
 done
-peer=$(jq -c '.peers[0] | {pmtu, mss, tunnel, tunnel_reason, vni, split_above}' "$RAW/status-site-b.json" 2>/dev/null || echo '{}')
-cpu_model=$(sed -n 's/^model name\s*: //p' /proc/cpuinfo | head -n 1)
+# (null where the status is empty or has no peer: the report copes.)
+peer=$(jq -c '.peers[0] // empty | {pmtu, mss, tunnel, tunnel_reason, vni, split_above}' "$RAW/status-site-b.json" 2>/dev/null) || peer=""
+peer=${peer:-null}
+cpu_model=$(sed -n '/^model name\s*: /{s///p;q}' /proc/cpuinfo)
 jq -n \
   --arg name "$NAME" --arg label "${LABEL:-}" --arg version "${VERSION:-}" --arg ref "${REF:-}" \
   --argjson vcpus "$VCPUS" --argjson queues "$QUEUES" --arg cpu "$CPU" --arg endpoint "$ENDPOINT" \

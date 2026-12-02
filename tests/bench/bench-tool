@@ -5,8 +5,11 @@
 #                                object: links, qdiscs, nstat
 #   bench-tool offload off       GSO, TSO and GRO off on every interface
 #                                (one skb is one packet); the state before
-#                                is kept
-#   bench-tool offload restore   back to that state
+#                                is kept. Fails (after doing what it can)
+#                                where one is still on afterwards or an
+#                                interface could not be read
+#   bench-tool offload restore   back to that state; fails where one is
+#                                not back
 #   bench-tool run <start> <len> runs the commands on stdin (one per line) at
 #                                the same time; reads /proc/stat,
 #                                /proc/softirqs and /proc/net/softnet_stat
@@ -23,28 +26,60 @@ case "${1:-}" in
       "$(ip -s -s -j link)" "$(tc -s -j qdisc)" "$(nstat -asz -j)"
     ;;
   offload)
+    # features <dev>: "<dev> <gso|tso|gro> <on|off>" of an interface.
+    features() {
+      ethtool -k "$1" | awk -v d="$1" '
+        /^generic-segmentation-offload:/ { print d, "gso", $2 }
+        /^tcp-segmentation-offload:/ { print d, "tso", $2 }
+        /^generic-receive-offload:/ { print d, "gro", $2 }'
+    }
+    # differ <file>: the features of the file ("<dev> <feature> <value>")
+    # that have another value now; an interface gone since is left out.
+    differ() {
+      local dev feature value now
+      while read -r dev feature value; do
+        now=$(features "$dev" 2>/dev/null | awk -v f="$feature" '$2 == f { print $3 }') || continue
+        [ -z "$now" ] || [ "$now" = "$value" ] || echo "$dev $feature $now"
+      done <"$1"
+    }
     case "${2:-}" in
       off)
+        bad=0
         if [ ! -f "$STATE" ]; then
           for dev in /sys/class/net/*; do
+            # (Not every entry is an interface: bonding_masters, of the
+            # bonding module, is a file.)
+            [ -d "$dev" ] || continue
             dev=${dev##*/}
             [ "$dev" != lo ] || continue
-            ethtool -k "$dev" | awk -v d="$dev" '
-              /^generic-segmentation-offload:/ { print d, "gso", $2 }
-              /^tcp-segmentation-offload:/ { print d, "tso", $2 }
-              /^generic-receive-offload:/ { print d, "gro", $2 }'
+            # (An interface gone meanwhile is no error.)
+            if ! features "$dev" && [ -e "/sys/class/net/$dev" ]; then
+              echo "$dev: ethtool -k failed" >&2
+              bad=1
+            fi
           done >"$STATE"
         fi
         while read -r dev feature _; do
           ethtool -K "$dev" "$feature" off 2>/dev/null || true
         done <"$STATE"
+        still=$(differ <(awk '{ print $1, $2, "off" }' "$STATE"))
+        if [ -n "$still" ]; then
+          echo "still on: $(paste -sd, - <<<"$still")" >&2
+          bad=1
+        fi
+        exit "$bad"
         ;;
       restore)
         [ -f "$STATE" ] || exit 0
         while read -r dev feature value; do
           ethtool -K "$dev" "$feature" "$value" 2>/dev/null || true
         done <"$STATE"
+        other=$(differ "$STATE")
         rm -f "$STATE"
+        if [ -n "$other" ]; then
+          echo "not back (now): $(paste -sd, - <<<"$other")" >&2
+          exit 1
+        fi
         ;;
       *) echo "usage: bench-tool offload off|restore" >&2; exit 2 ;;
     esac

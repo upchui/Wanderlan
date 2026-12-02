@@ -67,13 +67,18 @@ expect_output() { # expect_output <what> <pattern> <output>
 
 # perfmon_out <host> <CapEff|CapPrm>: CAP_PERFMON (38) is in that set of no
 # thread of the daemon (it lowers it at its start, before any thread, and
-# raises it only while it loads a program where the kernel needs it).
+# raises it only while it loads a program where the kernel needs it). A
+# thread that ended between the listing and the read is skipped (the daemon
+# has short-lived threads for blocking calls); at least one must be read.
 perfmon_out() {
   x "$1" "pid=\$(systemctl show -p MainPID --value wanderland); [ \"\$pid\" -gt 0 ] || exit 1
+    n=0
     for s in /proc/\$pid/task/*/status; do
-      v=\$(sed -n 's/^$2:[[:space:]]*//p' \"\$s\")
-      [ -n \"\$v\" ] && [ \$(( 0x\$v >> 38 & 1 )) = 0 ] || exit 1
-    done"
+      v=\$(sed -n 's/^$2:[[:space:]]*//p' \"\$s\" 2>/dev/null) && [ -n \"\$v\" ] || continue
+      [ \$(( 0x\$v >> 38 & 1 )) = 0 ] || exit 1
+      n=\$((n + 1))
+    done
+    [ \$n -gt 0 ]"
 }
 declare -A RESTARTS=([alpha]=0 [beta]=0)
 healthy() {

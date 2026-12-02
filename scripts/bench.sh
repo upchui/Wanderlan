@@ -2,7 +2,10 @@
 # Measures the datapath, to judge a change: two sites in Docker
 # (tests/bench/compose.yml) joined into one network, a client with VLAN 20 on
 # each trunk, traffic between the clients through trunk → bridge → VXLAN →
-# bridge → trunk.
+# bridge → trunk. The sites have CAP_PERFMON and a BPF file system of their
+# own, as the service has: their BPF programs take the way the daemon
+# decides there (on TCX links from Linux 6.6 on); the report says which
+# (bpf_access and bpf_attach of `wanderlan status --json`).
 #
 # Usage: scripts/bench.sh [options] [-- <docker build arguments>]
 #   (no --ref)            the working tree alone
@@ -222,7 +225,8 @@ cores_by_speed() {
   done | sort -k1,1nr -k2,2n | awk '{ print $2 }'
 }
 
-# "0-3,8" → "0 1 2 3 8".
+# "0-3,8" → "0 1 2 3 8". Dies inside $(…) only in the subshell: callers
+# check (list=$(expand_cores …) || exit 2).
 expand_cores() {
   local part out=() parts
   IFS=, read -ra parts <<<"$1"
@@ -235,13 +239,15 @@ expand_cores() {
       die "not a list of cores: $1"
     fi
   done
+  ((${#out[@]} > 0)) || die "no cores in: $1"
   echo "${out[*]}"
 }
 
 # check_cores <list>: dies unless containers may use every core of it.
 check_cores() {
-  local c
-  for c in $(expand_cores "$1"); do
+  local c list
+  list=$(expand_cores "$1") || exit 2
+  for c in $list; do
     [[ " ${BY_SPEED[*]} " == *" $c "* ]] || die "core $c is not one containers may use here ($ALLOWED)"
   done
 }
@@ -251,14 +257,16 @@ NCPU=${#BY_SPEED[@]}
 ((NCPU > 0)) || die "no cores for the containers? ($ALLOWED)"
 if [ -n "$CORES" ]; then
   check_cores "$CORES"
-  read -ra CL <<<"$(expand_cores "$CORES")"
+  list=$(expand_cores "$CORES") || exit 2
+  read -ra CL <<<"$list"
 else
   CL=()
   for ((k = 0; k < FLOWS; k++)); do CL+=("${BY_SPEED[k % NCPU]}"); done
 fi
 if [ -n "$SERVER_CORES" ]; then
   check_cores "$SERVER_CORES"
-  read -ra SV <<<"$(expand_cores "$SERVER_CORES")"
+  list=$(expand_cores "$SERVER_CORES") || exit 2
+  read -ra SV <<<"$list"
 else
   SV=()
   for ((k = 0; k < FLOWS; k++)); do SV+=("${BY_SPEED[(FLOWS + k) % NCPU]}"); done
@@ -366,8 +374,9 @@ ready() {
 }
 
 # Lines of the daemon log that describe system changes (as
-# tests/integration/lib.sh).
-CHANGE_RE='Creating|Adding VLANs|Removing VLANs|Deleting|Attaching|Bringing|Isolating|Removing isolation|Setting|clsact|On [a-z0-9.]+: '
+# tests/integration/lib.sh; also the programs on TCX, "On <dev> (TCX): …",
+# and the shaper).
+CHANGE_RE='Creating|Adding VLANs|Removing VLANs|Deleting|Attaching|Bringing|Isolating|Removing isolation|Setting|clsact|On [^ ]+( \(TCX\))?: |Shaping |Removing the shaper'
 changes() {
   local s c n=0
   for s in site1 site2; do
@@ -455,6 +464,16 @@ bpf_progs() { # JSON: [{id, name, runs, ns}] of every wl_ program on the host
   x t-site1 "bpftool -j prog show" |
     jq -c '[.[] | select((.name // "") | startswith("wl_")) | {id, name, runs: (.run_cnt // 0), ns: (.run_time_ns // 0)}]'
 }
+# bpf_way < <status JSON>: how the programs get at the frames and where they
+# hang (bpf_access, bpf_attach), in one line.
+bpf_way() {
+  jq -r '.bpf_access as $a | .bpf_attach as $t
+    | if $a == null and $t == null then "no BPF programs"
+      else "access \($a.way // "?") (\($a.why // "?")\(if ($a.fallbacks // []) | length > 0
+          then "; \($a.fallbacks | length) programs fell back to helpers" else "" end)), attach \(
+          if $t == null then "?" elif $t.tcx then "tcx" else "cls_bpf" end) (\($t.why // "?"))" end'
+}
+BPF_WAY=()
 for S in "${SIDES[@]}"; do
   mkdir -p "$RAW/${SID[S]}"
   ATTACHED[S]=$(bpf_attached)
@@ -462,9 +481,22 @@ for S in "${SIDES[@]}"; do
   progs=$(bpf_progs)
   jq -r --argjson p "$progs" '.[] | .id as $i | "\(.at): \(.filter) (\([$p[] | select(.id == $i) | .name][0] // "?"))"' \
     <<<"${ATTACHED[S]}" >"$RAW/${SID[S]}/datapath.txt"
+  ways=()
   for s in site1 site2; do
+    st="$RAW/${SID[S]}/status-$s.json"
+    x "$s" "wanderlan status --json" >"$st" 2>/dev/null || true
+    way=$(bpf_way <"$st" 2>/dev/null) || true
+    ways+=("${way:-unknown (no status)}")
+    # What each program does (on TCX bpftool names only the program).
+    jq -r --arg s "$s" '.bpf_programs[]? | "\($s) \(.interface) \(.direction) (\(.attach)): \(.name)"' \
+      "$st" >>"$RAW/${SID[S]}/datapath.txt" 2>/dev/null || true
     echo "$s nftables: $(x "$s" "nft list tables 2>/dev/null | sed 's/^table //' | paste -sd, -")" >>"$RAW/${SID[S]}/datapath.txt"
   done
+  if [ "${ways[0]}" = "${ways[1]}" ]; then
+    BPF_WAY[S]="both sites: ${ways[0]}"
+  else
+    BPF_WAY[S]="site1: ${ways[0]}; site2: ${ways[1]}"
+  fi
 done
 
 # ---- counters and CPU --------------------------------------------------------
@@ -581,14 +613,24 @@ FAILED=()
 record() { printf '%s\t%s\t%s\t%s\t%s\n' "${SID[S]}" "$ROUND" "$1" "$2" "$3" >>"$DATA"; }
 fail() { FAILED+=("round $ROUND, ${SID[S]}: $*"); }
 
-# offload <off|restore>: GSO, TSO and GRO of every namespace of side S.
+# offload <off|restore>: GSO, TSO and GRO of every namespace of side S. A
+# namespace where they are not off (or not back) afterwards goes to the
+# failures, and the report says so at the UDP runs (OFFLOAD_FAILED).
+OFFLOAD_FAILED=0
 offload() {
-  local svc pids=()
-  for svc in "${NS_SVCS[@]}"; do
-    x "$svc" "bench-tool offload $1" >/dev/null 2>&1 &
+  local k pids=() err
+  for k in "${!NS_SVCS[@]}"; do
+    x "${NS_SVCS[k]}" "bench-tool offload $1" >"$RAW/offload-${NS_NAMES[k]}.err" 2>&1 &
     pids+=($!)
   done
-  wait "${pids[@]}" || true
+  for k in "${!pids[@]}"; do
+    wait "${pids[k]}" && continue
+    err=$(paste -sd' ' - <"$RAW/offload-${NS_NAMES[k]}.err")
+    log "WARNING: ${SID[S]}: offload $1 in ${NS_NAMES[k]} failed: ${err:-no output}"
+    fail "offload $1 in ${NS_NAMES[k]} failed: ${err:-no output}"
+    OFFLOAD_FAILED=1
+  done
+  rm -f "$RAW"/offload-*.err
 }
 
 # flows <dir> <n> <iperf3 client arguments...>: n iperf3 clients at once on
@@ -866,13 +908,21 @@ iperf_version=$(x t-c1 "iperf3 --version" | head -n 1 | cut -d' ' -f1-2)
 # ---- report ----------------------------------------------------------------
 
 cpu=$(LC_ALL=C lscpu 2>/dev/null | sed -n 's/^Model name: *//p' | head -n 1 || true)
-[ -n "$cpu" ] || cpu=$(sed -n 's/^model name\s*: //p' /proc/cpuinfo | head -n 1)
-board=$(sed -n 's/^Model\s*: //p' /proc/cpuinfo | head -n 1)
+[ -n "$cpu" ] || cpu=$(sed -n '/^model name\s*: /{s///p;q}' /proc/cpuinfo)
+board=$(sed -n '/^Model\s*: /{s///p;q}' /proc/cpuinfo)
 [ -z "$board" ] || cpu="$cpu ($board)"
 # The settings of the cores that change the numbers: governor, energy
 # preference, turbo, the platform profile.
-uniq_of() { cat "$@" 2>/dev/null | sort | uniq -c | awk '{ printf "%s%s (%d)", (NR > 1 ? ", " : ""), $2, $1 }'; }
+# uniq_of <file...>: the values of the files and how often each; nothing
+# where there is none (a glob that matches nothing: no cpufreq, or a driver
+# without energy preference, e.g. a Raspberry Pi, acpi-cpufreq, a VM).
+uniq_of() {
+  local f
+  for f in "$@"; do cat "$f" 2>/dev/null || true; done |
+    sort | uniq -c | awk '{ printf "%s%s (%d)", (NR > 1 ? ", " : ""), $2, $1 }'
+}
 governor=$(uniq_of /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor)
+governor=${governor:-unknown}
 epp=$(uniq_of /sys/devices/system/cpu/cpu[0-9]*/cpufreq/energy_performance_preference)
 if [ -r /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
   turbo=$([ "$(cat /sys/devices/system/cpu/intel_pstate/no_turbo)" = 0 ] && echo on || echo off)
@@ -1133,7 +1183,16 @@ side_label() { # for side S
   else
     echo "- $ROUNDS rounds in ${measured} s, each measurement on A and B right after each other: A first in odd rounds, B first in even ones (ABBA); two topologies side by side, the one not measured idle"
   fi
-  echo "- iperf3 ($iperf_version): ${DURATION} s per run (TCP: 1 s more, omitted), each flow a process of its own; UDP with GSO, TSO and GRO off in every namespace; $CONNS connections per run (tests/bench/conn.pl); between the clients in VLAN 20 (trunk → bridge → VXLAN → bridge → trunk)"
+  if [ "$OFFLOAD_FAILED" = 0 ]; then
+    udp_offload="UDP with GSO, TSO and GRO off in every namespace"
+  else
+    udp_offload="**UDP: GSO, TSO and GRO could not be turned off (or back on) in every namespace (see Failures)**"
+  fi
+  echo "- iperf3 ($iperf_version): ${DURATION} s per run (TCP: 1 s more, omitted), each flow a process of its own; $udp_offload; $CONNS connections per run (tests/bench/conn.pl); between the clients in VLAN 20 (trunk → bridge → VXLAN → bridge → trunk)"
+  for S in "${SIDES[@]}"; do
+    p=$([ ${#SIDES[@]} = 1 ] || echo "${SID[S]}: ")
+    echo "- ${p}BPF programs (bpf_access and bpf_attach of \`wanderlan status --json\`): ${BPF_WAY[S]}"
+  done
   for S in "${SIDES[@]}"; do
     p=$([ ${#SIDES[@]} = 1 ] || echo "${SID[S]}: ")
     if [ "${CHANGES_DURING[S]}" = 0 ] && [ "${TUNNEL[S]}" = "${TUNNEL_AFTER[S]}" ]; then

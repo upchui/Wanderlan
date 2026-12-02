@@ -10,6 +10,45 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The benchmarks report on every host and see the changes on TCX
+
+- `scripts/bench.sh` writes its report on a box without cpufreq or
+  energy preference too (Raspberry Pi 5, acpi-cpufreq, VMs): a value that
+  is not there is `unknown` or `none`. Before, the script ended after all
+  the measurements, before the report. A bad `--cores` or
+  `--server-cores` stops it at once with the reason, not after the setup.
+- The changes of the daemons while measuring (`scripts/bench.sh`,
+  `scripts/vm-bench.sh`) count those of the programs on TCX
+  (`On <dev> (TCX): …`) and of the shaper too.
+- The sites of `scripts/bench.sh` have `CAP_PERFMON` and a BPF file system
+  of their own, as the service has: their programs hang on TCX links where
+  the kernel has them, and read the frames directly where the kernel takes
+  that only with `CAP_PERFMON` (5.15, early 6.1; there `--access-a helper`
+  compared helpers with helpers before). The report says per site how the
+  programs get at the frames and where they hang (`bpf_access`,
+  `bpf_attach`).
+- Packets per second with the offloads off: an entry of `/sys/class/net`
+  that is no interface (`bonding_masters` of the bonding module) no longer
+  stops the tool before it turns anything off. A namespace where GSO, TSO
+  or GRO stay on, or do not come back, goes to the failures and is marked
+  at the UDP runs of the report.
+- `scripts/vm-bench.sh`: a status of site-b without its peer no longer
+  ends the run before the report. On host kernels before 6.4, whose vhost
+  workers are kernel threads, the report says they are neither pinned nor
+  counted.
+- `scripts/bpf-cost.sh` keeps the output of a test that fails
+  (`target/bench/<name>.log`, and on the terminal), writes what it
+  measured and exits with the status of the test. `--veth` writes
+  `bpf-cost-veth.md` with a heading of its own instead of overwriting the
+  full report.
+- Tests: the systemd test skips a thread of the daemon that ends while its
+  capabilities are read; the integration test no longer looks for pins of
+  TCX links its sites cannot have (no BPF file system).
+- README and the unit: `CAP_PERFMON` is in effect in a thread of the
+  daemon only while it loads a program, but where the kernel needs it for
+  that, the processes the daemon starts (`nft`) have it. `rehash=<port>`
+  shows in `wanderlan status` (on TCX `tc filter show` lists nothing).
+
 ### The shaper stays lifted while any measurement runs, and what was measured survives a restart
 
 - A shaper lifted for a measurement comes back 10 s after the last one

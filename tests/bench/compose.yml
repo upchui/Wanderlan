@@ -5,6 +5,14 @@
 # 10.152) and BENCH_TR (trunks, 10.252), so that the two topologies of an
 # A/B comparison run side by side.
 #
+# The sites have what the service has for the BPF programs: CAP_PERFMON
+# (where the kernel takes the programs that read the frames directly only
+# with it, 5.15 and early 6.1, the daemon raises it while it loads one) and
+# a BPF file system of their own at /sys/fs/bpf (a volume of type bpf per
+# site and project, as in tests/systemd), where the daemon pins its TCX
+# links: the programs hang on TCX where the kernel has it (6.6 and later),
+# as under systemd. The report says the way of each site.
+#
 # The t-* containers hold the measuring tools (tests/bench/Dockerfile, the
 # same for every commit measured) and share the network namespace of a
 # client, a site or the router; t-site1 and t-site2 are privileged for
@@ -19,6 +27,10 @@ x-common: &common
   sysctls:
     net.ipv6.conf.all.disable_ipv6: "1"
     net.ipv6.conf.default.disable_ipv6: "1"
+
+x-site: &site
+  <<: *common
+  cap_add: [NET_ADMIN, BPF, PERFMON]
 
 x-client: &client
   <<: *common
@@ -46,8 +58,9 @@ services:
       ul-site2: { ipv4_address: "${BENCH_UL:-10.152}.2.254" }
 
   site1:
-    <<: *common
+    <<: *site
     hostname: site1
+    volumes: [bpffs-site1:/sys/fs/bpf]
     environment:
       ROLE: site
       TRUNK_NET: "${BENCH_TR:-10.252}.1."
@@ -66,8 +79,9 @@ services:
       tr-site1: { ipv4_address: "${BENCH_TR:-10.252}.1.20" }
 
   site2:
-    <<: *common
+    <<: *site
     hostname: site2
+    volumes: [bpffs-site2:/sys/fs/bpf]
     environment:
       ROLE: site
       TRUNK_NET: "${BENCH_TR:-10.252}.2."
@@ -110,6 +124,12 @@ services:
     cap_add: [NET_ADMIN]
     network_mode: "service:c-site2"
     depends_on: [c-site2]
+
+volumes:
+  bpffs-site1:
+    driver_opts: { type: bpf, device: bpf }
+  bpffs-site2:
+    driver_opts: { type: bpf, device: bpf }
 
 networks:
   ul-site1:

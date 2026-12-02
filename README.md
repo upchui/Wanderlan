@@ -1309,10 +1309,11 @@ them only change the box itself:
   one core, which neither more queues nor `rps_transport` change. A direct
   tunnel has a source port per flow and is spread by the transport
   already. For it, the BPF program on every uplink clears the flow hash of
-  the tunnel packets as they come in (`rehash=<port>` in `tc filter show
-  dev <uplink> ingress`; RPS of the transport picked its core before, so
-  that stays): the kernel keeps a hash of layer 4 when it unpacks a packet,
-  and every frame of the tunnel would keep that of its one outer flow. The
+  the tunnel packets as they come in (`wanderlan status` shows
+  `rehash=<port>` in the program of the uplink, ingress; RPS of the
+  transport picked its core before, so that stays): the kernel keeps a
+  hash of layer 4 when it unpacks a packet, and every frame of the tunnel
+  would keep that of its one outer flow. The
   unpacking itself stays on the core the packet came in on. `on` sets RPS
   on every tunnel interface; `auto` measures it with the peers as
   `rps_transport` does, in a second round right after that of the
@@ -1489,10 +1490,12 @@ a blocked trunk port: `U`) or a confirmed change.
 `CAP_NET_ADMIN`, `CAP_NET_RAW` (for the keepalive frames of the client
 tunnels), `CAP_BPF` (for the BPF programs on the interfaces: MSS
 clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP
-replies, clients behind NAT) and `CAP_PERFMON` (never in effect but while
-a program that reads the frames directly is loaded on a kernel that needs
-it, see Project decisions; `wanderlan status` says which way the programs
-took) as its only capabilities and a hardened unit. A program is released as soon as no
+replies, clients behind NAT) and `CAP_PERFMON` (in effect in a thread of
+the daemon only while it loads a program that reads the frames directly,
+on a kernel that needs it; there the processes the daemon starts, such as
+`nft`, have it too; elsewhere it is dropped for good, nobody has it; see
+Project decisions; `wanderlan status` says which way the programs took)
+as its only capabilities and a hardened unit. A program is released as soon as no
 interface uses it, the map of the clients with the daemon. The TCX links
 and their programs are pinned in `/sys/fs/bpf/wanderlan`, which the unit
 makes before the start and lets the daemon write (besides `/sys/devices`
@@ -1821,20 +1824,23 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   far) and writes the MAC a breakout rewrites, the other reads and writes
   through helpers (`bpf_skb_load_bytes`, `bpf_skb_store_bytes`). The
   service has `CAP_BPF` and `CAP_PERFMON`, but `CAP_PERFMON` never stays
-  in the effective set of a thread: the daemon lowers it first thing,
-  before any other thread, and checks with a small program whether the
-  kernel takes direct access without it (6.1.53 on, 6.6 and later: then it
-  drops it for good), only with it (5.15 and early 6.1, the kernels of
-  Raspberry Pi OS 11: it raises it into the effective set of the thread
-  that loads a program, around the call that loads it, and lowers it right
-  after) or not at all (the helper variant). A program the kernel refuses
-  in its direct variant gets the helper one, with the reason in the log and
-  the status. The price on 5.15 and early 6.1: what the verifier loads with
-  `CAP_PERFMON` it leaves without its hardening against Spectre (variants 1
-  and 4: no masking of pointer arithmetic, no barrier after stores to the
-  stack); the programs come from wanderlan itself, loaded by a daemon that
-  can change the network anyway. `WANDERLAN_BPF_ACCESS=helper` in the
-  environment of the service (`systemctl edit wanderland`:
+  in the effective set of a thread of the daemon: it lowers it first
+  thing, before any other thread, and checks with a small program whether
+  the kernel takes direct access without it (6.1.53 on, 6.6 and later:
+  then it drops it for good, nobody has it), only with it (5.15 and early
+  6.1, the kernels of Raspberry Pi OS 11: it raises it into the effective
+  set of the thread that loads a program, around the call that loads it,
+  and lowers it right after; it stays permitted, so the processes the
+  daemon starts, such as `nft`, as root have it in their effective set) or
+  not at all (the helper variant: dropped for good). A program the kernel
+  refuses in its direct variant gets the helper one, with the reason in the
+  log and the status. The price on 5.15 and early 6.1: what the verifier
+  loads with `CAP_PERFMON` it leaves without its hardening against Spectre
+  (variants 1 and 4: no masking of pointer arithmetic, no barrier after
+  stores to the stack); the programs come from wanderlan itself, loaded
+  by a daemon that can change the network anyway.
+  `WANDERLAN_BPF_ACCESS=helper` in the environment of the service
+  (`systemctl edit wanderland`:
   `Environment=WANDERLAN_BPF_ACCESS=helper`) keeps every program on the
   helpers and drops `CAP_PERFMON` at once. On x86 the direct variant
   takes 4–12 ns less per frame and program (`scripts/bpf-cost.sh`: the
@@ -1909,7 +1915,10 @@ measurement the median of the paired differences with a bootstrap 95 %
 confidence interval and says where it is not significant; the same ref
 twice shows the noise of the box. Besides throughput it reports the CPU of
 every core (softirq, NET_RX) and every drop, error and retransmit in the
-namespaces of the sites, clients and router.
+namespaces of the sites, clients and router. Its sites have `CAP_PERFMON`
+and a BPF file system of their own, as the service has, so the programs
+take the way the daemon decides there (TCX from 6.6 on); the report says
+which (`bpf_access`, `bpf_attach`).
 
 `scripts/integration.sh` loads the needed kernel modules into the host kernel
 through a privileged helper container and runs the scenarios in

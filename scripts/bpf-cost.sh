@@ -22,12 +22,14 @@
 # Usage: scripts/bpf-cost.sh [--core N] [--name NAME] [--veth]
 #   --core N     the core to run on (default: the fastest a container may
 #                use, by its highest frequency)
-#   --name NAME  the report: target/bench/NAME.md (default bpf-cost)
+#   --name NAME  the report: target/bench/NAME.md (default bpf-cost, with
+#                --veth bpf-cost-veth); the whole output of the test in
+#                target/bench/NAME.log
 #   --veth       only the frames through the veth pair (to repeat them)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 core=""
-name=bpf-cost
+name=""
 test=per_block
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -39,6 +41,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -z "$core" ] || [[ $core =~ ^[0-9]+$ ]] || { echo "not a core: $core" >&2; exit 2; }
+if [ -z "$name" ]; then
+  if [ "$test" = veth_only ]; then name=bpf-cost-veth; else name=bpf-cost; fi
+fi
 
 docker build -q -f docker/Dockerfile --target base -t wanderlan-base . >/dev/null
 if [ -z "$core" ]; then
@@ -71,15 +76,29 @@ in_base() {
       exit $status' sh "$@"
 }
 in_base -- --no-run >&2
+OUT=target/bench/$name.md
+LOG=target/bench/$name.log
+mkdir -p target/bench
+# A test that fails still leaves its output (and what it measured before).
+rc=0
 out=$(in_base --cpuset-cpus "$core" -- -- --ignored --exact "sys::hookgen::tests::cost::$test" \
-  --nocapture --test-threads=1)
+  --nocapture --test-threads=1) || rc=$?
+printf '%s\n' "$out" >"$LOG"
+if [ "$rc" != 0 ]; then
+  echo "$out" >&2
+  echo "the test failed (exit code $rc); its output: $LOG" >&2
+fi
 # (The test's output starts on the line of its name.)
 table=$(sed -n '/--- bpf-cost begin ---$/,/^--- bpf-cost end ---$/p' <<<"$out" | sed '1d;$d')
-[ -n "$table" ] || { echo "$out" >&2; echo "no table in the output" >&2; exit 1; }
+if [ -z "$table" ]; then
+  [ "$rc" != 0 ] || echo "$out" >&2
+  echo "no table in the output" >&2
+  exit $((rc == 0 ? 1 : rc))
+fi
 
 cpu=$(LC_ALL=C lscpu 2>/dev/null | sed -n 's/^Model name: *//p' | head -n 1 || true)
-[ -n "$cpu" ] || cpu=$(sed -n 's/^model name\s*: //p' /proc/cpuinfo | head -n 1)
-board=$(sed -n 's/^Model\s*: //p' /proc/cpuinfo | head -n 1)
+[ -n "$cpu" ] || cpu=$(sed -n '/^model name\s*: /{s///p;q}' /proc/cpuinfo)
+board=$(sed -n '/^Model\s*: /{s///p;q}' /proc/cpuinfo)
 [ -z "$board" ] || cpu="$cpu ($board)"
 read_or() { cat "$1" 2>/dev/null || echo "$2"; }
 cpufreq=/sys/devices/system/cpu/cpu$core/cpufreq
@@ -91,24 +110,33 @@ else
   turbo=unknown
 fi
 mhz=$(awk '{ printf "%d", $1 / 1000 }' "$cpufreq/cpuinfo_max_freq" 2>/dev/null || echo "?")
-OUT=target/bench/$name.md
-mkdir -p target/bench
 {
-  echo "# Cost of the BPF blocks ($(scripts/version.sh --commit), wanderlan $(scripts/version.sh))"
+  if [ "$test" = veth_only ]; then
+    echo "# Cost of the BPF programs on a veth pair ($(scripts/version.sh --commit), wanderlan $(scripts/version.sh))"
+  else
+    echo "# Cost of the BPF blocks ($(scripts/version.sh --commit), wanderlan $(scripts/version.sh))"
+  fi
   echo
+  [ "$rc" = 0 ] || { echo "**The test failed (exit code $rc): what follows may be incomplete; its output in $LOG.**"; echo; }
   echo "- Date: $(date -u '+%Y-%m-%d %H:%M UTC')"
   echo "- Host: kernel $(uname -r) ($(uname -m)); CPU $cpu; Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
   echo "- Pinned to core $core ($mhz MHz at most): governor $(read_or "$cpufreq/scaling_governor" unknown), energy preference $(read_or "$cpufreq/energy_performance_preference" none), turbo $turbo, platform profile $(read_or /sys/firmware/acpi/platform_profile unknown); kernel.bpf_stats_enabled $(read_or /proc/sys/kernel/bpf_stats_enabled "?"), net.core.bpf_jit_enable $(read_or /proc/sys/net/core/bpf_jit_enable "?")"
   echo
   echo "$table"
-  echo
-  echo "- \`*\`: the first run changed the frame or did not let it pass on (the MSS clamped, the packet split, a frame for no router dropped); the repeated runs see the frame as the first left it (an MSS at the limit, the first part of the packet)."
-  echo "- The repeated runs also find what the first one left in the skb: the hash of the flow that NAT reads (\`bpf_get_hash_recalc\`) is computed once (the flow dissector, on a frame that has none: about 60 ns in the first run), then read. On the way out the VXLAN interface would compute it anyway for its source port; a frame from a card with a hash of its own (RSS) has one."
-  echo "- The empty program is the floor: calling a program, and the loop of the kernel around the runs. A block costs the difference."
-  echo "- Outgoing programs see the frames as forwarded from a trunk port (\`ingress_ifindex\` 7), incoming ones as from no interface."
-  echo "- A test run has no VLAN tag in the metadata of the frame: the VLAN rules see untagged frames (they go on after two instructions), the breakouts of the trunk see them in its untagged VLAN."
-  echo "- The parts of a packet split go to the loopback interface in a test run; its receive path runs in the softirq the run raised, inside the time of the first run."
-  echo "- \`, direct\`: the variant that reads (and in the breakout of a trunk writes) the frame directly, loaded as the daemon loads it here (with CAP_PERFMON only where the kernel takes it only so; left out where not even then). A test run's frame is linear and never a clone: no direct access falls back to a helper, and the prologue that copies a cloned frame for a program that writes directly costs its check only. The veth pair shows the clones."
+  if [ "$test" = per_block ]; then
+    echo
+    echo "- \`*\`: the first run changed the frame or did not let it pass on (the MSS clamped, the packet split, a frame for no router dropped); the repeated runs see the frame as the first left it (an MSS at the limit, the first part of the packet)."
+    echo "- The repeated runs also find what the first one left in the skb: the hash of the flow that NAT reads (\`bpf_get_hash_recalc\`) is computed once (the flow dissector, on a frame that has none: about 60 ns in the first run), then read. On the way out the VXLAN interface would compute it anyway for its source port; a frame from a card with a hash of its own (RSS) has one."
+    echo "- The empty program is the floor: calling a program, and the loop of the kernel around the runs. A block costs the difference."
+    echo "- Outgoing programs see the frames as forwarded from a trunk port (\`ingress_ifindex\` 7), incoming ones as from no interface."
+    echo "- A test run has no VLAN tag in the metadata of the frame: the VLAN rules see untagged frames (they go on after two instructions), the breakouts of the trunk see them in its untagged VLAN."
+    echo "- The parts of a packet split go to the loopback interface in a test run; its receive path runs in the softirq the run raised, inside the time of the first run."
+    echo "- \`, direct\`: the variant that reads (and in the breakout of a trunk writes) the frame directly, loaded as the daemon loads it here (with CAP_PERFMON only where the kernel takes it only so; left out where not even then). A test run's frame is linear and never a clone: no direct access falls back to a helper, and the prologue that copies a cloned frame for a program that writes directly costs its check only. The veth pair shows the clones."
+  else
+    echo
+    echo "- \`, direct\`: the variant that reads (and in the breakout of a trunk writes) the frame directly, loaded as the daemon loads it here (with CAP_PERFMON only where the kernel takes it only so; left out where not even then). The programs of each block alone: scripts/bpf-cost.sh without --veth."
+  fi
 } >"$OUT"
 cat "$OUT"
 echo "Report: $OUT" >&2
+exit "$rc"

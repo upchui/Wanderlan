@@ -26,9 +26,11 @@
 # a few rates, each once per round; before and after every run the counters
 # of each guest (softnet_stat, /proc/stat per CPU, interfaces, qdiscs, the
 # queues of the NICs, nstat) and of the host (its taps: TX dropped = the
-# guest did not keep up; the CPU time of the vCPU and vhost threads). The
-# report has the median and spread of every measurement and the counters by
-# place. The vCPUs are pinned to host CPUs where they fit (PIN=off: not).
+# guest did not keep up; the CPU time of the vCPU and vhost threads, the
+# vhost ones only from host kernel 6.4 on: before, they are kernel threads,
+# neither pinned nor counted, and the report says so). The report has the
+# median and spread of every measurement and the counters by place. The
+# vCPUs are pinned to host CPUs where they fit (PIN=off: not).
 #
 # Needs Docker and /dev/kvm, /dev/vhost-net and /dev/net/tun on the host
 # (amd64); no root, nothing installed. The images are cached: the guest image
