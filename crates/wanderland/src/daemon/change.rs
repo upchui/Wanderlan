@@ -79,6 +79,7 @@ impl Controller {
         self.bridges.clear();
         self.conflicts.clear();
         self.runtime = Runtime::default();
+        self.last_trunk_warning = None;
         self.save_measured();
         self.keep_direct();
         self.clear_upnp(true);
@@ -377,7 +378,12 @@ impl Controller {
             .into_iter()
             .filter(|d| !d.is_error())
             .collect();
-        // The review shows them with the change it applies.
+        // The review shows them with the change it applies, as the box
+        // is now (a first configuration too: no round read it before).
+        match self.sys.uplinks().await {
+            Ok(uplinks) => self.runtime.uplinks = uplinks,
+            Err(e) => debug!("{e}"),
+        }
         warnings.extend(self.trunk_warnings(&cfg));
         let diff = self.diff_against_running(&cfg);
         // Within the range of commit_timeout: a huge value from the API

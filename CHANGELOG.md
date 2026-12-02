@@ -82,7 +82,8 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - A trunk port that has the box's addresses, its default route or the
   tunnel packets is warned about before it is attached to the bridge: in
   the review of a change, in the answer of `wanderlan` to an applied
-  change, and once in the log. As a bridge port it carries none of that,
+  change (the first configuration of a box, or one after a reset, too),
+  and once in the log. As a bridge port it carries none of that,
   and the box may be cut off until an unconfirmed change rolls back. A
   warning, not an error.
 

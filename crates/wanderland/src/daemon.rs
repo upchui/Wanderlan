@@ -2706,6 +2706,12 @@ impl Controller {
         let events = self.events.clone();
         let Some(cfg) = self.config.clone() else {
             self.clear_upnp(false);
+            // What the box carries on its interfaces, for the warnings about
+            // the trunk of a first configuration (`validate`).
+            match self.sys.uplinks().await {
+                Ok(uplinks) => self.runtime.uplinks = uplinks,
+                Err(e) => debug!("{e}"),
+            }
             // The host waits for every network to say what it wants.
             self.host
                 .reconcile(&self.network, None, |c| events.info(c.to_string()))
