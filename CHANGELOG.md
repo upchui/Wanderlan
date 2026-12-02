@@ -10,6 +10,24 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### One implementation of the settings
+
+- `wanderlan settings` and the Settings view (`8`) read, check, write and
+  show the settings of this site with one implementation
+  (`wanderlan_core::config::settings`), so they no longer disagree.
+- A fixed MSS is 536 to 1460 everywhere, as documented:
+  `wanderlan settings mss` refuses anything else at once (it took 1 to
+  65535 and left the rest to the daemon), and the form says so while it
+  is typed.
+- `wanderlan settings` shows `mtu-check off (fixed MSS)` when the MSS is
+  fixed, and whether the tunnel port follows the control port or is the
+  network's, like the terminal UI. The terminal UI marks the settings of
+  this host that are at their default with `(default)`, like the command
+  line.
+- The exceptions of a breakout are separated by commas or spaces in
+  `--except` as in the form (the command line took commas only); the
+  form takes `none` too.
+
 ### Builds leave the worktrees out
 
 - The Docker builds no longer take `.claude/` (the git worktrees of

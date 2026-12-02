@@ -24,6 +24,7 @@
 //! This module holds what the configuration, the desired state and the
 //! views share: names, addresses, marks and which destinations are public.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 pub use ipnet::IpNet;
@@ -118,6 +119,23 @@ pub fn parse_net(text: &str) -> Option<IpNet> {
     } else {
         text.parse::<IpAddr>().ok().map(IpNet::from)
     }
+}
+
+/// Reads the exceptions of a breakout (`--except`, the form's field):
+/// networks or addresses ([`parse_net`]) separated by commas or spaces;
+/// empty or `none`: no exceptions.
+pub fn parse_except(text: &str) -> Result<BTreeSet<IpNet>, String> {
+    if matches!(text.trim(), "" | "none") {
+        return Ok(BTreeSet::new());
+    }
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            parse_net(part).ok_or_else(|| {
+                format!("\"{part}\" is not an address or a network like 203.0.113.0/24")
+            })
+        })
+        .collect()
 }
 
 /// The names of the breakout of VLAN `vid` in segment `segment` (0: the
@@ -227,6 +245,34 @@ mod tests {
         );
         assert!(parse_net("example.com").is_none());
         assert!(parse_net("10.0.0.0/33").is_none());
+    }
+
+    #[test]
+    fn exceptions_are_separated_by_commas_or_spaces() {
+        let text = |set: BTreeSet<IpNet>| {
+            set.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for list in [
+            "203.0.113.0/24,2001:db8::/32",
+            "203.0.113.0/24, 2001:db8::/32",
+            " 203.0.113.0/24  2001:db8::/32 ",
+            "203.0.113.0/24,,2001:db8::/32,",
+        ] {
+            assert_eq!(
+                text(parse_except(list).unwrap()),
+                "203.0.113.0/24 2001:db8::/32",
+                "{list:?}"
+            );
+        }
+        assert!(parse_except("none").unwrap().is_empty());
+        assert!(parse_except(" ").unwrap().is_empty());
+        assert_eq!(
+            parse_except("203.0.113.0/24, example.com").unwrap_err(),
+            "\"example.com\" is not an address or a network like 203.0.113.0/24"
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod diag;
 mod model;
 mod raw;
 mod render;
+pub mod settings;
 mod validate;
 mod vlan;
 

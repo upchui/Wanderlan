@@ -43,7 +43,10 @@ pub(crate) async fn breakout(
         bail!("give the site, the VLANs and on or off, e.g. `wanderlan breakout office 10,20 on`");
     };
     let vlans: config::VlanSet = vlans.parse().map_err(|e| anyhow!("{vlans}: {e}"))?;
-    let except = except.map(|text| parse_except(&text)).transpose()?;
+    let except = except
+        .map(|text| wanderlan_core::breakout::parse_except(&text))
+        .transpose()
+        .map_err(|e| anyhow!(e))?;
     let uplink = uplink.map(|u| {
         let u = u.trim().to_string();
         (!u.is_empty() && u != "auto").then_some(u)
@@ -191,23 +194,6 @@ pub(crate) async fn upnp(socket: &Path, action: Option<UpnpAction>) -> Result<Ex
             Ok(ExitCode::SUCCESS)
         }
     }
-}
-
-/// `--except`: networks or addresses separated by commas, or "none".
-fn parse_except(text: &str) -> Result<std::collections::BTreeSet<wanderlan_core::breakout::IpNet>> {
-    if matches!(text.trim(), "" | "none") {
-        return Ok(std::collections::BTreeSet::new());
-    }
-    text.split(',')
-        .map(|part| {
-            wanderlan_core::breakout::parse_net(part).ok_or_else(|| {
-                anyhow!(
-                    "\"{}\" is not an address or a network like 203.0.113.0/24",
-                    part.trim()
-                )
-            })
-        })
-        .collect()
 }
 
 /// One family of a breakout in words.

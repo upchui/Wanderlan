@@ -7,6 +7,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table};
 use wanderlan_core::config::FieldPath;
+use wanderlan_core::config::settings as config_settings;
 use wanderlan_core::desired::bridge_for;
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::policy;
@@ -121,51 +122,17 @@ pub const ROWS: [SettingRow; 13] = [
     },
 ];
 
+/// The value of the row `key`: a setting of this site as `wanderlan
+/// settings` shows it, or which site this host is and its trunk.
 fn value(draft: &Draft, key: &str) -> String {
-    let m = &draft.network;
-    let l = &draft.local;
-    let me = l.self_id.unwrap_or_else(|| SiteId::provisional(""));
-    let ports = m.site(me).map(|s| s.ports).unwrap_or_default();
-    // Its own value, or the default of the network.
-    let from = |own: bool| if own { "" } else { "  (network default)" };
+    if let Some(setting) = config_settings::Setting::from_key(key) {
+        let me = draft
+            .local
+            .self_id
+            .unwrap_or_else(|| SiteId::provisional(""));
+        return config_settings::show(&draft.network, &draft.local, me, setting);
+    }
     match key {
-        "commit_timeout" => format!(
-            "{}{}",
-            format::duration(l.commit_timeout.unwrap_or(m.commit_timeout)),
-            from(l.commit_timeout.is_some())
-        ),
-        // A fixed MSS: nothing is measured.
-        "mtu_probe_interval" if l.mss.or(m.mss).is_some() => "off (fixed MSS)".to_string(),
-        "mtu_probe_interval" => format!(
-            "every {}{}",
-            format::duration(l.mtu_probe_interval.unwrap_or(m.mtu_probe_interval)),
-            from(l.mtu_probe_interval.is_some())
-        ),
-        "mss" => match l.mss.or(m.mss) {
-            Some(v) => format!("fixed {v}{}", from(l.mss.is_some())),
-            None => "from the path MTU".into(),
-        },
-        "control_port" => format!(
-            "{} (UDP, TCP){}",
-            m.control_port_of(me),
-            from(ports.control.is_some())
-        ),
-        "tunnel_port" => format!(
-            "{} (UDP){}",
-            m.tunnel_port_of(me),
-            match (ports.tunnel, ports.control, m.tunnel_port) {
-                (Some(_), _, _) => "",
-                // Follows the control port (of its own, or the network's).
-                (None, Some(_), _) | (None, None, None) => "  (follows the control port)",
-                (None, None, Some(_)) => "  (network default)",
-            }
-        ),
-        "rps_transport" => l.rps_transport.label().to_string(),
-        "rps_trunk" => l.rps_trunk.label().to_string(),
-        "rps_tunnel" => l.rps_tunnel.label().to_string(),
-        "skip_conntrack" => l.skip_conntrack.label().to_string(),
-        "fragments" => l.fragments.label().to_string(),
-        "shape" => l.shape.label(),
         "self" => draft
             .local
             .self_id

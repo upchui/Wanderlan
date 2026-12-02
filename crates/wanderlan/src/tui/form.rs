@@ -8,13 +8,13 @@
 
 use std::net::Ipv4Addr;
 use std::str::FromStr as _;
-use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::{Interface, SiteRules, Translation};
+use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
-    Changes, ConntrackSkip, Diagnostic, FieldPath, Fragments, LocalVid, Network, RpsMode, Severity,
-    Shape, Site, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
+    Changes, Diagnostic, FieldPath, LocalVid, Network, Severity, Site, VID_MAX, VID_MIN, VlanMap,
+    VlanSet, site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::policy;
@@ -556,7 +556,7 @@ impl Form {
         let shown = |p: Option<u16>| p.map(|p| p.to_string()).unwrap_or_default();
         let fields = vec![
             Field::text(
-                "control_port",
+                Setting::ControlPort.key(),
                 "Control port",
                 format!(
                     "UDP/TCP port of this site's daemon; empty: the network's ({})",
@@ -565,7 +565,7 @@ impl Form {
                 shown(ports.control),
             ),
             Field::text(
-                "tunnel_port",
+                Setting::TunnelPort.key(),
                 "Tunnel port",
                 "UDP port of this site's tunnels (NAT also the one above); empty: control port + 1",
                 shown(ports.tunnel),
@@ -666,7 +666,7 @@ impl Form {
         let n = &draft.network;
         let fields = vec![
             Field::text(
-                "commit_timeout",
+                Setting::CommitTimeout.key(),
                 "Commit timeout",
                 format!(
                     "time to confirm a change here, e.g. 60s; empty: the network's ({})",
@@ -675,7 +675,7 @@ impl Form {
                 l.commit_timeout.map(format::duration).unwrap_or_default(),
             ),
             Field::text(
-                "mtu_probe_interval",
+                Setting::MtuCheck.key(),
                 "Path MTU check",
                 format!(
                     "how often this site measures the path MTU, e.g. 5m; empty: the network's ({})",
@@ -686,63 +686,43 @@ impl Form {
                     .unwrap_or_default(),
             ),
             Field::text(
-                "mss",
+                Setting::Mss.key(),
                 "TCP MSS",
                 "empty: derive from the measured path MTU; or 536-1460",
                 l.mss.map(|v| v.to_string()).unwrap_or_default(),
             ),
-            Field::choice(
-                "rps_transport",
+            setting_choice(
+                Setting::RpsTransport,
                 "RPS transport",
                 "receive work of the transport interface over the cores: off, on, auto (measured)",
-                RpsMode::ALL
-                    .iter()
-                    .map(|m| m.as_str().to_string())
-                    .collect(),
                 l.rps_transport.as_str(),
             ),
-            Field::choice(
-                "rps_trunk",
+            setting_choice(
+                Setting::RpsTrunk,
                 "RPS trunk",
                 "receive work of the trunk ports over the cores: off or on",
-                [RpsMode::Off, RpsMode::On]
-                    .iter()
-                    .map(|m| m.as_str().to_string())
-                    .collect(),
                 l.rps_trunk.as_str(),
             ),
-            Field::choice(
-                "rps_tunnel",
+            setting_choice(
+                Setting::RpsTunnel,
                 "RPS tunnel",
                 "frames of the tunnel interfaces over the cores after unpacking: off, on, auto (measured)",
-                RpsMode::ALL
-                    .iter()
-                    .map(|m| m.as_str().to_string())
-                    .collect(),
                 l.rps_tunnel.as_str(),
             ),
-            Field::choice(
-                "skip_conntrack",
+            setting_choice(
+                Setting::SkipConntrack,
                 "Skip conntrack",
                 "tunnel packets past connection tracking: clients, all (a server), off",
-                ConntrackSkip::ALL
-                    .iter()
-                    .map(|m| m.as_str().to_string())
-                    .collect(),
                 l.skip_conntrack.as_str(),
             ),
-            Field::choice(
-                "fragments",
+            setting_choice(
+                Setting::Fragments,
                 "Fragments",
                 "packets too large for the path: auto (split here where fragments are lost), inside, outside",
-                Fragments::ALL
-                    .iter()
-                    .map(|m| m.as_str().to_string())
-                    .collect(),
                 l.fragments.as_str(),
             ),
             Field::text(
-                "shape",
+                Setting::Shape.key(),
                 "Shape",
                 "a shaper on every tunnel: off, auto (90 % of what was measured), or a rate like 500mbit",
                 l.shape.to_string(),
@@ -1174,14 +1154,10 @@ impl Form {
                 }
             }
             FormKind::OwnPorts(id) => {
-                let Some(i) = Self::site_index(draft, id) else {
+                if Self::site_index(draft, id).is_none() {
                     return self.gone(&format!("Site {}", draft.network.label(id)));
-                };
-                let control = self.parse_opt_port("control_port", u16::MAX);
-                let tunnel = self.parse_opt_port("tunnel_port", u16::MAX - 1);
-                let ports = &mut candidate.network.sites.get_mut(i)?.ports;
-                ports.control = control?;
-                ports.tunnel = tunnel?;
+                }
+                self.apply_settings(&mut candidate, id)?;
             }
             FormKind::Vlans => {
                 let vlans = self.parse_vlans()?;
@@ -1247,31 +1223,11 @@ impl Form {
                 candidate.local.self_id = site_choice(&draft.network, &own);
             }
             FormKind::Local => {
-                let timeout = self.parse_opt_duration("commit_timeout");
-                let interval = self.parse_opt_duration("mtu_probe_interval");
-                let mss = self.parse_mss();
-                let rps_transport = self.value("rps_transport").parse::<RpsMode>();
-                let rps_trunk = self.value("rps_trunk").parse::<RpsMode>();
-                let rps_tunnel = self.value("rps_tunnel").parse::<RpsMode>();
-                let skip_conntrack = self.value("skip_conntrack").parse::<ConntrackSkip>();
-                let fragments = self.value("fragments").parse::<Fragments>();
-                let shape = match self.value("shape").as_str() {
-                    "" => Ok(Shape::default()),
-                    text => text.parse::<Shape>(),
-                };
-                if let Err(e) = &shape {
-                    self.set_error("shape", e.clone());
-                }
-                let local = &mut candidate.local;
-                local.commit_timeout = timeout?;
-                local.mtu_probe_interval = interval?;
-                local.mss = mss?;
-                local.rps_transport = rps_transport.unwrap_or_default();
-                local.rps_trunk = rps_trunk.unwrap_or_default();
-                local.rps_tunnel = rps_tunnel.unwrap_or_default();
-                local.skip_conntrack = skip_conntrack.unwrap_or_default();
-                local.fragments = fragments.unwrap_or_default();
-                local.shape = shape.ok()?;
+                let me = draft
+                    .local
+                    .self_id
+                    .unwrap_or_else(|| SiteId::provisional(""));
+                self.apply_settings(&mut candidate, me)?;
             }
             FormKind::Breakout(old) => {
                 if let Some((site, vid)) = &old {
@@ -1306,25 +1262,13 @@ impl Form {
                 };
                 let uplink = self.value("uplink").trim().to_string();
                 let uplink = (!uplink.is_empty() && uplink != "auto").then_some(uplink);
-                let mut except = std::collections::BTreeSet::new();
-                let text = self.value("except");
-                for part in text.split([',', ' ']).filter(|p| !p.trim().is_empty()) {
-                    match wanderlan_core::breakout::parse_net(part) {
-                        Some(net) => {
-                            except.insert(net);
-                        }
-                        None => {
-                            self.set_error(
-                                "except",
-                                format!(
-                                    "\"{}\" is not an address or a network like 203.0.113.0/24",
-                                    part.trim()
-                                ),
-                            );
-                            return None;
-                        }
+                let except = match wanderlan_core::breakout::parse_except(&self.value("except")) {
+                    Ok(except) => except,
+                    Err(msg) => {
+                        self.set_error("except", msg);
+                        return None;
                     }
-                }
+                };
                 let vid = vid?;
                 if let Some((old_site, old_vid)) = &old
                     && let Some(entry) = candidate.network.site_mut(*old_site)
@@ -1598,48 +1542,33 @@ impl Form {
         }
     }
 
-    /// Empty: `None` (the network's default).
-    fn parse_opt_port(&mut self, key: &str, max: u16) -> Option<Option<u16>> {
-        let text = self.value(key);
-        if text.is_empty() {
-            return Some(None);
-        }
-        match text.parse::<u16>() {
-            Ok(p) if (1..=max).contains(&p) => Some(Some(p)),
-            _ => {
-                self.set_error(key, format!("empty or a port number between 1 and {max}"));
-                None
+    /// Parses the fields that are settings of this host (see
+    /// [`settings`]) and writes them into `candidate`, the ports into the
+    /// entry of the site `me`; records parse errors on the fields.
+    fn apply_settings(&mut self, candidate: &mut Draft, me: SiteId) -> Option<()> {
+        let mut values = Vec::new();
+        let keys: Vec<&'static str> = self.fields.iter().map(|f| f.key).collect();
+        for key in keys {
+            let Some(setting) = Setting::from_key(key) else {
+                continue;
+            };
+            match settings::parse(setting, &self.value(key)) {
+                Ok(value) => values.push(value),
+                Err(msg) => self.set_error(key, msg),
             }
         }
-    }
-
-    /// Empty: `None` (the network's default).
-    fn parse_opt_duration(&mut self, key: &str) -> Option<Option<Duration>> {
-        let text = self.value(key);
-        if text.is_empty() {
-            return Some(None);
+        if self.fields.iter().any(|f| f.error.is_some()) {
+            return None;
         }
-        match humantime::parse_duration(&text) {
-            Ok(d) => Some(Some(d)),
-            Err(_) => {
-                self.set_error(key, format!("\"{text}\" is not a duration like 60s or 5m"));
-                None
+        for value in values {
+            if let Err(msg) =
+                settings::apply(&mut candidate.network, &mut candidate.local, me, value)
+            {
+                self.set_note_error(msg);
+                return None;
             }
         }
-    }
-
-    fn parse_mss(&mut self) -> Option<Option<u16>> {
-        let text = self.value("mss");
-        if text.is_empty() {
-            return Some(None);
-        }
-        match text.parse::<u16>() {
-            Ok(v) => Some(Some(v)),
-            Err(_) => {
-                self.set_error("mss", "empty or a number between 536 and 1460");
-                None
-            }
-        }
+        Some(())
     }
 }
 
@@ -1679,6 +1608,13 @@ fn parse_vid(text: &str) -> Result<u16, String> {
         .ok()
         .filter(|v| (VID_MIN..=VID_MAX).contains(v))
         .ok_or_else(|| format!("a VLAN ID between {VID_MIN} and {VID_MAX}"))
+}
+
+/// A setting of this host that is one of a few values (see
+/// [`Setting::choices`]).
+fn setting_choice(setting: Setting, label: &'static str, hint: &str, value: &str) -> Field {
+    let options = setting.choices().into_iter().map(String::from).collect();
+    Field::choice(setting.key(), label, hint, options, value)
 }
 
 /// Interfaces that can serve as trunk: no loopback, nothing wanderlan
