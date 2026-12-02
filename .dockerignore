@@ -3,3 +3,8 @@ dist
 .git
 tests/integration/.run
 .apt-pages
+# The worktrees of agents (each a copy of the repository with its own
+# target/): not part of any build, and tens of gigabytes.
+.claude
+# target/ of any crate or worktree, not only the top one.
+**/target

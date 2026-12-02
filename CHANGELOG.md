@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Builds leave the worktrees out
+
+- The Docker builds no longer take `.claude/` (the git worktrees of
+  parallel work, each a copy of the repository with its own `target/`)
+  nor any nested `target/` into their context. Every build of the
+  checks, the package and the tests copied them into its image before,
+  tens of gigabytes each time.
+
 ### The daemon in modules
 
 - The controller of the daemon is split by topic into modules (sync, join,
