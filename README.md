@@ -1023,7 +1023,7 @@ once more before every start in case that could not run):
   alias `wanderlan <peer>`; a peer of an older version without an identity:
   `vx-<peer>`), so a rename keeps it and two peers with the same name have
   their own (UDP 51822, the VNI of the two identities,
-  no learning, no UDP checksum and no DF outside, MTU 1500) to its server,
+  no learning, no DF outside, a UDP checksum only over Ethernet, MTU 1500) to its server,
   to each of its clients and, on a server, to every other server. It sends
   from any address of the box; where to is its default FDB entry
   (`bridge fdb show dev <tunnel>`: `00:00:00:00:00:00 dst …`), for a client

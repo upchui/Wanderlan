@@ -694,14 +694,23 @@ impl NetOps for Netlink {
             .map_err(|e| SysError::new(format!("set options of bridge {name}"), e))
     }
 
-    async fn create_vxlan(&self, name: &str, params: &VxlanParams, mtu: u32) -> SysResult<()> {
-        // No learning (the remote is set, the bridge learns the MACs), no
-        // UDP checksum and no DF outside: a 1500-byte frame without DF still
-        // passes a smaller path, fragmented.
+    async fn create_vxlan(
+        &self,
+        name: &str,
+        params: &VxlanParams,
+        udp_csum: bool,
+        mtu: u32,
+    ) -> SysResult<()> {
+        // No learning (the remote is set, the bridge learns the MACs) and no
+        // DF outside: a 1500-byte frame without DF still passes a smaller
+        // path, fragmented. A UDP checksum as asked (over an Ethernet
+        // underlay: the NIC computes it, and the receiver's checks the
+        // packet with it, which spares the inner checksum a pass over the
+        // data; not through WireGuard, which would compute it in software).
         let mut builder = LinkVxlan::new(name, params.vni)
             .port(params.port)
             .learning(false)
-            .udp_csum(false)
+            .udp_csum(udp_csum)
             .df(VxlanDf::Unset);
         if let Some(sport) = params.source_port {
             builder = builder.port_range(sport, sport.saturating_add(1));

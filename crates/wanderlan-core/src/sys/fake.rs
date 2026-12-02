@@ -635,11 +635,19 @@ impl NetOps for FakeNet {
         }
     }
 
-    async fn create_vxlan(&self, name: &str, params: &VxlanParams, mtu: u32) -> SysResult<()> {
+    async fn create_vxlan(
+        &self,
+        name: &str,
+        params: &VxlanParams,
+        udp_csum: bool,
+        mtu: u32,
+    ) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!(
-            "create_vxlan {name} vni {} port {}",
-            params.vni, params.port
+            "create_vxlan {name} vni {} port {}{}",
+            params.vni,
+            params.port,
+            if udp_csum { " udpcsum" } else { "" }
         ));
         if s.name_taken(name) {
             return Err(err("create vxlan", "File exists"));

@@ -2759,8 +2759,9 @@ impl Controller {
                 .await?;
             return Ok(Vec::new());
         };
-        let (mtus, underlay) = self.underlay(&cfg).await;
+        let (mtus, underlay, ether) = self.underlay(&cfg).await;
         self.runtime.underlay_mtu = mtus;
+        self.runtime.underlay_ether = ether;
         self.underlay_nics = underlay.values().cloned().collect();
         if self.underlay_by_peer != underlay {
             self.underlay_by_peer = underlay;
@@ -3521,27 +3522,38 @@ impl Controller {
     }
 
     /// Peer → MTU of the interface its tunnel leaves by (an upper bound of the
-    /// path MTU, for the MSS until the path is measured), and the names of
-    /// these interfaces (the tunnel packets come in by them too).
-    async fn underlay(&self, cfg: &Config) -> (BTreeMap<SiteId, u16>, BTreeMap<SiteId, String>) {
+    /// path MTU, for the MSS until the path is measured), the names of
+    /// these interfaces (the tunnel packets come in by them too), and the
+    /// peers for which it is an Ethernet interface (their tunnels get a UDP
+    /// checksum, see `TunnelSpec::udp_csum`; not through WireGuard, PPP or
+    /// tun, whose interfaces carry IP packets).
+    async fn underlay(
+        &self,
+        cfg: &Config,
+    ) -> (
+        BTreeMap<SiteId, u16>,
+        BTreeMap<SiteId, String>,
+        BTreeSet<SiteId>,
+    ) {
         let mut mtus = BTreeMap::new();
         let mut names = BTreeMap::new();
+        let mut ether = BTreeSet::new();
         let by_index = self.tunnel_interfaces().await;
         if by_index.is_empty() {
-            return (mtus, names);
+            return (mtus, names, ether);
         }
         // (Those the last reconcile saw: an interface towards the peers
         // rarely changes. One they do not know yet, a VPN that came up, is
         // read now.)
         let Ok(mut links) = self.links(self.reconcile_interval).await else {
-            return (mtus, names);
+            return (mtus, names, ether);
         };
         if by_index
             .keys()
             .any(|index| !links.iter().any(|l| l.index == *index))
         {
             let Ok(now) = self.links(Duration::ZERO).await else {
-                return (mtus, names);
+                return (mtus, names, ether);
             };
             links = now;
         }
@@ -3557,9 +3569,12 @@ impl Controller {
                 if let Ok(mtu) = u16::try_from(link.mtu) {
                     mtus.insert(peer, mtu);
                 }
+                if link.link_type == wanderlan_core::sys::ARPHRD_ETHER {
+                    ether.insert(peer);
+                }
             }
         }
-        (mtus, names)
+        (mtus, names, ether)
     }
 
     /// Interface index → the peers whose tunnel leaves through it, as the

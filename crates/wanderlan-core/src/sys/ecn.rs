@@ -33,12 +33,17 @@
 //! checksums: of the outer and an inner IPv4 header with
 //! `bpf_l3_csum_replace` (the sum over the packet stays the same: the UDP
 //! checksum and a checksum of the NIC over the whole packet stay right); an
-//! inner IPv6 header has none, so its byte is written with
-//! `BPF_F_RECOMPUTE_CSUM` (the NIC's checksum), and only where the outer
-//! UDP checksum is 0 (as the tunnels of wanderlan send them): with one, the
-//! frame is left to the kernel. Fragments of tunnel packets are left to the
-//! kernel too: their ECN must stay the same in every one, or the
-//! reassembly drops the packet.
+//! inner IPv6 header has none: without a UDP checksum outside (a tunnel
+//! over WireGuard or of an older version) its byte is written with
+//! `BPF_F_RECOMPUTE_CSUM` (the NIC's checksum), with one (a tunnel over
+//! Ethernet, see [`crate::desired::TunnelSpec::udp_csum`]) it is written
+//! as it is and the UDP checksum follows with `bpf_l4_csum_replace` (its
+//! first 16-bit word, 34 bytes into UDP; without the flag of the pseudo
+//! header: the sum over the packet stays the same again, `skb->csum` with
+//! it; the helper leaves the field of a packet whose checksum is still to
+//! be computed, `CHECKSUM_PARTIAL`, as it is). Fragments of tunnel packets
+//! are left to the kernel: their ECN must stay the same in every one, or
+//! the reassembly drops the packet.
 //!
 //! What it costs: a frame that is no IPv4 leaves after two instructions,
 //! one without ECN bits in its outer header after reading its first two
@@ -76,6 +81,9 @@ const ENCAP_TYPE: i16 = 52;
 const INNER: i16 = 54;
 /// `bpf_skb_store_bytes`: update the checksum of the NIC over the frame.
 const BPF_F_RECOMPUTE_CSUM: i32 = 1;
+/// `bpf_l4_csum_replace`: a checksum of 0 (none, UDP) stays 0, a result of
+/// 0 becomes 0xffff.
+const BPF_F_MARK_MANGLED_0: i32 = 1 << 5;
 
 /// A 16-bit value as `__sk_buff` and the frame hold it.
 fn be16(v: u16) -> i32 {
@@ -86,7 +94,10 @@ fn be16(v: u16) -> i32 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Inner {
     V4,
+    /// IPv6 in a tunnel packet without a UDP checksum.
     V6,
+    /// IPv6 in one with a UDP checksum.
+    V6Sum,
 }
 
 /// The block that carries the ECN of the outer header of the tunnel
@@ -104,6 +115,7 @@ pub(super) fn emit(a: &mut Asm, access: Access, packets: &TunnelPackets, next: L
     let tagged = a.label();
     let v4 = a.label();
     let v6 = a.label();
+    let v6_sum = a.label();
     let outer = a.label();
 
     // r7: the TOS of the outer header; without ECN bits on.
@@ -145,17 +157,21 @@ pub(super) fn emit(a: &mut Asm, access: Access, packets: &TunnelPackets, next: L
     a.jmpi(JEQ, R2, be16(0x88a8), outer);
     a.ja(next);
 
-    // r8: the byte of the inner header with its ECN bits, r9 (IPv4) the
-    // byte before it (for the checksum).
+    // r8: the byte of the inner header with its ECN bits, r9 (IPv4, and
+    // IPv6 under a UDP checksum) the byte before it: the first 16-bit word
+    // of the inner header, for the checksum. Read before the helpers.
     a.bind(v4);
     h.ldx(a, Size::B, R8, INNER + 1);
     h.ldx(a, Size::B, R9, INNER);
     combine(a, Inner::V4, off, outer, drop);
     a.bind(v6);
-    h.ldx(a, Size::H, R2, UDP_CHECK);
-    a.jmpi(JNE, R2, 0, next);
     h.ldx(a, Size::B, R8, INNER + 1);
+    h.ldx(a, Size::H, R2, UDP_CHECK);
+    a.jmpi(JNE, R2, 0, v6_sum);
     combine(a, Inner::V6, off, outer, drop);
+    a.bind(v6_sum);
+    h.ldx(a, Size::B, R9, INNER);
+    combine(a, Inner::V6Sum, off, outer, drop);
 
     // The ECN bits of the outer header cleared (r7 its TOS).
     a.bind(outer);
@@ -189,15 +205,16 @@ fn store(a: &mut Asm, at: i32, flags: i32) {
     a.call(SKB_STORE_BYTES);
 }
 
-/// The ECN of the inner header (r8 its byte, r9 the one before for IPv4)
-/// from that of the outer one (r7), as RFC 6040 combines them: written, or
-/// on to `drop` (outer CE, inner Not-ECT); then on to `outer`.
+/// The ECN of the inner header (r8 its byte, r9 the one before but for
+/// IPv6 without a UDP checksum) from that of the outer one (r7), as RFC
+/// 6040 combines them: written, or on to `drop` (outer CE, inner Not-ECT);
+/// then on to `outer`.
 fn combine(a: &mut Asm, inner: Inner, off: i32, outer: Label, drop: Label) {
     let ce = a.label();
     let set = a.label();
     // r3: the ECN of the inner header.
     a.mov(R3, R8);
-    if inner == Inner::V6 {
+    if inner != Inner::V4 {
         a.alui(RSH, R3, 4);
     }
     a.alui(AND, R3, 3);
@@ -220,7 +237,7 @@ fn combine(a: &mut Asm, inner: Inner, off: i32, outer: Label, drop: Label) {
     a.mov(R2, R8);
     match inner {
         Inner::V4 => a.alui(AND, R2, 0xfc),
-        Inner::V6 => {
+        Inner::V6 | Inner::V6Sum => {
             a.alui(AND, R2, 0xcf);
             a.alui(LSH, R4, 4);
         }
@@ -228,25 +245,33 @@ fn combine(a: &mut Asm, inner: Inner, off: i32, outer: Label, drop: Label) {
     a.alu(OR, R2, R4);
     a.stx(Size::DW, R10, S_NEW, R2);
     let at = off + i32::from(INNER) + 1;
-    match inner {
-        Inner::V4 => {
-            store(a, at, 0);
-            a.jmpi(JNE, R0, 0, outer);
-            // The checksum of the inner header: its first word, old and
-            // new, as the frame holds it.
-            a.mov(R1, R6);
-            a.movi(R2, off + i32::from(INNER + CHECK));
-            a.mov(R3, R8);
-            a.alui(LSH, R3, 8);
-            a.alu(OR, R3, R9);
-            a.ldx(Size::B, R4, R10, S_NEW);
-            a.alui(LSH, R4, 8);
-            a.alu(OR, R4, R9);
-            a.movi(R5, 2);
-            a.call(L3_CSUM_REPLACE);
-        }
-        Inner::V6 => store(a, at, BPF_F_RECOMPUTE_CSUM),
+    if inner == Inner::V6 {
+        store(a, at, BPF_F_RECOMPUTE_CSUM);
+        a.ja(outer);
+        return;
     }
+    // A checksum over the first word of the inner header: that of the IPv4
+    // header, or the UDP checksum around IPv6 (the word is 34 bytes into
+    // UDP, at an even offset; without the flag of the pseudo header:
+    // `skb->csum` stays as it is, as the sum over the packet does).
+    let (helper, field, flags) = if inner == Inner::V4 {
+        (L3_CSUM_REPLACE, INNER + CHECK, 2)
+    } else {
+        (L4_CSUM_REPLACE, UDP_CHECK, BPF_F_MARK_MANGLED_0 | 2)
+    };
+    store(a, at, 0);
+    a.jmpi(JNE, R0, 0, outer);
+    // The word old and new, as the frame holds it.
+    a.mov(R1, R6);
+    a.movi(R2, off + i32::from(field));
+    a.mov(R3, R8);
+    a.alui(LSH, R3, 8);
+    a.alu(OR, R3, R9);
+    a.ldx(Size::B, R4, R10, S_NEW);
+    a.alui(LSH, R4, 8);
+    a.alu(OR, R4, R9);
+    a.movi(R5, flags);
+    a.call(helper);
     a.ja(outer);
 }
 
@@ -293,14 +318,17 @@ mod tests {
                     .map(|i| i.imm)
                     .filter(|h| *h != SKB_LOAD_BYTES)
                     .collect();
-                // The inner IPv4 byte and its checksum, the inner IPv6 byte,
-                // the outer byte and its checksum.
+                // The inner IPv4 byte and its checksum, the inner IPv6 byte
+                // without and with a UDP checksum (and that), the outer byte
+                // and its checksum.
                 assert_eq!(
                     calls,
                     [
                         SKB_STORE_BYTES,
                         L3_CSUM_REPLACE,
                         SKB_STORE_BYTES,
+                        SKB_STORE_BYTES,
+                        L4_CSUM_REPLACE,
                         SKB_STORE_BYTES,
                         L3_CSUM_REPLACE
                     ]
@@ -436,15 +464,32 @@ mod tests {
             f
         }
 
-        /// A tunnel packet from REMOTE to LOCAL with `ecn` around `inner`
-        /// (no UDP checksum, as the tunnels send them).
-        fn outer(ecn: u8, inner: &[u8]) -> Vec<u8> {
+        /// A tunnel packet from REMOTE to LOCAL with `ecn` around `inner`:
+        /// without a UDP checksum (as the tunnels over WireGuard and those
+        /// of older versions send them), or with one where `sum` (those
+        /// over Ethernet).
+        fn outer(ecn: u8, inner: &[u8], sum: bool) -> Vec<u8> {
+            let len = u16::try_from(16 + inner.len()).unwrap();
             let mut udp = vec![0x9c, 0x41];
             udp.extend_from_slice(&DPORT.to_be_bytes());
-            udp.extend_from_slice(&u16::try_from(16 + inner.len()).unwrap().to_be_bytes());
+            udp.extend_from_slice(&len.to_be_bytes());
             udp.extend_from_slice(&[0, 0, 8, 0, 0, 0]);
             udp.extend_from_slice(&(VNI << 8).to_be_bytes());
             udp.extend_from_slice(inner);
+            if sum {
+                let pseudo = [
+                    &REMOTE.octets()[..],
+                    &LOCAL.octets(),
+                    &[0, 17],
+                    &len.to_be_bytes(),
+                ]
+                .concat();
+                let c = match checksum(&[pseudo, udp.clone()].concat()) {
+                    0 => 0xffff,
+                    c => c,
+                };
+                udp[6..8].copy_from_slice(&c.to_be_bytes());
+            }
             let mut f = [&LOCAL_MAC[..], &REMOTE_MAC, &[8, 0]].concat();
             f.extend(ipv4(0x20 | ecn, REMOTE.octets(), LOCAL.octets(), 17, &udp));
             f
@@ -547,6 +592,20 @@ mod tests {
             out
         }
 
+        /// `InCsumErrors` of UDP (`/proc/net/snmp`, of the network namespace
+        /// of the test): the tunnel packets dropped for a wrong checksum.
+        fn udp_csum_errors() -> u64 {
+            let text = std::fs::read_to_string("/proc/net/snmp").unwrap();
+            let mut udp = text.lines().filter(|l| l.starts_with("Udp:"));
+            let (names, values) = (udp.next().unwrap(), udp.next().unwrap());
+            names
+                .split_whitespace()
+                .zip(values.split_whitespace())
+                .find(|(n, _)| *n == "InCsumErrors")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap()
+        }
+
         async fn index(net: &Netlink, name: &str) -> u32 {
             net.links()
                 .await
@@ -633,8 +692,11 @@ mod tests {
         /// unpacking (tunnel packets with every outer and inner ECN, inner
         /// frames untagged and in each VLAN, IPv4 and IPv6) without a
         /// program on wlea, in words; then with the block of the uplink on
-        /// wlea in both variants: every inner frame as RFC 6040 says, in
-        /// its VLAN, nothing else changed.
+        /// wlea in both variants, tunnel packets without and with a UDP
+        /// checksum: every inner frame as RFC 6040 says, in its VLAN,
+        /// nothing else changed. veth hands the packets over unchecked
+        /// (`CHECKSUM_NONE`): one whose checksum the block got wrong would
+        /// be dropped (and counted in `InCsumErrors`).
         #[test]
         #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
         fn ecn_reaches_the_tagged_frames_inside() {
@@ -668,7 +730,9 @@ mod tests {
                     port: DPORT,
                     source_port: None,
                 };
-                net.create_vxlan("wlevx", &params, 1450).await.unwrap();
+                net.create_vxlan("wlevx", &params, false, 1450)
+                    .await
+                    .unwrap();
                 let vx = index(&net, "wlevx").await;
                 up(&net, vx).await;
                 let remote = SocketAddrV4::new(REMOTE, DPORT);
@@ -755,8 +819,8 @@ mod tests {
                 // Unpacking: every outer and inner ECN, untagged and in each
                 // VLAN, IPv4 and IPv6; what arrives on wlevx.
                 let at_wleb = socket(b);
-                let unpack = |outer_ecn: u8, frame: &[u8]| -> Vec<Out> {
-                    send(&at_wleb, &outer(outer_ecn, frame));
+                let unpack = |outer_ecn: u8, frame: &[u8], sum: bool| -> Vec<Out> {
+                    send(&at_wleb, &outer(outer_ecn, frame, sum));
                     unpacked(received(&at_vx), frame)
                 };
                 let cases: Vec<(u8, bool, u8, Option<u16>)> = (0..4u8)
@@ -785,7 +849,7 @@ mod tests {
                     std::collections::BTreeMap::new();
                 let mut wrong = 0;
                 for case @ &(o, v6, i, vid) in &cases {
-                    let got = unpack(o, &inner(v6, i, vid));
+                    let got = unpack(o, &inner(v6, i, vid), false);
                     let want = expected(case);
                     if got == want {
                         continue;
@@ -820,7 +884,9 @@ mod tests {
                     }
                 ));
 
-                // With the block on the uplink: all of them.
+                // With the block on the uplink: all of them, without and
+                // with a UDP checksum.
+                let csum_errors = udp_csum_errors();
                 net.add_clsact(a).await.unwrap();
                 let accesses: Vec<Access> = if direct {
                     Access::ALL.to_vec()
@@ -837,20 +903,23 @@ mod tests {
                         ..HookSpec::new(Direction::Ingress)
                     };
                     net.set_hook(a, &spec).await.unwrap();
-                    for case @ &(o, v6, i, vid) in &cases {
-                        let got = unpack(o, &inner(v6, i, vid));
-                        assert_eq!(
-                            got,
-                            expected(case),
-                            "{access:?}: outer {}, inner {} {} in {vid:?}",
-                            name(o),
-                            if v6 { "IPv6" } else { "IPv4" },
-                            name(i)
-                        );
+                    for sum in [false, true] {
+                        for case @ &(o, v6, i, vid) in &cases {
+                            let got = unpack(o, &inner(v6, i, vid), sum);
+                            assert_eq!(
+                                got,
+                                expected(case),
+                                "{access:?}, UDP checksum {sum}: outer {}, inner {} {} in {vid:?}",
+                                name(o),
+                                if v6 { "IPv6" } else { "IPv4" },
+                                name(i)
+                            );
+                        }
                     }
                 }
+                assert_eq!(udp_csum_errors(), csum_errors, "UDP checksum errors");
                 summary.push(format!(
-                    "with the program ({}): as it says",
+                    "with the program ({}, without and with a UDP checksum): as it says",
                     if direct { "both variants" } else { "helpers" }
                 ));
                 say!(

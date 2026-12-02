@@ -26,6 +26,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
                 port,
                 source_port: None,
             },
+            udp_csum: false,
             remote: Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), port)),
             isolated: true,
             enabled: true,

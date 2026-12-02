@@ -380,7 +380,9 @@ mod tests {
                         port: DPORT,
                         source_port: Some(SPORT),
                     };
-                    net.create_vxlan("wlnvx", &params, 1450).await.unwrap();
+                    net.create_vxlan("wlnvx", &params, false, 1450)
+                        .await
+                        .unwrap();
                     let vx = index(&net, "wlnvx").await;
                     up(&net, vx).await;
                     net.set_tunnel_remote(
@@ -505,7 +507,9 @@ mod tests {
                         port: DPORT,
                         source_port: None,
                     };
-                    net.create_vxlan("wlfvx", &params, 1450).await.unwrap();
+                    net.create_vxlan("wlfvx", &params, false, 1450)
+                        .await
+                        .unwrap();
                     let vx = index(&net, "wlfvx").await;
                     up(&net, vx).await;
                     net.set_tunnel_remote(

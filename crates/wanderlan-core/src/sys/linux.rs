@@ -66,8 +66,14 @@ impl NetOps for LinuxSystem {
     ) -> SysResult<()> {
         self.net.set_bridge_options(index, name, options).await
     }
-    async fn create_vxlan(&self, name: &str, params: &VxlanParams, mtu: u32) -> SysResult<()> {
-        self.net.create_vxlan(name, params, mtu).await
+    async fn create_vxlan(
+        &self,
+        name: &str,
+        params: &VxlanParams,
+        udp_csum: bool,
+        mtu: u32,
+    ) -> SysResult<()> {
+        self.net.create_vxlan(name, params, udp_csum, mtu).await
     }
     async fn tunnel_remote(
         &self,

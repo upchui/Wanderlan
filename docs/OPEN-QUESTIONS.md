@@ -131,8 +131,7 @@ need a decision by the project owner.
     upstream (the network header of a tagged frame at its IP header in
     `vxlan_rcv`, or `IP_ECN_decapsulate` past the tag)? Not handled: an
     outer header with IP options, fragments of tunnel packets (their ECN
-    must stay the same in every fragment), an inner IPv6 packet under a UDP
-    checksum (the tunnels send none), outer IPv6 (the tunnels run over
+    must stay the same in every fragment), outer IPv6 (the tunnels run over
     IPv4).
 16. **Moving between TCX and cls_bpf while the daemon runs.** It happens
     only where a daemon finds the programs of one before it the other way

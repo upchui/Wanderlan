@@ -248,12 +248,15 @@ pub trait NetOps: Send + Sync {
         options: &BridgeOptions,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Creates a VXLAN interface (without learning, UDP checksum or DF on
-    /// the outer header).
+    /// Creates a VXLAN interface (without learning or DF on the outer
+    /// header), with a UDP checksum outside where `udp_csum` (see
+    /// [`crate::desired::TunnelSpec::udp_csum`]). The kernel does not change
+    /// that flag of an interface in place.
     fn create_vxlan(
         &self,
         name: &str,
         params: &VxlanParams,
+        udp_csum: bool,
         mtu: u32,
     ) -> impl Future<Output = SysResult<()>> + Send;
 

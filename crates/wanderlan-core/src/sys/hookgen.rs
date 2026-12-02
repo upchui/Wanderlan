@@ -1976,9 +1976,9 @@ mod tests {
                 f.splice(12..12, [0x81, 0, 0, 30]);
             }));
             // Tunnel packets with ECN bits outside, a tagged frame inside
-            // (to port 51822, no UDP checksum): CE around IPv4 ECT(0) and
-            // around Not-ECT (dropped), ECT(1) around IPv6 ECT(0), CE around
-            // two tags.
+            // (to port 51822, no UDP checksum but where it says so): CE
+            // around IPv4 ECT(0) and around Not-ECT (dropped), ECT(1) around
+            // IPv6 ECT(0), CE around two tags.
             let tos = |f: &mut Vec<u8>, ip: usize, ecn: u8| {
                 f[ip + 1] = (f[ip + 1] & !3) | ecn;
                 f[ip + 10..ip + 12].fill(0);
@@ -1991,7 +1991,7 @@ mod tests {
                 }
                 f[ip + 10..ip + 12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
             };
-            let tunnel = |outer: u8, inner: Vec<u8>| -> Vec<u8> {
+            let tunnel = |outer: u8, inner: Vec<u8>, sum: bool| -> Vec<u8> {
                 let mut l4 = udp(0);
                 l4[2..4].copy_from_slice(&51822u16.to_be_bytes());
                 l4.extend_from_slice(&[8, 0, 0, 0, 0x12, 0x34, 0x56, 0]);
@@ -1999,7 +1999,9 @@ mod tests {
                 let len = u16::try_from(l4.len()).unwrap();
                 l4[4..6].copy_from_slice(&len.to_be_bytes());
                 let mut f = v4(17, l4);
-                f[40..42].fill(0);
+                if !sum {
+                    f[40..42].fill(0);
+                }
                 tos(&mut f, 14, outer);
                 f
             };
@@ -2016,21 +2018,48 @@ mod tests {
             v6ect0[15] |= 2 << 4;
             out.push((
                 "tunnel: CE around tagged IPv4 ECT(0)".into(),
-                tunnel(3, tagged(ect0.clone(), &[q30])),
+                tunnel(3, tagged(ect0.clone(), &[q30]), false),
             ));
             out.push((
                 "tunnel: CE around tagged IPv4 Not-ECT".into(),
-                tunnel(3, tagged(udp4.clone(), &[q30])),
+                tunnel(3, tagged(udp4.clone(), &[q30]), false),
             ));
             out.push((
                 "tunnel: ECT(1) around tagged IPv6 ECT(0)".into(),
-                tunnel(1, tagged(v6ect0, &[[0x88, 0xa8, 0, 40]])),
+                tunnel(1, tagged(v6ect0.clone(), &[[0x88, 0xa8, 0, 40]]), false),
+            ));
+            out.push((
+                format!("tunnel: ECT(1) around tagged IPv6 ECT(0), {WITH_UDP_CHECKSUM}"),
+                tunnel(1, tagged(v6ect0, &[[0x88, 0xa8, 0, 40]]), true),
             ));
             out.push((
                 "tunnel: CE around two tags".into(),
-                tunnel(3, tagged(ect0, &[[0x88, 0xa8, 0, 40], q30])),
+                tunnel(3, tagged(ect0, &[[0x88, 0xa8, 0, 40], q30]), false),
             ));
             out
+        }
+
+        /// The end of the names of the frames of [`frames`] with a UDP
+        /// checksum that must still be right after every program.
+        const WITH_UDP_CHECKSUM: &str = "with a UDP checksum";
+
+        /// The UDP checksum of `frame` (Ethernet, IPv4 without options,
+        /// UDP) is right.
+        fn udp_checksum_right(frame: &[u8]) -> bool {
+            let len = usize::from(u16::from_be_bytes([frame[38], frame[39]]));
+            let Some(udp) = frame.get(34..34 + len) else {
+                return false;
+            };
+            let pseudo = [&frame[26..34], &[0, 17], &frame[38..40]].concat();
+            let mut sum: u32 = pseudo
+                .chunks(2)
+                .chain(udp.chunks(2))
+                .map(|c| u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])))
+                .sum();
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            sum == 0xffff
         }
 
         /// Both variants of every program give the same verdict and the same
@@ -2074,6 +2103,15 @@ mod tests {
                         if helper != direct {
                             differ.push(format!(
                                 "{} / {what} / from {came_in_on}:\n  helper {helper:?}\n  direct {direct:?}",
+                                spec.name()
+                            ));
+                        }
+                        if what.ends_with(WITH_UDP_CHECKSUM)
+                            && let Ok((_, out)) = &helper
+                            && !udp_checksum_right(out)
+                        {
+                            differ.push(format!(
+                                "{} / {what} / from {came_in_on}: a wrong UDP checksum",
                                 spec.name()
                             ));
                         }

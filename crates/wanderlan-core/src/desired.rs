@@ -113,6 +113,16 @@ pub struct TunnelSpec {
     pub bridge: String,
     /// VXLAN parameters.
     pub params: VxlanParams,
+    /// A UDP checksum outside: where the tunnel leaves by an Ethernet
+    /// interface ([`Runtime::underlay_ether`]). The NIC computes it; the NIC
+    /// of the other end checks it, and the kernel there takes from it the
+    /// sum over the whole packet, so the checksum of the inner TCP or UDP
+    /// needs no pass over the data of its own. Not through an interface of
+    /// IP packets (WireGuard, PPP, tun): WireGuard would compute it in
+    /// software, and gains nothing on the way in. Older versions send none;
+    /// either end takes tunnel packets with and without one (IPv4). Set
+    /// only when the tunnel is made (see [`crate::reconcile`]).
+    pub udp_csum: bool,
     /// Where the tunnel sends to; `None` until a client behind NAT has
     /// shown where its packets come from.
     pub remote: Option<SocketAddrV4>,
@@ -233,6 +243,11 @@ pub struct Runtime {
     /// MTU of the interface the tunnel to a peer site leaves by: the path
     /// MTU is at most that, so it gives an MSS until the path is measured.
     pub underlay_mtu: BTreeMap<SiteId, u16>,
+    /// The peers whose tunnel leaves by an Ethernet interface (as the kernel
+    /// routes its packets now): their tunnels get a UDP checksum
+    /// ([`TunnelSpec::udp_csum`]). Not those through an interface of IP
+    /// packets (WireGuard, PPP, tun), nor those whose route is not known.
+    pub underlay_ether: BTreeSet<SiteId>,
     /// VNIs of the tunnels to peers whose identity is known (both sites
     /// have one, the keys derive from them); the others use a VNI from the
     /// two names and come up without proof of identity.
@@ -481,6 +496,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 port: tunnel_port,
                 source_port: (mode == TunnelMode::Nat).then_some(tunnel_port),
             },
+            udp_csum: runtime.underlay_ether.contains(&peer),
             remote,
             isolated: passing.isolated.contains(&peer),
             vlans: carried.iter().map(|v| (v, VlanFlags::TAGGED)).collect(),

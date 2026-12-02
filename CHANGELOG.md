@@ -10,6 +10,24 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Tunnels over an Ethernet underlay carry an outer UDP checksum
+
+- A tunnel whose packets leave by an Ethernet interface sends a UDP
+  checksum outside (they were all made without one). The NIC computes
+  it; the NIC of the other end checks it, and the kernel there takes the
+  sum over the whole packet from it, so the checksum of an inner TCP
+  segment needs no pass over its data of its own (macb on the Raspberry
+  Pi 5, stmmac and r8152 on the NanoPi R2S, virtio on a plain underlay).
+- Through WireGuard, PPP or tun it stays off: WireGuard would compute it
+  in software and gains nothing on the way in. So it does while the route
+  to a peer is not known yet. A tunnel keeps what it was made with until
+  it is made anew (every stop removes the tunnels), also when its
+  underlay changes.
+- Sites with older versions work with it as before: IPv4 takes tunnel
+  packets with and without a checksum alike.
+- The ECN of the outer header also reaches an inner IPv6 packet in a
+  tunnel packet with a UDP checksum (the checksum is updated with it).
+
 ### The local breakout takes a fast path for its connections
 
 - Established connections of the devices of a local breakout take a fast

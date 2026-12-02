@@ -246,6 +246,9 @@ pub enum Change {
         name: String,
         peer: String,
         params: VxlanParams,
+        /// With a UDP checksum outside
+        /// ([`crate::desired::TunnelSpec::udp_csum`]).
+        udp_csum: bool,
         /// Its alias ([`crate::desired::tunnel_alias`]).
         alias: String,
     },
@@ -371,15 +374,24 @@ impl fmt::Display for Change {
             ),
             Self::SetAlias { name, alias } => write!(f, "Labelling {name} \"{alias}\""),
             Self::CreateTunnel {
-                name, peer, params, ..
+                name,
+                peer,
+                params,
+                udp_csum,
+                ..
             } => write!(
                 f,
-                "Creating VXLAN tunnel {name} to site \"{peer}\" (VNI {}, UDP {}, {})",
+                "Creating VXLAN tunnel {name} to site \"{peer}\" (VNI {}, UDP {}, {}{})",
                 params.vni,
                 params.port,
                 match params.source_port {
                     Some(_) => "through NAT",
                     None => "direct",
+                },
+                if *udp_csum {
+                    ", with a UDP checksum"
+                } else {
+                    ""
                 }
             ),
             Self::SetRemote {
@@ -754,6 +766,12 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
                 reason: "the site is no longer a peer".into(),
             }),
             // VNI, port and source port are fixed in the kernel: built anew.
+            // So is the UDP checksum (`udp_csum` of the spec), but it is not
+            // read back and never rebuilds a tunnel: one whose underlay
+            // changes (from WireGuard to Ethernet or back) keeps the one it
+            // was made with until it is made anew for another reason, at the
+            // latest at the next start (every stop removes the tunnels). It
+            // works either way; only the cost differs.
             (Some(spec), LinkKind::Vxlan(params)) if *params != spec.params => {
                 let reason = if params.vni != spec.params.vni {
                     "its VNI changes (from the identities of the two sites)"
@@ -919,6 +937,7 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
                 name: spec.name.clone(),
                 peer: spec.peer_name.clone(),
                 params: spec.params,
+                udp_csum: spec.udp_csum,
                 alias: spec.alias.clone(),
             }),
         }
@@ -1378,8 +1397,14 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
             net.set_bridge_options(index_of(name)?, name, options)
                 .await?;
         }
-        Change::CreateTunnel { name, params, .. } => {
-            net.create_vxlan(name, params, TUNNEL_MTU).await?;
+        Change::CreateTunnel {
+            name,
+            params,
+            udp_csum,
+            ..
+        } => {
+            net.create_vxlan(name, params, *udp_csum, TUNNEL_MTU)
+                .await?;
         }
         Change::SetRemote { name, remote } => {
             let link = actual

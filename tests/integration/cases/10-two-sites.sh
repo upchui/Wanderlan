@@ -56,6 +56,9 @@ done
 k1=$(x site1 "ip -d link show \$(tun site2) | grep -o 'vxlan id [0-9]*'")
 k2=$(x site2 "ip -d link show \$(tun site1) | grep -o 'vxlan id [0-9]*'")
 check "the tunnel has the VNI of the two identities, the same at both ends ($k1)" test -n "$k1" -a "$k1" = "$k2"
+# (iproute2 6.15 prints the flag as text only with `-d -d`.)
+check "it sends a UDP checksum (it leaves by Ethernet, not by WireGuard)" \
+  x site1 "ip -j -d link show dev \$(tun site2) | jq -e '.[0].linkinfo.info_data.udp_csum' >/dev/null"
 # Written once the synced change is confirmed (a moment after it applies):
 # with every site identified, by their identities (format 3).
 wait_for 30 "site1's network.toml names both sites by their identities" \
