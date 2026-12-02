@@ -220,6 +220,7 @@ impl Draft {
             local_setting!(skip_conntrack);
             local_setting!(fragments);
             local_setting!(shape);
+            local_setting!(breakout_fastpath);
             self.local = local;
         }
         self.rebase(running);
@@ -382,6 +383,7 @@ impl Draft {
                 + usize::from(l.skip_conntrack != self.local.skip_conntrack)
                 + usize::from(l.fragments != self.local.fragments)
                 + usize::from(l.shape != self.local.shape)
+                + usize::from(l.breakout_fastpath != self.local.breakout_fastpath)
                 + l.tunnel_trunks
                     .keys()
                     .chain(self.local.tunnel_trunks.keys())

@@ -652,6 +652,10 @@ pub enum SettingName {
     /// test or calibration measured towards the peer), or a rate such as
     /// 500mbit.
     Shape,
+    /// The fast path of the local breakouts of this box (a flowtable): on
+    /// (established connections skip connection tracking, routing and the
+    /// firewall of the box) or off.
+    BreakoutFastpath,
 }
 
 #[cfg(test)]

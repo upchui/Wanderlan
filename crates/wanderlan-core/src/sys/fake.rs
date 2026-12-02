@@ -1305,6 +1305,7 @@ impl super::breakout::BreakoutOps for FakeNet {
             nft: b.nft.clone(),
             old_bridge: b.old_bridge,
             upnp: b.upnp.clone(),
+            fastpath: b.fastpath.clone(),
             rules: b.rules.clone(),
             routes: b
                 .routes
@@ -1368,6 +1369,7 @@ impl super::breakout::BreakoutOps for FakeNet {
         s.breakout.nft = want.nft;
         s.breakout.old_bridge = false;
         s.breakout.upnp = want.upnp;
+        s.breakout.fastpath = want.fastpath;
         s.breakout.rules = want.rules;
         s.breakout.routes = want.routes;
         s.breakout.addresses = want.addresses;
@@ -1381,6 +1383,7 @@ impl super::breakout::BreakoutOps for FakeNet {
         s.breakout.nft = None;
         s.breakout.old_bridge = false;
         s.breakout.upnp = None;
+        s.breakout.fastpath.clear();
         s.breakout.rules.clear();
         s.breakout.routes.clear();
         s.breakout.addresses.clear();

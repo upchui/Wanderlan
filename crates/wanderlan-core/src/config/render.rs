@@ -13,8 +13,8 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::model::{
-    Breakouts, ConntrackSkip, Fragments, Local, LocalVid, Network, RpsMode, Shape, SitePorts,
-    TunnelVlans,
+    Breakouts, ConntrackSkip, Fastpath, Fragments, Local, LocalVid, Network, RpsMode, Shape,
+    SitePorts, TunnelVlans,
 };
 use crate::identity::SiteId;
 
@@ -311,6 +311,13 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     }
     if local.shape != Shape::default() {
         let _ = writeln!(out, "shape = \"{}\"", local.shape);
+    }
+    if local.breakout_fastpath != Fastpath::default() {
+        let _ = writeln!(
+            out,
+            "breakout_fastpath = \"{}\"",
+            local.breakout_fastpath.as_str()
+        );
     }
     for (site, trunk) in &local.tunnel_trunks {
         let _ = write!(

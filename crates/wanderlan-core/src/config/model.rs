@@ -608,6 +608,53 @@ impl std::str::FromStr for Fragments {
     }
 }
 
+/// Whether the established connections of the local breakouts of this box
+/// take the fast path of nftables (a flowtable, see
+/// [`crate::sys::breakout`]): past connection tracking, routing and the
+/// firewall of the box, until they end or idle for 30 s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Fastpath {
+    /// Where the kernel has flowtables.
+    #[default]
+    On,
+    /// Every packet takes the full way.
+    Off,
+}
+
+impl Fastpath {
+    /// All options, in the order they are offered.
+    pub const ALL: [Self; 2] = [Self::On, Self::Off];
+
+    /// Its value in `local.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// For displays.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off (every packet the full way)",
+        }
+    }
+}
+
+impl std::str::FromStr for Fastpath {
+    type Err = String;
+
+    /// `on` or `off`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str() == text || m.label() == text)
+            .ok_or_else(|| format!("\"{text}\" is not on or off"))
+    }
+}
+
 /// A shaper on each tunnel of this site (`shape`): a `cake` qdisc slightly
 /// below the tunnel's capacity keeps the queue in this box, where it drops
 /// (or marks with ECN) early and fairly per flow, instead of a buffer on
@@ -936,6 +983,9 @@ pub struct Local {
     pub fragments: Fragments,
     /// The shaper on the tunnels.
     pub shape: Shape,
+    /// The fast path of the local breakouts (only in `local.toml`: older
+    /// sites refuse a key they do not know in the network).
+    pub breakout_fastpath: Fastpath,
 }
 
 impl Local {

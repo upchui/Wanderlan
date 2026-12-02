@@ -55,7 +55,7 @@ pub fn kernel_lines(report: &wanderlan_core::kernel::Report) -> Vec<String> {
     out.push(String::new());
     out.push("Modules:".into());
     for (name, have) in &report.modules {
-        out.push(format!("  {name:<16} {}", have.label()));
+        out.push(format!("  {name:<18} {}", have.label()));
     }
     out.push(match &report.config {
         Some(from) => format!("Kernel configuration: {from}"),

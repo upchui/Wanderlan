@@ -1362,6 +1362,11 @@ pub struct BreakoutStatus {
     /// out): IPv6 to them breaks out, the youngest first.
     #[serde(default)]
     pub routers6: Vec<Router6>,
+    /// Its fast path: "on" (established connections skip connection
+    /// tracking, routing and the firewall of the box), or "off: <why>"
+    /// (the setting, the kernel); `None` from an older daemon.
+    #[serde(default)]
+    pub fastpath: Option<String>,
 }
 
 /// An IPv6 router of the VLAN of a breakout, learned from its router

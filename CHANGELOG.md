@@ -10,6 +10,31 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The local breakout takes a fast path for its connections
+
+- Established connections of the devices of a local breakout take a fast
+  path: a flowtable of nftables in the table of the breakout forwards
+  their packets between the uplink and the router, past connection
+  tracking, routing and filtering (in software; published numbers put it
+  at about 2.8 times the forwarding per core). A connection enters it only
+  once it is established and every forward chain of the box (its own,
+  iptables, Docker, ufw, firewalld) has let it through; ports opened by
+  UPnP or NAT-PMP never take it. The BPF programs still see every packet.
+- The trade-off: such a connection passes the other firewall rules of the
+  box no more until it ends or has been idle for 30 s; a rule added
+  meanwhile reaches it only then. A change of the breakout (an exception,
+  the uplink, UPnP) or of the setting writes the table anew and takes
+  every connection back to the full way at once.
+- IPv6 answers find their way back to the router through a routing rule by
+  the interface out (`oif wlbo<vid>`, protocol 87), one per router and
+  family.
+- `breakout_fastpath = "off"` in local.toml (`wanderlan settings
+  breakout-fastpath off`, or Settings `8`) turns it off; on by default.
+  `wanderlan breakout` says whether it is on and why not. It needs
+  `nf_flow_table_inet` and `nft_flow_offload`, which `wanderlan kernel`
+  lists; without them the breakout works as before. Up to kernel 6.15 a
+  flowtable that lost an interface which came back is written anew.
+
 ### A tunnel that is measured keeps its mode until the measurement ends
 
 - A client tunnel that its test finds direct (or no longer direct) is

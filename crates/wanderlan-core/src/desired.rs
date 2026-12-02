@@ -277,6 +277,10 @@ pub struct Runtime {
     /// The ports the devices of a breakout with UPnP opened, by its number
     /// ([`crate::breakout::id`]).
     pub upnp: BTreeMap<u16, Vec<crate::upnp::PortMapping>>,
+    /// The established connections of the breakouts take the fast path
+    /// ([`crate::sys::breakout`]): the kernel has flowtables and the
+    /// setting `breakout_fastpath` is on.
+    pub breakout_fastpath: bool,
     /// What the latest speed test or calibration measured through the
     /// tunnel to a peer towards it (bit/s of the frames in the tunnel): the
     /// capacity `shape = "auto"` shapes below. The daemon keeps it for its
@@ -697,6 +701,7 @@ fn breakouts(
                 } else {
                     Vec::new()
                 },
+                fastpath: runtime.breakout_fastpath,
             });
         }
     }

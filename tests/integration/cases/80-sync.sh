@@ -71,7 +71,7 @@ check "site1 cannot change the ports of site4" \
   x site1 "! wanderlan apply --network /tmp/ports.toml 2>/tmp/ports.err && grep -q 'only \"site4\" itself' /tmp/ports.err"
 check "site4 sets its own commit timeout" x site4 "wanderlan settings commit-timeout 2m --confirm"
 check "site4 keeps it in its local.toml" x site4 "grep -q '^commit_timeout = \"2m\"' /etc/wanderlan/local.toml"
-check "site1 keeps its own" x site1 "wanderlan settings | grep -q '^commit-timeout  1m  (network default)'"
+check "site1 keeps its own" x site1 "wanderlan settings | grep -Eq '^commit-timeout +1m  \\(network default\\)'"
 # Its ports are its own, its VLANs not: they change elsewhere, the ports stay.
 check "site1 changes the VLANs of site4, which has ports of its own" \
   x site1 "wanderlan site vlans site4 10-40 --confirm"

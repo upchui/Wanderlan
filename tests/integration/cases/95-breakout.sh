@@ -56,6 +56,29 @@ x c-site3 "ip -6 neigh flush dev trunk0.44" >/dev/null 2>&1 || true
 expect_ping c-site3 2001:db8:ffff::1 "VLAN 44: IPv6 to the internet through site3's uplink too"
 wait_eq 10 "site3 learned the router of VLAN 44" "true" \
   jqs site3 '.breakout[0].routers6 | length > 0'
+# The fast path: the established connections of the devices go through the
+# flowtable of the breakout, both ways (IPv6 back to the router by its
+# routing rule by the interface out). updev: the uplink of site3.
+updev=$(x site3 "ip -4 route show default | awk '{print \$5; exit}'")
+fastpath=$(jqs site3 '.breakout[0].fastpath')
+if [[ $fastpath == "off: this kernel"* ]]; then
+  info "no fast path expected: $fastpath"
+else
+  check "site3: the flowtable of the breakout holds wlbo44 and $updev" \
+    x site3 "devs=\$(nft list flowtable inet wanderlan-breakout ft | grep devices) && grep -qw wlbo44 <<<\"\$devs\" && grep -qw $updev <<<\"\$devs\""
+  x router "(timeout 30 nc -l 5003 >/dev/null) >/dev/null 2>&1 & sleep 1"
+  x c-site3 "(sleep 20 | timeout 30 nc 203.0.113.1 5003 >/dev/null) >/dev/null 2>&1 &"
+  wait_for 10 "an idle TCP connection of c-site3 takes the fast path" \
+    x site3 "conntrack -L -p tcp --dport 5003 2>/dev/null | grep -q OFFLOAD"
+  # 4 MB with a pause in the middle: it is in the flowtable meanwhile, and
+  # the rest comes through it.
+  x router "(sh -c 'head -c 2000000 /dev/zero; sleep 4; head -c 2000000 /dev/zero' | timeout 40 nc -6 -N -l 5004) >/dev/null 2>&1 & sleep 1"
+  x c-site3 "rm -f /tmp/dl.txt; (timeout 30 nc -6 -d 2001:db8:ffff::1 5004 | wc -c > /tmp/dl.txt) >/dev/null 2>&1 &"
+  wait_for 10 "an IPv6 download to c-site3 takes the fast path" \
+    x site3 "conntrack -L -f ipv6 -p tcp --dport 5004 2>/dev/null | grep -q OFFLOAD"
+  wait_for 30 "the download arrives whole through it (the way back to the router)" \
+    x c-site3 "[ \"\$(cat /tmp/dl.txt 2>/dev/null)\" = 4000000 ]"
+fi
 client_vlan c-site1 44 10.44.0.11/24
 x c-site1 "ip -6 addr add 2001:db8:44::11/64 dev trunk0.44 nodad 2>/dev/null || true"
 expect_ping c-site3 2001:db8:44::11 "VLAN 44: IPv6 to another device of the VLAN stays in the tunnel"
@@ -114,8 +137,8 @@ begin "Local breakout: UPnP and NAT-PMP of its own"
 # The devices of VLAN 44 open ports of site3's uplink; "the internet"
 # (203.0.113.1 at the router) connects there. The UPnP and NAT-PMP clients
 # take only a public address outside: the uplink gets one (outside every
-# reserved range, routed only between the test containers).
-updev=$(x site3 "ip -4 route show default | awk '{print \$5; exit}'")
+# reserved range, routed only between the test containers). (updev: the
+# uplink of site3, above.)
 x site3 "ip addr add 5.11.0.10/32 dev $updev"
 x router "ip route replace 5.11.0.10/32 via 10.100.11.10"
 check "UPnP on for VLAN 44 of site3" x site3 "wanderlan breakout site3 44 on --upnp on --confirm"

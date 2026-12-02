@@ -23,7 +23,8 @@ use rtnetlink::{IpVersion, RouteMessageBuilder};
 
 use super::breakout::{
     BreakoutOps, BreakoutSpec, BreakoutState, RouteSpec, Router6, RuleSpec, StaticFdb, TABLE,
-    Uplink, Uplinks, delete_script, nft_script, parse_old_bridge, parse_tables, wanted,
+    Uplink, Uplinks, delete_script, nft_script, parse_flowtable, parse_old_bridge, parse_tables,
+    wanted,
 };
 use super::linux::LinuxSystem;
 use super::netlink::Netlink;
@@ -306,12 +307,17 @@ impl Netlink {
                     RuleAttribute::Iifname(n) => Some(n.clone()),
                     _ => None,
                 });
+                let oif = msg.attributes.iter().find_map(|a| match a {
+                    RuleAttribute::Oifname(n) => Some(n.clone()),
+                    _ => None,
+                });
                 let table = rule_table(&msg);
                 rules.push((
                     RuleSpec {
                         v6,
                         fwmark,
                         iif,
+                        oif,
                         table,
                     },
                     msg,
@@ -445,6 +451,9 @@ impl Netlink {
         if let Some(iif) = &rule.iif {
             req = req.input_interface(iif.clone());
         }
+        if let Some(oif) = &rule.oif {
+            req = req.output_interface(oif.clone());
+        }
         req.message_mut()
             .attributes
             .push(RuleAttribute::Protocol(RouteProtocol::Other(RT_PROTOCOL)));
@@ -539,6 +548,21 @@ async fn list_tables() -> SysResult<String> {
     .map_err(|e| SysError::new("list nftables tables", e))
 }
 
+/// The devices of the flowtable of the fast path (none without the table:
+/// `nft` is not asked then).
+async fn fastpath_devices(nft: Option<&String>) -> SysResult<BTreeSet<String>> {
+    if nft.is_none() {
+        return Ok(BTreeSet::new());
+    }
+    let json = nftables::helper::get_current_ruleset_raw_async(
+        nftables::helper::DEFAULT_NFT,
+        ["list", "flowtables"],
+    )
+    .await
+    .map_err(|e| SysError::new("list nftables flowtables", e))?;
+    Ok(parse_flowtable(&json))
+}
+
 impl BreakoutOps for LinuxSystem {
     async fn uplinks(&self) -> SysResult<Uplinks> {
         self.net.uplinks().await
@@ -562,6 +586,7 @@ impl BreakoutOps for LinuxSystem {
         }
         let (nft, old_bridge) = nft_tables().await?;
         Ok(BreakoutState {
+            fastpath: fastpath_devices(nft.as_ref()).await?,
             nft,
             old_bridge,
             upnp: upnp_hash().await?,
@@ -625,7 +650,9 @@ impl BreakoutOps for LinuxSystem {
             )
             .await?;
         }
-        // The table (and in its place the table of 1.1.x, in one go).
+        // The table (and in its place the table of 1.1.x, in one go); also
+        // where its flowtable lost an interface (up to kernel 6.15 it does
+        // not take one back that comes again).
         let (nft, old_bridge) = nft_tables().await?;
         if specs.is_empty() {
             if nft.is_some() || old_bridge {
@@ -635,7 +662,10 @@ impl BreakoutOps for LinuxSystem {
                 )
                 .await?;
             }
-        } else if nft != want.nft || old_bridge {
+        } else if nft != want.nft
+            || old_bridge
+            || fastpath_devices(nft.as_ref()).await? != want.fastpath
+        {
             apply_script(
                 &format!("apply nftables table inet {TABLE}"),
                 &nft_script(specs, old_bridge),

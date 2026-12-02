@@ -727,6 +727,12 @@ impl Form {
                 "a shaper on every tunnel: off, auto (90 % of what was measured), or a rate like 500mbit",
                 l.shape.to_string(),
             ),
+            setting_choice(
+                Setting::BreakoutFastpath,
+                "Breakout fast path",
+                "established connections of the local breakouts past conntrack and the firewall: on, off",
+                l.breakout_fastpath.as_str(),
+            ),
         ];
         Self::new(FormKind::Local, "This host (local.toml)", fields, draft)
     }
@@ -1975,7 +1981,8 @@ mod tests {
                 "rps_tunnel",
                 "skip_conntrack",
                 "fragments",
-                "shape"
+                "shape",
+                "breakout_fastpath"
             ]
         );
     }

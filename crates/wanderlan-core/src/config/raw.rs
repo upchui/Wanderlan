@@ -32,8 +32,8 @@ use serde_spanned::Spanned;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::model::{
     Breakout, Breakouts, Changes, ConntrackSkip, DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT,
-    DEFAULT_MTU_PROBE_INTERVAL, Fragments, Local, LocalVid, Network, RpsMode, Shape, Site,
-    SitePorts, TunnelVlans, VlanMap, site_pair,
+    DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Fragments, Local, LocalVid, Network, RpsMode, Shape,
+    Site, SitePorts, TunnelVlans, VlanMap, site_pair,
 };
 use super::vlan::{VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
@@ -222,6 +222,7 @@ struct RawLocal {
     skip_conntrack: Option<Spanned<String>>,
     fragments: Option<Spanned<String>>,
     shape: Option<Spanned<String>>,
+    breakout_fastpath: Option<Spanned<String>>,
 }
 
 /// `[tunnels.<site>]` in `local.toml`.
@@ -1478,6 +1479,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let skip_conntrack: ConntrackSkip = choice(&mut lw, "skip_conntrack", raw.skip_conntrack);
     let fragments: Fragments = choice(&mut lw, "fragments", raw.fragments);
     let shape: Shape = choice(&mut lw, "shape", raw.shape);
+    let breakout_fastpath: Fastpath = choice(&mut lw, "breakout_fastpath", raw.breakout_fastpath);
     let local = Local {
         self_id,
         trunk,
@@ -1491,6 +1493,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         skip_conntrack,
         fragments,
         shape,
+        breakout_fastpath,
     };
     if lw.diags.is_empty() {
         Ok(ParsedLocal {

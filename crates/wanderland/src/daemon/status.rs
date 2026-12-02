@@ -480,6 +480,10 @@ impl Controller {
                             age_secs: r.age.as_secs(),
                         })
                         .collect(),
+                    fastpath: Some(super::fastpath_status(
+                        b.fastpath,
+                        cfg.local.breakout_fastpath,
+                    )),
                 }
             })
             .collect();

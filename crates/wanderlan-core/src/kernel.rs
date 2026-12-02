@@ -169,12 +169,20 @@ pub const MODULES: &[(&str, &str)] = &[
     ("nft_fib_inet", "NFT_FIB_INET"),
     ("nft_fib_ipv4", "NFT_FIB_IPV4"),
     ("nft_fib_ipv6", "NFT_FIB_IPV6"),
+    ("nf_flow_table", "NF_FLOW_TABLE"),
+    ("nf_flow_table_inet", "NF_FLOW_TABLE_INET"),
+    ("nft_flow_offload", "NFT_FLOW_OFFLOAD"),
     ("sch_cake", "NET_SCH_CAKE"),
 ];
 
 /// The function of the shapers (`shape`): only of use where the setting is
 /// on, so the daemon names it missing only then.
 pub const SHAPER: &str = "Shaper of the tunnels";
+
+/// The function of the fast path of the local breakout
+/// (`breakout_fastpath`): the breakout works without it, so the daemon does
+/// not warn of it (its status says it).
+pub const FASTPATH: &str = "Fast path of the local breakout";
 
 /// Kernel options without a module of their own that wanderlan needs.
 const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "BPF_SYSCALL"];
@@ -673,6 +681,31 @@ fn functions(report: &Report) -> Vec<Function> {
         match verdict {
             Verdict::Missing => (verdict, missing(&gone)),
             _ => (verdict, "NAT, masquerading, policy routing".into()),
+        },
+    ));
+
+    // Its fast path (`breakout_fastpath`): a flowtable of its table, which
+    // its established connections take past connection tracking, routing
+    // and the firewall of the box.
+    let (verdict, gone) = all(
+        report,
+        &["nf_flow_table", "nf_flow_table_inet", "nft_flow_offload"],
+    );
+    out.push(function(
+        FASTPATH,
+        false,
+        match verdict {
+            Verdict::Missing => (
+                verdict,
+                format!(
+                    "{}: every packet of the breakout takes the full way (connection tracking, routing, firewall)",
+                    missing(&gone)
+                ),
+            ),
+            _ => (
+                verdict,
+                "a flowtable for the established connections of the breakout".into(),
+            ),
         },
     ));
 

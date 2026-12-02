@@ -361,6 +361,8 @@ check "beta: the daemon turned on forwarding on $uplink (ProtectKernelTunables, 
 check "beta: and wrote down the value before" x beta "grep -q 'ipv4/conf/$uplink/forwarding' /var/lib/wanderlan/breakout-sysctl"
 check "beta: the nftables table is there (the NAT modules load), none of the bridge" \
   x beta "nft list table inet wanderlan-breakout >/dev/null && ! nft list table bridge wanderlan-breakout 2>/dev/null"
+check "beta: the flowtable of the fast path holds wlbo20 and $uplink" \
+  x beta "devs=\$(nft list flowtable inet wanderlan-breakout ft | grep devices) && grep -qw wlbo20 <<<\"\$devs\" && grep -qw $uplink <<<\"\$devs\""
 wait_for 30 "beta: the program of trunk0 sends VLAN 20 to its router (loaded under the unit)" \
   x beta "wl-hooks trunk0 ingress | grep -q ' bo=20'"
 x beta "systemctl stop wanderland"

@@ -11,6 +11,9 @@ MODULES=(bridge 8021q vxlan sch_ingress cls_bpf nf_tables veth)
 NAT_MODULES=(nf_conntrack nf_nat nft_masq nft_chain_nat nft_nat nft_ct nft_meta_bridge)
 # For the shaper of the tunnels (setting shape); the case skips it without.
 NAT_MODULES+=(sch_cake)
+# For the fast path of the local breakout (a flowtable), and `conntrack -L`
+# that shows its connections; the case skips its checks without.
+NAT_MODULES+=(nf_flow_table nf_flow_table_inet nft_flow_offload nf_conntrack_netlink)
 
 modprobe_host() { # modprobe_host <modprobe arguments...>
   if [ "${GITHUB_ACTIONS:-}" = true ]; then

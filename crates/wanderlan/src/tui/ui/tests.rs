@@ -812,6 +812,7 @@ fn with_breakouts() -> App {
                 mac: "00:00:5e:00:02:01".into(),
                 age_secs: 310,
             }],
+            fastpath: Some("on".into()),
         },
         BreakoutStatus {
             vid: 20,
@@ -834,6 +835,7 @@ fn with_breakouts() -> App {
             traffic: Traffic::default(),
             upnp: None,
             routers6: Vec::new(),
+            fastpath: Some("on".into()),
         },
     ];
     status.uplinks = vec![

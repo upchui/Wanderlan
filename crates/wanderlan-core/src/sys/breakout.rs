@@ -6,9 +6,9 @@
 //! trunk ports, tunnels and breakout ports ([`super::hook::BreakoutHook`],
 //! see [`crate::datapath`]). Everything else is one piece, written and
 //! compared as a whole ([`BreakoutState`]):
-//! * the nftables table `inet wanderlan-breakout` (marks, MSS, masquerade),
-//!   written in the syntax of `nft -f`, recognised by the hash in its
-//!   comment;
+//! * the nftables table `inet wanderlan-breakout` (marks, MSS, masquerade,
+//!   the fast path), written in the syntax of `nft -f`, recognised by the
+//!   hash in its comment;
 //! * the routing rules and routes back to the routers (and out of a fixed
 //!   uplink), recognised by their protocol ([`crate::breakout::RT_PROTOCOL`]);
 //! * the address of each router ([`crate::breakout::ROUTER_ADDRESS`]) and the
@@ -22,6 +22,23 @@
 //! router, by the bridge meta of nftables or the names of the trunk ports)
 //! goes in the same `nft -f` as the new inet table is written: the
 //! reconciliation writes it after the programs that do it now are in place.
+//!
+//! The fast path ([`BreakoutSpec::fastpath`]) is a flowtable of the table:
+//! a connection of the devices, once established and accepted by the
+//! forward chains of the box, goes from the ingress hook of the router or
+//! the uplink straight out of the other one, past connection tracking,
+//! routing and every firewall (in software: with a veth in the path there
+//! is no offload to hardware). The BPF programs of the uplinks still see
+//! every packet (tc runs before the ingress hook of nftables). What stays
+//! on the full way: fragments, packets with IP options or larger than the
+//! MTU of the way out, and the end of a connection (FIN, RST); a flow that
+//! idles for 30 s or whose route changes goes back to it too. A change of
+//! the table (an exception, an uplink, a breakout, UPnP, the setting)
+//! writes it anew in one transaction, and its flowtable with it: every flow
+//! takes the full way again, so the new rules see its next packet (no
+//! flush of connection tracking is needed). Connections that took the fast
+//! path pass the rules of other firewalls of the box no more, though, until
+//! they end or idle: the one real difference.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -42,6 +59,10 @@ use crate::breakout::{
 pub const TABLE: &str = "wanderlan-breakout";
 /// Start of the comment of the table; the hash of its rules follows.
 const COMMENT_PREFIX: &str = "wanderlan breakout ";
+/// Name of the flowtable of the fast path in the table.
+const FLOWTABLE: &str = "ft";
+/// Name of the table [`probe_fastpath`] makes and removes again.
+const PROBE_TABLE: &str = "wanderlan-probe";
 /// Where the sysctls are.
 pub const SYSCTL_ROOT: &str = "/proc/sys/net";
 /// What wanderlan changed on interfaces that are not its own, to put back.
@@ -115,6 +136,11 @@ pub struct BreakoutSpec {
     pub natpmp: bool,
     /// The ports they opened (IPv4).
     pub mappings: Vec<crate::upnp::PortMapping>,
+    /// Its established connections take the fast path (see the top of this
+    /// module): the kernel has flowtables and the setting allows it. The
+    /// box's, so every breakout has the same (the table has it for all of
+    /// them if one has it).
+    pub fastpath: bool,
 }
 
 impl BreakoutSpec {
@@ -154,6 +180,9 @@ pub struct RuleSpec {
     pub fwmark: Option<u32>,
     /// Packets from this interface (a router with a fixed uplink).
     pub iif: Option<String>,
+    /// Packets to this interface (the way back of the fast path to a
+    /// router).
+    pub oif: Option<String>,
     /// The table they are looked up in.
     pub table: u32,
 }
@@ -206,6 +235,11 @@ pub struct BreakoutState {
     /// The hash of the table of the port mappings ([`UPNP_TABLE`]); `None`
     /// without it.
     pub upnp: Option<String>,
+    /// The devices of the flowtable of the fast path; empty without it. Up
+    /// to kernel 6.15 the flowtable loses an interface that goes away, and
+    /// does not take it back when it comes again: the table is written
+    /// anew then.
+    pub fastpath: BTreeSet<String>,
     /// The routing rules.
     pub rules: BTreeSet<RuleSpec>,
     /// The routes.
@@ -237,6 +271,7 @@ impl BreakoutState {
         self.nft == want.nft
             && self.old_bridge == want.old_bridge
             && self.upnp == want.upnp
+            && self.fastpath == want.fastpath
             && self.rules == want.rules
             && self.routes == want.routes
             && self.addresses == want.addresses
@@ -279,6 +314,7 @@ pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
     let mut state = BreakoutState {
         nft: (!specs.is_empty()).then(|| nft_hash(&nft_body(specs))),
         upnp: (!upnp.is_empty()).then(|| nft_hash(&upnp)),
+        fastpath: fastpath_devices(specs),
         ..BreakoutState::default()
     };
     for spec in specs {
@@ -301,6 +337,21 @@ pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
                     v6,
                     fwmark: Some(spec.mark()),
                     iif: Some(iif.to_string()),
+                    oif: None,
+                    table: back,
+                });
+            }
+            // The fast path looks the way back up by the destination and
+            // the router as the interface out (no mark, the interface in
+            // is the loopback): IPv4 finds it by the interface alone, IPv6
+            // would take the default route of the main table (from 5.19;
+            // before, it finds none).
+            if has_fastpath(specs) {
+                state.rules.insert(RuleSpec {
+                    v6,
+                    fwmark: None,
+                    iif: None,
+                    oif: Some(spec.router.clone()),
                     table: back,
                 });
             }
@@ -316,6 +367,7 @@ pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
                     v6,
                     fwmark: None,
                     iif: Some(spec.router.clone()),
+                    oif: None,
                     table: out,
                 });
                 state.routes.insert(RouteSpec {
@@ -328,6 +380,30 @@ pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
         }
     }
     state
+}
+
+/// True if the table has the fast path ([`BreakoutSpec::fastpath`]).
+fn has_fastpath(specs: &[BreakoutSpec]) -> bool {
+    specs.iter().any(|s| s.fastpath)
+}
+
+/// The devices of the flowtable of the fast path: every router and the
+/// uplink of every family that breaks out (a connection is offloaded only
+/// where both its ways are in it); empty without the fast path.
+pub fn fastpath_devices(specs: &[BreakoutSpec]) -> BTreeSet<String> {
+    if !has_fastpath(specs) {
+        return BTreeSet::new();
+    }
+    specs
+        .iter()
+        .flat_map(|s| {
+            let uplinks = [&s.v4, &s.v6]
+                .into_iter()
+                .filter_map(|e| e.as_ref().ok().map(Egress::dev));
+            std::iter::once(s.router.as_str()).chain(uplinks)
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// A set of interface names in nft syntax.
@@ -425,6 +501,20 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
             v6.join(", ")
         );
     }
+    // The fast path (see the top of this module). Writing the table anew
+    // empties it: every connection takes the full way again, past the
+    // rules as they are now.
+    let fastpath = fastpath_devices(specs);
+    if !fastpath.is_empty() {
+        let _ = writeln!(out, "  flowtable {FLOWTABLE} {{");
+        out.push_str("    hook ingress priority 0\n");
+        let _ = writeln!(
+            out,
+            "    devices = {{ {} }}",
+            names(fastpath.iter().map(String::as_str))
+        );
+        out.push_str("  }\n");
+    }
     out.push_str("  chain prerouting {\n");
     out.push_str("    type filter hook prerouting priority mangle; policy accept;\n");
     for spec in specs {
@@ -473,6 +563,20 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     out.push_str("    iifname @routers tcp flags syn tcp option maxseg size set rt mtu\n");
     out.push_str("    oifname @routers tcp flags syn tcp option maxseg size set rt mtu\n");
     out.push_str("  }\n");
+    // Into the fast path: the connections the devices opened (not those of
+    // the port mappings, whose mark is another: a port that closes must
+    // not stay open in it), once established (a SYN sent again never
+    // skips the MSS above), only after the forward chains of the box: this
+    // one, iptables, Docker and ufw (0), firewalld (10), security (50).
+    if !fastpath.is_empty() {
+        out.push_str("  chain fastpath {\n");
+        out.push_str("    type filter hook forward priority 100; policy accept;\n");
+        let _ = writeln!(
+            out,
+            "    iifname @routers ct mark and 0x{MARK_MASK:08x} == 0x{MARK_BASE:08x} ct state established meta l4proto {{ tcp, udp }} flow add @{FLOWTABLE}"
+        );
+        out.push_str("  }\n");
+    }
     // What the box itself says about a breakout packet (an ICMP error,
     // e.g. "packet too big") takes the way back to the device too.
     out.push_str("  chain output {\n");
@@ -684,6 +788,67 @@ pub async fn read_forward_drops() -> Vec<String> {
         Ok(json) => forward_drops(&json),
         Err(_) => Vec::new(),
     }
+}
+
+/// Whether this kernel (and nft) can have the fast path, or why not (what
+/// nft says): one `nft -f` makes a table with a flowtable and a rule that
+/// adds to it, and removes it again. The kernel loads the modules for it
+/// (`nf_flow_table_inet`, `nft_flow_offload`).
+pub async fn probe_fastpath() -> Result<(), String> {
+    let mut script = format!("table inet {PROBE_TABLE}\ndelete table inet {PROBE_TABLE}\n");
+    let _ = writeln!(script, "table inet {PROBE_TABLE} {{");
+    script.push_str("  flowtable f {\n");
+    script.push_str("    hook ingress priority 0\n");
+    script.push_str("    devices = { \"lo\" }\n");
+    script.push_str("  }\n");
+    script.push_str("  chain c {\n");
+    script.push_str("    type filter hook forward priority 0; policy accept;\n");
+    script.push_str("    flow add @f\n");
+    script.push_str("  }\n");
+    script.push_str("}\n");
+    let _ = writeln!(script, "delete table inet {PROBE_TABLE}");
+    super::nft_ip::apply_script("probe the flowtables of nftables", &script)
+        .await
+        .map_err(|e| {
+            // Its error, not the lines of the script nft shows with it.
+            let text = e.source.to_string();
+            let line = text
+                .lines()
+                .find(|l| l.contains("Error: "))
+                .or_else(|| text.lines().next())
+                .unwrap_or_default();
+            line.split_once("Error: ")
+                .map_or(line, |(_, why)| why)
+                .trim()
+                .to_string()
+        })
+}
+
+/// The devices of the flowtable of the fast path in the output of `nft -j
+/// list flowtables` (one device is a string there, several a list).
+pub fn parse_flowtable(json: &str) -> BTreeSet<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return BTreeSet::new();
+    };
+    value
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("flowtable"))
+        .filter(|f| {
+            let is = |k: &str, v: &str| f.get(k).and_then(serde_json::Value::as_str) == Some(v);
+            is("family", "inet") && is("table", TABLE) && is("name", FLOWTABLE)
+        })
+        .flat_map(|f| match f.get("dev") {
+            Some(serde_json::Value::String(dev)) => vec![dev.clone()],
+            Some(serde_json::Value::Array(devs)) => devs
+                .iter()
+                .filter_map(|d| d.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
 }
 
 /// The hash of the rules (16 hex digits).
@@ -1060,6 +1225,7 @@ mod tests {
             upnp: false,
             natpmp: true,
             mappings: Vec::new(),
+            fastpath: false,
         }
     }
 
@@ -1216,12 +1382,14 @@ mod tests {
             v6: true,
             fwmark: Some(MARK_BASE | 10),
             iif: Some("wg0".into()),
+            oif: None,
             table: BACK_TABLE_BASE | 10,
         }));
         assert!(state.rules.contains(&RuleSpec {
             v6: true,
             fwmark: None,
             iif: Some("wlbo10".into()),
+            oif: None,
             table: OUT_TABLE_BASE | 10,
         }));
         assert!(state.routes.contains(&RouteSpec {
@@ -1238,6 +1406,7 @@ mod tests {
             v6: false,
             fwmark: Some(MARK_BASE | 10),
             iif: Some("lo".into()),
+            oif: None,
             table: BACK_TABLE_BASE | 10,
         });
         assert!(!without.holds(&s));
@@ -1252,6 +1421,79 @@ mod tests {
         let mut flushed = state.clone();
         flushed.nft = None;
         assert!(!flushed.holds(&s));
+    }
+
+    #[test]
+    fn the_fast_path_is_a_flowtable_of_the_routers_and_uplinks() {
+        let mut a = spec(10);
+        a.v6 = Ok(Egress::Fixed {
+            dev: "wg0".into(),
+            gateway: None,
+        });
+        let b = spec(44);
+        let slow = nft_body(&[a.clone(), b.clone()]);
+        a.fastpath = true;
+        let specs = [
+            a,
+            BreakoutSpec {
+                fastpath: true,
+                ..b.clone()
+            },
+        ];
+        let body = nft_body(&specs);
+        // Each interface once, sorted; after the other forward chains, the
+        // connections of the devices only, once established.
+        for needle in [
+            "  flowtable ft {\n    hook ingress priority 0\n    devices = { \"ens18\", \"wg0\", \"wlbo10\", \"wlbo44\" }\n  }\n",
+            "    type filter hook forward priority 100; policy accept;\n",
+            "    iifname @routers ct mark and 0xffff0000 == 0x57420000 ct state established meta l4proto { tcp, udp } flow add @ft\n",
+        ] {
+            assert!(body.contains(needle), "{needle}\n{body}");
+        }
+        for needle in ["flowtable", "flow add", "priority 100"] {
+            assert!(!slow.contains(needle), "{needle}\n{slow}");
+        }
+        assert_ne!(nft_hash(&slow), nft_hash(&body));
+        // The way back of the fast path by the router as the interface out,
+        // per family that breaks out.
+        let state = wanted(&specs);
+        assert_eq!(
+            state.fastpath,
+            ["ens18", "wg0", "wlbo10", "wlbo44"]
+                .map(String::from)
+                .into()
+        );
+        for (v6, id) in [(false, 10), (true, 10), (false, 44)] {
+            assert!(state.rules.contains(&RuleSpec {
+                v6,
+                fwmark: None,
+                iif: None,
+                oif: Some(format!("wlbo{id}")),
+                table: BACK_TABLE_BASE | id,
+            }));
+        }
+        assert!(
+            !state
+                .rules
+                .iter()
+                .any(|r| r.v6 && r.table == BACK_TABLE_BASE | 44)
+        );
+        assert!(!wanted(&[b]).rules.iter().any(|r| r.oif.is_some()));
+    }
+
+    #[test]
+    fn the_devices_of_the_flowtable_are_read_in_both_forms() {
+        let json = r#"{"nftables": [{"metainfo": {}},
+            {"flowtable": {"family": "inet", "name": "ft", "table": "wanderlan-breakout", "hook": "ingress", "prio": 0, "dev": ["ens18", "wlbo44"]}},
+            {"flowtable": {"family": "inet", "name": "ft", "table": "other", "hook": "ingress", "prio": 0, "dev": "eth9"}}]}"#;
+        assert_eq!(
+            parse_flowtable(json),
+            ["ens18", "wlbo44"].map(String::from).into()
+        );
+        // One device alone is no list.
+        let one = r#"{"nftables": [{"flowtable": {"family": "inet", "name": "ft", "table": "wanderlan-breakout", "dev": "wlbo44"}}]}"#;
+        assert_eq!(parse_flowtable(one), ["wlbo44".to_string()].into());
+        assert!(parse_flowtable(r#"{"nftables": []}"#).is_empty());
     }
 
     #[test]

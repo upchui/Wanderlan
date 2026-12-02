@@ -3374,6 +3374,9 @@ impl Controller {
             !std::path::Path::new(wanderlan_core::sys::breakout::SYSCTL_ROOT)
                 .join("ipv6")
                 .exists();
+        // The fast path where the setting allows it and the kernel has it.
+        self.runtime.breakout_fastpath =
+            cfg.local.breakout_fastpath == config::Fastpath::On && fastpath_probe().await.is_ok();
     }
 
     /// Forgets the learned MAC addresses of the bridges of this network.
@@ -3825,6 +3828,42 @@ impl Controller {
     }
 }
 
+/// Whether the kernel can have the fast path of the local breakout, or why
+/// not ([`wanderlan_core::sys::breakout::probe_fastpath`]): probed once per
+/// run of the daemon, when a breakout first wants it.
+static FASTPATH_PROBE: tokio::sync::OnceCell<Result<(), String>> =
+    tokio::sync::OnceCell::const_new();
+
+/// [`FASTPATH_PROBE`], probed now if it was not yet.
+async fn fastpath_probe() -> &'static Result<(), String> {
+    FASTPATH_PROBE
+        .get_or_init(|| async {
+            let probe = wanderlan_core::sys::breakout::probe_fastpath().await;
+            if let Err(why) = &probe {
+                info!(
+                    "The local breakout takes no fast path: this kernel has no flowtables of nftables ({why})"
+                );
+            }
+            probe
+        })
+        .await
+}
+
+/// The fast path of a breakout (`on`: it has it) as its status says it:
+/// "on", or "off: " and why (the setting, the kernel, or not yet).
+fn fastpath_status(on: bool, setting: config::Fastpath) -> String {
+    if on {
+        return "on".into();
+    }
+    match (setting, FASTPATH_PROBE.get()) {
+        (config::Fastpath::Off, _) => "off: breakout_fastpath = \"off\"".into(),
+        (_, Some(Err(why))) => format!(
+            "off: this kernel has no flowtables of nftables (nf_flow_table_inet, nft_flow_offload): {why}"
+        ),
+        _ => "off: being set up".into(),
+    }
+}
+
 /// The functions of wanderlan the kernel check at the start found missing
 /// (`<function>: <what is missing>`) and its hints, once per run of the
 /// daemon.
@@ -3841,10 +3880,12 @@ fn check_kernel() -> Vec<String> {
         let missing = report
             .functions
             .iter()
-            // (No cake matters only with the setting shape: the status says it then.)
+            // (No cake matters only with the setting shape: the status says it
+            // then. Without flowtables the breakout works, its status says so.)
             .filter(|f| {
                 f.verdict == wanderlan_core::kernel::Verdict::Missing
                     && f.name != wanderlan_core::kernel::SHAPER
+                    && f.name != wanderlan_core::kernel::FASTPATH
             })
             .map(|f| format!("{}: {}", f.name, f.text))
             .collect();

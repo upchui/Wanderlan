@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use super::{
-    ConntrackSkip, Fragments, Local, MSS_MAX, MSS_MIN, Network, RpsMode, Shape, SitePorts,
+    ConntrackSkip, Fastpath, Fragments, Local, MSS_MAX, MSS_MIN, Network, RpsMode, Shape, SitePorts,
 };
 use crate::identity::SiteId;
 
@@ -39,11 +39,13 @@ pub enum Setting {
     Fragments,
     /// The shaper on the tunnels.
     Shape,
+    /// The fast path of the local breakouts.
+    BreakoutFastpath,
 }
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -55,6 +57,7 @@ impl Setting {
         Self::SkipConntrack,
         Self::Fragments,
         Self::Shape,
+        Self::BreakoutFastpath,
     ];
 
     /// Its key in `local.toml` or in the entry of the site.
@@ -71,6 +74,7 @@ impl Setting {
             Self::SkipConntrack => "skip_conntrack",
             Self::Fragments => "fragments",
             Self::Shape => "shape",
+            Self::BreakoutFastpath => "breakout_fastpath",
         }
     }
 
@@ -88,6 +92,7 @@ impl Setting {
             }
             Self::SkipConntrack => ConntrackSkip::ALL.iter().map(|m| m.as_str()).collect(),
             Self::Fragments => Fragments::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::BreakoutFastpath => Fastpath::ALL.iter().map(|m| m.as_str()).collect(),
             _ => Vec::new(),
         }
     }
@@ -128,6 +133,8 @@ pub enum Value {
     Fragments(Fragments),
     /// [`Setting::Shape`].
     Shape(Shape),
+    /// [`Setting::BreakoutFastpath`].
+    BreakoutFastpath(Fastpath),
 }
 
 /// Reads the value of `setting` from `text`. Empty or `default`: the
@@ -174,6 +181,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::SkipConntrack => Value::SkipConntrack(choice(text, default)?),
         Setting::Fragments => Value::Fragments(choice(text, default)?),
         Setting::Shape => Value::Shape(choice(text, default)?),
+        Setting::BreakoutFastpath => Value::BreakoutFastpath(choice(text, default)?),
     })
 }
 
@@ -264,6 +272,13 @@ pub fn apply(
                 _ => format!("The tunnels of this site are shaped: {}", shape.label()),
             }
         }
+        Value::BreakoutFastpath(fastpath) => {
+            local.breakout_fastpath = fastpath;
+            format!(
+                "The fast path of the local breakouts of this box: {}",
+                fastpath.label()
+            )
+        }
     })
 }
 
@@ -342,6 +357,10 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
             local.fragments == Fragments::default(),
         ),
         Setting::Shape => marked(&local.shape.label(), local.shape == Shape::default()),
+        Setting::BreakoutFastpath => marked(
+            local.breakout_fastpath.label(),
+            local.breakout_fastpath == Fastpath::default(),
+        ),
     }
 }
 

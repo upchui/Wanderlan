@@ -479,6 +479,23 @@ does not see it at all. If a family cannot break out (no IPv6 uplink, no
 default route on the chosen interface, forwarding cannot be switched on), it
 goes through the tunnel as before, and the status says why.
 
+The connections of the devices take a **fast path**: once one is
+established (TCP, UDP after the first answer) and the forward chains of the
+box let it through (its own firewall, Docker, ufw, firewalld), a flowtable
+of nftables forwards its packets from the uplink straight to the router and
+back, past connection tracking, routing and filtering, which published
+numbers put at about 2.8 times the forwarding per core. It runs in
+software (with a veth pair in the way there is no offload to hardware);
+the BPF programs still see every packet, and the ports opened by UPnP or
+NAT-PMP never take it. The trade-off: such a connection passes the other
+firewall rules of the box no more until it ends or has been idle for 30 s,
+so a rule added meanwhile reaches it only then. A change of the breakout (an
+exception, the uplink, UPnP) or of the setting takes every connection back
+to the full way at once. It needs `nf_flow_table_inet` and
+`nft_flow_offload` (`wanderlan kernel`); `wanderlan breakout` says whether
+it is on, and why not. `breakout_fastpath = "off"` in `local.toml`
+(`wanderlan settings breakout-fastpath off`, or Settings `8`) turns it off.
+
 **Only clients break out.** A server is where the gateways and firewalls of
 its VLANs are: its devices reach them locally, a breakout would only bypass
 them. So the Breakout view and `wanderlan breakout` offer only clients; a
@@ -963,6 +980,7 @@ was not restarted in between.
 | `skip_conntrack` (local) | `"clients"` | Which tunnel packets skip connection tracking where it is loaded: `"clients"` (on a site with clients those that come in at its tunnel port, from clients and servers alike), `"all"` (on a server every tunnel packet, both ways), `"off"`. |
 | `fragments` (local) | `"auto"` | Where IPv4 packets too large for the path are split: `"auto"` (by this box towards the peers whose path loses fragments, else the tunnel packets outside), `"inside"` (by this box towards every peer whose path is smaller than a full frame), `"outside"`. See [MTU and MSS](#mtu-and-mss). |
 | `shape` (local) | `"off"` | A shaper (`cake`) on every tunnel of this site: `"off"`, `"auto"` (90 % of what was measured through each tunnel towards its peer) or a rate such as `"500mbit"`, `"1.5gbit"`. See [Performance](#performance). |
+| `breakout_fastpath` (local) | `"on"` | The fast path of the [local breakouts](#local-breakout) of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s. `"on"` (where the kernel has flowtables), `"off"`. |
 
 Every file is checked when it is loaded or applied; problems are reported
 with file and line:

@@ -39,7 +39,7 @@ pub(crate) async fn settings(
                 .map(|v| v.get_name().to_string())
                 .unwrap_or_default();
             println!(
-                "{label:<16}{}",
+                "{label:<19}{}",
                 settings::show(&network, &local, me, setting_of(*name))
             );
         }
@@ -66,6 +66,7 @@ fn setting_of(name: SettingName) -> Setting {
         SettingName::SkipConntrack => Setting::SkipConntrack,
         SettingName::Fragments => Setting::Fragments,
         SettingName::Shape => Setting::Shape,
+        SettingName::BreakoutFastpath => Setting::BreakoutFastpath,
     }
 }
 

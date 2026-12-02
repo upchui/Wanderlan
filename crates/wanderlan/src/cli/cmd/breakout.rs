@@ -243,6 +243,9 @@ pub(crate) fn print_breakouts(st: &Status) {
         if let Some(why) = &b.blocked {
             println!("    WARNING: {why}");
         }
+        if let Some(fastpath) = &b.fastpath {
+            println!("    fast path: {fastpath}");
+        }
         if let Some(upnp) = &b.upnp {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

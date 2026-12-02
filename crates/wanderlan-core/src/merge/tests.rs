@@ -146,6 +146,7 @@ fn breakout(bridge: &str, vid: u16) -> crate::sys::breakout::BreakoutSpec {
         upnp: false,
         natpmp: true,
         mappings: Vec::new(),
+        fastpath: false,
     }
 }
 

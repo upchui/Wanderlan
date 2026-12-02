@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 13] = [
+pub const ROWS: [SettingRow; 14] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -107,6 +107,12 @@ pub const ROWS: [SettingRow; 13] = [
         label: "Shape",
         scope: Scope::Local,
         help: "A shaper (cake) on every tunnel, slightly below what the tunnel carries: the queue is then in this box, where cake drops early and per flow (or marks with ECN where both ends of a connection use it), instead of a buffer on the way that overflows (TCP retransmits in bursts, e.g. VMs on a busy host). off. auto: 90 % of what a speed test measured towards each peer (S on a peer in the overview; an optimization, t, measures it too where RPS is auto), kept across restarts; a tunnel not measured yet has none. Or a rate like 500mbit for every tunnel. It costs a little of the peak throughput.",
+    },
+    SettingRow {
+        key: "breakout_fastpath",
+        label: "Breakout fast path",
+        scope: Scope::Local,
+        help: "A fast path for the local breakouts (a flowtable of nftables, in software): once a connection of a device is established and the firewall of the box let it through, its packets skip connection tracking, routing and the firewall rules (several times faster per core) until it ends or has been idle for 30 s. on: where the kernel has flowtables (the breakout's status says whether). off: every packet the full way.",
     },
     SettingRow {
         key: "control_port",
