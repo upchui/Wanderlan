@@ -155,14 +155,18 @@ impl fmt::Display for TcRule {
     }
 }
 
-/// The program of ours in one direction of an interface, as tc tells it.
+/// The program of ours in one direction of an interface, as tc tells it
+/// (or its pins on TCX, [`super::tcx`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookState {
     /// The hash of its spec ([`HookSpec::hash`], from the name of the
-    /// filter); `None`: the VLAN filter of an older version (`wl-vlan …`)
-    /// in its place, replaced in place.
+    /// filter, on TCX from the name of the program); `None`: the VLAN
+    /// filter of an older version (`wl-vlan …`) in its place, replaced in
+    /// place, or a program on TCX that is not known.
     pub hash: Option<u32>,
-    /// The name of the filter ([`HookSpec::name`]).
+    /// The name of the filter ([`HookSpec::name`]); on TCX that of the spec
+    /// where this daemon knows it (else only `wl i<hash>`; empty where the
+    /// program is not known).
     pub name: String,
     /// This daemon loaded the program (not one it found in place, which a
     /// daemon before left: its program learns into the map of that one,
@@ -186,8 +190,12 @@ pub struct IfTc {
     /// A classic `ingress` qdisc is in its place (the same handle): no
     /// clsact qdisc can be added, so both directions are [`IfTc::taken`].
     pub ingress_qdisc: bool,
-    /// The programs of ours, by direction ([`super::hook`]).
+    /// The programs of ours on filters of `cls_bpf`, by direction
+    /// ([`super::hook`]).
     pub hooks: BTreeMap<Direction, HookState>,
+    /// The programs of ours on TCX links, by direction ([`super::tcx`]; an
+    /// interface without a qdisc may have them).
+    pub tcx: BTreeMap<Direction, HookState>,
     /// The filter of an older version that splits packets (`wl-frag-…` on
     /// the egress, [`super::frag::FRAG_PRIO`]): it is removed.
     pub old_frag: bool,
@@ -223,7 +231,8 @@ pub struct IfTc {
 }
 
 impl IfTc {
-    /// True if nothing of wanderlan's is on the qdisc.
+    /// True if nothing of wanderlan's is on the qdisc (its TCX links do not
+    /// count, [`IfTc::tcx`]).
     pub fn nothing_ours(&self) -> bool {
         self.hooks.is_empty()
             && !self.old_frag
@@ -260,6 +269,35 @@ pub trait TcOps: Send + Sync {
         index: u32,
         direction: Direction,
     ) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Puts the program for `spec` on interface `index` through a TCX link
+    /// (pinned, [`super::tcx`]), replacing the program in the link there in
+    /// place. No qdisc is needed.
+    fn set_tcx_hook(
+        &self,
+        index: u32,
+        spec: &HookSpec,
+    ) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Removes the TCX link of the program of a direction (detached, its
+    /// pins gone).
+    fn del_tcx_hook(
+        &self,
+        index: u32,
+        direction: Direction,
+    ) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// True if the programs go on TCX links ([`super::tcx::on`]), false
+    /// if on filters of `cls_bpf`.
+    fn tcx(&self) -> bool {
+        false
+    }
+
+    /// Where the programs go and why, where the daemon decided it at its
+    /// start ([`super::tcx::start`]).
+    fn bpf_attach(&self) -> Option<crate::api::BpfAttach> {
+        None
+    }
 
     /// Removes the filter of an older version that splits packets.
     fn del_old_frag(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;

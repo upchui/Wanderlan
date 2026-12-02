@@ -46,7 +46,7 @@ check "the NAT gave the two boxes different ports" \
   test "$(peer_of site1 natc1 .endpoint)" != "$(peer_of site1 natc2 .endpoint)"
 uplink=$(x site1 "ip -o -4 addr show | awk '/ 10\\.100\\.1\\.10\\// {print \$2; exit}'")
 check "site1 learns them from the keepalives on the way in of its uplink $uplink (BPF, learn=51822)" \
-  x site1 "tc filter show dev $uplink ingress | grep -qE ' wl i[0-9a-f]{8} learn=51822( |$)'"
+  x site1 "wl-hooks $uplink ingress | grep -qE '^wl i[0-9a-f]{8} learn=51822( |$)'"
 for s in site1 natc1; do
   check "$s: nothing of that in nftables (no sets ep-…, no rules wl learn or wl fixed)" \
     x "$s" "! nft list table ip wanderlan 2>/dev/null | grep -qE 'set ep-|wl learn|wl fixed'"
@@ -54,9 +54,9 @@ done
 check "a client tunnel is VXLAN from and to port 51822" \
   x natc1 "ip -d link show \$(tun site1) | grep -q 'vxlan id [0-9]* .*srcport 51822 51823 dstport 51822'"
 check "natc1: its tunnel to site1 sends from 51822 by its program (nat=51822)" \
-  x natc1 "tc filter show dev \$(tun site1) egress | grep -qE ' wl e[0-9a-f]{8} .*nat=51822'"
+  x natc1 "wl-hooks \$(tun site1) egress | grep -qE '^wl e[0-9a-f]{8} .*nat=51822'"
 check "site1: its tunnel to natc1 too" \
-  x site1 "tc filter show dev \$(tun natc1) egress | grep -qE ' wl e[0-9a-f]{8} .*nat=51822'"
+  x site1 "wl-hooks \$(tun natc1) egress | grep -qE '^wl e[0-9a-f]{8} .*nat=51822'"
 check "site1 sends to the NAT, where natc1's packets come from" \
   x site1 "bridge fdb show dev \$(tun natc1) | grep -q '^00:00:00:00:00:00 dst 10.100.20.10 '"
 

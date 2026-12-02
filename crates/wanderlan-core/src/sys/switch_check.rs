@@ -31,6 +31,12 @@
 //!   client (`chaddr`): the requests, the replies and when the last of each
 //!   came ([`DhcpSeen`]). The daemon reads it every second.
 //!
+//! Where the programs of wanderlan hang on TCX links ([`super::tcx::on`]),
+//! these do too, before the link of the program of the interface (still
+//! first): TCX links of the daemon, not pinned, no qdisc; they go when the
+//! check or the watch ends, or with the daemon (nothing is left to
+//! remove). The rest of this doc is about their filters elsewhere.
+//!
 //! A filter this process holds counts as one of someone else
 //! ([`super::tc::IfTc::foreign`], [`super::tc::IfTc::held_switch`]): the
 //! reconcile leaves it alone, and it keeps the qdisc; only the teardown
@@ -482,6 +488,8 @@ struct Attached {
     _prog: OwnedFd,
     /// The clsact qdisc was added for it.
     added_clsact: bool,
+    /// Its TCX link, instead of a filter ([`super::tcx`]).
+    link: Option<OwnedFd>,
     /// While it is in place.
     _held: Held,
 }
@@ -499,6 +507,19 @@ async fn attach(
 ) -> Result<Attached, String> {
     let prog = load(insns, program)?;
     let held = Held::new(prog_id(prog.as_fd())?);
+    if super::tcx::on() {
+        let link = super::tcx::attach_before_main(index, Direction::Ingress, prog.as_fd())
+            .map_err(|e| format!("attach a TCX link: {e}"))?;
+        return Ok(Attached {
+            index,
+            filter,
+            name,
+            _prog: prog,
+            added_clsact: false,
+            link: Some(link),
+            _held: held,
+        });
+    }
     let fd = u32::try_from(prog.as_raw_fd()).map_err(|e| e.to_string())?;
     let added_clsact = match net.add_clsact(index).await {
         Ok(()) => true,
@@ -537,6 +558,7 @@ async fn attach(
         name,
         _prog: prog,
         added_clsact,
+        link: None,
         _held: held,
     };
     match result {
@@ -554,6 +576,12 @@ impl Attached {
     /// The filter goes (one that is gone already, also with its interface,
     /// is no error), then the qdisc where nothing else is on it.
     async fn remove(self, net: &Netlink) {
+        if let Some(link) = &self.link {
+            if let Err(e) = super::tcx::link_detach(link.as_fd()) {
+                tracing::warn!("remove {}: {e}", self.filter);
+            }
+            return;
+        }
         if let Err(e) = net.del_switch(self.index, self.filter).await {
             tracing::warn!("{e}");
         }
@@ -828,6 +856,13 @@ impl Watch {
     pub async fn verify(&mut self) {
         let mut lost = Vec::new();
         for (name, (_, f)) in &self.on {
+            // (A TCX link goes with its interface only.)
+            if let Some(link) = &f.link {
+                if !super::tcx::attached(link.as_fd()) {
+                    lost.push(name.clone());
+                }
+                continue;
+            }
             let place = (SWITCH_PRIO, WATCH_HANDLE);
             let there = self
                 .net

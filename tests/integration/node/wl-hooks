@@ -1,0 +1,25 @@
+#!/bin/bash
+# The BPF programs of wanderlan on an interface in a direction, however
+# they hang (filters of cls_bpf, which `tc filter show` lists, or TCX links,
+# which it does not): their names as the status of the daemon says them,
+# one per line ("wl i1a2b3c4d vlan=20x,30x,130>30", "wl e… mss=1406/1386").
+# With --attach, "<tcx|cls_bpf> <name>". A daemon of a version before TCX
+# says none in its status: then every filter there, as `tc filter show`
+# lists it (older versions had filters of other names: `wl-vlan …`,
+# `wl-frag-…`, flower rules with a cookie `wl:…`).
+# Usage: wl-hooks [--attach] <interface> <ingress|egress>
+set -euo pipefail
+attach=false
+if [ "${1:-}" = --attach ]; then
+  attach=true
+  shift
+fi
+status=$(wanderlan status --json)
+if jq -e 'has("bpf_programs")' <<<"$status" >/dev/null; then
+  jq -r --arg dev "$1" --arg dir "$2" --argjson attach "$attach" \
+    '.bpf_programs[] | select(.interface == $dev and .direction == $dir)
+     | if $attach then "\(.attach) \(.name)" else .name end' <<<"$status"
+else
+  tc filter show dev "$1" "$2" 2>/dev/null | grep '^filter ' \
+    | if $attach; then sed 's/^/cls_bpf /'; else cat; fi
+fi

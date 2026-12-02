@@ -18,6 +18,17 @@ ExecStartPre=-+/sbin/modprobe -a bridge vxlan veth sch_ingress cls_bpf nf_tables
 # What the kernel has, seen with full rights (the daemon sees no
 # /lib/modules): for its warnings and its status.
 ExecStartPre=-+/bin/sh -c '/usr/bin/wanderlan kernel --json > /run/wanderlan/kernel.json'
+# Where the kernel has TCX (6.6 on), the BPF programs hang on TCX links,
+# which go with their last reference: the daemon pins them (and their
+# programs) in /sys/fs/bpf/wanderlan, so that they stay while it restarts,
+# as filters of tc do. The BPF file system at /sys/fs/bpf is root's
+# (0700): the directory is made here with full rights, and only it is
+# writable for the daemon (ReadWritePaths below; pinning needs no
+# capability, only the right to write there, which root as its owner has;
+# /sys/fs/bpf itself stays read-only under ProtectKernelTunables). "-":
+# without a BPF file system there is none, and the programs hang on
+# filters of cls_bpf. The cleanup removes it again.
+ExecStartPre=-+/bin/mkdir -p -m 0700 /sys/fs/bpf/wanderlan
 ExecStart=/usr/bin/wanderland
 ExecReload=/bin/kill -HUP $MAINPID
 # After every end of the service (stop, restart, update, crash, kill):
@@ -58,8 +69,9 @@ ProtectSystem=strict
 # for IPv6) while it is configured, and puts it back afterwards; the rest of
 # /proc/sys stays read-only (ProtectKernelTunables). A NIC with one receive
 # queue gets its receive work spread over the CPUs (RPS, in
-# /sys/devices/…/queues/rx-0/rps_cpus) and the old value back on stop.
-ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf /proc/sys/net/ipv6/conf /sys/devices
+# /sys/devices/…/queues/rx-0/rps_cpus) and the old value back on stop. The
+# pins of the TCX links: see ExecStartPre above.
+ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf /proc/sys/net/ipv6/conf /sys/devices -/sys/fs/bpf/wanderlan
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

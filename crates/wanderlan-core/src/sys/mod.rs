@@ -33,6 +33,7 @@ pub mod speed;
 pub mod split;
 pub mod switch_check;
 pub mod tc;
+pub mod tcx;
 pub mod vlan;
 
 use std::collections::{BTreeMap, BTreeSet};

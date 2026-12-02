@@ -9,26 +9,31 @@
 # run, the mean of 10^6 runs on one frame, and the first run on a fresh
 # frame; each in both variants, through helpers and directly. Then the
 # program of a trunk port with a breakout in both variants on a veth pair,
-# frames sent through it without and with a tap (cloned frames). The
-# programs come from the working tree.
+# frames sent through it without and with a tap (cloned frames), as a
+# filter of cls_bpf and through a TCX link (where the kernel has TCX),
+# the ways right after each other round by round, with the empty program
+# also through no program at all. The programs come from the working tree.
 #
 # Like scripts/kernel-tests.sh: in the base image as root with CAP_NET_ADMIN,
 # CAP_BPF and CAP_PERFMON, built into the same Docker volume (on every
 # core), then run pinned to one core. Nothing else should run on the box
 # meanwhile.
 #
-# Usage: scripts/bpf-cost.sh [--core N] [--name NAME]
+# Usage: scripts/bpf-cost.sh [--core N] [--name NAME] [--veth]
 #   --core N     the core to run on (default: the fastest a container may
 #                use, by its highest frequency)
 #   --name NAME  the report: target/bench/NAME.md (default bpf-cost)
+#   --veth       only the frames through the veth pair (to repeat them)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 core=""
 name=bpf-cost
+test=per_block
 while [ $# -gt 0 ]; do
   case "$1" in
     --core) core=${2:?--core needs a core}; shift 2 ;;
     --name) name=${2:?--name needs a name}; shift 2 ;;
+    --veth) test=veth_only; shift ;;
     -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -66,7 +71,7 @@ in_base() {
       exit $status' sh "$@"
 }
 in_base -- --no-run >&2
-out=$(in_base --cpuset-cpus "$core" -- -- --ignored --exact sys::hookgen::tests::cost::per_block \
+out=$(in_base --cpuset-cpus "$core" -- -- --ignored --exact "sys::hookgen::tests::cost::$test" \
   --nocapture --test-threads=1)
 # (The test's output starts on the line of its name.)
 table=$(sed -n '/--- bpf-cost begin ---$/,/^--- bpf-cost end ---$/p' <<<"$out" | sed '1d;$d')

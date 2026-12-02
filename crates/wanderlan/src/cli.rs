@@ -701,7 +701,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Validate { file, local }) => validate(&file, local.as_deref()),
-        Some(Command::Kernel { json }) => kernel(json),
+        Some(Command::Kernel { json }) => kernel(json).await,
         Some(Command::Init { dir, force }) => init(dir.as_deref(), force),
         Some(Command::Status { json }) => status(&socket, json).await,
         Some(Command::Apply {
@@ -2466,11 +2466,14 @@ async fn connect_to(socket: &Path, network: Option<String>) -> Result<Client> {
     Ok(client.for_network(Some(name)))
 }
 
-/// `wanderlan kernel`: what this kernel has for wanderlan, and how the BPF
-/// programs get at the frames (checked where this process may load them).
-fn kernel(json: bool) -> Result<ExitCode> {
+/// `wanderlan kernel`: what this kernel has for wanderlan, how the BPF
+/// programs get at the frames and where they hang (checked where this
+/// process may load them), and the programs of wanderlan in place now.
+async fn kernel(json: bool) -> Result<ExitCode> {
     let mut report = wanderlan_core::kernel::check(Path::new("/"));
     report.functions.push(wanderlan_core::kernel::access());
+    report.functions.push(wanderlan_core::kernel::tcx());
+    report.programs = programs_in_place().await;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -2483,6 +2486,69 @@ fn kernel(json: bool) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// The BPF programs of wanderlan on the interfaces now, by interface and
+/// direction (those on TCX links only as root: the pins are the root's).
+async fn programs_in_place() -> Vec<wanderlan_core::api::BpfProgram> {
+    use wanderlan_core::sys::NetOps as _;
+    use wanderlan_core::sys::netlink::Netlink;
+    use wanderlan_core::sys::tc::Direction;
+    let Ok(net) = Netlink::connect() else {
+        return Vec::new();
+    };
+    let links = net.links().await.unwrap_or_default();
+    let found = net.programs_in_place().await.unwrap_or_default();
+    let mut out: Vec<wanderlan_core::api::BpfProgram> = found
+        .into_iter()
+        .map(
+            |(index, direction, tcx, state)| wanderlan_core::api::BpfProgram {
+                interface: links
+                    .iter()
+                    .find(|l| l.index == index)
+                    .map_or_else(|| format!("#{index}"), |l| l.name.clone()),
+                direction: match direction {
+                    Direction::Ingress => "ingress",
+                    Direction::Egress => "egress",
+                }
+                .into(),
+                attach: if tcx { "tcx" } else { "cls_bpf" }.into(),
+                program: state
+                    .hash
+                    .map(|h| wanderlan_core::sys::hook::program_name(direction, h))
+                    .unwrap_or_default(),
+                name: state.name,
+                own: state.own,
+            },
+        )
+        .collect();
+    out.sort_by(|a, b| (&a.interface, &a.direction).cmp(&(&b.interface, &b.direction)));
+    out
+}
+
+/// The programs of wanderlan as lines: interface, direction, where they
+/// hang, what they are.
+pub fn program_lines(programs: &[wanderlan_core::api::BpfProgram]) -> Vec<String> {
+    let width = programs
+        .iter()
+        .map(|p| p.interface.len())
+        .max()
+        .unwrap_or_default();
+    programs
+        .iter()
+        .map(|p| {
+            let attach = if p.attach == "tcx" { "TCX" } else { "cls_bpf" };
+            let name = if p.name.is_empty() {
+                "(not known)"
+            } else {
+                p.name.as_str()
+            };
+            format!(
+                "  {:<width$}  {:<7}  {attach:<7}  {name}",
+                p.interface, p.direction
+            )
+        })
+        .collect()
 }
 
 /// The report of `wanderlan kernel` as lines.
@@ -2519,6 +2585,11 @@ pub fn kernel_lines(report: &wanderlan_core::kernel::Report) -> Vec<String> {
         Some(from) => format!("Kernel configuration: {from}"),
         None => "Kernel configuration: not found (/boot/config-<release>, /proc/config.gz); options without a module are not checked".into(),
     });
+    if !report.programs.is_empty() {
+        out.push(String::new());
+        out.push("BPF programs of wanderlan:".into());
+        out.extend(program_lines(&report.programs));
+    }
     out.push(String::new());
     let missing = report.missing();
     out.push(if missing.is_empty() {
@@ -3153,6 +3224,17 @@ async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         for program in &access.fallbacks {
             println!("  with helpers: {program}");
         }
+    }
+    if let Some(attach) = &st.bpf_attach {
+        let way = if attach.tcx {
+            "TCX links"
+        } else {
+            "filters of cls_bpf"
+        };
+        println!("BPF programs: on {way} ({})", attach.why);
+    }
+    for line in program_lines(&st.bpf_programs) {
+        println!("{line}");
     }
     println!();
     for p in &st.peers {

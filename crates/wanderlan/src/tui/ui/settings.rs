@@ -349,10 +349,11 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         ]));
     }
     // What the kernel lacks and the way wanderlan takes instead; how the
-    // BPF programs get at the frames.
+    // BPF programs get at the frames, and where they hang.
     let kernel = app.status.as_ref().map_or(&[][..], |s| &s.kernel[..]);
     let access = app.status.as_ref().and_then(|s| s.bpf_access.as_ref());
-    if !kernel.is_empty() || access.is_some() {
+    let attach = app.status.as_ref().and_then(|s| s.bpf_attach.as_ref());
+    if !kernel.is_empty() || access.is_some() || attach.is_some() {
         rows.push(Row::new(vec![
             Cell::from(Span::styled("Kernel", theme::header())),
             Cell::from(Span::styled(
@@ -371,6 +372,20 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     Cell::from(Span::styled(program.clone(), theme::warn())),
                 ]));
             }
+        }
+        if let Some(attach) = attach {
+            let way = if attach.tcx {
+                "TCX links"
+            } else {
+                "filters of cls_bpf"
+            };
+            rows.push(Row::new(vec![
+                Cell::from(Span::styled("  BPF attached", theme::dim())),
+                Cell::from(Span::styled(
+                    format!("on {way} ({})", attach.why),
+                    theme::dim(),
+                )),
+            ]));
         }
         for note in kernel {
             let (what, how) = note.split_once(": ").unwrap_or(("", note));

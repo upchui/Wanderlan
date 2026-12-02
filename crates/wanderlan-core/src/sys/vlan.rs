@@ -316,7 +316,7 @@ mod tests {
         use rtnetlink::LinkVlan;
 
         use super::*;
-        use crate::sys::bpf::restricted_async;
+        use crate::sys::bpf::{restricted, restricted_async};
         use crate::sys::hook::{HOOK_HANDLE, HOOK_PRIO};
         use crate::sys::hookgen::{self, MARKED, MARKER_PRIO};
         use crate::sys::netlink::Netlink;
@@ -715,6 +715,181 @@ mod tests {
                 "untagged: untouched, on to the marker"
             );
             net.delete_link(a).await.unwrap();
+        }
+
+        /// The release of the running kernel, and its major and minor
+        /// version.
+        fn kernel() -> (String, (u32, u32)) {
+            let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let mut parts = release.split(|c: char| !c.is_ascii_digit());
+            let mut next = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+            let version = (next(), next());
+            (release, version)
+        }
+
+        /// The programs on TCX links (Linux 6.6 on, a BPF file system at
+        /// /sys/fs/bpf: scripts/kernel-tests.sh and scripts/pi-kernels.sh
+        /// mount one), with the capabilities of the service: in place
+        /// without a qdisc, replaced in place (the same link), before the
+        /// filters of tc and after a program put first (as the counter of a
+        /// speed test is), found again by a new daemon (by its pins, what
+        /// it does by the file of the names) and replaced from there with
+        /// the pinned program as the old one, a pin of an interface that is
+        /// gone or of another index removed, nothing left after the
+        /// cleanup. Older kernels: the probe of the daemon says why not
+        /// (cls_bpf there). The line `BPF attach on …` says which way the
+        /// daemon takes here (scripts/pi-kernels.sh shows it per kernel).
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN and CAP_BPF, and a BPF file system"]
+        fn tcx_links_carry_the_programs() {
+            use std::os::fd::AsFd as _;
+
+            use crate::sys::tcx;
+            let dir = std::path::PathBuf::from("/sys/fs/bpf/wltest");
+            let probe = restricted(|| tcx::probe(&dir));
+            let (release, version) = kernel();
+            {
+                // (Past the capture of the test's output.)
+                use std::io::Write as _;
+                let way = match &probe {
+                    Ok(()) => "TCX links".to_string(),
+                    Err(e) => format!("cls_bpf ({e})"),
+                };
+                let _ = writeln!(std::io::stderr(), "BPF attach on {release}: {way}");
+            }
+            if version < (6, 6) {
+                let why = probe.expect_err("TCX before 6.6");
+                assert!(why.contains("no TCX"), "{why}");
+                return;
+            }
+            probe.unwrap();
+            tcx::set_dir(Some(dir.clone()));
+            // (The file of the names of the tests is there; the initramfs
+            // of scripts/pi-kernels.sh has no /tmp.)
+            std::fs::create_dir_all(std::env::temp_dir()).unwrap();
+            restricted_async(|| async {
+                let net = Netlink::connect().unwrap();
+                let (a, _) = pair(&net, "wlta", "wltb").await;
+                vlans(&net, "wlta", &[30, 40]).await;
+                vlans(&net, "wltb", &[30, 40, 130]).await;
+                let (to30, to40, to130) = (
+                    on(&net, "wltb", 30).await,
+                    on(&net, "wltb", 40).await,
+                    on(&net, "wltb", 130).await,
+                );
+                let egress = spec(
+                    Direction::Egress,
+                    &[(30, TcAction::Translate(130)), (40, TcAction::Drop)],
+                );
+                net.set_tcx_hook(a, &egress).await.unwrap();
+                let tc = net.tc_state().await.unwrap()[&a].clone();
+                assert!(!tc.clsact && tc.hooks.is_empty(), "no qdisc: {tc:?}");
+                assert_eq!(
+                    tc.tcx
+                        .get(&Direction::Egress)
+                        .map(|h| (h.hash, h.own, h.name.clone())),
+                    Some((Some(egress.hash()), true, egress.name()))
+                );
+                send(&on(&net, "wlta", 30).await, &frame(1));
+                send_dropped(&on(&net, "wlta", 40).await, &frame(2));
+                assert_eq!(marks(&to130), [1], "30 left as 130");
+                assert!(marks(&to30).is_empty() && marks(&to40).is_empty());
+                let link = tcx::pinned_one(&dir, a, Direction::Egress).unwrap().link;
+
+                // Replaced in place: the same link, another program.
+                let egress2 = spec(Direction::Egress, &[(30, TcAction::Translate(130))]);
+                net.set_tcx_hook(a, &egress2).await.unwrap();
+                let again = tcx::pinned_one(&dir, a, Direction::Egress).unwrap();
+                assert_eq!(again.link.id, link.id);
+                assert_ne!(again.link.prog_id, link.prog_id);
+                send(&on(&net, "wlta", 40).await, &frame(3));
+                assert_eq!(marks(&to40), [3], "40 passes now");
+
+                // Before the filters of tc: one that marks every frame
+                // still sees them, translated.
+                net.add_clsact(a).await.unwrap();
+                let marker = crate::sys::bpf::load(&hookgen::marker(), "test_marker").unwrap();
+                net.set_bpf(
+                    "put the marker",
+                    a,
+                    Direction::Egress,
+                    (MARKER_PRIO, 1),
+                    u32::try_from(marker.as_raw_fd()).unwrap(),
+                    "test marker".into(),
+                )
+                .await
+                .unwrap();
+                send(&on(&net, "wlta", 30).await, &frame(4));
+                assert_eq!(arrived(&to130), [(4, true)], "translated, then marked");
+                net.del_clsact(a).await.unwrap();
+
+                // A program put first (as the counter of a speed test)
+                // runs before ours: this one ends it (TC_ACT_OK is
+                // TCX_PASS), so ours never sees the frame.
+                let first = tcx::attach_before_main(a, Direction::Egress, marker.as_fd()).unwrap();
+                let (progs, _) = tcx::query(a, Direction::Egress).unwrap();
+                assert_eq!(progs.len(), 2);
+                assert_eq!(progs[1], again.link.prog_id, "ours after it");
+                send(&on(&net, "wlta", 30).await, &frame(5));
+                assert_eq!(arrived(&to30), [(5, true)], "marked, never translated");
+                tcx::link_detach(first.as_fd()).unwrap();
+                drop(first);
+
+                // A new daemon finds it (what it does too), not as its own,
+                // and puts its program in place of it.
+                let new = Netlink::connect().unwrap();
+                let found = new.tc_state().await.unwrap()[&a].tcx[&Direction::Egress].clone();
+                assert_eq!(
+                    (found.hash, found.own, found.name),
+                    (Some(egress2.hash()), false, egress2.name())
+                );
+                new.set_tcx_hook(a, &egress2).await.unwrap();
+                assert_eq!(
+                    tcx::pinned_one(&dir, a, Direction::Egress).unwrap().link.id,
+                    link.id
+                );
+                assert!(new.tc_state().await.unwrap()[&a].tcx[&Direction::Egress].own);
+
+                // Stale pins: one of an index whose interface has no such
+                // link (that of wlta under it), those of an interface that
+                // is gone. Both go; the link of wlta stays.
+                let (c, _) = pair(&net, "wltc", "wltd").await;
+                let ingress = spec(Direction::Ingress, &[(40, TcAction::Drop)]);
+                new.set_tcx_hook(c, &ingress).await.unwrap();
+                let of_a = tcx::get(&tcx::link_path(&dir, a, Direction::Egress)).unwrap();
+                let wrong = tcx::link_path(&dir, c, Direction::Egress);
+                tcx::pin(of_a.as_fd(), &wrong).unwrap();
+                drop(of_a);
+                net.delete_link(c).await.unwrap();
+                let state = new.tc_state().await.unwrap();
+                assert!(!state.contains_key(&c), "{state:?}");
+                for path in [
+                    wrong,
+                    tcx::link_path(&dir, c, Direction::Ingress),
+                    tcx::prog_path(&dir, c, Direction::Ingress),
+                ] {
+                    assert!(!path.exists(), "{} left", path.display());
+                }
+                assert!(state[&a].tcx.contains_key(&Direction::Egress));
+                send(&on(&net, "wlta", 30).await, &frame(6));
+                assert_eq!(marks(&to130), [6]);
+
+                // Taken away; then put there again and everything cleared:
+                // no link, no pin, no directory.
+                new.del_tcx_hook(a, Direction::Egress).await.unwrap();
+                assert!(tcx::query(a, Direction::Egress).unwrap().0.is_empty());
+                send(&on(&net, "wlta", 30).await, &frame(7));
+                assert_eq!(marks(&to30), [7], "no program");
+                new.set_tcx_hook(a, &egress2).await.unwrap();
+                assert_eq!(tcx::clear(&dir, true), Ok(1));
+                assert!(!dir.exists());
+                assert!(tcx::query(a, Direction::Egress).unwrap().0.is_empty());
+                net.delete_link(a).await.unwrap();
+            });
+            tcx::set_dir(None);
         }
     }
 }

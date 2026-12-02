@@ -48,6 +48,13 @@ pub struct FakeState {
     pub refuse_breakout: BTreeSet<String>,
     /// The specs of the programs, by index and direction.
     pub hooks: BTreeMap<(u32, Direction), HookSpec>,
+    /// The specs of the programs on TCX links, by index and direction.
+    pub tcx_hooks: BTreeMap<(u32, Direction), HookSpec>,
+    /// The programs go on TCX links ([`TcOps::tcx`]).
+    pub tcx: bool,
+    /// Putting a program on a TCX link fails, and the programs go on
+    /// cls_bpf from then on (as [`super::tcx::failed`]).
+    pub tcx_fails: bool,
     /// Bridge FDB entries.
     pub fdb: Vec<FdbEntry>,
     /// Log of all mutating calls, e.g. `create_bridge br0`.
@@ -350,6 +357,24 @@ impl FakeNet {
         s.hooks.get(&(index, direction)).cloned()
     }
 
+    /// The spec of the program on the TCX link of a link in a direction.
+    pub fn tcx_hook(&self, name: &str, direction: Direction) -> Option<HookSpec> {
+        let s = self.lock();
+        let index = s.links.values().find(|l| l.name == name)?.index;
+        s.tcx_hooks.get(&(index, direction)).cloned()
+    }
+
+    /// The programs go on TCX links (or on cls_bpf filters).
+    pub fn set_tcx(&self, on: bool) {
+        self.lock().tcx = on;
+    }
+
+    /// Putting a program on a TCX link fails from now on (the programs then
+    /// go on cls_bpf).
+    pub fn fail_tcx(&self) {
+        self.lock().tcx_fails = true;
+    }
+
     /// The tc state of a link by name, to change (with a clsact qdisc).
     fn with_tc(&self, name: &str, change: impl FnOnce(&mut IfTc)) {
         let mut s = self.lock();
@@ -430,7 +455,7 @@ impl FakeNet {
         };
         let own =
             s.tc.get(&index)
-                .is_some_and(|t| t.hooks.values().any(|h| h.own));
+                .is_some_and(|t| t.hooks.values().chain(t.tcx.values()).any(|h| h.own));
         if own {
             *s.counts.entry((index, what)).or_default() += n;
         }
@@ -444,6 +469,10 @@ impl FakeNet {
         for t in s.tc.values_mut() {
             for hook in t.hooks.values_mut() {
                 hook.hash = parse_name(&hook.name).map(|n| n.hash);
+                hook.own = false;
+            }
+            // (On TCX the names stay in the file of the daemon before.)
+            for hook in t.tcx.values_mut() {
                 hook.own = false;
             }
         }
@@ -726,11 +755,13 @@ impl NetOps for FakeNet {
             s.vlans.remove(&peer);
             s.tc.remove(&peer);
             s.hooks.retain(|(i, _), _| *i != peer);
+            s.tcx_hooks.retain(|(i, _), _| *i != peer);
         }
         s.vlans.remove(&index);
         s.tc.remove(&index);
         s.roots.remove(&index);
         s.hooks.retain(|(i, _), _| *i != index);
+        s.tcx_hooks.retain(|(i, _), _| *i != index);
         s.remotes.remove(&index);
         s.ipv4.remove(&index);
         let ports: Vec<u32> = s
@@ -875,13 +906,13 @@ impl TcOps for FakeNet {
         // The counters go with the last program of this daemon there.
         let counting: BTreeSet<u32> =
             s.tc.iter()
-                .filter(|(_, t)| t.hooks.values().any(|h| h.own))
+                .filter(|(_, t)| t.hooks.values().chain(t.tcx.values()).any(|h| h.own))
                 .map(|(index, _)| *index)
                 .collect();
         s.counts.retain(|(index, _), _| counting.contains(index));
         Ok(s.tc
             .iter()
-            .filter(|(_, t)| t.clsact || t.ingress_qdisc)
+            .filter(|(_, t)| t.clsact || t.ingress_qdisc || !t.tcx.is_empty())
             .map(|(k, v)| (*k, v.clone()))
             .collect())
     }
@@ -907,8 +938,18 @@ impl TcOps for FakeNet {
         let mut s = self.lock();
         s.calls.push(format!("del_clsact #{index}"));
         s.hooks.retain(|(i, _), _| *i != index);
+        // (The TCX links stay: they need no qdisc.)
         match s.tc.remove(&index) {
-            Some(t) if t.clsact => Ok(()),
+            Some(t) if t.clsact => {
+                if !t.tcx.is_empty() {
+                    let left = IfTc {
+                        tcx: t.tcx,
+                        ..IfTc::default()
+                    };
+                    s.tc.insert(index, left);
+                }
+                Ok(())
+            }
             _ => Err(err("del clsact", "No such file or directory")),
         }
     }
@@ -987,6 +1028,64 @@ impl TcOps for FakeNet {
             Some(_) => Ok(()),
             None => Err(err("remove the BPF program", "No such file or directory")),
         }
+    }
+
+    async fn set_tcx_hook(&self, index: u32, spec: &HookSpec) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls
+            .push(format!("set_tcx_hook #{index} {}", spec.name()));
+        let op = "put the BPF program in place (TCX)";
+        if let Some(why) = &s.no_bpf {
+            return Err(err(op, why));
+        }
+        if s.tcx_fails {
+            s.tcx = false;
+            return Err(err(op, "Invalid argument"));
+        }
+        if !s.links.contains_key(&index) {
+            return Err(err(op, "No such device"));
+        }
+        let refuse_breakout = spec.breakout != super::hook::BreakoutHook::default()
+            && s.links
+                .get(&index)
+                .is_some_and(|l| s.refuse_breakout.contains(&l.name));
+        if (s.refuse_mss && spec.mss.is_some())
+            || (s.refuse_split && !spec.split.is_empty())
+            || refuse_breakout
+        {
+            return Err(err(op, "load the BPF program: Permission denied"));
+        }
+        s.tc.entry(index).or_default().tcx.insert(
+            spec.direction,
+            HookState {
+                hash: Some(spec.hash()),
+                name: spec.name(),
+                own: true,
+            },
+        );
+        s.tcx_hooks.insert((index, spec.direction), spec.clone());
+        Ok(())
+    }
+
+    async fn del_tcx_hook(&self, index: u32, direction: Direction) -> SysResult<()> {
+        let mut s = self.lock();
+        let dir = match direction {
+            Direction::Ingress => "ingress",
+            Direction::Egress => "egress",
+        };
+        s.calls.push(format!("del_tcx_hook #{index} {dir}"));
+        s.tcx_hooks.remove(&(index, direction));
+        if let Some(entry) = s.tc.get_mut(&index) {
+            entry.tcx.remove(&direction);
+            if entry.tcx.is_empty() && !entry.clsact && !entry.ingress_qdisc {
+                s.tc.remove(&index);
+            }
+        }
+        Ok(())
+    }
+
+    fn tcx(&self) -> bool {
+        self.lock().tcx
     }
 
     async fn del_old_frag(&self, index: u32) -> SysResult<()> {

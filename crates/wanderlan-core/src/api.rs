@@ -1110,6 +1110,14 @@ pub struct Status {
     /// loads no programs, or an older one).
     #[serde(default)]
     pub bpf_access: Option<BpfAccess>,
+    /// Where the BPF programs hang: TCX links or cls_bpf filters (none from
+    /// a daemon that loads no programs, or an older one).
+    #[serde(default)]
+    pub bpf_attach: Option<BpfAttach>,
+    /// The BPF programs of wanderlan on the interfaces of the box, by
+    /// interface and direction.
+    #[serde(default)]
+    pub bpf_programs: Vec<BpfProgram>,
 }
 
 /// The way the BPF programs of the daemon read and write the frames,
@@ -1158,6 +1166,46 @@ impl BpfAccess {
         }
         out
     }
+}
+
+/// Where the BPF programs of the daemon hang on the interfaces, decided at
+/// its start (`crate::sys::tcx`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BpfAttach {
+    /// On TCX links (pinned in `/sys/fs/bpf/wanderlan`); else on filters of
+    /// `cls_bpf` on a clsact qdisc.
+    pub tcx: bool,
+    /// Why ("the kernel has TCX; …", "the kernel has no TCX (…)",
+    /// "WANDERLAN_BPF_ATTACH=cls_bpf", "TCX failed: …").
+    pub why: String,
+}
+
+impl BpfAttach {
+    /// The way in a word: `tcx` or `cls_bpf`.
+    pub fn way(&self) -> &'static str {
+        if self.tcx { "tcx" } else { "cls_bpf" }
+    }
+}
+
+/// A BPF program of wanderlan on an interface, for the status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BpfProgram {
+    /// The interface.
+    pub interface: String,
+    /// `ingress` or `egress`.
+    pub direction: String,
+    /// `tcx` (a link) or `cls_bpf` (a filter).
+    pub attach: String,
+    /// What it is and does (`wl i1a2b3c4d vlan=20x,30x,130>30`; on TCX
+    /// only `wl i1a2b3c4d` for one a daemon before put there, whose spec
+    /// this one does not know).
+    pub name: String,
+    /// The name of the program in the kernel (`wl_i_1a2b3c4d`; empty where
+    /// it is not known).
+    pub program: String,
+    /// This daemon put it there (one of a daemon before counts into the map
+    /// of that one).
+    pub own: bool,
 }
 
 /// A mapped VLAN that also arrives as it is at its trunk: the trunk is in

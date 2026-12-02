@@ -13,6 +13,9 @@
 # bounding set, and root gets all back at exec.)
 # Runs in the image of the stage `pikernel` (see scripts/pi-kernels.sh), with
 # the test binary at /kernel-tests and a cache for the packages at /cache.
+# A BPF file system is mounted at /sys/fs/bpf (the TCX links of 6.6 on are
+# pinned there; the line `BPF attach on …` says which way the daemon takes
+# on each kernel).
 #
 # A kernel is <series>:<variant>:
 #   6.18:v8, 6.18:2712   Raspberry Pi OS 12+ (v8: Pi 3/4/400/Zero 2/CM4,
@@ -219,6 +222,8 @@ initramfs() {
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
+# (For the pins of the TCX links; older kernels refuse TCX anyway.)
+mount -t bpf bpf /sys/fs/bpf 2>/dev/null || echo "no BPF file system"
 for m in $(cat /modules/order); do insmod "/modules/$m" || echo "insmod $m failed"; done
 echo "IN-KERNEL $(uname -r) $(uname -m)"
 /kernel-tests --include-ignored --test-threads=1 ::in_kernel::

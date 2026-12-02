@@ -2,14 +2,18 @@
 # What of wanderlan is on this host, one line each, without ids and hashes:
 # the same state gives the same lines (an update can be compared with a
 # fresh start), nothing of wanderlan gives none. Its links (also of older
-# versions), every clsact qdisc and tc filter, nftables tables, rules and
-# routes (proto 87), records of values to put back, the API socket, the
-# daemon.
+# versions), every clsact qdisc and tc filter, its programs on TCX links
+# and their pins (by interface name), nftables tables, rules and routes
+# (proto 87), records of values to put back, the API socket, the daemon.
 #   wl-state --bpf     the BPF programs and maps this host uses ("prog <id>",
-#                      "map <id>"): attached to its interfaces, held by its
-#                      wanderland processes, and the maps of those programs
+#                      "map <id>"): attached to its interfaces (filters and
+#                      TCX links), held by its wanderland processes, and the
+#                      maps of those programs
 #   wl-state --kernel  every BPF program and map of wanderlan in the kernel,
 #                      which all containers share ("prog <id> <name>")
+#   wl-state --ids <interface> <ingress|egress>
+#                      the ids of the programs of wanderlan there, on a
+#                      filter or a TCX link
 set -uo pipefail
 
 case "${1:-}" in
@@ -25,6 +29,12 @@ case "${1:-}" in
         bpftool -j prog show id "$id" 2>/dev/null | jq -r '.map_ids[]? | "map \(.)"'
       done
     } | grep . | sort -u
+    exit 0
+    ;;
+  --ids)
+    bpftool -j net show dev "$2" | jq -r --arg dir "$3" '.[] | (.tc // [])[]
+      | select((.kind // "") | test($dir)) | select((.name // "") | test("^wl[ _][ie][_0-9a-f]"))
+      | .id // .prog_id'
     exit 0
     ;;
   --kernel)
@@ -50,12 +60,29 @@ for dev in $(ip -o link show | awk -F': ' '{sub(/@.*/, "", $2); print $2}'); do
       | sed -E 's/ (direct-action|not_in_hw|in_hw|skip_hw|skip_sw|id [0-9]+|tag [0-9a-f]+).*//; s/ ([ie])[0-9a-f]{8}( |$)/ \1\2/; s/ +$//'
   done
 done
+# TCX links (bpftool lists them as tcx/ingress, tcx/egress; tc does not),
+# of programs of wanderlan (wl_i_…, wl_e_…, wl_speed, wl_marker, wl_watch).
+bpftool -j net show 2>/dev/null | jq -r '.[] | (.tc // [])[] | select((.kind // "") | test("^tcx"))
+  | select((.name // "") | startswith("wl_"))
+  | "tcx \(.devname) \(if (.kind | test("ingress")) then "ingress" else "egress" end) \(.name)"' \
+  | sed -E 's/ wl_([ie])_[0-9a-f]{8}$/ wl_\1/' | sort
+# The directory of the pins and the pins (by the name of the interface).
+pins=/sys/fs/bpf/wanderlan
+if [ -d "$pins" ]; then
+  echo "dir $pins"
+  for p in "$pins"/*; do
+    [ -e "$p" ] || continue
+    n=${p##*/}
+    dev=$(ip -o link show | awk -F': ' -v i="${n%%-*}" '$1 == i {sub(/@.*/, "", $2); print $2}')
+    echo "pin ${dev:-${n%%-*}}-${n#*-}"
+  done | sort
+fi
 nft list tables 2>/dev/null | grep wanderlan | sed 's/^table /nft /'
 for family in -4 -6; do
   ip "$family" rule show 2>/dev/null | grep -w 'proto 87' | sed "s/^/rule $family /"
   ip "$family" route show table all proto 87 2>/dev/null | sed "s/^/route $family /"
 done
-for file in /run/wanderlan/wanderlan.sock /var/lib/wanderlan/breakout-sysctl /var/lib/wanderlan/rps-before; do
+for file in /run/wanderlan/wanderlan.sock /run/wanderlan/tcx-names /var/lib/wanderlan/breakout-sysctl /var/lib/wanderlan/rps-before; do
   [ ! -e "$file" ] || echo "file $file"
 done
 pgrep -x wanderland >/dev/null && echo "process wanderland"

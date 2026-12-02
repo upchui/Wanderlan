@@ -56,6 +56,64 @@ pub fn access() -> Function {
     }
 }
 
+/// The name of the function [`tcx`] tells about.
+pub const TCX: &str = "TCX links";
+
+/// Where the BPF programs of the daemon will hang on this kernel (see
+/// [`crate::sys::tcx`]): the daemon's probe, in a thread with its
+/// capabilities (a link of the smallest program on the loopback interface,
+/// pinned in [`crate::sys::tcx::PIN_DIR`], opened again, removed; the
+/// directory too where the probe made it). Unknown where this process may
+/// not load BPF programs (no root).
+pub fn tcx() -> Function {
+    use crate::sys::{caps, tcx};
+    let dir = Path::new(tcx::PIN_DIR);
+    let existed = dir.exists();
+    let probe = caps::with_caps(caps::SERVICE, || tcx::probe(dir));
+    if !existed {
+        let _ = std::fs::remove_dir(dir);
+    }
+    let setting = if tcx::DEFAULT_TCX {
+        String::new()
+    } else {
+        format!(" with {}=tcx (the default is cls_bpf)", tcx::TCX_ENV)
+    };
+    let unknown = |e: String| {
+        (
+            Verdict::Unknown,
+            format!("not checked: {e} (the service decides at its start, see `wanderlan status`)"),
+        )
+    };
+    let (verdict, text) = match probe {
+        Err(e) => unknown(e),
+        Ok(Ok(())) => (
+            Verdict::Ok,
+            format!(
+                "the BPF programs hang on TCX links{setting}, pinned in {}",
+                tcx::PIN_DIR
+            ),
+        ),
+        Ok(Err(e)) if !is_root() => unknown(e),
+        Ok(Err(why)) => (
+            Verdict::Fallback,
+            format!("the BPF programs hang on filters of cls_bpf: {why}"),
+        ),
+    };
+    Function {
+        name: TCX.into(),
+        required: false,
+        verdict,
+        text,
+    }
+}
+
+/// True if this process runs as root.
+#[allow(unsafe_code)]
+fn is_root() -> bool {
+    // SAFETY: no arguments, cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
 use serde::{Deserialize, Serialize};
 
 /// Whether the kernel has a module.
@@ -160,6 +218,10 @@ pub struct Report {
     pub config: Option<String>,
     /// The functions of wanderlan.
     pub functions: Vec<Function>,
+    /// The BPF programs of wanderlan on the interfaces now (on TCX links
+    /// and on filters; `wanderlan kernel` as root).
+    #[serde(default)]
+    pub programs: Vec<crate::api::BpfProgram>,
 }
 
 impl Report {
@@ -315,6 +377,7 @@ pub fn check(root: &Path) -> Report {
         options,
         config: config.map(|(from, _)| from),
         functions: Vec::new(),
+        programs: Vec::new(),
     };
     report.functions = functions(&report);
     report

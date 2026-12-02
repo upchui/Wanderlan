@@ -182,6 +182,10 @@ for s in alpha beta; do
   check "$s: the BPF programs get at the frames directly" \
     test "$(x "$s" "wanderlan status --json | jq -r .bpf_access.way")" = direct
   check "$s: CAP_PERFMON not even permitted to any thread of the daemon" perfmon_out "$s" CapPrm
+  # The kernel of the tests has TCX, the host a BPF file system of its own:
+  # the unit made the directory of the pins, the daemon could pin there.
+  check "$s: the BPF programs hang on TCX links (pinned in /sys/fs/bpf/wanderlan)" \
+    x "$s" "wanderlan status --json | jq -e '.bpf_attach.tcx' && test -d /sys/fs/bpf/wanderlan"
 done
 expect_none "the kernel has no BPF program or map of wanderlan (no other test runs)" bpf_orphans alpha
 for c in c-alpha c-beta; do
@@ -300,14 +304,16 @@ done
 healthy
 
 begin "Splitting packets under the hardened unit (CAP_BPF, the call bpf), and taken down"
-# The ids of the programs of beta's tunnel to alpha (`tc filter show` says
-# them); released: the kernel has no program with that id any more (it
-# never uses an id again).
-split_ids() { x beta "tc filter show dev \$(tun alpha) egress | sed -n 's/.* id \([0-9][0-9]*\) .*/\1/p'"; }
+# The ids of the programs of beta's tunnel to alpha (on a TCX link or a
+# filter, bpftool says them); released: the kernel has no program with that
+# id any more (it never uses an id again).
+split_ids() { x beta "wl-state --ids \$(tun alpha) egress"; }
 released() { [ -n "$1" ] && ! x beta "bpftool prog show id $1" >/dev/null 2>&1; }
 check "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
 wait_for 30 "beta splits IPv4 packets larger than 1446 bytes on its tunnel to alpha (BPF loaded)" \
-  x beta "tc filter show dev \$(tun alpha) egress | grep -qE ' wl e[0-9a-f]* (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1446 '"
+  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1446( |$)'"
+check "beta: on a TCX link, no filter of tc" \
+  x beta "wl-hooks --attach \$(tun alpha) egress | grep -q '^tcx wl e' && [ -z \"\$(tc filter show dev \$(tun alpha) egress)\" ]"
 ids=$(split_ids)
 check "the kernel has the program of the filter (id ${ids:-none})" \
   eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
@@ -318,13 +324,13 @@ check "beta stopped: no tunnel left, its program released" \
 nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta started again: it splits again (fragments inside)" \
-  x beta "tc filter show dev \$(tun alpha) egress | grep -qE ' wl e[0-9a-f]* (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1446 '"
+  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1446( |$)'"
 ids=$(split_ids)
 check "the kernel has the program of the filter (id ${ids:-none})" \
   eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
 check "beta: fragments auto again" x beta "wanderlan settings fragments default --confirm"
 wait_for 30 "beta no longer splits them (the path keeps the fragments; its program only clamps the MSS)" \
-  x beta "! tc filter show dev \$(tun alpha) egress | grep -q 'frag=\|wl-frag' && tc filter show dev \$(tun alpha) egress | grep -q ' mss='"
+  x beta "! wl-hooks \$(tun alpha) egress | grep -q 'frag=' && wl-hooks \$(tun alpha) egress | grep -q ' mss='"
 wait_for 30 "the program is released while beta runs on" released "$ids"
 wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
 healthy
@@ -345,7 +351,7 @@ check "beta: and wrote down the value before" x beta "grep -q 'ipv4/conf/$uplink
 check "beta: the nftables table is there (the NAT modules load), none of the bridge" \
   x beta "nft list table inet wanderlan-breakout >/dev/null && ! nft list table bridge wanderlan-breakout 2>/dev/null"
 wait_for 30 "beta: the program of trunk0 sends VLAN 20 to its router (loaded under the unit)" \
-  x beta "tc filter show dev trunk0 ingress | grep -q ' bo=20'"
+  x beta "wl-hooks trunk0 ingress | grep -q ' bo=20'"
 x beta "systemctl stop wanderland"
 check "beta: after a stop forwarding on $uplink is off again" test "$(forwarding)" = 0
 check "beta: no breakout interface, table or rule is left" \
@@ -384,8 +390,8 @@ apt_get() {
 # What beta gets configured below, in place: the mapping (BPF both ways on
 # trunk0), the split on its tunnel to alpha and the breakout.
 features() {
-  x beta "tc filter show dev trunk0 ingress | grep -q '130>30' && tc filter show dev trunk0 egress | grep -q '30>130' \
-    && tc filter show dev \$(tun alpha) egress | grep -qE 'wl-frag-1446|frag=1446' \
+  x beta "wl-hooks trunk0 ingress | grep -q '130>30' && wl-hooks trunk0 egress | grep -q '30>130' \
+    && { wl-hooks \$(tun alpha) egress | grep -q 'frag=1446' || tc filter show dev \$(tun alpha) egress | grep -q 'wl-frag-1446'; } \
     && wanderlan status --json | jq -e '.breakout[0].ready' >/dev/null"
 }
 works() { # works <when>
@@ -393,8 +399,9 @@ works() { # works <when>
   wait_for 30 "VLAN 30 (130 at beta) works $1" x c-alpha "ping -c 2 -i 0.2 -W 1 10.30.0.2"
   wait_for 30 "packets of 1500 bytes pass $1" x c-beta "ping -c 2 -i 0.2 -W 1 -s 1472 10.20.0.1"
 }
-# Interfaces and directions with more than one tc filter.
-doubled() { x "$1" wl-state | awk '$1 == "filter" {print $2, $3}' | sort | uniq -d; }
+# Interfaces and directions with more than one tc filter or program on a TCX
+# link (one of each too: a frame would meet both).
+doubled() { x "$1" wl-state | awk '$1 == "filter" || $1 == "tcx" {print $2, $3}' | sort | uniq -d; }
 # gone <host> <wl-state --bpf of before>: none of those programs and maps is
 # in the kernel any more (the kernel never reuses an id).
 gone() {
@@ -454,7 +461,7 @@ after_change() {
   works "after the $1"
   check "beta: none of the $(grep -c . <<<"$before") BPF programs and maps of the version before is left" \
     gone beta "$before"
-  expect_none "beta: at most one tc filter per interface and direction (nothing twice)" doubled beta
+  expect_none "beta: at most one tc filter or TCX program per interface and direction (nothing twice)" doubled beta
   now=$(x beta "wl-state --bpf")
   check "beta uses BPF programs ($(grep -c '^prog' <<<"$now")), the kernel lists them as wanderlan's" \
     eval 'grep -q "^prog" <<<"$now" && listed beta "$now"'
@@ -467,9 +474,9 @@ show_state() {
   tunnel=$(x "$1" "tun alpha")
   echo "  info  $3:"
   sed 's/^/          /' <<<"$shown"
-  check "wl-state sees the bridge, the filters of the tunnel and of trunk0 both ways, nftables" \
-    eval 'grep -q "^link br0$" <<<"$shown" && grep -q "^filter $tunnel egress " <<<"$shown" \
-      && grep -q "^filter trunk0 ingress " <<<"$shown" && grep -q "^filter trunk0 egress " <<<"$shown" \
+  check "wl-state sees the bridge, the programs of the tunnel and of trunk0 both ways, nftables" \
+    eval 'grep -q "^link br0$" <<<"$shown" && grep -Eq "^(filter|tcx) $tunnel egress " <<<"$shown" \
+      && grep -Eq "^(filter|tcx) trunk0 ingress " <<<"$shown" && grep -Eq "^(filter|tcx) trunk0 egress " <<<"$shown" \
       && grep -q "^nft " <<<"$shown"'
 }
 
@@ -499,9 +506,13 @@ after_change update
 # frames to the router by the table bridge wanderlan-breakout; now the
 # program of trunk0 does.
 wait_for 30 "beta: no table bridge wanderlan any more, the program of its tunnel to alpha clamps (mss=)" \
-  x beta "! nft list table bridge wanderlan 2>/dev/null && tc filter show dev \$(tun alpha) egress | grep -q ' mss=[0-9]*/[0-9]* '"
+  x beta "! nft list table bridge wanderlan 2>/dev/null && wl-hooks \$(tun alpha) egress | grep -qE ' mss=[0-9]+/[0-9]+( |$)'"
 wait_for 30 "beta: no table bridge wanderlan-breakout any more, the program of trunk0 sends VLAN 20 to its router" \
-  x beta "! nft list table bridge wanderlan-breakout 2>/dev/null && tc filter show dev trunk0 ingress | grep -q ' bo=20'"
+  x beta "! nft list table bridge wanderlan-breakout 2>/dev/null && wl-hooks trunk0 ingress | grep -q ' bo=20'"
+# $prev_ver hung them on filters of cls_bpf (its cleanup removed them),
+# $new_ver on TCX links.
+check "beta ($new_ver): the programs on TCX links, no filter of wanderlan left" \
+  x beta "wl-hooks --attach trunk0 ingress | grep -q '^tcx ' && ! tc filter show dev trunk0 ingress | grep -q ' wl '"
 state=$(settled beta)
 show_state beta "$state" "what of wanderlan is on beta after the update"
 as_fresh "beta: the update left exactly what a fresh start of $new_ver builds" beta "$state"

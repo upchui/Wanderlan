@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use wanderlan_core::sys::{bpf, caps};
+use wanderlan_core::sys::{bpf, caps, tcx};
 
 /// Command line of the daemon.
 #[derive(Debug, Parser)]
@@ -107,6 +107,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Where the programs hang: TCX links or filters of cls_bpf
+    // (wanderlan_core::sys::tcx; its probe pins in the directory of the
+    // running daemon, so only once the lock is held).
+    if access.is_some() {
+        let force = std::env::var(tcx::TCX_ENV).ok();
+        let attach = tcx::start(force.as_deref());
+        tracing::info!(
+            "BPF programs: on {} ({})",
+            if attach.tcx {
+                "TCX links"
+            } else {
+                "filters of cls_bpf"
+            },
+            attach.why
+        );
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)

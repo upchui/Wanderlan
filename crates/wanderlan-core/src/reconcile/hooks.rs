@@ -25,6 +25,26 @@
 //! wanderlan` of older versions goes (its split horizon, MSS clamping and
 //! broadcast DHCP replies hold until they do it), those with VLAN rules
 //! after (it may still translate VLANs: no frame is translated twice).
+//!
+//! The programs go on TCX links or on filters of `cls_bpf`, as the daemon
+//! decided ([`Actual::tcx`], [`crate::sys::tcx`]); one on the other way (a
+//! daemon before decided otherwise, TCX failed, a downgrade) moves. A TCX
+//! program runs before every filter of tc on its hook, so while both are
+//! there a frame meets both programs. Each block of a program does the
+//! same to a frame it already did (the split horizon and the drops of a
+//! breakout drop it again, the MSS is clamped already, the flag of DHCP is
+//! set, the hash for NAT is the same, a keepalive is learned again, the
+//! router MAC is written again, a part of a split packet fits), but the
+//! VLAN rules: translated twice, a frame of a mapped VLAN would be
+//! dropped, or with mappings in a chain (130 > 30, 30 > 20) land in
+//! another VLAN. So a program moves at once (make before break: the new
+//! one first, the old one right after) where they do not both translate
+//! VLANs, else the old one goes first (break before make: a gap of the two
+//! calls, a millisecond or so, in which the frames of that port and
+//! direction pass without the rules, so a few frames of a mapped VLAN may
+//! leave untranslated, which their bridge VLANs mostly drop). The filters
+//! of older versions that translate VLANs (flower rules, `wl-vlan`) go
+//! before a TCX program as well (they would run after it).
 
 use std::collections::BTreeSet;
 
@@ -33,6 +53,7 @@ use crate::datapath;
 use crate::desired::Desired;
 use crate::sys::breakout_hook::uses_routers6;
 use crate::sys::tc::Direction;
+use crate::sys::tc::HookState;
 
 /// The changes of the programs, in the order they go into the plan.
 #[derive(Debug, Default)]
@@ -71,7 +92,7 @@ pub(super) fn hook_changes(
     want.retain(|_, spec| !spec.is_empty());
     let mut names: BTreeSet<&str> = want.keys().map(|(name, _)| name.as_str()).collect();
     for (index, state) in &actual.tc {
-        if !state.nothing_ours()
+        if (!state.nothing_ours() || !state.tcx.is_empty())
             && let Some(link) = actual.by_index(*index)
         {
             names.insert(link.name.as_str());
@@ -88,14 +109,31 @@ pub(super) fn hook_changes(
         let mut sets = Vec::new();
         let mut sets_vlan = Vec::new();
         let mut dels = Vec::new();
-        // Programs of ours on the interface after the changes.
+        // Programs of ours on filters of the interface after the changes.
         let mut stay = 0;
         // Splitting packets is wanted where a filter of someone else is.
         let mut frag_blocked = false;
         for direction in [Direction::Ingress, Direction::Egress] {
-            let have = state.hooks.get(&direction);
+            let on_tc = state.hooks.get(&direction);
+            let on_tcx = state.tcx.get(&direction);
+            // The program in place the way it goes, and one the other way.
+            let (have, other) = if actual.tcx {
+                (on_tcx, on_tc)
+            } else {
+                (on_tc, on_tcx)
+            };
+            let leave = |old: &HookState, moved: bool| Change::DelHook {
+                dev: dev(),
+                direction,
+                old: old.what(),
+                tcx: !actual.tcx,
+                moved,
+            };
             match want.get(&(name.to_string(), direction)) {
-                Some(spec) if state.taken.contains(&direction) => {
+                // (A TCX link takes no place of tc.)
+                Some(spec) if !actual.tcx && state.taken.contains(&direction) => {
+                    // (One of ours on TCX goes: cls_bpf is the way.)
+                    dels.extend(other.map(|o| leave(o, false)));
                     let needed = if !spec.vlan.is_empty() {
                         Some("VLAN mappings")
                     } else if !spec.split.is_empty() {
@@ -114,30 +152,58 @@ pub(super) fn hook_changes(
                     frag_blocked |= spec.frag.is_some();
                 }
                 Some(spec) => {
-                    stay += 1;
+                    if !actual.tcx {
+                        stay += 1;
+                    }
                     let same = have.and_then(|h| h.hash) == Some(spec.hash());
                     // (With the map of a daemon before.)
                     let maps = spec.learn.is_some() || uses_routers6(&spec.breakout);
                     let rebind = maps && !have.is_some_and(|h| h.own);
-                    if !same || rebind {
-                        let set = Change::SetHook {
-                            dev: dev(),
-                            spec: spec.clone(),
-                            old: have.and_then(|h| h.what()),
-                        };
-                        if spec.vlan.is_empty() {
-                            sets.push(set);
-                        } else {
-                            sets_vlan.push(set);
+                    let set = (!same || rebind).then(|| Change::SetHook {
+                        dev: dev(),
+                        spec: spec.clone(),
+                        old: have.or(other).and_then(HookState::what),
+                        tcx: actual.tcx,
+                    });
+                    let list = if spec.vlan.is_empty() {
+                        &mut sets
+                    } else {
+                        &mut sets_vlan
+                    };
+                    match (set, other) {
+                        // Both translate VLANs (one not known may): the old
+                        // one first (see the module doc).
+                        (Some(set), Some(other))
+                            if !spec.vlan.is_empty() && other.what().is_none_or(|old| old.vlan) =>
+                        {
+                            list.push(leave(other, true));
+                            list.push(set);
+                        }
+                        // The new one first, the old one with the programs
+                        // no longer wanted.
+                        (set, other) => {
+                            list.extend(set);
+                            dels.extend(other.map(|o| leave(o, true)));
                         }
                     }
                 }
                 None => {
-                    if let Some(have) = have {
+                    if let Some(have) = on_tc {
                         dels.push(Change::DelHook {
                             dev: dev(),
                             direction,
                             old: have.what(),
+                            tcx: false,
+                            moved: false,
+                        });
+                    }
+                    if let Some(have) = on_tcx {
+                        dels.push(Change::DelHook {
+                            dev: dev(),
+                            direction,
+                            old: have.what(),
+                            tcx: true,
+                            moved: false,
                         });
                     }
                 }
@@ -153,16 +219,24 @@ pub(super) fn hook_changes(
             dev: dev(),
             rule: *rule,
         }));
-        if (!sets.is_empty() || !sets_vlan.is_empty()) && !state.clsact {
+        let filters = |c: &Change| matches!(c, Change::SetHook { tcx: false, .. });
+        if (sets.iter().any(filters) || sets_vlan.iter().any(filters)) && !state.clsact {
             first.push(Change::AddClsact { dev: dev() });
+        }
+        // The flower rules of older versions run before a filter of ours
+        // (and end the classification), but after a TCX program: then they
+        // go before it, as they translate VLANs too.
+        let old_rules = state.old.iter().map(|rule| Change::DelTcRule {
+            dev: dev(),
+            rule: *rule,
+        });
+        if actual.tcx && (!sets.is_empty() || !sets_vlan.is_empty()) {
+            first.extend(old_rules);
+        } else {
+            out.old.extend(old_rules);
         }
         out.adds.extend(sets);
         out.adds_vlan.extend(sets_vlan);
-        out.old
-            .extend(state.old.iter().map(|rule| Change::DelTcRule {
-                dev: dev(),
-                rule: *rule,
-            }));
         // (Where nothing of ours can split, the old filter still does.)
         if state.old_frag && !frag_blocked {
             out.old.push(Change::DelOldFrag { dev: dev() });
@@ -200,6 +274,10 @@ pub(super) fn hook_changes(
 /// [`hook_changes`]), for the log: "eth0 has a classic ingress qdisc (…),
 /// so this is not done there: what the program would do".
 pub(super) fn left_out(desired: &Desired, actual: &Actual) -> Vec<String> {
+    // (A TCX link takes no place of tc.)
+    if actual.tcx {
+        return Vec::new();
+    }
     datapath::hooks(desired, actual)
         .into_iter()
         .filter(|(_, spec)| spec.vlan.is_empty() && spec.split.is_empty())

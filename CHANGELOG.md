@@ -10,6 +10,119 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The BPF programs hang on TCX links where the kernel has them
+
+- On kernels with TCX (Linux 6.6 and later; Debian 13, Ubuntu 24.04,
+  Raspberry Pi OS 12 and later) the program of each interface and
+  direction hangs on a TCX link (`BPF_LINK_CREATE` with `BPF_TCX_INGRESS`
+  or `BPF_TCX_EGRESS`) instead of a filter of `cls_bpf` on a clsact
+  qdisc: the kernel calls it straight from the hook of the interface,
+  without the classifier layer of tc. Measured with
+  `scripts/bpf-cost.sh --veth` (x86, kernel 7.3, five runs; frames sent
+  through a veth pair, ns per frame, both ways right after each other
+  round by round, the median of the differences with its 95 % confidence
+  interval): the hook with an empty program costs 45–59 ns on cls_bpf
+  and 12–40 on TCX, 11–51 less (median 31), beyond the noise in every
+  run; the program of a trunk port with a breakout 15 less on average
+  (per run −10 to +35; 17–22, beyond the noise, in the quieter runs);
+  with a tap (cloned frames, some 300 ns more) no difference shows. A
+  frame passes two hooks per box, so TCX is the default where the kernel
+  has it.
+- Pins: a TCX link detaches with its last reference, so the daemon pins
+  each one in `/sys/fs/bpf/wanderlan` as `<ifindex>-<i|e>`, and the
+  program in it as `<ifindex>-<i|e>-prog` (a link names only the id of
+  its program, and opening a program by its id needs `CAP_SYS_ADMIN`: the
+  pinned program tells its name, so the hash of its spec, and is the old
+  program for `BPF_LINK_UPDATE`). So the programs stay in place while the
+  daemon restarts or is killed, as filters do. What a program does (the
+  name with its parts, `wl i… vlan=…`) the daemon keeps in
+  `/run/wanderlan/tcx-names`, for one that starts while they are there
+  (the MSS it takes over, the VLANs a breakout diverts, the status).
+  Nothing else is pinned: the maps stay the daemon's, and a new daemon
+  puts its own programs in place of those that use one, as before.
+- A daemon that starts finds them by their pins and uses a pin only where
+  its link is a TCX link of that interface and direction (its info,
+  `BPF_OBJ_GET_INFO_BY_FD`) that the kernel lists there (its id among the
+  links of `BPF_PROG_QUERY` on that interface, in the namespace of the
+  daemon): the pin of an interface that is gone (its link detached with
+  it) or of an index another interface has now is removed, nothing is
+  attached through it. A changed program goes into its link with
+  `BPF_LINK_UPDATE` (atomic), with the pinned program as the old one
+  (`BPF_F_REPLACE`) where it is the one in place. The stop of the daemon
+  and `wanderland --cleanup` remove the links (`BPF_LINK_DETACH`) and the
+  pins where they remove the filters, the cleanup also the directory.
+- Order: a link of wanderlan goes last among the TCX programs of its hook
+  (after those of other software there), before every filter of tc;
+  `TC_ACT_UNSPEC` is `TCX_NEXT`, so what comes after still sees the frames.
+  The counter of a speed test, the marker and the DHCP watch of the switch
+  check go on TCX too (never a program of wanderlan on TCX with them on a
+  filter, which would run after it): a link of the daemon with
+  `BPF_F_BEFORE` the link of the program of wanderlan there (first where
+  there is none), not pinned (it goes with the daemon; a crash leaves
+  nothing to remove).
+- No clsact qdisc on TCX, and no place of tc to be taken: a classic
+  `ingress` qdisc (SQM with an IFB) or a filter of someone else at
+  `0xc200` no longer keeps the programs off an interface (on cls_bpf they
+  still do). The flower rules of older versions that translate VLANs go
+  before a TCX program, as they would run after it.
+- Moving between the two ways (a daemon that finds the programs of one
+  before it the other way: started without the cleanup of the unit, TCX
+  failed, `WANDERLAN_BPF_ATTACH` changed; under systemd a stop removes
+  everything, so an update or a downgrade builds anew): a program moves at
+  once, the new one first, where not both the old and the new one
+  translate VLANs (every other part does the same to a frame a second
+  time); with VLAN rules both ways the old one goes first, a gap of the
+  two calls (a millisecond or so) in which frames of that port and
+  direction pass untranslated, as translated twice a frame of a mapped
+  VLAN would be dropped or, with mappings in a chain (130 > 30, 30 > 20),
+  land in another VLAN. The same the other way round. The reconcile tests
+  check both orders, both ways.
+- cls_bpf where the kernel has no TCX (5.15, 6.1: Raspberry Pi OS 11,
+  Debian 12), where no BPF file system is mounted at `/sys/fs/bpf` (the
+  containers of the integration tests), where the probe at the start
+  fails (a link of the smallest program on the loopback interface, pinned,
+  opened again, checked, removed), and for the rest of the run once a
+  link fails (the programs on TCX move to filters then).
+  `WANDERLAN_BPF_ATTACH=cls_bpf` in the environment of the service
+  (`systemctl edit wanderland`) keeps every program on cls_bpf.
+- The unit makes `/sys/fs/bpf/wanderlan` (`ExecStartPre=-+/bin/mkdir -p
+  -m 0700 …`: the BPF file system is root's, 0700) and lets the daemon
+  write only there (`ReadWritePaths=-/sys/fs/bpf/wanderlan`; the whole of
+  `/sys/fs/bpf` stays read-only under `ProtectKernelTunables=` whatever
+  `ReadWritePaths=` says); pinning needs no capability, only the right to
+  write there. systemd binds the directory onto itself also in the mount
+  namespace it runs `ExecStopPost=+` in: the cleanup detaches that mount
+  (it is busy there, `EBUSY`) before it removes the directory.
+- Where: `wanderlan status` says where the programs hang and why (`BPF
+  programs: on TCX links (…)`; `--json`: `bpf_attach`) and lists each
+  program per interface and direction, `tcx` or `cls_bpf`, with its name
+  (`bpf_programs`; `tc filter show` no longer shows those on TCX, `bpftool
+  net show` lists them by the name of the program); Settings (`8`) of the
+  terminal UI under Kernel. `wanderlan kernel` (as root) says whether the
+  programs can hang on TCX links here and why not, and lists those in
+  place.
+- A downgrade to a version before this one: the running daemon removes
+  its links, their pins and the directory when it stops (a version
+  before knows none of them); only a daemon that crashed just then would
+  leave them (docs/OPEN-QUESTIONS.md).
+- Tests: a kernel test puts programs on TCX links of a veth pair with the
+  capabilities of the service (frames translated and dropped, no qdisc),
+  replaces one in place (the same link), puts a program before it and
+  checks the order, finds them as a new daemon would (names too) and
+  replaces from there, removes a pin of an interface that is gone and one
+  of another index, and leaves nothing after the cleanup
+  (`scripts/kernel-tests.sh` mounts a BPF file system of its own, a
+  Docker volume of type bpf); `scripts/pi-kernels.sh` mounts one in each
+  VM and prints `BPF attach on <release>: …` per kernel. The hosts of the
+  systemd test have a BPF file system of their own (TCX there: links,
+  pins, the update from and the downgrade to a version on cls_bpf, nothing
+  left after every end); the integration tests run on cls_bpf. Their
+  checks read the programs with `wl-hooks` (from the status, however they
+  hang) instead of `tc filter show`.
+- `scripts/bpf-cost.sh` measures the veth pair both ways, round by round
+  right after each other, with the median of the differences and its 95 %
+  confidence interval (`--veth`: only that).
+
 ### ECN through the tunnels: a CE set on the way reaches the frame
 
 - The kernel combines the ECN of the outer and the inner header when it

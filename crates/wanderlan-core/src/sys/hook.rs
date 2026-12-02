@@ -480,7 +480,7 @@ impl HookSpec {
 
     /// The name of the program (at most 15 characters): `wl_i_<hash>`.
     pub fn program_name(&self) -> String {
-        format!("wl_{}_{:08x}", dir_char(self.direction), self.hash())
+        program_name(self.direction, self.hash())
     }
 
     /// What the program does, for the log: "VLAN rules: …; IPv4 packets
@@ -667,6 +667,34 @@ pub fn parse_name(name: &str) -> Option<HookName> {
     Some(out)
 }
 
+/// The direction and hash of a program by its name in the kernel
+/// ([`HookSpec::program_name`], `wl_i_1a2b3c4d`); `None` for any other.
+pub fn parse_program_name(name: &str) -> Option<(Direction, u32)> {
+    let rest = name.trim_end_matches('\0').strip_prefix("wl_")?;
+    let (d, hex) = rest.split_once('_')?;
+    let direction = match d {
+        "i" => Direction::Ingress,
+        "e" => Direction::Egress,
+        _ => return None,
+    };
+    if hex.len() != 8 {
+        return None;
+    }
+    Some((direction, u32::from_str_radix(hex, 16).ok()?))
+}
+
+/// The name of the program of a direction with the hash `hash` in the
+/// kernel ([`HookSpec::program_name`]).
+pub fn program_name(direction: Direction, hash: u32) -> String {
+    format!("wl_{}_{hash:08x}", dir_char(direction))
+}
+
+/// The name of a program known only by its hash: the start of
+/// [`HookSpec::name`] (`wl i1a2b3c4d`), what it does not told.
+pub fn short_name(direction: Direction, hash: u32) -> String {
+    format!("{NAME_PREFIX}{}{hash:08x}", dir_char(direction))
+}
+
 /// What a filter in the place of the programs does, by its name: one of
 /// ours ([`parse_name`]) or the VLAN filter of an older version
 /// (`wl-vlan …`: VLAN rules). `None` for any other name.
@@ -740,6 +768,17 @@ mod tests {
         );
         assert_eq!(tunnel.program_name().len(), 13);
         assert!(tunnel.program_name().starts_with("wl_e_"));
+        // On TCX the program tells it (its name in the kernel).
+        assert_eq!(
+            parse_program_name(&tunnel.program_name()),
+            Some((Direction::Egress, tunnel.hash()))
+        );
+        assert_eq!(parse_program_name("wl_speed"), None);
+        assert_eq!(parse_program_name("wl_marker"), None);
+        assert_eq!(parse_program_name("wl_x_1a2b3c4d"), None);
+        let short = short_name(Direction::Egress, tunnel.hash());
+        assert!(tunnel.name().starts_with(&short));
+        assert_eq!(parse_name(&short).map(|n| n.hash), Some(tunnel.hash()));
     }
 
     #[test]

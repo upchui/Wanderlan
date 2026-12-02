@@ -23,12 +23,12 @@ wait_eq 20 "site5: trunk0 has VLAN 20 as untagged PVID" "10-19,20:pu,21-50" \
 # The rules are part of the BPF program of the trunk port per direction
 # (the names of their filters say them).
 check "site5: incoming VLAN 130 is translated to 30, tagged 20 and 30 are dropped (BPF)" \
-  x site5 "tc filter show dev trunk0 ingress | grep -q 'bpf.* wl i[0-9a-f]* vlan=20x,30x,130>30 '"
+  x site5 "wl-hooks trunk0 ingress | grep -qE '^wl i[0-9a-f]{8} vlan=20x,30x,130>30( |$)'"
 check "site5: outgoing VLAN 30 is translated back to 130 (BPF)" \
-  x site5 "tc filter show dev trunk0 egress | grep -q 'bpf.* wl e[0-9a-f]* vlan=30>130 '"
+  x site5 "wl-hooks trunk0 egress | grep -qE '^wl e[0-9a-f]{8} vlan=30>130( |$)'"
 check "site5: one program per direction, nothing else in tc" \
-  x site5 "[ \"\$(tc filter show dev trunk0 ingress | grep -c ' wl i')\" = 1 ] && ! tc filter show dev trunk0 ingress | grep -q 'flower\|wl-vlan'"
-check "site2 (no mappings) has no tc rules" x site2 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ]"
+  x site5 "[ \"\$(wl-hooks trunk0 ingress | grep -c '^wl i')\" = 1 ] && ! tc filter show dev trunk0 ingress | grep -q 'flower\|wl-vlan'"
+check "site2 (no mappings) has no tc rules" x site2 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ -z \"\$(wl-hooks trunk0 ingress)\" ]"
 
 # Native mapping: an untagged client at site5 is in VLAN 20 everywhere.
 client_vlan_del c-site5 20
@@ -71,7 +71,7 @@ x site5 "wl-daemon reload"
 wait_for 30 "site5: the flower rule and the VLAN interface of an older version are gone" \
   x site5 "! tc filter show dev trunk0 ingress | grep -q flower && ! ip link show wlm1a2b3c.130 >/dev/null 2>&1"
 check "site5: the BPF filters are still in place" \
-  x site5 "tc filter show dev trunk0 ingress | grep -q ' wl i[0-9a-f]* vlan=' && tc filter show dev trunk0 egress | grep -q ' wl e[0-9a-f]* vlan='"
+  x site5 "wl-hooks trunk0 ingress | grep -q '^wl i[0-9a-f]* vlan=' && wl-hooks trunk0 egress | grep -q '^wl e[0-9a-f]* vlan='"
 expect_ping c-site5 10.30.0.1 "mapped VLAN 130 at site5 reaches VLAN 30 at site1 again"
 
 # Conflicting mappings are rejected.

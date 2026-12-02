@@ -17,7 +17,7 @@ check "wanderlan reset --yes" x site5 "wanderlan reset --yes"
 check "site5 is unconfigured" x site5 "wanderlan status --json | jq -e '.state == \"unconfigured\"'"
 check "no bridge, no tunnels and no nftables table are left" \
   x site5 "! ip link show br0 2>/dev/null && ! ip -o link show | grep -q ' vx' && ! nft list table bridge wanderlan 2>/dev/null"
-check "no tc rules are left on the trunk" x site5 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ]"
+check "no tc rules are left on the trunk" x site5 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ -z \"\$(wl-hooks trunk0 ingress)\" ]"
 check "the identity is gone (the box is a new box now)" x site5 "[ ! -e /var/lib/wanderlan/identity ]"
 
 # The other sites remove site5 (and its VLAN mappings).

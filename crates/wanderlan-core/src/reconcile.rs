@@ -77,6 +77,9 @@ pub struct Actual {
     pub direct_refused: BTreeSet<u32>,
     /// The root qdiscs (the shapers of the tunnels, [`crate::sys::shape`]).
     pub shape: ShapeState,
+    /// The programs go on TCX links ([`crate::sys::tcx`]); else on filters
+    /// of `cls_bpf`.
+    pub tcx: bool,
 }
 
 impl Actual {
@@ -165,6 +168,7 @@ impl Actual {
             },
             direct_refused: net.direct_refused(),
             shape: net.shape_state().await,
+            tcx: net.tcx(),
         })
     }
 
@@ -260,17 +264,25 @@ pub enum Change {
     DelClsact { dev: String },
     /// Put the BPF program for `spec` in place on `dev` (in the direction
     /// of the spec, see [`crate::sys::hook`]), replacing the one there
-    /// (`old`, what its name says).
+    /// (`old`, what its name says; or the one it takes over from the other
+    /// way, see [`Change::DelHook`]): on a TCX link where `tcx`, else on a
+    /// filter of `cls_bpf`.
     SetHook {
         dev: String,
         spec: HookSpec,
         old: Option<HookName>,
+        tcx: bool,
     },
-    /// Remove the program of a direction (`old`, what its name says).
+    /// Remove the program of a direction (`old`, what its name says): its
+    /// TCX link where `tcx`, else its filter. `moved`: the program goes on
+    /// the other way ([`Change::SetHook`] of the same interface and
+    /// direction).
     DelHook {
         dev: String,
         direction: Direction,
         old: Option<HookName>,
+        tcx: bool,
+        moved: bool,
     },
     /// Remove a flower rule an older version left.
     DelTcRule { dev: String, rule: TcRule },
@@ -382,17 +394,42 @@ impl fmt::Display for Change {
             ),
             Self::AddClsact { dev } => write!(f, "Adding a clsact qdisc to {dev}"),
             Self::DelClsact { dev } => write!(f, "Removing the clsact qdisc from {dev}"),
-            Self::SetHook { dev, spec, old } => {
+            Self::SetHook {
+                dev,
+                spec,
+                old,
+                tcx,
+            } => {
                 let mut parts = vec![spec.describe()];
                 if let Some(old) = old {
                     parts.extend(dropped(old, Some(spec)));
                 }
-                write!(f, "On {dev}: {}", parts.join("; "))
+                let via = if *tcx { " (TCX)" } else { "" };
+                write!(f, "On {dev}{via}: {}", parts.join("; "))
+            }
+            Self::DelHook {
+                dev,
+                direction,
+                tcx,
+                moved: true,
+                ..
+            } => {
+                let (from, to) = if *tcx {
+                    ("its TCX link", "a filter of cls_bpf")
+                } else {
+                    ("its filter of cls_bpf", "a TCX link")
+                };
+                write!(
+                    f,
+                    "On {dev}: the BPF program for {} frames moves from {from} to {to}",
+                    direction.frames()
+                )
             }
             Self::DelHook {
                 dev,
                 direction,
                 old,
+                ..
             } => {
                 let parts = old
                     .as_ref()
@@ -1140,8 +1177,11 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
         let Some(link) = actual.by_index(*index) else {
             continue;
         };
-        // An owned link goes with all its filters.
-        if (state.nothing_ours() && state.held_switch.is_empty()) || is_owned(link) {
+        // An owned link goes with all its filters, and its TCX links (their
+        // pins, stale then, go with the next look).
+        if (state.nothing_ours() && state.held_switch.is_empty() && state.tcx.is_empty())
+            || is_owned(link)
+        {
             continue;
         }
         let dev = || link.name.clone();
@@ -1149,6 +1189,15 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
             dev: dev(),
             direction: *direction,
             old: hook.what(),
+            tcx: false,
+            moved: false,
+        }));
+        tc.extend(state.tcx.iter().map(|(direction, hook)| Change::DelHook {
+            dev: dev(),
+            direction: *direction,
+            old: hook.what(),
+            tcx: true,
+            moved: false,
         }));
         tc.extend(
             state
@@ -1180,7 +1229,12 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
         );
         // The qdisc goes where nothing else is on it, also on an uplink
         // (see `hooks::hook_changes`).
-        if state.foreign == state.held_switch.len() && state.taken.is_empty() {
+        // (Not one with nothing of ours on it besides the TCX links.)
+        if state.clsact
+            && !(state.nothing_ours() && state.held_switch.is_empty())
+            && state.foreign == state.held_switch.len()
+            && state.taken.is_empty()
+        {
             tc.push(Change::DelClsact { dev: dev() });
         }
     }
@@ -1364,9 +1418,33 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         },
         Change::DelClsact { dev } => net.del_clsact(index_of(dev)?).await?,
         Change::DelTcRule { dev, rule } => net.del_tc_rule(index_of(dev)?, rule).await?,
-        Change::SetHook { dev, spec, .. } => net.set_hook(index_of(dev)?, spec).await?,
-        Change::DelHook { dev, direction, .. } => {
+        Change::SetHook {
+            dev,
+            spec,
+            tcx: false,
+            ..
+        } => net.set_hook(index_of(dev)?, spec).await?,
+        Change::SetHook {
+            dev,
+            spec,
+            tcx: true,
+            ..
+        } => net.set_tcx_hook(index_of(dev)?, spec).await?,
+        Change::DelHook {
+            dev,
+            direction,
+            tcx: false,
+            ..
+        } => {
             net.del_hook(index_of(dev)?, *direction).await?;
+        }
+        Change::DelHook {
+            dev,
+            direction,
+            tcx: true,
+            ..
+        } => {
+            net.del_tcx_hook(index_of(dev)?, *direction).await?;
         }
         Change::DelOldFrag { dev } => net.del_old_frag(index_of(dev)?).await?,
         Change::DelOldSpeed { dev } => net.del_old_speed(index_of(dev)?).await?,
@@ -1524,6 +1602,9 @@ pub async fn reconcile<N: System>(
                 Err(_) if actual.bpf_unavailable.is_none() && net.bpf_unavailable().is_some() => {
                     continue 'rounds;
                 }
+                // A TCX link failed: the next round puts the programs on
+                // filters of cls_bpf (those on TCX links move there).
+                Err(_) if actual.tcx && !net.tcx() => continue 'rounds,
                 Err(e) if is_nat(&change) => {
                     nat_failed = Some(e);
                     continue;
@@ -1559,7 +1640,7 @@ pub async fn reconcile<N: System>(
                     continue;
                 }
                 Err(e) => match &change {
-                    Change::SetHook { dev, spec, old }
+                    Change::SetHook { dev, spec, old, .. }
                         if spec.vlan.is_empty() && spec.split.is_empty() =>
                     {
                         refused.hooks.insert((dev.clone(), spec.direction));
@@ -1849,6 +1930,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         direct_refused: BTreeSet::new(),
         // (The tunnels take their shapers along.)
         shape: ShapeState::default(),
+        tcx: false,
     };
     Ok((actual, problems))
 }

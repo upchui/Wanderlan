@@ -23,7 +23,7 @@ tunnels_isolated() { # tunnels_isolated <site> <on|off>: all its tunnels
 tunnels_split() { # tunnels_split <site> <on|off>: the outgoing program of each of its tunnels keeps the split horizon (split=), or none does
   local not=""
   [ "$2" = on ] || not="! "
-  x "$1" "for p in \$(br-ports br0 tunnels); do ${not}tc filter show dev \$(tun \$p) egress | grep -q ' split=' || exit 1; done"
+  x "$1" "for p in \$(br-ports br0 tunnels); do ${not}wl-hooks \$(tun \$p) egress | grep -q ' split=' || exit 1; done"
 }
 wait_for 30 "site3's tunnel to site4 carries all VLANs but 40" \
   eval '[ "$(vlan_summary site3 "$(tunnel_of site3 site4)")" = "10-39,41-50" ]'

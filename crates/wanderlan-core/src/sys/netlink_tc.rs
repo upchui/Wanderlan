@@ -24,6 +24,11 @@
 //! the last program of this daemon there. A program a daemon before left
 //! counts into the map of that one, which nobody reads; it is not replaced
 //! for that (its counts are not known until it changes).
+//!
+//! The same programs go on TCX links instead where the daemon decided so
+//! ([`super::tcx`]): [`TcOps::tc_state`] reads their pins too
+//! ([`IfTc::tcx`]), [`TcOps::set_tcx_hook`] and [`TcOps::del_tcx_hook`] put
+//! them there and take them away.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
@@ -52,7 +57,7 @@ use super::nft_ip::{ENDPOINT_TIMEOUT_SECS, Seen};
 use super::speed::{self, SPEED_HANDLE, SPEED_PRIO};
 use super::switch_check::{self, SWITCH_PRIO, SwitchFilter};
 use super::tc::{Direction, HookState, IfTc, TcOps, TcRule};
-use super::{SysError, SysResult, hookgen, vlan};
+use super::{SysError, SysResult, hookgen, tcx, vlan};
 
 /// `ENOENT`: what the kernel answers for a filter that is not there.
 const ENOENT: i32 = 2;
@@ -179,6 +184,13 @@ pub(super) struct Programs {
     /// that variant: what the program does and why (they get the helper
     /// variant, see [`Netlink::program`]).
     refused: BTreeMap<u32, String>,
+    /// The names ([`HookSpec::name`]) of the programs this daemon loaded,
+    /// by hash, and of those on TCX links a daemon before loaded (from
+    /// [`tcx::names_file`]): a TCX link names only its program
+    /// (`wl_i_<hash>`), the status and the log say what it does.
+    names: BTreeMap<u32, String>,
+    /// [`Programs::names`] were read from [`tcx::names_file`].
+    names_read: bool,
 }
 
 impl Programs {
@@ -248,6 +260,49 @@ impl Programs {
     /// The ids of the programs this daemon loaded.
     fn ids(&self) -> BTreeSet<u32> {
         self.hooks.values().filter_map(|p| p.id).collect()
+    }
+
+    /// A descriptor of its own for the program with the hash `hash` (a TCX
+    /// link takes it by descriptor).
+    fn fd_of(&self, hash: u32) -> Result<OwnedFd, String> {
+        let program = self
+            .hooks
+            .get(&hash)
+            .ok_or_else(|| format!("no program {hash:08x} loaded"))?;
+        program.fd.try_clone().map_err(|e| e.to_string())
+    }
+
+    /// Reads the names a daemon before left (once).
+    fn read_names(&mut self) {
+        if !self.names_read {
+            self.names_read = true;
+            for (hash, name) in tcx::read_names(&tcx::names_file()) {
+                self.names.entry(hash).or_insert(name);
+            }
+        }
+    }
+
+    /// The state of a program on a TCX link ([`tcx::Pinned`]): its hash
+    /// from the name of its program, its name as this daemon knows it (else
+    /// [`hook::short_name`]), whether this daemon loaded it.
+    fn tcx_state(&self, pinned: &tcx::Pinned, ids: &BTreeSet<u32>) -> HookState {
+        let hash = pinned
+            .prog
+            .as_ref()
+            .and_then(|(_, name)| hook::parse_program_name(name))
+            .filter(|(direction, _)| *direction == pinned.direction)
+            .map(|(_, hash)| hash);
+        let name = hash.map_or_else(String::new, |hash| {
+            self.names
+                .get(&hash)
+                .cloned()
+                .unwrap_or_else(|| hook::short_name(pinned.direction, hash))
+        });
+        HookState {
+            hash,
+            name,
+            own: pinned.prog.as_ref().is_some_and(|(id, _)| ids.contains(id)),
+        }
     }
 
     /// The keepalives in the map younger than `timeout`, `now` the time of
@@ -454,7 +509,10 @@ impl Netlink {
             })
         });
         let why = match (fd, refused) {
-            (Ok(fd), _) => return Ok((fd, spec.clone())),
+            (Ok(fd), _) => {
+                programs.names.insert(spec.hash(), spec.name());
+                return Ok((fd, spec.clone()));
+            }
             (Err(e), None) => return Err(e),
             (Err(_), Some(why)) => why,
         };
@@ -475,6 +533,7 @@ impl Netlink {
             super::bpf::probe,
             |maps| hookgen::load(&helper, maps),
         )?;
+        programs.names.insert(helper.hash(), helper.name());
         Ok((fd, helper))
     }
 
@@ -508,6 +567,53 @@ impl Netlink {
         index: u32,
         direction: Direction,
     ) -> SysResult<Option<HookState>> {
+        // (On TCX it runs before any filter.)
+        if let Some(pinned) = tcx::pinned_one(&tcx::dir(), index, direction) {
+            let mut programs = self.programs();
+            programs.read_names();
+            return Ok(Some(programs.tcx_state(&pinned, &programs.ids())));
+        }
+        self.hook_filter(index, direction).await
+    }
+
+    /// The programs of wanderlan on the interfaces, for the status: by
+    /// interface index and direction, on TCX (true) or a filter, and what
+    /// they are. Only read (stale pins stay for the reconcile).
+    pub async fn programs_in_place(&self) -> SysResult<Vec<(u32, Direction, bool, HookState)>> {
+        let mut out = Vec::new();
+        let pinned = tcx::pinned(&tcx::dir(), false)
+            .map_err(|e| SysError::new("read the TCX links of wanderlan", e))?;
+        {
+            let mut programs = self.programs();
+            programs.read_names();
+            let ids = programs.ids();
+            for p in &pinned {
+                out.push((p.index, p.direction, true, programs.tcx_state(p, &ids)));
+            }
+        }
+        let qdiscs = self
+            .tc_request(
+                "list qdiscs",
+                RouteNetlinkMessage::GetQueueDiscipline(TcMessage::default()),
+                NLM_F_DUMP,
+            )
+            .await?;
+        for q in qdiscs.iter().filter(|q| kind(q) == Some("clsact")) {
+            let Ok(index) = u32::try_from(q.header.index) else {
+                continue;
+            };
+            for direction in [Direction::Ingress, Direction::Egress] {
+                if let Some(state) = self.hook_filter(index, direction).await? {
+                    out.push((index, direction, false, state));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The program of ours on a filter of interface `index` in `direction`
+    /// (not on TCX).
+    async fn hook_filter(&self, index: u32, direction: Direction) -> SysResult<Option<HookState>> {
         let filters = self.dump_filters(index, direction).await?;
         let ids = self.programs().ids();
         Ok(filters
@@ -803,18 +909,43 @@ impl TcOps for Netlink {
             }
             out.insert(index, state);
         }
-        // A program no filter uses any more is released (a filter keeps
-        // its own reference; one wanted again is loaded again).
+        // The programs on TCX links, by their pins (those of interfaces that
+        // are gone, or of an index another interface has now, go).
+        let pinned = tcx::pinned(&tcx::dir(), true)
+            .map_err(|e| SysError::new("read the TCX links of wanderlan", e))?;
+        {
+            let mut programs = self.programs();
+            programs.read_names();
+            for p in &pinned {
+                let state = programs.tcx_state(p, &ids);
+                out.entry(p.index)
+                    .or_default()
+                    .tcx
+                    .insert(p.direction, state);
+            }
+        }
+        // A program no filter or link uses any more is released (a filter
+        // and a link keep their own reference; one wanted again is loaded
+        // again).
         let used: BTreeSet<u32> = out
             .values()
-            .flat_map(|t| t.hooks.values().filter_map(|h| h.hash))
+            .flat_map(|t| {
+                t.hooks
+                    .values()
+                    .chain(t.tcx.values())
+                    .filter_map(|h| h.hash)
+            })
             .collect();
-        self.programs().hooks.retain(|hash, _| used.contains(hash));
+        {
+            let mut programs = self.programs();
+            programs.hooks.retain(|hash, _| used.contains(hash));
+            programs.names.retain(|hash, _| used.contains(hash));
+        }
         // The counters go with the last program of this daemon on their
         // interface (one made anew has another index).
         let counting: BTreeSet<u32> = out
             .iter()
-            .filter(|(_, t)| t.hooks.values().any(|h| h.own))
+            .filter(|(_, t)| t.hooks.values().chain(t.tcx.values()).any(|h| h.own))
             .map(|(index, _)| *index)
             .collect();
         self.programs().prune_counts(&counting);
@@ -905,6 +1036,49 @@ impl TcOps for Netlink {
         let op = format!("remove the BPF program for {} frames", direction.frames());
         self.del_bpf(&op, index, direction, (HOOK_PRIO, HOOK_HANDLE))
             .await
+    }
+
+    async fn set_tcx_hook(&self, index: u32, spec: &HookSpec) -> SysResult<()> {
+        let op = format!(
+            "put the BPF program for {} frames in place (TCX)",
+            spec.direction.frames()
+        );
+        let (_, loaded) = self.program(spec).map_err(|e| SysError::new(&op, e))?;
+        let fd = self
+            .programs()
+            .fd_of(loaded.hash())
+            .map_err(|e| SysError::new(&op, e))?;
+        let result = tcx::set(&tcx::dir(), index, spec.direction, fd.as_fd());
+        match result {
+            Ok(()) => {
+                // What it does, for a daemon that starts while it is there.
+                let names = self.programs().names.clone();
+                tcx::write_names(&tcx::names_file(), &names);
+                Ok(())
+            }
+            // (The interface went away meanwhile: no failure of TCX.)
+            Err(e) if e.raw_os_error() == Some(ENODEV) => Err(SysError::new(&op, e)),
+            Err(e) => {
+                tcx::failed(&format!("{op} on interface {index}: {e}"));
+                Err(SysError::new(&op, e))
+            }
+        }
+    }
+
+    async fn del_tcx_hook(&self, index: u32, direction: Direction) -> SysResult<()> {
+        let op = format!(
+            "remove the BPF program for {} frames (TCX)",
+            direction.frames()
+        );
+        tcx::remove(&tcx::dir(), index, direction).map_err(|e| SysError::new(op, e))
+    }
+
+    fn tcx(&self) -> bool {
+        tcx::on()
+    }
+
+    fn bpf_attach(&self) -> Option<crate::api::BpfAttach> {
+        tcx::decided()
     }
 
     async fn del_old_frag(&self, index: u32) -> SysResult<()> {

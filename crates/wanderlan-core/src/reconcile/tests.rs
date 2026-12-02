@@ -145,6 +145,7 @@ async fn packets_are_split_on_the_tunnels_that_need_it() {
                 breakout: false,
                 frag: Some(1446),
             }),
+            tcx: false,
         }]
     );
     // No longer needed: the program and its qdisc go.
@@ -740,6 +741,7 @@ fn the_programs_are_described_as_the_filters_before() {
             dev: dev(),
             spec: spec.clone(),
             old,
+            tcx: false,
         }
         .to_string()
     };
@@ -770,6 +772,8 @@ fn the_programs_are_described_as_the_filters_before() {
             dev: dev(),
             direction,
             old,
+            tcx: false,
+            moved: false,
         }
         .to_string()
     };
@@ -1125,6 +1129,7 @@ fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
             breakout: false,
             frag: None,
         }),
+        tcx: false,
     }
 }
 
@@ -1199,6 +1204,7 @@ async fn the_split_filter_of_an_older_version_goes_after_the_program() {
                 dev: "vx-buero".into(),
                 spec: split(1446),
                 old: None,
+                tcx: false,
             },
             &Change::DelOldFrag {
                 dev: "vx-buero".into()
@@ -2269,7 +2275,7 @@ async fn a_restart_loads_the_programs_that_learn_anew() {
     net.restart();
     let changes = run(&net, &server).await;
     assert!(
-        matches!(&changes[..], [Change::SetHook { dev, spec, old: Some(_) }] if dev == "eth0" && spec.learn.is_some()),
+        matches!(&changes[..], [Change::SetHook { dev, spec, old: Some(_), .. }] if dev == "eth0" && spec.learn.is_some()),
         "{changes:#?}"
     );
     assert!(run(&net, &server).await.is_empty());
@@ -2872,4 +2878,219 @@ async fn without_cake_the_tunnels_run_unshaped() {
         .to_string()
         .contains("Shaping vx-buero to 1.5gbit")
     );
+}
+
+// --- TCX ----------------------------------------------------------------------
+
+/// The changes of the programs and their qdiscs on `dev`.
+fn tc_on<'a>(changes: &'a [Change], dev: &str) -> Vec<&'a Change> {
+    changes.iter().filter(|c| tc_dev(c) == Some(dev)).collect()
+}
+
+/// Putting the program of `direction` on `dev` on a TCX link (`tcx`) or a
+/// filter.
+fn sets(c: &Change, dev: &str, direction: Direction, tcx: bool) -> bool {
+    matches!(c, Change::SetHook { dev: d, spec, tcx: t, .. }
+        if d == dev && spec.direction == direction && *t == tcx)
+}
+
+/// Its program of `direction` leaving the way `tcx` for the other one.
+fn leaves(c: &Change, dev: &str, direction: Direction, tcx: bool) -> bool {
+    matches!(c, Change::DelHook { dev: d, direction: r, tcx: t, moved: true, .. }
+        if d == dev && *r == direction && *t == tcx)
+}
+
+#[tokio::test]
+async fn on_tcx_the_programs_need_no_qdisc_and_stay_over_a_restart() {
+    let net = fresh();
+    net.set_tcx(true);
+    let d = measured("haus3", "heim", 1400);
+    run(&net, &d).await;
+    let trunk = net.tc("ens19");
+    assert!(!trunk.clsact && trunk.hooks.is_empty(), "{trunk:?}");
+    assert_eq!(trunk.tcx.len(), 2);
+    assert_eq!(
+        net.tcx_hook("ens19", Direction::Ingress).map(|s| s.vlan),
+        Some(vec![
+            (20, TcAction::Drop),
+            (30, TcAction::Drop),
+            (130, TcAction::Translate(30))
+        ])
+    );
+    let tunnel = net.tc("vx-heim");
+    assert!(!tunnel.clsact && tunnel.tcx.len() == 2, "{tunnel:?}");
+    assert!(net.state().hooks.is_empty(), "no filter anywhere");
+    net.take_calls();
+    assert!(run(&net, &d).await.is_empty());
+    assert!(net.take_calls().is_empty());
+    // A new daemon finds them by their pins (the names of what they do
+    // too): nothing to do.
+    net.restart();
+    let changes = run(&net, &d).await;
+    assert!(changes.is_empty(), "{changes:#?}");
+    // The teardown takes them away (those of the tunnels with them).
+    teardown(&net, |_| {}).await.unwrap();
+    assert_eq!(net.tc("ens19"), IfTc::default());
+    assert!(net.state().tcx_hooks.is_empty());
+}
+
+#[tokio::test]
+async fn a_program_moves_to_tcx_at_once_unless_both_translate_vlans() {
+    let net = fresh();
+    let d = measured("haus3", "heim", 1400);
+    run(&net, &d).await;
+    assert!(net.tc("vx-heim").clsact && net.tc("ens19").clsact);
+    net.set_tcx(true);
+    let changes = run(&net, &d).await;
+    // The tunnel (no VLAN rules, every block does the same again): the
+    // program on TCX first, then its filter goes, then the qdisc.
+    let tunnel = tc_on(&changes, "vx-heim");
+    for direction in [Direction::Ingress, Direction::Egress] {
+        let set = tunnel
+            .iter()
+            .position(|c| sets(c, "vx-heim", direction, true));
+        let leave = tunnel
+            .iter()
+            .position(|c| leaves(c, "vx-heim", direction, false));
+        assert!(
+            set.is_some() && leave.is_some() && set < leave,
+            "{tunnel:#?}"
+        );
+    }
+    assert!(
+        matches!(tunnel.last(), Some(Change::DelClsact { .. })),
+        "{tunnel:#?}"
+    );
+    // The trunk (VLAN rules both ways: translated twice a frame would land
+    // elsewhere): the filter first, right before the program on TCX.
+    let trunk = tc_on(&changes, "ens19");
+    for direction in [Direction::Ingress, Direction::Egress] {
+        let leave = trunk
+            .iter()
+            .position(|c| leaves(c, "ens19", direction, false))
+            .expect("leaves");
+        assert!(
+            sets(trunk[leave + 1], "ens19", direction, true),
+            "{trunk:#?}"
+        );
+    }
+    assert!(
+        trunk[0].to_string()
+            == "On ens19: the BPF program for incoming frames moves from its filter of cls_bpf to a TCX link",
+        "{}",
+        trunk[0]
+    );
+    assert!(
+        trunk[1].to_string().starts_with("On ens19 (TCX): "),
+        "{}",
+        trunk[1]
+    );
+    for dev in ["ens19", "vx-heim"] {
+        let tc = net.tc(dev);
+        assert!(
+            !tc.clsact && tc.hooks.is_empty() && tc.tcx.len() == 2,
+            "{dev}: {tc:?}"
+        );
+    }
+    assert!(run(&net, &d).await.is_empty(), "once");
+
+    // Back (a downgrade, or TCX off): the same rules the other way round.
+    net.set_tcx(false);
+    let changes = run(&net, &d).await;
+    let tunnel = tc_on(&changes, "vx-heim");
+    assert!(
+        matches!(tunnel.first(), Some(Change::AddClsact { .. })),
+        "{tunnel:#?}"
+    );
+    let set = tunnel
+        .iter()
+        .position(|c| sets(c, "vx-heim", Direction::Egress, false));
+    let leave = tunnel
+        .iter()
+        .position(|c| leaves(c, "vx-heim", Direction::Egress, true));
+    assert!(set.is_some() && set < leave, "{tunnel:#?}");
+    let trunk = tc_on(&changes, "ens19");
+    assert!(
+        matches!(trunk.first(), Some(Change::AddClsact { .. })),
+        "{trunk:#?}"
+    );
+    let leave = trunk
+        .iter()
+        .position(|c| leaves(c, "ens19", Direction::Ingress, true))
+        .expect("leaves");
+    assert!(
+        sets(trunk[leave + 1], "ens19", Direction::Ingress, false),
+        "{trunk:#?}"
+    );
+    for dev in ["ens19", "vx-heim"] {
+        let tc = net.tc(dev);
+        assert!(
+            tc.clsact && tc.hooks.len() == 2 && tc.tcx.is_empty(),
+            "{dev}: {tc:?}"
+        );
+    }
+    assert!(run(&net, &d).await.is_empty(), "once");
+}
+
+#[tokio::test]
+async fn a_tcx_link_that_fails_puts_the_programs_on_filters() {
+    let net = fresh();
+    net.set_tcx(true);
+    net.fail_tcx();
+    let d = desired("haus3");
+    run(&net, &d).await;
+    let trunk = net.tc("ens19");
+    assert!(
+        trunk.clsact && trunk.hooks.len() == 2 && trunk.tcx.is_empty(),
+        "{trunk:?}"
+    );
+    assert!(run(&net, &d).await.is_empty());
+}
+
+#[tokio::test]
+async fn on_tcx_no_place_of_tc_is_taken() {
+    // A classic ingress qdisc or a filter of someone else in the place of
+    // ours keeps nothing off a TCX link.
+    let net = fresh();
+    net.set_tcx(true);
+    net.add_ingress_qdisc("ens19");
+    run(&net, &desired("haus3")).await;
+    let trunk = net.tc("ens19");
+    assert!(trunk.ingress_qdisc && trunk.tcx.len() == 2, "{trunk:?}");
+    let net = fresh();
+    net.set_tcx(true);
+    net.add_foreign_at_slot("ens19", Direction::Ingress);
+    run(&net, &desired("haus3")).await;
+    let trunk = net.tc("ens19");
+    assert_eq!(trunk.tcx.len(), 2, "{trunk:?}");
+    assert!(trunk.clsact, "the qdisc of someone else stays");
+}
+
+#[tokio::test]
+async fn on_tcx_the_flower_rules_of_an_older_version_go_first() {
+    // They run after a TCX program (before a filter of ours): gone before
+    // it, as their VLAN rules would else translate a frame again.
+    let net = fresh();
+    net.set_tcx(true);
+    net.add_old_rule(
+        "ens19",
+        TcRule {
+            direction: Direction::Ingress,
+            vid: 130,
+            action: TcAction::Translate(30),
+        },
+    );
+    let changes = run(&net, &desired("haus3")).await;
+    let trunk = tc_on(&changes, "ens19");
+    let old = trunk
+        .iter()
+        .position(|c| matches!(c, Change::DelTcRule { .. }))
+        .expect("the flower rule goes");
+    let program = trunk
+        .iter()
+        .position(|c| sets(c, "ens19", Direction::Ingress, true))
+        .expect("the program");
+    assert!(old < program, "{trunk:#?}");
+    let tc = net.tc("ens19");
+    assert!(tc.old.is_empty() && !tc.clsact, "{tc:?}");
 }

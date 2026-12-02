@@ -191,6 +191,8 @@ pub fn status() -> Status {
         shared_switch: Vec::new(),
         kernel: Vec::new(),
         bpf_access: None,
+        bpf_attach: None,
+        bpf_programs: Vec::new(),
         peers: vec![
             PeerStatus {
                 macs: 12,
@@ -279,6 +281,8 @@ pub fn unconfigured_status() -> Status {
         shared_switch: Vec::new(),
         kernel: Vec::new(),
         bpf_access: None,
+        bpf_attach: None,
+        bpf_programs: Vec::new(),
         peers: Vec::new(),
         sites: Vec::new(),
         blocked: Vec::new(),

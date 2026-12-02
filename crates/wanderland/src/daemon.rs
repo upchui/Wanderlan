@@ -806,6 +806,11 @@ pub async fn run(args: Args) -> Result<()> {
     }
     info!("Stopping; removing everything wanderlan created");
     let removed = host.teardown(STOP_TEARDOWN).await;
+    // (What is left of TCX: nothing, but the names of the programs; the
+    // directory of the pins goes with the cleanup after the service.)
+    if let Err(e) = wanderlan_core::sys::tcx::clear(&wanderlan_core::sys::tcx::dir(), true) {
+        warn!("{e}");
+    }
     crate::tuning::restore_all();
     let removed = removed?;
     if let Some(task) = connection {
@@ -1210,6 +1215,12 @@ pub async fn cleanup(args: &Args) -> Result<()> {
             CLEANUP_TIMEOUT.as_secs()
         )),
     };
+    // The pins of TCX links left (those of interfaces that are gone went
+    // with the teardown), the names of their programs and the directory of
+    // the pins (/sys/fs/bpf/wanderlan, made by the unit before the start).
+    if let Err(e) = wanderlan_core::sys::tcx::clear(&wanderlan_core::sys::tcx::dir(), true) {
+        warn!("Cleanup: {e}");
+    }
     // RPS as it was before (the daemon puts it back itself when it can).
     crate::tuning::restore_recorded();
     // The socket also after a failure.
@@ -1630,10 +1641,15 @@ impl Controller {
             .map(|r| (r.port.as_str(), r.mss))
             .collect();
         for link in actual.links.values() {
+            // (On a TCX link or a filter.)
             let mss = actual
                 .tc
                 .get(&link.index)
-                .and_then(|tc| tc.hooks.get(&Direction::Egress))
+                .and_then(|tc| {
+                    tc.tcx
+                        .get(&Direction::Egress)
+                        .or_else(|| tc.hooks.get(&Direction::Egress))
+                })
                 .and_then(|state| hook::parse_name(&state.name))
                 .and_then(|name| name.mss);
             if let Some(mss) = mss {
@@ -6751,6 +6767,8 @@ impl Controller {
                 shared_switch: Vec::new(),
                 kernel: self.kernel_notes(),
                 bpf_access: self.sys.bpf_access(),
+                bpf_attach: self.sys.bpf_attach(),
+                bpf_programs: self.bpf_programs(&links).await,
             };
         };
         let desired = derived
@@ -7168,7 +7186,41 @@ impl Controller {
                 }
                 notes
             },
+            bpf_attach: self.sys.bpf_attach(),
+            bpf_programs: self.bpf_programs(&links).await,
         }
+    }
+
+    /// The BPF programs of wanderlan on the interfaces of the box (`links`),
+    /// on TCX links and on filters, for the status.
+    async fn bpf_programs(&self, links: &[wanderlan_core::sys::LinkState]) -> Vec<api::BpfProgram> {
+        let programs = self.sys.net.programs_in_place().await.unwrap_or_else(|e| {
+            debug!("{e}");
+            Vec::new()
+        });
+        let mut out: Vec<api::BpfProgram> = programs
+            .into_iter()
+            .filter_map(|(index, direction, tcx, state)| {
+                let link = links.iter().find(|l| l.index == index)?;
+                Some(api::BpfProgram {
+                    interface: link.name.clone(),
+                    direction: match direction {
+                        Direction::Ingress => "ingress",
+                        Direction::Egress => "egress",
+                    }
+                    .into(),
+                    attach: if tcx { "tcx" } else { "cls_bpf" }.into(),
+                    program: state
+                        .hash
+                        .map(|hash| hook::program_name(direction, hash))
+                        .unwrap_or_default(),
+                    name: state.name,
+                    own: state.own,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.interface, &a.direction).cmp(&(&b.interface, &b.direction)));
+        out
     }
 
     /// What the programs counted that the status shows (frames split,

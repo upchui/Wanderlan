@@ -26,6 +26,11 @@
 //! `wanderland --cleanup`; that of a test running here is left alone and
 //! keeps its qdisc. The same rules as for the programs of wanderlan hold
 //! (see [`super::hookgen`]).
+//!
+//! Where the programs of wanderlan hang on TCX links ([`super::tcx::on`]),
+//! the counter does too, before the link of the program of the tunnel
+//! (still first): a TCX link of the test, not pinned, no qdisc. It goes
+//! with the test, or with the daemon (nothing is left to remove).
 
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
@@ -202,6 +207,8 @@ struct Inner {
     _prog: OwnedFd,
     /// The test added the clsact qdisc.
     added_clsact: bool,
+    /// Its TCX link, instead of a filter ([`super::tcx`]).
+    link: Option<OwnedFd>,
     /// While it counts.
     _live: Live,
 }
@@ -222,6 +229,21 @@ impl Counter {
         live.set(prog_id(prog.as_fd()).map_err(|e| unavailable(&e))?);
         let fd = u32::try_from(prog.as_raw_fd()).map_err(|e| unavailable(&e))?;
         let net = Netlink::connect().map_err(|e| unavailable(&e))?;
+        if super::tcx::on() {
+            let link = super::tcx::attach_before_main(index, Direction::Ingress, prog.as_fd())
+                .map_err(|e| unavailable(&format!("attach a TCX link: {e}")))?;
+            return Ok(Self {
+                inner: Some(Inner {
+                    net,
+                    index,
+                    map,
+                    _prog: prog,
+                    added_clsact: false,
+                    link: Some(link),
+                    _live: live,
+                }),
+            });
+        }
         let added_clsact = match net.add_clsact(index).await {
             Ok(()) => true,
             Err(e) if super::netlink_tc::errno(&e) == Some(EEXIST) => false,
@@ -233,6 +255,7 @@ impl Counter {
             map,
             _prog: prog,
             added_clsact,
+            link: None,
             _live: live,
         };
         match inner.attach(fd, magic).await {
@@ -312,8 +335,15 @@ impl Inner {
             .fold(0, u64::saturating_add))
     }
 
-    /// The filter goes, then the qdisc where the test added it.
+    /// The filter goes, then the qdisc where the test added it (its TCX
+    /// link: detached).
     async fn remove(&self) {
+        if let Some(link) = &self.link {
+            if let Err(e) = super::tcx::link_detach(link.as_fd()) {
+                tracing::warn!("remove the counter of the speed test: {e}");
+            }
+            return;
+        }
         if let Err(e) = self.net.del_speed(self.index).await {
             tracing::warn!("{e}");
         }

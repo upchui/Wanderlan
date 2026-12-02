@@ -25,12 +25,15 @@ services:
   alpha:
     <<: *host
     hostname: alpha
+    # A BPF file system of its own (the TCX links are pinned there).
+    volumes: [bpffs-alpha:/sys/fs/bpf]
     networks:
       transport: { ipv4_address: 10.8.0.1 }
       tr-alpha: { ipv4_address: 10.201.1.10 }
   beta:
     <<: *host
     hostname: beta
+    volumes: [bpffs-beta:/sys/fs/bpf]
     networks:
       transport: { ipv4_address: 10.8.0.2 }
       tr-beta: { ipv4_address: 10.201.2.10 }
@@ -44,6 +47,12 @@ services:
     environment: { ROLE: client, TRUNK_NET: "10.201.2." }
     networks:
       tr-beta: { ipv4_address: 10.201.2.20 }
+
+volumes:
+  bpffs-alpha:
+    driver_opts: { type: bpf, device: bpf }
+  bpffs-beta:
+    driver_opts: { type: bpf, device: bpf }
 
 networks:
   transport:

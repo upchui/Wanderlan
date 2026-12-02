@@ -31,6 +31,12 @@ join site1 in case 92 (clients behind NAT, VXLAN in `nat` mode).
 Options: `KEEP=1` keeps the containers running, `CASES="10 20"` runs only
 some cases.
 
+The containers have no BPF file system, so the daemons hang their BPF
+programs on filters of cls_bpf, not on TCX links (the systemd test and the
+kernel tests run TCX). The checks read the programs with `wl-hooks
+<interface> <ingress|egress>` (in the image): their names as `wanderlan
+status --json` lists them, however they hang.
+
 ## The BPF programs on other kernels
 
 The kernel tests of the BPF programs (modules `in_kernel` in

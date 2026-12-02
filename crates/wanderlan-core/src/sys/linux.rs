@@ -133,6 +133,18 @@ impl TcOps for LinuxSystem {
     async fn del_hook(&self, index: u32, direction: Direction) -> SysResult<()> {
         self.net.del_hook(index, direction).await
     }
+    async fn set_tcx_hook(&self, index: u32, spec: &HookSpec) -> SysResult<()> {
+        self.net.set_tcx_hook(index, spec).await
+    }
+    async fn del_tcx_hook(&self, index: u32, direction: Direction) -> SysResult<()> {
+        self.net.del_tcx_hook(index, direction).await
+    }
+    fn tcx(&self) -> bool {
+        self.net.tcx()
+    }
+    fn bpf_attach(&self) -> Option<crate::api::BpfAttach> {
+        self.net.bpf_attach()
+    }
     async fn del_old_frag(&self, index: u32) -> SysResult<()> {
         self.net.del_old_frag(index).await
     }

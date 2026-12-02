@@ -590,7 +590,7 @@ const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
 /// Size of the part of `union bpf_attr` passed (the kernel takes a shorter
 /// or a longer one, the rest zero).
-const ATTR_SIZE: usize = 128;
+pub(super) const ATTR_SIZE: usize = 128;
 const LOG_SIZE: usize = 1 << 16;
 /// The verifier's log with its messages and statistics only: the reason
 /// it refused a program, on every kernel (with the trace of every
@@ -839,7 +839,10 @@ fn cpus_up_to(list: &str) -> Option<usize> {
 
 /// The system call `bpf(cmd, attr)`: what it returned.
 #[allow(unsafe_code)]
-fn sys_bpf(cmd: libc::c_long, attr: &mut [u8; ATTR_SIZE]) -> std::io::Result<libc::c_long> {
+pub(super) fn sys_bpf(
+    cmd: libc::c_long,
+    attr: &mut [u8; ATTR_SIZE],
+) -> std::io::Result<libc::c_long> {
     // SAFETY: `attr` is a zeroed `union bpf_attr` prefix of `ATTR_SIZE`
     // bytes for `cmd`; the pointers in it refer to buffers of the caller
     // that live for the duration of the call, of the sizes the command
@@ -899,10 +902,15 @@ pub fn load_with(insns: &[Insn], name: &str, perfmon: bool) -> Result<OwnedFd, S
 /// capabilities of the caller: loads the smallest (`r0 = -1; exit`). The
 /// error says why not.
 pub fn probe() -> Result<(), String> {
+    probe_program().map(drop)
+}
+
+/// The smallest program (`r0 = -1; exit`: every frame goes on), loaded.
+pub fn probe_program() -> Result<OwnedFd, String> {
     let mut a = Asm::default();
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
-    load(&a.finish(), "wl_probe").map(drop)
+    load(&a.finish(), "wl_probe")
 }
 
 /// A program with the direct accesses of [`Access::Direct`]: a [`read`]
@@ -930,11 +938,11 @@ pub fn probe_direct(perfmon: bool) -> Result<(), String> {
     load_with(&direct_probe_program(), "wl_probe_direct", perfmon).map(drop)
 }
 
-fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {
+pub(super) fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {
     attr[at..at + 4].copy_from_slice(&v.to_ne_bytes());
 }
 
-fn put64(attr: &mut [u8; ATTR_SIZE], at: usize, v: u64) {
+pub(super) fn put64(attr: &mut [u8; ATTR_SIZE], at: usize, v: u64) {
     attr[at..at + 8].copy_from_slice(&v.to_ne_bytes());
 }
 

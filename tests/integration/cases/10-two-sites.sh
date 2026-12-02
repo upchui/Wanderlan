@@ -79,7 +79,7 @@ client_native_del c-site2
 # Idempotence: reloading the same configuration changes nothing. Wait for
 # the first path MTU measurement first, it puts the MSS clamping in place.
 wait_for 60 "site1 clamps the MSS on the tunnel to site2 after measuring the path MTU" \
-  x site1 "tc filter show dev \$(tun site2) egress | grep -q 'mss=1406/1386'"
+  x site1 "wl-hooks \$(tun site2) egress | grep -q 'mss=1406/1386'"
 mark=$(daemon_log_lines site1)
 x site1 "wl-daemon reload"
 sleep 8

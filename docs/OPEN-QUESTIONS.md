@@ -24,15 +24,19 @@ need a decision by the project owner.
    two hosts with the same MAC address at different sites; both shut down a
    tunnel port. Is that acceptable or should the guard only warn first?
 5. **Other software's tc programs before ours.** wanderlan's BPF programs
-   sit at tc priority `0xc200` of the `clsact` qdisc. A filter of other
-   software at a lower priority that ends the classification (`TC_ACT_OK`),
-   or a tcx program (kernel 6.6+, runs before every `clsact` filter) that
-   returns `TCX_PASS`, keeps frames from them: no VLAN mapping, no split
-   horizon (a loop is possible), no MSS clamping, no learning for those
-   frames. nftables could not be bypassed this way. A program of someone
-   else in wanderlan's own place stops the VLAN mappings and the split
-   horizon with an error and leaves out the rest with a log line. Should
-   the status warn about filters before ours?
+   hang on TCX links (6.6 on: the last of the TCX programs of a hook when
+   they are put there) or else at tc priority `0xc200` of the `clsact`
+   qdisc. A TCX program of other software before ours that returns
+   `TCX_PASS` or `TCX_DROP`, and on cls_bpf also a filter at a lower
+   priority that ends the classification (`TC_ACT_OK`), keeps frames from
+   them: no VLAN mapping, no split horizon (a loop is possible), no MSS
+   clamping, no learning for those frames. nftables could not be bypassed
+   this way. On TCX ours run before every filter of tc, also those of
+   other software at lower priorities that ran before them on cls_bpf. On
+   cls_bpf a program of someone else in wanderlan's own place stops the
+   VLAN mappings and the split horizon with an error and leaves out the
+   rest with a log line (on TCX there is no such place). Should the status
+   warn about programs before ours?
 6. **A refused program of a tunnel stops the site.** The program of a
    tunnel that passes VLANs on carries the split horizon together with the
    MSS clamping, the DHCP rewrite and the splitting of packets. Should a
@@ -84,8 +88,9 @@ need a decision by the project owner.
    GRE, a VLAN with `reorder_hdr off`) learn nothing. Should link events
    start a reconcile?
 10. **An empty `clsact` of someone else** on an uplink is removed with
-    wanderlan's last program there: wanderlan cannot tell who added a
-    qdisc that holds no filters, and it leaves nothing behind.
+    wanderlan's last program there (on cls_bpf): wanderlan cannot tell who
+    added a qdisc that holds no filters, and it leaves nothing behind. On
+    TCX links it adds no qdisc and removes none.
 11. **Replacing the bridge, VXLAN and veth by BPF** (not built). A bridge of
     BPF programs (`bpf_redirect` between the ports, an FDB in a map) or
     VXLAN encapsulation in tc would make wanderlan independent of more of
@@ -129,3 +134,22 @@ need a decision by the project owner.
     must stay the same in every fragment), an inner IPv6 packet under a UDP
     checksum (the tunnels send none), outer IPv6 (the tunnels run over
     IPv4).
+16. **Moving between TCX and cls_bpf while the daemon runs.** It happens
+    only where a daemon finds the programs of one before it the other way
+    (started without the cleanup of the unit, which removes everything at
+    every stop; or a TCX link failed): a program without VLAN rules moves
+    at once (the new one first, both do the same to a frame), one with
+    VLAN rules leaves its old place first, a gap of the two calls (about a
+    millisecond) in which frames of that port and direction pass without
+    the rules. A program that ends the processing of the frames only while
+    it moves (`TC_ACT_OK` keeps every filter of tc after a TCX program
+    away) would make it seamless, at the price of a second variant of the
+    code. Worth it?
+17. **A downgrade right after a crash of the daemon.** A version before TCX
+    knows neither the TCX links nor their pins: its cleanup leaves them,
+    and its programs on filters of cls_bpf then run after them (VLAN rules
+    twice). An update or downgrade stops the running daemon first, which
+    removes them (the cleanup of the newer version too); only a daemon
+    that crashed just then leaves them, until a reboot or the start of a
+    version with TCX. Should the package scripts remove the pins
+    themselves (`/sys/fs/bpf/wanderlan`)?

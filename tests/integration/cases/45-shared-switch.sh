@@ -37,9 +37,9 @@ shared_switch_is() {
 no_warning() { ! x site5 "wanderlan status | grep -q WARNING"; }
 # The requests from trunk0 in VLAN 30 ask for broadcast replies as they
 # leave through the tunnel to site2 (its BPF program).
-dhcp_rule() { x site5 "tc filter show dev \$(tun site2) egress | grep -q ' dhcp=trunk0.30'"; }
+dhcp_rule() { x site5 "wl-hooks \$(tun site2) egress | grep -q ' dhcp=trunk0.30'"; }
 # On site5 no program asks for broadcast replies, nor a rule in nftables.
-NO_DHCP_RULE="! for d in \$(ls /sys/class/net); do tc filter show dev \$d ingress; tc filter show dev \$d egress; done 2>/dev/null | grep -q ' dhcp=' &&
+NO_DHCP_RULE="! wanderlan status --json | jq -r '.bpf_programs[].name' | grep -q ' dhcp=' &&
   ! nft list chain bridge wanderlan forward 2>/dev/null | grep -q 'udp dport 67'"
 # bootp_request <xid byte>: a DHCP request of client 02:00:00:00:13:30 from
 # VLAN 130 at site5, to the broadcast address as a client without an

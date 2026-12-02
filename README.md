@@ -116,7 +116,10 @@ UI (`wanderlan`) to set it up and watch it; see [Concepts](#concepts) and
   [Clients behind NAT](#clients-behind-nat) and [Local
   breakout](#local-breakout)): without BPF no MSS clamping, no mappings, no
   passing VLANs on between servers, no clients behind NAT, no local
-  breakout, and packets are fragmented outside only. nftables serves
+  breakout, and packets are fragmented outside only. Where the kernel has
+  TCX (6.6 and later) and a BPF file system is mounted at `/sys/fs/bpf`
+  (systemd mounts one), the programs hang on TCX links, else on filters of
+  `cls_bpf` on a `clsact` qdisc (`sch_ingress`). nftables serves
   skipping connection tracking and the local breakout (its marks and NAT; a
   network of servers runs without it); nftables for bridges is not needed
   (Raspberry Pi kernels, which lack parts of it, get the same breakout as
@@ -382,9 +385,9 @@ source first: `map = { 30 = "native", 40 = 140 }`. On the command line
 site's trunk) name the source VLAN first too.
 
 The translation is one way on every kernel: part of the BPF program of the
-trunk port in each direction (see [How it works](#how-it-works); `tc filter
-show dev <trunk> ingress` shows `wl i… vlan=20x,30x,130>30`: tagged 20 and
-30 dropped, incoming 130 becomes 30; egress `wl e… vlan=30>130`). It looks
+trunk port in each direction (see [How it works](#how-it-works); `wanderlan
+status` lists it at the trunk, ingress `wl i… vlan=20x,30x,130>30`: tagged 20
+and 30 dropped, incoming 130 becomes 30; egress `wl e… vlan=30>130`). It looks
 the VLAN ID up in a decision tree (a few comparisons also for many
 mappings), rewrites it with its priority bits kept, or drops the frame; a
 trunk without mappings gets none. It runs on standard, Raspberry Pi
@@ -405,8 +408,9 @@ A site with mappings checks every 30 s whether its trunk and the trunk of a
 peer are in one switch network: a marker frame in the source VLAN through
 its tunnels that comes back at its trunk. A small BPF program on the
 ingress of the trunk looks for it there, only while the check waits for it
-(2 s at most: `tc filter show dev <trunk> ingress` shows `wl marker
-<VLAN>` right before the program of wanderlan); without BPF a packet
+(2 s at most, right before the program of wanderlan: on a TCX link
+`wl_marker`, on cls_bpf `tc filter show dev <trunk> ingress` shows `wl
+marker <VLAN>`); without BPF a packet
 socket does. There the switch sees every device of the mapped VLAN twice
 (in the mapped VLAN at its own port, in the source VLAN at the port of the
 peer's trunk). That is harmless, and the status only notes it; see
@@ -993,8 +997,12 @@ once more before every start in case that could not run):
   on every tunnel the VLANs both ends take part in;
 * on the trunk ports, the tunnels and the uplinks, at most one BPF program
   per interface and direction,
-  on its `clsact` qdisc (tc priority `0xc200`, handle 1, direct action),
-  that does everything wanderlan does there: the VLAN mappings of a trunk
+  on a TCX link (kernel 6.6 and later: called straight from the hook of
+  the interface, after the TCX programs of other software there, before
+  every filter of tc; the link and its program pinned in
+  `/sys/fs/bpf/wanderlan` as `<ifindex>-<i|e>` and `<ifindex>-<i|e>-prog`)
+  or else on its `clsact` qdisc (tc priority `0xc200`, handle 1, direct
+  action), that does everything wanderlan does there: the VLAN mappings of a trunk
   port; on a tunnel, clamping the MSS of TCP SYNs (both ways) and splitting
   the packets; on the way out of a tunnel through NAT, its source port
   (`nat=51822`: the VXLAN interface sends from the tunnel port or the port
@@ -1027,31 +1035,51 @@ once more before every start in case that could not run):
   peer, the broadcast flag in its DHCP requests (`dhcp=ens19.30`, see
   Troubleshooting, "DHCP replies get lost"). What it does is constants in
   its code, so a frame it has nothing to do with leaves after a comparison
-  or two, and goes on to the filters after it (of other software); a change
-  loads a new program that replaces the old one in place. `tc filter show dev
-  <interface> ingress|egress` shows it with what it does, `wl i…
-  vlan=20x,30x,130>30` (the direction, the hash of what it does, then each
-  part: here the VLAN rules) or `wl e… mss=1406/1386 frag=1446`; `bpftool
-  prog show` names the programs `wl_i_…` and `wl_e_…`. Frames split,
+  or two, and goes on to the programs and filters after it (of other
+  software); a change loads a new program that replaces the old one in
+  place (`BPF_LINK_UPDATE` of its TCX link, with the program in place as
+  the old one; on cls_bpf a replace of its filter). `wanderlan status`
+  (`BPF programs:`, per interface and direction, `tcx` or `cls_bpf`) shows
+  it with what it does, `wl i… vlan=20x,30x,130>30` (the direction, the
+  hash of what it does, then each part: here the VLAN rules) or `wl e…
+  mss=1406/1386 frag=1446`; on cls_bpf `tc filter show dev <interface>
+  ingress|egress` shows that name too, on TCX `bpftool net show` lists the
+  link; `bpftool prog show` names the programs `wl_i_…` and `wl_e_…`
+  (the hash: the daemon keeps what they do in
+  `/run/wanderlan/tcx-names`, for one that starts while they are there).
+  A TCX link goes with its last reference, hence the pins: the programs
+  stay while the daemon restarts, as filters do; a daemon that starts uses
+  a pin only where its link is a TCX link of that interface and direction
+  that the kernel lists there (the pin of an interface that is gone, or of
+  an index another one has now, goes). Frames split,
   Packet Too Big sent and frames the VLAN rules drop are counted per
   interface into a map of the daemon (`wl_count`, one value per CPU; the
-  status shows them). A filter of other
+  status shows them). On cls_bpf a filter of other
   software in that place, or a classic `ingress` qdisc instead of
   `clsact`, is left alone (the mappings of that port, or the split horizon
-  of that tunnel, then stop with an error that says so). The qdisc goes
+  of that tunnel, then stop with an error that says so); a TCX link takes
+  no such place. The qdisc goes
   with the last program where nothing else is on it, on an uplink too:
   an empty `clsact` qdisc other software added there goes with it (an empty
   one does nothing, and wanderlan leaves nothing behind). The
   filters of older versions (flower rules recognised by their action cookie
   `wl:…`, `wl-vlan …`, `wl-frag-…`) are removed or replaced with the next
   reconcile, after the program is in place (flower rules that would run
-  after it before). Right before it (`0xc1ff`) a small filter of wanderlan
-  may be there for a while, which looks and lets every frame pass: the
-  counter of a speed test on a tunnel (`wl speed …`, handle 1), the marker
-  of the switch check on a trunk (`wl marker …`, handle 2, at most 2 s
-  every 30 s) and its DHCP watch on a trunk and its tunnels (`wl watch …`,
-  handle 3, while the trunk is in one switch network with a peer); one a
-  stopped daemon left goes with the next reconcile;
+  after it before; those that translate VLANs before a TCX program, after
+  which they would run). A program found the other way (TCX or cls_bpf) by
+  a daemon that decided otherwise moves: at once where not both translate
+  VLANs (the new one first; every other part does the same to a frame
+  twice), else the old one first (a gap of a millisecond or so; translated
+  twice, a frame could land in another VLAN). Right before it a small
+  program of wanderlan may be there for a while, which looks and lets
+  every frame pass: the counter of a speed test on a tunnel (`wl speed
+  …`), the marker of the switch check on a trunk (`wl marker …`, at most
+  2 s every 30 s) and its DHCP watch on a trunk and its tunnels (`wl watch
+  …`, while the trunk is in one switch network with a peer). On TCX each
+  is a link of the daemon right before the program of wanderlan (first
+  where there is none), not pinned: it goes with the daemon. On cls_bpf
+  it is a filter at `0xc1ff` (handles 1, 2, 3); one a stopped daemon left
+  goes with the next reconcile;
 * no nftables table `bridge wanderlan` any more. What 1.1.x had there (the
   split horizon `wl split`, the MSS clamping in chain `wl-mss`, the
   broadcast flag of DHCP requests `wl dhcp-bcast`, on some kernels the VLAN
@@ -1108,8 +1136,9 @@ or `vx*` stops the
 configuration with an error). After a restart it adopts what is there
 without changes, but the programs that use a map of the daemon that loaded
 them (those that learn where the clients are, those that learn the IPv6
-routers of a breakout or send IPv6 to them; nothing is pinned): a new
-daemon puts its own in their place, all that share a map. After a topology
+routers of a breakout or send IPv6 to them; the maps are not pinned, only
+the TCX links): a new daemon puts its own in their place, all that share a
+map. After a topology
 change it flushes the learned MAC addresses, again after 10 s and 30 s
 while the other sites follow.
 
@@ -1171,8 +1200,8 @@ or leaving a tunnel port are clamped to
 `MSS = path MTU − 20 (outer IP) − 8 (UDP) − 8 (VXLAN) − 18 (Ethernet + VLAN tag) − 40 (inner IP + TCP)`
 
 (IPv6: 20 bytes less; ports without a measurement use the smallest measured
-path). The BPF program of the tunnel does it, both ways (`tc filter show dev
-<tunnel> ingress|egress` shows `mss=1406/1386`, IPv4/IPv6). SYNs that
+path). The BPF program of the tunnel does it, both ways (`wanderlan
+status` shows `mss=1406/1386` at the tunnel, IPv4/IPv6). SYNs that
 arrive through a tunnel for the box itself and the packets the box routes
 into the bridge are clamped too (harmless: the value fits the tunnel); the
 SYNs the box sends itself are not. A kernel without BPF (`wanderlan
@@ -1195,8 +1224,8 @@ of which fits the tunnel; the destination puts them together. The fragments
 keep the hash of their flow, so the tunnel sends them from the source port of
 the flow's other packets (the same receive queue at the peer, no
 reordering). This runs in
-the kernel, in the BPF program on the tunnel interface (`tc filter show dev
-<tunnel> egress` shows `wl e… frag=1446`); a packet that fits costs one
+the kernel, in the BPF program on the tunnel interface (`wanderlan status`
+shows `wl e… frag=1446` at the tunnel, egress); a packet that fits costs one
 comparison. The status says it at the tunnel (`wanderlan status`, the peer
 details of the terminal UI), and the log when the path heals. The setting
 `fragments` decides it per box (`wanderlan settings fragments …`, Settings
@@ -1365,8 +1394,9 @@ receiver. The frames are untagged IPv4/UDP in 64 flows, like real traffic:
 the bridge of the peer drops them at the tunnel port, they never reach a
 LAN. The receiver counts them before, in a small BPF program on the
 ingress of its tunnel interface that is there only while the test runs
-(`tc filter show dev <tunnel> ingress`: `wl speed …`, right before the
-program of wanderlan), so counting costs it next to nothing; without BPF a
+(right before the program of wanderlan: a TCX link `wl_speed`, on
+cls_bpf `tc filter show dev <tunnel> ingress`: `wl speed …`), so counting
+costs it next to nothing; without BPF a
 packet socket counts them. Towards a client, start it on the client (also
 `wanderlan tune`).
 
@@ -1379,7 +1409,9 @@ difference stands out of the noise. `scripts/bpf-cost.sh` gives what each
 block of the BPF programs costs per packet on the kernel of the box, in
 both variants (through helpers and directly), and what the program of a
 trunk port costs per frame on a veth pair without and with a tap (cloned
-frames, which a program that writes directly copies first).
+frames, which a program that writes directly copies first), as a filter of
+cls_bpf and through a TCX link, round by round right after each other
+(`--veth`: only that, to repeat it).
 `scripts/bench.sh --ref . --ref . --access-a helper` compares the variants
 on one build: A with `WANDERLAN_BPF_ACCESS=helper`, B as the daemon
 decides.
@@ -1431,8 +1463,8 @@ lie on a common cycle); a site passes a VLAN on only between tunnels of
 different blocks, so a frame crosses each block in one hop and never comes
 back. Usually the kernel's `isolated` port flag does this; a site that
 passes VLANs on between servers drops those frames in the BPF programs of
-its tunnels instead, on their way out (`tc filter show dev <tunnel>
-egress`: `wl e… split=2`, from two other tunnels; checked on every
+its tunnels instead, on their way out (`wanderlan status` at the tunnel,
+egress: `wl e… split=2`, from two other tunnels; checked on every
 reconcile), and only then drops `isolated`. The programs know a tunnel by
 its interface index, so while a tunnel of such a site is new (or built
 anew), the other tunnels of its groups get their VLANs only once the
@@ -1456,8 +1488,11 @@ replies, clients behind NAT) and `CAP_PERFMON` (never in effect but while
 a program that reads the frames directly is loaded on a kernel that needs
 it, see Project decisions; `wanderlan status` says which way the programs
 took) as its only capabilities and a hardened unit. A program is released as soon as no
-interface uses it, the map of the clients with the daemon, and nothing of
-them is pinned, so a stop or the cleanup leaves none behind. systemd restarts
+interface uses it, the map of the clients with the daemon. The TCX links
+and their programs are pinned in `/sys/fs/bpf/wanderlan`, which the unit
+makes before the start and lets the daemon write (besides `/sys/devices`
+nothing else of `/sys`); a stop removes them and the cleanup the
+directory, so a stop leaves nothing behind. systemd restarts
 it after a crash: the cleanup removes what the crashed daemon left, the new
 one builds the network again within seconds. An update restarts it the
 same way. Only one daemon
@@ -1512,7 +1547,7 @@ and keeps trying.
 
 | Command | Purpose |
 |---------|---------|
-| `wanderlan status [--json]` | This site, all known sites with role and link, the tunnel neighbours, what the BPF programs counted (frames split, Packet Too Big sent, frames dropped for the mappings), how they get at the frames (directly or through helpers, why, and those that fell back; `--json`: `bpf_access`) |
+| `wanderlan status [--json]` | This site, all known sites with role and link, the tunnel neighbours, what the BPF programs counted (frames split, Packet Too Big sent, frames dropped for the mappings), how they get at the frames (directly or through helpers, why, and those that fell back; `--json`: `bpf_access`), where they hang (TCX links or filters of cls_bpf, and why; `bpf_attach`) and each program per interface and direction with what it does (`bpf_programs`) |
 | `wanderlan log [-f]` | Event log |
 | `wanderlan vlan <vid> [--json]` | Traffic of one VLAN on every port of this site now, its counters and MAC addresses |
 | `wanderlan invite [--name N] [--vlans V] [--native VID] [--map SOURCE:MAPPED]... [--changes server\|client\|both] [--valid DURATION\|never]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>` |
@@ -1537,7 +1572,7 @@ and keeps trying.
 | `wanderlan apply [--network F] [--local F] [--timeout 60s]` | Apply files (default: those in `/etc/wanderlan`) |
 | `wanderlan confirm` / `wanderlan rollback` | Confirm or revert the pending change |
 | `wanderlan validate <network.toml> [--local <local.toml>]` | Check files without applying them |
-| `wanderlan kernel [--json]` | What this kernel has for wanderlan: each module (loaded, built in, loadable, missing) and which function works here, and what it lacks where it does not; without the daemon, also before setting up; as root also whether the BPF programs can read the frames directly (without `CAP_PERFMON`, only with it, or not). Exit code 1 if wanderlan cannot run on it |
+| `wanderlan kernel [--json]` | What this kernel has for wanderlan: each module (loaded, built in, loadable, missing) and which function works here, and what it lacks where it does not; without the daemon, also before setting up; as root also whether the BPF programs can read the frames directly (without `CAP_PERFMON`, only with it, or not), whether they can hang on TCX links (and why not), and the programs of wanderlan on the interfaces now (TCX or cls_bpf). Exit code 1 if wanderlan cannot run on it |
 | `wanderlan init [--dir D]` / `wanderlan export` | Print or write the example configuration / print the running `network.toml` |
 | `wanderlan perf [--seconds N] [--json]` | What limits the throughput of this box: the load of the cores, receive queues and the RPS settings, split packets, connection tracking, with what helps |
 | `wanderlan speedtest <site> [--seconds N] [--json]` | Throughput to a peer both ways: TCP over the transport network and frames through the tunnel |
@@ -1619,8 +1654,8 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
 * **A breakout VLAN does not reach the internet**: `wanderlan breakout` says
   where IPv4 and IPv6 leave, or why they go through the tunnel, and which
   IPv6 routers of the VLAN the box learned (none yet: IPv6 goes through the
-  tunnel until it sees one). `tc filter show dev <trunk> ingress` shows
-  `bo=<VLANs>` where the frames go to a router. A firewall
+  tunnel until it sees one). `wanderlan status` shows `bo=<VLANs>` at the
+  trunk, ingress, where the frames go to a router. A firewall
   on the box that drops forwarded traffic (ufw's default, Docker's `FORWARD`
   policy) must let the traffic from `wlbo*` out to the uplink; the status
   and the Breakout view (`7`) name such a chain. Where
@@ -1648,8 +1683,8 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   …`, read every second; without BPF packet sockets take them): once a
   device's requests go unanswered 3 times in a row, the requests from
   there ask for broadcast replies (the BPF programs of the other ports of
-  its bridge set the flag as they leave: `tc filter show dev <tunnel>
-  egress` shows `dhcp=<trunk>.<source VLAN>`; until the trunk is alone
+  its bridge set the flag as they leave: `wanderlan status` shows
+  `dhcp=<trunk>.<source VLAN>` at the tunnel, egress; until the trunk is alone
   again); only if they stay unanswered all the same, it warns. Turn those
   features off for these VLANs, or keep the trunks in separate networks.
   A DHCP server on this site's own LAN that answers by unicast is
@@ -1742,10 +1777,38 @@ or `WANDERLAN_SOCKET`, the network of the box with `--net` or
   wanderlan itself (no compiler, no BTF), its settings as constants: a
   frame nothing concerns costs a few instructions, and it works the same on
   every kernel from 5.15 on, without kernel modules of nftables for bridges
-  and without vendor options. The programs hang on `clsact` with `cls_bpf`
-  (not tcx, which only 6.6 has): they stay in place while the daemon is
-  restarted or killed, and a daemon that starts again finds them by the
-  hash in their name. Nothing is pinned.
+  and without vendor options. The programs hang on TCX links where the
+  kernel has them, else on `clsact` with `cls_bpf` (see below): they stay
+  in place while the daemon is restarted or killed (a filter by itself, a
+  TCX link by its pin), and a daemon that starts again finds them by the
+  hash in their name (on TCX: of the program). No map is pinned.
+* **TCX where it is measurably faster, cls_bpf otherwise.** A TCX link
+  (6.6 and later) has the kernel call the program straight from the hook
+  of the interface, without the classifier layer of tc. Measured on x86
+  (kernel 7.3, `scripts/bpf-cost.sh --veth`, five runs, frames through a
+  veth pair, both ways right after each other round by round): the hook
+  with an empty program costs 45–59 ns per frame on cls_bpf and 12–40 on
+  TCX, 11–51 ns less (median 31; beyond the noise in every run); the
+  program of a trunk port with a breakout 15 ns less on average (−10 to
+  +35 per run, beyond the noise in the quieter runs); with a tap (cloned
+  frames) no difference shows. A frame passes two hooks per box (in at
+  one interface, out at another). The price: links in the BPF file
+  system, so a path the daemon writes (`/sys/fs/bpf/wanderlan`, made by
+  the unit; besides `/sys/devices` the only part of `/sys` it may write),
+  and a probe at the start. So TCX is the default where the kernel has it, a
+  BPF file system is mounted at `/sys/fs/bpf` (systemd mounts one) and the
+  probe passes; cls_bpf on 5.15 and 6.1, without a BPF file system (most
+  containers), or once a link fails. `WANDERLAN_BPF_ATTACH=cls_bpf` in
+  the environment of the service (`systemctl edit wanderland`) keeps
+  cls_bpf. Each link is pinned with its program (the program tells the
+  hash of what it does, which a link does not, and is the old one for
+  `BPF_LINK_UPDATE`); the small programs that are there for a while (a
+  speed test, the switch check) go on TCX before it, not pinned. A
+  program that moves from one way to the other moves at once, but where
+  both translate VLANs (twice, a frame could land in another VLAN): then
+  the old one goes first, a gap of about a millisecond (it happens only
+  when a daemon finds the programs of one before it the other way; under
+  systemd every stop removes everything).
 * **The programs read and write the frames directly, `CAP_PERFMON` only
   while loading.** Every program comes in two variants that give the same
   verdict and frame: one reads the headers in the frame itself (`data`,
@@ -1826,7 +1889,7 @@ scripts/cargo.sh test         # any cargo command in the build container
 scripts/build.sh amd64        # static binaries and .deb into dist/ (also arm64)
 scripts/integration.sh        # the .deb in Debian 13 containers: five sites, a router, clients
 scripts/systemd-test.sh       # the daemon under systemd with the hardened unit
-scripts/kernel-tests.sh       # the BPF programs with real frames on this machine's kernel
+scripts/kernel-tests.sh       # the BPF programs with real frames on this machine's kernel (TCX links too)
 scripts/pi-kernels.sh         # the same on Raspberry Pi OS, Debian and Ubuntu kernels (QEMU, arm64)
 scripts/bench.sh              # throughput, packets per second, CPU and drops of two sites; A/B: --ref A --ref B
 scripts/vm-bench.sh           # the same in VMs on KVM, like Proxmox: where packets are dropped
@@ -1852,7 +1915,10 @@ mistyped `wanderland`, a deleted socket, a reset, a new network while the old
 one still lists the site, a crash, restart and stop, an update from the
 previous version (`PREV_REF`, built from its commit) and a downgrade back,
 and `apt remove`; after every end it checks that nothing of wanderlan is
-left (links, tc filters, nftables tables, BPF programs and maps).
+left (links, tc filters, TCX links and their pins, nftables tables, BPF
+programs and maps); its hosts have a BPF file system of their own, so the
+daemon takes TCX there. The integration tests have none: they run on
+cls_bpf (`wl-hooks` in the test images lists the programs either way).
 
 The workspace has three crates: `wanderlan-core` (configuration, topology,
 views, rights, desired state, reconciliation, system access behind traits

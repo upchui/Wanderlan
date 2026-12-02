@@ -2318,6 +2318,25 @@ mod tests {
             crate::sys::bpf::restricted_perfmon(|| load(spec, maps)).ok()
         }
 
+        /// Only the frames through a veth pair ([`through_veth`]):
+        /// `scripts/bpf-cost.sh --veth`, to repeat it.
+        #[test]
+        #[ignore = "a measurement: scripts/bpf-cost.sh --veth"]
+        fn veth_only() {
+            let learn = restricted(|| Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap());
+            let routers =
+                restricted(|| Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap());
+            let maps = Maps {
+                learn: Some(learn.fd()),
+                routers6: Some(routers.fd()),
+                count: None,
+            };
+            let veth = through_veth(&maps);
+            println!("--- bpf-cost begin ---");
+            println!("{veth}");
+            println!("--- bpf-cost end ---");
+        }
+
         /// ns per run of each program on each frame, in both variants
         /// (the direct one where the kernel takes it): the mean of
         /// [`REPEAT`] runs on one skb (the frame as the first run left it),
@@ -2418,25 +2437,63 @@ mod tests {
             println!("--- bpf-cost end ---");
         }
 
-        /// Frames sent through a veth pair, per run of its pairs of each
-        /// variant: they are of the program on the ingress of the far end.
-        const VETH_FRAMES: usize = 20_000;
-        /// Runs of each, their median.
-        const VETH_RUNS: usize = 9;
+        /// Frames per block: one measurement of one way.
+        const VETH_BLOCK: usize = 4_000;
+        /// Rounds per program and tap: each way one block, in an order
+        /// turned every round.
+        const VETH_ROUNDS: usize = 151;
+
+        /// How a measured program hangs on the far end of the veth pair.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Way {
+            /// No program: no clsact qdisc, no TCX link (the floor of the
+            /// receive path).
+            None,
+            /// A filter of `cls_bpf` on a clsact qdisc, at the place of the
+            /// programs of wanderlan.
+            ClsBpf,
+            /// A TCX link, no clsact qdisc.
+            Tcx,
+        }
+
+        /// The median of `values` and a 95 % confidence interval for it
+        /// (order statistics: the ranks of a binomial at 1.96 standard
+        /// deviations around the middle).
+        fn median_ci(mut values: Vec<i64>) -> (i64, i64, i64) {
+            values.sort_unstable();
+            let n = values.len();
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let k = ((n as f64 - 1.96 * (n as f64).sqrt()) / 2.0)
+                .floor()
+                .max(0.0) as usize;
+            (values[n / 2], values[k], values[n - 1 - k])
+        }
 
         /// The program of a trunk port with a local breakout (incoming: its
-        /// VLAN rules and breakouts), in both variants, on the ingress of
-        /// the far end of a veth pair: ns per frame sent (an AF_PACKET send
-        /// through the pair, the receive path of the far end in the same
-        /// call), the frames for an address the breakout keeps (it does not
-        /// write them), without and with a tap there (a packet socket that
-        /// takes every frame: the frames are clones). A program that writes
-        /// the frame directly gets a prologue from the verifier that copies
-        /// a cloned frame first; the one with helpers copies it only where
-        /// it writes. As a table (markdown).
+        /// VLAN rules and breakouts), in both variants, and the empty
+        /// program, on the ingress of the far end of a veth pair, as a
+        /// filter of `cls_bpf` and through a TCX link (where the kernel
+        /// has TCX): ns per frame sent (an AF_PACKET send through the
+        /// pair, the receive path of the far end in the same call), the
+        /// frames for an address the breakout keeps (it does not write
+        /// them), without and with a tap there (a packet socket that takes
+        /// every frame: the frames are clones). A program that writes the
+        /// frame directly gets a prologue from the verifier that copies a
+        /// cloned frame first; the one with helpers copies it only where it
+        /// writes. Every round sends a block through each way of a program
+        /// right after each other (with the empty program also through no
+        /// program at all), in an order turned every round, so that what
+        /// the box does meanwhile (other load, its clock) shows in every
+        /// way alike; the difference of two ways is taken per round, and
+        /// its median with a 95 % confidence interval tells whether one is
+        /// faster beyond the noise. As a table (markdown).
         #[allow(unsafe_code)]
         fn through_veth(maps: &Maps<'_>) -> String {
-            use std::os::fd::{AsRawFd as _, FromRawFd as _};
+            use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _};
 
             use crate::sys::NetOps as _;
             use crate::sys::netlink::Netlink;
@@ -2455,9 +2512,9 @@ mod tests {
                     addr.sll_ifindex = i32::try_from(index).unwrap();
                     let len = std::mem::size_of::<libc::sockaddr_ll>() as u32;
                     assert_eq!(libc::bind(fd, (&raw const addr).cast(), len), 0, "bind");
-                    // Room for every frame of a run, so that each is cloned
-                    // (a full socket takes none).
-                    let size: libc::c_int = 256 << 20;
+                    // Room for every frame of a block, so that each is
+                    // cloned (a full socket takes none).
+                    let size: libc::c_int = 64 << 20;
                     libc::setsockopt(
                         fd,
                         libc::SOL_SOCKET,
@@ -2493,8 +2550,8 @@ mod tests {
                 .find(|(what, _)| *what == "UDP 64 B")
                 .map(|(_, f)| f)
                 .unwrap();
-            // The empty program (the floor), then the program in both
-            // variants.
+            // The empty program (the floor of a program), then the program
+            // in both variants.
             let empty = restricted(|| load(&HookSpec::new(Direction::Ingress), *maps)).unwrap();
             let mut progs: Vec<(String, OwnedFd)> = vec![("empty program".into(), empty)];
             progs.extend(Access::ALL.into_iter().filter_map(|access| {
@@ -2508,6 +2565,7 @@ mod tests {
                 };
                 Some((what, load_measured(&spec, *maps)?))
             }));
+            let tcx = crate::sys::tcx::kernel_has_tcx();
             let rows = crate::sys::bpf::restricted_async_out(|| async {
                 let net = Netlink::connect().unwrap();
                 net.create_veth("wlcosta", "wlcostb", [2, 0, 0, 0, 0xc0, 1])
@@ -2533,64 +2591,142 @@ mod tests {
                     };
                     net.update_link(link, &up).await.unwrap();
                 }
-                net.add_clsact(b).await.unwrap();
                 let tx = socket(a);
-                // ns per frame of `runs[program][tap]`: every round each
-                // program without and with the tap, the programs in turn
-                // (the order turned round every other round).
-                let mut runs = vec![[Vec::new(), Vec::new()]; progs.len()];
-                for round in 0..VETH_RUNS {
-                    let mut order: Vec<usize> = (0..progs.len()).collect();
-                    if round % 2 == 1 {
-                        order.reverse();
+                let mut clsact = false;
+                let mut rows = Vec::new();
+                for (k, (what, prog)) in progs.iter().enumerate() {
+                    let mut ways = vec![Way::ClsBpf];
+                    if tcx.is_ok() {
+                        ways.push(Way::Tcx);
                     }
-                    for k in order {
-                        let fd = u32::try_from(progs[k].1.as_raw_fd()).unwrap();
-                        net.set_bpf(
-                            "attach the measured program",
-                            b,
-                            Direction::Ingress,
-                            (crate::sys::hook::HOOK_PRIO, crate::sys::hook::HOOK_HANDLE),
-                            fd,
-                            "wl measured".into(),
-                        )
-                        .await
-                        .unwrap();
-                        for tap in [false, true] {
-                            let tap_fd = tap.then(|| socket(b));
-                            let start = std::time::Instant::now();
-                            for _ in 0..VETH_FRAMES {
-                                // SAFETY: `frame` lives for the call.
-                                let n = unsafe {
-                                    libc::send(
-                                        tx.as_raw_fd(),
-                                        frame.as_ptr().cast(),
-                                        frame.len(),
-                                        0,
-                                    )
-                                };
-                                assert_eq!(usize::try_from(n).ok(), Some(frame.len()));
+                    if k == 0 {
+                        ways.insert(0, Way::None);
+                    }
+                    for tap in [false, true] {
+                        // ns per frame of each way, by round.
+                        let mut ns = vec![Vec::new(); ways.len()];
+                        for round in 0..VETH_ROUNDS {
+                            let mut order: Vec<usize> = (0..ways.len()).collect();
+                            order.rotate_left(round % ways.len());
+                            if (round / ways.len()) % 2 == 1 {
+                                order.reverse();
                             }
-                            let ns = start.elapsed().as_nanos() / VETH_FRAMES as u128;
-                            runs[k][usize::from(tap)].push(u32::try_from(ns).unwrap_or(u32::MAX));
-                            if let Some(tap) = &tap_fd {
-                                drain(tap);
+                            for w in order {
+                                // Only what this way has on the far end.
+                                if ways[w] != Way::ClsBpf && clsact {
+                                    net.del_clsact(b).await.unwrap();
+                                    clsact = false;
+                                }
+                                let mut link = None;
+                                match ways[w] {
+                                    Way::ClsBpf => {
+                                        if !clsact {
+                                            net.add_clsact(b).await.unwrap();
+                                            clsact = true;
+                                        }
+                                        let fd = u32::try_from(prog.as_raw_fd()).unwrap();
+                                        net.set_bpf(
+                                            "attach the measured program",
+                                            b,
+                                            Direction::Ingress,
+                                            (
+                                                crate::sys::hook::HOOK_PRIO,
+                                                crate::sys::hook::HOOK_HANDLE,
+                                            ),
+                                            fd,
+                                            "wl measured".into(),
+                                        )
+                                        .await
+                                        .unwrap();
+                                    }
+                                    Way::Tcx => {
+                                        link = Some(
+                                            crate::sys::tcx::link_create(
+                                                b,
+                                                Direction::Ingress,
+                                                prog.as_fd(),
+                                                None,
+                                            )
+                                            .unwrap(),
+                                        );
+                                    }
+                                    Way::None => {}
+                                }
+                                let tap_fd = tap.then(|| socket(b));
+                                let start = std::time::Instant::now();
+                                for _ in 0..VETH_BLOCK {
+                                    // SAFETY: `frame` lives for the call.
+                                    let n = unsafe {
+                                        libc::send(
+                                            tx.as_raw_fd(),
+                                            frame.as_ptr().cast(),
+                                            frame.len(),
+                                            0,
+                                        )
+                                    };
+                                    assert_eq!(usize::try_from(n).ok(), Some(frame.len()));
+                                }
+                                let per = start.elapsed().as_nanos() / VETH_BLOCK as u128;
+                                ns[w].push(i64::try_from(per).unwrap_or(i64::MAX));
+                                if let Some(tap) = &tap_fd {
+                                    drain(tap);
+                                }
+                                // (Detached as its descriptor closes.)
+                                drop(link);
+                            }
+                        }
+                        let tap = if tap { "with a tap" } else { "without a tap" };
+                        for (w, way) in ways.iter().enumerate() {
+                            let (median, low, high) = median_ci(ns[w].clone());
+                            let way = match way {
+                                Way::None => "no program",
+                                Way::ClsBpf => "cls_bpf",
+                                Way::Tcx => "TCX",
+                            };
+                            let what = if way == "no program" {
+                                "–"
+                            } else {
+                                what.as_str()
+                            };
+                            rows.push(format!(
+                                "| {what} | {tap} | {way} | {median} ({low}–{high}) |"
+                            ));
+                        }
+                        // The differences, round by round.
+                        let diff = |x: usize, y: usize| {
+                            let d: Vec<i64> =
+                                ns[x].iter().zip(&ns[y]).map(|(p, q)| p - q).collect();
+                            let (median, low, high) = median_ci(d);
+                            format!("{median} ({low} to {high})")
+                        };
+                        let at = |way| ways.iter().position(|w| *w == way);
+                        if let (Some(c), Some(t)) = (at(Way::ClsBpf), at(Way::Tcx)) {
+                            rows.push(format!(
+                                "| {what} | {tap} | cls_bpf − TCX | {} |",
+                                diff(c, t)
+                            ));
+                        }
+                        if let Some(z) = at(Way::None) {
+                            for (way, name) in [(Way::ClsBpf, "cls_bpf"), (Way::Tcx, "TCX")] {
+                                if let Some(w) = at(way) {
+                                    rows.push(format!(
+                                        "| {what} | {tap} | {name} − no program | {} |",
+                                        diff(w, z)
+                                    ));
+                                }
                             }
                         }
                     }
                 }
-                let rows: Vec<String> = progs
-                    .iter()
-                    .zip(runs)
-                    .map(|((what, _), [plain, tapped])| {
-                        format!("| {what} | {} | {} |", median(plain), median(tapped))
-                    })
-                    .collect();
                 net.delete_link(a).await.unwrap();
                 rows
             });
+            let no_tcx = match tcx {
+                Ok(()) => String::new(),
+                Err(why) => format!(" ({why}: only cls_bpf)"),
+            };
             format!(
-                "Frames through a veth pair, ns per frame sent (the median of {VETH_RUNS} rounds of {VETH_FRAMES}, the programs in turn; an AF_PACKET send of the UDP frame of 64 bytes to an address the breakout keeps, the program on the ingress of the far end, its receive path in the same call), without and with a tap on the far end (a packet socket that takes every frame: they arrive cloned):\n\n| Program | Without a tap | With a tap (clones) |\n|---|---:|---:|\n{}",
+                "Frames through a veth pair{no_tcx}, ns per frame sent: an AF_PACKET send of the UDP frame of 64 bytes to an address the breakout keeps, the program on the ingress of the far end as a filter of cls_bpf on a clsact qdisc or through a TCX link without a qdisc, its receive path in the same call; without and with a tap on the far end (a packet socket that takes every frame: they arrive cloned). {VETH_ROUNDS} rounds of a block of {VETH_BLOCK} frames per way, the ways of a program right after each other in an order turned every round: the median of the rounds and, in brackets, its 95 % confidence interval; a difference is taken round by round (a confidence interval that does not hold 0 says one way is faster beyond the noise):\n\n| Program | Tap | Attached | ns per frame |\n|---|---|---|---:|\n{}",
                 rows.join("\n")
             )
         }
