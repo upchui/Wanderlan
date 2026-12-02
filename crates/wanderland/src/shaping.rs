@@ -57,6 +57,12 @@ impl Lifts {
         }
     }
 
+    /// A measurement of the tunnel to `peer` runs, or ended within the
+    /// grace (the next of a calibration may follow).
+    pub fn holds(&self, peer: SiteId) -> bool {
+        self.0.contains_key(&peer)
+    }
+
     /// The peers whose shaper comes back at `now`.
     pub fn expired(&mut self, now: Instant) -> Vec<SiteId> {
         let back: Vec<SiteId> = self

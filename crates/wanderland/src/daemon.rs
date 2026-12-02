@@ -525,6 +525,10 @@ struct Controller {
     /// The optimization of the tunnel to each peer (for the status), and
     /// when the peer last said something about one it runs.
     tuning: BTreeMap<SiteId, (api::TuningStatus, Instant)>,
+    /// How a client tunnel runs now (direct at an address, or through NAT),
+    /// as its test found while that tunnel was measured: taken once the
+    /// measurement ended ([`Self::tunnel_direct`]).
+    deferred_direct: BTreeMap<SiteId, Option<Ipv4Addr>>,
     /// Who waits for an optimization started by hand: for its end, or
     /// (detached) only until it measures.
     tuning_waiters: BTreeMap<SiteId, (bool, ApiReply)>,
@@ -821,6 +825,7 @@ impl Controller {
             calibrations_waiting: BTreeMap::new(),
             calibration_tried: BTreeMap::new(),
             tuning: BTreeMap::new(),
+            deferred_direct: BTreeMap::new(),
             tuning_waiters: BTreeMap::new(),
             kept_here: KeptHere::default(),
             lifts: crate::shaping::Lifts::default(),
@@ -1749,6 +1754,8 @@ impl Controller {
         self.runtime
             .direct
             .retain(|peer, _| new_peers.contains_key(peer));
+        self.deferred_direct
+            .retain(|peer, _| new_peers.contains_key(peer));
         self.runtime
             .peer_ports
             .retain(|peer, _| new_peers.contains_key(peer));
@@ -2148,6 +2155,20 @@ impl Controller {
     /// The test of a client tunnel says how it runs now: direct (the server
     /// reaches the client at `at`) or through NAT.
     async fn tunnel_direct(&mut self, id: SiteId, at: Option<Ipv4Addr>) {
+        // Another mode makes the tunnel anew: a speed test or calibration
+        // through it would lose it midway. After it, then (the two modes
+        // carry the frames of each other meanwhile: both receive at the
+        // tunnel port).
+        if self.measuring(id) {
+            if self.deferred_direct.insert(id, at) != Some(at) {
+                debug!(
+                    "The tunnel to \"{}\" is measured: its mode changes after that",
+                    self.peer_label(id)
+                );
+            }
+            return;
+        }
+        self.deferred_direct.remove(&id);
         let Some(cfg) = &self.config else { return };
         let (port, own_port) = (
             self.runtime.tunnel_port_of(&cfg.network, id),
@@ -2187,6 +2208,16 @@ impl Controller {
         self.events.emit(Level::Info, Some(&peer), message);
         self.publish();
         self.reconcile().await;
+    }
+
+    /// The tunnel to `peer` is measured (a speed test or calibration, from
+    /// either end).
+    fn measuring(&self, peer: SiteId) -> bool {
+        self.lifts.holds(peer)
+            || self
+                .tuning
+                .get(&peer)
+                .is_some_and(|(t, _)| t.state == api::TuningState::Running)
     }
 
     /// The tunnel port of this site and those of its clients, as in effect.
@@ -2412,6 +2443,16 @@ impl Controller {
             if self.shaping() {
                 self.reconcile().await;
             }
+        }
+        // A change of a tunnel's mode that waited for its measurement.
+        let due: Vec<(SiteId, Option<Ipv4Addr>)> = self
+            .deferred_direct
+            .iter()
+            .filter(|(peer, _)| !self.measuring(**peer))
+            .map(|(peer, at)| (*peer, *at))
+            .collect();
+        for (peer, at) in due {
+            self.tunnel_direct(peer, at).await;
         }
         // A peer that stopped measuring (gone, restarted).
         for (t, news) in self.tuning.values_mut() {

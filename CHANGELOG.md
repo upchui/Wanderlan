@@ -10,6 +10,16 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A tunnel that is measured keeps its mode until the measurement ends
+
+- A client tunnel that its test finds direct (or no longer direct) is
+  made anew in the other mode. Where that happened while a speed test or
+  a calibration measured through it, the interface went away under the
+  measurement and it failed ("No such device"), which an automatic
+  calibration right after a tunnel came up could meet. The change now
+  waits until the measurement ended (from either end); the two modes
+  carry each other's frames meanwhile.
+
 ### One implementation of the settings
 
 - `wanderlan settings` and the Settings view (`8`) read, check, write and

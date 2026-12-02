@@ -180,6 +180,7 @@ impl Controller {
             waiting.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.tuning.clear();
+        self.deferred_direct.clear();
         self.kept_here = KeptHere::default();
         for (_, (_, reply)) in std::mem::take(&mut self.tuning_waiters) {
             let _ = reply.send(Err(ApiError::new("the site was reset")));
