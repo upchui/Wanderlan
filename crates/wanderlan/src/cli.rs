@@ -30,8 +30,8 @@ use cmd::system::{kernel, reset};
 
 pub use args::Args;
 
-// The terminal UI imports these from here (`crate::cli::...`).
-pub use crate::report::{perf_lines, speedtest_lines};
+// The terminal UI's forms parse the validity of invitations as the
+// arguments do.
 pub use args::parse_validity;
 
 /// The network chosen on the command line (`None`: the default network).

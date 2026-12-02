@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The terminal UI in modules
+
+- The logic of the terminal UI (`tui/app.rs`, about 5 000 lines) is split
+  into modules by concern: its types, the connection, the daemon's
+  answers, measurements, rights, rows, applying, the windows, the forms,
+  the mouse and the keys of each view (`app/keys/`). Nothing changes in
+  behaviour.
+
 ### The command line in modules
 
 - The command line of `wanderlan` (`cli.rs`, 3 600 lines) is split into

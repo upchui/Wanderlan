@@ -1,12 +1,17 @@
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use wanderlan_core::api::{ChangeSource, Event, Level, PendingChange, Request, SiteState};
+use wanderlan_core::api::{
+    ApiError, Applied, ApplyParams, ChangeSource, ConfigInput, Confirmed, Event, HistoryParams,
+    Level, PendingChange, Request, ResetReport, SiteState,
+};
 use wanderlan_core::config::VlanSet;
 
 use super::*;
 use crate::client::ClientError;
 use crate::tui::fixtures::{self, id};
+use crate::tui::form::FormKind;
+use crate::tui::ports::{PortPicker, PortTarget};
 
 fn key(code: KeyCode) -> Msg {
     Msg::Key(KeyEvent::new(code, KeyModifiers::NONE))

@@ -1,0 +1,316 @@
+//! Applying a change, confirming it or rolling it back; the settings of
+//! this host are applied at once.
+
+use wanderlan_core::api::{ApplyParams, ChangeSource, ConfigInput, Request};
+use wanderlan_core::policy;
+
+use super::*;
+use crate::tui::draft::Draft;
+
+/// What became of a setting that was saved (see [`App::apply_setting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingApply {
+    /// Sent to the daemon: the window closes, the answer tells the rest.
+    Sent,
+    /// Nothing to apply: the window closes.
+    Unchanged,
+    /// Not now (offline, busy, a change waits): the window stays open.
+    NotNow,
+}
+
+impl App {
+    /// The review waited for a change of the daemon's own to settle: it is
+    /// done, so the draft (rebuilt on what runs now) is applied.
+    pub(super) fn apply_if_settled(&mut self, fx: &mut Vec<Effect>) {
+        if !self.apply_when_settled || self.pending().is_some() || self.busy.is_some() {
+            return;
+        }
+        self.apply_when_settled = false;
+        if let Some(Modal::Review(mut review)) = self.modal.take() {
+            if review.state == ReviewState::Ready {
+                self.start_apply(&mut review, fx);
+            }
+            self.modal = Some(Modal::Review(review));
+        }
+    }
+
+    /// An open review of the draft that has not been applied yet shows the
+    /// draft as it is now (it was rebased or restored).
+    pub(super) fn refresh_review(&mut self) {
+        if let Some(Modal::Review(r)) = &self.modal
+            && r.origin == Origin::Draft
+            && matches!(r.state, ReviewState::Ready | ReviewState::Failed(_))
+        {
+            self.modal = None;
+            self.open_review();
+        }
+    }
+
+    /// True (with a message) while a reset runs: nothing else is sent.
+    pub(super) fn refuse_while_busy(&mut self) -> bool {
+        if self.busy == Some(Busy::Resetting) {
+            self.say(MessageKind::Info, "The reset is still running.");
+            return true;
+        }
+        false
+    }
+
+    /// True if c and r reach the pending change in the window that is
+    /// open: no text is typed there and nothing would be lost by closing it.
+    pub fn confirm_keys_live(&self) -> bool {
+        let typing = [
+            &self.sites_filter,
+            &self.maps_filter,
+            &self.tunnels_filter,
+            &self.breakouts_filter,
+            &self.log.text,
+        ]
+        .iter()
+        .any(|f| f.editing);
+        let wizard_text = self.view == View::Setup
+            && self.is_connected()
+            && self.status.is_some()
+            && self.wizard.captures_text(&self.interfaces);
+        match &self.modal {
+            None => !typing && !wizard_text && !(self.view == View::Macs && self.macs.editing),
+            Some(Modal::Form(_) | Modal::Ask(_) | Modal::Uplinks(_)) => false,
+            Some(Modal::Review(r)) => r.state != ReviewState::Applying,
+            Some(Modal::Ports(p)) => {
+                !p.changed()
+                    && self
+                        .draft
+                        .as_ref()
+                        .is_some_and(|d| p.cursor < p.rows(d, &self.interfaces).len())
+            }
+            Some(_) => true,
+        }
+    }
+
+    pub(super) fn ask_discard(&mut self) {
+        if !self.draft_dirty() {
+            self.say(MessageKind::Info, "The draft has no changes.");
+            return;
+        }
+        self.modal = Some(Modal::Ask(Ask {
+            title: "Discard draft".into(),
+            text: "Throw away all changes in the draft and start again from the running configuration?"
+                .into(),
+            action: AskAction::Discard,
+        }));
+    }
+
+    pub(super) fn blocked_by_pending(&mut self) -> bool {
+        if let Some(p) = self.pending()
+            && p.source != ChangeSource::Local
+        {
+            let what = match &p.source {
+                ChangeSource::Sync { peer } => format!("A change from \"{peer}\""),
+                ChangeSource::Join { site } => format!("The join of \"{site}\""),
+                ChangeSource::Local => String::new(),
+            };
+            let text = format!(
+                "{what} is confirmed by itself as soon as the other side answers ({} s at most); the apply follows then.",
+                p.remaining_secs
+            );
+            self.say(MessageKind::Info, text);
+            return true;
+        }
+        if let Some(p) = self.pending() {
+            let keys = if self.confirm_keys_live() {
+                "confirm it (c) or roll it back (r) first"
+            } else {
+                "close this window (Esc), then confirm it (c) or roll it back (r)"
+            };
+            let text = format!(
+                "A change is waiting for confirmation ({} s left): {keys}.",
+                p.remaining_secs
+            );
+            self.say(MessageKind::Error, text);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn open_review(&mut self) {
+        if !self.is_connected() {
+            self.say(MessageKind::Error, "Not connected to the daemon.");
+            return;
+        }
+        if self.refuse_while_busy() || self.blocked_by_pending() {
+            return;
+        }
+        let Some(draft) = &self.draft else {
+            self.say(
+                MessageKind::Info,
+                "This site is not configured yet; run the setup (6) first.",
+            );
+            return;
+        };
+        if !self.draft_dirty() {
+            self.say(
+                MessageKind::Info,
+                "The draft has no changes. Edit sites (2) or VLANs (3) first.",
+            );
+            return;
+        }
+        if let Some(running) = &self.running
+            && let Some(old) = &running.network
+            && let Some(me) = running.local.self_id
+            && let Err(e) = policy::check_edit(old, &draft.network, me)
+        {
+            self.say(MessageKind::Error, e);
+            return;
+        }
+        let Some(draft) = &self.draft else { return };
+        self.modal = Some(Modal::Review(Review {
+            origin: Origin::Draft,
+            network: draft.network_text(),
+            local: draft.local_text(),
+            base_revision: draft.base_revision,
+            commit_timeout: draft
+                .local
+                .commit_timeout
+                .unwrap_or(draft.network.commit_timeout),
+            lines: draft.diff(self.running.as_ref()),
+            problems: draft.diagnostics.clone(),
+            scroll: 0,
+            state: ReviewState::Ready,
+        }));
+    }
+
+    /// True (with a message) while the daemon is not reachable.
+    fn refuse_offline(&mut self) -> bool {
+        if self.is_connected() {
+            return false;
+        }
+        self.say(
+            MessageKind::Error,
+            "Not connected to the daemon; the pending change cannot be confirmed or rolled back now.",
+        );
+        true
+    }
+
+    pub(super) fn confirm(&mut self, fx: &mut Vec<Effect>) {
+        if self.refuse_offline() {
+            return;
+        }
+        if self.pending().is_none() {
+            self.say(MessageKind::Info, "No change is waiting for confirmation.");
+            return;
+        }
+        if self.busy.is_none() {
+            self.busy = Some(Busy::Confirming);
+            fx.push(Effect::Request(Request::Confirm));
+        }
+    }
+
+    /// The question before rolling the pending change back, or a message
+    /// that there is none.
+    pub(super) fn ask_rollback(&mut self) -> Option<Modal> {
+        if self.refuse_offline() {
+            return None;
+        }
+        if self.pending().is_none() {
+            self.say(MessageKind::Info, "No change is waiting for confirmation.");
+            return None;
+        }
+        Some(Modal::Ask(Ask {
+            title: "Roll back".into(),
+            text: "Roll the pending change back now? The configuration before it applies again."
+                .into(),
+            action: AskAction::Rollback,
+        }))
+    }
+
+    pub(super) fn rollback(&mut self, fx: &mut Vec<Effect>) {
+        if self.pending().is_none() {
+            self.say(MessageKind::Info, "No change is waiting for confirmation.");
+            return;
+        }
+        if self.busy.is_none() {
+            self.busy = Some(Busy::RollingBack);
+            fx.push(Effect::Request(Request::Rollback));
+        }
+    }
+
+    /// Sends the reviewed configuration to the daemon, unless it is invalid
+    /// or another change is still waiting for confirmation.
+    pub(super) fn start_apply(&mut self, review: &mut Review, fx: &mut Vec<Effect>) {
+        if !review.is_valid() {
+            return;
+        }
+        if self.blocked_by_pending() {
+            // A change of the daemon's own: applied once it is done.
+            self.apply_when_settled = self
+                .pending()
+                .is_some_and(|p| p.source != ChangeSource::Local);
+            return;
+        }
+        review.state = ReviewState::Applying;
+        if review.origin == Origin::Draft {
+            // What comes back if the change is rolled back (also when the
+            // answer to this request never arrives).
+            self.applied_draft = self.draft.clone();
+        }
+        self.send_apply(
+            review.network.clone(),
+            review.local.clone(),
+            review.base_revision,
+            fx,
+        );
+    }
+
+    /// Sends a configuration to the daemon; it answers with the countdown.
+    fn send_apply(
+        &mut self,
+        network: String,
+        local: String,
+        base_revision: u64,
+        fx: &mut Vec<Effect>,
+    ) {
+        self.apply_when_settled = false;
+        self.busy = Some(Busy::Applying);
+        fx.push(Effect::Request(Request::Apply(ApplyParams {
+            config: ConfigInput { network, local },
+            base_revision: Some(base_revision),
+            timeout_secs: None,
+        })));
+    }
+
+    /// Applies a setting of this host at once (like `wanderlan settings`):
+    /// `new` is the running configuration with that change, the draft keeps
+    /// its own edits. It must be confirmed (c) like every change. Not now,
+    /// with a message, if it cannot be applied now (the form stays open).
+    pub(super) fn apply_setting(&mut self, new: &Draft, fx: &mut Vec<Effect>) -> SettingApply {
+        if self.refuse_offline() {
+            return SettingApply::NotNow;
+        }
+        if let Some(p) = self.pending() {
+            let text = format!(
+                "A change is waiting for confirmation ({} s left): confirm it (c) or roll it back (r), then change the setting.",
+                p.remaining_secs
+            );
+            self.say(MessageKind::Error, text);
+            return SettingApply::NotNow;
+        }
+        if self.busy.is_some() {
+            self.say(MessageKind::Info, "Still busy; try again in a moment.");
+            return SettingApply::NotNow;
+        }
+        if self.running.as_ref().is_some_and(|r| !new.differs_from(r)) {
+            self.say(MessageKind::Info, "Unchanged.");
+            return SettingApply::Unchanged;
+        }
+        // The answer is about this one, not about one refused before.
+        self.setting_pending = None;
+        self.send_apply(new.network_text(), new.local_text(), new.base_revision, fx);
+        SettingApply::Sent
+    }
+
+    /// True if the apply that runs is that of a setting (see
+    /// [`App::apply_setting`]), not that of a review.
+    pub(super) fn setting_applying(&self) -> bool {
+        self.busy == Some(Busy::Applying)
+            && !matches!(&self.modal, Some(Modal::Review(r)) if r.state == ReviewState::Applying)
+    }
+}
