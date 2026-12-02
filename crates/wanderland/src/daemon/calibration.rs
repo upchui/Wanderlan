@@ -617,6 +617,17 @@ impl Controller {
                 .iter()
                 .map(|(id, pmtu)| (cfg.network.label(*id), *pmtu))
                 .collect();
+            input.tunnel_port = cfg.tunnel_port();
+            for (peer, nic) in &self.underlay_by_peer {
+                input
+                    .underlay_peers
+                    .entry(nic.clone())
+                    .or_default()
+                    .push(cfg.network.label(*peer));
+            }
+            for peers in input.underlay_peers.values_mut() {
+                peers.sort();
+            }
         }
         tokio::spawn(async move {
             let perf = crate::perf::run(input, seconds).await;

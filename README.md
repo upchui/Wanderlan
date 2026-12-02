@@ -1499,6 +1499,70 @@ In a Proxmox VM most of the limits are the VM's:
   `net.core.default_qdisc=fq` and `net.ipv4.tcp_congestion_control=bbr`.
   CUBIC slows down hard at every single drop, BBR does not.
 
+#### Hardware acceleration
+
+What a network card takes over of the tunnel packets depends on the
+interface they leave by and on the card below it. wanderlan sets nothing
+for it; `wanderlan perf` shows what applies (see below).
+
+* **A VPN as the transport** (WireGuard, a tun or tap device, PPP): no
+  offload of a network card applies to the tunnel packets inside it.
+  WireGuard segments and checksums them in software and spreads its crypto
+  over the cores; a VPN in user space does all of it there.
+* **Small boards** (Raspberry Pi 4 and 5: `bcmgenet`, `macb`; RK3328 like
+  the NanoPi R2S: `stmmac`; USB adapters with `r8152`) have no tunnel
+  offloads: the CPU segments and checksums every tunnel packet.
+* **Server cards on a plain transport** (ice, i40e, mlx5, some ixgbe):
+  every VXLAN socket announces its port to the cards that keep a table of
+  UDP tunnel ports, so 51822 gets there by itself while the table has room
+  (`ethtool --show-tunnels <card>`). Such a card segments the tunnel
+  packets (tunnel TSO), checks their inner checksums and spreads them over
+  its receive queues by their inner flows (inner RSS), which also spreads
+  a tunnel through NAT (one outer source port) on the receiving box.
+  Behind a VLAN interface, bond or bridge the cards below it count.
+* **A VM with virtio**: a guest hands unsegmented tunnel packets to its
+  host from Linux 6.17 on, where the host offers it (`host_tunnel`, QEMU
+  10.2). A guest kernel 6.18.y or 7.1+ is needed (6.17 and 7.0 lack the
+  fix 86c51f0f2313 for the checksums of tunnel packets that are not
+  segmented); Debian 13's 6.12 has none of it. Proxmox VE turns
+  `host_tunnel` off from machine type 11.0+pve1 on and offers it per
+  network device: `host-tunnel=1`, with a QEMU machine type of 10.2 or
+  newer.
+* **The outer UDP checksum**: a tunnel whose packets leave by an Ethernet
+  interface carries one (the card computes it); the receiving kernel takes
+  the sum over the whole packet from the card's check of it, so the inner
+  TCP checksum costs no pass over the data of its own. Through WireGuard,
+  PPP or tun the tunnels are made without one: WireGuard would compute it
+  in software and gain nothing.
+* **The fast path of a [local breakout](#local-breakout)** (an nftables
+  flowtable) forwards established connections past connection tracking,
+  routing and filtering, in software: a veth pair is on the way, and no
+  card offloads a flowtable through one.
+
+wanderlan uses no tc flower, switchdev or XDP:
+
+* **tc flower and switchdev** (unpacking VXLAN and forwarding in the
+  card's eSwitch) need cards with an eSwitch and take the frames past the
+  bridge and the BPF programs of wanderlan: MSS clamping, the VLAN
+  mappings, the learning of clients and the breakout would be gone for
+  every offloaded flow.
+* **XDP** has no bridge, no unpacking of VXLAN with GRO and no IP stack for
+  the breakout; all of that would have to be built again in BPF, and of
+  the small boards only `stmmac` has native XDP (`bcmgenet`, `macb` and
+  `r8152` do not).
+
+`wanderlan perf` names, per interface the tunnel packets leave by (with
+the peers whose tunnels do, where there are several), whether it is a VPN,
+a virtual interface without a card of this box (a container), or which
+cards are below it with their driver; whether they segment tunnel packets
+(also with an outer UDP checksum) and whether the tunnel port is in their
+port table. Advice comes only where it helps: a port table without the
+tunnel port (it may be full), tunnel offloads offered but switched off
+(`ethtool -K`), a virtio device whose host does not segment for it.
+`wanderlan perf --json` has the same in `offloads` (`interface`, `peers`,
+`driver`, `l3`, `tunnel_tso`, `tunnel_csum_tso`, `port_known`,
+`rx_queues`).
+
 ### Loops
 
 The network itself is loop-free: split horizon between the servers, a tree

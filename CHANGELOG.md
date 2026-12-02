@@ -10,6 +10,25 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `wanderlan perf` says what the network cards can take over
+
+- `wanderlan perf` names, per interface the tunnel packets leave by, what
+  the network cards below it take over: whether they segment tunnel
+  packets (tunnel TSO, also with an outer UDP checksum) and whether the
+  tunnel port is in their table of UDP tunnel ports (inner checksums,
+  spreading by the inner flows). A VPN (WireGuard, tun, PPP), a virtual
+  interface of a container and the cards below a VLAN interface, bond or
+  bridge are told apart.
+- Advice only where it helps: a port table without the tunnel port (it
+  may be full, `ethtool --show-tunnels`), tunnel offloads offered but off
+  (`ethtool -K`), a virtio device of a VM whose host does not segment for
+  it (a guest kernel 6.18.y or 7.1+; in Proxmox `host-tunnel=1`).
+- Read with the ethtool ioctls and ethtool's generic netlink, by hand: no
+  new dependency, no capability. `wanderlan perf --json` has it in
+  `offloads`; an older daemon sends none, an older client ignores it.
+- The README has a new section, Hardware acceleration: what network cards
+  take over where, and why wanderlan uses no tc flower, switchdev or XDP.
+
 ### Tunnels over an Ethernet underlay carry an outer UDP checksum
 
 - A tunnel whose packets leave by an Ethernet interface sends a UDP

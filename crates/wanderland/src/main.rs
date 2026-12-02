@@ -18,6 +18,7 @@ mod host;
 mod invites;
 mod keepalive;
 mod logging;
+mod offload;
 mod perf;
 mod probe;
 mod random;

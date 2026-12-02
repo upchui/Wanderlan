@@ -415,6 +415,44 @@ pub struct Perf {
     pub seconds: u32,
     /// What it found, the problems first.
     pub findings: Vec<Finding>,
+    /// What the network cards take over of the tunnel packets, per
+    /// interface they leave by (none from an older daemon).
+    #[serde(default)]
+    pub offloads: Vec<Offloads>,
+}
+
+/// What the network cards take over of the tunnel packets that leave by one
+/// interface (`wanderlan perf --json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offloads {
+    /// The interface the tunnel packets leave by.
+    pub interface: String,
+    /// The peers whose tunnels leave by it.
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// The driver of the network cards below it (several: separated by
+    /// commas), or of a VPN (`wireguard`, `tun`, `ppp`); none for a virtual
+    /// interface without a card of this box.
+    #[serde(default)]
+    pub driver: Option<String>,
+    /// A VPN or another interface without Ethernet (WireGuard, tun, PPP):
+    /// no offload of a card applies.
+    #[serde(default)]
+    pub l3: bool,
+    /// The cards segment the tunnel packets (`tx-udp_tnl-segmentation`).
+    #[serde(default)]
+    pub tunnel_tso: bool,
+    /// Also with an outer UDP checksum (`tx-udp_tnl-csum-segmentation`).
+    #[serde(default)]
+    pub tunnel_csum_tso: bool,
+    /// The tunnel port is in the port tables of the cards: they check the
+    /// inner checksums and spread by the inner flows. None: they have no
+    /// such table, or it cannot be told.
+    #[serde(default)]
+    pub port_known: Option<bool>,
+    /// The receive queues of the card (the fewest of several).
+    #[serde(default)]
+    pub rx_queues: Option<u32>,
 }
 
 /// One thing `perf` found.

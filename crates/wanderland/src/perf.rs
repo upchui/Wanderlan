@@ -8,7 +8,8 @@
 //! packets split outside and put together (IP fragments, `/proc/net/snmp`,
 //! `/proc/net/snmp6`), the TCP segments of the box itself and the tunnel
 //! traffic. Looked at once: the receive queues of the NICs the traffic
-//! comes in at, the path MTU to the peers, connection tracking, bridge
+//! comes in at, what the network cards take over of the tunnel packets
+//! (`offload`), the path MTU to the peers, connection tracking, bridge
 //! netfilter and the CPU type of a VM.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,7 @@ use wanderlan_core::mtu;
 use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::shape::{ShapeOps as _, ShapeState};
 
+use crate::offload;
 use crate::tuning;
 
 /// A core spending at least this share on network work limits the box.
@@ -302,15 +304,6 @@ fn nat_fix(rps_tunnel: RpsMode) -> String {
     }
 }
 
-/// The driver of interface `name` (`virtio_net` in a VM).
-fn driver(name: &str) -> Option<String> {
-    std::fs::read_link(format!("/sys/class/net/{name}/device/driver"))
-        .ok()?
-        .file_name()?
-        .to_str()
-        .map(String::from)
-}
-
 /// What `net.core.netdev_max_backlog` should be raised to: 4096, or twice
 /// what it is where that is more already.
 fn more_backlog() -> u64 {
@@ -394,6 +387,11 @@ pub struct Input {
     pub trunks: Vec<String>,
     /// The interfaces the tunnel packets leave and come in by.
     pub underlay: Vec<String>,
+    /// The same, with the peers whose tunnels leave by each (what the
+    /// network cards take over).
+    pub underlay_peers: BTreeMap<String, Vec<String>>,
+    /// The tunnel port of this box (that of its VXLAN sockets).
+    pub tunnel_port: u16,
     /// The tunnel interfaces.
     pub tunnels: Vec<String>,
     /// The tunnels through NAT (one outer source port), interface → peer.
@@ -511,7 +509,12 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let tests0 = crate::speedtest::tests();
     let shapes0 = read_shapes(input.shapers.as_ref()).await;
     let (cpu0, softnet0, snmp0, links0) = (CpuTimes::now(), Softnet::now(), snmp(), links_now());
+    // What the network cards take over, read while watching (it may wait
+    // for a card's answer).
+    let peers = input.underlay_peers.clone();
+    let offloads = tokio::task::spawn_blocking(move || offload::gather(&peers));
     tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
+    let offloads = offloads.await.unwrap_or_default();
     let shapes1 = read_shapes(input.shapers.as_ref()).await;
     let tests1 = crate::speedtest::tests();
     let testing = tests0.0 || tests1.0 || tests0.1 != tests1.1;
@@ -546,7 +549,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let virtio: BTreeSet<&String> = underlay
         .iter()
         .chain(&input.trunks)
-        .filter(|n| driver(n).as_deref() == Some("virtio_net"))
+        .filter(|n| offload::driver(n).as_deref() == Some("virtio_net"))
         .collect();
     let vm = cpu_flags(&cpuinfo).1.contains("hypervisor") || !virtio.is_empty();
 
@@ -745,6 +748,13 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         });
     }
 
+    // What the network cards take over of the tunnel packets.
+    findings.extend(offload::findings(
+        &offloads,
+        offload::kernel(),
+        input.tunnel_port,
+    ));
+
     // A tunnel through NAT is one UDP flow: one receive queue, one core.
     if per_second >= LITTLE_TRAFFIC
         && let Some((peer, packets)) = input
@@ -930,7 +940,11 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         }
     }
     findings.sort_by_key(|f| f.level);
-    Perf { seconds, findings }
+    Perf {
+        seconds,
+        findings,
+        offloads: offload::summary(&offloads, input.tunnel_port),
+    }
 }
 
 #[cfg(test)]
