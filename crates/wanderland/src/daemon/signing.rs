@@ -33,6 +33,10 @@ const STAGE_2: &str = "stage 2";
 /// signature, a site or tunnel limit a change of this site added.
 const DOUBT: &str = "doubt ";
 const ADDED: &str = "added ";
+/// Before a record a change of this site replaced (in the file).
+const BEFORE: &str = "before ";
+/// Networks refused for their signatures, remembered at most.
+const REFUSED: usize = 64;
 /// Problems kept for the status.
 const PROBLEMS: usize = 5;
 /// Networks whose problems were told, at most (then told again).
@@ -109,6 +113,13 @@ pub(super) struct Signing {
     /// passed on) added, until its uplink or the other servers have it: an
     /// uplink that refuses the change sets them back without a tombstone.
     pub(super) added: BTreeSet<Unit>,
+    /// The records of other sites a change of this site replaced (the state
+    /// of the join, say), until its uplink or the other servers have the
+    /// change: an uplink that refuses it sets them back to exactly these.
+    pub(super) before: Records,
+    /// The networks refused here for their signatures (stage 2), by
+    /// fingerprint: a peer that has one does not hold up changes here.
+    pub(super) refused: BTreeSet<String>,
 }
 
 /// Units kept in [`Signing::added`] at most.
@@ -127,6 +138,9 @@ impl Controller {
                     }
                     if let Some(unit) = line.strip_prefix(ADDED).and_then(Unit::parse) {
                         self.signing.added.insert(unit);
+                    }
+                    if let Some(record) = line.strip_prefix(BEFORE).and_then(Record::parse_line) {
+                        self.signing.before.insert(record);
                     }
                 }
             }
@@ -148,6 +162,7 @@ impl Controller {
         for unit in &self.signing.added {
             text.push_str(&format!("{ADDED}{unit}\n"));
         }
+        text.push_str(&self.signing.before.render(BEFORE));
         text.push_str(&self.signing.records.render(""));
         if let Err(e) = crate::files::write_atomic(&self.paths.signatures(), &text) {
             warn!("{e:#}");
@@ -311,6 +326,7 @@ impl Controller {
         let network = &cfg.network;
         let before = self.signing.records.clone();
         let (doubtful, added) = (self.signing.doubtful.clone(), self.signing.added.clone());
+        let kept_before = self.signing.before.clone();
         let me = cfg.self_id();
         if let Some(Incoming {
             records,
@@ -328,6 +344,7 @@ impl Controller {
             if upstream {
                 // Taken over there, or set back.
                 self.signing.added.clear();
+                self.signing.before = Records::default();
             }
             self.signing.added.extend(added);
         }
@@ -351,6 +368,9 @@ impl Controller {
             }
             _ => Records::default(),
         };
+        if let Some(old) = previous {
+            self.keep_before(old, &made);
+        }
         for record in made.iter() {
             self.signing.records.insert(record.clone());
         }
@@ -392,7 +412,15 @@ impl Controller {
                     .filter(|u| self.signing.records.get(u).is_none() && !doubted(u))
                     .filter(|u| policy::authorized(network, network, u, id))
                     .collect();
-                self.sign_units(network, fill, |_| 0)
+                // Its own parts as it has them (its files, a first
+                // configuration) it chose: numbered with the revision, like
+                // a change of its own. The others with 0: any signed change
+                // of them wins.
+                let revision = network.revision;
+                let me = cfg.self_id();
+                self.sign_units(network, fill, |u| {
+                    if u.site() == Some(me) { revision } else { 0 }
+                })
             }
             None => Records::default(),
         };
@@ -410,6 +438,7 @@ impl Controller {
         if self.signing.records != before
             || self.signing.doubtful != doubtful
             || self.signing.added != added
+            || self.signing.before != kept_before
         {
             self.records_changed();
         }
@@ -419,6 +448,48 @@ impl Controller {
             self.signing.bump_wanted = true;
         }
         self.maybe_enforce();
+    }
+
+    /// Keeps the records of other sites, valid for `old`, that the records
+    /// `made` of a change of this site replace (the first such state of a
+    /// part: a takeback goes back to it).
+    pub(super) fn keep_before(&mut self, old: &Network, made: &Records) {
+        let Some(me) = self.own_id() else {
+            return;
+        };
+        for record in made.iter() {
+            if self.signing.before.get(&record.unit).is_some() {
+                continue;
+            }
+            if let Some(had) = self
+                .signing
+                .records
+                .get(&record.unit)
+                .filter(|r| r.signer != me && r.verifies(old))
+            {
+                self.signing.before.insert(had.clone());
+            }
+        }
+    }
+
+    /// True if this site does not wait for the network `fingerprint` of
+    /// `peer` before a change of its own: it refused it for its signatures,
+    /// or refused it as the change of its client.
+    pub(super) fn not_waited_for(&self, peer: SiteId, fingerprint: &str) -> bool {
+        self.signing.refused.contains(fingerprint)
+            || self
+                .sync
+                .refused
+                .get(&peer)
+                .is_some_and(|r| r.fingerprint.as_deref() == Some(fingerprint))
+    }
+
+    /// Remembers a network refused for its signatures.
+    pub(super) fn refused_for_signatures(&mut self, fingerprint: String) {
+        if self.signing.refused.len() >= REFUSED {
+            self.signing.refused.clear();
+        }
+        self.signing.refused.insert(fingerprint);
     }
 
     /// Counts the parts of the network in effect that this site checks and
@@ -529,6 +600,7 @@ impl Controller {
             takeback,
             relayed,
             added: &self.signing.added,
+            before: &self.signing.before,
         });
         // A client's additions this site passes on to its uplink.
         let added: BTreeSet<Unit> =

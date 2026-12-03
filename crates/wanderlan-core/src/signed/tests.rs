@@ -7,6 +7,8 @@ use crate::signed;
 const RANDOM: [u8; RANDOM_LEN] = [3; RANDOM_LEN];
 /// Nothing added by a change of the checking site.
 static NONE: BTreeSet<Unit> = BTreeSet::new();
+/// No record a change of the checking site replaced.
+static NO_RECORDS: Records = Records(BTreeMap::new());
 
 fn key(n: u8) -> Identity {
     Identity::from_secret([n; 32])
@@ -77,6 +79,7 @@ fn change<'a>(
         takeback: false,
         relayed: false,
         added: &NONE,
+        before: &NO_RECORDS,
     }
 }
 
@@ -485,6 +488,80 @@ fn a_forged_takeback_is_refused() {
         ..gone
     };
     assert_eq!(check(&not_own).problems.len(), 1);
+}
+
+/// A box that joins takes other ports at once (another network of its box
+/// has them): its own change, numbered with the revision it makes, which
+/// its server takes; set back by its server, it takes the state of the join
+/// it had (signed by its server as the inviting site).
+#[test]
+fn a_site_that_joins_moves_its_ports_and_both_ends_agree() {
+    let old = network();
+    let stored = signed(&old, 10);
+    // a admits x as its client and signs all of it.
+    let mut joined = old.clone();
+    joined.revision = 11;
+    joined.sites.push(Site {
+        id: id(5),
+        uplink: Some(id(1)),
+        changes: Changes::Server,
+        ..Site::new("x", Ipv4Addr::new(10, 0, 0, 5))
+    });
+    let mut at_a = stored.clone();
+    for unit in Unit::of_site(id(5)) {
+        at_a.insert(sign(&joined, unit, 11, 1));
+    }
+    let found = check(&change(&old, &joined, &at_a, &stored, 2));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // x moves its ports, its revision on.
+    let view = crate::view::view_for(&joined, id(5));
+    let move_ports = |n: &Network| {
+        let mut n = n.clone();
+        n.revision = 12;
+        n.site_mut(id(5)).unwrap().ports.control = Some(51831);
+        n
+    };
+    let (moved, moved_full) = (move_ports(&view), move_ports(&joined));
+    let mut at_x = at_a.for_view(&view, id(5));
+    at_x.insert(sign(&moved, Unit::Ports(id(5)), 12, 5));
+    // a takes it over from x.
+    let pushed = Change {
+        relayed: true,
+        ..change(&joined, &moved_full, &at_x, &at_a, 1)
+    };
+    let found = check(&pushed);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // Numbered 0 (as a part never signed), it would go back: refused.
+    let mut zero = at_x.clone();
+    zero.insert(sign(&moved, Unit::Ports(id(5)), 0, 5));
+    assert_eq!(
+        check(&Change {
+            received: &zero,
+            ..pushed
+        })
+        .problems
+        .len(),
+        1
+    );
+    // a sets it back to the join: x takes the state it had before its
+    // change, and a's signature for nothing else of its own.
+    let mut kept = Records::default();
+    kept.insert(at_a.get(&Unit::Ports(id(5))).unwrap().clone());
+    let mut back = view.clone();
+    back.revision = 13;
+    let from_a = at_a.for_view(&view, id(5));
+    let takeback = Change {
+        takeback: true,
+        before: &kept,
+        ..change(&moved, &back, &from_a, &at_x, 5)
+    };
+    let found = check(&takeback);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    let found = check(&Change {
+        before: &NO_RECORDS,
+        ..takeback
+    });
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
 }
 
 /// A server may give another server another identity only with the

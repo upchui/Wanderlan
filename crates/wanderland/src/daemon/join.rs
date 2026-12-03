@@ -629,9 +629,20 @@ impl Controller {
             ))
         })?;
         // Ports another network of the box has: this site takes others (its
-        // own change, passed on like every other).
+        // own change, passed on like every other, signed by this site with
+        // the revision it makes; the inviting site's signature of the state
+        // of the join is kept, its server may set it back to that).
+        let mut records = records;
+        let as_joined = cfg.network.clone();
         if self.choose_free_ports(&mut cfg) {
             cfg.network.revision = config::next_revision(cfg.network.revision);
+            let own = self.sign_change(&as_joined, &cfg.network, &[]);
+            for record in own.iter() {
+                if let Some(had) = records.get(&record.unit).filter(|r| r.verifies(&as_joined)) {
+                    self.signing.before.insert(had.clone());
+                }
+                records.insert(record.clone());
+            }
         }
         let revision = cfg.network.revision;
         let sites = cfg.network.sites.len();

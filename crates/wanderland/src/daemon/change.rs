@@ -548,6 +548,9 @@ impl Controller {
                     a.revision > base
                         && theirs != expected(&cfg.network, *name)
                         && base_network.is_none_or(|m| theirs != expected(m, *name))
+                        // Refused here (its signatures, a client's change):
+                        // nothing to wait for.
+                        && !self.not_waited_for(*name, &theirs)
                 })
         });
         if let Some((peer, a)) = newer {

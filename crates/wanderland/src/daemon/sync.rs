@@ -288,6 +288,7 @@ impl Controller {
                         self.sync.relayed.clear();
                         self.sync.own_change_up = false;
                         self.signing.added.clear();
+                        self.signing.before = Records::default();
                         // But not the signatures signed here since.
                         if self.signing.unsent
                             && signs
@@ -1159,6 +1160,7 @@ impl Controller {
                     return self.refuse_client(id, Some(fingerprint), why);
                 }
                 Err(why) => {
+                    self.refused_for_signatures(fingerprint.clone());
                     self.sync.rejected.insert(fingerprint, Instant::now(), true);
                     self.events.emit(
                         Level::Warn,

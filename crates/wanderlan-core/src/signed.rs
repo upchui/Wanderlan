@@ -908,6 +908,10 @@ pub struct Change<'a> {
     /// The sites and tunnel limits a change of this site or of the sites
     /// below it added that may not have been taken over yet.
     pub added: &'a BTreeSet<Unit>,
+    /// The records a change of this site replaced (another site signed
+    /// them: the state of a join, say): a takeback may go back to exactly
+    /// them.
+    pub before: &'a Records,
     /// A change a client passes on: also the rules of the topology (a site
     /// below a client stays there, a server takes no VLAN mapping).
     pub relayed: bool,
@@ -1074,7 +1078,12 @@ pub fn check(c: &Change<'_>) -> Checked {
                 unit.describe(if after.is_some() { new } else { &base })
             }
         };
-        let Some(record) = record_of(&unit) else {
+        // The state this site had before its own change of the part.
+        let earlier = c
+            .before
+            .get(&original(&unit))
+            .filter(|r| back_ok && r.verifies(new));
+        let Some(record) = record_of(&unit).or(earlier) else {
             out.problems
                 .push(format!("{} changed without a signature", what()));
             continue;
@@ -1101,7 +1110,8 @@ pub fn check(c: &Change<'_>) -> Checked {
         // state of the unit is signed; else (a file put back by hand, a
         // change of an older version taken over) also by those in the new.
         let signed_here = stored.is_some_and(|r| r.verifies(old));
-        let allowed = policy::authorized(&base, new, &unit, record.signer)
+        let allowed = earlier == Some(record)
+            || policy::authorized(&base, new, &unit, record.signer)
             || (!signed_here && policy::authorized(new, new, &unit, record.signer))
             || (new.site(record.signer).is_none() && on_trust(&base, me_now, &unit, record.signer));
         if allowed {
