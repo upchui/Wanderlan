@@ -126,6 +126,7 @@ impl Controller {
             .collect();
         let Some(cfg) = &self.config else {
             let view = self.kernel_view(false, false).await;
+            let programs = self.bpf_programs(&links, &view);
             return Status {
                 version: wanderlan_core::version_line().into(),
                 state: SiteState::Unconfigured,
@@ -157,10 +158,10 @@ impl Controller {
                 networks: self.host.networks(),
                 conflicts: Vec::new(),
                 shared_switch: Vec::new(),
-                kernel: self.kernel_notes(),
+                kernel: self.kernel_notes(&programs),
                 bpf_access: self.sys.bpf_access(),
                 bpf_attach: self.sys.bpf_attach(),
-                bpf_programs: self.bpf_programs(&links, &view),
+                bpf_programs: programs,
             };
         };
         let desired = derived
@@ -173,6 +174,7 @@ impl Controller {
         // (IPv6 routers learned only where IPv6 breaks out.)
         let wants_routers6 = desired.breakout.iter().any(|b| b.v6.is_ok());
         let view = self.kernel_view(self.shaping(), wants_routers6).await;
+        let programs = self.bpf_programs(&links, &view);
         let counted = self.counted(&desired, &links, &view);
         // The shapers of the tunnels, read where the setting is on.
         let shapes = view.shapes.as_ref().filter(|_| self.shaping());
@@ -571,14 +573,14 @@ impl Controller {
             shared_switch: self.shared_switch_status(),
             bpf_access: self.sys.bpf_access(),
             kernel: {
-                let mut notes = self.kernel_notes();
+                let mut notes = self.kernel_notes(&programs);
                 if let Some(why) = shapes.as_ref().and_then(|s| s.unavailable.as_ref()) {
                     notes.push(format!("Shaper: {why}: the setting shape has no effect"));
                 }
                 notes
             },
             bpf_attach: self.sys.bpf_attach(),
-            bpf_programs: self.bpf_programs(&links, &view),
+            bpf_programs: programs,
         }
     }
 
@@ -666,6 +668,7 @@ impl Controller {
                         .unwrap_or_default(),
                     name: state.name.clone(),
                     own: state.own,
+                    before: state.before.clone(),
                 })
             })
             .collect();
@@ -718,8 +721,8 @@ impl Controller {
     /// What the kernel lacks and the way wanderlan takes instead: what the
     /// system found out while setting up, the functions the check at the
     /// start found missing, and its hints (what else on the box gets in the
-    /// way, e.g. dhcpcd).
-    fn kernel_notes(&self) -> Vec<String> {
+    /// way, e.g. dhcpcd, or runs before the `programs` of wanderlan).
+    fn kernel_notes(&self, programs: &[api::BpfProgram]) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(why) = self.sys.bpf_unavailable() {
             out.push(format!(
@@ -729,6 +732,7 @@ impl Controller {
         if let Some((missing, hints)) = KERNEL_MISSING.get() {
             out.extend(missing.iter().chain(hints).cloned());
         }
+        out.extend(programs.iter().filter_map(api::BpfProgram::before_note));
         out
     }
 

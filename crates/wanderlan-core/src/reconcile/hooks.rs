@@ -275,6 +275,26 @@ pub(super) fn hook_changes(
     Ok(out)
 }
 
+/// The programs of ours that programs or filters of other software run
+/// before ([`HookState::before`]), for the log: frames those pass on or
+/// drop never reach ours ([`crate::api::before_note`]).
+pub(super) fn run_before(actual: &Actual) -> Vec<String> {
+    let mut out = Vec::new();
+    for (index, tc) in &actual.tc {
+        let name = actual
+            .by_index(*index)
+            .map_or_else(|| format!("#{index}"), |l| l.name.clone());
+        for (direction, hook) in tc.hooks.iter().chain(&tc.tcx) {
+            out.extend(crate::api::before_note(
+                &name,
+                direction.name(),
+                &hook.before,
+            ));
+        }
+    }
+    out
+}
+
 /// The programs a filter of someone else in their place (or a classic
 /// ingress qdisc) keeps out that the rest goes on without (see
 /// [`hook_changes`]), for the log: "eth0 has a classic ingress qdisc (…),

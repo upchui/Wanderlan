@@ -52,6 +52,9 @@ pub struct FakeState {
     pub hooks: BTreeMap<(u32, Direction), HookSpec>,
     /// The specs of the programs on TCX links, by index and direction.
     pub tcx_hooks: BTreeMap<(u32, Direction), HookSpec>,
+    /// Filters of other software before the place of the programs, by
+    /// index and direction ([`HookState::before`] of a program on cls_bpf).
+    pub before: BTreeMap<(u32, Direction), Vec<String>>,
     /// The programs go on TCX links ([`TcOps::tcx`]).
     pub tcx: bool,
     /// Putting a program on a TCX link fails, and the programs go on
@@ -398,6 +401,19 @@ impl FakeNet {
         self.with_tc(name, |t| t.foreign += 1);
     }
 
+    /// A filter of someone else (`what`) at a lower priority than our
+    /// program: it runs before it.
+    pub fn add_foreign_before(&self, name: &str, direction: Direction, what: &str) {
+        self.with_tc(name, |t| t.foreign += 1);
+        let mut s = self.lock();
+        if let Some(index) = s.links.values().find(|l| l.name == name).map(|l| l.index) {
+            s.before
+                .entry((index, direction))
+                .or_default()
+                .push(what.to_string());
+        }
+    }
+
     /// A filter of someone else in the place of our program.
     pub fn add_foreign_at_slot(&self, name: &str, direction: Direction) {
         self.with_tc(name, |t| {
@@ -414,6 +430,7 @@ impl FakeNet {
                     hash: None,
                     name: super::vlan::filter_name(direction, rules),
                     own: false,
+                    before: Vec::new(),
                 },
             );
         });
@@ -948,7 +965,13 @@ impl TcOps for FakeNet {
         Ok(s.tc
             .iter()
             .filter(|(_, t)| t.clsact || t.ingress_qdisc || !t.tcx.is_empty())
-            .map(|(k, v)| (*k, v.clone()))
+            .map(|(k, v)| {
+                let mut v = v.clone();
+                for (direction, hook) in &mut v.hooks {
+                    hook.before = s.before.get(&(*k, *direction)).cloned().unwrap_or_default();
+                }
+                (*k, v)
+            })
             .collect())
     }
 
@@ -1041,6 +1064,7 @@ impl TcOps for FakeNet {
                 hash: Some(spec.hash()),
                 name: spec.name(),
                 own: true,
+                before: Vec::new(),
             },
         );
         s.hooks.insert((index, spec.direction), spec.clone());
@@ -1088,6 +1112,7 @@ impl TcOps for FakeNet {
                 hash: Some(spec.hash()),
                 name: spec.name(),
                 own: true,
+                before: Vec::new(),
             },
         );
         s.tcx_hooks.insert((index, spec.direction), spec.clone());

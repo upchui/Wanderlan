@@ -1252,6 +1252,35 @@ pub struct BpfProgram {
     /// This daemon put it there (one of a daemon before counts into the map
     /// of that one).
     pub own: bool,
+    /// The programs and filters of other software that run before it on
+    /// its hook, in the order they run (`TCX program 42`, `cil_from_netdev
+    /// (tc pref 1)`): a frame one of them lets pass or drops never reaches
+    /// it (none from an older daemon).
+    #[serde(default)]
+    pub before: Vec<String>,
+}
+
+impl BpfProgram {
+    /// What it means where something of other software runs before it
+    /// ([`BpfProgram::before`]), for the status: `None` where nothing does.
+    pub fn before_note(&self) -> Option<String> {
+        before_note(&self.interface, &self.direction, &self.before)
+    }
+}
+
+/// What it means that the programs and filters of other software `before`
+/// run before the program of wanderlan on `interface` in `direction`
+/// (`ingress`, `egress`): `None` where none does.
+pub fn before_note(interface: &str, direction: &str, before: &[String]) -> Option<String> {
+    let (what, it) = match before.len() {
+        0 => return None,
+        1 => ("a program of other software runs", "it passes or drops"),
+        _ => ("programs of other software run", "they pass or drop"),
+    };
+    Some(format!(
+        "On {interface} {direction} {what} before wanderlan's ({}): frames {it} never reach wanderlan's (no VLAN mapping, split horizon or MSS clamping for them)",
+        before.join(", ")
+    ))
 }
 
 /// A mapped VLAN that also arrives as it is at its trunk: the trunk is in

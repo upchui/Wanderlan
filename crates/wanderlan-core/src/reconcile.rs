@@ -1613,6 +1613,7 @@ pub async fn reconcile_seen<N: System>(
         // (Also when the plan stops with an error.)
         let mut left = hooks::left_out(desired, &actual);
         left.extend(shape::left_out(desired, &actual));
+        left.extend(hooks::run_before(&actual));
         note_left_out(&left);
         let mut changes = plan(desired, &actual)?;
         if nat_failed.is_some() {
@@ -1893,8 +1894,9 @@ fn note_unread_table(why: Option<&str>) {
 }
 
 /// Logs the programs a filter of someone else (or a classic ingress qdisc)
-/// keeps out (`left`, see [`hooks::left_out`]), each once: the rest goes on
-/// without them.
+/// keeps out (`left`, see [`hooks::left_out`]), and those that programs of
+/// other software run before ([`hooks::run_before`]), each once: the rest
+/// goes on without them.
 fn note_left_out(left: &[String]) {
     static LAST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let mut last = LAST

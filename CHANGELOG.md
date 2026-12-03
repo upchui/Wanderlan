@@ -10,6 +10,26 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The status names programs of other software that run before wanderlan's
+
+- A program or filter of other software that runs before a program of
+  wanderlan on its hook keeps the frames it lets pass (`TC_ACT_OK`,
+  `TCX_PASS`) or drops from it: no VLAN mapping, split horizon or MSS
+  clamping for them. `wanderlan status` (Kernel), Settings (`8`) of the
+  terminal UI and the log (once) say so per interface and direction, and
+  `wanderlan status` and `wanderlan kernel` list them below the program
+  (`after other software: …`).
+- On TCX: the TCX programs before its link, by id (`TCX program 42`; a
+  name needs `CAP_SYS_ADMIN`). On cls_bpf: every TCX program on the hook
+  (they run before every filter of tc, also where the programs of
+  wanderlan hang on cls_bpf on a kernel with TCX) and the filters at a
+  lower priority than `0xc200`, by name and priority (`cil_from_netdev
+  (tc pref 1)`). Not wanderlan's own: the counter of a speed test and the
+  filters of the switch check, the filters older versions left.
+- `bpf_programs[].before` in `wanderlan status --json` and `programs` of
+  `wanderlan kernel --json`; an older daemon sends none, an older client
+  ignores it (the note comes as a kernel note all the same).
+
 ### The BPF programs never take CAP_PERFMON and write only through helpers
 
 - Where the kernel takes programs that read the frames directly only with

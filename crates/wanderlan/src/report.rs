@@ -3,7 +3,8 @@
 //! and rates.
 
 /// The programs of wanderlan as lines: interface, direction, where they
-/// hang, what they are.
+/// hang, what they are; below one that programs of other software run
+/// before, those.
 pub fn program_lines(programs: &[wanderlan_core::api::BpfProgram]) -> Vec<String> {
     let width = programs
         .iter()
@@ -12,17 +13,25 @@ pub fn program_lines(programs: &[wanderlan_core::api::BpfProgram]) -> Vec<String
         .unwrap_or_default();
     programs
         .iter()
-        .map(|p| {
+        .flat_map(|p| {
             let attach = if p.attach == "tcx" { "TCX" } else { "cls_bpf" };
             let name = if p.name.is_empty() {
                 "(not known)"
             } else {
                 p.name.as_str()
             };
-            format!(
+            let mut lines = vec![format!(
                 "  {:<width$}  {:<7}  {attach:<7}  {name}",
                 p.interface, p.direction
-            )
+            )];
+            if !p.before.is_empty() {
+                lines.push(format!(
+                    "  {:<width$}  after other software: {}",
+                    "",
+                    p.before.join(", ")
+                ));
+            }
+            lines
         })
         .collect()
 }

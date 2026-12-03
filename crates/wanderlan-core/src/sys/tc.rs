@@ -51,6 +51,14 @@ impl Direction {
             Self::Egress => "outgoing",
         }
     }
+
+    /// "ingress" or "egress", as tc says it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ingress => "ingress",
+            Self::Egress => "egress",
+        }
+    }
 }
 
 /// What a rule does with a matching frame.
@@ -173,6 +181,15 @@ pub struct HookState {
     /// [`super::hook::LEARN_MAP`], and counts into its
     /// [`super::hook::COUNT_MAP`]).
     pub own: bool,
+    /// The programs of other software that run before it on its hook, in
+    /// the order they run: on TCX the TCX programs before its link
+    /// (`TCX program <id>`); on cls_bpf every TCX program there (they run
+    /// before every filter of tc) and the filters at a lower priority
+    /// (`<name> (tc pref <priority>)`; not the short-lived ones of
+    /// wanderlan, a speed test or the switch check, nor what older
+    /// versions left). A frame one of them lets pass (`TC_ACT_OK`,
+    /// `TCX_PASS`) or drops never reaches this one.
+    pub before: Vec<String>,
 }
 
 impl HookState {

@@ -107,7 +107,10 @@ once more before every start in case that could not run):
   software in that place, or a classic `ingress` qdisc instead of
   `clsact`, is left alone (the mappings of that port, or the split horizon
   of that tunnel, then stop with an error that says so); a TCX link takes
-  no such place. The qdisc goes
+  no such place. What of other software runs before a program (on TCX
+  the TCX programs before its link; on cls_bpf every TCX program and the
+  filters at a lower priority) the log, `wanderlan status` and `wanderlan
+  kernel` name: a frame it passes on or drops never reaches the program. The qdisc goes
   with the last program where nothing else is on it, on an uplink too:
   an empty `clsact` qdisc other software added there goes with it (an empty
   one does nothing, and wanderlan leaves nothing behind). The

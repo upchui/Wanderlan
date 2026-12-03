@@ -130,6 +130,7 @@ async fn programs_in_place() -> Vec<wanderlan_core::api::BpfProgram> {
                     .unwrap_or_default(),
                 name: state.name,
                 own: state.own,
+                before: state.before,
             },
         )
         .collect();

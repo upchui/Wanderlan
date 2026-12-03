@@ -705,6 +705,30 @@ async fn a_program_the_kernel_refuses_stops_only_itself() {
 }
 
 #[tokio::test]
+async fn a_filter_of_other_software_before_a_program_is_named() {
+    // At a lower priority it runs first: what it passes on or drops never
+    // reaches the program. It is named, and left alone.
+    let net = fresh();
+    let d = measured("heim", "buero", 1400);
+    run(&net, &d).await;
+    net.add_foreign_before("vx-buero", Direction::Egress, "cil_to_netdev (tc pref 1)");
+    let actual = Actual::observe(&net).await.unwrap();
+    let tc = &actual.tc[&net.link("vx-buero").unwrap().index];
+    assert_eq!(
+        tc.hooks[&Direction::Egress].before,
+        ["cil_to_netdev (tc pref 1)"]
+    );
+    assert!(tc.hooks[&Direction::Ingress].before.is_empty());
+    assert_eq!(
+        hooks::run_before(&actual),
+        [
+            "On vx-buero egress a program of other software runs before wanderlan's (cil_to_netdev (tc pref 1)): frames it passes or drops never reach wanderlan's (no VLAN mapping, split horizon or MSS clamping for them)"
+        ]
+    );
+    assert!(run(&net, &d).await.is_empty(), "nothing to do about it");
+}
+
+#[tokio::test]
 async fn the_teardown_removes_the_tunnels_before_the_split_horizon() {
     // The programs of the split horizon go with their tunnels; a table of
     // 1.1.x only after them.
@@ -3060,6 +3084,7 @@ async fn the_old_program_goes_first_where_one_may_translate_vlans() {
             hash: Some(old.hash()),
             name: old.name(),
             own: true,
+            before: Vec::new(),
         },
     );
     let changes = plan(&d, &actual).unwrap();

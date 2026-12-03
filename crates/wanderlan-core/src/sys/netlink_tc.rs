@@ -365,6 +365,7 @@ impl Programs {
             hash,
             name,
             own: pinned.prog.as_ref().is_some_and(|(id, _)| ids.contains(id)),
+            before: Vec::new(),
         }
     }
 
@@ -644,9 +645,10 @@ impl Netlink {
 
     /// The programs of wanderlan on the interfaces, for the status: by
     /// interface index and direction, on TCX (true) or a filter, and what
-    /// they are. Only read (stale pins stay for the reconcile): the filters
-    /// of the interfaces where the reconcile found something of ours, of
-    /// all where it reads them all next ([`TcScan`]).
+    /// they are, with what of other software runs before them
+    /// ([`HookState::before`]). Only read (stale pins stay for the
+    /// reconcile): the filters of the interfaces where the reconcile found
+    /// something of ours, of all where it reads them all next ([`TcScan`]).
     pub async fn programs_in_place(&self) -> SysResult<Vec<(u32, Direction, bool, HookState)>> {
         let mut out = Vec::new();
         let pinned = tcx::pinned(&tcx::dir(), false)
@@ -661,6 +663,9 @@ impl Netlink {
             let scan = &programs.scan;
             (!scan.full_due(Instant::now())).then(|| scan.ours.clone())
         };
+        for (p, (.., state)) in pinned.iter().zip(&mut out) {
+            state.before = tcx_before(p.index, p.direction, Some(p.link.id), true);
+        }
         let qdiscs = self
             .tc_request(
                 "list qdiscs",
@@ -676,7 +681,19 @@ impl Netlink {
                 continue;
             }
             for direction in [Direction::Ingress, Direction::Egress] {
-                if let Some(state) = self.hook_filter(index, direction).await? {
+                let filters = listed(self.dump_filters(index, direction).await?);
+                let ids = self.programs().ids();
+                if let Some(mut state) = filters
+                    .iter()
+                    .filter(|f| place(f) == (HOOK_PRIO, HOOK_HANDLE))
+                    .find_map(|f| hook_state(f, direction, &ids))
+                {
+                    let link = pinned
+                        .iter()
+                        .find(|p| (p.index, p.direction) == (index, direction))
+                        .map(|p| p.link.id);
+                    state.before = tcx_before(index, direction, link, false);
+                    state.before.extend(filters_before(&filters, direction));
                     out.push((index, direction, false, state));
                 }
             }
@@ -691,10 +708,7 @@ impl Netlink {
         let ids = self.programs().ids();
         Ok(filters
             .iter()
-            .filter(|f| {
-                ((f.header.info >> 16) as u16, u32::from(f.header.handle))
-                    == (HOOK_PRIO, HOOK_HANDLE)
-            })
+            .filter(|f| place(f) == (HOOK_PRIO, HOOK_HANDLE))
             .find_map(|f| hook_state(f, direction, &ids)))
     }
 
@@ -835,13 +849,139 @@ fn hook_state(f: &TcMessage, direction: Direction, ids: &BTreeSet<u32>) -> Optio
             hash,
             name: name.trim_end_matches('\0').to_string(),
             own,
+            before: Vec::new(),
         });
     }
     vlan::parse_name(name).map(|_| HookState {
         hash: None,
         name: name.trim_end_matches('\0').to_string(),
         own: false,
+        before: Vec::new(),
     })
+}
+
+/// The priority and handle of a filter.
+fn place(f: &TcMessage) -> (u16, u32) {
+    ((f.header.info >> 16) as u16, u32::from(f.header.handle))
+}
+
+/// The filters of a dump, each once: a priority is reported once on its
+/// own (handle 0, no options), then every filter in it with its handle.
+fn listed(filters: Vec<TcMessage>) -> Vec<TcMessage> {
+    let mut seen = BTreeSet::new();
+    filters
+        .into_iter()
+        .filter(|f| kind(f).is_some() && f.header.handle != TcHandle::UNSPEC)
+        .filter(|f| seen.insert(place(f)))
+        .collect()
+}
+
+/// What a filter on a clsact qdisc is to wanderlan ([`classify`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// A flower rule of an older version, by its cookie (the oldest had a
+    /// priority per VLAN: from VLAN 512 on at or after the place of the
+    /// programs).
+    OldRule(TcRule),
+    /// In the place of the programs: ours, the VLAN filter of an older
+    /// version (replaced in place), or a filter of someone else (never
+    /// touched; [`hook_state`] tells them apart).
+    Place,
+    /// The filter of an older version that splits packets.
+    OldFrag,
+    /// A filter of the switch check.
+    Switch(SwitchFilter),
+    /// The counter of a speed test.
+    Speed,
+    /// A filter of someone else.
+    Other,
+}
+
+/// What the filter `f` of `direction` is.
+fn classify(f: &TcMessage, direction: Direction) -> Found {
+    let (prio, handle) = place(f);
+    let name = bpf_name(f);
+    if let Some(rule) = cookie(f).and_then(TcRule::from_cookie)
+        && rule.direction == direction
+        && (prio == rule.prio() || prio == rule.legacy_prio())
+    {
+        return Found::OldRule(rule);
+    }
+    if (prio, handle) == (HOOK_PRIO, HOOK_HANDLE) {
+        return Found::Place;
+    }
+    if direction == Direction::Egress
+        && (prio, handle) == (FRAG_PRIO, FRAG_HANDLE)
+        && name.and_then(frag::limit_of).is_some()
+    {
+        return Found::OldFrag;
+    }
+    if direction == Direction::Ingress
+        && prio == SWITCH_PRIO
+        && let Some(filter) = name.and_then(|n| SwitchFilter::of(handle, n))
+    {
+        return Found::Switch(filter);
+    }
+    if direction == Direction::Ingress
+        && (prio, handle) == (SPEED_PRIO, SPEED_HANDLE)
+        && name.is_some_and(speed::is_name)
+    {
+        return Found::Speed;
+    }
+    Found::Other
+}
+
+/// The filters of someone else among `filters` (of `direction`) that run
+/// before the place of the programs, at a lower priority, by name and
+/// priority ([`HookState::before`]): not those of wanderlan there (the
+/// short-lived ones of a speed test and the switch check, what older
+/// versions left).
+fn filters_before(filters: &[TcMessage], direction: Direction) -> Vec<String> {
+    let mut before: Vec<&TcMessage> = filters
+        .iter()
+        .filter(|f| place(f).0 < HOOK_PRIO && classify(f, direction) == Found::Other)
+        .collect();
+    before.sort_by_key(|f| place(f));
+    before
+        .into_iter()
+        .map(|f| {
+            let prio = place(f).0;
+            match bpf_name(f).map(|n| n.trim_end_matches('\0')) {
+                Some(name) if !name.is_empty() => format!("{name} (tc pref {prio})"),
+                _ => format!("{} (tc pref {prio})", kind(f).unwrap_or("filter")),
+            }
+        })
+        .collect()
+}
+
+/// The TCX programs of other software on interface `index` in `direction`
+/// that run before the program of ours there ([`HookState::before`]), in
+/// the order they run: those before its link `link` where it is on TCX
+/// (`on_tcx`), else all of them (they run before every filter of tc) but
+/// the link `link` (ours on TCX while a program moves). Not the small
+/// programs this process puts there for a while (the counter of a speed
+/// test, the switch check). None where the kernel has no TCX.
+fn tcx_before(index: u32, direction: Direction, link: Option<u32>, on_tcx: bool) -> Vec<String> {
+    let Ok((progs, links)) = tcx::query(index, direction) else {
+        return Vec::new();
+    };
+    let end = if on_tcx {
+        match link.and_then(|link| links.iter().position(|l| *l == link)) {
+            Some(at) => at,
+            None => return Vec::new(),
+        }
+    } else {
+        progs.len()
+    };
+    progs
+        .iter()
+        .zip(&links)
+        .take(end)
+        .filter(|&(&prog, &l)| {
+            Some(l) != link && !speed::is_live(prog) && !switch_check::is_live(prog)
+        })
+        .map(|(prog, _)| format!("TCX program {prog}"))
+        .collect()
 }
 
 /// Finds the cookie of the first action of a flower filter.
@@ -909,85 +1049,46 @@ impl Netlink {
                 ..IfTc::default()
             };
             for direction in [Direction::Ingress, Direction::Egress] {
-                let mut seen = Vec::new();
-                for f in self.dump_filters(index, direction).await? {
-                    // A priority is reported once on its own (handle 0, no
-                    // options), then every filter in it with its handle.
-                    if kind(&f).is_none() || f.header.handle == TcHandle::UNSPEC {
-                        continue;
-                    }
-                    let prio = (f.header.info >> 16) as u16;
-                    let handle = u32::from(f.header.handle);
-                    if seen.contains(&(prio, handle)) {
-                        continue;
-                    }
-                    seen.push((prio, handle));
-                    let name = bpf_name(&f);
-                    // A flower rule of an older version, by its cookie (the
-                    // oldest had a priority per VLAN: from VLAN 512 on at or
-                    // after our place).
-                    if let Some(rule) = cookie(&f).and_then(TcRule::from_cookie)
-                        && rule.direction == direction
-                        && (prio == rule.prio() || prio == rule.legacy_prio())
-                    {
-                        if prio < HOOK_PRIO {
-                            state.old.push(rule);
-                        } else {
-                            state.old_late.push(rule);
-                        }
-                        continue;
-                    }
-                    // Our place: our program, the VLAN filter of an older
-                    // version (replaced in place), or a filter of someone
-                    // else (never touched).
-                    if (prio, handle) == (HOOK_PRIO, HOOK_HANDLE) {
-                        match hook_state(&f, direction, &ids) {
-                            Some(hook) => {
+                let filters = listed(self.dump_filters(index, direction).await?);
+                for f in &filters {
+                    match classify(f, direction) {
+                        Found::OldRule(rule) if place(f).0 < HOOK_PRIO => state.old.push(rule),
+                        Found::OldRule(rule) => state.old_late.push(rule),
+                        Found::Place => match hook_state(f, direction, &ids) {
+                            Some(mut hook) => {
+                                hook.before = filters_before(&filters, direction);
                                 state.hooks.insert(direction, hook);
                             }
                             None => {
                                 state.taken.insert(direction);
                             }
+                        },
+                        Found::OldFrag => state.old_frag = true,
+                        // A filter of the switch check: held here (left
+                        // alone, it keeps the qdisc as a filter of someone
+                        // else would; the teardown removes it), or one a
+                        // daemon before left.
+                        Found::Switch(filter) => {
+                            if bpf_id(f).is_some_and(switch_check::is_live) {
+                                state.foreign += 1;
+                                state.held_switch.insert(filter);
+                            } else {
+                                state.old_switch.insert(filter);
+                            }
                         }
-                        continue;
-                    }
-                    if direction == Direction::Egress
-                        && (prio, handle) == (FRAG_PRIO, FRAG_HANDLE)
-                        && name.and_then(frag::limit_of).is_some()
-                    {
-                        state.old_frag = true;
-                        continue;
-                    }
-                    // A filter of the switch check: held here (left alone,
-                    // it keeps the qdisc as a filter of someone else would;
-                    // the teardown removes it), or one a daemon before left.
-                    if direction == Direction::Ingress
-                        && prio == SWITCH_PRIO
-                        && let Some(filter) = name.and_then(|n| SwitchFilter::of(handle, n))
-                    {
-                        if bpf_id(&f).is_some_and(switch_check::is_live) {
-                            state.foreign += 1;
-                            state.held_switch.insert(filter);
-                        } else {
-                            state.old_switch.insert(filter);
+                        // The counter of a speed test: of one running here
+                        // (left alone, it keeps the qdisc as a filter of
+                        // someone else would), or one a daemon stopped
+                        // during a test left.
+                        Found::Speed => {
+                            if bpf_id(f).is_some_and(speed::is_live) {
+                                state.foreign += 1;
+                            } else {
+                                state.old_speed = true;
+                            }
                         }
-                        continue;
+                        Found::Other => state.foreign += 1,
                     }
-                    // The counter of a speed test: of one running here (left
-                    // alone, it keeps the qdisc as a filter of someone else
-                    // would), or one a daemon stopped during a test left.
-                    if direction == Direction::Ingress
-                        && (prio, handle) == (SPEED_PRIO, SPEED_HANDLE)
-                        && name.is_some_and(speed::is_name)
-                    {
-                        if bpf_id(&f).is_some_and(speed::is_live) {
-                            state.foreign += 1;
-                        } else {
-                            state.old_speed = true;
-                        }
-                        continue;
-                    }
-                    state.foreign += 1;
                 }
             }
             out.insert(index, state);
@@ -1002,11 +1103,24 @@ impl Netlink {
             let mut programs = self.programs();
             programs.read_names();
             for p in &pinned {
-                let state = programs.tcx_state(p, &ids);
+                let mut state = programs.tcx_state(p, &ids);
+                state.before = tcx_before(p.index, p.direction, Some(p.link.id), true);
                 out.entry(p.index)
                     .or_default()
                     .tcx
                     .insert(p.direction, state);
+            }
+        }
+        // A TCX program runs before every filter of tc on its hook.
+        for (index, tc) in &mut out {
+            for (direction, hook) in &mut tc.hooks {
+                let link = pinned
+                    .iter()
+                    .find(|p| (p.index, p.direction) == (*index, *direction))
+                    .map(|p| p.link.id);
+                let mut before = tcx_before(*index, *direction, link, false);
+                before.append(&mut hook.before);
+                hook.before = before;
             }
         }
         // A program no filter or link uses any more is released (a filter

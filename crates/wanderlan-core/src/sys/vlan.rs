@@ -762,6 +762,24 @@ mod tests {
                 arrived(&plain).contains(&(4, true)),
                 "untagged: untouched, on to the marker"
             );
+            // A filter of someone else at a lower priority runs before
+            // ours: named (the marker after ours is not).
+            assert!(state.hooks[&Direction::Egress].before.is_empty());
+            net.set_bpf(
+                "put the marker first",
+                a,
+                Direction::Egress,
+                (1, 1),
+                u32::try_from(marker.as_raw_fd()).unwrap(),
+                "test marker".into(),
+            )
+            .await
+            .unwrap();
+            let state = net.tc_state().await.unwrap()[&a].clone();
+            assert_eq!(
+                state.hooks[&Direction::Egress].before,
+                ["test marker (tc pref 1)"]
+            );
             net.delete_link(a).await.unwrap();
         }
 
@@ -881,6 +899,11 @@ mod tests {
                 let (progs, _) = tcx::query(a, Direction::Egress).unwrap();
                 assert_eq!(progs.len(), 2);
                 assert_eq!(progs[1], again.link.prog_id, "ours after it");
+                assert_eq!(
+                    net.tc_state().await.unwrap()[&a].tcx[&Direction::Egress].before,
+                    [format!("TCX program {}", progs[0])],
+                    "named as running before ours"
+                );
                 send(&on(&net, "wlta", 30).await, &frame(5));
                 assert_eq!(arrived(&to30), [(5, true)], "marked, never translated");
                 tcx::link_detach(first.as_fd()).unwrap();
