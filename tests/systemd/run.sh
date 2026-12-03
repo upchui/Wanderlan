@@ -112,6 +112,12 @@ join() { # join <host> <code>
   expect_output "$1 joined alpha's network" 'is part of the network' "$out"
 }
 ping_ok() { x c-alpha "ping -c 2 -i 0.2 -W 1 10.20.0.2"; }
+# mode_of <box> <peer>: how its tunnel to the peer runs (nat, direct).
+mode_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .tunnel'; }
+# The tunnel of a client that just joined runs through NAT until alpha has
+# reached beta in its test, then direct; the change makes the interface
+# anew at both ends, so the checks after a join wait for it.
+settled() { [ "$(mode_of alpha beta) $(mode_of beta alpha)" = "direct direct" ]; }
 # The BPF programs and maps of wanderlan in the kernel (all containers share
 # it) that none of the given hosts uses: attached to its interfaces or held
 # by its daemon (wl-state --bpf).
@@ -214,6 +220,7 @@ join beta "$code"
 out=$(x alpha "wanderlan online beta --confirm" 2>&1)
 expect_output "alpha takes beta online right after the join" 'beta is online' "$out"
 wait_for 30 "VLAN 20: the clients reach each other" ping_ok
+wait_for 60 "the tunnel runs direct at both ends" settled
 healthy
 
 begin "wanderland typed by mistake"
@@ -268,6 +275,7 @@ join beta "$code"
 out=$(x alpha "wanderlan online beta --confirm" 2>&1)
 expect_output "alpha takes beta online right after the join" 'beta is online' "$out"
 wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
+wait_for 60 "the tunnel runs direct at both ends" settled
 healthy
 
 begin "RPS as set under the hardened unit: on and off, auto measured with the peer"
