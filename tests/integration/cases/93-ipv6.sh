@@ -71,9 +71,14 @@ wait_eq 30 "v6s1 sent v6c a test frame, the firewall did not let it in: nat" "na
 uplink=$(x v6s1 "ip -o -6 addr show | awk '/ 2001:db8:60::10\\// {print \$2; exit}'")
 check "v6s1 learns them on the way in of its uplink $uplink, with the code of IPv6 (learn=51822, v6)" \
   x v6s1 "wl-hooks $uplink ingress | grep -E '^wl i[0-9a-f]{8} learn=51822( |$)' | grep -qE ' v6( |$)'"
-check "v6s1 lets the client tunnels skip connection tracking in the table ip6 wanderlan" \
-  x v6s1 "nft list table ip6 wanderlan | grep -q 'wl notrack local 51822'"
-check "and has no table ip wanderlan (no network over IPv4)" \
+if x v6s1 "test -e /proc/sys/net/netfilter/nf_conntrack_max"; then
+  # (The firewall of fw6 tracks its connections: loaded here.)
+  wait_for 20 "v6s1 lets the client tunnels skip connection tracking in the table ip6 wanderlan" \
+    x v6s1 "nft list chain ip6 wanderlan pre | grep -q 'udp dport 51822 fib daddr type local notrack'"
+else
+  info "connection tracking not loaded here: no notrack rules expected"
+fi
+check "v6s1 has no table ip wanderlan (no network over IPv4)" \
   x v6s1 "! nft list table ip wanderlan 2>/dev/null"
 x v6c "ip link add link trunk0p name trunk0p.20 type vlan id 20 && ip addr add 10.20.6.3/24 dev trunk0p.20 && ip link set trunk0p.20 up"
 wait_for 30 "VLAN 20: v6c reaches v6s1" x v6c "ping -c 2 -i 0.2 -W 1 -I trunk0p.20 10.20.6.1"
