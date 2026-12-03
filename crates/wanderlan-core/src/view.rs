@@ -98,6 +98,18 @@ pub struct Merged {
 /// whole network. The result is checked against the rights of `from` and of
 /// the sites below it (their changes come through it) and validated.
 pub fn merge(full: &Network, view: &Network, from: SiteId) -> Result<Merged, String> {
+    merge_with(full, view, from, true)
+}
+
+/// [`merge`] for a network that takes only signed changes: who may change
+/// what is checked by the signature of each unit ([`crate::signed::check`]),
+/// not by the client that passes the change on and the sites below it.
+pub fn merge_signed(full: &Network, view: &Network, from: SiteId) -> Result<Merged, String> {
+    merge_with(full, view, from, false)
+}
+
+/// [`merge`], with the rights of the hop checked (`hop`) or not.
+fn merge_with(full: &Network, view: &Network, from: SiteId, hop: bool) -> Result<Merged, String> {
     let (_, rekeyed) = crate::rename::rekeyed(&view_for(full, from), view);
     let mut base = full.clone();
     for (old, new) in &rekeyed {
@@ -133,7 +145,9 @@ pub fn merge(full: &Network, view: &Network, from: SiteId) -> Result<Merged, Str
         merged.revision = merged.revision.max(next_revision(view.revision));
     }
     merged.revision = merged.revision.min(MAX_REVISION);
-    policy::check_relayed(full, &merged, from)?;
+    if hop {
+        policy::check_relayed(full, &merged, from)?;
+    }
     if let Some(error) = validate(&merged, None).into_iter().find(|d| d.is_error()) {
         return Err(error.message);
     }

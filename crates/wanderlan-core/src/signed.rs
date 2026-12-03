@@ -1,0 +1,1028 @@
+//! Signed changes.
+//!
+//! The network is cut into **units**, along the rules of [`crate::policy`]
+//! (each unit is changed by the same sites):
+//!
+//! * `network`: the VLANs of the network and the other settings of
+//!   `[network]`;
+//! * `site <id>`: that a site is there, its address and its server; its
+//!   removal is a record of the unit without the site (a tombstone);
+//! * `name <id>`, `ports <id>`, `own-vlans <id>`;
+//! * `tunnel <id>`: what goes through the tunnel of a site to its server
+//!   (its VLANs, mappings, breakouts, port forwards, online state and, for
+//!   a client, the option `changes`);
+//! * `limit <a> <b>`: the VLANs of a single tunnel;
+//! * `identity <old> <new>`: a site gets another identity (a claim, a box
+//!   that joined again).
+//!
+//! Every field of a site belongs to one unit: [`site_parts`] places them
+//! (a pattern that names them all, so a new field must be placed), those of
+//! `[network]` [`network_part`].
+//!
+//! The site that changes a unit signs it with its identity (XEdDSA, see
+//! [`crate::xeddsa`]): a [`Record`] holds the unit, a sequence number, the
+//! signer and the signature over the three and the content of the unit.
+//! The sequence number is the revision of the network the change made; a
+//! site does not take a record older than the one it has (a replay of an
+//! old state), except for what it changed itself and its uplink gave back.
+//!
+//! A site that takes over a network checks every unit that changed: it
+//! must carry the signature of a site that may change it, judged by the
+//! rights in the network it has ([`check`], [`crate::policy::authorized`]).
+//! The hop the network came through does not count. Identities change
+//! first: the units of a site that got another one compare under the new
+//! one, and its old key signs nothing any more.
+//!
+//! The records travel as header lines of the network texts
+//! (`# wanderlan: sig <seq> <signer> <signature> <unit>`), which older
+//! versions ignore; they are no part of the fingerprint.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::config::{Breakouts, Forward, Network, Site, VlanMap};
+use crate::identity::{Identity, SiteId, base64_decode, base64_encode};
+use crate::xeddsa::{RANDOM_LEN, SIGNATURE_LEN, Signature};
+use crate::{policy, topology};
+
+/// Start of the header line of a record in a network text.
+pub const HEADER: &str = "# wanderlan: sig ";
+/// The word of a record line (in the file of a site).
+const WORD: &str = "sig ";
+/// What a signature covers first: another version changes every message.
+const LABEL: &[u8] = b"wanderlan signed unit v1";
+/// Tombstones and identity changes kept at most: a site that comes back
+/// after more of them takes the rest without the history.
+pub const HISTORY: usize = 256;
+
+/// A part of the network that the same sites change (see the module doc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unit {
+    /// The VLANs and the settings of `[network]`.
+    Network,
+    /// That the site is there, its address and its server.
+    Site(SiteId),
+    /// Its name.
+    Name(SiteId),
+    /// Its ports.
+    Ports(SiteId),
+    /// Its tunnel to its server: VLANs, mappings, breakouts, port forwards,
+    /// online state, `changes`.
+    Tunnel(SiteId),
+    /// Its own VLANs.
+    OwnVlans(SiteId),
+    /// The VLANs of the tunnel between the two (the smaller identity first).
+    Limit([SiteId; 2]),
+    /// The site with the first identity gets the second.
+    Identity(SiteId, SiteId),
+}
+
+impl Unit {
+    /// The units of one site.
+    pub const fn of_site(id: SiteId) -> [Self; 5] {
+        [
+            Self::Site(id),
+            Self::Name(id),
+            Self::Ports(id),
+            Self::Tunnel(id),
+            Self::OwnVlans(id),
+        ]
+    }
+
+    /// The site the unit belongs to (none for the network, a tunnel and an
+    /// identity change).
+    pub const fn site(&self) -> Option<SiteId> {
+        match *self {
+            Self::Site(id)
+            | Self::Name(id)
+            | Self::Ports(id)
+            | Self::Tunnel(id)
+            | Self::OwnVlans(id) => Some(id),
+            Self::Network | Self::Limit(_) | Self::Identity(..) => None,
+        }
+    }
+
+    /// True if the unit names the site `id`.
+    pub fn touches(&self, id: SiteId) -> bool {
+        match *self {
+            Self::Limit([a, b]) | Self::Identity(a, b) => a == id || b == id,
+            _ => self.site() == Some(id),
+        }
+    }
+
+    /// The unit with the identity `from` replaced by `to`.
+    #[must_use]
+    pub fn rekeyed(&self, from: SiteId, to: SiteId) -> Self {
+        let f = |id: SiteId| if id == from { to } else { id };
+        match *self {
+            Self::Network => Self::Network,
+            Self::Site(id) => Self::Site(f(id)),
+            Self::Name(id) => Self::Name(f(id)),
+            Self::Ports(id) => Self::Ports(f(id)),
+            Self::Tunnel(id) => Self::Tunnel(f(id)),
+            Self::OwnVlans(id) => Self::OwnVlans(f(id)),
+            Self::Limit([a, b]) => Self::Limit(crate::config::site_pair(f(a), f(b))),
+            Self::Identity(a, b) => Self::Identity(a, b),
+        }
+    }
+
+    /// Reads the text form ([`fmt::Display`]).
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split_whitespace();
+        let kind = words.next()?;
+        let mut id = || words.next()?.parse::<SiteId>().ok();
+        let unit = match kind {
+            "network" => Self::Network,
+            "site" => Self::Site(id()?),
+            "name" => Self::Name(id()?),
+            "ports" => Self::Ports(id()?),
+            "tunnel" => Self::Tunnel(id()?),
+            "own-vlans" => Self::OwnVlans(id()?),
+            "limit" => {
+                let (a, b) = (id()?, id()?);
+                if a >= b {
+                    return None;
+                }
+                Self::Limit([a, b])
+            }
+            "identity" => Self::Identity(id()?, id()?),
+            _ => return None,
+        };
+        words.next().is_none().then_some(unit)
+    }
+
+    /// The unit in words, for messages: `the name of site "x"`.
+    pub fn describe(&self, network: &Network) -> String {
+        let of = |id: SiteId| format!("site \"{}\"", network.label(id));
+        match *self {
+            Self::Network => "the VLANs and settings of the network".into(),
+            Self::Site(id) => format!("the address and server of {}", of(id)),
+            Self::Name(id) => format!("the name of {}", of(id)),
+            Self::Ports(id) => format!("the ports of {}", of(id)),
+            Self::Tunnel(id) => format!(
+                "the VLANs, mappings, breakouts, port forwards and online state of {}",
+                of(id)
+            ),
+            Self::OwnVlans(id) => format!("the own VLANs of {}", of(id)),
+            Self::Limit([a, b]) => format!(
+                "the VLANs of the tunnel between \"{}\" and \"{}\"",
+                network.label(a),
+                network.label(b)
+            ),
+            Self::Identity(from, _) => format!("the identity of {}", of(from)),
+        }
+    }
+}
+
+impl fmt::Display for Unit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Network => f.write_str("network"),
+            Self::Site(id) => write!(f, "site {id}"),
+            Self::Name(id) => write!(f, "name {id}"),
+            Self::Ports(id) => write!(f, "ports {id}"),
+            Self::Tunnel(id) => write!(f, "tunnel {id}"),
+            Self::OwnVlans(id) => write!(f, "own-vlans {id}"),
+            Self::Limit([a, b]) => write!(f, "limit {a} {b}"),
+            Self::Identity(from, to) => write!(f, "identity {from} {to}"),
+        }
+    }
+}
+
+/// The units of a network (without identity changes).
+pub fn units(network: &Network) -> Vec<Unit> {
+    let mut out = vec![Unit::Network];
+    for site in &network.sites {
+        out.extend(Unit::of_site(site.id));
+    }
+    out.extend(network.tunnels.iter().map(|t| Unit::Limit(t.sites)));
+    out
+}
+
+/// `-` for nothing, else the value as text.
+fn opt<T: fmt::Display>(value: Option<&T>) -> String {
+    value.map_or_else(|| "-".to_string(), ToString::to_string)
+}
+
+/// A text in quotes, `"` and `\` escaped: never mistaken for another.
+fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+fn breakouts(breakout: &Breakouts) -> String {
+    let parts: Vec<String> = breakout
+        .iter()
+        .map(|(vid, b)| {
+            let except: Vec<String> = b.except.iter().map(ToString::to_string).collect();
+            format!(
+                "{vid}:{}:{}:{}:{}",
+                b.uplink.as_deref().map_or_else(|| "-".to_string(), quoted),
+                except.join(","),
+                u8::from(b.upnp),
+                u8::from(b.natpmp)
+            )
+        })
+        .collect();
+    parts.join(";")
+}
+
+/// The port forwards in their order, each with every field (a name and an
+/// uplink quoted, the senders separated by commas).
+fn forwards(forward: &[Forward]) -> String {
+    let parts: Vec<String> = forward
+        .iter()
+        .map(|f| {
+            let from: Vec<String> = f.from.iter().map(ToString::to_string).collect();
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                f.name.as_deref().map_or_else(|| "-".to_string(), quoted),
+                f.vlan,
+                f.proto,
+                f.ports,
+                f.target(),
+                from.join(","),
+                f.uplink.as_deref().map_or_else(|| "-".to_string(), quoted),
+                u8::from(f.reflection),
+                u8::from(f.enabled)
+            )
+        })
+        .collect();
+    parts.join(";")
+}
+
+/// The content of each unit of a site, as signed.
+struct SiteParts {
+    site: String,
+    name: String,
+    ports: String,
+    tunnel: String,
+    own_vlans: String,
+}
+
+/// The units of `site` in `network`. Every field of [`Site`] belongs to one
+/// unit here (the pattern names them all: a new field must be placed, in
+/// [`copy_site_unit`] too).
+fn site_parts(network: &Network, site: &Site) -> SiteParts {
+    let Site {
+        name,
+        address,
+        id,
+        vlans,
+        own_vlans,
+        online,
+        changes,
+        uplink,
+        breakout,
+        forward,
+        ports,
+    } = site;
+    let mut maps: Vec<&VlanMap> = network.maps_of(*id).collect();
+    maps.sort_by_key(|m| (m.local, m.shared));
+    let maps: Vec<String> = maps
+        .iter()
+        .map(|m| format!("{}>{}", m.local, m.shared))
+        .collect();
+    SiteParts {
+        // The canonical text of the address: either family.
+        site: format!("address={address} server={}", opt(uplink.as_ref())),
+        name: quoted(name),
+        ports: format!(
+            "control={} tunnel={}",
+            opt(ports.control.as_ref()),
+            opt(ports.tunnel.as_ref())
+        ),
+        tunnel: format!(
+            "vlans={} online={online} changes={} breakout={} forward={} maps={}",
+            opt(vlans.as_ref()),
+            // Only a client has the option.
+            uplink.map_or("-", |_| changes.as_str()),
+            breakouts(breakout),
+            forwards(forward),
+            maps.join(",")
+        ),
+        own_vlans: opt(own_vlans.as_ref()),
+    }
+}
+
+/// Sets the unit `unit` of the site `to` as it is in `from` (the fields of
+/// [`site_parts`]; the mappings of the tunnel unit the caller copies).
+fn copy_site_unit(from: &Site, to: &mut Site, unit: &Unit) {
+    let Site {
+        name,
+        address,
+        id: _,
+        vlans,
+        own_vlans,
+        online,
+        changes,
+        uplink,
+        breakout,
+        forward,
+        ports,
+    } = from.clone();
+    match unit {
+        Unit::Site(_) => {
+            to.address = address;
+            to.uplink = uplink;
+        }
+        Unit::Name(_) => to.name = name,
+        Unit::Ports(_) => to.ports = ports,
+        Unit::Tunnel(_) => {
+            to.vlans = vlans;
+            to.online = online;
+            to.changes = changes;
+            to.breakout = breakout;
+            to.forward = forward;
+        }
+        Unit::OwnVlans(_) => to.own_vlans = own_vlans,
+        Unit::Network | Unit::Limit(_) | Unit::Identity(..) => {}
+    }
+}
+
+/// The content of the tunnel unit of `site` in `network`.
+pub fn tunnel_content(network: &Network, site: &Site) -> String {
+    site_parts(network, site).tunnel
+}
+
+/// The content of the network unit. Every field of [`Network`] is placed
+/// here (the pattern names them all), as those of a site in [`site_parts`].
+fn network_part(network: &Network) -> String {
+    let Network {
+        // The version, not the content.
+        revision: _,
+        control_port,
+        tunnel_port,
+        vlans,
+        mtu_probe_interval,
+        mss,
+        commit_timeout,
+        // Units of their own.
+        sites: _,
+        maps: _,
+        tunnels: _,
+    } = network;
+    format!(
+        "vlans={vlans} control-port={control_port} tunnel-port={} mtu-probe-interval={} mss={} commit-timeout={}",
+        opt(tunnel_port.as_ref()),
+        mtu_probe_interval.as_millis(),
+        opt(mss.as_ref()),
+        commit_timeout.as_millis()
+    )
+}
+
+/// What a unit is in `network`, as signed; `None` if it is not there (a
+/// site removed, a tunnel without a limit).
+pub fn content(network: &Network, unit: &Unit) -> Option<String> {
+    let site = |id: SiteId| network.site(id).map(|s| site_parts(network, s));
+    match *unit {
+        Unit::Network => Some(network_part(network)),
+        Unit::Site(id) => site(id).map(|p| p.site),
+        Unit::Name(id) => site(id).map(|p| p.name),
+        Unit::Ports(id) => site(id).map(|p| p.ports),
+        Unit::Tunnel(id) => site(id).map(|p| p.tunnel),
+        Unit::OwnVlans(id) => site(id).map(|p| p.own_vlans),
+        Unit::Limit([a, b]) => network.tunnel_limit(a, b).map(ToString::to_string),
+        // Complete in itself.
+        Unit::Identity(..) => Some(String::new()),
+    }
+}
+
+/// Sets `unit` in `to` as it is in `from` (where both have its site).
+pub fn copy_unit(from: &Network, to: &mut Network, unit: &Unit) {
+    match *unit {
+        Unit::Network => {
+            to.vlans.clone_from(&from.vlans);
+            to.control_port = from.control_port;
+            to.tunnel_port = from.tunnel_port;
+            to.mtu_probe_interval = from.mtu_probe_interval;
+            to.mss = from.mss;
+            to.commit_timeout = from.commit_timeout;
+        }
+        Unit::Limit([a, b]) => to.set_tunnel_limit(a, b, from.tunnel_limit(a, b).cloned()),
+        Unit::Identity(..) => {}
+        Unit::Site(id)
+        | Unit::Name(id)
+        | Unit::Ports(id)
+        | Unit::Tunnel(id)
+        | Unit::OwnVlans(id) => {
+            let (Some(source), Some(site)) = (from.site(id), to.site_mut(id)) else {
+                return;
+            };
+            copy_site_unit(source, site, unit);
+            if matches!(unit, Unit::Tunnel(_)) {
+                to.maps.retain(|m| m.site != id);
+                to.maps.extend(from.maps_of(id).cloned());
+            }
+        }
+    }
+}
+
+/// The message a record signs.
+fn message(unit: &Unit, seq: u64, content: Option<&str>) -> Vec<u8> {
+    let text = unit.to_string();
+    let mut m = Vec::with_capacity(LABEL.len() + text.len() + 64);
+    m.extend_from_slice(LABEL);
+    m.push(0);
+    m.extend_from_slice(text.as_bytes());
+    m.push(0);
+    m.extend_from_slice(&seq.to_be_bytes());
+    match content {
+        Some(c) => {
+            m.push(1);
+            m.extend_from_slice(c.as_bytes());
+        }
+        None => m.push(0),
+    }
+    m
+}
+
+/// The signature of one unit as it is in some network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// The unit.
+    pub unit: Unit,
+    /// Its sequence number: the revision of the network the change made.
+    pub seq: u64,
+    /// The site that signed it.
+    pub signer: SiteId,
+    /// The signature over the unit, the number and the content.
+    pub signature: Signature,
+}
+
+impl Record {
+    /// `identity` signs `unit` as it is in `network`.
+    pub fn sign(
+        identity: &Identity,
+        unit: Unit,
+        seq: u64,
+        network: &Network,
+        random: &[u8; RANDOM_LEN],
+    ) -> Self {
+        let m = message(&unit, seq, content(network, &unit).as_deref());
+        Self {
+            unit,
+            seq,
+            signer: identity.id(),
+            signature: identity.sign(&[&m], random),
+        }
+    }
+
+    /// True if it is a valid signature of its unit as it is in `network`.
+    pub fn verifies(&self, network: &Network) -> bool {
+        let m = message(
+            &self.unit,
+            self.seq,
+            content(network, &self.unit).as_deref(),
+        );
+        self.signer.verify(&[&m], &self.signature)
+    }
+
+    /// True for the record of a site or tunnel limit that is gone.
+    pub fn is_tombstone(&self, network: &Network) -> bool {
+        matches!(self.unit, Unit::Site(_) | Unit::Limit(_))
+            && content(network, &self.unit).is_none()
+    }
+
+    /// The line of the record (after the header or in a file).
+    pub fn line(&self) -> String {
+        format!(
+            "{WORD}{} {} {} {}",
+            self.seq,
+            self.signer,
+            base64_encode(&self.signature),
+            self.unit
+        )
+    }
+
+    /// Reads a line of [`Record::line`], also as a header line.
+    pub fn parse_line(line: &str) -> Option<Self> {
+        let rest = line
+            .strip_prefix(HEADER)
+            .or_else(|| line.strip_prefix(WORD))?;
+        let mut words = rest.splitn(4, ' ');
+        let seq = words.next()?.parse::<u64>().ok()?;
+        let signer = words.next()?.parse::<SiteId>().ok()?;
+        let signature = base64_decode::<SIGNATURE_LEN>(words.next()?)?;
+        let unit = Unit::parse(words.next()?)?;
+        Some(Self {
+            unit,
+            seq,
+            signer,
+            signature,
+        })
+    }
+
+    /// True if it wins over `other` for the same unit (both valid or both
+    /// not): the higher number, else (two sites signed at once) the larger
+    /// signature, so that every site keeps the same.
+    fn beats(&self, other: &Self) -> bool {
+        (self.seq, self.signature) > (other.seq, other.signature)
+    }
+}
+
+/// The records a site has: at most one per unit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Records(BTreeMap<Unit, Record>);
+
+impl Records {
+    /// The record of `unit`.
+    pub fn get(&self, unit: &Unit) -> Option<&Record> {
+        self.0.get(unit)
+    }
+
+    /// Puts `record` in place of the one of its unit.
+    pub fn insert(&mut self, record: Record) {
+        self.0.insert(record.unit, record);
+    }
+
+    /// The records.
+    pub fn iter(&self) -> impl Iterator<Item = &Record> {
+        self.0.values()
+    }
+
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// True if there are none.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Reads the records in `text` (header lines of a network text, or the
+    /// lines of a file); anything else is left out.
+    pub fn parse(text: &str) -> Self {
+        let mut out = Self::default();
+        for record in text.lines().filter_map(Record::parse_line) {
+            match out.0.get(&record.unit) {
+                Some(have) if !record.beats(have) => {}
+                _ => out.insert(record),
+            }
+        }
+        out
+    }
+
+    /// The records as lines, each after `prefix` (`# wanderlan: ` in a
+    /// network text, nothing in a file).
+    pub fn render(&self, prefix: &str) -> String {
+        let mut out = String::new();
+        for record in self.0.values() {
+            out.push_str(prefix);
+            out.push_str(&record.line());
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The sequence number of the record of `unit` (0 without one).
+    pub fn seq(&self, unit: &Unit) -> u64 {
+        self.0.get(unit).map_or(0, |r| r.seq)
+    }
+
+    /// The record of `unit` if it is valid for the unit as it is in
+    /// `network`.
+    pub fn valid(&self, network: &Network, unit: &Unit) -> Option<&Record> {
+        self.0.get(unit).filter(|r| r.verifies(network))
+    }
+
+    /// The units of `network` this site checks (see [`checked`]) that have
+    /// no valid record.
+    pub fn missing(&self, network: &Network, me: SiteId) -> Vec<Unit> {
+        units(network)
+            .into_iter()
+            .filter(|u| checked(network, me, u))
+            .filter(|u| self.valid(network, u).is_none())
+            .collect()
+    }
+
+    /// Takes over the records of `received` that are valid for `network`
+    /// and win over the ones here (an invalid one always loses), where
+    /// `may_sign` says their signer may sign them; tombstones and identity
+    /// changes as they come. Returns true if anything changed.
+    pub fn take(
+        &mut self,
+        received: &Records,
+        network: &Network,
+        may_sign: impl Fn(&Record) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        for record in received.iter() {
+            if !record.verifies(network) {
+                continue;
+            }
+            // An identity change that led to a site of the network, a
+            // tombstone: history, checked when it happened.
+            let history = record.is_tombstone(network)
+                || matches!(record.unit, Unit::Identity(_, to) if network.site(to).is_some());
+            if !history && (matches!(record.unit, Unit::Identity(..)) || !may_sign(record)) {
+                continue;
+            }
+            let wins = match self.0.get(&record.unit) {
+                None => true,
+                Some(have) if have == record => false,
+                Some(have) => !have.verifies(network) || record.beats(have),
+            };
+            if wins {
+                self.insert(record.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Keeps the records of the units of `network` and the history (the
+    /// tombstones and identity changes that hold for it, at most
+    /// [`HISTORY`], the newest).
+    pub fn settle(&mut self, network: &Network) {
+        let present: BTreeSet<Unit> = units(network).into_iter().collect();
+        let mut history: Vec<(u64, Unit)> = Vec::new();
+        self.0.retain(|unit, record| {
+            if present.contains(unit) {
+                return true;
+            }
+            let keep = match unit {
+                Unit::Identity(..) => true,
+                Unit::Site(_) | Unit::Limit(_) => {
+                    content(network, unit).is_none() && record.verifies(network)
+                }
+                _ => false,
+            };
+            if keep {
+                history.push((record.seq, *unit));
+            }
+            keep
+        });
+        if history.len() > HISTORY {
+            history.sort();
+            for (_, unit) in &history[..history.len() - HISTORY] {
+                self.0.remove(unit);
+            }
+        }
+    }
+
+    /// What the client `client` gets with its view `view`: the records of
+    /// the units of its view, the identity changes of its sites and the
+    /// tombstones its sites signed (never one of its server's).
+    pub fn for_view(&self, view: &Network, client: SiteId) -> Self {
+        let present: BTreeSet<Unit> = units(view).into_iter().collect();
+        let uplink = view.site(client).and_then(|s| s.uplink);
+        let inside = |id: SiteId| view.site(id).is_some() && Some(id) != uplink;
+        Self(
+            self.0
+                .iter()
+                .filter(|(unit, record)| match unit {
+                    _ if present.contains(unit) => true,
+                    Unit::Identity(_, to) => view.site(*to).is_some(),
+                    Unit::Site(_) => inside(record.signer),
+                    Unit::Limit([a, b]) => inside(*a) && inside(*b),
+                    _ => false,
+                })
+                .map(|(u, r)| (*u, r.clone()))
+                .collect(),
+        )
+    }
+}
+
+/// True if this site (`me`) checks `unit` of its network `network`: all
+/// but, on a client, the address, server and tunnel of its uplink (its view
+/// of the network shows them otherwise).
+pub fn checked(network: &Network, me: SiteId, unit: &Unit) -> bool {
+    let uplink = network.site(me).and_then(|s| s.uplink);
+    !matches!((unit, uplink), (Unit::Site(id) | Unit::Tunnel(id), Some(up)) if *id == up)
+}
+
+/// True if a client (`me`, of the network or view `network`) takes the
+/// signature of `signer` for `unit` on trust: a site it does not see (a
+/// server elsewhere) signed a part that is not its own nor of a site below
+/// it. A client knows only its part; its uplink has the last word on the
+/// rest.
+pub fn on_trust(network: &Network, me: SiteId, unit: &Unit, signer: SiteId) -> bool {
+    let client = network.site(me).is_some_and(|s| s.uplink.is_some());
+    let mine = |id: SiteId| id == me || topology::is_below(network, id, me);
+    let own_part = match *unit {
+        Unit::Network => false,
+        Unit::Limit([a, b]) | Unit::Identity(a, b) => mine(a) || mine(b),
+        _ => unit.site().is_some_and(mine),
+    };
+    client && network.site(signer).is_none() && !signer.is_provisional() && !own_part
+}
+
+/// True if this site (`me`) takes `record` for a unit of `network` that did
+/// not change: a site that may sign it signed it, or one a client takes on
+/// trust ([`on_trust`]).
+pub fn may_sign(network: &Network, me: SiteId, record: &Record) -> bool {
+    policy::authorized(network, network, &record.unit, record.signer)
+        || on_trust(network, me, &record.unit, record.signer)
+}
+
+/// The units a change from `old` to `new` changed, after the identity
+/// changes `rekeys`: the units of `new` that differ, the tombstones of the
+/// sites it removed and the identity changes. The parts of a removed site go
+/// with its tombstone.
+pub fn changes(old: &Network, new: &Network, rekeys: &[(SiteId, SiteId)]) -> Vec<Unit> {
+    let base = rekeyed(old, rekeys);
+    let mut out: Vec<Unit> = rekeys.iter().map(|(a, b)| Unit::Identity(*a, *b)).collect();
+    let mut all: BTreeSet<Unit> = units(&base).into_iter().collect();
+    all.extend(units(new));
+    let removed = |id: SiteId| base.site(id).is_some() && new.site(id).is_none();
+    for unit in all {
+        let gone = match unit {
+            Unit::Site(_) => false,
+            Unit::Limit([a, b]) => removed(a) || removed(b),
+            _ => unit.site().is_some_and(removed),
+        };
+        if !gone && content(&base, &unit) != content(new, &unit) {
+            out.push(unit);
+        }
+    }
+    out
+}
+
+/// The units of `network` that name the site `id`: its own, where its
+/// clients are, the limits of its tunnels. When the site gets another
+/// identity, the site that signs that change signs them anew as they were
+/// (they read otherwise with the new identity), so that every site has
+/// valid signatures for them at once.
+pub fn carried(network: &Network, id: SiteId) -> Vec<Unit> {
+    let mut out: Vec<Unit> = Unit::of_site(id).into();
+    out.extend(
+        network
+            .sites
+            .iter()
+            .filter(|s| s.uplink == Some(id))
+            .map(|s| Unit::Site(s.id)),
+    );
+    out.extend(
+        network
+            .tunnels
+            .iter()
+            .filter(|t| t.touches(id))
+            .map(|t| Unit::Limit(t.sites)),
+    );
+    out
+}
+
+/// `old` with the identity changes `rekeys` (as [`crate::rename::rekeyed`]
+/// makes it: a site of an older version renamed takes its name along).
+pub fn rekeyed(old: &Network, rekeys: &[(SiteId, SiteId)]) -> Network {
+    let mut base = old.clone();
+    for (from, to) in rekeys {
+        let provisional = old.site(*from).is_some_and(|s| !s.has_identity()) && to.is_provisional();
+        base.rekey(*from, *to);
+        if provisional
+            && let Some(name) = to.provisional_name()
+            && let Some(site) = base.site_mut(*to)
+        {
+            site.name = name.to_string();
+        }
+    }
+    base
+}
+
+/// The identity changes from `old` to `new`: those `records` sign (also
+/// with another address), then those [`crate::rename::rekeys`] finds.
+pub fn rekeys(old: &Network, new: &Network, records: &[&Records]) -> Vec<(SiteId, SiteId)> {
+    let mut out: Vec<(SiteId, SiteId)> = Vec::new();
+    let fits = |from: SiteId, to: SiteId, out: &[(SiteId, SiteId)]| {
+        old.site(from).is_some()
+            && new.site(from).is_none()
+            && new.site(to).is_some()
+            && old.site(to).is_none()
+            && !out.iter().any(|(a, b)| *a == from || *b == to)
+    };
+    for records in records {
+        for record in records.iter() {
+            if let Unit::Identity(from, to) = record.unit
+                && fits(from, to, &out)
+                && record.verifies(new)
+            {
+                out.push((from, to));
+            }
+        }
+    }
+    for (from, to) in crate::rename::rekeys(old, new) {
+        if fits(from, to, &out) {
+            out.push((from, to));
+        }
+    }
+    out
+}
+
+/// A network a site takes over, to be checked ([`check`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Change<'a> {
+    /// The network this site has.
+    pub old: &'a Network,
+    /// The network it takes over.
+    pub new: &'a Network,
+    /// The records that came with it.
+    pub received: &'a Records,
+    /// The records of this site (for `old`).
+    pub stored: &'a Records,
+    /// This site.
+    pub me: SiteId,
+    /// From the uplink of this site, or after this site's change was lost:
+    /// what this site and the sites below it signed may go back (its uplink
+    /// has the last word on what it knows).
+    pub takeback: bool,
+    /// A change a client passes on: also the rules of the topology (a site
+    /// below a client stays there, a server takes no VLAN mapping).
+    pub relayed: bool,
+}
+
+/// What [`check`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Checked {
+    /// What is not signed as it must be, in words; empty if every change is.
+    pub problems: Vec<String>,
+    /// The units that changed and carry a valid signature of a site that
+    /// may change them.
+    pub signed: BTreeSet<Unit>,
+}
+
+/// Checks that every unit that changed from `old` to `new` carries the
+/// signature of a site that may change it (see the module doc).
+pub fn check(c: &Change<'_>) -> Checked {
+    let mut out = Checked::default();
+    let (old, new) = (c.old, c.new);
+    let rekeys = rekeys(old, new, &[c.received, c.stored]);
+    let record_of = |unit: &Unit| {
+        c.received
+            .get(unit)
+            .filter(|r| r.verifies(new))
+            .or_else(|| c.stored.get(unit).filter(|r| r.verifies(new)))
+    };
+    let label = |id: SiteId| {
+        if new.site(id).is_some() {
+            new.label(id)
+        } else {
+            old.label(id)
+        }
+    };
+    let mut carriers: Vec<(SiteId, SiteId)> = Vec::new();
+    for (from, to) in &rekeys {
+        let unit = Unit::Identity(*from, *to);
+        match record_of(&unit) {
+            Some(r) if policy::authorized(old, new, &unit, r.signer) => {
+                out.signed.insert(unit);
+                carriers.push((*to, r.signer));
+            }
+            Some(r) => out.problems.push(format!(
+                "\"{}\" may not give site \"{}\" another identity",
+                label(r.signer),
+                old.label(*from)
+            )),
+            None => out.problems.push(format!(
+                "site \"{}\" has another identity without a signature",
+                old.label(*from)
+            )),
+        }
+    }
+    let base = rekeyed(old, &rekeys);
+    // What changes only with an identity, signed anew by the site that
+    // signed that change.
+    for (to, signer) in carriers {
+        for unit in carried(new, to) {
+            if content(&base, &unit) == content(new, &unit)
+                && c.received
+                    .get(&unit)
+                    .is_some_and(|r| r.signer == signer && r.verifies(new))
+            {
+                out.signed.insert(unit);
+            }
+        }
+    }
+    // A unit and a site of `base` as they were in `old`.
+    let back = |id: SiteId| {
+        rekeys
+            .iter()
+            .find(|(_, to)| *to == id)
+            .map_or(id, |(from, _)| *from)
+    };
+    let original = |unit: &Unit| {
+        rekeys
+            .iter()
+            .fold(*unit, |u, (from, to)| u.rekeyed(*to, *from))
+    };
+    let mine = |signer: SiteId| {
+        let signer = rekeys
+            .iter()
+            .find(|(from, _)| *from == signer)
+            .map_or(signer, |(_, to)| *to);
+        signer == c.me || topology::is_below(&base, signer, c.me)
+    };
+    let me_now = rekeys
+        .iter()
+        .find(|(from, _)| *from == c.me)
+        .map_or(c.me, |(_, to)| *to);
+    // A client sees only its part: a site that left its view is not gone.
+    let view = new.site(me_now).is_some_and(|s| s.uplink.is_some());
+    let out_of_view = |id: SiteId| {
+        view && new.site(id).is_none() && id != me_now && !topology::is_below(&base, id, me_now)
+    };
+    let removed = |id: SiteId| base.site(id).is_some() && new.site(id).is_none();
+    let mut all: BTreeSet<Unit> = units(&base).into_iter().collect();
+    all.extend(units(new));
+    for unit in all {
+        if !checked(&base, me_now, &unit) || !checked(new, me_now, &unit) {
+            continue;
+        }
+        let skipped = match unit {
+            Unit::Limit([a, b]) => out_of_view(a) || out_of_view(b) || removed(a) || removed(b),
+            Unit::Site(id) => out_of_view(id),
+            _ => unit.site().is_some_and(|id| out_of_view(id) || removed(id)),
+        };
+        let (before, after) = (content(&base, &unit), content(new, &unit));
+        if skipped || before == after {
+            continue;
+        }
+        let stored = c.stored.get(&original(&unit));
+        if c.takeback && stored.is_some_and(|r| mine(r.signer)) {
+            continue;
+        }
+        let what = || {
+            if after.is_none() && matches!(unit, Unit::Site(_)) {
+                format!(
+                    "the removal of site \"{}\"",
+                    unit.site()
+                        .map(|id| old.label(back(id)))
+                        .unwrap_or_default()
+                )
+            } else {
+                unit.describe(if after.is_some() { new } else { &base })
+            }
+        };
+        let Some(record) = record_of(&unit) else {
+            out.problems
+                .push(format!("{} changed without a signature", what()));
+            continue;
+        };
+        if record.seq > new.revision {
+            out.problems.push(format!(
+                "{} is signed for revision {}, after this one ({})",
+                what(),
+                record.seq,
+                new.revision
+            ));
+            continue;
+        }
+        let have = stored.map_or(0, |r| r.seq);
+        if record.seq < have {
+            out.problems.push(format!(
+                "{} goes back to an older signed state (number {}, here {have})",
+                what(),
+                record.seq
+            ));
+            continue;
+        }
+        // Judged by the rights in the network this site has where its own
+        // state of the unit is signed; else (a file put back by hand, a
+        // change of an older version taken over) also by those in the new.
+        let signed_here = stored.is_some_and(|r| r.verifies(old));
+        let allowed = policy::authorized(&base, new, &unit, record.signer)
+            || (!signed_here && policy::authorized(new, new, &unit, record.signer))
+            || (base.site(record.signer).is_none() && on_trust(new, me_now, &unit, record.signer));
+        if allowed {
+            out.signed.insert(unit);
+        } else {
+            out.problems.push(format!(
+                "\"{}\" may not change {}",
+                label(record.signer),
+                what()
+            ));
+        }
+    }
+    if c.relayed {
+        if let Some(map) = new
+            .maps
+            .iter()
+            .find(|m| new.site(m.site).is_some_and(topology::is_server) && !base.maps.contains(m))
+        {
+            out.problems.push(format!(
+                "site \"{}\" is a server: VLAN mappings are only on the trunk of a client",
+                new.label(map.site)
+            ));
+        }
+        if let Some((site, up)) = topology::stranded(&base, new) {
+            out.problems.push(format!(
+                "site \"{}\" hangs off \"{}\", a client, and would be lost there",
+                base.label(site),
+                base.label(up)
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

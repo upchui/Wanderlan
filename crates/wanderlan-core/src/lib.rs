@@ -23,6 +23,7 @@ pub mod nat;
 pub mod policy;
 pub mod reconcile;
 pub mod rename;
+pub mod signed;
 pub mod sync;
 pub mod sys;
 pub mod topology;

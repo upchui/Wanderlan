@@ -3,20 +3,25 @@
 //! Two sites changed the network from the same `base` (two servers within
 //! a commit timeout, a client that pushes onto a view that has changed
 //! since): `ours` and `theirs`. What only one of them changed is taken
-//! over, unit by unit: each setting of the network, each field of each
-//! site, each VLAN mapping (by site and source VLAN), each tunnel limit (by
-//! its two sites). Where both changed the same unit differently, `theirs`
-//! wins and the unit is named in [`Merge3::conflicts`]. Sites that got
-//! another identity on one side (a claim, a box that joined again) are
-//! followed on the other first.
+//! over, unit by unit: the units of [`crate::signed`] (each is signed as a
+//! whole, so it is taken whole): the VLANs and settings of the network,
+//! where a site is, its name, its ports, its tunnel (VLANs, mappings,
+//! breakouts, port forwards, online state), its own VLANs, each tunnel
+//! limit. Where both
+//! changed the same unit differently, `theirs` wins and the unit is named
+//! in [`Merge3::conflicts`] (unless the caller keeps ours: a newer
+//! signature). Sites that got another identity on one side (a claim, a box
+//! that joined again) are followed on the other first.
 //!
 //! The result is not validated: two changes that are fine on their own can
 //! contradict each other (the same mapped VLAN twice); the caller checks.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-use crate::config::{Network, Site};
+use crate::config::Network;
+use crate::identity::SiteId;
 use crate::rename::rekeyed;
+use crate::signed::{Unit, content, copy_unit};
 
 /// What [`merge3`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +30,8 @@ pub struct Merge3 {
     pub network: Network,
     /// The units both changed differently (`theirs` kept them), in words.
     pub conflicts: Vec<String>,
+    /// The units both changed differently where ours was kept, in words.
+    pub kept_ours: Vec<String>,
     /// True if anything of `ours` was taken over.
     pub took_ours: bool,
 }
@@ -32,6 +39,17 @@ pub struct Merge3 {
 /// Puts `ours` and `theirs`, both changed from `base`, together (see the
 /// module doc).
 pub fn merge3(base: &Network, ours: &Network, theirs: &Network) -> Merge3 {
+    merge3_with(base, ours, theirs, |_| false)
+}
+
+/// [`merge3`], where `ours_wins` tells for a unit both changed whether ours
+/// is kept (it carries the newer signature).
+pub fn merge3_with(
+    base: &Network,
+    ours: &Network,
+    theirs: &Network,
+    ours_wins: impl Fn(&Unit) -> bool,
+) -> Merge3 {
     // The identities of both sides.
     let (base, theirs_rekeys) = rekeyed(base, theirs);
     let mut ours = ours.clone();
@@ -45,103 +63,48 @@ pub fn merge3(base: &Network, ours: &Network, theirs: &Network) -> Merge3 {
     }
     let mut m = Merger {
         conflicts: Vec::new(),
+        kept_ours: Vec::new(),
         took: !ours_rekeys.is_empty(),
     };
-    m.field(
-        "the VLANs of the network",
-        &base.vlans,
-        &ours.vlans,
-        &mut out.vlans,
-    );
-    m.field(
-        "the control port",
-        &base.control_port,
-        &ours.control_port,
-        &mut out.control_port,
-    );
-    m.field(
-        "the tunnel port",
-        &base.tunnel_port,
-        &ours.tunnel_port,
-        &mut out.tunnel_port,
-    );
-    m.field(
-        "the path MTU check",
-        &base.mtu_probe_interval,
-        &ours.mtu_probe_interval,
-        &mut out.mtu_probe_interval,
-    );
-    m.field("the MSS", &base.mss, &ours.mss, &mut out.mss);
-    m.field(
-        "the commit timeout",
-        &base.commit_timeout,
-        &ours.commit_timeout,
-        &mut out.commit_timeout,
-    );
-    m.sites(&base, &ours, &mut out);
-    let names = out.clone();
-    out.maps = m.entries(
-        &base.maps,
-        &ours.maps,
-        &out.maps,
-        |v| (v.site, v.shared),
-        |(site, vid)| {
-            format!(
-                "the mapping of source VLAN {vid} at site \"{}\"",
-                names.label(*site)
-            )
-        },
-    );
-    out.tunnels = m.entries(
-        &base.tunnels,
-        &ours.tunnels,
-        &out.tunnels,
-        |t| t.sites,
-        |[a, b]| {
-            format!(
-                "the VLANs of the tunnel between \"{}\" and \"{}\"",
-                names.label(*a),
-                names.label(*b)
-            )
-        },
-    );
+    let units = m.sites(&base, &ours, &mut out);
+    for unit in units {
+        m.unit(&base, &ours, &mut out, &unit, &ours_wins);
+    }
     out.canonicalize();
     Merge3 {
         network: out,
         conflicts: m.conflicts,
+        kept_ours: m.kept_ours,
         took_ours: m.took,
     }
 }
 
+/// True if the site `id` is the same in `a` and `b`, all its units.
+fn same_site(a: &Network, b: &Network, id: SiteId) -> bool {
+    Unit::of_site(id)
+        .iter()
+        .all(|u| content(a, u) == content(b, u))
+}
+
 struct Merger {
     conflicts: Vec<String>,
+    kept_ours: Vec<String>,
     took: bool,
 }
 
 impl Merger {
-    /// One unit: `out` holds theirs; ours where only ours changed it.
-    fn field<T: PartialEq + Clone>(&mut self, what: &str, base: &T, ours: &T, out: &mut T) {
-        if ours == base || ours == out {
-            return;
-        }
-        if out == base {
-            out.clone_from(ours);
-            self.took = true;
-        } else {
-            self.conflicts.push(what.to_string());
-        }
-    }
-
-    /// The sites: added, removed, and each field of the others.
-    fn sites(&mut self, base: &Network, ours: &Network, out: &mut Network) {
+    /// The sites added and removed here; returns the units to merge one by
+    /// one (those of the sites all three have, the network, the limits).
+    fn sites(&mut self, base: &Network, ours: &Network, out: &mut Network) -> Vec<Unit> {
         // Removed here: gone, unless changed there.
         for b in &base.sites {
             if ours.site(b.id).is_some() {
                 continue;
             }
             match out.site(b.id) {
-                Some(t) if t == b => {
+                Some(_) if same_site(base, out, b.id) => {
                     out.sites.retain(|s| s.id != b.id);
+                    out.maps.retain(|m| m.site != b.id);
                     self.took = true;
                 }
                 Some(t) => self
@@ -150,119 +113,64 @@ impl Merger {
                 None => {}
             }
         }
+        let mut units = vec![Unit::Network];
         for o in &ours.sites {
-            match (base.site(o.id), out.sites.iter_mut().find(|s| s.id == o.id)) {
+            match (base.site(o.id).is_some(), out.site(o.id).is_some()) {
                 // Added here only: added (after their sites).
-                (None, None) => {
+                (false, false) => {
                     out.sites.push(o.clone());
+                    out.maps.extend(ours.maps_of(o.id).cloned());
                     self.took = true;
                 }
-                (None, Some(t)) => {
-                    if t != o {
+                (false, true) => {
+                    if !same_site(ours, out, o.id) {
                         self.conflicts
                             .push(format!("site \"{}\" (added on both sides)", o.name));
                     }
                 }
-                (Some(b), None) => {
-                    if o != b {
+                (true, false) => {
+                    if !same_site(base, ours, o.id) {
                         self.conflicts
                             .push(format!("site \"{}\" (changed here, removed there)", o.name));
                     }
                 }
-                (Some(b), Some(t)) => self.site(b, o, t),
+                (true, true) => units.extend(Unit::of_site(o.id)),
             }
         }
+        let limits: BTreeSet<[SiteId; 2]> = base
+            .tunnels
+            .iter()
+            .chain(ours.tunnels.iter())
+            .map(|t| t.sites)
+            .collect();
+        units.extend(limits.into_iter().map(Unit::Limit));
+        units
     }
 
-    /// Each field of a site both have.
-    fn site(&mut self, base: &Site, ours: &Site, out: &mut Site) {
-        let what = |field: &str| format!("{field} of site \"{}\"", base.name);
-        self.field(&what("the name"), &base.name, &ours.name, &mut out.name);
-        self.field(
-            &what("the address"),
-            &base.address,
-            &ours.address,
-            &mut out.address,
-        );
-        self.field(&what("the VLANs"), &base.vlans, &ours.vlans, &mut out.vlans);
-        self.field(
-            &what("the own VLANs"),
-            &base.own_vlans,
-            &ours.own_vlans,
-            &mut out.own_vlans,
-        );
-        self.field(
-            &what("the online state"),
-            &base.online,
-            &ours.online,
-            &mut out.online,
-        );
-        self.field(
-            &what("who changes"),
-            &base.changes,
-            &ours.changes,
-            &mut out.changes,
-        );
-        self.field(
-            &what("the server"),
-            &base.uplink,
-            &ours.uplink,
-            &mut out.uplink,
-        );
-        self.field(
-            &what("the breakout"),
-            &base.breakout,
-            &ours.breakout,
-            &mut out.breakout,
-        );
-        self.field(
-            &what("the port forwards"),
-            &base.forward,
-            &ours.forward,
-            &mut out.forward,
-        );
-        self.field(&what("the ports"), &base.ports, &ours.ports, &mut out.ports);
-    }
-
-    /// Entries with a key (mappings, tunnel limits): added, removed or
-    /// changed here only are taken over.
-    fn entries<T: Clone + PartialEq, K: Ord + Clone>(
+    /// One unit: `out` holds theirs; ours where only ours changed it (or
+    /// where `ours_wins`).
+    fn unit(
         &mut self,
-        base: &[T],
-        ours: &[T],
-        theirs: &[T],
-        key: impl Fn(&T) -> K,
-        what: impl Fn(&K) -> String,
-    ) -> Vec<T> {
-        let by =
-            |list: &[T]| -> BTreeMap<K, T> { list.iter().map(|x| (key(x), x.clone())).collect() };
-        let (b, o) = (by(base), by(ours));
-        let mut out = theirs.to_vec();
-        let mut keys: Vec<&K> = b.keys().chain(o.keys()).collect();
-        keys.sort();
-        keys.dedup();
-        for k in keys {
-            let (bv, ov) = (b.get(k), o.get(k));
-            let at = out.iter().position(|x| key(x) == *k);
-            let tv = at.map(|i| &out[i]);
-            if bv == ov || tv == ov {
-                continue;
-            }
-            if tv != bv {
-                self.conflicts.push(what(k));
-                continue;
-            }
-            match (ov, at) {
-                (Some(o), Some(i)) => out[i] = o.clone(),
-                (Some(o), None) => out.push(o.clone()),
-                (None, Some(i)) => {
-                    out.remove(i);
-                }
-                (None, None) => {}
-            }
-            self.took = true;
+        base: &Network,
+        ours: &Network,
+        out: &mut Network,
+        unit: &Unit,
+        ours_wins: impl Fn(&Unit) -> bool,
+    ) {
+        let (b, o, t) = (content(base, unit), content(ours, unit), content(out, unit));
+        if o == b || o == t {
+            return;
         }
-        out
+        if t == b {
+            copy_unit(ours, out, unit);
+            self.took = true;
+        } else if ours_wins(unit) {
+            self.kept_ours.push(unit.describe(out));
+            copy_unit(ours, out, unit);
+            self.took = true;
+        } else {
+            self.conflicts.push(unit.describe(out));
+        }
     }
 }
 
@@ -414,7 +322,7 @@ pub enum Replace {
     /// It holds everything of ours (or ours has nothing of its own).
     Take,
     /// Both changed it: put together, their revision counted on.
-    Merged(Merge3),
+    Merged(Box<Merge3>),
     /// Ours holds a change that theirs lacks, and where both started from is
     /// not known (any more): ours is lost.
     Loses,
@@ -428,6 +336,18 @@ pub fn on_replace(
     own: bool,
     history: &Known,
     theirs: (&Network, &Ancestry),
+) -> Replace {
+    on_replace_with(ours, own, history, theirs, |_| false)
+}
+
+/// [`on_replace`], where `ours_wins` tells for a unit both changed whether
+/// ours is kept (see [`merge3_with`]).
+pub fn on_replace_with(
+    ours: (&Network, &Ancestry),
+    own: bool,
+    history: &Known,
+    theirs: (&Network, &Ancestry),
+    ours_wins: impl Fn(&Unit) -> bool,
 ) -> Replace {
     let ours_fp = crate::config::fingerprint(ours.0);
     if !own || theirs.1.contains(&ours_fp) {
@@ -443,12 +363,12 @@ pub fn on_replace(
     else {
         return Replace::Loses;
     };
-    let mut m = merge3(base, ours.0, theirs.0);
+    let mut m = merge3_with(base, ours.0, theirs.0, ours_wins);
     if !m.took_ours {
         return Replace::Take;
     }
     m.network.revision = crate::config::next_revision(ours.0.revision.max(theirs.0.revision));
-    Replace::Merged(m)
+    Replace::Merged(Box::new(m))
 }
 
 #[cfg(test)]

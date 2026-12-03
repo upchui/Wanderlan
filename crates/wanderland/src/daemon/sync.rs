@@ -853,7 +853,7 @@ impl Controller {
                 {
                     return Err(format!("together they are not valid: {}", e.message));
                 }
-                Ok(Some(m))
+                Ok(Some(*m))
             }
         }
     }

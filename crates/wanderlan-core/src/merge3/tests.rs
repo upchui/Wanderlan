@@ -46,10 +46,10 @@ fn changes_of_different_units_are_both_kept() {
     ours.maps.push(map(2, 110, 10));
     ours.site_mut(real(3)).unwrap().online = false;
     ours.sites.push(site("new", 9));
-    // There: another revision, a's VLANs, the MSS, hq renamed.
+    // There: another revision, hq's VLANs, the MSS, hq renamed.
     let mut theirs = base.clone();
     theirs.revision = 8;
-    theirs.site_mut(real(2)).unwrap().vlans = Some(vlans("10,30"));
+    theirs.site_mut(real(1)).unwrap().vlans = Some(vlans("10,30"));
     theirs.mss = Some(1300);
     theirs.rename_site(real(1), "main");
     let m = merge3(&base, &ours, &theirs);
@@ -59,7 +59,7 @@ fn changes_of_different_units_are_both_kept() {
     assert_eq!(n.revision, 8, "the revision of theirs");
     assert_eq!(n.maps, vec![map(2, 110, 10)]);
     assert!(!n.site(real(3)).unwrap().online);
-    assert_eq!(n.site(real(2)).unwrap().vlans, Some(vlans("10,30")));
+    assert_eq!(n.site(real(1)).unwrap().vlans, Some(vlans("10,30")));
     assert_eq!(n.mss, Some(1300));
     assert_eq!(n.site(real(1)).unwrap().name, "main");
     assert_eq!(n.sites.last().unwrap().name, "new", "added after theirs");
@@ -88,10 +88,25 @@ fn the_same_unit_changed_differently_keeps_theirs() {
     assert_eq!(
         m.conflicts,
         vec![
-            "the MSS".to_string(),
-            "the mapping of source VLAN 10 at site \"a\"".to_string(),
+            "the VLANs and settings of the network".to_string(),
+            "the VLANs, mappings, breakouts, port forwards and online state of site \"a\""
+                .to_string(),
         ]
     );
+    // A unit is taken whole: a's VLANs there and a mapping of a here.
+    let mut ours = base.clone();
+    ours.maps = vec![map(2, 120, 10)];
+    let mut theirs = base.clone();
+    theirs.site_mut(real(2)).unwrap().vlans = Some(vlans("10,20"));
+    let m = merge3(&base, &ours, &theirs);
+    assert_eq!(m.network.maps, base.maps, "theirs");
+    assert_eq!(m.conflicts.len(), 1);
+    // Unless ours is kept (it carries the newer signature).
+    let m = merge3_with(&base, &ours, &theirs, |_| true);
+    assert_eq!(m.network.maps, vec![map(2, 120, 10)]);
+    assert_eq!(m.network.site(real(2)).unwrap().vlans, None);
+    assert!(m.conflicts.is_empty());
+    assert_eq!(m.kept_ours.len(), 1);
 }
 
 #[test]

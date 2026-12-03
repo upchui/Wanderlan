@@ -26,16 +26,20 @@
 //! Every wanderland checks this when a change is made on it (TUI, CLI,
 //! edited files), and a server again when it takes over the changes of a
 //! client: those of the client and of the sites below it, which come
-//! through it. It is an agreement between the daemons, not a cryptographic
-//! protection.
+//! through it. The site that makes a change also signs each part it
+//! changed ([`crate::signed`]); [`authorized`] tells whose signature counts
+//! for a part, and every site checks it when it takes over a network, also
+//! from a server.
 //!
 //! A change that brings an address of IPv6 also waits for the versions of
 //! the peers ([`ipv6_gate`]): an older one cannot read such a network.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use crate::config::{Breakouts, Changes, Network, Site, VlanMap};
 use crate::identity::SiteId;
+use crate::signed::{Unit, tunnel_content};
 use crate::topology;
 
 /// What goes through the tunnel of a client to its server: changed by whom
@@ -421,15 +425,6 @@ fn check_changes(
     }
     // The settings of `[network]` would change those of every other site
     // (where it has none of its own): each site sets its own.
-    let settings = |n: &Network| {
-        (
-            n.control_port,
-            n.tunnel_port,
-            n.commit_timeout,
-            n.mtu_probe_interval,
-            n.mss,
-        )
-    };
     if settings(old) != settings(new) {
         return Err(
             "the ports, the commit timeout, the path MTU check and the MSS are set per site, each on itself (`wanderlan settings`, or Settings in the terminal UI); the values of [network] are only the defaults"
@@ -503,6 +498,144 @@ fn check_changes(
         }
     }
     Ok(())
+}
+
+/// The settings of `[network]` besides its VLANs: nobody changes them (each
+/// site sets its own).
+fn settings(n: &Network) -> (u16, Option<u16>, Duration, Duration, Option<u16>) {
+    (
+        n.control_port,
+        n.tunnel_port,
+        n.commit_timeout,
+        n.mtu_probe_interval,
+        n.mss,
+    )
+}
+
+/// True if `signer` may sign `unit` as it is in `new` ([`crate::signed`]):
+/// the rules above, judged by the sites and rights in `old`, cut along the
+/// units.
+///
+/// * The VLANs of the network: a site that is not restricted, nor any client
+///   on its way up (the change travels through them); the other settings of
+///   `[network]` nobody.
+/// * A site's address and server, and its removal: its server; a server
+///   every server.
+/// * A site that is added, with all its parts: a server, or a site it hangs
+///   off (indirectly).
+/// * Its name: itself and its server. Its ports: itself. Its own VLANs:
+///   itself and whoever changes its tunnel.
+/// * Its tunnel (VLANs, mappings, breakouts, port forwards, online,
+///   `changes`): as the option `changes` says; a server: every server. Its
+///   server makes it a server with the option, the breakout and the port
+///   forwards of before.
+/// * The VLANs of a single tunnel: as [`may_change_tunnel`] says.
+/// * Its identity: see [`may_rekey`].
+pub fn authorized(old: &Network, new: &Network, unit: &Unit, signer: SiteId) -> bool {
+    if signer.is_provisional() {
+        return false;
+    }
+    let known = old.site(signer).is_some() || new.site(signer).is_some();
+    match *unit {
+        Unit::Network => {
+            old.site(signer).is_some()
+                && may_change_network_vlans_from(old, signer)
+                && settings(old) == settings(new)
+        }
+        Unit::Site(id) => match (old.site(id), new.site(id)) {
+            (Some(site), _) => may_manage(old, site, signer),
+            (None, Some(_)) => adds(old, new, id, signer),
+            (None, None) => false,
+        },
+        Unit::Name(id) => match old.site(id) {
+            Some(_) => may_rename(old, id, signer),
+            None => adds(old, new, id, signer),
+        },
+        Unit::Ports(id) => signer == id || (old.site(id).is_none() && adds(old, new, id, signer)),
+        Unit::Tunnel(id) => match (old.site(id), new.site(id)) {
+            (Some(site), Some(now)) => {
+                may_change(old, site, signer) || promoted(old, new, site, now, signer)
+            }
+            (Some(site), None) => may_manage(old, site, signer),
+            (None, _) => adds(old, new, id, signer),
+        },
+        Unit::OwnVlans(id) => {
+            signer == id
+                || match old.site(id) {
+                    Some(site) => may_change(old, site, signer),
+                    None => adds(old, new, id, signer),
+                }
+        }
+        Unit::Limit([a, b]) => known && may_change_tunnel(old, a, b, signer),
+        Unit::Identity(from, to) => may_rekey(old, from, to, signer),
+    }
+}
+
+/// True if `signer` may add the site `id` of `new`: a server (here or
+/// there), or a site it hangs off.
+fn adds(old: &Network, new: &Network, id: SiteId, signer: SiteId) -> bool {
+    let server = |n: &Network| n.site(signer).is_some_and(|s| s.uplink.is_none());
+    server(old) || server(new) || topology::is_below(new, id, signer)
+}
+
+/// The client `site` of `old`, made a server in `new` by its server: the
+/// option `changes`, the breakout and the port forwards of a client go with
+/// that (as in [`check_edit`]).
+fn promoted(old: &Network, new: &Network, site: &Site, now: &Site, signer: SiteId) -> bool {
+    if site.uplink.is_none() || now.uplink.is_some() || !may_manage(old, site, signer) {
+        return false;
+    }
+    let mut kept = now.clone();
+    kept.uplink = site.uplink;
+    kept.changes = site.changes;
+    if kept.breakout.is_empty() {
+        kept.breakout.clone_from(&site.breakout);
+    }
+    if kept.forward.is_empty() {
+        kept.forward.clone_from(&site.forward);
+    }
+    tunnel_content(new, &kept) == tunnel_content(old, site)
+}
+
+/// [`may_change_network_vlans`] for a change that travels up from `signer`:
+/// no client on its way may be restricted either.
+fn may_change_network_vlans_from(network: &Network, signer: SiteId) -> bool {
+    let mut at = signer;
+    for _ in 0..=network.sites.len() {
+        if !may_change_network_vlans(network, at) {
+            return false;
+        }
+        match client_of(network, at) {
+            Some(up) => at = up,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// True if `signer` may give the site `from` of `old` the identity `to`
+/// (see [`check_rekeys`]): a site of an older version claims its own (or
+/// its server passes the claim on), and is renamed by whoever may rename
+/// it. Another identity for a site with one comes only with a join: for a
+/// client from its server, for a server from another server (it joins again
+/// through that one). Nobody removes an identity.
+pub fn may_rekey(old: &Network, from: SiteId, to: SiteId, signer: SiteId) -> bool {
+    let Some(site) = old.site(from) else {
+        return false;
+    };
+    if signer.is_provisional() {
+        return false;
+    }
+    let its_server = site.uplink == Some(signer);
+    match (site.has_identity(), !to.is_provisional()) {
+        (false, false) => may_rename(old, from, signer),
+        (false, true) => signer == to || its_server,
+        (true, true) => match site.uplink {
+            Some(_) => its_server,
+            None => signer != from && old.site(signer).is_some_and(|s| s.uplink.is_none()),
+        },
+        (true, false) => false,
+    }
 }
 
 /// A VLAN mapping is for the trunk of a client, the end of its tunnel to its
