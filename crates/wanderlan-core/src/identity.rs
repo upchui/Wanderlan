@@ -15,6 +15,10 @@
 //! box behind the same NAT, a cloned machine) but is no secret. The HMAC keys
 //! never travel. Nothing here encrypts: confidentiality is the job of the
 //! transport network (a VPN).
+//!
+//! A site also signs with its key pair ([`Identity::sign`], XEdDSA, see
+//! [`crate::xeddsa`]): every site checks a signature with the identity
+//! alone ([`SiteId::verify`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -107,6 +111,13 @@ impl SiteId {
             .all(|b| *b == 0)
             .then(|| std::str::from_utf8(name).ok())
             .flatten()
+    }
+
+    /// True if `signature` is a signature of this identity over the
+    /// concatenation of `message` ([`Identity::sign`]). A provisional
+    /// identity signs nothing.
+    pub fn verify(&self, message: &[&[u8]], signature: &crate::xeddsa::Signature) -> bool {
+        !self.is_provisional() && crate::xeddsa::verify(&self.0, message, signature)
     }
 
     /// The part of interface names that stands for this identity:
@@ -231,6 +242,16 @@ impl Identity {
     /// The public identity.
     pub const fn id(&self) -> SiteId {
         self.id
+    }
+
+    /// Signs the concatenation of `message` (XEdDSA); `random` are 64 fresh
+    /// random bytes.
+    pub fn sign(
+        &self,
+        message: &[&[u8]],
+        random: &[u8; crate::xeddsa::RANDOM_LEN],
+    ) -> crate::xeddsa::Signature {
+        crate::xeddsa::sign(self.secret.as_bytes(), message, random)
     }
 
     /// The keys of the tunnel to `peer`. `None` for this site's own identity
@@ -400,7 +421,7 @@ impl Keyring {
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64 with padding.
-fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b = [
@@ -422,16 +443,24 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 /// Decodes exactly one key in the canonical form [`base64_encode`] writes.
 fn base64_decode_key(text: &str) -> Option<[u8; KEY_LEN]> {
+    base64_decode(text)
+}
+
+/// Decodes exactly `N` bytes in the canonical form [`base64_encode`]
+/// writes (the padding there, the unused low bits zero).
+pub(crate) fn base64_decode<const N: usize>(text: &str) -> Option<[u8; N]> {
     let bytes = text.as_bytes();
-    if bytes.len() != KEY_TEXT_LEN || bytes[KEY_TEXT_LEN - 1] != b'=' {
+    let padding = (3 - N % 3) % 3;
+    let len = N.div_ceil(3) * 4;
+    if bytes.len() != len || bytes[len - padding..].iter().any(|c| *c != b'=') {
         return None;
     }
     let value = |c: u8| ALPHABET.iter().position(|&a| a == c).map(|v| v as u32);
-    let mut out = [0u8; KEY_LEN];
+    let mut out = [0u8; N];
     let mut acc: u32 = 0;
     let mut bits = 0;
     let mut n = 0;
-    for &c in &bytes[..KEY_TEXT_LEN - 1] {
+    for &c in &bytes[..len - padding] {
         acc = (acc << 6) | value(c)?;
         bits += 6;
         if bits >= 8 {
@@ -441,8 +470,8 @@ fn base64_decode_key(text: &str) -> Option<[u8; KEY_LEN]> {
             acc &= (1 << bits) - 1;
         }
     }
-    // 43 characters carry 258 bits: the last two must be zero (canonical).
-    (n == KEY_LEN && acc == 0).then_some(out)
+    // The bits after the last byte must be zero (canonical).
+    (n == N && acc == 0).then_some(out)
 }
 
 #[cfg(test)]
@@ -496,6 +525,27 @@ mod tests {
         ] {
             assert!(bad.parse::<SiteId>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn longer_values_read_back_from_base64() {
+        let bytes: [u8; 64] = std::array::from_fn(|i| (i * 7) as u8);
+        let text = base64_encode(&bytes);
+        assert_eq!(text.len(), 88);
+        assert_eq!(base64_decode::<64>(&text), Some(bytes));
+        assert_eq!(base64_decode::<64>(&text[..87]), None);
+        assert_eq!(base64_decode::<3>("Zm9v"), Some(*b"foo"));
+        assert_eq!(base64_decode::<2>("Zm8="), Some(*b"fo"));
+        assert_eq!(base64_decode::<2>("Zm9="), None, "unused bits set");
+    }
+
+    #[test]
+    fn a_site_signs_and_every_site_checks_with_its_identity() {
+        let me = identity(4);
+        let sig = me.sign(&[b"network"], &[7; crate::xeddsa::RANDOM_LEN]);
+        assert!(me.id().verify(&[b"net", b"work"], &sig));
+        assert!(!identity(5).id().verify(&[b"network"], &sig));
+        assert!(!SiteId::provisional("x").verify(&[b"network"], &sig));
     }
 
     #[test]

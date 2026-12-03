@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+curve25519-dalek.workspace = true
 futures-util.workspace = true
 hkdf.workspace = true
 hmac.workspace = true

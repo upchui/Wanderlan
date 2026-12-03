@@ -2335,6 +2335,7 @@ dependencies = [
 name = "wanderlan-core"
 version = "1.1.0"
 dependencies = [
+ "curve25519-dalek",
  "futures-util",
  "hkdf",
  "hmac",

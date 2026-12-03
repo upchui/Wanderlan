@@ -28,6 +28,7 @@ pub mod sys;
 pub mod topology;
 pub mod upnp;
 pub mod view;
+pub mod xeddsa;
 
 /// The default name of the bridge of the default trunk; `bridge` in
 /// `local.toml` gives it another ([`config::Local::bridge`]).

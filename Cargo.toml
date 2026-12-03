@@ -30,6 +30,8 @@ sha2 = "0.11.1"
 hkdf = "0.13.0"
 hmac = "0.13.0"
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
+# XEdDSA signatures with the X25519 keys (the version x25519-dalek uses).
+curve25519-dalek = { version = "5.0.0", default-features = false, features = ["zeroize"] }
 similar = "3"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util", "fs"] }
