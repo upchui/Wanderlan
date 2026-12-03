@@ -31,11 +31,15 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   versions skip; the fingerprint stays the same.
 - Every site checks a network it takes over, also from a server: each part
   that changed must be signed by a site that may change it, and not be
-  older than the signature it has. Before, a server took what another
-  server sent unchecked, so root on one server could give another server's
-  client a key of its own. A server still changes the other servers and
-  the VLANs of the network; the signatures protect identities, ports,
-  names and the clients of other servers.
+  older than the signature it has (numbered at most the revision it comes
+  with); its uplink, or a newer network that replaces a change made here,
+  may set it back to an older signed state only. A site signs only what it
+  changed itself and parts never signed before. Before, a server took what
+  another server sent unchecked, so root on one server could give another
+  server's client a key of its own. A server still changes the other
+  servers and the VLANs of the network, and may make another server its
+  client; the signatures protect identities, ports, names and the clients
+  of other servers.
 - Two stages, so that mixed versions keep working: first every change is
   signed and checked, and what is not signed as it must be is only
   reported (log, `wanderlan status`); once every site has an identity,
@@ -43,11 +47,17 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   part is signed, a site takes only signed changes. `wanderlan status`
   shows the stage; the signatures are kept in
   `/var/lib/wanderlan/signatures`.
-- A client gets another identity (it joined again after a reset) only
-  through its server once only signed changes count; another server
-  refuses the join and says so. A server joins again through another
-  server. Two changes made at once are put together part by part, the newer
-  signature winning where both changed the same.
+- A site gets another identity from its old key or with a join, and the
+  joining box consents with its new key (asked by the inviting site;
+  older versions cannot). A client joins again through its server once
+  only signed changes count (another server refuses the join and says
+  so); a server through another server. Two changes made at once are put
+  together part by part, the newer signature winning where both changed
+  the same.
+- `wanderlan site remove <server> --with-clients` removes a server that is
+  gone for good together with its clients, which join again as new sites;
+  a server may remove another server's clients only so. The terminal UI
+  shows the stage of the signatures in its header.
 
 ### The tunnels run over IPv6 where the sites have IPv6 addresses
 

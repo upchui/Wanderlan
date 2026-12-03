@@ -347,12 +347,22 @@ signed it; the signatures travel with the network.
 
 A site that takes over a network checks every part that changed: it must be
 signed by a site that may change it, as the network the site has says, and
-not be older than the signature it has (an old state sent again). The site
-that sends the network does not count, nor does the way it came: a server
-that rewrites the network of another server's client, or gives that client
-another key, signs it with its own key, and the others refuse it. Where the
-uplink of a client refuses a change of the client, it gives the client back
-its old state.
+not be older than the signature it has (an old state sent again; only the
+uplink of a client, or the newer network that replaces a change made here,
+may set back what this site and the sites below it signed, to a state that
+is signed, and remove what their own change added). The site that sends
+the network does not count, nor does the way it came: a server that
+rewrites the network of another server's client signs it with its own key,
+and the others refuse it. A site signs only what it changed itself, and
+parts that were never signed (the network as it was before an update): it
+never signs anew what another site changed without a valid signature.
+
+A site gets another key from its own old key, or with a join: the site that
+invites the box (for a client its server, for a server another server)
+signs the change, and the joining box signs with its new key that it takes
+over the entry (older versions cannot; where only signed changes count,
+they join as new sites). No site hands an entry to a key whose box did not
+ask for it.
 
 The signatures come in two stages, so that sites of different versions keep
 working together:
@@ -371,12 +381,23 @@ working together:
 stage 2 waits for, or `stage 2`); the signatures are kept in
 `/var/lib/wanderlan/signatures`.
 
-**What the signatures do not protect.** A server may still change every
-other server, the tunnels between servers and the VLANs of the network: it
-may by the rules above, and its signature counts there. The signatures
-protect the identities, the ports and the names of the sites, and the
-clients of the other servers: their tunnels, where they are, whether they
-stay.
+**What the signatures protect, and what not.** They protect what the rules
+above give to one site or to a client's server: the ports and the own
+VLANs of a site, its name, its identity (only with the consent of the new
+key), the tunnel of a client (as its option says), and where a client is
+and whether it stays (its server). They do not limit what the rules give
+to every server: a server may still change every other server (its VLANs,
+its tunnel, where it is), the tunnels between servers and the VLANs of the
+network, and remove another server; with it it removes that server's
+clients (see [A server is gone for good](troubleshooting.md#server-gone)).
+A server may also make another server its client: from then on it is that
+site's server, with the rights of a server over its client, also over the
+clients of that site, which now hang below its client. And a server that
+runs a join itself can make up the box that consents: what a server can do
+to another server, the signatures do not prevent; they make sure it is
+signed by a server, and they keep a client's own parts and the clients of
+a server out of reach of the other sites as long as nobody moves their
+server.
 
 ## Online, offline and confirmed changes
 

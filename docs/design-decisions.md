@@ -53,9 +53,14 @@
   fingerprint, so mixed versions keep their sync; the network takes only
   signed changes by itself once every site has an identity, says in its
   probes that it signs and every part is signed (stage 2), and stays so.
-  A server still changes the other servers and the network's VLANs: the
-  rules let it, so its signature counts there; the signatures protect the
-  identities, ports and names, and the clients of the other servers.
+  A site signs only what it changed itself and parts that were never
+  signed; an identity changes with the consent of the new key. A server
+  still changes the other servers and the network's VLANs, may make
+  another server its client (and then is its server) and removes a server
+  that is gone with its clients: the rules let it, so its signature counts
+  there. The signatures protect the parts the rules give to one site or to
+  a client's server: ports, own VLANs, names, identities, the tunnels and
+  places of the clients of other servers.
 * **A site is a box with a key, not an address.** Every box has an X25519
   identity; the keys of a tunnel are derived from the two identities
   (Diffie-Hellman, HKDF-SHA256), so they never travel and no third site knows

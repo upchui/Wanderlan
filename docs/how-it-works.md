@@ -260,13 +260,16 @@ versions skip like the other `# wanderlan:` lines; they are no part of the
 fingerprint. The site that changes a part signs it (on the confirmation of a
 change made there; the inviting site the new site of a join; a site its own
 claimed identity, and with an identity change the parts that read otherwise
-with the new key); a site also signs what it may sign and that has no valid
-signature yet (after an update, or after a change of an older version).
+with the new key; the joining box consents to a takeover with its new key);
+a site also signs what it may sign and that was never signed (the network
+as it was before an update), never what another site changed without a
+valid signature.
 Before a site takes over a network (from a server, from its uplink, or the
 changes of a client), it checks every part that changed against the
 signatures (see [Signed changes](concepts.md#signed-changes)): identity
 changes first (the old key signs nothing afterwards), then every other part
-by the rights in the network it has. In stage 1 it only reports what is not
+by the rights in the network it has, and no signature numbered after the
+revision it comes with. In stage 1 it only reports what is not
 signed as it must be; in stage 2 it refuses that network like one that
 cannot be applied here, and a client's change as `refused`. Where two
 servers changed the same part at the same time, the one with the newer

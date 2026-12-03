@@ -183,6 +183,21 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
         Span::styled("  daemon ", theme::dim()),
         Span::raw(status.version.clone()),
     ]));
+    // How far the network signs its changes (see `wanderlan status`).
+    if let Some(sig) = &status.signatures
+        && let Some(line) = lines.last_mut()
+    {
+        line.spans
+            .push(Span::styled("  signed changes ", theme::dim()));
+        line.spans.push(if sig.stage >= 2 {
+            Span::raw("stage 2")
+        } else {
+            Span::styled(
+                format!("stage 1 ({} of {} parts)", sig.signed, sig.units),
+                theme::warn(),
+            )
+        });
+    }
     if !status.peers.is_empty() {
         let rx: u64 = status.peers.iter().map(|p| p.rx_bps).sum();
         let tx: u64 = status.peers.iter().map(|p| p.tx_bps).sum();
