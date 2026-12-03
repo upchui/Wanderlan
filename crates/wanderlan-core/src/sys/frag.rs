@@ -78,14 +78,16 @@ pub const FRAG_HANDLE: u32 = 1;
 const NAME_PREFIX: &str = "wl-frag-";
 /// Bytes between the inner IP packet and the tunnel packet on the path:
 /// outer IPv4, UDP, VXLAN, inner Ethernet with a VLAN tag.
-pub const OVERHEAD: u16 = mtu::OUTER_IP + mtu::UDP + mtu::VXLAN + mtu::ETHERNET_VLAN;
+pub const OVERHEAD: u16 = mtu::Family::V4.encap();
 /// The smallest limit worth splitting for (a path of the minimum IPv4 MTU).
 const MIN_LIMIT: u16 = mtu::PROBE_MIN - OVERHEAD;
 
-/// The largest inner IP packet that fits a path of `pmtu` bytes without
-/// fragmenting outside; `None` where every frame fits.
-pub fn limit_for_pmtu(pmtu: u16) -> Option<u16> {
-    (pmtu < mtu::PROBE_MAX).then(|| pmtu.saturating_sub(OVERHEAD).max(MIN_LIMIT))
+/// The largest inner IP packet that fits a path of `pmtu` bytes of a
+/// tunnel of `family` without fragmenting outside; `None` where every frame
+/// fits. Over IPv6 at least what fits a path of the IPv6 minimum MTU.
+pub fn limit_for_pmtu(family: mtu::Family, pmtu: u16) -> Option<u16> {
+    let min = family.probe_min() - family.encap();
+    (pmtu < family.probe_max()).then(|| pmtu.saturating_sub(family.encap()).max(min))
 }
 
 /// The name of the filter of an older version for `limit`.
@@ -607,12 +609,18 @@ mod tests {
 
     #[test]
     fn the_limit_follows_the_path() {
+        use mtu::Family::{V4, V6};
         assert_eq!(OVERHEAD, 54);
-        assert_eq!(limit_for_pmtu(1500), Some(1446));
-        assert_eq!(limit_for_pmtu(1400), Some(1346));
-        assert_eq!(limit_for_pmtu(1554), None, "a full frame fits");
-        assert_eq!(limit_for_pmtu(9000), None);
-        assert_eq!(limit_for_pmtu(300), Some(MIN_LIMIT));
+        assert_eq!(limit_for_pmtu(V4, 1500), Some(1446));
+        assert_eq!(limit_for_pmtu(V4, 1400), Some(1346));
+        assert_eq!(limit_for_pmtu(V4, 1554), None, "a full frame fits");
+        assert_eq!(limit_for_pmtu(V4, 9000), None);
+        assert_eq!(limit_for_pmtu(V4, 300), Some(MIN_LIMIT));
+        // Over IPv6 the outer header takes 20 bytes more.
+        assert_eq!(limit_for_pmtu(V6, 1500), Some(1426));
+        assert_eq!(limit_for_pmtu(V6, 1554), Some(1480));
+        assert_eq!(limit_for_pmtu(V6, 1574), None, "a full frame fits");
+        assert_eq!(limit_for_pmtu(V6, 1000), Some(1206), "the IPv6 minimum");
         assert_eq!(filter_name(1446), "wl-frag-1446");
         assert_eq!(limit_of("wl-frag-1446\0"), Some(1446));
         assert_eq!(limit_of("other"), None);

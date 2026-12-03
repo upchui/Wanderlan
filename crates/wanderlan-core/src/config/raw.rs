@@ -22,7 +22,7 @@
 //! and written back in format 3. A name no site of the file has stands for
 //! its provisional identity, which keeps the name.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -1154,12 +1154,14 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
     });
     let address = lw
         .required(addr_path.clone(), address, &format!("{label}: address"))
-        .and_then(|a| match a.trim().parse::<Ipv4Addr>() {
+        .and_then(|a| match a.trim().parse::<IpAddr>() {
             Ok(ip) => Some(ip),
             Err(_) => {
                 lw.error(
                     addr_path,
-                    format!("{label}: address \"{a}\" is not an IPv4 address"),
+                    format!(
+                        "{label}: address \"{a}\" is not an IP address (IPv4 like 10.8.0.1 or IPv6 like 2001:db8::1)"
+                    ),
                 );
                 None
             }

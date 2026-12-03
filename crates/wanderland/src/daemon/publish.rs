@@ -79,32 +79,35 @@ impl Controller {
         let now = Instant::now();
         // Former peers still answer for a while; a current peer at the same
         // address (renamed) wins.
-        let responders: BTreeMap<SiteId, Ipv4Addr> = self
+        let responders: BTreeMap<SiteId, IpAddr> = self
             .sync
             .grace
             .iter()
             .filter(|(n, (_, until))| *until > now && !peers.contains_key(*n))
             .map(|(n, (a, _))| (*n, *a))
             .collect();
-        // A client listens on every address: behind NAT the address in the
-        // network (its NAT's) is not its own. A server on its address. Not
-        // while another network of the box has the ports of this one.
+        // A client over IPv4 listens on every address: behind NAT the
+        // address in the network (its NAT's) is not its own. A server on its
+        // address, and over IPv6 every site (no NAT there; a client's probes
+        // must leave from the address its tunnel packets come from, see
+        // `nat::choose_endpoint`, not from a temporary one). Not while
+        // another network of the box has the ports of this one.
         let bind = self
             .config
             .as_ref()
             .filter(|_| self.has_ports)
             .and_then(|cfg| {
                 cfg.self_site().map(|s| {
-                    let ip = if s.uplink.is_some() {
-                        Ipv4Addr::UNSPECIFIED
+                    let ip = if s.uplink.is_some() && s.address.is_ipv4() {
+                        crate::net::unspecified(s.address)
                     } else {
                         s.address
                     };
-                    SocketAddrV4::new(ip, cfg.control_port())
+                    SocketAddr::new(ip, cfg.control_port())
                 })
             });
         self.follow_bind(bind);
-        let former: Vec<SocketAddrV4> = self.former_binds.iter().map(|(a, _)| *a).collect();
+        let former: Vec<SocketAddr> = self.former_binds.iter().map(|(a, _)| *a).collect();
         // The clients with a key are never contacted first: they come.
         let passive: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())
@@ -207,7 +210,7 @@ impl Controller {
                 .map(|(name, addr)| {
                     (
                         *name,
-                        SocketAddrV4::new(*addr, self.runtime.control_port_of(&cfg.network, *name)),
+                        SocketAddr::new(*addr, self.runtime.control_port_of(&cfg.network, *name)),
                     )
                 })
                 .collect()
@@ -331,7 +334,7 @@ impl Controller {
 
     /// Notes the address given to the probes and the sync: after another
     /// control port the old one answers on (see [`Self::retire_former_binds`]).
-    fn follow_bind(&mut self, bind: Option<SocketAddrV4>) {
+    fn follow_bind(&mut self, bind: Option<SocketAddr>) {
         let Some(new) = bind else {
             self.former_binds.clear();
             self.last_bind = None;

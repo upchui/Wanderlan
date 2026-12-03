@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use ipnet::IpNet;
@@ -318,8 +318,10 @@ pub struct Site {
     /// they are told apart by their identity.
     pub name: String,
     /// Address of the site in the existing transport network (e.g. its VPN
-    /// address). The tunnels (VXLAN) run between these addresses.
-    pub address: Ipv4Addr,
+    /// address), IPv4 or IPv6. The tunnels (VXLAN) run between these
+    /// addresses; both ends of a tunnel have the same family (see
+    /// [`super::validate`]), so a network runs over IPv4 or over IPv6.
+    pub address: IpAddr,
     /// Identity of the box (its public key, see [`crate::identity`]): every
     /// other part of the configuration refers to the site by it, and the
     /// keys of its tunnels derive from it. A site of an older version that
@@ -358,10 +360,10 @@ pub struct Site {
 impl Site {
     /// A server at `address` with the default rules, known by its name only
     /// (provisional identity) until it gets one.
-    pub fn new(name: &str, address: Ipv4Addr) -> Self {
+    pub fn new(name: &str, address: impl Into<IpAddr>) -> Self {
         Self {
             name: name.to_string(),
-            address,
+            address: address.into(),
             id: SiteId::provisional(name),
             vlans: None,
             own_vlans: None,
@@ -568,7 +570,8 @@ impl std::str::FromStr for ConntrackSkip {
 #[serde(rename_all = "lowercase")]
 pub enum Fragments {
     /// Inside towards the peers whose path loses fragments (the probes
-    /// find out), else outside.
+    /// find out), else outside; over IPv6 always inside (no router on the
+    /// way fragments a packet of IPv6).
     #[default]
     Auto,
     /// Inside towards every peer whose path is too small for a full frame.
@@ -1164,6 +1167,7 @@ impl Local {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn ports(p: &[&str]) -> Vec<String> {
         p.iter().map(|s| (*s).to_string()).collect()

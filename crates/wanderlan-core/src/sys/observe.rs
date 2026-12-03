@@ -120,7 +120,7 @@ pub trait ObserveOps: Send + Sync {
     /// policy rules); `None` if there is no route.
     fn output_interface(
         &self,
-        dst: std::net::Ipv4Addr,
-        src: Option<std::net::Ipv4Addr>,
+        dst: std::net::IpAddr,
+        src: Option<std::net::IpAddr>,
     ) -> impl Future<Output = SysResult<Option<u32>>> + Send;
 }

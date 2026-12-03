@@ -5,20 +5,68 @@ use std::os::fd::AsRawFd;
 
 /// Sets `IP_MTU_DISCOVER = IP_PMTUDISC_PROBE`: packets are sent with the DF
 /// bit set and the cached path MTU is ignored, so probes larger than the
-/// path are lost instead of being fragmented or rejected locally.
+/// path are lost instead of being fragmented or rejected locally. On a
+/// socket of IPv6 the same with `IPV6_MTU_DISCOVER`.
 pub fn set_pmtudisc_probe(socket: &impl AsRawFd) -> io::Result<()> {
     set_pmtudisc(socket, libc::IP_PMTUDISC_PROBE)
 }
 
 /// Sets `IP_MTU_DISCOVER` (`IP_PMTUDISC_DONT`: without DF, fragmented by
-/// the kernel where too large).
+/// the kernel where too large), or on a socket of IPv6
+/// `IPV6_MTU_DISCOVER` to the same mode (`IPV6_PMTUDISC_*`).
 pub fn set_pmtudisc(socket: &impl AsRawFd, mode: libc::c_int) -> io::Result<()> {
+    let fd = socket.as_raw_fd();
+    if domain(fd)? == libc::AF_INET6 {
+        let mode = match mode {
+            libc::IP_PMTUDISC_DONT => libc::IPV6_PMTUDISC_DONT,
+            libc::IP_PMTUDISC_DO => libc::IPV6_PMTUDISC_DO,
+            libc::IP_PMTUDISC_WANT => libc::IPV6_PMTUDISC_WANT,
+            _ => libc::IPV6_PMTUDISC_PROBE,
+        };
+        return set(fd, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, &mode);
+    }
+    set(fd, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &mode)
+}
+
+/// `IPV6_ADDR_PREFERENCES` and `IPV6_PREFER_SRC_PUBLIC` of `linux/in6.h`
+/// (RFC 5014).
+const IPV6_ADDR_PREFERENCES: libc::c_int = 72;
+const IPV6_PREFER_SRC_PUBLIC: libc::c_int = 0x0002;
+
+/// Lets a socket of IPv6 send from a public (stable) address rather than a
+/// temporary one of the privacy extensions, where the kernel chooses the
+/// source.
+pub fn prefer_public_source(socket: &impl AsRawFd) -> io::Result<()> {
     set(
         socket.as_raw_fd(),
-        libc::IPPROTO_IP,
-        libc::IP_MTU_DISCOVER,
-        &mode,
+        libc::IPPROTO_IPV6,
+        IPV6_ADDR_PREFERENCES,
+        &IPV6_PREFER_SRC_PUBLIC,
     )
+}
+
+/// The family of socket `fd` (`SO_DOMAIN`).
+#[allow(unsafe_code)]
+fn domain(fd: libc::c_int) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `fd` is an open socket of the caller; `value` and `len` live
+    // for the call and `len` is the size of `value`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            std::ptr::from_mut(&mut value).cast(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(value)
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// The index of interface `name` (0: none such).
@@ -147,4 +195,23 @@ pub fn multicast_out(socket: &impl AsRawFd, index: u32) -> io::Result<()> {
     set(fd, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &mreq)?;
     let ttl: libc::c_int = 2;
     set(fd, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, &ttl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_probes_set_df_over_both_families() {
+        let v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_pmtudisc_probe(&v4).unwrap();
+        set_pmtudisc(&v4, libc::IP_PMTUDISC_DONT).unwrap();
+        assert_eq!(domain(v4.as_raw_fd()).unwrap(), libc::AF_INET);
+        // (Where the box has IPv6.)
+        if let Ok(v6) = std::net::UdpSocket::bind("[::1]:0") {
+            set_pmtudisc_probe(&v6).unwrap();
+            set_pmtudisc(&v6, libc::IP_PMTUDISC_DONT).unwrap();
+            assert_eq!(domain(v6.as_raw_fd()).unwrap(), libc::AF_INET6);
+        }
+    }
 }

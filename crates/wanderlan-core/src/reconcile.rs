@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 use crate::api::BpfWay;
 use crate::breakout::{PORT_PREFIX, ROUTER_PREFIX, is_breakout_name, is_port_name};
@@ -44,6 +44,9 @@ pub struct Actual {
     /// The links with an IPv4 address, by index (read only where clients
     /// behind NAT are learned: the uplinks have one).
     pub ipv4: BTreeSet<u32>,
+    /// The links with a global or unique local IPv6 address, by index (read
+    /// with [`Self::ipv4`]: the uplinks of a network over IPv6 have one).
+    pub ipv6: BTreeSet<u32>,
     /// tc state of the links with a clsact qdisc, by index.
     pub tc: BTreeMap<u32, IfTc>,
     /// The nftables table `bridge wanderlan` of older versions, `None` if
@@ -55,8 +58,9 @@ pub struct Actual {
     /// stays.
     pub nft_error: Option<String>,
     /// Where the tunnel interfaces send to, by name.
-    pub remotes: BTreeMap<String, SocketAddrV4>,
-    /// The table `ip wanderlan`, `None` if it does not exist.
+    pub remotes: BTreeMap<String, SocketAddr>,
+    /// The tables `ip wanderlan` and `ip6 wanderlan`, `None` if neither
+    /// exists.
     pub learn: Option<LearnState>,
     /// Why the table `ip wanderlan` could not be read.
     pub nat_error: Option<String>,
@@ -125,18 +129,22 @@ impl Actual {
             {
                 remotes.insert(
                     l.name.clone(),
-                    SocketAddrV4::new(address, port.unwrap_or(params.port)),
+                    SocketAddr::new(address, port.unwrap_or(params.port)),
                 );
             }
         }
         let vlans = net.port_vlans().await?;
-        let ipv4 = if uplinks {
-            net.ipv4_links().await?
+        let (ipv4, ipv6) = if uplinks {
+            (net.ipv4_links().await?, net.ipv6_links().await?)
         } else {
-            BTreeSet::new()
+            (BTreeSet::new(), BTreeSet::new())
         };
+        let addressed: BTreeSet<u32> = ipv4.union(&ipv6).copied().collect();
         let tc = match places {
-            Some(places) => net.tc_state_in(&tc_places(&links, places, &ipv4)).await?,
+            Some(places) => {
+                net.tc_state_in(&tc_places(&links, places, &addressed))
+                    .await?
+            }
             None => net.tc_state().await?,
         };
         // The table `bridge wanderlan` only holds what older versions left
@@ -165,6 +173,7 @@ impl Actual {
             links,
             vlans,
             ipv4,
+            ipv6,
             tc,
             nft,
             vlan_stats_supported: net.vlan_stats_supported(),
@@ -263,7 +272,7 @@ pub enum Change {
     /// counters stay); `None`: nowhere.
     SetRemote {
         name: String,
-        remote: Option<SocketAddrV4>,
+        remote: Option<SocketAddr>,
     },
     /// Write the exceptions of connection tracking of the tunnels (table
     /// `ip wanderlan`), and remove what older versions had there.
@@ -386,12 +395,16 @@ impl fmt::Display for Change {
                 ..
             } => write!(
                 f,
-                "Creating VXLAN tunnel {name} to site \"{peer}\" (VNI {}, UDP {}, {}{})",
+                "Creating VXLAN tunnel {name} to site \"{peer}\" (VNI {}, UDP {}, {}{}{})",
                 params.vni,
                 params.port,
                 match params.source_port {
                     Some(_) => "through NAT",
                     None => "direct",
+                },
+                match params.local6 {
+                    Some(local) => format!(", over IPv6 from {local}"),
+                    None => String::new(),
                 },
                 if *udp_csum {
                     ", with a UDP checksum"
@@ -518,12 +531,26 @@ impl fmt::Display for Change {
             Self::DelSwitch { dev, filter } => write!(f, "On {dev}: no longer {filter}"),
             Self::DeleteNftTable => write!(f, "Deleting nftables table bridge wanderlan"),
             Self::SetLearn { table } => {
-                let ports: Vec<String> = table.notrack.iter().map(u16::to_string).collect();
-                write!(
-                    f,
-                    "Letting the client tunnels on UDP {} skip connection tracking (table ip wanderlan)",
-                    ports.join(", ")
-                )
+                let list = |ports: &BTreeSet<u16>| {
+                    ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if table.has_v6() {
+                    write!(
+                        f,
+                        "Letting the client tunnels on UDP {} skip connection tracking (tables ip and ip6 wanderlan)",
+                        list(&table.notrack.union(&table.notrack6).copied().collect())
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Letting the client tunnels on UDP {} skip connection tracking (table ip wanderlan)",
+                        list(&table.notrack)
+                    )
+                }
             }
             Self::DeleteLearn => write!(f, "Deleting nftables table ip wanderlan"),
             Self::CreateVeth { router, port, .. } => write!(
@@ -803,6 +830,8 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
                     "its VNI changes (from the identities of the two sites)"
                 } else if params.port != spec.params.port {
                     "the tunnel port changes"
+                } else if params.local6 != spec.params.local6 {
+                    "its address family or its own address changes"
                 } else {
                     "its tunnel mode changes"
                 };
@@ -2105,6 +2134,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         links,
         vlans: BTreeMap::new(),
         ipv4: BTreeSet::new(),
+        ipv6: BTreeSet::new(),
         tc,
         nft,
         vlan_stats_supported: net.vlan_stats_supported(),

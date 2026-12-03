@@ -40,7 +40,7 @@ pub mod vlan;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 /// Error from a system call, with a description of what was attempted.
 #[derive(Debug, thiserror::Error)]
@@ -96,8 +96,8 @@ pub struct BridgeOptions {
     pub vlan_stats: bool,
 }
 
-/// Parameters of a VXLAN tunnel interface (one per peer site). Every
-/// tunnel sends from any address of this box (the kernel picks it per
+/// Parameters of a VXLAN tunnel interface (one per peer site). A tunnel
+/// over IPv4 sends from any address of this box (the kernel picks it per
 /// packet); where it sends to is its default FDB entry, see
 /// [`NetOps::set_tunnel_remote`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,12 +110,29 @@ pub struct VxlanParams {
     /// A fixed source port, so that a NAT keeps one mapping for the tunnel;
     /// `None`: one per flow (spreads the load over the receive queues).
     pub source_port: Option<u16>,
+    /// A tunnel over IPv6 sends from this address (the site's own: not a
+    /// temporary address the kernel might pick, which a stateful firewall
+    /// of the peer would not know); `None`: over IPv4. The kernel fixes the
+    /// family of a VXLAN interface when it makes it: a change makes the
+    /// tunnel anew.
+    pub local6: Option<Ipv6Addr>,
+}
+
+impl VxlanParams {
+    /// The family of its outer packets.
+    pub fn family(&self) -> crate::mtu::Family {
+        if self.local6.is_some() {
+            crate::mtu::Family::V6
+        } else {
+            crate::mtu::Family::V4
+        }
+    }
 }
 
 /// Where the VXLAN interfaces send to, by index: each address with its
 /// port, `None` where it is the interface's own (the kernel leaves it out
 /// then).
-pub type TunnelRemotes = BTreeMap<u32, Vec<(Ipv4Addr, Option<u16>)>>;
+pub type TunnelRemotes = BTreeMap<u32, Vec<(IpAddr, Option<u16>)>>;
 
 /// The type of the hardware address of an Ethernet interface (`ARPHRD_ETHER`,
 /// `link/ether` in `ip link`).
@@ -223,6 +240,10 @@ pub trait NetOps: Send + Sync {
     /// The interfaces with an IPv4 address, by index.
     fn ipv4_links(&self) -> impl Future<Output = SysResult<BTreeSet<u32>>> + Send;
 
+    /// The interfaces with a global or unique local IPv6 address (not only
+    /// a link-local one), by index.
+    fn ipv6_links(&self) -> impl Future<Output = SysResult<BTreeSet<u32>>> + Send;
+
     /// Lists the VLAN entries of all bridge ports (and bridges), by index.
     fn port_vlans(&self) -> impl Future<Output = SysResult<BTreeMap<u32, PortVlans>>> + Send;
 
@@ -252,7 +273,9 @@ pub trait NetOps: Send + Sync {
     /// Creates a VXLAN interface (without learning or DF on the outer
     /// header), with a UDP checksum outside where `udp_csum` (see
     /// [`crate::desired::TunnelSpec::udp_csum`]). The kernel does not change
-    /// that flag of an interface in place.
+    /// that flag of an interface in place. Over IPv6 (`params.local6`) it
+    /// takes tunnel packets without a UDP checksum too, and sends without
+    /// one where not `udp_csum`.
     fn create_vxlan(
         &self,
         name: &str,
@@ -269,7 +292,7 @@ pub trait NetOps: Send + Sync {
     fn tunnel_remote(
         &self,
         index: u32,
-    ) -> impl Future<Output = SysResult<Option<(Ipv4Addr, Option<u16>)>>> + Send;
+    ) -> impl Future<Output = SysResult<Option<(IpAddr, Option<u16>)>>> + Send;
 
     /// Sets or removes where a VXLAN interface sends to, in place: the
     /// interface and its bridge port stay. `own_port` is the interface's
@@ -279,7 +302,7 @@ pub trait NetOps: Send + Sync {
         index: u32,
         name: &str,
         own_port: u16,
-        remote: Option<SocketAddrV4>,
+        remote: Option<SocketAddr>,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Creates a veth pair: `name` with the MAC address `mac`, and its peer.

@@ -1,6 +1,6 @@
 //! The command line of `wanderlan`: its subcommands and their arguments.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -356,11 +356,11 @@ pub enum Command {
         /// Name of this site (default: the host name).
         #[arg(long)]
         name: Option<String>,
-        /// Its IPv4 address in the transport network (default: that of a
-        /// VPN interface, else another one, the one of the default route
-        /// last).
+        /// Its address in the transport network, IPv4 or IPv6 (default:
+        /// that of a VPN interface, else another one, the one of the
+        /// default route last).
         #[arg(long)]
-        address: Option<Ipv4Addr>,
+        address: Option<IpAddr>,
         /// Interface carrying the VLANs (default: the only interface that
         /// carries neither the transport network nor the default route).
         #[arg(long)]
@@ -378,7 +378,8 @@ pub enum Command {
     /// Run on a new site: `wanderlan join <address> <code>` as printed by
     /// `wanderlan invite` on any site of the network.
     Join {
-        /// Address of the site that created the invitation (`ip` or `ip:port`).
+        /// Address of the site that created the invitation (`ip`,
+        /// `ip:port`, or over IPv6 `[ip]:port`).
         target: String,
         /// The invitation code.
         code: String,
@@ -616,8 +617,9 @@ pub enum SiteAction {
     Add {
         /// Its name (a-z, 0-9 and -, at most 12 characters).
         name: String,
-        /// The IPv4 address the other sites reach it at.
-        address: Ipv4Addr,
+        /// The address the other sites reach it at (IPv4 or IPv6, the
+        /// family of the network).
+        address: IpAddr,
         /// The site it is a client of (its only tunnel leads there); "none":
         /// a server. Default: this site.
         #[arg(long)]
@@ -654,8 +656,9 @@ pub enum SiteAction {
     Address {
         /// The site.
         name: String,
-        /// Its IPv4 address in the transport network (e.g. the VPN).
-        address: std::net::Ipv4Addr,
+        /// Its address in the transport network (e.g. the VPN), IPv4 or
+        /// IPv6.
+        address: IpAddr,
         /// Confirm the change right away.
         #[arg(long)]
         confirm: bool,
@@ -733,7 +736,8 @@ pub enum SettingName {
     SkipConntrack,
     /// Where IPv4 packets too large for the path are split: auto (by this
     /// box towards the peers whose path loses fragments, else the tunnel
-    /// packets outside), inside (by this box towards every peer), outside.
+    /// packets outside; over IPv6 always by this box), inside (by this box
+    /// towards every peer), outside.
     Fragments,
     /// A shaper (cake) on every tunnel: off, auto (90 % of what a speed
     /// test or calibration measured towards the peer), or a rate such as

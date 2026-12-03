@@ -9,7 +9,7 @@ expression: render(&app)
 "│ │ Name                                                                     │ │"
 "│ │                  a-z, 0-9 and '-', at most 12 characters                 │ │"
 "│ │ Address                                                                  │ │"
-"│ │                  IPv4 address in the transport network (e.g. the VPN)    │ │"
+"│ │                  IPv4 or IPv6 address in the transport network (the VPN) │ │"
 "│ │ VLANs                                                                    │ │"
 "│ │                  empty: the network's VLANs (10-50); or e.g.             │ │"
 "│ │                  native,20,30                                            │ │"

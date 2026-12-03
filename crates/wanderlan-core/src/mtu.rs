@@ -5,8 +5,13 @@
 //! traffic through the tunnel is derived from it:
 //!
 //! `MSS = PMTU - 20 (outer IPv4) - 8 (UDP) - 8 (VXLAN) - 18 (Ethernet + VLAN tag) - 40 (inner IPv4 + TCP)`
+//!
+//! A network whose sites have IPv6 addresses sends its tunnel packets over
+//! IPv6: the outer header takes 40 bytes instead of 20 ([`Family`]), and
+//! the probes start at the IPv6 minimum MTU (1280).
 
 use std::future::Future;
+use std::net::IpAddr;
 
 /// Outer IPv4 header.
 pub const OUTER_IP: u16 = 20;
@@ -20,20 +25,110 @@ pub const ETHERNET_VLAN: u16 = 18;
 pub const INNER_IP_TCP: u16 = 40;
 /// Additional header size of IPv6 compared to IPv4.
 pub const IPV6_EXTRA: u16 = 20;
-/// Total overhead between path MTU and MSS.
+/// Total overhead between path MTU and MSS (over IPv4).
 pub const MSS_OVERHEAD: u16 = OUTER_IP + UDP + VXLAN + ETHERNET_VLAN + INNER_IP_TCP;
 
 /// Smallest probe size (minimum IPv4 MTU).
 pub const PROBE_MIN: u16 = 576;
 /// Largest probe size worth testing: a full 1500-byte inner packet plus all
-/// encapsulation headers. Paths at least this large never fragment.
+/// encapsulation headers. Paths at least this large never fragment (over
+/// IPv4; see [`Family::probe_max`]).
 pub const PROBE_MAX: u16 = 1500 + ETHERNET_VLAN + VXLAN + UDP + OUTER_IP;
 /// Largest MSS that makes sense with the 1500-byte inner MTU.
 pub const MSS_LIMIT: u16 = 1500 - INNER_IP_TCP;
 
-/// IPv4 MSS for a path MTU through a tunnel.
+/// The family of the outer packets of a tunnel: that of the addresses of
+/// its two sites (one family per network). It sets the sizes of the outer
+/// headers and of the probes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Family {
+    /// IPv4 (every network of older versions).
+    #[default]
+    V4,
+    /// IPv6.
+    V6,
+}
+
+impl Family {
+    /// The family of `address` (an IPv4-mapped IPv6 address is IPv4).
+    pub fn of(address: IpAddr) -> Self {
+        if address.to_canonical().is_ipv6() {
+            Self::V6
+        } else {
+            Self::V4
+        }
+    }
+
+    /// True for IPv6.
+    pub const fn is_v6(self) -> bool {
+        matches!(self, Self::V6)
+    }
+
+    /// The outer IP header: 20 or 40 bytes.
+    pub const fn outer_ip(self) -> u16 {
+        match self {
+            Self::V4 => OUTER_IP,
+            Self::V6 => OUTER_IP + IPV6_EXTRA,
+        }
+    }
+
+    /// IP and UDP headers in front of a UDP payload: 28 or 48 bytes.
+    pub const fn ip_udp(self) -> u16 {
+        self.outer_ip() + UDP
+    }
+
+    /// Smallest probe: the minimum MTU of the family (576 or 1280); every
+    /// path of the family carries it.
+    pub const fn probe_min(self) -> u16 {
+        match self {
+            Self::V4 => PROBE_MIN,
+            Self::V6 => 1280,
+        }
+    }
+
+    /// Largest probe worth testing: a full 1500-byte inner packet in its
+    /// tunnel packet (1554 or 1574). Paths at least this large never
+    /// fragment.
+    pub const fn probe_max(self) -> u16 {
+        1500 + self.encap()
+    }
+
+    /// Bytes between the inner IP packet and the tunnel packet on the path:
+    /// outer IP, UDP, VXLAN, inner Ethernet with a VLAN tag (54 or 74).
+    pub const fn encap(self) -> u16 {
+        self.outer_ip() + UDP + VXLAN + ETHERNET_VLAN
+    }
+
+    /// Overhead between path MTU and MSS: the encapsulation and the inner
+    /// IPv4 and TCP headers (94 or 114).
+    pub const fn mss_overhead(self) -> u16 {
+        self.encap() + INNER_IP_TCP
+    }
+
+    /// IPv4 MSS for a path MTU through a tunnel of this family.
+    pub fn mss_for_pmtu(self, pmtu: u16) -> u16 {
+        pmtu.saturating_sub(self.mss_overhead()).min(MSS_LIMIT)
+    }
+
+    /// The size of the IPv4 packet with the UDP payload of a packet of
+    /// `ip_size` bytes of this family: the probes ([`wire`], [`wire2`]) are
+    /// encoded by the size of their packet over IPv4.
+    pub const fn as_v4_size(self, ip_size: u16) -> u16 {
+        ip_size.saturating_sub(self.outer_ip() - OUTER_IP)
+    }
+
+    /// `IPv4` or `IPv6`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::V4 => "IPv4",
+            Self::V6 => "IPv6",
+        }
+    }
+}
+
+/// IPv4 MSS for a path MTU through a tunnel over IPv4.
 pub fn mss_for_pmtu(pmtu: u16) -> u16 {
-    pmtu.saturating_sub(MSS_OVERHEAD).min(MSS_LIMIT)
+    Family::V4.mss_for_pmtu(pmtu)
 }
 
 /// IPv6 MSS corresponding to an IPv4 MSS.
@@ -234,6 +329,11 @@ pub mod wire2 {
     /// Flag of a request of a client to its server: your last test frame
     /// reached me.
     pub const FLAG_REACHED: u8 = 2;
+    /// Flag of every request of a version that knows sites with IPv6
+    /// addresses (an older one could not read a network with one, and
+    /// ignores the flag). A daemon takes a change that brings such an
+    /// address only once every peer that would see it sent the flag.
+    pub const FLAG_KNOWS_IPV6: u8 = 4;
 
     /// A request, as decoded (its tag not checked yet).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +342,7 @@ pub mod wire2 {
         pub seq: u32,
         /// Received payload length.
         pub len: usize,
-        /// Flags ([`FLAG_TEST_ME`], [`FLAG_REACHED`]).
+        /// Flags ([`FLAG_TEST_ME`], [`FLAG_REACHED`], [`FLAG_KNOWS_IPV6`]).
         pub flags: u8,
         /// The sender's configuration state.
         pub announce: Announce,
@@ -418,6 +518,28 @@ mod tests {
 
     use super::wire::{Announce, Probe};
     use super::*;
+
+    #[test]
+    fn sizes_per_family() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let (v4, v6) = (Family::V4, Family::V6);
+        assert_eq!((v4.outer_ip(), v6.outer_ip()), (20, 40));
+        assert_eq!((v4.ip_udp(), v6.ip_udp()), (28, 48));
+        assert_eq!((v4.probe_min(), v6.probe_min()), (576, 1280));
+        assert_eq!((v4.probe_max(), v6.probe_max()), (1554, 1574));
+        assert_eq!((v4.encap(), v6.encap()), (54, 74));
+        assert_eq!((v4.mss_overhead(), v6.mss_overhead()), (94, 114));
+        assert_eq!(v4.probe_max(), PROBE_MAX);
+        assert_eq!(v4.mss_overhead(), MSS_OVERHEAD);
+        assert_eq!(v6.mss_for_pmtu(1500), 1386);
+        assert_eq!(v6.mss_for_pmtu(v6.probe_max()), MSS_LIMIT);
+        assert_eq!(v6.as_v4_size(1500), 1480);
+        assert_eq!(v4.as_v4_size(1500), 1500);
+        assert_eq!(Family::of(Ipv4Addr::new(10, 0, 0, 1).into()), v4);
+        assert_eq!(Family::of(Ipv6Addr::LOCALHOST.into()), v6);
+        let mapped = Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped();
+        assert_eq!(Family::of(mapped.into()), v4);
+    }
 
     #[test]
     fn mss_formula() {

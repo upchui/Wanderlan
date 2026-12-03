@@ -1,7 +1,7 @@
 //! Desired system state derived from the configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::config::{
     Config, ConntrackSkip, Fragments, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT, SHAPE_MIN,
@@ -123,11 +123,12 @@ pub struct TunnelSpec {
     /// segment tunnel packets only without one: with it, the CPU would
     /// segment them. Older versions send none; either end takes tunnel
     /// packets with and without one (IPv4). Set only when the tunnel is
-    /// made (see [`crate::reconcile`]).
+    /// made (see [`crate::reconcile`]). Over IPv6 a tunnel without one
+    /// sends a zero checksum, and every tunnel over IPv6 takes such packets.
     pub udp_csum: bool,
     /// Where the tunnel sends to; `None` until a client behind NAT has
     /// shown where its packets come from.
-    pub remote: Option<SocketAddrV4>,
+    pub remote: Option<SocketAddr>,
     /// Split horizon: isolated ports do not forward to each other. Every
     /// tunnel port is isolated, so frames from one tunnel never enter another.
     pub isolated: bool,
@@ -158,7 +159,7 @@ pub struct Desired {
     /// Tunnels to the peer sites, sorted by name.
     pub tunnels: Vec<TunnelSpec>,
     /// Address of the site in the network.
-    pub local_address: Ipv4Addr,
+    pub local_address: IpAddr,
     /// TCP MSS clamping rules (the BPF programs of the tunnels,
     /// [`crate::datapath`]).
     pub mss: BTreeSet<MssRule>,
@@ -261,13 +262,14 @@ pub struct Runtime {
     /// tunnel with a key comes up only once its peer is confirmed.
     pub identity: BTreeMap<SiteId, PeerIdentity>,
     /// Where the tunnel packets of the clients of this site come from (the
-    /// NAT in front of them chooses the port), learned from their
+    /// NAT in front of them chooses the port; over IPv6 a stateful firewall
+    /// lets the server's packets in only from there), learned from their
     /// keepalives.
-    pub endpoints: BTreeMap<SiteId, SocketAddrV4>,
+    pub endpoints: BTreeMap<SiteId, SocketAddr>,
     /// The clients of this site that it reaches directly, at this address
     /// (they passed the test of `wanderlan_core::nat`): their tunnels run
     /// direct.
-    pub direct: BTreeMap<SiteId, Ipv4Addr>,
+    pub direct: BTreeMap<SiteId, IpAddr>,
     /// The uplink of this site (a client) reaches it directly and runs the
     /// tunnel direct.
     pub uplink_direct: bool,
@@ -376,7 +378,16 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let network = &cfg.network;
     let me = cfg.self_id();
     let my_name = cfg.self_name();
-    let local_address = cfg.self_site().map_or(Ipv4Addr::UNSPECIFIED, |s| s.address);
+    let local_address = cfg
+        .self_site()
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |s| s.address);
+    // The family of the network (one per network, see the validation): a
+    // tunnel over IPv6 sends from the site's address.
+    let family = mtu::Family::of(local_address);
+    let local6 = match local_address {
+        IpAddr::V6(a) => Some(a),
+        IpAddr::V4(_) => None,
+    };
 
     let own = cfg
         .self_site()
@@ -440,6 +451,18 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             continue;
         }
         vni_of.insert(vni, label.clone());
+        // Both ends in one family (the validation sees to it).
+        if mtu::Family::of(t.peer.address) != family {
+            unbuilt.insert(
+                peer,
+                format!(
+                    "site \"{label}\" has an {} address and this site an {} one: a tunnel needs one family at both ends",
+                    mtu::Family::of(t.peer.address).name(),
+                    family.name()
+                ),
+            );
+            continue;
+        }
         // Down while blocked by the loop guard, or while this site or the
         // peer is offline (set up but not taken online yet).
         let identity = runtime.identity.get(&peer).copied();
@@ -474,8 +497,8 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             (TunnelKind::Client, TunnelMode::Direct) => runtime
                 .direct
                 .get(&peer)
-                .map(|ip| SocketAddrV4::new(*ip, runtime.tunnel_port_of(network, peer))),
-            _ => Some(SocketAddrV4::new(
+                .map(|ip| SocketAddr::new(*ip, runtime.tunnel_port_of(network, peer))),
+            _ => Some(SocketAddr::new(
                 t.peer.address,
                 runtime.tunnel_port_of(network, peer),
             )),
@@ -502,6 +525,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 vni,
                 port: tunnel_port,
                 source_port: (mode == TunnelMode::Nat).then_some(tunnel_port),
+                local6,
             },
             udp_csum: runtime.underlay_ether.contains(&peer),
             remote,
@@ -561,13 +585,13 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         ConntrackSkip::All => has_clients || server,
         ConntrackSkip::Off => false,
     };
-    let notrack = (runtime.conntrack && skips)
+    let notrack: BTreeSet<u16> = (runtime.conntrack && skips)
         .then_some(tunnel_port)
         .into_iter()
         .collect();
     // A server sends to the tunnel port of each direct peer from a port per
     // flow (through NAT from its own: the rule above).
-    let notrack_out = if runtime.conntrack && server && skip == ConntrackSkip::All {
+    let notrack_out: BTreeSet<u16> = if runtime.conntrack && server && skip == ConntrackSkip::All {
         tunnels
             .iter()
             .filter(|t| t.params.source_port.is_none())
@@ -575,6 +599,12 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             .collect()
     } else {
         BTreeSet::new()
+    };
+    // The rules of a network over IPv6 go into the table `ip6 wanderlan`.
+    let (notrack, notrack_out, notrack6, notrack_out6) = if family.is_v6() {
+        (BTreeSet::new(), BTreeSet::new(), notrack, notrack_out)
+    } else {
+        (notrack, notrack_out, BTreeSet::new(), BTreeSet::new())
     };
     let breakout = breakouts(cfg, runtime, &trunks, &tunnels);
     let fixed = tunnels
@@ -605,6 +635,8 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             rules: learn,
             notrack,
             notrack_out,
+            notrack6,
+            notrack_out6,
             fixed,
         },
         bridge_options: BRIDGE_OPTIONS,
@@ -993,7 +1025,7 @@ pub fn breakout_sysctl_paths<'a>(devs: impl IntoIterator<Item = &'a str>) -> Vec
 }
 
 /// Why a tunnel with a key is down: its peer has not proven its identity.
-fn identity_reason(peer: &str, address: Ipv4Addr, state: PeerIdentity) -> Option<String> {
+fn identity_reason(peer: &str, address: IpAddr, state: PeerIdentity) -> Option<String> {
     match state {
         PeerIdentity::Confirmed => None,
         PeerIdentity::Waiting => Some(format!(
@@ -1018,11 +1050,12 @@ fn fallback_vni(a: &str, b: &str) -> u32 {
 }
 
 /// MSS clamping per tunnel port: a fixed value from the configuration, or
-/// the value derived from the measured path MTU of the peer. Ports without a
-/// measurement use the smaller of the smallest measured value and the MTU of
-/// the interface towards the peer (the path cannot be larger), so no TCP
-/// connection starts unclamped. Rules apply to SYNs entering and leaving
-/// through the port, so both ends of a connection see the smaller value.
+/// the value derived from the measured path MTU of the peer (with the outer
+/// header of the tunnel's family). Ports without a measurement use the
+/// smaller of the smallest measured value and the MTU of the interface
+/// towards the peer (the path cannot be larger), so no TCP connection
+/// starts unclamped. Rules apply to SYNs entering and leaving through the
+/// port, so both ends of a connection see the smaller value.
 fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSet<MssRule> {
     let measured: BTreeMap<&str, u16> = tunnels
         .iter()
@@ -1032,18 +1065,23 @@ fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSe
     let smallest = measured.values().copied().min();
     let mut out = BTreeSet::new();
     for t in tunnels {
-        let fallback = smallest.map(mtu::mss_for_pmtu);
+        let family = t.params.family();
+        let fallback = smallest.map(|p| family.mss_for_pmtu(p));
         let underlay = runtime
             .underlay_mtu
             .get(&t.peer)
-            .map(|m| mtu::mss_for_pmtu(*m));
+            .map(|m| family.mss_for_pmtu(*m));
         let preliminary = match (fallback, underlay) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         let mss = cfg
             .mss()
-            .or_else(|| measured.get(t.name.as_str()).map(|p| mtu::mss_for_pmtu(*p)))
+            .or_else(|| {
+                measured
+                    .get(t.name.as_str())
+                    .map(|p| family.mss_for_pmtu(*p))
+            })
             .or(preliminary);
         let Some(mss) = mss else { continue };
         for dir in [PortDir::In, PortDir::Out] {
@@ -1065,11 +1103,19 @@ fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSe
 /// towards the peers whose path loses fragments (`fragments = "auto"`), or
 /// every one whose path is too small for a full frame (`"inside"`). A path
 /// not measured yet counts as large as the interface towards the peer.
+///
+/// A tunnel over IPv6 splits inside also with `auto`: no router on the way
+/// fragments an IPv6 packet, only this box would, and only after a Packet
+/// Too Big of the path came back (a firewall that drops those, or the
+/// fragments, loses the frames). Inside, the inner IPv4 packets are split
+/// and the senders of IPv6 ones get the Packet Too Big themselves.
 fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeMap<String, u16> {
     tunnels
         .iter()
         .filter(|t| match cfg.local.fragments {
-            Fragments::Auto => runtime.fragments_lost.contains(&t.peer),
+            Fragments::Auto => {
+                t.params.family().is_v6() || runtime.fragments_lost.contains(&t.peer)
+            }
             Fragments::Inside => true,
             Fragments::Outside => false,
         })
@@ -1080,7 +1126,8 @@ fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTree
                 .or_else(|| runtime.underlay_mtu.get(&t.peer))
                 .copied()
                 .unwrap_or(1500);
-            crate::sys::frag::limit_for_pmtu(pmtu).map(|limit| (t.name.clone(), limit))
+            crate::sys::frag::limit_for_pmtu(t.params.family(), pmtu)
+                .map(|limit| (t.name.clone(), limit))
         })
         .collect()
 }
@@ -1214,6 +1261,7 @@ impl Desired {
 mod tests {
     use super::*;
     use crate::config::{Loaded, load};
+    use std::net::SocketAddrV4;
 
     const NETWORK: &str = include_str!("config/testdata/network-v1.toml");
     /// A server with a client behind NAT.
@@ -1232,7 +1280,12 @@ mod tests {
         let d = derive(&config("heim"), &Runtime::default());
         assert_eq!(d.bridges().collect::<Vec<_>>(), ["br0"]);
         assert_eq!(d.local_address, Ipv4Addr::new(10, 8, 0, 1));
-        let at = |a, b, c, d| Some(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), 51822));
+        let at = |a, b, c, d| {
+            Some(SocketAddr::from(SocketAddrV4::new(
+                Ipv4Addr::new(a, b, c, d),
+                51822,
+            )))
+        };
         let summary: Vec<_> = d
             .tunnels
             .iter()
@@ -1436,7 +1489,7 @@ mod tests {
                 .clone()
         };
         // "lan" passed the test: its server reached it at 10.8.0.32.
-        let lan = Ipv4Addr::new(10, 8, 0, 32);
+        let lan = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 32));
         let mut runtime = Runtime {
             direct: [("lan".into(), lan)].into(),
             ..Runtime::default()
@@ -1466,10 +1519,10 @@ mod tests {
         // direct: straight to where it was reached, a port per flow,
         // nothing learned.
         let direct = tunnel(&server, "lan");
-        assert_eq!(direct.remote, Some(SocketAddrV4::new(lan, 51822)));
+        assert_eq!(direct.remote, Some(SocketAddr::new(lan, 51822)));
         assert_eq!(direct.params.source_port, None);
         assert!(direct.enabled);
-        let endpoint = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 40001);
+        let endpoint = SocketAddr::from(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 40001));
         runtime.endpoints.insert("nat1".into(), endpoint);
         let server = derive(&cfg("heim"), &runtime);
         assert_eq!(tunnel(&server, "nat1").remote, Some(endpoint));
@@ -1480,7 +1533,10 @@ mod tests {
         assert_eq!(up.params.source_port, Some(51822));
         assert_eq!(
             up.remote,
-            Some(SocketAddrV4::new(Ipv4Addr::new(10, 8, 0, 1), 51822))
+            Some(SocketAddr::from(SocketAddrV4::new(
+                Ipv4Addr::new(10, 8, 0, 1),
+                51822
+            )))
         );
         assert_eq!(up.params.vni, nat.params.vni, "the same VNI at both ends");
         assert!(client.learn.rules.is_empty());
@@ -1693,6 +1749,56 @@ mod tests {
         let d = derive(&cfg, &Runtime::default());
         assert!(!d.trunk().vlans.contains_key(&15));
         assert_eq!(d.trunk().vlans.get(&30), Some(&VlanFlags::TAGGED));
+    }
+
+    #[test]
+    fn tunnels_over_ipv6_send_from_the_site_address() {
+        let network = NETWORK
+            .replace("\"10.8.0.1\"", "\"2001:db8::1\"")
+            .replace("\"10.8.0.2\"", "\"2001:db8::2\"")
+            .replace("\"10.8.0.11\"", "\"2001:db8::11\"")
+            .replace("\"10.8.0.12\"", "\"2001:db8::12\"");
+        let local = "self = \"heim\"\ntrunk = \"ens19\"\n";
+        let Loaded::Configured(mut cfg) = load(&network, local).unwrap().loaded else {
+            panic!("configured");
+        };
+        cfg.local.skip_conntrack = ConntrackSkip::All;
+        let mut runtime = Runtime {
+            conntrack: true,
+            ..Runtime::default()
+        };
+        runtime.pmtu.insert("buero".into(), 1400);
+        let d = derive(&cfg, &runtime);
+        let me: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let buero = d.tunnels.iter().find(|t| t.peer_name == "buero").unwrap();
+        assert_eq!(buero.params.local6, Some(me));
+        assert_eq!(buero.remote, Some("[2001:db8::2]:51822".parse().unwrap()));
+        // The outer header takes 20 bytes more than over IPv4.
+        assert!(
+            d.mss
+                .iter()
+                .any(|r| r.comment() == "wl mss oif vx-buero ip 1286"),
+            "{:?}",
+            d.mss
+        );
+        // A path smaller than a full frame: split inside (no router
+        // fragments IPv6), also with `fragments = "auto"`.
+        assert_eq!(d.frag.get("vx-buero"), Some(&1326));
+        assert_eq!(
+            d.frag.get("vx-haus2"),
+            Some(&1426),
+            "not measured: as large as an interface of 1500"
+        );
+        // Connection tracking: the table ip6.
+        assert!(!d.learn.has_v4());
+        assert_eq!(d.learn.notrack6, [51822].into());
+        assert_eq!(d.learn.notrack_out6, [51822].into());
+        // An IPv4 peer in it (an invalid file): no tunnel.
+        let mut mixed = cfg.clone();
+        mixed.network.sites[1].address = Ipv4Addr::new(10, 8, 0, 2).into();
+        let d = derive(&mixed, &runtime);
+        assert!(d.tunnels.iter().all(|t| t.peer_name != "buero"));
+        assert!(d.unbuilt.values().any(|why| why.contains("one family")));
     }
 
     #[test]

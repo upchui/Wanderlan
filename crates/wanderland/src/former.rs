@@ -3,24 +3,24 @@
 //! peer that has not followed a change of the port yet still finds the site
 //! there. Each serves while the configuration keeps its address.
 
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 use tokio::task::JoinHandle;
 
 /// The tasks that serve at former control ports, with their address. They
 /// end with it (when the service ends, also when it is aborted).
 #[derive(Debug, Default)]
-pub struct Formers(Vec<(SocketAddrV4, JoinHandle<()>)>);
+pub struct Formers(Vec<(SocketAddr, JoinHandle<()>)>);
 
 impl Formers {
     /// Serves on at `addr` with `task`.
-    pub fn push(&mut self, addr: SocketAddrV4, task: JoinHandle<()>) {
+    pub fn push(&mut self, addr: SocketAddr, task: JoinHandle<()>) {
         self.0.push((addr, task));
     }
 
     /// Ends the tasks whose address `keep` does not keep, each before this
     /// returns (its port can be bound again then); their addresses.
-    pub async fn retire(&mut self, keep: impl Fn(SocketAddrV4) -> bool) -> Vec<SocketAddrV4> {
+    pub async fn retire(&mut self, keep: impl Fn(SocketAddr) -> bool) -> Vec<SocketAddr> {
         let mut retired = Vec::new();
         let mut i = 0;
         while i < self.0.len() {
@@ -66,8 +66,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_former_port_serves_while_it_is_kept_and_ends_with_the_service() {
-        let a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
-        let b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4010);
+        let a = SocketAddr::from((Ipv4Addr::LOCALHOST, 4000));
+        let b = SocketAddr::from((Ipv4Addr::LOCALHOST, 4010));
         let (task_a, ended_a) = serving();
         let (task_b, mut ended_b) = serving();
         let mut formers = Formers::default();

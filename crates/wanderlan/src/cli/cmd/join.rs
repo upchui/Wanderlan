@@ -1,7 +1,7 @@
 //! How this box gets into a network: `wanderlan join` with an invitation,
 //! or `wanderlan new` for a network of its own.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -24,8 +24,9 @@ pub(crate) async fn join_network(
     trunk: Option<String>,
 ) -> Result<ExitCode> {
     let client = connect(socket).await?;
-    let (address, port) =
+    let target_at =
         join::parse_target(target, config::DEFAULT_CONTROL_PORT).map_err(|e| anyhow!(e))?;
+    let (address, port) = (target_at.ip(), target_at.port());
     let (name, name_is_default) = match name {
         Some(n) => (n, false),
         None => (join::site_name_from_hostname(&hostinfo::hostname()), true),
@@ -170,7 +171,7 @@ async fn online_sides(client: &Client) -> Option<(bool, bool)> {
 pub(crate) async fn new_network(
     socket: &Path,
     name: Option<String>,
-    address: Option<Ipv4Addr>,
+    address: Option<IpAddr>,
     trunk: Option<String>,
     vlans: Option<String>,
     confirm: bool,

@@ -248,10 +248,80 @@ fn duplicate_address() {
 fn invalid_address() {
     let network = EXAMPLE_NETWORK.replace("10.8.0.2\"", "10.8.0.300\"");
     let line = line_of(&network, "", "10.8.0.300");
-    assert_error(&network, line, "is not an IPv4 address");
+    assert_error(&network, line, "is not an IP address");
     let network = EXAMPLE_NETWORK.replace("10.8.0.2\"", "255.255.255.255\"");
     let line = line_of(&network, "", "255.255.255.255");
     assert_error(&network, line, "not a usable unicast address");
+}
+
+/// The example network with every site at an IPv6 address.
+fn ipv6_network() -> String {
+    EXAMPLE_NETWORK
+        .replace("\"10.8.0.1\"", "\"2001:db8::1\"")
+        .replace("\"10.8.0.2\"", "\"2001:DB8:0:0::2\"")
+        .replace("\"10.8.0.11\"", "\"fd00:8::11\"")
+        .replace("\"10.8.0.12\"", "\"2001:db8::12\"")
+}
+
+#[test]
+fn a_network_runs_over_ipv6() {
+    let network = ipv6_network();
+    let outcome = load(&network, LOCAL).expect("valid over IPv6");
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured");
+    };
+    let buero = cfg.network.named("buero").next().unwrap();
+    assert_eq!(
+        buero.address,
+        "2001:db8::2".parse::<std::net::IpAddr>().unwrap()
+    );
+    // Written in the canonical form of RFC 5952.
+    let text = render_network(&cfg.network);
+    assert!(text.contains("address = \"2001:db8::2\""), "{text}");
+    assert!(!text.contains("DB8"), "{text}");
+}
+
+#[test]
+fn ipv6_addresses_the_tunnels_cannot_use_are_refused() {
+    for (address, why) in [
+        ("fe80::2", "link-local"),
+        ("::ffff:10.8.0.2", "IPv4-mapped"),
+        ("ff02::1", "not a usable unicast address"),
+        ("::", "not a usable unicast address"),
+        ("::1", "not a usable unicast address"),
+    ] {
+        let network = ipv6_network().replace("\"2001:DB8:0:0::2\"", &format!("\"{address}\""));
+        let line = line_of(&network, "", &format!("\"{address}\""));
+        assert_error(&network, line, why);
+    }
+}
+
+#[test]
+fn both_ends_of_a_tunnel_need_one_family() {
+    // One server over IPv4 among servers over IPv6: one error per tunnel,
+    // each at the site that comes later.
+    let network = ipv6_network().replace("\"2001:db8::12\"", "\"10.8.0.12\"");
+    let errs = errors(&network, LOCAL);
+    assert_eq!(errs.len(), 3, "{errs:#?}");
+    let line = line_of(&network, "", "10.8.0.12");
+    for err in &errs {
+        assert!(err.message.contains("same family"), "{err}");
+        assert_eq!(err.line, Some(line), "{err}");
+    }
+    // A client is reported at the client.
+    let mixed = EXAMPLE_NETWORK
+        .replace("\"10.8.0.1\"", "\"2001:db8::1\"")
+        .replace("# uplink = \"heim\"", "uplink = \"heim\"");
+    let errs = errors(&mixed, LOCAL);
+    assert!(
+        errs.iter().all(|e| e.message.contains("same family")),
+        "{errs:#?}"
+    );
+    let heim = line_of(&mixed, "", "2001:db8::1");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.starts_with("site \"haus3\"") && e.line != Some(heim))
+    );
 }
 
 #[test]

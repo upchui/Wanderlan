@@ -27,7 +27,7 @@
 //!   authenticated like `SYNC` (see [`crate::speedtest`]).
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,13 +76,13 @@ const LABEL_REPLY: &[u8] = b"wanderlan sync reply";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Offer {
     /// Address to listen on.
-    pub bind: Option<SocketAddrV4>,
+    pub bind: Option<SocketAddr>,
     /// Former addresses (another control port before): served on until
     /// every peer uses the new one.
-    pub former: Vec<SocketAddrV4>,
+    pub former: Vec<SocketAddr>,
     /// What each allowed address gets: the confirmed network.toml as that
     /// peer may see it (shared, so every connection does not copy it).
-    pub views: Arc<BTreeMap<Ipv4Addr, String>>,
+    pub views: Arc<BTreeMap<IpAddr, String>>,
     /// This box's identity, for `SYNC`.
     pub me: Option<SiteId>,
     /// The peers whose identity is known, by identity: where they are and
@@ -96,7 +96,7 @@ pub struct Keyed {
     /// Its name.
     pub name: String,
     /// Its address in the network.
-    pub address: Ipv4Addr,
+    pub address: IpAddr,
     /// A client of this site: it may ask from anywhere (behind NAT, with a
     /// changing address); its key proves who it is.
     pub client: bool,
@@ -230,7 +230,7 @@ async fn run(mut offer: watch::Receiver<Offer>, inputs: mpsc::Sender<Input>) {
 /// at the port to bind now (moved back), before that is bound.
 async fn retire_formers(formers: &mut Formers, offer: &Offer) {
     let port = offer.bind.map(|b| b.port());
-    let keep = |addr: SocketAddrV4| offer.former.contains(&addr) && Some(addr.port()) != port;
+    let keep = |addr: SocketAddr| offer.former.contains(&addr) && Some(addr.port()) != port;
     for addr in formers.retire(keep).await {
         debug!("No longer serving the configuration at the former port {addr}");
     }
@@ -246,10 +246,11 @@ async fn accept(
 ) {
     match accepted {
         Ok((stream, from)) => {
-            let SocketAddr::V4(from) = from else { return };
+            // (A peer of IPv4 on a socket of IPv6: its IPv4 address.)
+            let from = crate::net::canonical(from);
             // Too many at once from there, or at all (a flood): close this
             // one.
-            let Some(per) = AddressSlot::take(per_address, *from.ip()) else {
+            let Some(per) = AddressSlot::take(per_address, from.ip()) else {
                 debug!("sync request from {from} refused: too many connections from there");
                 return;
             };
@@ -282,16 +283,16 @@ async fn accept(
 }
 
 /// Open connections per address.
-type PerAddress = Arc<Mutex<HashMap<Ipv4Addr, usize>>>;
+type PerAddress = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
 /// One connection of an address; given back when dropped.
 struct AddressSlot {
     map: PerAddress,
-    address: Ipv4Addr,
+    address: IpAddr,
 }
 
 impl AddressSlot {
-    fn take(map: &PerAddress, address: Ipv4Addr) -> Option<Self> {
+    fn take(map: &PerAddress, address: IpAddr) -> Option<Self> {
         let mut counts = map.lock().ok()?;
         let count = counts.entry(address).or_default();
         if *count >= MAX_PER_ADDRESS {
@@ -320,7 +321,7 @@ impl Drop for AddressSlot {
 
 async fn serve(
     stream: TcpStream,
-    from: SocketAddrV4,
+    from: SocketAddr,
     offer: &Offer,
     inputs: &mpsc::Sender<Input>,
 ) -> Result<()> {
@@ -335,13 +336,13 @@ async fn serve(
         return crate::speedtest::serve(args, from, offer, inputs, &mut reader, &mut write).await;
     }
     if line == "NETWORK" {
-        let Some(view) = offer.views.get(from.ip()) else {
+        let Some(view) = offer.views.get(&from.ip()) else {
             bail!("{from} is not a peer");
         };
         write.write_all(view.as_bytes()).await?;
     } else if let Some(json) = line.strip_prefix("JOIN ") {
         let reply = match serde_json::from_str::<JoinRequest>(json) {
-            Ok(request) => ask_controller(*from.ip(), request, inputs).await,
+            Ok(request) => ask_controller(from.ip(), request, inputs).await,
             Err(e) => JoinReply::Error {
                 message: format!("invalid join request: {e}"),
             },
@@ -397,7 +398,7 @@ pub(crate) async fn read_tagged<R: tokio::io::AsyncBufRead + Unpin>(
 /// Serves `SYNC <client id> <client nonce>`.
 async fn serve_sync<R, W>(
     args: &str,
-    from: SocketAddrV4,
+    from: SocketAddr,
     offer: &Offer,
     inputs: &mpsc::Sender<Input>,
     reader: &mut R,
@@ -416,7 +417,7 @@ where
         write.write_all(b"NO unknown identity\n").await?;
         bail!("{from} asked with an unknown identity");
     };
-    if !keyed.client && keyed.address != *from.ip() {
+    if !keyed.client && keyed.address != from.ip() {
         write
             .write_all(b"NO not from the address of that site\n")
             .await?;
@@ -491,7 +492,7 @@ pub(crate) fn hex_decode<const N: usize>(text: &str) -> Option<[u8; N]> {
 }
 
 async fn ask_controller(
-    from: Ipv4Addr,
+    from: IpAddr,
     request: JoinRequest,
     inputs: &mpsc::Sender<Input>,
 ) -> JoinReply {
@@ -520,8 +521,8 @@ async fn ask_controller(
 }
 
 /// Asks the inviting site to let this site join.
-pub async fn join(target: SocketAddrV4, request: &JoinRequest) -> Result<JoinReply> {
-    let mut stream = tokio::time::timeout(TIMEOUT, TcpStream::connect(target))
+pub async fn join(target: SocketAddr, request: &JoinRequest) -> Result<JoinReply> {
+    let mut stream = tokio::time::timeout(TIMEOUT, crate::net::connect_public(target))
         .await
         .with_context(|| format!("timeout while connecting to {target}"))?
         .with_context(|| {
@@ -547,14 +548,16 @@ pub async fn join(target: SocketAddrV4, request: &JoinRequest) -> Result<JoinRep
 }
 
 /// Fetches the network configuration from a peer whose identity is known
-/// (`SYNC`): only that peer can answer, and nothing replayed counts.
+/// (`SYNC`): only that peer can answer, and nothing replayed counts. Over
+/// IPv6 from `local` (see [`crate::net::connect`]).
 pub async fn fetch_sync(
-    peer: SocketAddrV4,
+    peer: SocketAddr,
+    local: Option<IpAddr>,
     me: SiteId,
     expect: SiteId,
     keys: &PairKeys,
 ) -> Result<String> {
-    let text = exchange(peer, me, expect, keys, "").await?;
+    let text = exchange(peer, local, me, expect, keys, "").await?;
     if text.trim().is_empty() {
         bail!("{peer} sent an empty configuration");
     }
@@ -563,13 +566,14 @@ pub async fn fetch_sync(
 
 /// Pushes this site's network to its server (`SYNC` with a body).
 pub async fn push_sync(
-    peer: SocketAddrV4,
+    peer: SocketAddr,
+    local: Option<IpAddr>,
     me: SiteId,
     expect: SiteId,
     keys: &PairKeys,
     network: &str,
 ) -> Result<PushAnswer> {
-    exchange(peer, me, expect, keys, network)
+    exchange(peer, local, me, expect, keys, network)
         .await
         .map(|text| PushAnswer::parse(&text))
 }
@@ -577,7 +581,8 @@ pub async fn push_sync(
 /// One authenticated exchange: `body` there, the answer back, within
 /// [`EXCHANGE_TIMEOUT`] (a push or a fetch that hangs holds back the next).
 async fn exchange(
-    peer: SocketAddrV4,
+    peer: SocketAddr,
+    local: Option<IpAddr>,
     me: SiteId,
     expect: SiteId,
     keys: &PairKeys,
@@ -585,7 +590,7 @@ async fn exchange(
 ) -> Result<String> {
     tokio::time::timeout(
         EXCHANGE_TIMEOUT,
-        exchange_steps(peer, me, expect, keys, body),
+        exchange_steps(peer, local, me, expect, keys, body),
     )
     .await
     .with_context(|| format!("timeout while exchanging with {peer}"))?
@@ -593,13 +598,14 @@ async fn exchange(
 
 /// The steps of [`exchange`].
 async fn exchange_steps(
-    peer: SocketAddrV4,
+    peer: SocketAddr,
+    local: Option<IpAddr>,
     me: SiteId,
     expect: SiteId,
     keys: &PairKeys,
     body: &str,
 ) -> Result<String> {
-    let stream = tokio::time::timeout(TIMEOUT, TcpStream::connect(peer))
+    let stream = tokio::time::timeout(TIMEOUT, crate::net::connect(peer, local))
         .await
         .context("timeout while connecting")?
         .with_context(|| format!("cannot connect to {peer}"))?;
@@ -648,9 +654,9 @@ async fn exchange_steps(
     String::from_utf8(answer).context("the answer is not text")
 }
 
-/// Fetches the network configuration from a peer.
-pub async fn fetch(peer: SocketAddrV4) -> Result<String> {
-    let mut stream = tokio::time::timeout(TIMEOUT, TcpStream::connect(peer))
+/// Fetches the network configuration from a peer (over IPv6 from `local`).
+pub async fn fetch(peer: SocketAddr, local: Option<IpAddr>) -> Result<String> {
+    let mut stream = tokio::time::timeout(TIMEOUT, crate::net::connect(peer, local))
         .await
         .context("timeout while connecting")?
         .with_context(|| format!("cannot connect to {peer}"))?;
@@ -679,20 +685,18 @@ mod tests {
         let b = Identity::from_secret([2; 32]);
         let c = Identity::from_secret([3; 32]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
-            unreachable!()
-        };
+        let addr = listener.local_addr().unwrap();
         let offer = Offer {
             bind: None,
             former: Vec::new(),
-            views: Arc::new([(Ipv4Addr::LOCALHOST, "the network\n".to_string())].into()),
+            views: Arc::new([(IpAddr::from([127, 0, 0, 1]), "the network\n".to_string())].into()),
             me: Some(b.id()),
             keyed: Arc::new(
                 [(
                     a.id(),
                     Keyed {
                         name: "a".into(),
-                        address: Ipv4Addr::LOCALHOST,
+                        address: IpAddr::from([127, 0, 0, 1]),
                         client: false,
                         view: Arc::from("the network\n"),
                         keys: Arc::new(b.pair(&a.id()).unwrap()),
@@ -707,35 +711,32 @@ mod tests {
         let server = tokio::spawn(async move {
             loop {
                 let (stream, from) = listener.accept().await.unwrap();
-                let SocketAddr::V4(from) = from else {
-                    unreachable!()
-                };
                 let _ = serve(stream, from, &offer, &inputs).await;
             }
         });
         let ab = a.pair(&b.id()).unwrap();
         assert_eq!(
-            fetch_sync(addr, a.id(), b.id(), &ab).await.unwrap(),
+            fetch_sync(addr, None, a.id(), b.id(), &ab).await.unwrap(),
             "the network\n"
         );
         // Another box answers at b's address.
-        let err = fetch_sync(addr, a.id(), c.id(), &a.pair(&c.id()).unwrap())
+        let err = fetch_sync(addr, None, a.id(), c.id(), &a.pair(&c.id()).unwrap())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("another box"), "{err:#}");
         // c claims to be a, without a's key.
         assert!(
-            fetch_sync(addr, a.id(), b.id(), &c.pair(&b.id()).unwrap())
+            fetch_sync(addr, None, a.id(), b.id(), &c.pair(&b.id()).unwrap())
                 .await
                 .is_err()
         );
         // An identity the server does not know.
-        let err = fetch_sync(addr, c.id(), b.id(), &c.pair(&b.id()).unwrap())
+        let err = fetch_sync(addr, None, c.id(), b.id(), &c.pair(&b.id()).unwrap())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown identity"), "{err:#}");
         // The plain request still works for peers without identity.
-        assert_eq!(fetch(addr).await.unwrap(), "the network\n");
+        assert_eq!(fetch(addr, None).await.unwrap(), "the network\n");
         server.abort();
     }
 

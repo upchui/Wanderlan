@@ -154,7 +154,7 @@ mod tests {
         // A new name with a new address: removed and added.
         let mut moved = old.clone();
         moved.rename_site(id("x"), "y");
-        moved.site_mut(id("y")).unwrap().address = Ipv4Addr::new(10, 0, 0, 9);
+        moved.site_mut(id("y")).unwrap().address = Ipv4Addr::new(10, 0, 0, 9).into();
         assert!(rekeys(&old, &moved).is_empty());
         // It claims its identity: the same name and address.
         let mut claimed = old.clone();

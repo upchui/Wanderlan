@@ -6,7 +6,7 @@
 //! points at one of the form's fields are shown next to that field; other
 //! new problems the edit would cause are listed as notes.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr as _;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -257,7 +257,7 @@ impl Form {
             Field::text(
                 "address",
                 "Address",
-                "IPv4 address in the transport network (e.g. the VPN)",
+                "IPv4 or IPv6 address in the transport network (the VPN)",
                 address,
             ),
             Field::text(
@@ -1667,10 +1667,23 @@ impl Form {
         } else {
             name.to_string()
         };
+        // Of the family of the network (that of this site).
+        let v6 = candidate
+            .local
+            .self_id
+            .and_then(|id| candidate.network.site(id))
+            .is_some_and(|s| s.address.is_ipv6());
+        let free = |last: u8| -> IpAddr {
+            if v6 {
+                Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(last)).into()
+            } else {
+                Ipv4Addr::new(192, 0, 2, last).into()
+            }
+        };
         let address = (1..=254u8)
-            .map(|last| Ipv4Addr::new(192, 0, 2, last))
+            .map(free)
             .find(|a| candidate.network.sites.iter().all(|s| s.address != *a))
-            .unwrap_or(Ipv4Addr::new(198, 51, 100, 1));
+            .unwrap_or_else(|| free(255));
         // An identity of its own (the joining box brings one): it may share
         // a name.
         let id = (0..=u8::MAX)
@@ -1724,13 +1737,13 @@ impl Form {
             }
         };
         let address = self.value("address");
-        let address = match address.parse::<Ipv4Addr>() {
+        let address = match address.parse::<IpAddr>() {
             Ok(ip) => Some(ip),
             Err(_) => {
                 let msg = if address.is_empty() {
                     "address is required".to_string()
                 } else {
-                    format!("\"{address}\" is not an IPv4 address (e.g. 10.8.0.1)")
+                    format!("\"{address}\" is not an IP address (e.g. 10.8.0.1 or fd00:8::1)")
                 };
                 self.set_error("address", msg);
                 None
@@ -2171,7 +2184,7 @@ mod tests {
                 .unwrap()
                 .visible_error(false)
                 .unwrap()
-                .contains("not an IPv4 address")
+                .contains("not an IP address")
         );
 
         // A second native mapping for shop conflicts with map #1.

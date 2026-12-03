@@ -114,7 +114,7 @@ pub(super) struct SyncState {
     /// The configurations of peers that could not be applied here (until one
     /// can, or they have another).
     pub(super) sync_failed: BTreeMap<SiteId, SyncFailed>,
-    pub(super) grace: BTreeMap<SiteId, (Ipv4Addr, Instant)>,
+    pub(super) grace: BTreeMap<SiteId, (IpAddr, Instant)>,
     /// The keys of the peers in `grace`: with them they still fetch the new
     /// network (authenticated), e.g. a server that became a client of
     /// another site learns so from its old peers.
@@ -438,10 +438,11 @@ impl Controller {
         let inputs = self.inputs.clone();
         // Authenticated where both know each other's identity.
         let keyed = self.own_id().zip(self.peer_keys.get(&peer).cloned());
+        let local = self.own_address();
         tokio::spawn(async move {
             let result = match keyed {
-                Some((me, k)) => sync_net::fetch_sync(target, me, k.id, &k.keys).await,
-                None => sync_net::fetch(target).await,
+                Some((me, k)) => sync_net::fetch_sync(target, local, me, k.id, &k.keys).await,
+                None => sync_net::fetch(target, local).await,
             }
             .map_err(|e| format!("{e:#}"));
             let _ = inputs.send(Input::Fetched { peer, mode, result }).await;
@@ -452,19 +453,19 @@ impl Controller {
     /// it uses now, else where its authenticated probes come from (it may
     /// just have moved to another port, which this site learns only with
     /// its network), else its control port in the network.
-    pub(super) fn control_target(&self, peer: SiteId) -> Option<SocketAddrV4> {
+    pub(super) fn control_target(&self, peer: SiteId) -> Option<SocketAddr> {
         let cfg = self.confirmed.as_ref()?;
         let addr = *self.direct_peers().get(&peer)?;
         if let Some((control, _)) = self.runtime.peer_ports.get(&peer) {
-            return Some(SocketAddrV4::new(addr, *control));
+            return Some(SocketAddr::new(addr, *control));
         }
         let seen = self
             .probes
             .read()
             .ok()
             .and_then(|t| t.get(&peer).and_then(|p| p.control_at))
-            .filter(|at| *at.ip() == addr);
-        Some(seen.unwrap_or_else(|| SocketAddrV4::new(addr, cfg.network.control_port_of(peer))))
+            .filter(|at| at.ip() == addr);
+        Some(seen.unwrap_or_else(|| SocketAddr::new(addr, cfg.network.control_port_of(peer))))
     }
 
     /// Sends this site's network to its uplink (`SYNC` with a body).
@@ -484,8 +485,9 @@ impl Controller {
             self.peer_label(peer)
         );
         let inputs = self.inputs.clone();
+        let local = self.own_address();
         tokio::spawn(async move {
-            let result = sync_net::push_sync(target, me, k.id, &k.keys, &text)
+            let result = sync_net::push_sync(target, local, me, k.id, &k.keys, &text)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = inputs.send(Input::Pushed { peer, result }).await;
@@ -950,6 +952,12 @@ impl Controller {
                 };
                 match view::merge(&own, &network, id) {
                     Ok(merged) => {
+                        let me = self.confirmed.as_ref().map(Config::self_id);
+                        if let Some(me) = me
+                            && let Err(why) = self.ipv6_gate(&own, &merged.network, me)
+                        {
+                            return self.refuse_client(id, Some(fingerprint), why);
+                        }
                         for (_, old, new) in wanderlan_core::rename::renames(&own, &merged.network)
                         {
                             self.events.emit(

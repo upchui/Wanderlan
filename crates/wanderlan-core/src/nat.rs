@@ -29,8 +29,16 @@
 //! direct and tells it in its answers ([`crate::mtu::wire2::FLAG_DIRECT`]);
 //! the client follows. Both ends of a tunnel in different modes still work
 //! while the test holds, so neither waits for the other.
+//!
+//! **IPv6.** A client with an IPv6 address behind a stateful firewall (no
+//! NAT, but nothing comes in that it did not ask for) is reached like a
+//! client behind NAT: its tunnel starts through "NAT", its keepalives keep
+//! the firewall's connection open and tell the server where they come
+//! from, and the test finds out whether the firewall lets the server in
+//! without them. UPnP and NAT-PMP, which open ports of a NAT of IPv4, have
+//! no part in it.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use crate::identity::PairKeys;
@@ -57,7 +65,7 @@ pub enum NatProblem {
     Unconfirmed,
     /// The tunnel packets come from another address than the client's
     /// control traffic.
-    OtherAddress(Ipv4Addr),
+    OtherAddress(IpAddr),
 }
 
 /// Where the authenticated control traffic of a client comes from.
@@ -70,30 +78,32 @@ pub enum Control {
     /// the start of the daemon).
     Unconfirmed,
     /// It answered a challenge from this address.
-    At(Ipv4Addr),
+    At(IpAddr),
 }
 
 /// The endpoint to send a client's tunnel packets to: the most recently
 /// refreshed entry, from the address its authenticated control traffic
 /// comes from. The port cannot be authenticated; the address must match.
 /// Only a client without a key gets the newest entry from anywhere (the
-/// keepalives are not authenticated).
-pub fn choose_endpoint(learned: &[Learned], control: Control) -> Result<SocketAddrV4, NatProblem> {
+/// keepalives are not authenticated). Addresses are compared without the
+/// IPv4-mapped form.
+pub fn choose_endpoint(learned: &[Learned], control: Control) -> Result<SocketAddr, NatProblem> {
+    let addr = |l: &Learned| SocketAddr::new(l.addr.ip().to_canonical(), l.addr.port());
     let newest = learned
         .iter()
         .min_by_key(|l| l.age)
         .ok_or(NatProblem::Nothing)?;
     let control = match control {
-        Control::Unknown => return Ok(newest.addr),
+        Control::Unknown => return Ok(addr(newest)),
         Control::Unconfirmed => return Err(NatProblem::Unconfirmed),
-        Control::At(ip) => ip,
+        Control::At(ip) => ip.to_canonical(),
     };
     learned
         .iter()
-        .filter(|l| *l.addr.ip() == control)
+        .filter(|l| addr(l).ip() == control)
         .min_by_key(|l| l.age)
-        .map(|l| l.addr)
-        .ok_or(NatProblem::OtherAddress(*newest.addr.ip()))
+        .map(addr)
+        .ok_or(NatProblem::OtherAddress(addr(newest).ip()))
 }
 
 /// The keepalive frame: untagged, ethertype `0x88b5`, `WLKA`, a version and

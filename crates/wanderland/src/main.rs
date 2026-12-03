@@ -19,6 +19,7 @@ mod invites;
 mod keepalive;
 mod link_watch;
 mod logging;
+mod net;
 mod offload;
 mod perf;
 mod probe;

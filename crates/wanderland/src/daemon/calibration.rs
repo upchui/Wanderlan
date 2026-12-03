@@ -149,10 +149,11 @@ impl Controller {
         })?;
         Ok(crate::speedtest::Peer {
             name: label,
-            control: SocketAddrV4::new(
+            control: SocketAddr::new(
                 target.address,
                 self.runtime.control_port_of(&cfg.network, target.id),
             ),
+            local: self.own_address(),
             me,
             id: target.id,
             keys: keys.keys.clone(),
@@ -617,6 +618,13 @@ impl Controller {
                 .pmtu
                 .iter()
                 .map(|(id, pmtu)| (cfg.network.label(*id), *pmtu))
+                .collect();
+            input.over_ipv6 = cfg
+                .network
+                .sites
+                .iter()
+                .filter(|s| s.address.is_ipv6())
+                .map(|s| cfg.network.label(s.id))
                 .collect();
             input.tunnel_port = cfg.tunnel_port();
             for (peer, nic) in &self.underlay_by_peer {

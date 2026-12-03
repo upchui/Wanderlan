@@ -916,6 +916,7 @@ mod tests {
                     vni: VNI,
                     port: DPORT,
                     source_port: None,
+                    local6: None,
                 };
                 net.create_vxlan("wlevx", &params, false, 1450)
                     .await
@@ -923,7 +924,7 @@ mod tests {
                 let vx = index(&net, "wlevx").await;
                 up(&net, vx).await;
                 let remote = SocketAddrV4::new(REMOTE, DPORT);
-                net.set_tunnel_remote(vx, "wlevx", DPORT, Some(remote))
+                net.set_tunnel_remote(vx, "wlevx", DPORT, Some(remote.into()))
                     .await
                     .unwrap();
                 let options = BridgeOptions {

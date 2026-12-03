@@ -35,9 +35,17 @@
 //! What a request says counts only if it is newer than every request of the
 //! peer before it (see [`Fresh`]): a copy of an old one, sent again by
 //! anyone, gets the same answer but changes nothing here.
+//!
+//! The probes run over the family of the network's addresses: over IPv6
+//! the outer header takes 20 bytes more, the path MTU is searched from the
+//! IPv6 minimum (see [`mtu::Family`]), and no probe without DF goes out
+//! (no router fragments IPv6; such a tunnel splits inside). Every request
+//! says that its sender knows sites with IPv6 addresses
+//! ([`wire2::FLAG_KNOWS_IPV6`]): a change that brings one waits until
+//! every peer that would see it said so (see [`PeerProbe::knows_ipv6`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -140,10 +148,10 @@ impl Eq for Me {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProbeConfig {
     /// Local address and port to bind.
-    pub bind: Option<SocketAddrV4>,
+    pub bind: Option<SocketAddr>,
     /// Former addresses of this daemon (another control port before): they
     /// keep answering until every peer probes the new one.
-    pub former: Vec<SocketAddrV4>,
+    pub former: Vec<SocketAddr>,
     /// This site's ports, in every request. The kernel takes the tunnel
     /// port (and the one above, the source of a tunnel through NAT) when a
     /// tunnel comes up, so the socket for the tests of the client tunnels
@@ -151,10 +159,10 @@ pub struct ProbeConfig {
     pub ports: Option<wire2::Ports>,
     /// Direct peers by name: where their daemon listens (each site has its
     /// own control port).
-    pub peers: BTreeMap<SiteId, SocketAddrV4>,
+    pub peers: BTreeMap<SiteId, SocketAddr>,
     /// Further sites whose probes are answered but which are not probed
     /// (peers removed recently, so they can still fetch the new network).
-    pub responders: BTreeMap<SiteId, Ipv4Addr>,
+    pub responders: BTreeMap<SiteId, IpAddr>,
     /// Incremented to request an immediate path MTU measurement.
     pub generation: u64,
     /// Interval between path MTU measurements; `None` disables them (fixed MSS).
@@ -177,7 +185,7 @@ pub struct ProbeConfig {
     /// frames go.
     pub tests: BTreeMap<SiteId, (u32, u16)>,
     /// The passive peers whose tunnels run direct, at this address.
-    pub direct: BTreeMap<SiteId, Ipv4Addr>,
+    pub direct: BTreeMap<SiteId, IpAddr>,
     /// For a client: its uplink, tested through the tunnel to it.
     pub uplink: Option<UplinkTunnel>,
     /// How the peers are called, for messages.
@@ -208,7 +216,7 @@ impl ProbeConfig {
             ports.push(own.tunnel);
             ports.push(own.tunnel.saturating_add(1));
         }
-        ports.extend(self.former.iter().map(SocketAddrV4::port));
+        ports.extend(self.former.iter().map(SocketAddr::port));
         ports.extend(self.other_ports.iter().copied());
         ports
     }
@@ -230,10 +238,10 @@ impl ProbeConfig {
     }
 
     /// The peer (or responder, `false`) at `ip`.
-    fn peer_at(&self, ip: Ipv4Addr) -> Option<(SiteId, bool)> {
+    fn peer_at(&self, ip: IpAddr) -> Option<(SiteId, bool)> {
         self.peers
             .iter()
-            .find(|(_, a)| *a.ip() == ip)
+            .find(|(_, a)| a.ip() == ip)
             .map(|(n, _)| (*n, true))
             .or_else(|| {
                 self.responders
@@ -286,10 +294,16 @@ pub struct PeerProbe {
     /// socket is bound to its control port), also right after it moved to
     /// another port.
     #[serde(skip)]
-    pub control_at: Option<SocketAddrV4>,
+    pub control_at: Option<SocketAddr>,
     /// The ports the peer says it uses now (in its authenticated requests).
     #[serde(skip)]
     pub ports: Option<wire2::Ports>,
+    /// Whether the last request of the peer that counted said that it
+    /// knows sites with IPv6 addresses (`None`: none came yet, since the
+    /// start of this daemon). Older versions do not say so, and could not
+    /// read a network with such an address.
+    #[serde(skip)]
+    pub knows_ipv6: Option<bool>,
     /// When a request of the peer arrived last at the socket of this
     /// daemon's control port (not at a former one).
     #[serde(skip)]
@@ -366,10 +380,10 @@ pub enum ProbeEvent {
     Identity { peer: SiteId, state: PeerIdentity },
     /// A passive peer (a client) answered a challenge at this address: its
     /// control traffic comes from there (its NAT's address and port).
-    Endpoint { peer: SiteId, addr: SocketAddrV4 },
+    Endpoint { peer: SiteId, addr: SocketAddr },
     /// The tunnel of a client and its server runs direct (at that address
     /// of the peer) or through NAT (`None`).
-    Direct { peer: SiteId, at: Option<Ipv4Addr> },
+    Direct { peer: SiteId, at: Option<IpAddr> },
     /// The daemon of a peer started again (its probes carry a new nonce).
     Restarted { peer: SiteId },
     /// A peer uses other ports now (said in its authenticated requests).
@@ -378,7 +392,7 @@ pub enum ProbeEvent {
 
 /// A probe waiting for its reply: from where it was sent to, with that
 /// sequence number.
-type PendingKey = (SocketAddrV4, u32);
+type PendingKey = (SocketAddr, u32);
 
 /// A sent probe: where its answer goes, and how to check it.
 struct Waiter {
@@ -505,17 +519,17 @@ struct Shared {
     /// site does not know yet (bounded).
     claimed: Mutex<HashMap<SiteId, Option<Arc<PairKeys>>>>,
     /// Where the passive peers are probed (confirmed by a challenge).
-    endpoints: Mutex<HashMap<SiteId, SocketAddrV4>>,
+    endpoints: Mutex<HashMap<SiteId, SocketAddr>>,
     /// Where authenticated requests of passive peers came from lately, to be
     /// confirmed by a challenge.
-    candidates: Mutex<HashMap<SiteId, SocketAddrV4>>,
+    candidates: Mutex<HashMap<SiteId, SocketAddr>>,
     /// The socket the test frames leave from (not the tunnel port).
     test_socket: Option<UdpSocket>,
     /// The last test frame per passive peer: to which address, when, for
     /// which run of the peer (its nonce).
-    tests: Mutex<HashMap<SiteId, (Ipv4Addr, Instant, wire2::Nonce)>>,
+    tests: Mutex<HashMap<SiteId, (IpAddr, Instant, wire2::Nonce)>>,
     /// What was last reported per peer as [`ProbeEvent::Direct`].
-    reported: Mutex<HashMap<SiteId, Option<Ipv4Addr>>>,
+    reported: Mutex<HashMap<SiteId, Option<IpAddr>>>,
     /// Which requests of each peer count (kept over another socket).
     fresh: Arc<Mutex<HashMap<SiteId, Fresh>>>,
     /// The round trips of the last hour, for the graphs.
@@ -635,7 +649,7 @@ async fn run(
         own = Some((nonce, seq.clone(), began));
         nonce_now.send_replace(nonce);
         let avoid = config.borrow().own_ports();
-        let test_socket = match test_socket(&avoid).await {
+        let test_socket = match test_socket(&avoid, bind.ip()).await {
             Ok(s) => Some(s),
             Err(e) => {
                 warn!("Cannot open the socket for the tests of the client tunnels: {e}");
@@ -735,7 +749,7 @@ async fn run(
 /// the port to bind now (moved back), before that is bound.
 async fn retire_formers(formers: &mut Formers, config: &ProbeConfig) {
     let port = config.bind.map(|b| b.port());
-    let keep = |addr: SocketAddrV4| config.former.contains(&addr) && Some(addr.port()) != port;
+    let keep = |addr: SocketAddr| config.former.contains(&addr) && Some(addr.port()) != port;
     for addr in formers.retire(keep).await {
         info!("No longer answering at the former control port {addr}");
     }
@@ -766,7 +780,7 @@ async fn answer_former(
                 continue;
             }
         };
-        let SocketAddr::V4(from) = from else { continue };
+        let from = crate::net::canonical(from);
         let Some(packet) = buf.get(..n) else { continue };
         let nonce = *nonce.borrow();
         let answers = former_answer(&config.borrow(), packet, from, &nonce, &mut nudged, &seq);
@@ -784,14 +798,14 @@ async fn answer_former(
 fn former_answer(
     cfg: &ProbeConfig,
     packet: &[u8],
-    from: SocketAddrV4,
+    from: SocketAddr,
     nonce: &wire2::Nonce,
     nudged: &mut HashMap<SiteId, Instant>,
     seq: &AtomicU32,
 ) -> Vec<Vec<u8>> {
     if let Some(wire::Probe::Request { seq, len, .. }) = wire::decode(packet) {
         return cfg
-            .peer_at(*from.ip())
+            .peer_at(from.ip())
             .map(|(peer, _)| wire::reply(seq, len, &cfg.announce_of(peer)))
             .into_iter()
             .collect();
@@ -810,7 +824,7 @@ fn former_answer(
     }
     let announce = cfg.announce_of(peer);
     // A client tunnel that runs direct stays so.
-    let flags = if cfg.direct.get(&peer) == Some(from.ip()) {
+    let flags = if cfg.direct.get(&peer) == Some(&from.ip()) {
         wire2::FLAG_DIRECT
     } else {
         0
@@ -825,7 +839,7 @@ fn former_answer(
         out.push(wire2::request(
             seq.fetch_add(1, Ordering::Relaxed),
             RTT_SIZE,
-            0,
+            wire2::FLAG_KNOWS_IPV6,
             &announce,
             &me.0.id(),
             nonce,
@@ -838,12 +852,19 @@ fn former_answer(
 
 /// A socket on a free port, never on one of `avoid`: port 0 may well get
 /// this site's tunnel port (both lie in the range of free ports), and a
-/// tunnel could then not come up ("Address in use").
-async fn test_socket(avoid: &[u16]) -> std::io::Result<UdpSocket> {
+/// tunnel could then not come up ("Address in use"). Of the family of
+/// `local` (the address the probes listen on), over IPv6 at that address
+/// where it is one (a server's).
+async fn test_socket(avoid: &[u16], local: IpAddr) -> std::io::Result<UdpSocket> {
+    let at = if local.is_ipv6() {
+        local
+    } else {
+        crate::net::unspecified(local)
+    };
     // The rejected ones stay open until the end, so the next is another.
     let mut rejected = Vec::new();
     for _ in 0..8 {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+        let socket = UdpSocket::bind((at, 0)).await?;
         if !avoid.contains(&socket.local_addr()?.port()) {
             return Ok(socket);
         }
@@ -868,7 +889,7 @@ fn new_nonce() -> wire2::Nonce {
     })
 }
 
-async fn bind_socket(bind: SocketAddrV4) -> anyhow::Result<UdpSocket> {
+async fn bind_socket(bind: SocketAddr) -> anyhow::Result<UdpSocket> {
     let socket = std::net::UdpSocket::bind(bind)?;
     crate::sockopt::set_pmtudisc_probe(&socket)?;
     socket.set_nonblocking(true)?;
@@ -878,7 +899,7 @@ async fn bind_socket(bind: SocketAddrV4) -> anyhow::Result<UdpSocket> {
 /// What a probe task is for: the peer's address and identity.
 /// Where a peer is probed, with which key, and whether only where its
 /// requests come from (a passive client): a change starts its prober anew.
-type Target = (SocketAddrV4, Option<SiteId>, bool);
+type Target = (SocketAddr, Option<SiteId>, bool);
 
 /// Starts and stops the per-peer tasks to match the configured peers. A
 /// peer with another address or identity gets a new task and starts over.
@@ -953,7 +974,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 continue;
             }
         };
-        let SocketAddr::V4(from) = from else { continue };
+        let from = crate::net::canonical(from);
         let Some(packet) = buf.get(..n) else { continue };
         let v2 = wire2::decode(packet);
         // A request of a peer with a key names it by its identity (several
@@ -965,8 +986,8 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 Some(wire2::Probe::Request(r)) => cfg
                     .peer_with(r.sender)
                     .map(|n| (n, true))
-                    .or_else(|| cfg.peer_at(*from.ip())),
-                _ => cfg.peer_at(*from.ip()),
+                    .or_else(|| cfg.peer_at(from.ip())),
+                _ => cfg.peer_at(from.ip()),
             };
             let announce = peer
                 .as_ref()
@@ -990,7 +1011,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                     let keyed = shared.config.borrow().keys.contains_key(&peer);
                     if direct && !keyed {
                         note_announce(&table, &events, peer, announce);
-                        note_request(&table, &events, peer, None);
+                        note_request(&table, &events, peer, None, false);
                     }
                 }
                 wire::Probe::Reply {
@@ -1061,7 +1082,13 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                     }
                     if fresh {
                         note_announce(&table, &events, peer, request.announce);
-                        note_request(&table, &events, peer, wire2::ports(packet, &keys));
+                        note_request(
+                            &table,
+                            &events,
+                            peer,
+                            wire2::ports(packet, &keys),
+                            request.flags & wire2::FLAG_KNOWS_IPV6 != 0,
+                        );
                         if seen == Some(Seen::Restarted) {
                             let _ = events.try_send(ProbeEvent::Restarted { peer });
                         }
@@ -1107,7 +1134,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
 /// Returns whether it was valid.
 fn answer(
     shared: &Shared,
-    from: SocketAddrV4,
+    from: SocketAddr,
     seq: u32,
     received: u16,
     flags: u8,
@@ -1130,18 +1157,21 @@ fn answer(
     true
 }
 
-/// Notes that a request of `peer` arrived at the control port, and the
-/// ports it says it uses: a change is told to the controller (kept as known
-/// only once told, so a full queue gets it with the next request).
+/// Notes that a request of `peer` arrived at the control port, the ports it
+/// says it uses (a change is told to the controller, kept as known only
+/// once told, so a full queue gets it with the next request) and whether it
+/// knows sites with IPv6 addresses.
 fn note_request(
     table: &ProbeTable,
     events: &mpsc::Sender<ProbeEvent>,
     peer: SiteId,
     ports: Option<wire2::Ports>,
+    knows_ipv6: bool,
 ) {
     let Ok(mut t) = table.write() else { return };
     let entry = t.entry(peer).or_default();
     entry.requested_at = Some(Instant::now());
+    entry.knows_ipv6 = Some(knows_ipv6);
     if let Some(ports) = ports
         && entry.ports != Some(ports)
         && events.try_send(ProbeEvent::Ports { peer, ports }).is_ok()
@@ -1159,7 +1189,7 @@ async fn serve_direct(
     table: &ProbeTable,
     events: &mpsc::Sender<ProbeEvent>,
     peer: SiteId,
-    from: SocketAddrV4,
+    from: SocketAddr,
     request: &wire2::Request,
     keys: &PairKeys,
 ) -> bool {
@@ -1183,7 +1213,7 @@ async fn serve_direct(
         });
         let packet = match vni {
             Some(vni) if request.flags & wire2::FLAG_TEST_ME != 0 && port != 0 && !recent => {
-                tests.insert(peer, (*from.ip(), now, request.nonce));
+                tests.insert(peer, (from.ip(), now, request.nonce));
                 Some(nat::direct_test_packet(
                     vni,
                     keys,
@@ -1196,7 +1226,7 @@ async fn serve_direct(
         (packet, tests.get(&peer).map(|(ip, ..)| *ip))
     };
     if let (Some(packet), Some(socket)) = (packet, &shared.test_socket) {
-        let to = SocketAddrV4::new(*from.ip(), port);
+        let to = SocketAddr::new(from.ip(), port);
         match socket.send_to(&packet, to).await {
             Ok(_) => debug!(
                 "test frame for client \"{}\" sent to {to}",
@@ -1229,11 +1259,11 @@ async fn serve_direct(
 /// (after a restart of this daemon too).
 fn reached_at(
     request: &wire2::Request,
-    from: SocketAddrV4,
-    tested: Option<Ipv4Addr>,
-    running: Option<Ipv4Addr>,
-) -> Option<Ipv4Addr> {
-    let ip = *from.ip();
+    from: SocketAddr,
+    tested: Option<IpAddr>,
+    running: Option<IpAddr>,
+) -> Option<IpAddr> {
+    let ip = from.ip();
     let claimed = request.flags & wire2::FLAG_REACHED != 0;
     (claimed && (tested == Some(ip) || running == Some(ip))).then_some(ip)
 }
@@ -1243,9 +1273,9 @@ fn reached_at(
 fn reached_now(
     shared: &Shared,
     peer: SiteId,
-    from: SocketAddrV4,
+    from: SocketAddr,
     request: &wire2::Request,
-) -> Option<Ipv4Addr> {
+) -> Option<IpAddr> {
     let running = shared.config.borrow().direct.get(&peer).copied();
     let tested = shared
         .tests
@@ -1261,7 +1291,7 @@ fn report_direct(
     shared: &Shared,
     events: &mpsc::Sender<ProbeEvent>,
     peer: SiteId,
-    at: Option<Ipv4Addr>,
+    at: Option<IpAddr>,
 ) {
     let Ok(mut reported) = shared.reported.lock() else {
         return;
@@ -1350,7 +1380,7 @@ impl Outcome {
 async fn probe_once(
     shared: &Shared,
     name: SiteId,
-    peer: SocketAddrV4,
+    peer: SocketAddr,
     size: u16,
     timeout: Duration,
 ) -> Outcome {
@@ -1364,7 +1394,7 @@ async fn probe_once(
 async fn probe_seq(
     shared: &Shared,
     name: SiteId,
-    peer: SocketAddrV4,
+    peer: SocketAddr,
     size: u16,
     timeout: Duration,
     flags: u8,
@@ -1380,12 +1410,14 @@ async fn probe_seq(
             cfg.ports,
         )
     };
+    // Encoded by the size of the packet over IPv4 (the payload is the same).
+    let wire_size = mtu::Family::of(peer.ip()).as_v4_size(size);
     let (packet, keys) = match (me, keys) {
         (Some(me), Some(k)) => (
             wire2::request(
                 seq,
-                size,
-                flags,
+                wire_size,
+                flags | wire2::FLAG_KNOWS_IPV6,
                 &announce,
                 &me.0.id(),
                 &shared.nonce,
@@ -1394,7 +1426,7 @@ async fn probe_seq(
             ),
             Some((k.keys, k.id)),
         ),
-        _ => (wire::request(seq, size, &announce), None),
+        _ => (wire::request(seq, wire_size, &announce), None),
     };
     let (tx, rx) = oneshot::channel();
     let key = (peer, seq);
@@ -1440,7 +1472,7 @@ async fn probe_seq(
 async fn send_fragmented(
     shared: &Shared,
     packet: &[u8],
-    peer: SocketAddrV4,
+    peer: SocketAddr,
 ) -> std::io::Result<usize> {
     let _df = shared.df.lock().await;
     crate::sockopt::set_pmtudisc(&*shared.socket, libc::IP_PMTUDISC_DONT)?;
@@ -1470,11 +1502,11 @@ impl Drop for PendingGuard<'_> {
 async fn probe_peer(
     shared: Arc<Shared>,
     name: SiteId,
-    to: SocketAddrV4,
+    to: SocketAddr,
     table: ProbeTable,
     events: mpsc::Sender<ProbeEvent>,
 ) {
-    let addr = *to.ip();
+    let addr = to.ip();
     let passive = shared.config.borrow().passive.contains(&name);
     // A passive peer is probed only where it was confirmed.
     let mut place = if passive {
@@ -1688,7 +1720,8 @@ async fn probe_peer(
         if let (Some(interval), true, Some(rtt)) = (mtu_interval, due, rtt) {
             // A loaded uplink answers late: wait at least twice the round trip.
             let timeout = (rtt * 2).clamp(MTU_TIMEOUT, MTU_TIMEOUT_MAX);
-            let measured = mtu::search(mtu::PROBE_MIN, mtu::PROBE_MAX, |size| {
+            let family = mtu::Family::of(target.ip());
+            let measured = mtu::search(family.probe_min(), family.probe_max(), |size| {
                 let shared = shared.clone();
                 async move {
                     for _ in 0..MTU_ATTEMPTS {
@@ -1730,7 +1763,7 @@ async fn probe_peer(
                     Some(p) => info!(
                         "Path MTU to \"{}\" is {p} bytes (TCP MSS {})",
                         label(&shared, name),
-                        mtu::mss_for_pmtu(p)
+                        family.mss_for_pmtu(p)
                     ),
                     None => warn!(
                         "Path MTU to \"{}\" could not be measured",
@@ -1770,16 +1803,17 @@ async fn probe_peer(
 
 /// Whether fragmented packets are lost on the way to a peer with path MTU
 /// `pmtu`: a probe of a full frame without DF, as often as the path MTU
-/// probes try a size. `None` where a full frame fits the path.
+/// probes try a size. `None` where a full frame fits the path, and over
+/// IPv6 (no router fragments it; such a tunnel splits inside).
 async fn fragments_lost(
     shared: &Shared,
     name: SiteId,
-    target: SocketAddrV4,
+    target: SocketAddr,
     pmtu: Option<u16>,
     timeout: Duration,
     flags: u8,
 ) -> Option<bool> {
-    if pmtu? >= mtu::PROBE_MAX {
+    if mtu::Family::of(target.ip()).is_v6() || pmtu? >= mtu::PROBE_MAX {
         return None;
     }
     for _ in 0..MTU_ATTEMPTS {
@@ -2094,11 +2128,19 @@ mod tests {
     /// A probe service on 127.0.0.1 with an identity and keys towards the
     /// peer "other" (with identity `expect`).
     async fn service(me: &Arc<Identity>, expect: Option<SiteId>) -> (Arc<Shared>, ProbeTable) {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let bind = match socket.local_addr().unwrap() {
-            SocketAddr::V4(a) => a,
-            SocketAddr::V6(_) => unreachable!(),
-        };
+        service_at(me, expect, "127.0.0.1:0").await.unwrap()
+    }
+
+    /// [`service`] at `at`; `None` where the box cannot bind there (no
+    /// IPv6).
+    async fn service_at(
+        me: &Arc<Identity>,
+        expect: Option<SiteId>,
+        at: &str,
+    ) -> Option<(Arc<Shared>, ProbeTable)> {
+        let socket = UdpSocket::bind(at).await.ok()?;
+        crate::sockopt::set_pmtudisc_probe(&socket).ok()?;
+        let bind = socket.local_addr().unwrap();
         let mut keys = BTreeMap::new();
         if let Some(id) = expect {
             keys.insert(
@@ -2111,7 +2153,7 @@ mod tests {
         }
         let config = ProbeConfig {
             bind: Some(bind),
-            peers: [(OTHER, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))].into(),
+            peers: [(OTHER, SocketAddr::new(bind.ip(), 0))].into(),
             me: Some(Me(me.clone())),
             keys,
             ..ProbeConfig::default()
@@ -2139,14 +2181,11 @@ mod tests {
         let table: ProbeTable = Arc::new(RwLock::new(BTreeMap::new()));
         let (events, _) = mpsc::channel(16);
         tokio::spawn(receive(shared.clone(), table.clone(), events));
-        (shared, table)
+        Some((shared, table))
     }
 
-    fn port(shared: &Shared) -> SocketAddrV4 {
-        match shared.socket.local_addr().unwrap() {
-            SocketAddr::V4(a) => a,
-            SocketAddr::V6(_) => unreachable!(),
-        }
+    fn port(shared: &Shared) -> SocketAddr {
+        shared.socket.local_addr().unwrap()
     }
 
     #[tokio::test]
@@ -2182,6 +2221,31 @@ mod tests {
         let (sv1, _) = service(&a, None).await;
         let out = probe_once(&sv1, OTHER, port(&sb), RTT_SIZE, wait).await;
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn probes_run_over_ipv6_and_say_that_they_know_it() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let wait = Duration::from_millis(500);
+        let Some((sa, _)) = service_at(&a, Some(b.id()), "[::1]:0").await else {
+            return; // No IPv6 here.
+        };
+        let (sb, table_b) = service_at(&b, Some(a.id()), "[::1]:0").await.unwrap();
+        let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, wait).await;
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        // The largest probe of IPv6: its packet 20 bytes longer, the same
+        // payload as over IPv4.
+        let full = mtu::Family::V6.probe_max();
+        let out = probe_once(&sa, OTHER, port(&sb), full, wait).await;
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        // b heard that a knows sites with IPv6 addresses.
+        let knows = table_b
+            .read()
+            .unwrap()
+            .get(&OTHER)
+            .and_then(|p| p.knows_ipv6);
+        assert_eq!(knows, Some(true));
     }
 
     #[test]

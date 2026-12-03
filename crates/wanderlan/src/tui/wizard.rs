@@ -6,7 +6,7 @@
 //! inviting site, the code and the local trunk; everything else comes from
 //! the network.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::str::FromStr as _;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -185,7 +185,7 @@ impl Wizard {
 
     /// Why the address typed may be a poor choice.
     pub fn address_warning(&self) -> Option<String> {
-        let address: Ipv4Addr = self.address.value().trim().parse().ok()?;
+        let address: IpAddr = self.address.value().trim().parse().ok()?;
         crate::hostinfo::address_warning(address, &self.addresses)
     }
 
@@ -203,10 +203,10 @@ impl Wizard {
     }
 
     /// The address of the inviting site, if it can be parsed.
-    pub fn target_address(&self) -> Option<Ipv4Addr> {
+    pub fn target_address(&self) -> Option<IpAddr> {
         join::parse_target(self.target.value(), DEFAULT_CONTROL_PORT)
             .ok()
-            .map(|(a, _)| a)
+            .map(|t| t.ip())
     }
 
     /// Index of the selected trunk entry: the user's choice, or the first
@@ -521,13 +521,13 @@ impl Wizard {
     }
 }
 
-fn parse_address(text: &str) -> Result<Ipv4Addr, String> {
+fn parse_address(text: &str) -> Result<IpAddr, String> {
     let text = text.trim();
-    let ip: Ipv4Addr = text
+    let ip: IpAddr = text
         .parse()
-        .map_err(|_| format!("\"{text}\" is not an IPv4 address (e.g. 10.8.0.11)"))?;
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
-        return Err(format!("{ip} is not a usable unicast address"));
+        .map_err(|_| format!("\"{text}\" is not an IP address (e.g. 10.8.0.11 or fd00:8::11)"))?;
+    if let Some(why) = wanderlan_core::config::address_error(ip) {
+        return Err(format!("{ip} {why}"));
     }
     Ok(ip)
 }
@@ -585,7 +585,7 @@ mod tests {
             "hq.example.org",
             vec![crate::hostinfo::HostAddress {
                 interface: "wg0".into(),
-                address: Ipv4Addr::new(10, 8, 0, 1),
+                address: std::net::Ipv4Addr::new(10, 8, 0, 1).into(),
                 vpn: true,
                 default_route: false,
             }],

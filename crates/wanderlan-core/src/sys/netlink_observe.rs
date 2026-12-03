@@ -185,18 +185,27 @@ fn oif_of(msg: &RouteMessage) -> Option<u32> {
 impl ObserveOps for Netlink {
     async fn output_interface(
         &self,
-        dst: std::net::Ipv4Addr,
-        src: Option<std::net::Ipv4Addr>,
+        dst: std::net::IpAddr,
+        src: Option<std::net::IpAddr>,
     ) -> SysResult<Option<u32>> {
+        use std::net::IpAddr;
+        let address = |a: IpAddr| match a {
+            IpAddr::V4(a) => RouteAddress::Inet(a),
+            IpAddr::V6(a) => RouteAddress::Inet6(a),
+        };
+        let full = if dst.is_ipv6() { 128 } else { 32 };
         let mut msg = RouteMessage::default();
-        msg.header.address_family = AddressFamily::Inet;
-        msg.header.destination_prefix_length = 32;
+        msg.header.address_family = if dst.is_ipv6() {
+            AddressFamily::Inet6
+        } else {
+            AddressFamily::Inet
+        };
+        msg.header.destination_prefix_length = full;
         msg.attributes
-            .push(RouteAttribute::Destination(RouteAddress::Inet(dst)));
-        if let Some(src) = src {
-            msg.header.source_prefix_length = 32;
-            msg.attributes
-                .push(RouteAttribute::Source(RouteAddress::Inet(src)));
+            .push(RouteAttribute::Destination(address(dst)));
+        if let Some(src) = src.filter(|s| s.is_ipv6() == dst.is_ipv6()) {
+            msg.header.source_prefix_length = full;
+            msg.attributes.push(RouteAttribute::Source(address(src)));
         }
         // A lookup, not a dump: one answer.
         let mut req = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(msg));
@@ -373,8 +382,8 @@ impl ObserveOps for LinuxSystem {
 
     async fn output_interface(
         &self,
-        dst: std::net::Ipv4Addr,
-        src: Option<std::net::Ipv4Addr>,
+        dst: std::net::IpAddr,
+        src: Option<std::net::IpAddr>,
     ) -> SysResult<Option<u32>> {
         self.net.output_interface(dst, src).await
     }

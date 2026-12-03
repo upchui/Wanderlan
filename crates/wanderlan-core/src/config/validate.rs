@@ -32,6 +32,7 @@ pub fn validate(network: &Network, local: Option<&Local>) -> Vec<Diagnostic> {
     v.network_settings(network);
     v.sites(network);
     v.uplinks(network);
+    v.families(network);
     v.maps(network);
     v.tunnels(network);
     v.passing_on(network);
@@ -180,7 +181,7 @@ impl Validator {
         }
         let mut names: BTreeMap<&str, usize> = BTreeMap::new();
         // Every site seen at an address: each new one is compared with all.
-        let mut addresses: BTreeMap<std::net::Ipv4Addr, Vec<&Site>> = BTreeMap::new();
+        let mut addresses: BTreeMap<std::net::IpAddr, Vec<&Site>> = BTreeMap::new();
         let mut ids: BTreeMap<SiteId, &str> = BTreeMap::new();
         let mut ifnames: BTreeMap<String, &str> = BTreeMap::new();
         for (i, site) in network.sites.iter().enumerate() {
@@ -214,14 +215,10 @@ impl Validator {
             }
 
             let addr = site.address;
-            if addr.is_unspecified()
-                || addr.is_broadcast()
-                || addr.is_multicast()
-                || addr.is_loopback()
-            {
+            if let Some(why) = address_error(addr) {
                 self.error(
                     FieldPath::site_field(i, "address"),
-                    format!("site \"{name}\": {addr} is not a usable unicast address"),
+                    format!("site \"{name}\": {addr} {why}"),
                 );
             }
             // Boxes with an identity are told apart by it: several clients
@@ -563,6 +560,40 @@ impl Validator {
                     ),
                 );
             }
+        }
+    }
+
+    /// Both ends of every tunnel have addresses of the same family: a
+    /// network runs over IPv4 or over IPv6 (one family per network, see
+    /// the project decisions). Each pair is reported once, at the site
+    /// that comes later (a client: at the client).
+    fn families(&mut self, network: &Network) {
+        let position = |id: SiteId| network.sites.iter().position(|s| s.id == id);
+        for (a, b, _) in crate::topology::edges(network) {
+            let (Some(i), Some(j)) = (position(a), position(b)) else {
+                continue;
+            };
+            let (first, second) = (&network.sites[i.min(j)], &network.sites[i.max(j)]);
+            if first.address.is_ipv6() == second.address.is_ipv6() {
+                continue;
+            }
+            let (late, early, at) = if first.uplink == Some(second.id) {
+                (first, second, i.min(j))
+            } else {
+                (second, first, i.max(j))
+            };
+            self.error(
+                FieldPath::site_field(at, "address"),
+                format!(
+                    "site \"{}\" has an {} address ({}) and a tunnel to site \"{}\" with an {} address ({}): both ends of a tunnel need the same family, a network runs over IPv4 or over IPv6",
+                    late.name,
+                    family_name(late.address),
+                    late.address,
+                    early.name,
+                    family_name(early.address),
+                    early.address
+                ),
+            );
         }
     }
 
@@ -1069,6 +1100,37 @@ fn is_managed_name(name: &str, bridge: &str) -> bool {
         || name == bridge
         || name.starts_with(crate::desired::SEGMENT_PREFIX)
         || crate::breakout::is_breakout_name(name)
+}
+
+/// Why `addr` cannot be the address of a site, if it cannot: not a
+/// unicast address of its own, or an IPv6 address the tunnels cannot use
+/// (link-local needs an interface, an IPv4-mapped one is an IPv4 address).
+pub fn address_error(addr: std::net::IpAddr) -> Option<&'static str> {
+    use std::net::IpAddr;
+    match addr {
+        IpAddr::V4(a) => {
+            (a.is_unspecified() || a.is_broadcast() || a.is_multicast() || a.is_loopback())
+                .then_some("is not a usable unicast address")
+        }
+        IpAddr::V6(a) => {
+            if a.is_unspecified() || a.is_multicast() || a.is_loopback() {
+                Some("is not a usable unicast address")
+            } else if a.is_unicast_link_local() {
+                Some(
+                    "is a link-local address (fe80::/10), which only works on one link: give the site a global or unique local address",
+                )
+            } else if a.to_ipv4_mapped().is_some() {
+                Some("is an IPv4-mapped address: write the IPv4 address itself")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `IPv4` or `IPv6`, the family of `addr`.
+pub fn family_name(addr: std::net::IpAddr) -> &'static str {
+    if addr.is_ipv6() { "IPv6" } else { "IPv4" }
 }
 
 /// True if two sites may have the same address: both have an identity and

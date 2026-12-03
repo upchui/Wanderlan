@@ -548,7 +548,7 @@ mod tests {
     fn forwarding_key_follows_the_tunnels_only() {
         let a = example();
         let mut b = example();
-        b.sites[0].address = Ipv4Addr::new(10, 0, 0, 99);
+        b.sites[0].address = Ipv4Addr::new(10, 0, 0, 99).into();
         b.sites[1].vlans = Some(VlanSet::from_range(10, 20));
         assert_eq!(forwarding_key(&a), forwarding_key(&b));
         b.sites.pop();

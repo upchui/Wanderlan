@@ -129,9 +129,18 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         println!("Port forwards ({}):", wl("forward"));
         super::forward::print_forwards(&st);
     }
+    // As wide as the longest address (one of IPv6 is longer).
+    let aw = st
+        .sites
+        .iter()
+        .map(|s| s.address.len())
+        .chain(st.peers.iter().map(|p| p.address.len()))
+        .max()
+        .unwrap_or(0)
+        .max(15);
     if !st.sites.is_empty() {
         println!(
-            "\n{:<12} {:<15} {:<9} {:<26} LINK",
+            "\n{:<12} {:<aw$} {:<9} {:<26} LINK",
             "SITE", "ADDRESS", "ID", "ROLE"
         );
         // Servers, each with its clients below.
@@ -152,7 +161,7 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
                 "-".to_string()
             };
             println!(
-                "{:<12} {:<15} {:<9} {:<26} {link}",
+                "{:<12} {:<aw$} {:<9} {:<26} {link}",
                 wanderlan_core::topology::tree_name(&s.name, depth),
                 s.address,
                 s.id.as_deref().unwrap_or("-"),
@@ -164,7 +173,7 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     println!(
-        "\n{:<12} {:<15} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  VLANS",
+        "\n{:<12} {:<aw$} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  VLANS",
         "PEER", "ADDRESS", "PORT", "SYNC", "REPLY", "RTT", "PMTU", "MSS", "MACS", "RX", "TX"
     );
     for p in &st.peers {
@@ -174,7 +183,7 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             None => "-",
         };
         println!(
-            "{:<12} {:<15} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  {}",
+            "{:<12} {:<aw$} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  {}",
             p.name,
             p.address,
             port_state(p.port_state),

@@ -22,8 +22,8 @@ pub use render::{
     fingerprint, local_fingerprint, render_local, render_network, render_network_wire, unified_diff,
 };
 pub use validate::{
-    COMMIT_TIMEOUT_RANGE, IFNAME_MAX, MSS_MAX, MSS_MIN, PROBE_INTERVAL_MIN, bridge_name_error,
-    ifname_error, site_name_error, validate,
+    COMMIT_TIMEOUT_RANGE, IFNAME_MAX, MSS_MAX, MSS_MIN, PROBE_INTERVAL_MIN, address_error,
+    bridge_name_error, family_name, ifname_error, site_name_error, validate,
 };
 pub use vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet, VlanSetError};
 
@@ -194,7 +194,7 @@ pub fn load(network_text: &str, local_text: &str) -> Result<LoadOutcome, Vec<Dia
 /// identity of the box. The first error if it is not valid.
 pub fn new_network(
     name: &str,
-    address: std::net::Ipv4Addr,
+    address: std::net::IpAddr,
     vlans: VlanSet,
     trunk: &str,
 ) -> Result<Config, String> {

@@ -78,7 +78,7 @@
 //! transport. The test frames are counted on the ingress of the tunnel
 //! interface, after its RPS handed them on.
 
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -87,7 +87,7 @@ use anyhow::{Context as _, Result, bail};
 use tokio::io::{
     AsyncBufRead, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
-use tokio::net::TcpStream;
+
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -550,7 +550,7 @@ pub enum Stage {
 /// Serves `SPEED <client id> <client nonce> <measurement>`.
 pub async fn serve<R, W>(
     args: &str,
-    from: SocketAddrV4,
+    from: SocketAddr,
     offer: &Offer,
     inputs: &tokio::sync::mpsc::Sender<crate::daemon::Input>,
     reader: &mut R,
@@ -573,7 +573,7 @@ where
             .await?;
         bail!("{from} asked for a speed test with an unknown identity or measurement");
     };
-    if !keyed.client && keyed.address != *from.ip() {
+    if !keyed.client && keyed.address != from.ip() {
         write
             .write_all(b"NO not from the address of that site\n")
             .await?;
@@ -757,7 +757,10 @@ pub struct Peer {
     /// Its name.
     pub name: String,
     /// Its control port.
-    pub control: SocketAddrV4,
+    pub control: SocketAddr,
+    /// Where the connections leave from over IPv6 (this site's address,
+    /// see [`crate::net::connect`]).
+    pub local: Option<std::net::IpAddr>,
     /// This box.
     pub me: SiteId,
     /// Its identity.
@@ -795,7 +798,7 @@ impl Peer {
     }
 
     async fn connect_once(&self, ask: &Ask) -> Result<Conn> {
-        let stream = tokio::time::timeout(TIMEOUT, TcpStream::connect(self.control))
+        let stream = tokio::time::timeout(TIMEOUT, crate::net::connect(self.control, self.local))
             .await
             .context("timeout while connecting")?
             .with_context(|| format!("cannot connect to {}", self.control))?;
@@ -1080,7 +1083,7 @@ pub async fn run(
         );
     }
     let mut sizes = vec![FRAME_MAX];
-    let fits = fitting_frame(peer.pmtu);
+    let fits = fitting_frame(mtu::Family::of(peer.control.ip()), peer.pmtu);
     if fits != FRAME_MAX {
         sizes.push(fits);
     }
@@ -1123,11 +1126,12 @@ pub async fn run(
 }
 
 /// The largest test frame that crosses the path to a peer whole: a full
-/// one, or where the path MTU is below [`mtu::PROBE_MAX`] the path minus the
-/// outer IP, UDP and VXLAN headers (full frames are split outside there).
-fn fitting_frame(pmtu: Option<u16>) -> u16 {
-    pmtu.filter(|pmtu| *pmtu < mtu::PROBE_MAX)
-        .map(|pmtu| pmtu.saturating_sub(mtu::OUTER_IP + mtu::UDP + mtu::VXLAN))
+/// one, or where the path MTU is below the largest probe of the family
+/// ([`mtu::Family::probe_max`]) the path minus the outer IP, UDP and VXLAN
+/// headers (full frames are split there).
+fn fitting_frame(family: mtu::Family, pmtu: Option<u16>) -> u16 {
+    pmtu.filter(|pmtu| *pmtu < family.probe_max())
+        .map(|pmtu| pmtu.saturating_sub(family.outer_ip() + mtu::UDP + mtu::VXLAN))
         .filter(|fits| (FRAME_MIN..FRAME_MAX).contains(fits))
         .unwrap_or(FRAME_MAX)
 }
@@ -1137,7 +1141,7 @@ fn fitting_frame(pmtu: Option<u16>) -> u16 {
 /// spreads IP fragments by their addresses only). Tried twice; a
 /// measurement that fails does not count as nothing arriving.
 async fn measure(peer: &Peer, up: bool) -> Result<u64, String> {
-    let size = fitting_frame(peer.pmtu);
+    let size = fitting_frame(mtu::Family::of(peer.control.ip()), peer.pmtu);
     match peer.tunnel(up, RUN_SECONDS, size).await {
         Ok(run) => Ok(run.bits_per_second),
         Err(_) => peer
@@ -1708,9 +1712,13 @@ mod tests {
         assert_ne!(all[0][34..36], all[1][34..36]);
         assert_eq!(rate(1_000_000, Duration::from_secs(1)), 8_000_000);
         // Frames that fit the path: 1400 - 20 IP - 8 UDP - 8 VXLAN.
-        assert_eq!(fitting_frame(Some(1400)), 1364);
-        assert_eq!(fitting_frame(Some(mtu::PROBE_MAX)), FRAME_MAX);
-        assert_eq!(fitting_frame(None), FRAME_MAX);
+        use mtu::Family::{V4, V6};
+        assert_eq!(fitting_frame(V4, Some(1400)), 1364);
+        assert_eq!(fitting_frame(V4, Some(mtu::PROBE_MAX)), FRAME_MAX);
+        assert_eq!(fitting_frame(V4, None), FRAME_MAX);
+        assert_eq!(fitting_frame(V6, Some(1400)), 1344);
+        assert_eq!(fitting_frame(V6, Some(mtu::PROBE_MAX)), 1498);
+        assert_eq!(fitting_frame(V6, Some(V6.probe_max())), FRAME_MAX);
     }
 
     #[test]

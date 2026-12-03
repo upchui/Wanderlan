@@ -379,6 +379,7 @@ mod tests {
                         vni: 4242,
                         port: DPORT,
                         source_port: Some(SPORT),
+                        local6: None,
                     };
                     net.create_vxlan("wlnvx", &params, false, 1450)
                         .await
@@ -389,7 +390,7 @@ mod tests {
                         vx,
                         "wlnvx",
                         DPORT,
-                        Some(SocketAddrV4::new(REMOTE, DPORT)),
+                        Some(SocketAddrV4::new(REMOTE, DPORT).into()),
                     )
                     .await
                     .unwrap();
@@ -506,6 +507,7 @@ mod tests {
                         vni: 4243,
                         port: DPORT,
                         source_port: None,
+                        local6: None,
                     };
                     net.create_vxlan("wlfvx", &params, false, 1450)
                         .await
@@ -516,7 +518,7 @@ mod tests {
                         vx,
                         "wlfvx",
                         DPORT,
-                        Some(SocketAddrV4::new(REMOTE, DPORT)),
+                        Some(SocketAddrV4::new(REMOTE, DPORT).into()),
                     )
                     .await
                     .unwrap();

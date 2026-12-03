@@ -13,7 +13,7 @@
 //! goes through NAT after them, as it would have without a restart.
 
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ pub struct Direct {
     /// The clients this site reached directly: at which address, and the
     /// tunnel port of the client then.
     #[serde(default)]
-    pub clients: BTreeMap<SiteId, (Ipv4Addr, u16)>,
+    pub clients: BTreeMap<SiteId, (IpAddr, u16)>,
     /// The server (uplink) that reached this site directly, and this
     /// site's tunnel port then.
     #[serde(default)]
@@ -39,7 +39,7 @@ impl Direct {
         &self,
         clients: &BTreeMap<SiteId, u16>,
         uplink: Option<(SiteId, u16)>,
-    ) -> (BTreeMap<SiteId, Ipv4Addr>, bool) {
+    ) -> (BTreeMap<SiteId, IpAddr>, bool) {
         let direct = self
             .clients
             .iter()
@@ -81,7 +81,7 @@ mod tests {
     fn what_ran_direct_holds_after_a_restart_only_at_the_same_ports() {
         let dir = std::env::temp_dir().join(format!("wl-direct-{}", std::process::id()));
         let path = dir.join("direct.json");
-        let ip = Ipv4Addr::new(192, 0, 2, 7);
+        let ip = IpAddr::from([192, 0, 2, 7]);
         let kept = Direct {
             clients: BTreeMap::from([(id(1), (ip, 51822)), (id(2), (ip, 51822))]),
             uplink: Some((id(3), 51822)),

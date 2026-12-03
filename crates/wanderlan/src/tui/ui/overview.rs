@@ -562,7 +562,8 @@ fn draw_sites(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
         area.width.saturating_sub(3),
         &headers,
         &texts,
-        &[16, 15, 40, 30, 16],
+        // An address of IPv6 takes up to 39 characters.
+        &[16, 39, 40, 30, 16],
         2,
     );
     let rows: Vec<Row> = entries

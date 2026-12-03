@@ -67,10 +67,10 @@ async fn builds_a_site_from_scratch() {
     }
     assert_eq!(
         net.state().remotes.get(&buero.index),
-        Some(&std::net::SocketAddrV4::new(
+        Some(&std::net::SocketAddr::from(std::net::SocketAddrV4::new(
             Ipv4Addr::new(10, 8, 0, 2),
             51822
-        ))
+        )))
     );
     for port in ["vx-haus2", "vx-haus3"] {
         assert_eq!(net.link(port).unwrap().isolated, Some(true), "{port}");
@@ -202,10 +202,10 @@ async fn removed_peer_is_deleted_and_changed_address_changed_in_place() {
     assert_eq!(buero.index, index, "the same interface, its port stays");
     assert_eq!(
         net.state().remotes.get(&index),
-        Some(&std::net::SocketAddrV4::new(
+        Some(&std::net::SocketAddr::from(std::net::SocketAddrV4::new(
             Ipv4Addr::new(10, 8, 0, 22),
             51822
-        ))
+        )))
     );
     assert!(run(&net, &d).await.is_empty());
 
@@ -2254,6 +2254,7 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
             vni,
             port: 51822,
             source_port: Some(51822),
+            local6: None,
         }
     );
     let index = net.link("vx-heim").unwrap().index;
@@ -2307,7 +2308,7 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
     assert!(!net.state().remotes.contains_key(&index));
 
     // Learned: the remote is set in place and the tunnel comes up.
-    let endpoint: std::net::SocketAddrV4 = "203.0.113.7:40001".parse().unwrap();
+    let endpoint: std::net::SocketAddr = "203.0.113.7:40001".parse().unwrap();
     runtime.endpoints.insert("haus3".into(), endpoint);
     let learned = derive(&config_from(&network, "heim"), &runtime);
     let changes: Vec<String> = run(&net, &learned)
@@ -2332,7 +2333,7 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
     let mut reached = runtime.clone();
     reached
         .direct
-        .insert("haus3".into(), std::net::Ipv4Addr::new(10, 8, 0, 12));
+        .insert("haus3".into(), std::net::Ipv4Addr::new(10, 8, 0, 12).into());
     let direct = derive(&config_from(&network, "heim"), &reached);
     run(&net, &direct).await;
     let LinkKind::Vxlan(p) = net.link("vx-haus3").unwrap().kind else {

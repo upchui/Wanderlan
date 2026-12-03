@@ -1,7 +1,7 @@
 //! The real system: rtnetlink for links, bridge and tc, `nft` for nftables.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 use super::netlink::Netlink;
 use super::nft::{CachedNft, NftCli, NftOps, NftState};
@@ -49,6 +49,9 @@ impl NetOps for LinuxSystem {
     async fn ipv4_links(&self) -> SysResult<std::collections::BTreeSet<u32>> {
         self.net.ipv4_links().await
     }
+    async fn ipv6_links(&self) -> SysResult<std::collections::BTreeSet<u32>> {
+        self.net.ipv6_links().await
+    }
     async fn port_vlans(&self) -> SysResult<BTreeMap<u32, PortVlans>> {
         self.net.port_vlans().await
     }
@@ -78,7 +81,7 @@ impl NetOps for LinuxSystem {
     async fn tunnel_remote(
         &self,
         index: u32,
-    ) -> SysResult<Option<(std::net::Ipv4Addr, Option<u16>)>> {
+    ) -> SysResult<Option<(std::net::IpAddr, Option<u16>)>> {
         self.net.tunnel_remote(index).await
     }
     async fn set_tunnel_remote(
@@ -86,7 +89,7 @@ impl NetOps for LinuxSystem {
         index: u32,
         name: &str,
         own_port: u16,
-        remote: Option<SocketAddrV4>,
+        remote: Option<SocketAddr>,
     ) -> SysResult<()> {
         self.net
             .set_tunnel_remote(index, name, own_port, remote)

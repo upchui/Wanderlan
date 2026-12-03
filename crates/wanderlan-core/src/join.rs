@@ -7,7 +7,7 @@
 //! the daemon does the networking.
 
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,36 @@ use crate::identity::SiteId;
 /// Version of the join protocol.
 /// Version 2: the joiner sends its identity (`id`).
 pub const PROTOCOL: u32 = 2;
+/// Version 3: the same, from a box that knows sites with IPv6 addresses. A
+/// box sends it only for a join over IPv6 ([`protocol_for`]): a join over
+/// IPv4 stays at version 2, which older versions take both ways.
+pub const PROTOCOL_IPV6: u32 = 3;
+
+/// The protocol of a join to `target`: [`PROTOCOL_IPV6`] over IPv6, else
+/// [`PROTOCOL`].
+pub fn protocol_for(target: IpAddr) -> u32 {
+    if target.is_ipv6() {
+        PROTOCOL_IPV6
+    } else {
+        PROTOCOL
+    }
+}
+
+/// Why an inviting site refuses a join with `protocol` from `from`, if it
+/// does: a version it does not speak, or a box that does not know IPv6
+/// sites joining over IPv6 (it could not read the network it would get).
+pub fn protocol_error(protocol: u32, from: IpAddr) -> Option<String> {
+    match protocol {
+        PROTOCOL if from.is_ipv6() => Some(
+            "the joining box does not know sites with IPv6 addresses (join protocol 2); update it"
+                .into(),
+        ),
+        PROTOCOL | PROTOCOL_IPV6 => None,
+        other => Some(format!(
+            "this site speaks join protocol {PROTOCOL} and {PROTOCOL_IPV6}, not {other}; update both sites"
+        )),
+    }
+}
 /// Characters of an invitation code (Crockford base32: no I, L, O, U).
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// Characters of a code (50 bits), shown as two groups of five.
@@ -131,7 +161,7 @@ pub enum JoinError {
     )]
     AddressTaken {
         /// The address.
-        address: Ipv4Addr,
+        address: IpAddr,
         /// The site that has it.
         site: String,
     },
@@ -141,7 +171,7 @@ pub enum JoinError {
     )]
     StillRunning {
         /// The address.
-        address: Ipv4Addr,
+        address: IpAddr,
         /// The site that has it.
         site: String,
     },
@@ -153,7 +183,7 @@ pub enum JoinError {
         /// The site with this identity.
         site: String,
         /// Where it runs.
-        address: Ipv4Addr,
+        address: IpAddr,
     },
     /// The joiner is a member under another name.
     #[error(
@@ -224,7 +254,7 @@ fn join_again(
     inviter: SiteId,
     site: SiteId,
     id: SiteId,
-    address: Ipv4Addr,
+    address: IpAddr,
 ) -> Admission {
     let mut new = rejoin(network, inviter, site).unwrap_or_else(|| network.clone());
     let mut took_over = None;
@@ -269,8 +299,8 @@ pub struct Joiner<'a> {
     pub name: &'a str,
     /// True if the name is the host name, not chosen by the user.
     pub name_is_default: bool,
-    /// Source address of its connection.
-    pub address: Ipv4Addr,
+    /// Source address of its connection (an IPv4-mapped one as IPv4).
+    pub address: IpAddr,
     /// Its identity.
     pub id: SiteId,
 }
@@ -429,12 +459,20 @@ pub fn add_site(
 }
 
 /// Checks the rules of a new invitation against the network as it is now,
-/// with an address no site has.
+/// with an address no site has (of the family of the inviting site).
 pub fn check_rules(network: &Network, inviter: SiteId, rules: &SiteRules) -> Result<(), JoinError> {
+    let v6 = network.site(inviter).is_some_and(|s| s.address.is_ipv6());
+    let candidate = |last: u8| -> IpAddr {
+        if v6 {
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(last)).into()
+        } else {
+            Ipv4Addr::new(192, 0, 2, last).into()
+        }
+    };
     let address = (1..=254u8)
-        .map(|last| Ipv4Addr::new(192, 0, 2, last))
+        .map(candidate)
         .find(|a| network.sites.iter().all(|s| s.address != *a))
-        .unwrap_or(Ipv4Addr::new(198, 51, 100, 1));
+        .unwrap_or_else(|| candidate(255));
     // An identity no site has.
     let id = (0..=u8::MAX)
         .map(|n| SiteId::from_bytes([n; 32]))
@@ -502,21 +540,54 @@ pub fn normalize_code(code: &str) -> String {
         .collect()
 }
 
-/// Parses `<address>` or `<address>:<port>`.
-pub fn parse_target(text: &str, default_port: u16) -> Result<(Ipv4Addr, u16), String> {
+/// Parses a target: `<address>`, `<IPv4 address>:<port>` or
+/// `[<IPv6 address>]:<port>` (an IPv6 address without a port also without
+/// brackets).
+pub fn parse_target(text: &str, default_port: u16) -> Result<SocketAddr, String> {
     let text = text.trim();
-    let (host, port) = match text.split_once(':') {
-        Some((h, p)) => (
-            h,
-            p.parse::<u16>()
-                .map_err(|_| format!("\"{p}\" is not a port number"))?,
-        ),
-        None => (text, default_port),
+    let port_of = |p: &str| {
+        p.parse::<u16>()
+            .map_err(|_| format!("\"{p}\" is not a port number"))
     };
-    let address = host
-        .parse::<Ipv4Addr>()
-        .map_err(|_| format!("\"{host}\" is not an IPv4 address (e.g. 10.8.0.1)"))?;
-    Ok((address, port))
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err(format!(
+                "\"{text}\" lacks the closing bracket of its address"
+            ));
+        };
+        let port = match after {
+            "" => default_port,
+            _ => match after.strip_prefix(':') {
+                Some(p) => port_of(p)?,
+                None => return Err(format!("\"{after}\" after the address is not :<port>")),
+            },
+        };
+        (host, port)
+    } else if text.matches(':').count() > 1 {
+        // An IPv6 address without a port.
+        (text, default_port)
+    } else {
+        match text.split_once(':') {
+            Some((h, p)) => (h, port_of(p)?),
+            None => (text, default_port),
+        }
+    };
+    let address = host.parse::<IpAddr>().map_err(|_| {
+        format!(
+            "\"{host}\" is not an IP address (e.g. 10.8.0.1, or 2001:db8::1 written [2001:db8::1]:51821 with a port)"
+        )
+    })?;
+    Ok(SocketAddr::new(address.to_canonical(), port))
+}
+
+/// How a target is written for `wanderlan join`: `<address>` with the
+/// default port, else `<address>:<port>` (an IPv6 address in brackets).
+pub fn target_text(address: IpAddr, port: u16, default_port: u16) -> String {
+    match (address, port == default_port) {
+        (_, true) => address.to_string(),
+        (IpAddr::V4(a), false) => format!("{a}:{port}"),
+        (IpAddr::V6(a), false) => format!("[{a}]:{port}"),
+    }
 }
 
 #[cfg(test)]
@@ -547,7 +618,7 @@ mod tests {
         let joiner = Joiner {
             name,
             name_is_default,
-            address,
+            address: address.into(),
             id: id_of(address),
         };
         add_site(network, inviter, joiner, &BTreeSet::new(), rules)
@@ -733,7 +804,7 @@ mod tests {
         let other = Joiner {
             name: "other",
             name_is_default: false,
-            address: SITE1,
+            address: SITE1.into(),
             id: SiteId::from_bytes([77; 32]),
         };
         assert!(matches!(
@@ -755,10 +826,10 @@ mod tests {
         let nobody = BTreeSet::new();
         let alive: BTreeSet<SiteId> = [site2].into();
         let elsewhere = Ipv4Addr::new(10, 99, 0, 1);
-        let at = |address, id, name| Joiner {
+        let at = |address: Ipv4Addr, id, name| Joiner {
             name,
             name_is_default: true,
-            address,
+            address: address.into(),
             id,
         };
 
@@ -838,7 +909,7 @@ mod tests {
 
     #[test]
     fn boxes_behind_one_nat_become_clients_of_their_own() {
-        let nat = Ipv4Addr::new(203, 0, 113, 7);
+        let nat: IpAddr = Ipv4Addr::new(203, 0, 113, 7).into();
         let first = Joiner {
             name: "box",
             name_is_default: true,
@@ -918,16 +989,82 @@ mod tests {
 
     #[test]
     fn targets_with_and_without_port() {
+        let v4 = |a, b, c, d, port| SocketAddr::new(Ipv4Addr::new(a, b, c, d).into(), port);
         assert_eq!(
             parse_target("10.13.0.103", 51821),
-            Ok((Ipv4Addr::new(10, 13, 0, 103), 51821))
+            Ok(v4(10, 13, 0, 103, 51821))
         );
         assert_eq!(
             parse_target(" 10.13.0.103:4000 ", 51821),
-            Ok((Ipv4Addr::new(10, 13, 0, 103), 4000))
+            Ok(v4(10, 13, 0, 103, 4000))
         );
         assert!(parse_target("host", 1).is_err());
         assert!(parse_target("10.0.0.1:x", 1).is_err());
+        // IPv6: in brackets with a port, without them only without one.
+        let v6 = |port| SocketAddr::new("2001:db8::1".parse().unwrap(), port);
+        assert_eq!(parse_target("2001:db8::1", 51821), Ok(v6(51821)));
+        assert_eq!(parse_target("[2001:db8::1]", 51821), Ok(v6(51821)));
+        assert_eq!(parse_target(" [2001:DB8:0::1]:4000", 51821), Ok(v6(4000)));
+        assert!(parse_target("[2001:db8::1", 1).is_err());
+        assert!(parse_target("[2001:db8::1]4000", 1).is_err());
+        assert!(parse_target("[2001:db8::1]:x", 1).is_err());
+        assert!(parse_target("2001:db8::1:4000x", 1).is_err());
+        // An IPv4-mapped address is the IPv4 address.
+        assert_eq!(
+            parse_target("[::ffff:10.0.0.1]:4000", 1),
+            Ok(v4(10, 0, 0, 1, 4000))
+        );
+        // And back as the invitation shows it.
+        let a: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(target_text(a, 51821, 51821), "2001:db8::1");
+        assert_eq!(target_text(a, 4000, 51821), "[2001:db8::1]:4000");
+        let b: IpAddr = Ipv4Addr::new(10, 0, 0, 1).into();
+        assert_eq!(target_text(b, 4000, 51821), "10.0.0.1:4000");
+    }
+
+    #[test]
+    fn ipv6_joins_speak_protocol_3() {
+        let v4: IpAddr = Ipv4Addr::new(10, 0, 0, 1).into();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        // Over IPv4 as before, so that older versions take it both ways.
+        assert_eq!(protocol_for(v4), PROTOCOL);
+        assert_eq!(protocol_for(v6), PROTOCOL_IPV6);
+        assert_eq!(protocol_error(PROTOCOL, v4), None);
+        assert_eq!(protocol_error(PROTOCOL_IPV6, v4), None);
+        assert_eq!(protocol_error(PROTOCOL_IPV6, v6), None);
+        assert!(protocol_error(PROTOCOL, v6).is_some_and(|e| e.contains("update it")));
+        assert!(protocol_error(1, v4).is_some());
+    }
+
+    #[test]
+    fn a_site_joins_an_ipv6_network_with_its_ipv6_address() {
+        let a: IpAddr = "2001:db8::a".parse().unwrap();
+        let b: IpAddr = "2001:db8::b".parse().unwrap();
+        let mut network = Network::new(VlanSet::from_range(10, 50));
+        network.sites.push(Site {
+            id: SiteId::from_bytes([0xa; 32]),
+            ..Site::new("a", a)
+        });
+        let joiner = Joiner {
+            name: "b",
+            name_is_default: false,
+            address: b,
+            id: SiteId::from_bytes([0xb; 32]),
+        };
+        let inviter = SiteId::from_bytes([0xa; 32]);
+        let added = add_site(&network, inviter, joiner, &BTreeSet::new(), &none()).unwrap();
+        assert_eq!(added.network.site(joiner.id).unwrap().address, b);
+        // The rules are checked with an IPv6 address too.
+        assert!(check_rules(&network, inviter, &none()).is_ok());
+        // An IPv4 box cannot join it: its tunnel would mix the families.
+        let v4 = Joiner {
+            address: Ipv4Addr::new(10, 0, 0, 2).into(),
+            ..joiner
+        };
+        assert!(matches!(
+            add_site(&network, inviter, v4, &BTreeSet::new(), &none()),
+            Err(JoinError::Invalid(e)) if e.contains("same family")
+        ));
     }
 
     #[test]

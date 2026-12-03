@@ -2,7 +2,7 @@
 //! an address, the source address towards it, and which interface is the
 //! trunk. Read from /proc and the socket API; no privileges needed.
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use wanderlan_core::api::Interface;
 
@@ -63,10 +63,58 @@ fn route_interface_in(routes: &[Route], target: Ipv4Addr) -> Option<String> {
         .map(|r| r.iface.clone())
 }
 
+/// One IPv6 route of `/proc/net/ipv6_route`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Route6 {
+    iface: String,
+    destination: Ipv6Addr,
+    prefix: u32,
+    metric: u32,
+}
+
+/// Parses `/proc/net/ipv6_route` (addresses as 32 hex digits); only routes
+/// that are up.
+fn parse_routes6(text: &str) -> Vec<Route6> {
+    const RTF_UP: u32 = 0x1;
+    text.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let flags = u32::from_str_radix(f.get(8)?, 16).ok()?;
+            (flags & RTF_UP != 0).then_some(())?;
+            Some(Route6 {
+                iface: (*f.get(9)?).to_string(),
+                destination: Ipv6Addr::from(u128::from_str_radix(f.first()?, 16).ok()?),
+                prefix: u32::from_str_radix(f.get(1)?, 16).ok()?,
+                metric: u32::from_str_radix(f.get(5)?, 16).ok()?,
+            })
+        })
+        .collect()
+}
+
+/// [`route_interface_in`] over IPv6 (not the routes of the loopback, where
+/// the kernel puts the unreachable ones).
+fn route6_interface_in(routes: &[Route6], target: Ipv6Addr) -> Option<String> {
+    let mask = |prefix: u32| u128::MAX.checked_shl(128 - prefix.min(128)).unwrap_or(0);
+    routes
+        .iter()
+        .filter(|r| r.iface != "lo")
+        .filter(|r| u128::from(target) & mask(r.prefix) == u128::from(r.destination))
+        .max_by(|a, b| a.prefix.cmp(&b.prefix).then(b.metric.cmp(&a.metric)))
+        .map(|r| r.iface.clone())
+}
+
 /// The interface that leads to `target`.
-pub fn route_interface(target: Ipv4Addr) -> Option<String> {
-    let text = std::fs::read_to_string("/proc/net/route").ok()?;
-    route_interface_in(&parse_routes(&text), target)
+pub fn route_interface(target: IpAddr) -> Option<String> {
+    match target {
+        IpAddr::V4(target) => {
+            let text = std::fs::read_to_string("/proc/net/route").ok()?;
+            route_interface_in(&parse_routes(&text), target)
+        }
+        IpAddr::V6(target) => {
+            let text = std::fs::read_to_string("/proc/net/ipv6_route").ok()?;
+            route6_interface_in(&parse_routes6(&text), target)
+        }
+    }
 }
 
 /// The interface of the default route.
@@ -80,11 +128,11 @@ pub fn default_interface() -> Option<String> {
 }
 
 /// The source address this host uses towards `target` (no packet is sent).
-pub fn source_address(target: Ipv4Addr) -> Option<Ipv4Addr> {
-    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect(SocketAddrV4::new(target, 9)).ok()?;
+fn source_address(target: Ipv4Addr) -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).ok()?;
+    socket.connect(SocketAddr::from((target, 9))).ok()?;
     match socket.local_addr().ok()? {
-        std::net::SocketAddr::V4(a) if !a.ip().is_unspecified() => Some(*a.ip()),
+        SocketAddr::V4(a) if !a.ip().is_unspecified() => Some(*a.ip()),
         _ => None,
     }
 }
@@ -101,7 +149,7 @@ pub struct HostAddress {
     /// The interface that leads there.
     pub interface: String,
     /// The address.
-    pub address: Ipv4Addr,
+    pub address: IpAddr,
     /// The interface looks like a VPN (WireGuard, Tailscale, tun/tap,
     /// ZeroTier, Nebula).
     pub vpn: bool,
@@ -167,7 +215,7 @@ pub fn host_addresses() -> Vec<HostAddress> {
             vpn: is_vpn(&interface),
             default_route: Some(address) == default,
             interface,
-            address,
+            address: address.into(),
         });
     }
     out.sort_by_key(|h| (!h.vpn, h.default_route));
@@ -175,11 +223,19 @@ pub fn host_addresses() -> Vec<HostAddress> {
 }
 
 /// Why `address` may be a poor choice as the address of this site in the
-/// transport network (`known`: the addresses of this host).
-pub fn address_warning(address: Ipv4Addr, known: &[HostAddress]) -> Option<String> {
-    let [a, b, ..] = address.octets();
-    let shared = a == 100 && (64..128).contains(&b);
-    if !address.is_private() && !address.is_link_local() && !shared {
+/// transport network (`known`: the addresses of this host). Over IPv6 a
+/// global address is a public one; a unique local one (`fd00::/8`, what a
+/// VPN of IPv6 usually has) is not.
+pub fn address_warning(address: IpAddr, known: &[HostAddress]) -> Option<String> {
+    let public = match address {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let shared = a == 100 && (64..128).contains(&b);
+            !v4.is_private() && !v4.is_link_local() && !shared
+        }
+        IpAddr::V6(v6) => !v6.is_unique_local() && !v6.is_unicast_link_local(),
+    };
+    if public {
         return Some(format!(
             "{address} is a public address: the tunnels would carry the VLANs unencrypted across the internet; use the address of a VPN"
         ));
@@ -262,6 +318,22 @@ dead0\t0000090A\t00000000\t0000\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
         assert_eq!(via([10, 9, 0, 1]).as_deref(), Some("ens18"));
     }
 
+    #[test]
+    fn ipv6_routes_pick_the_longest_prefix() {
+        let text = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 ens18
+fd000000000000000000000000000000 08 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001      wg0
+20010db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000000     dead
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo
+";
+        let routes = parse_routes6(text);
+        // Not those that are not up (the unreachable ones of lo neither).
+        assert_eq!(routes.len(), 2);
+        let via = |a: &str| route6_interface_in(&routes, a.parse().unwrap());
+        assert_eq!(via("fd00:8::1").as_deref(), Some("wg0"));
+        assert_eq!(via("2001:db8::1").as_deref(), Some("ens18"));
+    }
+
     fn iface(name: &str, kind: &str, master: Option<&str>) -> Interface {
         Interface {
             name: name.into(),
@@ -278,7 +350,7 @@ dead0\t0000090A\t00000000\t0000\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
     fn a_vpn_address_is_good_a_public_or_default_one_is_warned_about() {
         let host = |address: [u8; 4], interface: &str, default_route| HostAddress {
             interface: interface.into(),
-            address: Ipv4Addr::from(address),
+            address: Ipv4Addr::from(address).into(),
             vpn: is_vpn(interface),
             default_route,
         };
@@ -288,14 +360,20 @@ dead0\t0000090A\t00000000\t0000\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
         ];
         assert_eq!(known[0].to_string(), "10.8.0.11 (wg0, VPN)");
         assert_eq!(known[1].to_string(), "192.168.1.5 (ens18, default route)");
-        assert_eq!(address_warning(Ipv4Addr::new(10, 8, 0, 11), &known), None);
-        assert_eq!(address_warning(Ipv4Addr::new(100, 64, 0, 7), &known), None);
+        assert_eq!(
+            address_warning(Ipv4Addr::new(10, 8, 0, 11).into(), &known),
+            None
+        );
+        assert_eq!(
+            address_warning(Ipv4Addr::new(100, 64, 0, 7).into(), &known),
+            None
+        );
         assert!(
-            address_warning(Ipv4Addr::new(192, 168, 1, 5), &known)
+            address_warning(Ipv4Addr::new(192, 168, 1, 5).into(), &known)
                 .is_some_and(|w| w.contains("default route (ens18)"))
         );
         assert!(
-            address_warning(Ipv4Addr::new(203, 0, 113, 9), &known)
+            address_warning(Ipv4Addr::new(203, 0, 113, 9).into(), &known)
                 .is_some_and(|w| w.contains("public address"))
         );
     }

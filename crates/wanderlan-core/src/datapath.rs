@@ -278,10 +278,8 @@ fn rehash_ports(desired: &Desired) -> BTreeSet<u16> {
 /// True if the tunnel packets may come over IPv6: the box has a tunnel
 /// over IPv6. The blocks of the uplinks look at IPv6 packets then too
 /// ([`TunnelPackets::v6`]); without, their code for them is left out.
-fn transport_v6(_desired: &Desired) -> bool {
-    // TODO(ipv6 transport): true where a tunnel of the box runs over IPv6
-    // (its ends have IPv6 site addresses), once the config has them.
-    false
+fn transport_v6(desired: &Desired) -> bool {
+    desired.tunnels.iter().any(|t| t.params.family().is_v6())
 }
 
 /// The tunnel ports of the box (those of its tunnels).
@@ -554,11 +552,14 @@ fn part<'a>(
 }
 
 /// The interfaces the tunnel packets of the clients behind NAT may come in
-/// through: those up (and with a carrier) with an IPv4 address (the tunnel
-/// packets are for one of the box), but the loopback, not of wanderlan (its
-/// bridges, trunk ports, tunnels, breakouts) and no port of another (a
-/// bridge, a bond, a team, Open vSwitch: the packets come in through it; a
-/// VRF passes them on to its ports).
+/// through: those up (and with a carrier) with an address of the family of
+/// a tunnel of the box (the tunnel packets are for one of the box): an IPv4
+/// address, or for the tunnels over IPv6 a global or unique local IPv6
+/// address (an interface with only IPv6 is an uplink of a network over
+/// IPv6). Not the loopback, not one of wanderlan (its bridges, trunk ports,
+/// tunnels, breakouts) and no port of another (a bridge, a bond, a team,
+/// Open vSwitch: the packets come in through it; a VRF passes them on to
+/// its ports).
 pub fn uplinks<'a>(desired: &Desired, actual: &'a Actual) -> Vec<&'a LinkState> {
     let ours = |link: &LinkState| {
         is_owned(link)
@@ -574,11 +575,16 @@ pub fn uplinks<'a>(desired: &Desired, actual: &'a Actual) -> Vec<&'a LinkState> 
             .values()
             .any(|l| l.index == master && l.kind == LinkKind::Other("vrf".into()))
     };
+    // Without tunnels (none to learn for) as if over IPv4.
+    let v6 = desired.tunnels.iter().any(|t| t.params.family().is_v6());
+    let v4 = !v6 || desired.tunnels.iter().any(|t| !t.params.family().is_v6());
     actual
         .links
         .values()
         .filter(|l| l.admin_up && l.oper_up && l.link_type != ARPHRD_LOOPBACK)
-        .filter(|l| actual.ipv4.contains(&l.index))
+        .filter(|l| {
+            (v4 && actual.ipv4.contains(&l.index)) || (v6 && actual.ipv6.contains(&l.index))
+        })
         .filter(|l| !ours(l))
         .filter(|l| l.master.is_none_or(in_vrf))
         .collect()

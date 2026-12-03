@@ -115,7 +115,8 @@ fn draw_table(frame: &mut Frame, app: &App, draft: &Draft, area: Rect) {
         area.width.saturating_sub(3),
         &headers,
         &texts,
-        &[1, 16, 15, 40, 30, 20, 12],
+        // An address of IPv6 takes up to 39 characters.
+        &[1, 16, 39, 40, 30, 20, 12],
         3,
     );
     let rows: Vec<Row> = entries

@@ -14,7 +14,7 @@ mod sync;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future as _;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -178,7 +178,7 @@ pub enum Input {
     /// A site asks to join with an invitation of this site.
     JoinRequest {
         /// Source address of the connection: the new site's address.
-        from: Ipv4Addr,
+        from: IpAddr,
         /// The request.
         request: JoinRequest,
         /// Where to send the answer.
@@ -347,7 +347,7 @@ type ApiReply = oneshot::Sender<Result<serde_json::Value, ApiError>>;
 type Links = Arc<Vec<wanderlan_core::sys::LinkState>>;
 /// The interface the tunnel packets leave by (`None`: no route), by where
 /// they go and from, and when that was asked.
-type Routes = BTreeMap<(Ipv4Addr, Option<Ipv4Addr>), (Instant, Option<u32>)>;
+type Routes = BTreeMap<(IpAddr, Option<IpAddr>), (Instant, Option<u32>)>;
 
 /// Derived from the configuration and the runtime state; computed again
 /// only when one of them changed (the status is asked for every second).
@@ -473,10 +473,10 @@ struct Controller {
     reload_wanted: bool,
     generation: u64,
     invites: Invites,
-    join_failures: BTreeMap<Ipv4Addr, VecDeque<Instant>>,
+    join_failures: BTreeMap<IpAddr, VecDeque<Instant>>,
     /// The nonces sent to boxes that join with an identity already in the
     /// network (they prove it holds the key), with when.
-    join_nonces: BTreeMap<(Ipv4Addr, SiteId), (Vec<u8>, Instant)>,
+    join_nonces: BTreeMap<(IpAddr, SiteId), (Vec<u8>, Instant)>,
     joining: bool,
     /// The last error of a step retried every second, logged once.
     last_repeated: Option<String>,
@@ -492,7 +492,7 @@ struct Controller {
     peer_keys: BTreeMap<SiteId, PeerKeys>,
     /// Where the control traffic of the clients comes from (confirmed by a
     /// challenge): the address their tunnel packets must come from too.
-    control_endpoints: BTreeMap<SiteId, SocketAddrV4>,
+    control_endpoints: BTreeMap<SiteId, SocketAddr>,
     /// When to read the learned tunnel endpoints of the clients next.
     learn_next: Instant,
     /// When the last keepalive came from the endpoint each client uses
@@ -541,7 +541,7 @@ struct Controller {
     /// How a client tunnel runs now (direct at an address, or through NAT),
     /// as its test found while that tunnel was measured: taken once the
     /// measurement ended ([`Self::tunnel_direct`]).
-    deferred_direct: BTreeMap<SiteId, Option<Ipv4Addr>>,
+    deferred_direct: BTreeMap<SiteId, Option<IpAddr>>,
     /// Who waits for an optimization started by hand: for its end, or
     /// (detached) only until it measures.
     tuning_waiters: BTreeMap<SiteId, (bool, ApiReply)>,
@@ -554,9 +554,9 @@ struct Controller {
     shared: BTreeMap<(String, u16), SharedState>,
     /// Former addresses of the probes and the sync (another control port
     /// before) and since when: they answer until every peer uses the new.
-    former_binds: Vec<(SocketAddrV4, Instant)>,
+    former_binds: Vec<(SocketAddr, Instant)>,
     /// The address the probes and the sync were given last.
-    last_bind: Option<SocketAddrV4>,
+    last_bind: Option<SocketAddr>,
 }
 
 /// A network of the daemon: its controller and how to reach it.
@@ -1198,7 +1198,7 @@ fn fingerprint_hex(bytes: &[u8; 32]) -> String {
 /// (`self`, the trunk of its tunnel) follows.
 fn keep_ids(old: &Network, new: &mut Network, local: &mut config::Local) {
     let names: BTreeSet<String> = new.sites.iter().map(|s| s.name.clone()).collect();
-    let provisional: Vec<(SiteId, String, Ipv4Addr)> = new
+    let provisional: Vec<(SiteId, String, IpAddr)> = new
         .sites
         .iter()
         .filter(|s| !s.has_identity())
@@ -1577,7 +1577,7 @@ impl Controller {
                 if p.source_port.is_some() {
                     self.runtime.endpoints.insert(peer, *remote);
                 } else {
-                    self.runtime.direct.insert(peer, *remote.ip());
+                    self.runtime.direct.insert(peer, remote.ip());
                 }
             }
         }
@@ -1858,13 +1858,38 @@ impl Controller {
     }
 
     /// Direct peers of the configuration in effect.
-    fn direct_peers(&self) -> BTreeMap<SiteId, Ipv4Addr> {
+    fn direct_peers(&self) -> BTreeMap<SiteId, IpAddr> {
         self.config.as_ref().map_or_else(BTreeMap::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())
                 .into_iter()
                 .map(|t| (t.peer.id, t.peer.address))
                 .collect()
         })
+    }
+
+    /// [`policy::ipv6_gate`] with what the probes heard from the peers: a
+    /// change from `old` to `new` at site `me` that brings an address of
+    /// IPv6 waits until every peer that would see it said that it knows
+    /// such sites.
+    fn ipv6_gate(&self, old: &Network, new: &Network, me: SiteId) -> Result<(), String> {
+        let table = self.probes.read().ok();
+        let knows = |peer: SiteId| {
+            table
+                .as_ref()
+                .and_then(|t| t.get(&peer).and_then(|p| p.knows_ipv6))
+        };
+        wanderlan_core::policy::ipv6_gate(old, new, me, knows)
+    }
+
+    /// This site's address where it is one of IPv6: the connections of this
+    /// daemon to its peers leave from there (see [`crate::net::connect`]).
+    /// Over IPv4 they leave as the kernel routes them (`None`).
+    fn own_address(&self) -> Option<IpAddr> {
+        self.config
+            .as_ref()
+            .and_then(|cfg| cfg.self_site())
+            .map(|s| s.address)
+            .filter(IpAddr::is_ipv6)
     }
 
     /// The interface of the tunnel to `site`.
@@ -2191,7 +2216,7 @@ impl Controller {
 
     /// The test of a client tunnel says how it runs now: direct (the server
     /// reaches the client at `at`) or through NAT.
-    async fn tunnel_direct(&mut self, id: SiteId, at: Option<Ipv4Addr>) {
+    async fn tunnel_direct(&mut self, id: SiteId, at: Option<IpAddr>) {
         // Another mode makes the tunnel anew: a speed test or calibration
         // through it would lose it midway. After it, then (the two modes
         // carry the frames of each other meanwhile: both receive at the
@@ -2392,7 +2417,7 @@ impl Controller {
             // A client with a key proves where it is with a challenge first
             // (empty after every start): a keepalive proves nothing.
             let control = match self.control_endpoints.get(peer) {
-                Some(at) => wanderlan_core::nat::Control::At(*at.ip()),
+                Some(at) => wanderlan_core::nat::Control::At(at.ip()),
                 None if self.peer_keys.contains_key(peer) => {
                     wanderlan_core::nat::Control::Unconfirmed
                 }
@@ -2482,7 +2507,7 @@ impl Controller {
             }
         }
         // A change of a tunnel's mode that waited for its measurement.
-        let due: Vec<(SiteId, Option<Ipv4Addr>)> = self
+        let due: Vec<(SiteId, Option<IpAddr>)> = self
             .deferred_direct
             .iter()
             .filter(|(peer, _)| !self.measuring(**peer))
@@ -2740,11 +2765,10 @@ impl Controller {
                 } else {
                     format!("--net {} ", self.network)
                 };
-                if port == config::DEFAULT_CONTROL_PORT {
-                    format!("wanderlan {net}join {address} {}", invite.code)
-                } else {
-                    format!("wanderlan {net}join {address}:{port} {}", invite.code)
-                }
+                // An address of IPv6 with a port in brackets.
+                let target =
+                    wanderlan_core::join::target_text(address, port, config::DEFAULT_CONTROL_PORT);
+                format!("wanderlan {net}join {target} {}", invite.code)
             })
             .unwrap_or_default();
         Invitation {
@@ -3019,7 +3043,7 @@ impl Controller {
             .device
             .as_deref()
             .map(|d| {
-                d.parse::<Ipv4Addr>()
+                d.parse::<std::net::Ipv4Addr>()
                     .map_err(|_| ApiError::new(format!("{d} is no IPv4 address")))
             })
             .transpose()?;
@@ -3668,7 +3692,7 @@ impl Controller {
         };
         let local = cfg.self_site().map(|s| s.address);
         // Once per address (the clients behind one NAT share it).
-        let mut routes: BTreeMap<Ipv4Addr, Option<u32>> = BTreeMap::new();
+        let mut routes: BTreeMap<IpAddr, Option<u32>> = BTreeMap::new();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {
             let address = tunnel.peer.address;
             let index = match routes.get(&address) {
@@ -3689,7 +3713,7 @@ impl Controller {
     /// The index of the interface packets to `address` from `local` leave
     /// by, at most [`KERNEL_TTL`] old (`None`: no route, or it cannot be
     /// read).
-    async fn route(&self, address: Ipv4Addr, local: Option<Ipv4Addr>) -> Option<u32> {
+    async fn route(&self, address: IpAddr, local: Option<IpAddr>) -> Option<u32> {
         let lock = || {
             self.routes_cache
                 .lock()

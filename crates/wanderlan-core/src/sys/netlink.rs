@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use futures_util::{StreamExt as _, TryStreamExt as _};
@@ -110,7 +110,7 @@ impl Netlink {
         let mut responses = handle
             .request(req)
             .map_err(|e| SysError::new("list the remotes of the VXLAN interfaces", e))?;
-        let mut out: BTreeMap<u32, Vec<(Ipv4Addr, Option<u16>)>> = BTreeMap::new();
+        let mut out: BTreeMap<u32, Vec<(IpAddr, Option<u16>)>> = BTreeMap::new();
         while let Some(resp) = responses.next().await {
             match resp.payload {
                 NetlinkPayload::Error(err) if err.code.is_some() => {
@@ -423,11 +423,13 @@ fn parse_vxlan(opts: &[InfoVxlan]) -> VxlanParams {
         vni: 0,
         port: 0,
         source_port: None,
+        local6: None,
     };
     for opt in opts {
         match opt {
             InfoVxlan::Id(v) => out.vni = *v,
             InfoVxlan::Port(p) => out.port = *p,
+            InfoVxlan::Local6(a) => out.local6 = Some(*a),
             // A range of one port: a fixed source port.
             InfoVxlan::PortRange((low, high))
                 if *low != 0 && u32::from(*high) == u32::from(*low) + 1 =>
@@ -440,9 +442,16 @@ fn parse_vxlan(opts: &[InfoVxlan]) -> VxlanParams {
     out
 }
 
+/// True for a global unicast (2000::/3) or unique local (fc00::/7) IPv6
+/// address: one the tunnels of an IPv6 network can come in at.
+pub fn is_global_or_ula(address: Ipv6Addr) -> bool {
+    let first = address.segments()[0];
+    first & 0xe000 == 0x2000 || first & 0xfe00 == 0xfc00
+}
+
 /// The default FDB entry of a VXLAN interface in a bridge FDB message:
 /// interface index, remote address and port (`None`: the interface's own).
-fn parse_remote(msg: &NeighbourMessage) -> Option<(u32, Ipv4Addr, Option<u16>)> {
+fn parse_remote(msg: &NeighbourMessage) -> Option<(u32, IpAddr, Option<u16>)> {
     if msg.header.family != AddressFamily::Bridge {
         return None;
     }
@@ -453,11 +462,22 @@ fn parse_remote(msg: &NeighbourMessage) -> Option<(u32, Ipv4Addr, Option<u16>)> 
         match attr {
             NeighbourAttribute::LinkLayerAddress(mac) => zero_mac = mac.as_slice() == ALL_ZEROS_MAC,
             // In a bridge FDB message the address comes as plain bytes.
-            NeighbourAttribute::Destination(NeighbourAddress::Inet(a)) => address = Some(*a),
+            NeighbourAttribute::Destination(NeighbourAddress::Inet(a)) => {
+                address = Some(IpAddr::V4(*a));
+            }
+            NeighbourAttribute::Destination(NeighbourAddress::Inet6(a)) => {
+                address = Some(IpAddr::V6(*a));
+            }
             NeighbourAttribute::Destination(NeighbourAddress::Other(bytes)) => {
-                address = <[u8; 4]>::try_from(bytes.as_slice())
-                    .ok()
-                    .map(Ipv4Addr::from);
+                address = match bytes.len() {
+                    4 => <[u8; 4]>::try_from(bytes.as_slice())
+                        .ok()
+                        .map(|b| IpAddr::V4(Ipv4Addr::from(b))),
+                    16 => <[u8; 16]>::try_from(bytes.as_slice())
+                        .ok()
+                        .map(|b| IpAddr::V6(Ipv6Addr::from(b))),
+                    _ => None,
+                };
             }
             NeighbourAttribute::Port(p) => port = Some(*p),
             _ => {}
@@ -472,7 +492,7 @@ fn parse_remote(msg: &NeighbourMessage) -> Option<(u32, Ipv4Addr, Option<u16>)> 
 
 /// A message for the default FDB entry of VXLAN interface `index` (of the
 /// interface itself, not of the bridge): to `remote`, or all of it.
-fn fdb_message(index: u32, remote: Option<SocketAddrV4>) -> NeighbourMessage {
+fn fdb_message(index: u32, remote: Option<SocketAddr>) -> NeighbourMessage {
     let mut msg = NeighbourMessage::default();
     msg.header.family = AddressFamily::Bridge;
     msg.header.ifindex = index;
@@ -481,10 +501,12 @@ fn fdb_message(index: u32, remote: Option<SocketAddrV4>) -> NeighbourMessage {
     msg.attributes
         .push(NeighbourAttribute::LinkLayerAddress(ALL_ZEROS_MAC.to_vec()));
     if let Some(remote) = remote {
+        let address = match remote.ip() {
+            IpAddr::V4(a) => NeighbourAddress::Inet(a),
+            IpAddr::V6(a) => NeighbourAddress::Inet6(a),
+        };
         msg.attributes
-            .push(NeighbourAttribute::Destination(NeighbourAddress::Inet(
-                *remote.ip(),
-            )));
+            .push(NeighbourAttribute::Destination(address));
         msg.attributes.push(NeighbourAttribute::Port(remote.port()));
     }
     msg
@@ -572,6 +594,31 @@ impl NetOps for Netlink {
             .map_err(|e| SysError::new("list IPv4 addresses", e))?
         {
             if msg.header.family == AddressFamily::Inet {
+                out.insert(msg.header.index);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn ipv6_links(&self) -> SysResult<BTreeSet<u32>> {
+        let _dump = self.dump_guard().await;
+        let mut request = self.handle.address().get();
+        request.message_mut().header.family = AddressFamily::Inet6;
+        let mut stream = request.execute();
+        let mut out = BTreeSet::new();
+        while let Some(msg) = stream
+            .try_next()
+            .await
+            .map_err(|e| SysError::new("list IPv6 addresses", e))?
+        {
+            let usable = msg.attributes.iter().any(|a| {
+                matches!(
+                    a,
+                    rtnetlink::packet_route::address::AddressAttribute::Address(IpAddr::V6(v6))
+                        if is_global_or_ula(*v6)
+                )
+            });
+            if msg.header.family == AddressFamily::Inet6 && usable {
                 out.insert(msg.header.index);
             }
         }
@@ -707,11 +754,20 @@ impl NetOps for Netlink {
         // underlay: the NIC computes it, and the receiver's checks the
         // packet with it, which spares the inner checksum a pass over the
         // data; not through WireGuard, which would compute it in software).
+        // Over IPv6 from the site's address: a packet without a UDP checksum
+        // is taken (from a peer that sends none), and sent where `udp_csum`
+        // is not set (IPv6 needs both said, see RFC 6935).
         let mut builder = LinkVxlan::new(name, params.vni)
             .port(params.port)
             .learning(false)
-            .udp_csum(udp_csum)
             .df(VxlanDf::Unset);
+        builder = match params.local6 {
+            Some(local) => builder
+                .local6(local)
+                .udp_zero_csum6_tx(!udp_csum)
+                .udp_zero_csum6_rx(true),
+            None => builder.udp_csum(udp_csum),
+        };
         if let Some(sport) = params.source_port {
             builder = builder.port_range(sport, sport.saturating_add(1));
         }
@@ -723,7 +779,7 @@ impl NetOps for Netlink {
             .map_err(|e| SysError::new(format!("create VXLAN interface {name}"), e))
     }
 
-    async fn tunnel_remote(&self, index: u32) -> SysResult<Option<(Ipv4Addr, Option<u16>)>> {
+    async fn tunnel_remote(&self, index: u32) -> SysResult<Option<(IpAddr, Option<u16>)>> {
         // A get of the default entry of the interface itself (NTF_SELF):
         // answered by the VXLAN driver, with its first address.
         let mut msg = NeighbourMessage::default();
@@ -765,7 +821,7 @@ impl NetOps for Netlink {
         index: u32,
         name: &str,
         own_port: u16,
-        remote: Option<SocketAddrV4>,
+        remote: Option<SocketAddr>,
     ) -> SysResult<()> {
         let fail = |e: rtnetlink::Error| match remote {
             Some(r) => SysError::new(
@@ -788,7 +844,7 @@ impl NetOps for Netlink {
         // The kernel never replaces the default entry of a VXLAN interface:
         // the new address is appended, then the old ones go (no gap, at most
         // a frame sent twice).
-        let old: Vec<(Ipv4Addr, Option<u16>)> = self
+        let old: Vec<(IpAddr, Option<u16>)> = self
             .tunnel_remotes()
             .await?
             .remove(&index)
@@ -800,7 +856,7 @@ impl NetOps for Netlink {
         .await
         .map_err(fail)?;
         for (address, port) in old {
-            let gone = SocketAddrV4::new(address, port.unwrap_or(own_port));
+            let gone = SocketAddr::new(address, port.unwrap_or(own_port));
             if gone == remote {
                 continue;
             }
@@ -913,7 +969,7 @@ impl NetOps for Netlink {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     use rtnetlink::packet_route::AddressFamily;
     use rtnetlink::packet_route::link::{InfoBridge, InfoKind, InfoVxlan};
@@ -925,8 +981,8 @@ mod tests {
     };
 
     use super::{
-        BridgeOptions, Neighbour, VxlanParams, bridge_info, parse_bridge, parse_neigh,
-        parse_remote, parse_vxlan, probe_message,
+        BridgeOptions, Neighbour, VxlanParams, bridge_info, fdb_message, is_global_or_ula,
+        parse_bridge, parse_neigh, parse_remote, parse_vxlan, probe_message,
     };
     use crate::desired::BRIDGE_OPTIONS;
 
@@ -950,7 +1006,18 @@ mod tests {
                 vni: 0x00ab_cdef,
                 port: 51822,
                 source_port: Some(51822),
+                local6: None,
             }
+        );
+        // Over IPv6: its own address.
+        let six = [
+            InfoVxlan::Id(7),
+            InfoVxlan::Port(51822),
+            InfoVxlan::Local6("2001:db8::1".parse().unwrap()),
+        ];
+        assert_eq!(
+            parse_vxlan(&six).local6,
+            Some("2001:db8::1".parse().unwrap())
         );
         // The kernel dumps (0, 0) without a range: a port per flow.
         let per_flow = [
@@ -974,8 +1041,28 @@ mod tests {
         ];
         assert_eq!(
             parse_remote(&own),
-            Some((9, Ipv4Addr::new(10, 0, 0, 2), Some(4000)))
+            Some((9, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), Some(4000)))
         );
+        // An IPv6 one: 16 bytes.
+        let mut six = own.clone();
+        six.attributes[1] = NeighbourAttribute::Destination(NeighbourAddress::Other(
+            "2001:db8::2".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
+        ));
+        assert_eq!(
+            parse_remote(&six),
+            Some((9, "2001:db8::2".parse().unwrap(), Some(4000)))
+        );
+        // And the entry for it.
+        let remote: SocketAddr = "[2001:db8::2]:4000".parse().unwrap();
+        assert!(fdb_message(9, Some(remote)).attributes.contains(
+            &NeighbourAttribute::Destination(NeighbourAddress::Inet6(
+                "2001:db8::2".parse().unwrap()
+            ))
+        ));
+        assert!(is_global_or_ula("2001:db8::2".parse().unwrap()));
+        assert!(is_global_or_ula("fd00::1".parse().unwrap()));
+        assert!(!is_global_or_ula("fe80::1".parse().unwrap()));
+        assert!(!is_global_or_ula("::1".parse().unwrap()));
         // A MAC the bridge learned behind the tunnel: no destination.
         let mut learned = own.clone();
         learned.attributes = vec![NeighbourAttribute::LinkLayerAddress(vec![2, 0, 0, 0, 0, 1])];

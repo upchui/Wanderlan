@@ -29,7 +29,8 @@ impl Controller {
     /// add the site (its address is the source of the connection) and answer
     /// with the new network. The change is confirmed as soon as the new site
     /// answers probes, or rolled back after `commit_timeout`.
-    pub(super) async fn admit(&mut self, from: Ipv4Addr, request: JoinRequest) -> JoinReply {
+    pub(super) async fn admit(&mut self, from: IpAddr, request: JoinRequest) -> JoinReply {
+        let from = from.to_canonical();
         let error = |message: String| JoinReply::Error { message };
         let now = Instant::now();
         // Addresses without recent failures are forgotten.
@@ -49,12 +50,10 @@ impl Controller {
                 "too many wrong invitation codes from this address; wait a minute".into(),
             );
         }
-        if request.protocol != join::PROTOCOL {
+        if let Some(why) = join::protocol_error(request.protocol, from) {
             return error(format!(
-                "this site (wanderland {}) speaks join protocol {}, not {}; update both sites",
-                wanderlan_core::version_line(),
-                join::PROTOCOL,
-                request.protocol
+                "this site (wanderland {}): {why}",
+                wanderlan_core::version_line()
             ));
         }
         let Some(confirmed) = self.confirmed.clone() else {
@@ -122,6 +121,14 @@ impl Controller {
                 return error(e.to_string());
             }
         };
+        // A site of IPv6 waits for the versions of the peers.
+        if let Err(why) =
+            self.ipv6_gate(&confirmed.network, &admission.network, confirmed.self_id())
+        {
+            self.events
+                .warn(format!("The site at {from} cannot join now: {why}"));
+            return error(why);
+        }
         if let Some(old) = admission.took_over {
             self.events.emit(
                 Level::Warn,
@@ -208,7 +215,7 @@ impl Controller {
     /// or checks the proof it sent.
     fn check_join_proof(
         &mut self,
-        from: Ipv4Addr,
+        from: IpAddr,
         id: SiteId,
         request: &JoinRequest,
     ) -> Result<(), JoinReply> {
@@ -286,7 +293,7 @@ impl Controller {
         let text = with_base(render_network_wire(&cfg.network), &ancestry);
         // Answered well within the time the joining site waits (and this
         // network waits meanwhile).
-        let push = sync_net::push_sync(target, me, k.id, &k.keys, &text);
+        let push = sync_net::push_sync(target, self.own_address(), me, k.id, &k.keys, &text);
         let answer = tokio::time::timeout(JOIN_UPLINK_TIMEOUT, push)
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("it did not answer in time")));
@@ -355,14 +362,13 @@ impl Controller {
         } else {
             join::parse_target(&params.target, config::DEFAULT_CONTROL_PORT)
         };
-        let (address, port) = match checked {
+        let target = match checked {
             Ok(t) => t,
             Err(message) => {
                 let _ = reply.send(Err(ApiError::new(message)));
                 return;
             }
         };
-        let target = SocketAddrV4::new(address, port);
         let Some(identity) = self.ensure_identity() else {
             let _ = reply.send(Err(ApiError::new(
                 "this box has no identity (see the log); cannot join",
@@ -375,7 +381,8 @@ impl Controller {
             params.name
         ));
         let request = JoinRequest {
-            protocol: join::PROTOCOL,
+            // 3 over IPv6, else 2 (which older versions take).
+            protocol: join::protocol_for(target.ip()),
             code: params.code.clone(),
             name: params.name.clone(),
             name_is_default: params.name_is_default,

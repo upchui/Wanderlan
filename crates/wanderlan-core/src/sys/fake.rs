@@ -72,7 +72,7 @@ pub struct FakeState {
     /// Per-VLAN counters reported by [`ObserveOps::vlan_stats`].
     pub vlan_counters: Vec<VlanCounters>,
     /// Routes for [`ObserveOps::output_interface`]: destination → link name.
-    pub routes: BTreeMap<std::net::Ipv4Addr, String>,
+    pub routes: BTreeMap<std::net::IpAddr, String>,
     /// A kernel without per-VLAN counters per port: bridges come without.
     pub no_vlan_stats: bool,
     /// nftables does not work (no `nft`, no bridge family).
@@ -84,7 +84,7 @@ pub struct FakeState {
     /// VLAN interfaces cannot be created (one of the user's own has the
     /// Where the VXLAN interfaces send to (their default FDB entry), by
     /// index.
-    pub remotes: BTreeMap<u32, std::net::SocketAddrV4>,
+    pub remotes: BTreeMap<u32, std::net::SocketAddr>,
     /// The table `ip wanderlan`, if it exists.
     pub learn: Option<super::nft_ip::LearnState>,
     /// What the map of the learned endpoints holds.
@@ -93,6 +93,8 @@ pub struct FakeState {
     pub peers: BTreeMap<u32, u32>,
     /// The links with an IPv4 address, by index.
     pub ipv4: BTreeSet<u32>,
+    /// The links with a global or unique local IPv6 address.
+    pub ipv6: BTreeSet<u32>,
     /// A link that goes away when a clsact qdisc is added to it (as an
     /// interface may between observing and applying).
     pub vanishes: Option<String>,
@@ -189,8 +191,8 @@ impl FakeNet {
     }
 
     /// Routes packets to `dst` over the link `interface`.
-    pub fn set_route(&self, dst: std::net::Ipv4Addr, interface: &str) {
-        self.lock().routes.insert(dst, interface.to_string());
+    pub fn set_route(&self, dst: impl Into<std::net::IpAddr>, interface: &str) {
+        self.lock().routes.insert(dst.into(), interface.to_string());
     }
 
     /// Behaves like a host where nftables does not work.
@@ -540,6 +542,14 @@ impl FakeNet {
         }
     }
 
+    /// Gives a link a global IPv6 address.
+    pub fn add_ipv6(&self, name: &str) {
+        let mut s = self.lock();
+        if let Some(index) = s.links.values().find(|l| l.name == name).map(|l| l.index) {
+            s.ipv6.insert(index);
+        }
+    }
+
     /// The link `name` goes away when a clsact qdisc is added to it.
     pub fn vanish_at_clsact(&self, name: &str) {
         self.lock().vanishes = Some(name.to_string());
@@ -568,6 +578,8 @@ impl FakeNet {
                 .map(|r| format!("ep-{}", r.client))
                 .collect(),
             learn_chain: true,
+            ip: true,
+            ip6: false,
         });
     }
 
@@ -613,6 +625,10 @@ impl NetOps for FakeNet {
 
     async fn ipv4_links(&self) -> SysResult<BTreeSet<u32>> {
         Ok(self.lock().ipv4.clone())
+    }
+
+    async fn ipv6_links(&self) -> SysResult<BTreeSet<u32>> {
+        Ok(self.lock().ipv6.clone())
     }
 
     async fn port_vlans(&self) -> SysResult<BTreeMap<u32, PortVlans>> {
@@ -690,9 +706,13 @@ impl NetOps for FakeNet {
     ) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!(
-            "create_vxlan {name} vni {} port {}{}",
+            "create_vxlan {name} vni {} port {}{}{}",
             params.vni,
             params.port,
+            match params.local6 {
+                Some(local) => format!(" local {local}"),
+                None => String::new(),
+            },
             if udp_csum { " udpcsum" } else { "" }
         ));
         if s.name_taken(name) {
@@ -730,7 +750,7 @@ impl NetOps for FakeNet {
     async fn tunnel_remote(
         &self,
         index: u32,
-    ) -> SysResult<Option<(std::net::Ipv4Addr, Option<u16>)>> {
+    ) -> SysResult<Option<(std::net::IpAddr, Option<u16>)>> {
         let s = self.lock();
         // Like the kernel: the port only where it is not the interface's.
         Ok(s.remotes.get(&index).map(|remote| {
@@ -739,7 +759,7 @@ impl NetOps for FakeNet {
                 _ => None,
             });
             let port = (own != Some(remote.port())).then_some(remote.port());
-            (*remote.ip(), port)
+            (remote.ip(), port)
         }))
     }
 
@@ -748,7 +768,7 @@ impl NetOps for FakeNet {
         index: u32,
         name: &str,
         _own_port: u16,
-        remote: Option<std::net::SocketAddrV4>,
+        remote: Option<std::net::SocketAddr>,
     ) -> SysResult<()> {
         let mut s = self.lock();
         match remote {
@@ -826,6 +846,7 @@ impl NetOps for FakeNet {
         s.tcx_hooks.retain(|(i, _), _| *i != index);
         s.remotes.remove(&index);
         s.ipv4.remove(&index);
+        s.ipv6.remove(&index);
         let ports: Vec<u32> = s
             .links
             .values()
@@ -1270,13 +1291,19 @@ impl super::nft_ip::LearnOps for FakeNet {
     async fn set_learn(&self, table: &super::nft_ip::LearnTable) -> SysResult<()> {
         let mut s = self.lock();
         let ports: Vec<String> = table.notrack.iter().map(u16::to_string).collect();
-        s.calls.push(format!("set_learn {}", ports.join(",")));
+        let ports6: Vec<String> = table.notrack6.iter().map(u16::to_string).collect();
+        if ports6.is_empty() {
+            s.calls.push(format!("set_learn {}", ports.join(",")));
+        } else {
+            s.calls.push(format!(
+                "set_learn {} ip6 {}",
+                ports.join(","),
+                ports6.join(",")
+            ));
+        }
         // Like `nft`: the connection tracking exceptions, and nothing of
         // older versions.
-        s.learn = Some(super::nft_ip::LearnState {
-            table: table.exceptions(),
-            ..super::nft_ip::LearnState::default()
-        });
+        s.learn = Some(super::nft_ip::LearnState::written(table));
         Ok(())
     }
 
@@ -1315,8 +1342,8 @@ impl ObserveOps for FakeNet {
 
     async fn output_interface(
         &self,
-        dst: std::net::Ipv4Addr,
-        _src: Option<std::net::Ipv4Addr>,
+        dst: std::net::IpAddr,
+        _src: Option<std::net::IpAddr>,
     ) -> SysResult<Option<u32>> {
         let s = self.lock();
         Ok(s.routes

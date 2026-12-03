@@ -98,7 +98,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         Step::Welcome => welcome(&mut page, app),
         Step::Target => {
             page.text(
-                "The address of the site that created the invitation, in the transport network (as shown by `wanderlan invite` there, e.g. 10.8.0.1). Or paste the whole `wanderlan join ...` line it shows.",
+                "The address of the site that created the invitation, in the transport network (as shown by `wanderlan invite` there, e.g. 10.8.0.1, or fd00:8::1 over IPv6; with a port [fd00:8::1]:51821). Or paste the whole `wanderlan join ...` line it shows.",
                 Style::new(),
             );
             page.blank();
@@ -123,7 +123,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         Step::Trunk => trunk(&mut page, app),
         Step::Address => {
             page.text(
-                "The IPv4 address of this host in the existing transport network, e.g. its VPN address. Every other site builds its tunnel to this address.",
+                "The address of this host in the existing transport network, e.g. its VPN address (IPv4, or IPv6: the network then runs over IPv6). Every other site builds its tunnel to this address.",
                 Style::new(),
             );
             page.blank();

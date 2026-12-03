@@ -1,5 +1,5 @@
-//! Where the clients of this site are, and the nftables table
-//! `ip wanderlan`.
+//! Where the clients of this site are, and the nftables tables
+//! `ip wanderlan` and `ip6 wanderlan`.
 //!
 //! A client behind NAT sends its tunnel packets (VXLAN) from a port the NAT
 //! chooses; to answer, its server needs that port. Every few seconds the
@@ -15,7 +15,9 @@
 //! is loaded, the tunnel packets of a server (and of a site with clients)
 //! skip it (`notrack`): tracking them would cost every packet and gain
 //! nothing (its firewall accepts the tunnel port by port). A client keeps
-//! it for its uplink: its firewall may let the answers in by it.
+//! it for its uplink: its firewall may let the answers in by it. The rules
+//! of a network over IPv6 are the same, in the table `ip6 wanderlan`; each
+//! table is there only while it has rules.
 //!
 //! Older versions learned the endpoints here too (a rule per client that put
 //! the keepalives into a set `ep-<tunnel>`, behind a gate per tunnel port),
@@ -29,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use nftables::helper;
@@ -38,7 +40,7 @@ use tokio::io::AsyncWriteExt as _;
 pub use super::hook::{LEARN_MAP, LearnKey};
 use super::{SysError, SysResult};
 
-/// Name of the table (family ip).
+/// Name of the tables (families ip and ip6).
 pub const TABLE: &str = "wanderlan";
 /// The base chain (prerouting).
 const CHAIN: &str = "pre";
@@ -123,6 +125,10 @@ pub struct LearnTable {
     /// The tunnel ports of peers whose packets from here (from a port per
     /// flow) skip connection tracking.
     pub notrack_out: BTreeSet<u16>,
+    /// [`Self::notrack`] of the networks over IPv6 (table `ip6 wanderlan`).
+    pub notrack6: BTreeSet<u16>,
+    /// [`Self::notrack_out`] of the networks over IPv6.
+    pub notrack_out6: BTreeSet<u16>,
     /// The tunnels through NAT (they send from the tunnel port).
     pub fixed: BTreeSet<FixedRule>,
 }
@@ -130,10 +136,17 @@ pub struct LearnTable {
 impl LearnTable {
     /// Nothing to do.
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
-            && self.notrack.is_empty()
-            && self.notrack_out.is_empty()
-            && self.fixed.is_empty()
+        self.rules.is_empty() && !self.has_v4() && !self.has_v6() && self.fixed.is_empty()
+    }
+
+    /// It has rules for the table `ip wanderlan`.
+    pub fn has_v4(&self) -> bool {
+        !self.notrack.is_empty() || !self.notrack_out.is_empty()
+    }
+
+    /// It has rules for the table `ip6 wanderlan`.
+    pub fn has_v6(&self) -> bool {
+        !self.notrack6.is_empty() || !self.notrack_out6.is_empty()
     }
 
     /// The VNIs of the learned clients by tunnel port: what the uplinks
@@ -151,6 +164,8 @@ impl LearnTable {
         LearnTable {
             notrack: self.notrack.clone(),
             notrack_out: self.notrack_out.clone(),
+            notrack6: self.notrack6.clone(),
+            notrack_out6: self.notrack_out6.clone(),
             ..LearnTable::default()
         }
     }
@@ -160,11 +175,13 @@ impl LearnTable {
         self.rules.extend(other.rules.iter().cloned());
         self.notrack.extend(other.notrack.iter().copied());
         self.notrack_out.extend(other.notrack_out.iter().copied());
+        self.notrack6.extend(other.notrack6.iter().copied());
+        self.notrack_out6.extend(other.notrack_out6.iter().copied());
         self.fixed.extend(other.fixed.iter().copied());
     }
 }
 
-/// What the table holds.
+/// What the tables hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LearnState {
     /// The rules (those that learn and those that fix the source port: of
@@ -176,24 +193,53 @@ pub struct LearnState {
     pub sets: BTreeSet<String>,
     /// The chain of older versions that learned where the clients are.
     pub learn_chain: bool,
+    /// The table `ip wanderlan` is there.
+    pub ip: bool,
+    /// The table `ip6 wanderlan` is there.
+    pub ip6: bool,
 }
 
 impl LearnState {
-    /// The table holds the exceptions of connection tracking of `want`, and
-    /// nothing older versions had there.
+    /// The state after `table` was written ([`LearnOps::set_learn`]): its
+    /// exceptions, each table there that has some.
+    pub fn written(table: &LearnTable) -> Self {
+        Self {
+            table: table.exceptions(),
+            ip: table.has_v4(),
+            ip6: table.has_v6(),
+            ..Self::default()
+        }
+    }
+
+    /// The tables hold the exceptions of connection tracking of `want`
+    /// (each table there only with rules), and nothing older versions had
+    /// there.
     pub fn holds(&self, want: &LearnTable) -> bool {
         self.table == want.exceptions()
             && self.gates.is_empty()
             && self.sets.is_empty()
             && !self.learn_chain
+            && self.ip == want.has_v4()
+            && self.ip6 == want.has_v6()
+    }
+
+    /// Takes over what `other` read (the other table).
+    fn absorb(&mut self, other: Self) {
+        self.table.extend(&other.table);
+        self.gates.extend(other.gates);
+        self.sets.extend(other.sets);
+        self.learn_chain |= other.learn_chain;
+        self.ip |= other.ip;
+        self.ip6 |= other.ip6;
     }
 }
 
 /// One learned endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Learned {
-    /// Source address and port of the client's tunnel packets.
-    pub addr: SocketAddrV4,
+    /// Source address and port of the client's tunnel packets (an IPv4
+    /// address as such, never mapped).
+    pub addr: SocketAddr,
     /// How long ago its last keepalive came (the smallest is the newest).
     pub age: Duration,
 }
@@ -219,11 +265,9 @@ pub fn endpoints(seen: &[Seen], rules: &BTreeSet<LearnRule>) -> BTreeMap<String,
         .collect();
     let mut out: BTreeMap<String, Vec<Learned>> = BTreeMap::new();
     for s in seen.iter().filter(|s| s.age < timeout) {
-        // IPv6 transport: an endpoint over IPv6 waits for tunnels that
-        // take one (the remote of a tunnel is IPv4 so far).
-        let SocketAddr::V4(addr) = s.key.source() else {
-            continue;
-        };
+        // Over either family: the tunnel of a client runs over that of its
+        // network (an endpoint of the other one is never its own).
+        let addr = s.key.source();
         if let Some(client) = clients.get(&(s.key.port(), s.key.vni)) {
             out.entry((*client).to_string())
                 .or_default()
@@ -237,17 +281,20 @@ pub fn endpoints(seen: &[Seen], rules: &BTreeSet<LearnRule>) -> BTreeMap<String,
     out
 }
 
-/// The table `ip wanderlan`, and the map of the learned endpoints.
+/// The tables `ip wanderlan` and `ip6 wanderlan`, and the map of the
+/// learned endpoints.
 pub trait LearnOps: Send + Sync {
-    /// What the table holds, or `None` without it.
+    /// What the tables hold, or `None` without either.
     fn learn_state(&self) -> impl Future<Output = SysResult<Option<LearnState>>> + Send;
 
     /// Writes the exceptions of connection tracking of `table` (the tunnel
-    /// packets to and from the ports in `notrack` skip it), and removes what
-    /// older versions had there (their rules, gates and sets).
+    /// packets to and from the ports in `notrack` skip it; those of
+    /// `notrack6` in the table `ip6 wanderlan`), and removes what older
+    /// versions had there (their rules, gates and sets) and a table without
+    /// rules.
     fn set_learn(&self, table: &LearnTable) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Deletes the table.
+    /// Deletes the tables.
     fn delete_learn(&self) -> impl Future<Output = SysResult<()>> + Send;
 
     /// The keepalives the programs of the uplinks saw within
@@ -261,9 +308,33 @@ pub trait LearnOps: Send + Sync {
 /// what exists) and flushed (with them the gates and the rules that fixed
 /// the source port of older versions); what else older versions had there
 /// (`left`: the chain that learned, the sets of the clients) is deleted.
+/// The rules of the networks over IPv6 go into the table `ip6 wanderlan`
+/// the same way; a table without rules goes.
 pub fn learn_script(table: &LearnTable, left: &LearnState) -> String {
-    let t = format!("ip {TABLE}");
     let mut out = String::new();
+    if table.has_v4() {
+        family_script(&mut out, "ip", &table.notrack, &table.notrack_out, left);
+    } else if left.ip {
+        let _ = writeln!(out, "delete table ip {TABLE}");
+    }
+    if table.has_v6() {
+        let none = LearnState::default();
+        family_script(&mut out, "ip6", &table.notrack6, &table.notrack_out6, &none);
+    } else if left.ip6 {
+        let _ = writeln!(out, "delete table ip6 {TABLE}");
+    }
+    out
+}
+
+/// The part of [`learn_script`] for the table of `family` (`ip`, `ip6`).
+fn family_script(
+    out: &mut String,
+    family: &str,
+    notrack: &BTreeSet<u16>,
+    notrack_out: &BTreeSet<u16>,
+    left: &LearnState,
+) {
+    let t = format!("{family} {TABLE}");
     let _ = writeln!(out, "add table {t}");
     // The raw priority: before connection tracking.
     let _ = writeln!(
@@ -286,7 +357,7 @@ pub fn learn_script(table: &LearnTable, left: &LearnState) -> String {
     for set in &left.sets {
         let _ = writeln!(out, "delete set {t} {set}");
     }
-    for port in table.notrack.iter().filter(|p| **p != 0) {
+    for port in notrack.iter().filter(|p| **p != 0) {
         let _ = writeln!(
             out,
             "add rule {t} {CHAIN} udp dport {port} fib daddr type local notrack comment \"{NOTRACK} {port}\""
@@ -296,13 +367,12 @@ pub fn learn_script(table: &LearnTable, left: &LearnState) -> String {
             "add rule {t} {OUT_CHAIN} udp sport {port} notrack comment \"{NOTRACK} {port}\""
         );
     }
-    for port in &table.notrack_out {
+    for port in notrack_out {
         let _ = writeln!(
             out,
             "add rule {t} {OUT_CHAIN} udp dport {port} notrack comment \"{NOTRACK_OUT}{port}\""
         );
     }
-    out
 }
 
 /// How long one `nft` call may take.
@@ -342,23 +412,47 @@ pub(crate) async fn apply_script(what: &str, script: &str) -> SysResult<()> {
     }
 }
 
-/// Reads the state from `nft -j list table ip wanderlan`.
+/// Reads the state from `nft -j list table ip wanderlan` (or `ip6`, whose
+/// rules go to the fields of IPv6).
 pub fn parse_state(json: &str) -> Option<LearnState> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let mut state = LearnState::default();
+    let family = |object: &serde_json::Value| {
+        object
+            .get("family")
+            .and_then(|f| f.as_str())
+            .unwrap_or("ip")
+            .to_string()
+    };
     for object in value.get("nftables")?.as_array()? {
-        if let Some(rule) = object.get("rule") {
+        if let Some(table) = object.get("table")
+            && table.get("name").and_then(|n| n.as_str()) == Some(TABLE)
+        {
+            match family(table).as_str() {
+                "ip" => state.ip = true,
+                "ip6" => state.ip6 = true,
+                _ => {}
+            }
+        } else if let Some(rule) = object.get("rule") {
             let comment = rule.get("comment").and_then(|c| c.as_str()).unwrap_or("");
+            let v6 = family(rule) == "ip6";
             if let Some(port) = comment.strip_prefix("wl learn gate ") {
                 state.gates.extend(port.trim().parse::<u16>().ok());
             } else if let Some(port) = comment.strip_prefix(NOTRACK_OUT) {
-                state
-                    .table
-                    .notrack_out
-                    .extend(port.trim().parse::<u16>().ok());
+                let ports = if v6 {
+                    &mut state.table.notrack_out6
+                } else {
+                    &mut state.table.notrack_out
+                };
+                ports.extend(port.trim().parse::<u16>().ok());
             } else if let Some(rest) = comment.strip_prefix(NOTRACK) {
                 // Without a port: written by a version before networks.
-                state.table.notrack.insert(rest.trim().parse().unwrap_or(0));
+                let ports = if v6 {
+                    &mut state.table.notrack6
+                } else {
+                    &mut state.table.notrack
+                };
+                ports.insert(rest.trim().parse().unwrap_or(0));
             } else if let Some(rest) = comment.strip_prefix(FIXED_PREFIX) {
                 let mut parts = rest.split_whitespace();
                 if let (Some(port), Some(vni)) = (
@@ -392,11 +486,16 @@ const STATE_TTL: Duration = Duration::from_secs(120);
 const CHECK_TTL: Duration = Duration::from_secs(5);
 
 /// The state as last read or written (`None`: no table), when, and when it
-/// was last seen that the table is there (or not) as it says.
+/// was last seen that the tables are there (or not) as it says.
 type CachedState = (Instant, Instant, Option<LearnState>);
 
-/// The table with the `nft` binary ([`LearnOps`] but the map). The state is
-/// remembered for a while (every reconcile asks for it, and a read runs
+/// The tables there are, as a state says: (`ip`, `ip6`).
+fn presence(state: Option<&LearnState>) -> (bool, bool) {
+    state.map_or((false, false), |s| (s.ip, s.ip6))
+}
+
+/// The tables with the `nft` binary ([`LearnOps`] but the map). The state
+/// is remembered for a while (every reconcile asks for it, and a read runs
 /// `nft` twice), with a look at the list of the tables (one run of `nft`)
 /// every few seconds.
 #[derive(Debug, Clone, Default)]
@@ -416,7 +515,7 @@ impl LearnCli {
         *self.lock() = state.map(|s| (now, now, s));
     }
 
-    /// What the table holds, or `None` without it.
+    /// What the tables hold, or `None` without either.
     pub async fn learn_state(&self) -> SysResult<Option<LearnState>> {
         let now = Instant::now();
         let cached = self.lock().clone();
@@ -426,7 +525,7 @@ impl LearnCli {
             }
             Some((full_at, _, state)) => {
                 let there = present().await?;
-                if there == state.is_some() && now.duration_since(full_at) < STATE_TTL {
+                if there == presence(state.as_ref()) && now.duration_since(full_at) < STATE_TTL {
                     // (Unless it was read or written meanwhile.)
                     if let Some((at, checked_at, _)) = self.lock().as_mut()
                         && *at == full_at
@@ -439,68 +538,78 @@ impl LearnCli {
             }
             None => present().await?,
         };
-        let state = if there {
-            parse_state(&read_table().await?)
-        } else {
-            None
-        };
+        let state = read_tables(there).await?;
         self.store(Some(state.clone()));
         Ok(state)
     }
 
     /// See [`LearnOps::set_learn`].
     pub async fn set_learn(&self, table: &LearnTable) -> SysResult<()> {
-        let left = list()
-            .await?
-            .as_deref()
-            .and_then(parse_state)
-            .unwrap_or_default();
+        let left = read_tables(present().await?).await?.unwrap_or_default();
         let script = learn_script(table, &left);
-        let result = apply_script("apply nftables table ip wanderlan", &script).await;
-        self.store(result.is_ok().then(|| {
-            Some(LearnState {
-                table: table.exceptions(),
-                ..LearnState::default()
-            })
-        }));
+        let what = if table.has_v6() || left.ip6 {
+            "apply nftables tables ip and ip6 wanderlan"
+        } else {
+            "apply nftables table ip wanderlan"
+        };
+        let result = apply_script(what, &script).await;
+        self.store(result.is_ok().then(|| Some(LearnState::written(table))));
         result
     }
 
-    /// Deletes the table.
+    /// Deletes the tables (`ip wanderlan` also where neither seems there).
     pub async fn delete_learn(&self) -> SysResult<()> {
-        let result = apply_script(
-            "delete nftables table ip wanderlan",
-            &format!("delete table ip {TABLE}\n"),
-        )
-        .await;
+        let (ip, ip6) = present().await?;
+        let mut script = String::new();
+        if ip || !ip6 {
+            let _ = writeln!(script, "delete table ip {TABLE}");
+        }
+        if ip6 {
+            let _ = writeln!(script, "delete table ip6 {TABLE}");
+        }
+        let result = apply_script("delete nftables table ip wanderlan", &script).await;
         self.store(result.is_ok().then_some(None));
         result
     }
 }
 
-/// The table as JSON, `None` without it.
-async fn list() -> SysResult<Option<String>> {
-    if !present().await? {
-        return Ok(None);
+/// What the tables there are hold, `None` without either.
+async fn read_tables((ip, ip6): (bool, bool)) -> SysResult<Option<LearnState>> {
+    let mut state: Option<LearnState> = None;
+    for (family, there) in [("ip", ip), ("ip6", ip6)] {
+        if !there {
+            continue;
+        }
+        if let Some(read) = parse_state(&read_table(family).await?) {
+            match state.as_mut() {
+                Some(s) => s.absorb(read),
+                None => state = Some(read),
+            }
+        }
     }
-    read_table().await.map(Some)
+    Ok(state)
 }
 
-/// Whether the table is there.
-async fn present() -> SysResult<bool> {
-    let tables =
-        helper::get_current_ruleset_raw_async(helper::DEFAULT_NFT, ["list", "tables", "ip"])
-            .await
-            .map_err(|e| SysError::new("list nftables tables", e))?;
-    Ok(tables.contains(&format!("\"name\": \"{TABLE}\""))
-        || tables.contains(&format!("\"name\":\"{TABLE}\"")))
-}
-
-/// The table as JSON (it is there).
-async fn read_table() -> SysResult<String> {
-    helper::get_current_ruleset_raw_async(helper::DEFAULT_NFT, ["list", "table", "ip", TABLE])
+/// Which of the tables are there: (`ip wanderlan`, `ip6 wanderlan`).
+async fn present() -> SysResult<(bool, bool)> {
+    let tables = helper::get_current_ruleset_raw_async(helper::DEFAULT_NFT, ["list", "tables"])
         .await
-        .map_err(|e| SysError::new("list nftables table ip wanderlan", e))
+        .map_err(|e| SysError::new("list nftables tables", e))?;
+    Ok(tables_there(&tables))
+}
+
+/// The tables of wanderlan in the JSON of `nft -j list tables`: (`ip`,
+/// `ip6`).
+fn tables_there(json: &str) -> (bool, bool) {
+    let state = parse_state(json).unwrap_or_default();
+    (state.ip, state.ip6)
+}
+
+/// The table of `family` as JSON (it is there).
+async fn read_table(family: &str) -> SysResult<String> {
+    helper::get_current_ruleset_raw_async(helper::DEFAULT_NFT, ["list", "table", family, TABLE])
+        .await
+        .map_err(|e| SysError::new(format!("list nftables table {family} wanderlan"), e))
 }
 
 #[cfg(test)]
@@ -517,6 +626,8 @@ mod tests {
             .into(),
             notrack: [51822].into(),
             notrack_out: [51822, 51900].into(),
+            notrack6: BTreeSet::new(),
+            notrack_out6: BTreeSet::new(),
             fixed: [FixedRule {
                 port: 51822,
                 vni: 0x12_3456,
@@ -587,17 +698,70 @@ mod tests {
             (old.gates.clone(), old.sets.clone(), old.learn_chain),
             ([51822].into(), ["ep-lab".to_string()].into(), true)
         );
+        assert!(old.ip && !old.ip6);
         assert!(!old.holds(&table()), "rewritten without them");
         // Only the exceptions: held.
-        let now = LearnState {
-            table: table().exceptions(),
-            ..LearnState::default()
-        };
+        let now = LearnState::written(&table());
         assert!(now.holds(&table()));
         // Rules of a version before networks (no ports) are rewritten.
         let before =
             parse_state(&json.replace("wl notrack local 51822", "wl notrack local")).unwrap();
         assert!(before.table.notrack.contains(&0));
+    }
+
+    #[test]
+    fn the_rules_of_ipv6_networks_go_into_their_own_table() {
+        let six = LearnTable {
+            notrack6: [52822].into(),
+            notrack_out6: [52900].into(),
+            ..LearnTable::default()
+        };
+        // Only the table ip6: an empty table ip goes.
+        let left = LearnState {
+            ip: true,
+            ..LearnState::default()
+        };
+        let script = learn_script(&six, &left);
+        for needle in [
+            "delete table ip wanderlan\n",
+            "add table ip6 wanderlan",
+            "add chain ip6 wanderlan pre { type filter hook prerouting priority -300; policy accept; }",
+            "add rule ip6 wanderlan pre udp dport 52822 fib daddr type local notrack comment \"wl notrack local 52822\"",
+            "add rule ip6 wanderlan out udp sport 52822 notrack",
+            "add rule ip6 wanderlan out udp dport 52900 notrack comment \"wl notrack out 52900\"",
+        ] {
+            assert!(script.contains(needle), "{needle} not in\n{script}");
+        }
+        assert!(!script.contains("add table ip wanderlan"), "{script}");
+        // Both: each its own; an IPv4 one alone leaves the IPv6 table out
+        // (and removes one that is there).
+        let both = LearnTable {
+            notrack: [51822].into(),
+            ..six.clone()
+        };
+        let script = learn_script(&both, &LearnState::default());
+        assert!(script.contains("add rule ip wanderlan pre udp dport 51822"));
+        assert!(script.contains("add rule ip6 wanderlan pre udp dport 52822"));
+        let four = learn_script(&table(), &LearnState::default());
+        assert!(!four.contains("ip6"), "{four}");
+        let gone = LearnState {
+            ip6: true,
+            ..LearnState::default()
+        };
+        assert!(learn_script(&table(), &gone).contains("delete table ip6 wanderlan"));
+        // Read back by family.
+        let json = r#"{"nftables": [
+            {"table": {"family": "ip6", "name": "wanderlan", "handle": 4}},
+            {"table": {"family": "bridge", "name": "wanderlan", "handle": 5}},
+            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "pre", "handle": 7, "comment": "wl notrack local 52822", "expr": []}},
+            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "out", "handle": 9, "comment": "wl notrack out 52900", "expr": []}}
+        ]}"#;
+        let read = parse_state(json).unwrap();
+        assert_eq!((read.ip, read.ip6), (false, true));
+        assert!(read.holds(&six));
+        assert!(!read.holds(&both));
+        assert!(LearnState::written(&both).holds(&both));
+        assert_eq!(tables_there(json), (false, true));
     }
 
     #[test]
@@ -630,10 +794,10 @@ mod tests {
         ];
         // More than a set of 1.1.x held: the newest.
         all.extend((0..10).map(|i| seen([192, 0, 2, 1], 1000 + i, 51822, 7, 40 + u64::from(i))));
-        // Over IPv6: not yet an endpoint (the tunnels run over IPv4).
+        // Over IPv6 (a client of a network over IPv6).
         all.push(Seen {
-            key: LearnKey::new("[2001:db8::9]:5000".parse().unwrap(), 51822, 7),
-            age: Duration::from_secs(1),
+            key: LearnKey::new("[2001:db8::9]:5000".parse().unwrap(), 51900, 7),
+            age: Duration::from_secs(0),
         });
         let out = endpoints(&all, &rules);
         assert_eq!(out.len(), 2);
@@ -645,6 +809,10 @@ mod tests {
         assert_eq!(lab[KEPT - 1].addr, "192.0.2.1:1005".parse().unwrap());
         assert_eq!(
             out["vx-other"][0].addr,
+            "[2001:db8::9]:5000".parse().unwrap()
+        );
+        assert_eq!(
+            out["vx-other"][1].addr,
             "198.51.100.9:5000".parse().unwrap()
         );
     }
