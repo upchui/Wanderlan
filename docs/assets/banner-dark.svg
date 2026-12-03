@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320">
+  <title>wanderlan: Your network at another site, as if a long cable ran there.</title>
+  <defs>
+    <!-- one braille cell of the traffic graph in the terminal UI: 2 x 4 dots -->
+    <pattern id="in" width="20" height="36" y="160" patternUnits="userSpaceOnUse" fill="#98c379">
+      <circle cx="6" cy="6" r="2.6"/><circle cx="14" cy="6" r="2.6"/>
+      <circle cx="6" cy="14" r="2.6"/><circle cx="14" cy="14" r="2.6"/>
+      <circle cx="6" cy="22" r="2.6"/><circle cx="14" cy="22" r="2.6"/>
+      <circle cx="6" cy="30" r="2.6"/><circle cx="14" cy="30" r="2.6"/>
+    </pattern>
+    <pattern id="out" width="20" height="36" y="160" patternUnits="userSpaceOnUse" fill="#c678dd">
+      <circle cx="6" cy="6" r="2.6"/><circle cx="14" cy="6" r="2.6"/>
+      <circle cx="6" cy="14" r="2.6"/><circle cx="14" cy="14" r="2.6"/>
+      <circle cx="6" cy="22" r="2.6"/><circle cx="14" cy="22" r="2.6"/>
+      <circle cx="6" cy="30" r="2.6"/><circle cx="14" cy="30" r="2.6"/>
+    </pattern>
+    <linearGradient id="fade-ramp" x1="860" x2="1080" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+    <mask id="fade" maskUnits="userSpaceOnUse" x="0" y="0" width="1280" height="320">
+      <rect width="1280" height="320" fill="url(#fade-ramp)"/>
+    </mask>
+  </defs>
+  <rect x="0.5" y="0.5" width="1279" height="319" rx="16" fill="#1b1e24" stroke="#2c313a"/>
+  <!-- traffic graph: incoming above the line, outgoing below -->
+  <g mask="url(#fade)">
+    <g opacity="0.42">
+      <path fill="url(#in)" d="M862 160V90h8V160zM870 160V70h8V160zM882 160V90h8V160zM890 160V98h8V160zM902 160V114h8V160zM910 160V114h8V160zM922 160V114h8V160zM930 160V134h8V160z
+        M942 160V142h8V160zM950 160V142h8V160zM962 160V150h8V160zM970 160V134h8V160zM982 160V134h8V160zM990 160V126h8V160zM1002 160V126h8V160zM1010 160V134h8V160z
+        M1022 160V126h8V160zM1030 160V114h8V160zM1042 160V126h8V160zM1050 160V126h8V160zM1062 160V114h8V160zM1070 160V114h8V160zM1082 160V114h8V160zM1090 160V98h8V160z
+        M1102 160V78h8V160zM1110 160V78h8V160zM1122 160V70h8V160zM1130 160V78h8V160zM1142 160V78h8V160zM1150 160V78h8V160zM1162 160V98h8V160zM1170 160V106h8V160z
+        M1182 160V106h8V160zM1190 160V126h8V160zM1202 160V106h8V160zM1210 160V114h8V160zM1222 160V114h8V160zM1230 160V114h8V160z"/>
+      <path fill="url(#out)" d="M862 160V206h8V160zM870 160V214h8V160zM882 160V214h8V160zM890 160V206h8V160zM902 160V222h8V160zM910 160V214h8V160zM922 160V214h8V160zM930 160V206h8V160z
+        M942 160V186h8V160zM950 160V186h8V160zM962 160V186h8V160zM970 160V178h8V160zM982 160V170h8V160zM990 160V178h8V160zM1002 160V178h8V160zM1010 160V170h8V160z
+        M1022 160V186h8V160zM1030 160V194h8V160zM1042 160V186h8V160zM1050 160V186h8V160zM1062 160V178h8V160zM1070 160V186h8V160zM1082 160V194h8V160zM1090 160V186h8V160z
+        M1102 160V194h8V160zM1110 160V206h8V160zM1122 160V194h8V160zM1130 160V222h8V160zM1142 160V222h8V160zM1150 160V222h8V160zM1162 160V222h8V160zM1170 160V214h8V160z
+        M1182 160V214h8V160zM1190 160V214h8V160zM1202 160V206h8V160zM1210 160V194h8V160zM1222 160V206h8V160zM1230 160V194h8V160z"/>
+    </g>
+    <path stroke="#56b6c2" stroke-opacity="0.5" stroke-width="1.5" d="M860 160H1240"/>
+  </g>
+  <g transform="translate(48 32) scale(4)">
+    <g fill="none" stroke-width="4">
+      <path stroke="#98c379" d="M17 35A11 11 0 0 0 26.71 29.18A23 23 0 0 1 47 17"/>
+      <path stroke="#56b6c2" d="M17 41A17 17 0 0 0 32 32A17 17 0 0 1 47 23"/>
+      <path stroke="#c678dd" d="M17 47A23 23 0 0 0 37.29 34.82A11 11 0 0 1 47 29"/>
+    </g>
+    <g fill="#d4d7dd">
+      <rect x="8" y="32" width="18" height="18" rx="4.5"/>
+      <rect x="38" y="14" width="18" height="18" rx="4.5"/>
+    </g>
+  </g>
+  <g font-family="'JetBrains Mono','DejaVu Sans Mono',Menlo,Consolas,monospace">
+    <text x="320" y="150" font-size="84" font-weight="700" fill="#d4d7dd"><tspan fill="#c678dd">wan</tspan>der<tspan fill="#56b6c2">lan</tspan></text>
+    <g font-size="24" fill="#abb2bf">
+      <text x="322" y="200">Your network at another site,</text>
+      <text x="322" y="232">as if a long cable ran there.</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>wanderlan</title>
+  <!-- Two sites, one box each, joined by one cable of three VLAN lanes:
+       green above, cyan in the middle, magenta below, as in the traffic
+       graph of the terminal UI. Box edges sit on whole pixels at 32 px. -->
+  <rect width="64" height="64" rx="14" fill="#1b1e24"/>
+  <g fill="none" stroke-width="4">
+    <path stroke="#98c379" d="M17 35A11 11 0 0 0 26.71 29.18A23 23 0 0 1 47 17"/>
+    <path stroke="#56b6c2" d="M17 41A17 17 0 0 0 32 32A17 17 0 0 1 47 23"/>
+    <path stroke="#c678dd" d="M17 47A23 23 0 0 0 37.29 34.82A11 11 0 0 1 47 29"/>
+  </g>
+  <g fill="#d4d7dd">
+    <rect x="8" y="32" width="18" height="18" rx="4.5"/>
+    <rect x="38" y="14" width="18" height="18" rx="4.5"/>
+  </g>
+</svg>
