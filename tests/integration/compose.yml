@@ -4,7 +4,9 @@
 # underlay stands in for the transport network (usually a VPN) that wanderlan
 # expects to exist. Every site also has a trunk network with one client.
 # natc1 and natc2 sit behind one NAT (the container nat, masquerading with
-# random ports): they reach the others, nobody reaches them.
+# random ports): they reach the others, nobody reaches them. v6s1, v6s2 and
+# v6c form a network over IPv6 (case 93): v6c sits behind fw6, a stateful
+# firewall of IPv6.
 name: wanderlan-it
 
 x-common: &common
@@ -91,6 +93,54 @@ services:
       TRUNK_NET: "10.200.32."
     networks:
       tr-natc2: { ipv4_address: 10.200.32.20 }
+
+  # A network over IPv6 (case 93): two servers on ul6, a client behind a
+  # stateful firewall. Their trunks are veth pairs (trunk0p: the devices).
+  v6s1:
+    <<: *common
+    hostname: v6s1
+    environment:
+      ROLE: site
+      ROUTE6: "2001:db8:66::/64 via 2001:db8:60::fe"
+    sysctls: &ipv6
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.default.disable_ipv6: "0"
+    networks:
+      ul6: { ipv6_address: "2001:db8:60::10" }
+
+  v6s2:
+    <<: *common
+    hostname: v6s2
+    environment:
+      ROLE: site
+      ROUTE6: "2001:db8:66::/64 via 2001:db8:60::fe"
+    sysctls: *ipv6
+    networks:
+      ul6: { ipv6_address: "2001:db8:60::20" }
+
+  fw6:
+    <<: *common
+    hostname: fw6
+    environment:
+      ROLE: fw6
+      WAN_NET6: "2001:db8:60:"
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.default.disable_ipv6: "0"
+      net.ipv6.conf.all.forwarding: "1"
+    networks:
+      ul6: { ipv6_address: "2001:db8:60::fe" }
+      lan6: { ipv6_address: "2001:db8:66::fe" }
+
+  v6c:
+    <<: *common
+    hostname: v6c
+    environment:
+      ROLE: site
+      GATEWAY6: "2001:db8:66::fe"
+    sysctls: *ipv6
+    networks:
+      lan6: { ipv6_address: "2001:db8:66::11" }
 
   site1:
     <<: *common
@@ -222,6 +272,16 @@ services:
       tr-site5: { ipv4_address: 10.200.13.20 }
 
 networks:
+  ul6:
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config: [{ subnet: 10.106.0.0/24 }, { subnet: "2001:db8:60::/64" }]
+  lan6:
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config: [{ subnet: 10.166.0.0/24 }, { subnet: "2001:db8:66::/64" }]
   ul-site1:
     internal: true
     ipam:

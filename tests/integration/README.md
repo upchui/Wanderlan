@@ -18,6 +18,10 @@ Topology:
 | nat       | 10.100.20.10 (its LAN: 192.168.77.254) | – (a NAT router: masquerade with random ports) |
 | natc1     | 192.168.77.11, behind nat | 10.200.31.0/24              |
 | natc2     | 192.168.77.12, behind nat | 10.200.32.0/24              |
+| v6s1      | 2001:db8:60::10         | veth pair trunk0/trunk0p      |
+| v6s2      | 2001:db8:60::20         | veth pair trunk0/trunk0p      |
+| fw6       | 2001:db8:60::fe (its LAN: 2001:db8:66::fe) | – (a stateful firewall of IPv6, no NAT) |
+| v6c       | 2001:db8:66::11, behind fw6 | veth pair trunk0/trunk0p  |
 | c-<site>  | –                       | client on the trunk of <site> |
 
 The underlay networks stand in for the transport network (usually a VPN)
@@ -27,6 +31,12 @@ trunk interface is renamed to `trunk0`. Clients add VLAN subinterfaces
 
 natc1 and natc2 reach the others through the NAT, nobody reaches them; they
 join site1 in case 92 (clients behind NAT, VXLAN in `nat` mode).
+
+v6s1, v6s2 and v6c form a network of their own over IPv6 (case 93): the
+tunnels run over IPv6; v6c sits behind fw6, which lets in only the answers
+to its flows (and what goes to the ports of its set `open`), so v6s1 reaches
+it like a client behind NAT until the firewall opens the tunnel port. Their
+trunks are veth pairs: the other end, `trunk0p`, stands in for the devices.
 
 Options: `KEEP=1` keeps the containers running, `CASES="10 20"` runs only
 some cases.

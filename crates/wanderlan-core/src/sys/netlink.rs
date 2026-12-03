@@ -1199,4 +1199,74 @@ mod tests {
         };
         assert_eq!(parse_bridge(&bridge_info(&without, true)), without);
     }
+
+    /// The tunnels over IPv6 in the kernel: made with their own address,
+    /// read back with it (their family), their remote of IPv6 set, read
+    /// and moved in place.
+    mod in_kernel {
+        use super::*;
+        use crate::sys::{LinkKind, NetOps as _};
+
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN"]
+        fn a_tunnel_over_ipv6_keeps_its_address_and_remote() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let net = super::super::Netlink::connect().unwrap();
+                let local: Ipv6Addr = "fd98::1".parse().unwrap();
+                let params = VxlanParams {
+                    vni: 4711,
+                    port: 47911,
+                    source_port: None,
+                    local6: Some(local),
+                };
+                net.create_vxlan("wl6vt", &params, false, 1450)
+                    .await
+                    .unwrap();
+                let link = net
+                    .links()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|l| l.name == "wl6vt")
+                    .unwrap();
+                let read = match link.kind {
+                    LinkKind::Vxlan(p) => p,
+                    other => panic!("not a VXLAN interface: {other:?}"),
+                };
+                // (The interface goes with the container of the test.)
+                {
+                    assert_eq!(read, params, "read back with its address");
+                    let first: SocketAddr = "[fd98::2]:47911".parse().unwrap();
+                    net.set_tunnel_remote(link.index, "wl6vt", 47911, Some(first))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        net.tunnel_remote(link.index).await.unwrap(),
+                        Some((first.ip(), None))
+                    );
+                    let moved: SocketAddr = "[fd98::3]:40000".parse().unwrap();
+                    net.set_tunnel_remote(link.index, "wl6vt", 47911, Some(moved))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        net.tunnel_remote(link.index).await.unwrap(),
+                        Some((moved.ip(), Some(40000)))
+                    );
+                    assert_eq!(
+                        net.tunnel_remotes()
+                            .await
+                            .unwrap()
+                            .get(&link.index)
+                            .cloned(),
+                        Some(vec![(moved.ip(), Some(40000))])
+                    );
+                }
+                net.delete_link(link.index).await.unwrap();
+            });
+        }
+    }
 }

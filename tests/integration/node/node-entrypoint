@@ -2,13 +2,20 @@
 # Entry point of the integration test containers.
 #   ROLE=router  plain IPv4 router between all underlay networks
 #   ROLE=nat     a NAT router: masquerades its LAN behind its WAN address
-#   ROLE=site    a wanderlan site: underlay + trunk interface (renamed trunk0)
+#   ROLE=fw6     a stateful firewall of IPv6 (no NAT) in front of its LAN
+#   ROLE=site    a wanderlan site: underlay + trunk interface (renamed trunk0;
+#                without TRUNK_NET a veth pair trunk0/trunk0p)
 #   ROLE=client  a host on the trunk of a site (VLAN subinterfaces added by tests)
 set -euo pipefail
 
 # Prints the interface that has an IPv4 address starting with the prefix.
 find_if() {
   ip -o -4 addr show | awk -v p="$1" 'index($4, p) == 1 { print $2; exit }'
+}
+
+# Prints the interface that has an IPv6 address starting with the prefix.
+find_if6() {
+  ip -o -6 addr show | awk -v p="$1" 'index($4, p) == 1 { print $2; exit }'
 }
 
 # Renames the interface on the given network to trunk0 and removes its
@@ -54,13 +61,42 @@ table ip watch {
 }
 NFT
     ;;
+  fw6)
+    # Only what answers a flow from the LAN comes in from the WAN (and what
+    # goes to a port put into the set `open`); nothing is translated.
+    wan=$(find_if6 "$WAN_NET6")
+    nft -f - <<NFT
+table ip6 fw {
+  set open { type inet_service; }
+  chain fwd {
+    type filter hook forward priority 0; policy drop;
+    iifname != "$wan" accept
+    ct state established,related accept
+    udp dport @open accept
+    counter comment "new from wan"
+  }
+}
+NFT
+    ;;
   site)
-    make_trunk "$TRUNK_NET"
+    if [ -n "${TRUNK_NET:-}" ]; then
+      make_trunk "$TRUNK_NET"
+    else
+      # No trunk network: a veth pair, whose other end (trunk0p) stands in
+      # for the devices on the trunk.
+      ip link add trunk0 type veth peer name trunk0p
+      ip link set trunk0 up
+      ip link set trunk0p up
+    fi
     if [ -n "${GATEWAY:-}" ]; then
       ip route replace default via "$GATEWAY"
     fi
     if [ -n "${GATEWAY6:-}" ]; then
       ip -6 route replace default via "$GATEWAY6"
+    fi
+    if [ -n "${ROUTE6:-}" ]; then
+      # shellcheck disable=SC2086
+      ip -6 route replace $ROUTE6
     fi
     # A second uplink: a default route of its own, with a higher metric.
     if [ -n "${GATEWAY2:-}" ]; then

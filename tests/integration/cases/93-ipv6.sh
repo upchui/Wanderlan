@@ -1,0 +1,94 @@
+# shellcheck shell=bash
+# IPv6 as transport: v6s1 and v6s2 are servers at IPv6 addresses, v6c a
+# client behind fw6, a stateful firewall of IPv6 (no NAT: only the answers
+# to its own flows come in). The tunnels run over IPv6; v6s1 reaches v6c
+# like a client behind NAT until the firewall lets the tunnel port in.
+
+v6_peer() { # v6_peer <site> <peer> <jq expression on the peer>
+  jqs "$1" ".peers[] | select(.name == \"$2\") | $3"
+}
+v6_code() { awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}'; }
+
+begin "IPv6: two servers at IPv6 addresses build their tunnel over IPv6"
+
+# v6s2 written in another form of its address: the daemons write the
+# canonical one (RFC 5952).
+printf '[network]\nrevision = 1\nvlans = "20"\nmtu_probe_interval = "15s"\ncommit_timeout = "60s"\n\n[[site]]\nname = "v6s1"\naddress = "2001:db8:60::10"\n\n[[site]]\nname = "v6s2"\naddress = "2001:DB8:60:0:0::20"\n' \
+  >"$RUN_DIR/network-v6.toml"
+for s in v6s1 v6s2; do
+  configure "$s" "$RUN_DIR/network-v6.toml"
+  x "$s" "wl-daemon start"
+done
+keyed v6s1 v6s2
+check "v6s1 writes the address of v6s2 in its canonical form" \
+  eval "entry_of v6s1 v6s2 | grep -q '^address = \"2001:db8:60::20\"'"
+check "the tunnel is VXLAN over IPv6 from the site's address" \
+  x v6s1 "ip -d link show \$(tun v6s2) | grep -q 'vxlan id [0-9]* .*local 2001:db8:60::10 .*dstport 51822'"
+check "it sends to v6s2 (its default FDB entry)" \
+  x v6s1 "bridge fdb show dev \$(tun v6s2) | grep -q '^00:00:00:00:00:00 dst 2001:db8:60::20 '"
+check "the control probes listen on the site's address" \
+  x v6s1 "ss -Hlun | grep -q '\\[2001:db8:60::10\\]:51821'"
+# A path of 1500 bytes over IPv6: 20 bytes less for the frames than over
+# IPv4 (MSS 1500 - 114).
+wait_eq 60 "v6s1 measured the path MTU to v6s2 (1500) and clamps to MSS 1386" "1500 1386" \
+  v6_peer v6s1 v6s2 '"\(.pmtu) \(.mss)"'
+check "the tunnel to v6s2 splits larger IPv4 packets itself (fragments auto over IPv6: frag=1426)" \
+  x v6s1 "wl-hooks \$(tun v6s2) egress | grep -qE '^wl e[0-9a-f]{8} .*frag=1426'"
+x v6s1 "ip link add link trunk0p name trunk0p.20 type vlan id 20 && ip addr add 10.20.6.1/24 dev trunk0p.20 && ip link set trunk0p.20 up"
+x v6s2 "ip link add link trunk0p name trunk0p.20 type vlan id 20 && ip addr add 10.20.6.2/24 dev trunk0p.20 && ip link set trunk0p.20 up"
+wait_for 30 "VLAN 20: v6s1 reaches v6s2 through the tunnel over IPv6" \
+  x v6s1 "ping -c 2 -i 0.2 -W 1 -I trunk0p.20 10.20.6.2"
+check "VLAN 20: a full frame (1500 bytes) gets through too, split by v6s1" \
+  x v6s1 "ping -c 2 -i 0.2 -W 1 -s 1472 -M dont -I trunk0p.20 10.20.6.2"
+
+begin "IPv6: a client behind a stateful firewall joins and is reached like one behind NAT"
+
+x v6c "wl-daemon start"
+wait_for 30 "v6c: the daemon runs (unconfigured)" \
+  x v6c "wanderlan status --json | jq -e '.state == \"unconfigured\"'"
+check "v6c cannot be reached from outside (fw6)" x v6s1 "! ping -c 1 -W 1 2001:db8:66::11 >/dev/null"
+invite=$(x v6s1 "wanderlan invite")
+check "the invitation names the address of IPv6 (without a port: no brackets)" \
+  grep -q 'wanderlan join 2001:db8:60::10 ' <<<"$invite"
+code=$(v6_code <<<"$invite")
+out=$(x v6c "wanderlan join [2001:db8:60::10]:51821 $code --trunk trunk0" 2>&1)
+if grep -q 'Done: "v6c" is part of the network' <<<"$out"; then
+  pass "v6c joined over IPv6 (a target with brackets and a port)"
+else
+  fail "unexpected join output of v6c: $out"
+fi
+check "v6s1 has v6c at its address of IPv6" \
+  test "$(jqs v6s1 '.sites[] | select(.name == "v6c") | .address')" = "2001:db8:66::11"
+check "v6s1 takes v6c online" x v6s1 "wanderlan online v6c --confirm"
+wait_eq 60 "v6s1: the tunnel to v6c runs through \"NAT\", v6c proved its identity" "confirmed nat up" \
+  v6_peer v6s1 v6c '"\(.identity_state) \(.tunnel) \(.port_state)"'
+wait_eq 30 "v6c: its tunnel to v6s1 is up" "confirmed nat up" \
+  v6_peer v6c v6s1 '"\(.identity_state) \(.tunnel) \(.port_state)"'
+wait_eq 30 "v6s1 learned where the tunnel packets of v6c come from (no NAT: its address and tunnel port)" \
+  "[2001:db8:66::11]:51822" v6_peer v6s1 v6c .endpoint
+wait_eq 30 "v6s1 sent v6c a test frame, the firewall did not let it in: nat" "nat: not reachable" \
+  eval "v6_peer v6s1 v6c .tunnel_reason | cut -d' ' -f1-3"
+uplink=$(x v6s1 "ip -o -6 addr show | awk '/ 2001:db8:60::10\\// {print \$2; exit}'")
+check "v6s1 learns them on the way in of its uplink $uplink, with the code of IPv6 (learn=51822, v6)" \
+  x v6s1 "wl-hooks $uplink ingress | grep -E '^wl i[0-9a-f]{8} learn=51822( |$)' | grep -qE ' v6( |$)'"
+check "v6s1 lets the client tunnels skip connection tracking in the table ip6 wanderlan" \
+  x v6s1 "nft list table ip6 wanderlan | grep -q 'wl notrack local 51822'"
+check "and has no table ip wanderlan (no network over IPv4)" \
+  x v6s1 "! nft list table ip wanderlan 2>/dev/null"
+x v6c "ip link add link trunk0p name trunk0p.20 type vlan id 20 && ip addr add 10.20.6.3/24 dev trunk0p.20 && ip link set trunk0p.20 up"
+wait_for 30 "VLAN 20: v6c reaches v6s1" x v6c "ping -c 2 -i 0.2 -W 1 -I trunk0p.20 10.20.6.1"
+wait_for 30 "VLAN 20: v6c reaches v6s2 through v6s1" x v6c "ping -c 2 -i 0.2 -W 1 -I trunk0p.20 10.20.6.2"
+
+begin "IPv6: the firewall lets the tunnel port in, the test finds it, the tunnel runs direct"
+
+x fw6 "nft add element ip6 fw open '{ 51822 }'"
+# A restarted client is tested at once.
+x v6c "wl-daemon restart"
+wait_eq 90 "v6s1: the tunnel to v6c runs direct now" "confirmed direct up" \
+  v6_peer v6s1 v6c '"\(.identity_state) \(.tunnel) \(.port_state)"'
+wait_eq 30 "v6c: its tunnel to v6s1 too" "direct" v6_peer v6c v6s1 .tunnel
+check "v6s1 sends to the address of v6c" \
+  x v6s1 "bridge fdb show dev \$(tun v6c) | grep -q '^00:00:00:00:00:00 dst 2001:db8:66::11 '"
+wait_for 30 "VLAN 20: v6c reaches v6s2 through v6s1 (direct)" \
+  x v6c "ping -c 2 -i 0.2 -W 1 -I trunk0p.20 10.20.6.2"
+x fw6 "nft flush set ip6 fw open"
