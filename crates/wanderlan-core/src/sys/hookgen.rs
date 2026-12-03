@@ -320,7 +320,8 @@ mod tests {
 
     use super::*;
     use crate::sys::hook::{
-        BreakoutHook, BreakoutVlan, DhcpFrom, Divert, Learn, Mss, SplitFrom, ToPort, TunnelPackets,
+        BreakoutHook, BreakoutVlan, DhcpFrom, Divert, LEARN_KEY_SIZE, Learn, Mss, SplitFrom,
+        ToPort, TunnelPackets,
     };
     use crate::sys::tc::{Direction, TcAction};
 
@@ -461,7 +462,11 @@ mod tests {
         } else {
             [(51822, [0x12_3456].into())].into()
         };
-        Learn { l3, ports }
+        Learn {
+            l3,
+            v6: false,
+            ports,
+        }
     }
 
     /// Clearing the hash of the tunnel packets on an uplink: one tunnel
@@ -472,7 +477,11 @@ mod tests {
         } else {
             [51822].into()
         };
-        TunnelPackets { l3, ports }
+        TunnelPackets {
+            l3,
+            v6: false,
+            ports,
+        }
     }
 
     /// DHCP requests from two trunk ports, one of them in two VLANs.
@@ -601,35 +610,49 @@ mod tests {
             ..HookSpec::new(Direction::Egress)
         });
         // An uplink: with and without Ethernet, one or several tunnel
-        // ports.
+        // ports; tunnel packets over IPv4, and over IPv6 too.
         for l3 in [false, true] {
             for many in [false, true] {
-                out.push(HookSpec {
-                    learn: Some(learn(l3, many)),
-                    ..HookSpec::new(Direction::Ingress)
-                });
-                // With RPS on the tunnels: alone, and after learning.
-                out.push(HookSpec {
-                    rehash: Some(rehash(l3, many)),
-                    ..HookSpec::new(Direction::Ingress)
-                });
-                out.push(HookSpec {
-                    learn: Some(learn(l3, many)),
-                    rehash: Some(rehash(l3, many)),
-                    ..HookSpec::new(Direction::Ingress)
-                });
-                // ECN into the tagged frames: alone (every uplink of a box
-                // with tunnels), and after the others.
-                out.push(HookSpec {
-                    ecn: Some(rehash(l3, many)),
-                    ..HookSpec::new(Direction::Ingress)
-                });
-                out.push(HookSpec {
-                    learn: Some(learn(l3, many)),
-                    rehash: Some(rehash(l3, many)),
-                    ecn: Some(rehash(l3, many)),
-                    ..HookSpec::new(Direction::Ingress)
-                });
+                for v6 in [false, true] {
+                    let learning = || {
+                        Some(Learn {
+                            v6,
+                            ..learn(l3, many)
+                        })
+                    };
+                    let packets = || {
+                        Some(TunnelPackets {
+                            v6,
+                            ..rehash(l3, many)
+                        })
+                    };
+                    out.push(HookSpec {
+                        learn: learning(),
+                        ..HookSpec::new(Direction::Ingress)
+                    });
+                    // With RPS on the tunnels: alone, and after learning.
+                    out.push(HookSpec {
+                        rehash: packets(),
+                        ..HookSpec::new(Direction::Ingress)
+                    });
+                    out.push(HookSpec {
+                        learn: learning(),
+                        rehash: packets(),
+                        ..HookSpec::new(Direction::Ingress)
+                    });
+                    // ECN into the tagged frames: alone (every uplink of a
+                    // box with tunnels), and after the others.
+                    out.push(HookSpec {
+                        ecn: packets(),
+                        ..HookSpec::new(Direction::Ingress)
+                    });
+                    out.push(HookSpec {
+                        learn: learning(),
+                        rehash: packets(),
+                        ecn: packets(),
+                        ..HookSpec::new(Direction::Ingress)
+                    });
+                }
             }
         }
         // The local breakouts: a trunk port (incoming: after its VLAN
@@ -696,7 +719,10 @@ mod tests {
             dhcp: dhcp(),
             mss: Some(MSS),
             rehash: Some(rehash(false, true)),
-            ecn: Some(rehash(false, true)),
+            ecn: Some(TunnelPackets {
+                v6: true,
+                ..rehash(false, true)
+            }),
             frag: Some(1446),
             breakout: every,
             ..HookSpec::new(Direction::Egress)
@@ -1646,7 +1672,7 @@ mod tests {
                         _ => 0,
                     };
                     let (key, value) = match st.regs[1] {
-                        Some(Reg::Map(MAP_LEARN)) => (12, 8),
+                        Some(Reg::Map(MAP_LEARN)) => (i64::from(LEARN_KEY_SIZE), 8),
                         Some(Reg::Map(MAP_COUNT | MAP_SEEN)) => (4, 8),
                         Some(Reg::Map(MAP_DHCP)) => (12, 32),
                         _ => (8, 8),
@@ -1740,7 +1766,9 @@ mod tests {
             fn new() -> Self {
                 let two = |f: &dyn Fn() -> Map| [f(), f()];
                 Self {
-                    learn: two(&|| Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap()),
+                    learn: two(&|| {
+                        Map::lru_hash(LEARN_MAP, LEARN_KEY_SIZE, 8, LEARN_MAP_SIZE).unwrap()
+                    }),
                     routers: two(&|| Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap()),
                     count: two(&|| Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE).unwrap()),
                 }
@@ -1931,7 +1959,10 @@ mod tests {
             ];
             vx.extend_from_slice(&[2, 0x77, 0x6c, 0, 0, 1, 2, 0, 0, 0, 0x0c, 1, 0x88, 0xb5]);
             vx.resize(8 + 8 + 60, 0);
-            out.push(with("keepalive", v4(17, vx), &|f| {
+            out.push(with("keepalive", v4(17, vx.clone()), &|f| {
+                f[..6].copy_from_slice(&[0; 6]);
+            }));
+            out.push(with("keepalive over IPv6", v6(17, vx), &|f| {
                 f[..6].copy_from_slice(&[0; 6]);
             }));
             out.push(with("SSDP", v4(17, udp(64)), &|f| {
@@ -2007,11 +2038,44 @@ mod tests {
             ));
             out.push((
                 format!("tunnel: ECT(1) around tagged IPv6 ECT(0), {WITH_UDP_CHECKSUM}"),
-                tunnel(1, tagged(v6ect0, &[[0x88, 0xa8, 0, 40]]), true),
+                tunnel(1, tagged(v6ect0.clone(), &[[0x88, 0xa8, 0, 40]]), true),
             ));
             out.push((
                 "tunnel: CE around two tags".into(),
-                tunnel(3, tagged(ect0, &[[0x88, 0xa8, 0, 40], q30]), false),
+                tunnel(3, tagged(ect0.clone(), &[[0x88, 0xa8, 0, 40], q30]), false),
+            ));
+            // The same over IPv6 (its ECN bits outside in the traffic class,
+            // which no checksum covers).
+            let tunnel6 = |outer: u8, inner: Vec<u8>, sum: bool| -> Vec<u8> {
+                let mut f = tunnel(0, inner, sum);
+                let mut l4 = f.split_off(34);
+                l4[6..8].fill(0);
+                let mut f = v6(17, l4);
+                if !sum {
+                    f[60..62].fill(0);
+                }
+                f[15] |= outer << 4;
+                f
+            };
+            out.push((
+                format!("tunnel over IPv6: CE around tagged IPv4 ECT(0), {WITH_UDP_CHECKSUM}"),
+                tunnel6(3, tagged(ect0.clone(), &[q30]), true),
+            ));
+            out.push((
+                "tunnel over IPv6: CE around tagged IPv4 Not-ECT".into(),
+                tunnel6(3, tagged(udp4.clone(), &[q30]), true),
+            ));
+            out.push((
+                "tunnel over IPv6: ECT(1) around tagged IPv6 ECT(0)".into(),
+                tunnel6(1, tagged(v6ect0.clone(), &[q30]), false),
+            ));
+            out.push((
+                format!("tunnel over IPv6: ECT(1) around tagged IPv6 ECT(0), {WITH_UDP_CHECKSUM}"),
+                tunnel6(1, tagged(v6ect0, &[q30]), true),
+            ));
+            out.push((
+                format!("tunnel over IPv6: CE around two tags, {WITH_UDP_CHECKSUM}"),
+                tunnel6(3, tagged(ect0, &[[0x88, 0xa8, 0, 40], q30]), true),
             ));
             out
         }
@@ -2020,14 +2084,21 @@ mod tests {
         /// checksum that must still be right after every program.
         const WITH_UDP_CHECKSUM: &str = "with a UDP checksum";
 
-        /// The UDP checksum of `frame` (Ethernet, IPv4 without options,
-        /// UDP) is right.
+        /// The UDP checksum of `frame` (Ethernet, IPv4 without options or
+        /// IPv6, UDP) is right.
         fn udp_checksum_right(frame: &[u8]) -> bool {
-            let len = usize::from(u16::from_be_bytes([frame[38], frame[39]]));
-            let Some(udp) = frame.get(34..34 + len) else {
+            let (at, pseudo) = if frame[12..14] == [0x86, 0xdd] {
+                (
+                    54,
+                    [&frame[22..54], &[0, 0], &frame[58..60], &[0, 0, 0, 17]].concat(),
+                )
+            } else {
+                (34, [&frame[26..34], &[0, 17], &frame[38..40]].concat())
+            };
+            let len = usize::from(u16::from_be_bytes([frame[at + 4], frame[at + 5]]));
+            let Some(udp) = frame.get(at..at + len) else {
                 return false;
             };
-            let pseudo = [&frame[26..34], &[0, 17], &frame[38..40]].concat();
             let mut sum: u32 = pseudo
                 .chunks(2)
                 .chain(udp.chunks(2))
@@ -2125,6 +2196,12 @@ mod tests {
         use super::*;
         use crate::sys::bpf::{Map, restricted, test_run_repeat};
         use crate::sys::hook::{LEARN_MAP, LEARN_MAP_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE};
+
+        /// The map of the learned endpoints, with the capabilities of the
+        /// service.
+        fn learn_map() -> Map {
+            restricted(|| Map::lru_hash(LEARN_MAP, LEARN_KEY_SIZE, 8, LEARN_MAP_SIZE).unwrap())
+        }
 
         /// Runs per call, the kernel's mean of them one value.
         const REPEAT: u32 = 1_000_000;
@@ -2237,8 +2314,9 @@ mod tests {
         /// scale), a small datagram, an IPv4 packet too large for a path of
         /// 1500 bytes (1446 inside the tunnel), a full IPv6 segment that
         /// fits it, and tunnel packets as an uplink gets them (UDP to port
-        /// 51822, VXLAN, a full frame inside; one with CE outside around a
-        /// tagged IPv4 ECT(0) frame, which the first run writes).
+        /// 51822, VXLAN, a full frame inside, over IPv4 and IPv6; one with
+        /// CE outside around a tagged IPv4 ECT(0) frame, which the first
+        /// run writes).
         pub(super) fn frames() -> Vec<(&'static str, Vec<u8>)> {
             let syn = [
                 2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7,
@@ -2246,6 +2324,9 @@ mod tests {
             let mut tunnel = udp(1472);
             tunnel[2..4].copy_from_slice(&51822u16.to_be_bytes());
             tunnel[8..16].copy_from_slice(&[8, 0, 0, 0, 0x12, 0x34, 0x56, 0]);
+            let mut tunnel6 = tunnel.clone();
+            tunnel6.truncate(8 + 1452);
+            tunnel6[4..6].copy_from_slice(&(8u16 + 1452).to_be_bytes());
             // The ECN bits of the IPv4 header at `ip`, its checksum anew.
             let ecn = |f: &mut Vec<u8>, ip: usize, ecn: u8| {
                 f[ip + 1] = (f[ip + 1] & !3) | ecn;
@@ -2272,6 +2353,7 @@ mod tests {
                 ("IPv4 1500 B (UDP)", v4(UDP, udp(1472))),
                 ("IPv6 TCP 1446 B", v6(TCP, tcp(ACK, &TS, 1374))),
                 ("tunnel packet 1500 B", v4(UDP, tunnel)),
+                ("tunnel packet over IPv6 1500 B", v6(UDP, tunnel6)),
                 ("tunnel packet, CE", marked),
             ]
         }
@@ -2376,6 +2458,24 @@ mod tests {
                     },
                 ),
                 (
+                    "learn + rehash + ECN, IPv6 too, 1 client (uplink, in)",
+                    HookSpec {
+                        learn: Some(Learn {
+                            v6: true,
+                            ..learn(false, false)
+                        }),
+                        rehash: Some(TunnelPackets {
+                            v6: true,
+                            ..rehash(false, false)
+                        }),
+                        ecn: Some(TunnelPackets {
+                            v6: true,
+                            ..rehash(false, false)
+                        }),
+                        ..ingress.clone()
+                    },
+                ),
+                (
                     "VLAN, 300 rules (trunk, in)",
                     HookSpec {
                         vlan: many,
@@ -2440,7 +2540,7 @@ mod tests {
         #[test]
         #[ignore = "a measurement: scripts/bpf-cost.sh --veth"]
         fn veth_only() {
-            let learn = restricted(|| Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap());
+            let learn = learn_map();
             let routers =
                 restricted(|| Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap());
             let maps = Maps {
@@ -2464,7 +2564,7 @@ mod tests {
         #[test]
         #[ignore = "a measurement: scripts/bpf-cost.sh"]
         fn per_block() {
-            let learn = restricted(|| Map::lru_hash(LEARN_MAP, 12, 8, LEARN_MAP_SIZE).unwrap());
+            let learn = learn_map();
             let routers =
                 restricted(|| Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap());
             let maps = Maps {

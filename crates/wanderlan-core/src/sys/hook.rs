@@ -22,6 +22,7 @@
 //! same frame).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 
 use super::bpf::Access;
@@ -110,17 +111,26 @@ pub struct Learn {
     /// The interface carries IP packets without an Ethernet header
     /// (WireGuard, PPP, a tunnel of IP): they start at offset 0, not 14.
     pub l3: bool,
+    /// The tunnel packets may come over IPv6 too (see
+    /// [`TunnelPackets::v6`]).
+    pub v6: bool,
     /// The VNIs of the clients by tunnel port.
     pub ports: BTreeMap<u16, BTreeSet<u32>>,
 }
 
 /// The tunnel packets a block of an uplink looks at as they come in: IPv4
-/// and UDP to these ports.
+/// (and IPv6, [`TunnelPackets::v6`]) and UDP to these ports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelPackets {
     /// The interface carries IP packets without an Ethernet header (see
     /// [`Learn::l3`]).
     pub l3: bool,
+    /// The tunnel packets may come over IPv6 too (the box has tunnels over
+    /// IPv6): the block looks at IPv6 packets as well. Without it, the
+    /// code for them is not there; with it, an IPv4 frame costs what it
+    /// cost without (the IPv6 code is reached through the comparison of
+    /// the protocol only), any other one comparison more.
+    pub v6: bool,
     /// The tunnel ports of the box.
     pub ports: BTreeSet<u16>,
 }
@@ -224,10 +234,19 @@ pub const ROUTERS6_TIMEOUT_SECS: u64 = 7200;
 
 /// Name of the map of the learned endpoints (LRU hash, owned by the daemon,
 /// not pinned): key [`LearnKey`], value the time of the last keepalive (u64,
-/// nanoseconds of `CLOCK_MONOTONIC`, as `bpf_ktime_get_ns`).
+/// nanoseconds of `CLOCK_MONOTONIC`, as `bpf_ktime_get_ns`). Every daemon
+/// makes its own and loads the programs that learn into it anew, also those
+/// a daemon before left in place (see `crate::reconcile::hooks`): no
+/// program of another version ever writes into it, so the layout of its key
+/// may change from one version to the next (12 bytes up to 1.1.x, IPv4
+/// only; 24 since, see [`LearnKey`]), after an upgrade and a downgrade
+/// alike.
 pub const LEARN_MAP: &str = "wl_learn";
 /// Entries of the map (the oldest go first when it is full).
 pub const LEARN_MAP_SIZE: u32 = 4096;
+/// The size of a key of the map ([`LearnKey`]).
+pub const LEARN_KEY_SIZE: u32 = 24;
+const _: () = assert!(std::mem::size_of::<LearnKey>() == LEARN_KEY_SIZE as usize);
 
 /// Name of the map of the counters of the programs (a hash with a value per
 /// CPU, owned by the daemon, not pinned): key the interface the program runs
@@ -271,18 +290,77 @@ impl Count {
     }
 }
 
-/// The key of the map [`LEARN_MAP`] (12 bytes).
+/// The key of the map [`LEARN_MAP`] (24 bytes, [`LEARN_KEY_SIZE`]): the
+/// tunnel packets of both families in one map, those over IPv4 by an
+/// IPv4-mapped address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(C)]
 pub struct LearnKey {
-    /// Source address of the tunnel packet (as on the wire).
-    pub saddr: [u8; 4],
+    /// Source address of the tunnel packet (as on the wire): an IPv6
+    /// address, one of IPv4 as `::ffff:a.b.c.d` (no IPv6 packet comes from
+    /// such an address: `ip6_rcv_core` drops it, and so does the program).
+    pub saddr: [u8; 16],
     /// Its source port (as on the wire).
     pub sport: [u8; 2],
     /// Its destination port, the tunnel port (as on the wire).
     pub dport: [u8; 2],
     /// The VNI (in the byte order of the host).
     pub vni: u32,
+}
+
+impl LearnKey {
+    /// The key of a tunnel packet from `source` to the tunnel port `port`
+    /// in VNI `vni` (an address of IPv4 mapped).
+    pub fn new(source: SocketAddr, port: u16, vni: u32) -> Self {
+        let saddr = match source.ip() {
+            IpAddr::V4(a) => a.to_ipv6_mapped(),
+            IpAddr::V6(a) => a,
+        };
+        Self {
+            saddr: saddr.octets(),
+            sport: source.port().to_be_bytes(),
+            dport: port.to_be_bytes(),
+            vni,
+        }
+    }
+
+    /// Where the tunnel packet came from: its source address (IPv4 where
+    /// it is mapped) and port.
+    pub fn source(&self) -> SocketAddr {
+        SocketAddr::new(
+            Ipv6Addr::from(self.saddr).to_canonical(),
+            u16::from_be_bytes(self.sport),
+        )
+    }
+
+    /// The tunnel port it went to.
+    pub fn port(&self) -> u16 {
+        u16::from_be_bytes(self.dport)
+    }
+
+    /// The key as the map has it.
+    pub fn to_bytes(&self) -> [u8; LEARN_KEY_SIZE as usize] {
+        let mut out = [0; LEARN_KEY_SIZE as usize];
+        out[..16].copy_from_slice(&self.saddr);
+        out[16..18].copy_from_slice(&self.sport);
+        out[18..20].copy_from_slice(&self.dport);
+        out[20..].copy_from_slice(&self.vni.to_ne_bytes());
+        out
+    }
+
+    /// A key from its bytes in the map; `None` for any other size (a map of
+    /// another layout).
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let b: [u8; LEARN_KEY_SIZE as usize] = bytes.try_into().ok()?;
+        let mut saddr = [0; 16];
+        saddr.copy_from_slice(&b[..16]);
+        Some(Self {
+            saddr,
+            sport: [b[16], b[17]],
+            dport: [b[18], b[19]],
+            vni: u32::from_ne_bytes([b[20], b[21], b[22], b[23]]),
+        })
+    }
 }
 
 /// Where frames come from that a tunnel does not pass on (split horizon),
@@ -461,6 +539,9 @@ impl HookSpec {
         if self.ecn.is_some() {
             rest.push("ecn".into());
         }
+        if self.uplink_v6() {
+            rest.push("v6".into());
+        }
         if let Some(limit) = self.frag {
             rest.push(format!("frag={limit}"));
         }
@@ -499,6 +580,14 @@ impl HookSpec {
             }
         }
         out
+    }
+
+    /// A block of an uplink looks at tunnel packets over IPv6 too
+    /// ([`TunnelPackets::v6`]).
+    fn uplink_v6(&self) -> bool {
+        self.learn.as_ref().is_some_and(|l| l.v6)
+            || self.rehash.as_ref().is_some_and(|r| r.v6)
+            || self.ecn.as_ref().is_some_and(|e| e.v6)
     }
 
     /// The name of the filter: prefix, direction and hash, then
@@ -611,6 +700,9 @@ impl HookSpec {
                 "the ECN of tunnel packets to port {} reaches their tagged frames",
                 ports.join(", ")
             ));
+        }
+        if self.uplink_v6() {
+            parts.push("tunnel packets over IPv6 too".into());
         }
         if let Some(limit) = self.frag {
             parts.push(format!(

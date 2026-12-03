@@ -10,6 +10,37 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The programs of the uplinks are ready for tunnel packets over IPv6
+
+- Not usable yet: the tunnels still run over IPv4 (site addresses,
+  sockets, the VXLAN interfaces and nftables follow). Until a box has
+  tunnels over IPv6 the daemon builds the programs of its uplinks without
+  the parts for IPv6, as before.
+- Learning where the clients behind NAT are takes keepalives over IPv6 as
+  `ip6_rcv_core` lets them through: version 6, the payload within the
+  frame, UDP right after the header (one behind an extension header is not
+  learned), for this host, no VLAN tag but one of VLAN 0, a source that is
+  no multicast, loopback or IPv4-mapped address.
+- The map of the learned endpoints (`wl_learn`) has keys of 24 bytes for
+  both families, the source of a packet over IPv4 mapped
+  (`::ffff:a.b.c.d`). The map is not pinned: every daemon makes its own and
+  loads the programs that learn into it anew, so after an upgrade or a
+  downgrade no program writes keys of the other layout into it. The daemon
+  reads an endpoint over IPv6 but uses it only once tunnels can take one.
+- Clearing the flow hash of the tunnel packets (`rps_tunnel`) and carrying
+  their ECN into the tagged frames inside work over IPv6 too: the ECN bits
+  of the traffic class are combined as RFC 6040 says and cleared outside;
+  no checksum of IPv6 covers them (the pseudo header of UDP neither), the
+  NIC's checksum over the frame follows.
+- An IPv4 frame costs the programs what it cost before: the code for IPv6
+  is reached through the comparison of the protocol only (a keepalive that
+  is learned four instructions more, for the longer key). A program with
+  the parts for IPv6 says `v6` in its name.
+- Kernel tests of the new ways, among them a tunnel over IPv6 whose UDP
+  checks the checksums. Over IPv6 every kernel tested leaves the ECN of a
+  tagged frame as over IPv4 (16 of 64 cases not as RFC 6040 says without
+  the program).
+
 ### The bridge of the default trunk can have another name
 
 - `bridge` in `local.toml` names the bridge of the default trunk and its

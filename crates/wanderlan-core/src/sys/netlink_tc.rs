@@ -55,8 +55,8 @@ use super::bpf::{Access, Map};
 use super::breakout::Router6;
 use super::frag::{self, FRAG_HANDLE, FRAG_PRIO};
 use super::hook::{
-    self, COUNT_MAP, COUNT_MAP_SIZE, Count, HOOK_HANDLE, HOOK_PRIO, HookSpec, LEARN_MAP,
-    LEARN_MAP_SIZE, LearnKey, ROUTERS6_MAP, ROUTERS6_MAP_SIZE, ROUTERS6_TIMEOUT_SECS,
+    self, COUNT_MAP, COUNT_MAP_SIZE, Count, HOOK_HANDLE, HOOK_PRIO, HookSpec, LEARN_KEY_SIZE,
+    LEARN_MAP, LEARN_MAP_SIZE, LearnKey, ROUTERS6_MAP, ROUTERS6_MAP_SIZE, ROUTERS6_TIMEOUT_SECS,
 };
 use super::netlink::Netlink;
 use super::nft_ip::{ENDPOINT_TIMEOUT_SECS, Seen};
@@ -117,10 +117,8 @@ fn header(index: u32, handle: u32, parent: u32, info: u32) -> SysResult<TcMessag
     Ok(msg)
 }
 
-/// The size of a key of the map of the learned endpoints.
-const LEARN_KEY_SIZE: u32 = 12;
-const _: () = assert!(std::mem::size_of::<LearnKey>() == LEARN_KEY_SIZE as usize);
-/// The size of its values (the time of the last keepalive).
+/// The size of the values of the map of the learned endpoints (the time of
+/// the last keepalive).
 const LEARN_VALUE_SIZE: u32 = 8;
 /// The size of a key of the map of the IPv6 routers (`(id << 48) | MAC`)
 /// and of its values (the time it was seen first).
@@ -381,15 +379,17 @@ impl Programs {
         };
         let mut out = Vec::new();
         for (key, value) in map.entries()? {
-            let (Some(key), Ok(at)) = (learn_key(&key), <[u8; 8]>::try_from(value.as_slice()))
-            else {
+            let (Some(key), Ok(at)) = (
+                LearnKey::from_bytes(&key),
+                <[u8; 8]>::try_from(value.as_slice()),
+            ) else {
                 continue;
             };
             let age = Duration::from_nanos(now.saturating_sub(u64::from_ne_bytes(at)));
             if age < timeout {
                 out.push(Seen { key, age });
             } else {
-                let _ = map.delete(&key_bytes(&key));
+                let _ = map.delete(&key.to_bytes());
             }
         }
         Ok(out)
@@ -469,27 +469,6 @@ fn router6_key(bytes: &[u8]) -> Option<(u16, [u8; 6])> {
     let id = u16::try_from(key >> 48).ok()?;
     let [_, _, mac @ ..] = key.to_be_bytes();
     Some((id, mac))
-}
-
-/// A key of the map of the learned endpoints, from its bytes.
-fn learn_key(bytes: &[u8]) -> Option<LearnKey> {
-    let b: [u8; 12] = bytes.try_into().ok()?;
-    Some(LearnKey {
-        saddr: [b[0], b[1], b[2], b[3]],
-        sport: [b[4], b[5]],
-        dport: [b[6], b[7]],
-        vni: u32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
-    })
-}
-
-/// The bytes of a key, as the map has them.
-fn key_bytes(key: &LearnKey) -> [u8; 12] {
-    let mut out = [0; 12];
-    out[..4].copy_from_slice(&key.saddr);
-    out[4..6].copy_from_slice(&key.sport);
-    out[6..8].copy_from_slice(&key.dport);
-    out[8..].copy_from_slice(&key.vni.to_ne_bytes());
-    out
 }
 
 /// The time of `CLOCK_MONOTONIC` in nanoseconds (that of
@@ -1405,19 +1384,25 @@ mod tests {
 
     #[test]
     fn the_keys_of_the_map_read_back() {
-        let key = LearnKey {
-            saddr: [203, 0, 113, 7],
-            sport: 40001_u16.to_be_bytes(),
-            dport: 51822_u16.to_be_bytes(),
-            vni: 0x12_3456,
-        };
-        assert_eq!(learn_key(&key_bytes(&key)), Some(key));
-        assert_eq!(learn_key(&[0; 8]), None);
+        let source = "203.0.113.7:40001".parse().unwrap();
+        let key = LearnKey::new(source, 51822, 0x12_3456);
+        assert_eq!(LearnKey::from_bytes(&key.to_bytes()), Some(key));
+        // An IPv4 source mapped, read back as IPv4.
+        assert_eq!(key.source(), source);
+        assert_eq!(key.port(), 51822);
+        // A key of the layout of 1.1.x (12 bytes) is none.
+        assert_eq!(LearnKey::from_bytes(&[0; 12]), None);
         // As the kernel has the struct (repr(C), no padding).
-        assert_eq!(
-            &key_bytes(&key)[..8],
-            &[203, 0, 113, 7, 0x9c, 0x41, 0xca, 0x6e]
-        );
+        let mut mapped = [0; 16];
+        mapped[10..].copy_from_slice(&[0xff, 0xff, 203, 0, 113, 7]);
+        assert_eq!(key.saddr, mapped);
+        assert_eq!(&key.to_bytes()[16..20], &[0x9c, 0x41, 0xca, 0x6e]);
+        assert_eq!(&key.to_bytes()[20..], &0x12_3456_u32.to_ne_bytes());
+        assert_eq!(LEARN_KEY_SIZE, 24);
+        let v6 = "[2001:db8::7]:40001".parse().unwrap();
+        let key = LearnKey::new(v6, 51822, 7);
+        assert_eq!(key.source(), v6);
+        assert_eq!(key.saddr[..4], [0x20, 0x01, 0x0d, 0xb8]);
         assert!(monotonic_ns() > 0);
         // A router of the breakout 4106 (VLAN 10 of the second segment), the
         // MAC address in the low 48 bits as read from the frame.

@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use nftables::helper;
@@ -219,15 +219,15 @@ pub fn endpoints(seen: &[Seen], rules: &BTreeSet<LearnRule>) -> BTreeMap<String,
         .collect();
     let mut out: BTreeMap<String, Vec<Learned>> = BTreeMap::new();
     for s in seen.iter().filter(|s| s.age < timeout) {
-        let port = u16::from_be_bytes(s.key.dport);
-        if let Some(client) = clients.get(&(port, s.key.vni)) {
-            out.entry((*client).to_string()).or_default().push(Learned {
-                addr: SocketAddrV4::new(
-                    Ipv4Addr::from(s.key.saddr),
-                    u16::from_be_bytes(s.key.sport),
-                ),
-                age: s.age,
-            });
+        // IPv6 transport: an endpoint over IPv6 waits for tunnels that
+        // take one (the remote of a tunnel is IPv4 so far).
+        let SocketAddr::V4(addr) = s.key.source() else {
+            continue;
+        };
+        if let Some(client) = clients.get(&(s.key.port(), s.key.vni)) {
+            out.entry((*client).to_string())
+                .or_default()
+                .push(Learned { addr, age: s.age });
         }
     }
     for learned in out.values_mut() {
@@ -603,12 +603,7 @@ mod tests {
     #[test]
     fn the_keepalives_give_each_client_its_endpoints() {
         let seen = |ip: [u8; 4], sport: u16, dport: u16, vni: u32, age: u64| Seen {
-            key: LearnKey {
-                saddr: ip,
-                sport: sport.to_be_bytes(),
-                dport: dport.to_be_bytes(),
-                vni,
-            },
+            key: LearnKey::new(SocketAddr::from((ip, sport)), dport, vni),
             age: Duration::from_secs(age),
         };
         let rules: BTreeSet<LearnRule> = [
@@ -635,6 +630,11 @@ mod tests {
         ];
         // More than a set of 1.1.x held: the newest.
         all.extend((0..10).map(|i| seen([192, 0, 2, 1], 1000 + i, 51822, 7, 40 + u64::from(i))));
+        // Over IPv6: not yet an endpoint (the tunnels run over IPv4).
+        all.push(Seen {
+            key: LearnKey::new("[2001:db8::9]:5000".parse().unwrap(), 51822, 7),
+            age: Duration::from_secs(1),
+        });
         let out = endpoints(&all, &rules);
         assert_eq!(out.len(), 2);
         let lab = &out["vx-lab"];

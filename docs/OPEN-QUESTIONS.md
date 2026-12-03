@@ -132,9 +132,11 @@ need a decision by the project owner.
     kernel that does it one day finds nothing left to do. Should this go
     upstream (the network header of a tagged frame at its IP header in
     `vxlan_rcv`, or `IP_ECN_decapsulate` past the tag)? Not handled: an
-    outer header with IP options, fragments of tunnel packets (their ECN
-    must stay the same in every fragment), outer IPv6 (the tunnels run over
-    IPv4).
+    outer header with IP options or IPv6 extension headers, fragments of
+    tunnel packets (their ECN must stay the same in every fragment). Over
+    IPv6 the kernel leaves tagged frames alike (the kernel test, every
+    kernel tested); the program handles an outer IPv6 header where the box
+    has tunnels over IPv6 (prepared: the tunnels run over IPv4 so far).
 16. **Moving between TCX and cls_bpf while the daemon runs.** It happens
     only where a daemon finds the programs of one before it the other way
     (started without the cleanup of the unit, which removes everything at

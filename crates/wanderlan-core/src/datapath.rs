@@ -171,6 +171,7 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
         }
     }
     // Where the tunnel packets of the clients behind NAT come in.
+    let v6 = transport_v6(desired);
     let ports = desired.learn.ports();
     if !ports.is_empty() {
         for link in uplinks(desired, actual) {
@@ -178,6 +179,7 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
                 .or_insert_with(|| HookSpec::new(Direction::Ingress))
                 .learn = Some(Learn {
                 l3: link.link_type != ARPHRD_ETHER,
+                v6,
                 ports: ports.clone(),
             });
         }
@@ -191,6 +193,7 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
                 .or_insert_with(|| HookSpec::new(Direction::Ingress))
                 .rehash = Some(TunnelPackets {
                 l3: link.link_type != ARPHRD_ETHER,
+                v6,
                 ports: rehash.clone(),
             });
         }
@@ -204,6 +207,7 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
                 .or_insert_with(|| HookSpec::new(Direction::Ingress))
                 .ecn = Some(TunnelPackets {
                 l3: link.link_type != ARPHRD_ETHER,
+                v6,
                 ports: ecn.clone(),
             });
         }
@@ -269,6 +273,15 @@ fn rehash_ports(desired: &Desired) -> BTreeSet<u16> {
         .filter(|t| t.rps)
         .map(|t| t.params.port)
         .collect()
+}
+
+/// True if the tunnel packets may come over IPv6: the box has a tunnel
+/// over IPv6. The blocks of the uplinks look at IPv6 packets then too
+/// ([`TunnelPackets::v6`]); without, their code for them is left out.
+fn transport_v6(_desired: &Desired) -> bool {
+    // TODO(ipv6 transport): true where a tunnel of the box runs over IPv6
+    // (its ends have IPv6 site addresses), once the config has them.
+    false
 }
 
 /// The tunnel ports of the box (those of its tunnels).
