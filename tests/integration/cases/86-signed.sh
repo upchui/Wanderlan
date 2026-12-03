@@ -19,8 +19,13 @@ begin "Signatures: a server with a manipulated network text is refused"
 
 # (Read before: `jqs` in a pipe would eat the lines of the next command.)
 id5=$(jqs site5 .site_id)
-rev3=$(jqs site3 .revision)
 fp=$(jqs site1 .fingerprint)
+# Every server has the same network first: the manipulated one must be
+# newer than what each of them has.
+for s in site2 site3 site4; do
+  wait_eq 60 "$s has the network of site1" "$fp" jqs "$s" .fingerprint
+done
+rev3=$(jqs site3 .revision)
 # A key no box holds (the bytes 1 to 32).
 fake="AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
 check "site5 has an identity ($id5)" grep -qE '^[A-Za-z0-9+/]{43}=$' <<<"$id5"
