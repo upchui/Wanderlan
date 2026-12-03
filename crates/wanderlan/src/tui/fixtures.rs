@@ -195,6 +195,7 @@ pub fn status() -> Status {
         bpf_access: None,
         bpf_attach: None,
         bpf_programs: Vec::new(),
+        signatures: None,
         peers: vec![
             PeerStatus {
                 macs: 12,
@@ -288,6 +289,7 @@ pub fn unconfigured_status() -> Status {
         bpf_access: None,
         bpf_attach: None,
         bpf_programs: Vec::new(),
+        signatures: None,
         peers: Vec::new(),
         sites: Vec::new(),
         blocked: Vec::new(),

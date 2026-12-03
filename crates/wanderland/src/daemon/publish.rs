@@ -4,6 +4,7 @@
 
 use wanderlan_core::config::render_network_wire;
 use wanderlan_core::mtu::wire::Announce;
+use wanderlan_core::signed::Records;
 
 use super::*;
 use crate::probe::Me;
@@ -11,15 +12,18 @@ use crate::probe::Me;
 /// Former control ports that answer on at most (after several changes).
 const MAX_FORMER: usize = 4;
 
-/// What the peers get of the confirmed network, made once per network and
-/// what it was made from: [`Controller::publish`] runs often, and the view
-/// of a client costs much with many sites. A refusal goes before a view
-/// afterwards (it is none of the network's).
+/// What the peers get of the confirmed network, made once per network, what
+/// it was made from and its signatures: [`Controller::publish`] runs often,
+/// and the view of a client costs much with many sites. A refusal goes
+/// before a view afterwards (it is none of the network's).
 #[derive(Default)]
 pub(super) struct ViewCache {
-    /// The network, what it was made from, and its version (the rest is of
-    /// them). The network itself: its fingerprint leaves out the revision.
-    key: Option<(Network, Ancestry, Version)>,
+    /// The network, what it was made from, its version and the generation
+    /// of its signatures (the rest is of them). The network itself: its
+    /// fingerprint leaves out the revision.
+    key: Option<(Network, Ancestry, Version, u64)>,
+    /// The signatures of the network.
+    records: Records,
     /// What the views were made from.
     base: Ancestry,
     /// The network as the servers and the uplink get it.
@@ -29,20 +33,34 @@ pub(super) struct ViewCache {
 }
 
 impl ViewCache {
-    /// The version of `network`, made from `ancestry`; the views start over
-    /// where either is another than theirs.
-    fn keep(&mut self, network: &Network, ancestry: &Ancestry) -> Version {
-        if let Some((n, a, version)) = &self.key
+    /// The version of `network`, made from `ancestry`, signed by `records`
+    /// (of the `generation`); the views start over where one of them is
+    /// another than theirs.
+    fn keep(
+        &mut self,
+        network: &Network,
+        ancestry: &Ancestry,
+        records: &Records,
+        generation: u64,
+    ) -> Version {
+        if let Some((n, a, version, g)) = &self.key
             && n == network
             && a == ancestry
+            && *g == generation
         {
             return version.clone();
         }
         let version = Version::of(network);
         *self = Self {
             base: ancestry.child(&version.fingerprint),
-            own: with_base(render_network_wire(network), ancestry),
-            key: Some((network.clone(), ancestry.clone(), version.clone())),
+            own: with_records(with_base(render_network_wire(network), ancestry), records),
+            key: Some((
+                network.clone(),
+                ancestry.clone(),
+                version.clone(),
+                generation,
+            )),
+            records: records.clone(),
             views: BTreeMap::new(),
         };
         version
@@ -52,10 +70,14 @@ impl ViewCache {
     /// (that of [`ViewCache::keep`]). Made from the whole network: a site
     /// that took it for a server's sees whether it holds its changes.
     fn view(&mut self, network: &Network, site: SiteId) -> &(Version, String) {
-        let base = &self.base;
+        let (base, records) = (&self.base, &self.records);
         self.views.entry(site).or_insert_with(|| {
             let v = view::view_for(network, site);
-            (Version::of(&v), with_base(render_network_wire(&v), base))
+            let text = with_base(render_network_wire(&v), base);
+            (
+                Version::of(&v),
+                with_records(text, &records.for_view(&v, site)),
+            )
         })
     }
 }
@@ -132,7 +154,12 @@ impl Controller {
             Some(c) => {
                 // Peers get the network in the form every version reads,
                 // with what it was made from (made once per network).
-                let own_version = self.view_cache.keep(&c.network, &self.sync.ancestry);
+                let own_version = self.view_cache.keep(
+                    &c.network,
+                    &self.sync.ancestry,
+                    &self.signing.records,
+                    self.signing.generation,
+                );
                 let uplink = c.self_site().and_then(|s| s.uplink);
                 for (name, addr) in peers.iter().chain(responders.iter()) {
                     // By address only what no current peer has: a former
@@ -231,6 +258,7 @@ impl Controller {
             announce,
             announce_to,
             me: self.identity.clone().map(Me),
+            signs: self.identity.is_some(),
             // Former peers (in grace) are told apart by their key too.
             keys: self
                 .peer_keys
@@ -421,7 +449,11 @@ mod tests {
             (&later, &ancestry),
             (&smaller, &ancestry),
         ] {
-            assert_eq!(cache.keep(network, ancestry), Version::of(network));
+            let records = Records::default();
+            assert_eq!(
+                cache.keep(network, ancestry, &records, 0),
+                Version::of(network)
+            );
             assert_eq!(cache.own, with_base(render_network_wire(network), ancestry));
             let base = ancestry.child(&config::fingerprint(network));
             let gone = SiteId::provisional("gone");

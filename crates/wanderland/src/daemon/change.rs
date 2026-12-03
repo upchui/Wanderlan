@@ -88,6 +88,7 @@ impl Controller {
         // Nothing the sync knew, also not what went to the uplink.
         // (`set_config(None)` put every peer in grace: none after a reset.)
         self.sync = SyncState::new(Instant::now());
+        self.signing = Signing::default();
         self.flushes.clear();
         self.invites.clear();
         self.join_failures.clear();
@@ -365,6 +366,7 @@ impl Controller {
         from_files: bool,
     ) -> Result<Applied, ApiError> {
         let lineage = self.sync.next_lineage.take();
+        let records = self.signing.incoming.take();
         if self.pending.is_some() {
             return Err(ApiError::new(
                 "another change is waiting for confirmation; confirm or roll it back first",
@@ -405,6 +407,10 @@ impl Controller {
                 .map_err(ApiError::new)?;
             self.ipv6_gate(&confirmed.network, &cfg.network, confirmed.self_id())
                 .map_err(ApiError::new)?;
+            // What it could not sign the others would refuse.
+            if let Some(why) = self.unsignable(&confirmed.network, &cfg.network, &[]) {
+                return Err(ApiError::new(why));
+            }
         }
         if source == ChangeSource::Local {
             // The first configuration takes ports no other network of the
@@ -481,6 +487,7 @@ impl Controller {
             lineage,
             announced: None,
             graced: std::mem::take(&mut self.sync.grace_added),
+            records,
         });
         self.events.emit(
             Level::Info,
@@ -651,6 +658,27 @@ impl Controller {
         }
         self.confirmed = Some(cfg.clone());
         self.set_config(Some(cfg.clone()));
+        // Signed: what this site changed itself (or let join), and what
+        // came with it.
+        let own = matches!(
+            pending.source,
+            ChangeSource::Local | ChangeSource::Join { .. }
+        );
+        // Taken over with a change of this site on the way in (a claim):
+        // the peers fetch it anyway.
+        let fresh = pending
+            .lineage
+            .as_ref()
+            .is_some_and(|l| l.source != config::fingerprint(&cfg.network));
+        self.settle_signing(
+            pending.previous.as_ref().map(|c| &c.network),
+            own,
+            fresh,
+            pending.records.clone(),
+        );
+        let Some(cfg) = self.confirmed.clone() else {
+            return Err(ApiError::new("there is no configuration"));
+        };
         // A change the user confirmed lifts the blocks of the loop guard
         // (it may have fixed the loop); an automatic confirmation does not.
         if user {

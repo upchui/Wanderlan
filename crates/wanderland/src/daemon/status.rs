@@ -166,6 +166,7 @@ impl Controller {
                 bpf_access: self.sys.bpf_access(),
                 bpf_attach: self.sys.bpf_attach(),
                 bpf_programs: programs,
+                signatures: None,
             };
         };
         let desired = derived
@@ -592,6 +593,7 @@ impl Controller {
             },
             bpf_attach: self.sys.bpf_attach(),
             bpf_programs: programs,
+            signatures: self.signature_status(),
         }
     }
 

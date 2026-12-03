@@ -6,6 +6,7 @@
 use wanderlan_core::config::{Diagnostic, render_network_wire};
 use wanderlan_core::merge3;
 use wanderlan_core::policy;
+use wanderlan_core::signed::Records;
 use wanderlan_core::sync;
 
 use super::*;
@@ -219,6 +220,11 @@ impl Controller {
         let mut resync: Option<SiteId> = None;
         let mut push: Option<SiteId> = None;
         let mut nudge: Option<(SiteId, u64)> = None;
+        // A server or the uplink with the same content and signatures this
+        // site may lack.
+        let mut records_from: Option<SiteId> = None;
+        // One with the same content that may lack signatures made here.
+        let mut count_on = false;
         let mut in_sync_again: Vec<SiteId> = Vec::new();
         // A change of this site (or of its clients) the uplink may not have.
         let unsent = self.sync.own_change_up || !self.sync.relayed.is_empty();
@@ -257,15 +263,38 @@ impl Controller {
                 TunnelKind::Server | TunnelKind::Uplink
                     if theirs.fingerprint == ours.fingerprint =>
                 {
-                    // Same content, only a newer revision number: no fetch.
-                    if theirs.revision > ours.revision && adopt.is_none() {
+                    // Same content, only a newer revision number: no fetch,
+                    // unless the peer signs (its signatures come along). A
+                    // peer that may have counted on at the same time as this
+                    // site, for signatures too, is asked once.
+                    let signs = probe.signs && self.peer_keys.contains_key(name);
+                    let bumped = self.signing.bumped == Some(ours.revision)
+                        && !self.signing.fetched_same.contains(&(*name, ours.revision));
+                    if theirs.revision > ours.revision && !signs && adopt.is_none() {
                         adopt = Some((*name, theirs.revision));
+                    } else if signs
+                        && (theirs.revision > ours.revision
+                            || (theirs.revision == ours.revision && bumped))
+                        && records_from.is_none()
+                    {
+                        records_from = Some(*name);
+                    }
+                    if signs && self.signing.bump_wanted && theirs.revision <= ours.revision {
+                        count_on = true;
                     }
                     if *kind == TunnelKind::Uplink {
                         self.sync.diverged_since = None;
                         // The uplink has what this site passed on.
                         self.sync.relayed.clear();
                         self.sync.own_change_up = false;
+                        // But not the signatures signed here since.
+                        if self.signing.unsent
+                            && signs
+                            && probe.reachable
+                            && theirs.revision <= ours.revision
+                        {
+                            push = Some(*name);
+                        }
                     }
                 }
                 _ if rejected.contains(&theirs.fingerprint) => {}
@@ -368,6 +397,12 @@ impl Controller {
             self.adopt_revision(peer, revision);
             return;
         }
+        // Signatures made here for the content a server or the uplink has:
+        // they fetch them with the next revision.
+        if count_on && records_from.is_none() && upstream.is_empty() && !self.pushing {
+            self.count_on_for_records();
+            return;
+        }
         if let Some((peer, revision)) = nudge {
             let label = self.peer_label(peer);
             self.events.emit(
@@ -402,7 +437,8 @@ impl Controller {
         )
         .map(|(n, v)| (n, Some(v), FetchMode::Replace))
         .or_else(|| client_changes.map(|(n, v)| (n, Some(v), FetchMode::Merge)))
-        .or_else(|| resync.map(|n| (n, None, FetchMode::Resync)));
+        .or_else(|| resync.map(|n| (n, None, FetchMode::Resync)))
+        .or_else(|| records_from.map(|n| (n, None, FetchMode::Replace)));
         let Some((peer, version, mode)) = chosen else {
             return;
         };
@@ -477,7 +513,10 @@ impl Controller {
         let (Some(me), Some(k)) = (self.own_id(), self.peer_keys.get(&peer).cloned()) else {
             return;
         };
-        let text = with_base(render_network_wire(&cfg.network), &self.sync.ancestry);
+        let text = with_records(
+            with_base(render_network_wire(&cfg.network), &self.sync.ancestry),
+            &self.signing.records,
+        );
         self.pushing = true;
         self.sync.pushed = Some(fingerprint.to_string());
         debug!(
@@ -528,7 +567,7 @@ impl Controller {
 
     /// Takes over a newer revision number with the same content, without a
     /// fetch, an apply or a countdown.
-    fn adopt_revision(&mut self, peer: SiteId, revision: u64) {
+    pub(super) fn adopt_revision(&mut self, peer: SiteId, revision: u64) {
         let Some(mut cfg) = self.confirmed.clone() else {
             return;
         };
@@ -717,6 +756,8 @@ impl Controller {
         match result {
             Ok(sync_net::PushAnswer::Ok) => {
                 debug!("\"{peer}\" took over the change of this site");
+                // With the signatures signed here.
+                self.signing.unsent = false;
                 let announced = self.probes.read().ok().and_then(|t| {
                     let a = t.get(&id)?.announce?;
                     Some(fingerprint_hex(&a.fingerprint))
@@ -733,6 +774,7 @@ impl Controller {
             // configuration applies again.
             Ok(sync_net::PushAnswer::Refused(reason)) => {
                 debug!("\"{peer}\" refused the change of this site: {reason}");
+                self.signing.unsent = false;
                 self.sync.push_refused = self.sync.pushed.clone().map(|fp| (fp, reason.clone()));
                 self.sync.diverged_since = Instant::now().checked_sub(RESYNC_AFTER);
             }
@@ -821,6 +863,7 @@ impl Controller {
         theirs: &Network,
         ancestry: &Ancestry,
         local: &config::Local,
+        received: &Records,
     ) -> Result<Option<merge3::Merge3>, String> {
         let Some(ours) = &self.confirmed else {
             return Ok(None);
@@ -830,11 +873,19 @@ impl Controller {
         }
         let own =
             self.sync.own_change.as_deref() == Some(config::fingerprint(&ours.network).as_str());
-        match merge3::on_replace(
+        // Where both changed a unit, the newer signature wins.
+        let ours_wins = |unit: &wanderlan_core::signed::Unit| {
+            self.signing
+                .records
+                .get(unit)
+                .is_some_and(|r| r.seq > received.seq(unit))
+        };
+        match merge3::on_replace_with(
             (&ours.network, &self.sync.ancestry),
             own,
             &self.sync.known,
             (theirs, ancestry),
+            ours_wins,
         ) {
             merge3::Replace::Take => Ok(None),
             merge3::Replace::Loses => Err(if ancestry.is_empty() {
@@ -844,9 +895,12 @@ impl Controller {
             }),
             merge3::Replace::Merged(m) => {
                 // The change of this site (with what it took over from the
-                // sites below it) must be one they may make in theirs too,
+                // sites below it) must be one they may make in theirs too
+                // (where only signed changes count, its signatures say so),
                 // and both together must make a network.
-                policy::check_relayed(theirs, &m.network, ours.self_id())?;
+                if !self.signing.enforced {
+                    policy::check_relayed(theirs, &m.network, ours.self_id())?;
+                }
                 if let Some(e) = config::validate(&m.network, Some(local))
                     .into_iter()
                     .find(Diagnostic::is_error)
@@ -920,7 +974,10 @@ impl Controller {
         // As the peer announces it (a merge or an identity claimed here
         // gives the result another one).
         let announced = network.revision;
+        let received = Records::parse(&text);
         let mut lineage = None;
+        // This site's change was lost: what it signed may go back.
+        let mut lost = false;
         let network = match mode {
             FetchMode::Merge => {
                 let Some(own) = self.confirmed.as_ref().map(|c| c.network.clone()) else {
@@ -950,7 +1007,12 @@ impl Controller {
                     }
                     None => network,
                 };
-                match view::merge(&own, &network, id) {
+                let merged = if self.signing.enforced {
+                    view::merge_signed(&own, &network, id)
+                } else {
+                    view::merge(&own, &network, id)
+                };
+                match merged {
                     Ok(merged) => {
                         let me = self.confirmed.as_ref().map(Config::self_id);
                         if let Some(me) = me
@@ -983,6 +1045,19 @@ impl Controller {
                 network
             }
             FetchMode::Replace => {
+                // The same content (a higher revision, or fetched for its
+                // signatures): only those, and the revision.
+                if self
+                    .confirmed
+                    .as_ref()
+                    .is_some_and(|c| config::fingerprint(&c.network) == fingerprint)
+                {
+                    let revision = network.revision;
+                    self.signing.fetched_same.retain(|(_, r)| *r >= revision);
+                    self.signing.fetched_same.insert((id, revision));
+                    self.take_records(id, network.revision, &received);
+                    return TakeOver::Applied;
+                }
                 // Fetched because it was announced newer: what came must be.
                 let ours = self.confirmed.as_ref().map(|c| Version::of(&c.network));
                 if ours.is_some_and(|o| !Version::of(&network).is_newer_than(&o)) {
@@ -1002,6 +1077,14 @@ impl Controller {
                 self.sync.relayed.clear();
                 self.sync.own_change_up = false;
                 self.sync.push_first_since = None;
+                // Sites it names by the provisional identity of a claim it
+                // has not seen yet keep the identity they claimed.
+                let mut network = network;
+                if let Some(own) = &self.confirmed
+                    && keep_claims(&own.network, &mut network, &received)
+                {
+                    network.revision = config::next_revision(network.revision);
+                }
                 let theirs = ancestry_of(&text);
                 lineage = Some(Lineage {
                     source: fingerprint.clone(),
@@ -1010,7 +1093,7 @@ impl Controller {
                 });
                 // Another server changed it while this site did: both
                 // changes, else this site's is kept aside.
-                match self.concurrent(&network, &theirs, &local) {
+                match self.concurrent(&network, &theirs, &local, &received) {
                     Ok(None) => network,
                     Ok(Some(m)) => {
                         let ours_fp = self
@@ -1040,11 +1123,50 @@ impl Controller {
                     }
                     Err(why) => {
                         self.keep_lost(&peer, &why);
+                        lost = true;
                         network
                     }
                 }
             }
         };
+        // The changes of a client that change nothing here: its signatures
+        // only, and its revision.
+        if mode == FetchMode::Merge
+            && self
+                .confirmed
+                .as_ref()
+                .is_some_and(|c| config::fingerprint(&c.network) == config::fingerprint(&network))
+        {
+            self.sync.refused.remove(&id);
+            self.take_records(id, network.revision, &received);
+            return TakeOver::Applied;
+        }
+        // Every change signed by a site that may make it (stage 2: else
+        // refused). From the uplink, what this site and the sites below it
+        // signed may go back: the uplink has the last word on what it knows.
+        let from_uplink = self
+            .confirmed
+            .as_ref()
+            .and_then(Config::self_site)
+            .and_then(|s| s.uplink)
+            == Some(id);
+        let takeback = mode == FetchMode::Resync || from_uplink || lost;
+        let incoming =
+            match self.check_signed(id, &network, &received, takeback, mode == FetchMode::Merge) {
+                Ok(incoming) => incoming,
+                Err(why) if mode == FetchMode::Merge => {
+                    return self.refuse_client(id, Some(fingerprint), why);
+                }
+                Err(why) => {
+                    self.sync.rejected.insert(fingerprint, Instant::now(), true);
+                    self.events.emit(
+                        Level::Warn,
+                        Some(&peer),
+                        format!("Not using the configuration from \"{peer}\": {why}"),
+                    );
+                    return TakeOver::Failed(why);
+                }
+            };
         let previous = self.confirmed.as_ref().map(|c| c.network.clone());
         // This site's own name back: its change was refused (Resync), or the
         // uplink's newer network does not have the rename yet.
@@ -1079,6 +1201,7 @@ impl Controller {
                 }
                 let source = ChangeSource::Sync { peer: peer.clone() };
                 self.sync.next_lineage = lineage;
+                self.signing.incoming = Some(incoming);
                 let revision = announced;
                 let result = self.apply(cfg, source, Some(id), None, None, false).await;
                 // What was announced is rejected too on a rollback (an
@@ -1134,6 +1257,29 @@ impl Controller {
             }
         }
     }
+}
+
+/// Gives the sites of `network` that it names by a provisional identity
+/// the identity they claimed in `old` (the same name and address): the
+/// peer has not seen the claim yet, and nobody takes an identity away. Not
+/// a site whose removal `received` signs (it was added anew by hand).
+/// Returns true if it changed `network`.
+fn keep_claims(old: &Network, network: &mut Network, received: &Records) -> bool {
+    let mut changed = false;
+    for (from, to) in wanderlan_core::rename::rekeys(old, network) {
+        let removed = received
+            .get(&wanderlan_core::signed::Unit::Site(from))
+            .is_some_and(|r| r.verifies(network));
+        if old.site(from).is_some_and(config::Site::has_identity)
+            && to.is_provisional()
+            && network.site(from).is_none()
+            && !removed
+        {
+            network.rekey(to, from);
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

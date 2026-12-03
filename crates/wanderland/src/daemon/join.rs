@@ -4,6 +4,7 @@
 use wanderlan_core::api::Joined;
 use wanderlan_core::config::render_network_wire;
 use wanderlan_core::join;
+use wanderlan_core::signed::Records;
 use wanderlan_core::sync;
 
 use super::*;
@@ -129,6 +130,40 @@ impl Controller {
                 .warn(format!("The site at {from} cannot join now: {why}"));
             return error(why);
         }
+        // The entry it takes over, if it joins again with another identity.
+        let rekeyed: Vec<(SiteId, SiteId)> = if admission.added {
+            Vec::new()
+        } else {
+            confirmed
+                .network
+                .sites
+                .iter()
+                .filter(|s| s.id != admission.site && admission.network.site(s.id).is_none())
+                .map(|s| (s.id, admission.site))
+                .take(1)
+                .collect()
+        };
+        // Only what this site may sign, where only signed changes count:
+        // another server's client joins again through its server.
+        if let Some(why) = self.unsignable(&confirmed.network, &admission.network, &rekeyed) {
+            let server = rekeyed
+                .first()
+                .and_then(|(old, _)| confirmed.network.site(*old))
+                .and_then(|s| s.uplink)
+                .filter(|up| *up != confirmed.self_id())
+                .map(|up| {
+                    format!(
+                        "; site \"{}\" joins again through its server \"{}\"",
+                        admission.name,
+                        confirmed.network.label(up)
+                    )
+                })
+                .unwrap_or_default();
+            self.events.warn(format!(
+                "The site at {from} cannot join through this site: {why}{server}"
+            ));
+            return error(format!("{why}{server}"));
+        }
         if let Some(old) = admission.took_over {
             self.events.emit(
                 Level::Warn,
@@ -154,7 +189,11 @@ impl Controller {
                     api::code_start(&invite.code)
                 ),
             );
-            let network = render_network_wire(&view::view_for(&confirmed.network, admission.site));
+            let view = view::view_for(&confirmed.network, admission.site);
+            let network = with_records(
+                render_network_wire(&view),
+                &self.records_for(&view, Some(admission.site)),
+            );
             return JoinReply::Ok {
                 site: admission.name,
                 via,
@@ -163,7 +202,17 @@ impl Controller {
         }
         // The new site gets its view of the network only, in the form every
         // version reads.
-        let network = render_network_wire(&view::view_for(&admission.network, admission.site));
+        // With the signatures of its part, those of this change too.
+        let signed = self.sign_change(&confirmed.network, &admission.network, &rekeyed);
+        let view = view::view_for(&admission.network, admission.site);
+        let mut records = self.signing.records.clone();
+        for record in signed.iter() {
+            records.insert(record.clone());
+        }
+        let network = with_records(
+            render_network_wire(&view),
+            &records.for_view(&view, admission.site),
+        );
         let joined = admission.site;
         let site = admission.network.label(joined);
         if !admission.added {
@@ -178,6 +227,10 @@ impl Controller {
             local: confirmed.local.clone(),
         };
         let source = ChangeSource::Join { site: site.clone() };
+        self.signing.incoming = Some(Incoming {
+            records: signed,
+            checked: None,
+        });
         match self
             .apply(cfg, source, Some(joined), None, None, false)
             .await
@@ -290,7 +343,17 @@ impl Controller {
         let ancestry = self.confirmed.as_ref().map_or_else(Ancestry::default, |c| {
             self.sync.ancestry.child(&config::fingerprint(&c.network))
         });
-        let text = with_base(render_network_wire(&cfg.network), &ancestry);
+        // With the signatures of the join (it waits for its confirmation).
+        let mut records = self.signing.records.clone();
+        if let Some(incoming) = self.pending.as_ref().and_then(|p| p.records.as_ref()) {
+            for record in incoming.records.iter() {
+                records.insert(record.clone());
+            }
+        }
+        let text = with_records(
+            with_base(render_network_wire(&cfg.network), &ancestry),
+            &records,
+        );
         // Answered well within the time the joining site waits (and this
         // network waits meanwhile).
         let push = sync_net::push_sync(target, self.own_address(), me, k.id, &k.keys, &text);
@@ -490,6 +553,9 @@ impl Controller {
             ..Default::default()
         };
         let (received, ancestry) = (config::fingerprint(&network), ancestry_of(&text));
+        // The inviting site's signatures: taken as they come (a box joins
+        // the network the inviting site has).
+        let records = Records::parse(&text);
         let mut cfg = sync::accept(network, &local, None, false, self.own_id()).map_err(|e| {
             ApiError::new(format!(
                 "the configuration from \"{via}\" cannot be used: {e}"
@@ -508,6 +574,10 @@ impl Controller {
             source: received,
             ancestry,
             own: false,
+        });
+        self.signing.incoming = Some(Incoming {
+            records,
+            checked: None,
         });
         self.apply(cfg, source, inviter, None, None, false).await?;
         self.events.info(format!(

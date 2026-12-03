@@ -1178,6 +1178,46 @@ pub struct Status {
     /// interface and direction.
     #[serde(default)]
     pub bpf_programs: Vec<BpfProgram>,
+    /// How far the network signs its changes (none from an older daemon,
+    /// or while this site is not configured).
+    #[serde(default)]
+    pub signatures: Option<SignatureStatus>,
+}
+
+/// How far the network signs its changes (see [`crate::signed`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureStatus {
+    /// 1: every change is signed and checked, what is not signed as it must
+    /// be is only reported; 2: a network with such a change is refused.
+    pub stage: u8,
+    /// The parts of the network this site checks.
+    pub units: usize,
+    /// How many of them carry a valid signature.
+    pub signed: usize,
+    /// What stage 2 waits for, a sentence each (stage 1).
+    #[serde(default)]
+    pub waiting: Vec<String>,
+    /// Changes taken over that were not signed as they must be (stage 1),
+    /// the newest last.
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+
+impl SignatureStatus {
+    /// One line for the status.
+    pub fn summary(&self) -> String {
+        let parts = format!("{} of {} parts signed", self.signed, self.units);
+        if self.stage >= 2 {
+            format!("Signed changes: stage 2, only signed changes are taken ({parts})")
+        } else if self.waiting.is_empty() {
+            format!("Signed changes: stage 1, checked and reported only ({parts})")
+        } else {
+            format!(
+                "Signed changes: stage 1, checked and reported only ({parts}); stage 2 waits for {}",
+                self.waiting.join("; ")
+            )
+        }
+    }
 }
 
 /// The way the BPF programs of the daemon read and write the frames,

@@ -9,6 +9,7 @@ mod calibration;
 mod change;
 mod join;
 mod publish;
+mod signing;
 mod status;
 mod sync;
 
@@ -67,6 +68,7 @@ use crate::sync_net::{self, Offer};
 
 use self::calibration::{KeptHere, TUNING_SILENT};
 use self::publish::ViewCache;
+use self::signing::{Incoming, Signing, with_records};
 use self::status::KernelView;
 use self::sync::SyncState;
 
@@ -337,6 +339,8 @@ struct Pending {
     /// The peers this change removed (in grace): their grace starts again
     /// when it is confirmed.
     graced: Vec<SiteId>,
+    /// The signatures that come with it (received, or signed here).
+    records: Option<Incoming>,
 }
 
 /// Learned MAC addresses per bridge port index.
@@ -446,6 +450,9 @@ struct Controller {
     inputs: mpsc::Sender<Input>,
     /// What the configuration sync knows (see [`SyncState`]).
     sync: SyncState,
+    /// The signatures of the network in effect and its stage (see
+    /// [`signing`]).
+    signing: Signing,
     /// The FDB as read last, for the status.
     /// The MAC addresses per port as counted last, for the status.
     fdb_cache: std::sync::Mutex<Option<(Instant, MacCounts)>>,
@@ -801,6 +808,7 @@ impl Controller {
             suspects: BTreeMap::new(),
             inputs: inputs_tx.clone(),
             sync: SyncState::new(Instant::now()),
+            signing: Signing::default(),
             fdb_cache: std::sync::Mutex::new(None),
             config_id: 0,
             derived: std::sync::Mutex::new(None),
@@ -1254,6 +1262,7 @@ impl Controller {
             Ok(identity) => self.identity = identity.map(Arc::new),
             Err(e) => self.events.error(format!("{e:#}")),
         }
+        self.load_signing();
         // Files edited without the `id` lines keep the identities of what
         // was in effect last (its copy in the state directory).
         let saved = self.paths.confirmed_network();
@@ -1282,6 +1291,8 @@ impl Controller {
         }
         self.confirmed = cfg.clone();
         self.set_config(cfg);
+        // An edit by hand is a change of this site: signed as such.
+        self.settle_signing(saved.as_ref().filter(|_| edit), edit, edit, None);
         self.claim_identity();
     }
 
@@ -1462,6 +1473,7 @@ impl Controller {
             Some(_) => return,
             None => {}
         }
+        let before = cfg.network.clone();
         if !wanderlan_core::sync::claim_own_id(&mut cfg.network, &mut cfg.local, id) {
             return;
         }
@@ -1478,6 +1490,7 @@ impl Controller {
         self.follow_lineage(&cfg.network, None);
         self.confirmed = Some(cfg.clone());
         self.set_config(Some(cfg));
+        self.settle_signing(Some(&before), true, true, None);
     }
 
     /// Takes the MSS a previous run left on the tunnels as preliminary
@@ -1719,6 +1732,7 @@ impl Controller {
             self.files_lineage(known.as_ref(), &cfg.network, edit);
             self.confirmed = Some(cfg.clone());
             self.set_config(Some(cfg));
+            self.settle_signing(known.as_ref().filter(|_| edit), edit, edit, None);
             self.claim_identity();
             self.last_error = None;
             self.reconcile().await;
@@ -2539,6 +2553,7 @@ impl Controller {
         }
         self.learn_endpoints().await;
         self.retire_former_binds();
+        self.maybe_enforce();
         if let Some(p) = &self.pending
             && let ChangeSource::Sync { peer } = &p.source
         {
@@ -4054,6 +4069,39 @@ mod tests {
         assert_eq!(refusal(&format!("[network]\n{REFUSED_MARKER}no\n")), None);
         // It is a TOML comment: the view still parses.
         assert!(wanderlan_core::config::parse_network(&view).is_ok());
+    }
+
+    #[test]
+    fn older_versions_skip_the_signatures_in_the_header() {
+        use wanderlan_core::signed::{Record, Records, Unit};
+        let network = config::parse_network(
+            "[network]\nrevision = 4\nvlans = \"10\"\n\n[site.a]\naddress = \"10.0.0.1\"\n",
+        )
+        .unwrap()
+        .network
+        .unwrap();
+        let mut records = Records::default();
+        let me = Identity::from_secret([7; 32]);
+        records.insert(Record::sign(&me, Unit::Network, 4, &network, &[1; 64]));
+        let fp = "ab".repeat(32);
+        // As this version sends it: a refusal first, the signatures, the
+        // ancestry, the network.
+        let wire = with_records(
+            with_base(config::render_network_wire(&network), &Ancestry::parse(&fp)),
+            &records,
+        );
+        let text = format!("{REFUSED_MARKER}no\n{REFUSED_FP_MARKER}{fp}\n{wire}");
+        assert!(text.contains("\n# wanderlan: sig 4 "), "{text}");
+        // What an older version reads of it (with these functions, which
+        // are unchanged): the refusal, the ancestry and the network, with
+        // the same fingerprint.
+        assert_eq!(refusal(&text), Some("no"));
+        assert_eq!(header(&text, REFUSED_FP_MARKER), Some(fp.as_str()));
+        assert_eq!(ancestry_of(&text).render(), fp);
+        let read = config::parse_network(&text).unwrap().network.unwrap();
+        assert_eq!(config::fingerprint(&read), config::fingerprint(&network));
+        // This version reads the signatures too.
+        assert_eq!(Records::parse(&text), records);
     }
 
     #[test]

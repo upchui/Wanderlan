@@ -496,6 +496,12 @@ impl Paths {
         self.state_dir.join("invites.json")
     }
 
+    /// The signatures of the parts of the network in effect, and its stage
+    /// (see `wanderlan_core::signed`).
+    pub fn signatures(&self) -> PathBuf {
+        self.state_dir.join("signatures")
+    }
+
     /// The private key of this box (its identity).
     pub fn identity(&self) -> PathBuf {
         self.state_dir.join("identity")

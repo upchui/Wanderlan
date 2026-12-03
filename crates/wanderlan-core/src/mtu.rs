@@ -334,6 +334,9 @@ pub mod wire2 {
     /// ignores the flag). A daemon takes a change that brings such an
     /// address only once every peer that would see it sent the flag.
     pub const FLAG_KNOWS_IPV6: u8 = 4;
+    /// Flag of a request and of a reply: the sender signs its changes of the
+    /// network (see [`crate::signed`]). Older versions ignore it.
+    pub const FLAG_SIGNED: u8 = 8;
 
     /// A request, as decoded (its tag not checked yet).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

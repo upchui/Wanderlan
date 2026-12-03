@@ -192,6 +192,9 @@ pub struct ProbeConfig {
     pub names: BTreeMap<SiteId, String>,
     /// The ports the other networks of the box take.
     pub other_ports: BTreeSet<u16>,
+    /// This site signs its changes: its probes say so
+    /// ([`wire2::FLAG_SIGNED`]).
+    pub signs: bool,
 }
 
 /// The tunnel of a client to its uplink, for the test.
@@ -308,6 +311,10 @@ pub struct PeerProbe {
     /// daemon's control port (not at a former one).
     #[serde(skip)]
     pub requested_at: Option<Instant>,
+    /// The peer says in its authenticated probes that it signs its changes
+    /// ([`wire2::FLAG_SIGNED`]).
+    #[serde(skip)]
+    pub signs: bool,
     #[serde(skip)]
     lost: u32,
     /// Recent probes: round trip in ms, or `None` if unanswered.
@@ -823,12 +830,14 @@ fn former_answer(
         return Vec::new();
     }
     let announce = cfg.announce_of(peer);
+    let signed = if cfg.signs { wire2::FLAG_SIGNED } else { 0 };
     // A client tunnel that runs direct stays so.
-    let flags = if cfg.direct.get(&peer) == Some(&from.ip()) {
-        wire2::FLAG_DIRECT
-    } else {
-        0
-    };
+    let flags = signed
+        | if cfg.direct.get(&peer) == Some(&from.ip()) {
+            wire2::FLAG_DIRECT
+        } else {
+            0
+        };
     let mut out = vec![wire2::reply(&request, flags, &announce, &me.0.id(), keys)];
     let now = Instant::now();
     let due = nudged
@@ -839,7 +848,7 @@ fn former_answer(
         out.push(wire2::request(
             seq.fetch_add(1, Ordering::Relaxed),
             RTT_SIZE,
-            wire2::FLAG_KNOWS_IPV6,
+            wire2::FLAG_KNOWS_IPV6 | signed,
             &announce,
             &me.0.id(),
             nonce,
@@ -1039,11 +1048,18 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                     // another key than it expects here.
                     let verified = wire2::verify_request(packet, &keys);
                     let mut flags = if verified {
-                        0
+                        if shared.config.borrow().signs {
+                            wire2::FLAG_SIGNED
+                        } else {
+                            0
+                        }
                     } else {
                         debug!("probe from {from} with a tag of another key");
                         wire2::FLAG_UNVERIFIED
                     };
+                    if verified {
+                        note_signs(&table, peer, request.flags);
+                    }
                     // A request carries nothing that tells a copy sent again
                     // from elsewhere: of a client, what it says (the test of
                     // its tunnel, its ports) counts only from the address
@@ -1122,10 +1138,19 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                     });
                     if direct && valid {
                         note_announce(&table, &events, peer, reply.announce);
+                        note_signs(&table, peer, reply.flags);
                     }
                 }
             }
         }
+    }
+}
+
+/// Notes whether `peer` says in an authenticated probe (its `flags`) that
+/// it signs its changes.
+fn note_signs(table: &ProbeTable, peer: SiteId, flags: u8) {
+    if let Ok(mut t) = table.write() {
+        t.entry(peer).or_default().signs = flags & wire2::FLAG_SIGNED != 0;
     }
 }
 
@@ -1401,13 +1426,14 @@ async fn probe_seq(
     seq: u32,
     fragmented: bool,
 ) -> Outcome {
-    let (announce, me, keys, ports) = {
+    let (announce, me, keys, ports, signs) = {
         let cfg = shared.config.borrow();
         (
             cfg.announce_of(name),
             cfg.me.clone(),
             cfg.keys.get(&name).cloned(),
             cfg.ports,
+            cfg.signs,
         )
     };
     // Encoded by the size of the packet over IPv4 (the payload is the same).
@@ -1417,7 +1443,7 @@ async fn probe_seq(
             wire2::request(
                 seq,
                 wire_size,
-                flags | wire2::FLAG_KNOWS_IPV6,
+                flags | wire2::FLAG_KNOWS_IPV6 | if signs { wire2::FLAG_SIGNED } else { 0 },
                 &announce,
                 &me.0.id(),
                 &shared.nonce,
