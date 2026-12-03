@@ -9,6 +9,18 @@
 * **No VPN inside wanderlan.** Transport and encryption belong to the existing
   VPN; wanderlan only does layer 2 and VLANs, and VXLAN runs unencrypted on
   top of that trusted network.
+* <a id="one-family-per-network"></a>**One address family per network.** A site has one
+  address in the transport network, IPv4 or IPv6, and both ends of every
+  tunnel must have the same family: the servers share one, and the
+  clients join over it. A tunnel per pair over both families would need two
+  VXLAN interfaces per peer (the kernel fixes the family of one when it
+  makes it) or a choice per packet, two sets of probes, of path MTUs and
+  of MSS values per tunnel, and a rule which family wins; a network whose
+  transport (usually a VPN) has both families works over either. Moving a
+  network from IPv4 to IPv6 is one change of every address, taken only
+  once every peer of the site that makes it says that it knows such sites
+  (older versions cannot read the file). Dual stack per tunnel stays
+  possible later.
 * **VXLAN for every tunnel.** L2 over UDP that every kernel segments and
   aggregates (GSO/GRO) and many network cards offload, through NAT as well.
   GRE inside UDP (FOU) was the first try: on kernels before October 2026
@@ -197,8 +209,8 @@
   upstream is optional and outside wanderlan: a kernel that does it
   itself one day finds the outer bits cleared and nothing left to do. Not
   handled: an outer header with IP options, fragments of tunnel packets
-  (their ECN must stay the same in every fragment), an outer IPv6 header
-  (until the tunnels run over IPv6).
+  (their ECN must stay the same in every fragment). An outer IPv6 header
+  is handled where a tunnel of the box runs over IPv6 (`v6`).
 * **Raspberry Pi OS 11 is not supported.** Its kernels (5.15, 6.1) are
   built without the VLAN filtering of the bridge
   (`CONFIG_BRIDGE_VLAN_FILTERING`), which every site needs; `wanderlan

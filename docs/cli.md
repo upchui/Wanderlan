@@ -16,8 +16,8 @@ these are its commands.
 | `wanderlan vlan <vid> [--json]` | Traffic of one VLAN on every port of this site now, its counters and MAC addresses |
 | `wanderlan invite [--name N] [--vlans V] [--native VID] [--map SOURCE:MAPPED]... [--changes server\|client\|both] [--valid DURATION\|never]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>` |
 | `wanderlan invite list` / `wanderlan invite delete <code>` | Open invitations of this site |
-| `wanderlan new [--name N] [--address IP] [--trunk IF] [--vlans V] [--confirm]` | Start a new network with this site (on an unconfigured site), like the setup wizard |
-| `wanderlan join <address>[:port] <code> [--name N] [--trunk IF]` | Join a network (on an unconfigured site) |
+| `wanderlan new [--name N] [--address IP] [--trunk IF] [--vlans V] [--confirm]` | Start a new network with this site (on an unconfigured site), like the setup wizard; `--address` IPv4 or IPv6 (the network then runs over that family) |
+| `wanderlan join <address>[:port] <code> [--name N] [--trunk IF]` | Join a network (on an unconfigured site); an IPv6 address with a port in brackets: `[2001:db8::1]:51821` |
 | `wanderlan online <site>` / `wanderlan offline <site>` | Take a site online or offline |
 | `wanderlan manage <site> [server\|client\|both]` | Who changes the tunnel of a client to its server (without a value: who does now) |
 | `wanderlan rename <site> <new-name>` | Rename a site: this site always, a client of this site too |

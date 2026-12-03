@@ -125,7 +125,7 @@ was not restarted in between.
 | `network.revision` | `0` | Revision counter of the sync; raised by the daemon. |
 | `[site."<identity>"]` | | One table per site, by the identity of its box. |
 | `site.<id>.name` | | What it is called: `a-z`, `0-9` and `-`, at most 12 characters. Two sites with identities may have the same one. |
-| `site.<id>.address` | | Unique IPv4 address of the site in the transport network (clients behind one NAT share it). |
+| `site.<id>.address` | | Unique address of the site in the transport network, IPv4 or IPv6 (clients behind one NAT share it). Both ends of every tunnel have the same family: a network runs over IPv4 or over IPv6. Not a link-local, IPv4-mapped, multicast, loopback or unspecified address; IPv6 is written in the form of RFC 5952 (`2001:db8::1`). |
 | `site.<id>.server` | none | The site this one is a client of (its identity); none: a server. |
 | `site.<id>.changes` | `both` | Of a client: who changes its tunnel to its server (its VLANs, mappings, the VLANs of that tunnel, breakouts, port forwards, online state): `"server"`, `"client"` or `"both"`. Invitations write `"server"` unless chosen otherwise. A server has none (every server). |
 | `site.<id>.online` | `true` | `false`: the tunnels of the site stay down. Sites that join start with `false`. |
@@ -148,7 +148,7 @@ was not restarted in between.
 | `rps_trunk` (local) | `"off"` | The same for the trunk ports: `"off"` or `"on"`. |
 | `rps_tunnel` (local) | `"off"` | The same for the tunnel interfaces, after the packets are unpacked (spreads the flows inside a tunnel through NAT): `"off"`, `"on"`, `"auto"`. |
 | `skip_conntrack` (local) | `"clients"` | Which tunnel packets skip connection tracking where it is loaded: `"clients"` (on a site with clients those that come in at its tunnel port, from clients and servers alike), `"all"` (on a server every tunnel packet, both ways), `"off"`. |
-| `fragments` (local) | `"auto"` | Where IPv4 packets too large for the path are split: `"auto"` (by this box towards the peers whose path loses fragments, else the tunnel packets outside), `"inside"` (by this box towards every peer whose path is smaller than a full frame), `"outside"`. See [MTU and MSS](how-it-works.md#mtu-and-mss). |
+| `fragments` (local) | `"auto"` | Where IPv4 packets too large for the path are split: `"auto"` (by this box towards the peers whose path loses fragments, else the tunnel packets outside; in a network over IPv6 always by this box, as no router fragments IPv6), `"inside"` (by this box towards every peer whose path is smaller than a full frame), `"outside"`. See [MTU and MSS](how-it-works.md#mtu-and-mss). |
 | `shape` (local) | `"off"` | A shaper (`cake`) on every tunnel of this site: `"off"`, `"auto"` (90 % of what was measured through each tunnel towards its peer) or a rate such as `"500mbit"`, `"1.5gbit"`. See [Performance](performance.md). |
 | `breakout_fastpath` (local) | `"on"` | The fast path of the [local breakouts](local-breakout.md) of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s. `"on"` (where the kernel has flowtables), `"off"`. |
 
@@ -161,7 +161,8 @@ network.toml:26: error: map #2: source VLAN 60 is not one of the VLANs of site "
 ```
 
 Identities and addresses are unique (names too for sites without a box
-yet), servers are existing sites and never form
+yet), addresses are usable unicast addresses and both ends of every tunnel
+have the same family, servers are existing sites and never form
 a circle, mappings use VLANs of their site (at most one native mapping
 per site, no mapped VLAN used twice, no source VLAN mapped twice per site),
 `self` exists, and unknown keys are errors (typos). Older files load

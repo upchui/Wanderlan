@@ -67,8 +67,9 @@ modes; there is nothing to set, the two daemons find out which one fits:
   way in of each uplink of the server notes it in the kernel, the daemon
   reads it there; `wanderlan status` and the peer details show it, with how
   long ago the last keepalive came). An uplink is every interface that is
-  up, has an IPv4 address, is no port of a bridge, bond, team or Open
-  vSwitch (a port of a VRF is one) and is not wanderlan's own. Where a
+  up, has an IPv4 address (on a box with a tunnel over IPv6 also one with
+  a global or unique local IPv6 address), is no port of a bridge, bond,
+  team or Open vSwitch (a port of a VRF is one) and is not wanderlan's own. Where a
   classic `ingress` qdisc or a filter of other software is in the place of
   the program, nothing is learned on that interface; the log says so once.
   When the NAT changes the port (it forgot the mapping, the router
@@ -102,11 +103,41 @@ the tunnel port by its port, not only as an established connection. The
 setting `skip_conntrack` changes it per site: `all` exempts on a server
 every tunnel packet, both ways (also to other servers), `off` none.
 
+A client with an IPv6 address behind a stateful firewall (no NAT, but
+nothing comes in that it did not ask for) is reached the same way: its
+tunnel runs `nat`, its keepalives keep the firewall's connection open and
+show the server where they come from, and the test finds out whether the
+firewall lets the server in without them (then `direct`). UPnP and NAT-PMP
+of the [local breakout](local-breakout.md) open ports of a NAT of IPv4 only;
+they play no part in it.
+
 A site with clients of its own must be reachable for them, so it cannot sit
 behind NAT itself. A carrier-grade NAT that gives the control traffic and the
 tunnel packets of one box different public addresses is not supported (the
 status says so). **Without a VPN the traffic crosses the internet
 unencrypted:** the keys of the tunnels authenticate, they do not encrypt.
+
+## IPv4 or IPv6
+
+A site's address in the transport network is an IPv4 or an IPv6 address.
+Both ends of every tunnel have the same family, so a network runs over IPv4
+or over IPv6 (see [Project decisions](design-decisions.md#one-family-per-network)):
+the servers have addresses of one family, and the clients join over it. The
+VLANs themselves carry both, whatever the network runs over. Over IPv6 a
+site needs its address on the box (no NAT): its probes and tunnel packets
+leave from it, not from a temporary address of the privacy extensions, and a
+box that joins gives its public address. A box joins a network over IPv6
+with the address of the inviting site in brackets where a port follows:
+`wanderlan join [2001:db8::1]:51821 <code>` (without a port also
+`wanderlan join 2001:db8::1 <code>`).
+
+A network over IPv4 moves to IPv6 with one change of every address at
+once (in the terminal UI, which applies its draft as one change, or in
+`network.toml`; one address alone would leave tunnels between the
+families): every site must run a version that knows sites with IPv6
+addresses first. A daemon refuses such a change ("update <site> first")
+while one of its peers has not said so in its probes; an older version
+would refuse the network it gets and stay at the last one it read.
 
 ## VLANs like a switch trunk
 

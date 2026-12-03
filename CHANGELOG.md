@@ -10,6 +10,42 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The tunnels run over IPv6 where the sites have IPv6 addresses
+
+- A site's address may be an IPv6 address. Both ends of every tunnel have
+  the same family, so a network runs over IPv4 or over IPv6 (the servers
+  share one, the clients join over it). `network.toml` takes both and
+  writes IPv6 as RFC 5952 has it; link-local, IPv4-mapped, multicast,
+  loopback and unspecified addresses are refused, and so is a tunnel
+  between the families.
+- `wanderlan join [2001:db8::1]:51821 <code>` (without a port also without
+  brackets), `wanderlan new --address`, `wanderlan site add` and `site
+  address`, the setup and the site form of the terminal UI take IPv6
+  addresses; the invitation shows the command with brackets where a port
+  follows. A join over IPv6 speaks version 3 of the join protocol, one over
+  IPv4 version 2 as before; the joining box gives its public address, not
+  a temporary one.
+- Older versions cannot read a network with an IPv6 address (they refuse
+  it in their log and keep the last one). Every probe now says that its
+  sender knows such sites (a flag older versions ignore); a change that
+  brings an IPv6 address (an edit, a client's change, a join) is refused
+  with "update <site> first" while a peer whose address is still IPv4 has
+  not said so.
+- Over IPv6 every site listens on its address and its probes, sync and
+  speed tests leave from there; the VXLAN interfaces send from it (`local`)
+  and take packets without a UDP checksum. The path MTU is searched from
+  1280 to 1574 bytes, the MSS takes the 20 bytes of the longer outer header
+  into account (1386 on a path of 1500), and `fragments = "auto"` splits
+  the packets inside towards every peer whose path is smaller than a full
+  frame: no router fragments IPv6.
+- The exceptions of connection tracking of a network over IPv6 are in the
+  table `ip6 wanderlan`; the uplinks of a box with a tunnel over IPv6 also
+  count with a global or unique local IPv6 address, and their programs look
+  at tunnel packets over IPv6 (`v6`). A client behind a stateful firewall
+  of IPv6 is reached like one behind NAT; UPnP and NAT-PMP stay IPv4.
+- The address columns of the status and of the terminal UI are as wide as
+  an IPv6 address needs.
+
 ### Port forwards of a client, in a NAT view of their own
 
 - A client forwards ports of its uplink to devices of its VLANs, as a

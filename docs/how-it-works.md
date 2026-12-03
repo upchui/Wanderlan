@@ -26,7 +26,10 @@ once more before every start in case that could not run):
   their own (UDP 51822, the VNI of the two identities,
   no learning, no DF outside, a UDP checksum only over Ethernet, MTU 1500) to its server,
   to each of its clients and, on a server, to every other server. It sends
-  from any address of the box; where to is its default FDB entry
+  from any address of the box (over IPv6 from the site's address: `local
+  2001:db8::1` in `ip -d link`; it takes packets without a UDP checksum,
+  `udp6zerocsumrx`, and sends none where it has no UDP checksum,
+  `udp6zerocsumtx`); where to is its default FDB entry
   (`bridge fdb show dev <tunnel>`: `00:00:00:00:00:00 dst …`), for a client
   behind NAT the address and port its packets come from. In `nat` mode
   both ends send from the tunnel port, otherwise from a port per
@@ -49,14 +52,17 @@ once more before every start in case that could not run):
   above, as Linux includes the upper end of a port range since March 2026;
   the program gives every packet a flow hash from which the kernel picks
   the tunnel port); on the way in of every uplink (an interface that is up,
-  with an IPv4 address, not the loopback, not of wanderlan and no port of a
+  with an IPv4 address, on a box with a tunnel over IPv6 also one with a
+  global or unique local IPv6 address, not the loopback, not of wanderlan
+  and no port of a
   bridge, bond, team or Open vSwitch, but maybe of a VRF: the bridge or bond
   itself; not where a classic `ingress` qdisc or a filter of other software
   is in its place, which the log says once), the keepalives of the clients (`learn=51822`, `l3`
   on one without an Ethernet header such as WireGuard or PPP; a frame longer
   than a keepalive can be, 150 bytes, costs it a comparison and is not
   looked at, so a keepalive padded beyond that on the way would not be
-  learned; no NAT is known to pad): their source
+  learned; no NAT is known to pad; on a box with a tunnel over IPv6 the
+  program looks at tunnel packets over IPv6 too, `v6` in its name): their source
   address and port go into a map of the daemon (`wl_learn`, by tunnel port
   and VNI, with the time of the last one; 4096 entries for all clients,
   where 1.1.x kept 8 per client, and when it is full the oldest go: a
@@ -72,10 +78,10 @@ once more before every start in case that could not run):
   behind the tag, an outer ECT(1) makes an inner ECT(0) ECT(1), an inner
   Not-ECT packet under CE is dropped, and the outer ECN bits are cleared,
   so a kernel that does it itself one day finds nothing left to do; not
-  handled: an outer header with IP options, fragments of tunnel packets,
-  whose ECN must stay the same in every fragment, and an outer IPv6
-  header, until the tunnels run over IPv6; see [Project
-  decisions](design-decisions.md#ecn-tagged);
+  handled: an outer header with IP options, and fragments of tunnel
+  packets, whose ECN must stay the same in every fragment; an outer IPv6
+  header (its traffic class) only on a box with a tunnel over IPv6, `v6`;
+  see [Project decisions](design-decisions.md#ecn-tagged);
   a frame without ECN bits outside costs it reading two bytes; on the way
   into the tunnel the kernel takes the inner ECN outside already); on the
   way out of a tunnel of a site that passes VLANs on between servers, its split horizon
@@ -181,7 +187,8 @@ once more before every start in case that could not run):
   connection-tracked;
 * where connection tracking is loaded and tunnel packets skip it
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
-  rules. What 1.1.x had there besides (the rules `wl learn` with their sets
+  rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
+  (each table only while it has rules). What 1.1.x had there besides (the rules `wl learn` with their sets
   `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
   next reconcile, after the programs that do it now are in place;
 * with `shape` (see [Performance](performance.md)): a `cake` root qdisc on
@@ -228,6 +235,19 @@ with them in effect. A newer revision with the same content (a change
 elsewhere in the network that does not concern this site) is taken over
 without applying anything.
 
+Over IPv6 every site listens on its address, and its probes and
+connections leave from there (not from a temporary address of the privacy
+extensions, which its peers would not know). Every probe says that its
+sender knows sites with IPv6 addresses (a flag older versions ignore). A
+change that brings an IPv6 address (an edit, the change of a client its
+server takes over, a join) is refused with "update <site> first" while a
+direct peer of the site that takes it, whose own address is still IPv4,
+has not said so: an older version could not read such a network (it
+refuses it, says why in its log and stays at the last one). The clients of
+other servers are not seen from there: their servers pass the network on.
+A join over IPv6 speaks version 3 of the join protocol, a join over IPv4
+version 2 as before, which older versions take both ways.
+
 If a server cannot take over a change of its client (e.g. a new client with a
 name that is already used in the network), it marks the client as `refused`
 and tells it why. After 15 s the client takes the server's configuration
@@ -264,8 +284,11 @@ or leaving a tunnel port are clamped to
 
 `MSS = path MTU − 20 (outer IP) − 8 (UDP) − 8 (VXLAN) − 18 (Ethernet + VLAN tag) − 40 (inner IP + TCP)`
 
-(IPv6: 20 bytes less; ports without a measurement use the smallest measured
-path). The BPF program of the tunnel does it, both ways (`wanderlan
+(inner IPv6: 20 bytes less; ports without a measurement use the smallest
+measured path). Over IPv6 the outer header takes 40 bytes instead of 20:
+the probes search from 1280 (the IPv6 minimum) to 1574 bytes instead of
+from 576 to 1554, and a path of 1500 gives an MSS of 1386 instead of
+1406. The BPF program of the tunnel does it, both ways (`wanderlan
 status` shows `mss=1406/1386` at the tunnel, IPv4/IPv6). SYNs that
 arrive through a tunnel for the box itself and the packets the box routes
 into the bridge are clamped too (harmless: the value fits the tunnel); the
@@ -304,7 +327,11 @@ comparison. The status says it at the tunnel (`wanderlan status`, the peer
 details of the terminal UI), and the log when the path heals. The setting
 `fragments` decides it per box (`wanderlan settings fragments …`, Settings
 `9`): `auto` (the default) as described, `inside` towards every peer whose
-path is smaller than a full frame, `outside` never.
+path is smaller than a full frame, `outside` never. Over IPv6 no router
+fragments a tunnel packet, only the box that sends it, and only after an
+ICMPv6 Packet Too Big came back (lost where a firewall drops those or the
+fragments): there `auto` splits inside like `inside`, at the path MTU − 74
+(1426 bytes on a path of 1500), and no probe without DF is sent.
 
 IPv6 may only be split by its sender. Towards such a peer the box answers an
 IPv6 packet too large as an IPv6 router does: it does not send it on, its

@@ -109,7 +109,9 @@ works](docs/how-it-works.md).
   ports, a Raspberry Pi with a USB network adapter or a VM on Proxmox with
   two network interfaces: one reaches the other site, the other one is the
   trunk to the local switch.
-* An **existing transport network** in which every site has an IPv4 address.
+* An **existing transport network** in which every site has an address: IPv4,
+  or IPv6 for every site of a network that runs over IPv6 (see
+  [IPv4 or IPv6](docs/concepts.md#ipv4-or-ipv6)).
   wanderlan does **not** build a VPN: the boxes must already reach each
   other, usually through a VPN such as WireGuard, Tailscale or the
   site-to-site VPN of the firewall. The VPN also encrypts the traffic;
@@ -120,7 +122,8 @@ works](docs/how-it-works.md).
     VXLAN).
   * **Clients** only need to reach their server, outgoing: TCP and UDP to
     its control port, UDP to its tunnel port. A client may sit behind NAT,
-    several behind the same one (see [Clients behind NAT](docs/concepts.md#clients-behind-nat)).
+    several behind the same one, or over IPv6 behind a stateful firewall
+    (see [Clients behind NAT](docs/concepts.md#clients-behind-nat)).
 * The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf` and
   `nf_tables`, and BPF (kernel 5.15 or later; standard, Raspberry Pi and
   vendor kernels have them). `wanderlan kernel` checks a box, also before it
