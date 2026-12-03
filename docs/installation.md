@@ -33,6 +33,18 @@ network of servers runs without it); nftables for bridges is not needed
 all others). `wanderlan kernel` checks a box (also before it is set up,
 e.g. a small board with the kernel of its vendor) and says what it lacks.
 
+**Raspberry Pi OS 11** (bullseye) is not supported: its kernels (5.15,
+6.1) are built without the VLAN filtering of the bridge
+(`CONFIG_BRIDGE_VLAN_FILTERING`), which wanderlan needs. `wanderlan
+kernel` says so where it can read the kernel configuration
+(`/boot/config-<release>` or `/proc/config.gz`): it lists "Bridge and
+tunnels" as `MISSING` and ends with "wanderlan cannot run on this
+kernel". Raspberry Pi OS 12 (bookworm) and later work; the programs are
+checked on the kernels 6.6, 6.12 and 6.18 of their archive ([MTU and
+MSS](how-it-works.md#mtu-and-mss)). Those checks keep the
+kernels of Pi OS 11 (`scripts/pi-kernels.sh`), because other boards run
+such kernels.
+
 ![Output of wanderlan kernel: each kernel module and which function of wanderlan works on this kernel](screenshots/cli-kernel.svg)
 
 *`wanderlan kernel`: what this kernel has for wanderlan, and what it lacks.*

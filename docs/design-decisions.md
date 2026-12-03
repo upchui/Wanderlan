@@ -98,7 +98,11 @@
   both translate VLANs (twice, a frame could land in another VLAN): then
   the old one goes first, a gap of about a millisecond (it happens only
   when a daemon finds the programs of one before it the other way; under
-  systemd every stop removes everything).
+  systemd every stop removes everything). That gap stays: it comes once,
+  for a port with VLAN rules, where a daemon was started without the
+  cleanup of the unit or a TCX link failed, and a seamless move (a
+  program that ends the processing of the frames while it moves) would
+  need a second variant of the code.
 * <a id="cap-perfmon"></a>**The programs read and write the frames directly, `CAP_PERFMON` only
   while loading.** Every program comes in two variants that give the same
   verdict and frame: one reads the headers in the frame itself (`data`,
@@ -145,6 +149,74 @@
   netfilter and keeps its entries by itself, and only a `notrack` rule
   before it (raw priority) exempts a packet. So the table `ip wanderlan`
   holds only those rules, where connection tracking is loaded.
+* <a id="bpf-instead-of-nftables"></a>**The BPF programs instead of the nftables rules of 1.1.x.** The
+  programs do what the rules did, as the kernel evaluated them; the few
+  places where they differ are the known behaviour, not bugs to fix. The
+  MSS clamping also reaches the SYNs to the box itself and the packets it
+  routes into the bridge, leaves IPv6 with more than 8 extension headers
+  alone and gets the checksum of an MSS at an odd offset right ([MTU and
+  MSS](how-it-works.md#mtu-and-mss)); the breakout keeps two quirks of its
+  rules and holds the IPv6 routers of all VLANs in one map ([Local
+  breakout](local-breakout.md)); the endpoints of all clients behind NAT
+  share one map, and only frames of up to 150 bytes are looked at for
+  keepalives ([On each site](how-it-works.md#on-each-site)). Why: none of
+  it is known to do harm (the MSS fits the tunnel either way, no stack
+  sends an MSS at an odd offset, no NAT is known to pad a keepalive), the
+  quirks of the breakout keep what the devices see as it was, and an
+  exact copy would cost every frame: the programs have no loops, so the
+  walk over the extension headers has an end, and the limit of 150 bytes
+  lets the data of the tunnels pass the learning after four instructions.
+  A flood of forged keepalives for one client could push out the
+  endpoints of others (the last endpoint of a tunnel stays meanwhile); it
+  needs the VNI of that client's tunnel, and a client with a key is
+  followed only to the address of its authenticated control traffic.
+* <a id="kernel-bridge-and-vxlan"></a>**The bridge and the VXLAN devices of the kernel stay, measured.** A
+  bridge of BPF programs (`bpf_redirect` between the ports, an FDB in a
+  map) or VXLAN in tc would make wanderlan independent of more of the
+  kernel. A prototype beside the daemon was measured in the Docker bench
+  (`scripts/bench.sh`: kernel 7.3, veth pairs, cores pinned; frames at
+  wire size, the router between the sites segments in software) against
+  the datapath of today, three ways: A0, BPF that redirects past the
+  bridge straight to the VXLAN device of the peer, changed nothing (TCP
+  ±0 % with 1 and 4 flows, UDP datagrams of 64 bytes +3 % packets per
+  second, not significant); A, one external VXLAN device with the tunnel
+  key set from BPF, gained nothing, the route lookup per packet
+  (`TUNNEL_NOCACHE`) ate it; B, encapsulation and decapsulation in BPF
+  without a VXLAN device, lost 10 % of TCP with one flow and 19 % with
+  four and gained 34 % of packets per second with UDP of 64 bytes. B loses
+  on TCP because without a VXLAN socket there is no GRO: it handed the
+  client packets of 1445 bytes where today's path hands about 22 KB.
+  (With frames of 64 KB on the veth pairs, segmented nowhere, B looked
+  16–22 % faster on TCP, which is misleading.) So the bridge and the VXLAN
+  devices stay: their GRO, GSO and flooding are worth more than what
+  skipping them saves. A bypass of the bridge for known unicast would gain
+  under 5 % and cost a second implementation of the learning and of the
+  loop handling.
+* <a id="ecn-tagged"></a>**ECN of the tagged frames in wanderlan's own program.** The kernel
+  combines the ECN of the outer and the inner header when it unpacks a
+  VXLAN packet (`vxlan_rcv`) only for an untagged inner frame, and every
+  frame through a tunnel of wanderlan has a tag, so a CE set on the way
+  would be lost. The BPF program of every uplink does the combination for the
+  tagged frames, on every kernel tested, and clears the outer ECN bits
+  ([On each site](how-it-works.md#on-each-site), `ecn`). Reporting it
+  upstream is optional and outside wanderlan: a kernel that does it
+  itself one day finds the outer bits cleared and nothing left to do. Not
+  handled: an outer header with IP options, fragments of tunnel packets
+  (their ECN must stay the same in every fragment), an outer IPv6 header
+  (until the tunnels run over IPv6).
+* **Raspberry Pi OS 11 is not supported.** Its kernels (5.15, 6.1) are
+  built without the VLAN filtering of the bridge
+  (`CONFIG_BRIDGE_VLAN_FILTERING`), which every site needs; `wanderlan
+  kernel` says so. Raspberry Pi OS 12 (bookworm) and later work. The
+  kernels of Pi OS 11 stay in the checks of the BPF programs
+  (`scripts/pi-kernels.sh`), because other boards run such kernels
+  ([Installation](installation.md#kernel-modules-and-bpf)).
+* <a id="rps-tunnel-on-top"></a>**RPS of the tunnel interfaces is calibrated on top of the
+  transport's**, in a second round with what the transport kept, not over
+  every combination of both (twice as long again): the tunnel interface
+  takes only the work after the transport's core unpacked a packet, so its
+  best setting hardly depends on the transport's
+  ([Performance](performance.md)).
 * **netlink everywhere except nftables**: links, bridges, VLANs, VXLAN with its FDB entry and tc
   use rtnetlink; nftables is driven through its JSON interface (the
   `nftables` crate, hence the dependency on the `nftables` package).

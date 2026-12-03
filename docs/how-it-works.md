@@ -52,9 +52,15 @@ once more before every start in case that could not run):
   itself; not where a classic `ingress` qdisc or a filter of other software
   is in its place, which the log says once), the keepalives of the clients (`learn=51822`, `l3`
   on one without an Ethernet header such as WireGuard or PPP; a frame longer
-  than a keepalive can be, 150 bytes, costs it a comparison): their source
+  than a keepalive can be, 150 bytes, costs it a comparison and is not
+  looked at, so a keepalive padded beyond that on the way would not be
+  learned; no NAT is known to pad): their source
   address and port go into a map of the daemon (`wl_learn`, by tunnel port
-  and VNI, with the time of the last one); there too, with `rps_tunnel`,
+  and VNI, with the time of the last one; 4096 entries for all clients,
+  where 1.1.x kept 8 per client, and when it is full the oldest go: a
+  flood of forged keepalives for one client could push out others, whose
+  last endpoint then stays, see [Project
+  decisions](design-decisions.md#bpf-instead-of-nftables)); there too, with `rps_tunnel`,
   the flow hash of the tunnel packets is cleared (`rehash=51822`, see
   [Performance](performance.md)), and on every box with tunnels the ECN of
   a tunnel packet reaches the tagged frame inside (`ecn`: the kernel
@@ -62,7 +68,12 @@ once more before every start in case that could not run):
   for untagged frames, and every frame through a tunnel has a tag; so a CE
   that a queue on the way set outside goes into the IPv4 or IPv6 header
   behind the tag, an outer ECT(1) makes an inner ECT(0) ECT(1), an inner
-  Not-ECT packet under CE is dropped, and the outer ECN bits are cleared;
+  Not-ECT packet under CE is dropped, and the outer ECN bits are cleared,
+  so a kernel that does it itself one day finds nothing left to do; not
+  handled: an outer header with IP options, fragments of tunnel packets,
+  whose ECN must stay the same in every fragment, and an outer IPv6
+  header, until the tunnels run over IPv6; see [Project
+  decisions](design-decisions.md#ecn-tagged);
   a frame without ECN bits outside costs it reading two bytes; on the way
   into the tunnel the kernel takes the inner ECN outside already); on the
   way out of a tunnel of a site that passes VLANs on between servers, its split horizon
@@ -108,7 +119,11 @@ once more before every start in case that could not run):
   a daemon that decided otherwise moves: at once where not both translate
   VLANs (the new one first; every other part does the same to a frame
   twice), else the old one first (a gap of a millisecond or so; translated
-  twice, a frame could land in another VLAN). Right before it a small
+  twice, a frame could land in another VLAN). That gap is accepted: it
+  comes once, where a daemon finds the programs of an earlier run the
+  other way (started without the cleanup of the unit, or a TCX link
+  failed), and closing it would take a second variant of the code (see
+  [Project decisions](design-decisions.md#tcx-or-cls-bpf)). Right before it a small
   program of wanderlan may be there for a while, which looks and lets
   every frame pass: the counter of a speed test on a tunnel (`wl speed
   …`), the marker of the switch check on a trunk (`wl marker …`, at most
@@ -246,6 +261,15 @@ SYNs the box sends itself are not. A kernel without BPF (`wanderlan
 kernel`) clamps nothing. Larger packets still arrive, also with DF set: the
 tunnel packets are fragmented on the way (no DF outside) and put together
 at the other end.
+
+Besides clamping the SYNs to the box and the packets it routes into the
+bridge, the program differs from the MSS rules of nftables in 1.1.x in
+two more places, and that is how it stays ([Project decisions](design-decisions.md#bpf-instead-of-nftables)):
+an IPv6 packet with more than 8 extension headers before TCP is not
+clamped (the program has no loops, its walk over them ends there), and an
+MSS option at an odd offset (behind a single NOP; no stack sends that)
+gets the right checksum, where nftables updated it as if the offset were
+even.
 
 MSS clamping only reaches TCP that the box sees in the clear. UDP (a VPN of
 the devices such as IPsec/ESP or WireGuard, QUIC, video calls) and ping have

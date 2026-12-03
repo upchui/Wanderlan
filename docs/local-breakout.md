@@ -24,7 +24,9 @@ devices of the VLAN with global addresses still reach each other directly,
 and until a router was seen IPv6 stays in the tunnel (also for a while
 after the service restarted: it learns them anew). The router's own public
 address breaks out too; add it to the exceptions if it must be reached
-through the tunnel.
+through the tunnel. The routers of all VLANs share one map of 1024
+entries, and when it is full the oldest go (1.1.x kept 64 per VLAN in
+nftables and took no more).
 
 Which frames go to the router is decided by the BPF program of the trunk
 port as they come in, the routers of IPv6 are learned by the programs of
@@ -32,6 +34,15 @@ the trunk ports and tunnels, and the programs of the tunnels, trunk ports
 and breakout ports keep the frames of the routers where they belong (see
 [How it works](how-it-works.md#on-each-site)): the same on every kernel, Raspberry Pi
 kernels too.
+
+The programs do what the rules of nftables of 1.1.x did, two quirks
+included, which stay as they are ([Project
+decisions](design-decisions.md#bpf-instead-of-nftables)): a multicast
+ICMPv6 frame from the box's end of a breakout (`wlbo<vid>`) that is no
+neighbour solicitation or advertisement reaches a trunk port where the
+VLAN is tagged, but not one where it is the native VLAN (untagged); and
+with UPnP and NAT-PMP on, every IPv4 UDP packet to port 5351 goes to the
+box, whatever its destination address.
 
 The **uplink** is the interface of the box's default route, or one chosen
 per VLAN (`uplink = "ens20"`, e.g. a second line; it needs a default route

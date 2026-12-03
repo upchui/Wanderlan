@@ -10,6 +10,25 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Decisions on six of the open questions
+
+- Documentation only, no change of behaviour. `docs/design-decisions.md`
+  has new entries, and the pages where it happens say it.
+- The differences of the BPF programs from the nftables rules of 1.1.x
+  (MSS clamping, the quirks and the router map of the breakout, learning
+  the clients behind NAT) are the known behaviour, described in How it
+  works and Local breakout.
+- The bridge and the VXLAN devices of the kernel stay: a prototype in BPF
+  gained nothing on TCP or lost up to 19 % (no GRO without a VXLAN
+  socket); the numbers are in the entry.
+- Raspberry Pi OS 11 is not supported (no VLAN filtering in the bridge of
+  its kernels); its kernels stay in `scripts/pi-kernels.sh`.
+- RPS of the tunnel interfaces stays calibrated on top of the transport's.
+- The ECN of tagged frames stays in wanderlan's program of the uplinks;
+  what it does not handle is listed.
+- The gap of a millisecond when a program with VLAN rules moves between
+  TCX and cls_bpf stays: no second variant of the code.
+
 ### The documentation: a short README with pictures, the details under docs/
 
 - The README is a short page: a banner, badges, a demo of the terminal UI,

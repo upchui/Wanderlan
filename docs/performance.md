@@ -55,7 +55,12 @@ them only change the box itself:
   transport and on top of what it kept (about 30 s more; while the
   transport is measured, RPS of the tunnel interfaces is off), and keeps
   it per tunnel only where it brings at least 10 % more. Not every
-  combination of both is measured: that would take twice as long again.
+  combination of both is measured, and that is decided: it would take
+  twice as long again, and the tunnel interface takes over only the work
+  after the core of the transport unpacked a packet, so its best setting
+  hardly depends on the transport's (where it does, the calibration may
+  keep a pair that is not the best; see [Project
+  decisions](design-decisions.md#rps-tunnel-on-top)).
   An older peer does not know this measurement: its tunnel interface is
   left as it is.
 * **`skip_conntrack`** (`clients`, `all`, `off`; default `clients`): see
