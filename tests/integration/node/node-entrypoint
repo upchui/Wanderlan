@@ -68,7 +68,7 @@ NFT
     nft -f - <<NFT
 table ip6 fw {
   set open { type inet_service; }
-  chain fwd {
+  chain through {
     type filter hook forward priority 0; policy drop;
     iifname != "$wan" accept
     ct state established,related accept
