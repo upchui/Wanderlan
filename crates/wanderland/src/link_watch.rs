@@ -58,11 +58,13 @@ impl Filter {
         if event.name.is_some() {
             known.name.clone_from(&event.name);
         }
+        if let LinkChange::New { owned, .. } = event.change {
+            known.owned = owned;
+        }
         let name = known.name.clone();
         let own_link = known.owned || name.as_deref().is_some_and(is_own_name);
         let changed = match event.change {
-            LinkChange::New { up, master, owned } => {
-                known.owned = owned;
+            LinkChange::New { up, master, .. } => {
                 known.state.replace((up, master)) != Some((up, master))
             }
             LinkChange::Del => {
