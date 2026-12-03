@@ -10,6 +10,16 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Every open question is decided
+
+- `docs/OPEN-QUESTIONS.md` is gone: what was built is in the blocks
+  below (IPv6 as transport, signed changes, the name of the bridge, RPS
+  without the cores of the card's interrupts, the loop guard that warns
+  first, the link watch, the programs of others before wanderlan's, the
+  BPF programs without `CAP_PERFMON`, the clsact record, the scripts of
+  the package), what was decided against or left as it is is in
+  `docs/design-decisions.md` with its reasons.
+
 ### Changes are signed by the site that makes them
 
 - Every site signs each part of the network it changes with the key of its

@@ -14,7 +14,7 @@
 //! fills until it drops). The kernel tests of this module show both ways
 //! on every kernel tested, over IPv4 and over IPv6 alike
 //! (`scripts/kernel-tests.sh`, `scripts/pi-kernels.sh`; the lines `ecn:`).
-//! docs/OPEN-QUESTIONS.md.
+//! Why here and not upstream: docs/design-decisions.md, `ecn-tagged`.
 //!
 //! This block ([`emit`]) of the program on the incoming frames of every
 //! uplink does the combination itself for a tunnel packet with ECN bits in

@@ -279,5 +279,3 @@
   cannot break out stays on the tunnel. Only a client breaks out (towards
   its server); a server has the gateways itself. The manager of a site
   decides about it, like about its VLANs.
-
-Open questions are collected in [OPEN-QUESTIONS.md](OPEN-QUESTIONS.md).

@@ -22,4 +22,3 @@ details.
 | [Project decisions](design-decisions.md) | Why wanderlan is built the way it is. |
 | [Development](development.md) | Building and testing in Docker, the benchmarks and the crates. |
 | [Releases](releases.md) | How every green commit becomes a version in the APT repository, tagged releases and the signing key. |
-| [Open questions](OPEN-QUESTIONS.md) | Points that were left open during the implementation and need a decision. |
