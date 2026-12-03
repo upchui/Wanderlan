@@ -407,6 +407,23 @@ impl FakeNet {
         }
     }
 
+    /// [`FakeNet::with_tc`], a qdisc it adds one wanderlan added in this
+    /// boot ([`IfTc::added`]).
+    fn with_tc_ours(&self, name: &str, change: impl FnOnce(&mut IfTc)) {
+        let mut s = self.lock();
+        if let Some(index) = s.links.values().find(|l| l.name == name).map(|l| l.index) {
+            let entry = s.tc.entry(index).or_default();
+            entry.added |= !entry.clsact;
+            entry.clsact = true;
+            change(entry);
+        }
+    }
+
+    /// An empty clsact qdisc someone else added to a link.
+    pub fn add_foreign_clsact(&self, name: &str) {
+        self.with_tc(name, |_| {});
+    }
+
     /// Adds a foreign filter (not created by wanderlan) to a link.
     pub fn add_foreign_filter(&self, name: &str) {
         self.with_tc(name, |t| t.foreign += 1);
@@ -464,15 +481,16 @@ impl FakeNet {
         self.with_tc(name, |t| t.old_frag = true);
     }
 
-    /// The counter of a speed test a stopped daemon left.
+    /// The counter of a speed test a stopped daemon left (a qdisc it added
+    /// for it in this boot is in the record of wanderlan).
     pub fn add_old_speed(&self, name: &str) {
-        self.with_tc(name, |t| t.old_speed = true);
+        self.with_tc_ours(name, |t| t.old_speed = true);
     }
 
     /// A filter of the switch check: held by this daemon (a filter of
     /// someone else for the reconcile), or left by a daemon before.
     pub fn add_switch(&self, name: &str, filter: SwitchFilter, held: bool) {
-        self.with_tc(name, |t| {
+        self.with_tc_ours(name, |t| {
             if held {
                 t.foreign += 1;
                 t.held_switch.insert(filter);
@@ -1009,6 +1027,7 @@ impl TcOps for FakeNet {
             return Err(err("add clsact", "File exists"));
         }
         entry.clsact = true;
+        entry.added = true;
         Ok(())
     }
 

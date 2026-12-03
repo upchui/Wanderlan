@@ -258,12 +258,11 @@ pub(super) fn hook_changes(
                 filter: *filter,
             }));
         // The qdisc goes with the last of ours, where nothing else is on
-        // it, on an uplink too: whether we added it cannot be told (a new
-        // daemon, `wanderland --cleanup`), so an empty clsact qdisc someone
-        // else added there goes with ours. An empty one does nothing, and
-        // wanderlan leaves nothing behind.
+        // it, on an uplink too, but only one wanderlan added
+        // ([`crate::sys::clsact`]): an empty one someone else added stays.
         if stay == 0
             && state.clsact
+            && state.added
             && !state.nothing_ours()
             && state.foreign == 0
             && state.taken.is_empty()

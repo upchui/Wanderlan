@@ -111,9 +111,11 @@ once more before every start in case that could not run):
   the TCX programs before its link; on cls_bpf every TCX program and the
   filters at a lower priority) the log, `wanderlan status` and `wanderlan
   kernel` name: a frame it passes on or drops never reaches the program. The qdisc goes
-  with the last program where nothing else is on it, on an uplink too:
-  an empty `clsact` qdisc other software added there goes with it (an empty
-  one does nothing, and wanderlan leaves nothing behind). The
+  with the last program where nothing else is on it, on an uplink too,
+  but only one wanderlan added (it adds one only where there is none, and
+  notes it with the boot in `/var/lib/wanderlan/clsact`, which the
+  cleanup and a daemon after a crash read): an empty `clsact` qdisc of
+  other software stays. The
   filters of older versions (flower rules recognised by their action cookie
   `wl:…`, `wl-vlan …`, `wl-frag-…`) are removed or replaced with the next
   reconcile, after the program is in place (flower rules that would run

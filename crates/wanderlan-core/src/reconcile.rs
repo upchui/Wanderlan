@@ -1290,10 +1290,11 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
                 .into_iter()
                 .map(|filter| Change::DelSwitch { dev: dev(), filter }),
         );
-        // The qdisc goes where nothing else is on it, also on an uplink
-        // (see `hooks::hook_changes`).
+        // The qdisc goes where nothing else is on it, also on an uplink,
+        // where wanderlan added it (see `hooks::hook_changes`).
         // (Not one with nothing of ours on it besides the TCX links.)
         if state.clsact
+            && state.added
             && !(state.nothing_ours() && state.held_switch.is_empty())
             && state.foreign == state.held_switch.len()
             && state.taken.is_empty()

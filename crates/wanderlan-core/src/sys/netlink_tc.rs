@@ -1065,6 +1065,7 @@ impl Netlink {
             }
             let mut state = IfTc {
                 clsact: true,
+                added: super::clsact::added(index),
                 ..IfTc::default()
             };
             for direction in [Direction::Ingress, Direction::Egress] {
@@ -1114,6 +1115,8 @@ impl Netlink {
         }
         let full = read.is_none().then_some(now);
         self.programs().scan.found(full, &clsact, &out);
+        // (Those gone leave the record of the qdiscs wanderlan added.)
+        super::clsact::keep_only(&clsact);
         // The programs on TCX links, by their pins (those of interfaces that
         // are gone, or of an index another interface has now, go).
         let pinned = tcx::pinned(&tcx::dir(), true)
@@ -1198,19 +1201,27 @@ impl TcOps for Netlink {
                 .unavailable
                 .get_or_insert_with(|| "tc has no clsact qdisc (module sch_ingress)".into());
         }
+        // (NLM_F_EXCL: there was none, it is wanderlan's.)
+        if result.is_ok() {
+            super::clsact::note_added(index);
+        }
         result.map(drop)
     }
 
     async fn del_clsact(&self, index: u32) -> SysResult<()> {
         let mut msg = header(index, CLSACT_HANDLE, TC_H_CLSACT, 0)?;
         msg.attributes.push(TcAttribute::Kind("clsact".into()));
-        self.tc_request(
-            "remove clsact qdisc",
-            RouteNetlinkMessage::DelQueueDiscipline(msg),
-            NLM_F_ACK,
-        )
-        .await
-        .map(drop)
+        let result = self
+            .tc_request(
+                "remove clsact qdisc",
+                RouteNetlinkMessage::DelQueueDiscipline(msg),
+                NLM_F_ACK,
+            )
+            .await;
+        if result.as_ref().is_ok() || result.as_ref().is_err_and(|e| errno(e) == Some(ENOENT)) {
+            super::clsact::note_removed(index);
+        }
+        result.map(drop)
     }
 
     async fn del_tc_rule(&self, index: u32, rule: &TcRule) -> SysResult<()> {

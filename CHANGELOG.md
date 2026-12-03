@@ -10,6 +10,23 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### An empty clsact qdisc of someone else stays
+
+- Where the programs hang on cls_bpf, the clsact qdisc of an interface
+  went with the last of them where nothing else was on it, also one other
+  software had added (on an uplink, say). Now only a qdisc wanderlan added
+  goes: it adds one only where there is none, and notes it in
+  `/var/lib/wanderlan/clsact` with the interface, its index and the boot.
+  The reconcile, the teardown at a stop and `wanderland --cleanup` remove
+  a qdisc only where the record of this boot names it with that index; a
+  record of another boot is discarded, an entry whose qdisc is gone drops
+  out. A daemon after a crash and the cleanup know what the daemon before
+  added. A reset keeps the record (it belongs to the box, as
+  `rps-before`).
+- The qdiscs an older version added are in no record: one it left behind
+  stays, empty (it does nothing). On TCX links wanderlan adds no qdisc,
+  as before.
+
 ### A refused program of a tunnel leaves its split horizon in place
 
 - The program of a tunnel of a site that passes VLANs on between servers

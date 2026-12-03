@@ -1131,6 +1131,37 @@ async fn foreign_filters_are_kept() {
     assert_eq!(tc.foreign, 1);
 }
 
+#[tokio::test]
+async fn only_a_clsact_qdisc_wanderlan_added_goes_with_its_programs() {
+    // haus3 maps VLANs on ens19, then no more, then stops: the qdisc
+    // wanderlan added for the programs goes with them, an empty one
+    // someone else had added stays.
+    let unmapped = NETWORK
+        .replace(
+            "[[map]]\nsite = \"haus3\"\nlocal = \"native\"\nshared = 20\n",
+            "",
+        )
+        .replace("[[map]]\nsite = \"haus3\"\nlocal = 130\nshared = 30\n", "");
+    assert!(!unmapped.contains("[[map]]"));
+    let unmapped = derive(&config_from(&unmapped, "haus3"), &Runtime::default());
+    for foreign in [false, true] {
+        let net = fresh();
+        if foreign {
+            net.add_foreign_clsact("ens19");
+        }
+        run(&net, &desired("haus3")).await;
+        let tc = net.tc("ens19");
+        assert!(tc.hooks.len() == 2 && tc.added != foreign, "{tc:?}");
+        run(&net, &unmapped).await;
+        let tc = net.tc("ens19");
+        assert!(tc.hooks.is_empty() && tc.clsact == foreign, "{tc:?}");
+        run(&net, &desired("haus3")).await;
+        teardown(&net, |_| {}).await.unwrap();
+        let tc = net.tc("ens19");
+        assert!(tc.hooks.is_empty() && tc.clsact == foreign, "{tc:?}");
+    }
+}
+
 /// The program of a trunk port in a direction with these rules, in place
 /// of the VLAN filter of an older version with the same rules.
 fn trunk_hook(direction: Direction, vlan: &[(u16, TcAction)]) -> Change {
@@ -1202,11 +1233,18 @@ async fn the_vlan_filters_of_an_older_version_are_replaced_in_place() {
     assert_eq!(rules(&net, Direction::Ingress), ingress);
     assert!(run(&net, &desired("haus3")).await.is_empty(), "once");
 
-    // Without a mapping an old filter just goes, and its qdisc with it.
+    // Without a mapping an old filter just goes; its qdisc, which wanderlan
+    // did not add in this boot (an older version did), stays.
     let net = fresh();
     net.add_old_vlan("ens19", Direction::Ingress, &ingress);
     run(&net, &desired("heim")).await;
-    assert_eq!(net.tc("ens19"), IfTc::default());
+    assert_eq!(
+        net.tc("ens19"),
+        IfTc {
+            clsact: true,
+            ..IfTc::default()
+        }
+    );
 }
 
 #[tokio::test]
@@ -1244,23 +1282,25 @@ async fn the_split_filter_of_an_older_version_goes_after_the_program() {
     );
     assert!(run(&net, &d).await.is_empty());
 
-    // No longer wanted: the old filter and the qdisc go.
+    // No longer wanted: the old filter goes; the qdisc an older version
+    // added stays.
     d.frag.clear();
     run(&net, &d).await;
     net.add_old_frag("vx-buero");
     let changes = run(&net, &d).await;
     assert_eq!(
         changes,
-        [
-            Change::DelOldFrag {
-                dev: "vx-buero".into()
-            },
-            Change::DelClsact {
-                dev: "vx-buero".into()
-            }
-        ]
+        [Change::DelOldFrag {
+            dev: "vx-buero".into()
+        }]
     );
-    assert_eq!(net.tc("vx-buero"), IfTc::default());
+    assert_eq!(
+        net.tc("vx-buero"),
+        IfTc {
+            clsact: true,
+            ..IfTc::default()
+        }
+    );
 }
 
 #[tokio::test]
@@ -1472,7 +1512,14 @@ async fn teardown_removes_what_older_versions_left_on_the_trunk() {
         },
     );
     teardown(&net, |_| {}).await.unwrap();
-    assert_eq!(net.tc("ens19"), IfTc::default());
+    // (The qdisc an older version added stays.)
+    assert_eq!(
+        net.tc("ens19"),
+        IfTc {
+            clsact: true,
+            ..IfTc::default()
+        }
+    );
 }
 
 #[tokio::test]
@@ -3238,6 +3285,10 @@ async fn on_tcx_the_flower_rules_of_an_older_version_go_first() {
         .position(|c| sets(c, "ens19", Direction::Ingress, true))
         .expect("the program");
     assert!(old < program, "{trunk:#?}");
+    // (The qdisc the older version added stays, empty.)
     let tc = net.tc("ens19");
-    assert!(tc.old.is_empty() && !tc.clsact, "{tc:?}");
+    assert!(
+        tc.old.is_empty() && tc.clsact && tc.nothing_ours(),
+        "{tc:?}"
+    );
 }

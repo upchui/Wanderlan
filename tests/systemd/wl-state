@@ -82,7 +82,7 @@ for family in -4 -6; do
   ip "$family" rule show 2>/dev/null | grep -w 'proto 87' | sed "s/^/rule $family /"
   ip "$family" route show table all proto 87 2>/dev/null | sed "s/^/route $family /"
 done
-for file in /run/wanderlan/wanderlan.sock /run/wanderlan/tcx-names /var/lib/wanderlan/breakout-sysctl /var/lib/wanderlan/rps-before; do
+for file in /run/wanderlan/wanderlan.sock /run/wanderlan/tcx-names /var/lib/wanderlan/breakout-sysctl /var/lib/wanderlan/rps-before /var/lib/wanderlan/clsact; do
   [ ! -e "$file" ] || echo "file $file"
 done
 pgrep -x wanderland >/dev/null && echo "process wanderland"

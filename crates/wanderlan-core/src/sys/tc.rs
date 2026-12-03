@@ -214,6 +214,9 @@ impl HookState {
 pub struct IfTc {
     /// The interface has a clsact qdisc.
     pub clsact: bool,
+    /// Wanderlan added it, in this boot ([`super::clsact`]): only then it
+    /// goes with the last filter of wanderlan on it.
+    pub added: bool,
     /// A classic `ingress` qdisc is in its place (the same handle): no
     /// clsact qdisc can be added, so both directions are [`IfTc::taken`].
     pub ingress_qdisc: bool,
