@@ -143,7 +143,63 @@ pub fn default_address() -> Option<Ipv4Addr> {
     source_address(Ipv4Addr::new(192, 0, 2, 1))
 }
 
-/// An IPv4 address of this host, with what it is.
+/// The source address of the default route of IPv6 (no packet is sent).
+fn default_address6() -> Option<Ipv6Addr> {
+    let socket = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).ok()?;
+    socket
+        .connect(SocketAddr::from((
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            9,
+        )))
+        .ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V6(a) if !a.ip().is_unspecified() => Some(*a.ip()),
+        _ => None,
+    }
+}
+
+/// The flags of `/proc/net/if_inet6` that make an address unfit as the
+/// address of a site: temporary (privacy extensions), failed duplicate
+/// address detection, deprecated, tentative.
+const IFA_UNFIT: u32 = 0x01 | 0x08 | 0x20 | 0x40;
+
+/// The global and unique local IPv6 addresses of this host in
+/// `/proc/net/if_inet6` (address, index, prefix, scope, flags, interface)
+/// that may be its address in the transport network: none that is
+/// temporary, deprecated or not ready, none of a container bridge or of
+/// wanderlan. `default`: the source of the default route of IPv6.
+fn host_addresses6(text: &str, default: Option<Ipv6Addr>) -> Vec<HostAddress> {
+    let mut out: Vec<HostAddress> = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let (Some(hex), Some(flags), Some(interface)) = (f.first(), f.get(4), f.get(5)) else {
+            continue;
+        };
+        let Ok(bits) = u128::from_str_radix(hex, 16) else {
+            continue;
+        };
+        let address = Ipv6Addr::from(bits);
+        let first = address.segments()[0];
+        let usable = first & 0xe000 == 0x2000 || first & 0xfe00 == 0xfc00;
+        let flags = u32::from_str_radix(flags, 16).unwrap_or(IFA_UNFIT);
+        if !usable || flags & IFA_UNFIT != 0 || is_local_bridge(interface) {
+            continue;
+        }
+        if out.iter().any(|h| h.address == IpAddr::V6(address)) {
+            continue;
+        }
+        out.push(HostAddress {
+            vpn: is_vpn(interface),
+            default_route: Some(address) == default,
+            interface: (*interface).to_string(),
+            address: address.into(),
+        });
+    }
+    out.sort_by_key(|h| (!h.vpn, h.default_route));
+    out
+}
+
+/// An address of this host, with what it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostAddress {
     /// The interface that leads there.
@@ -184,8 +240,18 @@ fn is_local_bridge(interface: &str) -> bool {
 
 /// The addresses this host uses towards the networks of its routes: those
 /// of VPN-like interfaces first, the one of the default route last (no
-/// packet is sent).
+/// packet is sent); then its global and unique local IPv6 addresses in the
+/// same order (IPv4 first: a network over IPv6 is chosen by its address).
 pub fn host_addresses() -> Vec<HostAddress> {
+    let mut out = host_addresses4();
+    if let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") {
+        out.extend(host_addresses6(&text, default_address6()));
+    }
+    out
+}
+
+/// [`host_addresses`] of IPv4.
+fn host_addresses4() -> Vec<HostAddress> {
     let Ok(text) = std::fs::read_to_string("/proc/net/route") else {
         return Vec::new();
     };
@@ -316,6 +382,34 @@ dead0\t0000090A\t00000000\t0000\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
         assert_eq!(via([10, 8, 0, 2]).as_deref(), Some("wg0"));
         assert_eq!(via([1, 1, 1, 1]).as_deref(), Some("ens18"));
         assert_eq!(via([10, 9, 0, 1]).as_deref(), Some("ens18"));
+    }
+
+    #[test]
+    fn only_stable_global_and_unique_local_ipv6_addresses_are_offered() {
+        let text = "\
+fd008000000000000000000000000011 07 40 00 80      wg0
+20010db8000100000000000000000005 02 40 00 00    ens18
+20010db8000100001111222233334444 02 40 00 01    ens18
+20010db800010000aaaa000000000001 02 40 00 20    ens18
+20010db800010000bbbb000000000001 02 40 00 c0    ens18
+fe800000000000000000000000000001 02 40 20 80    ens18
+00000000000000000000000000000001 01 80 10 80       lo
+20010db8009900000000000000000001 09 40 00 80  docker0
+";
+        let default = Some("2001:db8:1::5".parse().unwrap());
+        let got: Vec<String> = host_addresses6(text, default)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        // The VPN first; temporary, deprecated, tentative, link-local,
+        // loopback and container bridges not at all.
+        assert_eq!(
+            got,
+            [
+                "fd00:8000::11 (wg0, VPN)",
+                "2001:db8:1::5 (ens18, default route)"
+            ]
+        );
     }
 
     #[test]

@@ -89,7 +89,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   of IPv6 is reached like one behind NAT; UPnP and NAT-PMP stay IPv4.
 - The address columns of the status and of the terminal UI are as wide as
   an IPv6 address needs, and an endpoint of IPv6 is written with brackets
-  (`[2001:db8::1]:51822`).
+  (`[2001:db8::1]:51822`). The setup offers the global and unique local
+  IPv6 addresses of the box too (not temporary or deprecated ones), after
+  those of IPv4.
 
 ### Port forwards of a client, in a NAT view of their own
 
