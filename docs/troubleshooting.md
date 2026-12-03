@@ -65,6 +65,27 @@
 * **"another box joined as …"** on a site: its entry now belongs to another
   box (a reset copy, a cloned machine). Reset this box and join again, or
   remove the other one.
+* <a id="server-gone"></a>**A server is gone for good** (its box is lost,
+  or it will not come back): on another server, `wanderlan site remove
+  <server> --with-clients --confirm` removes it together with its clients
+  (and theirs): their place belongs to their server, and once the network
+  takes only signed changes only a server that removes their server may
+  remove them with it. Then reset each of those clients (`wanderlan reset`)
+  and let it join again, through any server, with an invitation: it is a
+  new site. A reset server joins again the same way, or through another
+  server that takes over its entry with its clients (the joining box
+  consents with its new key).
+* **"not signed as it must be"** in the log or `wanderlan status`
+  (`Signed changes: stage 1`): a change came without the signature of a
+  site that may make it (see [Signed changes](concepts.md#signed-changes)),
+  e.g. from a site of an older version; it was taken over all the same.
+  "stage 2 waits for …" names what is missing: a neighbour that does not
+  say that it signs (an older version, or one that does not answer: update
+  or remove it), or parts without a valid signature. A part that a site of
+  an older version changed after it was signed stays so until a site that
+  may change it changes it again. In stage 2 such a network is refused ("Not
+  using the configuration from …"): the site that sent it runs an older
+  version, or someone changed its files by hand.
 * **A breakout VLAN does not reach the internet**: `wanderlan breakout` says
   where IPv4 and IPv6 leave, or why they go through the tunnel, and which
   IPv6 routers of the VLAN the box learned (none yet: IPv6 goes through the

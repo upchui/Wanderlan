@@ -24,7 +24,7 @@ these are its commands.
 | `wanderlan role <site> server\|client <server>` | Make a site a server or a client |
 | `wanderlan site add <name> <address> [--server S\|none] [--vlans V]` | Add a site by hand (default: a client of this site, changed by it) |
 | `wanderlan site address <name> <address>` | The address a site is reached at in the transport network (its server decides) |
-| `wanderlan site remove <name>` | Remove a site with its mappings (not while it has clients) |
+| `wanderlan site remove <name> [--with-clients]` | Remove a site with its mappings (with its clients and theirs only with `--with-clients`: a server gone for good) |
 | `wanderlan site vlans <name> <vlans\|default>` | The VLANs of a site |
 | `wanderlan vlans <vlans\|all>` | The VLANs of the network |
 | `wanderlan map add <client> <source> <mapped\|native>` / `wanderlan map del <site> <source>` | VLAN mappings: source VLAN = mapped VLAN on the trunk of a client |

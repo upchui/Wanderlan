@@ -259,7 +259,11 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
             })
             .await
         }
-        SiteAction::Remove { name, confirm } => {
+        SiteAction::Remove {
+            name,
+            with_clients,
+            confirm,
+        } => {
             edit_network(socket, confirm, |network, known| {
                 let id = known.find(&name)?;
                 if id == known.me {
@@ -268,28 +272,33 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
                         wl("reset")
                     );
                 }
-                let clients: Vec<String> = network
-                    .sites
-                    .iter()
-                    .filter(|s| s.uplink == Some(id))
-                    .map(|s| known.label(s.id))
-                    .collect();
-                if !clients.is_empty() {
+                let below = wanderlan_core::topology::below(network, id);
+                if below.contains(&known.me) {
+                    bail!("this site hangs off \"{name}\": it cannot remove it");
+                }
+                let clients: Vec<String> = below.iter().map(|c| known.label(*c)).collect();
+                if !clients.is_empty() && !with_clients {
                     bail!(
-                        "\"{name}\" still has clients ({}): remove them first",
+                        "\"{name}\" still has clients ({}): remove them first, or remove it with them (--with-clients: a server that is gone for good; they join again as new sites)",
                         clients.join(", ")
                     );
                 }
-                network.sites.retain(|s| s.id != id);
+                let gone: Vec<SiteId> = std::iter::once(id).chain(below).collect();
+                network.sites.retain(|s| !gone.contains(&s.id));
                 let maps = network.maps.len();
-                network.maps.retain(|m| m.site != id);
+                network.maps.retain(|m| !gone.contains(&m.site));
                 let maps = maps - network.maps.len();
-                network.tunnels.retain(|t| !t.touches(id));
-                let extra = if maps > 0 {
+                network
+                    .tunnels
+                    .retain(|t| !gone.iter().any(|g| t.touches(*g)));
+                let mut extra = if maps > 0 {
                     format!(" with its {maps} VLAN mapping(s)")
                 } else {
                     String::new()
                 };
+                if !clients.is_empty() {
+                    extra.push_str(&format!(" and its clients ({})", clients.join(", ")));
+                }
                 Ok(Edit::Done(format!("Site \"{name}\" is removed{extra}")))
             })
             .await

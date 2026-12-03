@@ -28,7 +28,9 @@ the sites that are offline.
 **Add or remove a site by hand.** Sites, `n` (a client of this site unless
 "Server" says otherwise) or `d` (not while it has clients). CLI:
 `wanderlan site add lab 10.8.0.5 --server hq --vlans 10,20`,
-`wanderlan site remove lab`.
+`wanderlan site remove lab`. A server that is gone for good goes with its
+clients: `wanderlan site remove <server> --with-clients` (see
+[Troubleshooting](troubleshooting.md#server-gone)).
 
 **Choose the VLANs of a site.** Sites, `e` on the site, field "VLANs"
 (empty: the VLANs of the network). The VLANs of the network: VLANs (`3`),

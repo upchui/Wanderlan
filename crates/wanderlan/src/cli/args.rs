@@ -631,12 +631,16 @@ pub enum SiteAction {
         #[arg(long)]
         confirm: bool,
     },
-    /// Remove a site with its VLAN mappings and tunnel limits (not while
-    /// it has clients).
+    /// Remove a site with its VLAN mappings and tunnel limits (with its
+    /// clients only with --with-clients).
     #[command(alias = "rm", alias = "delete")]
     Remove {
         /// The site.
         name: String,
+        /// Remove its clients (and theirs) with it: a server that is gone
+        /// for good; they join again as new sites.
+        #[arg(long)]
+        with_clients: bool,
         /// Confirm the change right away.
         #[arg(long)]
         confirm: bool,
