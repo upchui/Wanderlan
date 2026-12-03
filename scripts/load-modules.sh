@@ -27,8 +27,20 @@ modprobe_host() { # modprobe_host <modprobe arguments...>
     --entrypoint modprobe wanderlan-modloader "$@"
 }
 
-modprobe_host -a "${MODULES[@]}"
+# What is loaded already (or built in) needs no modprobe: after an update
+# of the kernel package without a reboot, the module tree of the running
+# kernel is gone and modprobe fails even for a loaded module.
+missing() { # missing <module...>: those not in /sys/module
+  local m
+  for m in "$@"; do
+    [ -d "/sys/module/$m" ] || echo "$m"
+  done
+}
+mapfile -t needed < <(missing "${MODULES[@]}")
+if [ "${#needed[@]}" -gt 0 ]; then
+  modprobe_host -a "${needed[@]}"
+fi
 echo "loaded: ${MODULES[*]}"
-for module in "${NAT_MODULES[@]}"; do
+for module in $(missing "${NAT_MODULES[@]}"); do
   modprobe_host "$module" 2>/dev/null || true
 done
