@@ -207,12 +207,21 @@ impl Controller {
             .as_ref()
             .and_then(|c| c.mss().is_none().then_some(c.mtu_probe_interval()));
         // The test whether a client tunnel can run direct: the VNIs of the
-        // clients (for the test frames), the tunnel to the uplink.
+        // clients (for the test frames), the tunnel to the uplink. Not of
+        // a tunnel set to run through NAT here.
+        let nat: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
+            cfg.local
+                .tunnel_modes
+                .keys()
+                .copied()
+                .filter(|peer| cfg.local.pinned_nat(*peer))
+                .collect()
+        });
         let tests = self.config.as_ref().map_or_else(BTreeMap::new, |cfg| {
             self.runtime
                 .vnis
                 .iter()
-                .filter(|(peer, _)| passive.contains(*peer))
+                .filter(|(peer, _)| passive.contains(*peer) && !nat.contains(*peer))
                 .map(|(peer, vni)| {
                     (
                         *peer,
@@ -229,8 +238,9 @@ impl Controller {
             Some(probe::UplinkTunnel {
                 interface: topology::tunnel_name(self.tag, cfg.network.site(peer)?),
                 peer,
-                direct: self.runtime.uplink_direct,
+                direct: self.runtime.uplink_direct && !nat.contains(&peer),
                 port: cfg.tunnel_port(),
+                nat: nat.contains(&peer),
             })
         });
         let probe_peers = self.config.as_ref().map_or_else(BTreeMap::new, |cfg| {
@@ -280,8 +290,15 @@ impl Controller {
                 .collect(),
             passive,
             tests,
-            direct: self.runtime.direct.clone(),
+            direct: self
+                .runtime
+                .direct
+                .iter()
+                .filter(|(peer, _)| !nat.contains(*peer))
+                .map(|(peer, ip)| (*peer, *ip))
+                .collect(),
             uplink,
+            nat,
         });
         let addresses = self.direct_peers();
         let clients: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
@@ -347,7 +364,8 @@ impl Controller {
             topology::tunnels_for(&cfg.network, cfg.self_id())
                 .into_iter()
                 .filter(|t| {
-                    t.kind == TunnelKind::Uplink && self.runtime.mode(t) == config::TunnelMode::Nat
+                    t.kind == TunnelKind::Uplink
+                        && self.runtime.mode(t, &cfg.local) == config::TunnelMode::Nat
                 })
                 .map(|t| t.ifname(self.tag))
                 .collect()

@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 720
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -10,6 +9,7 @@ expression: render(&app)
 "│ Probes       to 10.8.0.2 UDP/TCP 51821, tunnel UDP 51822                     │"
 "│ Identity     offAb3dE   confirmed                                            │"
 "│ VXLAN        direct (the servers reach each other)   VNI 1193046             │"
+"│ Mode         auto   (n: always through NAT, one flow; e.g. over IPsec)       │"
 "│ Path MTU     1420   TCP MSS 1326   MACs behind it 12                         │"
 "│ Tuning       RPS transport off (setting)   (Settings 8: auto measures it; t: │"
 "│ VLANs        10-50   trunk ens19                                             │"
@@ -17,11 +17,10 @@ expression: render(&app)
 "│ Sent         345.6kbit/s now, 345.7 MB in 400000 pkts, 0 err, 0 drop         │"
 "│                                                                              │"
 "│┌ in 4.0 Mbit/s   out 462.5 kbit/s  10 min (z) ──┐┌ VLANs  Enter: open ──────┐│"
-"││  5.0M│    ⢀⣀⣤⣄    ⢀⣀⣠⣤    ⢀⣀⣠⣤⡀    ⣀⣀⣤⡄    ⣀⣀⣤⣤││VLAN  IN b/s   OUT b/s    ││"
-"││      │⣴⣶⣾⣿⣿⣿⣿⣿⣤⣶⣾⣿⣿⣿⣿⣿⣦⣶⣶⣿⣿⣿⣿⣿⣧⣴⣶⣿⣿⣿⣿⣿⣧⣴⣶⣾⣿⣿⣿⣿⣿││10    56.0k    64.0k      ││"
-"││0     │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││20    2.4M     1.8M       ││"
-"││  1.0M│⠁⠉⠉ ⠁⠈⠈⠉⠁⠘ ⠁⠉⠁⠁⠉⠈⠈⠁⠈⠈⠁⠁⠉ ⠁⠉⠈⠁⠁⠈⠈⠁⠉⠘ ⠁⠉ ⠁⠃││30    0        0          ││"
-"││      └─────────────────────────────────────────││                          ││"
+"││  5.0M│  ⣀⣀⣠⣤⣤⣦  ⣀⣀⣠⣤⣤⣶  ⢀⣀⣀⣤⣤⣴⡄ ⢀⣀⣀⣤⣤⣴⡆  ⣀⣀⣠⣤⣤⣶││VLAN  IN b/s   OUT b/s    ││"
+"││0     │⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤││10    56.0k    64.0k      ││"
+"││  1.0M│⠋⠛⠙⠉⠋⠙⠙⠋⠋⠙⠉⠋⠛⠉⠋⠋⠙⠙⠋⠙⠙⠉⠋⠛⠉⠋⠛⠙⠉⠋⠙⠙⠋⠋⠙⠉⠋⠛⠉⠋⠋││20    2.4M     1.8M       ││"
+"││      └─────────────────────────────────────────││30    0        0          ││"
 "││   -10m                  -5m                 now││                          ││"
 "│└────────────────────────────────────────────────┘└──────────────────────────┘│"
 "└──────────────────────────────────────────────────────────────────────────────┘"

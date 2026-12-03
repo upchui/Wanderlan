@@ -163,6 +163,7 @@ mod tests {
         let mut local = Local {
             self_id: Some(id("c")),
             tunnel_trunks: [(id("hq"), vec!["ens20".to_string()])].into(),
+            tunnel_modes: [(id("hq"), crate::config::TunnelPin::Nat)].into(),
             ..Local::default()
         };
         let mut hq = old.clone();
@@ -171,6 +172,7 @@ mod tests {
         assert_eq!(follow_rekeys(&old, &hq, &mut local).len(), 2);
         assert_eq!(local.self_id, Some(real(7)));
         assert!(local.tunnel_trunks.contains_key(&real(1)));
+        assert!(local.pinned_nat(real(1)), "the mode follows too");
     }
 
     #[test]

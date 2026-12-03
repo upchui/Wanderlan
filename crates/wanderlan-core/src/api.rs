@@ -855,6 +855,10 @@ pub struct PeerStatus {
     /// outside (NAT or firewall)", …
     #[serde(default)]
     pub tunnel_reason: String,
+    /// How the tunnel may run as set here (`[tunnels."<id>"] mode` in
+    /// `local.toml`; an older daemon sends none: `auto`).
+    #[serde(default)]
+    pub tunnel_setting: crate::config::TunnelPin,
     /// The VNI of the tunnel.
     #[serde(default)]
     pub vni: Option<u32>,

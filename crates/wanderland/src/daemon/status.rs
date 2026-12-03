@@ -52,15 +52,25 @@ impl KernelView {
     }
 }
 
-/// Why a tunnel runs as it does, for the status.
+/// Why a tunnel runs as it does, for the status (`pinned`: set to run
+/// through NAT here).
 fn tunnel_reason(
     t: &topology::Tunnel<'_>,
     runtime: &desired::Runtime,
     test: Option<probe::DirectTest>,
     port: u16,
+    pinned: bool,
 ) -> String {
     let peer = &t.peer.name;
     let id = t.peer.id;
+    if pinned {
+        return match t.kind {
+            TunnelKind::Server => {
+                "nat: one flow from tunnel port to tunnel port (set here)".to_string()
+            }
+            _ => "nat: through NAT (set here)".to_string(),
+        };
+    }
     let test = test.unwrap_or_default();
     let next = test.next.map(|at| {
         let secs = at
@@ -88,10 +98,12 @@ fn tunnel_reason(
             if runtime.uplink_direct {
                 format!("direct: \"{peer}\" reaches this site at UDP {port}")
             } else if test.reached {
-                format!("nat: reached at UDP {port}, waiting for \"{peer}\" to run direct")
+                format!(
+                    "nat: reached at UDP {port}, waiting for \"{peer}\" to run direct (or it is set to nat there)"
+                )
             } else if test.tested {
                 format!(
-                    "nat: \"{peer}\" cannot reach this site at UDP {port} (NAT or a firewall){}",
+                    "nat: \"{peer}\" cannot reach this site at UDP {port} (NAT, a firewall, or set to nat there){}",
                     next.unwrap_or_default()
                 )
             } else {
@@ -316,7 +328,7 @@ impl Controller {
                             .into()
                     }),
                     down_reason,
-                    tunnel: self.runtime.mode(t),
+                    tunnel: self.runtime.mode(t, &cfg.local),
                     tunnel_reason: tunnel_reason(
                         t,
                         &self.runtime,
@@ -327,7 +339,9 @@ impl Controller {
                         } else {
                             desired.tunnel_port
                         },
+                        cfg.local.pinned_nat(id),
                     ),
+                    tunnel_setting: cfg.local.tunnel_pin(id),
                     vni,
                     endpoint: self.runtime.endpoints.get(&id).map(ToString::to_string),
                     endpoint_age_secs: self

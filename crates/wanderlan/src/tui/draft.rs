@@ -211,6 +211,7 @@ impl Draft {
             local_setting!(self_id);
             local_setting!(trunk);
             local_setting!(tunnel_trunks);
+            local_setting!(tunnel_modes);
             local_setting!(commit_timeout);
             local_setting!(mtu_probe_interval);
             local_setting!(mss);
@@ -390,6 +391,13 @@ impl Draft {
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .filter(|k| l.tunnel_trunks.get(*k) != self.local.tunnel_trunks.get(*k))
+                    .count()
+                + l.tunnel_modes
+                    .keys()
+                    .chain(self.local.tunnel_modes.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|k| l.tunnel_modes.get(*k) != self.local.tunnel_modes.get(*k))
                     .count()
         });
         settings + sites + maps + limits + local

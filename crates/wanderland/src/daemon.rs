@@ -1624,6 +1624,8 @@ impl Controller {
         {
             self.runtime.uplink_direct = true;
         }
+        // (Not one set to run through NAT since.)
+        self.follow_tunnel_modes();
         self.publish();
     }
 
@@ -1857,7 +1859,44 @@ impl Controller {
             .retain(|port| ifnames.contains(port) || trunk_ports.contains(port));
         self.update_keys();
         self.seed_direct();
+        self.follow_tunnel_modes();
         self.publish();
+    }
+
+    /// A tunnel set to run through NAT here (`[tunnels."<id>"] mode` in
+    /// local.toml) does so at once: what ran direct, or would after a
+    /// measurement, no longer does (and is no longer kept for the next
+    /// start, see [`crate::direct`]). Its peer follows by the probes.
+    fn follow_tunnel_modes(&mut self) {
+        let Some(cfg) = &self.config else { return };
+        let uplink = cfg.self_site().and_then(|s| s.uplink);
+        let pinned: Vec<SiteId> = cfg
+            .local
+            .tunnel_modes
+            .keys()
+            .copied()
+            .filter(|peer| cfg.local.pinned_nat(*peer))
+            .collect();
+        let mut now_nat = Vec::new();
+        for peer in pinned {
+            self.deferred_direct.remove(&peer);
+            let was = if Some(peer) == uplink {
+                std::mem::take(&mut self.runtime.uplink_direct)
+            } else {
+                self.runtime.direct.remove(&peer).is_some()
+            };
+            if was {
+                now_nat.push(peer);
+            }
+        }
+        for peer in now_nat {
+            let label = self.peer_label(peer);
+            self.events.emit(
+                Level::Info,
+                Some(&label),
+                format!("The tunnel to \"{label}\" runs through NAT now (set here)"),
+            );
+        }
     }
 
     /// The keys towards the direct peers whose identity is known, if the
@@ -2316,6 +2355,16 @@ impl Controller {
     /// The test of a client tunnel says how it runs now: direct (the server
     /// reaches the client at `at`) or through NAT.
     async fn tunnel_direct(&mut self, id: SiteId, at: Option<IpAddr>) {
+        // Set to run through NAT here: it never runs direct (the probes do
+        // not test it; this is for one found just before the setting).
+        if at.is_some()
+            && self
+                .config
+                .as_ref()
+                .is_some_and(|cfg| cfg.local.pinned_nat(id))
+        {
+            return;
+        }
         // Another mode makes the tunnel anew: a speed test or calibration
         // through it would lose it midway. After it, then (the two modes
         // carry the frames of each other meanwhile: both receive at the

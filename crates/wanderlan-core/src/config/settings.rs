@@ -11,9 +11,11 @@
 use std::time::Duration;
 
 use super::{
-    ConntrackSkip, Fastpath, Fragments, Local, MSS_MAX, MSS_MIN, Network, RpsMode, Shape, SitePorts,
+    ConntrackSkip, Fastpath, Fragments, Local, MSS_MAX, MSS_MIN, Network, RpsMode, Shape,
+    SitePorts, TunnelPin,
 };
 use crate::identity::SiteId;
+use crate::topology::{self, TunnelKind};
 
 /// A setting of this site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -307,6 +309,66 @@ pub fn apply(
     })
 }
 
+/// Sets how the tunnel of this site `me` to `site` (a name or an identity)
+/// runs: `mode` is `nat`, `auto` or `default` (`auto`). Returns what
+/// changed, in a sentence.
+pub fn apply_tunnel_mode(
+    network: &Network,
+    local: &mut Local,
+    me: SiteId,
+    site: &str,
+    mode: &str,
+) -> Result<String, String> {
+    let pin = match mode.trim() {
+        "default" | "" => TunnelPin::Auto,
+        other => other.parse::<TunnelPin>()?,
+    };
+    let peer = network.find(site)?.id;
+    let label = network.label(peer);
+    let kind = topology::tunnels_for(network, me)
+        .into_iter()
+        .find(|t| t.peer.id == peer)
+        .map(|t| t.kind);
+    // `auto` still removes the entry of a tunnel that is gone.
+    if kind.is_none() && !(pin == TunnelPin::Auto && local.tunnel_modes.contains_key(&peer)) {
+        return Err(format!(
+            "this site has no tunnel to \"{label}\"; a mode is only for the tunnel to a peer"
+        ));
+    }
+    local.set_tunnel_pin(peer, pin);
+    Ok(match (pin, kind) {
+        (TunnelPin::Nat, Some(TunnelKind::Server)) => format!(
+            "The tunnel to {label} sends from the tunnel port, one flow (set it on {label} too for both ways)"
+        ),
+        (TunnelPin::Nat, _) => {
+            format!("The tunnel to {label} runs through NAT, one flow, whatever the test finds")
+        }
+        (TunnelPin::Auto, Some(TunnelKind::Server)) => {
+            format!("The tunnel to {label} sends from a port per flow again (direct)")
+        }
+        (TunnelPin::Auto, Some(_)) => format!(
+            "The tunnel to {label} runs as the test finds again (direct where the server reaches the client)"
+        ),
+        (TunnelPin::Auto, None) => format!("The mode of the tunnel to {label} is removed"),
+    })
+}
+
+/// The tunnels set to run through NAT here, as shown.
+pub fn show_tunnel_modes(network: &Network, local: &Local) -> String {
+    let mut nat: Vec<String> = local
+        .tunnel_modes
+        .iter()
+        .filter(|(_, m)| **m == TunnelPin::Nat)
+        .map(|(id, _)| network.label(*id))
+        .collect();
+    nat.sort();
+    if nat.is_empty() {
+        "auto for every tunnel  (default)".into()
+    } else {
+        format!("nat (set here): {}; the others auto", nat.join(", "))
+    }
+}
+
 /// The ports of this site `me`: in its own entry of the network.
 fn own_ports(network: &mut Network, me: SiteId) -> Result<&mut SitePorts, String> {
     network
@@ -472,6 +534,46 @@ mod tests {
         assert_eq!(
             show(&network, &local, me, Setting::MtuCheck),
             "every 5m  (network default)"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_is_set_to_nat_and_back() {
+        let (mut network, mut local, me) = config();
+        network.sites.push(Site {
+            uplink: Some(me),
+            ..Site::new("lab", Ipv4Addr::new(10, 8, 0, 2))
+        });
+        network
+            .sites
+            .push(Site::new("dc", Ipv4Addr::new(10, 8, 0, 3)));
+        let lab = network.sites[1].id;
+        let mut set =
+            |site: &str, mode: &str| apply_tunnel_mode(&network, &mut local, me, site, mode);
+        assert!(
+            set("lab", "fast")
+                .unwrap_err()
+                .contains("is no tunnel mode")
+        );
+        assert!(set("nobody", "nat").is_err());
+        assert!(set("heim", "nat").unwrap_err().contains("no tunnel to"));
+        let done = set("lab", "nat").unwrap();
+        assert!(done.contains("runs through NAT"), "{done}");
+        let done = set("dc", "nat").unwrap();
+        assert!(done.contains("set it on dc too"), "{done}");
+        assert!(local.pinned_nat(lab));
+        assert_eq!(
+            show_tunnel_modes(&network, &local),
+            "nat (set here): dc, lab; the others auto"
+        );
+        let mut set =
+            |site: &str, mode: &str| apply_tunnel_mode(&network, &mut local, me, site, mode);
+        set("lab", "auto").unwrap();
+        set("dc", "default").unwrap();
+        assert!(local.tunnel_modes.is_empty());
+        assert_eq!(
+            show_tunnel_modes(&network, &local),
+            "auto for every tunnel  (default)"
         );
     }
 }

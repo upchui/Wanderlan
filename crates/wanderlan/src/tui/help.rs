@@ -59,7 +59,11 @@ pub const SECTIONS: &[Section] = &[
                peer, optimizing a tunnel (by itself when it comes up, or t) measures for about \
                30 s with the peer whether spreading the receive work over the cores (RPS) helps, with full \
                load on the transport meanwhile: a line above the peers, \"tuning…\" in its \
-               row and the status line show it; its details (Enter) what was kept.",
+               row and the status line show it; its details (Enter) what was kept. \
+               In the details, n sets the tunnel to always run through NAT (one flow from \
+               tunnel port to tunnel port, better over IPsec and through routers that take \
+               only answered connections the fast way) or back to auto; applied at once, \
+               c keeps it.",
     },
     Section {
         title: "2 Sites",
@@ -366,6 +370,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("Enter", "open VLAN"),
                 ("Left/Right", "other peer"),
                 ("t", "optimize"),
+                ("n", "NAT/auto"),
                 ("z", "range"),
                 ("Esc", "close"),
             ],

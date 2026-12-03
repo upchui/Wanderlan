@@ -20,6 +20,7 @@ pub(crate) async fn settings(
     socket: &Path,
     setting: Option<SettingName>,
     value: Option<&str>,
+    mode: Option<&str>,
     confirm: bool,
 ) -> Result<ExitCode> {
     let client = connect(socket).await?;
@@ -38,23 +39,46 @@ pub(crate) async fn settings(
                 .to_possible_value()
                 .map(|v| v.get_name().to_string())
                 .unwrap_or_default();
-            println!(
-                "{label:<19}{}",
-                settings::show(&network, &local, me, setting_of(*name))
-            );
+            let shown = match setting_of(*name) {
+                Some(setting) => settings::show(&network, &local, me, setting),
+                None => settings::show_tunnel_modes(&network, &local),
+            };
+            println!("{label:<19}{shown}");
         }
         return Ok(ExitCode::SUCCESS);
     };
+    let Some(setting) = setting_of(name) else {
+        // tunnel-mode <site> <nat|auto>: the mode of one tunnel.
+        let site = value.context("give the site at the other end of the tunnel")?;
+        let Some(mode) = mode else {
+            let id = network.find(site).map_err(|e| anyhow!(e))?.id;
+            println!("{}", local.tunnel_pin(id));
+            return Ok(ExitCode::SUCCESS);
+        };
+        let before = local.clone();
+        let done = settings::apply_tunnel_mode(&network, &mut local, me, site, mode)
+            .map_err(|e| anyhow!(e))?;
+        if local == before {
+            println!("Unchanged: {done}.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let local = config::render_local(&local, Some(&network));
+        return send_edit(&client, &network, local, running.revision, confirm, &done).await;
+    };
+    if mode.is_some() {
+        bail!("give one value");
+    }
     let value = value.context("give a value, or \"default\" for the network's")?;
-    let value = settings::parse(setting_of(name), value).map_err(|e| anyhow!(e))?;
+    let value = settings::parse(setting, value).map_err(|e| anyhow!(e))?;
     let done = settings::apply(&mut network, &mut local, me, value).map_err(|e| anyhow!(e))?;
     let local = config::render_local(&local, Some(&network));
     send_edit(&client, &network, local, running.revision, confirm, &done).await
 }
 
-/// The setting a name of the command line stands for.
-fn setting_of(name: SettingName) -> Setting {
-    match name {
+/// The setting a name of the command line stands for (`None`: the mode
+/// of a tunnel, which names the tunnel too).
+fn setting_of(name: SettingName) -> Option<Setting> {
+    Some(match name {
         SettingName::CommitTimeout => Setting::CommitTimeout,
         SettingName::MtuCheck => Setting::MtuCheck,
         SettingName::Mss => Setting::Mss,
@@ -68,7 +92,8 @@ fn setting_of(name: SettingName) -> Setting {
         SettingName::Shape => Setting::Shape,
         SettingName::BreakoutFastpath => Setting::BreakoutFastpath,
         SettingName::Bridge => Setting::Bridge,
-    }
+        SettingName::TunnelMode => return None,
+    })
 }
 
 /// Sets the trunk of the tunnel to `site` (local.toml) and applies it.

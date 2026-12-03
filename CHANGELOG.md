@@ -10,6 +10,34 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A tunnel can be set to always run through NAT
+
+- `[tunnels."<identity>"] mode = "nat"` in `local.toml` keeps the tunnel
+  to that site in `nat`: one answered flow from tunnel port to tunnel port,
+  whatever the test finds. A direct tunnel sends a flow per inner
+  connection, each one way and never answered; IPsec, routers that take
+  only answered connections the fast way (MikroTik FastTrack, OpenWrt flow
+  offloading) and connection tracking carry those far slower (a client
+  tunnel over a site-to-site IPsec: 15–60 Mbit/s with losses direct, an
+  even 140 Mbit/s through NAT). `"auto"`, the default, is never written; a
+  `[tunnels."<identity>"]` table may hold only `mode`.
+- `wanderlan settings tunnel-mode <site> nat|auto`, and `n` in the peer
+  details of the terminal UI (a line "Mode" shows it), change it; it takes
+  effect at once, without a restart.
+- One end of a client tunnel is enough, also against an older version: a
+  client set so asks for no test and never says it is reached; a server set
+  so tests that client no more and never tells it that the tunnel runs
+  direct. What ran direct goes through NAT with the next reconcile and is no
+  longer kept as direct for the next start. Between two servers the end set
+  so sends from its tunnel port to the address of the other one (no
+  learning); set it on both.
+- `wanderlan status` says `nat: through NAT (set here)`, the status carries
+  the setting (`tunnel_setting`), and `wanderlan perf` suggests `nat` for a
+  direct tunnel that leaves by a VPN interface. The status of a client
+  whose server is set so says that it may be set to nat there.
+- Older versions refuse a `local.toml` with `mode`: set the tunnels back to
+  `auto` before a downgrade.
+
 ### Every open question is decided
 
 - `docs/OPEN-QUESTIONS.md` is gone: what was built is in the blocks

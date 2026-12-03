@@ -2,9 +2,10 @@
 
 # Performance
 
-What limits the throughput is mostly the box, not the tunnel. Four
-settings of each site (`wanderlan settings`, Settings `9`) tune it; all of
-them only change the box itself:
+What limits the throughput is mostly the box, not the tunnel. These
+settings of each site (`wanderlan settings`, Settings `9`; the mode of a
+tunnel also with `n` in its details) tune it; all of them only change the
+box itself:
 
 * **`rps_transport`** (`off`, `on`, `auto`; default `off`): a network card
   with one receive queue (a Proxmox VM without "Multiqueue", many small
@@ -68,6 +69,18 @@ them only change the box itself:
   left as it is.
 * **`skip_conntrack`** (`clients`, `all`, `off`; default `clients`): see
   [Clients behind NAT](concepts.md#clients-behind-nat).
+* **`tunnel-mode <site>`** (`auto`, `nat`; per tunnel, default `auto`): a
+  direct tunnel sends a flow per inner connection, each one way and never
+  answered. Over IPsec, and through routers that take only answered
+  connections the fast way (MikroTik FastTrack, OpenWrt flow offloading,
+  many home routers), those flows take the slow path: a tunnel that is
+  slow or uneven only when it runs direct (`wanderlan status`: `VXLAN
+  direct`) is often faster with `wanderlan settings tunnel-mode <site>
+  nat`, one answered flow from tunnel port to tunnel port (between two
+  servers, set it on both). Compare with `wanderlan speedtest <site>`
+  before and after; `auto` sets it back. `wanderlan perf` suggests it for
+  a direct tunnel that leaves by a VPN interface. See [Tunnel modes and
+  flows](how-it-works.md#tunnel-modes-and-flows).
 * **`shape`** (`off`, `auto` or a rate like `500mbit`, `1.5gbit`; default
   `off`): a shaper on every tunnel of this site, slightly below what the
   tunnel carries. Where a buffer on the way is the bottleneck (the tap

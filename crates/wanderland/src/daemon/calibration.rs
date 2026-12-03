@@ -605,6 +605,12 @@ impl Controller {
                 .filter(|t| t.params.source_port.is_some())
                 .map(|t| (t.name.clone(), t.peer_name.clone()))
                 .collect();
+            input.direct_peers = desired
+                .tunnels
+                .iter()
+                .filter(|t| t.params.source_port.is_none())
+                .map(|t| t.peer_name.clone())
+                .collect();
             input.notrack = !desired.learn.notrack.is_empty();
             if self.shaping() {
                 let tunnels = topology::tunnels_for(&cfg.network, cfg.self_id())

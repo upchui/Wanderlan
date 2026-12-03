@@ -21,9 +21,11 @@ self = "Ab3dK9xQ…="  # hq: which site of network.toml this host is
 trunk = "ens19"     # the interface carrying the VLANs (several: ["ens19", "ens22"])
 # bridge = "lan0"   # the bridge of the trunk, where this box has a br0 of its own
 
-# Optional: the tunnel to dc uses a trunk of its own (a segment of its own).
+# Optional: the tunnel to dc uses a trunk of its own (a segment of its own)
+# and always runs through NAT (one flow, e.g. over IPsec).
 [tunnels."Hq7pR2mT…="]  # dc
 trunk = "ens20"
+mode = "nat"
 ```
 
 `network.toml` on `hq` (a server). Every site is a table
@@ -141,6 +143,7 @@ was not restarted in between.
 | `trunk` (local) | | The interface carrying the VLANs, or several (`["ens19", "ens22"]`, bridged like switch ports, the first is the main port). |
 | `bridge` (local) | `"br0"` | The name of the bridge of the trunk and the tunnels, for a box that has a `br0` of its own: at most 15 characters, not `wl-…`, not the name of a tunnel, a breakout or a trunk port, not the uplink of a breakout (that one may not be called `br0` either: older versions refuse it). Set it before the setup on such a box (the setup keeps it), or later with `wanderlan settings bridge <name>`: a new name makes a new bridge, and the trunk and the tunnels are off a bridge for a moment. Only the default network of a box has this bridge; further networks bridge their trunks in `wl-<trunk>`. |
 | `tunnels."<identity>".trunk` (local) | `trunk` | A trunk of its own for the tunnel to that site: one interface or several. A port belongs to one segment. |
+| `tunnels."<identity>".mode` (local) | `"auto"` | How the tunnel to that site runs: `"auto"` as the daemons find out (a client tunnel direct where its server reaches the client, else through NAT; between servers direct), `"nat"` always through NAT: one answered flow from tunnel port to tunnel port, which IPsec and routers that take only answered connections the fast way carry better (see [Tunnel modes](how-it-works.md#tunnel-modes-and-flows)). On a client tunnel one end is enough; between two servers it sets how this end sends, so set it on both. Without a trunk the table holds only `mode`. `wanderlan settings tunnel-mode <site> nat\|auto` or `n` in the peer details of the terminal UI. `"auto"` is never written. Older versions refuse a `local.toml` with `mode`: set it back to `auto` (or remove the line) before a downgrade. |
 | `commit_timeout` (local) | `network.commit_timeout` | Time to confirm a change on this site (10 s to 1 h). |
 | `mtu_probe_interval` (local) | `network.mtu_probe_interval` | How often this site measures the path MTU (at least 10 s). |
 | `mss` (local) | `network.mss` | Fixed TCP MSS (536 to 1460) on this site's tunnels instead of the measured value. |

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::config::{
-    Config, ConntrackSkip, Fragments, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT, SHAPE_MIN,
-    Shape, TunnelMode,
+    Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT,
+    SHAPE_MIN, Shape, TunnelMode,
 };
 use crate::forwarding;
 use crate::identity::{PeerIdentity, SiteId};
@@ -333,9 +333,13 @@ impl Runtime {
             .map_or_else(|| network.tunnel_port_of(peer), |p| p.1)
     }
 
-    /// How the tunnel `t` runs: servers among each other direct, a client
-    /// tunnel direct once the server reached the client directly.
-    pub fn mode(&self, t: &topology::Tunnel<'_>) -> TunnelMode {
+    /// How the tunnel `t` runs: through NAT where `local` says so
+    /// ([`Local::tunnel_modes`]), else servers among each other direct, a
+    /// client tunnel direct once the server reached the client directly.
+    pub fn mode(&self, t: &topology::Tunnel<'_>, local: &Local) -> TunnelMode {
+        if local.pinned_nat(t.peer.id) {
+            return TunnelMode::Nat;
+        }
         let direct = match t.kind {
             TunnelKind::Server => true,
             TunnelKind::Uplink => self.uplink_direct,
@@ -486,7 +490,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         // from the tunnel port and its server answers where the client's
         // packets come from; a client its server reached directly gets its
         // packets there.
-        let mode = runtime.mode(&t);
+        let mode = runtime.mode(&t, &cfg.local);
         has_clients |= t.kind == TunnelKind::Client;
         let remote = match (t.kind, mode) {
             (TunnelKind::Client, TunnelMode::Nat) => {
@@ -1286,7 +1290,7 @@ impl Desired {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Loaded, load};
+    use crate::config::{Loaded, TunnelPin, load};
     use std::net::SocketAddrV4;
 
     const NETWORK: &str = include_str!("config/testdata/network-v1.toml");
@@ -1581,6 +1585,63 @@ mod tests {
         let lan_side = derive(&cfg("lan"), &reached);
         assert_eq!(tunnel(&lan_side, "heim").params.source_port, None);
         assert!(lan_side.learn.fixed.is_empty());
+        // Set to nat at either end, the tunnel runs through NAT whatever
+        // the test found.
+        let mut pinned = cfg("lan");
+        pinned.local.set_tunnel_pin("heim".into(), TunnelPin::Nat);
+        let lan_side = derive(&pinned, &reached);
+        assert_eq!(tunnel(&lan_side, "heim").params.source_port, Some(51822));
+        assert_eq!(lan_side.learn.fixed.len(), 1);
+        let mut pinned = cfg("heim");
+        pinned.local.set_tunnel_pin("lan".into(), TunnelPin::Nat);
+        let server = derive(&pinned, &runtime);
+        let lan_tunnel = tunnel(&server, "lan");
+        assert_eq!(lan_tunnel.params.source_port, Some(51822));
+        assert_eq!(lan_tunnel.remote, None, "where its keepalives come from");
+        assert!(
+            server
+                .learn
+                .rules
+                .iter()
+                .any(|r| r.vni == lan_tunnel.params.vni)
+        );
+    }
+
+    #[test]
+    fn a_tunnel_between_servers_set_to_nat_is_one_flow() {
+        let mut cfg = config("heim");
+        cfg.local.set_tunnel_pin("buero".into(), TunnelPin::Nat);
+        let d = derive(&cfg, &Runtime::default());
+        let find = |peer: &str| d.tunnels.iter().find(|t| t.peer_name == peer).unwrap();
+        // From the tunnel port, to the address of the peer: nothing to
+        // learn, the program of the tunnel keeps the source port.
+        let buero = find("buero");
+        assert_eq!(buero.params.source_port, Some(51822));
+        assert_eq!(
+            buero.remote,
+            Some(SocketAddr::from(SocketAddrV4::new(
+                Ipv4Addr::new(10, 8, 0, 2),
+                51822
+            )))
+        );
+        assert!(buero.enabled);
+        assert_eq!(
+            d.learn.fixed,
+            [FixedRule {
+                port: 51822,
+                vni: buero.params.vni
+            }]
+            .into()
+        );
+        assert!(d.learn.rules.is_empty());
+        // The others stay direct.
+        assert_eq!(find("haus2").params.source_port, None);
+        // `auto` again: direct, no entry left.
+        cfg.local.set_tunnel_pin("buero".into(), TunnelPin::Auto);
+        assert!(cfg.local.tunnel_modes.is_empty());
+        let d = derive(&cfg, &Runtime::default());
+        assert!(d.tunnels.iter().all(|t| t.params.source_port.is_none()));
+        assert!(d.learn.fixed.is_empty());
     }
 
     #[test]

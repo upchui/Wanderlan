@@ -882,6 +882,55 @@ impl std::str::FromStr for TunnelMode {
     }
 }
 
+/// How a tunnel may run, set at this site (`[tunnels."<id>"] mode` in
+/// `local.toml`). One end is enough for a client tunnel; between two
+/// servers each end sets how it sends.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelPin {
+    /// As the daemons find out (the default): a client tunnel direct where
+    /// its server reaches the client, else through NAT; between servers
+    /// direct.
+    #[default]
+    Auto,
+    /// Always through NAT: one flow from the tunnel port to the tunnel
+    /// port, both ways (no test of a client tunnel; between servers from
+    /// the tunnel port to the address of the peer).
+    Nat,
+}
+
+impl TunnelPin {
+    /// The word in `local.toml` and on the command line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Nat => "nat",
+        }
+    }
+}
+
+impl fmt::Display for TunnelPin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TunnelPin {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "auto" => Ok(Self::Auto),
+            "nat" => Ok(Self::Nat),
+            other => Err(format!(
+                "\"{other}\" is no tunnel mode: \"nat\" (always through NAT, one flow) or \"auto\""
+            )),
+        }
+    }
+}
+
 /// The local side of a VLAN mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LocalVid {
@@ -972,6 +1021,9 @@ pub struct Local {
     /// is a segment of its own at this site (own bridge); all other tunnels
     /// use `trunk`.
     pub tunnel_trunks: BTreeMap<SiteId, Vec<String>>,
+    /// How single tunnels may run (peer site → its setting here); every
+    /// other tunnel is [`TunnelPin::Auto`], which is never kept here.
+    pub tunnel_modes: BTreeMap<SiteId, TunnelPin>,
     /// Time to confirm a change on this site; `None`: the network's.
     pub commit_timeout: Option<Duration>,
     /// How often this site measures the path MTU; `None`: the network's.
@@ -1025,14 +1077,36 @@ impl Local {
         self.self_id.is_some()
     }
 
+    /// How the tunnel to `peer` may run, as set here.
+    pub fn tunnel_pin(&self, peer: SiteId) -> TunnelPin {
+        self.tunnel_modes.get(&peer).copied().unwrap_or_default()
+    }
+
+    /// The tunnel to `peer` is set to run through NAT here.
+    pub fn pinned_nat(&self, peer: SiteId) -> bool {
+        self.tunnel_pin(peer) == TunnelPin::Nat
+    }
+
+    /// Sets how the tunnel to `peer` may run (`auto` is no entry).
+    pub fn set_tunnel_pin(&mut self, peer: SiteId, pin: TunnelPin) {
+        if pin == TunnelPin::Auto {
+            self.tunnel_modes.remove(&peer);
+        } else {
+            self.tunnel_modes.insert(peer, pin);
+        }
+    }
+
     /// Follows a site that got another identity ([`Network::rekey`]): this
-    /// site itself, or the trunk of the tunnel to it.
+    /// site itself, or the trunk and the mode of the tunnel to it.
     pub fn rekey(&mut self, old: SiteId, new: SiteId) {
         if self.self_id == Some(old) {
             self.self_id = Some(new);
         }
         if let Some(trunk) = self.tunnel_trunks.remove(&old) {
             self.tunnel_trunks.insert(new, trunk);
+        }
+        if let Some(mode) = self.tunnel_modes.remove(&old) {
+            self.tunnel_modes.insert(new, mode);
         }
     }
 

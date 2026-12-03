@@ -92,6 +92,50 @@ check "the status tells how the tunnel runs" \
   x site5 "wanderlan status | grep -q 'Tunnel to site2: VXLAN direct: \"site2\" reaches this site at UDP 51822'"
 expect_ping c-site5 10.20.0.1 "VLAN 20: site5 reaches site1's client, direct"
 
+begin "Tunnel mode: set to nat at either end, the tunnel runs through NAT"
+
+mode_of() { # mode_of <site> <peer>: how its tunnel to the peer runs
+  jqs "$1" ".peers[] | select(.name == \"$2\") | .tunnel"
+}
+# At the client: no test any more, at once through NAT; the server follows
+# (the client no longer says it is reached).
+check "site5 sets its tunnel to site2 to nat" \
+  x site5 "wanderlan settings tunnel-mode site2 nat --confirm"
+check "local.toml of site5 has it" x site5 "grep -qx 'mode = \"nat\"' /etc/wanderlan/local.toml"
+wait_eq 15 "site5 runs it through NAT at once, set here" "nat: through NAT (set here)" \
+  jqs site5 '.peers[] | select(.name == "site2") | .tunnel_reason'
+wait_for 15 "site5 sends from the tunnel port" \
+  x site5 "ip -d link show \$(tun site2) | grep -q 'srcport 51822 51823'"
+wait_eq 30 "site2 follows: through NAT" nat mode_of site2 site5
+check "the status says so" x site5 "wanderlan status | grep -q 'Tunnel to site2: VXLAN nat: through NAT (set here)'"
+# Past the next test it would have made (every minute while direct).
+stayed=yes
+for _ in $(seq 13); do
+  sleep 5
+  if [ "$(mode_of site5 site2) $(mode_of site2 site5)" != "nat nat" ]; then
+    stayed=no
+    break
+  fi
+done
+check "it stays through NAT at both ends for 65 s" test "$stayed" = yes
+expect_ping c-site5 10.20.0.1 "VLAN 20: site5 reaches site1's client through NAT"
+check "site5 sets it back to auto" x site5 "wanderlan settings tunnel-mode site2 auto --confirm"
+check "auto is not written" x site5 "! grep -q '^mode' /etc/wanderlan/local.toml"
+wait_eq 60 "site5 tests at once: the tunnel runs direct again" direct mode_of site5 site2
+wait_eq 30 "site2 too" direct mode_of site2 site5
+# At the server: it tests no more and no longer says direct; the client
+# follows, and its own test fails.
+check "site2 sets its tunnel to site5 to nat" \
+  x site2 "wanderlan settings tunnel-mode site5 nat --confirm"
+wait_eq 15 "site2 runs it through NAT at once, set here" "nat: through NAT (set here)" \
+  jqs site2 '.peers[] | select(.name == "site5") | .tunnel_reason'
+wait_eq 30 "site5 follows: through NAT" nat mode_of site5 site2
+wait_for 90 "site5 tests again and is not reached: it stays through NAT" \
+  x site5 "wanderlan status | grep -q 'Tunnel to site2: VXLAN nat: \"site2\" cannot reach this site at UDP 51822 (NAT, a firewall, or set to nat there)'"
+check "site2 still runs it through NAT" test "$(mode_of site2 site5)" = nat
+expect_ping c-site5 10.20.0.1 "VLAN 20: site5 reaches site1's client through NAT"
+check "site2 sets it back to auto" x site2 "wanderlan settings tunnel-mode site5 auto --confirm"
+
 begin "Sync: a server refuses a change of its client"
 
 rev=$(jqs site2 .revision)

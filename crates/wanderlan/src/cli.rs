@@ -156,8 +156,9 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         Some(Command::Settings {
             setting,
             value,
+            mode,
             confirm,
-        }) => settings(&socket, setting, value.as_deref(), confirm).await,
+        }) => settings(&socket, setting, value.as_deref(), mode.as_deref(), confirm).await,
         Some(Command::OwnVlans {
             site,
             vlans,

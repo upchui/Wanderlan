@@ -214,6 +214,58 @@ someone else or an address of the box changes (a PPP or WireGuard
 interface made anew is an uplink with its program at once); not after
 what it changes itself, and not for its own interfaces.
 
+## Tunnel modes and flows
+
+Both modes are VXLAN to the same address and tunnel port of the peer (see
+[Clients behind NAT](concepts.md#clients-behind-nat)); they differ in the
+UDP flows the transport sees:
+
+* **`direct`**: each end sends from a source port per inner connection
+  (the kernel picks it by the hash of the inner flow) to the tunnel port of
+  the other end: A:x → B:51822 and B:y → A:51822. Those are many flows,
+  each one way and never answered. They spread over the receive queues and
+  cores of the network cards, which is why `direct` is the default where
+  it works.
+* **`nat`**: both ends send from the tunnel port to the tunnel port:
+  A:51822 ↔ B:51822 is one flow, answered both ways (the client also sends
+  a keepalive every 15 s). The receiver takes it on one queue and one core
+  (`rps_tunnel` spreads what comes after the unpacking, see
+  [Performance](performance.md)).
+
+Many boxes on the way treat the two very differently. An IPsec gateway, a
+router that takes only answered connections the fast way (MikroTik
+FastTrack, OpenWrt flow offloading, the hardware offload of many home
+routers) and connection tracking on the boxes themselves (a server tracks
+what it sends to a direct client and never sees it answered, a client both
+ways) carry the flows of `direct` on their slow path, and a flow that is
+never answered may be dropped after its timeout and made anew. Over such
+a transport, `direct` can be far slower and less even than `nat` (a
+client tunnel over a site-to-site IPsec: 15–60 Mbit/s with losses and
+pauses direct, an even 140 Mbit/s through NAT).
+
+`wanderlan settings tunnel-mode <site> nat` (`[tunnels."<identity>"] mode =
+"nat"` in `local.toml`) keeps a tunnel in `nat`:
+
+* a **client** set so asks its server for no test and never says it is
+  reached; its tunnel goes through NAT at once (it was direct: with the
+  next reconcile) and is no longer kept as direct for the next start;
+* a **server** set so sends no test frame to that client, never tells it
+  that the tunnel runs direct (the client goes through NAT with its next
+  probe), and forgets that it ran direct;
+* between two **servers**, the end set so sends from its tunnel port to the
+  tunnel port at the address of the other one (no learning: the address is
+  known), with the program `nat=51822` on the way out of its tunnel. The
+  other end still sends from a port per flow unless it is set so too: set
+  it on both.
+
+One end of a client tunnel is enough, so it also works against an older
+version on the other end. `wanderlan perf` names a direct tunnel that
+leaves by a VPN interface (WireGuard, tun, an IPsec xfrm interface): try
+`nat` there and compare with `wanderlan speedtest <site>`. An IPsec of
+policies (no interface of its own, the default of strongSwan and of many
+routers) it cannot see: if the transport is one, compare the two the same
+way.
+
 ## Synchronisation
 
 The daemons talk to their tunnel neighbours over UDP on the control port

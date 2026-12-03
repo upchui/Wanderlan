@@ -58,7 +58,8 @@ identity.
 
 Every tunnel is **VXLAN** on the tunnel port (UDP 51822), one interface per
 neighbour. The tunnel between a client and its server runs in one of two
-modes; there is nothing to set, the two daemons find out which one fits:
+modes; the two daemons find out which one fits (a tunnel can be set to stay
+`nat`, see below):
 
 * **`nat`** (where every client tunnel starts): the client may sit behind
   NAT. It sends from the tunnel port, and every 15 s a small keepalive frame
@@ -95,7 +96,22 @@ tests: its tunnels stay `nat`. The mode and why show in `wanderlan status`
 (`Tunnel to … : VXLAN direct: reached at …`), in the peer details of the
 terminal UI and in the log.
 
-Between servers the tunnels always run `direct`. Where connection tracking
+**Set to `nat`:** `direct` is not always faster. Its flows go one way each
+and are never answered, which IPsec and routers that take only answered
+connections the fast way carry much slower than the one answered flow of
+`nat` (see [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows)).
+`wanderlan settings tunnel-mode <site> nat` (or `n` in the peer details of
+the terminal UI) keeps the tunnel to that site in `nat` for good:
+`[tunnels."<identity>"] mode = "nat"` in `local.toml` of this box. It takes
+effect at once, without a restart. One end of a client tunnel is enough: a
+client set so asks for no test, a server set so tests the client no more and
+never tells it that the tunnel runs direct. `auto` sets it back; the next
+test (at once at the client) finds out again. The status says `nat: through
+NAT (set here)`.
+
+Between servers the tunnels run `direct` (an end set to `nat` sends from
+the tunnel port to the address of the other one; set it on both). Where
+connection tracking
 is loaded (a firewall), a server with clients exempts the tunnel packets
 from it (`notrack`, table `ip wanderlan`): tracking them would cost every
 packet. A stateful firewall on such a server must therefore accept UDP to

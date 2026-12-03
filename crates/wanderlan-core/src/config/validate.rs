@@ -1083,6 +1083,22 @@ impl Validator {
                 ));
             }
         }
+        for id in local.tunnel_modes.keys() {
+            let is_peer = me.is_some_and(|me| {
+                crate::topology::tunnels_for(network, me)
+                    .iter()
+                    .any(|t| t.peer.id == *id)
+            });
+            if !is_peer {
+                unused.push((
+                    format!("tunnels.{id}.mode"),
+                    format!(
+                        "there is no tunnel to \"{}\" (not a peer of this site); this mode is not used",
+                        network.label(*id)
+                    ),
+                ));
+            }
+        }
         for (path, msg) in unused {
             self.diags.push(Diagnostic::warning(
                 ConfigFile::Local,

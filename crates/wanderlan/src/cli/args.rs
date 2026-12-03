@@ -323,12 +323,16 @@ pub enum Command {
     /// this site only; every site sets its own.
     ///
     /// Example: `wanderlan settings`, `wanderlan settings commit-timeout 2m`,
-    /// `wanderlan settings control-port 52821 --confirm`.
+    /// `wanderlan settings control-port 52821 --confirm`,
+    /// `wanderlan settings tunnel-mode hq nat`.
     Settings {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
-        /// Its value, or "default" (the network's).
+        /// Its value, or "default" (the network's). For tunnel-mode: the
+        /// site at the other end of the tunnel.
         value: Option<String>,
+        /// For tunnel-mode: nat or auto (without it: shown).
+        mode: Option<String>,
         /// Confirm the change right away.
         #[arg(long)]
         confirm: bool,
@@ -755,6 +759,12 @@ pub enum SettingName {
     /// box has a br0 of its own; at most 15 characters). A new name makes a
     /// new bridge: the trunk and the tunnels are off a bridge for a moment.
     Bridge,
+    /// How the tunnel to a site runs: `<site> nat` always through NAT (one
+    /// answered flow from tunnel port to tunnel port; better over IPsec
+    /// and through routers that take only answered connections the fast
+    /// way), `<site> auto` as the daemons find out (direct where the server
+    /// reaches the client, between servers direct).
+    TunnelMode,
 }
 
 #[cfg(test)]

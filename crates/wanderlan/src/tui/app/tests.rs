@@ -286,6 +286,33 @@ fn a_change_that_was_rolled_back_comes_back_into_the_draft() {
 }
 
 #[test]
+fn n_in_the_peer_details_sets_its_tunnel_to_nat_at_once() {
+    let mut app = connected();
+    app.update(key(KeyCode::Enter));
+    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "office"));
+    let fx = app.update(ch('n'));
+    let apply = requests(&fx)
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Apply(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("apply request");
+    assert!(
+        apply
+            .config
+            .local
+            .contains(&format!("[tunnels.\"{}\"]\nmode = \"nat\"\n", id("office"))),
+        "{}",
+        apply.config.local
+    );
+    // A setting of this host: not in the draft, the window stays.
+    assert!(!app.draft_dirty());
+    assert!(matches!(&app.modal, Some(Modal::Peer { .. })));
+    assert_eq!(app.busy, Some(Busy::Applying));
+}
+
+#[test]
 fn t_optimizes_the_tunnel_to_the_selected_peer() {
     use wanderlan_core::api::{TuneParams, TuningState, TuningStatus};
     let mut app = connected();

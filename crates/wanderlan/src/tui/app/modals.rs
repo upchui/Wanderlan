@@ -202,6 +202,10 @@ impl App {
                 self.tune(name.clone(), fx);
                 Some(Modal::Peer { name, vlan })
             }
+            KeyCode::Char('n') => {
+                self.toggle_tunnel_mode(&name, fx);
+                Some(Modal::Peer { name, vlan })
+            }
             KeyCode::Enter => match vids.get(at) {
                 Some(&vid) => {
                     self.request_vlan_traffic(fx);
@@ -230,6 +234,32 @@ impl App {
             }
             _ => Some(Modal::Peer { name, vlan }),
         }
+    }
+
+    /// The tunnel to the peer `name` always through NAT, or back to `auto`:
+    /// a setting of this host (local.toml), applied at once like the others
+    /// (`c` keeps it).
+    pub(super) fn toggle_tunnel_mode(&mut self, name: &str, fx: &mut Vec<Effect>) {
+        use wanderlan_core::config::TunnelPin;
+        let Some(mut new) = self.running.as_ref().and_then(Draft::from_running) else {
+            self.not_configured();
+            return;
+        };
+        let peer = match new.network.find(name) {
+            Ok(site) => site.id,
+            Err(e) => {
+                self.say(MessageKind::Error, e);
+                return;
+            }
+        };
+        let pin = if new.local.pinned_nat(peer) {
+            TunnelPin::Auto
+        } else {
+            TunnelPin::Nat
+        };
+        new.local.set_tunnel_pin(peer, pin);
+        new.revalidate();
+        self.apply_setting(&new, fx);
     }
 
     /// The VLAN window: Up/Down the previous or next VLAN, m its MAC

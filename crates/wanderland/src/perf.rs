@@ -304,6 +304,41 @@ fn nat_fix(rps_tunnel: RpsMode) -> String {
     }
 }
 
+/// Direct tunnels (`direct`: their peers) that leave by a VPN (`underlay`):
+/// a flow per inner connection and direction, each one way, which an IPsec
+/// gateway or a router with a fast path only for answered connections
+/// takes the slow way. One hint per VPN interface.
+fn direct_over_vpn(underlay: &[offload::Underlay], direct: &BTreeSet<String>) -> Vec<Finding> {
+    underlay
+        .iter()
+        .filter_map(|u| {
+            let offload::Kind::Vpn { driver, .. } = &u.kind else {
+                return None;
+            };
+            let peers: Vec<&String> = u.peers.iter().filter(|p| direct.contains(*p)).collect();
+            let first = peers.first()?;
+            let names: Vec<String> = peers.iter().map(|p| format!("\"{p}\"")).collect();
+            let vpn = if driver.is_empty() {
+                u.interface.clone()
+            } else {
+                format!("{} ({driver})", u.interface)
+            };
+            Some(Finding {
+                level: FindingLevel::Hint,
+                text: format!(
+                    "The {} to {} run{} direct over the VPN {vpn}: a source port per inner connection, each flow one way and never answered; IPsec, and routers that take only answered connections the fast way (offloading, FastTrack), can carry that much slower than one flow",
+                    if peers.len() == 1 { "tunnel" } else { "tunnels" },
+                    names.join(", "),
+                    if peers.len() == 1 { "s" } else { "" },
+                ),
+                fix: Some(format!(
+                    "compare with `wanderlan settings tunnel-mode {first} nat` (one answered flow from tunnel port to tunnel port; between two servers on both) and `wanderlan speedtest {first}`; `auto` sets it back"
+                )),
+            })
+        })
+        .collect()
+}
+
 /// What `net.core.netdev_max_backlog` should be raised to: 4096, or twice
 /// what it is where that is more already.
 fn more_backlog() -> u64 {
@@ -396,6 +431,8 @@ pub struct Input {
     pub tunnels: Vec<String>,
     /// The tunnels through NAT (one outer source port), interface → peer.
     pub nat_tunnels: BTreeMap<String, String>,
+    /// The peers whose tunnels run direct (a source port per flow).
+    pub direct_peers: BTreeSet<String>,
     /// Peer → measured path MTU.
     pub pmtu: BTreeMap<String, u16>,
     /// The peers whose tunnels run over IPv6.
@@ -763,6 +800,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         offload::kernel(),
         input.tunnel_port,
     ));
+    findings.extend(direct_over_vpn(&offloads, &input.direct_peers));
 
     // A tunnel through NAT is one UDP flow: one receive queue, one core.
     if per_second >= LITTLE_TRAFFIC
@@ -1026,6 +1064,46 @@ mod tests {
                 "{set}"
             );
         }
+    }
+
+    #[test]
+    fn a_direct_tunnel_over_a_vpn_is_told_about_nat() {
+        let underlay = |interface: &str, kind, peers: &[&str]| offload::Underlay {
+            interface: interface.into(),
+            peers: peers.iter().map(|p| (*p).to_string()).collect(),
+            kind,
+            upper_tso: None,
+        };
+        let vpn = |driver: &str| offload::Kind::Vpn {
+            driver: driver.into(),
+            l3: true,
+        };
+        let all = [
+            underlay("ipsec0", vpn(""), &["dc", "office"]),
+            underlay("wg0", vpn("wireguard"), &["lab"]),
+            underlay("eth0", offload::Kind::Virtual, &["home"]),
+        ];
+        // office runs through NAT already, home goes by Ethernet.
+        let direct: BTreeSet<String> = ["dc", "lab", "home"].map(String::from).into();
+        let found = direct_over_vpn(&all, &direct);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0]
+                .text
+                .starts_with("The tunnel to \"dc\" runs direct over the VPN ipsec0:"),
+            "{}",
+            found[0].text
+        );
+        assert!(
+            found[0]
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("`wanderlan settings tunnel-mode dc nat`")),
+            "{:?}",
+            found[0].fix
+        );
+        assert!(found[1].text.contains("over the VPN wg0 (wireguard)"));
+        assert!(direct_over_vpn(&all, &BTreeSet::new()).is_empty());
     }
 
     #[test]

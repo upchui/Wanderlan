@@ -7,6 +7,7 @@
 //! form; files written by hand may name sites by their names (and older
 //! forms are read), they are written back in this form.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, Network, RpsMode,
-    Shape, SitePorts, TunnelVlans,
+    Shape, SitePorts, TunnelPin, TunnelVlans,
 };
 use crate::identity::SiteId;
 
@@ -364,14 +365,44 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
             local.breakout_fastpath.as_str()
         );
     }
-    for (site, trunk) in &local.tunnel_trunks {
-        let _ = write!(
-            out,
-            "\n# The tunnel to \"{}\" has its own trunk (a segment of its own).\n[tunnels.{}]\ntrunk = {}\n",
-            comment(&name(*site)),
-            quote(&site.to_string()),
-            ports(trunk)
-        );
+    // One table per tunnel with a setting of its own (`auto` is none).
+    let sites: BTreeSet<SiteId> = local
+        .tunnel_trunks
+        .keys()
+        .chain(
+            local
+                .tunnel_modes
+                .iter()
+                .filter(|(_, m)| **m != TunnelPin::Auto)
+                .map(|(s, _)| s),
+        )
+        .copied()
+        .collect();
+    for site in sites {
+        let trunk = local.tunnel_trunks.get(&site);
+        let mode = local.tunnel_pin(site);
+        let label = comment(&name(site));
+        let _ = match (trunk, mode) {
+            (Some(_), TunnelPin::Auto) => write!(
+                out,
+                "\n# The tunnel to \"{label}\" has its own trunk (a segment of its own).\n"
+            ),
+            (Some(_), _) => write!(
+                out,
+                "\n# The tunnel to \"{label}\" has its own trunk (a segment of its own)\n# and always runs through NAT (one flow).\n"
+            ),
+            (None, _) => write!(
+                out,
+                "\n# The tunnel to \"{label}\" always runs through NAT (one flow).\n"
+            ),
+        };
+        let _ = writeln!(out, "[tunnels.{}]", quote(&site.to_string()));
+        if let Some(trunk) = trunk {
+            let _ = writeln!(out, "trunk = {}", ports(trunk));
+        }
+        if mode != TunnelPin::Auto {
+            let _ = writeln!(out, "mode = \"{}\"", mode.as_str());
+        }
     }
     out
 }

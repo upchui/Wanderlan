@@ -28,7 +28,8 @@ these are its commands.
 | `wanderlan site vlans <name> <vlans\|default>` | The VLANs of a site |
 | `wanderlan vlans <vlans\|all>` | The VLANs of the network |
 | `wanderlan map add <client> <source> <mapped\|native>` / `wanderlan map del <site> <source>` | VLAN mappings: source VLAN = mapped VLAN on the trunk of a client |
-| `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`, `rps-transport`, `rps-trunk`, `rps-tunnel`, `skip-conntrack`, `fragments`, `shape`, `bridge`): shown, or one changed. Only this site's: every site sets its own |
+| `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`, `rps-transport`, `rps-trunk`, `rps-tunnel`, `skip-conntrack`, `fragments`, `shape`, `bridge`, `tunnel-mode`): shown, or one changed. Only this site's: every site sets its own |
+| `wanderlan settings tunnel-mode <site> [nat\|auto]` | How the tunnel to a site runs: `nat` always through NAT (one answered flow from tunnel port to tunnel port; better over IPsec and through routers that take only answered connections the fast way), `auto` as the daemons find out. On a client tunnel one end is enough, between servers set it on both. Without `nat`/`auto`: shown. See [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows) |
 | `wanderlan trunk <site> <interfaces\|default>` | Trunk ports of the tunnel to a site, or (this site's name) of the default trunk; several separated by commas |
 | `wanderlan own-vlans <site> <vlans\|none>` | Own VLANs of a site (trunk and its own clients only) |
 | `wanderlan tunnel-vlans <site> <site> <vlans\|all\|none>` | The most the tunnel between two sites carries |

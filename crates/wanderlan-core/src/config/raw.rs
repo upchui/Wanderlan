@@ -33,7 +33,8 @@ use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::model::{
     Breakout, Breakouts, Changes, ConntrackSkip, DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT,
     DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward, ForwardProto, Fragments, Local, LocalVid,
-    Network, PortRange, RpsMode, Shape, Site, SitePorts, TunnelVlans, VlanMap, site_pair,
+    Network, PortRange, RpsMode, Shape, Site, SitePorts, TunnelPin, TunnelVlans, VlanMap,
+    site_pair,
 };
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
@@ -252,6 +253,7 @@ struct RawLocal {
 #[serde(deny_unknown_fields)]
 struct RawLocalTunnel {
     trunk: Option<Spanned<RawPorts>>,
+    mode: Option<Spanned<String>>,
 }
 
 /// One interface or a list of them.
@@ -1586,30 +1588,52 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         .take(&FieldPath::local("bridge"), raw.bridge)
         .filter(|b| b != crate::BRIDGE_NAME);
     let mut tunnel_trunks = std::collections::BTreeMap::new();
+    let mut tunnel_modes = std::collections::BTreeMap::new();
     for (site, tunnel) in raw.tunnels.unwrap_or_default() {
+        let key = if tunnel.trunk.is_some() || tunnel.mode.is_none() {
+            "trunk"
+        } else {
+            "mode"
+        };
         let r = Ref {
-            path: FieldPath::local(&format!("tunnels.{site}.trunk")),
+            path: FieldPath::local(&format!("tunnels.{site}.{key}")),
             text: site,
             what: "tunnels".into(),
         };
         let Some(id) = resolve(&mut lw, sites, None, &r) else {
             continue;
         };
-        // The validation names the entry by the identity.
-        let path = FieldPath::local(&format!("tunnels.{id}.trunk"));
-        if let Some(t) = lw.take(&path, tunnel.trunk)
-            && tunnel_trunks.insert(id, t.into_vec()).is_some()
-        {
-            let name = sites
-                .iter()
-                .find(|s| s.id == id)
-                .map_or_else(|| id.to_string(), |s| s.name.clone());
+        let name = sites
+            .iter()
+            .find(|s| s.id == id)
+            .map_or_else(|| id.to_string(), |s| s.name.clone());
+        let twice = |lw: &mut Lowering, path: FieldPath| {
             lw.error(
                 path,
                 format!(
                     "the tunnel to \"{name}\" is listed twice (by its name and by its identity)"
                 ),
             );
+        };
+        // The validation names the entry by the identity.
+        let path = FieldPath::local(&format!("tunnels.{id}.trunk"));
+        if let Some(t) = lw.take(&path, tunnel.trunk)
+            && tunnel_trunks.insert(id, t.into_vec()).is_some()
+        {
+            twice(&mut lw, path);
+        }
+        // `auto` (the default) is no entry, as it is written back.
+        let path = FieldPath::local(&format!("tunnels.{id}.mode"));
+        if let Some(text) = lw.take(&path, tunnel.mode) {
+            match text.parse::<TunnelPin>() {
+                Ok(TunnelPin::Auto) => {}
+                Ok(pin) => {
+                    if tunnel_modes.insert(id, pin).is_some() {
+                        twice(&mut lw, path);
+                    }
+                }
+                Err(e) => lw.error(path, format!("the mode of the tunnel to \"{name}\": {e}")),
+            }
         }
     }
     let path = FieldPath::local("commit_timeout");
@@ -1654,6 +1678,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         trunk,
         bridge,
         tunnel_trunks,
+        tunnel_modes,
         commit_timeout,
         mtu_probe_interval,
         mss,

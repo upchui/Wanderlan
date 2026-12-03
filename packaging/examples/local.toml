@@ -7,6 +7,9 @@ trunk = "ens19"    # local interface carrying the VLANs (tagged trunk)
 
 # Optional: a tunnel with a trunk of its own. It becomes a segment of its own
 # at this site (bridge wl-ens20): only the network on ens20 reaches "heim"
-# through this site; all other tunnels use the trunk above.
+# through this site; all other tunnels use the trunk above. `mode = "nat"`
+# keeps the tunnel in one flow from tunnel port to tunnel port (better over
+# IPsec and through routers that offload only answered connections).
 # [tunnels.heim]
 # trunk = "ens20"
+# mode = "nat"

@@ -188,6 +188,9 @@ pub struct ProbeConfig {
     pub direct: BTreeMap<SiteId, IpAddr>,
     /// For a client: its uplink, tested through the tunnel to it.
     pub uplink: Option<UplinkTunnel>,
+    /// The peers whose tunnels are set to run through NAT here: a client
+    /// among them is never tested nor told that its tunnel runs direct.
+    pub nat: BTreeSet<SiteId>,
     /// How the peers are called, for messages.
     pub names: BTreeMap<SiteId, String>,
     /// The ports the other networks of the box take.
@@ -209,6 +212,9 @@ pub struct UplinkTunnel {
     /// This site's tunnel port, where the test frame arrives: another one
     /// is tested anew.
     pub port: u16,
+    /// The tunnel is set to run through NAT here: no test, and no claim to
+    /// be reached (its server runs it through NAT then too).
+    pub nat: bool,
 }
 
 impl ProbeConfig {
@@ -1218,13 +1224,16 @@ async fn serve_direct(
     request: &wire2::Request,
     keys: &PairKeys,
 ) -> bool {
-    let (test, running) = {
+    let (test, running, pinned) = {
         let cfg = shared.config.borrow();
         (
             cfg.tests.get(&peer).copied(),
             cfg.direct.get(&peer).copied(),
+            cfg.nat.contains(&peer),
         )
     };
+    // Set to run through NAT here: no test frame (no VNI to send it in).
+    let test = test.filter(|_| !pinned);
     let (vni, port) = (test.map(|(v, _)| v), test.map_or(0, |(_, p)| p));
     let now = Instant::now();
     let (packet, tested) = {
@@ -1263,7 +1272,7 @@ async fn serve_direct(
             ),
         }
     }
-    let at = reached_at(request, from, tested, running);
+    let at = reached_at(request, from, tested, running, pinned);
     if let Ok(mut t) = table.write() {
         t.entry(peer).or_default().direct_test = Some(DirectTest {
             tested: tested.is_some() || running.is_some(),
@@ -1281,16 +1290,18 @@ async fn serve_direct(
 /// that address if the client says that the last test frame reached it,
 /// and that went there (`tested`). What runs direct (`running`) stays so
 /// while the client still says that it is reached from the same address
-/// (after a restart of this daemon too).
+/// (after a restart of this daemon too). Nowhere where the tunnel is set to
+/// run through NAT here (`pinned`), whatever the client says.
 fn reached_at(
     request: &wire2::Request,
     from: SocketAddr,
     tested: Option<IpAddr>,
     running: Option<IpAddr>,
+    pinned: bool,
 ) -> Option<IpAddr> {
     let ip = from.ip();
     let claimed = request.flags & wire2::FLAG_REACHED != 0;
-    (claimed && (tested == Some(ip) || running == Some(ip))).then_some(ip)
+    (!pinned && claimed && (tested == Some(ip) || running == Some(ip))).then_some(ip)
 }
 
 /// [`reached_at`] with what is known now, for a request that is not fresh:
@@ -1301,13 +1312,16 @@ fn reached_now(
     from: SocketAddr,
     request: &wire2::Request,
 ) -> Option<IpAddr> {
-    let running = shared.config.borrow().direct.get(&peer).copied();
+    let (running, pinned) = {
+        let cfg = shared.config.borrow();
+        (cfg.direct.get(&peer).copied(), cfg.nat.contains(&peer))
+    };
     let tested = shared
         .tests
         .lock()
         .ok()
         .and_then(|t| t.get(&peer).map(|(ip, ..)| *ip));
-    reached_at(request, from, tested, running)
+    reached_at(request, from, tested, running, pinned)
 }
 
 /// Tells the controller how a client tunnel runs now (once per change; a
@@ -1612,6 +1626,19 @@ async fn probe_peer(
             .uplink
             .clone()
             .filter(|u| u.peer == name);
+        // Set to run through NAT here: no test, no claim to be reached;
+        // what was found is forgotten (set back, it is tested anew).
+        let uplink = match uplink {
+            Some(u) if u.nat => {
+                if test.take().is_some()
+                    && let Ok(mut table) = table.write()
+                {
+                    table.entry(name).or_default().direct_test = None;
+                }
+                None
+            }
+            other => other,
+        };
         match (&uplink, test.as_mut()) {
             (Some(u), None) => {
                 // A server that had the requests of the run before this one
@@ -2325,6 +2352,31 @@ mod tests {
         t.answer(0, now);
         assert!(!t.direct());
         assert_eq!(t.next, now + TEST_MIN_GAP + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_client_set_to_nat_here_is_never_reached() {
+        let request = |flags| wire2::Request {
+            seq: 1,
+            len: usize::from(RTT_SIZE),
+            flags,
+            announce: wire::Announce::default(),
+            sender: A,
+            nonce: [1; wire2::NONCE_LEN],
+        };
+        let from = SocketAddr::from(([192, 0, 2, 7], 51821));
+        let ip = from.ip();
+        let reached = request(wire2::FLAG_REACHED);
+        // Tested at its address and the frame came through: direct; it
+        // stays so while the client says so.
+        assert_eq!(reached_at(&reached, from, Some(ip), None, false), Some(ip));
+        assert_eq!(reached_at(&reached, from, None, Some(ip), false), Some(ip));
+        assert_eq!(
+            reached_at(&request(0), from, Some(ip), Some(ip), false),
+            None
+        );
+        // Set to nat here: never, whatever the client says.
+        assert_eq!(reached_at(&reached, from, Some(ip), Some(ip), true), None);
     }
 
     #[test]

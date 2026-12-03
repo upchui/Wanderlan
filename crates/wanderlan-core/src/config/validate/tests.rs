@@ -754,6 +754,73 @@ fn a_tunnel_can_have_its_own_trunk() {
 }
 
 #[test]
+fn a_tunnel_can_be_set_to_run_through_nat() {
+    use crate::config::TunnelPin;
+    // Alone in its table, and next to a trunk.
+    let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nmode = \"nat\"\n\n[tunnels.buero]\ntrunk = \"ens20\"\nmode = \"nat\"\n";
+    let outcome = load(EXAMPLE_NETWORK, local).expect("valid");
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(cfg.local.tunnel_pin("heim".into()), TunnelPin::Nat);
+    assert_eq!(cfg.local.tunnel_pin("buero".into()), TunnelPin::Nat);
+    assert_eq!(cfg.local.tunnel_pin("haus3".into()), TunnelPin::Auto);
+    let heim = crate::identity::SiteId::provisional("heim");
+    assert!(!cfg.local.tunnel_trunks.contains_key(&heim));
+    let rendered = render_local(&cfg.local, Some(&cfg.network));
+    assert!(
+        rendered.contains(&format!(
+            "# The tunnel to \"heim\" always runs through NAT (one flow).\n[tunnels.\"{heim}\"]\nmode = \"nat\"\n"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("trunk = \"ens20\"\nmode = \"nat\"\n"),
+        "{rendered}"
+    );
+    let again = load(EXAMPLE_NETWORK, &rendered).expect("valid");
+    let Loaded::Configured(again) = again.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(again.local, cfg.local);
+    // `auto` is the default: read, never written back.
+    let auto = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nmode = \"auto\"\n";
+    let outcome = load(EXAMPLE_NETWORK, auto).expect("valid");
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    assert!(cfg.local.tunnel_modes.is_empty());
+    let rendered = render_local(&cfg.local, Some(&cfg.network));
+    assert!(
+        !rendered.contains("tunnels") && !rendered.contains("mode"),
+        "{rendered}"
+    );
+    // Another word: an error that says which ones there are.
+    let wrong = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nmode = \"direct\"\n";
+    let err = single_error(EXAMPLE_NETWORK, wrong);
+    assert_eq!(err.file, ConfigFile::Local);
+    assert_eq!(err.line, Some(5));
+    assert!(
+        err.message
+            .contains("the mode of the tunnel to \"heim\": \"direct\" is no tunnel mode")
+            && err.message.contains("\"nat\"")
+            && err.message.contains("\"auto\""),
+        "{err}"
+    );
+    // A site that is no peer: a warning.
+    let nowhere = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.nowhere]\nmode = \"nat\"\n";
+    let outcome = load(EXAMPLE_NETWORK, nowhere).expect("only a warning");
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("this mode is not used")),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
 fn the_trunk_of_a_tunnel_is_checked() {
     let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\ntrunk = \"vx-heim\"\n";
     let err = single_error(EXAMPLE_NETWORK, local);

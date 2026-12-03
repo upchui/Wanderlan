@@ -265,8 +265,14 @@ fn vxlan_line(peer: &PeerStatus) -> Line<'static> {
         label("VXLAN"),
         Span::styled(peer.tunnel.to_string(), theme::ok()),
     ];
+    // "through NAT (set here)" reads as it is.
     if !reason.is_empty() {
-        spans.push(Span::raw(format!(" ({reason})")));
+        let pinned = peer.tunnel_setting == wanderlan_core::config::TunnelPin::Nat;
+        spans.push(Span::raw(if pinned {
+            format!(": {reason}")
+        } else {
+            format!(" ({reason})")
+        }));
     }
     let mut extra = Vec::new();
     if let Some(vni) = peer.vni {
@@ -285,6 +291,27 @@ fn vxlan_line(peer: &PeerStatus) -> Line<'static> {
         ));
     }
     Line::from(spans)
+}
+
+/// How the tunnel may run as set here, with the key that changes it.
+fn mode_line(peer: &PeerStatus) -> Line<'static> {
+    use wanderlan_core::config::TunnelPin;
+    match peer.tunnel_setting {
+        TunnelPin::Nat => Line::from(vec![
+            label("Mode"),
+            Span::styled("nat (set here)", theme::bold()),
+            Span::raw(": always through NAT, one flow"),
+            Span::styled("   (n: auto)", theme::dim()),
+        ]),
+        TunnelPin::Auto => Line::from(vec![
+            label("Mode"),
+            Span::raw("auto"),
+            Span::styled(
+                "   (n: always through NAT, one flow; e.g. over IPsec)",
+                theme::dim(),
+            ),
+        ]),
+    }
 }
 
 pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: Rect) {
@@ -342,6 +369,7 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
         probes_line(app, peer),
         identity_line(peer),
         vxlan_line(peer),
+        mode_line(peer),
         Line::from(vec![
             label("Path MTU"),
             Span::raw(format!(
