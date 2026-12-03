@@ -5,13 +5,14 @@
 # 10.152) and BENCH_TR (trunks, 10.252), so that the two topologies of an
 # A/B comparison run side by side.
 #
-# The sites have what the service has for the BPF programs: CAP_PERFMON
-# (where the kernel takes the programs that read the frames directly only
-# with it, 5.15 and early 6.1, the daemon raises it while it loads one) and
-# a BPF file system of their own at /sys/fs/bpf (a volume of type bpf per
-# site and project, as in tests/systemd), where the daemon pins its TCX
+# The sites have what the service has for the BPF programs: a BPF file
+# system of their own at /sys/fs/bpf (a volume of type bpf per site and
+# project, as in tests/systemd), where the daemon pins its TCX
 # links: the programs hang on TCX where the kernel has it (6.6 and later),
-# as under systemd. The report says the way of each site.
+# as under systemd. The report says the way of each site. And CAP_PERFMON,
+# which the service of older commits had (their daemon raised it while it
+# loaded a program that reads the frames directly, on 5.15 and early 6.1);
+# the daemon now drops it at its start.
 #
 # The t-* containers hold the measuring tools (tests/bench/Dockerfile, the
 # same for every commit measured) and share the network namespace of a

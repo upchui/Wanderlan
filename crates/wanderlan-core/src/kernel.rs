@@ -18,12 +18,12 @@ use std::path::{Path, PathBuf};
 pub const ACCESS: &str = "Direct packet access";
 
 /// How the BPF programs of the daemon will get at the frames on this
-/// kernel (see [`crate::sys::caps`]): the daemon's probe, in threads with
-/// its capabilities, without and with `CAP_PERFMON`. Unknown where this
-/// process may not load BPF programs (no root).
+/// kernel (see [`crate::sys::caps`]): the daemon's probe, in a thread with
+/// its capabilities. Unknown where this process may not load BPF programs
+/// (no root).
 pub fn access() -> Function {
     use crate::sys::{bpf, caps};
-    let probe = |c: u64| caps::with_caps(c, || (bpf::probe(), bpf::probe_direct(false)));
+    let probe = |c: u64| caps::with_caps(c, || (bpf::probe(), bpf::probe_direct()));
     let unknown = |why: String| {
         (
             Verdict::Unknown,
@@ -36,19 +36,14 @@ pub fn access() -> Function {
         Err(e) | Ok((Err(e), _)) => unknown(e),
         Ok((Ok(()), Ok(()))) => (
             Verdict::Ok,
-            "the BPF programs read and write the frames directly; the service drops CAP_PERFMON for good".into(),
+            "the BPF programs read the frames directly and write them through helpers".into(),
         ),
-        Ok((Ok(()), Err(without))) => match probe(caps::SERVICE | 1 << caps::CAP_PERFMON) {
-            Ok((_, Ok(()))) => (
-                Verdict::Fallback,
-                format!("directly, with CAP_PERFMON raised only while the service loads a program (without it the kernel refuses: {without})"),
+        Ok((Ok(()), Err(without))) => (
+            Verdict::Fallback,
+            format!(
+                "through helpers: without CAP_PERFMON the kernel refuses direct access, and with it the verifier would leave out its hardening against Spectre ({without})"
             ),
-            Ok((_, Err(with))) => (
-                Verdict::Fallback,
-                format!("through helpers: the kernel refuses direct access, also with CAP_PERFMON ({with})"),
-            ),
-            Err(e) => unknown(e),
-        },
+        ),
     };
     Function {
         name: ACCESS.into(),

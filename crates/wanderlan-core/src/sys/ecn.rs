@@ -700,7 +700,7 @@ mod tests {
         #[test]
         #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
         fn ecn_reaches_the_tagged_frames_inside() {
-            let direct = restricted(|| crate::sys::bpf::probe_direct(false)).is_ok();
+            let direct = restricted(crate::sys::bpf::probe_direct).is_ok();
             restricted_async(|| async move {
                 let net = Netlink::connect().unwrap();
                 net.create_veth("wlea", "wleb", LOCAL_MAC).await.unwrap();

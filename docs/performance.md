@@ -159,7 +159,7 @@ difference stands out of the noise. `scripts/bpf-cost.sh` gives what each
 block of the BPF programs costs per packet on the kernel of the box, in
 both variants (through helpers and directly), and what the program of a
 trunk port costs per frame on a veth pair without and with a tap (cloned
-frames, which a program that writes directly copies first), as a filter of
+frames), as a filter of
 cls_bpf and through a TCX link, round by round right after each other
 (`--veth`: only that, to repeat it).
 `scripts/bench.sh --ref . --ref . --access-a helper` compares the variants

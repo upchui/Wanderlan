@@ -1169,12 +1169,14 @@ pub struct Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BpfWay {
-    /// Directly; the kernel takes such programs without `CAP_PERFMON`,
-    /// which the daemon dropped for good.
+    /// Read directly, written through helpers (a daemon before wrote the
+    /// MAC of a breakout directly too); the kernel takes such programs
+    /// without `CAP_PERFMON`, which the daemon dropped for good.
     Direct,
-    /// Directly; the kernel takes them only with `CAP_PERFMON`, which the
-    /// daemon raises only while it loads a program (the verifier then
-    /// leaves out its hardening against Spectre in them).
+    /// Directly, the kernel taking them only with `CAP_PERFMON`, which the
+    /// daemon raised only while it loaded a program (the verifier then left
+    /// out its hardening against Spectre in them): only a daemon before
+    /// says it; one now takes the helpers there.
     DirectPerfmon,
     /// Through helpers (`bpf_skb_load_bytes`, `bpf_skb_store_bytes`).
     Helper,
@@ -1198,7 +1200,7 @@ impl BpfAccess {
     /// One line: the way, why, and how many programs fell back.
     pub fn summary(&self) -> String {
         let way = match self.way {
-            BpfWay::Direct => "read and written directly",
+            BpfWay::Direct => "read directly and written through helpers",
             BpfWay::DirectPerfmon => "read and written directly, CAP_PERFMON only while loading",
             BpfWay::Helper => "read and written through helpers",
         };

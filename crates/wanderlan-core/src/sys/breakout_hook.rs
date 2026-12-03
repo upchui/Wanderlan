@@ -127,10 +127,10 @@
 //! interface and VLAN) or comes from a breakout port loads its headers
 //! instead, in the same one load (60 to 80). The direct variant (see
 //! [`super::hookgen`]) reads the headers in the frame (r8 points to them,
-//! where the helper loaded them where the frame is not linear that far) and
-//! writes the destination MAC of a frame for the router directly; the
-//! extension headers and the transport header behind IP options stay with
-//! the helper.
+//! where the helper loaded them where the frame is not linear that far);
+//! the extension headers and the transport header behind IP options stay
+//! with the helper, and so does the rewrite of the destination MAC of a
+//! frame for the router, in both variants.
 
 use std::collections::BTreeMap;
 
@@ -604,9 +604,9 @@ fn lookup(a: &mut Asm) {
 
 /// Rewrites the destination MAC of the frame to `mac` and goes on to
 /// `next` (nftables: accept; where it cannot write, nothing else could):
-/// directly in the variant that does ([`write_mac`]).
-fn rewrite(a: &mut Asm, access: Access, mac: [u8; 6], next: Label) {
-    write_mac(a, access, mac, S_MAC, next);
+/// with the helper in both variants ([`write_mac`]).
+fn rewrite(a: &mut Asm, mac: [u8; 6], next: Label) {
+    write_mac(a, mac, S_MAC, next);
 }
 
 /// To `inside` where the IPv6 address in r2 (its upper 64 bits) and r3
@@ -728,7 +728,7 @@ pub(super) fn emit_ingress(a: &mut Asm, access: Access, bo: &BreakoutHook, next:
         if div6.is_empty() {
             a.ja(next);
         } else {
-            divert6(a, access, h, &div6, next);
+            divert6(a, h, &div6, next);
         }
     }
 
@@ -743,7 +743,7 @@ pub(super) fn emit_ingress(a: &mut Asm, access: Access, bo: &BreakoutHook, next:
         tree_to(a, R2, &vids, headers, next);
         a.bind(headers);
         let h = load_ip(a, access, false, next);
-        divert4(a, access, h, &div4, next);
+        divert4(a, h, &div4, next);
     }
 }
 
@@ -822,7 +822,7 @@ fn learn6(a: &mut Asm, h: Bytes, learn: &[(i32, u16)], next: Label) {
 /// The diverts of IPv6 (`keep6` set) for a unicast frame read (`h`), its
 /// VLAN in r7: the destination MAC rewritten where it goes to a router of
 /// the VLAN and leaves the network; on to `next`.
-fn divert6(a: &mut Asm, access: Access, h: Bytes, divert: &[&Divert], next: Label) {
+fn divert6(a: &mut Asm, h: Bytes, divert: &[&Divert], next: Label) {
     unicast(a, next);
     a.mov(R2, R7);
     a.alui(AND, R2, DIVERT_MASK);
@@ -849,7 +849,7 @@ fn divert6(a: &mut Asm, access: Access, h: Bytes, divert: &[&Divert], next: Labe
             a.call(KTIME_GET_NS);
             a.alu(SUB, R0, R9);
             a.jmp64(JGE, R0, TIMEOUT_NS, R4, skip);
-            rewrite(a, access, d.mac, next);
+            rewrite(a, d.mac, next);
             a.bind(skip);
         }
         a.ja(next);
@@ -858,7 +858,7 @@ fn divert6(a: &mut Asm, access: Access, h: Bytes, divert: &[&Divert], next: Labe
 
 /// The diverts of IPv4 (`keep4` set, or UPnP) for a unicast frame
 /// (read: `h`), its VLAN in r7: on to `next`.
-fn divert4(a: &mut Asm, access: Access, h: Bytes, divert: &[&Divert], next: Label) {
+fn divert4(a: &mut Asm, h: Bytes, divert: &[&Divert], next: Label) {
     a.mov(R2, R7);
     a.alui(AND, R2, DIVERT_MASK);
     let by_vid = by_vid(a, divert, R2, next);
@@ -930,7 +930,7 @@ fn divert4(a: &mut Asm, access: Access, h: Bytes, divert: &[&Divert], next: Labe
                 a.ja(skip);
             }
             a.bind(to_router);
-            rewrite(a, access, d.mac, next);
+            rewrite(a, d.mac, next);
             a.bind(skip);
         }
         a.ja(next);

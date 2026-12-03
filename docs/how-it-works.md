@@ -365,14 +365,11 @@ a blocked trunk port: `U`) or a confirmed change.
 
 `wanderland` runs as the systemd service `wanderland`, as root with
 `CAP_NET_ADMIN`, `CAP_NET_RAW` (for the keepalive frames of the client
-tunnels), `CAP_BPF` (for the BPF programs on the interfaces: MSS
+tunnels) and `CAP_BPF` (for the BPF programs on the interfaces: MSS
 clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP
-replies, clients behind NAT) and `CAP_PERFMON` (in effect in a thread of
-the daemon only while it loads a program that reads the frames directly,
-on a kernel that needs it; there the processes the daemon starts, such as
-`nft`, have it too; elsewhere it is dropped for good, nobody has it; see
-[Project decisions](design-decisions.md#cap-perfmon); `wanderlan status` says which way the programs took)
-as its only capabilities and a hardened unit. A program is released as soon as no
+replies, clients behind NAT) as its only capabilities (no `CAP_PERFMON`,
+see [Project decisions](design-decisions.md#cap-perfmon); `wanderlan
+status` says which way the programs took) and a hardened unit. A program is released as soon as no
 interface uses it, the map of the clients with the daemon. The TCX links
 and their programs are pinned in `/sys/fs/bpf/wanderlan`, which the unit
 makes before the start and lets the daemon write (besides `/sys/devices`

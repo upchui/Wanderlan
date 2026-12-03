@@ -131,10 +131,10 @@ mhz=$(awk '{ printf "%d", $1 / 1000 }' "$cpufreq/cpuinfo_max_freq" 2>/dev/null |
     echo "- Outgoing programs see the frames as forwarded from a trunk port (\`ingress_ifindex\` 7), incoming ones as from no interface."
     echo "- A test run has no VLAN tag in the metadata of the frame: the VLAN rules see untagged frames (they go on after two instructions), the breakouts of the trunk see them in its untagged VLAN."
     echo "- The parts of a packet split go to the loopback interface in a test run; its receive path runs in the softirq the run raised, inside the time of the first run."
-    echo "- \`, direct\`: the variant that reads (and in the breakout of a trunk writes) the frame directly, loaded as the daemon loads it here (with CAP_PERFMON only where the kernel takes it only so; left out where not even then). A test run's frame is linear and never a clone: no direct access falls back to a helper, and the prologue that copies a cloned frame for a program that writes directly costs its check only. The veth pair shows the clones."
+    echo "- \`, direct\`: the variant that reads the frame directly (both write it through helpers), loaded with CAP_PERFMON where the kernel takes it only so (the daemon takes the helpers there; left out where not even then). A test run's frame is linear and never a clone: no direct access falls back to a helper. The veth pair shows the clones."
   else
     echo
-    echo "- \`, direct\`: the variant that reads (and in the breakout of a trunk writes) the frame directly, loaded as the daemon loads it here (with CAP_PERFMON only where the kernel takes it only so; left out where not even then). The programs of each block alone: scripts/bpf-cost.sh without --veth."
+    echo "- \`, direct\`: the variant that reads the frame directly (both write it through helpers), loaded with CAP_PERFMON where the kernel takes it only so (the daemon takes the helpers there; left out where not even then). The programs of each block alone: scripts/bpf-cost.sh without --veth."
   fi
 } >"$OUT"
 cat "$OUT"

@@ -60,32 +60,30 @@
 //! after ours (of other software) still see it.
 //!
 //! Every program comes in two variants ([`Access`], in the spec): the one
-//! with helpers reads the frame with `bpf_skb_load_bytes` onto the stack and
-//! writes it with `bpf_skb_store_bytes`, `bpf_l4_csum_replace`,
-//! `bpf_skb_vlan_push` …; the direct one reads the headers at constant
-//! offsets in the frame itself (`data`, `data_end`; [`read`]: a bounds
-//! check, the helper where the frame is not linear that far) and writes the
-//! destination MAC a breakout rewrites ([`write_mac`]). Both give the same
-//! verdict and frame. What lies at a variable offset (behind IPv4 options
-//! and IPv6 extension headers, the TCP options) and every other write (the
-//! MSS, the flag of DHCP, the headers of a split packet, rare ways) stay
-//! with the helpers in both: without `CAP_PERFMON` the verifier takes no
-//! variable offset added to a packet pointer. A program that writes the
-//! frame directly gets a prologue from the verifier that copies a cloned
-//! frame (floods, taps) before it runs. A program stores into memory only
-//! on the stack, into a value of a map that a lookup found (the counter of a
-//! speed test) and, the direct variant, into the frame after its bounds
-//! check. The daemon decides the variant at its start ([`super::caps`]).
+//! with helpers reads the frame with `bpf_skb_load_bytes` onto the stack;
+//! the direct one reads the headers at constant offsets in the frame itself
+//! (`data`, `data_end`; [`read`]: a bounds check, the helper where the
+//! frame is not linear that far). Both give the same verdict and frame.
+//! What lies at a variable offset (behind IPv4 options and IPv6 extension
+//! headers, the TCP options) stays with the helpers in both (without
+//! `CAP_PERFMON` the verifier takes no variable offset added to a packet
+//! pointer), and so does every write in both (`bpf_skb_store_bytes`,
+//! `bpf_l4_csum_replace`, `bpf_skb_vlan_push` …: the MSS, the flag of DHCP,
+//! the headers of a split packet, the destination MAC a breakout rewrites,
+//! [`write_mac`]): a program that wrote the frame directly would get a
+//! prologue from the verifier that copies every cloned frame (floods, taps)
+//! before it runs, whether it writes that frame or not. A program stores
+//! into memory only on the stack and into a value of a map that a lookup
+//! found (the counter of a speed test). The daemon decides the variant at
+//! its start ([`super::caps`]).
 //!
 //! The programs are loaded with only the capabilities of the service
-//! (`CAP_BPF`; `CAP_PERFMON` only for a direct variant that reads the frame
-//! directly, on kernels that take that only so): no variable offsets on
-//! the stack or added to packet pointers, and on 5.15 and early 6.1
-//! (Raspberry Pi OS 11) no comparison
-//! of a packet pointer with `data_end` without `CAP_PERFMON`, so no direct
-//! packet access; and on 5.15 and 6.1 no narrow
-//! store and no write of a helper into an 8-byte slot of the stack that
-//! holds a spilled register: after a store of 8 bytes of a constant or
+//! (`CAP_BPF`, never `CAP_PERFMON`): no variable offsets on the stack or
+//! added to packet pointers, and on 5.15 and early 6.1 (Raspberry Pi OS 11)
+//! no comparison of a packet pointer with `data_end`, so no direct packet
+//! access (the daemon takes the helper variants there); and on 5.15 and 6.1
+//! no narrow store and no write of a helper into an 8-byte slot of the
+//! stack that holds a spilled register: after a store of 8 bytes of a constant or
 //! bounded value, or (Debian 12) a narrow one at its start, also across the
 //! blocks (see `st8` in [`super::frag`]). Up to 6.12 (not 6.18) the
 //! verifier also follows a jump the other way than a constant decides it
@@ -253,10 +251,8 @@ pub struct Maps<'a> {
 /// learned endpoints where the spec learns where clients are, that of the
 /// IPv6 routers where it learns them or diverts IPv6 to them
 /// ([`breakout_hook::uses_routers6`]), that of the counters where it counts
-/// ([`counts`]). `CAP_PERFMON` is raised while it is verified only where
-/// its code gets at the frame directly ([`reads_direct`]; without it the
-/// verifier hardens the program against Spectre). The error says why not,
-/// also where the program is too large for the jumps of BPF.
+/// ([`counts`]). The error says why not, also where the program is too
+/// large for the jumps of BPF.
 pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
     let mut insns = assemble(spec)
         .try_finish()
@@ -288,8 +284,7 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_COUNTERS, map.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
-    let perfmon = super::caps::raise_for(spec.access) && reads_direct(&insns);
-    super::bpf::load_with(&insns, &spec.program_name(), perfmon)
+    super::bpf::load_program(&insns, &spec.program_name())
 }
 
 /// The priority of the filter the tests put after ours.
@@ -922,23 +917,20 @@ mod tests {
 
     /// What [`stray_stores`] knows of a register: the value a map lookup
     /// returned (at that instruction) before it was compared with 0, that
-    /// value where it is not 0, a pointer into the frame (`data` and a
-    /// constant), or anything else.
+    /// value where it is not 0, or anything else (also a pointer into the
+    /// frame).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Ptr {
         MaybeNull(usize),
         Value,
-        Packet,
         Other,
     }
 
     /// The stores to memory (ST, STX, in any mode) that go neither to the
     /// stack (r10) nor to a value of a map: through the pointer
     /// `bpf_map_lookup_elem` returned (or a copy), on the way where a
-    /// comparison found it not 0; with `packet` also into the frame
-    /// (through `data` and a constant; the verifier checks the bounds). On
-    /// every way through the program.
-    fn stray_stores(insns: &[Insn], packet: bool) -> Vec<String> {
+    /// comparison found it not 0. On every way through the program.
+    fn stray_stores(insns: &[Insn]) -> Vec<String> {
         let mut states: Vec<Option<[Ptr; 11]>> = vec![None; insns.len() + 1];
         states[0] = Some([Ptr::Other; 11]);
         let mut out = Vec::new();
@@ -953,8 +945,7 @@ mod tests {
             // Where to go on, with the registers there.
             let next: Vec<(usize, [Ptr; 11])> = match class {
                 ST | STX => {
-                    let into_frame = packet && regs[dst] == Ptr::Packet;
-                    if dst != usize::from(R10) && regs[dst] != Ptr::Value && !into_frame {
+                    if dst != usize::from(R10) && regs[dst] != Ptr::Value {
                         out.push(format!("a store at {at} through r{dst} ({:?})", regs[dst]));
                     }
                     vec![(at + 1, regs)]
@@ -964,14 +955,12 @@ mod tests {
                     vec![(at + 2, regs)]
                 }
                 LDX => {
-                    let data = src == usize::from(R6) && i.off == SKB_DATA;
-                    regs[dst] = if data { Ptr::Packet } else { Ptr::Other };
+                    regs[dst] = Ptr::Other;
                     vec![(at + 1, regs)]
                 }
                 ALU | ALU64 => {
                     regs[dst] = match (class, op, i.code & X != 0) {
                         (ALU64, MOV, true) => regs[src],
-                        (ALU64, ADD, false) if regs[dst] == Ptr::Packet => Ptr::Packet,
                         _ => Ptr::Other,
                     };
                     vec![(at + 1, regs)]
@@ -1071,24 +1060,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn perfmon_only_where_the_frame_is_read_directly() {
-        // The direct variant of a spec whose blocks never read the frame
-        // directly is the code of the helper one: no CAP_PERFMON for it.
-        let reads = |spec: HookSpec, access| reads_direct(&program(&HookSpec { access, ..spec }));
-        let vlan = HookSpec {
-            vlan: vec![(30, TcAction::Translate(130))],
-            ..HookSpec::new(Direction::Egress)
-        };
-        let mss = HookSpec {
-            mss: Some(MSS),
-            ..HookSpec::new(Direction::Egress)
-        };
-        assert!(!reads(vlan, Access::Direct));
-        assert!(reads(mss.clone(), Access::Direct));
-        assert!(!reads(mss, Access::Helper));
-    }
-
     /// The jumps of BPF reach 32767 instructions, and the size of the
     /// program of a trunk port grows with its VLANs that break out (each
     /// with up to [`crate::breakout::MAX_EXCEPT`] exceptions per family,
@@ -1163,24 +1134,21 @@ mod tests {
     #[test]
     fn packets_are_only_written_through_helpers() {
         // A store to memory goes to the stack (r10) or to a value of a map
-        // only: a direct write into the packet would make the verifier copy
-        // every cloned frame before the program runs. Nor is the packet read
-        // directly (see the module doc). The direct variants get at it only
-        // after a bounds check, and write only the MAC of a breakout.
+        // only, in both variants (the MAC of a breakout too): a direct write
+        // into the packet would make the verifier copy every cloned frame
+        // before the program runs. Nor is the packet read directly (see the
+        // module doc). The direct variants read it only after a bounds
+        // check.
         for (what, insns) in programs() {
             let direct = what.ends_with("(direct)");
             let checks = bounds_checks(&insns).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert!(direct || checks.is_empty(), "{what}: read directly");
-            let stray = stray_stores(&insns, direct);
+            let stray = stray_stores(&insns);
             assert!(stray.is_empty(), "{what}:\n{}", stray.join("\n"));
-            let into_frame = stray_stores(&insns, false).len();
-            assert!(
-                into_frame == 0 || what.contains(" bo="),
-                "{what}: {into_frame} stores into the frame"
-            );
         }
         // The check itself: a store through a lookup's value before it was
-        // compared with 0, or through the skb, is found; one after it not.
+        // compared with 0, through the skb, or into the frame after a bounds
+        // check, is found; one after the comparison not.
         let mut a = Asm::default();
         let done = a.label();
         a.mov(R6, R1);
@@ -1193,9 +1161,16 @@ mod tests {
         a.sti(Size::DW, R7, 0, 1);
         a.bind(done);
         a.sti(Size::W, R6, 0, 1);
+        let end = a.label();
+        let frame = a.label();
+        bounds(&mut a, R2, 0, 6, (R3, R4), frame);
+        a.ja(end);
+        a.bind(frame);
+        a.sti(Size::W, R2, 0, 1);
+        a.bind(end);
         a.exit();
-        let stray = stray_stores(&a.finish(), true);
-        assert_eq!(stray.len(), 2, "{stray:?}");
+        let stray = stray_stores(&a.finish());
+        assert_eq!(stray.len(), 3, "{stray:?}");
     }
 
     /// What [`spill_conflicts`] knows of a register: a place on the stack
@@ -1831,16 +1806,18 @@ mod tests {
         /// capabilities of the service (its rules are stricter than for
         /// root), the direct one so where the probe of the daemon finds the
         /// kernel takes it (on 5.15 and early 6.1 every program that reads
-        /// directly is refused then), and with `CAP_PERFMON` on every
-        /// kernel; those of the uplinks with any map of the learned
-        /// endpoints. The line `BPF access on …` says which variant the
-        /// daemon takes here (scripts/pi-kernels.sh shows it per kernel).
+        /// directly is refused then: the daemon takes the helpers there),
+        /// and with `CAP_PERFMON` on every kernel (the other tests compare
+        /// both variants everywhere); those of the uplinks with any map of
+        /// the learned endpoints. The line `BPF access on …` says which
+        /// variant the daemon takes here (scripts/pi-kernels.sh shows it per
+        /// kernel).
         #[test]
         #[ignore = "needs CAP_BPF and CAP_PERFMON"]
         fn the_kernel_takes_the_programs() {
             let refused = restricted(|| load_all(Access::Helper));
             assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
-            let probe = restricted(|| crate::sys::bpf::probe_direct(false));
+            let probe = restricted(crate::sys::bpf::probe_direct);
             let without = restricted(|| load_all(Access::Direct));
             let reads: usize = specs()
                 .into_iter()
@@ -1857,7 +1834,7 @@ mod tests {
                 // Each with both maps.
                 Err(_) => assert_eq!(without.len(), 2 * reads, "{}", without.join("\n")),
             }
-            let with_probe = restricted_perfmon(|| crate::sys::bpf::probe_direct(false));
+            let with_probe = restricted_perfmon(crate::sys::bpf::probe_direct);
             let with = restricted_perfmon(|| load_all(Access::Direct));
             assert!(
                 with.is_empty(),
@@ -1866,9 +1843,9 @@ mod tests {
             );
             assert!(with_probe.is_ok(), "{with_probe:?}");
             let way = match &probe {
-                Ok(()) => "direct without CAP_PERFMON".to_string(),
+                Ok(()) => "the daemon reads directly".to_string(),
                 Err(e) => format!(
-                    "direct only with CAP_PERFMON (without: {})",
+                    "the daemon takes the helpers: direct only with CAP_PERFMON (without: {})",
                     e.rsplit("; ").next().unwrap_or(e)
                 ),
             };
@@ -2066,11 +2043,12 @@ mod tests {
         /// frame for every frame of [`frames`], as forwarded from a trunk
         /// port, from a port of a breakout and from the box itself (where
         /// the kernel takes an interface for a test run, 6.1 on). The direct
-        /// variant with `CAP_PERFMON` where the kernel takes it only so.
+        /// variant with `CAP_PERFMON` where the kernel takes it only so (the
+        /// daemon takes the helpers there).
         #[test]
         #[ignore = "needs CAP_BPF and CAP_PERFMON"]
         fn both_variants_give_the_same_verdict_and_frame() {
-            let direct_without = restricted(|| crate::sys::bpf::probe_direct(false)).is_ok();
+            let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
             let maps = restricted(DaemonMaps::new);
             let frames = frames();
             let mut differ = Vec::new();
@@ -2133,7 +2111,7 @@ mod tests {
         fn a_refused_program_says_why() {
             let mut a = Asm::default();
             a.exit();
-            let e = crate::sys::bpf::load_with(&a.finish(), "test_refused", false).unwrap_err();
+            let e = crate::sys::bpf::load_program(&a.finish(), "test_refused").unwrap_err();
             assert!(e.message.contains("R0 !read_ok"), "{e}");
             assert!(e.refused(), "{e:?}");
         }
@@ -2447,11 +2425,11 @@ mod tests {
 
         /// Loads `spec` (both maps it may need, made here) with the
         /// capabilities of the service, the direct variant with
-        /// `CAP_PERFMON` where the kernel takes it only so; `None` where it
-        /// takes it not even then.
+        /// `CAP_PERFMON` where the kernel takes it only so (the daemon takes
+        /// the helpers there); `None` where it takes it not even then.
         fn load_measured(spec: &HookSpec, maps: Maps<'_>) -> Option<OwnedFd> {
             let direct = spec.access == Access::Direct;
-            if !direct || restricted(|| crate::sys::bpf::probe_direct(false)).is_ok() {
+            if !direct || restricted(crate::sys::bpf::probe_direct).is_ok() {
                 return Some(restricted(|| load(spec, maps)).unwrap());
             }
             crate::sys::bpf::restricted_perfmon(|| load(spec, maps)).ok()

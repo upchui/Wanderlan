@@ -2,10 +2,11 @@
 # Measures the datapath, to judge a change: two sites in Docker
 # (tests/bench/compose.yml) joined into one network, a client with VLAN 20 on
 # each trunk, traffic between the clients through trunk → bridge → VXLAN →
-# bridge → trunk. The sites have CAP_PERFMON and a BPF file system of their
-# own, as the service has: their BPF programs take the way the daemon
-# decides there (on TCX links from Linux 6.6 on); the report says which
-# (bpf_access and bpf_attach of `wanderlan status --json`).
+# bridge → trunk. The sites have a BPF file system of their own, as the
+# service has (and CAP_PERFMON, which the daemon drops, for older commits):
+# their BPF programs take the way the daemon decides there (on TCX links
+# from Linux 6.6 on); the report says which (bpf_access and bpf_attach of
+# `wanderlan status --json`).
 #
 # Usage: scripts/bench.sh [options] [-- <docker build arguments>]
 #   (no --ref)            the working tree alone

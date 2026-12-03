@@ -26,8 +26,8 @@ measurement the median of the paired differences with a bootstrap 95 %
 confidence interval and says where it is not significant; the same ref
 twice shows the noise of the box. Besides throughput it reports the CPU of
 every core (softirq, NET_RX) and every drop, error and retransmit in the
-namespaces of the sites, clients and router. Its sites have `CAP_PERFMON`
-and a BPF file system of their own, as the service has, so the programs
+namespaces of the sites, clients and router. Its sites have a BPF file
+system of their own, as the service has, so the programs
 take the way the daemon decides there (TCX from 6.6 on); the report says
 which (`bpf_access`, `bpf_attach`).
 

@@ -390,13 +390,14 @@ pub enum Access {
     /// `CAP_PERFMON`.
     #[default]
     Helper,
-    /// Directly in the frame (`data`, `data_end`) where its bytes are in
-    /// the linear part of the skb (else through the helpers, as above): the
-    /// headers at constant offsets, and the destination MAC a breakout
-    /// rewrites. 5.15 and 6.1 before its later stable releases take it only
-    /// with `CAP_PERFMON` (a packet pointer compared with `data_end`). A
-    /// program that writes directly gets a prologue from the verifier that
-    /// copies a cloned frame (a flood of the bridge, a tap) before it runs.
+    /// The headers at constant offsets read directly in the frame (`data`,
+    /// `data_end`) where its bytes are in the linear part of the skb (else
+    /// through the helper, as above); every write through the helpers, as
+    /// above (a program that wrote the frame directly would get a prologue
+    /// from the verifier that copies every cloned frame, a flood of the
+    /// bridge, a tap, before it runs). 5.15 and 6.1 before its later stable
+    /// releases take it only with `CAP_PERFMON` (a packet pointer compared
+    /// with `data_end`), which the daemon never uses ([`super::caps`]).
     Direct,
 }
 
@@ -461,6 +462,7 @@ pub(super) fn bounds(a: &mut Asm, ptr: u8, at: i32, len: i32, (end, last): (u8, 
 /// `data_end` of the skb in r6 (only [`bounds`] does). The direct variant
 /// of a spec without a block that does is the code of the helper one, which
 /// every verifier takes without `CAP_PERFMON`.
+#[cfg(test)]
 pub(super) fn reads_direct(insns: &[Insn]) -> bool {
     insns.iter().any(|i| {
         i.code == LDX | MEM | Size::W as u8
@@ -513,17 +515,15 @@ pub(super) fn read(
 }
 
 /// Writes the 6 bytes of `mac` at the start of the frame (a destination
-/// MAC), r6 the skb, then on to `next`: directly where the frame is linear
-/// that far (pointers loaded anew: a helper before may have changed the
-/// frame), else with `bpf_skb_store_bytes` from the stack at `at` (a slot
-/// of 8 bytes, written with one store). Where the helper fails, nothing
-/// could write it. r0 to r5 used.
-pub(super) fn write_mac(a: &mut Asm, access: Access, mac: [u8; 6], at: i16, next: Label) {
+/// MAC), r6 the skb, then on to `next`: with `bpf_skb_store_bytes` from the
+/// stack at `at` (a slot of 8 bytes, written with one store), in both
+/// variants. Directly, the verifier would put a prologue before the
+/// program that copies every cloned frame (a flood of the bridge, a tap)
+/// before it runs, also those it never writes; the helper copies only a
+/// frame it writes. Where the helper fails, nothing could write it. r0 to
+/// r5 used.
+pub(super) fn write_mac(a: &mut Asm, mac: [u8; 6], at: i16, next: Label) {
     let [m0, m1, m2, m3, m4, m5] = mac;
-    let direct = a.label();
-    if access == Access::Direct {
-        bounds(a, R2, 0, 6, (R3, R4), direct);
-    }
     a.ld_imm64(R2, u64::from_le_bytes([m0, m1, m2, m3, m4, m5, 0, 0]));
     a.stx(Size::DW, R10, at, R2);
     a.mov(R1, R6);
@@ -534,14 +534,6 @@ pub(super) fn write_mac(a: &mut Asm, access: Access, mac: [u8; 6], at: i16, next
     a.movi(R5, 0);
     a.call(SKB_STORE_BYTES);
     a.ja(next);
-    if access == Access::Direct {
-        a.bind(direct);
-        a.movi(R5, i32::from_le_bytes([m0, m1, m2, m3]));
-        a.stx(Size::W, R2, 0, R5);
-        a.movi(R5, i32::from(u16::from_le_bytes([m4, m5])));
-        a.stx(Size::H, R2, 4, R5);
-        a.ja(next);
-    }
 }
 
 /// Puts the map `fd` into every load of the map of the learned endpoints in
@@ -901,11 +893,11 @@ pub(super) fn sys_bpf(
     Ok(rc)
 }
 
-/// Why a program was not loaded ([`load_with`]).
+/// Why a program was not loaded ([`load_program`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadError {
-    /// The error of `BPF_PROG_LOAD` (`None`: not called, e.g.
-    /// `CAP_PERFMON` could not be raised).
+    /// The error of `BPF_PROG_LOAD` (`None`: not called, e.g. the program
+    /// lacks a map it needs).
     pub errno: Option<i32>,
     /// What happened, in the verifier's words where it said something.
     pub message: String,
@@ -925,8 +917,8 @@ impl LoadError {
     /// cannot compile it): it refuses it again, another program may pass.
     /// A failure of the moment is none: no memory (`ENOMEM`, `EAGAIN`,
     /// `EBUSY`, `EINTR`), `EPERM` (before 5.11 `RLIMIT_MEMLOCK`, or a
-    /// capability), or the kernel not asked at all (`CAP_PERFMON` not
-    /// raised): the same program may pass the next time.
+    /// capability), or the kernel not asked at all: the same program may
+    /// pass the next time.
     pub fn refused(&self) -> bool {
         self.errno.is_some_and(|errno| {
             !matches!(
@@ -947,22 +939,12 @@ impl std::fmt::Display for LoadError {
 /// kernel, named `name` (at most 15 characters). The error says why not, in
 /// the verifier's words (from a second attempt with its log on).
 pub fn load(insns: &[Insn], name: &str) -> Result<OwnedFd, String> {
-    load_with(insns, name, false).map_err(|e| e.message)
+    load_program(insns, name).map_err(|e| e.message)
 }
 
-/// [`load`], with `CAP_PERFMON` raised into the effective set of this thread
-/// while the kernel verifies the program where `perfmon` (it must be
-/// permitted: [`super::caps`]), and lowered right after. The error tells a
-/// refusal of the verifier from other failures ([`LoadError::refused`]).
-pub fn load_with(insns: &[Insn], name: &str, perfmon: bool) -> Result<OwnedFd, LoadError> {
-    let _raised = if perfmon {
-        Some(
-            super::caps::raise_perfmon()
-                .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?,
-        )
-    } else {
-        None
-    };
+/// [`load`], with an error that tells a refusal of the verifier from other
+/// failures ([`LoadError::refused`]).
+pub fn load_program(insns: &[Insn], name: &str) -> Result<OwnedFd, LoadError> {
     raise_memlock();
     let code: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
     let e = match prog_load(&code, name, None) {
@@ -1009,9 +991,8 @@ pub fn probe_program() -> Result<OwnedFd, String> {
     load(&a.finish(), "wl_probe")
 }
 
-/// A program with the direct accesses of [`Access::Direct`]: a [`read`]
-/// (its bounds check against `data_end`, its fallback to the helper) and a
-/// [`write_mac`].
+/// A program with the direct access of [`Access::Direct`]: a [`read`]
+/// (its bounds check against `data_end`, its fallback to the helper).
 pub(super) fn direct_probe_program() -> Vec<Insn> {
     let mut a = Asm::default();
     let next = a.label();
@@ -1019,21 +1000,17 @@ pub(super) fn direct_probe_program() -> Vec<Insn> {
     let bytes = read(&mut a, Access::Direct, (14, 20), -24, R9, next);
     bytes.ldx(&mut a, Size::B, R2, 9);
     a.jmpi(JNE, R2, 17, next);
-    write_mac(&mut a, Access::Direct, [2, 0, 0, 0, 0, 1], -32, next);
     a.bind(next);
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
     a.finish()
 }
 
-/// Whether this kernel takes programs that get at the frame directly
-/// ([`Access::Direct`]) with the capabilities of the caller, with
-/// `CAP_PERFMON` raised while it verifies where `perfmon`. The error says
+/// Whether this kernel takes programs that read the frame directly
+/// ([`Access::Direct`]) with the capabilities of the caller. The error says
 /// why not, in the verifier's words.
-pub fn probe_direct(perfmon: bool) -> Result<(), String> {
-    load_with(&direct_probe_program(), "wl_probe_direct", perfmon)
-        .map(drop)
-        .map_err(|e| e.message)
+pub fn probe_direct() -> Result<(), String> {
+    load(&direct_probe_program(), "wl_probe_direct").map(drop)
 }
 
 pub(super) fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {
@@ -1206,9 +1183,11 @@ pub(super) fn restricted<T: Send>(f: impl FnOnce() -> T + Send) -> T {
         .unwrap_or_else(|e| panic!("keep only CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF: {e}"))
 }
 
-/// [`restricted`] with `CAP_PERFMON` as well, as the daemon has it while it
-/// loads a program it raised it for (`super::caps`). The test process
-/// needs it (`scripts/kernel-tests.sh` adds it).
+/// [`restricted`] with `CAP_PERFMON` as well, for the direct variants of the
+/// programs on kernels that take them only so (5.15, early 6.1: the daemon
+/// takes the helpers there, [`super::caps`]; the tests compare both
+/// variants all the same). The test process needs it
+/// (`scripts/kernel-tests.sh` adds it).
 #[cfg(test)]
 pub(super) fn restricted_perfmon<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     let caps = super::caps::SERVICE | 1 << super::caps::CAP_PERFMON;

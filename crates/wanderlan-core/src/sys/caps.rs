@@ -1,32 +1,29 @@
-//! `CAP_PERFMON` only while a BPF program is loaded, and the way the
-//! programs get at the frames ([`Access`]).
+//! `CAP_PERFMON` never, and the way the programs get at the frames
+//! ([`Access`]).
 //!
-//! The service has `CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_BPF` and
-//! `CAP_PERFMON`. Without `CAP_PERFMON` the verifier of 5.15 and of 6.1
-//! before its later stable releases refuses a program that reads the frame
-//! directly (a packet pointer compared with `data_end`); with it, it also
-//! leaves out its hardening against Spectre (variants 1 and 4) in the
-//! programs it takes. So the daemon keeps `CAP_PERFMON` out of its effective
-//! set: [`start`] lowers it at the very start of `main` (before any other
-//! thread: capabilities belong to a thread, and a new one inherits those of
-//! the one that made it) and decides once, with a small program
-//! ([`super::bpf::probe_direct`]):
+//! The service has `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_BPF`. Without
+//! `CAP_PERFMON` the verifier of 5.15 and of 6.1 before its later stable
+//! releases refuses a program that reads the frame directly (a packet
+//! pointer compared with `data_end`); with it, it would also leave out its
+//! hardening against Spectre (variants 1 and 4) in the programs it takes.
+//! So the daemon never loads a program with `CAP_PERFMON`: [`start`] drops
+//! it for good at the very start of `main` (before any other thread:
+//! capabilities belong to a thread, and a new one inherits those of the one
+//! that made it; an override of the unit may have granted it) and decides
+//! once, with a small program ([`super::bpf::probe_direct`]):
 //!
-//! * the kernel takes direct access without `CAP_PERFMON`: dropped for good
-//!   (from the permitted set too), [`BpfWay::Direct`];
-//! * only with it: kept permitted, raised into the effective set of the
-//!   thread that loads a program whose code reads the frame directly,
-//!   around the call that loads it ([`raise_perfmon`]; a program without
-//!   such a block keeps the hardening), [`BpfWay::DirectPerfmon`];
-//! * not even then, or the service lacks it (an override of the unit),
-//!   or `WANDERLAN_BPF_ACCESS=helper`: dropped, [`BpfWay::Helper`].
+//! * the kernel takes direct access without `CAP_PERFMON`:
+//!   [`BpfWay::Direct`] (the programs read the headers directly and write
+//!   the frame through helpers);
+//! * not without it (5.15, early 6.1), or `WANDERLAN_BPF_ACCESS=helper`:
+//!   [`BpfWay::Helper`]. [`BpfWay::DirectPerfmon`], which raised it while
+//!   loading, is what daemons before said; none says it now.
 //!
 //! A program the verifier refuses in its direct variant is loaded in its
 //! helper variant instead (see [`super::netlink_tc`]). Processes the daemon
 //! starts (`nft`) are root: under `NoNewPrivileges` they get no capability
-//! the starting thread does not have permitted, so none gets `CAP_PERFMON`
-//! where it was dropped; with [`BpfWay::DirectPerfmon`] they have it, as
-//! root, in their effective set.
+//! the starting thread does not have permitted, so none gets
+//! `CAP_PERFMON`.
 
 use std::sync::OnceLock;
 
@@ -39,7 +36,7 @@ pub const CAP_NET_ADMIN: u32 = 12;
 pub const CAP_NET_RAW: u32 = 13;
 pub const CAP_PERFMON: u32 = 38;
 pub const CAP_BPF: u32 = 39;
-/// The capabilities of the service without `CAP_PERFMON`.
+/// The capabilities of the service.
 pub const SERVICE: u64 = 1 << CAP_NET_ADMIN | 1 << CAP_NET_RAW | 1 << CAP_BPF;
 const PERFMON: u64 = 1 << CAP_PERFMON;
 /// `_LINUX_CAPABILITY_VERSION_3`: 64 bits in two structs.
@@ -106,48 +103,6 @@ fn low_high(v: u64) -> (u32, u32) {
     ((v & 0xffff_ffff) as u32, (v >> 32) as u32)
 }
 
-/// True if `CAP_PERFMON` is in the permitted set of this thread.
-pub fn perfmon_permitted() -> bool {
-    get().is_ok_and(|s| s.permitted & PERFMON != 0)
-}
-
-/// True if `CAP_PERFMON` is in the effective set of this thread.
-pub fn perfmon_effective() -> bool {
-    get().is_ok_and(|s| s.effective & PERFMON != 0)
-}
-
-/// Lowers `CAP_PERFMON` from the effective and the ambient set of this
-/// thread; it stays permitted.
-#[allow(unsafe_code)]
-pub fn lower_perfmon() -> Result<(), String> {
-    let arg = libc::c_ulong::from;
-    let lower = libc::c_ulong::try_from(libc::PR_CAP_AMBIENT_LOWER).unwrap_or_default();
-    // SAFETY: plain prctl with integer arguments (unsigned long, as the
-    // kernel reads them).
-    let rc = unsafe {
-        libc::prctl(
-            libc::PR_CAP_AMBIENT,
-            lower,
-            arg(CAP_PERFMON),
-            arg(0),
-            arg(0),
-        )
-    };
-    let ambient = (rc != 0).then(std::io::Error::last_os_error);
-    let mut s = get()?;
-    if s.effective & PERFMON != 0 {
-        s.effective &= !PERFMON;
-        set(s)?;
-    }
-    // (A kernel without ambient capabilities, before 4.3, has none to lower.)
-    match ambient {
-        Some(e) if e.raw_os_error() != Some(libc::EINVAL) => {
-            Err(format!("lower CAP_PERFMON from the ambient set: {e}"))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// Drops `CAP_PERFMON` for good: from the effective, the permitted and the
 /// inheritable set of this thread (and so from the ambient one).
 pub fn drop_perfmon() -> Result<(), String> {
@@ -159,34 +114,6 @@ pub fn drop_perfmon() -> Result<(), String> {
         set(s)?;
     }
     Ok(())
-}
-
-/// `CAP_PERFMON` in the effective set of this thread while this lives
-/// ([`raise_perfmon`]); lowered again when it goes, also on an error or a
-/// panic.
-#[derive(Debug)]
-pub struct Raised(());
-
-/// Raises `CAP_PERFMON` into the effective set of this thread (it must be
-/// permitted) until the guard goes.
-pub fn raise_perfmon() -> Result<Raised, String> {
-    let mut s = get()?;
-    if s.permitted & PERFMON == 0 {
-        return Err("CAP_PERFMON is not permitted".into());
-    }
-    s.effective |= PERFMON;
-    set(s)?;
-    Ok(Raised(()))
-}
-
-impl Drop for Raised {
-    fn drop(&mut self) {
-        if let Ok(mut s) = get() {
-            s.effective &= !PERFMON;
-            // (Lowering cannot fail; if it did, the next load raises anew.)
-            let _ = set(s);
-        }
-    }
 }
 
 /// Runs `f` in a thread of its own whose effective and permitted sets are
@@ -228,31 +155,21 @@ pub fn access() -> Access {
     }
 }
 
-/// True if `CAP_PERFMON` is to be raised while a program of `access` is
-/// loaded ([`BpfWay::DirectPerfmon`]), where its code reads the frame
-/// directly ([`super::hookgen::load`]).
-pub fn raise_for(access: Access) -> bool {
-    access == Access::Direct && decided().is_some_and(|d| d.way == BpfWay::DirectPerfmon)
-}
-
-/// At the very start of the daemon, before any other thread: lowers
-/// `CAP_PERFMON` (see the module doc) and decides the way of the programs
-/// with `probe` (whether the kernel takes direct access, without and with
-/// `CAP_PERFMON` raised), where `bpf` (whether it runs BPF programs at all)
-/// does not fail; `force` is [`ACCESS_ENV`]. Once per process.
+/// At the very start of the daemon, before any other thread: drops
+/// `CAP_PERFMON` for good (see the module doc) and decides the way of the
+/// programs with `probe` (whether the kernel takes direct access without
+/// it), where `bpf` (whether it runs BPF programs at all) does not fail;
+/// `force` is [`ACCESS_ENV`]. Once per process.
 pub fn start(
     force: Option<&str>,
     bpf: impl Fn() -> Result<(), String>,
-    probe: impl Fn(bool) -> Result<(), String>,
+    probe: impl Fn() -> Result<(), String>,
 ) -> &'static BpfAccess {
     DECIDED.get_or_init(|| {
-        let lowered = lower_perfmon();
+        let dropped = drop_perfmon();
         let (way, why) = match bpf() {
-            Ok(()) => decide(force, &probe, lowered),
-            Err(e) => {
-                let _ = drop_perfmon();
-                (BpfWay::Helper, format!("no BPF programs ({e})"))
-            }
+            Ok(()) => decide(force, &probe, dropped),
+            Err(e) => (BpfWay::Helper, format!("no BPF programs ({e})")),
         };
         BpfAccess {
             way,
@@ -262,49 +179,33 @@ pub fn start(
     })
 }
 
-/// The way and why (see [`start`]); `lowered` whether `CAP_PERFMON` could
-/// be lowered.
+/// The way and why (see [`start`]); `dropped` whether `CAP_PERFMON` could
+/// be dropped.
 fn decide(
     force: Option<&str>,
-    probe: &dyn Fn(bool) -> Result<(), String>,
-    lowered: Result<(), String>,
+    probe: &dyn Fn() -> Result<(), String>,
+    dropped: Result<(), String>,
 ) -> (BpfWay, String) {
-    let helper = |why: String| {
-        // (Where it cannot be dropped, it was never there.)
-        let _ = drop_perfmon();
-        (BpfWay::Helper, why)
-    };
-    if let Err(e) = lowered {
-        return helper(format!("CAP_PERFMON could not be lowered ({e})"));
+    if let Err(e) = dropped {
+        return (
+            BpfWay::Helper,
+            format!("CAP_PERFMON could not be dropped ({e})"),
+        );
     }
     if force.is_some_and(|f| f.trim().eq_ignore_ascii_case("helper")) {
-        return helper(format!("{ACCESS_ENV}=helper"));
+        return (BpfWay::Helper, format!("{ACCESS_ENV}=helper"));
     }
-    let without = match probe(false) {
-        Ok(()) => {
-            return match drop_perfmon() {
-                Ok(()) => (
-                    BpfWay::Direct,
-                    "the kernel takes it without CAP_PERFMON".into(),
-                ),
-                Err(e) => helper(format!("CAP_PERFMON could not be dropped ({e})")),
-            };
-        }
-        Err(e) => e,
-    };
-    if !perfmon_permitted() {
-        return helper(format!(
-            "CAP_PERFMON missing, without it the kernel refuses direct access ({without})"
-        ));
-    }
-    match probe(true) {
+    match probe() {
         Ok(()) => (
-            BpfWay::DirectPerfmon,
-            format!("the kernel takes it only with CAP_PERFMON ({without})"),
+            BpfWay::Direct,
+            "the kernel takes it without CAP_PERFMON".into(),
         ),
-        Err(with) => helper(format!(
-            "the kernel refuses direct access, also with CAP_PERFMON ({with})"
-        )),
+        Err(e) => (
+            BpfWay::Helper,
+            format!(
+                "without CAP_PERFMON the kernel refuses direct access, and with it the verifier would leave out its hardening against Spectre ({e})"
+            ),
+        ),
     }
 }
 
@@ -323,45 +224,32 @@ impl BpfWay {
 mod tests {
     use super::*;
 
-    /// The way follows from what the kernel takes; the helpers where it is
-    /// forced. (This test's thread keeps its capabilities: the probes are
-    /// stand-ins.)
+    /// The way follows from what the kernel takes without `CAP_PERFMON`;
+    /// the helpers where it is forced. (The probes are stand-ins.)
     #[test]
     fn the_way_follows_the_kernel() {
-        let refused = |_: bool| Err("R3 pointer comparison prohibited".to_string());
-        let with_only = |perfmon: bool| {
-            if perfmon {
-                Ok(())
-            } else {
-                Err("R3 pointer comparison prohibited".to_string())
-            }
-        };
-        // (In a thread of its own: the helper way drops CAP_PERFMON.)
+        let refused = || Err("R3 pointer comparison prohibited".to_string());
+        let (way, why) = decide(None, &refused, Ok(()));
+        assert_eq!(way, BpfWay::Helper, "{why}");
+        assert!(
+            why.contains("pointer comparison prohibited") && why.contains("Spectre"),
+            "{why}"
+        );
+        let (way, why) = decide(Some("helper"), &|| Ok(()), Ok(()));
+        assert_eq!(
+            (way, why.as_str()),
+            (BpfWay::Helper, "WANDERLAN_BPF_ACCESS=helper")
+        );
+        let (way, _) = decide(Some("auto"), &|| Ok(()), Ok(()));
+        assert_eq!(way, BpfWay::Direct);
+        let (way, why) = decide(None, &|| Ok(()), Err("no".into()));
+        assert_eq!(way, BpfWay::Helper, "{why}");
+        // (In a thread of its own: it takes the capabilities of no other
+        // test.)
         std::thread::scope(|s| {
             s.spawn(|| {
-                // With CAP_PERFMON permitted (root with it) only with it;
-                // else missing.
-                let permitted = perfmon_permitted();
-                let (way, why) = decide(None, &with_only, Ok(()));
-                if permitted {
-                    assert_eq!(way, BpfWay::DirectPerfmon, "{why}");
-                } else {
-                    assert_eq!(way, BpfWay::Helper, "{why}");
-                    assert!(why.starts_with("CAP_PERFMON missing"), "{why}");
-                }
-                let (way, why) = decide(Some("helper"), &|_| Ok(()), Ok(()));
-                assert_eq!(
-                    (way, why.as_str()),
-                    (BpfWay::Helper, "WANDERLAN_BPF_ACCESS=helper")
-                );
-                let (way, _) = decide(Some("auto"), &|_| Ok(()), Ok(()));
-                assert_eq!(way, BpfWay::Direct);
-                let (way, why) = decide(None, &refused, Ok(()));
-                assert_eq!(way, BpfWay::Helper, "{why}");
-                assert!(why.contains("pointer comparison prohibited"), "{why}");
-                let (way, why) = decide(None, &|_| Ok(()), Err("no".into()));
-                assert_eq!(way, BpfWay::Helper, "{why}");
-                assert!(!perfmon_permitted(), "dropped");
+                assert_eq!(drop_perfmon(), Ok(()));
+                assert!(get().is_ok_and(|s| s.permitted & PERFMON == 0), "dropped");
             });
         });
     }

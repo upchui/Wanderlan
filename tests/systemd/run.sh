@@ -72,10 +72,10 @@ expect_output() { # expect_output <what> <pattern> <output>
 }
 
 # perfmon_out <host> <CapEff|CapPrm>: CAP_PERFMON (38) is in that set of no
-# thread of the daemon (it lowers it at its start, before any thread, and
-# raises it only while it loads a program where the kernel needs it). A
-# thread that ended between the listing and the read is skipped (the daemon
-# has short-lived threads for blocking calls); at least one must be read.
+# thread of the daemon (the unit does not grant it, and the daemon drops it
+# at its start, before any thread, should an override grant it). A thread
+# that ended between the listing and the read is skipped (the daemon has
+# short-lived threads for blocking calls); at least one must be read.
 perfmon_out() {
   x "$1" "pid=\$(systemctl show -p MainPID --value wanderland); [ \"\$pid\" -gt 0 ] || exit 1
     n=0
@@ -188,8 +188,8 @@ for s in alpha beta; do
   wait_for 90 "$s booted" x "$s" "systemctl is-system-running | grep -qE '^(running|degraded)$'"
   wait_for 30 "$s: wanderland answers" x "$s" "wanderlan status --json"
   check "$s is unconfigured" test "$(state "$s")" = unconfigured
-  # The kernel of the tests takes direct packet access without CAP_PERFMON:
-  # the daemon dropped it for good.
+  # The kernel of the tests takes direct packet access without CAP_PERFMON,
+  # which the daemon never has.
   check "$s: the BPF programs get at the frames directly" \
     test "$(x "$s" "wanderlan status --json | jq -r .bpf_access.way")" = direct
   check "$s: CAP_PERFMON not even permitted to any thread of the daemon" perfmon_out "$s" CapPrm

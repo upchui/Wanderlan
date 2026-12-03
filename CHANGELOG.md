@@ -10,6 +10,30 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The BPF programs never take CAP_PERFMON and write only through helpers
+
+- Where the kernel takes programs that read the frames directly only with
+  `CAP_PERFMON` (5.15 and early 6.1, Raspberry Pi OS 11), they read them
+  through helpers instead. The daemon no longer raises it while it loads
+  such a program: what the verifier took so, it left without its
+  hardening against Spectre (variants 1 and 4). `wanderlan status` and
+  `wanderlan kernel` say so, with the verifier's reason.
+- The unit grants no `CAP_PERFMON` any more, and the daemon drops it at
+  its start should an override grant it: neither its threads nor the
+  processes it starts (`nft`) have it.
+- The direct variant reads the headers directly and writes the frame
+  through helpers, as the other one does: the breakout of a trunk port
+  rewrites the MAC for the router with `bpf_skb_store_bytes`. A program
+  that wrote directly got a prologue from the verifier that copied every
+  cloned frame (a flood of the bridge, a tap such as tcpdump) before it
+  ran, whether it wrote it or not, about 95 ns per such frame on x86; the
+  helper copies only a frame it writes. The probe at the start checks
+  direct reads only.
+- The programs of the breakouts of trunk ports get new hashes: a daemon
+  that starts replaces them in place. `bpf_access.way` of the status is
+  `direct` or `helper`; the `direct_perfmon` of an older daemon is shown
+  as before.
+
 ### A new interface or address makes the networks reconcile at once
 
 - The daemon watches the interfaces of the box and their addresses

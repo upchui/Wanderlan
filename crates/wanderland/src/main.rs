@@ -87,11 +87,11 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     // Before any other thread (capabilities belong to a thread, and a new
-    // one inherits those of the thread that makes it): CAP_PERFMON out of
-    // the effective set, and the way the BPF programs get at the frames
-    // decided (wanderlan_core::sys::caps).
+    // one inherits those of the thread that makes it): CAP_PERFMON dropped
+    // for good (an override of the unit may grant it), and the way the BPF
+    // programs get at the frames decided (wanderlan_core::sys::caps).
     let access = if args.cleanup {
-        let _ = caps::lower_perfmon();
+        let _ = caps::drop_perfmon();
         None
     } else {
         let force = std::env::var(caps::ACCESS_ENV).ok();

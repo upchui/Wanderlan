@@ -103,40 +103,34 @@
   cleanup of the unit or a TCX link failed, and a seamless move (a
   program that ends the processing of the frames while it moves) would
   need a second variant of the code.
-* <a id="cap-perfmon"></a>**The programs read and write the frames directly, `CAP_PERFMON` only
-  while loading.** Every program comes in two variants that give the same
-  verdict and frame: one reads the headers in the frame itself (`data`,
-  `data_end`, a bounds check, the helper where the frame is not linear that
-  far) and writes the MAC a breakout rewrites, the other reads and writes
-  through helpers (`bpf_skb_load_bytes`, `bpf_skb_store_bytes`). The
-  service has `CAP_BPF` and `CAP_PERFMON`, but `CAP_PERFMON` never stays
-  in the effective set of a thread of the daemon: it lowers it first
-  thing, before any other thread, and checks with a small program whether
-  the kernel takes direct access without it (6.1.53 on, 6.6 and later:
-  then it drops it for good, nobody has it), only with it (5.15 and early
-  6.1, the kernels of Raspberry Pi OS 11: it raises it into the effective
-  set of the thread that loads a program, around the call that loads it,
-  and lowers it right after; it stays permitted, so the processes the
-  daemon starts, such as `nft`, as root have it in their effective set) or
-  not at all (the helper variant: dropped for good). A program the kernel
-  refuses in its direct variant gets the helper one, with the reason in the
-  log and the status. The price on 5.15 and early 6.1: what the verifier
-  loads with `CAP_PERFMON` it leaves without its hardening against Spectre
-  (variants 1 and 4: no masking of pointer arithmetic, no barrier after
-  stores to the stack); the programs come from wanderlan itself, loaded
-  by a daemon that can change the network anyway.
-  `WANDERLAN_BPF_ACCESS=helper` in the environment of the service
+* <a id="cap-perfmon"></a>**The programs read the frames directly where the kernel takes it
+  without `CAP_PERFMON`, and write them through helpers.** Every program
+  comes in two variants that give the same verdict and frame: one reads the
+  headers in the frame itself (`data`, `data_end`, a bounds check, the
+  helper where the frame is not linear that far), the other through
+  helpers (`bpf_skb_load_bytes`); both write through helpers
+  (`bpf_skb_store_bytes`, also the MAC a breakout rewrites). The service
+  has `CAP_BPF` but not `CAP_PERFMON` (the daemon drops it first thing,
+  should an override of the unit grant it): what the verifier loads with
+  it, it leaves without its hardening against Spectre (variants 1 and 4:
+  no masking of pointer arithmetic, no barrier after stores to the stack).
+  The daemon checks at its start with a small program whether the kernel
+  takes direct access without it (6.1.53 on, 6.6 and later); where it does
+  not (5.15 and early 6.1, the kernels of Raspberry Pi OS 11), every
+  program takes the helper variant. A program the kernel refuses in its
+  direct variant gets the helper one, with the reason in the log and the
+  status. `WANDERLAN_BPF_ACCESS=helper` in the environment of the service
   (`systemctl edit wanderland`:
   `Environment=WANDERLAN_BPF_ACCESS=helper`) keeps every program on the
-  helpers and drops `CAP_PERFMON` at once. On x86 the direct variant
-  takes 4–12 ns less per frame and program (`scripts/bpf-cost.sh`: the
-  program of a tunnel with every block 8–9 ns instead of 20–21). A program
-  that writes the frame directly gets a prologue from the verifier that
-  copies every cloned frame (a flood of the bridge, a tap such as
-  tcpdump) before it runs, about 95 ns per such frame; only the breakout
-  of a trunk port writes directly ([OPEN-QUESTIONS.md](OPEN-QUESTIONS.md)). Both variants
-  are checked on every kernel of `scripts/pi-kernels.sh`, with and without
-  `CAP_PERFMON`.
+  helpers. On x86 the direct variant takes 4–12 ns less per frame and
+  program (`scripts/bpf-cost.sh`: the program of a tunnel with every block
+  8–9 ns instead of 20–21). Writes stay with the helpers: a program that
+  wrote the frame directly would get a prologue from the verifier that
+  copies every cloned frame (a flood of the bridge, a tap such as tcpdump)
+  before it runs, whether it writes that frame or not, about 95 ns per
+  such frame, against a few ns saved per frame it writes; the helper
+  copies only a frame it writes. Both variants are checked on every kernel
+  of `scripts/pi-kernels.sh`, with and without `CAP_PERFMON`.
 * **What needs connection tracking stays in nftables**: the IP part of a
   local breakout (marks for the way back, masquerade, the MSS towards its
   uplink, the filters of its router) and UPnP/NAT-PMP (port forwardings).

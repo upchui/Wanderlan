@@ -234,12 +234,12 @@ mod tests {
 
         /// A tunnel packet loses its hash (with and without IP options,
         /// to either port), any other frame keeps it: UDP to another port,
-        /// TCP, IPv6, a frame too short. Both variants, as the daemon
-        /// loads them.
+        /// TCP, IPv6, a frame too short. Both variants (the direct one
+        /// with `CAP_PERFMON` where the kernel takes it only so).
         #[test]
         #[ignore = "needs CAP_BPF and CAP_PERFMON"]
         fn tunnel_packets_lose_their_hash() {
-            let direct_without = restricted(|| crate::sys::bpf::probe_direct(false)).is_ok();
+            let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
             let mut tcp = frame(4789, 0, 1400);
             tcp[23] = 6;
             let mut v6 = frame(4789, 0, 64);
