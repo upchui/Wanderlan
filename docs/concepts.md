@@ -340,8 +340,8 @@ X25519 key signs too, no second key goes around). The network is cut into
 **parts** along the rules above, each changed by the same sites: the VLANs
 and settings of the network; where a site is (its address and server, and
 its removal); its name; its ports; its tunnel (its VLANs, mappings,
-breakouts, online state and the option "Changes"); its own VLANs; the VLANs
-of each single tunnel; and a site's identity. A signature covers a part as
+breakouts, port forwards, online state and the option "Changes"); its own
+VLANs; the VLANs of each single tunnel; and a site's identity. A signature covers a part as
 it is, with a number (the revision the change made) and the site that
 signed it; the signatures travel with the network.
 

@@ -117,6 +117,26 @@ fn records_read_back_and_sign_their_unit_only() {
     let mut changed = network.clone();
     changed.site_mut(id(3)).unwrap().online = false;
     assert_eq!(records.missing(&changed, id(4)), vec![Unit::Tunnel(id(3))]);
+    // Its port forwards are part of it, each field (also a name).
+    let forward = crate::config::Forward::new(
+        10,
+        crate::config::ForwardProto::Tcp,
+        crate::config::PortRange::single(443),
+        "10.10.0.5".parse().unwrap(),
+    );
+    let mut forwarded = network.clone();
+    forwarded.site_mut(id(3)).unwrap().forward.push(forward);
+    assert_eq!(
+        records.missing(&forwarded, id(4)),
+        vec![Unit::Tunnel(id(3))]
+    );
+    let mut named = forwarded.clone();
+    named.site_mut(id(3)).unwrap().forward[0].name = Some("nas".into());
+    let tunnel = Unit::Tunnel(id(3));
+    assert_ne!(content(&named, &tunnel), content(&forwarded, &tunnel));
+    let mut copied = network.clone();
+    copy_unit(&named, &mut copied, &tunnel);
+    assert_eq!(content(&copied, &tunnel), content(&named, &tunnel));
     // A record with another number or signer does not hold.
     let mut moved = records.get(&Unit::Name(id(2))).unwrap().clone();
     moved.seq += 1;

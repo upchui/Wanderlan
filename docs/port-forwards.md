@@ -50,7 +50,8 @@ breakout. A device of the same VLAN at another site is not reached.
 
 Port forwards bypass the firewall of the network, so they are part of the
 client's tunnel: **who changes the tunnel decides** ("Changes", see [Who may
-change what](concepts.md#who-may-change-what)).
+change what](concepts.md#who-may-change-what)), and signs them with the
+rest of the tunnel ([signed changes](concepts.md#signed-changes)).
 
 ## What the device sees
 

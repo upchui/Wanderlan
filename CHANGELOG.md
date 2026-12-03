@@ -25,10 +25,10 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - Every site signs each part of the network it changes with the key of its
   identity (XEdDSA with the X25519 key, no second key): the VLANs and
   settings of the network, where a site is and its removal, its name, its
-  ports, its tunnel (VLANs, mappings, breakouts, online state, "Changes"),
-  its own VLANs, each tunnel limit, an identity change. The signatures
-  travel as `# wanderlan: sig` header lines with the network, which older
-  versions skip; the fingerprint stays the same.
+  ports, its tunnel (VLANs, mappings, breakouts, port forwards, online
+  state, "Changes"), its own VLANs, each tunnel limit, an identity change.
+  The signatures travel as `# wanderlan: sig` header lines with the
+  network, which older versions skip; the fingerprint stays the same.
 - Every site checks a network it takes over, also from a server: each part
   that changed must be signed by a site that may change it, and not be
   older than the signature it has (numbered at most the revision it comes
