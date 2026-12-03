@@ -1,0 +1,51 @@
+# shellcheck shell=bash
+# Signed changes: every site signs what it changes. Once every site does,
+# a site takes no network with a change that is not signed by a site that
+# may make it, also not from a server: root on site3 gives site5 (a client
+# of site1) another key, the others refuse it.
+
+begin "Signatures: every site signs its changes, the network takes only signed ones"
+
+for s in site1 site2 site3 site4 site5; do
+  wait_eq 120 "$s takes only signed changes (stage 2)" 2 jqs "$s" .signatures.stage
+done
+check "the status tells the stage" x site1 "wanderlan status | grep -q '^Signed changes: stage 2'"
+check "site3 keeps the signatures and the stage in its state directory" \
+  x site3 "grep -qx 'stage 2' /var/lib/wanderlan/signatures && grep -q '^sig ' /var/lib/wanderlan/signatures"
+check "the network travels with the signatures (header lines)" \
+  x site1 "exec 3<>/dev/tcp/${ADDR[site3]}/51821 && printf 'NETWORK\n' >&3 && cat <&3 | grep -q '^# wanderlan: sig [0-9]* '"
+
+begin "Signatures: a server with a manipulated network text is refused"
+
+# (Read before: `jqs` in a pipe would eat the lines of the next command.)
+id5=$(jqs site5 .site_id)
+rev3=$(jqs site3 .revision)
+fp=$(jqs site1 .fingerprint)
+# A key no box holds (the bytes 1 to 32).
+fake="AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
+check "site5 has an identity ($id5)" grep -qE '^[A-Za-z0-9+/]{43}=$' <<<"$id5"
+x site3 "cp /etc/wanderlan/network.toml /tmp/network.signed && cp /var/lib/wanderlan/confirmed/network.toml /tmp/confirmed.signed && cp /var/lib/wanderlan/signatures /tmp/signatures.signed"
+# Root on site3 edits its files: site5 gets the key, with a revision the
+# others take for newer.
+x site3 "wl-daemon stop"
+x site3 "sed -i -e 's|$id5|$fake|g' -e 's/^revision = .*/revision = $((rev3 + 10))/' /etc/wanderlan/network.toml"
+x site3 "wl-daemon start"
+wait_for 30 "site3 runs the manipulated network" \
+  eval "entry_of site3 site5 | head -n 1 | grep -qF '$fake'"
+for s in site1 site2 site4; do
+  wait_for 60 "$s refuses it: the identity of site5 changes without a signature" \
+    x "$s" "wanderlan log | grep -q 'Not using the configuration from \"site3\": site \"site5\" has another identity without a signature'"
+  check "$s keeps the identity of site5" \
+    eval "entry_of $s site5 | head -n 1 | grep -qF '$id5'"
+  check "$s keeps its network" test "$(jqs "$s" .fingerprint)" = "$fp"
+done
+check "site5 keeps its tunnel to site1, with its key" \
+  x site5 "wanderlan status --json | jq -e '.peers[] | select(.name == \"site1\") | .identity_state == \"confirmed\" and .port_state == \"up\"'"
+expect_ping c-site5 10.20.0.1 "VLAN 20: site5 still reaches site1's client"
+
+# site3 back to the network of the others, with its signatures.
+x site3 "wl-daemon stop"
+x site3 "cp /tmp/network.signed /etc/wanderlan/network.toml && cp /tmp/confirmed.signed /var/lib/wanderlan/confirmed/network.toml && cp /tmp/signatures.signed /var/lib/wanderlan/signatures"
+x site3 "wl-daemon start"
+wait_eq 60 "site3 has the network of the others again" "$fp" jqs site3 .fingerprint
+wait_eq 30 "site3 takes only signed changes again" 2 jqs site3 .signatures.stage

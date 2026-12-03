@@ -260,10 +260,12 @@ client changes nothing above it. With "only the client", its server has no
 say about the tunnel until the client gives it back. A client with "only the
 server" is **restricted**: it does not change the VLANs of the network
 either. Its own VLANs (see [VLANs like a switch
-trunk](#vlans-like-a-switch-trunk)) are always its own business too. The
-daemons enforce these rules among themselves (someone with root on a site
-could bypass them); which box is behind a site, however, is protected by its
-key (see [Identities and keys](#identities-and-keys)).
+trunk](#vlans-like-a-switch-trunk)) are always its own business too. Every
+site signs what it changes, and every site checks the signatures of a
+network it takes over, also from a server (see [Signed
+changes](#signed-changes)): someone with root on a site changes only what
+that site may change; which box is behind a site is protected by its key
+(see [Identities and keys](#identities-and-keys)).
 
 **Renaming a site.** Sites (`2`), `N` (only the new name), or `wanderlan
 rename <site> <new-name>`. A site may always rename itself, also a
@@ -306,7 +308,9 @@ their identities; no key travels over the network or is written to a file:
 Joins tell boxes apart the same way. The same box joins again (also from a
 new address). A box that was reset (`wanderlan reset` deletes the identity:
 it is a new box afterwards) takes over its old entry, with all its rules,
-only if the old box does not answer any more; a second box at the address
+only if the old box does not answer any more (a client through its server:
+once the network takes only signed changes, another server may not give
+it another key); a second box at the address
 of a site that is still running is refused. A box with the identity of a
 site that runs elsewhere (a cloned machine) is refused too: run `wanderlan
 reset` on it first. Identities are never edited by hand: a site written
@@ -322,6 +326,51 @@ a moment), their tunnel takes a VNI from the two names and comes up without
 proof of identity; probes and sync are not authenticated then. Sites of
 older versions run GRE and get no tunnel until they are updated (update all
 sites).
+
+## Signed changes
+
+Every site signs what it changes with the key of its identity (XEdDSA: the
+X25519 key signs too, no second key goes around). The network is cut into
+**parts** along the rules above, each changed by the same sites: the VLANs
+and settings of the network; where a site is (its address and server, and
+its removal); its name; its ports; its tunnel (its VLANs, mappings,
+breakouts, online state and the option "Changes"); its own VLANs; the VLANs
+of each single tunnel; and a site's identity. A signature covers a part as
+it is, with a number (the revision the change made) and the site that
+signed it; the signatures travel with the network.
+
+A site that takes over a network checks every part that changed: it must be
+signed by a site that may change it, as the network the site has says, and
+not be older than the signature it has (an old state sent again). The site
+that sends the network does not count, nor does the way it came: a server
+that rewrites the network of another server's client, or gives that client
+another key, signs it with its own key, and the others refuse it. Where the
+uplink of a client refuses a change of the client, it gives the client back
+its old state.
+
+The signatures come in two stages, so that sites of different versions keep
+working together:
+
+1. Every site of this version signs its changes and checks those of the
+   others, but takes a network with a part that is not signed as it must
+   be all the same; it says so in its log and in `wanderlan status`. Sites
+   of older versions ignore the signatures.
+2. Once every site has an identity, every neighbour says in its probes that
+   it signs, and every part this site checks is signed, it takes only
+   signed changes. It stays so (a reset starts anew); a site of an older
+   version may still run in the network then, but its own changes are
+   refused: update it.
+
+`wanderlan status` shows the stage (`Signed changes: stage 1 ...` with what
+stage 2 waits for, or `stage 2`); the signatures are kept in
+`/var/lib/wanderlan/signatures`.
+
+**What the signatures do not protect.** A server may still change every
+other server, the tunnels between servers and the VLANs of the network: it
+may by the rules above, and its signature counts there. The signatures
+protect the identities, the ports and the names of the sites, and the
+clients of the other servers: their tunnels, where they are, whether they
+stay.
 
 ## Online, offline and confirmed changes
 

@@ -10,6 +10,35 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Changes are signed by the site that makes them
+
+- Every site signs each part of the network it changes with the key of its
+  identity (XEdDSA with the X25519 key, no second key): the VLANs and
+  settings of the network, where a site is and its removal, its name, its
+  ports, its tunnel (VLANs, mappings, breakouts, online state, "Changes"),
+  its own VLANs, each tunnel limit, an identity change. The signatures
+  travel as `# wanderlan: sig` header lines with the network, which older
+  versions skip; the fingerprint stays the same.
+- Every site checks a network it takes over, also from a server: each part
+  that changed must be signed by a site that may change it, and not be
+  older than the signature it has. Before, a server took what another
+  server sent unchecked, so root on one server could give another server's
+  client a key of its own. A server still changes the other servers and
+  the VLANs of the network; the signatures protect identities, ports,
+  names and the clients of other servers.
+- Two stages, so that mixed versions keep working: first every change is
+  signed and checked, and what is not signed as it must be is only
+  reported (log, `wanderlan status`); once every site has an identity,
+  says in its probes that it signs (a flag older versions ignore) and every
+  part is signed, a site takes only signed changes. `wanderlan status`
+  shows the stage; the signatures are kept in
+  `/var/lib/wanderlan/signatures`.
+- A client gets another identity (it joined again after a reset) only
+  through its server once only signed changes count; another server
+  refuses the join and says so. A server joins again through another
+  server. Two changes made at once are put together part by part, the newer
+  signature winning where both changed the same.
+
 ### The tunnels run over IPv6 where the sites have IPv6 addresses
 
 - A site's address may be an IPv6 address. Both ends of every tunnel have

@@ -59,6 +59,7 @@ What that means:
 | [Port forwards](docs/port-forwards.md) | As a router at home: a port of the uplink of a client leads to a device of one of its VLANs, with or without a breakout, with NAT reflection. |
 | [Clients behind NAT](docs/concepts.md#clients-behind-nat) | A client opens every connection to its server itself; several clients behind one NAT are told apart by their identity. |
 | [Per-tunnel keys](docs/concepts.md#identities-and-keys) | Derived from the identities of the two boxes, never sent. They authenticate, they do not encrypt: the VPN encrypts. |
+| [Signed changes](docs/concepts.md#signed-changes) | Every site signs what it changes with the key of its identity, and checks what it takes over: one server cannot rewrite another's clients, nor any site's key, ports or name. |
 | [Confirm or roll back](docs/concepts.md#online-offline-and-confirmed-changes) | Every change must be confirmed within 60 s, otherwise the previous state comes back: a change that cuts you off undoes itself. |
 | [Path MTU and MSS](docs/how-it-works.md#mtu-and-mss) | Measured to every peer; the TCP MSS is clamped to fit, and packets are split where a path loses fragments. |
 | [Loop guard](docs/how-it-works.md#loops) | Split horizon and a tree keep the network free of loops; a loop through another path shuts the port down. |

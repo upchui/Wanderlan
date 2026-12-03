@@ -2,7 +2,8 @@
 # Reset, invitations and joining: site5 leaves (reset), joins again with an
 # invitation that carries its rules, starts offline and is taken online by
 # the inviting site; its server refuses a change it may not make; a reset
-# site joins via another site; a copy of a running machine is refused.
+# site joins again through its (new) server; a copy of a running machine is
+# refused.
 
 code_of() { awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}'; }
 
@@ -115,8 +116,16 @@ wait_eq 30 "site2 no longer marks site5" null \
   jqs site2 '.peers[] | select(.name == "site5") | .refused'
 wait_for 30 "site5 has no tunnel to the made-up site" x site5 "[ -z \"\$(tun site1)\" ]"
 
-begin "Join: a reset site joins again via another site"
+begin "Join: a reset site joins again through its new server"
 
+# A client gets another identity only from its server (once every site
+# signs its changes, another server's signature does not count): site2
+# hands site5 over to site1 first, then site5 joins again through site1.
+check "site2 makes site5 a client of site1" x site2 "wanderlan role site5 client site1 --confirm"
+wait_for 60 "site5's only tunnel leads to site1" \
+  x site5 "[ \"\$(br-ports br0 tunnels)\" = site1 ]"
+want=$(jqs site2 .revision)
+wait_eq 60 "site1 has the network of site2 (revision $want)" "$want" jqs site1 .revision
 rev=$(jqs site1 .revision)
 check "reset site5" x site5 "wanderlan reset --yes"
 code3=$(x site1 "wanderlan invite" | code_of)

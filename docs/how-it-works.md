@@ -248,6 +248,31 @@ other servers are not seen from there: their servers pass the network on.
 A join over IPv6 speaks version 3 of the join protocol, a join over IPv4
 version 2 as before, which older versions take both ways.
 
+Every network text carries the signatures of its parts as header lines
+(`# wanderlan: sig <number> <signer> <signature> <part>`), which older
+versions skip like the other `# wanderlan:` lines; they are no part of the
+fingerprint. The site that changes a part signs it (on the confirmation of a
+change made there; the inviting site the new site of a join; a site its own
+claimed identity, and with an identity change the parts that read otherwise
+with the new key); a site also signs what it may sign and that has no valid
+signature yet (after an update, or after a change of an older version).
+Before a site takes over a network (from a server, from its uplink, or the
+changes of a client), it checks every part that changed against the
+signatures (see [Signed changes](concepts.md#signed-changes)): identity
+changes first (the old key signs nothing afterwards), then every other part
+by the rights in the network it has. In stage 1 it only reports what is not
+signed as it must be; in stage 2 it refuses that network like one that
+cannot be applied here, and a client's change as `refused`. Where two
+servers changed the same part at the same time, the one with the newer
+signature is kept. Signatures that came without a change of the network
+spread too: a site that signed parts without a signature counts the
+revision on, a peer that signs fetches a network with the same content for
+its signatures (instead of only taking the revision over), and a client
+sends its uplink the signatures it made. Every probe of this version says
+that its sender signs (a flag older versions ignore). The signatures of the
+network in effect and its stage are kept in `signatures` in the state
+directory.
+
 If a server cannot take over a change of its client (e.g. a new client with a
 name that is already used in the network), it marks the client as `refused`
 and tells it why. After 15 s the client takes the server's configuration
@@ -258,8 +283,9 @@ A change that is based on an outdated revision is refused ("wait for the
 sync, reload and try again"). Changes made at two servers at the same time
 (neither knew the other's yet) are put together: every network carries the
 fingerprints it was made from, so a server that gets a newer network lacking
-its own change merges both, setting by setting and site by site; where both
-changed the same, the newer one's is kept, and the log names it. If where
+its own change merges both, part by part (each part is signed as a whole);
+where both changed the same, the newer one's is kept (with the signatures:
+the newer signature), and the log names it. If where
 both started is not known any more (e.g. after a restart), the newer network
 applies and the change made here is kept in `network.toml.lost-<revision>`
 with a warning. A client sends its change to its server before it fetches a

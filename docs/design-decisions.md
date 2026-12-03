@@ -33,6 +33,29 @@
   its uplinks), so nothing per packet runs in user space. A client that its server reaches
   directly runs `direct`, like the servers among each other; the daemons
   find that out by themselves with a test frame (no setting).
+* <a id="signed-changes"></a>**Signed changes, with the key of the
+  identity, in two stages.** Before, a site took the rights of the hop a
+  network came through for granted, and a server took what another server
+  sent without a check: root on one server could rewrite every site, give
+  another server's client a key of its own. Now the site that changes a
+  part of the network signs it, and every site checks every part that
+  changed against the rights in the network it has. The signature is XEdDSA
+  (Signal's specification) with the X25519 key of the identity: no second
+  key to create, keep and distribute, every site checks with the identity
+  it knows already; the code is checked against libsignal's test vector.
+  The parts are cut like the rules of who may change what (the network's
+  VLANs and settings, where a site is and its removal, its name, its ports,
+  its tunnel, its own VLANs, each tunnel limit, an identity change), so
+  that one signature stands for one decision, and a merge of two
+  concurrent changes takes whole parts. A number per part (the revision
+  the change made) keeps an old state from being sent again. The
+  signatures travel as header lines older versions skip, outside the
+  fingerprint, so mixed versions keep their sync; the network takes only
+  signed changes by itself once every site has an identity, says in its
+  probes that it signs and every part is signed (stage 2), and stays so.
+  A server still changes the other servers and the network's VLANs: the
+  rules let it, so its signature counts there; the signatures protect the
+  identities, ports and names, and the clients of the other servers.
 * **A site is a box with a key, not an address.** Every box has an X25519
   identity; the keys of a tunnel are derived from the two identities
   (Diffie-Hellman, HKDF-SHA256), so they never travel and no third site knows
@@ -49,8 +72,9 @@
 * **Who changes a client's tunnel**: one option per client, "Changes":
   only its server, only the client, or both. Its address, its server and
   removing it stay with its server; servers are changed by every server.
-  The daemons enforce this among themselves; someone with root on a site
-  could bypass it.
+  Every site signs what it changes and checks the signatures of what it
+  takes over (see [signed changes](#signed-changes)): someone with root on
+  a site changes only what that site may change.
 * **New sites start offline**, so a site is checked before its traffic flows.
 * **Native = VLAN 1 between the sites**, like the default native VLAN of
   switches; an empty VLAN list means all VLANs plus native.
