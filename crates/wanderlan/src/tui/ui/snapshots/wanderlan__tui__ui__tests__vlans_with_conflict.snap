@@ -1,8 +1,9 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
+assertion_line: 98
 expression: render(&app)
 ---
-" 1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 Settings   "
+" 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
 "┌ VLANs of the network (v) ────────────────────────────────────────────────────┐"
 "│ 10-50  (41 VLANs)                                                            │"
 "│ Default of every site (native = untagged); limit a site in Sites (2).        │"

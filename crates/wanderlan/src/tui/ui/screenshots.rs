@@ -24,7 +24,7 @@ use wanderlan_core::api::{
 };
 
 use super::draw;
-use super::tests::{connected, key, reply, typed, with_breakouts};
+use super::tests::{connected, key, reply, typed, with_breakouts, with_forwards};
 use crate::tui::app::{App, Reply};
 use crate::tui::fixtures;
 
@@ -1009,7 +1009,7 @@ fn tui() {
     live.app.log.zone = crate::tui::localtime::from_rule("CET-1CEST,M3.5.0,M10.5.0/3");
     live.key(KeyCode::Char('5'));
     save("log", &live, 120, 24);
-    live.key(KeyCode::Char('8'));
+    live.key(KeyCode::Char('9'));
     save("settings", &live, 120, 30);
     live.key(KeyCode::Char('1'));
     live.key(KeyCode::Char('?'));
@@ -1018,6 +1018,9 @@ fn tui() {
     breakouts.key(KeyCode::Char('7'));
     breakouts.key(KeyCode::Down);
     save("breakout", &breakouts, 120, 24);
+    let mut nat = Live::new(with_forwards());
+    nat.key(KeyCode::Char('8'));
+    save("nat", &nat, 120, 24);
 }
 
 #[test]
@@ -1067,7 +1070,7 @@ fn demo() {
     live.key(KeyCode::Down);
     shot(&live, 2.5);
     live.switch(connected());
-    live.key(KeyCode::Char('8'));
+    live.key(KeyCode::Char('9'));
     shot(&live, 2.5);
     live.key(KeyCode::Char('?'));
     shot(&live, 2.5);

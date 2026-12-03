@@ -15,6 +15,7 @@ use crate::tui::{self, TuiOptions};
 use args::Command;
 use cmd::breakout::{breakout, upnp};
 use cmd::files::{apply, init, validate};
+use cmd::forward::forward;
 use cmd::inspect::{status, vlan};
 use cmd::invite::invite;
 use cmd::join::{join_network, new_network};
@@ -232,6 +233,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         Some(Command::Reset { yes }) => reset(&socket, yes).await,
         Some(Command::Networks { action }) => networks(&socket, action).await,
         Some(Command::Upnp { action }) => upnp(&socket, action).await,
+        Some(Command::Forward { action }) => forward(&socket, action).await,
     }
 }
 

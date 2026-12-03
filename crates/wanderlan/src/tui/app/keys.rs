@@ -3,6 +3,7 @@
 
 mod breakout;
 mod log;
+mod nat;
 mod overview;
 mod settings;
 mod setup;
@@ -61,7 +62,7 @@ impl App {
         match key.code {
             KeyCode::Tab => self.set_view(self.view.offset(1), fx),
             KeyCode::BackTab => self.set_view(self.view.offset(-1), fx),
-            KeyCode::Char(c @ '1'..='8') => {
+            KeyCode::Char(c @ '1'..='9') => {
                 let index = c.to_digit(10).map_or(0, |d| d as usize - 1);
                 if let Some(&view) = View::ALL.get(index) {
                     self.set_view(view, fx);

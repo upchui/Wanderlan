@@ -676,7 +676,10 @@ fn functions(report: &Report) -> Vec<Function> {
         false,
         match verdict {
             Verdict::Missing => (verdict, missing(&gone)),
-            _ => (verdict, "NAT, masquerading, policy routing".into()),
+            _ => (
+                verdict,
+                "NAT, masquerading, policy routing (the port forwards too)".into(),
+            ),
         },
     ));
 

@@ -206,6 +206,10 @@ pub struct Divert {
     pub upnp: bool,
     /// And NAT-PMP (UDP port 5351 goes to it).
     pub natpmp: bool,
+    /// Every IPv4 frame to the router address (192.0.0.8) goes to it: the
+    /// answers of the devices of its port forwards, where it stands in for
+    /// the sender.
+    pub router_addr: bool,
 }
 
 /// What may reach the router of a breakout port (the chain `to_port`).

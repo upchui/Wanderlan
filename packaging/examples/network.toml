@@ -48,3 +48,8 @@ server = "heim"               # haus3 is a client of heim: its only tunnel leads
 # there, VLAN 30 is VLAN 130 there.
 map = { 20 = "native", 30 = 130 }
 # tunnel_vlans = { heim = "20-30" }  # the tunnel to heim carries at most 20-30
+# Port 443 of haus3's own uplink could lead to a device of VLAN 30 at its trunk
+# (only clients forward ports; see docs/port-forwards.md):
+# forward = [
+#   { name = "camera", vlan = 30, proto = "tcp", port = 443, to = "10.30.0.5:8443" },
+# ]

@@ -33,6 +33,8 @@ these are its commands.
 | `wanderlan own-vlans <site> <vlans\|none>` | Own VLANs of a site (trunk and its own clients only) |
 | `wanderlan tunnel-vlans <site> <site> <vlans\|all\|none>` | The most the tunnel between two sites carries |
 | `wanderlan breakout [<site> <vlans> on\|off [--uplink IF\|auto] [--except NETS\|none] [--upnp on\|off]]` | Local breakout of VLANs of a site; without arguments the breakouts of this site, the ports its devices opened (UPnP) and its uplinks |
+| `wanderlan forward [add <site> <vlan> <tcp\|udp\|both> <port[-port]> <device[:port]> [--name N] [--from NETS] [--uplink IF\|auto] [--reflection on\|off] [--off]]` | [Port forwards](port-forwards.md) of a client; without arguments those of the network, for this site whether each is open |
+| `wanderlan forward remove\|on\|off <site> <number\|name>` | Remove a port forward, or switch it on or off (it stays in the list) |
 | `wanderlan apply [--network F] [--local F] [--timeout 60s]` | Apply files (default: those in `/etc/wanderlan`) |
 | `wanderlan confirm` / `wanderlan rollback` | Confirm or revert the pending change |
 | `wanderlan validate <network.toml> [--local <local.toml>]` | Check files without applying them |

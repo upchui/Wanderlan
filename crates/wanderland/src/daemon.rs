@@ -2942,6 +2942,13 @@ impl Controller {
         // else listens on the box, the gateway reads at each request.
         let mut reserved = self.host.ports_of_others(&self.network);
         reserved.extend(wanderlan_core::merge::ports(desired));
+        // The ports of the port forwards: a device never maps them (and
+        // loses a mapping a new forward takes).
+        for b in &desired.breakout {
+            for (f, _) in b.forwards_on() {
+                reserved.extend(f.ports.first..=f.ports.last);
+            }
+        }
         let site = self.own_id().map(|id| id.to_string()).unwrap_or_default();
         // What was saved goes to its gateway when that starts (once), and
         // only while its breakout has UPnP (its uplink may come later).
@@ -3375,11 +3382,11 @@ impl Controller {
             Ok(uplinks) => self.runtime.uplinks = uplinks,
             Err(e) => debug!("{e}"),
         }
-        // Only a client breaks out.
-        if cfg
-            .self_site()
-            .is_none_or(|s| s.breakout.is_empty() || wanderlan_core::topology::is_server(s))
-        {
+        // Only a client breaks out and forwards ports.
+        if cfg.self_site().is_none_or(|s| {
+            (s.breakout.is_empty() && !s.forward.iter().any(|f| f.enabled))
+                || wanderlan_core::topology::is_server(s)
+        }) {
             self.runtime.sysctls.clear();
             self.forward_drops.clear();
             return;
@@ -3393,6 +3400,11 @@ impl Controller {
             cfg.self_site()
                 .into_iter()
                 .flat_map(|s| s.breakout.values().filter_map(|b| b.uplink.clone())),
+        );
+        devs.extend(
+            cfg.self_site()
+                .into_iter()
+                .flat_map(|s| s.forward.iter().filter_map(|f| f.uplink.clone())),
         );
         devs.extend(
             uplinks

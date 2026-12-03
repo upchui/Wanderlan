@@ -51,6 +51,15 @@ pub const MARK_MASK: u32 = 0xffff_0000;
 pub const BACK_TABLE_BASE: u32 = MARK_BASE;
 /// Routing table of a fixed uplink of a router: `OUT_TABLE_BASE | id`.
 pub const OUT_TABLE_BASE: u32 = 0x5743_0000;
+/// Connection mark of the connections of a port forward that come in at
+/// the uplink: `FWD_MARK_BASE | id` (see [`crate::forward`]; `0x5744…` is
+/// [`crate::upnp::UPNP_MARK_BASE`]). Not the mark of the breakout's own
+/// connections, so they are never masqueraded.
+pub const FWD_MARK_BASE: u32 = 0x5745_0000;
+/// Connection mark of the connections of a port forward that a device of
+/// the VLAN opens by the public address of the box (NAT reflection):
+/// `REFLECT_MARK_BASE | id`. Their answers go back to the router.
+pub const REFLECT_MARK_BASE: u32 = 0x5746_0000;
 /// Priority of the routing rules: before the main table and the rules of
 /// the usual VPNs (Tailscale from 5210, wg-quick at 32764).
 pub const RULE_PRIORITY: u32 = 1100;

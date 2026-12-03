@@ -48,6 +48,7 @@ pub fn view_for(network: &Network, site: SiteId) -> Network {
                 // client + server, towards its own server) is its own matter.
                 s.uplink = None;
                 s.breakout.clear();
+                s.forward.clear();
                 s.changes = crate::config::Changes::default();
             }
             s

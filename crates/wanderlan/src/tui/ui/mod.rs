@@ -10,6 +10,7 @@ mod graph;
 pub mod list;
 mod log;
 mod macs;
+mod nat;
 mod overview;
 mod popup;
 mod ports;
@@ -145,6 +146,7 @@ fn draw_body(frame: &mut Frame, app: &App, area: Rect) {
         View::Setup => wizard::draw(frame, app, area),
         View::Settings => settings::draw(frame, app, area),
         View::Breakout => breakout::draw(frame, app, area),
+        View::Nat => nat::draw(frame, app, area),
     }
 }
 

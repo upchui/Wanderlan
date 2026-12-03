@@ -461,7 +461,7 @@ pub fn breakout_of(
     let learn6 = |bridge: &str| {
         let mut v: Vec<BreakoutVlan> = specs
             .iter()
-            .filter(|s| s.bridge == bridge && s.v6.is_ok())
+            .filter(|s| s.bridge == bridge && s.public && s.v6.is_ok())
             .map(vlan_of)
             .collect();
         v.sort_unstable();
@@ -478,10 +478,11 @@ pub fn breakout_of(
                 Divert {
                     vlan: vlan_of(s),
                     mac: s.mac,
-                    keep4: s.v4.is_ok().then_some(keep.v4),
-                    keep6: s.v6.is_ok().then_some(keep.v6),
+                    keep4: (s.public && s.v4.is_ok()).then_some(keep.v4),
+                    keep6: (s.public && s.v6.is_ok()).then_some(keep.v6),
                     upnp: upnp(s),
                     natpmp: s.natpmp_on(),
+                    router_addr: s.takes_router_address(),
                 }
             })
             .collect();

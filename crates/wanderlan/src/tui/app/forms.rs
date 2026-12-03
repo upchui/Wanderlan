@@ -41,6 +41,28 @@ impl App {
         self.modal = Some(Modal::Form(form));
     }
 
+    /// The forward a forward form saves into `new` (where it ends up: in
+    /// its place, or the last of its site).
+    fn saved_forward(
+        &self,
+        form: &Form,
+        new: &Draft,
+    ) -> Option<(SiteId, wanderlan_core::config::Forward)> {
+        let FormKind::Forward(old) = &form.kind else {
+            return None;
+        };
+        let draft = self.draft.as_ref()?;
+        let site = form.breakout_site(draft)?;
+        let forwards = &new.network.site(site)?.forward;
+        let before = &draft.network.site(site)?.forward;
+        // The one that is new there, else (unchanged) the old one.
+        forwards
+            .iter()
+            .find(|f| !before.contains(f))
+            .or_else(|| old.as_ref().map(|(_, f)| f))
+            .map(|f| (site, f.clone()))
+    }
+
     /// Opens the window to choose trunk ports (the interfaces come from
     /// the daemon, with the tunnels that run over each).
     /// The trunk ports (local.toml) as they run: applied when chosen.
@@ -179,8 +201,11 @@ impl App {
         match form.handle_key(key) {
             FormEvent::Nothing => {}
             FormEvent::Changed => form.revalidate(draft),
-            // The uplink of a breakout: chosen from the interfaces.
-            FormEvent::Pick if matches!(form.kind, FormKind::Breakout(_)) => {
+            // The uplink of a breakout or a port forward: chosen from the
+            // interfaces.
+            FormEvent::Pick
+                if matches!(form.kind, FormKind::Breakout(_) | FormKind::Forward(_)) =>
+            {
                 return Some(Modal::Uplinks(UplinkPicker::new(
                     form,
                     draft,
@@ -237,7 +262,12 @@ impl App {
                         _ => {}
                     }
                     let breakouts_before = self.breakout_rows();
+                    let forward = self.saved_forward(&form, &new);
                     self.draft = Some(new);
+                    // The cursor on the forward just saved.
+                    if let Some(i) = forward.and_then(|f| self.forward_position(&f)) {
+                        self.forwards_selected = i;
+                    }
                     // The cursor on the breakout just saved (rows are by site
                     // and VLAN: a new one may sit above the cursor).
                     if let FormKind::Breakout(old) = &form.kind {

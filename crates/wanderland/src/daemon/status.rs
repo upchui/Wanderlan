@@ -1,8 +1,8 @@
 //! The status of a network for the API, with what it reads of the kernel.
 
 use wanderlan_core::api::{
-    BreakoutFamily, BreakoutStatus, PeerStatus, PendingChange, PortState, PortTraffic, SiteState,
-    SiteSummary, Status, UplinkStatus,
+    BreakoutFamily, BreakoutStatus, ForwardStatus, PeerStatus, PendingChange, PortState,
+    PortTraffic, SiteState, SiteSummary, Status, UplinkStatus,
 };
 use wanderlan_core::sys::breakout::Egress;
 use wanderlan_core::sys::shape::ShapeOps as _;
@@ -155,6 +155,7 @@ impl Controller {
                 sync_problem: None,
                 site_id: self.own_id().map(|id| id.to_string()),
                 breakout: Vec::new(),
+                forwards: Vec::new(),
                 uplinks: Vec::new(),
                 network: self.network.clone(),
                 tag: self.tag,
@@ -436,15 +437,34 @@ impl Controller {
                 );
             }
         }
+        // Frames go to a router: the pair is in place, and the program of
+        // each trunk port of its segment there is sends them (which it does
+        // only while everything else of it is in place).
+        let ready = |b: &wanderlan_core::sys::breakout::BreakoutSpec| {
+            let router = links.iter().find(|l| l.name == b.router);
+            let port = links.iter().find(|l| l.name == b.port);
+            router.is_some_and(|l| l.admin_up)
+                && port.is_some_and(|l| l.admin_up && l.master.is_some())
+                && b.active()
+                && {
+                    let mut trunks = desired
+                        .trunks
+                        .iter()
+                        .filter(|t| t.bridge == b.bridge)
+                        .filter_map(|t| diverted.get(t.name.as_str()))
+                        .peekable();
+                    trunks.peek().is_some() && trunks.all(|vids| vids.contains(&b.vid))
+                }
+        };
         let breakout = desired
             .breakout
             .iter()
+            .filter(|b| b.public)
             .map(|b| {
                 let router = links.iter().find(|l| l.name == b.router);
                 let mut learned: Vec<&wanderlan_core::sys::breakout::Router6> =
                     routers6.iter().filter(|r| r.id == b.id).collect();
                 learned.sort_by_key(|r| r.age);
-                let port = links.iter().find(|l| l.name == b.port);
                 let (rx_bps, tx_bps) = rates.get(&b.router).copied().unwrap_or_default();
                 BreakoutStatus {
                     vid: b.vid,
@@ -456,22 +476,7 @@ impl Controller {
                     except: b.except.iter().map(ToString::to_string).collect(),
                     ipv4: family(&b.v4),
                     ipv6: family(&b.v6),
-                    // Frames go to its router: the pair is in place, and
-                    // the program of each trunk port of its segment there
-                    // is sends them (which it does only while everything
-                    // else of it is in place).
-                    ready: router.is_some_and(|l| l.admin_up)
-                        && port.is_some_and(|l| l.admin_up && l.master.is_some())
-                        && b.active()
-                        && {
-                            let mut trunks = desired
-                                .trunks
-                                .iter()
-                                .filter(|t| t.bridge == b.bridge)
-                                .filter_map(|t| diverted.get(t.name.as_str()))
-                                .peekable();
-                            trunks.peek().is_some() && trunks.all(|vids| vids.contains(&b.vid))
-                        },
+                    ready: ready(b),
                     blocked: (!self.forward_drops.is_empty()).then(|| {
                         format!(
                             "{} drops forwarded packets (its policy): it must accept those of {} (e.g. Docker: DOCKER-USER, ufw: route allow)",
@@ -499,6 +504,7 @@ impl Controller {
                 }
             })
             .collect();
+        let forwards = self.forward_status(me, &desired, &ready);
         let trunk_names: BTreeSet<&str> = desired.trunks.iter().map(|t| t.name.as_str()).collect();
         // The trunk ports of the other networks of the box are none either.
         let box_trunks = self.host.trunk_ports();
@@ -569,6 +575,7 @@ impl Controller {
                 .collect(),
             site_id: self.own_id().map(|id| id.to_string()),
             breakout,
+            forwards,
             uplinks,
             network: self.network.clone(),
             tag: self.tag,
@@ -586,6 +593,101 @@ impl Controller {
             bpf_attach: self.sys.bpf_attach(),
             bpf_programs: programs,
         }
+    }
+
+    /// The port forwards of this site (`me`) as they are on this box; a
+    /// router is `ready` as the breakouts say it.
+    fn forward_status(
+        &self,
+        me: Option<&config::Site>,
+        desired: &desired::Desired,
+        ready: &dyn Fn(&wanderlan_core::sys::breakout::BreakoutSpec) -> bool,
+    ) -> Vec<ForwardStatus> {
+        let Some(me) = me else {
+            return Vec::new();
+        };
+        let listening = crate::upnp::listening_recent();
+        me.forward
+            .iter()
+            .enumerate()
+            .map(|(index, f)| {
+                let mut status = ForwardStatus {
+                    index,
+                    summary: f.summary(),
+                    ..ForwardStatus::default()
+                };
+                if !f.enabled {
+                    status.reason = Some("switched off".into());
+                    return status;
+                }
+                if topology::is_server(me) {
+                    status.reason = Some("this site is a server: only clients forward ports".into());
+                    return status;
+                }
+                let Some(spec) = desired.breakout.iter().find(|b| b.vid == f.vlan) else {
+                    status.reason = Some(format!(
+                        "VLAN {} is not on a trunk of this box in the segment of the tunnel to its server",
+                        f.vlan
+                    ));
+                    return status;
+                };
+                let dev = match spec.forward_egress(f) {
+                    Ok(egress) => egress.dev().to_string(),
+                    Err(why) => {
+                        status.reason = Some(why);
+                        return status;
+                    }
+                };
+                if let Some(u) = self.runtime.uplinks.by_name.get(&dev) {
+                    status.addresses = if f.is_v6() {
+                        u.v6.iter().map(ToString::to_string).collect()
+                    } else {
+                        u.v4.iter().map(ToString::to_string).collect()
+                    };
+                    let public = if f.is_v6() {
+                        u.v6.iter()
+                            .any(|a| wanderlan_core::breakout::is_public(std::net::IpAddr::V6(*a)))
+                    } else {
+                        u.v4.iter()
+                            .any(|a| wanderlan_core::breakout::is_public(std::net::IpAddr::V4(*a)))
+                    };
+                    if !public && !status.addresses.is_empty() {
+                        status.notes.push(format!(
+                            "{dev} has only a private address: forward {} {} at the router in front to {} too",
+                            f.proto.label(),
+                            f.ports,
+                            status.addresses[0]
+                        ));
+                    }
+                }
+                status.uplink = Some(dev);
+                let used: Vec<u16> = listening
+                    .iter()
+                    .copied()
+                    .filter(|p| f.ports.contains(*p))
+                    .take(5)
+                    .collect();
+                if !used.is_empty() {
+                    let list: Vec<String> = used.iter().map(ToString::to_string).collect();
+                    status.notes.push(format!(
+                        "this box uses port {} itself: from the uplink the forward takes it",
+                        list.join(", ")
+                    ));
+                }
+                if !self.forward_drops.is_empty() {
+                    status.notes.push(format!(
+                        "{} drops forwarded packets (its policy): it must accept those of {}",
+                        self.forward_drops.join(", "),
+                        spec.router
+                    ));
+                }
+                status.active = ready(spec);
+                if !status.active {
+                    status.reason = Some(format!("its router {} is not in place yet", spec.router));
+                }
+                status
+            })
+            .collect()
     }
 
     /// What the status reads of the kernel besides the links, at most

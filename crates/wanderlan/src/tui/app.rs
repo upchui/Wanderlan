@@ -131,6 +131,12 @@ pub struct App {
     pub breakouts_filter: Filter,
     /// The breakouts of one tunnel only (`f`): its client.
     pub breakouts_tunnel: Option<SiteId>,
+    /// Selected row in the NAT view (the port forwards).
+    pub forwards_selected: usize,
+    /// Search in the port forwards.
+    pub forwards_filter: Filter,
+    /// The port forwards of one tunnel only (`f`): its client.
+    pub forwards_tunnel: Option<SiteId>,
     /// Selected tunnel in the VLAN view.
     pub tunnels_selected: usize,
     /// The setup wizard.
@@ -228,6 +234,9 @@ impl App {
             tunnels_filter: Filter::default(),
             breakouts_filter: Filter::default(),
             breakouts_tunnel: None,
+            forwards_selected: 0,
+            forwards_filter: Filter::default(),
+            forwards_tunnel: None,
             tunnels_selected: 0,
             wizard: Wizard::new(),
             invitation: None,
@@ -408,9 +417,13 @@ impl App {
             return;
         }
         if self.typing_filter().is_some() {
-            // The selected breakout stays selected while it is shown.
+            // The selected breakout (port forward) stays selected while it
+            // is shown.
             let before = (self.view == View::Breakout)
                 .then(|| self.breakout_rows().get(self.breakouts_selected).copied())
+                .flatten();
+            let forward = (self.view == View::Nat)
+                .then(|| self.selected_forward())
                 .flatten();
             if let Some(filter) = self.typing_filter() {
                 filter.handle_key(key);
@@ -418,6 +431,9 @@ impl App {
             if let Some(i) = before.and_then(|b| self.breakout_rows().iter().position(|x| *x == b))
             {
                 self.breakouts_selected = i;
+            }
+            if let Some(i) = forward.and_then(|f| self.forward_position(&f)) {
+                self.forwards_selected = i;
             }
             self.log.scroll = 0;
             self.clamp_selection();
@@ -437,6 +453,7 @@ impl App {
             View::Setup => self.on_setup_key(key, fx),
             View::Settings => self.on_settings_key(key, fx),
             View::Breakout => self.on_breakout_key(key),
+            View::Nat => self.on_nat_key(key),
         }
     }
 }

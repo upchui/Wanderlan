@@ -68,7 +68,7 @@ exception, the uplink or its gateway, UPnP) or of the setting takes every
 connection back to the full way at once. It needs `nf_flow_table_inet` and
 `nft_flow_offload` (`wanderlan kernel`); `wanderlan breakout` says whether
 it is on, and why not. `breakout_fastpath = "off"` in `local.toml`
-(`wanderlan settings breakout-fastpath off`, or Settings `8`) turns it off.
+(`wanderlan settings breakout-fastpath off`, or Settings `9`) turns it off.
 
 **Only clients break out.** A server is where the gateways and firewalls of
 its VLANs are: its devices reach them locally, a breakout would only bypass

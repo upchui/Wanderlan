@@ -519,7 +519,7 @@ static LISTENING: Mutex<Option<(Instant, Arc<BTreeSet<u16>>)>> = Mutex::new(None
 /// [`listening_ports`] as of at most [`LISTENING_FOR`] ago: every request
 /// of a device needs them, and a flood of requests would read `/proc` each
 /// time.
-fn listening_recent() -> Arc<BTreeSet<u16>> {
+pub(crate) fn listening_recent() -> Arc<BTreeSet<u16>> {
     let mut last = lock(&LISTENING);
     if let Some((at, ports)) = &*last
         && at.elapsed() < LISTENING_FOR
@@ -849,6 +849,11 @@ async fn gateway(
                         let mut s = lock(&state);
                         s.reserved.clone_from(&target.reserved);
                         s.uplink.clone_from(&target.uplink);
+                        // A port forward took a port: its mapping goes.
+                        s.table
+                            .mappings
+                            .retain(|m| !target.reserved.contains(&m.external));
+                        s.tidy(now());
                         // Off: its NAT-PMP mappings go.
                         if !target.natpmp {
                             s.table.mappings.retain(|m| m.via != Via::NatPmp);

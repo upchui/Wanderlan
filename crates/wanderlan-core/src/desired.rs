@@ -630,9 +630,11 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
 }
 
 /// The local breakouts of this site: for every segment with its tunnel to
-/// its server and every VLAN of the site with a breakout. Only a client
-/// breaks out; a server (and a client + server in the segments with only
-/// its own clients) is where the gateways of its devices are.
+/// its server and every VLAN of the site with a breakout or a port forward
+/// that is on (a router without a breakout: only for the forwards). Only a
+/// client breaks out and forwards ports; a server (and a client + server
+/// in the segments with only its own clients) is where the gateways of its
+/// devices are.
 fn breakouts(
     cfg: &Config,
     runtime: &Runtime,
@@ -645,7 +647,19 @@ fn breakouts(
     let Some(server) = site.uplink else {
         return Vec::new();
     };
-    if site.breakout.is_empty() {
+    // The VLANs with a router: those that break out, and those with a
+    // forward that is on (they come in at the uplink of the VLAN: that of
+    // its breakout, or that of its forwards; the validation keeps them
+    // one).
+    let mut routers: BTreeMap<u16, (Option<&crate::config::Breakout>, Option<&str>)> =
+        BTreeMap::new();
+    for (vid, b) in &site.breakout {
+        routers.insert(*vid, (Some(b), b.uplink.as_deref()));
+    }
+    for f in site.forward.iter().filter(|f| f.enabled) {
+        routers.entry(f.vlan).or_insert((None, f.uplink.as_deref()));
+    }
+    if routers.is_empty() {
         return Vec::new();
     }
     // The segments in the order of the trunks (the default one first).
@@ -666,7 +680,7 @@ fn breakouts(
         {
             continue;
         }
-        for (vid, b) in &site.breakout {
+        for (vid, (b, uplink)) in &routers {
             // On a port of the segment: the trunk, or (a mapped VLAN without
             // translation in tc or nftables) a VLAN interface of it.
             if !trunks
@@ -679,11 +693,25 @@ fn breakouts(
                 continue;
             };
             let (router, port) = crate::breakout::names(segment, *vid);
-            let uplink = b.uplink.as_deref();
+            let uplink = *uplink;
+            let forwards: Vec<crate::forward::Forward> = site
+                .forward
+                .iter()
+                .filter(|f| f.enabled && f.vlan == *vid)
+                .cloned()
+                .collect();
             let check = |v6| -> Result<Egress, String> {
+                if v6 && b.is_none() {
+                    return Err("only port forwards: IPv6 needs a breakout of the VLAN".into());
+                }
                 if let Some(why) = &runtime.bpf_unavailable {
                     return Err(format!(
-                        "the breakout needs BPF programs (cls_bpf), which this kernel does not run: {why}"
+                        "the {} needs BPF programs (cls_bpf), which this kernel does not run: {why}",
+                        if b.is_some() {
+                            "breakout"
+                        } else {
+                            "port forward"
+                        }
                     ));
                 }
                 if let Some(dev) = uplink
@@ -722,18 +750,20 @@ fn breakouts(
                 port,
                 trunks: ports.clone(),
                 untagged,
-                except: b.except.clone(),
+                except: b.map(|b| b.except.clone()).unwrap_or_default(),
                 v4,
                 v6,
                 sysctls,
-                upnp: b.upnp,
-                natpmp: b.natpmp,
-                mappings: if b.upnp {
+                upnp: b.is_some_and(|b| b.upnp),
+                natpmp: b.is_none_or(|b| b.natpmp),
+                mappings: if b.is_some_and(|b| b.upnp) {
                     runtime.upnp.get(&id).cloned().unwrap_or_default()
                 } else {
                     Vec::new()
                 },
                 fastpath: runtime.breakout_fastpath,
+                public: b.is_some(),
+                forwards,
                 next_hops,
             });
         }

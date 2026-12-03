@@ -1,8 +1,9 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
+assertion_line: 707
 expression: render(&app)
 ---
-" 1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 Settings   "
+" 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
 "┌ Settings (Enter: change, Up/Down: more) ─────────────────────────────────────┐"
 "│  Skip conntrack       client tunnels  (default)                              ║"
 "│  Fragments            auto (inside where fragments are lost)  (default)      ║"

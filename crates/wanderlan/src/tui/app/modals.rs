@@ -558,6 +558,24 @@ impl App {
                 }
                 self.clamp_selection();
             }
+            AskAction::DeleteForward(site, forward) => {
+                if let Some(draft) = &mut self.draft
+                    && let Some(entry) = draft.network.site_mut(site)
+                    && let Some(i) = entry.forward.iter().position(|f| *f == forward)
+                {
+                    entry.forward.remove(i);
+                    draft.revalidate();
+                    let name = draft.network.label(site);
+                    self.say(
+                        MessageKind::Info,
+                        format!(
+                            "{name} forwards {} no more (in the draft; a applies).",
+                            forward.title()
+                        ),
+                    );
+                }
+                self.clamp_selection();
+            }
             AskAction::DeleteBreakout(site, vid) => {
                 if let Some(draft) = &mut self.draft
                     && let Some(entry) = draft.network.site_mut(site)

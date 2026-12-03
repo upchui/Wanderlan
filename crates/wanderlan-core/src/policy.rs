@@ -4,11 +4,11 @@
 //! the option `changes` of the client says who changes it, **only its
 //! server**, **only the client** or **both**. That is what goes through the
 //! tunnel: the client's VLANs and VLAN mappings, the VLANs of that tunnel,
-//! its breakouts and whether it is online; and the option itself, for
-//! whoever may change the tunnel now (with "only the client" its server has
-//! no say until the client gives it back). The address of the client, its
-//! server (moving it, making it a server) and whether it stays in the
-//! network are always for its server.
+//! its breakouts, its port forwards and whether it is online; and the
+//! option itself, for whoever may change the tunnel now (with "only the
+//! client" its server has no say until the client gives it back). The
+//! address of the client, its server (moving it, making it a server) and
+//! whether it stays in the network are always for its server.
 //!
 //! "Its server" is always the other end of that tunnel: a client + server
 //! is the server of its own clients, the sites above it have no say there.
@@ -46,6 +46,8 @@ struct Rules<'a> {
     maps: Vec<&'a VlanMap>,
     /// The local breakout bypasses the central firewall.
     breakout: &'a Breakouts,
+    /// So do the port forwards.
+    forward: &'a [crate::config::Forward],
 }
 
 fn rules<'a>(network: &'a Network, site: &'a Site) -> Rules<'a> {
@@ -57,6 +59,7 @@ fn rules<'a>(network: &'a Network, site: &'a Site) -> Rules<'a> {
         changes: site.uplink.map(|_| site.changes),
         maps,
         breakout: &site.breakout,
+        forward: &site.forward,
     }
 }
 
@@ -205,7 +208,7 @@ pub fn why_not(network: &Network, site: &Site, editor: SiteId, what: &str) -> St
         site.id
     };
     format!(
-        "this site (\"{me}\") may not {what} site \"{name}\": its VLANs, mappings, breakouts and online state are changed by {} (Changes: {}); make the change on \"{}\"",
+        "this site (\"{me}\") may not {what} site \"{name}\": its VLANs, mappings, breakouts, port forwards and online state are changed by {} (Changes: {}); make the change on \"{}\"",
         managers(network, site),
         site.changes.label(),
         network.label(on)
@@ -376,12 +379,15 @@ fn check_site(old: &Network, new: &Network, site: &Site, editor: SiteId) -> Resu
         ));
     }
     let (before, mut after) = (rules(old, site), rules(new, now));
-    // Made a server by its server: the option `changes` and the breakout
-    // of a client go with that.
+    // Made a server by its server: the option `changes`, the breakout and
+    // the port forwards of a client go with that.
     if site.uplink.is_some() && now.uplink.is_none() && may_manage(old, site, editor) {
         after.changes = before.changes;
         if now.breakout.is_empty() {
             after.breakout = before.breakout;
+        }
+        if now.forward.is_empty() {
+            after.forward = before.forward;
         }
     }
     if after != before && !may_change(old, site, editor) {
@@ -646,6 +652,17 @@ mod tests {
         assert!(err.contains("only its server \"a\""), "{err}");
         let err = check_edit(&old, &new, id("b")).unwrap_err();
         assert!(err.contains("may not change site \"c\""), "{err}");
+        // Its port forwards go with its tunnel.
+        let mut new = old.clone();
+        new.sites[2].forward.push(crate::forward::Forward::new(
+            10,
+            crate::forward::Proto::Tcp,
+            crate::forward::PortRange::single(443),
+            "10.10.0.5".parse().unwrap(),
+        ));
+        assert!(check_edit(&old, &new, id("a")).is_ok());
+        let err = check_edit(&old, &new, id("c")).unwrap_err();
+        assert!(err.contains("only its server \"a\""), "{err}");
         // Both.
         let mut new = old.clone();
         new.sites[3].online = false;

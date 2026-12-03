@@ -8,8 +8,8 @@
 <text x="518" y="19.5" text-anchor="middle" font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="13" fill="#8b929e">wanderlan</text>
 <g transform="translate(14 44)">
 <path fill="#56b6c2" d="M92.4 0h100.8v17h-100.8zM0 663h75.6v17h-75.6zM151.2 663h42v17h-42z"/>
-<path fill="#d4d7dd" d="M999.6 85h8.4v17h-8.4zM999.6 102h8.4v17h-8.4zM999.6 119h8.4v17h-8.4zM999.6 136h8.4v17h-8.4zM999.6 153h8.4v17h-8.4zM999.6 170h8.4v17h-8.4zM999.6 187h8.4v17h-8.4z"/>
-<path fill="none" stroke="#d4d7dd" stroke-width="1" stroke-linecap="square" d="M4.2 25.5H8.4M310.8 25.5H1003.8M4.2 637.5H1003.8M4.2 25.5V637.5M1002.3 34V85M1002.3 204V629M1003.8 25.5V34M1003.8 629V637.5M1005.3 34V85M1005.3 204V629"/>
+<path fill="#d4d7dd" d="M999.6 68h8.4v17h-8.4zM999.6 85h8.4v17h-8.4zM999.6 102h8.4v17h-8.4zM999.6 119h8.4v17h-8.4zM999.6 136h8.4v17h-8.4zM999.6 153h8.4v17h-8.4zM999.6 170h8.4v17h-8.4z"/>
+<path fill="none" stroke="#d4d7dd" stroke-width="1" stroke-linecap="square" d="M4.2 25.5H8.4M310.8 25.5H1003.8M4.2 637.5H1003.8M4.2 25.5V637.5M1002.3 34V68M1002.3 187V629M1003.8 25.5V34M1003.8 629V637.5M1005.3 34V68M1005.3 187V629"/>
 <g font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="14" fill="#d4d7dd" xml:space="preserve">
 <text x="8.4" y="12.8" font-weight="bold" textLength="75.6">wanderlan</text>
 <text x="100.8" y="12.8" fill="#1b1e24" font-weight="bold" textLength="84">1 Overview</text>
@@ -19,7 +19,8 @@
 <text x="420" y="12.8" textLength="42">5 Log</text>
 <text x="478.8" y="12.8" textLength="58.8">6 Setup</text>
 <text x="554.4" y="12.8" textLength="84">7 Breakout</text>
-<text x="655.2" y="12.8" textLength="84">8 Settings</text>
+<text x="655.2" y="12.8" textLength="42">8 NAT</text>
+<text x="714" y="12.8" textLength="84">9 Settings</text>
 <text x="16.8" y="29.8" fill="#56b6c2" font-weight="bold" textLength="285.6">Help (Esc closes, Up/Down scrolls)</text>
 <text x="16.8" y="46.8" fill="#56b6c2" font-weight="bold" textLength="84">1 Overview</text>
 <text x="33.6" y="63.8" font-weight="bold" textLength="58.8">Up/Down</text>

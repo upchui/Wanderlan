@@ -55,6 +55,16 @@ shows for this site where IPv4 and IPv6 leave now and the traffic. CLI:
 --uplink ens20 --except 203.0.113.0/24`, `wanderlan breakout office 20 off`;
 `wanderlan breakout` shows the breakouts of this site.
 
+**Forward a port to a device, as a router does.** NAT (`8`), `n`: client,
+protocol, the port outside (or a range), VLAN and address of the device, its
+port if another one; optional the senders it takes and the uplink. `Enter`
+changes one, `Space` switches it off and on, `d` removes it. The view shows
+for this site whether each is open, and where the box has only a private
+address (forward the port at the router in front too). CLI:
+`wanderlan forward add office 20 tcp 443 10.20.0.5:8443 --name camera`,
+`wanderlan forward off office camera`, `wanderlan forward remove office 1`;
+`wanderlan forward` lists them. See [Port forwards](port-forwards.md).
+
 **Let a client change its own tunnel, move it.** Sites, `e` on the site:
 "Changes" (only the server, only the client, or both) and "Server" (none: a
 server; or the site it is a client of). A site added by hand is a client of
@@ -69,7 +79,7 @@ servers by every server.
 
 **Use several trunk ports.** The trunk can be several local interfaces;
 they are bridged like the ports of a switch and all carry the same VLANs and
-mappings (the first is the main port). Settings (`8`), "Trunk", lists the
+mappings (the first is the main port). Settings (`9`), "Trunk", lists the
 interfaces of the host: `Space` chooses one or more, `m` makes one the main
 port, a name that is not there yet goes in the last row; interfaces that
 cannot be a trunk port are grey with the reason (in a bridge of someone
@@ -89,7 +99,7 @@ tunnel can be bridged with other local interfaces instead, as a segment of
 its own at this site (bridge `wl-<first interface>`, same VLANs and
 mappings): only the network on those interfaces reaches the other site
 through this one. So a server says for each site exactly which ports carry
-it, and a client which ports are its trunk. Settings (`8`), "Trunk per
+it, and a client which ports are its trunk. Settings (`9`), "Trunk per
 tunnel" (the same list of interfaces; nothing chosen is the default trunk),
 or `wanderlan trunk <site> ens20` / `ens20,ens21` (`default` to undo).
 

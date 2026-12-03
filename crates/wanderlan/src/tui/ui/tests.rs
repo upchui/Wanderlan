@@ -167,7 +167,7 @@ fn daemon_not_running() {
 #[test]
 fn settings_view() {
     let mut app = connected();
-    key(&mut app, KeyCode::Char('8'));
+    key(&mut app, KeyCode::Char('9'));
     key(&mut app, KeyCode::Down);
     insta::assert_snapshot!(render(&app));
 }
@@ -180,7 +180,7 @@ fn settings_trunk_per_tunnel() {
             .tunnel_trunks
             .insert(id("lab"), vec!["ens20".into()]);
     }
-    key(&mut app, KeyCode::Char('8'));
+    key(&mut app, KeyCode::Char('9'));
     // Down to "to lab": the fixed rows, then office, then lab.
     for _ in 0..super::settings::ROWS.len() + 1 {
         key(&mut app, KeyCode::Down);
@@ -640,7 +640,7 @@ fn the_mouse_selects_opens_and_scrolls() {
 #[test]
 fn several_trunk_ports_in_the_settings() {
     let mut app = connected();
-    key(&mut app, KeyCode::Char('8'));
+    key(&mut app, KeyCode::Char('9'));
     // The trunk row: the fixed network rows, then "This site", then "Trunk".
     let trunk_row = super::settings::ROWS
         .iter()
@@ -698,7 +698,7 @@ fn trunk_ports_of_a_tunnel() {
         Request::Interfaces,
         Reply::Interfaces(fixtures::interfaces()),
     );
-    key(&mut app, KeyCode::Char('8'));
+    key(&mut app, KeyCode::Char('9'));
     // "to lab": the fixed rows, then office, then lab.
     for _ in 0..=super::settings::ROWS.len() {
         key(&mut app, KeyCode::Down);
@@ -859,6 +859,147 @@ pub(super) fn with_breakouts() -> App {
     ];
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     app
+}
+
+/// The breakouts, and port forwards of hq (this site) and shop.
+pub(super) fn with_forwards() -> App {
+    use wanderlan_core::api::ForwardStatus;
+    use wanderlan_core::config::{Forward, ForwardProto, PortRange};
+    let mut app = with_breakouts();
+    let mut texts = fixtures::config_texts();
+    let mut network = app.draft.as_ref().unwrap().network.clone();
+    let forward = |vlan, proto, ports: &str, to: &str| {
+        Forward::new(
+            vlan,
+            proto,
+            PortRange::parse(ports).unwrap(),
+            to.parse().unwrap(),
+        )
+    };
+    for site in &mut network.sites {
+        match site.name.as_str() {
+            "hq" => {
+                site.forward = vec![
+                    Forward {
+                        name: Some("camera".into()),
+                        to_port: Some(8443),
+                        ..forward(10, ForwardProto::Tcp, "443", "10.10.0.5")
+                    },
+                    Forward {
+                        name: Some("games".into()),
+                        reflection: false,
+                        ..forward(20, ForwardProto::Both, "27015-27030", "10.20.0.7")
+                    },
+                    Forward {
+                        enabled: false,
+                        from: ["198.51.100.0/24".parse().unwrap()].into(),
+                        ..forward(10, ForwardProto::Tcp, "2222", "10.10.0.9")
+                    },
+                ];
+            }
+            "shop" => {
+                site.forward = vec![forward(30, ForwardProto::Udp, "51900", "10.30.0.2")];
+            }
+            _ => {}
+        }
+    }
+    texts.network = render_network(&network);
+    reply(&mut app, Request::GetConfig, Reply::Config(texts));
+    let mut status = app.status.clone().unwrap();
+    status.forwards = vec![
+        ForwardStatus {
+            index: 0,
+            summary: "TCP 443 → 10.10.0.5:8443".into(),
+            active: true,
+            uplink: Some("ens18".into()),
+            addresses: vec!["192.168.1.50".into()],
+            notes: vec![
+                "ens18 has only a private address: forward TCP 443 at the router in front to 192.168.1.50 too".into(),
+            ],
+            ..ForwardStatus::default()
+        },
+        ForwardStatus {
+            index: 1,
+            summary: "TCP+UDP 27015-27030 → 10.20.0.7".into(),
+            active: false,
+            reason: Some("its router wlbo20 is not in place yet".into()),
+            ..ForwardStatus::default()
+        },
+        ForwardStatus {
+            index: 2,
+            summary: "TCP 2222 → 10.10.0.9".into(),
+            reason: Some("switched off".into()),
+            ..ForwardStatus::default()
+        },
+    ];
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    app
+}
+
+#[test]
+fn nat_view() {
+    let mut app = with_forwards();
+    key(&mut app, KeyCode::Char('8'));
+    insta::assert_snapshot!(render(&app));
+    // The one without NAT reflection, not open yet.
+    key(&mut app, KeyCode::Down);
+    let text = render(&app);
+    assert!(
+        text.contains("Not open: its router wlbo20 is not in place yet"),
+        "{text}"
+    );
+    assert!(text.contains("NAT reflection off"), "{text}");
+    insta::assert_snapshot!(render_size(&app, 120, 24));
+}
+
+#[test]
+fn a_port_forward_is_added_switched_and_removed() {
+    let mut app = with_forwards();
+    key(&mut app, KeyCode::Char('8'));
+    key(&mut app, KeyCode::Char('n'));
+    insta::assert_snapshot!(render(&app));
+    // Port outside a range: the port inside goes.
+    let to_port = |app: &App| match &app.modal {
+        Some(crate::tui::app::Modal::Form(form)) => form
+            .fields
+            .iter()
+            .find(|f| f.key == "to_port")
+            .is_some_and(|f| f.enabled),
+        _ => panic!("the form"),
+    };
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Tab);
+    }
+    typed(&mut app, "8000-8010");
+    assert!(!to_port(&app));
+    key(&mut app, KeyCode::Tab);
+    typed(&mut app, "10");
+    key(&mut app, KeyCode::Tab);
+    typed(&mut app, "10.10.0.20");
+    key(&mut app, KeyCode::Enter);
+    let hq = |app: &App| {
+        app.draft
+            .as_ref()
+            .unwrap()
+            .network
+            .by_name("hq")
+            .unwrap()
+            .forward
+            .clone()
+    };
+    let added = hq(&app);
+    assert_eq!(added.len(), 4, "{:?}", app.modal);
+    assert_eq!(added[3].ports.to_string(), "8000-8010");
+    // The cursor on it; Space switches it off, d removes it.
+    assert_eq!(
+        app.selected_forward().map(|(_, f)| f),
+        Some(added[3].clone())
+    );
+    key(&mut app, KeyCode::Char(' '));
+    assert!(!hq(&app)[3].enabled);
+    key(&mut app, KeyCode::Char('d'));
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(hq(&app).len(), 3);
 }
 
 #[test]
@@ -1053,6 +1194,7 @@ fn help_bar_keys_are_explained() {
         View::Macs,
         View::Log,
         View::Breakout,
+        View::Nat,
         View::Settings,
     ];
     for (view, tunnels) in views
@@ -1071,7 +1213,7 @@ fn help_bar_keys_are_explained() {
             .collect();
         for (key, _) in help::bar(&app) {
             assert!(
-                key == "1-8" || explained.contains(&key),
+                key == "1-9" || explained.contains(&key),
                 "{view:?}: the bar offers {key}, the help does not explain it"
             );
         }

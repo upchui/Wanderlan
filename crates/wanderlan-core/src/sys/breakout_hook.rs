@@ -70,7 +70,8 @@
 //! * per VLAN (`jump bo_<id>`), the first rule that matches rewrites the
 //!   destination MAC (`ether daddr set`: `bpf_skb_store_bytes`, no checksum)
 //!   and the frame passes on: IPv4 (`meta protocol ip`) to 192.0.0.8 TCP
-//!   port 2869 (UPnP), UDP to port 5351 (NAT-PMP, any address); IPv4 to
+//!   port 2869 (UPnP), UDP to port 5351 (NAT-PMP, any address), anything to
+//!   192.0.0.8 with port forwards (the answers to the box); IPv4 to
 //!   any address outside `keep4`; IPv6 to a router learned in the VLAN (its
 //!   destination MAC in the map, not older than the timeout) and to any
 //!   address outside `keep6`. All of them write the same MAC: the cheapest
@@ -675,7 +676,7 @@ pub(super) fn emit_ingress(a: &mut Asm, access: Access, bo: &BreakoutHook, next:
     let div4: Vec<&Divert> = divert
         .iter()
         .copied()
-        .filter(|d| d.keep4.is_some() || d.upnp)
+        .filter(|d| d.keep4.is_some() || d.upnp || d.router_addr)
         .collect();
     let div6: Vec<&Divert> = divert
         .iter()
@@ -856,7 +857,7 @@ fn divert6(a: &mut Asm, h: Bytes, divert: &[&Divert], next: Label) {
     }
 }
 
-/// The diverts of IPv4 (`keep4` set, or UPnP) for a unicast frame
+/// The diverts of IPv4 (`keep4` set, UPnP, port forwards) for a unicast frame
 /// (read: `h`), its VLAN in r7: on to `next`.
 fn divert4(a: &mut Asm, h: Bytes, divert: &[&Divert], next: Label) {
     a.mov(R2, R7);
@@ -884,6 +885,17 @@ fn divert4(a: &mut Asm, h: Bytes, divert: &[&Divert], next: Label) {
             // the address of TCP, the port of UDP where the header has no
             // options and the first load took it.
             a.bind(gateway);
+            // Anything to its address, where it stands in for the senders
+            // of its port forwards.
+            if d.router_addr {
+                h.ldx(a, Size::W, R2, 30);
+                a.jmp32i(
+                    JEQ,
+                    R2,
+                    u32::from_le_bytes(ROUTER_ADDRESS.octets()),
+                    to_router,
+                );
+            }
             if d.upnp {
                 let tcp = a.label();
                 let udp = a.label();
@@ -1417,6 +1429,7 @@ mod tests {
                     keep6: Some(keep6),
                     upnp: true,
                     natpmp: true,
+                    router_addr: false,
                 }],
                 ..BreakoutHook::default()
             },
@@ -2073,6 +2086,40 @@ mod tests {
                 }
                 assert_eq!(out, want, "{what}");
             }
+            // A VLAN with port forwards only: whatever goes to the router's
+            // address (the answers of its devices), nothing else.
+            let mut forwards = spec.clone();
+            forwards.breakout.divert = vec![Divert {
+                keep4: None,
+                keep6: None,
+                upnp: false,
+                natpmp: false,
+                router_addr: true,
+                ..spec.breakout.divert[0].clone()
+            }];
+            let prog = load(&forwards, None, &map);
+            for (what, frame, diverted) in [
+                (
+                    "forwards: TCP to the router",
+                    tcp4([192, 0, 0, 8], 80),
+                    true,
+                ),
+                (
+                    "forwards: UDP to the router",
+                    udp4([192, 0, 0, 8], 53),
+                    true,
+                ),
+                ("forwards: a public address", udp4(PUBLIC4, 53), false),
+                ("forwards: NAT-PMP", udp4([10, 0, 0, 1], 5351), false),
+            ] {
+                let (ret, out) = test_run_from(&prog, &frame, 0).unwrap();
+                assert_eq!(ret, PASS, "{what}");
+                let mut want = frame.clone();
+                if diverted {
+                    want[..6].copy_from_slice(&ROUTER);
+                }
+                assert_eq!(out, want, "{what}");
+            }
         }
 
         /// Router and neighbour advertisements into a trunk port: their
@@ -2557,6 +2604,7 @@ mod tests {
                         keep6: None,
                         upnp: false,
                         natpmp: false,
+                        router_addr: false,
                     };
                     let into_trunk = BreakoutHook {
                         divert: vec![divert],

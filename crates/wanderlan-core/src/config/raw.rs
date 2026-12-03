@@ -32,10 +32,10 @@ use serde_spanned::Spanned;
 use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::model::{
     Breakout, Breakouts, Changes, ConntrackSkip, DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT,
-    DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Fragments, Local, LocalVid, Network, RpsMode, Shape,
-    Site, SitePorts, TunnelVlans, VlanMap, site_pair,
+    DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward, ForwardProto, Fragments, Local, LocalVid,
+    Network, PortRange, RpsMode, Shape, Site, SitePorts, TunnelVlans, VlanMap, site_pair,
 };
-use super::vlan::{VID_MAX, VID_MIN, VlanSet};
+use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +96,8 @@ struct RawSite {
     tunnel_mode: Option<Spanned<String>>,
     /// VLAN ID (key) = its local breakout.
     breakout: Option<Spanned<Ordered<Spanned<RawBreakout>>>>,
+    /// Its port forwards.
+    forward: Option<Spanned<Vec<Spanned<RawForward>>>>,
     control_port: Option<Spanned<i64>>,
     tunnel_port: Option<Spanned<i64>>,
     /// Since 0.2 there are no roles; read and ignored with a warning.
@@ -122,6 +124,23 @@ struct RawBreakout {
     #[serde(default)]
     upnp: bool,
     natpmp: Option<bool>,
+}
+
+/// One port forward of `forward = [{ vlan = 20, proto = "tcp", port = 443,
+/// to = "10.20.0.5:8443", name = "web", from = [..], uplink = "ens20",
+/// reflection = false, enabled = false }]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawForward {
+    name: Option<Spanned<String>>,
+    vlan: Option<Spanned<RawLocalVid>>,
+    proto: Option<Spanned<String>>,
+    port: Option<Spanned<RawLocalVid>>,
+    to: Option<Spanned<String>>,
+    from: Option<Spanned<Vec<Spanned<String>>>>,
+    uplink: Option<Spanned<String>>,
+    reflection: Option<bool>,
+    enabled: Option<bool>,
 }
 
 /// `[[tunnel]]`: the VLANs one tunnel carries at most.
@@ -202,6 +221,8 @@ struct RawSite2 {
     tunnel_vlans: Option<Spanned<Ordered<Spanned<RawVlans>>>>,
     /// VLAN ID (key) = its local breakout.
     breakout: Option<Spanned<Ordered<Spanned<RawBreakout>>>>,
+    /// Its port forwards.
+    forward: Option<Spanned<Vec<Spanned<RawForward>>>>,
     control_port: Option<Spanned<i64>>,
     tunnel_port: Option<Spanned<i64>>,
 }
@@ -791,6 +812,7 @@ fn parse_network_2(
             uplink: raw_site.server,
             tunnel_mode: raw_site.tunnel_mode,
             breakout: raw_site.breakout,
+            forward: raw_site.forward,
             control_port: raw_site.control_port,
             tunnel_port: raw_site.tunnel_port,
             role: None,
@@ -1042,6 +1064,8 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
     let own_path = FieldPath::site_field(i, "own_vlans");
     let own_vlans = lw.take(&own_path, s.own_vlans);
     let breakout = lw.take(&FieldPath::site_field(i, "breakout"), s.breakout);
+    let forward_path = FieldPath::site_field(i, "forward");
+    let forward = lw.take(&forward_path, s.forward);
     let mut port = |field: &str, value: Option<Spanned<i64>>, max: i64| {
         let path = FieldPath::site_field(i, field);
         let value = lw.take(&path, value)?;
@@ -1150,6 +1174,7 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
         }
     };
     let breakout = breakout.map_or_else(Breakouts::new, |b| lower_breakout(lw, i, &label, b));
+    let forward = forward.map_or_else(Vec::new, |f| lower_forward(lw, i, &label, f));
     let changes = changes.and_then(|c| match c.parse::<Changes>() {
         Ok(c) => Some(c),
         Err(e) => {
@@ -1187,6 +1212,7 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
             changes: Changes::default(),
             uplink: None,
             breakout,
+            forward,
             ports,
         },
         refs,
@@ -1264,6 +1290,142 @@ fn lower_breakout(
         );
     }
     breakouts
+}
+
+/// `forward = [{ vlan = 20, proto = "tcp", port = 443, to = "10.20.0.5" }]`.
+fn lower_forward(
+    lw: &mut Lowering,
+    i: usize,
+    label: &str,
+    raw: Vec<Spanned<RawForward>>,
+) -> Vec<Forward> {
+    let mut forwards = Vec::new();
+    for (j, entry) in raw.into_iter().enumerate() {
+        let path = |field: &str| {
+            if field.is_empty() {
+                FieldPath::site_field(i, &format!("forward.{j}"))
+            } else {
+                FieldPath::site_field(i, &format!("forward.{j}.{field}"))
+            }
+        };
+        lw.span(&path(""), entry.span());
+        let entry = entry.into_inner();
+        let what = format!("{label}: forward {}", j + 1);
+        let mut ok = true;
+        let name = lw
+            .take(&path("name"), entry.name)
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+        let vlan_path = path("vlan");
+        let vlan = match lw.take(&vlan_path, entry.vlan) {
+            Some(RawLocalVid::Text(t)) if t.trim() == "native" => Some(NATIVE_VID),
+            Some(RawLocalVid::Num(n)) => lw
+                .int_in_range(&vlan_path, n, i64::from(VID_MIN), i64::from(VID_MAX))
+                .and_then(|v| u16::try_from(v).ok()),
+            Some(RawLocalVid::Text(t)) => {
+                lw.error(
+                    vlan_path,
+                    format!(
+                        "{what}: vlan \"{t}\" is no VLAN ID ({VID_MIN}-{VID_MAX}) or \"native\""
+                    ),
+                );
+                None
+            }
+            None => {
+                lw.error(
+                    vlan_path,
+                    format!("{what}: vlan is missing (the VLAN of the device)"),
+                );
+                None
+            }
+        };
+        let proto_path = path("proto");
+        let proto = match lw.take(&proto_path, entry.proto) {
+            None => Some(ForwardProto::Tcp),
+            Some(text) => ForwardProto::parse(&text).or_else(|| {
+                lw.error(
+                    proto_path,
+                    format!("{what}: proto \"{text}\" is not \"tcp\", \"udp\" or \"both\""),
+                );
+                None
+            }),
+        };
+        let port_path = path("port");
+        let ports = match lw.take(&port_path, entry.port) {
+            Some(RawLocalVid::Num(n)) => lw
+                .int_in_range(&port_path, n, 1, 65535)
+                .and_then(|p| u16::try_from(p).ok())
+                .map(PortRange::single),
+            Some(RawLocalVid::Text(t)) => PortRange::parse(&t)
+                .map_err(|e| lw.error(port_path, format!("{what}: port: {e}")))
+                .ok(),
+            None => {
+                lw.error(
+                    port_path,
+                    format!("{what}: port is missing (e.g. 443 or \"8000-8010\")"),
+                );
+                None
+            }
+        };
+        let to_path = path("to");
+        let target = match lw.take(&to_path, entry.to) {
+            Some(text) => crate::forward::parse_target(&text)
+                .map_err(|e| lw.error(to_path, format!("{what}: to: {e}")))
+                .ok(),
+            None => {
+                lw.error(
+                    to_path,
+                    format!("{what}: to is missing (the device, e.g. \"10.20.0.5\" or \"10.20.0.5:8080\")"),
+                );
+                None
+            }
+        };
+        let from_path = path("from");
+        let mut from = std::collections::BTreeSet::new();
+        for item in lw.take(&from_path, entry.from).unwrap_or_default() {
+            let span = item.span();
+            let text = item.into_inner();
+            match crate::breakout::parse_net(&text) {
+                Some(net) => {
+                    from.insert(net);
+                }
+                None => {
+                    ok = false;
+                    lw.span(&from_path, span);
+                    lw.error(
+                        from_path.clone(),
+                        format!(
+                            "{what}: from \"{text}\" is not an address or a network like 198.51.100.0/24 or 2001:db8::/32"
+                        ),
+                    );
+                }
+            }
+        }
+        let uplink = lw
+            .take(&path("uplink"), entry.uplink)
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && u != "auto");
+        let (Some(vlan), Some(proto), Some(ports), Some((to, to_port)), true) =
+            (vlan, proto, ports, target, ok)
+        else {
+            continue;
+        };
+        // The same port inside is no other port.
+        let to_port = to_port.filter(|p| ports.is_range() || *p != ports.first);
+        forwards.push(Forward {
+            name,
+            vlan,
+            proto,
+            ports,
+            to,
+            to_port,
+            from,
+            uplink,
+            reflection: entry.reflection.unwrap_or(true),
+            enabled: entry.enabled.unwrap_or(true),
+        });
+    }
+    forwards
 }
 
 fn lower_map(lw: &mut Lowering, i: usize, m: RawMap) -> Option<PendingMap> {

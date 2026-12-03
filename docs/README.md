@@ -11,6 +11,7 @@ details.
 | [Installation](installation.md) | The kernel modules and BPF a box needs, versions and updates, what the package installs and how the network managers leave wanderlan's interfaces alone. |
 | [Concepts](concepts.md) | Servers and clients, clients behind NAT, VLANs like a switch trunk, VLAN mappings, who may change what, identities and keys, confirmed changes and several networks on one box. |
 | [Local breakout](local-breakout.md) | A VLAN of a client reaches public addresses through the internet of its own site, with a fast path, and UPnP and NAT-PMP for its devices. |
+| [Port forwards](port-forwards.md) | A port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it, with or without a local breakout. |
 | [Everyday tasks](everyday-tasks.md) | Inviting sites, choosing VLANs, mappings, breakouts and trunk ports, the traffic graphs and starting over, in the terminal UI and on the command line. |
 | [Configuration](configuration.md) | `network.toml` and `local.toml`, every setting with its default, and how the files are checked. |
 | [How it works](how-it-works.md) | What the daemon builds on each site, its BPF programs, the synchronisation, path MTU and MSS, loops and the service. |

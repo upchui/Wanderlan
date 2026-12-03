@@ -13,8 +13,8 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::model::{
-    Breakouts, ConntrackSkip, Fastpath, Fragments, Local, LocalVid, Network, RpsMode, Shape,
-    SitePorts, TunnelVlans,
+    Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, Network, RpsMode,
+    Shape, SitePorts, TunnelVlans,
 };
 use crate::identity::SiteId;
 
@@ -32,6 +32,8 @@ const NETWORK_HEADER: &str = "\
 # breakout = { <VLAN> = { uplink = <interface>, except = [<networks>], upnp = true,
 # natpmp = false } }:
 # at a client, the public destinations of the VLAN leave through its own uplink.
+# forward = [{ vlan = <VLAN>, proto = \"tcp\", port = 443, to = \"<device>[:<port>]\" }]:
+# at a client, ports of its own uplink lead to devices of its VLANs.
 # By hand a site may be named by its name instead (`server = \"hq\"`, a new
 # site as [site.hq]): the daemon writes it back with the identities.
 ";
@@ -197,6 +199,7 @@ fn site_rules(out: &mut String, network: &Network, site: &super::model::Site) {
     if let Some(line) = breakout_line(&site.breakout) {
         out.push_str(&line);
     }
+    out.push_str(&forward_lines(&site.forward));
     out.push_str(&ports_lines(site.ports));
 }
 
@@ -254,6 +257,45 @@ fn breakout_line(breakouts: &Breakouts) -> Option<String> {
         })
         .collect();
     Some(format!("breakout = {{ {} }}\n", entries.join(", ")))
+}
+
+/// `forward = [ .. ]`, one forward per line (a TOML array may span lines,
+/// also in a table), or nothing without forwards.
+fn forward_lines(forwards: &[Forward]) -> String {
+    if forwards.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("forward = [\n");
+    for f in forwards {
+        let mut fields = Vec::new();
+        if let Some(name) = &f.name {
+            fields.push(format!("name = {}", quote(name)));
+        }
+        fields.push(format!("vlan = {}", f.vlan));
+        fields.push(format!("proto = {}", quote(f.proto.as_str())));
+        if f.ports.is_range() {
+            fields.push(format!("port = {}", quote(&f.ports.to_string())));
+        } else {
+            fields.push(format!("port = {}", f.ports.first));
+        }
+        fields.push(format!("to = {}", quote(&f.target())));
+        if !f.from.is_empty() {
+            let nets: Vec<String> = f.from.iter().map(|n| quote(&n.to_string())).collect();
+            fields.push(format!("from = [{}]", nets.join(", ")));
+        }
+        if let Some(uplink) = &f.uplink {
+            fields.push(format!("uplink = {}", quote(uplink)));
+        }
+        if !f.reflection {
+            fields.push("reflection = false".into());
+        }
+        if !f.enabled {
+            fields.push("enabled = false".into());
+        }
+        let _ = writeln!(out, "  {{ {} }},", fields.join(", "));
+    }
+    out.push_str("]\n");
+    out
 }
 
 /// Renders `local.toml` in canonical form; the names of the sites (from

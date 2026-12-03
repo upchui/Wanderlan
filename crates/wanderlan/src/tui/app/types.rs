@@ -21,7 +21,7 @@ use crate::tui::ports::PortPicker;
 use crate::tui::ui::list;
 use crate::tui::uplinks::UplinkPicker;
 
-/// The views, reachable with the digit keys 1-8.
+/// The views, reachable with the digit keys 1-9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     /// Sites and live peer status.
@@ -40,11 +40,13 @@ pub enum View {
     Settings,
     /// The local internet breakouts of the sites, per VLAN.
     Breakout,
+    /// NAT: the port forwards of the clients.
+    Nat,
 }
 
 impl View {
     /// All views in tab order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Overview,
         Self::Sites,
         Self::Vlans,
@@ -52,6 +54,7 @@ impl View {
         Self::Log,
         Self::Setup,
         Self::Breakout,
+        Self::Nat,
         Self::Settings,
     ];
 
@@ -66,6 +69,7 @@ impl View {
             Self::Setup => "Setup",
             Self::Settings => "Settings",
             Self::Breakout => "Breakout",
+            Self::Nat => "NAT",
         }
     }
 
@@ -91,12 +95,24 @@ pub const BRAND: &str = " wanderlan ";
 pub type Tab = (View, String, u16, u16);
 
 /// The tabs of a tab bar `width` columns wide, and the brand in front of
-/// them where it fits.
+/// them where it fits; where the tabs do not fit as they are, without the
+/// space after each.
 pub fn tab_layout(width: u16) -> (Option<&'static str>, Vec<Tab>) {
-    let labels: Vec<(View, String)> = View::ALL
-        .iter()
-        .map(|&view| (view, format!(" {} {} ", view.index() + 1, view.title())))
-        .collect();
+    let labels_with = |after: &str| -> Vec<(View, String)> {
+        View::ALL
+            .iter()
+            .map(|&view| {
+                (
+                    view,
+                    format!(" {} {}{after}", view.index() + 1, view.title()),
+                )
+            })
+            .collect()
+    };
+    let mut labels = labels_with(" ");
+    if labels.iter().map(|(_, l)| l.len()).sum::<usize>() > usize::from(width) {
+        labels = labels_with("");
+    }
     let total: usize = labels.iter().map(|(_, l)| l.len()).sum();
     let brand = (BRAND.len() + total <= usize::from(width)).then_some(BRAND);
     let mut x = u16::try_from(brand.map_or(0, str::len)).unwrap_or_default();
@@ -178,6 +194,8 @@ pub enum AskAction {
     DeleteMap(wanderlan_core::config::VlanMap),
     /// Remove the breakout of a VLAN of a site from the draft.
     DeleteBreakout(SiteId, u16),
+    /// Remove a port forward of a site from the draft (by its content).
+    DeleteForward(SiteId, wanderlan_core::config::Forward),
     /// Re-enable a port blocked by the loop guard.
     Unblock(String),
     /// Remove everything wanderlan set up on this site.
@@ -535,6 +553,8 @@ pub struct Scrolls {
     pub vlan_ports: list::Scroll,
     /// The breakouts.
     pub breakouts: list::Scroll,
+    /// The port forwards (NAT).
+    pub forwards: list::Scroll,
     /// The ports of a breakout (UPnP).
     pub upnp_ports: list::Scroll,
     /// Largest scroll offset of the help screen at its last size.

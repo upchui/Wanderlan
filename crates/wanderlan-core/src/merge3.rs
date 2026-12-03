@@ -215,6 +215,12 @@ impl Merger {
             &ours.breakout,
             &mut out.breakout,
         );
+        self.field(
+            &what("the port forwards"),
+            &base.forward,
+            &ours.forward,
+            &mut out.forward,
+        );
         self.field(&what("the ports"), &base.ports, &ours.ports, &mut out.ports);
     }
 

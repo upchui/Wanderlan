@@ -1,8 +1,9 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
+assertion_line: 172
 expression: render(&app)
 ---
-" 1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 Settings   "
+" 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
 "┌ Settings (Enter: change, Up/Down: more) ─────────────────────────────────────┐"
 "│This host              every setting here changes this site only              █"
 "│  This site            hq                                                     █"
@@ -25,4 +26,4 @@ expression: render(&app)
 " Saved, a setting is applied at once; c keeps it, otherwise it is rolled back.  "
 "                                                                                "
 "                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
-" Enter  change   Up/Down  choose   1-8  views   ?  help   q  quit               "
+" Enter  change   Up/Down  choose   1-9  views   ?  help   q  quit               "

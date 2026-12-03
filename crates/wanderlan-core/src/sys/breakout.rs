@@ -58,8 +58,13 @@ use sha2::{Digest, Sha256};
 
 use super::{SysError, SysResult};
 use crate::breakout::{
-    BACK_TABLE_BASE, MARK_BASE, MARK_MASK, OUT_TABLE_BASE, not_public_v4, not_public_v6,
+    BACK_TABLE_BASE, FWD_MARK_BASE, MARK_BASE, MARK_MASK, OUT_TABLE_BASE, REFLECT_MARK_BASE,
+    ROUTER_ADDRESS, RULE_PRIORITY, not_public_v4, not_public_v6,
 };
+
+/// Priority of the routing rule of the way back of NAT reflection: before
+/// the rule that sends what comes from a router out of a fixed uplink.
+pub const REFLECT_PRIORITY: u32 = RULE_PRIORITY - 1;
 
 /// Name of the nftables table (family inet; 1.1.x had one of family bridge
 /// too).
@@ -148,6 +153,14 @@ pub struct BreakoutSpec {
     /// box's, so every breakout has the same (the table has it for all of
     /// them if one has it).
     pub fastpath: bool,
+    /// Its public destinations break out: a breakout of the VLAN. False:
+    /// the router is there only for the port forwards (nothing of the
+    /// devices leaves by it but the answers of their forwards).
+    pub public: bool,
+    /// The port forwards to devices of the VLAN that are on (see
+    /// [`crate::forward`]); those of a family that does not leave by `v4` /
+    /// `v6` (an IPv6 one without a breakout) are not in place.
+    pub forwards: Vec<crate::forward::Forward>,
     /// The next hops of the families that break out, as "uplink gateway
     /// MAC address" (`eth1 192.0.2.1 52:54:00:12:34:56`; without the MAC
     /// address while the box knows none; none out of a point-to-point
@@ -182,11 +195,61 @@ impl BreakoutSpec {
     pub fn active(&self) -> bool {
         self.v4.is_ok() || self.v6.is_ok()
     }
+
+    /// The connection mark of the connections of its port forwards from
+    /// outside.
+    pub fn fwd_mark(&self) -> u32 {
+        crate::breakout::FWD_MARK_BASE | u32::from(self.id)
+    }
+
+    /// The connection mark of those of its devices by the public address
+    /// of the box (NAT reflection).
+    pub fn reflect_mark(&self) -> u32 {
+        crate::breakout::REFLECT_MARK_BASE | u32::from(self.id)
+    }
+
+    /// How the family of `forward` leaves, or why it does not: IPv6 only
+    /// with a breakout.
+    pub fn forward_egress(&self, forward: &crate::forward::Forward) -> Result<&Egress, String> {
+        if forward.is_v6() && !self.public {
+            return Err(format!(
+                "an IPv6 device needs a breakout of VLAN {}",
+                self.vid
+            ));
+        }
+        let egress = if forward.is_v6() { &self.v6 } else { &self.v4 };
+        egress.as_ref().map_err(Clone::clone)
+    }
+
+    /// The port forwards in place, with the uplink they come in at.
+    pub fn forwards_on(&self) -> impl Iterator<Item = (&crate::forward::Forward, &str)> {
+        self.forwards
+            .iter()
+            .filter_map(|f| self.forward_egress(f).ok().map(|e| (f, e.dev())))
+    }
+
+    /// True if the devices of the VLAN reach `forward` by the public
+    /// address of the box through its router (NAT reflection): only with a
+    /// breakout, which brings their packets to the public address there.
+    /// Without one they go to the gateway of the network, out to the
+    /// internet and come back in at the uplink.
+    pub fn reflects(&self, forward: &crate::forward::Forward) -> bool {
+        forward.reflection && self.public && self.forward_egress(forward).is_ok()
+    }
+
+    /// True if the frames to its address ([`crate::breakout::ROUTER_ADDRESS`])
+    /// go to it: the answers of the devices to a sender it stands in for.
+    pub fn takes_router_address(&self) -> bool {
+        self.forwards_on().any(|(f, _)| !f.is_v6())
+    }
 }
 
-/// A routing rule of the breakout (priority [`crate::breakout::RULE_PRIORITY`]).
+/// A routing rule of the breakout.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RuleSpec {
+    /// Its priority: [`crate::breakout::RULE_PRIORITY`], the way back of
+    /// NAT reflection one before it (before the rule of a fixed uplink).
+    pub priority: u32,
     /// IPv6 instead of IPv4.
     pub v6: bool,
     /// Packets with this mark (the answers of a breakout).
@@ -347,6 +410,7 @@ pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
             // packets) keep their way.
             for iif in [egress.dev(), "lo"] {
                 state.rules.insert(RuleSpec {
+                    priority: RULE_PRIORITY,
                     v6,
                     fwmark: Some(spec.mark()),
                     iif: Some(iif.to_string()),
@@ -361,6 +425,7 @@ pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
             // before, it finds none).
             if has_fastpath(specs) {
                 state.rules.insert(RuleSpec {
+                    priority: RULE_PRIORITY,
                     v6,
                     fwmark: None,
                     iif: None,
@@ -374,9 +439,27 @@ pub fn wanted(specs: &[BreakoutSpec]) -> BreakoutState {
                 dev: spec.router.clone(),
                 gateway: None,
             });
+            // NAT reflection: what a device sends to the public address of
+            // the box goes back into the VLAN to the device of the forward,
+            // and so do the answers (the mark set for both directions).
+            if spec
+                .forwards
+                .iter()
+                .any(|f| f.is_v6() == v6 && spec.reflects(f))
+            {
+                state.rules.insert(RuleSpec {
+                    priority: REFLECT_PRIORITY,
+                    v6,
+                    fwmark: Some(spec.mark()),
+                    iif: Some(spec.router.clone()),
+                    oif: None,
+                    table: back,
+                });
+            }
             if let Egress::Fixed { dev, gateway } = egress {
                 let out = OUT_TABLE_BASE | u32::from(spec.id);
                 state.rules.insert(RuleSpec {
+                    priority: RULE_PRIORITY,
                     v6,
                     fwmark: None,
                     iif: Some(spec.router.clone()),
@@ -553,9 +636,50 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
         out,
         "    ct direction reply ct mark and 0x{MARK_MASK:08x} == 0x{MARK_BASE:08x} meta mark set ct mark"
     );
+    // The port forwards take the way to their router (both ways with NAT
+    // reflection); the first packet got its mark with its DNAT.
+    for spec in specs.iter().filter(|s| s.forwards_on().next().is_some()) {
+        if spec.forwards.iter().any(|f| spec.reflects(f)) {
+            let _ = writeln!(
+                out,
+                "    ct direction original ct mark {{ 0x{:08x}, 0x{:08x} }} meta mark set 0x{:08x}",
+                spec.fwd_mark(),
+                spec.reflect_mark(),
+                spec.mark()
+            );
+            let _ = writeln!(
+                out,
+                "    ct direction reply ct mark 0x{:08x} meta mark set 0x{:08x}",
+                spec.reflect_mark(),
+                spec.mark()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    ct direction original ct mark 0x{:08x} meta mark set 0x{:08x}",
+                spec.fwd_mark(),
+                spec.mark()
+            );
+        }
+    }
     out.push_str("  }\n");
+    let forwards = specs.iter().any(|s| s.forwards_on().next().is_some());
+    let mss = "    iifname @routers tcp flags syn tcp option maxseg size set rt mtu\n    oifname @routers tcp flags syn tcp option maxseg size set rt mtu\n";
     out.push_str("  chain forward {\n");
     out.push_str("    type filter hook forward priority filter; policy accept;\n");
+    // The connections of the port forwards pass the rules below (to private
+    // senders, from a router to itself), after their MSS.
+    if forwards {
+        out.push_str(mss);
+        let _ = writeln!(
+            out,
+            "    ct mark and 0x{MARK_MASK:08x} == 0x{FWD_MARK_BASE:08x} accept"
+        );
+        let _ = writeln!(
+            out,
+            "    ct mark and 0x{MARK_MASK:08x} == 0x{REFLECT_MARK_BASE:08x} accept"
+        );
+    }
     out.push_str("    iifname @routers oifname @routers drop\n");
     // Only to the public destinations: a device of the VLAN never reaches
     // the networks of the box this way.
@@ -584,8 +708,13 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
             }
         }
     }
-    out.push_str("    iifname @routers tcp flags syn tcp option maxseg size set rt mtu\n");
-    out.push_str("    oifname @routers tcp flags syn tcp option maxseg size set rt mtu\n");
+    // A router only for port forwards forwards nothing else.
+    for spec in specs.iter().filter(|s| !s.public) {
+        let _ = writeln!(out, "    iifname \"{}\" drop", spec.router);
+    }
+    if !forwards {
+        out.push_str(mss);
+    }
     out.push_str("  }\n");
     // Into the fast path: the connections the devices opened (not those of
     // the port mappings, whose mark is another: a port that closes must
@@ -599,6 +728,14 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
             out,
             "    iifname @routers ct mark and 0x{MARK_MASK:08x} == 0x{MARK_BASE:08x} ct state established meta l4proto {{ tcp, udp }} flow add @{FLOWTABLE}"
         );
+        // And those of the port forwards from outside: a forward that goes
+        // writes the table anew, so none stays open in it.
+        if forwards {
+            let _ = writeln!(
+                out,
+                "    ct mark and 0x{MARK_MASK:08x} == 0x{FWD_MARK_BASE:08x} ct state established meta l4proto {{ tcp, udp }} flow add @{FLOWTABLE}"
+            );
+        }
         out.push_str("  }\n");
     }
     // What the box itself says about a breakout packet (an ICMP error,
@@ -660,8 +797,14 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
         }
         out.push_str("  }\n");
     }
+    if forwards {
+        forward_nat(&mut out, specs);
+    }
     out.push_str("  chain postrouting {\n");
     out.push_str("    type nat hook postrouting priority srcnat; policy accept;\n");
+    if forwards {
+        forward_snat(&mut out, specs);
+    }
     let _ = writeln!(
         out,
         "    ct mark and 0x{MARK_MASK:08x} == 0x{MARK_BASE:08x} oifname != @routers masquerade"
@@ -669,6 +812,119 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     out.push_str("  }\n");
     out.push_str("}\n");
     out
+}
+
+/// The DNAT of the port forwards (after that of the port mappings of UPnP,
+/// which never take the same ports): what comes in at the uplink to an
+/// address of it, and with NAT reflection what the devices send to a
+/// public address of the box.
+fn forward_nat(out: &mut String, specs: &[BreakoutSpec]) {
+    out.push_str("  chain forward_nat {\n");
+    // (dstnat + 10, as a number: the kernels of Raspberry Pi OS 11 come
+    // with an nft that may not know the sum.)
+    out.push_str("    type nat hook prerouting priority -90; policy accept;\n");
+    for spec in specs {
+        for (f, dev) in spec.forwards_on() {
+            let (family, nfproto) = if f.is_v6() {
+                ("ip6", "ipv6")
+            } else {
+                ("ip", "ipv4")
+            };
+            let from = if f.from.is_empty() {
+                String::new()
+            } else {
+                let nets: Vec<String> = f.from.iter().map(ToString::to_string).collect();
+                format!(" {family} saddr {{ {} }}", nets.join(", "))
+            };
+            for proto in protos(f) {
+                let _ = writeln!(
+                    out,
+                    "    iifname \"{dev}\" meta nfproto {nfproto} fib daddr . iif type local{from} {proto} dport {} ct mark set 0x{:08x} meta mark set 0x{:08x} dnat {family} to {}",
+                    f.ports,
+                    spec.fwd_mark(),
+                    spec.mark(),
+                    f.target()
+                );
+                if spec.reflects(f) {
+                    // Not to the router's own address (UPnP of the box).
+                    let own = if f.is_v6() {
+                        String::new()
+                    } else {
+                        format!(" ip daddr != {ROUTER_ADDRESS}")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    iifname \"{}\" meta nfproto {nfproto} fib daddr type local{own} {proto} dport {} ct mark set 0x{:08x} meta mark set 0x{:08x} dnat {family} to {}",
+                        spec.router,
+                        f.ports,
+                        spec.reflect_mark(),
+                        spec.mark(),
+                        f.target()
+                    );
+                }
+            }
+        }
+    }
+    out.push_str("  }\n");
+}
+
+/// The SNAT of the port forwards: a device answers the box (the address
+/// of its router; in IPv6 the address it was reached at) where it would
+/// not send its answers to the router itself: to a sender its breakout
+/// does not reach (a private one, an exception), without a breakout
+/// always, and a device of its own VLAN (NAT reflection).
+fn forward_snat(out: &mut String, specs: &[BreakoutSpec]) {
+    for spec in specs {
+        let on: Vec<&crate::forward::Forward> = spec.forwards_on().map(|(f, _)| f).collect();
+        if on.is_empty() {
+            continue;
+        }
+        let router = &spec.router;
+        let (fwd, reflect) = (spec.fwd_mark(), spec.reflect_mark());
+        let v4 = on.iter().any(|f| !f.is_v6());
+        let v6 = on.iter().any(|f| f.is_v6());
+        if on.iter().any(|f| !f.is_v6() && spec.reflects(f)) {
+            let _ = writeln!(
+                out,
+                "    oifname \"{router}\" ct mark 0x{reflect:08x} meta nfproto ipv4 snat ip to {ROUTER_ADDRESS}"
+            );
+        }
+        if on.iter().any(|f| f.is_v6() && spec.reflects(f)) {
+            let _ = writeln!(
+                out,
+                "    oifname \"{router}\" ct mark 0x{reflect:08x} meta nfproto ipv6 snat ip6 to ct original ip6 daddr"
+            );
+        }
+        if v4 && spec.public {
+            let _ = writeln!(
+                out,
+                "    oifname \"{router}\" ct mark 0x{fwd:08x} ip saddr @keep4_{} snat ip to {ROUTER_ADDRESS}",
+                spec.id
+            );
+        } else if v4 {
+            let _ = writeln!(
+                out,
+                "    oifname \"{router}\" ct mark 0x{fwd:08x} meta nfproto ipv4 snat ip to {ROUTER_ADDRESS}"
+            );
+        }
+        if v6 {
+            let _ = writeln!(
+                out,
+                "    oifname \"{router}\" ct mark 0x{fwd:08x} ip6 saddr @keep6_{} snat ip6 to ct original ip6 daddr",
+                spec.id
+            );
+        }
+    }
+}
+
+/// The protocols of a forward as nftables writes them (one rule each: a
+/// DNAT to a port wants to know its protocol).
+fn protos(f: &crate::forward::Forward) -> &'static [&'static str] {
+    match f.proto {
+        crate::forward::Proto::Tcp => &["tcp"],
+        crate::forward::Proto::Udp => &["udp"],
+        crate::forward::Proto::Both => &["tcp", "udp"],
+    }
 }
 
 /// Name of the table of the port mappings (family inet): a table of its
@@ -1255,6 +1511,8 @@ mod tests {
             natpmp: true,
             mappings: Vec::new(),
             fastpath: false,
+            public: true,
+            forwards: Vec::new(),
             next_hops: vec!["ens18 192.0.2.1 52:54:00:00:00:01".into()],
         }
     }
@@ -1285,6 +1543,107 @@ mod tests {
             delete_script(false),
             "table inet wanderlan-breakout\ndelete table inet wanderlan-breakout\n"
         );
+    }
+
+    #[test]
+    fn port_forwards_come_in_at_the_uplink_and_answer_through_the_router() {
+        use crate::forward::{Forward, PortRange, Proto};
+        let web = Forward {
+            to_port: Some(8443),
+            from: ["198.51.100.0/24".parse().unwrap()].into(),
+            ..Forward::new(
+                10,
+                Proto::Tcp,
+                PortRange::single(443),
+                "10.30.0.13".parse().unwrap(),
+            )
+        };
+        let games = Forward {
+            reflection: false,
+            ..Forward::new(
+                10,
+                Proto::Both,
+                PortRange::parse("27015-27030").unwrap(),
+                "10.30.0.14".parse().unwrap(),
+            )
+        };
+        let v6 = Forward::new(
+            10,
+            Proto::Tcp,
+            PortRange::single(80),
+            "2001:db8:30::13".parse().unwrap(),
+        );
+        // A breakout: public senders stay, the others become the box.
+        let mut s = spec(10);
+        s.fastpath = true;
+        s.forwards = vec![web.clone(), games.clone(), v6.clone()];
+        let body = nft_body(std::slice::from_ref(&s));
+        for needle in [
+            "iifname \"ens18\" meta nfproto ipv4 fib daddr . iif type local ip saddr { 198.51.100.0/24 } tcp dport 443 ct mark set 0x5745000a meta mark set 0x5742000a dnat ip to 10.30.0.13:8443",
+            "iifname \"wlbo10\" meta nfproto ipv4 fib daddr type local ip daddr != 192.0.0.8 tcp dport 443 ct mark set 0x5746000a meta mark set 0x5742000a dnat ip to 10.30.0.13:8443",
+            "iifname \"ens18\" meta nfproto ipv4 fib daddr . iif type local udp dport 27015-27030 ct mark set 0x5745000a meta mark set 0x5742000a dnat ip to 10.30.0.14",
+            "ct direction original ct mark { 0x5745000a, 0x5746000a } meta mark set 0x5742000a",
+            "ct direction reply ct mark 0x5746000a meta mark set 0x5742000a",
+            "ct mark and 0xffff0000 == 0x57450000 accept",
+            "oifname \"wlbo10\" ct mark 0x5746000a meta nfproto ipv4 snat ip to 192.0.0.8",
+            "oifname \"wlbo10\" ct mark 0x5745000a ip saddr @keep4_10 snat ip to 192.0.0.8",
+            "ct mark and 0xffff0000 == 0x57450000 ct state established meta l4proto { tcp, udp } flow add @ft",
+        ] {
+            assert!(body.contains(needle), "{needle}\n{body}");
+        }
+        // Without NAT reflection no rule from the router; IPv6 needs IPv6.
+        assert!(
+            !body.contains("dport 27015-27030 ct mark set 0x5746000a"),
+            "{body}"
+        );
+        assert!(!body.contains("2001:db8:30::13"), "{body}");
+        // NAT reflection finds its way back before a fixed uplink.
+        let state = wanted(std::slice::from_ref(&s));
+        assert!(state.rules.contains(&RuleSpec {
+            priority: REFLECT_PRIORITY,
+            v6: false,
+            fwmark: Some(MARK_BASE | 10),
+            iif: Some("wlbo10".into()),
+            oif: None,
+            table: BACK_TABLE_BASE | 10,
+        }));
+        // IPv6 with a breakout of IPv6: answers to the address reached.
+        s.v6 = Ok(Egress::Main {
+            dev: "ens18".into(),
+        });
+        let body = nft_body(std::slice::from_ref(&s));
+        for needle in [
+            "iifname \"ens18\" meta nfproto ipv6 fib daddr . iif type local tcp dport 80 ct mark set 0x5745000a meta mark set 0x5742000a dnat ip6 to 2001:db8:30::13",
+            "oifname \"wlbo10\" ct mark 0x5746000a meta nfproto ipv6 snat ip6 to ct original ip6 daddr",
+            "oifname \"wlbo10\" ct mark 0x5745000a ip6 saddr @keep6_10 snat ip6 to ct original ip6 daddr",
+        ] {
+            assert!(body.contains(needle), "{needle}\n{body}");
+        }
+        if std::env::var_os("WANDERLAN_PRINT_NFT").is_some() {
+            println!("{}", nft_script(std::slice::from_ref(&s), false));
+        }
+        // Only forwards: every answer comes from the box, the router lets
+        // nothing else through, and IPv6 has no way.
+        let mut only = spec(20);
+        only.public = false;
+        only.v6 = Err("only port forwards".into());
+        only.forwards = vec![Forward { vlan: 20, ..web }, Forward { vlan: 20, ..v6 }];
+        let body = nft_body(std::slice::from_ref(&only));
+        for needle in [
+            "oifname \"wlbo20\" ct mark 0x57450014 meta nfproto ipv4 snat ip to 192.0.0.8",
+            "iifname \"wlbo20\" drop",
+            "ct direction original ct mark 0x57450014 meta mark set 0x57420014",
+        ] {
+            assert!(body.contains(needle), "{needle}\n{body}");
+        }
+        assert!(
+            !body.contains("0x57460014"),
+            "no NAT reflection by the router\n{body}"
+        );
+        assert!(only.takes_router_address() && !spec(20).takes_router_address());
+        if std::env::var_os("WANDERLAN_PRINT_NFT").is_some() {
+            println!("{}", nft_script(&[only, s], false));
+        }
     }
 
     #[test]
@@ -1409,6 +1768,7 @@ mod tests {
         // and the way out of wg0.
         assert_eq!(state.rules.len(), 5, "{:?}", state.rules);
         assert!(state.rules.contains(&RuleSpec {
+            priority: RULE_PRIORITY,
             v6: true,
             fwmark: Some(MARK_BASE | 10),
             iif: Some("wg0".into()),
@@ -1416,6 +1776,7 @@ mod tests {
             table: BACK_TABLE_BASE | 10,
         }));
         assert!(state.rules.contains(&RuleSpec {
+            priority: RULE_PRIORITY,
             v6: true,
             fwmark: None,
             iif: Some("wlbo10".into()),
@@ -1433,6 +1794,7 @@ mod tests {
         assert!(state.holds(&s));
         let mut without = state.clone();
         without.rules.remove(&RuleSpec {
+            priority: RULE_PRIORITY,
             v6: false,
             fwmark: Some(MARK_BASE | 10),
             iif: Some("lo".into()),
@@ -1509,6 +1871,7 @@ mod tests {
         );
         for (v6, id) in [(false, 10), (true, 10), (false, 44)] {
             assert!(state.rules.contains(&RuleSpec {
+                priority: RULE_PRIORITY,
                 v6,
                 fwmark: None,
                 iif: None,

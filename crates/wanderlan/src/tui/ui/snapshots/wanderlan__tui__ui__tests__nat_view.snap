@@ -1,0 +1,29 @@
+---
+source: crates/wanderlan/src/tui/ui/tests.rs
+assertion_line: 943
+expression: render(&app)
+---
+" 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
+"┌ Uplinks of this box ─────────────────────────────────────────────────────────┐"
+"│ ens18 (default route)  192.168.1.50, 2001:db8:51::2                          │"
+"│ ens20  192.0.2.2                                                             │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+"┌ NAT: port forwards: 4 ───────────────────────────────────────────────────────┐"
+"│  TUNNEL / FORWARD PROTO   OUTSIDE     DEVICE                    VLAN   STATE │"
+"│  office → hq              3 forwards                                         │"
+"│    camera         TCP     443         10.10.0.5:8443            10     open  │"
+"│    games          TCP+UDP 27015-27030 10.20.0.7                 20     closed│"
+"│    forward 3      TCP     2222        10.10.0.9                 10     off   │"
+"│  hq → shop                1 forward                                          │"
+"│    forward 1      UDP     51900       10.30.0.2                 30     on    │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+" Open at ens18 (192.168.1.50)                                                   "
+" ens18 has only a private address: forward TCP 443 at the router in front to    "
+"192.168.1.50 too                                                                "
+"                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
+" n  new   Enter  edit   Space  on/off   d  remove   ?  help   q  quit           "

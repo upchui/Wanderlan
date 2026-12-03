@@ -56,6 +56,7 @@ What that means:
 |---------|--------------|
 | [VLANs per site](docs/concepts.md#vlans-like-a-switch-trunk), [VLAN mappings](docs/concepts.md#vlan-mappings) | Each site takes part in all VLANs or a choice of them; its untagged traffic can be a VLAN, and VLAN 30 can be VLAN 130 at another site. |
 | [Local breakout](docs/local-breakout.md) | A VLAN of a client reaches public addresses through the internet of its own site, with UPnP/NAT-PMP for its devices and a fast path for its connections. |
+| [Port forwards](docs/port-forwards.md) | As a router at home: a port of the uplink of a client leads to a device of one of its VLANs, with or without a breakout, with NAT reflection. |
 | [Clients behind NAT](docs/concepts.md#clients-behind-nat) | A client opens every connection to its server itself; several clients behind one NAT are told apart by their identity. |
 | [Per-tunnel keys](docs/concepts.md#identities-and-keys) | Derived from the identities of the two boxes, never sent. They authenticate, they do not encrypt: the VPN encrypts. |
 | [Confirm or roll back](docs/concepts.md#online-offline-and-confirmed-changes) | Every change must be confirmed within 60 s, otherwise the previous state comes back: a change that cuts you off undoes itself. |
@@ -239,6 +240,7 @@ towards the VPN (VPN addresses `10.8.0.1` at `hq` and `10.8.0.2` at
 | [Installation](docs/installation.md) | The kernel modules and BPF a box needs, versions and updates, what the package installs. |
 | [Concepts](docs/concepts.md) | Servers and clients, clients behind NAT, VLANs, mappings, rights, identities and keys, several networks on one box. |
 | [Local breakout](docs/local-breakout.md) | A VLAN of a client on the internet of its own site, with UPnP and NAT-PMP. |
+| [Port forwards](docs/port-forwards.md) | A port of the uplink of a client to a device of one of its VLANs. |
 | [Everyday tasks](docs/everyday-tasks.md) | Inviting sites, VLANs, mappings, breakouts, trunk ports and starting over, step by step. |
 | [Configuration](docs/configuration.md) | `network.toml`, `local.toml` and every setting with its default. |
 | [How it works](docs/how-it-works.md) | What the daemon builds on each site, the BPF programs, the sync, MTU and MSS, loops. |

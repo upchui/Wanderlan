@@ -2,6 +2,7 @@
 
 pub(super) mod breakout;
 pub(super) mod files;
+pub(super) mod forward;
 pub(super) mod inspect;
 pub(super) mod invite;
 pub(super) mod join;

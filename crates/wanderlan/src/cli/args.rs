@@ -409,6 +409,93 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<UpnpAction>,
     },
+    /// Port forwards of clients: a port of the uplink of a client leads to
+    /// a device of one of its VLANs, as a router at home does it (also
+    /// without a local breakout). Only clients forward ports; a server has
+    /// the gateways. Without arguments: the forwards of the network.
+    Forward {
+        #[command(subcommand)]
+        action: Option<ForwardAction>,
+    },
+}
+
+/// What `wanderlan forward` does.
+#[derive(Debug, Subcommand)]
+pub enum ForwardAction {
+    /// List the forwards of the network, with how those of this site are
+    /// (the default).
+    List,
+    /// Forward a port (or a range) of the uplink of a client to a device
+    /// of one of its VLANs, e.g. `wanderlan forward add office 20 tcp 443
+    /// 10.20.0.5`, `wanderlan forward add office 20 both 27015-27030
+    /// 10.20.0.7 --name games`, `wanderlan forward add office 20 tcp 2222
+    /// 10.20.0.9:22 --from 198.51.100.0/24`.
+    Add {
+        /// The client.
+        site: String,
+        /// The VLAN of the device (in the network), or "native".
+        vlan: String,
+        /// "tcp", "udp" or "both".
+        proto: String,
+        /// The port at the uplink, or a range (8000-8010: the device gets
+        /// the same ports).
+        port: String,
+        /// The device: 10.20.0.5, with another port 10.20.0.5:8443, IPv6
+        /// [2001:db8::5]:8443 (IPv6 only with a breakout of the VLAN).
+        device: String,
+        /// What it is called (to switch or remove it by name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Only from these senders, e.g. 198.51.100.0/24,203.0.113.7;
+        /// "any" (the default): from anyone.
+        #[arg(long)]
+        from: Option<String>,
+        /// The interface of the client it comes in at; "auto" (the
+        /// default): the uplink of the VLAN (that of its breakout, else the
+        /// one of the default route).
+        #[arg(long)]
+        uplink: Option<String>,
+        /// NAT reflection: the devices of the VLAN reach it by the public
+        /// address too ("on", the default) or not ("off").
+        #[arg(long, value_parser = ["on", "off"])]
+        reflection: Option<String>,
+        /// Add it switched off.
+        #[arg(long)]
+        off: bool,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Remove a forward: its number in the list, or its name.
+    Remove {
+        /// The client.
+        site: String,
+        /// Its number (as listed) or its name.
+        which: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Switch a forward on again.
+    On {
+        /// The client.
+        site: String,
+        /// Its number (as listed) or its name.
+        which: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Switch a forward off (it stays in the list).
+    Off {
+        /// The client.
+        site: String,
+        /// Its number (as listed) or its name.
+        which: String,
+        /// Confirm the change right away.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 /// What `wanderlan upnp` does.

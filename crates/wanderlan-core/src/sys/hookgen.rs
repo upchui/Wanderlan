@@ -390,6 +390,7 @@ mod tests {
             keep6: v6.then(|| keep6.clone()),
             upnp,
             natpmp: upnp,
+            router_addr: false,
         };
         let no_natpmp = Divert {
             natpmp: false,
@@ -1107,6 +1108,7 @@ mod tests {
                     keep6: Some(keep6.clone()),
                     upnp: true,
                     natpmp: true,
+                    router_addr: false,
                 })
                 .collect();
             HookSpec {

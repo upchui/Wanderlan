@@ -133,7 +133,8 @@
   of `scripts/pi-kernels.sh`, with and without `CAP_PERFMON`.
 * **What needs connection tracking stays in nftables**: the IP part of a
   local breakout (marks for the way back, masquerade, the MSS towards its
-  uplink, the filters of its router) and UPnP/NAT-PMP (port forwardings).
+  uplink, the filters of its router), UPnP/NAT-PMP (port forwardings) and
+  the port forwards of the clients.
   The connection tracking and NAT of the kernel do that, with fragments,
   ICMP errors and other firewalls; a NAT of our own in BPF would need BTF
   and newer kernels, and still the NAT hooks of netfilter.

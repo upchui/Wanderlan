@@ -30,7 +30,7 @@ use super::linux::LinuxSystem;
 use super::netlink::Netlink;
 use super::nft_ip::apply_script;
 use super::{SysError, SysResult};
-use crate::breakout::{ROUTER_ADDRESS, RT_PROTOCOL, RULE_PRIORITY, is_breakout_name};
+use crate::breakout::{ROUTER_ADDRESS, RT_PROTOCOL, is_breakout_name};
 
 /// Any public address: where the default routes lead (never contacted).
 const PROBE4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -363,8 +363,17 @@ impl Netlink {
                     _ => None,
                 });
                 let table = rule_table(&msg);
+                let priority = msg
+                    .attributes
+                    .iter()
+                    .find_map(|a| match a {
+                        RuleAttribute::Priority(p) => Some(*p),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
                 rules.push((
                     RuleSpec {
+                        priority,
                         v6,
                         fwmark,
                         iif,
@@ -494,7 +503,7 @@ impl Netlink {
             .rule()
             .add()
             .table_id(rule.table)
-            .priority(RULE_PRIORITY)
+            .priority(rule.priority)
             .action(RuleAction::ToTable);
         if let Some(mark) = rule.fwmark {
             req = req.fw_mark(mark);

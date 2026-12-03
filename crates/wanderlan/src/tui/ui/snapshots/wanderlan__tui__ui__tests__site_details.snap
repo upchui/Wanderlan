@@ -1,8 +1,9 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
+assertion_line: 574
 expression: render(&app)
 ---
-" 1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 Settings   "
+" 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
 "┌ hq   Up/Down: next site   PgUp/PgDn: scroll   e: edit   Esc: close ──────────┐"
 "│ Role         server   this site                                              │"
 "│ Address      10.8.0.1   online                                               │"

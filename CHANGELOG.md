@@ -10,6 +10,41 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Port forwards of a client, in a NAT view of their own
+
+- A client forwards ports of its uplink to devices of its VLANs, as a
+  router at home does it, with or without a local breakout:
+  `forward = [{ vlan = 30, proto = "tcp", port = 443, to =
+  "10.30.0.5:8443" }]` at the site; TCP, UDP or both, one port or a range
+  (a range keeps its numbers), optional a name, only some senders
+  (`from`), the uplink it comes in at (default: that of the breakout of
+  the VLAN, else the default route), NAT reflection (on by default) and
+  on/off. IPv6 devices only with a breakout of the VLAN. Only clients: a
+  server has the gateways (a forward of a server is ignored with a
+  warning, and a site made a server loses its forwards). Who changes the
+  client's tunnel decides.
+- Without a breakout the device sees the box (192.0.0.8) as the sender,
+  so its answers come back; with one the real sender where the breakout
+  reaches it. The box has a router in such a VLAN for the forwards only:
+  it forwards nothing the devices start, and the programs of the trunk
+  ports send it only what goes to 192.0.0.8.
+- NAT reflection: with a breakout the devices of the VLAN reach a forward
+  by the public address of the box too; without one through the gateway
+  of the network and the internet.
+- The terminal UI has a view of its own, NAT (`8`; Settings is `9` now):
+  the forwards of the clients grouped by tunnel, for this site whether each
+  is open, the uplinks of the box with a hint where one has only a private
+  address (forward the port at the router in front too). `n`, `Enter`,
+  `Space` (on/off), `d`. On narrow terminals the tabs lose the space after
+  each.
+- `wanderlan forward` lists, adds, removes and switches them;
+  `wanderlan status` shows those of this site.
+- The ports of forwards are never given to UPnP or NAT-PMP (a port a device
+  opened that a new forward takes closes); their established connections
+  take the fast path.
+- Sites of an earlier version do not read a network with `forward`: update
+  all sites first.
+
 ### The programs of the uplinks are ready for tunnel packets over IPv6
 
 - Not usable yet: the tunnels still run over IPv4 (site addresses,

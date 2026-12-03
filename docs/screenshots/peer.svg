@@ -580,7 +580,8 @@
 <text x="420" y="12.8" textLength="42">5 Log</text>
 <text x="478.8" y="12.8" textLength="58.8">6 Setup</text>
 <text x="554.4" y="12.8" textLength="84">7 Breakout</text>
-<text x="655.2" y="12.8" textLength="84">8 Settings</text>
+<text x="655.2" y="12.8" textLength="42">8 NAT</text>
+<text x="714" y="12.8" textLength="84">9 Settings</text>
 <text x="16.8" y="29.8" fill="#56b6c2" font-weight="bold" textLength="260.4">office (10.8.0.2) via vx-office</text>
 <text x="302.4" y="29.8" fill="#56b6c2" font-weight="bold" textLength="184.8">Left/Right: other peer</text>
 <text x="504" y="29.8" fill="#56b6c2" font-weight="bold" textLength="84">Esc: close</text>

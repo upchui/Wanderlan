@@ -18,6 +18,7 @@ use std::time::Duration;
 use ipnet::IpNet;
 
 use super::vlan::VlanSet;
+pub use crate::forward::{Forward, PortRange, Proto as ForwardProto};
 use crate::identity::SiteId;
 
 /// Default port of the daemon-to-daemon control channel (UDP probes, TCP sync).
@@ -346,6 +347,9 @@ pub struct Site {
     /// public destinations of these VLANs leave through this site's own
     /// uplink instead of the tunnel. Only its managers change it.
     pub breakout: Breakouts,
+    /// Ports of its uplink forwarded to devices of its VLANs (only at a
+    /// client, see [`crate::forward`]). Only its managers change them.
+    pub forward: Vec<Forward>,
     /// Where its daemon and its tunnels listen. Only the site itself
     /// changes them; the other sites connect there.
     pub ports: SitePorts,
@@ -365,6 +369,7 @@ impl Site {
             changes: Changes::default(),
             uplink: None,
             breakout: Breakouts::new(),
+            forward: Vec::new(),
             ports: SitePorts::default(),
         }
     }

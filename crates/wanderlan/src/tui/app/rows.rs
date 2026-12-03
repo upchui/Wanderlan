@@ -2,7 +2,7 @@
 //! filter) and the selection in them.
 
 use wanderlan_core::api::SiteSummary;
-use wanderlan_core::config::VlanMap;
+use wanderlan_core::config::{Forward, VlanMap};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
 
@@ -74,6 +74,15 @@ fn entries<T: Copy>(rows: &[Grouped<T>]) -> Vec<T> {
         .collect()
 }
 
+/// The selected site, mapping, breakout and port forward (see
+/// [`App::selection`]).
+pub(super) type Selection = (
+    Option<SiteId>,
+    Option<VlanMap>,
+    Option<(SiteId, u16)>,
+    Option<(SiteId, Forward)>,
+);
+
 /// The tunnel filter after `f`: from all tunnels to the first, then one
 /// after the other; after the last all again.
 fn next_tunnel(tunnels: &[SiteId], current: Option<SiteId>) -> Option<SiteId> {
@@ -101,24 +110,26 @@ impl App {
         }
     }
 
-    /// The selected site, mapping and breakout, by identity and content.
-    pub(super) fn selection(&self) -> (Option<SiteId>, Option<VlanMap>, Option<(SiteId, u16)>) {
+    /// The selected site, mapping, breakout and port forward, by identity
+    /// and content.
+    pub(super) fn selection(&self) -> Selection {
         let Some(d) = &self.draft else {
-            return (None, None, None);
+            return (None, None, None, None);
         };
         (
             d.network.sites.get(self.sites_selected).map(|s| s.id),
             d.network.maps.get(self.maps_selected).cloned(),
             self.breakout_rows().get(self.breakouts_selected).cloned(),
+            self.selected_forward(),
         )
     }
 
     /// Finds the selected rows again after the draft was replaced (a sync
     /// may have removed or added rows above them).
-    pub(super) fn restore_selection(
-        &mut self,
-        (site, map, breakout): &(Option<SiteId>, Option<VlanMap>, Option<(SiteId, u16)>),
-    ) {
+    pub(super) fn restore_selection(&mut self, (site, map, breakout, forward): &Selection) {
+        if let Some(i) = forward.as_ref().and_then(|f| self.forward_position(f)) {
+            self.forwards_selected = i;
+        }
         let Some(d) = &self.draft else { return };
         if let Some(i) = site.and_then(|id| d.network.sites.iter().position(|s| s.id == id)) {
             self.sites_selected = i;
@@ -161,6 +172,9 @@ impl App {
         self.breakouts_selected = self
             .breakouts_selected
             .min(self.breakout_rows().len().saturating_sub(1));
+        self.forwards_selected = self
+            .forwards_selected
+            .min(self.forward_rows().len().saturating_sub(1));
         let settings = crate::tui::ui::settings::settings(self.draft.as_ref()).len();
         self.settings_selected = self.settings_selected.min(settings.saturating_sub(1));
     }
@@ -280,6 +294,7 @@ impl App {
             View::Vlans if self.vlans_tunnels => &mut self.tunnels_filter,
             View::Vlans => &mut self.maps_filter,
             View::Breakout => &mut self.breakouts_filter,
+            View::Nat => &mut self.forwards_filter,
             View::Log => &mut self.log.text,
             _ => return None,
         };
@@ -342,6 +357,85 @@ impl App {
             .map(|(site, vid, _)| (site.id, (site.id, vid)))
             .collect();
         group_rows(network, &found, tunnel)
+    }
+
+    /// The port forwards of the NAT view (site and place in its forwards),
+    /// in its order: those passing the search and the tunnel filter.
+    pub fn forward_rows(&self) -> Vec<(SiteId, usize)> {
+        entries(&self.forward_list())
+    }
+
+    /// The rows of the NAT view: grouped by tunnel, each site's forwards in
+    /// their order; those passing the search and the tunnel filter.
+    pub fn forward_list(&self) -> Vec<Grouped<(SiteId, usize)>> {
+        self.forward_list_of(self.forwards_tunnel())
+    }
+
+    fn forward_list_of(&self, tunnel: Option<SiteId>) -> Vec<Grouped<(SiteId, usize)>> {
+        let Some(d) = &self.draft else {
+            return Vec::new();
+        };
+        let network = &d.network;
+        let found: Vec<(SiteId, (SiteId, usize))> = network
+            .sites
+            .iter()
+            .flat_map(|s| s.forward.iter().enumerate().map(move |(i, f)| (s, i, f)))
+            .filter(|(site, _, f)| {
+                let server = site.uplink.map_or_else(String::new, |up| network.label(up));
+                let mut fields = vec![
+                    format::tunnel(network, site.id),
+                    network.label(site.id),
+                    server,
+                    format::vlan_id(f.vlan),
+                    f.name.clone().unwrap_or_default(),
+                    f.proto.label().to_string(),
+                    f.ports.to_string(),
+                    f.target(),
+                    f.uplink.clone().unwrap_or_default(),
+                ];
+                fields.extend(f.from.iter().map(ToString::to_string));
+                let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+                self.forwards_filter.matches(&fields)
+            })
+            .map(|(site, i, _)| (site.id, (site.id, i)))
+            .collect();
+        group_rows(network, &found, tunnel)
+    }
+
+    /// The tunnel the port forwards are filtered by (`f`), while its site
+    /// is there.
+    pub fn forwards_tunnel(&self) -> Option<SiteId> {
+        self.forwards_tunnel.filter(|s| self.has_site(*s))
+    }
+
+    /// The selected port forward, by its site and content.
+    pub fn selected_forward(&self) -> Option<(SiteId, Forward)> {
+        let (site, i) = *self.forward_rows().get(self.forwards_selected)?;
+        let f = self.draft.as_ref()?.network.site(site)?.forward.get(i)?;
+        Some((site, f.clone()))
+    }
+
+    /// The row of the port forward `forward` of `site`.
+    pub(super) fn forward_position(&self, (site, forward): &(SiteId, Forward)) -> Option<usize> {
+        let d = self.draft.as_ref()?;
+        let i = d
+            .network
+            .site(*site)?
+            .forward
+            .iter()
+            .position(|f| f == forward)?;
+        self.forward_rows().iter().position(|r| *r == (*site, i))
+    }
+
+    /// `f` in the port forwards: the next tunnel filter.
+    pub(super) fn next_forwards_tunnel(&mut self) {
+        let tunnels = self.tunnels_of(&self.forward_list_of(None));
+        let next = next_tunnel(&tunnels, self.forwards_tunnel());
+        // The same forward stays selected where it is still shown.
+        let before = self.selected_forward();
+        self.forwards_tunnel = next;
+        self.forwards_selected = before.and_then(|f| self.forward_position(&f)).unwrap_or(0);
+        self.clamp_selection();
     }
 
     /// The tunnels of grouped rows `f` goes through: those of sites that

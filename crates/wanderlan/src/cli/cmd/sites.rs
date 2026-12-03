@@ -65,13 +65,21 @@ pub(crate) async fn set_role(
         if uplink.is_none() {
             entry.changes = config::Changes::default();
         }
-        // A server breaks out nothing: the gateways are there.
-        let gone = if uplink.is_none() && !entry.breakout.is_empty() {
-            entry.breakout.clear();
-            "; its local breakout goes (a server has none)"
-        } else {
-            ""
+        // A server breaks out nothing and forwards no ports: the gateways
+        // are there.
+        let gone = match (
+            uplink.is_none() && !entry.breakout.is_empty(),
+            uplink.is_none() && !entry.forward.is_empty(),
+        ) {
+            (true, true) => "; its local breakout and its port forwards go (a server has none)",
+            (true, false) => "; its local breakout goes (a server has none)",
+            (false, true) => "; its port forwards go (a server has none)",
+            (false, false) => "",
         };
+        if uplink.is_none() {
+            entry.breakout.clear();
+            entry.forward.clear();
+        }
         Ok(Edit::Done(format!("{} is a {role}{gone}", entry.name)))
     })
     .await

@@ -1,8 +1,9 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
+assertion_line: 1290
 expression: "render_size(&app, 120, 24)"
 ---
-" wanderlan  1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 Settings                                "
+" wanderlan  1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 NAT  9 Settings                         "
 "┌ Speed test with office (Esc closes) ─────────────────────────────────────────────────────────────────────────────────┐"
 "│ Speed test with "office" (10.8.0.2), 5 s per measurement:                                                            │"
 "│                          here → office                              office → here                                    │"

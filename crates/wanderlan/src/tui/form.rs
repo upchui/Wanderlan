@@ -13,8 +13,8 @@ use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
-    Changes, Diagnostic, FieldPath, LocalVid, Network, Severity, Site, VID_MAX, VID_MIN, VlanMap,
-    VlanSet, site_name_error,
+    Changes, Diagnostic, FieldPath, Forward, ForwardProto, LocalVid, Network, PortRange, Severity,
+    Site, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::policy;
@@ -49,6 +49,9 @@ pub enum FormKind {
     /// The local breakout of a VLAN of a site (as it was: site and VLAN);
     /// `None` adds one.
     Breakout(Option<(SiteId, u16)>),
+    /// A port forward of a site (as it was: site and forward); `None` adds
+    /// one.
+    Forward(Option<(SiteId, Forward)>),
 }
 
 /// The editable value of a field.
@@ -545,6 +548,132 @@ impl Form {
         Self::new(FormKind::Breakout(existing), title, fields, draft)
     }
 
+    /// Form for a port forward of a site (`existing`), or a new one (at
+    /// `site_hint`). Enter on the uplink lists the interfaces of this box.
+    pub fn forward(
+        draft: &Draft,
+        existing: Option<(SiteId, &Forward)>,
+        site_hint: Option<SiteId>,
+    ) -> Self {
+        let network = &draft.network;
+        let sites: Vec<String> = network
+            .sites
+            .iter()
+            .map(|s| format::site_with_kind(network, s))
+            .collect();
+        let site = existing
+            .map(|(s, _)| s)
+            .or(site_hint)
+            .or(draft.local.self_id);
+        let shown = site
+            .and_then(|id| network.site(id))
+            .map(|s| format::site_with_kind(network, s))
+            .unwrap_or_default();
+        let f = existing.map(|(_, f)| f);
+        let vlan = f
+            .map(|f| {
+                if f.vlan == wanderlan_core::config::NATIVE_VID {
+                    "native".to_string()
+                } else {
+                    f.vlan.to_string()
+                }
+            })
+            .unwrap_or_default();
+        let on_off = |on: bool| if on { "on" } else { "off" };
+        let title = match existing {
+            Some((s, f)) => format!("Port forward {} at {}", f.summary(), network.label(s)),
+            None => "New port forward".to_string(),
+        };
+        let fields = vec![
+            Field::choice(
+                "site",
+                "Site",
+                "the client whose uplink takes the port (only clients forward ports)",
+                sites,
+                &shown,
+            ),
+            Field::text(
+                "name",
+                "Name",
+                "what it is called, e.g. camera (optional)",
+                f.and_then(|f| f.name.clone()).unwrap_or_default(),
+            ),
+            Field::choice(
+                "proto",
+                "Protocol",
+                "TCP, UDP or both",
+                ForwardProto::ALL
+                    .iter()
+                    .map(|p| p.label().to_string())
+                    .collect(),
+                f.map_or(ForwardProto::Tcp, |f| f.proto).label(),
+            ),
+            Field::text(
+                "port",
+                "Port outside",
+                "at the uplink: 443, or a range like 8000-8010",
+                f.map(|f| f.ports.to_string()).unwrap_or_default(),
+            ),
+            Field::text(
+                "vlan",
+                "VLAN",
+                "the VLAN of the device: native (untagged), or a VLAN ID in the network",
+                vlan,
+            ),
+            Field::text(
+                "to",
+                "Device",
+                "its address, e.g. 10.20.0.5 (IPv6 only with a breakout of the VLAN); at the trunk of this site",
+                f.map(|f| f.to.to_string()).unwrap_or_default(),
+            ),
+            Field::text(
+                "to_port",
+                "Port inside",
+                FORWARD_PORT_HINT,
+                f.and_then(|f| f.to_port)
+                    .map(|p| p.to_string())
+                    .unwrap_or_default(),
+            ),
+            Field::text(
+                "from",
+                "Only from",
+                "senders it takes, e.g. 198.51.100.0/24, 203.0.113.7; empty: anyone",
+                f.filter(|f| !f.from.is_empty())
+                    .map(|f| wanderlan_core::forward::from_text(&f.from))
+                    .unwrap_or_default(),
+            ),
+            Field::choice(
+                "reflection",
+                "NAT reflection",
+                REFLECTION_HINT,
+                vec!["on".into(), "off".into()],
+                on_off(f.is_none_or(|f| f.reflection)),
+            ),
+            Field {
+                pick: true,
+                ..Field::text(
+                    "uplink",
+                    "Uplink",
+                    FORWARD_UPLINK_HINT,
+                    f.and_then(|f| f.uplink.clone()).unwrap_or_default(),
+                )
+            },
+            Field::choice(
+                "enabled",
+                "Switched",
+                "off: kept in the list, but the port is closed",
+                vec!["on".into(), "off".into()],
+                on_off(f.is_none_or(|f| f.enabled)),
+            ),
+        ];
+        Self::new(
+            FormKind::Forward(existing.map(|(s, f)| (s, f.clone()))),
+            title,
+            fields,
+            draft,
+        )
+    }
+
     /// Form for the ports of this site (its own entry: the other sites
     /// connect there). Empty: the default of the network.
     pub fn own_ports(draft: &Draft) -> Self {
@@ -833,6 +962,19 @@ impl Form {
     /// Fields that depend on another one: NAT-PMP of a breakout only with
     /// UPnP on.
     fn update_enabled(&mut self) {
+        if matches!(self.kind, FormKind::Forward(_)) {
+            // A range keeps its numbers.
+            let range = PortRange::parse(&self.value("port")).is_ok_and(PortRange::is_range);
+            if let Some(field) = self.field_mut("to_port") {
+                field.enabled = !range;
+                field.hint = if range {
+                    "a range keeps its numbers at the device"
+                } else {
+                    FORWARD_PORT_HINT
+                }
+                .into();
+            }
+        }
         if matches!(self.kind, FormKind::Breakout(_)) {
             let upnp = self.value("upnp") == "on";
             if let Some(field) = self.field_mut("natpmp") {
@@ -934,7 +1076,9 @@ impl Form {
             | FormKind::OwnVlans(id)
             | FormKind::Rename(id)
             | FormKind::OwnPorts(id) => Self::site_index(draft, *id),
-            FormKind::Breakout(_) => Self::site_index(draft, self.breakout_site(draft)?),
+            FormKind::Breakout(_) | FormKind::Forward(_) => {
+                Self::site_index(draft, self.breakout_site(draft)?)
+            }
             FormKind::Map(None) => Some(draft.network.maps.len()),
             FormKind::Map(Some(map)) => draft.network.maps.iter().position(|m| m == map),
             FormKind::TunnelVlans(a, b) => {
@@ -963,7 +1107,28 @@ impl Form {
             FormKind::Map(_) => Some(FieldPath::map(i)),
             FormKind::TunnelVlans(..) => Some(FieldPath::tunnel(i)),
             FormKind::Breakout(_) => Some(FieldPath::site_field(i, "breakout")),
+            FormKind::Forward(_) => Some(FieldPath::site_field(
+                i,
+                &format!("forward.{}", self.forward_index(draft)),
+            )),
             FormKind::Vlans | FormKind::Local => None,
+        }
+    }
+
+    /// Where the edited forward is in the forwards of its site once saved:
+    /// in its place, or (new, or moved to another site) at the end.
+    fn forward_index(&self, draft: &Draft) -> usize {
+        let site = self.breakout_site(draft);
+        let forwards = site
+            .and_then(|s| draft.network.site(s))
+            .map(|s| s.forward.as_slice())
+            .unwrap_or_default();
+        match &self.kind {
+            FormKind::Forward(Some((old_site, old))) if Some(*old_site) == site => forwards
+                .iter()
+                .position(|f| f == old)
+                .unwrap_or(forwards.len()),
+            _ => forwards.len(),
         }
     }
 
@@ -988,6 +1153,13 @@ impl Form {
                     "vlan" => FieldPath::site_field(i, &format!("breakout.{vid}")),
                     "site" => FieldPath::site_field(i, "name"),
                     _ => FieldPath::site_field(i, &format!("breakout.{vid}.{key}")),
+                }
+            }
+            FormKind::Forward(_) => {
+                let j = self.forward_index(draft);
+                match key {
+                    "site" => FieldPath::site_field(i, "name"),
+                    _ => FieldPath::site_field(i, &format!("forward.{j}.{key}")),
                 }
             }
             FormKind::Vlans => FieldPath::network(key),
@@ -1086,13 +1258,13 @@ impl Form {
                             site.changes = Changes::default();
                         }
                         // Its identity is the box's, its ports are its own,
-                        // its breakouts have a view of their own: kept;
-                        // only as a server it has none (the gateways are
-                        // there).
+                        // its breakouts and port forwards have views of
+                        // their own: kept; only as a server it has none
+                        // (the gateways are there).
                         site.id = slot.id;
                         site.ports = slot.ports;
-                        site.breakout = if site.uplink.is_some() {
-                            slot.breakout.clone()
+                        (site.breakout, site.forward) = if site.uplink.is_some() {
+                            (slot.breakout.clone(), slot.forward.clone())
                         } else {
                             Default::default()
                         };
@@ -1311,9 +1483,104 @@ impl Form {
                     },
                 );
             }
+            FormKind::Forward(old) => {
+                if let Some((site, f)) = &old
+                    && !draft
+                        .network
+                        .site(*site)
+                        .is_some_and(|s| s.forward.contains(f))
+                {
+                    return self.gone(&format!(
+                        "The forward {} at {}",
+                        f.summary(),
+                        draft.network.label(*site)
+                    ));
+                }
+                let Some(site) = self.breakout_site(draft) else {
+                    self.set_error("site", "the network has no sites");
+                    return None;
+                };
+                let forward = self.parse_forward()?;
+                match &old {
+                    Some((old_site, old)) if *old_site == site => {
+                        let entry = candidate.network.site_mut(site)?;
+                        let i = entry.forward.iter().position(|f| f == old)?;
+                        entry.forward[i] = forward;
+                    }
+                    _ => {
+                        if let Some((old_site, old)) = &old
+                            && let Some(entry) = candidate.network.site_mut(*old_site)
+                        {
+                            entry.forward.retain(|f| f != old);
+                        }
+                        let Some(entry) = candidate.network.site_mut(site) else {
+                            self.set_error("site", "the network has no sites");
+                            return None;
+                        };
+                        entry.forward.push(forward);
+                    }
+                }
+            }
         }
         candidate.revalidate();
         Some(candidate)
+    }
+
+    /// The forward of the fields, or `None` with the errors on them.
+    fn parse_forward(&mut self) -> Option<Forward> {
+        let vlan = self.value("vlan");
+        let vlan = match vlan.trim() {
+            "native" => Ok(wanderlan_core::config::NATIVE_VID),
+            "" => Err("the VLAN of the device, e.g. 20 (native: untagged)".to_string()),
+            other => parse_vid(other),
+        };
+        let vlan = vlan.map_err(|e| self.set_error("vlan", e)).ok();
+        let proto = ForwardProto::parse(&self.value("proto")).unwrap_or_default();
+        let ports = PortRange::parse(&self.value("port"))
+            .map_err(|e| self.set_error("port", e))
+            .ok();
+        let to = match wanderlan_core::forward::parse_target(&self.value("to")) {
+            Ok((_, Some(_))) => {
+                self.set_error("to", "only the address: the port goes in Port inside");
+                None
+            }
+            Ok((to, None)) => Some(to),
+            Err(e) => {
+                self.set_error("to", e);
+                None
+            }
+        };
+        let range = ports.is_some_and(PortRange::is_range);
+        let to_port = match self.value("to_port").trim() {
+            _ if range => Ok(None),
+            "" => Ok(None),
+            text => text
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .map(Some)
+                .ok_or_else(|| format!("\"{text}\" is no port (1-65535)")),
+        };
+        let to_port = to_port.map_err(|e| self.set_error("to_port", e)).ok();
+        let from = wanderlan_core::forward::parse_from(&self.value("from"))
+            .map_err(|e| self.set_error("from", e))
+            .ok();
+        let (Some(vlan), Some(ports), Some(to), Some(to_port), Some(from)) =
+            (vlan, ports, to, to_port, from)
+        else {
+            return None;
+        };
+        let name = self.value("name").trim().to_string();
+        let uplink = self.value("uplink").trim().to_string();
+        Some(Forward {
+            name: (!name.is_empty()).then_some(name),
+            to_port: to_port.filter(|p| range || *p != ports.first),
+            from,
+            uplink: (!uplink.is_empty() && uplink != "auto").then_some(uplink),
+            reflection: self.value("reflection") != "off",
+            enabled: self.value("enabled") != "off",
+            ..Forward::new(vlan, proto, ports, to)
+        })
     }
 
     /// The site chosen in a breakout form ("marcel (client)" → marcel).
@@ -1657,6 +1924,18 @@ const UPNP_HINT: &str = "on: devices of this VLAN (game consoles, NAS, torrent c
     open ports on the uplink themselves, and the internet reaches them there (a router in \
     front is asked too). A port closes when its device lets go of it, is away for 10 \
     minutes, or after 7 days at most.\noff: nothing from outside gets in (going out works)";
+
+/// The port of the device of a forward.
+const FORWARD_PORT_HINT: &str = "the port at the device; empty: the same as outside";
+
+/// What NAT reflection of a forward does.
+const REFLECTION_HINT: &str = "on: the devices of the VLAN reach it by the public address (or \
+    name) of the site too, as from outside; with a breakout the box does it, without one the \
+    gateway of the network sends them out to the internet and back";
+
+/// The uplink of a forward.
+const FORWARD_UPLINK_HINT: &str = "empty: that of the VLAN (its breakout's, else the default \
+    route); Enter: choose from the interfaces";
 
 /// What NAT-PMP of a breakout does.
 const NATPMP_HINT: &str = "on: devices may also ask by NAT-PMP (Apple devices, many torrent \

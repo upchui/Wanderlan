@@ -3,7 +3,7 @@
 # Performance
 
 What limits the throughput is mostly the box, not the tunnel. Four
-settings of each site (`wanderlan settings`, Settings `8`) tune it; all of
+settings of each site (`wanderlan settings`, Settings `9`) tune it; all of
 them only change the box itself:
 
 * **`rps_transport`** (`off`, `on`, `auto`; default `off`): a network card

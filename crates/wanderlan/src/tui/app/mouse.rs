@@ -20,6 +20,8 @@ enum ListId {
     Uplinks,
     PeerVlans,
     Breakouts,
+    /// The port forwards (NAT).
+    Forwards,
     /// The ports of the VLAN window (scrolled, nothing to choose).
     VlanPorts,
     /// The ports the devices opened at a breakout.
@@ -27,7 +29,7 @@ enum ListId {
 }
 
 /// The key a label of the help bar stands for; `None` for labels that
-/// name several keys (Up/Down, 1-8, ...).
+/// name several keys (Up/Down, 1-9, ...).
 fn bar_key(label: &str) -> Option<KeyCode> {
     let first = label.split('/').next().unwrap_or(label);
     match first {
@@ -155,6 +157,7 @@ impl App {
             (None, View::Vlans) => vec![(ListId::Maps, &self.scrolls.maps)],
             (None, View::Macs) => vec![(ListId::Macs, &self.scrolls.macs)],
             (None, View::Breakout) => vec![(ListId::Breakouts, &self.scrolls.breakouts)],
+            (None, View::Nat) => vec![(ListId::Forwards, &self.scrolls.forwards)],
             (None, _) => Vec::new(),
         }
     }
@@ -221,6 +224,17 @@ impl App {
                 };
                 let again = self.breakouts_selected == index;
                 self.breakouts_selected = index;
+                again
+            }
+            ListId::Forwards => {
+                let Some(&Grouped::Entry(forward)) = self.forward_list().get(index) else {
+                    return;
+                };
+                let Some(index) = self.forward_rows().iter().position(|f| *f == forward) else {
+                    return;
+                };
+                let again = self.forwards_selected == index;
+                self.forwards_selected = index;
                 again
             }
             ListId::Macs => {

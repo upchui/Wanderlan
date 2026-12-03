@@ -313,6 +313,176 @@ impl Validator {
                 }
             }
             self.breakout(network, i, site);
+            self.forward(network, i, site);
+        }
+    }
+
+    /// The port forwards of a site: only at a client, to devices of its
+    /// VLANs, on ports that are free.
+    fn forward(&mut self, network: &Network, i: usize, site: &Site) {
+        use crate::forward::{MAX_FORWARDS, MAX_NAME, target_error};
+        if site.forward.is_empty() {
+            return;
+        }
+        let name = &site.name;
+        let path = |j: usize, field: &str| {
+            if field.is_empty() {
+                FieldPath::site_field(i, &format!("forward.{j}"))
+            } else {
+                FieldPath::site_field(i, &format!("forward.{j}.{field}"))
+            }
+        };
+        // A server has the gateways of its VLANs: they forward its ports.
+        if crate::topology::is_server(site) {
+            for (j, f) in site.forward.iter().enumerate() {
+                self.warning(
+                    path(j, ""),
+                    format!(
+                        "site \"{name}\": forward {} is ignored: \"{name}\" is a server, the gateways of its VLANs forward its ports; only clients forward ports",
+                        f.title()
+                    ),
+                );
+            }
+            return;
+        }
+        if site.forward.len() > MAX_FORWARDS {
+            self.error(
+                FieldPath::site_field(i, "forward"),
+                format!("site \"{name}\": at most {MAX_FORWARDS} port forwards"),
+            );
+        }
+        let vlans: super::vlan::VlanSet = network
+            .effective_vlans(site)
+            .iter()
+            .chain(network.own_vlans(site).iter())
+            .collect();
+        let control = network.control_port_of(site.id);
+        let tunnel = network.tunnel_port_of(site.id);
+        let taken = [
+            (control, "its control port"),
+            (tunnel, "its tunnel port"),
+            (
+                tunnel.saturating_add(1),
+                "the source port of its tunnels through NAT",
+            ),
+        ];
+        // Where each comes in: its own uplink, else that of the breakout of
+        // its VLAN (`None`: the interface of the default route).
+        let uplink_of = |f: &crate::forward::Forward| {
+            f.uplink
+                .clone()
+                .or_else(|| site.breakout.get(&f.vlan).and_then(|b| b.uplink.clone()))
+        };
+        let mut vlan_uplinks: BTreeMap<u16, Option<String>> = BTreeMap::new();
+        for (j, f) in site.forward.iter().enumerate() {
+            let what = format!("site \"{name}\": forward {}", f.title());
+            if let Some(n) = &f.name
+                && (n.chars().count() > MAX_NAME || n.chars().any(char::is_control))
+            {
+                self.error(
+                    path(j, "name"),
+                    format!("{what}: a name has at most {MAX_NAME} characters, on one line"),
+                );
+            }
+            if !vlans.contains(f.vlan) {
+                self.error(
+                    path(j, "vlan"),
+                    format!(
+                        "{what}: VLAN {} is not one of the VLANs of the site ({vlans})",
+                        f.vlan
+                    ),
+                );
+            }
+            if let Some(why) = target_error(f.to) {
+                self.error(path(j, "to"), format!("{what}: {why}"));
+            } else if f.is_v6() && !site.breakout.contains_key(&f.vlan) {
+                self.error(
+                    path(j, "to"),
+                    format!(
+                        "{what}: an IPv6 device needs a breakout of VLAN {}: without it its answers go to the gateway of the network",
+                        f.vlan
+                    ),
+                );
+            }
+            if f.ports.is_range() && f.to_port.is_some() {
+                // (In the file the port is part of `to`.)
+                self.error(
+                    path(j, "to_port"),
+                    format!(
+                        "{what}: a range of ports keeps its numbers: give the device without a port"
+                    ),
+                );
+            }
+            if let Some(net) = f.from.iter().find(|n| n.addr().is_ipv6() != f.is_v6()) {
+                self.error(
+                    path(j, "from"),
+                    format!(
+                        "{what}: from {net} is {}, the device is not",
+                        if net.addr().is_ipv6() { "IPv6" } else { "IPv4" }
+                    ),
+                );
+            }
+            if let Some(uplink) = &f.uplink {
+                if let Some(msg) = ifname_error(uplink) {
+                    self.error(path(j, "uplink"), format!("{what}: uplink: {msg}"));
+                } else if is_managed_name(uplink, crate::BRIDGE_NAME) {
+                    self.error(
+                        path(j, "uplink"),
+                        format!("{what}: uplink \"{uplink}\" is an interface of wanderlan"),
+                    );
+                } else if let Some(b) = site.breakout.get(&f.vlan)
+                    && b.uplink.as_ref() != Some(uplink)
+                {
+                    self.error(
+                        path(j, "uplink"),
+                        format!(
+                            "{what}: VLAN {} breaks out by {}: its forwards come in there too (leave the uplink empty)",
+                            f.vlan,
+                            b.uplink.as_deref().unwrap_or("the interface of the default route")
+                        ),
+                    );
+                }
+            }
+            let uplink = uplink_of(f);
+            match vlan_uplinks.get(&f.vlan) {
+                Some(first) if *first != uplink => self.error(
+                    path(j, "uplink"),
+                    format!(
+                        "{what}: the forwards of VLAN {} come in at one uplink ({}, as the forwards before)",
+                        f.vlan,
+                        first.as_deref().unwrap_or("the interface of the default route")
+                    ),
+                ),
+                Some(_) => {}
+                None => {
+                    vlan_uplinks.insert(f.vlan, uplink.clone());
+                }
+            }
+            if let Some((port, whose)) = taken.iter().find(|(p, _)| f.ports.contains(*p)) {
+                self.error(path(j, "port"), format!("{what}: port {port} is {whose}"));
+            }
+            if !f.enabled {
+                continue;
+            }
+            // Two forwards that would take the same packets. A fixed uplink
+            // and the default route may be the same interface: as one.
+            let clash = site.forward[..j].iter().find(|o| {
+                o.enabled
+                    && o.collides(f)
+                    && match (uplink_of(o), &uplink) {
+                        (Some(a), Some(b)) => a == *b,
+                        _ => true,
+                    }
+            });
+            if let Some(o) = clash {
+                self.error(
+                    path(j, "port"),
+                    format!(
+                        "{what}: its ports are taken by the forward {} already",
+                        o.title()
+                    ),
+                );
+            }
         }
     }
 
@@ -838,6 +1008,24 @@ impl Validator {
                     format!(
                         "site \"{}\": breakout {vid}: uplink \"{uplink}\" is {what} of this site, not an uplink",
                         site.name
+                    ),
+                );
+            }
+            for (j, f) in site.forward.iter().enumerate() {
+                let Some(uplink) = &f.uplink else { continue };
+                let what = if trunks.contains(uplink) {
+                    "a trunk port"
+                } else if local.bridge.as_ref() == Some(uplink) {
+                    "the bridge"
+                } else {
+                    continue;
+                };
+                self.error(
+                    FieldPath::site_field(i, &format!("forward.{j}.uplink")),
+                    format!(
+                        "site \"{}\": forward {}: uplink \"{uplink}\" is {what} of this site, not an uplink",
+                        site.name,
+                        f.title()
                     ),
                 );
             }

@@ -125,6 +125,10 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         println!("Local breakout ({}):", wl("breakout"));
         print_breakouts(&st);
     }
+    if !st.forwards.is_empty() {
+        println!("Port forwards ({}):", wl("forward"));
+        super::forward::print_forwards(&st);
+    }
     if !st.sites.is_empty() {
         println!(
             "\n{:<12} {:<15} {:<9} {:<26} LINK",

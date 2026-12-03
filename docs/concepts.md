@@ -216,7 +216,7 @@ what goes through that tunnel, and the option itself:
 
 | Change | Who |
 |--------|-----|
-| VLANs, mappings, the VLANs of its tunnel, local breakout and online state of a client; its option "Changes" | as its option says: its server, the client itself, or both |
+| VLANs, mappings, the VLANs of its tunnel, local breakout, port forwards and online state of a client; its option "Changes" | as its option says: its server, the client itself, or both |
 | Address of a client, its server (moving it, making it a server), removing it | its server |
 | The same for a server, the tunnels between servers | every server |
 | The VLANs of the network | every site that is not *restricted* |

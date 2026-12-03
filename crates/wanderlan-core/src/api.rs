@@ -1140,9 +1140,12 @@ pub struct Status {
     #[serde(default)]
     pub breakout: Vec<BreakoutStatus>,
     /// The interfaces of this box that can be an uplink (only looked at
-    /// while this site has a breakout).
+    /// while this site has a breakout or a port forward).
     #[serde(default)]
     pub uplinks: Vec<UplinkStatus>,
+    /// The port forwards of this site, in the order of its configuration.
+    #[serde(default)]
+    pub forwards: Vec<ForwardStatus>,
     /// The network of the box this status is of.
     #[serde(default = "default_network")]
     pub network: String,
@@ -1459,6 +1462,33 @@ pub struct BreakoutStatus {
     /// (the setting, the kernel); `None` from an older daemon.
     #[serde(default)]
     pub fastpath: Option<String>,
+}
+
+/// A port forward of this site as it is on this box.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardStatus {
+    /// Its place in the forwards of the site (from 0), in the running
+    /// configuration.
+    pub index: usize,
+    /// `TCP 443 → 10.20.0.5:8443`.
+    pub summary: String,
+    /// In place: its router is ready and the uplink takes it.
+    pub active: bool,
+    /// Why it is not (switched off, IPv6 without a breakout, no uplink, its
+    /// router not ready yet).
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The interface it comes in at.
+    #[serde(default)]
+    pub uplink: Option<String>,
+    /// The addresses of that interface it is reached at (its family).
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    /// What to know: only a private address (forward the port at the
+    /// router in front too), the box listens on the port itself, another
+    /// firewall drops forwarded packets.
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 /// An IPv6 router of the VLAN of a breakout, learned from its router

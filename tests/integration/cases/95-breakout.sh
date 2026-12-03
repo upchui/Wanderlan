@@ -238,6 +238,47 @@ wait_eq 30 "site3: IPv4 of VLAN 44 leaves out of $wan2" "$wan2" jqs site3 '.brea
 expect_ping c-site3 203.0.113.1 "VLAN 44: IPv4 to the internet through the second uplink"
 check "the internet sees the address of the second uplink" eval '[ "$(seen second)" -gt 0 ]'
 
+begin "Port forwards of site3, with and without a breakout"
+
+# TCP 18443 of site3's uplink leads to c-site3 port 8080. With the breakout
+# (out of the second uplink $wan2, 10.100.111.10) c-site3 sees the real
+# sender; without one the box (192.0.0.8). listen: c-site3 takes one
+# connection and notes what came and from where.
+listen() {
+  x c-site3 "rm -f /tmp/fwd.txt /tmp/who.txt; (timeout 20 nc -lvn 8080 >/tmp/fwd.txt 2>/tmp/who.txt) >/dev/null 2>&1 &"
+  sleep 1
+}
+check "wanderlan forward add site3 44 tcp 18443 10.44.0.3:8080" \
+  x site3 "wanderlan forward add site3 44 tcp 18443 10.44.0.3:8080 --name web --confirm"
+wait_for 30 "site3 forwards 18443 of $wan2 to c-site3" \
+  x site3 "nft list chain inet wanderlan-breakout forward_nat | grep -q 'iifname \"$wan2\" .*tcp dport 18443 .* dnat ip to 10.44.0.3:8080'"
+wait_for 30 "site2 took the forward of site3 over by sync" \
+  x site2 "grep -q 'name = \"web\", vlan = 44' /etc/wanderlan/network.toml"
+listen
+x router "echo outside | timeout 5 nc -N -s 203.0.113.1 10.100.111.10 18443" >/dev/null 2>&1 || true
+check "with the breakout c-site3 sees the real sender" \
+  x c-site3 "grep -q outside /tmp/fwd.txt && grep -q 203.0.113.1 /tmp/who.txt"
+# NAT reflection: c-site3 reaches it by a public address of site3.
+x site3 "ip addr add 5.11.0.10/32 dev $updev"
+listen
+x c-site3 "echo reflected | timeout 5 nc -N 5.11.0.10 18443" >/dev/null 2>&1 || true
+check "NAT reflection: by the public address of site3 too (from the box)" \
+  x c-site3 "grep -q reflected /tmp/fwd.txt && grep -q 192.0.0.8 /tmp/who.txt"
+x site3 "ip addr del 5.11.0.10/32 dev $updev" || true
+# Without the breakout: the router of VLAN 44 stays for the forward, which
+# comes in at the default route now.
+check "the breakout goes, the forward stays" x site3 "wanderlan breakout site3 44 off --confirm"
+wait_for 30 "site3 forwards 18443 of $updev, and sends VLAN 44 nothing else" \
+  x site3 "nft list chain inet wanderlan-breakout forward_nat | grep -q 'iifname \"$updev\" .*tcp dport 18443' && nft list chain inet wanderlan-breakout forward | grep -q 'iifname \"wlbo44\" drop'"
+expect_no_ping c-site3 203.0.113.1 "without the breakout the internet is not reached by VLAN 44"
+listen
+x router "echo inside | timeout 5 nc -N -s 203.0.113.1 10.100.11.10 18443" >/dev/null 2>&1 || true
+check "without a breakout the forward works, c-site3 sees the box" \
+  x c-site3 "grep -q inside /tmp/fwd.txt && grep -q 192.0.0.8 /tmp/who.txt"
+check "wanderlan forward remove site3 web" x site3 "wanderlan forward remove site3 web --confirm"
+wait_for 30 "site3: the router of VLAN 44 is gone with it" \
+  x site3 "[ -z \"\$(ip -o link show | grep -E ' wlb[op]44')\" ]"
+
 begin "Local breakout: off again, nothing left"
 
 check "wanderlan breakout site3 44 off" x site3 "wanderlan breakout site3 44 off --confirm"

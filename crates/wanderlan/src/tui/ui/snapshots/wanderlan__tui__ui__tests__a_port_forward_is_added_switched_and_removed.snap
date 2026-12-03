@@ -1,0 +1,29 @@
+---
+source: crates/wanderlan/src/tui/ui/tests.rs
+assertion_line: 957
+expression: render(&app)
+---
+"                                                                                "
+"┌ ┌ New port forward ────────────────────────────────────────────────────────┐ ┐"
+"│ │ Site             < hq (client) >  2 choices                              █ │"
+"│ │                  the client whose uplink takes the port (only clients    █ │"
+"└ │                  forward ports)                                          █ ┘"
+"┌ │ Name                                                                     █ ┐"
+"│ │                  what it is called, e.g. camera (optional)               █ │"
+"│ │ Protocol           TCP                                                   █ │"
+"│ │                  TCP, UDP or both                                        █ │"
+"│ │ Port outside                                                             █ │"
+"│ │                  at the uplink: 443, or a range like 8000-8010           █ │"
+"│ │ VLAN                                                                     █ │"
+"│ │                  the VLAN of the device: native (untagged), or a VLAN ID █ │"
+"│ │                  in the network                                          ║ │"
+"│ │ Device                                                                   ║ │"
+"│ │                  its address, e.g. 10.20.0.5 (IPv6 only with a breakout  ║ │"
+"│ │                  of the VLAN); at the trunk of this site                 ║ │"
+"│ │ Port inside                                                              ║ │"
+"└ │                  the port at the device; empty: the same as outside      ║ ┘"
+"  │ Only from                                                                ║  "
+"  │                  senders it takes, e.g. 198.51.100.0/24, 203.0.113.7;    ║  "
+"1 └──────────────────────────────────────────────────────────────────────────┘  "
+"                                                                                "
+" Tab  next field   Left/Right  choose   Enter  save to draft   Esc  cancel      "

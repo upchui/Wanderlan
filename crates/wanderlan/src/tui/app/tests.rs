@@ -693,7 +693,7 @@ fn a_restricted_site_changes_no_vlans() {
     app.update(ch('e'));
     assert!(refused(&app));
     // The settings of this host stay its own.
-    app.update(ch('8'));
+    app.update(ch('9'));
     app.settings_selected = 2;
     app.update(key(KeyCode::Enter));
     assert!(matches!(app.modal, Some(Modal::Form(_))));
@@ -755,7 +755,7 @@ fn enter_on_a_peer_opens_its_details_and_history_grows() {
 #[test]
 fn settings_open_the_form_at_the_chosen_setting() {
     let mut app = connected();
-    app.update(ch('8'));
+    app.update(ch('9'));
     // This site, Trunk, Bridge, then Commit timeout: a setting of this host.
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
@@ -789,7 +789,7 @@ fn picker(app: &App) -> &PortPicker {
 #[test]
 fn a_tunnel_gets_its_own_trunk_in_the_settings() {
     let mut app = connected();
-    app.update(ch('8'));
+    app.update(ch('9'));
     // The fixed settings come first, then one row per tunnel (office, lab, ...).
     app.settings_selected = crate::tui::ui::settings::ROWS.len() + 1;
     let fx = app.update(key(KeyCode::Enter));
@@ -854,7 +854,7 @@ fn a_setting_is_applied_when_saved_and_the_draft_keeps_its_edits() {
     let site = &mut app.draft.as_mut().unwrap().network.sites[1];
     site.online = !site.online;
     let draft = app.draft.clone();
-    app.update(ch('8'));
+    app.update(ch('9'));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
@@ -904,7 +904,7 @@ fn a_setting_is_applied_when_saved_and_the_draft_keeps_its_edits() {
 #[test]
 fn a_refused_setting_comes_back_in_its_form() {
     let mut app = connected();
-    app.update(ch('8'));
+    app.update(ch('9'));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));

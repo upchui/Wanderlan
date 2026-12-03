@@ -24,7 +24,7 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "Everywhere",
         keys: &[
-            ("1-8, Tab", "switch view (Shift-Tab: previous)"),
+            ("1-9, Tab", "switch view (Shift-Tab: previous)"),
             ("a", "review the draft (diff); Enter or y there applies it"),
             ("x", "discard the draft"),
             ("c", "confirm a pending change"),
@@ -180,7 +180,32 @@ pub const SECTIONS: &[Section] = &[
                device can give another one's address.",
     },
     Section {
-        title: "8 Settings",
+        title: "8 NAT",
+        keys: &[
+            ("Up/Down", "select a port forward"),
+            ("n", "forward a port of a client to a device"),
+            ("e, Enter", "edit: protocol, ports, device, senders"),
+            ("Space", "switch it off and on again (kept)"),
+            ("d, Del", "remove it"),
+            ("Enter on Uplink", "choose from the interfaces of this box"),
+            (
+                "NAT reflection",
+                "on: the VLAN reaches it by the public address too",
+            ),
+            ("f", "one tunnel after the other, then all again"),
+            ("/", "search (tunnel, VLAN, name, ports, device)"),
+        ],
+        text: "Port forwards, as a router at home has them: a port (or a range) of the \
+               uplink of a client leads to a device of one of its VLANs, at its trunk; \
+               with or without a local breakout. Only clients forward ports: a server has \
+               the gateways. Without a breakout the device sees the box (192.0.0.8) as the \
+               sender; with one the real sender. IPv6 needs a breakout of the VLAN. Behind \
+               a router of its own (a private address on the uplink) forward the port there \
+               too. Who changes the client's tunnel decides. The ports devices opened by \
+               UPnP are under Breakout, p.",
+    },
+    Section {
+        title: "9 Settings",
         keys: &[("Up/Down", "choose a setting"), ("Enter", "change it")],
         text: "The settings of this host only, each with an explanation: every site sets \
                its own. Trunk and the trunk per tunnel open a list of the interfaces of this host. \
@@ -400,6 +425,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
         View::Vlans if app.vlans_tunnels => app.tunnels_filter.editing,
         View::Vlans => app.maps_filter.editing,
         View::Breakout => app.breakouts_filter.editing,
+        View::Nat => app.forwards_filter.editing,
         View::Log => app.log.text.editing,
         _ => false,
     };
@@ -441,6 +467,15 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("Enter", "edit"),
                 ("d", "remove"),
                 ("p", "ports"),
+                ("f", "tunnel"),
+                ("/", "search"),
+                ("Up/Down", "choose"),
+            ],
+            View::Nat => vec![
+                ("n", "new"),
+                ("Enter", "edit"),
+                ("Space", "on/off"),
+                ("d", "remove"),
                 ("f", "tunnel"),
                 ("/", "search"),
                 ("Up/Down", "choose"),
@@ -514,7 +549,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
             keys.push(("a", "apply"));
             keys.push(("x", "discard"));
         } else {
-            keys.push(("1-8", "views"));
+            keys.push(("1-9", "views"));
         }
     }
     keys.dedup();

@@ -303,7 +303,7 @@ shows `wl e… frag=1446` at the tunnel, egress); a packet that fits costs one
 comparison. The status says it at the tunnel (`wanderlan status`, the peer
 details of the terminal UI), and the log when the path heals. The setting
 `fragments` decides it per box (`wanderlan settings fragments …`, Settings
-`8`): `auto` (the default) as described, `inside` towards every peer whose
+`9`): `auto` (the default) as described, `inside` towards every peer whose
 path is smaller than a full frame, `outside` never.
 
 IPv6 may only be split by its sender. Towards such a peer the box answers an
@@ -333,7 +333,7 @@ with only the capabilities of the service, in both variants (through
 helpers and directly; the direct one without and with `CAP_PERFMON`):
 `scripts/pi-kernels.sh` says per kernel which way the daemon takes there.
 `wanderlan kernel` says it for the kernel of the box (run as root), and
-`wanderlan status` and Settings (`8`) of the terminal UI the way the
+`wanderlan status` and Settings (`9`) of the terminal UI the way the
 daemon took, why, and the programs that fell back to helpers. (The
 kernels of Raspberry Pi OS 11, 5.15 and 6.1, are built without the VLAN
 filtering of the bridge, which wanderlan needs; there only the programs are

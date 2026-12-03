@@ -66,6 +66,10 @@ map = { 30 = "native" }       # source VLAN 30 = untagged at lab
 tunnel_vlans = { "Ab3dK9xQ…=" = "30-40" }  # hq: that tunnel carries at most 30-40
 # VLAN 30 reaches the internet through lab's own uplink, except 203.0.113.0/24
 breakout = { 30 = { except = ["203.0.113.0/24"] } }
+# port 443 of lab's uplink leads to the camera in VLAN 30, its port 8443
+forward = [
+  { name = "camera", vlan = 30, proto = "tcp", port = 443, to = "10.30.0.5:8443" },
+]
 ```
 
 (The identities are 44 characters each; shortened here.) `map` reads like
@@ -89,7 +93,7 @@ until then the older ones get no changes.
 ## Settings
 
 Every site sets its own settings, each on itself (`wanderlan settings`, or
-Settings `8` in the terminal UI): the commit timeout, the path MTU check
+Settings `9` in the terminal UI): the commit timeout, the path MTU check
 and a fixed MSS in its `local.toml`, its ports in its own entry of the
 network (the other sites connect there; only the site itself may change
 them). The values of `[network]` are only the defaults of the sites
@@ -108,7 +112,7 @@ was not restarted in between.
 
 ![The Settings view of the terminal UI: the settings of this box, each with an explanation](screenshots/settings.svg)
 
-*Settings (`8`): the settings of this box, each with an explanation.*
+*Settings (`9`): the settings of this box, each with an explanation.*
 
 | Key | Default | Meaning |
 |-----|---------|---------|
@@ -123,7 +127,7 @@ was not restarted in between.
 | `site.<id>.name` | | What it is called: `a-z`, `0-9` and `-`, at most 12 characters. Two sites with identities may have the same one. |
 | `site.<id>.address` | | Unique IPv4 address of the site in the transport network (clients behind one NAT share it). |
 | `site.<id>.server` | none | The site this one is a client of (its identity); none: a server. |
-| `site.<id>.changes` | `both` | Of a client: who changes its tunnel to its server (its VLANs, mappings, the VLANs of that tunnel, breakouts, online state): `"server"`, `"client"` or `"both"`. Invitations write `"server"` unless chosen otherwise. A server has none (every server). |
+| `site.<id>.changes` | `both` | Of a client: who changes its tunnel to its server (its VLANs, mappings, the VLANs of that tunnel, breakouts, port forwards, online state): `"server"`, `"client"` or `"both"`. Invitations write `"server"` unless chosen otherwise. A server has none (every server). |
 | `site.<id>.online` | `true` | `false`: the tunnels of the site stay down. Sites that join start with `false`. |
 | `site.<id>.vlans` | `network.vlans` | VLANs this site takes part in. |
 | `site.<id>.own_vlans` | none | The site's own VLANs: on its trunk and towards its own clients, never towards its server. The site itself may always change them. |
@@ -132,6 +136,7 @@ was not restarted in between.
 | `site.<id>.control_port` | `network.control_port` | UDP and TCP port of this site's daemon. Only the site itself changes it (`wanderlan settings control-port`). |
 | `site.<id>.tunnel_port` | its own control port + 1; without one, `network.tunnel_port` | UDP port of this site's tunnels; a tunnel through NAT also sends from the one above. Only the site itself changes it. |
 | `site.<id>.breakout` | none | [Local breakout](local-breakout.md) per VLAN of a client (not of a server; its ID in the network; untagged: 1): `{ <VLAN> = { uplink = "<interface>", except = [<networks>], upnp = true } }`, all optional, e.g. `{ 10 = {}, 20 = { uplink = "ens20", except = ["203.0.113.0/24"], upnp = true } }`; `upnp`, `natpmp` (default `true`): see [UPnP](local-breakout.md#upnp-and-nat-pmp-of-a-breakout). Older sites do not read a network with it: update all sites first. |
+| `site.<id>.forward` | none | [Port forwards](port-forwards.md) of a client (not of a server), one per line: `{ vlan = <VLAN>, proto = "tcp", port = 443, to = "<device>" }` with `proto` `"tcp"` (the default), `"udp"` or `"both"`; `port` one port or a range (`"8000-8010"`: the device gets the same ports); `to` the device (`"10.30.0.5"`, another port `"10.30.0.5:8443"`, IPv6 `"[2001:db8::5]:8443"`, only with a breakout of the VLAN). Optional: `name`, `from` (only these senders, e.g. `["198.51.100.0/24"]`), `uplink` (the interface it comes in at; default: that of the breakout of the VLAN, else the default route), `reflection = false` (no NAT reflection), `enabled = false` (kept but closed). Older sites do not read a network with it: update all sites first. |
 | `self` (local) | | Which site of `network.toml` this host is (its identity). |
 | `trunk` (local) | | The interface carrying the VLANs, or several (`["ens19", "ens22"]`, bridged like switch ports, the first is the main port). |
 | `bridge` (local) | `"br0"` | The name of the bridge of the trunk and the tunnels, for a box that has a `br0` of its own: at most 15 characters, not `wl-…`, not the name of a tunnel, a breakout or a trunk port, not the uplink of a breakout (that one may not be called `br0` either: older versions refuse it). Set it before the setup on such a box (the setup keeps it), or later with `wanderlan settings bridge <name>`: a new name makes a new bridge, and the trunk and the tunnels are off a bridge for a moment. Only the default network of a box has this bridge; further networks bridge their trunks in `wl-<trunk>`. |

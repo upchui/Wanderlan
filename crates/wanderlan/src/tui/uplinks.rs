@@ -198,7 +198,12 @@ impl UplinkPicker {
 
     /// The title of the window.
     pub fn title(&self) -> String {
-        format!("Uplink of the breakout at {}", self.site_name)
+        let what = if matches!(self.form.kind, crate::tui::form::FormKind::Forward(_)) {
+            "port forward"
+        } else {
+            "breakout"
+        };
+        format!("Uplink of the {what} at {}", self.site_name)
     }
 
     /// The value the form has now.

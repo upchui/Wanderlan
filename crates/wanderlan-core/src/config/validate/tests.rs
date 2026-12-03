@@ -1510,6 +1510,134 @@ breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = "ens20", exce
 }
 
 #[test]
+fn port_forwards_are_read_written_and_checked() {
+    let text = r#"
+[network]
+vlans = "native,10-20"
+
+[site.alex]
+address = "10.13.0.103"
+
+[site.site2]
+address = "10.13.0.104"
+server = "alex"
+breakout = { 10 = {} }
+forward = [
+  { name = "web", vlan = 20, port = 443, to = "10.20.0.5:8443", from = ["198.51.100.7/24"] },
+  { vlan = 10, proto = "both", port = "27015-27030", to = "10.10.0.7", reflection = false, enabled = false },
+]
+"#;
+    let local = "self = \"site2\"\ntrunk = \"ens19\"\n";
+    let network = parse_network(text).unwrap().network.unwrap();
+    let forwards = &network.by_name("site2").unwrap().forward;
+    assert_eq!(forwards.len(), 2);
+    let (web, games) = (&forwards[0], &forwards[1]);
+    assert_eq!(web.name.as_deref(), Some("web"));
+    assert_eq!(
+        (web.vlan, web.ports.first, web.to_port),
+        (20, 443, Some(8443))
+    );
+    assert_eq!(web.proto, crate::config::ForwardProto::Tcp);
+    assert!(web.reflection && web.enabled);
+    assert_eq!(
+        web.from.iter().next().unwrap().to_string(),
+        "198.51.100.0/24"
+    );
+    assert_eq!(games.ports.to_string(), "27015-27030");
+    assert!(!games.reflection && !games.enabled);
+    // Both forms carry them, one per line, and read back the same.
+    let lines = "forward = [\n  { name = \"web\", vlan = 20, proto = \"tcp\", port = 443, to = \"10.20.0.5:8443\", from = [\"198.51.100.0/24\"] },\n  { vlan = 10, proto = \"both\", port = \"27015-27030\", to = \"10.10.0.7\", reflection = false, enabled = false },\n]\n";
+    for form in [
+        render_network(&network),
+        crate::config::render_network_wire(&network),
+    ] {
+        assert!(form.contains(lines), "{form}");
+        assert_eq!(
+            parse_network(&form).unwrap().network.unwrap().sites,
+            network.sites
+        );
+    }
+    assert!(load(text, local).is_ok());
+    // Two forwards on the same port.
+    let twice = text.replace(
+        "  { vlan = 10, proto",
+        "  { vlan = 20, port = 443, to = \"10.20.0.6\" },\n  { vlan = 10, proto",
+    );
+    let err = single_error(&twice, local);
+    assert!(
+        err.message.contains("taken by the forward \"web\""),
+        "{err}"
+    );
+    assert_eq!(
+        err.line,
+        Some(line_of(&twice, "[site.site2]", "{ vlan = 20, port"))
+    );
+    // Switched off, it takes nothing.
+    assert!(
+        load(
+            &twice.replace(
+                "to = \"10.20.0.6\" }",
+                "to = \"10.20.0.6\", enabled = false }"
+            ),
+            local
+        )
+        .is_ok()
+    );
+    // A range keeps its numbers; IPv6 needs a breakout; the box's ports.
+    for (from, to, message) in [
+        (
+            "to = \"10.10.0.7\"",
+            "to = \"10.10.0.7:80\"",
+            "a range of ports keeps its numbers",
+        ),
+        (
+            "to = \"10.20.0.5:8443\", from = [\"198.51.100.7/24\"]",
+            "to = \"[2001:db8::5]:8443\"",
+            "an IPv6 device needs a breakout of VLAN 20",
+        ),
+        (
+            "port = 443",
+            "port = 51821",
+            "port 51821 is its control port",
+        ),
+        (
+            "vlan = 20",
+            "vlan = 30",
+            "VLAN 30 is not one of the VLANs of the site",
+        ),
+        (
+            "to = \"10.20.0.5:8443\"",
+            "to = \"192.0.0.8\"",
+            "is the address of the box in the VLAN",
+        ),
+        (
+            "from = [\"198.51.100.7/24\"]",
+            "from = [\"2001:db8::/32\"]",
+            "from 2001:db8::/32 is IPv6",
+        ),
+        ("port = 443", "port = \"9-8\"", "the first port comes first"),
+    ] {
+        let wrong = text.replacen(from, to, 1);
+        let err = single_error(&wrong, local);
+        assert!(err.message.contains(message), "{message}: {err}");
+    }
+    // A server forwards nothing: ignored with a warning.
+    let server = text.replace(
+        "address = \"10.13.0.103\"\n",
+        "address = \"10.13.0.103\"\nforward = [{ vlan = 10, port = 80, to = \"10.10.0.2\" }]\n",
+    );
+    let outcome = load(&server, "self = \"alex\"\ntrunk = \"ens19\"\n").unwrap();
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("is ignored: \"alex\" is a server")),
+        "{:#?}",
+        outcome.warnings
+    );
+}
+
+#[test]
 fn a_site_has_its_own_ports_and_settings() {
     let base = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
     let text = edit(

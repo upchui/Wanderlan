@@ -10,6 +10,7 @@ pub mod breakout;
 pub mod config;
 pub mod datapath;
 pub mod desired;
+pub mod forward;
 pub mod forwarding;
 pub mod identity;
 pub mod join;
