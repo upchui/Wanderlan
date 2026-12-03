@@ -195,6 +195,11 @@ map. After a topology
 change it flushes the learned MAC addresses, again after 10 s and 30 s
 while the other sites follow.
 
+It checks all of it every 30 s, and a second after an interface of
+someone else or an address of the box changes (a PPP or WireGuard
+interface made anew is an uplink with its program at once); not after
+what it changes itself, and not for its own interfaces.
+
 ## Synchronisation
 
 The daemons talk to their tunnel neighbours over UDP on the control port

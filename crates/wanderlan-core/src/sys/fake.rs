@@ -1236,6 +1236,11 @@ impl ObserveOps for FakeNet {
         Ok(rx)
     }
 
+    fn watch_links(&self) -> SysResult<tokio::sync::mpsc::Receiver<super::observe::LinkEvent>> {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        Ok(rx)
+    }
+
     async fn vlan_stats(&self) -> SysResult<Vec<VlanCounters>> {
         Ok(self.lock().vlan_counters.clone())
     }

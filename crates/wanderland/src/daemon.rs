@@ -615,6 +615,8 @@ pub async fn run(args: Args) -> Result<()> {
     }
     let names: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
     let host = Host::new(sys.clone(), names);
+    // One for the box: a new uplink makes every network reconcile.
+    tasks.push(("link watch", crate::link_watch::spawn(&sys, host.clone())));
     let shared = Shared {
         sys,
         host: host.clone(),
@@ -890,6 +892,7 @@ impl Controller {
         let mut second = tokio::time::interval(Duration::from_secs(1));
         second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut applied = self.host.subscribe();
+        let mut links = self.host.subscribe_links();
         loop {
             let next_flush = self.flushes.first().copied();
             let deadline = self.pending.as_ref().map(|p| p.deadline);
@@ -902,6 +905,9 @@ impl Controller {
                         self.reconcile().await;
                     }
                 }
+                // An interface or an address of the box changed (a new
+                // uplink, say): what follows from it, now.
+                Ok(()) = links.changed() => self.reconcile().await,
                 _ = second.tick() => self.every_second().await,
                 Some(input) = inputs.recv() => self.handle(input).await,
                 Some(event) = probe_events.recv() => self.handle(Input::Probe(event)).await,

@@ -1,5 +1,6 @@
 //! Observing the bridge: forwarding database (learned MAC addresses) and
-//! the traffic counters per VLAN and port.
+//! the traffic counters per VLAN and port; and the changes of the
+//! interfaces of the box.
 
 use std::future::Future;
 
@@ -59,6 +60,42 @@ pub enum FdbEvent {
     },
 }
 
+/// A change of an interface of the box or of its addresses
+/// ([`ObserveOps::watch_links`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkEvent {
+    /// Index of the interface.
+    pub index: u32,
+    /// Its name, where the message has it (a link always, an IPv4 address
+    /// its label).
+    pub name: Option<String>,
+    /// What changed.
+    pub change: LinkChange,
+}
+
+/// What changed of an interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkChange {
+    /// The interface is new or changed.
+    New {
+        /// Up, with a carrier.
+        up: bool,
+        /// The index of its bridge (or other master).
+        master: Option<u32>,
+    },
+    /// The interface is gone.
+    Del,
+    /// An address of it came (`added`) or went.
+    Addr {
+        /// The address.
+        address: std::net::IpAddr,
+        /// It came.
+        added: bool,
+        /// Not usable yet (IPv6: the duplicate address detection runs).
+        tentative: bool,
+    },
+}
+
 /// Read access to the forwarding database.
 pub trait ObserveOps: Send + Sync {
     /// All entries of all bridges.
@@ -67,6 +104,11 @@ pub trait ObserveOps: Send + Sync {
     /// Starts watching the forwarding database; changes arrive on the
     /// returned channel until it is dropped.
     fn watch_fdb(&self) -> SysResult<mpsc::Receiver<FdbEvent>>;
+
+    /// Starts watching the interfaces of the box and their addresses
+    /// (RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR); changes
+    /// arrive on the returned channel until it is dropped.
+    fn watch_links(&self) -> SysResult<mpsc::Receiver<LinkEvent>>;
 
     /// The per-VLAN counters of all bridge ports.
     fn vlan_stats(&self) -> impl Future<Output = SysResult<Vec<VlanCounters>>> + Send;

@@ -7,12 +7,15 @@
 //! with the wishes of only some networks would remove what the others built
 //! before a restart. When the box changed, every network hears it
 //! ([`Host::subscribe`]): a network that only waited reconciles again for
-//! what it does after a change (its loop guard, its keepalives).
+//! what it does after a change (its loop guard, its keepalives). What
+//! changes on the box by itself (an interface or an address, see
+//! [`crate::link_watch`]) makes every network reconcile
+//! ([`Host::subscribe_links`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, watch};
 use wanderlan_core::desired::Desired;
@@ -74,6 +77,66 @@ pub struct Host {
     /// Counts the reconciles that made a change (also one that failed
     /// after its first): what was read of the box before is old.
     changed: AtomicU64,
+    /// What the reconciles change on the box now and did last, for the
+    /// link watch.
+    own: std::sync::Mutex<OwnChanges>,
+    /// Counts the changes of the box made by others (interfaces,
+    /// addresses), as the link watch tells them.
+    links: watch::Sender<u64>,
+}
+
+/// What wanderlan changes on the box itself: what the link watch hears
+/// meanwhile and right after is its own doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnChanges {
+    /// A reconcile is changing the box now.
+    pub changing: bool,
+    /// When the last reconcile that changed the box ended.
+    pub ended: Option<Instant>,
+}
+
+impl OwnChanges {
+    /// True while the box is being changed, and for `quiet` after.
+    pub fn busy(&self, now: Instant, quiet: Duration) -> bool {
+        self.changing
+            || self
+                .ended
+                .is_some_and(|at| now.saturating_duration_since(at) < quiet)
+    }
+}
+
+/// The changes of one reconcile: at its end (also one that ends half-way)
+/// counted ([`Host::applied_count`]) and noted ([`Host::own_changes`]).
+struct Changes<'a> {
+    host: &'a Host,
+    made: AtomicBool,
+}
+
+impl<'a> Changes<'a> {
+    fn new(host: &'a Host) -> Self {
+        Self {
+            host,
+            made: AtomicBool::new(false),
+        }
+    }
+
+    /// A change is about to be made.
+    fn change(&self) {
+        if !self.made.swap(true, Ordering::Relaxed) {
+            self.host.own_lock().changing = true;
+        }
+    }
+}
+
+impl Drop for Changes<'_> {
+    fn drop(&mut self) {
+        if *self.made.get_mut() {
+            self.host.changed.fetch_add(1, Ordering::Relaxed);
+            let mut own = self.host.own_lock();
+            own.changing = false;
+            own.ended = Some(Instant::now());
+        }
+    }
 }
 
 struct State {
@@ -95,6 +158,8 @@ impl Host {
             trunks: std::sync::Mutex::new(BTreeMap::new()),
             applied: watch::Sender::new(0),
             changed: AtomicU64::new(0),
+            own: std::sync::Mutex::new(OwnChanges::default()),
+            links: watch::Sender::new(0),
         })
     }
 
@@ -109,11 +174,26 @@ impl Host {
         self.changed.load(Ordering::Relaxed)
     }
 
-    /// Counts a reconcile that made a change (`changed`).
-    fn count(&self, changed: AtomicBool) {
-        if changed.into_inner() {
-            self.changed.fetch_add(1, Ordering::Relaxed);
-        }
+    /// What the reconciles change on the box now and did last.
+    pub fn own_changes(&self) -> OwnChanges {
+        *self.own_lock()
+    }
+
+    fn own_lock(&self) -> std::sync::MutexGuard<'_, OwnChanges> {
+        self.own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The interfaces or addresses of the box changed (not by wanderlan):
+    /// every network reconciles.
+    pub fn links_changed(&self) {
+        self.links.send_modify(|n| *n += 1);
+    }
+
+    /// Tells when the interfaces or addresses of the box changed.
+    pub fn subscribe_links(&self) -> watch::Receiver<u64> {
+        self.links.subscribe()
     }
 
     fn order(&self) -> Vec<String> {
@@ -238,15 +318,12 @@ impl Host {
         if self.order().iter().any(|n| !state.wants.contains_key(n)) {
             return Ok(Applied::waiting());
         }
-        let changed = AtomicBool::new(false);
-        let result = self
-            .apply(&state.wants, network, desired.as_deref(), |c: &Change| {
-                changed.store(true, Ordering::Relaxed);
-                on_change(c);
-            })
-            .await;
-        self.count(changed);
-        result
+        let changes = Changes::new(self);
+        self.apply(&state.wants, network, desired.as_deref(), |c: &Change| {
+            changes.change();
+            on_change(c);
+        })
+        .await
     }
 
     fn note_ports(&self, network: &str, desired: Option<&Desired>) {
@@ -417,12 +494,12 @@ impl Host {
         state.wants.insert(network.to_string(), None);
         self.note_ports(network, None);
         let others = state.wants.iter().any(|(n, d)| n != network && d.is_some());
-        let changed = AtomicBool::new(false);
+        let changes = Changes::new(self);
         let on_change = |c: &Change| {
-            changed.store(true, Ordering::Relaxed);
+            changes.change();
             on_change(c);
         };
-        let result = if others {
+        if others {
             self.apply(&state.wants, network, None, on_change)
                 .await
                 .map(|applied| applied.changes)
@@ -432,9 +509,7 @@ impl Host {
                 self.applied.send_modify(|g| *g += 1);
             }
             result
-        };
-        self.count(changed);
-        result
+        }
     }
 }
 

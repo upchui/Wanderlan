@@ -10,6 +10,21 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A new interface or address makes the networks reconcile at once
+
+- The daemon watches the interfaces of the box and their addresses
+  (RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR), one watch for
+  the box: a change that settled for a second makes every network
+  reconcile. A PPP or WireGuard interface made anew gets its program (the
+  learning behind NAT) within a second or two, not only with the periodic
+  reconcile up to 30 s later.
+- What does not count: wanderlan's own interfaces (the bridges, the
+  tunnels, the breakouts), what changes while a reconcile changes the box
+  and a second after, and what is no change (an address renewed, a link
+  message with the same state).
+- If the kernel refuses the watch, the log says so once and the periodic
+  reconcile does it as before.
+
 ### An update or a downgrade removes what a dead daemon left
 
 - The package runs `wanderland --cleanup` before an update, a downgrade

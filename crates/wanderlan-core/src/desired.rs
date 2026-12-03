@@ -733,7 +733,7 @@ fn breakouts(
 }
 
 /// True for the interfaces wanderlan makes itself.
-fn is_own_interface(name: &str) -> bool {
+pub fn is_own_interface(name: &str) -> bool {
     name == BRIDGE_NAME
         || name.starts_with(SEGMENT_PREFIX)
         || topology::is_tunnel_name(name)

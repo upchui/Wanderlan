@@ -17,6 +17,7 @@ mod history;
 mod host;
 mod invites;
 mod keepalive;
+mod link_watch;
 mod logging;
 mod offload;
 mod perf;

@@ -1,8 +1,11 @@
 //! [`ObserveOps`] with rtnetlink (RTM_GETNEIGH dumps and RTNLGRP_NEIGH,
-//! RTM_GETSTATS dumps for the per-VLAN counters, RTM_GETROUTE lookups).
+//! RTM_GETSTATS dumps for the per-VLAN counters, RTM_GETROUTE lookups,
+//! RTNLGRP_LINK and the groups of the addresses for the link watch).
 
 use futures_util::StreamExt as _;
 use rtnetlink::packet_core::{NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
+use rtnetlink::packet_route::address::{AddressAttribute, AddressFlags, AddressMessage};
+use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use rtnetlink::packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState,
 };
@@ -17,7 +20,7 @@ use tokio::sync::mpsc;
 
 use super::linux::LinuxSystem;
 use super::netlink::Netlink;
-use super::observe::{FdbEntry, FdbEvent, ObserveOps, VlanCounters};
+use super::observe::{FdbEntry, FdbEvent, LinkChange, LinkEvent, ObserveOps, VlanCounters};
 use super::{SysError, SysResult};
 
 /// Kernel ticks per second of `NDA_CACHEINFO` (USER_HZ).
@@ -26,6 +29,76 @@ const USER_HZ: u64 = 100;
 const FDB_RX_BUFFER: usize = 4 * 1024 * 1024;
 /// FDB events waiting for the loop guard at most.
 const FDB_EVENTS: usize = 8192;
+/// Link events waiting for the link watch at most (more are dropped: a
+/// burst makes the networks reconcile all the same).
+const LINK_EVENTS: usize = 1024;
+
+/// A link event of a new or changed interface.
+fn link_new(msg: &LinkMessage) -> LinkEvent {
+    let mut name = None;
+    let mut master = None;
+    for attr in &msg.attributes {
+        match attr {
+            LinkAttribute::IfName(n) => name = Some(n.clone()),
+            LinkAttribute::Controller(m) => master = Some(*m),
+            _ => {}
+        }
+    }
+    let flags = msg.header.flags;
+    LinkEvent {
+        index: msg.header.index,
+        name,
+        change: LinkChange::New {
+            up: flags.contains(LinkFlags::Up) && flags.contains(LinkFlags::Running),
+            master,
+        },
+    }
+}
+
+/// A link event of an address that came or went; `None` without one.
+fn link_addr(msg: &AddressMessage, added: bool) -> Option<LinkEvent> {
+    let mut local = None;
+    let mut address = None;
+    let mut name = None;
+    let mut tentative = false;
+    for attr in &msg.attributes {
+        match attr {
+            AddressAttribute::Local(ip) => local = Some(*ip),
+            AddressAttribute::Address(ip) => address = Some(*ip),
+            AddressAttribute::Label(l) => name = Some(l.clone()),
+            AddressAttribute::Flags(f) => tentative = f.contains(AddressFlags::Tentative),
+            _ => {}
+        }
+    }
+    Some(LinkEvent {
+        index: msg.header.index,
+        // (An IPv4 label is the name of the interface, or that and an alias
+        // after a colon.)
+        name: name.map(|n| n.split(':').next().unwrap_or_default().to_string()),
+        change: LinkChange::Addr {
+            address: local.or(address)?,
+            added,
+            tentative,
+        },
+    })
+}
+
+/// The link event of a message of the link watch, if it is one.
+fn link_event(payload: NetlinkPayload<RouteNetlinkMessage>) -> Option<LinkEvent> {
+    let NetlinkPayload::InnerMessage(msg) = payload else {
+        return None;
+    };
+    match msg {
+        RouteNetlinkMessage::NewLink(m) => Some(link_new(&m)),
+        RouteNetlinkMessage::DelLink(m) => Some(LinkEvent {
+            change: LinkChange::Del,
+            ..link_new(&m)
+        }),
+        RouteNetlinkMessage::NewAddress(m) => link_addr(&m, true),
+        RouteNetlinkMessage::DelAddress(m) => link_addr(&m, false),
+        _ => None,
+    }
+}
 
 /// Parses a bridge FDB message; `None` for other neighbour messages.
 fn parse(msg: &NeighbourMessage) -> Option<FdbEntry> {
@@ -255,6 +328,35 @@ impl ObserveOps for Netlink {
         });
         Ok(rx)
     }
+
+    fn watch_links(&self) -> SysResult<mpsc::Receiver<LinkEvent>> {
+        let (connection, handle, mut messages) = new_multicast_connection(&[
+            MulticastGroup::Link,
+            MulticastGroup::Ipv4Ifaddr,
+            MulticastGroup::Ipv6Ifaddr,
+        ])
+        .map_err(|e| SysError::new("watch the interfaces", e))?;
+        let (tx, rx) = mpsc::channel(LINK_EVENTS);
+        // As the FDB watch: both end together once the receiver is dropped.
+        tokio::spawn(async move {
+            let _handle = handle;
+            let forward = async {
+                while let Some((msg, _)) = messages.next().await {
+                    let Some(event) = link_event(msg.payload) else {
+                        continue;
+                    };
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(event) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                () = connection => {}
+                () = forward => {}
+            }
+        });
+        Ok(rx)
+    }
 }
 
 impl ObserveOps for LinuxSystem {
@@ -276,6 +378,10 @@ impl ObserveOps for LinuxSystem {
 
     fn watch_fdb(&self) -> SysResult<mpsc::Receiver<FdbEvent>> {
         self.net.watch_fdb()
+    }
+
+    fn watch_links(&self) -> SysResult<mpsc::Receiver<LinkEvent>> {
+        self.net.watch_links()
     }
 }
 
