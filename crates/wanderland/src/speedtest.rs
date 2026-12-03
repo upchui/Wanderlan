@@ -25,10 +25,18 @@
 //! * `rps-on`, `rps-off`: S sets RPS of the interface the tunnel to C comes
 //!   in by, for a measurement ([`LEASE`]); answers `OK <interface>` or
 //!   `ERR <why>`.
-//! * `keep-rps-on`, `keep-rps-off` (with `<off bit/s>/<on bit/s>` after the
-//!   magic): S keeps that setting, as measured; answers like `rps-on`.
-//! * `rps-tunnel-on`, `rps-tunnel-off`, `keep-rps-tunnel-on`,
-//!   `keep-rps-tunnel-off`: the same for RPS of S's tunnel interface to C
+//! * `rps-noirq`: the same with RPS on without the cores that take the
+//!   interrupts of the card ([`crate::tuning::Rps::NoIrq`]); `ERR <why>`
+//!   where it has none of its own. An older S does not know it (it answers
+//!   `NO`): it is measured with off and on only.
+//! * `keep-rps-on`, `keep-rps-off`, `keep-rps-noirq` (with `<off bit/s>/<on
+//!   bit/s>` after the magic, and `/<bit/s without the IRQ cores>` where S
+//!   was measured with it): S keeps what all the tunnels of its interface
+//!   speak for, this one among them; answers `OK <interface> <off|on|noirq>
+//!   <tunnels> <off bit/s> <on bit/s>`, and `<bit/s without the IRQ cores>`
+//!   after it where all of them measured it (an older S: `on` or `off`).
+//! * `rps-tunnel-on`, `rps-tunnel-off`, `rps-tunnel-noirq`,
+//!   `keep-rps-tunnel-…`: the same for RPS of S's tunnel interface to C
 //!   (`rps_tunnel`). An older S does not know them (it answers `NO`): its
 //!   tunnel interface is not measured.
 //! * `measured` (with `<down bit/s>/<up bit/s>` after the magic): what the
@@ -57,8 +65,10 @@
 //! percent.
 //!
 //! A calibration ([`calibrate`]) measures both ways with RPS off and on, on
-//! both boxes, a few times each, with frames that fit the path; each box
-//! keeps the setting it received more with (on only if clearly more). First
+//! both boxes, a few times each, with frames that fit the path, and where
+//! either box has the third setting (on without the IRQ cores) a third
+//! round with it (the other box has RPS on meanwhile); each box keeps the
+//! setting it received more with (each only if clearly more). First
 //! RPS of the transport interfaces (`rps_transport`), with that of the
 //! tunnel interfaces off; then, where `rps_tunnel` is `auto` at either end,
 //! RPS of the tunnel interfaces on top of what the transport kept (about
@@ -91,6 +101,7 @@ use crate::rawframe::{Sender, TEST_PORT, Tap};
 use crate::sync_net::{
     LINE_TIMEOUT, NONCE_LEN, Offer, TIMEOUT, hex_decode, hex_encode, read_line, read_tagged,
 };
+use crate::tuning::{Rates, Rps};
 
 const LABEL_REQUEST: &[u8] = b"wanderlan speed request";
 const LABEL_REPLY: &[u8] = b"wanderlan speed reply";
@@ -173,28 +184,32 @@ enum What {
     TcpDown,
     TunnelUp,
     TunnelDown,
-    Rps(bool),
-    KeepRps(bool),
+    Rps(Rps),
+    KeepRps(Rps),
     Measured,
-    RpsTunnel(bool),
-    KeepRpsTunnel(bool),
+    RpsTunnel(Rps),
+    KeepRpsTunnel(Rps),
 }
 
 impl What {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 17] = [
         Self::TcpUp,
         Self::TcpDown,
         Self::TunnelUp,
         Self::TunnelDown,
-        Self::Rps(true),
-        Self::Rps(false),
-        Self::KeepRps(true),
-        Self::KeepRps(false),
+        Self::Rps(Rps::On),
+        Self::Rps(Rps::Off),
+        Self::Rps(Rps::NoIrq),
+        Self::KeepRps(Rps::On),
+        Self::KeepRps(Rps::Off),
+        Self::KeepRps(Rps::NoIrq),
         Self::Measured,
-        Self::RpsTunnel(true),
-        Self::RpsTunnel(false),
-        Self::KeepRpsTunnel(true),
-        Self::KeepRpsTunnel(false),
+        Self::RpsTunnel(Rps::On),
+        Self::RpsTunnel(Rps::Off),
+        Self::RpsTunnel(Rps::NoIrq),
+        Self::KeepRpsTunnel(Rps::On),
+        Self::KeepRpsTunnel(Rps::Off),
+        Self::KeepRpsTunnel(Rps::NoIrq),
     ];
 
     fn name(self) -> &'static str {
@@ -203,15 +218,19 @@ impl What {
             Self::TcpDown => "tcp-down",
             Self::TunnelUp => "tunnel-up",
             Self::TunnelDown => "tunnel-down",
-            Self::Rps(true) => "rps-on",
-            Self::Rps(false) => "rps-off",
-            Self::KeepRps(true) => "keep-rps-on",
-            Self::KeepRps(false) => "keep-rps-off",
+            Self::Rps(Rps::On) => "rps-on",
+            Self::Rps(Rps::Off) => "rps-off",
+            Self::Rps(Rps::NoIrq) => "rps-noirq",
+            Self::KeepRps(Rps::On) => "keep-rps-on",
+            Self::KeepRps(Rps::Off) => "keep-rps-off",
+            Self::KeepRps(Rps::NoIrq) => "keep-rps-noirq",
             Self::Measured => "measured",
-            Self::RpsTunnel(true) => "rps-tunnel-on",
-            Self::RpsTunnel(false) => "rps-tunnel-off",
-            Self::KeepRpsTunnel(true) => "keep-rps-tunnel-on",
-            Self::KeepRpsTunnel(false) => "keep-rps-tunnel-off",
+            Self::RpsTunnel(Rps::On) => "rps-tunnel-on",
+            Self::RpsTunnel(Rps::Off) => "rps-tunnel-off",
+            Self::RpsTunnel(Rps::NoIrq) => "rps-tunnel-noirq",
+            Self::KeepRpsTunnel(Rps::On) => "keep-rps-tunnel-on",
+            Self::KeepRpsTunnel(Rps::Off) => "keep-rps-tunnel-off",
+            Self::KeepRpsTunnel(Rps::NoIrq) => "keep-rps-tunnel-noirq",
         }
     }
 
@@ -239,20 +258,35 @@ struct Ask {
     seconds: u32,
     size: u16,
     magic: [u8; 4],
-    /// What was measured (`<off bit/s>/<on bit/s>` with `keep-rps-*`,
-    /// `<down bit/s>/<up bit/s>` of the client with `measured`).
-    note: Option<(u64, u64)>,
+    /// What was measured (`<off bit/s>/<on bit/s>[/<bit/s without the IRQ
+    /// cores>]` with `keep-rps-*`, `<down bit/s>/<up bit/s>` of the client
+    /// with `measured`); empty for none. An older peer takes two values.
+    note: Vec<u64>,
 }
 
 impl Ask {
     /// A setting of RPS (no measurement).
-    fn rps(what: What, note: Option<(u64, u64)>) -> Self {
+    fn rps(what: What, keep: Option<Rates>) -> Self {
         Self {
             what,
             seconds: 1,
             size: FRAME_MAX,
             magic: [0; 4],
-            note,
+            note: keep.map_or_else(Vec::new, |r| {
+                std::iter::once(r.off)
+                    .chain(Some(r.on))
+                    .chain(r.noirq)
+                    .collect()
+            }),
+        }
+    }
+
+    /// The note of `keep-rps-*`.
+    fn rates(&self) -> Rates {
+        Rates {
+            off: self.note.first().copied().unwrap_or(0),
+            on: self.note.get(1).copied().unwrap_or(0),
+            noirq: self.note.get(2).copied(),
         }
     }
 
@@ -264,8 +298,10 @@ impl Ask {
             self.size,
             hex_encode(&self.magic)
         );
-        if let Some((off, on)) = self.note {
-            line.push_str(&format!(" {off}/{on}"));
+        if !self.note.is_empty() {
+            let values: Vec<String> = self.note.iter().map(ToString::to_string).collect();
+            line.push(' ');
+            line.push_str(&values.join("/"));
         }
         line
     }
@@ -276,11 +312,12 @@ impl Ask {
         let size: u16 = parts.next()?.parse().ok()?;
         let magic = hex_decode::<4>(parts.next()?)?;
         let note = match parts.next() {
-            Some(note) => {
-                let (off, on) = note.split_once('/')?;
-                Some((off.parse().ok()?, on.parse().ok()?))
-            }
-            None => None,
+            Some(note) => note
+                .split('/')
+                .map(|v| v.parse().ok())
+                .collect::<Option<Vec<u64>>>()
+                .filter(|values| (2..=3).contains(&values.len()))?,
+            None => Vec::new(),
         };
         ((1..=wanderlan_core::api::SPEEDTEST_MAX_SECONDS).contains(&seconds)
             && (FRAME_MIN..=FRAME_MAX).contains(&size))
@@ -573,7 +610,7 @@ where
     };
     // What the client measured: kept, nothing to measure here.
     if ask.what == What::Measured {
-        if let Some((down, _)) = ask.note.filter(|(down, _)| *down > 0) {
+        if let Some(down) = ask.note.first().copied().filter(|down| *down > 0) {
             let _ = inputs
                 .send(crate::daemon::Input::MeasuredUp {
                     peer: client,
@@ -638,7 +675,7 @@ where
         }
         // (Answered above.)
         What::Measured => None,
-        What::Rps(on) | What::KeepRps(on) | What::RpsTunnel(on) | What::KeepRpsTunnel(on) => {
+        What::Rps(rps) | What::KeepRps(rps) | What::RpsTunnel(rps) | What::KeepRpsTunnel(rps) => {
             let (keep, stage) = ask.what.rps().unwrap_or((false, Stage::Transport));
             let nic = match stage {
                 Stage::Transport => keyed
@@ -649,26 +686,22 @@ where
             };
             let result = match &nic {
                 Err(why) => Err((*why).to_string()),
-                Ok(nic) if !keep => crate::tuning::try_setting(nic, &client.to_string(), on, LEASE)
-                    .map(|()| nic.clone()),
+                Ok(nic) if !keep => {
+                    crate::tuning::try_setting(nic, &client.to_string(), rps, LEASE)
+                        .map(|()| nic.clone())
+                }
                 // What this tunnel received here, with the others of the
                 // NIC: the NIC keeps what all of them speak for (the peer's
-                // `on` is only its view of this one tunnel).
+                // `rps` is only its view of this one tunnel).
                 Ok(nic) => {
-                    let (off_bps, on_bps) = ask.note.unwrap_or_default();
-                    crate::tuning::record(nic, &client.to_string(), off_bps, on_bps).map(|d| {
-                        let text = side_text(nic, d.on, (off_bps, on_bps), d);
+                    let rates = ask.rates();
+                    crate::tuning::record(nic, &client.to_string(), rates).map(|d| {
+                        let text = side_text(nic, d.rps, rates, d);
                         info!(
                             "Calibrated the receive work with \"{}\": here {text}",
                             keyed.name
                         );
-                        format!(
-                            "{nic} {} {} {} {}",
-                            if d.on { "on" } else { "off" },
-                            d.tunnels,
-                            d.off_bps,
-                            d.on_bps
-                        )
+                        kept_text(nic, d)
                     })
                 }
             };
@@ -676,15 +709,17 @@ where
                 // As this box is set: nothing to show of it.
                 (Err(why), _, _) if why.contains(crate::tuning::FIXED) => None,
                 (Err(why), _, _) if is_busy(why) => None,
+                // The third setting does not exist here: the client asks
+                // for the others next.
+                (Err(_), false, _) if rps == Rps::NoIrq => None,
                 (Err(why), _, Stage::Transport) => Some(TunedBy::Refused(why.clone())),
                 // (The transport's result stays what the status shows.)
                 (Err(_), _, Stage::Tunnel) => None,
                 (Ok(_), false, Stage::Transport) => Some(TunedBy::Measuring),
                 (Ok(_), false, Stage::Tunnel) => None,
                 (Ok(kept), true, _) => {
-                    let (off_bps, on_bps) = ask.note.unwrap_or_default();
                     let text = parse_kept(kept).map_or_else(String::new, |(nic, d)| {
-                        side_text(&nic, d.on, (off_bps, on_bps), d)
+                        side_text(&nic, d.rps, ask.rates(), d)
                     });
                     Some(match stage {
                         Stage::Transport => TunedBy::Kept(text),
@@ -856,14 +891,14 @@ impl Peer {
     async fn rps(
         &self,
         stage: Stage,
-        on: bool,
-        keep: Option<(u64, u64)>,
+        rps: Rps,
+        keep: Option<Rates>,
     ) -> Result<Result<String, String>> {
         let what = match (stage, keep.is_some()) {
-            (Stage::Transport, true) => What::KeepRps(on),
-            (Stage::Transport, false) => What::Rps(on),
-            (Stage::Tunnel, true) => What::KeepRpsTunnel(on),
-            (Stage::Tunnel, false) => What::RpsTunnel(on),
+            (Stage::Transport, true) => What::KeepRps(rps),
+            (Stage::Transport, false) => What::Rps(rps),
+            (Stage::Tunnel, true) => What::KeepRpsTunnel(rps),
+            (Stage::Tunnel, false) => What::RpsTunnel(rps),
         };
         let mut conn = self.connect(&Ask::rps(what, keep)).await?;
         let text = self.reply(&mut conn, TIMEOUT).await?;
@@ -885,7 +920,7 @@ impl Peer {
             seconds: 1,
             size: FRAME_MAX,
             magic: [0; 4],
-            note: Some((down, up)),
+            note: vec![down, up],
         };
         let told = async {
             let mut conn = self.connect(&ask).await?;
@@ -902,7 +937,7 @@ impl Peer {
             seconds,
             size: FRAME_MAX,
             magic: [0; 4],
-            note: None,
+            note: Vec::new(),
         };
         let mut conn = self.connect(&ask).await?;
         let (bytes, took, core) = if up {
@@ -947,7 +982,7 @@ impl Peer {
             seconds,
             size,
             magic,
-            note: None,
+            note: Vec::new(),
         };
         let (sent, arrived, took, core) = if up {
             let mut conn = self.connect(&ask).await?;
@@ -1118,12 +1153,11 @@ async fn measure(peer: &Peer, up: bool) -> Result<u64, String> {
 pub struct Side {
     /// The interface its tunnel packets come in by.
     pub nic: Option<String>,
-    /// RPS on (none: it could not be changed there).
-    pub rps: Option<bool>,
-    /// What it received with RPS off and on (median, bit/s).
-    pub off_bps: u64,
-    /// See `off_bps`.
-    pub on_bps: u64,
+    /// Its setting of RPS (none: it could not be changed there).
+    pub rps: Option<Rps>,
+    /// What it received with each setting (medians, bit/s; on without the
+    /// IRQ cores where it has that).
+    pub rates: Rates,
     /// Why RPS could not be changed there.
     pub why_not: Option<String>,
     /// What its NIC keeps from all of its tunnels.
@@ -1131,55 +1165,63 @@ pub struct Side {
 }
 
 impl Side {
-    /// What it received with the setting its NIC keeps (bit/s): with RPS on
-    /// or off as kept, else (nothing could be changed) the more of both.
+    /// What it received with the setting its NIC keeps (bit/s), else
+    /// (nothing could be changed) the most of all.
     pub fn kept(&self) -> u64 {
-        match self.rps {
-            Some(true) => self.on_bps,
-            Some(false) => self.off_bps,
-            None => self.off_bps.max(self.on_bps),
-        }
+        self.rps
+            .and_then(|rps| self.rates.of(rps))
+            .unwrap_or_else(|| self.rates.best())
     }
 }
 
 /// What a box keeps, in words: the NIC's setting, what this tunnel
 /// measured, and with several tunnels on the NIC what all of them did.
-pub fn side_text(
-    nic: &str,
-    on: bool,
-    (off_bps, on_bps): (u64, u64),
-    card: crate::tuning::Decision,
-) -> String {
-    let rps = if on { "on" } else { "off" };
+pub fn side_text(nic: &str, rps: Rps, rates: Rates, card: crate::tuning::Decision) -> String {
+    let rps = rps.words();
     if card.tunnels > 1 {
         format!(
             "{nic} RPS {rps} (this tunnel: {}; {nic} over {} tunnels: {})",
-            summary(off_bps, on_bps),
+            summary(&rates),
             card.tunnels,
-            summary(card.off_bps, card.on_bps)
+            summary(&card.rates)
         )
     } else {
-        format!("{nic} RPS {rps} ({})", summary(off_bps, on_bps))
+        format!("{nic} RPS {rps} ({})", summary(&rates))
     }
 }
 
-/// `<nic> <on|off> <tunnels> <off bit/s> <on bit/s>`: what the peer's NIC
-/// keeps (the answer to `keep-rps-*`).
+/// The answer to `keep-rps-*`: `<nic> <off|on|noirq> <tunnels> <off bit/s>
+/// <on bit/s>`, and `<bit/s without the IRQ cores>` where all the tunnels
+/// of the NIC measured it (an older peer reads the first five).
+fn kept_text(nic: &str, d: crate::tuning::Decision) -> String {
+    let mut text = format!(
+        "{nic} {} {} {} {}",
+        d.rps.token(),
+        d.tunnels,
+        d.rates.off,
+        d.rates.on
+    );
+    if let Some(noirq) = d.rates.noirq {
+        text.push_str(&format!(" {noirq}"));
+    }
+    text
+}
+
+/// What the peer's NIC keeps, from [`kept_text`].
 fn parse_kept(text: &str) -> Option<(String, crate::tuning::Decision)> {
     let mut parts = text.split_whitespace();
     let nic = parts.next()?.to_string();
-    let on = match parts.next()? {
-        "on" => true,
-        "off" => false,
-        _ => return None,
-    };
+    let rps = Rps::parse(parts.next()?)?;
     Some((
         nic,
         crate::tuning::Decision {
-            on,
+            rps,
             tunnels: parts.next()?.parse().ok()?,
-            off_bps: parts.next()?.parse().ok()?,
-            on_bps: parts.next()?.parse().ok()?,
+            rates: Rates {
+                off: parts.next()?.parse().ok()?,
+                on: parts.next()?.parse().ok()?,
+                noirq: parts.next().and_then(|v| v.parse().ok()),
+            },
         },
     ))
 }
@@ -1211,12 +1253,12 @@ fn median(values: &mut [u64]) -> u64 {
 }
 
 /// What this one tunnel speaks for (what an older peer keeps).
-fn keep_on(off_bps: u64, on_bps: u64) -> bool {
-    crate::tuning::choose(&[(off_bps, on_bps)])
+fn keep_alone(rates: Rates) -> Rps {
+    crate::tuning::choose(&[rates])
 }
 
 /// What was measured, in words.
-pub fn summary(off_bps: u64, on_bps: u64) -> String {
+pub fn summary(rates: &Rates) -> String {
     let words = |bps: u64| {
         #[allow(clippy::cast_precision_loss)]
         let v = bps as f64;
@@ -1226,18 +1268,25 @@ pub fn summary(off_bps: u64, on_bps: u64) -> String {
             format!("{:.0} Mbit/s", v / 1e6)
         }
     };
-    format!("off {}, on {}", words(off_bps), words(on_bps))
+    let mut text = format!("off {}, on {}", words(rates.off), words(rates.on));
+    if let Some(noirq) = rates.noirq {
+        text.push_str(&format!(", without IRQ cores {}", words(noirq)));
+    }
+    text
 }
 
 /// What can be changed for a stage of a calibration: the interface here and
-/// why not, the one of the peer and why not. Asking the peer sets RPS there
-/// off for a moment ([`LEASE`]); that of its tunnel interface stays so for
-/// the transport's stage ([`hold_off`]).
+/// why not, the one of the peer and why not, and whether each has the third
+/// setting (on without the IRQ cores). Asking the peer sets RPS there off
+/// for a moment ([`LEASE`]); that of its tunnel interface stays so for the
+/// transport's stage ([`hold_off`]).
 struct Can {
     here: Option<String>,
     here_why: Option<String>,
+    here_noirq: bool,
     there: Option<String>,
     there_why: Option<String>,
+    there_noirq: bool,
 }
 
 impl Can {
@@ -1255,7 +1304,7 @@ async fn can(peer: &Peer, stage: Stage, nic: Option<String>) -> Result<Can, Stri
         (None, Stage::Transport) => Some("no transport interface to that site known".into()),
         (None, Stage::Tunnel) => Some("no tunnel interface to that site".into()),
     };
-    let there = match peer.rps(stage, false, None).await {
+    let there = match peer.rps(stage, Rps::Off, None).await {
         Ok(there) => there,
         // An older peer does not know RPS of its tunnel interface.
         Err(e) if stage == Stage::Tunnel => Err(format!("{e:#}")),
@@ -1268,13 +1317,43 @@ async fn can(peer: &Peer, stage: Stage, nic: Option<String>) -> Result<Can, Stri
     };
     // Off here too while the other stage measures (with `auto`).
     if let (Some(nic), None) = (&nic, &here_why) {
-        crate::tuning::try_setting(nic, &peer.id.to_string(), false, LEASE)?;
+        crate::tuning::try_setting(nic, &peer.id.to_string(), Rps::Off, LEASE)?;
     }
+    // The third setting, where a box has it. The peer is set so until its
+    // first measurement (each sets both boxes); an older one does not know
+    // it (it answers NO).
+    let here_noirq = match (&nic, &here_why) {
+        (Some(nic), None) => match crate::tuning::without_irq(nic) {
+            Ok(cores) => {
+                debug!("RPS of {nic} is also measured without the IRQ cores {cores:?}");
+                true
+            }
+            Err(why) => {
+                debug!("RPS of {nic} is not measured without the IRQ cores: {why}");
+                false
+            }
+        },
+        _ => false,
+    };
+    let there_noirq = there_why.is_none()
+        && match peer.rps(stage, Rps::NoIrq, None).await {
+            Ok(Ok(_)) => true,
+            Ok(Err(why)) => {
+                debug!("\"{}\" has no RPS without the IRQ cores: {why}", peer.name);
+                false
+            }
+            Err(e) => {
+                debug!("\"{}\" has no RPS without the IRQ cores: {e:#}", peer.name);
+                false
+            }
+        };
     Ok(Can {
         here: nic,
         here_why,
+        here_noirq,
         there,
         there_why,
+        there_noirq,
     })
 }
 
@@ -1282,12 +1361,12 @@ async fn can(peer: &Peer, stage: Stage, nic: Option<String>) -> Result<Can, Stri
 /// was set off ([`can`]): the stage before it takes longer than one lease.
 async fn hold_off(peer: &Peer, off: &Can) {
     if let (Some(nic), None) = (&off.here, &off.here_why)
-        && let Err(why) = crate::tuning::try_setting(nic, &peer.id.to_string(), false, LEASE)
+        && let Err(why) = crate::tuning::try_setting(nic, &peer.id.to_string(), Rps::Off, LEASE)
     {
         debug!("RPS of {nic} not kept off: {why}");
     }
     if off.there_why.is_none() {
-        match peer.rps(Stage::Tunnel, false, None).await {
+        match peer.rps(Stage::Tunnel, Rps::Off, None).await {
             Ok(Ok(_)) => {}
             Ok(Err(why)) => debug!("RPS at \"{}\" not kept off: {why}", peer.name),
             Err(e) => debug!("RPS at \"{}\" not kept off: {e:#}", peer.name),
@@ -1295,10 +1374,11 @@ async fn hold_off(peer: &Peer, off: &Can) {
     }
 }
 
-/// Measures RPS of `stage` off and on, here and there where `can` says so,
-/// both ways, [`RUNS`] times each (alternating, so that a change of the
-/// load hits both alike): what each box received with it off and on
-/// (medians, bit/s), and what each keeps. RPS of `off` (the tunnel
+/// Measures RPS of `stage` off and on, and on without the IRQ cores where
+/// either box has that (the other has it on meanwhile), here and there
+/// where `can` says so, both ways, [`RUNS`] times each (alternating, so
+/// that a change of the load hits all alike): what each box received with
+/// each (medians, bit/s), and what each keeps. RPS of `off` (the tunnel
 /// interfaces while the transport is measured) stays off meanwhile.
 async fn measure_stage(
     peer: &Peer,
@@ -1306,19 +1386,32 @@ async fn measure_stage(
     can: Can,
     off: Option<&Can>,
 ) -> Result<(Side, Side), String> {
-    // [off, on] × runs: what this box received (down) and the peer (up).
-    let mut down = [[0u64; RUNS]; 2];
-    let mut up = [[0u64; RUNS]; 2];
+    let mut settings = vec![Rps::Off, Rps::On];
+    if can.here_noirq || can.there_noirq {
+        settings.push(Rps::NoIrq);
+    }
+    // A box without the third setting: on instead.
+    let setting = |rps: Rps, noirq: bool| {
+        if rps == Rps::NoIrq && !noirq {
+            Rps::On
+        } else {
+            rps
+        }
+    };
+    // Setting × runs: what this box received (down) and the peer (up).
+    let mut down = vec![[0u64; RUNS]; settings.len()];
+    let mut up = vec![[0u64; RUNS]; settings.len()];
     for run in 0..RUNS {
-        for (i, on) in [false, true].into_iter().enumerate() {
+        for (i, rps) in settings.iter().copied().enumerate() {
             if let Some(off) = off {
                 hold_off(peer, off).await;
             }
             if let (Some(nic), None) = (&can.here, &can.here_why) {
-                crate::tuning::try_setting(nic, &peer.id.to_string(), on, LEASE)?;
+                let here = setting(rps, can.here_noirq);
+                crate::tuning::try_setting(nic, &peer.id.to_string(), here, LEASE)?;
             }
             if can.there_why.is_none() {
-                match peer.rps(stage, on, None).await {
+                match peer.rps(stage, setting(rps, can.there_noirq), None).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(why)) => return Err(format!("\"{}\": {why}", peer.name)),
                     Err(e) => return Err(format!("{e:#}")),
@@ -1328,11 +1421,19 @@ async fn measure_stage(
             down[i][run] = measure(peer, false).await?;
         }
     }
-    let [mut down_off, mut down_on] = down;
-    let [mut up_off, mut up_on] = up;
-    let (here_off, here_on) = (median(&mut down_off), median(&mut down_on));
-    let (there_off, there_on) = (median(&mut up_off), median(&mut up_on));
-    if here_off.max(here_on).max(there_off).max(there_on) == 0 {
+    let rates = |runs: &mut [[u64; RUNS]], noirq: bool| Rates {
+        off: median(&mut runs[0]),
+        on: median(&mut runs[1]),
+        noirq: runs
+            .get_mut(2)
+            .filter(|_| noirq)
+            .map(|r| median(&mut r[..])),
+    };
+    let (here_rates, there_rates) = (
+        rates(&mut down, can.here_noirq),
+        rates(&mut up, can.there_noirq),
+    );
+    if here_rates.best().max(there_rates.best()) == 0 {
         return Err(format!(
             "no test frames arrived: the tunnel to \"{}\" is not up at both ends yet",
             peer.name
@@ -1343,31 +1444,29 @@ async fn measure_stage(
     let mut here = Side {
         nic: can.here.clone(),
         rps: None,
-        off_bps: here_off,
-        on_bps: here_on,
+        rates: here_rates,
         why_not: can.here_why.clone(),
         card: None,
     };
     if let (Some(nic), None) = (&can.here, &can.here_why) {
-        let decided = crate::tuning::record(nic, &peer.id.to_string(), here_off, here_on)?;
-        here.rps = Some(decided.on);
+        let decided = crate::tuning::record(nic, &peer.id.to_string(), here_rates)?;
+        here.rps = Some(decided.rps);
         here.card = Some(decided);
     }
     let mut there = Side {
         nic: can.there,
         rps: None,
-        off_bps: there_off,
-        on_bps: there_on,
+        rates: there_rates,
         why_not: can.there_why.clone(),
         card: None,
     };
     if can.there_why.is_none() {
-        let alone = keep_on(there_off, there_on);
-        match peer.rps(stage, alone, Some((there_off, there_on))).await {
+        let alone = keep_alone(there_rates);
+        match peer.rps(stage, alone, Some(there_rates)).await {
             Ok(Ok(kept)) => match parse_kept(&kept) {
                 Some((nic, decided)) => {
                     there.nic = Some(nic);
-                    there.rps = Some(decided.on);
+                    there.rps = Some(decided.rps);
                     there.card = Some(decided);
                 }
                 // An older peer keeps what this tunnel speaks for.
@@ -1385,8 +1484,7 @@ fn unmeasured(nic: Option<String>, why: Option<String>) -> Side {
     Side {
         nic,
         rps: None,
-        off_bps: 0,
-        on_bps: 0,
+        rates: Rates::default(),
         why_not: why,
         card: None,
     }
@@ -1394,8 +1492,9 @@ fn unmeasured(nic: Option<String>, why: Option<String>) -> Side {
 
 /// Measures RPS off and on on the interface the tunnel packets of `peer`
 /// come in by, here (`nic`) and there, both ways, [`RUNS`] times each
-/// (alternating, so that a change of the load hits both alike); each box
-/// keeps what it received more with. About 30 s of full load. Then the
+/// (alternating, so that a change of the load hits both alike), and on
+/// without the IRQ cores where either box has that (half as long again); each
+/// box keeps what it received more with. About 30 s of full load. Then the
 /// same for the tunnel interfaces, where `rps_tunnel` is `auto` at either
 /// end (about 30 s more), on top of what the transport kept; while the
 /// transport is measured, RPS of the tunnel interfaces is off. Where the
@@ -1515,28 +1614,71 @@ mod tests {
             seconds: 5,
             size: 1464,
             magic: [1, 2, 3, 4],
-            note: None,
+            note: Vec::new(),
         };
         assert_eq!(ask.line(), "tunnel-up 5 1464 01020304");
         assert_eq!(Ask::parse(ask.line().split_whitespace()), Some(ask));
-        let keep = Ask::rps(What::KeepRps(false), Some((1_400_000_000, 900_000_000)));
+        let two = |off, on| Rates {
+            off,
+            on,
+            noirq: None,
+        };
+        let keep = Ask::rps(
+            What::KeepRps(Rps::Off),
+            Some(two(1_400_000_000, 900_000_000)),
+        );
         assert_eq!(
             keep.line(),
             "keep-rps-off 1 1514 00000000 1400000000/900000000"
         );
         assert_eq!(Ask::parse(keep.line().split_whitespace()), Some(keep));
         // The tunnel interface's RPS, and every measurement by its name.
-        let tunnel = Ask::rps(What::KeepRpsTunnel(true), Some((1_000, 1_200)));
+        let tunnel = Ask::rps(What::KeepRpsTunnel(Rps::On), Some(two(1_000, 1_200)));
         assert_eq!(
             tunnel.line(),
             "keep-rps-tunnel-on 1 1514 00000000 1000/1200"
         );
         assert_eq!(Ask::parse(tunnel.line().split_whitespace()), Some(tunnel));
+        // Three values where the peer has the third setting.
+        let rates = Rates {
+            noirq: Some(1_400),
+            ..two(1_000, 1_200)
+        };
+        let noirq = Ask::rps(What::KeepRps(Rps::NoIrq), Some(rates));
+        assert_eq!(
+            noirq.line(),
+            "keep-rps-noirq 1 1514 00000000 1000/1200/1400"
+        );
+        assert_eq!(
+            Ask::parse(noirq.line().split_whitespace()).map(|a| a.rates()),
+            Some(rates)
+        );
         for what in What::ALL {
             assert_eq!(What::parse(what.name()), Some(what));
         }
-        assert_eq!(What::RpsTunnel(false).rps(), Some((false, Stage::Tunnel)));
-        assert_eq!(What::KeepRps(true).rps(), Some((true, Stage::Transport)));
+        assert_eq!(
+            What::RpsTunnel(Rps::Off).rps(),
+            Some((false, Stage::Tunnel))
+        );
+        assert_eq!(
+            What::KeepRps(Rps::NoIrq).rps(),
+            Some((true, Stage::Transport))
+        );
+        // What a NIC keeps, from a newer peer and from an older one.
+        let kept = crate::tuning::Decision {
+            rps: Rps::NoIrq,
+            tunnels: 2,
+            rates,
+        };
+        assert_eq!(kept_text("eth0", kept), "eth0 noirq 2 1000 1200 1400");
+        assert_eq!(
+            parse_kept(&kept_text("eth0", kept)),
+            Some(("eth0".into(), kept))
+        );
+        assert_eq!(
+            parse_kept("eth0 on 1 1000 1200").map(|(_, d)| (d.rps, d.rates)),
+            Some((Rps::On, two(1_000, 1_200)))
+        );
         assert_eq!(What::TunnelUp.rps(), None);
         assert_eq!(
             Ask::parse("tunnel-up 60 1464 01020304".split_whitespace()),
@@ -1573,14 +1715,26 @@ mod tests {
 
     #[test]
     fn rps_stays_on_only_if_clearly_better() {
+        let two = |off, on| Rates {
+            off,
+            on,
+            noirq: None,
+        };
         assert_eq!(median(&mut [5, 1, 3]), 3);
-        assert!(!keep_on(1_000, 1_050), "within the noise");
-        assert!(keep_on(1_000, 1_100));
-        assert!(!keep_on(1_000, 0));
-        assert!(!keep_on(1_400, 900));
+        assert_eq!(keep_alone(two(1_000, 1_050)), Rps::Off, "within the noise");
+        assert_eq!(keep_alone(two(1_000, 1_100)), Rps::On);
+        assert_eq!(keep_alone(two(1_000, 0)), Rps::Off);
+        assert_eq!(keep_alone(two(1_400, 900)), Rps::Off);
         assert_eq!(
-            summary(1_400_000_000, 900_000_000),
+            summary(&two(1_400_000_000, 900_000_000)),
             "off 1.40 Gbit/s, on 900 Mbit/s"
+        );
+        assert_eq!(
+            summary(&Rates {
+                noirq: Some(1_600_000_000),
+                ..two(1_400_000_000, 900_000_000)
+            }),
+            "off 1.40 Gbit/s, on 900 Mbit/s, without IRQ cores 1.60 Gbit/s"
         );
     }
 }

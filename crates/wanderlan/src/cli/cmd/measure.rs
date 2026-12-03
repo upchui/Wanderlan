@@ -37,7 +37,7 @@ pub(crate) async fn tune(socket: &Path, site: &str, json: bool) -> Result<ExitCo
     let client = connect(socket).await?;
     if !json {
         println!(
-            "Measuring with RPS off and on, both ways (about 30 s; with rps-tunnel auto 30 s more) …"
+            "Measuring with RPS off and on, both ways, and on without the IRQ cores where a card has interrupts of its own (about 30-45 s; with rps-tunnel auto as long again) …"
         );
     }
     let tune: Tune = client
@@ -52,11 +52,14 @@ pub(crate) async fn tune(socket: &Path, site: &str, json: bool) -> Result<ExitCo
     }
     let line = |who: &str, side: &TuneSide| {
         let nic = side.nic.as_deref().unwrap_or("?");
-        let measured = format!(
+        let mut measured = format!(
             "received with RPS off {}, on {}",
             format_rate(side.off_bps),
             format_rate(side.on_bps)
         );
+        if let Some(bps) = side.noirq_bps {
+            measured.push_str(&format!(", on without IRQ cores {}", format_rate(bps)));
+        }
         match (side.rps, &side.why_not) {
             // Not measured (only the tunnel interfaces were).
             (None, Some(why)) if side.off_bps == 0 && side.on_bps == 0 => {
@@ -64,7 +67,11 @@ pub(crate) async fn tune(socket: &Path, site: &str, json: bool) -> Result<ExitCo
             }
             (Some(on), _) => println!(
                 "  {who:<12} {nic}: RPS {} ({measured})",
-                if on { "on" } else { "off" }
+                match (on, side.noirq) {
+                    (true, true) => "on without IRQ cores",
+                    (true, false) => "on",
+                    (false, _) => "off",
+                }
             ),
             (None, why) => println!(
                 "  {who:<12} {nic}: unchanged{} ({measured})",
@@ -81,7 +88,9 @@ pub(crate) async fn tune(socket: &Path, site: &str, json: bool) -> Result<ExitCo
         line("here", here);
         line(&tune.peer, there);
     }
-    println!("RPS stays on only where it received at least 10 % more than without.");
+    println!(
+        "RPS stays on only where it received at least 10 % more than without; on without the IRQ cores (the cores that take the card's interrupts) only where that received 10 % more again."
+    );
     Ok(ExitCode::SUCCESS)
 }
 

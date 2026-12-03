@@ -8,14 +8,18 @@
 //! packets, the bridge, tc, nftables. RPS hands the packets to the other
 //! cores by their flow. On bare metal that can double the throughput; in a
 //! VM every hand-off is an expensive interrupt (with two cores it cost a
-//! third). `auto` measures it (see `speedtest::calibrate`): both settings
-//! with each peer, through its tunnel. A NIC carries the tunnels to several
-//! peers and RPS is one setting of the NIC: each tunnel's measurement is
-//! kept, and the NIC gets what all of them together speak for ([`choose`]:
-//! on only if it brings clearly more in total and no tunnel clearly less);
-//! a tunnel that is gone drops out. Only NICs with one queue, on a box with
-//! more than one core, where nobody set RPS before; the old value comes
-//! back when wanderlan stops, resets, or the setting goes back to `off`.
+//! third). `auto` measures it (see `speedtest::calibrate`): off and on with
+//! each peer, through its tunnel, and where the NIC has interrupts of its
+//! own a third setting, [`Rps::NoIrq`]: on, but without the cores that take
+//! them ([`irq_cpus`]; its NAPI poll runs there, and that core is the
+//! busiest anyway). A NIC carries the tunnels to several peers and RPS is
+//! one setting of the NIC: each tunnel's measurement is kept, and the NIC
+//! gets what all of them together speak for ([`choose`]: a setting only if
+//! it brings clearly more in total than the one before it, and no tunnel
+//! clearly less); a tunnel that is gone drops out. Only NICs with one
+//! queue, on a box with more than one core, where nobody set RPS before;
+//! the old value comes back when wanderlan stops, resets, or the setting
+//! goes back to `off`.
 //!
 //! A tunnel interface (`vx…`) has one receive queue: its frames, once
 //! unpacked, are handed on by `netif_receive_skb` of the GRO cells of the
@@ -23,6 +27,8 @@
 //! its measurement is that of its peer alone. The uplinks clear the hash of
 //! the tunnel packets for it (`wanderlan_core::sys::rehash`): else the
 //! frames would keep that of their outer flow, one for a tunnel through NAT.
+//! Its third setting leaves out the cores of the interrupts of the NICs its
+//! tunnel packets come in by.
 //!
 //! RPS of a VLAN interface or a bond does nothing: their frames come in on
 //! the real NIC (where RPS picks the core) and are only handed on to them
@@ -50,6 +56,78 @@ const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const CPUS_ONLINE: &str = "/sys/devices/system/cpu/online";
 /// The CPUs kept free for other work (`isolcpus`), the same form.
 const CPUS_ISOLATED: &str = "/sys/devices/system/cpu/isolated";
+/// Where the interrupts are (`interrupts`, `irq/<n>/…`).
+const PROC: &str = "/proc";
+
+/// A setting of RPS of a NIC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Rps {
+    /// Off: the core that takes a frame from the NIC does all its work.
+    #[default]
+    Off,
+    /// On: over every usable core.
+    On,
+    /// On, over the usable cores without those that take the interrupts of
+    /// the NIC ([`irq_cpus`]; for a tunnel interface those of its
+    /// transport). Only where that leaves some out and some in.
+    NoIrq,
+}
+
+impl Rps {
+    /// Its name in the protocol of the speed test.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::NoIrq => "noirq",
+        }
+    }
+
+    /// In words.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::NoIrq => "on without IRQ cores",
+        }
+    }
+
+    /// The setting of [`Rps::token`].
+    pub fn parse(token: &str) -> Option<Self> {
+        [Self::Off, Self::On, Self::NoIrq]
+            .into_iter()
+            .find(|r| r.token() == token)
+    }
+}
+
+/// What one tunnel received through a NIC with each setting of RPS (bit/s;
+/// for a NIC: together over its tunnels).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rates {
+    /// With RPS off.
+    pub off: u64,
+    /// With RPS on.
+    pub on: u64,
+    /// With [`Rps::NoIrq`], where it was measured (for a NIC: by every one
+    /// of its tunnels).
+    pub noirq: Option<u64>,
+}
+
+impl Rates {
+    /// With `rps`, where it was measured.
+    pub fn of(&self, rps: Rps) -> Option<u64> {
+        match rps {
+            Rps::Off => Some(self.off),
+            Rps::On => Some(self.on),
+            Rps::NoIrq => self.noirq,
+        }
+    }
+
+    /// The most of all.
+    pub fn best(&self) -> u64 {
+        self.off.max(self.on).max(self.noirq.unwrap_or(0))
+    }
+}
 
 /// What wanderlan knows about one NIC whose RPS it may set.
 #[derive(Debug, Clone)]
@@ -68,13 +146,17 @@ struct Nic {
     lease: Option<Lease>,
     /// What each tunnel received through it, by peer (`auto`).
     tunnels: BTreeMap<String, Measured>,
+    /// The NICs whose interrupts [`Rps::NoIrq`] stays away from: itself,
+    /// for a tunnel interface the NICs of its transport.
+    irq_from: Vec<String>,
+    /// What [`Nic::apply`] wrote last.
+    written: Option<String>,
 }
 
-/// What one tunnel received through a NIC with RPS off and on (bit/s).
+/// What one tunnel received through a NIC with each setting.
 #[derive(Debug, Clone, Copy)]
 struct Measured {
-    off_bps: u64,
-    on_bps: u64,
+    rates: Rates,
     at: Instant,
     /// The tunnel is up: only then it counts for the NIC (one that is down
     /// for a while keeps its measurement).
@@ -84,7 +166,7 @@ struct Measured {
 /// RPS of a NIC set for the measurements of one calibration.
 #[derive(Debug, Clone)]
 struct Lease {
-    on: bool,
+    rps: Rps,
     until: Instant,
     /// The peer the calibration is with: only it changes or ends the lease.
     peer: String,
@@ -96,76 +178,111 @@ pub const LEASED: &str = "is being measured with another peer";
 pub const FIXED: &str = "is fixed by the setting";
 
 impl Nic {
-    /// RPS on now: as the setting says, as measured, or for a measurement.
-    fn on(&self) -> bool {
+    /// RPS now: as the setting says, as measured, or for a measurement.
+    fn rps(&self) -> Rps {
         match (&self.lease, self.mode) {
-            (Some(lease), RpsMode::Auto) => lease.on,
-            (_, RpsMode::On) => true,
-            (_, RpsMode::Off) => false,
-            (_, RpsMode::Auto) => decision(self).on,
+            (Some(lease), RpsMode::Auto) => lease.rps,
+            (_, RpsMode::On) => Rps::On,
+            (_, RpsMode::Off) => Rps::Off,
+            (_, RpsMode::Auto) => decision(self).rps,
         }
     }
 
-    /// Writes what [`Nic::on`] says.
-    fn apply(&self, name: &str) {
-        let value = if self.on() {
-            usable_mask()
-        } else {
-            self.original.clone()
-        };
-        if let Err(e) = write(&self.path, &value) {
-            debug!("Cannot set RPS of {name}: {e}");
+    /// The value of `rps_cpus` for [`Nic::rps`]; [`Rps::NoIrq`] as
+    /// [`Rps::On`] where the interrupts moved so that it would leave out
+    /// none or every core.
+    fn value(&self, name: &str) -> String {
+        match self.rps() {
+            Rps::Off => self.original.clone(),
+            Rps::On => usable_mask(),
+            Rps::NoIrq => noirq_cpus(&self.irq_from).map_or_else(
+                |why| {
+                    debug!("RPS of {name} over every core: {why}");
+                    usable_mask()
+                },
+                |(cpus, _)| mask(&cpus),
+            ),
+        }
+    }
+
+    /// Writes what [`Nic::rps`] says.
+    fn apply(&mut self, name: &str) {
+        let value = self.value(name);
+        match write(&self.path, &value) {
+            Ok(()) => self.written = Some(value),
+            Err(e) => debug!("Cannot set RPS of {name}: {e}"),
         }
     }
 }
 
-/// RPS stays on only with at least this share (percent) of what off got,
-/// over all tunnels of a NIC: clearly more, not noise.
+/// A setting is kept only with at least this share (percent) of what the
+/// one before it got, over all tunnels of a NIC: clearly more, not noise.
 pub const CLEARLY_MORE: u64 = 110;
 /// ... and no tunnel may get less than this share (percent).
 const AT_LEAST: u64 = 90;
 
-/// The setting of a NIC from what its tunnels received with RPS off and on
-/// (bit/s): on only if clearly more in total, and no tunnel clearly less.
-pub fn choose(tunnels: &[(u64, u64)]) -> bool {
-    let off: u128 = tunnels.iter().map(|(off, _)| u128::from(*off)).sum();
-    let on: u128 = tunnels.iter().map(|(_, on)| u128::from(*on)).sum();
-    on > 0
-        && on * 100 >= off * u128::from(CLEARLY_MORE)
-        && tunnels
-            .iter()
-            .all(|(off, on)| u128::from(*on) * 100 >= u128::from(*off) * u128::from(AT_LEAST))
+/// The setting of a NIC from what its tunnels received with each (bit/s):
+/// on only if it got clearly more in total than off and no tunnel clearly
+/// less; on without the IRQ cores only if every tunnel measured it and it
+/// got clearly more than what is kept without it, and no tunnel clearly
+/// less. Of two within the noise, the one that changes less stays.
+pub fn choose(tunnels: &[Rates]) -> Rps {
+    let better = |than: Rps, rps: Rps| {
+        let (mut before, mut after) = (0u128, 0u128);
+        for t in tunnels {
+            let (Some(a), Some(b)) = (t.of(than), t.of(rps)) else {
+                return false;
+            };
+            let (a, b) = (u128::from(a), u128::from(b));
+            if b * 100 < a * u128::from(AT_LEAST) {
+                return false;
+            }
+            before += a;
+            after += b;
+        }
+        after > 0 && after * 100 >= before * u128::from(CLEARLY_MORE)
+    };
+    let mut kept = Rps::Off;
+    for rps in [Rps::On, Rps::NoIrq] {
+        if better(kept, rps) {
+            kept = rps;
+        }
+    }
+    kept
 }
 
 /// What a NIC keeps, from the measurements of its tunnels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
-    /// RPS on.
-    pub on: bool,
+    /// Its setting.
+    pub rps: Rps,
     /// The tunnels measured on it.
     pub tunnels: usize,
-    /// What they received with RPS off, together (bit/s).
-    pub off_bps: u64,
-    /// ... and with RPS on.
-    pub on_bps: u64,
+    /// What they received with each setting, together (bit/s; on without
+    /// the IRQ cores where every one of them measured it).
+    pub rates: Rates,
 }
 
 fn decision(entry: &Nic) -> Decision {
-    let measured: Vec<(u64, u64)> = entry
+    let measured: Vec<Rates> = entry
         .tunnels
         .values()
         .filter(|m| m.up)
-        .map(|m| (m.off_bps, m.on_bps))
+        .map(|m| m.rates)
         .collect();
+    let sum = |rps: Rps| {
+        measured
+            .iter()
+            .try_fold(0u64, |sum, r| r.of(rps).map(|bps| sum.saturating_add(bps)))
+    };
     Decision {
-        on: choose(&measured),
+        rps: choose(&measured),
         tunnels: measured.len(),
-        off_bps: measured
-            .iter()
-            .fold(0, |sum, (o, _)| sum.saturating_add(*o)),
-        on_bps: measured
-            .iter()
-            .fold(0, |sum, (_, n)| sum.saturating_add(*n)),
+        rates: Rates {
+            off: sum(Rps::Off).unwrap_or(0),
+            on: sum(Rps::On).unwrap_or(0),
+            noirq: sum(Rps::NoIrq).filter(|_| !measured.is_empty()),
+        },
     }
 }
 
@@ -175,9 +292,24 @@ fn decision(entry: &Nic) -> Decision {
 struct State {
     nics: BTreeMap<String, Nic>,
     wanted: BTreeMap<String, BTreeMap<String, RpsMode>>,
+    /// By network: the transport interface the packets of each tunnel
+    /// interface come in by.
+    under: BTreeMap<String, BTreeMap<String, String>>,
     /// NICs that cannot be changed (several queues, set by someone else,
     /// `/sys` read-only), with why: said once.
     cannot: BTreeMap<String, String>,
+}
+
+impl State {
+    /// The NICs whose interrupts [`Rps::NoIrq`] of `nic` stays away from:
+    /// for a tunnel interface those below its transport ([`real_nics`]),
+    /// else `nic` itself.
+    fn irq_from(&self, nic: &str) -> Vec<String> {
+        self.under
+            .values()
+            .find_map(|under| under.get(nic))
+            .map_or_else(|| vec![nic.to_string()], |transport| real_nics(transport))
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -191,8 +323,10 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
 /// interfaces with `rps_transport`, its trunk ports with `rps_trunk`, its
 /// tunnel interfaces with `rps_tunnel`; a VLAN interface or bond stands for
 /// the NICs below it, [`real_nics`]). Several networks on one NIC: `auto`
-/// before `on` before `off`.
-pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
+/// before `on` before `off`. `under`: the transport interface the packets
+/// of each tunnel interface come in by (the interrupts [`Rps::NoIrq`] of
+/// the tunnel interface stays away from).
+pub fn want(network: &str, nics: BTreeMap<String, RpsMode>, under: BTreeMap<String, String>) {
     let mut real: BTreeMap<String, RpsMode> = BTreeMap::new();
     for (name, mode) in nics {
         for nic in real_nics(&name) {
@@ -210,6 +344,17 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
             .map(|(n, nic)| (n.clone(), nic.ifindex))
             .collect();
         state.wanted.insert(network.to_string(), nics);
+        state.under.insert(network.to_string(), under);
+        let from: Vec<(String, Vec<String>)> = state
+            .nics
+            .keys()
+            .map(|n| (n.clone(), state.irq_from(n)))
+            .collect();
+        for (name, from) in from {
+            if let Some(nic) = state.nics.get_mut(&name) {
+                nic.irq_from = from;
+            }
+        }
         let mut modes: BTreeMap<String, RpsMode> = BTreeMap::new();
         for wanted in state.wanted.values() {
             for (nic, mode) in wanted {
@@ -275,6 +420,7 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
             match prepare(&name) {
                 Ok(mut nic) => {
                     nic.mode = mode;
+                    nic.irq_from = state.irq_from(&name);
                     nic.apply(&name);
                     if mode == RpsMode::On {
                         info!(
@@ -291,6 +437,13 @@ pub fn want(network: &str, nics: BTreeMap<String, RpsMode>) {
                         state.cannot.insert(name, why);
                     }
                 }
+            }
+        }
+        // Without the IRQ cores: after them where they moved (irqbalance)
+        // or the transport of a tunnel interface changed.
+        for (name, nic) in &mut state.nics {
+            if nic.rps() == Rps::NoIrq && nic.written.as_deref() != Some(nic.value(name).as_str()) {
+                nic.apply(name);
             }
         }
         if !state
@@ -381,6 +534,8 @@ fn prepare(nic: &str) -> Result<Nic, String> {
         mode: RpsMode::Off,
         lease: None,
         tunnels: BTreeMap::new(),
+        irq_from: vec![nic.to_string()],
+        written: None,
     })
 }
 
@@ -397,17 +552,20 @@ fn write(path: &Path, value: &str) -> Result<(), String> {
 /// Sets RPS of `nic` (of every NIC below it, [`real_nics`]) for a
 /// measurement with `peer`, until `lease` ends (then back to what was
 /// decided). Only with `auto`, and not while a calibration with another
-/// peer measures on it.
-pub fn try_setting(nic: &str, peer: &str, on: bool, lease: Duration) -> Result<(), String> {
+/// peer measures on it; [`Rps::NoIrq`] only where [`without_irq`] has it.
+pub fn try_setting(nic: &str, peer: &str, rps: Rps, lease: Duration) -> Result<(), String> {
     if let Some(why) = cannot(nic) {
         return Err(why);
     }
+    if rps == Rps::NoIrq {
+        without_irq(nic)?;
+    }
     real_nics(nic)
         .iter()
-        .try_for_each(|real| try_setting_one(real, peer, on, lease))
+        .try_for_each(|real| try_setting_one(real, peer, rps, lease))
 }
 
-fn try_setting_one(nic: &str, peer: &str, on: bool, lease: Duration) -> Result<(), String> {
+fn try_setting_one(nic: &str, peer: &str, rps: Rps, lease: Duration) -> Result<(), String> {
     with(|state| {
         let entry = state.nics.get_mut(nic).ok_or("not looked after")?;
         if entry
@@ -418,44 +576,56 @@ fn try_setting_one(nic: &str, peer: &str, on: bool, lease: Duration) -> Result<(
             return Err(format!("RPS of {nic} {LEASED}"));
         }
         entry.lease = Some(Lease {
-            on,
+            rps,
             until: Instant::now() + lease,
             peer: peer.to_string(),
         });
-        let value = if on {
-            usable_mask()
-        } else {
-            entry.original.clone()
-        };
-        write(&entry.path, &value)
+        let value = entry.value(nic);
+        write(&entry.path, &value)?;
+        entry.written = Some(value);
+        Ok(())
     })
     .unwrap_or_else(|| Err("internal error".into()))
 }
 
+/// The cores [`Rps::NoIrq`] of `nic` (of every NIC below it, [`real_nics`])
+/// leaves out, or why it does not exist there (an interface without
+/// interrupts of its own: a veth; or they go to every core or to none RPS
+/// uses).
+pub fn without_irq(nic: &str) -> Result<BTreeSet<usize>, String> {
+    let mut cores = BTreeSet::new();
+    for real in real_nics(nic) {
+        let from = with(|state| state.nics.get(&real).map(|n| n.irq_from.clone()))
+            .flatten()
+            .ok_or_else(|| format!("RPS of {real} is not looked after"))?;
+        cores.extend(noirq_cpus(&from)?.1);
+    }
+    Ok(cores)
+}
+
 /// What the tunnel to `peer` received through `nic` (every NIC below it,
-/// [`real_nics`]) with RPS off and on: kept with the others of the NIC,
-/// which gets the setting all of them speak for (the measurement's own
-/// setting ends). Only with `auto`. What the first of them decided.
-pub fn record(nic: &str, peer: &str, off_bps: u64, on_bps: u64) -> Result<Decision, String> {
+/// [`real_nics`]) with each setting: kept with the others of the NIC, which
+/// gets the setting all of them speak for (the measurement's own setting
+/// ends). Only with `auto`. What the first of them decided.
+pub fn record(nic: &str, peer: &str, rates: Rates) -> Result<Decision, String> {
     if let Some(why) = cannot(nic) {
         return Err(why);
     }
     let mut first = None;
     for real in real_nics(nic) {
-        let decided = record_one(&real, peer, off_bps, on_bps)?;
+        let decided = record_one(&real, peer, rates)?;
         first.get_or_insert(decided);
     }
     first.ok_or_else(|| "internal error".into())
 }
 
-fn record_one(nic: &str, peer: &str, off_bps: u64, on_bps: u64) -> Result<Decision, String> {
+fn record_one(nic: &str, peer: &str, rates: Rates) -> Result<Decision, String> {
     with(|state| {
         let entry = state.nics.get_mut(nic).ok_or("not looked after")?;
         entry.tunnels.insert(
             peer.to_string(),
             Measured {
-                off_bps,
-                on_bps,
+                rates,
                 at: Instant::now(),
                 up: true,
             },
@@ -477,7 +647,7 @@ fn record_one(nic: &str, peer: &str, off_bps: u64, on_bps: u64) -> Result<Decisi
 pub fn tunnels(up: &BTreeSet<String>, down: &BTreeSet<String>, removed: &BTreeSet<String>) {
     with(|state| {
         for (name, nic) in &mut state.nics {
-            let before = nic.on();
+            let before = nic.rps();
             nic.tunnels.retain(|peer, _| !removed.contains(peer));
             for (peer, measured) in &mut nic.tunnels {
                 if up.contains(peer) {
@@ -486,7 +656,7 @@ pub fn tunnels(up: &BTreeSet<String>, down: &BTreeSet<String>, removed: &BTreeSe
                     measured.up = false;
                 }
             }
-            if nic.on() != before {
+            if nic.rps() != before {
                 nic.apply(name);
             }
         }
@@ -524,6 +694,7 @@ pub fn calibrated(nic: &str) -> Option<Calibrated> {
 pub fn restore_all() {
     with(|state| {
         state.wanted.clear();
+        state.under.clear();
         state.cannot.clear();
         for (name, nic) in std::mem::take(&mut state.nics) {
             put_back(&name, &nic.path, nic.ifindex, &nic.original);
@@ -734,6 +905,136 @@ pub fn usable_mask() -> String {
     mask(&usable_cpus())
 }
 
+/// The cores [`Rps::NoIrq`] spreads over, and the IRQ cores of `cards` it
+/// leaves out ([`irq_cpus`]); or why there is no such setting.
+fn noirq_cpus(cards: &[String]) -> Result<(BTreeSet<usize>, BTreeSet<usize>), String> {
+    let irq: BTreeSet<usize> = cards.iter().flat_map(|c| irq_cpus(c)).collect();
+    let usable = usable_cpus();
+    let (out, rest): (BTreeSet<usize>, BTreeSet<usize>) =
+        usable.iter().partition(|cpu| irq.contains(cpu));
+    let cards = cards.join(", ");
+    if irq.is_empty() {
+        Err(format!(
+            "no interrupts of {cards} found (not a card of its own)"
+        ))
+    } else if rest.is_empty() {
+        Err(format!("the interrupts of {cards} go to every core"))
+    } else if out.is_empty() {
+        Err(format!("the interrupts of {cards} go to no core RPS uses"))
+    } else {
+        Ok((rest, out))
+    }
+}
+
+/// The cores that take the interrupts of the NIC `nic`: its NAPI poll runs
+/// there, and without RPS all the work of what it receives. Its MSI
+/// interrupts (`device/msi_irqs`), or without them the lines of
+/// `/proc/interrupts` named after it (a card of the SoC, as on a Pi; a
+/// virtio device by its own name, `virtio<n>-input.0`), each on the cores
+/// of `/proc/irq/<n>/effective_affinity_list` (else `smp_affinity_list`).
+/// One that came less than 1 % as often as the busiest of them does not
+/// count (the link state, the configuration of virtio). None for an
+/// interface without a device (a veth, a bridge, a tunnel), nor for a card
+/// on USB (its interrupts are those of the USB controller).
+pub fn irq_cpus(nic: &str) -> BTreeSet<usize> {
+    irq_cpus_in(Path::new(NET), Path::new(PROC), nic)
+}
+
+fn irq_cpus_in(net: &Path, proc: &Path, nic: &str) -> BTreeSet<usize> {
+    let device = net.join(nic).join("device");
+    if !device.is_dir() {
+        return BTreeSet::new();
+    }
+    let lines = interrupts(&std::fs::read_to_string(proc.join("interrupts")).unwrap_or_default());
+    let mut irqs: Vec<u32> = std::fs::read_dir(device.join("msi_irqs"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if irqs.is_empty() {
+        let mut names = vec![nic.to_string()];
+        names.extend(
+            std::fs::canonicalize(&device)
+                .ok()
+                .and_then(|d| Some(d.file_name()?.to_str()?.to_string()))
+                .filter(|d| d.starts_with("virtio")),
+        );
+        irqs = lines
+            .iter()
+            .filter(|l| {
+                l.names
+                    .iter()
+                    .any(|n| names.iter().any(|name| named_after(n, name)))
+            })
+            .map(|l| l.irq)
+            .collect();
+    }
+    let count = |irq: u32| lines.iter().find(|l| l.irq == irq).map_or(0, |l| l.count);
+    let busiest = irqs.iter().map(|i| count(*i)).max().unwrap_or(0);
+    irqs.into_iter()
+        .filter(|i| u128::from(count(*i)) * 100 >= u128::from(busiest))
+        .flat_map(|irq| {
+            let dir = proc.join("irq").join(irq.to_string());
+            let read = |file: &str| {
+                std::fs::read_to_string(dir.join(file))
+                    .ok()
+                    .map(|text| cpu_list(&text))
+                    .filter(|cpus| !cpus.is_empty())
+            };
+            read("effective_affinity_list")
+                .or_else(|| read("smp_affinity_list"))
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// A line of `/proc/interrupts`: the number, how often it came (on all
+/// cores together), and what follows (the chip, who takes it).
+#[derive(Debug)]
+struct Interrupt {
+    irq: u32,
+    count: u64,
+    names: Vec<String>,
+}
+
+fn interrupts(text: &str) -> Vec<Interrupt> {
+    let mut lines = text.lines();
+    let cpus = lines
+        .next()
+        .map_or(0, |header| header.split_whitespace().count());
+    lines
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let irq = parts.next()?.strip_suffix(':')?.parse().ok()?;
+            let rest: Vec<&str> = parts.collect();
+            let counts: Vec<u64> = rest
+                .iter()
+                .take(cpus)
+                .map_while(|p| p.parse().ok())
+                .collect();
+            Some(Interrupt {
+                irq,
+                count: counts.iter().fold(0, |sum, c| sum.saturating_add(*c)),
+                names: rest[counts.len()..]
+                    .iter()
+                    .map(|p| p.trim_end_matches(',').to_string())
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// True if `name` (in a line of `/proc/interrupts`) is that of the NIC or
+/// device `of`, or of one of its queues (`eth0`, `eth0-rx-0`,
+/// `virtio0-input.0`).
+fn named_after(name: &str, of: &str) -> bool {
+    name.strip_prefix(of)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_', ':', '.', '@']))
+}
+
 /// The mask of `cpus`, in groups of 32 bits as the kernel writes it (`fff`,
 /// `ff,ffffffff`).
 fn mask(cpus: &BTreeSet<usize>) -> String {
@@ -812,26 +1113,56 @@ mod tests {
 
     #[test]
     fn a_nic_keeps_what_all_its_tunnels_speak_for() {
+        let two = |off, on| Rates {
+            off,
+            on,
+            noirq: None,
+        };
+        let three = |off, on, noirq| Rates {
+            off,
+            on,
+            noirq: Some(noirq),
+        };
         // Clearly more in total, none clearly less: on.
-        assert!(choose(&[(1_000, 1_200), (1_000, 1_050)]));
+        assert_eq!(choose(&[two(1_000, 1_200), two(1_000, 1_050)]), Rps::On);
         // Within the noise in total: off.
-        assert!(!choose(&[(1_000, 1_050), (1_000, 1_080)]));
+        assert_eq!(choose(&[two(1_000, 1_050), two(1_000, 1_080)]), Rps::Off);
         // More in total, but one tunnel clearly less: off.
-        assert!(!choose(&[(1_000, 2_000), (1_000, 800)]));
+        assert_eq!(choose(&[two(1_000, 2_000), two(1_000, 800)]), Rps::Off);
         // Nothing measured, nothing arrived: off.
-        assert!(!choose(&[]));
-        assert!(!choose(&[(0, 0)]));
+        assert_eq!(choose(&[]), Rps::Off);
+        assert_eq!(choose(&[three(0, 0, 0)]), Rps::Off);
         // One tunnel alone: 10 % more.
-        assert!(choose(&[(1_000, 1_100)]));
-        assert!(!choose(&[(1_400, 900)]));
+        assert_eq!(choose(&[two(1_000, 1_100)]), Rps::On);
+        assert_eq!(choose(&[two(1_400, 900)]), Rps::Off);
+        // Without the IRQ cores: clearly more than on, or than off where on
+        // did not help.
+        assert_eq!(choose(&[three(1_000, 1_200, 1_400)]), Rps::NoIrq);
+        assert_eq!(choose(&[three(1_000, 800, 1_150)]), Rps::NoIrq);
+        // Within the noise of on: on stays (it changes less).
+        assert_eq!(choose(&[three(1_000, 1_200, 1_250)]), Rps::On);
+        assert_eq!(choose(&[three(1_000, 1_050, 1_080)]), Rps::Off);
+        // One tunnel clearly less with it: what is kept without it.
+        assert_eq!(
+            choose(&[three(1_000, 1_200, 2_000), three(1_000, 1_200, 1_000)]),
+            Rps::On
+        );
+        // Only where every tunnel measured it (an older peer did not).
+        assert_eq!(
+            choose(&[three(1_000, 1_200, 2_000), two(1_000, 1_200)]),
+            Rps::On
+        );
     }
 
     #[test]
     fn only_tunnels_that_are_up_count_and_a_lease_wins() {
         let at = Instant::now();
-        let measured = |off_bps, on_bps, up| Measured {
-            off_bps,
-            on_bps,
+        let measured = |off, on, up| Measured {
+            rates: Rates {
+                off,
+                on,
+                noirq: None,
+            },
             at,
             up,
         };
@@ -845,19 +1176,80 @@ mod tests {
                 ("a".to_string(), measured(1_000, 2_000, true)),
                 ("b".to_string(), measured(1_000, 500, false)),
             ]),
+            irq_from: Vec::new(),
+            written: None,
         };
         // b is down: a alone speaks for on.
-        assert!(nic.on());
+        assert_eq!(nic.rps(), Rps::On);
         if let Some(b) = nic.tunnels.get_mut("b") {
             b.up = true;
         }
-        assert!(!nic.on());
+        assert_eq!(nic.rps(), Rps::Off);
         // A measurement sets it for a while, whatever was decided.
         nic.lease = Some(Lease {
-            on: true,
+            rps: Rps::NoIrq,
             until: at,
             peer: "c".into(),
         });
-        assert!(nic.on());
+        assert_eq!(nic.rps(), Rps::NoIrq);
+    }
+
+    #[test]
+    fn the_cores_of_the_interrupts_of_a_card() {
+        let root = std::env::temp_dir().join(format!("wl-irq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (net, proc) = (root.join("net"), root.join("proc"));
+        let file = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        file(
+            proc.join("interrupts"),
+            "           CPU0       CPU1       CPU2       CPU3
+  0:         45          0          0          0  IR-IO-APIC    2-edge      timer
+ 16:          0          0          0       9000  IR-IO-APIC   16-fasteoi   ehci_hcd:usb1, eth9
+ 24:          3          0          0          0  IR-PCI-MSI 1048576-edge      enp1s0
+ 25:          0     500000          0     400000  IR-PCI-MSI 1048577-edge      enp1s0-TxRx-0
+ 39:     800000          0          0          0     GICv2 189 Level     eth0
+ 40:          0          0     200000          0     GICv2 190 Level     eth0
+ 41:          0       7000          0          0     GICv2 191 Level     eth01
+ 50:          0          2          0          0  PCI-MSIX-0000:00:12.0  0-edge  virtio0-config
+ 51:          0          0          0      60000  PCI-MSIX-0000:00:12.0  1-edge  virtio0-input.0
+NMI:          0          0          0          0   Non-maskable interrupts
+",
+        );
+        for (irq, effective) in [("16", "3"), ("24", "0"), ("25", "1"), ("39", "0")] {
+            file(
+                proc.join(format!("irq/{irq}/effective_affinity_list")),
+                &format!("{effective}\n"),
+            );
+        }
+        // Without an effective affinity: the one set.
+        file(proc.join("irq/40/smp_affinity_list"), "2\n");
+        file(proc.join("irq/50/effective_affinity_list"), "0\n");
+        file(proc.join("irq/51/effective_affinity_list"), "3\n");
+        // MSI: the queue counts, not the vector of the link state.
+        file(net.join("enp1s0/device/msi_irqs/24"), "msix");
+        file(net.join("enp1s0/device/msi_irqs/25"), "msix");
+        // A card of the SoC: its lines by name, not those of eth01.
+        std::fs::create_dir_all(net.join("eth0/device")).unwrap();
+        // A shared line names it too.
+        std::fs::create_dir_all(net.join("eth9/device")).unwrap();
+        // virtio by the name of its device, without its configuration.
+        std::fs::create_dir_all(root.join("devices/virtio0")).unwrap();
+        std::fs::create_dir_all(net.join("ens18")).unwrap();
+        std::os::unix::fs::symlink(root.join("devices/virtio0"), net.join("ens18/device")).unwrap();
+        // No device, no interrupts of its own (a veth).
+        std::fs::create_dir_all(net.join("veth0")).unwrap();
+        let cpus =
+            |nic: &str| -> Vec<usize> { irq_cpus_in(&net, &proc, nic).into_iter().collect() };
+        assert_eq!(cpus("enp1s0"), [1]);
+        assert_eq!(cpus("eth0"), [0, 2]);
+        assert_eq!(cpus("eth9"), [3]);
+        assert_eq!(cpus("ens18"), [3]);
+        assert!(cpus("veth0").is_empty());
+        assert!(cpus("gone").is_empty());
+        assert!(named_after("eth0-rx-0", "eth0") && !named_after("eth01", "eth0"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

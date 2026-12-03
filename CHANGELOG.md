@@ -10,6 +10,40 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The calibration also measures RPS without the cores of the card's interrupts
+
+- With `rps_transport` or `rps_tunnel` = `auto`, a card with interrupts of
+  its own is measured with a third setting: RPS on over the cores without
+  those that take its interrupts (the IRQ cores). That core runs the NAPI
+  poll of the card and is the busiest anyway; without it in the mask it
+  hands on all of its frames.
+- The IRQ cores come from the MSI interrupts of the card
+  (`device/msi_irqs`), or without MSI from the lines of `/proc/interrupts`
+  named after it (a Pi), with `/proc/irq/<n>/effective_affinity_list` (else
+  `smp_affinity_list`); an interrupt that comes less than 1 % as often as
+  the busiest of the card does not count. For a VLAN interface or a bond
+  the cards below it count, for a tunnel interface those of its transport.
+- No third setting where there are no interrupts of the card's own (a veth,
+  a card on USB) or where they go to every core: the calibration measures
+  off and on only, as before. With it, a calibration takes half as long
+  again.
+- A card keeps it only where it got at least 10 % more than what it keeps
+  without it, no tunnel at least 10 % less, and every tunnel of the card
+  measured it. Where irqbalance moves the interrupts, the mask follows them
+  with the next round of the daemon.
+- The protocol of the speed test has `rps-noirq`, `keep-rps-noirq` and the
+  same for the tunnel interfaces, a third value in the note of `keep-rps-*`
+  and in the answer. An older peer answers `NO` to them: it is measured
+  with off and on only, and it is sent two values. An older box that
+  calibrates with a newer one sends two values, which keeps the newer one's
+  card from the third setting until a newer peer measures that tunnel
+  again.
+- `wanderlan tune` shows what each box received with each setting and says
+  `RPS on without IRQ cores` where it was kept (new fields `noirq` and
+  `noirq_bps` of the result, left out where not set; an older client reads
+  it as on); so do the status, the log and the terminal UI. `wanderlan
+  perf` names the cores it leaves out.
+
 ### An empty clsact qdisc of someone else stays
 
 - Where the programs hang on cls_bpf, the clsact qdisc of an interface

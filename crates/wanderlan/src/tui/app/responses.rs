@@ -84,6 +84,7 @@ impl App {
             }
             (_, Ok(Reply::Tuned(tune))) => {
                 let side = |s: &wanderlan_core::api::TuneSide| match s.rps {
+                    Some(true) if s.noirq => "RPS on without IRQ cores".to_string(),
                     Some(true) => "RPS on".to_string(),
                     Some(false) => "RPS off".to_string(),
                     None => "unchanged".to_string(),

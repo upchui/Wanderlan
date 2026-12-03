@@ -2923,7 +2923,14 @@ impl Controller {
                 .iter()
                 .map(|t| (t.name.clone(), cfg.local.rps_tunnel)),
         );
-        crate::tuning::want(&self.network, rps);
+        // The interrupts of the transport, for RPS of a tunnel interface
+        // without them.
+        let under = desired
+            .tunnels
+            .iter()
+            .filter_map(|t| Some((t.name.clone(), self.underlay_by_peer.get(&t.peer)?.clone())))
+            .collect();
+        crate::tuning::want(&self.network, rps, under);
         self.calibrate_new_tunnels(&cfg, &desired);
         Ok(changes)
     }

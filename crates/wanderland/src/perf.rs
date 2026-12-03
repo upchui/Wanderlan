@@ -701,13 +701,20 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             ),
             (RpsMode::Auto, Some(c), None) => {
                 let d = c.decision;
+                // Without the IRQ cores: which they are.
+                let rps = match (d.rps, tuning::without_irq(nic)) {
+                    (tuning::Rps::NoIrq, Ok(cores)) => {
+                        let cores: Vec<String> = cores.iter().map(ToString::to_string).collect();
+                        format!("{} ({})", d.rps.words(), cores.join(","))
+                    }
+                    _ => d.rps.words().to_string(),
+                };
                 (
                     format!(
-                        "{nic}: one receive queue; RPS {} as measured ({key} = auto) over {} tunnel(s), the last {} min ago ({})",
-                        if d.on { "on" } else { "off" },
+                        "{nic}: one receive queue; RPS {rps} as measured ({key} = auto) over {} tunnel(s), the last {} min ago ({})",
                         d.tunnels,
                         c.ago.as_secs() / 60,
-                        crate::speedtest::summary(d.off_bps, d.on_bps)
+                        crate::speedtest::summary(&d.rates)
                     ),
                     multiqueue,
                 )

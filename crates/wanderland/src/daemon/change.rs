@@ -164,7 +164,7 @@ impl Controller {
     /// (where no other network of the box wants it), their measurements
     /// and optimizations gone, no switch check of its trunks.
     fn forget_tunnels(&mut self) {
-        crate::tuning::want(&self.network, BTreeMap::new());
+        crate::tuning::want(&self.network, BTreeMap::new(), BTreeMap::new());
         let removed: BTreeSet<String> = self
             .tunnel_peers
             .iter()

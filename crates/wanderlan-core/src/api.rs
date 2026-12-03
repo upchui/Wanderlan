@@ -551,6 +551,15 @@ pub struct TuneSide {
     pub on_bps: u64,
     /// Why RPS could not be changed there.
     pub why_not: Option<String>,
+    /// With `rps` on: on without the cores that take the interrupts of the
+    /// card (the third setting of a calibration, where the card has
+    /// interrupts of its own). A field of its own, so that an older client
+    /// reads it as on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noirq: bool,
+    /// What it received with that (median, bit/s), where it was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noirq_bps: Option<u64>,
 }
 
 /// One measurement of a speed test.

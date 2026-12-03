@@ -54,16 +54,14 @@ impl KeptHere {
 /// What a calibration found for one box, in words.
 fn tuning_side(s: &crate::speedtest::Side) -> String {
     let nic = s.nic.as_deref().unwrap_or("?");
-    let measured = crate::speedtest::summary(s.off_bps, s.on_bps);
+    let measured = crate::speedtest::summary(&s.rates);
     match (s.rps, s.card, &s.why_not) {
         // Not measured (only the tunnel interfaces were).
-        (None, _, Some(why)) if s.off_bps == 0 && s.on_bps == 0 => {
+        (None, _, Some(why)) if s.rates.best() == 0 => {
             format!("{nic} unchanged: {why}")
         }
-        (Some(on), Some(card), _) => {
-            crate::speedtest::side_text(nic, on, (s.off_bps, s.on_bps), card)
-        }
-        (Some(on), None, _) => format!("{nic} RPS {} ({measured})", if on { "on" } else { "off" }),
+        (Some(rps), Some(card), _) => crate::speedtest::side_text(nic, rps, s.rates, card),
+        (Some(rps), None, _) => format!("{nic} RPS {} ({measured})", rps.words()),
         (None, _, Some(why)) => format!("{nic} unchanged: {why} ({measured})"),
         (None, _, None) => format!("{nic} unchanged ({measured})"),
     }
@@ -77,12 +75,15 @@ fn auto_rps(local: &config::Local) -> bool {
 
 /// One side of a calibration for the API.
 fn tune_side(s: crate::speedtest::Side) -> api::TuneSide {
+    use crate::tuning::Rps;
     api::TuneSide {
         nic: s.nic,
-        rps: s.rps,
-        off_bps: s.off_bps,
-        on_bps: s.on_bps,
+        rps: s.rps.map(|rps| rps != Rps::Off),
+        off_bps: s.rates.off,
+        on_bps: s.rates.on,
         why_not: s.why_not,
+        noirq: s.rps == Some(Rps::NoIrq),
+        noirq_bps: s.rates.noirq,
     }
 }
 

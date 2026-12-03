@@ -22,7 +22,9 @@ them only change the box itself:
   and on, three times each (about 30 s of full load on the transport),
   with frames that fit the path (where full ones would be split outside,
   their parts would all land on one core: RPS spreads IP fragments by
-  their addresses only). A card carries the tunnels to several peers and
+  their addresses only). Where a card has interrupts of its own, a third
+  round measures RPS on without the cores that take them (see below). A
+  card carries the tunnels to several peers and
   RPS is one setting of the card: each tunnel's measurement is kept, and the card
   keeps RPS on only if it brings at least 10 % more over all its tunnels
   and no tunnel loses more than 10 %; a tunnel that is down does not count
@@ -51,7 +53,8 @@ them only change the box itself:
   would keep that of its one outer flow. The
   unpacking itself stays on the core the packet came in on. `on` sets RPS
   on every tunnel interface; `auto` measures it with the peers as
-  `rps_transport` does, in a second round right after that of the
+  `rps_transport` does (its third setting leaves out the IRQ cores of the
+  cards of the transport), in a second round right after that of the
   transport and on top of what it kept (about 30 s more; while the
   transport is measured, RPS of the tunnel interfaces is off), and keeps
   it per tunnel only where it brings at least 10 % more. Not every
@@ -116,6 +119,38 @@ queues.
 More queues
 are better than RPS: in a Proxmox VM "Multiqueue" = number of vCPUs on the
 network devices.
+
+**RPS on without the IRQ cores.** The core that takes the interrupts of a
+card runs its NAPI poll: it takes every frame from the card and hands it
+on. With RPS on over every core it also gets its share of the frames back,
+on top of that. So where a card has interrupts of its own, `auto` measures
+a third setting: RPS on over the cores without those that take them (the
+IRQ cores).
+
+* **The IRQ cores** come from the MSI interrupts of the card
+  (`/sys/class/net/<card>/device/msi_irqs`), or without MSI from the lines
+  of `/proc/interrupts` named after the card (a card of the SoC, as on a
+  Pi). Each interrupt has its cores in
+  `/proc/irq/<n>/effective_affinity_list`. An interrupt that comes rarely
+  (the link state) does not count.
+* **For a VLAN interface or a bond** the cards below it count; for a tunnel
+  interface (`rps_tunnel`) the cards of its transport.
+* **No third setting** for an interface without interrupts of its own (a
+  veth; a card on USB, whose interrupts are those of the USB controller),
+  nor where the interrupts go to every core or to none RPS uses. The
+  calibration then measures off and on only, as before.
+* **It takes longer:** the third round makes a calibration half as long
+  again.
+* **Kept** only where it brings at least 10 % more than what the card keeps
+  without it, and no tunnel loses more than 10 %. Every tunnel of the card
+  must have measured it. An older peer does not know the setting: where
+  this box starts the calibration, the peer has RPS on in the third round;
+  where the older peer starts it, it measures off and on only.
+* **irqbalance** may move the interrupts later; the setting follows them
+  within 30 s.
+
+`wanderlan tune`, the status and the terminal UI say
+`RPS on without IRQ cores`; `wanderlan perf` names the cores it leaves out.
 
 Packets are also split outside: a full Ethernet frame needs a path MTU of
 1554 bytes (1500 + 18 Ethernet and VLAN + 8 VXLAN + 8 UDP + 20 IP); on a
