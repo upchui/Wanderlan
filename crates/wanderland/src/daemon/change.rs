@@ -666,10 +666,11 @@ impl Controller {
         );
         // Taken over with a change of this site on the way in (a claim):
         // the peers fetch it anyway.
-        let fresh = pending
-            .lineage
-            .as_ref()
-            .is_some_and(|l| l.source != config::fingerprint(&cfg.network));
+        let fresh = own
+            || pending
+                .lineage
+                .as_ref()
+                .is_some_and(|l| l.source != config::fingerprint(&cfg.network));
         self.settle_signing(
             pending.previous.as_ref().map(|c| &c.network),
             own,

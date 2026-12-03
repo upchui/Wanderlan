@@ -4,7 +4,7 @@
 use wanderlan_core::api::Joined;
 use wanderlan_core::config::render_network_wire;
 use wanderlan_core::join;
-use wanderlan_core::signed::Records;
+use wanderlan_core::signed::{self, Records, Unit};
 use wanderlan_core::sync;
 
 use super::*;
@@ -143,6 +143,51 @@ impl Controller {
                 .take(1)
                 .collect()
         };
+        // A box that takes over the entry of another identity consents to it
+        // with its key: asked once (an older version cannot; where only
+        // signed changes count, it may not then).
+        let mut consent = None;
+        if let Some((old, new)) = rekeyed.first().copied()
+            && !old.is_provisional()
+            && !new.is_provisional()
+        {
+            match request
+                .takeover
+                .as_deref()
+                .and_then(signed::decode_signature)
+            {
+                Some(sig) if new.verify(&[&signed::takeover_message(old, new)], &sig) => {
+                    consent = Some(sig);
+                }
+                Some(_) => {
+                    return error(
+                        "the consent of the joining box to take over its entry is not valid".into(),
+                    );
+                }
+                None if request.proof.is_none()
+                    && let Some(me) = self.own_id() =>
+                {
+                    let nonce = match crate::random::bytes::<16>() {
+                        Ok(n) => n,
+                        Err(e) => return error(format!("{e:#}")),
+                    };
+                    self.join_nonces
+                        .insert((from, id), (nonce.to_vec(), Instant::now()));
+                    return JoinReply::Prove {
+                        id: me.to_string(),
+                        nonce: join::to_hex(&nonce),
+                        takeover: Some(old.to_string()),
+                    };
+                }
+                None if self.signing.enforced => {
+                    return error(format!(
+                        "the joining box does not consent with its key to take over site \"{}\" (wanderland {}): this network takes only signed changes; update it",
+                        admission.name, request.version
+                    ));
+                }
+                None => {}
+            }
+        }
         // Only what this site may sign, where only signed changes count:
         // another server's client joins again through its server.
         if let Some(why) = self.unsignable(&confirmed.network, &admission.network, &rekeyed) {
@@ -203,7 +248,14 @@ impl Controller {
         // The new site gets its view of the network only, in the form every
         // version reads.
         // With the signatures of its part, those of this change too.
-        let signed = self.sign_change(&confirmed.network, &admission.network, &rekeyed);
+        let mut signed = self.sign_change(&confirmed.network, &admission.network, &rekeyed);
+        // With the consent of the new key.
+        if let (Some(proof), Some((old, new))) = (consent, rekeyed.first())
+            && let Some(mut record) = signed.get(&Unit::Identity(*old, *new)).cloned()
+        {
+            record.proof = Some(proof);
+            signed.insert(record);
+        }
         let view = view::view_for(&admission.network, admission.site);
         let mut records = self.signing.records.clone();
         for record in signed.iter() {
@@ -227,10 +279,7 @@ impl Controller {
             local: confirmed.local.clone(),
         };
         let source = ChangeSource::Join { site: site.clone() };
-        self.signing.incoming = Some(Incoming {
-            records: signed,
-            checked: None,
-        });
+        self.signing.incoming = Some(Incoming::own(signed));
         match self
             .apply(cfg, source, Some(joined), None, None, false)
             .await
@@ -295,6 +344,7 @@ impl Controller {
             return Err(JoinReply::Prove {
                 id: me.id().to_string(),
                 nonce: join::to_hex(&nonce),
+                takeover: None,
             });
         };
         // The nonce stays until it expires: the box asks again with the same
@@ -452,6 +502,7 @@ impl Controller {
             version: wanderlan_core::version_line().into(),
             id: identity.id().to_string(),
             proof: None,
+            takeover: None,
         };
         let inputs = self.inputs.clone();
         let mut request = request;
@@ -461,8 +512,24 @@ impl Controller {
             let result = loop {
                 match sync_net::join(target, &request).await {
                     // The identity is already a site: prove it (once).
-                    Ok(JoinReply::Prove { id, nonce }) if !proved => {
+                    Ok(JoinReply::Prove {
+                        id,
+                        nonce,
+                        takeover,
+                    }) if !proved => {
                         proved = true;
+                        // The entry it takes over: its consent, with its key.
+                        if let Some(old) = takeover.and_then(|t| t.parse::<SiteId>().ok()) {
+                            let message = signed::takeover_message(old, identity.id());
+                            match crate::random::bytes::<{ wanderlan_core::xeddsa::RANDOM_LEN }>() {
+                                Ok(random) => {
+                                    request.takeover = Some(signed::encode_signature(
+                                        &identity.sign(&[&message], &random),
+                                    ));
+                                }
+                                Err(e) => break Err(format!("{e:#}")),
+                            }
+                        }
                         let keys = id.parse::<SiteId>().ok().and_then(|id| identity.pair(&id));
                         match (keys, join::from_hex(&nonce)) {
                             (Some(keys), Some(bytes)) => {
@@ -575,10 +642,7 @@ impl Controller {
             ancestry,
             own: false,
         });
-        self.signing.incoming = Some(Incoming {
-            records,
-            checked: None,
-        });
+        self.signing.incoming = Some(Incoming::own(records));
         self.apply(cfg, source, inviter, None, None, false).await?;
         self.events.info(format!(
             "Joining the network via \"{via}\" as \"{site}\" ({sites} sites); confirmed automatically as soon as \"{via}\" answers"

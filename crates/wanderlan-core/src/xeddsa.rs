@@ -84,6 +84,10 @@ pub fn verify(public: &[u8; 32], message: &[&[u8]], signature: &Signature) -> bo
     let Some(a_point) = MontgomeryPoint(*public).to_edwards(signature[63] >> 7) else {
         return false;
     };
+    // A key of small order: anyone could sign for it.
+    if a_point.is_small_order() {
+        return false;
+    }
     let cap_a = a_point.compress().to_bytes();
     let mut cap_r = [0u8; 32];
     cap_r.copy_from_slice(&signature[..32]);

@@ -3,7 +3,8 @@
 //! directory, `signatures`) and the stage of the network.
 //!
 //! **Stage 1:** this site signs every change it makes (and what it may
-//! sign that has no valid signature yet), sends the records with the
+//! sign that was never signed: never content another site changed without
+//! a valid signature), sends the records with the
 //! network and checks every network it takes over; what is not signed as
 //! it must be is only reported (the log, the status). **Stage 2** begins
 //! by itself once every site of the network has an identity, every direct
@@ -14,7 +15,7 @@
 //! starts anew.
 //!
 //! Records spread without a change of the network too: a site that signed
-//! parts that had no valid signature counts its revision on, and a peer
+//! parts that were never signed counts its revision on, and a peer
 //! that signs fetches a network with the same content from a server or its
 //! uplink to take over the records (a client sends them to its uplink).
 
@@ -28,6 +29,10 @@ use super::*;
 
 /// The line of the file that tells stage 2.
 const STAGE_2: &str = "stage 2";
+/// Lines of the file: a site that got another identity without a valid
+/// signature, a site or tunnel limit a change of this site added.
+const DOUBT: &str = "doubt ";
+const ADDED: &str = "added ";
 /// Problems kept for the status.
 const PROBLEMS: usize = 5;
 /// Networks whose problems were told, at most (then told again).
@@ -42,6 +47,24 @@ pub(super) struct Incoming {
     /// The units whose records [`signed::check`] found signed by a site
     /// that may change them; `None`: all (signed here).
     pub(super) checked: Option<BTreeSet<Unit>>,
+    /// From a server or the uplink: what this site added is settled (taken
+    /// over there, or set back).
+    pub(super) upstream: bool,
+    /// The sites and limits a client's change added that this site passes
+    /// on (its uplink may set them back).
+    pub(super) added: BTreeSet<Unit>,
+}
+
+impl Incoming {
+    /// Records signed here (by this site's change, its join).
+    pub(super) fn own(records: Records) -> Self {
+        Self {
+            records,
+            checked: None,
+            upstream: false,
+            added: BTreeSet::new(),
+        }
+    }
 }
 
 /// What this site keeps of the signatures.
@@ -58,6 +81,8 @@ pub(super) struct Signing {
     /// carry a valid signature (counted when the records change).
     pub(super) units: usize,
     pub(super) signed: usize,
+    /// The first parts without a valid signature, in words.
+    unsigned_parts: Vec<String>,
     /// The records of the change being applied (taken by `apply`).
     pub(super) incoming: Option<Incoming>,
     /// Changes taken over that were not signed as they must be, for the
@@ -77,7 +102,17 @@ pub(super) struct Signing {
     /// Peers fetched from for their records at the same version, and that
     /// revision.
     pub(super) fetched_same: BTreeSet<(SiteId, u64)>,
+    /// Sites that got another identity without a valid signature (taken
+    /// over in stage 1): what is theirs this site does not sign on its own.
+    pub(super) doubtful: BTreeSet<SiteId>,
+    /// The sites and tunnel limits a change of this site (or of a client it
+    /// passed on) added, until its uplink or the other servers have it: an
+    /// uplink that refuses the change sets them back without a tombstone.
+    pub(super) added: BTreeSet<Unit>,
 }
+
+/// Units kept in [`Signing::added`] at most.
+const ADDED_MAX: usize = 256;
 
 impl Controller {
     /// Reads the records and the stage of the network (at the start).
@@ -86,6 +121,14 @@ impl Controller {
             Ok(text) => {
                 self.signing.records = Records::parse(&text);
                 self.signing.enforced = text.lines().any(|l| l.trim() == STAGE_2);
+                for line in text.lines() {
+                    if let Some(id) = line.strip_prefix(DOUBT).and_then(|t| t.parse().ok()) {
+                        self.signing.doubtful.insert(id);
+                    }
+                    if let Some(unit) = line.strip_prefix(ADDED).and_then(Unit::parse) {
+                        self.signing.added.insert(unit);
+                    }
+                }
             }
             Err(e) => self.events.error(format!("{e:#}")),
         }
@@ -98,6 +141,12 @@ impl Controller {
         if self.signing.enforced {
             text.push_str(STAGE_2);
             text.push('\n');
+        }
+        for id in &self.signing.doubtful {
+            text.push_str(&format!("{DOUBT}{id}\n"));
+        }
+        for unit in &self.signing.added {
+            text.push_str(&format!("{ADDED}{unit}\n"));
         }
         text.push_str(&self.signing.records.render(""));
         if let Err(e) = crate::files::write_atomic(&self.paths.signatures(), &text) {
@@ -246,8 +295,9 @@ impl Controller {
     /// records that came with it, signs what this site changed itself
     /// (`own`) or claimed on the way in, signs anew what has no valid
     /// signature and this site may sign, and keeps the records of the
-    /// network. Records signed for a network the peers have already (not
-    /// `fresh`: not changed here) go out with the next revision.
+    /// network. Records signed for a network the peers may have already
+    /// (not `fresh`: taken over as it came, or files edited by hand, which
+    /// other sites may have too) go out with the next revision.
     pub(super) fn settle_signing(
         &mut self,
         previous: Option<&Network>,
@@ -260,12 +310,26 @@ impl Controller {
         };
         let network = &cfg.network;
         let before = self.signing.records.clone();
+        let (doubtful, added) = (self.signing.doubtful.clone(), self.signing.added.clone());
         let me = cfg.self_id();
-        if let Some(Incoming { records, checked }) = incoming {
-            self.signing.records.take(&records, network, |r| {
-                checked.as_ref().is_none_or(|c| c.contains(&r.unit))
-                    || signed::may_sign(network, me, r)
-            });
+        if let Some(Incoming {
+            records,
+            checked,
+            upstream,
+            added,
+        }) = incoming
+        {
+            self.signing
+                .records
+                .take(&records, network, network.revision, |r| {
+                    checked.as_ref().is_none_or(|c| c.contains(&r.unit))
+                        || signed::may_sign(network, me, r)
+                });
+            if upstream {
+                // Taken over there, or set back.
+                self.signing.added.clear();
+            }
+            self.signing.added.extend(added);
         }
         let made = match (previous, self.own_id()) {
             (Some(old), Some(id)) => {
@@ -290,25 +354,45 @@ impl Controller {
         for record in made.iter() {
             self.signing.records.insert(record.clone());
         }
-        // What has no valid signature and this site may sign, with the
-        // number of what it had (one above it for a stale one).
+        // What this site added itself (its uplink may set it back).
+        if own && let Some(old) = previous {
+            for unit in signed::units(network) {
+                if matches!(unit, Unit::Site(_) | Unit::Limit(_))
+                    && signed::content(old, &unit).is_none()
+                {
+                    self.signing.added.insert(unit);
+                }
+            }
+        }
+        // A site of the network again, or no more: no doubt left.
+        self.signing.doubtful.retain(|id| {
+            network.site(*id).is_some()
+                && !self
+                    .signing
+                    .records
+                    .iter()
+                    .any(|r| matches!(r.unit, Unit::Identity(_, to) if to == *id))
+        });
+        // What was never signed and this site may sign (the network as it
+        // was before signatures, after an update): it signs the state it
+        // has. Never a part whose signed state another site changed without
+        // a valid signature, nor a part of a site that got another identity
+        // so: that content this site did not choose.
         let filled = match self.own_id() {
             Some(id) => {
+                let doubted = |u: &Unit| match *u {
+                    Unit::Limit([a, b]) => doubtful.contains(&a) || doubtful.contains(&b),
+                    _ => u.site().is_some_and(|s| doubtful.contains(&s)),
+                };
                 let fill: Vec<Unit> = self
                     .signing
                     .records
                     .missing(network, cfg.self_id())
                     .into_iter()
+                    .filter(|u| self.signing.records.get(u).is_none() && !doubted(u))
                     .filter(|u| policy::authorized(network, network, u, id))
                     .collect();
-                let records = &self.signing.records;
-                let seq = |u: &Unit| {
-                    records
-                        .get(u)
-                        .map_or(0, |r| r.seq.saturating_add(1).min(network.revision))
-                };
-                let seqs: BTreeMap<Unit, u64> = fill.iter().map(|u| (*u, seq(u))).collect();
-                self.sign_units(network, fill, |u| seqs.get(u).copied().unwrap_or(0))
+                self.sign_units(network, fill, |_| 0)
             }
             None => Records::default(),
         };
@@ -316,16 +400,22 @@ impl Controller {
             self.signing.records.insert(record.clone());
         }
         self.signing.records.settle(network);
+        if self.signing.added.len() > ADDED_MAX {
+            self.signing.added.clear();
+        }
         if !made.is_empty() || !filled.is_empty() {
             self.signing.unsent = true;
         }
         self.recount();
-        if self.signing.records != before {
+        if self.signing.records != before
+            || self.signing.doubtful != doubtful
+            || self.signing.added != added
+        {
             self.records_changed();
         }
-        // Signed for a network the peers have: they learn so with the next
-        // revision (see `maybe_sync`).
-        if !filled.is_empty() && !own && !fresh {
+        // Signed for a network the peers may have already (not `fresh`):
+        // they learn so with the next revision (see `maybe_sync`).
+        if !fresh && (!filled.is_empty() || !made.is_empty()) {
             self.signing.bump_wanted = true;
         }
         self.maybe_enforce();
@@ -342,9 +432,14 @@ impl Controller {
             .into_iter()
             .filter(|u| signed::checked(&cfg.network, me, u))
             .count();
-        let missing = self.signing.records.missing(&cfg.network, me).len();
+        let missing = self.signing.records.missing(&cfg.network, me);
         self.signing.units = units;
-        self.signing.signed = units.saturating_sub(missing);
+        self.signing.signed = units.saturating_sub(missing.len());
+        self.signing.unsigned_parts = missing
+            .iter()
+            .take(3)
+            .map(|u| u.describe(&cfg.network))
+            .collect();
     }
 
     /// The records changed: written, and in the texts for the peers.
@@ -369,9 +464,7 @@ impl Controller {
             warn!("cannot write the configuration files: {e:#}");
             return;
         }
-        debug!(
-            "Signed parts of the network that had no valid signature; network revision {revision}"
-        );
+        debug!("Signed parts of the network that were never signed; network revision {revision}");
         self.signing.bumped = Some(revision);
         self.follow_lineage(&cfg.network, None);
         self.confirmed = Some(cfg.clone());
@@ -425,10 +518,7 @@ impl Controller {
         relayed: bool,
     ) -> Result<Incoming, String> {
         let Some(cfg) = &self.confirmed else {
-            return Ok(Incoming {
-                records: received.clone(),
-                checked: None,
-            });
+            return Ok(Incoming::own(received.clone()));
         };
         let found = signed::check(&signed::Change {
             old: &cfg.network,
@@ -438,7 +528,21 @@ impl Controller {
             me: cfg.self_id(),
             takeback,
             relayed,
+            added: &self.signing.added,
         });
+        // A client's additions this site passes on to its uplink.
+        let added: BTreeSet<Unit> =
+            if relayed && cfg.self_site().is_some_and(|s| s.uplink.is_some()) {
+                signed::units(network)
+                    .into_iter()
+                    .filter(|u| {
+                        matches!(u, Unit::Site(_) | Unit::Limit(_))
+                            && signed::content(&cfg.network, u).is_none()
+                    })
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
         if !found.problems.is_empty() {
             let why = found.problems.join("; ");
             if self.signing.enforced {
@@ -464,25 +568,35 @@ impl Controller {
                     .problems
                     .push_back(format!("from \"{label}\": {why}"));
             }
+            self.signing.doubtful.extend(found.doubtful);
         }
         Ok(Incoming {
             records: received.clone(),
             checked: Some(found.signed),
+            upstream: !relayed,
+            added,
         })
     }
 
     /// A network with the content of the one in effect came from `peer`:
     /// its records are taken over (where they win), its revision if higher.
     pub(super) fn take_records(&mut self, peer: SiteId, revision: u64, received: &Records) {
+        // Its revision first: the records may be numbered up to it.
+        if self
+            .confirmed
+            .as_ref()
+            .is_some_and(|c| revision > c.network.revision)
+        {
+            self.adopt_revision(peer, revision);
+        }
         let Some(cfg) = self.confirmed.clone() else {
             return;
         };
         let network = &cfg.network;
         let me = cfg.self_id();
-        let taken = self
-            .signing
-            .records
-            .take(received, network, |r| signed::may_sign(network, me, r));
+        let taken = self.signing.records.take(received, network, revision, |r| {
+            signed::may_sign(network, me, r)
+        });
         if taken {
             debug!(
                 "Took over signatures of the network from \"{}\"",
@@ -491,9 +605,6 @@ impl Controller {
             self.recount();
             self.records_changed();
             self.maybe_enforce();
-        }
-        if revision > network.revision {
-            self.adopt_revision(peer, revision);
         }
     }
 
@@ -536,9 +647,15 @@ impl Controller {
                 ));
             }
             if self.signing.signed < self.signing.units {
+                let count = self.signing.units - self.signing.signed;
+                let more = if count > self.signing.unsigned_parts.len() {
+                    ", ..."
+                } else {
+                    ""
+                };
                 waiting.push(format!(
-                    "the signatures of {} parts",
-                    self.signing.units - self.signing.signed
+                    "the signatures of {count} parts ({}{more})",
+                    self.signing.unsigned_parts.join(", ")
                 ));
             }
         }

@@ -78,6 +78,12 @@ pub struct JoinRequest {
     /// ([`JoinReply::Prove`]) when that identity is already a site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<JoinProof>,
+    /// The consent of the box to take over the entry the inviting site
+    /// names ([`JoinReply::Prove`] with `takeover`): the signature of its
+    /// key over both identities ([`crate::signed::takeover_message`]),
+    /// base64. Older versions send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<String>,
 }
 
 /// The proof of a joining box: the tag over [`proof_parts`] with the keys of
@@ -140,12 +146,18 @@ pub enum JoinReply {
         message: String,
     },
     /// The identity is already a site: ask again with a [`JoinProof`] over
-    /// this nonce (the identity of the inviting site gives the keys).
+    /// this nonce (the identity of the inviting site gives the keys). Also
+    /// asked when the box would take over the entry of another identity
+    /// (`takeover`): it asks again with its consent too
+    /// ([`JoinRequest::takeover`]); older versions ignore the field.
     Prove {
         /// The identity of the inviting site.
         id: String,
         /// The nonce (hex).
         nonce: String,
+        /// The identity of the entry the box would take over.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        takeover: Option<String>,
     },
 }
 

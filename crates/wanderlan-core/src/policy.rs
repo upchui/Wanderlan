@@ -104,6 +104,27 @@ pub fn may_manage(network: &Network, site: &Site, editor: SiteId) -> bool {
     }
 }
 
+/// True if `editor` may remove `site` of `old` in `new`: whoever may manage
+/// it ([`may_manage`]), and with a site that `new` removes too whoever may
+/// remove that one: a server that removes another server (gone for good)
+/// removes its clients with it, and theirs.
+pub fn may_remove(old: &Network, new: &Network, site: &Site, editor: SiteId) -> bool {
+    let mut at = site;
+    for _ in 0..=old.sites.len() {
+        if may_manage(old, at, editor) {
+            return true;
+        }
+        match server_of(old, at)
+            .filter(|s| new.site(*s).is_none())
+            .and_then(|s| old.site(s))
+        {
+            Some(server) => at = server,
+            None => return false,
+        }
+    }
+    false
+}
+
 /// The client of the tunnel between `a` and `b`, if one is the server of
 /// the other.
 fn client_in(network: &Network, a: SiteId, b: SiteId) -> Option<&Site> {
@@ -370,7 +391,7 @@ fn check_by(
 /// anything.
 fn check_site(old: &Network, new: &Network, site: &Site, editor: SiteId) -> Result<(), String> {
     let Some(now) = new.site(site.id) else {
-        return if may_manage(old, site, editor) {
+        return if may_remove(old, new, site, editor) {
             Ok(())
         } else {
             Err(why_not_manage(old, site, editor, "remove"))
@@ -466,7 +487,7 @@ fn check_changes(
             new.site(id).is_none()
                 && old
                     .site(id)
-                    .is_some_and(|s| editors.iter().any(|e| may_manage(old, s, *e)))
+                    .is_some_and(|s| editors.iter().any(|e| may_remove(old, new, s, *e)))
         });
         if !removed
             && old.tunnel_limit(a, b) != new.tunnel_limit(a, b)
@@ -543,7 +564,8 @@ pub fn authorized(old: &Network, new: &Network, unit: &Unit, signer: SiteId) -> 
                 && settings(old) == settings(new)
         }
         Unit::Site(id) => match (old.site(id), new.site(id)) {
-            (Some(site), _) => may_manage(old, site, signer),
+            (Some(site), Some(_)) => may_manage(old, site, signer),
+            (Some(site), None) => may_remove(old, new, site, signer),
             (None, Some(_)) => adds(old, new, id, signer),
             (None, None) => false,
         },
@@ -556,7 +578,7 @@ pub fn authorized(old: &Network, new: &Network, unit: &Unit, signer: SiteId) -> 
             (Some(site), Some(now)) => {
                 may_change(old, site, signer) || promoted(old, new, site, now, signer)
             }
-            (Some(site), None) => may_manage(old, site, signer),
+            (Some(site), None) => may_remove(old, new, site, signer),
             (None, _) => adds(old, new, id, signer),
         },
         Unit::OwnVlans(id) => {
@@ -616,9 +638,10 @@ fn may_change_network_vlans_from(network: &Network, signer: SiteId) -> bool {
 /// True if `signer` may give the site `from` of `old` the identity `to`
 /// (see [`check_rekeys`]): a site of an older version claims its own (or
 /// its server passes the claim on), and is renamed by whoever may rename
-/// it. Another identity for a site with one comes only with a join: for a
-/// client from its server, for a server from another server (it joins again
-/// through that one). Nobody removes an identity.
+/// it. Another identity for a site with one: from its old key, or with a
+/// join, for a client from its server, for a server from another server
+/// (it joins again through that one); the new key consents to it
+/// ([`crate::signed::Record::consented`]). Nobody removes an identity.
 pub fn may_rekey(old: &Network, from: SiteId, to: SiteId, signer: SiteId) -> bool {
     let Some(site) = old.site(from) else {
         return false;
@@ -630,10 +653,13 @@ pub fn may_rekey(old: &Network, from: SiteId, to: SiteId, signer: SiteId) -> boo
     match (site.has_identity(), !to.is_provisional()) {
         (false, false) => may_rename(old, from, signer),
         (false, true) => signer == to || its_server,
-        (true, true) => match site.uplink {
-            Some(_) => its_server,
-            None => signer != from && old.site(signer).is_some_and(|s| s.uplink.is_none()),
-        },
+        (true, true) => {
+            signer == from
+                || match site.uplink {
+                    Some(_) => its_server,
+                    None => old.site(signer).is_some_and(|s| s.uplink.is_none()),
+                }
+        }
         (true, false) => false,
     }
 }

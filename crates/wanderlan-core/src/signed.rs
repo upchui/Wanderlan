@@ -22,9 +22,12 @@
 //! The site that changes a unit signs it with its identity (XEdDSA, see
 //! [`crate::xeddsa`]): a [`Record`] holds the unit, a sequence number, the
 //! signer and the signature over the three and the content of the unit.
-//! The sequence number is the revision of the network the change made; a
-//! site does not take a record older than the one it has (a replay of an
-//! old state), except for what it changed itself and its uplink gave back.
+//! The sequence number is the revision of the network the change made
+//! (never above the revision a record comes with); a site does not take a
+//! record older than the one it has (a replay of an old state), except a
+//! signed older state of what it and the sites below it signed, set back by
+//! its uplink or by the newer network that replaces its change. An identity
+//! change carries the consent of the new key ([`Record::consented`]).
 //!
 //! A site that takes over a network checks every unit that changed: it
 //! must carry the signature of a site that may change it, judged by the
@@ -49,6 +52,8 @@ use crate::{policy, topology};
 pub const HEADER: &str = "# wanderlan: sig ";
 /// The word of a record line (in the file of a site).
 const WORD: &str = "sig ";
+/// Before the consent of a new key at the end of a record line.
+const PROOF: &str = "proof ";
 /// What a signature covers first: another version changes every message.
 const LABEL: &[u8] = b"wanderlan signed unit v1";
 /// Tombstones and identity changes kept at most: a site that comes back
@@ -456,6 +461,29 @@ pub struct Record {
     pub signer: SiteId,
     /// The signature over the unit, the number and the content.
     pub signature: Signature,
+    /// Of an identity change not signed by the old or the new key: the
+    /// signature of the new key over both ([`takeover_message`]), its
+    /// consent.
+    pub proof: Option<Signature>,
+}
+
+/// What the new key of a site signs when its box takes over the entry of
+/// the identity `from` (a box that joins again through another site).
+pub fn takeover_message(from: SiteId, to: SiteId) -> Vec<u8> {
+    let mut m = b"wanderlan takeover v1\0".to_vec();
+    m.extend_from_slice(from.as_bytes());
+    m.extend_from_slice(to.as_bytes());
+    m
+}
+
+/// A signature as text (base64), as in a record line.
+pub fn encode_signature(signature: &Signature) -> String {
+    base64_encode(signature)
+}
+
+/// A signature from its text ([`encode_signature`]).
+pub fn decode_signature(text: &str) -> Option<Signature> {
+    base64_decode::<SIGNATURE_LEN>(text.trim())
 }
 
 impl Record {
@@ -473,7 +501,23 @@ impl Record {
             seq,
             signer: identity.id(),
             signature: identity.sign(&[&m], random),
+            proof: None,
         }
+    }
+
+    /// For an identity change: true if the new key agreed to it (it or the
+    /// old key signed it, or it carries the consent of the new key), or the
+    /// new identity is no key (a site of an older version renamed).
+    pub fn consented(&self) -> bool {
+        let Unit::Identity(from, to) = self.unit else {
+            return true;
+        };
+        to.is_provisional()
+            || self.signer == to
+            || self.signer == from
+            || self
+                .proof
+                .is_some_and(|p| to.verify(&[&takeover_message(from, to)], &p))
     }
 
     /// True if it is a valid signature of its unit as it is in `network`.
@@ -494,8 +538,12 @@ impl Record {
 
     /// The line of the record (after the header or in a file).
     pub fn line(&self) -> String {
+        let proof = self
+            .proof
+            .map(|p| format!(" {PROOF}{}", base64_encode(&p)))
+            .unwrap_or_default();
         format!(
-            "{WORD}{} {} {} {}",
+            "{WORD}{} {} {} {}{proof}",
             self.seq,
             self.signer,
             base64_encode(&self.signature),
@@ -512,12 +560,18 @@ impl Record {
         let seq = words.next()?.parse::<u64>().ok()?;
         let signer = words.next()?.parse::<SiteId>().ok()?;
         let signature = base64_decode::<SIGNATURE_LEN>(words.next()?)?;
-        let unit = Unit::parse(words.next()?)?;
+        let rest = words.next()?;
+        let (unit, proof) = match rest.split_once(&format!(" {PROOF}")) {
+            Some((unit, proof)) => (unit, Some(base64_decode::<SIGNATURE_LEN>(proof)?)),
+            None => (rest, None),
+        };
+        let unit = Unit::parse(unit)?;
         Some(Self {
             unit,
             seq,
             signer,
             signature,
+            proof,
         })
     }
 
@@ -607,24 +661,35 @@ impl Records {
 
     /// Takes over the records of `received` that are valid for `network`
     /// and win over the ones here (an invalid one always loses), where
-    /// `may_sign` says their signer may sign them; tombstones and identity
-    /// changes as they come. Returns true if anything changed.
+    /// `may_sign` says their signer may sign them, none numbered after
+    /// `revision` (the revision of the network they came with). Tombstones
+    /// and identity changes that led to a site of the network are history:
+    /// taken where `may_sign` says so or a site of the network signed them.
+    /// Returns true if anything changed.
     pub fn take(
         &mut self,
         received: &Records,
         network: &Network,
+        revision: u64,
         may_sign: impl Fn(&Record) -> bool,
     ) -> bool {
         let mut changed = false;
         for record in received.iter() {
-            if !record.verifies(network) {
+            if record.seq > revision || record.seq > network.revision || !record.verifies(network) {
                 continue;
             }
-            // An identity change that led to a site of the network, a
-            // tombstone: history, checked when it happened.
             let history = record.is_tombstone(network)
                 || matches!(record.unit, Unit::Identity(_, to) if network.site(to).is_some());
-            if !history && (matches!(record.unit, Unit::Identity(..)) || !may_sign(record)) {
+            let identity = matches!(record.unit, Unit::Identity(..));
+            // An identity change only as its check found it (`may_sign`),
+            // a tombstone also from a site of the network.
+            let taken = if history {
+                record.consented()
+                    && (may_sign(record) || (!identity && network.site(record.signer).is_some()))
+            } else {
+                !identity && may_sign(record)
+            };
+            if !taken {
                 continue;
             }
             let wins = match self.0.get(&record.unit) {
@@ -643,10 +708,14 @@ impl Records {
     /// Keeps the records of the units of `network` and the history (the
     /// tombstones and identity changes that hold for it, at most
     /// [`HISTORY`], the newest).
+    /// None is numbered after the revision of `network`.
     pub fn settle(&mut self, network: &Network) {
         let present: BTreeSet<Unit> = units(network).into_iter().collect();
         let mut history: Vec<(u64, Unit)> = Vec::new();
         self.0.retain(|unit, record| {
+            if record.seq > network.revision {
+                return false;
+            }
             if present.contains(unit) {
                 return true;
             }
@@ -832,9 +901,13 @@ pub struct Change<'a> {
     /// This site.
     pub me: SiteId,
     /// From the uplink of this site, or after this site's change was lost:
-    /// what this site and the sites below it signed may go back (its uplink
-    /// has the last word on what it knows).
+    /// what this site and the sites below it signed may go back to an older
+    /// signed state (its uplink has the last word on what it knows), and
+    /// what their own change added (`added`) to nothing.
     pub takeback: bool,
+    /// The sites and tunnel limits a change of this site or of the sites
+    /// below it added that may not have been taken over yet.
+    pub added: &'a BTreeSet<Unit>,
     /// A change a client passes on: also the rules of the topology (a site
     /// below a client stays there, a server takes no VLAN mapping).
     pub relayed: bool,
@@ -848,6 +921,9 @@ pub struct Checked {
     /// The units that changed and carry a valid signature of a site that
     /// may change them.
     pub signed: BTreeSet<Unit>,
+    /// The sites that got another identity without a valid signature: what
+    /// is theirs this site never signs on its own.
+    pub doubtful: BTreeSet<SiteId>,
 }
 
 /// Checks that every unit that changed from `old` to `new` carries the
@@ -873,19 +949,33 @@ pub fn check(c: &Change<'_>) -> Checked {
     for (from, to) in &rekeys {
         let unit = Unit::Identity(*from, *to);
         match record_of(&unit) {
-            Some(r) if policy::authorized(old, new, &unit, r.signer) => {
+            Some(r) if policy::authorized(old, new, &unit, r.signer) && r.consented() => {
                 out.signed.insert(unit);
                 carriers.push((*to, r.signer));
             }
-            Some(r) => out.problems.push(format!(
-                "\"{}\" may not give site \"{}\" another identity",
-                label(r.signer),
-                old.label(*from)
-            )),
-            None => out.problems.push(format!(
-                "site \"{}\" has another identity without a signature",
-                old.label(*from)
-            )),
+            Some(r) if policy::authorized(old, new, &unit, r.signer) => {
+                out.doubtful.insert(*to);
+                out.problems.push(format!(
+                    "\"{}\" gives site \"{}\" another identity without the consent of the new key",
+                    label(r.signer),
+                    old.label(*from)
+                ));
+            }
+            Some(r) => {
+                out.doubtful.insert(*to);
+                out.problems.push(format!(
+                    "\"{}\" may not give site \"{}\" another identity",
+                    label(r.signer),
+                    old.label(*from)
+                ));
+            }
+            None => {
+                out.doubtful.insert(*to);
+                out.problems.push(format!(
+                    "site \"{}\" has another identity without a signature",
+                    old.label(*from)
+                ));
+            }
         }
     }
     let base = rekeyed(old, &rekeys);
@@ -925,16 +1015,35 @@ pub fn check(c: &Change<'_>) -> Checked {
         .iter()
         .find(|(from, _)| *from == c.me)
         .map_or(c.me, |(_, to)| *to);
+    // Where this site is: as the network it has says; a client's network is
+    // its view. Moved by a site that may move it (a server made a client),
+    // the new network is its view.
+    let my_site = Unit::Site(me_now);
+    let moved = content(&base, &my_site) != content(new, &my_site)
+        && record_of(&my_site).is_some_and(|r| policy::authorized(&base, new, &my_site, r.signer));
+    let up_base = base.site(me_now).and_then(|s| s.uplink);
+    let up_new = if moved {
+        new.site(me_now).and_then(|s| s.uplink)
+    } else {
+        up_base
+    };
+    // Its uplink's place and tunnel its view shows otherwise.
+    let uplinks_own = |unit: &Unit| {
+        matches!(unit, Unit::Site(id) | Unit::Tunnel(id)
+            if Some(*id) == up_base || Some(*id) == up_new)
+    };
     // A client sees only its part: a site that left its view is not gone.
-    let view = new.site(me_now).is_some_and(|s| s.uplink.is_some());
     let out_of_view = |id: SiteId| {
-        view && new.site(id).is_none() && id != me_now && !topology::is_below(&base, id, me_now)
+        up_new.is_some()
+            && new.site(id).is_none()
+            && id != me_now
+            && !topology::is_below(&base, id, me_now)
     };
     let removed = |id: SiteId| base.site(id).is_some() && new.site(id).is_none();
     let mut all: BTreeSet<Unit> = units(&base).into_iter().collect();
     all.extend(units(new));
     for unit in all {
-        if !checked(&base, me_now, &unit) || !checked(new, me_now, &unit) {
+        if uplinks_own(&unit) {
             continue;
         }
         let skipped = match unit {
@@ -947,7 +1056,10 @@ pub fn check(c: &Change<'_>) -> Checked {
             continue;
         }
         let stored = c.stored.get(&original(&unit));
-        if c.takeback && stored.is_some_and(|r| mine(r.signer)) {
+        // What this site or a site below it signed, its uplink may set back.
+        let back_ok = c.takeback && stored.is_some_and(|r| mine(r.signer));
+        if back_ok && after.is_none() && c.added.contains(&original(&unit)) {
+            // Added by a change of its own that was not taken: gone again.
             continue;
         }
         let what = || {
@@ -977,7 +1089,7 @@ pub fn check(c: &Change<'_>) -> Checked {
             continue;
         }
         let have = stored.map_or(0, |r| r.seq);
-        if record.seq < have {
+        if record.seq < have && !back_ok {
             out.problems.push(format!(
                 "{} goes back to an older signed state (number {}, here {have})",
                 what(),
@@ -991,7 +1103,7 @@ pub fn check(c: &Change<'_>) -> Checked {
         let signed_here = stored.is_some_and(|r| r.verifies(old));
         let allowed = policy::authorized(&base, new, &unit, record.signer)
             || (!signed_here && policy::authorized(new, new, &unit, record.signer))
-            || (base.site(record.signer).is_none() && on_trust(new, me_now, &unit, record.signer));
+            || (new.site(record.signer).is_none() && on_trust(&base, me_now, &unit, record.signer));
         if allowed {
             out.signed.insert(unit);
         } else {

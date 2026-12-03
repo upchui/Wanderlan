@@ -287,6 +287,7 @@ impl Controller {
                         // The uplink has what this site passed on.
                         self.sync.relayed.clear();
                         self.sync.own_change_up = false;
+                        self.signing.added.clear();
                         // But not the signatures signed here since.
                         if self.signing.unsent
                             && signs

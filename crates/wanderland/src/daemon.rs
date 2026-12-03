@@ -1307,8 +1307,10 @@ impl Controller {
         }
         self.confirmed = cfg.clone();
         self.set_config(cfg);
-        // An edit by hand is a change of this site: signed as such.
-        self.settle_signing(saved.as_ref().filter(|_| edit), edit, edit, None);
+        // An edit by hand is a change of this site: signed as such. The
+        // same file may be at other sites already: they get the signatures
+        // with the next revision.
+        self.settle_signing(saved.as_ref().filter(|_| edit), edit, false, None);
         self.claim_identity();
     }
 
@@ -1756,7 +1758,7 @@ impl Controller {
             self.files_lineage(known.as_ref(), &cfg.network, edit);
             self.confirmed = Some(cfg.clone());
             self.set_config(Some(cfg));
-            self.settle_signing(known.as_ref().filter(|_| edit), edit, edit, None);
+            self.settle_signing(known.as_ref().filter(|_| edit), edit, false, None);
             self.claim_identity();
             self.last_error = None;
             self.reconcile().await;

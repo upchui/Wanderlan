@@ -2,8 +2,11 @@ use std::net::Ipv4Addr;
 
 use super::*;
 use crate::config::{Changes, VlanSet};
+use crate::signed;
 
 const RANDOM: [u8; RANDOM_LEN] = [3; RANDOM_LEN];
+/// Nothing added by a change of the checking site.
+static NONE: BTreeSet<Unit> = BTreeSet::new();
 
 fn key(n: u8) -> Identity {
     Identity::from_secret([n; 32])
@@ -73,6 +76,7 @@ fn change<'a>(
         me: id(me),
         takeback: false,
         relayed: false,
+        added: &NONE,
     }
 }
 
@@ -180,9 +184,17 @@ fn a_forged_replace_that_rekeys_the_client_of_another_server_is_refused() {
         found.problems,
         ["site \"c\" has another identity without a signature"]
     );
-    // Its server a (c joined again through it): taken.
+    // Its server a (c joined again through it, the new key consents):
+    // taken.
     let mut received = stored.clone();
-    received.insert(sign(&new, Unit::Identity(id(3), id(9)), 11, 1));
+    let mut record = sign(&new, Unit::Identity(id(3), id(9)), 11, 1);
+    received.insert(record.clone());
+    assert_eq!(
+        check(&change(&old, &new, &received, &stored, 4)).problems,
+        ["\"a\" gives site \"c\" another identity without the consent of the new key"]
+    );
+    record.proof = Some(key(9).sign(&[&takeover_message(id(3), id(9))], &RANDOM));
+    received.insert(record);
     let found = check(&change(&old, &new, &received, &stored, 4));
     assert!(found.problems.is_empty(), "{:?}", found.problems);
     assert!(found.signed.contains(&Unit::Identity(id(3), id(9))));
@@ -341,26 +353,187 @@ fn a_client_checks_its_view_and_takes_back_its_own_change() {
 
 #[test]
 fn records_are_taken_from_sites_that_may_sign_them() {
-    let network = network();
+    let mut network = network();
+    network.revision = 12;
     let mut have = signed(&network, 10);
     let may = |r: &Record| policy::authorized(&network, &network, &r.unit, r.signer);
     // b signs the ports of c: only c may.
     let mut got = Records::default();
     got.insert(sign(&network, Unit::Ports(id(3)), 10, 2));
-    assert!(!have.take(&got, &network, may));
+    assert!(!have.take(&got, &network, 10, may));
     // c anew: a higher number wins, an older one not.
     got.insert(sign(&network, Unit::Ports(id(3)), 10, 3));
-    assert!(!have.take(&got, &network, may), "the same");
+    assert!(!have.take(&got, &network, 10, may), "the same");
     got.insert(sign(&network, Unit::Ports(id(3)), 11, 3));
-    assert!(have.take(&got, &network, may));
+    assert!(have.take(&got, &network, 11, may));
     assert_eq!(have.seq(&Unit::Ports(id(3))), 11);
     got.insert(sign(&network, Unit::Ports(id(3)), 9, 3));
-    assert!(!have.take(&got, &network, may));
+    assert!(!have.take(&got, &network, 10, may));
     // One that does not sign the unit as it is never.
     let mut other = network.clone();
     other.site_mut(id(3)).unwrap().ports.tunnel = Some(51900);
     got.insert(sign(&other, Unit::Ports(id(3)), 12, 3));
-    assert!(!have.take(&got, &network, may));
+    assert!(!have.take(&got, &network, 12, may));
+}
+
+/// A record numbered after the revision it comes with would hold a unit
+/// for good (every later change numbers below it); a tombstone of a key no
+/// site has would push real ones out of the history.
+#[test]
+fn a_record_numbered_too_high_or_a_foreign_tombstone_is_not_taken() {
+    let network = network();
+    let mut have = signed(&network, 10);
+    let may = |r: &Record| policy::authorized(&network, &network, &r.unit, r.signer);
+    let mut got = Records::default();
+    got.insert(sign(&network, Unit::Ports(id(3)), u64::MAX, 3));
+    assert!(
+        !have.take(&got, &network, u64::MAX, may),
+        "above our revision"
+    );
+    let mut got = Records::default();
+    got.insert(sign(&network, Unit::Ports(id(3)), 10, 3));
+    got.insert(sign(&network, Unit::Ports(id(3)), 11, 3));
+    assert!(
+        !have.take(&got, &network, 10, may),
+        "above the one it came with"
+    );
+    // A tombstone of a site that is not there, by a key no site has: not
+    // history. By a site of the network (numbered within): taken.
+    let mut got = Records::default();
+    got.insert(sign(&network, Unit::Site(id(8)), 10, 9));
+    assert!(!have.take(&got, &network, 10, may));
+    got.insert(sign(&network, Unit::Site(id(8)), u64::MAX, 2));
+    assert!(!have.take(&got, &network, u64::MAX, may));
+    got.insert(sign(&network, Unit::Site(id(8)), 10, 2));
+    assert!(have.take(&got, &network, 10, may));
+    // A change signed for a later revision is refused, and nothing numbered
+    // above the network stays.
+    let mut new = network.clone();
+    new.site_mut(id(3)).unwrap().ports.control = Some(52000);
+    let mut received = have.clone();
+    received.insert(sign(&new, Unit::Ports(id(3)), u64::MAX, 3));
+    let found = check(&change(&network, &new, &received, &have, 4));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    have.insert(sign(&new, Unit::Ports(id(3)), u64::MAX, 3));
+    have.settle(&new);
+    assert!(have.get(&Unit::Ports(id(3))).is_none());
+}
+
+/// A server whose own change was lost (or a client taking its uplink's
+/// network) lets what it signed go back to an older signed state, but
+/// takes no unsigned change of it.
+#[test]
+fn a_forged_takeback_is_refused() {
+    let old = network();
+    let stored = signed(&old, 10);
+    // a's own change (its ports), c's tunnel by a: newer records here.
+    let mut mine = old.clone();
+    mine.revision = 11;
+    mine.site_mut(id(1)).unwrap().ports.control = Some(52000);
+    let mut ours = stored.clone();
+    ours.insert(sign(&mine, Unit::Ports(id(1)), 11, 1));
+    // The newer network of another server sets a's ports back to their
+    // signed state: taken, also older.
+    let mut back = old.clone();
+    back.revision = 12;
+    let found = check(&Change {
+        takeback: true,
+        ..change(&mine, &back, &stored, &ours, 1)
+    });
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // Ports of a and the tunnel of c (a's client) it made up, unsigned:
+    // refused, also on a takeback.
+    let mut forged = back.clone();
+    forged.site_mut(id(1)).unwrap().ports.control = Some(52999);
+    forged.site_mut(id(3)).unwrap().online = false;
+    let found = check(&Change {
+        takeback: true,
+        ..change(&mine, &forged, &stored, &ours, 1)
+    });
+    assert_eq!(found.problems.len(), 2, "{:?}", found.problems);
+    assert!(
+        found
+            .problems
+            .iter()
+            .all(|p| p.ends_with("without a signature"))
+    );
+    // A site a added itself goes again without a tombstone only where its
+    // change added it.
+    let mut added = mine.clone();
+    added.sites.push(Site {
+        id: id(7),
+        uplink: Some(id(1)),
+        ..Site::new("g", Ipv4Addr::new(10, 0, 0, 7))
+    });
+    let mut with_g = ours.clone();
+    for unit in Unit::of_site(id(7)) {
+        with_g.insert(sign(&added, unit, 11, 1));
+    }
+    let own: BTreeSet<Unit> = [Unit::Site(id(7))].into();
+    let gone = Change {
+        takeback: true,
+        added: &own,
+        ..change(&added, &back, &stored, &with_g, 1)
+    };
+    assert!(
+        check(&gone).problems.is_empty(),
+        "{:?}",
+        check(&gone).problems
+    );
+    let not_own = Change {
+        added: &NONE,
+        ..gone
+    };
+    assert_eq!(check(&not_own).problems.len(), 1);
+}
+
+/// A server may give another server another identity only with the
+/// consent of the new key (the box that joined again through it), or the
+/// old key itself changes it.
+#[test]
+fn a_server_rekeys_another_server_only_with_the_consent_of_the_new_key() {
+    let old = network();
+    let stored = signed(&old, 10);
+    // b gives d (a server) a key of its own.
+    let mut new = old.clone();
+    new.revision = 11;
+    new.rekey(id(4), id(9));
+    let mut received = stored.clone();
+    received.insert(sign(&new, Unit::Identity(id(4), id(9)), 11, 2));
+    for unit in signed::carried(&new, id(9)) {
+        received.insert(sign(&new, unit, 11, 2));
+    }
+    let found = check(&change(&old, &new, &received, &stored, 1));
+    assert_eq!(
+        found.problems,
+        ["\"b\" gives site \"d\" another identity without the consent of the new key"]
+    );
+    assert!(found.doubtful.contains(&id(9)));
+    // A consent made with another key than the new one: the same.
+    let mut record = sign(&new, Unit::Identity(id(4), id(9)), 11, 2);
+    record.proof = Some(key(2).sign(&[&takeover_message(id(4), id(9))], &RANDOM));
+    received.insert(record.clone());
+    assert_eq!(
+        check(&change(&old, &new, &received, &stored, 1))
+            .problems
+            .len(),
+        1
+    );
+    // With the consent of the new key (it joined again through b): taken.
+    record.proof = Some(key(9).sign(&[&takeover_message(id(4), id(9))], &RANDOM));
+    received.insert(record.clone());
+    let found = check(&change(&old, &new, &received, &stored, 1));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // The consent reads back from the record line.
+    assert_eq!(Record::parse_line(&record.line()), Some(record));
+    // The old key itself may change it.
+    let mut received = stored.clone();
+    received.insert(sign(&new, Unit::Identity(id(4), id(9)), 11, 4));
+    assert!(
+        check(&change(&old, &new, &received, &stored, 1))
+            .problems
+            .is_empty()
+    );
 }
 
 #[test]
