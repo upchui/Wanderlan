@@ -429,6 +429,9 @@ struct Controller {
     runtime: Runtime,
     applied_key: Option<ForwardingKey>,
     last_error: Option<String>,
+    /// The address of this site (IPv6) is not on the box: why, and what it
+    /// does instead (see [`Self::follow_own_address`]).
+    address_problem: Option<String>,
     flushes: BTreeSet<Instant>,
     probe_config: watch::Sender<ProbeConfig>,
     probes: ProbeTable,
@@ -795,6 +798,7 @@ impl Controller {
             runtime,
             applied_key: None,
             last_error: None,
+            address_problem: None,
             flushes: BTreeSet::new(),
             probe_config: probe_tx,
             probes,
@@ -1204,6 +1208,18 @@ fn fingerprint_hex(bytes: &[u8; 32]) -> String {
 /// have any more. A file written without the `id` lines (an older format,
 /// with names) changes no identity; what `local` says about such a site
 /// (`self`, the trunk of its tunnel) follows.
+/// Why files read with SIGHUP do not replace `known` (the network in
+/// effect, if there is one): they bring an address of IPv6 that a peer
+/// could not read ([`wanderlan_core::policy::ipv6_gate`], `knows` what the
+/// probes heard). The network in effect stays then.
+fn reload_refusal(
+    known: Option<&Network>,
+    cfg: &Config,
+    knows: impl Fn(SiteId) -> Option<bool>,
+) -> Option<String> {
+    wanderlan_core::policy::ipv6_gate(known?, &cfg.network, cfg.self_id(), knows).err()
+}
+
 fn keep_ids(old: &Network, new: &mut Network, local: &mut config::Local) {
     let names: BTreeSet<String> = new.sites.iter().map(|s| s.name.clone()).collect();
     let provisional: Vec<(SiteId, String, IpAddr)> = new
@@ -1719,6 +1735,14 @@ impl Controller {
                 keep_ids(old, &mut cfg.network, &mut cfg.local);
                 edit = self.edited_by_hand(old, &mut cfg.network);
             }
+            // An address of IPv6 waits for the peers, as with every change.
+            let knows = self.peers_knowing_ipv6();
+            if let Some(why) = reload_refusal(known.as_ref(), &cfg, |p| knows.get(&p).copied()) {
+                self.events.error(format!(
+                    "The configuration files are not taken: {why}; nothing was changed"
+                ));
+                return;
+            }
             // Written back as the daemon writes them (with the identities
             // found again), else kept as they are.
             let written = if self.files_hold(&cfg) {
@@ -1886,24 +1910,83 @@ impl Controller {
     /// IPv6 waits until every peer that would see it said that it knows
     /// such sites.
     fn ipv6_gate(&self, old: &Network, new: &Network, me: SiteId) -> Result<(), String> {
-        let table = self.probes.read().ok();
-        let knows = |peer: SiteId| {
-            table
-                .as_ref()
-                .and_then(|t| t.get(&peer).and_then(|p| p.knows_ipv6))
-        };
-        wanderlan_core::policy::ipv6_gate(old, new, me, knows)
+        let knows = self.peers_knowing_ipv6();
+        wanderlan_core::policy::ipv6_gate(old, new, me, |p| knows.get(&p).copied())
+    }
+
+    /// What the probes heard from the peers: whether each knows sites with
+    /// IPv6 addresses (those not heard from yet are missing).
+    fn peers_knowing_ipv6(&self) -> BTreeMap<SiteId, bool> {
+        self.probes.read().map_or_else(
+            |_| BTreeMap::new(),
+            |t| {
+                t.iter()
+                    .filter_map(|(id, p)| p.knows_ipv6.map(|k| (*id, k)))
+                    .collect()
+            },
+        )
     }
 
     /// This site's address where it is one of IPv6: the connections of this
-    /// daemon to its peers leave from there (see [`crate::net::connect`]).
-    /// Over IPv4 they leave as the kernel routes them (`None`).
+    /// daemon to its peers leave from there (see [`crate::net::connect`]),
+    /// or from the one a client takes instead of it (see
+    /// [`Self::follow_own_address`]). Over IPv4 they leave as the kernel
+    /// routes them (`None`).
     fn own_address(&self) -> Option<IpAddr> {
-        self.config
-            .as_ref()
-            .and_then(|cfg| cfg.self_site())
-            .map(|s| s.address)
-            .filter(IpAddr::is_ipv6)
+        self.runtime.source6.map(IpAddr::V6).or_else(|| {
+            self.config
+                .as_ref()
+                .and_then(|cfg| cfg.self_site())
+                .map(|s| s.address)
+                .filter(IpAddr::is_ipv6)
+        })
+    }
+
+    /// Whether the box has the address of this site (IPv6): a client whose
+    /// address is gone (a new prefix) sends from the one it has towards its
+    /// server instead ([`desired::fallback_source`]), its probes too. The
+    /// log says it once, the status as long as it lasts. A server keeps its
+    /// address: the others send there.
+    fn follow_own_address(&mut self, cfg: &Config) {
+        let (source, problem) = match cfg.self_site() {
+            Some(site) if site.address.is_ipv6() && !crate::net::has_address(site.address) => {
+                let toward =
+                    site.uplink
+                        .and_then(|up| cfg.network.site(up))
+                        .and_then(|up| match up.address {
+                            IpAddr::V6(a) => crate::net::public_source_toward(a),
+                            IpAddr::V4(_) => None,
+                        });
+                let source = desired::fallback_source(site, false, toward);
+                let own = site.address;
+                let problem = match (source, site.uplink) {
+                    (Some(from), _) => format!(
+                        "The address of this site, {own}, is not on this box (a new prefix?): it sends from {from} instead, where its server finds it as it finds a client behind NAT; its address in the network is its server's to change"
+                    ),
+                    (None, Some(_)) => format!(
+                        "The address of this site, {own}, is not on this box, and the box has no other address towards its server"
+                    ),
+                    (None, None) => format!(
+                        "The address of this site, {own}, is not on this box: the other sites cannot reach it"
+                    ),
+                };
+                (source, Some(problem))
+            }
+            _ => (None, None),
+        };
+        if problem != self.address_problem {
+            match &problem {
+                Some(p) => self.events.warn(p.clone()),
+                None => self
+                    .events
+                    .info("The address of this site is on this box again"),
+            }
+            self.address_problem = problem;
+        }
+        if source != self.runtime.source6 {
+            self.runtime.source6 = source;
+            self.publish();
+        }
     }
 
     /// The interface of the tunnel to `site`.
@@ -2272,7 +2355,8 @@ impl Controller {
         }
         let message = match (kind, at) {
             (Some(TunnelKind::Client), Some(ip)) => format!(
-                "The tunnel to client \"{peer}\" runs direct now: it is reachable at {ip}:{port}"
+                "The tunnel to client \"{peer}\" runs direct now: it is reachable at {}",
+                SocketAddr::new(ip, port)
             ),
             (_, Some(_)) => format!(
                 "The tunnel to \"{peer}\" runs direct now: it reaches this site at UDP {own_port}"
@@ -2822,6 +2906,8 @@ impl Controller {
         self.runtime.conntrack = std::path::Path::new(CONNTRACK_MAX).exists();
         let events = self.events.clone();
         let Some(cfg) = self.config.clone() else {
+            self.runtime.source6 = None;
+            self.address_problem = None;
             self.clear_upnp(false);
             // What the box carries on its interfaces, for the warnings about
             // the trunk of a first configuration (`validate`).
@@ -2835,6 +2921,7 @@ impl Controller {
                 .await?;
             return Ok(Vec::new());
         };
+        self.follow_own_address(&cfg);
         let (mtus, underlay, ether) = self.underlay(&cfg).await;
         self.runtime.underlay_mtu = mtus;
         self.runtime.underlay_ether = ether;
@@ -3705,7 +3792,12 @@ impl Controller {
         let Some(cfg) = &self.config else {
             return out;
         };
-        let local = cfg.self_site().map(|s| s.address);
+        // (A client whose address is gone sends from the one it has now.)
+        let local = self
+            .runtime
+            .source6
+            .map(IpAddr::V6)
+            .or_else(|| cfg.self_site().map(|s| s.address));
         // Once per address (the clients behind one NAT share it).
         let mut routes: BTreeMap<IpAddr, Option<u32>> = BTreeMap::new();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {
@@ -4058,6 +4150,40 @@ mod tests {
         assert_eq!(new.sites[0].id, old.sites[0].id);
         assert_eq!(new.sites[1].id, old.sites[1].id, "renamed: by its address");
         assert!(!new.sites[2].has_identity(), "a new site has none");
+    }
+
+    #[test]
+    fn a_reload_that_brings_ipv6_waits_for_the_peers() {
+        let text = "[network]\nvlans = \"10\"\n\n[site.a]\naddress = \"10.0.0.1\"\nid = \"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\"\n\n[site.b]\naddress = \"10.0.0.2\"\nid = \"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\"\n";
+        let old = config::parse_network(text).unwrap().network.unwrap();
+        let (a, b) = (old.sites[0].id, old.sites[1].id);
+        // The files move both to IPv6.
+        let mut network = old.clone();
+        network.sites[0].address = "2001:db8::1".parse().unwrap();
+        network.sites[1].address = "2001:db8::2".parse().unwrap();
+        let cfg = Config {
+            network,
+            local: config::Local {
+                self_id: Some(a),
+                trunk: vec!["ens19".into()],
+                ..config::Local::default()
+            },
+        };
+        // b runs an older version (or said nothing yet): the files are not
+        // taken, the network in effect stays.
+        let refused = reload_refusal(Some(&old), &cfg, |_| Some(false)).unwrap();
+        assert!(refused.contains("update \"b\" first"), "{refused}");
+        assert!(reload_refusal(Some(&old), &cfg, |_| None).is_some());
+        // b knows them: taken.
+        assert_eq!(reload_refusal(Some(&old), &cfg, |p| Some(p == b)), None);
+        // Nothing in effect yet (the first files): nothing to wait for.
+        assert_eq!(reload_refusal(None, &cfg, |_| None), None);
+        // Files without a new IPv6 address: as before.
+        let same = Config {
+            network: old.clone(),
+            ..cfg.clone()
+        };
+        assert_eq!(reload_refusal(Some(&old), &same, |_| None), None);
     }
 
     #[test]

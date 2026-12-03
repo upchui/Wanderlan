@@ -75,7 +75,10 @@ fn tunnel_reason(
     match t.kind {
         TunnelKind::Server => "direct: the servers reach each other".to_string(),
         TunnelKind::Client => match runtime.direct.get(&id) {
-            Some(ip) => format!("direct: reached at {ip}:{port}"),
+            Some(ip) => format!(
+                "direct: reached at {}",
+                std::net::SocketAddr::new(*ip, port)
+            ),
             None if test.tested => format!(
                 "nat: not reachable from here at UDP {port} (behind NAT or a firewall); it opens the flows"
             ),
@@ -153,6 +156,7 @@ impl Controller {
                 trunk_ports: Vec::new(),
                 missing_ports: Vec::new(),
                 sync_problem: None,
+                address_problem: None,
                 site_id: self.own_id().map(|id| id.to_string()),
                 breakout: Vec::new(),
                 forwards: Vec::new(),
@@ -567,6 +571,7 @@ impl Controller {
             trunk_traffic: trunks.first().cloned(),
             trunks,
             sync_problem: self.sync.sync_problem.clone(),
+            address_problem: self.address_problem.clone(),
             trunk_ports: cfg.local.trunk.clone(),
             missing_ports: desired
                 .trunks

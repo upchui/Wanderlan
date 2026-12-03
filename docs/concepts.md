@@ -124,9 +124,15 @@ Both ends of every tunnel have the same family, so a network runs over IPv4
 or over IPv6 (see [Project decisions](design-decisions.md#one-family-per-network)):
 the servers have addresses of one family, and the clients join over it. The
 VLANs themselves carry both, whatever the network runs over. Over IPv6 a
-site needs its address on the box (no NAT): its probes and tunnel packets
-leave from it, not from a temporary address of the privacy extensions, and a
-box that joins gives its public address. A box joins a network over IPv6
+site sends its probes and tunnel packets from its address (no NAT), not from
+a temporary address of the privacy extensions, and a box that joins gives
+its public address. A server needs that address on the box: the other sites
+send there. A client whose address is gone (its provider gave it a new
+prefix; its address in the network is its server's to change) sends from
+the address the box has now towards its server, and its server finds it
+there as it finds a client behind NAT; `wanderlan status` warns about it
+until the address is back or its server changed it
+(`wanderlan site address <client> <address>` there). A box joins a network over IPv6
 with the address of the inviting site in brackets where a port follows:
 `wanderlan join [2001:db8::1]:51821 <code>` (without a port also
 `wanderlan join 2001:db8::1 <code>`).

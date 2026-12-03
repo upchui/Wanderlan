@@ -85,6 +85,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     if let Some(problem) = &st.sync_problem {
         println!("WARNING: {problem}");
     }
+    if let Some(problem) = &st.address_problem {
+        println!("WARNING: {problem}");
+    }
     if let Some(signatures) = &st.signatures {
         println!("{}", signatures.summary());
         for problem in &signatures.problems {

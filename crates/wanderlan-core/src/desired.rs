@@ -273,6 +273,10 @@ pub struct Runtime {
     /// The uplink of this site (a client) reaches it directly and runs the
     /// tunnel direct.
     pub uplink_direct: bool,
+    /// A client over IPv6 whose address in the network is not on the box
+    /// (its prefix changed; that entry is its server's): the address it
+    /// sends from instead ([`fallback_source`]).
+    pub source6: Option<std::net::Ipv6Addr>,
     /// Connection tracking is loaded (it would cost every tunnel packet).
     pub conntrack: bool,
     /// The interfaces the breakouts can leave by.
@@ -382,10 +386,11 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         .self_site()
         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |s| s.address);
     // The family of the network (one per network, see the validation): a
-    // tunnel over IPv6 sends from the site's address.
+    // tunnel over IPv6 sends from the site's address (a client whose
+    // address is gone from the box from the one it has now).
     let family = mtu::Family::of(local_address);
     let local6 = match local_address {
-        IpAddr::V6(a) => Some(a),
+        IpAddr::V6(a) => Some(runtime.source6.unwrap_or(a)),
         IpAddr::V4(_) => None,
     };
 
@@ -1022,6 +1027,27 @@ pub fn breakout_sysctl_paths<'a>(devs: impl IntoIterator<Item = &'a str>) -> Vec
         }
     }
     out.into_iter().collect()
+}
+
+/// Where `site` sends from over IPv6 instead of its address in the network
+/// (`on_box`: whether the box has that address): a client whose address is
+/// gone (a new prefix of its provider; the entry is its server's to change)
+/// takes `toward_uplink`, the address the box has now towards its server
+/// (a public one, not a temporary one). Its probes, its tunnel and its
+/// connections all leave from there, so its server finds it as it finds a
+/// client behind NAT: where its authenticated probes come from, and its
+/// keepalives from the same address. `None` where its own address serves:
+/// over IPv4, on a server (the other sites send to its address, which no
+/// other address replaces), where the box has it, or without another one.
+pub fn fallback_source(
+    site: &crate::config::Site,
+    on_box: bool,
+    toward_uplink: Option<std::net::Ipv6Addr>,
+) -> Option<std::net::Ipv6Addr> {
+    match site.address {
+        IpAddr::V6(own) if site.uplink.is_some() && !on_box => toward_uplink.filter(|a| *a != own),
+        _ => None,
+    }
 }
 
 /// Why a tunnel with a key is down: its peer has not proven its identity.
@@ -1799,6 +1825,58 @@ mod tests {
         let d = derive(&mixed, &runtime);
         assert!(d.tunnels.iter().all(|t| t.peer_name != "buero"));
         assert!(d.unbuilt.values().any(|why| why.contains("one family")));
+    }
+
+    #[test]
+    fn a_client_whose_ipv6_address_is_gone_sends_from_the_one_it_has() {
+        let own: std::net::Ipv6Addr = "2001:db8:66::11".parse().unwrap();
+        let now: std::net::Ipv6Addr = "2001:db8:77::11".parse().unwrap();
+        let server = crate::config::Site::new("hq", "2001:db8::1".parse::<IpAddr>().unwrap());
+        let client = crate::config::Site {
+            uplink: Some(server.id),
+            ..crate::config::Site::new("lab", own)
+        };
+        // The box has its address: nothing else.
+        assert_eq!(fallback_source(&client, true, Some(now)), None);
+        // Gone: the one it has towards its server.
+        assert_eq!(fallback_source(&client, false, Some(now)), Some(now));
+        // None found, or the same: none.
+        assert_eq!(fallback_source(&client, false, None), None);
+        assert_eq!(fallback_source(&client, false, Some(own)), None);
+        // A server keeps its address (the others send there).
+        assert_eq!(fallback_source(&server, false, Some(now)), None);
+        // Over IPv4 the address of a client may be its NAT's anyway.
+        let v4 = crate::config::Site {
+            uplink: Some(server.id),
+            ..crate::config::Site::new("old", Ipv4Addr::new(10, 0, 0, 5))
+        };
+        assert_eq!(fallback_source(&v4, false, Some(now)), None);
+
+        // Its tunnel sends from there.
+        let mut network = crate::config::Network::new(crate::config::VlanSet::from_range(10, 20));
+        network.sites.push(server.clone());
+        network.sites.push(client.clone());
+        let cfg = Config {
+            network,
+            local: crate::config::Local {
+                self_id: Some(client.id),
+                trunk: vec!["ens19".into()],
+                ..crate::config::Local::default()
+            },
+        };
+        let up = |runtime: &Runtime| {
+            derive(&cfg, runtime)
+                .tunnels
+                .iter()
+                .find(|t| t.peer == server.id)
+                .map(|t| t.params.local6)
+        };
+        assert_eq!(up(&Runtime::default()), Some(Some(own)));
+        let moved = Runtime {
+            source6: Some(now),
+            ..Runtime::default()
+        };
+        assert_eq!(up(&moved), Some(Some(now)));
     }
 
     #[test]

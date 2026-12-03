@@ -22,6 +22,30 @@ pub fn unspecified(like: IpAddr) -> IpAddr {
     }
 }
 
+/// True if the box has `address`: a socket can be bound to it. (Anything
+/// but "not available" counts as yes: no fallback on another error.)
+pub fn has_address(address: IpAddr) -> bool {
+    match std::net::UdpSocket::bind((address, 0)) {
+        Ok(_) => true,
+        Err(e) => e.kind() != io::ErrorKind::AddrNotAvailable,
+    }
+}
+
+/// The source address the kernel takes towards `peer`, a public (stable)
+/// one rather than a temporary one of the privacy extensions; `None`
+/// without a route. No packet is sent.
+pub fn public_source_toward(peer: Ipv6Addr) -> Option<Ipv6Addr> {
+    let socket = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    if let Err(e) = crate::sockopt::prefer_public_source(&socket) {
+        tracing::debug!("cannot prefer a public source address: {e}");
+    }
+    socket.connect((peer, 9)).ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V6(a) if !a.ip().is_unspecified() => Some(*a.ip()),
+        _ => None,
+    }
+}
+
 /// A TCP connection to `peer`. Over IPv6 from `local` (the site's own
 /// address) where the box has it: the kernel might else pick a temporary
 /// address (privacy extensions) that the peer does not know as this site's.
@@ -62,6 +86,19 @@ mod tests {
         let six: SocketAddr = "[2001:db8::1]:4000".parse().unwrap();
         assert_eq!(canonical(six), six);
         assert_eq!(unspecified(six.ip()), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn the_box_has_its_loopback_and_not_a_documentation_address() {
+        assert!(has_address(Ipv4Addr::LOCALHOST.into()));
+        assert!(!has_address("192.0.2.77".parse().unwrap()));
+        if has_address(Ipv6Addr::LOCALHOST.into()) {
+            assert!(!has_address("2001:db8::77".parse().unwrap()));
+            assert_eq!(
+                public_source_toward(Ipv6Addr::LOCALHOST),
+                Some(Ipv6Addr::LOCALHOST)
+            );
+        }
     }
 
     #[tokio::test]

@@ -305,6 +305,9 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
     if let Some(problem) = &status.sync_problem {
         lines.push(Line::styled(format!(" {problem}"), theme::warn()));
     }
+    if let Some(problem) = &status.address_problem {
+        lines.push(Line::styled(format!(" {problem}"), theme::warn()));
+    }
     for suspect in &status.suspect_macs {
         lines.push(Line::styled(format!(" {suspect}"), theme::warn()));
     }

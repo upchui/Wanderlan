@@ -237,10 +237,16 @@ without applying anything.
 
 Over IPv6 every site listens on its address, and its probes and
 connections leave from there (not from a temporary address of the privacy
-extensions, which its peers would not know). Every probe says that its
+extensions, which its peers would not know). A client whose address is not
+on the box any more (a new prefix) takes the public address the box has
+towards its server instead, for its probes, its tunnel and its connections
+alike: its server learns it from them as it learns a client behind NAT. A
+server keeps its address (the others send there); the status says when it
+is gone. Every probe says that its
 sender knows sites with IPv6 addresses (a flag older versions ignore). A
-change that brings an IPv6 address (an edit, the change of a client its
-server takes over, a join) is refused with "update <site> first" while a
+change that brings an IPv6 address (an edit, files read again with
+SIGHUP, the change of a client its server takes over, a join) is refused
+with "update <site> first" while a
 direct peer of the site that takes it, whose own address is still IPv4,
 has not said so: an older version could not read such a network (it
 refuses it, says why in its log and stays at the last one). The clients of

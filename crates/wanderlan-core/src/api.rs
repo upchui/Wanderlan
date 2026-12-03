@@ -1127,6 +1127,10 @@ pub struct Status {
     /// (the server's state applies again).
     #[serde(default)]
     pub sync_problem: Option<String>,
+    /// The address of this site (IPv6) is not on the box: what the site
+    /// does instead (a client sends from the address it has now).
+    #[serde(default)]
+    pub address_problem: Option<String>,
     /// All ports of the default trunk, the main port first.
     #[serde(default)]
     pub trunk_ports: Vec<String>,

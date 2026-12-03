@@ -112,8 +112,10 @@ impl Controller {
         // address in the network (its NAT's) is not its own. A server on its
         // address, and over IPv6 every site (no NAT there; a client's probes
         // must leave from the address its tunnel packets come from, see
-        // `nat::choose_endpoint`, not from a temporary one). Not while
-        // another network of the box has the ports of this one.
+        // `nat::choose_endpoint`, not from a temporary one): a client whose
+        // address is gone from the box on the one its tunnel takes instead
+        // (`follow_own_address`). Not while another network of the box has
+        // the ports of this one.
         let bind = self
             .config
             .as_ref()
@@ -123,7 +125,7 @@ impl Controller {
                     let ip = if s.uplink.is_some() && s.address.is_ipv4() {
                         crate::net::unspecified(s.address)
                     } else {
-                        s.address
+                        self.runtime.source6.map_or(s.address, IpAddr::V6)
                     };
                     SocketAddr::new(ip, cfg.control_port())
                 })

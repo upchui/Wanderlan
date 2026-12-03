@@ -343,6 +343,9 @@ fn problems(app: &App) -> Option<(String, Style)> {
     if s.sync_problem.is_some() {
         warn.push("not taken over".to_string());
     }
+    if s.address_problem.is_some() {
+        warn.push("address not here".to_string());
+    }
     if !s.missing_ports.is_empty() {
         warn.push(format!("{} port missing", s.missing_ports.len()));
     }

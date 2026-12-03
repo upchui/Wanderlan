@@ -67,12 +67,17 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - Older versions cannot read a network with an IPv6 address (they refuse
   it in their log and keep the last one). Every probe now says that its
   sender knows such sites (a flag older versions ignore); a change that
-  brings an IPv6 address (an edit, a client's change, a join) is refused
-  with "update <site> first" while a peer whose address is still IPv4 has
-  not said so.
+  brings an IPv6 address (an edit, files read again with SIGHUP, a
+  client's change, a join) is refused with "update <site> first" while a
+  peer whose address is still IPv4 has not said so; files refused so leave
+  the network in effect as it is.
 - Over IPv6 every site listens on its address and its probes, sync and
   speed tests leave from there; the VXLAN interfaces send from it (`local`)
-  and take packets without a UDP checksum. The path MTU is searched from
+  and take packets without a UDP checksum. A client whose address is not
+  on the box any more (a new prefix of its provider) takes the public
+  address it has towards its server instead, for all of it, and its server
+  finds it there as it finds a client behind NAT; the status and the log
+  say so. A server keeps its address. The path MTU is searched from
   1280 to 1574 bytes, the MSS takes the 20 bytes of the longer outer header
   into account (1386 on a path of 1500), and `fragments = "auto"` splits
   the packets inside towards every peer whose path is smaller than a full
@@ -83,7 +88,8 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   at tunnel packets over IPv6 (`v6`). A client behind a stateful firewall
   of IPv6 is reached like one behind NAT; UPnP and NAT-PMP stay IPv4.
 - The address columns of the status and of the terminal UI are as wide as
-  an IPv6 address needs.
+  an IPv6 address needs, and an endpoint of IPv6 is written with brackets
+  (`[2001:db8::1]:51822`).
 
 ### Port forwards of a client, in a NAT view of their own
 
