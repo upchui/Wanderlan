@@ -530,4 +530,6 @@ fn not_configured(frame: &mut Frame, area: Rect) {
 }
 
 #[cfg(test)]
+mod screenshots;
+#[cfg(test)]
 mod tests;

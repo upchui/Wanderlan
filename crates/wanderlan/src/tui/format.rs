@@ -146,9 +146,9 @@ pub fn site_with_kind(
     format!("{} ({})", network.label(site.id), kind(uplink.as_deref()))
 }
 
-/// The tunnel of a client, from its server: `heim → marcel`; its VLAN
+/// The tunnel of a client, from its server: `hq → marcel`; its VLAN
 /// mappings and breakouts are at its end. A server has no such tunnel:
-/// `haus3 (server)`.
+/// `home (server)`.
 pub fn tunnel(network: &wanderlan_core::config::Network, site: SiteId) -> String {
     match network.site(site).map(|s| s.uplink) {
         Some(Some(up)) => format!("{} → {}", network.label(up), network.label(site)),

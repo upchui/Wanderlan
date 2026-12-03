@@ -89,10 +89,10 @@ mod tests {
             note: None,
             ports: vec![
                 port("ens19", 20, 900),
-                port("vx-buero", 10, 100),
-                port("vx-buero", 20, 5000),
-                port("vx-buero", 30, 0),
-                port("vx-haus2", 20, 50),
+                port("vx-office", 10, 100),
+                port("vx-office", 20, 5000),
+                port("vx-office", 30, 0),
+                port("vx-lab", 20, 50),
             ],
             sampled_ms: None,
         }
@@ -101,18 +101,18 @@ mod tests {
     #[test]
     fn the_vlans_of_a_peer_that_carried_traffic_first() {
         let mut t = traffic();
-        t.ports.push(port("vx-buero", 5, 0));
-        let vids: Vec<u16> = peer_vlans(&t, "buero").iter().map(|p| p.vid).collect();
+        t.ports.push(port("vx-office", 5, 0));
+        let vids: Vec<u16> = peer_vlans(&t, "office").iter().map(|p| p.vid).collect();
         assert_eq!(vids, [10, 20, 5, 30], "by VLAN, the unused ones last");
-        assert!(peer_vlans(&t, "haus9").is_empty());
+        assert!(peer_vlans(&t, "depot").is_empty());
     }
 
     #[test]
     fn one_vlan_on_all_ports() {
         let t = traffic();
         let ports: Vec<&str> = vlan_ports(&t, 20).iter().map(|p| p.port.as_str()).collect();
-        assert_eq!(ports, ["vx-buero", "vx-haus2", "ens19"], "the trunk last");
-        // Over the tunnels only: vx-buero and vx-haus2, not ens19.
+        assert_eq!(ports, ["vx-lab", "vx-office", "ens19"], "the trunk last");
+        // Over the tunnels only: vx-lab and vx-office, not ens19.
         assert_eq!(vlan_tunnel_totals(&t)[&20], (5050, 2525));
         assert_eq!(vlan_ids(&t), [10, 20, 30]);
         assert_eq!(next_vlan(&t, 20, 1), 30);

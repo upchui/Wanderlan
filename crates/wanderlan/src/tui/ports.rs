@@ -77,8 +77,8 @@ pub(super) fn blocked(interface: &Interface) -> Option<String> {
     None
 }
 
-/// The peers of tunnels for display: `buero`, `buero, haus2`, or
-/// `buero, haus2 and 3 more`.
+/// The peers of tunnels for display: `office`, `office, lab`, or
+/// `office, lab and 3 more`.
 fn peers_text(peers: &[String]) -> String {
     match peers {
         [a, b, rest @ ..] if !rest.is_empty() => format!("{a}, {b} and {} more", rest.len()),
@@ -390,11 +390,11 @@ mod tests {
             ["br-lan", "ens18", "ens19", "eth1"],
             "no lo, br0, vx-*"
         );
-        // The tunnel to buero runs over ens18: marked, not refused.
+        // The tunnel to office runs over ens18: marked, not refused.
         assert_eq!(row(&rows, "ens18").blocked, None);
         assert_eq!(
             row(&rows, "ens18").warning.as_deref(),
-            Some("tunnels to buero")
+            Some("tunnels to office")
         );
         assert_eq!(row(&rows, "eth1").blocked.as_deref(), Some("in br-lan"));
         assert_eq!(row(&rows, "br-lan").blocked.as_deref(), Some("a bridge"));
@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn a_tunnel_without_ports_uses_the_default_trunk() {
         let d = draft();
-        let mut picker = PortPicker::new(PortTarget::Tunnel(id("haus2")), &d);
+        let mut picker = PortPicker::new(PortTarget::Tunnel(id("lab")), &d);
         assert!(picker.chosen.is_empty());
         let rows = picker.rows(&d, &fixtures::interfaces());
         // The default trunk's port can be chosen (it would move here).
@@ -444,11 +444,11 @@ mod tests {
         assert_eq!(picker.chosen, ["usb0"]);
         let saved = picker.apply(&d).expect("valid");
         assert_eq!(
-            saved.local.tunnel_trunks.get(&id("haus2")).unwrap(),
+            saved.local.tunnel_trunks.get(&id("lab")).unwrap(),
             &["usb0"]
         );
         // usb0 is not on the host: listed as missing, can be taken out.
-        let mut again = PortPicker::new(PortTarget::Tunnel(id("haus2")), &saved);
+        let mut again = PortPicker::new(PortTarget::Tunnel(id("lab")), &saved);
         let rows = again.rows(&saved, &fixtures::interfaces());
         assert!(row(&rows, "usb0").missing);
         again.toggle(row(&rows, "usb0"));
@@ -464,27 +464,27 @@ mod tests {
         let mut d = draft();
         d.local
             .tunnel_trunks
-            .insert(id("buero"), vec!["ens18".into()]);
+            .insert(id("office"), vec!["ens18".into()]);
         d.revalidate();
-        let mut picker = PortPicker::new(PortTarget::Tunnel(id("haus2")), &d);
+        let mut picker = PortPicker::new(PortTarget::Tunnel(id("lab")), &d);
         let rows = picker.rows(&d, &fixtures::interfaces());
         let ens18 = row(&rows, "ens18");
         assert_eq!(ens18.blocked, None);
-        assert_eq!(ens18.note.as_deref(), Some("trunk of the tunnel to buero"));
+        assert_eq!(ens18.note.as_deref(), Some("trunk of the tunnel to office"));
         picker.toggle(ens18);
         let saved = picker.apply(&d).expect("the same list: one segment");
         assert_eq!(
-            saved.local.tunnel_trunks.get(&id("haus2")).unwrap(),
+            saved.local.tunnel_trunks.get(&id("lab")).unwrap(),
             &["ens18"]
         );
         assert!(picker.summary(&saved).contains("bridge wl-ens18"));
-        // A different list takes the port: buero keeps nothing and uses
+        // A different list takes the port: office keeps nothing and uses
         // the default trunk then.
         picker.manual.set("usb0");
         picker.add_manual(&fixtures::interfaces());
-        assert!(picker.effects(&d)[0].contains("moves from the tunnel to buero"));
+        assert!(picker.effects(&d)[0].contains("moves from the tunnel to office"));
         let moved = picker.apply(&d).expect("moved");
-        assert!(!moved.local.tunnel_trunks.contains_key(&id("buero")));
+        assert!(!moved.local.tunnel_trunks.contains_key(&id("office")));
     }
 
     #[test]
@@ -498,14 +498,14 @@ mod tests {
         assert_eq!(picker.chosen, ["ens19", "ens18"]);
         let warning = picker.warning(&interfaces).expect("a warning");
         assert!(
-            warning.starts_with("ens18 carries the tunnels to buero."),
+            warning.starts_with("ens18 carries the tunnels to office."),
             "{warning}"
         );
         assert!(warning.contains("rolled back"), "{warning}");
         let saved = picker.apply(&d).expect("saved");
         assert_eq!(saved.local.trunk, ["ens19", "ens18"]);
         // The same for a tunnel of its own, and when typed.
-        let mut tunnel = PortPicker::new(PortTarget::Tunnel(id("haus2")), &d);
+        let mut tunnel = PortPicker::new(PortTarget::Tunnel(id("lab")), &d);
         tunnel.manual.set("ens18");
         tunnel.add_manual(&fixtures::interfaces());
         assert_eq!(tunnel.chosen, ["ens18"]);

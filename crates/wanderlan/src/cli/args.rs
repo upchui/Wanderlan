@@ -175,7 +175,7 @@ pub enum Command {
     /// "server": only its server, "client": only the client, "both". Its
     /// address, its server and removing it stay with its server.
     ///
-    /// Example: `wanderlan manage buero both` lets "buero" change its tunnel
+    /// Example: `wanderlan manage office both` lets "office" change its tunnel
     /// too.
     Manage {
         /// The site (a client).

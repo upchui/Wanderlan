@@ -396,7 +396,7 @@ impl Form {
     pub fn map(draft: &Draft, index: Option<usize>, site_hint: Option<SiteId>) -> Self {
         let network = &draft.network;
         let existing = index.and_then(|i| network.maps.get(i));
-        // "heim → marcel": the tunnels of the clients, the mapping is at
+        // "hq → marcel": the tunnels of the clients, the mapping is at
         // their end (a server has the VLANs of the network); the site of
         // the mapping as it is, should it be a server of an earlier version.
         let sites: Vec<String> = network
@@ -1658,7 +1658,7 @@ const NATPMP_HINT: &str = "on: devices may also ask by NAT-PMP (Apple devices, m
     another.\noff: UPnP alone (TCP, cannot be forged)";
 
 /// The site of a choice: its label (`c1`, `c1#Ab3dK9xQ`), maybe with its
-/// kind (`marcel (client)`), or the tunnel to it (`heim → marcel`).
+/// kind (`marcel (client)`), or the tunnel to it (`hq → marcel`).
 fn site_choice(network: &Network, value: &str) -> Option<SiteId> {
     let site = value.rsplit(" → ").next().unwrap_or_default();
     let label = site.split(" (").next().unwrap_or_default().trim();
@@ -1708,7 +1708,7 @@ mod tests {
             "only the server",
             "like an invitation"
         );
-        assert_eq!(form.value("server"), "heim", "a client of this site");
+        assert_eq!(form.value("server"), "hq", "a client of this site");
         // Empty required fields are errors, but hidden until touched.
         let name = form.field("name").unwrap();
         assert!(name.error.is_some());
@@ -1723,13 +1723,13 @@ mod tests {
     #[test]
     fn the_changes_field_sets_who_changes_the_tunnel() {
         let d = draft();
-        let haus6 = d
+        let shop = d
             .network
             .sites
             .iter()
-            .position(|s| s.name == "haus6")
+            .position(|s| s.name == "shop")
             .unwrap();
-        let mut form = Form::site(&d, Some(haus6));
+        let mut form = Form::site(&d, Some(shop));
         assert_eq!(form.value("changes"), "only the server");
         assert_eq!(
             form.field("changes").map(|f| match &f.input {
@@ -1746,7 +1746,7 @@ mod tests {
         press(&mut form, &d, KeyCode::Right);
         let candidate = form.submit(&d).unwrap();
         assert_eq!(
-            candidate.network.by_name("haus6").unwrap().changes,
+            candidate.network.by_name("shop").unwrap().changes,
             Changes::Client
         );
         // A new site: only its server, like an invitation.
@@ -1756,7 +1756,7 @@ mod tests {
         type_text(&mut form, &d, "10.8.0.99");
         let candidate = form.submit(&d).unwrap();
         let neu = candidate.network.by_name("neu").unwrap();
-        assert_eq!(neu.uplink, Some(id("heim")));
+        assert_eq!(neu.uplink, Some(id("hq")));
         assert_eq!(neu.changes, Changes::Server);
 
         // Its own ports and its breakouts (as a client) stay; the server can
@@ -1766,9 +1766,9 @@ mod tests {
             .network
             .sites
             .iter()
-            .position(|s| s.name == "haus3")
+            .position(|s| s.name == "home")
             .unwrap();
-        with.network.sites[i].uplink = Some(id("heim"));
+        with.network.sites[i].uplink = Some(id("hq"));
         with.network.sites[i].ports.control = Some(52821);
         with.network.sites[i]
             .breakout
@@ -1777,24 +1777,24 @@ mod tests {
         form.focus_on("vlans");
         type_text(&mut form, &with, "20");
         let edited = form.submit(&with).unwrap();
-        let haus3 = edited.network.by_name("haus3").unwrap();
-        assert_eq!(haus3.ports.control, Some(52821));
-        assert!(haus3.breakout.contains_key(&20));
-        assert_eq!(haus3.uplink, with.network.sites[i].uplink, "untouched");
+        let home = edited.network.by_name("home").unwrap();
+        assert_eq!(home.ports.control, Some(52821));
+        assert!(home.breakout.contains_key(&20));
+        assert_eq!(home.uplink, with.network.sites[i].uplink, "untouched");
     }
 
     #[test]
     fn a_new_site_is_a_client_of_this_site_and_an_edit_keeps_the_role() {
         let d = draft();
-        let haus6 = d
+        let shop = d
             .network
             .sites
             .iter()
-            .position(|s| s.name == "haus6")
+            .position(|s| s.name == "shop")
             .unwrap();
-        assert!(Form::site(&d, Some(haus6)).field("uplink").is_none());
-        // Editing keeps the role: haus6 a client of heim, buero a server.
-        for (index, uplink) in [(haus6, Some("heim")), (1, None)] {
+        assert!(Form::site(&d, Some(shop)).field("uplink").is_none());
+        // Editing keeps the role: shop a client of hq, office a server.
+        for (index, uplink) in [(shop, Some("hq")), (1, None)] {
             let mut form = Form::site(&d, Some(index));
             let name = d.network.sites[index].name.clone();
             let candidate = form.submit(&d).unwrap();
@@ -1811,7 +1811,7 @@ mod tests {
         let candidate = form.submit(&d).unwrap();
         assert_eq!(
             candidate.network.by_name("neu").unwrap().uplink,
-            Some(id("heim"))
+            Some(id("hq"))
         );
     }
 
@@ -1819,7 +1819,7 @@ mod tests {
     fn duplicate_name_is_marked_on_the_name_field() {
         let d = draft();
         let mut form = Form::site(&d, None);
-        type_text(&mut form, &d, "buero");
+        type_text(&mut form, &d, "office");
         press(&mut form, &d, KeyCode::Tab);
         type_text(&mut form, &d, "10.8.0.20");
         let name = form.field("name").unwrap();
@@ -1837,11 +1837,11 @@ mod tests {
     fn adding_a_valid_site() {
         let d = draft();
         let mut form = Form::site(&d, None);
-        type_text(&mut form, &d, "haus4");
+        type_text(&mut form, &d, "annex");
         form.focus = 1;
         type_text(&mut form, &d, "10.8.0.14");
         let new = form.submit(&d).expect("valid");
-        let site = new.network.by_name("haus4").unwrap();
+        let site = new.network.by_name("annex").unwrap();
         assert_eq!(site.vlans, None);
         assert_eq!(new.errors(), 0);
     }
@@ -1849,8 +1849,8 @@ mod tests {
     #[test]
     fn site_vlans_are_parsed_and_checked_against_mappings() {
         let d = draft();
-        // haus6 maps native traffic to VLAN 20 and local 130 to 30.
-        let index = d.network.sites.iter().position(|s| s.name == "haus6");
+        // shop maps native traffic to VLAN 20 and local 130 to 30.
+        let index = d.network.sites.iter().position(|s| s.name == "shop");
         let mut form = Form::site(&d, index);
         form.focus = 2;
         type_text(&mut form, &d, "x");
@@ -1889,13 +1889,13 @@ mod tests {
                 .contains("not an IPv4 address")
         );
 
-        // A second native mapping for haus6 conflicts with map #1.
-        let mut map = Form::map(&d, None, Some(id("haus6")));
+        // A second native mapping for shop conflicts with map #1.
+        let mut map = Form::map(&d, None, Some(id("shop")));
         // Only the tunnels of clients: no server to choose.
         let Input::Choice { options, .. } = &map.fields[0].input else {
             panic!("a choice");
         };
-        assert_eq!(options, &["heim → haus6"]);
+        assert_eq!(options, &["hq → shop"]);
         map.focus = 1;
         type_text(&mut map, &d, "40");
         let local = map.field("local").unwrap();
@@ -1964,10 +1964,10 @@ mod tests {
             ["self"],
             "the identity has a form of its own, the trunk a window"
         );
-        assert_eq!(form.value("self"), "heim");
+        assert_eq!(form.value("self"), "hq");
         form.handle_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
         let saved = form.submit(&d).expect("valid");
-        assert_ne!(saved.local.self_id, Some(id("heim")));
+        assert_ne!(saved.local.self_id, Some(id("hq")));
         assert_eq!(saved.local.trunk, d.local.trunk, "the trunk is kept");
         let form = Form::local(&d, "commit_timeout");
         assert_eq!(

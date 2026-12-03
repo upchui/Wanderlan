@@ -198,7 +198,7 @@ mod tests {
             started_ms: started,
             interval_ms: 2000,
             peers: vec![PeerHistory {
-                name: "buero".into(),
+                name: "office".into(),
                 traffic: points
                     .iter()
                     .map(|&(at, v)| TrafficPoint(at, v, v))
@@ -217,23 +217,27 @@ mod tests {
         assert_eq!(store.next_since(), Some(10_000));
         // Again with one old and one new point.
         store.merge(answer(1, 12_000, &[(8_000, 2), (12_000, 3)]));
-        assert_eq!(store.peers["buero"].traffic.len(), 3);
+        assert_eq!(store.peers["office"].traffic.len(), 3);
         assert_eq!(store.total.back(), Some(&TrafficPoint(12_000, 3, 3)));
         assert_eq!(store.total.len(), 3);
         // A peer new here (maybe renamed): everything once more.
         let mut renamed = answer(1, 14_000, &[(14_000, 4)]);
-        renamed.peers[0].name = "office".into();
+        renamed.peers[0].name = "branch".into();
         store.merge(renamed);
         assert_eq!(store.next_since(), None);
         store.merge(answer(1, 16_000, &[(8_000, 2), (16_000, 5)]));
-        assert_eq!(store.peers["buero"].traffic.len(), 2, "replaced, not added");
+        assert_eq!(
+            store.peers["office"].traffic.len(),
+            2,
+            "replaced, not added"
+        );
         assert_eq!(store.next_since(), Some(16_000));
         // The clock went back: everything again.
         store.merge(answer(1, 9_000, &[]));
         assert_eq!(store.next_since(), None);
         // The daemon started again: its own history.
         store.merge(answer(2, 3_000, &[(2_000, 9)]));
-        assert_eq!(store.peers["buero"].traffic.len(), 1);
+        assert_eq!(store.peers["office"].traffic.len(), 1);
         // A peer that is gone is dropped.
         let mut gone = answer(2, 5_000, &[]);
         gone.peers.clear();

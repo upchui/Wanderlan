@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1036" height="466" viewBox="0 0 1036 466">
+<rect x="0.5" y="0.5" width="1035" height="465" rx="10" fill="#1b1e24" stroke="#3a3f4b"/>
+<path fill="#22262d" d="M1 30V10.5A9.5 9.5 0 0 1 10.5 1H1025.5A9.5 9.5 0 0 1 1035 10.5V30z"/>
+<path stroke="#3a3f4b" d="M1 29.5H1035"/>
+<circle cx="20" cy="15" r="6" fill="#e06c75"/>
+<circle cx="40" cy="15" r="6" fill="#e5c07b"/>
+<circle cx="60" cy="15" r="6" fill="#98c379"/>
+<text x="518" y="19.5" text-anchor="middle" font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="13" fill="#8b929e">wanderlan</text>
+<g transform="translate(14 44)">
+<path fill="#56b6c2" d="M411.6 0h58.8v17h-58.8zM0 391h25.2v17h-25.2zM92.4 391h25.2v17h-25.2zM176.4 391h25.2v17h-25.2zM302.4 391h42v17h-42zM420 391h25.2v17h-25.2zM520.8 391h92.4v17h-92.4zM672 391h50.4v17h-50.4zM798 391h25.2v17h-25.2zM882 391h25.2v17h-25.2z"/>
+<path fill="none" stroke="#d4d7dd" stroke-width="1" stroke-linecap="square" d="M4.2 42.5H8.4M294 42.5H1003.8M4.2 365.5H1003.8M4.2 42.5V365.5M1003.8 42.5V365.5"/>
+<g font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="14" fill="#d4d7dd" xml:space="preserve">
+<text x="8.4" y="12.8" font-weight="bold" textLength="75.6">wanderlan</text>
+<text x="100.8" y="12.8" textLength="84">1 Overview</text>
+<text x="201.6" y="12.8" textLength="58.8">2 Sites</text>
+<text x="277.2" y="12.8" textLength="58.8">3 VLANs</text>
+<text x="352.8" y="12.8" textLength="50.4">4 MACs</text>
+<text x="420" y="12.8" fill="#1b1e24" font-weight="bold" textLength="42">5 Log</text>
+<text x="478.8" y="12.8" textLength="58.8">6 Setup</text>
+<text x="554.4" y="12.8" textLength="84">7 Breakout</text>
+<text x="655.2" y="12.8" textLength="84">8 Settings</text>
+<text x="8.4" y="29.8" fill="#81848a" textLength="42">Level</text>
+<text x="58.8" y="29.8" textLength="25.2">all</text>
+<text x="100.8" y="29.8" fill="#81848a" textLength="33.6">Peer</text>
+<text x="142.8" y="29.8" textLength="25.2">all</text>
+<text x="184.8" y="29.8" fill="#98c379" textLength="75.6">following</text>
+<text x="277.2" y="29.8" fill="#81848a" textLength="109.2">6 of 6 events</text>
+<text x="16.8" y="46.8" fill="#56b6c2" font-weight="bold" textLength="268.8">Events (local time, CET; t: UTC)</text>
+<text x="8.4" y="63.8" fill="#81848a" textLength="134.4">-- 2026-11-24 --</text>
+<text x="8.4" y="80.8" fill="#81848a" textLength="67.2">11:00:00</text>
+<text x="84" y="80.8" textLength="33.6">info</text>
+<text x="134.4" y="80.8">-</text>
+<text x="243.6" y="80.8" textLength="285.6">daemon started, network revision 7</text>
+<text x="8.4" y="97.8" fill="#81848a" textLength="67.2">11:00:02</text>
+<text x="84" y="97.8" textLength="33.6">info</text>
+<text x="134.4" y="97.8" textLength="50.4">office</text>
+<text x="243.6" y="97.8" textLength="184.8">tunnel vx-office is up</text>
+<text x="8.4" y="114.8" fill="#81848a" textLength="67.2">11:00:03</text>
+<text x="84" y="114.8" textLength="33.6">info</text>
+<text x="134.4" y="114.8" textLength="50.4">office</text>
+<text x="243.6" y="114.8" textLength="302.4">path MTU to office is 1420, MSS 1326</text>
+<text x="8.4" y="131.8" fill="#81848a" textLength="67.2">11:01:05</text>
+<text x="84" y="131.8" fill="#e5c07b" textLength="33.6">warn</text>
+<text x="134.4" y="131.8" textLength="42">cabin</text>
+<text x="243.6" y="131.8" fill="#e5c07b" textLength="730.8">cabin runs network revision 6 with a different configuration; it will be updated by the</text>
+<text x="243.6" y="148.8" fill="#e5c07b" textLength="33.6">sync</text>
+<text x="8.4" y="165.8" fill="#81848a" textLength="67.2">11:02:10</text>
+<text x="84" y="165.8" fill="#e06c75" textLength="42">error</text>
+<text x="134.4" y="165.8" textLength="25.2">lab</text>
+<text x="243.6" y="165.8" fill="#e06c75" textLength="554.4">loop detected on vx-lab: own frames came back; the port is blocked</text>
+<text x="8.4" y="182.8" fill="#81848a" textLength="67.2">11:06:40</text>
+<text x="84" y="182.8" fill="#e5c07b" textLength="33.6">warn</text>
+<text x="134.4" y="182.8" textLength="33.6">shop</text>
+<text x="243.6" y="182.8" fill="#e5c07b" textLength="294">shop does not answer control probes</text>
+<text x="571.2" y="386.8" fill="#e06c75" textLength="210">1 blocked, 1 down (see 1)</text>
+<text x="798" y="386.8" fill="#81848a" textLength="142.8">draft: no changes</text>
+<text x="957.6" y="386.8" fill="#98c379" textLength="42">hq r7</text>
+<text x="8.4" y="403.8" fill="#1b1e24">l</text>
+<text x="33.6" y="403.8" textLength="42">level</text>
+<text x="100.8" y="403.8" fill="#1b1e24">p</text>
+<text x="126" y="403.8" textLength="33.6">peer</text>
+<text x="184.8" y="403.8" fill="#1b1e24">t</text>
+<text x="210" y="403.8" textLength="75.6">UTC/local</text>
+<text x="310.8" y="403.8" fill="#1b1e24" textLength="25.2">End</text>
+<text x="352.8" y="403.8" textLength="50.4">follow</text>
+<text x="428.4" y="403.8" fill="#1b1e24">/</text>
+<text x="453.6" y="403.8" textLength="50.4">search</text>
+<text x="529.2" y="403.8" fill="#1b1e24" textLength="75.6">PgUp/PgDn</text>
+<text x="621.6" y="403.8" textLength="33.6">page</text>
+<text x="680.4" y="403.8" fill="#1b1e24" textLength="33.6">Home</text>
+<text x="730.8" y="403.8" textLength="50.4">oldest</text>
+<text x="806.4" y="403.8" fill="#1b1e24">?</text>
+<text x="831.6" y="403.8" textLength="33.6">help</text>
+<text x="890.4" y="403.8" fill="#1b1e24">q</text>
+<text x="915.6" y="403.8" textLength="33.6">quit</text>
+</g>
+</g>
+</svg>

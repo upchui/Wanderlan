@@ -21,18 +21,18 @@ fn render(app: &App) -> String {
     terminal.backend().to_string()
 }
 
-fn key(app: &mut App, code: KeyCode) {
+pub(super) fn key(app: &mut App, code: KeyCode) {
     app.update(Msg::Key(KeyEvent::new(code, KeyModifiers::NONE)));
 }
 
-fn reply(app: &mut App, request: Request, reply: Reply) {
+pub(super) fn reply(app: &mut App, request: Request, reply: Reply) {
     app.update(Msg::Response {
         request,
         result: Ok(reply),
     });
 }
 
-fn connected() -> App {
+pub(super) fn connected() -> App {
     let mut app = App::new("/run/wanderlan/wanderlan.sock", false);
     app.start();
     app.update(Msg::Connected);
@@ -72,7 +72,7 @@ fn overview_with_pending_change() {
     status.pending = Some(PendingChange {
         remaining_secs: 37,
         source: ChangeSource::Sync {
-            peer: "buero".into(),
+            peer: "office".into(),
         },
     });
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
@@ -90,7 +90,7 @@ fn sites() {
 fn vlans_with_conflict() {
     let mut app = connected();
     if let Some(d) = &mut app.draft {
-        // Source VLAN 20 mapped twice at haus3.
+        // Source VLAN 20 mapped twice at home.
         d.network.maps[1].shared = 20;
         d.revalidate();
     }
@@ -178,10 +178,10 @@ fn settings_trunk_per_tunnel() {
     if let Some(d) = &mut app.draft {
         d.local
             .tunnel_trunks
-            .insert(id("haus2"), vec!["ens20".into()]);
+            .insert(id("lab"), vec!["ens20".into()]);
     }
     key(&mut app, KeyCode::Char('8'));
-    // Down to "to haus2": the fixed rows, then buero, then haus2.
+    // Down to "to lab": the fixed rows, then office, then lab.
     for _ in 0..super::settings::ROWS.len() + 1 {
         key(&mut app, KeyCode::Down);
     }
@@ -223,7 +223,7 @@ fn invitations() {
             invitation(
                 "M0K8J-S8T4F",
                 SiteRules {
-                    name: Some("haus7".into()),
+                    name: Some("barn".into()),
                     vlans: Some("native,20,30".into()),
                     native: None,
                     translations: vec![Translation {
@@ -253,7 +253,7 @@ fn invite_form() {
 fn overview_with_refused_client() {
     let mut app = connected();
     let mut status = fixtures::status();
-    status.peers[3].refused = Some("site \"heim\" is already used".into());
+    status.peers[3].refused = Some("site \"hq\" is already used".into());
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     insta::assert_snapshot!(render(&app));
 }
@@ -262,7 +262,7 @@ fn overview_with_refused_client() {
 fn peer_details_refused() {
     let mut app = connected();
     let mut status = fixtures::status();
-    status.peers[0].refused = Some("site \"heim\" is already used".into());
+    status.peers[0].refused = Some("site \"hq\" is already used".into());
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     key(&mut app, KeyCode::Enter);
     insta::assert_snapshot!(render(&app));
@@ -273,9 +273,9 @@ fn overview_with_sync_problem() {
     let mut app = connected();
     let mut status = fixtures::status();
     status.sync_problem =
-        Some("Your change was not taken over by \"buero\": site \"haus9\" is already used".into());
+        Some("Your change was not taken over by \"office\": site \"depot\" is already used".into());
     // And what another network of the box has.
-    status.conflicts = vec!["VLANs 20 in bridge br0: network \"lab\" has them there".into()];
+    status.conflicts = vec!["VLANs 20 in bridge br0: network \"iot\" has them there".into()];
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     insta::assert_snapshot!(render(&app));
 }
@@ -284,19 +284,19 @@ fn overview_with_sync_problem() {
 fn sites_as_tree() {
     let mut app = connected();
     if let Some(d) = &mut app.draft {
-        // haus2 becomes a client of heim: it moves up below heim, next to haus6.
-        d.network.sites[2].uplink = Some(id("heim"));
+        // lab becomes a client of hq: it moves up below hq, next to shop.
+        d.network.sites[2].uplink = Some(id("hq"));
         d.revalidate();
     }
     key(&mut app, KeyCode::Char('2'));
-    // Down twice from heim: haus2, then haus6 (the tree order, not the file order).
+    // Down twice from hq: lab, then shop (the tree order, not the file order).
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Down);
     assert_eq!(app.sites_selected, 5);
     key(&mut app, KeyCode::Down);
     assert_eq!(
         app.sites_selected, 1,
-        "after the clients of heim comes buero"
+        "after the clients of hq comes office"
     );
     key(&mut app, KeyCode::Up);
     insta::assert_snapshot!(render(&app));
@@ -307,14 +307,14 @@ fn vlans_tunnels() {
     let mut app = connected();
     if let Some(d) = &mut app.draft {
         d.network
-            .set_tunnel_limit(id("heim"), id("buero"), Some(VlanSet::from_range(20, 30)));
+            .set_tunnel_limit(id("hq"), id("office"), Some(VlanSet::from_range(20, 30)));
         d.revalidate();
     }
     key(&mut app, KeyCode::Char('3'));
     key(&mut app, KeyCode::Char('t'));
     insta::assert_snapshot!(render(&app));
-    // d lifts the limit of the selected tunnel (buero – heim is the fourth).
-    for _ in 0..3 {
+    // d lifts the limit of the selected tunnel (hq – office is the ninth).
+    for _ in 0..8 {
         key(&mut app, KeyCode::Down);
     }
     key(&mut app, KeyCode::Char('d'));
@@ -339,7 +339,7 @@ fn tunnel_vlans_form() {
 fn a_renamed_site_is_changed_not_new() {
     let mut app = connected();
     if let Some(d) = &mut app.draft {
-        d.rename_site(id("haus3"), "hausx");
+        d.rename_site(id("home"), "house");
         d.revalidate();
     }
     key(&mut app, KeyCode::Char('2'));
@@ -379,7 +379,7 @@ fn peer_details_limited() {
     let mut app = connected();
     let mut texts = fixtures::config_texts();
     let mut network = parse_network(&texts.network).unwrap().network.unwrap();
-    network.set_tunnel_limit(id("heim"), id("buero"), Some(VlanSet::from_range(20, 30)));
+    network.set_tunnel_limit(id("hq"), id("office"), Some(VlanSet::from_range(20, 30)));
     texts.network = render_network(&network);
     reply(&mut app, Request::GetConfig, Reply::Config(texts));
     key(&mut app, KeyCode::Enter);
@@ -397,7 +397,7 @@ fn the_help_bar_always_offers_help_and_quit() {
     let mut app = connected();
     if let Some(d) = &mut app.draft {
         // A modified draft adds a and x to every bar.
-        d.network.sites[2].uplink = Some(id("heim"));
+        d.network.sites[2].uplink = Some(id("hq"));
         d.revalidate();
     }
     for view in ['1', '2', '3', '4', '5', '6', '7', '8'] {
@@ -419,7 +419,7 @@ fn a_long_message_gets_two_lines() {
     let mut app = connected();
     app.say(
         MessageKind::Error,
-        "this site (\"haus5\") may not change site \"buero\": its VLANs, mappings and online state are managed by only \"heim\"; make the change there",
+        "this site (\"cabin\") may not change site \"office\": its VLANs, mappings and online state are managed by only \"hq\"; make the change there",
     );
     insta::assert_snapshot!(render(&app));
 }
@@ -439,13 +439,13 @@ fn terminal_too_small() {
     insta::assert_snapshot!(render_size(&connected(), 60, 20));
 }
 
-/// The fixture network with six more clients of heim.
+/// The fixture network with six more clients of hq.
 fn crowded() -> App {
     let mut app = connected();
     let mut status = fixtures::status();
     for i in 0..6 {
-        let mut s = fixtures::summary(&format!("lab{i}"), &format!("10.8.1.{i}"), "10-50");
-        s.uplink = Some("heim".into());
+        let mut s = fixtures::summary(&format!("kiosk{i}"), &format!("10.8.1.{i}"), "10-50");
+        s.uplink = Some("hq".into());
         status.sites.push(s);
     }
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
@@ -460,7 +460,7 @@ fn overview_with_many_sites_scrolls() {
     insta::assert_snapshot!(render(&app));
 }
 
-/// The tunnel to buero is being optimized (12 s in), haus3 optimized the
+/// The tunnel to office is being optimized (12 s in), home optimized the
 /// tunnel to this site before.
 fn optimizing() -> App {
     use wanderlan_core::api::{TuningState, TuningStatus};
@@ -506,7 +506,7 @@ fn peer_details_while_optimized_and_after() {
     // Elsewhere the status line says it.
     key(&mut app, KeyCode::Esc);
     key(&mut app, KeyCode::Char('2'));
-    assert!(render_size(&app, 120, 30).contains("⟳ optimizing buero"));
+    assert!(render_size(&app, 120, 30).contains("⟳ optimizing office"));
 }
 
 #[test]
@@ -533,7 +533,7 @@ fn a_long_form_hint_wraps() {
     insta::assert_snapshot!(render(&app));
 }
 
-fn typed(app: &mut App, text: &str) {
+pub(super) fn typed(app: &mut App, text: &str) {
     for c in text.chars() {
         key(app, KeyCode::Char(c));
     }
@@ -544,13 +544,13 @@ fn sites_search() {
     let mut app = connected();
     key(&mut app, KeyCode::Char('2'));
     key(&mut app, KeyCode::Char('/'));
-    typed(&mut app, "haus 10-50");
+    typed(&mut app, "0.1 10-50");
     insta::assert_snapshot!(render(&app));
     // Enter keeps the filter; Up/Down move among the rows shown.
     key(&mut app, KeyCode::Enter);
     key(&mut app, KeyCode::End);
     let d = app.draft.as_ref().unwrap();
-    assert_eq!(d.network.sites[app.sites_selected].name, "haus5");
+    assert_eq!(d.network.sites[app.sites_selected].name, "cabin");
 }
 
 #[test]
@@ -572,9 +572,9 @@ fn site_details() {
     key(&mut app, KeyCode::Char('2'));
     key(&mut app, KeyCode::Enter);
     insta::assert_snapshot!(render(&app));
-    // Down: the next site of the tree (haus6, the client of heim).
+    // Down: the next site of the tree (shop, the client of hq).
     key(&mut app, KeyCode::Down);
-    assert!(render(&app).contains(" haus6 "), "{}", render(&app));
+    assert!(render(&app).contains(" shop "), "{}", render(&app));
 }
 
 #[test]
@@ -604,23 +604,23 @@ fn the_mouse_selects_opens_and_scrolls() {
     };
     key(&mut app, KeyCode::Char('2'));
     render(&app);
-    // Row 5 of the screen is the third site row (buero).
+    // Row 5 of the screen is the third site row (office).
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 10, 5);
     let name = |app: &App| {
         app.draft.as_ref().unwrap().network.sites[app.sites_selected]
             .name
             .clone()
     };
-    assert_eq!(name(&app), "buero");
+    assert_eq!(name(&app), "office");
     assert!(app.modal.is_none());
     // A click on the selected row opens it.
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 10, 5);
-    assert!(matches!(&app.modal, Some(Modal::Site { name, .. }) if name == "buero"));
+    assert!(matches!(&app.modal, Some(Modal::Site { name, .. }) if name == "office"));
     key(&mut app, KeyCode::Esc);
     render(&app);
     // The wheel over the list moves the selection.
     mouse(&mut app, MouseEventKind::ScrollDown, 10, 5);
-    assert_eq!(name(&app), "haus2");
+    assert_eq!(name(&app), "lab");
     // A click on "?" in the help bar opens the help.
     let bar = app.scrolls.bar.borrow().clone();
     let (start, _, _) = bar
@@ -684,7 +684,7 @@ fn the_interface_of_the_tunnels_as_a_trunk_port() {
     );
     key(&mut app, KeyCode::Char('2'));
     key(&mut app, KeyCode::Char('l'));
-    // ens18 carries the tunnel to buero: marked, chosen anyway.
+    // ens18 carries the tunnel to office: marked, chosen anyway.
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Char(' '));
     insta::assert_snapshot!(render(&app));
@@ -699,7 +699,7 @@ fn trunk_ports_of_a_tunnel() {
         Reply::Interfaces(fixtures::interfaces()),
     );
     key(&mut app, KeyCode::Char('8'));
-    // "to haus2": the fixed rows, then buero, then haus2.
+    // "to lab": the fixed rows, then office, then lab.
     for _ in 0..=super::settings::ROWS.len() {
         key(&mut app, KeyCode::Down);
     }
@@ -754,9 +754,9 @@ fn no_traffic_per_vlan_without_counters() {
     assert!(render(&app).contains("No traffic per VLAN"));
 }
 
-/// heim breaks out VLAN 10 by its default route and VLAN 20 out of ens20
-/// (IPv6 there has no uplink); buero breaks out VLAN 30.
-fn with_breakouts() -> App {
+/// hq breaks out VLAN 10 by its default route and VLAN 20 out of ens20
+/// (IPv6 there has no uplink); office breaks out VLAN 30.
+pub(super) fn with_breakouts() -> App {
     use wanderlan_core::api::{BreakoutFamily, BreakoutStatus, Traffic, UplinkStatus};
     let mut app = connected();
     let mut texts = fixtures::config_texts();
@@ -770,17 +770,17 @@ fn with_breakouts() -> App {
         upnp: false,
         natpmp: true,
     };
-    // Only clients break out: heim is a client of buero here (and the
-    // server of haus6).
+    // Only clients break out: hq is a client of office here (and the
+    // server of shop).
     for site in &mut network.sites {
         match site.name.as_str() {
-            "heim" => {
-                site.uplink = Some(id("buero"));
+            "hq" => {
+                site.uplink = Some(id("office"));
                 site.breakout.insert(10, breakout(None, &[]));
                 site.breakout
                     .insert(20, breakout(Some("ens20"), &["203.0.113.0/24"]));
             }
-            "haus6" => {
+            "shop" => {
                 site.breakout.insert(30, breakout(None, &[]));
             }
             _ => {}
@@ -879,11 +879,11 @@ fn the_breakout_search_keeps_the_selection() {
             .map(|(_, vid)| *vid)
     };
     key(&mut app, KeyCode::Char('/'));
-    for c in "haus6".chars() {
+    for c in "shop".chars() {
         key(&mut app, KeyCode::Char(c));
     }
     assert_eq!(selected(&app), Some(30));
-    // All rows again: still VLAN 30 of haus6, not the first row.
+    // All rows again: still VLAN 30 of shop, not the first row.
     for _ in 0..5 {
         key(&mut app, KeyCode::Backspace);
     }
@@ -950,16 +950,16 @@ fn upnp_ports_window() {
             }],
         });
     }
-    let heim = id("heim");
-    if let Some(site) = app.draft.as_mut().and_then(|d| d.network.site_mut(heim)) {
+    let hq = id("hq");
+    if let Some(site) = app.draft.as_mut().and_then(|d| d.network.site_mut(hq)) {
         site.breakout.entry(10).or_default().upnp = true;
     }
     key(&mut app, KeyCode::Char('7'));
     app.breakouts_selected = app
         .breakout_rows()
         .iter()
-        .position(|r| *r == (heim, 10))
-        .expect("VLAN 10 of heim");
+        .position(|r| *r == (hq, 10))
+        .expect("VLAN 10 of hq");
     key(&mut app, KeyCode::Char('p'));
     assert!(matches!(&app.modal, Some(Modal::UpnpPorts { router, .. }) if router == "wlbo10"));
     insta::assert_snapshot!(render_size(&app, 120, 24));

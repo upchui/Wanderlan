@@ -524,20 +524,20 @@ mod tests {
         let running = Running::parse(&fixtures::config_texts()).unwrap();
         assert_eq!(running.revision, 7);
         assert_eq!(running.network.as_ref().unwrap().sites.len(), 6);
-        assert_eq!(running.local.self_id, Some(id("heim")));
+        assert_eq!(running.local.self_id, Some(id("hq")));
     }
 
     #[test]
     fn a_draft_moves_onto_a_configuration_that_changed_meanwhile() {
         let running = Running::parse(&fixtures::config_texts()).unwrap();
         let mut draft = Draft::from_running(&running).unwrap();
-        // Here: haus3 gets VLAN 20 only. Elsewhere (a sync): buero goes
+        // Here: home gets VLAN 20 only. Elsewhere (a sync): office goes
         // offline, revision 8.
         draft
             .network
             .sites
             .iter_mut()
-            .find(|s| s.name == "haus3")
+            .find(|s| s.name == "home")
             .unwrap()
             .vlans = Some(VlanSet::from_range(20, 20));
         let mut newer = running.clone();
@@ -546,18 +546,18 @@ mod tests {
         net.revision = 8;
         net.sites
             .iter_mut()
-            .find(|s| s.name == "buero")
+            .find(|s| s.name == "office")
             .unwrap()
             .online = false;
         assert!(draft.rebase_onto(&newer).is_empty());
         assert_eq!(draft.base_revision, 8);
         let n = &draft.network;
         assert!(
-            !n.by_name("buero").unwrap().online,
+            !n.by_name("office").unwrap().online,
             "the other change stays"
         );
         assert_eq!(
-            n.by_name("haus3").unwrap().vlans,
+            n.by_name("home").unwrap().vlans,
             Some(VlanSet::from_range(20, 20))
         );
         // The diff shows only the own edit now.
@@ -567,7 +567,7 @@ mod tests {
         // setting by setting.
         let mut draft = Draft::from_running(&running).unwrap();
         for s in &mut draft.network.sites {
-            if s.name == "buero" {
+            if s.name == "office" {
                 s.vlans = Some(VlanSet::from_range(30, 30));
             }
         }
@@ -576,14 +576,14 @@ mod tests {
         newer.revision = 8;
         newer.local.commit_timeout = Some(std::time::Duration::from_secs(120));
         for s in &mut newer.network.as_mut().unwrap().sites {
-            if s.name == "buero" {
+            if s.name == "office" {
                 s.ports.control = Some(52821);
             }
         }
         draft.rebase_onto(&newer);
-        let buero = draft.network.by_name("buero").unwrap();
-        assert_eq!(buero.ports.control, Some(52821));
-        assert_eq!(buero.vlans, Some(VlanSet::from_range(30, 30)));
+        let office = draft.network.by_name("office").unwrap();
+        assert_eq!(office.ports.control, Some(52821));
+        assert_eq!(office.vlans, Some(VlanSet::from_range(30, 30)));
         assert_eq!(draft.local.mss, Some(1300));
         assert_eq!(
             draft.local.commit_timeout,
@@ -600,9 +600,9 @@ mod tests {
         // A revision bump alone is not a change.
         draft.network.revision += 1;
         assert!(!draft.differs_from(&running));
-        // Removing heim leaves "self" pointing at a site that is gone.
+        // Removing hq leaves "self" pointing at a site that is gone.
         let removed = draft.remove_site(0).unwrap();
-        assert_eq!(removed.name, "heim");
+        assert_eq!(removed.name, "hq");
         assert!(draft.differs_from(&running));
         assert!(draft.errors() > 0);
         let self_path = FieldPath::local("self");
@@ -625,7 +625,7 @@ mod tests {
             .network
             .sites
             .iter()
-            .position(|s| s.name == "haus6")
+            .position(|s| s.name == "shop")
             .unwrap();
         draft.remove_site(index);
         assert_eq!(draft.network.maps.len(), before - 2);
@@ -638,42 +638,42 @@ mod tests {
         draft
             .local
             .tunnel_trunks
-            .insert(id("haus3"), vec!["ens20".into()]);
-        let haus3 = draft
+            .insert(id("home"), vec!["ens20".into()]);
+        let home = draft
             .network
             .sites
             .iter()
-            .position(|s| s.name == "haus3")
+            .position(|s| s.name == "home")
             .unwrap();
-        draft.network.sites[haus3].name = "haus33".into();
-        draft.rename_site(id("haus3"), "haus33");
-        draft.network.sites[0].name = "home".into();
-        draft.rename_site(id("heim"), "home");
-        draft.network.sites[1].name = "office".into();
-        draft.rename_site(id("buero"), "office");
-        let haus6 = draft
+        draft.network.sites[home].name = "home2".into();
+        draft.rename_site(id("home"), "home2");
+        draft.network.sites[0].name = "main".into();
+        draft.rename_site(id("hq"), "main");
+        draft.network.sites[1].name = "branch".into();
+        draft.rename_site(id("office"), "branch");
+        let shop = draft
             .network
             .sites
             .iter()
-            .position(|s| s.name == "haus6")
+            .position(|s| s.name == "shop")
             .unwrap();
-        draft.network.sites[haus6].name = "haus66".into();
-        draft.rename_site(id("haus6"), "haus66");
+        draft.network.sites[shop].name = "shop2".into();
+        draft.rename_site(id("shop"), "shop2");
         draft.revalidate();
         assert_eq!(draft.errors(), 0, "{:?}", draft.diagnostics);
-        assert_eq!(draft.local.self_id, Some(id("home")));
-        assert!(draft.network.maps.iter().all(|m| m.site == id("haus66")));
+        assert_eq!(draft.local.self_id, Some(id("main")));
+        assert!(draft.network.maps.iter().all(|m| m.site == id("shop2")));
         assert_eq!(
             draft
                 .local
                 .tunnel_trunks
-                .get(&id("haus33"))
+                .get(&id("home2"))
                 .and_then(|p| p.first())
                 .map(String::as_str),
             Some("ens20")
         );
-        let haus6 = draft.network.by_name("haus66").unwrap();
-        assert_eq!(haus6.uplink, Some(id("home")));
+        let shop = draft.network.by_name("shop2").unwrap();
+        assert_eq!(shop.uplink, Some(id("main")));
     }
 
     #[test]
@@ -695,29 +695,29 @@ mod tests {
         let mut draft = Draft::from_running(&running).unwrap();
         draft
             .network
-            .set_tunnel_limit(id("heim"), id("buero"), Some(VlanSet::from_range(20, 20)));
+            .set_tunnel_limit(id("hq"), id("office"), Some(VlanSet::from_range(20, 20)));
         draft
             .network
-            .set_tunnel_limit(id("haus2"), id("haus3"), Some(VlanSet::new()));
-        draft.rename_site(id("buero"), "zentrale");
+            .set_tunnel_limit(id("lab"), id("home"), Some(VlanSet::new()));
+        draft.rename_site(id("office"), "zentrale");
         assert!(
             draft
                 .network
-                .tunnel_limit(id("heim"), id("zentrale"))
+                .tunnel_limit(id("hq"), id("zentrale"))
                 .is_some()
         );
         assert_eq!(
             draft.network.tunnels[0].sites,
-            wanderlan_core::config::site_pair(id("heim"), id("zentrale")),
+            wanderlan_core::config::site_pair(id("hq"), id("zentrale")),
             "the smaller identity first"
         );
-        let haus2 = draft
+        let lab = draft
             .network
             .sites
             .iter()
-            .position(|s| s.name == "haus2")
+            .position(|s| s.name == "lab")
             .unwrap();
-        draft.remove_site(haus2);
+        draft.remove_site(lab);
         assert_eq!(draft.network.tunnels.len(), 1);
     }
 }

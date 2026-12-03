@@ -4,7 +4,7 @@ expression: render(&app)
 ---
 "                                                                                "
 "┌ ┌ New local breakout ──────────────────────────────────────────────────────┐ ┐"
-"│ │ Site             < heim (client) >  2 choices                            █ │"
+"│ │ Site             < hq (client) >  2 choices                              █ │"
 "│ │                  the site whose devices go to the internet through its   █ │"
 "└ │                  own uplink                                              █ ┘"
 "┌ │ VLAN                                                                     █ ┐"

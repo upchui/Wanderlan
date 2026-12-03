@@ -1,0 +1,8 @@
+$ wanderlan invite --name lab
+Invitation YSZ2F-N4270 created. On the new site run:
+
+    wanderlan join 10.100.1.10 YSZ2F-N4270
+
+Rules for the new site: name lab.
+It starts offline; take it online here with `wanderlan online lab --confirm`.
+The code works once and is valid for 1 d (`wanderlan invite delete YSZ2F-N4270`).

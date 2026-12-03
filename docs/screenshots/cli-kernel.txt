@@ -1,0 +1,41 @@
+$ wanderlan kernel
+Linux 7.3.4-1-cachyos (x86_64)
+
+Bridge and tunnels               ok: bridge with VLAN filtering, VXLAN, veth
+nftables                         ok: connection tracking exceptions, local breakout
+BPF programs on the interfaces   ok: MSS clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP replies, clients behind NAT, local breakout
+Skipping connection tracking     ok: notrack for the tunnel packets
+Local breakout                   ok: NAT, masquerading, policy routing
+Fast path of the local breakout  ok: a flowtable for the established connections of the breakout
+Shaper of the tunnels            ok: cake on the tunnels (shape)
+Direct packet access             ok: the BPF programs read and write the frames directly; the service drops CAP_PERFMON for good
+TCX links                        ok, another way: the BPF programs hang on filters of cls_bpf: no BPF file system is mounted at /sys/fs/bpf (where the links are pinned)
+
+Modules:
+  bridge             loaded
+  vxlan              loaded
+  veth               loaded
+  sch_ingress        loaded
+  cls_bpf            loaded
+  nf_tables          loaded
+  nft_ct             loaded
+  nf_conntrack       loaded
+  nf_nat             loaded
+  nft_chain_nat      loaded
+  nft_nat            loaded
+  nft_masq           loaded
+  nft_fib_inet       loaded
+  nft_fib_ipv4       loaded
+  nft_fib_ipv6       loaded
+  nf_flow_table      loaded
+  nf_flow_table_inet loaded
+  nft_flow_offload   loaded
+  sch_cake           loaded
+Kernel configuration: /proc/config.gz
+
+BPF programs of wanderlan:
+  eth1             ingress  cls_bpf  wl if9d2d398 ecn
+  vxjriruaalv2fmg  egress   cls_bpf  wl ed9885662 mss=1406/1386
+  vxjriruaalv2fmg  ingress  cls_bpf  wl i0910dfbf mss=1406/1386
+
+wanderlan runs on this kernel.

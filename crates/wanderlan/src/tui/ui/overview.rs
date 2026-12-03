@@ -606,10 +606,10 @@ mod tests {
     fn health_classes() {
         let peers = fixtures::status().peers;
         let by_name = |n: &str| peers.iter().find(|p| p.name == n).unwrap();
-        assert_eq!(health(by_name("buero")), Health::Good);
-        assert_eq!(health(by_name("haus2")), Health::Bad);
-        assert_eq!(health(by_name("haus5")), Health::Degraded);
-        assert_eq!(health(by_name("haus6")), Health::Bad);
+        assert_eq!(health(by_name("office")), Health::Good);
+        assert_eq!(health(by_name("lab")), Health::Bad);
+        assert_eq!(health(by_name("cabin")), Health::Degraded);
+        assert_eq!(health(by_name("shop")), Health::Bad);
     }
 
     #[test]
@@ -618,13 +618,13 @@ mod tests {
         let mut far = status.sites[1].clone();
         far.name = "far".into();
         far.direct = false;
-        far.uplink = Some("buero".into());
-        far.via = Some("buero".into());
+        far.uplink = Some("office".into());
+        far.via = Some("office".into());
         status.sites.push(far.clone());
-        assert_eq!(link(&status, &far).0, "via buero");
+        assert_eq!(link(&status, &far).0, "via office");
         assert_eq!(
             format::role(far.uplink.as_deref(), false),
-            "client of buero"
+            "client of office"
         );
         // A client with clients of its own is a server for them.
         let mut below = far.clone();
@@ -634,7 +634,7 @@ mod tests {
         assert!(format::serves(&status.sites, "far"));
         assert_eq!(
             format::role(far.uplink.as_deref(), true),
-            "client of buero + server"
+            "client of office + server"
         );
     }
 }

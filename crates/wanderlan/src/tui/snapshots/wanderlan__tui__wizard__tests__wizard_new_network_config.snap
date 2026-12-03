@@ -25,6 +25,6 @@ control_port = 51821
 mtu_probe_interval = "5m"
 commit_timeout = "1m"
 
-[site."d2FuZGVybAAEaGVpbQAAAAAAAAAAAAAAAAAAAAAAAAA="]  # no box has joined as this site yet
-name = "heim"
+[site."d2FuZGVybAACaHEAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]  # no box has joined as this site yet
+name = "hq"
 address = "10.8.0.1"

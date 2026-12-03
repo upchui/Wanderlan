@@ -1,4 +1,4 @@
-//! Test data: site `heim` in a network of six sites, with peers in
+//! Test data: site `hq` in a network of six sites, with peers in
 //! different states.
 
 use wanderlan_core::api::{
@@ -17,40 +17,40 @@ mtu_probe_interval = "5m"
 commit_timeout = "60s"
 
 [[site]]
-name = "heim"
+name = "hq"
 address = "10.8.0.1"
 
 [[site]]
-name = "buero"
+name = "office"
 address = "10.8.0.2"
 
 [[site]]
-name = "haus2"
+name = "lab"
 address = "10.8.0.11"
 vlans = "20,30"
 
 [[site]]
-name = "haus3"
+name = "home"
 address = "10.8.0.12"
 
 [[site]]
-name = "haus5"
+name = "cabin"
 address = "10.8.0.15"
 
 [[site]]
-name = "haus6"
+name = "shop"
 address = "10.8.0.16"
 online = false
-uplink = "heim"
+uplink = "hq"
 changes = "server"
 
 [[map]]
-site = "haus6"
+site = "shop"
 local = "native"
 shared = 20
 
 [[map]]
-site = "haus6"
+site = "shop"
 local = 130
 shared = 30
 "#;
@@ -65,7 +65,7 @@ pub fn id(name: &str) -> SiteId {
 pub fn config_texts() -> ConfigTexts {
     let network = parse_network(NETWORK).unwrap().network.unwrap();
     let local = Local {
-        self_id: Some(id("heim")),
+        self_id: Some(id("hq")),
         trunk: vec!["ens19".into()],
         ..Default::default()
     };
@@ -154,21 +154,21 @@ pub fn summary(name: &str, address: &str, vlans: &str) -> SiteSummary {
         address: address.into(),
         vlans: vlans.into(),
         online: true,
-        is_self: name == "heim",
-        direct: name != "heim",
-        uplink: (name == "haus6").then(|| "heim".to_string()),
+        is_self: name == "hq",
+        direct: name != "hq",
+        uplink: (name == "shop").then(|| "hq".to_string()),
         via: None,
         id: None,
     }
 }
 
-/// Status of `heim`: buero and haus3 fine, haus2 blocked by the loop guard,
-/// haus5 on an older configuration, haus6 unreachable.
+/// Status of `hq`: office and home fine, lab blocked by the loop guard,
+/// cabin on an older configuration, shop unreachable.
 pub fn status() -> Status {
     Status {
         version: "0.1.0".into(),
         state: SiteState::Running,
-        site: Some("heim".into()),
+        site: Some("hq".into()),
         address: Some("10.8.0.1".into()),
         online: true,
         trunk: Some("ens19".into()),
@@ -198,21 +198,21 @@ pub fn status() -> Status {
                 macs: 12,
                 rx_bps: 1_234_000,
                 tx_bps: 345_600,
-                ..peer("buero", "10.8.0.2")
+                ..peer("office", "10.8.0.2")
             },
             PeerStatus {
                 port_state: PortState::Blocked,
                 last_reply_secs: Some(2),
                 rtt_ms: Some(3.1),
                 vlans: "20,30".into(),
-                ..peer("haus2", "10.8.0.11")
+                ..peer("lab", "10.8.0.11")
             },
             PeerStatus {
                 rtt_ms: Some(8.7),
                 macs: 4,
                 rx_bps: 96_000,
                 tx_bps: 31_000,
-                ..peer("haus3", "10.8.0.12")
+                ..peer("home", "10.8.0.12")
             },
             PeerStatus {
                 last_reply_secs: Some(3),
@@ -224,7 +224,7 @@ pub fn status() -> Status {
                 tx_bps: 18_000,
                 revision: Some(6),
                 in_sync: Some(false),
-                ..peer("haus5", "10.8.0.15")
+                ..peer("cabin", "10.8.0.15")
             },
             PeerStatus {
                 port_state: PortState::Down,
@@ -235,18 +235,18 @@ pub fn status() -> Status {
                 mss: None,
                 revision: None,
                 in_sync: None,
-                ..peer("haus6", "10.8.0.16")
+                ..peer("shop", "10.8.0.16")
             },
         ],
         sites: vec![
-            summary("heim", "10.8.0.1", "10-50"),
-            summary("buero", "10.8.0.2", "10-50"),
-            summary("haus2", "10.8.0.11", "20,30"),
-            summary("haus3", "10.8.0.12", "10-50"),
-            summary("haus5", "10.8.0.15", "10-50"),
-            summary("haus6", "10.8.0.16", "10-50"),
+            summary("hq", "10.8.0.1", "10-50"),
+            summary("office", "10.8.0.2", "10-50"),
+            summary("lab", "10.8.0.11", "20,30"),
+            summary("home", "10.8.0.12", "10-50"),
+            summary("cabin", "10.8.0.15", "10-50"),
+            summary("shop", "10.8.0.16", "10-50"),
         ],
-        blocked: vec!["vx-haus2".into()],
+        blocked: vec!["vx-lab".into()],
         invites: 1,
         trunk_traffic: None,
         trunks: Vec::new(),
@@ -309,18 +309,18 @@ pub fn interfaces() -> Vec<Interface> {
     vec![
         iface("lo", "", true, None, false),
         Interface {
-            carries: vec!["buero".into()],
+            carries: vec!["office".into()],
             ..iface("ens18", "", true, None, false)
         },
         iface("ens19", "", true, None, false),
         iface("eth1", "", false, Some("br-lan"), false),
         iface("br-lan", "bridge", true, None, false),
         iface("br0", "bridge", true, None, true),
-        iface("vx-buero", "vxlan", true, Some("br0"), true),
+        iface("vx-office", "vxlan", true, Some("br0"), true),
     ]
 }
 
-/// The traffic per VLAN: buero carries 10, 20 and 30, haus2 20 and 30,
+/// The traffic per VLAN: office carries 10, 20 and 30, lab 20 and 30,
 /// the trunk ens19 all three.
 pub fn vlan_traffic() -> VlanTraffic {
     let port = |port: &str, vid: u16, rx_bps: u64, tx_bps: u64| VlanPortTraffic {
@@ -341,11 +341,11 @@ pub fn vlan_traffic() -> VlanTraffic {
             port("ens19", 10, 64_000, 120_000),
             port("ens19", 20, 2_100_000, 2_700_000),
             port("ens19", 30, 0, 9_000),
-            port("vx-buero", 10, 56_000, 64_000),
-            port("vx-buero", 20, 2_400_000, 1_800_000),
-            port("vx-buero", 30, 0, 0),
-            port("vx-haus2", 20, 300_000, 300_000),
-            port("vx-haus2", 30, 9_000, 0),
+            port("vx-office", 10, 56_000, 64_000),
+            port("vx-office", 20, 2_400_000, 1_800_000),
+            port("vx-office", 30, 0, 0),
+            port("vx-lab", 20, 300_000, 300_000),
+            port("vx-lab", 30, 9_000, 0),
         ],
         sampled_ms: Some(HISTORY_NOW_MS),
     }
@@ -364,12 +364,12 @@ fn mac(mac: &str, vlan: Option<u16>, port: &str, age: Option<u64>) -> MacEntry {
 /// A small MAC table.
 pub fn macs() -> Vec<MacEntry> {
     vec![
-        mac("52:54:00:12:34:56", Some(20), "vx-buero", Some(12)),
+        mac("52:54:00:12:34:56", Some(20), "vx-office", Some(12)),
         mac("02:00:00:00:00:01", Some(10), "ens19", Some(0)),
-        mac("52:54:00:ab:cd:ef", Some(20), "vx-haus2", Some(45)),
-        mac("52:54:00:aa:00:01", Some(30), "vx-buero", Some(130)),
+        mac("52:54:00:ab:cd:ef", Some(20), "vx-lab", Some(45)),
+        mac("52:54:00:aa:00:01", Some(30), "vx-office", Some(130)),
         mac("3c:ec:ef:00:11:22", None, "ens19", None),
-        mac("de:ad:be:ef:00:01", Some(10), "vx-haus5", Some(5)),
+        mac("de:ad:be:ef:00:01", Some(10), "vx-cabin", Some(5)),
     ]
 }
 
@@ -386,30 +386,30 @@ pub fn events() -> Vec<Event> {
     };
     vec![
         ev(0, Level::Info, None, "daemon started, network revision 7"),
-        ev(2, Level::Info, Some("buero"), "tunnel vx-buero is up"),
+        ev(2, Level::Info, Some("office"), "tunnel vx-office is up"),
         ev(
             3,
             Level::Info,
-            Some("buero"),
-            "path MTU to buero is 1420, MSS 1326",
+            Some("office"),
+            "path MTU to office is 1420, MSS 1326",
         ),
         ev(
             65,
             Level::Warn,
-            Some("haus5"),
-            "haus5 runs network revision 6 with a different configuration; it will be updated by the sync",
+            Some("cabin"),
+            "cabin runs network revision 6 with a different configuration; it will be updated by the sync",
         ),
         ev(
             130,
             Level::Error,
-            Some("haus2"),
-            "loop detected on vx-haus2: own frames came back; the port is blocked",
+            Some("lab"),
+            "loop detected on vx-lab: own frames came back; the port is blocked",
         ),
         ev(
             400,
             Level::Warn,
-            Some("haus6"),
-            "haus6 does not answer control probes",
+            Some("shop"),
+            "shop does not answer control probes",
         ),
     ]
 }
@@ -417,8 +417,8 @@ pub fn events() -> Vec<Event> {
 /// The clock of [`history`] (ms since the Unix epoch).
 pub const HISTORY_NOW_MS: u64 = 1_800_000_000_000;
 
-/// What the daemon recorded: the last 10 minutes of buero (busy), haus3 and
-/// haus5, every 2 s; buero's probes every 5 s, some lost.
+/// What the daemon recorded: the last 10 minutes of office (busy), home and
+/// cabin, every 2 s; office's probes every 5 s, some lost.
 pub fn history() -> History {
     let traffic = |rx: u64, tx: u64, step: u64| -> Vec<TrafficPoint> {
         (0..300u64)
@@ -448,9 +448,9 @@ pub fn history() -> History {
         started_ms: HISTORY_NOW_MS - 3_600_000,
         interval_ms: 2_000,
         peers: vec![
-            peer("buero", traffic(1_000_000, 300_000, 50_000), rtt),
-            peer("haus3", traffic(60_000, 20_000, 1_000), Vec::new()),
-            peer("haus5", traffic(40_000, 15_000, 500), Vec::new()),
+            peer("office", traffic(1_000_000, 300_000, 50_000), rtt),
+            peer("home", traffic(60_000, 20_000, 1_000), Vec::new()),
+            peer("cabin", traffic(40_000, 15_000, 500), Vec::new()),
         ],
         trunks: Vec::new(),
     }

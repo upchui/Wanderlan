@@ -279,7 +279,7 @@ mod tests {
                 ..uplink("eth8")
             },
         ];
-        let rows = rows(&draft, Some(&status), true, "heim");
+        let rows = rows(&draft, Some(&status), true, "hq");
         let names: Vec<&str> = rows.iter().map(UplinkRow::value).collect();
         // The default route, those that work, then the others.
         assert_eq!(names, ["", "ens18", "wg0", "eth8", "eth9"]);
@@ -295,8 +295,8 @@ mod tests {
                 .contains("no default route")
         );
         // Another site: only its default route (and a name typed in).
-        let other = super::rows(&draft, Some(&status), false, "haus6");
+        let other = super::rows(&draft, Some(&status), false, "shop");
         assert_eq!(other.len(), 1);
-        assert_eq!(other[0].note.as_deref(), Some("the default route of haus6"));
+        assert_eq!(other[0].note.as_deref(), Some("the default route of shop"));
     }
 }

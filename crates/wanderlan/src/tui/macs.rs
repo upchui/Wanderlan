@@ -196,7 +196,7 @@ mod tests {
         let mut state = MacState::default();
         state.set_entries(fixtures::macs());
         state.handle_key(&key(KeyCode::Char('/')));
-        for c in "buero 20".chars() {
+        for c in "office 20".chars() {
             state.handle_key(&key(KeyCode::Char(c)));
         }
         state.handle_key(&key(KeyCode::Enter));
@@ -235,18 +235,22 @@ mod tests {
         };
         // As the daemon names it: a tunnel is named by the identity.
         assert_eq!(
-            entry_site(&entry("vxk3faaaaaaaaaa", Some("buero"))),
-            Some("buero")
+            entry_site(&entry("vxk3faaaaaaaaaa", Some("office"))),
+            Some("office")
         );
-        assert_eq!(entry_site(&entry("vx-buero", None)), Some("buero"), "older");
+        assert_eq!(
+            entry_site(&entry("vx-office", None)),
+            Some("office"),
+            "older"
+        );
         assert_eq!(entry_site(&entry("ens19", None)), None);
         // The filter finds it by its site.
         let mut state = MacState::default();
         state.set_entries(vec![
-            entry("vxk3faaaaaaaaaa", Some("buero")),
+            entry("vxk3faaaaaaaaaa", Some("office")),
             entry("ens19", None),
         ]);
-        state.filter.set("buero");
+        state.filter.set("office");
         assert_eq!(state.visible().len(), 1);
     }
 }

@@ -24,5 +24,5 @@ expression: render(&app)
 "│   about 30 s with the peer whether spreading the receive work over the cores ║"
 "│   (RPS) helps, with full load on the transport meanwhile: a line above the   ║"
 "└──────────────────────────────────────────────────────────────────────────────┘"
-"                          1 blocked, 1 down (see 1)  draft: no changes  heim r7 "
+"                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
 " Up/Down  scroll   Esc  close                                                   "

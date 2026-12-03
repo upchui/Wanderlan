@@ -3,11 +3,11 @@ source: crates/wanderlan/src/tui/ui/tests.rs
 expression: render(&app)
 ---
 " 1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 Settings   "
-"┌ buero (10.8.0.2) via vx-buero   Left/Right: other peer  Esc: close ──────────┐"
+"┌ office (10.8.0.2) via vx-office   Left/Right: other peer  Esc: close ────────┐"
 "│ Tunnel       up   reachable   config revision 7, same as here                │"
 "│ Round trip   12ms  min 11ms avg 13ms max 16ms jitter 0.7ms  lost 0 % of 60   │"
 "│ Probes       to 10.8.0.2 UDP/TCP 51821, tunnel UDP 51822                     │"
-"│ Identity     bueAb3dE   confirmed                                            │"
+"│ Identity     offAb3dE   confirmed                                            │"
 "│ VXLAN        direct (the servers reach each other)   VNI 1193046             │"
 "│ Path MTU     1420   TCP MSS 1326   MACs behind it 12                         │"
 "│ Tuning       RPS transport off (setting)   (Settings 8: auto measures it; t: │"
@@ -24,5 +24,5 @@ expression: render(&app)
 "││   -10m                  -5m                 now││                          ││"
 "│└────────────────────────────────────────────────┘└──────────────────────────┘│"
 "└──────────────────────────────────────────────────────────────────────────────┘"
-"                          1 blocked, 1 down (see 1)  draft: no changes  heim r7 "
+"                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
 " Up/Down  VLAN   Enter  open VLAN   Left/Right  other peer   Esc  close         "

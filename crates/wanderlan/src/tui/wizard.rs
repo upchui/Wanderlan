@@ -573,12 +573,12 @@ mod tests {
         }
     }
 
-    /// Runs through a new network `heim` (trunk ens19, ens18 carries the
+    /// Runs through a new network `hq` (trunk ens19, ens18 carries the
     /// transport traffic).
     fn new_network() -> Wizard {
         let mut w = Wizard::new();
         w.prefill(
-            "heim.example.org",
+            "hq.example.org",
             vec![crate::hostinfo::HostAddress {
                 interface: "wg0".into(),
                 address: Ipv4Addr::new(10, 8, 0, 1),
@@ -589,7 +589,7 @@ mod tests {
         w.transport = vec!["ens18".into()];
         press(&mut w, KeyCode::Enter);
         assert_eq!(w.step, Step::Name);
-        assert_eq!(w.name.value(), "heim", "name from the host name");
+        assert_eq!(w.name.value(), "hq", "name from the host name");
         press(&mut w, KeyCode::Enter);
         assert_eq!(w.step, Step::Trunk);
         assert_eq!(
@@ -616,8 +616,8 @@ mod tests {
         assert_eq!(
             render_local(&local, Some(&network)),
             format!(
-                "# wanderlan site-local configuration (never synchronised).\n\nself = \"{}\"  # heim\ntrunk = \"ens19\"\n",
-                wanderlan_core::identity::SiteId::provisional("heim")
+                "# wanderlan site-local configuration (never synchronised).\n\nself = \"{}\"  # hq\ntrunk = \"ens19\"\n",
+                wanderlan_core::identity::SiteId::provisional("hq")
             )
         );
     }

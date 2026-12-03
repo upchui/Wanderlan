@@ -1,0 +1,19 @@
+$ wanderlan status
+Site hq (server), address 10.100.1.10, trunk trunk0, VLANs 10-50
+Identity of this box: wEZyWzAPfdbdNLTmo2BVR68YVfqBf95uWDsJ1ABhkWQ=
+Network revision 107 (cc73c089671b)
+
+SITE         ADDRESS         ID        ROLE                       LINK
+hq           10.100.1.10     wEZyWzAP  server                     this site
+office       10.100.2.10     TFEaAAuu  server                     tunnel
+
+PEER         ADDRESS         PORT     SYNC   REPLY      RTT  PMTU   MSS  MACS         RX         TX  VLANS
+office       10.100.2.10     up       yes       1s    0.3ms  1500  1406     1 884.1kbit/s 901.3Mbit/s  10-50
+BPF programs: the frames are read and written directly (the kernel takes it without CAP_PERFMON)
+BPF programs: on filters of cls_bpf (no BPF file system is mounted at /sys/fs/bpf (where the links are pinned))
+  eth1             ingress  cls_bpf  wl if9d2d398 ecn
+  vxjriruaalv2fmg  egress   cls_bpf  wl ed9885662 mss=1406/1386
+  vxjriruaalv2fmg  ingress  cls_bpf  wl i0910dfbf mss=1406/1386
+
+Tunnel to office: VXLAN direct: the servers reach each other
+  interface vxjriruaalv2fmg; the same network as here

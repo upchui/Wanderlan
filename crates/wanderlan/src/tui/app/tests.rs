@@ -231,7 +231,7 @@ fn review_shows_the_diff_and_applies_with_the_base_revision() {
         apply
             .config
             .local
-            .contains(&format!("self = \"{}\"  # heim", id("heim")))
+            .contains(&format!("self = \"{}\"  # hq", id("hq")))
     );
     assert_eq!(app.busy, Some(Busy::Applying));
 }
@@ -295,14 +295,14 @@ fn t_optimizes_the_tunnel_to_the_selected_peer() {
     assert_eq!(
         requests(&fx),
         [&Request::Tune(TuneParams {
-            site: "buero".into(),
+            site: "office".into(),
             detach: true,
         })]
     );
     assert!(
         app.message
             .as_ref()
-            .is_some_and(|m| m.text.contains("Optimizing the tunnel to buero")),
+            .is_some_and(|m| m.text.contains("Optimizing the tunnel to office")),
         "{:?}",
         app.message
     );
@@ -330,7 +330,7 @@ fn t_optimizes_the_tunnel_to_the_selected_peer() {
     assert!(
         app.message.as_ref().is_some_and(|m| m
             .text
-            .contains("Tunnel to buero optimized: here ens18 RPS off")),
+            .contains("Tunnel to office optimized: here ens18 RPS off")),
         "{:?}",
         app.message
     );
@@ -365,16 +365,16 @@ fn edits_made_during_the_countdown_survive_a_rollback() {
         }),
     ));
     with_pending(&mut app, ChangeSource::Local);
-    // The applied change runs; during the countdown buero gets VLAN 20.
+    // The applied change runs; during the countdown office gets VLAN 20.
     app.update(reply(Request::GetConfig, Reply::Config(applied)));
     if let Some(d) = &mut app.draft {
-        let buero = d
+        let office = d
             .network
             .sites
             .iter_mut()
-            .find(|s| s.name == "buero")
+            .find(|s| s.name == "office")
             .unwrap();
-        buero.vlans = Some(VlanSet::from_range(20, 20));
+        office.vlans = Some(VlanSet::from_range(20, 20));
         d.revalidate();
     }
     // Rolled back by the timer: both edits are in the draft again.
@@ -389,7 +389,7 @@ fn edits_made_during_the_countdown_survive_a_rollback() {
     let d = app.draft.as_ref().unwrap();
     assert_eq!(d.network.vlans.to_string(), "10-60");
     assert_eq!(
-        d.network.by_name("buero").unwrap().vlans,
+        d.network.by_name("office").unwrap().vlans,
         Some(VlanSet::from_range(20, 20))
     );
     assert_eq!(d.base_revision, 7, "it builds on what runs");
@@ -492,13 +492,13 @@ fn banner_names_the_source_and_the_remaining_time() {
     let synced = PendingChange {
         remaining_secs: 30,
         source: ChangeSource::Sync {
-            peer: "buero".into(),
+            peer: "office".into(),
         },
     };
-    assert!(banner_text(&synced, false).contains("CHANGE FROM buero"));
+    assert!(banner_text(&synced, false).contains("CHANGE FROM office"));
     assert!(banner_text(&local, true).contains("Esc, then c"));
     // A change from a peer settles by itself: no keys offered.
-    assert!(banner_text(&synced, false).contains("confirmed by itself once buero answers"));
+    assert!(banner_text(&synced, false).contains("confirmed by itself once office answers"));
     assert!(!banner_text(&synced, false).contains("c confirm"));
 }
 
@@ -513,7 +513,7 @@ fn live_events_reach_the_log() {
     app.update(Msg::Event(Event {
         time_ms: fixtures::T0,
         level: Level::Warn,
-        peer: Some("haus2".into()),
+        peer: Some("lab".into()),
         message: "Loop detected".into(),
     }));
     assert_eq!(app.log.events.len(), before + 1);
@@ -542,7 +542,7 @@ fn an_invitation_carries_the_rules_of_the_form() {
     app.update(ch('2'));
     app.update(ch('i'));
     assert!(matches!(app.modal, Some(Modal::Form(_))));
-    for c in "haus7".chars() {
+    for c in "barn".chars() {
         app.update(ch(c));
     }
     app.update(key(KeyCode::Tab));
@@ -569,7 +569,7 @@ fn an_invitation_carries_the_rules_of_the_form() {
         })
         .collect();
     assert_eq!(sent.len(), 1, "{fx:?}");
-    assert_eq!(sent[0].name.as_deref(), Some("haus7"));
+    assert_eq!(sent[0].name.as_deref(), Some("barn"));
     assert_eq!(sent[0].vlans.as_deref(), Some("native,20,30"));
     // Source VLAN first: 30 is VLAN 130 on its trunk.
     assert_eq!(
@@ -594,7 +594,7 @@ fn invalid_invitation_rules_stay_in_the_form() {
     app.update(ch('2'));
     app.update(ch('i'));
     // A name that exists already.
-    for c in "buero".chars() {
+    for c in "office".chars() {
         app.update(ch(c));
     }
     let fx = app.update(key(KeyCode::Enter));
@@ -610,21 +610,15 @@ fn invalid_invitation_rules_stay_in_the_form() {
 fn a_site_goes_online_through_the_draft() {
     let mut app = connected();
     app.update(ch('2'));
-    let haus3 = app
+    let home = app
         .draft
         .as_ref()
-        .and_then(|d| d.network.sites.iter().position(|s| s.name == "haus3"))
+        .and_then(|d| d.network.sites.iter().position(|s| s.name == "home"))
         .unwrap();
-    app.sites_selected = haus3;
+    app.sites_selected = home;
     app.update(ch('o'));
     assert!(app.draft_dirty());
-    let site = app
-        .draft
-        .as_ref()
-        .unwrap()
-        .network
-        .by_name("haus3")
-        .unwrap();
+    let site = app.draft.as_ref().unwrap().network.by_name("home").unwrap();
     assert!(!site.online);
 }
 
@@ -638,18 +632,18 @@ fn a_client_that_changes_its_tunnel_itself_is_not_changed_by_its_server() {
         .replace("changes = \"server\"", "changes = \"client\"");
     app.update(reply(Request::GetConfig, Reply::Config(texts)));
     app.update(ch('2'));
-    let haus6 = app
+    let shop = app
         .draft
         .as_ref()
-        .and_then(|d| d.network.sites.iter().position(|s| s.name == "haus6"))
+        .and_then(|d| d.network.sites.iter().position(|s| s.name == "shop"))
         .unwrap();
-    app.sites_selected = haus6;
+    app.sites_selected = shop;
     app.update(ch('o'));
-    assert!(!app.draft_dirty(), "only haus6 changes its tunnel");
+    assert!(!app.draft_dirty(), "only shop changes its tunnel");
     assert!(
         app.message
             .as_ref()
-            .is_some_and(|m| m.text.contains("only \"haus6\" itself")),
+            .is_some_and(|m| m.text.contains("only \"shop\" itself")),
         "{:?}",
         app.message
     );
@@ -658,16 +652,16 @@ fn a_client_that_changes_its_tunnel_itself_is_not_changed_by_its_server() {
     assert!(matches!(app.modal, Some(Modal::Form(_))));
 }
 
-/// The fixture app on a site that is managed by "buero" (restricted).
+/// The fixture app on a site that is managed by "office" (restricted).
 fn restricted() -> App {
     let mut app = connected();
     let mut texts = fixtures::config_texts();
-    // heim a client of buero, which alone changes its tunnel.
-    let heim = "name = \"heim\"\naddress = \"10.8.0.1\"\n";
-    assert!(texts.network.contains(heim), "{}", texts.network);
+    // hq a client of office, which alone changes its tunnel.
+    let hq = "name = \"hq\"\naddress = \"10.8.0.1\"\n";
+    assert!(texts.network.contains(hq), "{}", texts.network);
     texts.network = texts.network.replace(
-        heim,
-        &format!("{heim}server = \"buero\"\nchanges = \"server\"\n"),
+        hq,
+        &format!("{hq}server = \"office\"\nchanges = \"server\"\n"),
     );
     app.update(reply(Request::GetConfig, Reply::Config(texts)));
     app
@@ -676,13 +670,13 @@ fn restricted() -> App {
 #[test]
 fn a_restricted_site_changes_no_vlans() {
     let mut app = restricted();
-    assert_eq!(app.restricted_by().as_deref(), Some("buero"));
+    assert_eq!(app.restricted_by().as_deref(), Some("office"));
     let refused = |app: &App| {
         app.modal.is_none()
             && app
                 .message
                 .as_ref()
-                .is_some_and(|m| m.text.contains("\"buero\""))
+                .is_some_and(|m| m.text.contains("\"office\""))
     };
     // The network's VLANs, in the VLAN view and in Sites (m).
     app.update(ch('3'));
@@ -744,7 +738,7 @@ fn enter_on_a_peer_opens_its_details_and_history_grows() {
         Reply::Traffic(Box::new(fixtures::history())),
     ));
     assert_eq!(
-        app.recorded.peers.get("buero").map(|p| p.traffic.len()),
+        app.recorded.peers.get("office").map(|p| p.traffic.len()),
         Some(300)
     );
     let fx = app.update(Msg::Tick);
@@ -753,7 +747,7 @@ fn enter_on_a_peer_opens_its_details_and_history_grows() {
     app.update(ch('z'));
     assert_eq!(app.graph_range, crate::tui::history::Range::Long);
     app.update(key(KeyCode::Enter));
-    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "buero"));
+    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "office"));
     app.update(key(KeyCode::Esc));
     assert!(app.modal.is_none());
 }
@@ -778,7 +772,7 @@ fn settings_open_the_form_at_the_chosen_setting() {
     app.settings_selected = 12;
     app.update(key(KeyCode::Enter));
     assert!(
-        matches!(&app.modal, Some(Modal::Form(f)) if f.kind == FormKind::OwnPorts(id("heim"))),
+        matches!(&app.modal, Some(Modal::Form(f)) if f.kind == FormKind::OwnPorts(id("hq"))),
         "{:?}",
         app.modal
     );
@@ -795,19 +789,19 @@ fn picker(app: &App) -> &PortPicker {
 fn a_tunnel_gets_its_own_trunk_in_the_settings() {
     let mut app = connected();
     app.update(ch('8'));
-    // The fixed settings come first, then one row per tunnel (buero, haus2, ...).
+    // The fixed settings come first, then one row per tunnel (office, lab, ...).
     app.settings_selected = crate::tui::ui::settings::ROWS.len() + 1;
     let fx = app.update(key(KeyCode::Enter));
     assert!(
         requests(&fx).contains(&&Request::Interfaces),
         "the list is read"
     );
-    assert_eq!(picker(&app).target, PortTarget::Tunnel(id("haus2")));
+    assert_eq!(picker(&app).target, PortTarget::Tunnel(id("lab")));
     app.update(reply(
         Request::Interfaces,
         Reply::Interfaces(fixtures::interfaces()),
     ));
-    // Rows: br-lan, ens18, ens19, eth1, then "other". The tunnel to buero
+    // Rows: br-lan, ens18, ens19, eth1, then "other". The tunnel to office
     // runs over ens18: it can be chosen all the same, with a warning.
     app.update(key(KeyCode::Down));
     app.update(ch(' '));
@@ -834,7 +828,7 @@ fn a_tunnel_gets_its_own_trunk_in_the_settings() {
     assert!(app.modal.is_none(), "applied");
     let local = applied_local(&fx);
     assert!(
-        local.contains(&format!("[tunnels.\"{}\"]\ntrunk = \"ens20\"", id("haus2"))),
+        local.contains(&format!("[tunnels.\"{}\"]\ntrunk = \"ens20\"", id("lab"))),
         "{local}"
     );
     assert!(!app.draft_dirty());
@@ -999,21 +993,21 @@ fn a_restricted_site_sets_its_own_vlans() {
     let mut app = restricted();
     app.update(ch('3'));
     app.update(ch('o'));
-    assert!(matches!(&app.modal, Some(Modal::Form(f)) if f.kind == FormKind::OwnVlans(id("heim"))));
+    assert!(matches!(&app.modal, Some(Modal::Form(f)) if f.kind == FormKind::OwnVlans(id("hq"))));
     for c in "50".chars() {
         app.update(ch(c));
     }
     app.update(key(KeyCode::Enter));
     assert!(app.modal.is_none(), "saved");
-    let heim = app
+    let hq = app
         .draft
         .as_ref()
         .unwrap()
         .network
-        .by_name("heim")
+        .by_name("hq")
         .unwrap()
         .clone();
-    assert_eq!(heim.own_vlans.map(|v| v.to_string()).as_deref(), Some("50"));
+    assert_eq!(hq.own_vlans.map(|v| v.to_string()).as_deref(), Some("50"));
     // The rights allow it: the review opens.
     app.update(ch('a'));
     assert!(
@@ -1028,10 +1022,10 @@ fn a_restricted_site_sets_its_own_vlans() {
 fn changes_itself() -> App {
     let mut app = connected();
     let mut texts = fixtures::config_texts();
-    let heim = "name = \"heim\"\naddress = \"10.8.0.1\"\n";
+    let hq = "name = \"hq\"\naddress = \"10.8.0.1\"\n";
     texts.network = texts.network.replace(
-        heim,
-        &format!("{heim}server = \"buero\"\nchanges = \"client\"\n"),
+        hq,
+        &format!("{hq}server = \"office\"\nchanges = \"client\"\n"),
     );
     app.update(reply(Request::GetConfig, Reply::Config(texts)));
     app
@@ -1047,7 +1041,7 @@ fn a_client_that_changes_its_own_tunnel_edits_vlans_and_mappings() {
     app.update(key(KeyCode::Esc));
     app.update(ch('n'));
     assert!(matches!(&app.modal, Some(Modal::Form(f)) if f.kind == FormKind::Map(None)));
-    // Site heim, source VLAN 30, mapped VLAN "native" (prefilled).
+    // Site hq, source VLAN 30, mapped VLAN "native" (prefilled).
     app.update(key(KeyCode::Tab));
     for c in "30".chars() {
         app.update(ch(c));
@@ -1084,11 +1078,11 @@ fn page_keys_and_the_overview_cursor() {
     assert!(matches!(&app.modal, Some(Modal::Site { name, .. }) if *name == first));
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Char('2'));
-    // End and Home in the sites (tree order: haus6 is the second row).
+    // End and Home in the sites (tree order: shop is the second row).
     press(&mut app, KeyCode::End);
     assert_eq!(
         app.draft.as_ref().unwrap().network.sites[app.sites_selected].name,
-        "haus5"
+        "cabin"
     );
     press(&mut app, KeyCode::Home);
     assert_eq!(app.sites_selected, 0);
@@ -1208,18 +1202,18 @@ fn deleting_a_site_removes_that_site_even_if_the_draft_changed_meanwhile() {
             .iter()
             .position(|s| s.name == name)
     };
-    app.sites_selected = at(&app, "haus3").unwrap();
+    app.sites_selected = at(&app, "home").unwrap();
     app.update(ch('d'));
     assert!(matches!(
         &app.modal,
-        Some(Modal::Ask(a)) if a.action == AskAction::DeleteSite(id("haus3"))
+        Some(Modal::Ask(a)) if a.action == AskAction::DeleteSite(id("home"))
     ));
     // Meanwhile another site goes (e.g. a sync): the indices move.
-    let buero = at(&app, "buero").unwrap();
-    app.draft.as_mut().unwrap().remove_site(buero);
+    let office = at(&app, "office").unwrap();
+    app.draft.as_mut().unwrap().remove_site(office);
     app.update(ch('y'));
-    assert_eq!(at(&app, "haus3"), None, "haus3 is gone");
-    assert!(at(&app, "haus2").is_some(), "not the site at its old index");
+    assert_eq!(at(&app, "home"), None, "home is gone");
+    assert!(at(&app, "lab").is_some(), "not the site at its old index");
 }
 
 #[test]
@@ -1264,12 +1258,12 @@ fn an_unanswered_request_is_sent_again_after_a_while() {
 fn the_peer_details_go_to_the_next_peer() {
     let mut app = connected();
     app.update(key(KeyCode::Enter));
-    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "buero"));
+    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "office"));
     app.update(key(KeyCode::Right));
-    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "haus2"));
+    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "lab"));
     app.update(key(KeyCode::Left));
     app.update(key(KeyCode::Left));
-    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "buero"));
+    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "office"));
 }
 
 #[test]
@@ -1284,7 +1278,7 @@ fn from_the_peer_details_to_one_vlan_and_back() {
         Request::VlanTraffic,
         Reply::VlanTraffic(fixtures::vlan_traffic()),
     ));
-    // buero's VLANs, those that carried traffic first: 10, 20, then 30.
+    // office's VLANs, those that carried traffic first: 10, 20, then 30.
     app.update(key(KeyCode::Down));
     assert!(matches!(
         &app.modal,
@@ -1297,7 +1291,7 @@ fn from_the_peer_details_to_one_vlan_and_back() {
     ));
     let fx = app.update(key(KeyCode::Enter));
     assert!(
-        matches!(&app.modal, Some(Modal::Vlan { vid: 10, back: Some(b) }) if b == "buero"),
+        matches!(&app.modal, Some(Modal::Vlan { vid: 10, back: Some(b) }) if b == "office"),
         "{:?}",
         app.modal
     );
@@ -1317,7 +1311,7 @@ fn from_the_peer_details_to_one_vlan_and_back() {
     assert!(polled >= 1, "polled while the window is open");
     // Esc goes back to the peer, with the VLAN chosen.
     app.update(key(KeyCode::Esc));
-    assert!(matches!(&app.modal, Some(Modal::Peer { name, vlan: Some(20) }) if name == "buero"));
+    assert!(matches!(&app.modal, Some(Modal::Peer { name, vlan: Some(20) }) if name == "office"));
     // m in the VLAN window: the MAC table of this VLAN.
     app.update(key(KeyCode::Enter));
     app.update(ch('m'));
@@ -1346,7 +1340,7 @@ fn the_vlan_history_follows_the_answers() {
     let samples = app.vlan_history.get(&20).expect("VLAN 20");
     assert_eq!(samples.len(), 3);
     assert_eq!(samples[1].0, 4_000, "at the time of the sample");
-    // Over the tunnels: vx-buero 2.4M + vx-haus2 300k in, 1.8M + 300k out
+    // Over the tunnels: vx-office 2.4M + vx-lab 300k in, 1.8M + 300k out
     // (the trunk ens19 is not counted: in and out would be the same).
     assert_eq!(samples[0].1, 2_700_000);
     assert_eq!(samples[0].2, 2_100_000);
@@ -1376,25 +1370,25 @@ fn a_restricted_site_renames_itself_but_not_its_manager() {
             .and_then(|d| d.network.sites.iter().position(|s| s.name == name))
             .unwrap()
     };
-    // heim is managed by buero (restricted), but its name is its own.
-    let heim = index(&app, "heim");
-    app.sites_selected = heim;
+    // hq is managed by office (restricted), but its name is its own.
+    let hq = index(&app, "hq");
+    app.sites_selected = hq;
     app.update(ch('N'));
     assert!(
-        matches!(&app.modal, Some(Modal::Form(f)) if f.kind == FormKind::Rename(id("heim"))),
+        matches!(&app.modal, Some(Modal::Form(f)) if f.kind == FormKind::Rename(id("hq"))),
         "{:?}",
         app.message
     );
     app.update(key(KeyCode::Esc));
     assert!(app.modal.is_none());
-    // buero may not be renamed from here.
-    app.sites_selected = index(&app, "buero");
+    // office may not be renamed from here.
+    app.sites_selected = index(&app, "office");
     app.update(ch('N'));
     assert!(app.modal.is_none());
     assert!(
         app.message
             .as_ref()
-            .is_some_and(|m| m.text.contains("only \"buero\" itself may")),
+            .is_some_and(|m| m.text.contains("only \"office\" itself may")),
         "{:?}",
         app.message
     );
@@ -1404,15 +1398,15 @@ fn a_restricted_site_renames_itself_but_not_its_manager() {
 fn mappings_and_breakouts_are_grouped_by_tunnel_and_filtered() {
     use wanderlan_core::config::{Breakout, LocalVid, VlanMap};
     let mut app = connected();
-    // Two clients of heim with mappings: haus5 and haus6.
+    // Two clients of hq with mappings: cabin and shop.
     let d = app.draft.as_mut().unwrap();
-    d.network.site_mut(id("haus5")).unwrap().uplink = Some(id("heim"));
+    d.network.site_mut(id("cabin")).unwrap().uplink = Some(id("hq"));
     d.network.maps.push(VlanMap {
-        site: id("haus5"),
+        site: id("cabin"),
         local: LocalVid::Vid(150),
         shared: 40,
     });
-    for site in ["haus5", "haus6"] {
+    for site in ["cabin", "shop"] {
         let site = d.network.site_mut(id(site)).unwrap();
         site.breakout.insert(10, Breakout::default());
         site.breakout.insert(20, Breakout::default());
@@ -1422,9 +1416,9 @@ fn mappings_and_breakouts_are_grouped_by_tunnel_and_filtered() {
     assert_eq!(
         app.map_rows(),
         [
-            Grouped::Head(id("haus5")),
+            Grouped::Head(id("cabin")),
             Grouped::Entry(2),
-            Grouped::Head(id("haus6")),
+            Grouped::Head(id("shop")),
             Grouped::Entry(0),
             Grouped::Entry(1),
         ]
@@ -1448,18 +1442,18 @@ fn mappings_and_breakouts_are_grouped_by_tunnel_and_filtered() {
     app.update(ch('7'));
     assert_eq!(app.breakout_rows().len(), 4);
     app.update(ch('f'));
-    assert_eq!(app.breakout_rows(), [(id("haus5"), 10), (id("haus5"), 20)]);
+    assert_eq!(app.breakout_rows(), [(id("cabin"), 10), (id("cabin"), 20)]);
     app.update(ch('/'));
     for c in "20".chars() {
         app.update(ch(c));
     }
     app.update(key(KeyCode::Enter));
-    assert_eq!(app.breakout_rows(), [(id("haus5"), 20)]);
+    assert_eq!(app.breakout_rows(), [(id("cabin"), 20)]);
     assert_eq!(
         app.breakout_list(),
         [
-            Grouped::Head(id("haus5")),
-            Grouped::Entry((id("haus5"), 20))
+            Grouped::Head(id("cabin")),
+            Grouped::Entry((id("cabin"), 20))
         ]
     );
 }

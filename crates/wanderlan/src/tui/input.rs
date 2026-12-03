@@ -127,17 +127,17 @@ mod tests {
 
     #[test]
     fn edits_at_the_cursor() {
-        let mut input = TextInput::new("hem");
+        let mut input = TextInput::new("hoe");
         assert_eq!(input.handle(&key(KeyCode::Left)), Outcome::Moved);
-        assert_eq!(input.handle(&key(KeyCode::Char('i'))), Outcome::Edited);
-        assert_eq!(input.value(), "heim");
+        assert_eq!(input.handle(&key(KeyCode::Char('m'))), Outcome::Edited);
+        assert_eq!(input.value(), "home");
         assert_eq!(input.window(10).1, 3);
         input.handle(&key(KeyCode::Home));
         input.handle(&key(KeyCode::Delete));
-        assert_eq!(input.value(), "eim");
+        assert_eq!(input.value(), "ome");
         input.handle(&key(KeyCode::End));
         input.handle(&key(KeyCode::Backspace));
-        assert_eq!(input.value(), "ei");
+        assert_eq!(input.value(), "om");
         assert_eq!(input.handle(&key(KeyCode::F(1))), Outcome::Ignored);
     }
 
