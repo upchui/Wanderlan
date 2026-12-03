@@ -10,6 +10,18 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### An update or a downgrade removes what a dead daemon left
+
+- The package runs `wanderland --cleanup` before an update, a downgrade
+  or a deconfigure too, not only before a removal, while no daemon runs
+  (the version installed so far, which knows all it built). A running
+  service is left alone (its lock would refuse the cleanup anyway): it
+  removes everything itself when it is restarted.
+- A downgrade to a version before 1.1.31, which knows neither the TCX
+  links nor their pins, removes `/sys/fs/bpf/wanderlan` afterwards where
+  no `wanderland` runs: after a crash its programs on filters of cls_bpf
+  would otherwise run after the stale links (the VLAN rules twice).
+
 ### The loop guard warns about one moving address, and blocks only a loop
 
 - One MAC address that moves between a tunnel and the trunk (or two

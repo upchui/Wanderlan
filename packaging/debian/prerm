@@ -3,12 +3,26 @@ set -e
 
 #DEBHELPER#
 
-if [ "$1" = "remove" ]; then
-    # The service is stopped above (and cleans up after itself). Whatever is
-    # still there, e.g. from a daemon that ran without systemd, goes too.
-    if [ -x /usr/bin/wanderland ]; then
-        /usr/bin/wanderland --cleanup || true
-    fi
-fi
+case "$1" in
+    remove)
+        # The service is stopped above (and cleans up after itself).
+        # Whatever is still there, e.g. from a daemon that ran without
+        # systemd, goes too.
+        if [ -x /usr/bin/wanderland ]; then
+            /usr/bin/wanderland --cleanup || true
+        fi
+        ;;
+    upgrade|deconfigure)
+        # What a daemon that is not running any more left (a crash), with
+        # this version, which knows all of it: an older one, after a
+        # downgrade, would not know the TCX links and their pins under
+        # /sys/fs/bpf/wanderlan. A running daemon (the service, which is
+        # restarted after the upgrade and cleans up itself) refuses it with
+        # its lock; it is not asked where pgrep sees one.
+        if [ -x /usr/bin/wanderland ] && ! pgrep -x wanderland >/dev/null 2>&1; then
+            /usr/bin/wanderland --cleanup || true
+        fi
+        ;;
+esac
 
 exit 0

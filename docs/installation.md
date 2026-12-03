@@ -81,7 +81,10 @@ sudo usermod -aG wanderlan $USER    # then log in again
 
 The system stays clean: when the service stops, for whatever reason (a
 stop, an update, a crash), everything wanderlan set up is removed, and a
-start builds it anew; an update restarts the service. `sudo apt remove
+start builds it anew; an update restarts the service. An update or a
+downgrade also removes what a daemon that no longer runs left behind (with
+the version installed so far, which knows all of it: a version before
+1.1.31 does not know the TCX links). `sudo apt remove
 wanderlan` removes everything as well and keeps the configuration for a
 later installation; `sudo apt purge wanderlan` removes that too.
 

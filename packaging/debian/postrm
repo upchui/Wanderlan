@@ -20,6 +20,18 @@ if [ "$1" = "purge" ]; then
     rmdir /etc/wanderlan 2>/dev/null || true
 fi
 
+# A downgrade to a version before 1.1.31 (the first that hangs its programs
+# on TCX links): it knows neither the links nor their pins, and its programs
+# on filters of cls_bpf would run after those of stale links (the VLAN
+# rules twice). The cleanup in prerm removed what a dead daemon left; what
+# is still pinned goes here, unless a daemon runs (it removes its own when
+# it stops).
+if [ "$1" = "upgrade" ] && [ -n "$2" ] && dpkg --compare-versions "$2" lt 1.1.31 \
+    && [ -d /sys/fs/bpf/wanderlan ] && command -v pgrep >/dev/null 2>&1 \
+    && ! pgrep -x wanderland >/dev/null 2>&1; then
+    rm -rf /sys/fs/bpf/wanderlan || true
+fi
+
 #DEBHELPER#
 
 exit 0
