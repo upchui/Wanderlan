@@ -38,8 +38,11 @@ x site3 "wl-daemon start"
 wait_for 30 "site3 runs the manipulated network" \
   eval "entry_of site3 site5 | head -n 1 | grep -qF '$fake'"
 for s in site1 site2 site4; do
-  wait_for 60 "$s refuses it: the identity of site5 changes without a signature" \
-    x "$s" "wanderlan log | grep -q 'Not using the configuration from \"site3\": site \"site5\" has another identity without a signature'"
+  # Unsigned, or signed by site3 itself (to site3, site5 with the made-up
+  # key looks like a new site, whose parts any server may sign): either way
+  # a change of the identity of site5 that site3 may not make.
+  wait_for 60 "$s refuses it: site5 gets another identity that site3 may not give it" \
+    x "$s" "wanderlan log | grep -qE 'Not using the configuration from \"site3\": (.*; )?(site \"site5\" has another identity without a signature|\"site3\" may not give site \"site5\" another identity)'"
   check "$s keeps the identity of site5" \
     eval "entry_of $s site5 | head -n 1 | grep -qF '$id5'"
   check "$s keeps its network" test "$(jqs "$s" .fingerprint)" = "$fp"
