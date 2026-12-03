@@ -37,7 +37,10 @@
 //!
 //! An interface and direction with nothing to do gets no program. Where the
 //! kernel runs no BPF programs of wanderlan, nothing gets one. Every program
-//! counts its rare ways ([`crate::sys::hook::HookSpec::count`]).
+//! counts its rare ways ([`crate::sys::hook::HookSpec::count`]). The program
+//! of a tunnel with the split horizon that the kernel refused gets only
+//! that, and the drops of the breakouts ([`reduced`]): without the split
+//! horizon a loop could form, the rest it can do without.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,10 +63,14 @@ use crate::topology::is_tunnel_name;
 /// only for interfaces that exist, never an empty one.
 pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out = hooks_of(desired, actual);
-    // The variant: direct where the daemon decided so, unless the kernel
-    // refused that of this spec (then the helper one is in place).
-    if actual.access == Access::Direct {
-        for spec in out.values_mut() {
+    for spec in out.values_mut() {
+        if let Some(less) = reduced(spec, actual) {
+            *spec = less;
+        }
+        // The variant: direct where the daemon decided so, unless the
+        // kernel refused that of this spec (then the helper one is in
+        // place).
+        if actual.access == Access::Direct {
             let direct = HookSpec {
                 access: Access::Direct,
                 ..spec.clone()
@@ -74,6 +81,43 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
         }
     }
     out
+}
+
+/// The program of a tunnel with the split horizon (`spec`, the helper
+/// variant) whose program the kernel refused ([`Actual::hooks_refused`]),
+/// reduced to the split horizon and the drops of the breakouts: no MSS
+/// clamping, splitting of packets or DHCP rewrite there. `None` for any
+/// other, and where there is nothing to leave out.
+fn reduced(spec: &HookSpec, actual: &Actual) -> Option<HookSpec> {
+    if spec.split.is_empty() || !actual.hooks_refused.contains(&spec.hash()) {
+        return None;
+    }
+    let less = HookSpec {
+        split: spec.split.clone(),
+        breakout: spec.breakout.clone(),
+        count: spec.count,
+        ..HookSpec::new(spec.direction)
+    };
+    (less != *spec).then_some(less)
+}
+
+/// What the status and the log say of the programs of the tunnels that are
+/// reduced to their split horizon ([`reduced`]), one line each.
+pub fn reduced_notes(desired: &Desired, actual: &Actual) -> Vec<String> {
+    hooks_of(desired, actual)
+        .into_iter()
+        .filter(|(_, spec)| reduced(spec, actual).is_some())
+        .map(|((name, _), _)| {
+            let peer = desired
+                .tunnels
+                .iter()
+                .find(|t| t.name == name)
+                .map_or(String::new(), |t| format!(" to {}", t.peer_name));
+            format!(
+                "The program of the tunnel{peer} ({name}) was refused by the kernel; only its split horizon is loaded (no MSS clamping, splitting or DHCP rewrite on it)"
+            )
+        })
+        .collect()
 }
 
 /// [`hooks`] in the helper variant.

@@ -401,6 +401,15 @@ pub trait TcOps: Send + Sync {
         BTreeSet::new()
     }
 
+    /// The hashes of the specs whose program the kernel refused in its
+    /// helper variant (the hash of that variant), in this run: the program
+    /// of a tunnel with the split horizon is then reduced to it
+    /// ([`crate::datapath::hooks`]); any other is tried again with every
+    /// reconcile.
+    fn hooks_refused(&self) -> BTreeSet<u32> {
+        BTreeSet::new()
+    }
+
     /// What the programs this daemon put in place counted
     /// ([`super::hook::COUNT_MAP`]), by interface index and what, summed
     /// over the CPUs (an interface without an entry: nothing yet). Those a

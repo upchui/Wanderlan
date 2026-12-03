@@ -1987,6 +1987,36 @@ async fn a_refused_program_of_the_split_horizon_stops_the_round() {
     );
 }
 
+#[tokio::test]
+async fn a_refused_program_of_a_tunnel_leaves_its_split_horizon() {
+    // Its program also splits packets: refused, it goes in place with the
+    // split horizon alone, and only then the ports lose `isolated`.
+    let net = fresh();
+    run(&net, &desired("buero")).await;
+    net.refuse_frag_programs();
+    let mut d = passing_on();
+    d.frag.insert("vx-heim".into(), 1446);
+    let changes = run(&net, &d).await;
+    let hook = net.hook("vx-heim", Direction::Egress).expect("a program");
+    assert!(!hook.split.is_empty() && hook.frag.is_none(), "{hook:?}");
+    assert_eq!(split_of(&net, &d).len(), d.tunnels.len());
+    let at = |f: &dyn Fn(&Change) -> bool| changes.iter().position(f).expect("applied");
+    let program = at(
+        &|c| matches!(c, Change::SetHook { dev, spec, .. } if dev == "vx-heim" && !spec.split.is_empty()),
+    );
+    let unisolated =
+        at(&|c| matches!(c, Change::SetIsolated { name, isolated: false } if name == "vx-heim"));
+    assert!(program < unisolated, "{changes:#?}");
+    let actual = Actual::observe(&net).await.unwrap();
+    assert_eq!(
+        crate::datapath::reduced_notes(&d, &actual),
+        [
+            "The program of the tunnel to heim (vx-heim) was refused by the kernel; only its split horizon is loaded (no MSS clamping, splitting or DHCP rewrite on it)"
+        ]
+    );
+    assert!(run(&net, &d).await.is_empty(), "stable");
+}
+
 fn config_with(local: &str) -> Config {
     match load(NETWORK, local).unwrap().loaded {
         Loaded::Configured(cfg) => cfg,

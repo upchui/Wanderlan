@@ -190,6 +190,9 @@ pub(super) struct Programs {
     /// that variant: what the program does and why (they get the helper
     /// variant for the rest of the run, see [`Netlink::program`]).
     refused: BTreeMap<u32, String>,
+    /// The specs whose helper variant the verifier refused too, by the hash
+    /// of that variant ([`TcOps::hooks_refused`]).
+    refused_all: BTreeSet<u32>,
     /// The names ([`HookSpec::name`]) of the programs this daemon loaded,
     /// by hash, and of those on TCX links a daemon before loaded (from
     /// [`tcx::names_file`]): a TCX link names only its program
@@ -561,20 +564,23 @@ impl Netlink {
     /// and the spec it was loaded for: where the kernel refuses the direct
     /// variant ([`Access::Direct`], [`super::bpf::LoadError::refused`]),
     /// the helper one instead (the reason in the log, once, and in
-    /// [`TcOps::bpf_access`]; the next time at once). A failure of the
-    /// moment (no memory, `CAP_PERFMON` not raised) is an error: tried
-    /// again the next time.
+    /// [`TcOps::bpf_access`]; the next time at once). One refused in its
+    /// helper variant too is remembered ([`TcOps::hooks_refused`]). A
+    /// failure of the moment (no memory) is an error: tried again the next
+    /// time.
     fn program(&self, spec: &HookSpec) -> Result<(u32, HookSpec), String> {
         let hash = spec.hash();
         let mut programs = self.programs();
         let direct = spec.access == Access::Direct;
         if !(direct && programs.refused.contains_key(&hash)) {
             let mut refused = None;
+            let mut helper_refused = false;
             let fd = programs.fd(hash, Uses::of(spec), super::bpf::probe, |maps| {
                 hookgen::load(spec, maps).map_err(|e| {
                     if direct && e.refused() {
                         refused = Some(e.message.clone());
                     }
+                    helper_refused = !direct && e.refused();
                     e.message
                 })
             });
@@ -583,7 +589,12 @@ impl Netlink {
                     programs.names.insert(hash, spec.name());
                     return Ok((fd, spec.clone()));
                 }
-                (Err(e), None) => return Err(e),
+                (Err(e), None) => {
+                    if helper_refused {
+                        programs.refused_all.insert(hash);
+                    }
+                    return Err(e);
+                }
                 (Err(_), Some(why)) => why,
             };
             let what = format!("{} frames, {}", spec.direction.frames(), spec.describe());
@@ -597,9 +608,17 @@ impl Netlink {
             ..spec.clone()
         };
         let helper_hash = helper.hash();
+        let mut refused = false;
         let fd = programs.fd(helper_hash, Uses::of(&helper), super::bpf::probe, |maps| {
-            hookgen::load(&helper, maps).map_err(|e| e.message)
-        })?;
+            hookgen::load(&helper, maps).map_err(|e| {
+                refused = e.refused();
+                e.message
+            })
+        });
+        if refused {
+            programs.refused_all.insert(helper_hash);
+        }
+        let fd = fd?;
         programs.names.insert(helper_hash, helper.name());
         Ok((fd, helper))
     }
@@ -1331,6 +1350,10 @@ impl TcOps for Netlink {
 
     fn direct_refused(&self) -> BTreeSet<u32> {
         self.programs().refused.keys().copied().collect()
+    }
+
+    fn hooks_refused(&self) -> BTreeSet<u32> {
+        self.programs().refused_all.clone()
     }
 
     async fn hook_counts(&self) -> SysResult<BTreeMap<(u32, Count), u64>> {

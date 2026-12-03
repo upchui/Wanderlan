@@ -733,6 +733,9 @@ impl Controller {
             out.extend(missing.iter().chain(hints).cloned());
         }
         out.extend(programs.iter().filter_map(api::BpfProgram::before_note));
+        // The programs of the tunnels the kernel refused (their split
+        // horizon alone in place).
+        out.extend(wanderlan_core::reconcile::reduced_notes());
         out
     }
 

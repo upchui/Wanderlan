@@ -75,6 +75,10 @@ pub struct Actual {
     /// The specs whose direct variant the kernel refused (by the hash of
     /// that variant): they get the helper variant.
     pub direct_refused: BTreeSet<u32>,
+    /// The specs whose helper variant the kernel refused too (by the hash
+    /// of that variant): the program of a tunnel with the split horizon
+    /// gets only that ([`crate::datapath::hooks`]).
+    pub hooks_refused: BTreeSet<u32>,
     /// The root qdiscs (the shapers of the tunnels, [`crate::sys::shape`]).
     pub shape: ShapeState,
     /// The programs go on TCX links ([`crate::sys::tcx`]); else on filters
@@ -176,6 +180,7 @@ impl Actual {
                 _ => Access::Helper,
             },
             direct_refused: net.direct_refused(),
+            hooks_refused: net.hooks_refused(),
             shape: net.shape_state().await,
             tcx: net.tcx(),
         })
@@ -1614,6 +1619,11 @@ pub async fn reconcile_seen<N: System>(
         let mut left = hooks::left_out(desired, &actual);
         left.extend(shape::left_out(desired, &actual));
         left.extend(hooks::run_before(&actual));
+        let reduced = crate::datapath::reduced_notes(desired, &actual);
+        *REDUCED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = reduced.clone();
+        left.extend(reduced);
         note_left_out(&left);
         let mut changes = plan(desired, &actual)?;
         if nat_failed.is_some() {
@@ -1734,6 +1744,16 @@ pub async fn reconcile_seen<N: System>(
                     refused.uplinks.insert(dev);
                     continue;
                 }
+                // The kernel refused the program of a tunnel with the split
+                // horizon: the next round puts that alone in place
+                // (`datapath::hooks`); the port stays isolated until then.
+                Err(e)
+                    if matches!(failing, Change::SetHook { spec, .. } if !spec.split.is_empty())
+                        && net.hooks_refused() != actual.hooks_refused =>
+                {
+                    tracing::warn!("{e}");
+                    continue 'rounds;
+                }
                 Err(e) => match failing {
                     Change::SetHook { dev, spec, old, .. }
                         if spec.vlan.is_empty() && spec.split.is_empty() =>
@@ -1792,7 +1812,8 @@ struct Refused {
     /// an older version that splits the packets stays where it was to be
     /// replaced, and so does a program on the other way that was to move.
     /// One that maps VLANs or keeps the split horizon is always tried
-    /// (refused, it stops the reconcile).
+    /// (refused, it stops the reconcile; that of a tunnel is reduced to its
+    /// split horizon first, [`crate::datapath::hooks`]).
     hooks: BTreeSet<(String, Direction)>,
     /// Interfaces that are no trunk port or tunnel of wanderlan where a
     /// change of the programs failed: nothing more there.
@@ -1891,6 +1912,20 @@ fn note_unread_table(why: Option<&str>) {
         }
         *last = why.map(str::to_string);
     }
+}
+
+/// The programs of the tunnels the last round of a reconcile in this
+/// process found reduced to their split horizon
+/// ([`crate::datapath::reduced_notes`]), for the status.
+static REDUCED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// [`REDUCED`]: what the status says of the programs of the tunnels the
+/// kernel refused.
+pub fn reduced_notes() -> Vec<String> {
+    REDUCED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Logs the programs a filter of someone else (or a classic ingress qdisc)
@@ -2060,6 +2095,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         bpf_unavailable: None,
         access: Access::Helper,
         direct_refused: BTreeSet::new(),
+        hooks_refused: BTreeSet::new(),
         // (The tunnels take their shapers along.)
         shape: ShapeState::default(),
         tcx: false,

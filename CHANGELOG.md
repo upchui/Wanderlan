@@ -10,6 +10,23 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A refused program of a tunnel leaves its split horizon in place
+
+- The program of a tunnel of a site that passes VLANs on between servers
+  carries the split horizon together with the MSS clamping, the splitting
+  of packets and the DHCP rewrite. Should the kernel's verifier refuse it
+  (none of the tested ones does), the reconcile no longer stops: the
+  tunnel gets a program with the split horizon alone (and the drops of a
+  local breakout), and its port loses `isolated` only once that is in
+  place, as before.
+- The log says it once, and `wanderlan status` (Kernel) and Settings
+  (`8`) of the terminal UI: "The program of the tunnel to heim (vx-heim)
+  was refused by the kernel; only its split horizon is loaded (no MSS
+  clamping, splitting or DHCP rewrite on it)". The refusal counts for the
+  rest of the run of the daemon; a change of what the program does tries
+  the whole of it again. Refused too, the split horizon stops the
+  reconcile as before.
+
 ### The status names programs of other software that run before wanderlan's
 
 - A program or filter of other software that runs before a program of

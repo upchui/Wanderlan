@@ -48,6 +48,11 @@ pub struct FakeState {
     pub refuse_breakout: BTreeSet<String>,
     /// The verifier refuses the programs with VLAN rules.
     pub refuse_vlan: bool,
+    /// The verifier refuses the programs that split packets.
+    pub refuse_frag: bool,
+    /// The programs the verifier refused, by the hash of their helper
+    /// variant ([`TcOps::hooks_refused`]).
+    pub refused_hooks: BTreeSet<u32>,
     /// The specs of the programs, by index and direction.
     pub hooks: BTreeMap<(u32, Direction), HookSpec>,
     /// The specs of the programs on TCX links, by index and direction.
@@ -224,6 +229,12 @@ impl FakeNet {
     /// rules (the others load).
     pub fn refuse_vlan_programs(&self) {
         self.lock().refuse_vlan = true;
+    }
+
+    /// Behaves like a kernel whose verifier refuses the programs that split
+    /// packets.
+    pub fn refuse_frag_programs(&self) {
+        self.lock().refuse_frag = true;
     }
 
     /// Behaves like a kernel whose verifier refuses the programs with parts
@@ -932,20 +943,29 @@ impl NetOps for FakeNet {
 
 impl FakeState {
     /// Why the program for `spec` on interface `index` (`None`: not known
-    /// yet) cannot be loaded.
-    fn load_error(&self, index: Option<u32>, spec: &HookSpec) -> Option<&str> {
+    /// yet) cannot be loaded; a refusal of the verifier is remembered
+    /// ([`TcOps::hooks_refused`]).
+    fn load_error(&mut self, index: Option<u32>, spec: &HookSpec) -> Option<String> {
         if let Some(why) = &self.no_bpf {
-            return Some(why);
+            return Some(why.clone());
         }
         let refuse_breakout = spec.breakout != super::hook::BreakoutHook::default()
             && index
                 .and_then(|index| self.links.get(&index))
                 .is_some_and(|l| self.refuse_breakout.contains(&l.name));
-        ((self.refuse_mss && spec.mss.is_some())
+        let refused = (self.refuse_mss && spec.mss.is_some())
             || (self.refuse_split && !spec.split.is_empty())
             || (self.refuse_vlan && !spec.vlan.is_empty())
-            || refuse_breakout)
-            .then_some("load the BPF program: Permission denied")
+            || (self.refuse_frag && spec.frag.is_some())
+            || refuse_breakout;
+        if refused {
+            let helper = HookSpec {
+                access: super::bpf::Access::Helper,
+                ..spec.clone()
+            };
+            self.refused_hooks.insert(helper.hash());
+        }
+        refused.then(|| "load the BPF program: Permission denied".to_string())
     }
 }
 
@@ -1031,7 +1051,7 @@ impl TcOps for FakeNet {
         let mut s = self.lock();
         s.calls.push(format!("load_hook {}", spec.name()));
         match s.load_error(None, spec) {
-            Some(why) => Err(err("put the BPF program in place", why)),
+            Some(why) => Err(err("put the BPF program in place", &why)),
             None => Ok(()),
         }
     }
@@ -1041,7 +1061,7 @@ impl TcOps for FakeNet {
         s.calls.push(format!("set_hook #{index} {}", spec.name()));
         let op = "put the BPF program in place";
         if let Some(why) = s.load_error(Some(index), spec) {
-            return Err(err(op, why));
+            return Err(err(op, &why));
         }
         let entry = s.tc.entry(index).or_default();
         if !entry.clsact {
@@ -1104,7 +1124,7 @@ impl TcOps for FakeNet {
             return Err(err(op, "No such device"));
         }
         if let Some(why) = s.load_error(Some(index), spec) {
-            return Err(err(op, why));
+            return Err(err(op, &why));
         }
         s.tc.entry(index).or_default().tcx.insert(
             spec.direction,
@@ -1178,6 +1198,10 @@ impl TcOps for FakeNet {
 
     fn bpf_unavailable(&self) -> Option<String> {
         self.lock().no_bpf.clone()
+    }
+
+    fn hooks_refused(&self) -> BTreeSet<u32> {
+        self.lock().refused_hooks.clone()
     }
 
     async fn hook_counts(&self) -> SysResult<BTreeMap<(u32, Count), u64>> {

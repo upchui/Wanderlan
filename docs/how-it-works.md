@@ -346,7 +346,10 @@ back. Usually the kernel's `isolated` port flag does this; a site that
 passes VLANs on between servers drops those frames in the BPF programs of
 its tunnels instead, on their way out (`wanderlan status` at the tunnel,
 egress: `wl e… split=2`, from two other tunnels; checked on every
-reconcile), and only then drops `isolated`. The programs know a tunnel by
+reconcile), and only then drops `isolated`. Should the kernel refuse the
+program of such a tunnel, the tunnel gets one with the split horizon alone
+(and the drops of a breakout; no MSS clamping, splitting of packets or
+DHCP rewrite there), which the log and `wanderlan status` say. The programs know a tunnel by
 its interface index, so while a tunnel of such a site is new (or built
 anew), the other tunnels of its groups get their VLANs only once the
 programs know it, one round of the reconcile later.
