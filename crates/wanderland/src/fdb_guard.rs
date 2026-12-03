@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-use wanderlan_core::loopguard::{self, LoopGuard};
+use wanderlan_core::loopguard::{self, Finding, LoopGuard};
 use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::observe::{FdbEvent, ObserveOps as _};
 
@@ -25,14 +25,29 @@ pub struct PortMap {
     pub trunks: BTreeMap<u32, String>,
 }
 
-/// A loop was detected.
+/// A loop was detected, or an address that is most likely at two sites.
 #[derive(Debug)]
 pub struct LoopReport {
-    /// Port to shut down.
+    /// A loop: the port is shut down. Else only a warning.
+    pub block: bool,
+    /// The port to shut down; of a suspect address the one that would be
+    /// (it names the peer).
     pub port: String,
+    /// The address.
+    pub mac: [u8; 6],
+    /// Its VLAN.
+    pub vlan: Option<u16>,
+    /// The address, its VLAN and the ports it moves between, for the
+    /// status (a suspect address).
+    pub hint: String,
     /// Description for the log.
     pub message: String,
 }
+
+/// How long the status names a suspect address after its last warning
+/// (one a while after [`loopguard::SUSPECT_HOLD_OFF`]: one that still
+/// moves stays named).
+pub const SUSPECT_SHOWN: Duration = Duration::from_secs(900);
 
 /// Delay before the FDB watch is set up again after it ended or failed.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
@@ -128,11 +143,13 @@ async fn handle(
     }
     let guard = guards.entry(bridge).or_default();
     // Moves count if a tunnel or a further trunk port takes part.
-    let detected = guard.learned(Instant::now(), entry.mac, entry.vlan, entry.port, |p| {
+    let found = guard.learned(Instant::now(), entry.mac, entry.vlan, entry.port, |p| {
         map.tunnels.contains_key(&p) || map.trunks.contains_key(&p)
     });
-    let Some(detected) = detected else {
-        return true;
+    let (block, detected) = match found {
+        Some(Finding::Loop(detected)) => (true, detected),
+        Some(Finding::Suspect(detected)) => (false, detected),
+        None => return true,
     };
     // A tunnel first; between trunk ports only, the further one (never
     // the main trunk port).
@@ -160,17 +177,42 @@ async fn handle(
     let vlan = detected
         .vlan
         .map_or_else(String::new, |v| format!(" in VLAN {v}"));
-    let message = format!(
-        "Loop detected: MAC {}{vlan} moved {} times between {} within {} s; shutting down {port}",
+    let hint = format!(
+        "MAC {}{vlan} moves between {}",
         loopguard::format_mac(&detected.mac),
+        involved.join(" and ")
+    );
+    let within = format!(
+        "{} times within {} s",
         detected.moves.len(),
-        involved.join(" and "),
         loopguard::WINDOW.as_secs()
     );
-    inputs
-        .send(Input::Loop(LoopReport { port, message }))
-        .await
-        .is_ok()
+    let message = if !block {
+        format!(
+            "{hint} ({within}), the other addresses stay put: the same MAC address at two sites? \
+             If it is a loop, more addresses will follow and the port is blocked"
+        )
+    } else if detected.flapping >= loopguard::LOOP_MACS {
+        format!(
+            "Loop detected: {} addresses move, {hint} ({within}); shutting down {port}",
+            detected.flapping
+        )
+    } else {
+        format!(
+            "Loop detected: {} moves within {} s, {hint} ({within}); shutting down {port}",
+            detected.total,
+            loopguard::WINDOW.as_secs()
+        )
+    };
+    let report = LoopReport {
+        block,
+        port,
+        mac: detected.mac,
+        vlan: detected.vlan,
+        hint,
+        message,
+    };
+    inputs.send(Input::Loop(report)).await.is_ok()
 }
 
 #[cfg(test)]
@@ -179,23 +221,26 @@ mod tests {
 
     use super::*;
 
-    /// A MAC that keeps moving between `a` and `b` of bridge 1.
+    /// Three MACs that keep moving between `a` and `b` of bridge 1: the
+    /// port shut down.
     async fn moves(map: PortMap, a: u32, b: u32) -> Option<String> {
         let (inputs, mut out) = mpsc::channel(4);
         let mut guards = BTreeMap::new();
-        for i in 0..30 {
-            let entry = FdbEntry {
-                mac: [2, 0, 0, 0, 0, 1],
-                vlan: Some(20),
-                port: if i % 2 == 0 { a } else { b },
-                bridge: Some(1),
-                permanent: false,
-                updated_secs: None,
-            };
-            handle(&mut guards, FdbEvent::Learned(entry), &map, &inputs).await;
+        for mac in 1..=3 {
+            for i in 0..10 {
+                let entry = FdbEntry {
+                    mac: [2, 0, 0, 0, 0, mac],
+                    vlan: Some(20),
+                    port: if i % 2 == 0 { a } else { b },
+                    bridge: Some(1),
+                    permanent: false,
+                    updated_secs: None,
+                };
+                handle(&mut guards, FdbEvent::Learned(entry), &map, &inputs).await;
+            }
         }
         match out.try_recv() {
-            Ok(Input::Loop(report)) => Some(report.port),
+            Ok(Input::Loop(report)) if report.block => Some(report.port),
             _ => None,
         }
     }

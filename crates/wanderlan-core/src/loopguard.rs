@@ -4,21 +4,42 @@
 //! form outside wanderlan's control, e.g. when the LANs of two sites are also
 //! connected by another path. The symptom is a MAC address that keeps moving
 //! between the trunk and a tunnel, or between two tunnels. [`LoopGuard`]
-//! counts such moves per MAC/VLAN within a time window and reports a loop
-//! once a threshold is reached.
+//! counts such moves per MAC/VLAN within a time window. One address that
+//! moves again and again while the others stay put is most likely the same
+//! MAC address at two sites (a cloned VM or container, two devices with the
+//! same fixed address): a [`Finding::Suspect`], only a warning. In a loop
+//! every address that sends a broadcast moves, and the frames that go round
+//! add up: several addresses moving at once, or far more moves than a
+//! network makes, are a [`Finding::Loop`].
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Default observation window.
 pub const WINDOW: Duration = Duration::from_secs(10);
-/// Default number of moves within the window that counts as a loop. A real
-/// loop moves an address hundreds of times a second; a device roaming
-/// between sites or a duplicated MAC address moves it a few times.
+/// Default number of moves of one address within the window that makes it
+/// a suspect. A device roaming between sites moves its address a few times;
+/// a loop or the same address at two sites moves it far more often.
 pub const THRESHOLD: usize = 20;
-/// After a detection, further detections are suppressed for this long so
+/// Moves of one address within the window that count it as flapping for
+/// [`LOOP_MACS`] (at most the threshold): more than a device that roams
+/// between sites makes.
+pub const LOOP_MOVES: usize = 5;
+/// Addresses flapping at once (each at least [`LOOP_MOVES`] moves within
+/// the window) that make a loop: in a loop every address that sends a
+/// broadcast flaps within seconds, the same MAC address at two sites is one
+/// address.
+pub const LOOP_MACS: usize = 3;
+/// Moves of all addresses of a bridge within the window that make a loop
+/// (a storm), also of a single address: 100 a second on average, where a
+/// network without a loop makes a few a minute and a broadcast that goes
+/// round makes dozens a second, more with each further broadcast.
+pub const STORM: usize = 1000;
+/// After a loop was found, further findings are suppressed for this long so
 /// that the remaining frames of the loop do not shut down more ports.
 pub const HOLD_OFF: Duration = Duration::from_secs(30);
+/// A suspect address is reported again at most this often.
+pub const SUSPECT_HOLD_OFF: Duration = Duration::from_secs(600);
 /// An address not learned anew for this long is forgotten: the deletions
 /// from the FDB that forget it ([`LoopGuard::forget`]) can be lost (a full
 /// channel), and the tracks would only grow.
@@ -37,31 +58,65 @@ pub struct Move {
     pub to: u32,
 }
 
-/// A detected loop.
+/// An address that moved too often.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopDetected {
     /// The flapping MAC address.
     pub mac: [u8; 6],
     /// Its VLAN.
     pub vlan: Option<u16>,
-    /// The moves within the window, oldest first.
+    /// Its last moves within the window, oldest first (at most the
+    /// threshold).
     pub moves: Vec<Move>,
+    /// The addresses of the bridge that flapped within the window (at
+    /// least [`LOOP_MOVES`] moves each), this one included.
+    pub flapping: usize,
+    /// The moves of all addresses of the bridge within the window (at most
+    /// [`STORM`]).
+    pub total: usize,
+}
+
+/// What the guard found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finding {
+    /// One address moved the threshold times within the window, with fewer
+    /// than [`LOOP_MACS`] flapping: most likely the same MAC address at two
+    /// sites. Only a warning, at most once per [`SUSPECT_HOLD_OFF`] per
+    /// address.
+    Suspect(LoopDetected),
+    /// [`LOOP_MACS`] addresses flapped at once, or [`STORM`] moves: a loop.
+    /// Its port is shut down.
+    Loop(LoopDetected),
 }
 
 #[derive(Debug)]
 struct Track {
     port: u32,
+    /// The last moves (at most the threshold).
     moves: VecDeque<Move>,
     /// When it was learned last.
     seen: Instant,
 }
+
+/// An address in a VLAN.
+type Key = ([u8; 6], Option<u16>);
 
 /// Detects MAC flapping that involves tunnel ports.
 #[derive(Debug)]
 pub struct LoopGuard {
     window: Duration,
     threshold: usize,
-    macs: HashMap<([u8; 6], Option<u16>), Track>,
+    /// [`LOOP_MOVES`], at most the threshold.
+    loop_moves: usize,
+    macs: HashMap<Key, Track>,
+    /// The addresses that flapped, with the oldest of their last
+    /// [`LOOP_MOVES`] moves: they count while it is within the window.
+    flapping: HashMap<Key, Instant>,
+    /// When the counted moves of all addresses happened (at most
+    /// [`STORM`]).
+    recent: VecDeque<Instant>,
+    /// The suspects reported, until when they are not reported again.
+    warned: HashMap<Key, Instant>,
     quiet_until: Option<Instant>,
     /// When the idle addresses were last looked for.
     pruned_at: Option<Instant>,
@@ -76,10 +131,15 @@ impl Default for LoopGuard {
 impl LoopGuard {
     /// Creates a guard with the given window and threshold.
     pub fn new(window: Duration, threshold: usize) -> Self {
+        let threshold = threshold.max(1);
         Self {
             window,
-            threshold: threshold.max(1),
+            threshold,
+            loop_moves: LOOP_MOVES.min(threshold),
             macs: HashMap::new(),
+            flapping: HashMap::new(),
+            recent: VecDeque::new(),
+            warned: HashMap::new(),
             quiet_until: None,
             pruned_at: None,
         }
@@ -88,7 +148,7 @@ impl LoopGuard {
     /// Records that `mac` in `vlan` is now learned on `port`. `is_tunnel`
     /// tells whether a port is a tunnel; moves count if at least one
     /// of the two ports is a tunnel (trunk to tunnel, tunnel to tunnel).
-    /// Returns a detection when the threshold is hit. Addresses not learned
+    /// Returns what the move makes of it, if anything. Addresses not learned
     /// for a while are forgotten here.
     pub fn learned(
         &mut self,
@@ -97,7 +157,8 @@ impl LoopGuard {
         vlan: Option<u16>,
         port: u32,
         is_tunnel: impl Fn(u32) -> bool,
-    ) -> Option<LoopDetected> {
+    ) -> Option<Finding> {
+        let window = self.window;
         if self
             .pruned_at
             .is_none_or(|at| now.duration_since(at) >= PRUNE_EVERY)
@@ -105,9 +166,12 @@ impl LoopGuard {
             self.pruned_at = Some(now);
             self.macs
                 .retain(|_, track| now.duration_since(track.seen) < IDLE);
+            self.warned.retain(|_, until| now < *until);
+            self.flapping
+                .retain(|_, at| now.duration_since(*at) <= window);
         }
-        let window = self.window;
-        let track = self.macs.entry((mac, vlan)).or_insert(Track {
+        let key = (mac, vlan);
+        let track = self.macs.entry(key).or_insert(Track {
             port,
             moves: VecDeque::new(),
             seen: now,
@@ -133,20 +197,58 @@ impl LoopGuard {
             from,
             to: port,
         });
-        if track.moves.len() < self.threshold {
-            return None;
+        // Only the last moves decide (also in a storm).
+        while track.moves.len() > self.threshold {
+            track.moves.pop_front();
+        }
+        while self
+            .recent
+            .front()
+            .is_some_and(|at| now.duration_since(*at) > window)
+            || self.recent.len() >= STORM
+        {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(now);
+        let flaps = track.moves.len() >= self.loop_moves;
+        if flaps {
+            self.flapping
+                .insert(key, track.moves[track.moves.len() - self.loop_moves].at);
         }
         if self.quiet_until.is_some_and(|q| now < q) {
-            // Hold-off: keep only what a detection needs, not every move of
-            // a storm.
-            while track.moves.len() > self.threshold {
-                track.moves.pop_front();
-            }
             return None;
         }
-        let moves: Vec<Move> = track.moves.drain(..).collect();
-        self.quiet_until = Some(now + HOLD_OFF);
-        Some(LoopDetected { mac, vlan, moves })
+        let flapping = self
+            .flapping
+            .values()
+            .filter(|at| now.duration_since(**at) <= window)
+            .count();
+        let total = self.recent.len();
+        if (flaps && flapping >= LOOP_MACS) || total >= STORM {
+            let moves: Vec<Move> = track.moves.drain(..).collect();
+            self.recent.clear();
+            self.quiet_until = Some(now + HOLD_OFF);
+            return Some(Finding::Loop(LoopDetected {
+                mac,
+                vlan,
+                moves,
+                flapping,
+                total,
+            }));
+        }
+        if track.moves.len() < self.threshold
+            || self.warned.get(&key).is_some_and(|until| now < *until)
+        {
+            return None;
+        }
+        self.warned.insert(key, now + SUSPECT_HOLD_OFF);
+        Some(Finding::Suspect(LoopDetected {
+            mac,
+            vlan,
+            moves: track.moves.iter().copied().collect(),
+            flapping,
+            total,
+        }))
     }
 
     /// Forgets an address (it was deleted from the FDB).
@@ -198,18 +300,94 @@ mod tests {
         p >= 10
     }
 
+    /// `mac` moves `n` times between `a` and `b` in VLAN 20, 10 ms apart
+    /// from `start` on; what the guard found.
+    fn flap(
+        g: &mut LoopGuard,
+        start: Instant,
+        mac: [u8; 6],
+        (a, b): (u32, u32),
+        n: u64,
+    ) -> Vec<Finding> {
+        (0..=n)
+            .filter_map(|i| {
+                let port = if i % 2 == 0 { a } else { b };
+                g.learned(
+                    start + Duration::from_millis(i * 10),
+                    mac,
+                    Some(20),
+                    port,
+                    tunnel,
+                )
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_storm_during_the_hold_off_keeps_only_what_is_needed() {
+    fn one_flapping_address_is_a_suspect() {
+        // The same MAC address at the trunk and behind a tunnel: a warning
+        // (once), no loop.
+        let mut g = LoopGuard::default();
+        let t = Instant::now();
+        let found = flap(&mut g, t, MAC, (TRUNK, GT_A), 40);
+        let [Finding::Suspect(suspect)] = &found[..] else {
+            panic!("one suspect: {found:?}");
+        };
+        assert_eq!(suspect.moves.len(), THRESHOLD);
+        assert_eq!(suspect.flapping, 1);
+        assert_eq!(choose_port(suspect, tunnel), Some(GT_A));
+        // Not again within the hold-off; after it, again.
+        assert!(flap(&mut g, t + Duration::from_secs(60), MAC, (TRUNK, GT_A), 40).is_empty());
+        let later = flap(
+            &mut g,
+            t + SUSPECT_HOLD_OFF + WINDOW,
+            MAC,
+            (TRUNK, GT_A),
+            40,
+        );
+        assert!(matches!(&later[..], [Finding::Suspect(_)]), "{later:?}");
+    }
+
+    #[test]
+    fn three_flapping_addresses_are_a_loop() {
+        let mut g = LoopGuard::default();
+        let t = Instant::now();
+        let mac = |i: u8| [2, 0, 0, 0, 0, i];
+        assert!(flap(&mut g, t, mac(1), (TRUNK, GT_A), 5).is_empty());
+        assert!(flap(&mut g, t, mac(2), (GT_A, TRUNK), 5).is_empty());
+        let found = flap(&mut g, t, mac(3), (TRUNK, GT_A), 5);
+        let [Finding::Loop(found)] = &found[..] else {
+            panic!("a loop: {found:?}");
+        };
+        assert_eq!((found.mac, found.flapping), (mac(3), 3));
+        assert_eq!(choose_port(found, tunnel), Some(GT_A));
+        // Hold-off: more flapping right afterwards is not reported again.
+        assert!(
+            flap(
+                &mut g,
+                t + Duration::from_secs(1),
+                mac(4),
+                (TRUNK, GT_B),
+                30
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_storm_is_a_loop_once_and_keeps_only_what_is_needed() {
         let mut g = LoopGuard::new(Duration::from_secs(10), 5);
         let t = Instant::now();
-        let mut detections = 0;
-        for i in 0..1000u32 {
+        let mut found = Vec::new();
+        for i in 0..3000u32 {
             let port = if i % 2 == 0 { GT_A } else { GT_B };
-            if g.learned(t, MAC, Some(20), port, tunnel).is_some() {
-                detections += 1;
-            }
+            found.extend(g.learned(t, MAC, Some(20), port, tunnel));
         }
-        assert_eq!(detections, 1, "once, then the hold-off");
+        // A suspect at first, then the storm (the hold-off afterwards).
+        assert!(
+            matches!(&found[..], [Finding::Suspect(_), Finding::Loop(l)] if l.total == STORM),
+            "{found:?}"
+        );
         let kept = g
             .macs
             .values()
@@ -217,6 +395,7 @@ mod tests {
             .max()
             .unwrap();
         assert!(kept <= 5, "{kept} moves kept");
+        assert!(g.recent.len() <= STORM);
     }
 
     #[test]
@@ -240,58 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn flapping_between_tunnels_is_detected_once() {
-        let mut g = LoopGuard::new(Duration::from_secs(10), 5);
-        let t = Instant::now();
-        let mut found = None;
-        for i in 0..6u64 {
-            let port = if i % 2 == 0 { GT_A } else { GT_B };
-            let r = g.learned(
-                t + Duration::from_millis(i * 10),
-                MAC,
-                Some(20),
-                port,
-                tunnel,
-            );
-            if r.is_some() {
-                found = r;
-            }
-        }
-        let found = found.expect("loop detected");
-        assert_eq!(found.moves.len(), 5);
-        assert_eq!(format_mac(&found.mac), "02:00:00:00:00:01");
-        // Hold-off: more flapping right afterwards is not reported again.
-        for i in 0..10u64 {
-            let port = if i % 2 == 0 { GT_A } else { GT_B };
-            assert!(
-                g.learned(
-                    t + Duration::from_millis(100 + i),
-                    MAC,
-                    Some(20),
-                    port,
-                    tunnel
-                )
-                .is_none()
-            );
-        }
-    }
-
-    #[test]
-    fn flapping_between_trunk_and_tunnel_is_detected() {
-        // The LANs of two sites are connected by another path: a local MAC
-        // comes back through the tunnel again and again.
-        let mut g = LoopGuard::new(Duration::from_secs(10), 3);
-        let t = Instant::now();
-        let mut found = None;
-        for i in 0..4u64 {
-            let port = if i % 2 == 0 { TRUNK } else { GT_A };
-            found = found.or(g.learned(t, MAC, None, port, tunnel));
-        }
-        let found = found.expect("loop detected");
-        assert_eq!(choose_port(&found, tunnel), Some(GT_A));
-    }
-
-    #[test]
     fn moves_between_non_tunnel_ports_do_not_count() {
         let mut g = LoopGuard::new(Duration::from_secs(10), 2);
         let t = Instant::now();
@@ -303,13 +430,14 @@ mod tests {
 
     #[test]
     fn old_moves_expire() {
-        let mut g = LoopGuard::new(Duration::from_secs(1), 3);
+        let mut g = LoopGuard::new(Duration::from_secs(1), 4);
         let t = Instant::now();
         g.learned(t, MAC, None, GT_A, tunnel);
         g.learned(t, MAC, None, GT_B, tunnel);
         g.learned(t, MAC, None, GT_A, tunnel);
+        g.learned(t, MAC, None, GT_B, tunnel);
         let later = t + Duration::from_secs(5);
-        assert!(g.learned(later, MAC, None, GT_B, tunnel).is_none());
+        assert!(g.learned(later, MAC, None, GT_A, tunnel).is_none());
     }
 
     #[test]
@@ -347,19 +475,20 @@ mod tests {
                     to: GT_A,
                 },
             ],
+            flapping: 1,
+            total: 2,
         };
         // The port the address moved to last.
         assert_eq!(choose_port(&det, tunnel), Some(GT_A));
         // Only GT_B is a tunnel: GT_B, even though GT_A is more recent.
         assert_eq!(choose_port(&det, |p| p == GT_B), Some(GT_B));
         let trunk_only = LoopDetected {
-            mac: MAC,
-            vlan: None,
             moves: vec![Move {
                 at: t,
                 from: TRUNK,
                 to: TRUNK,
             }],
+            ..det
         };
         assert_eq!(choose_port(&trunk_only, tunnel), None);
     }

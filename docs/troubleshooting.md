@@ -104,6 +104,10 @@
 * **A port is BLOCKED**: the loop guard found a loop through another layer-2
   path between sites; remove it, then `wanderlan unblock <site>` (or the
   port; `u` on the peer in the terminal UI, `U` for a trunk port).
+* **"The same MAC address at two sites?"**: one address keeps moving
+  between the trunk and a tunnel, the others stay put; usually two devices
+  with the same MAC address (a cloned VM), one at each site. Give one of
+  them another address. Nothing is shut down for it.
 * **A file `network.toml.lost-<revision>`** next to `network.toml`: this
   site and another server changed the network at the same time, and the two
   could not be put together (where both started was not known any more, e.g.

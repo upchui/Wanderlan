@@ -347,6 +347,9 @@ fn problems(app: &App) -> Option<(String, Style)> {
     if !s.conflicts.is_empty() {
         warn.push(format!("{} left out", s.conflicts.len()));
     }
+    if !s.suspect_macs.is_empty() {
+        warn.push(format!("{} MAC at two sites?", s.suspect_macs.len()));
+    }
     if s.shared_switch.iter().any(|x| !x.lost.is_empty()) {
         warn.push("DHCP lost".to_string());
     }

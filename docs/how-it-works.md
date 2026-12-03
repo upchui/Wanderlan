@@ -343,9 +343,14 @@ its interface index, so while a tunnel of such a site is new (or built
 anew), the other tunnels of its groups get their VLANs only once the
 programs know it, one round of the reconcile later.
 The LANs of two sites may still be connected by another path.
-The loop guard watches the forwarding database of every bridge: if a MAC
-address keeps moving between the trunk and a tunnel, between two tunnels or
-between two trunk ports (5 times within 10 s), it shuts a port down: the
+The loop guard watches the forwarding database of every bridge for MAC
+addresses that move between the trunk and a tunnel, between two tunnels or
+between two trunk ports. One address that moves 20 times within 10 s while
+the others stay put is most likely the same MAC address at two sites (a
+cloned VM, say): the guard only warns, in the log and in `wanderlan status`
+(once in 10 minutes per address). In a loop every address that sends a
+broadcast moves: if 3 addresses move 5 times each within 10 s, or all
+addresses together 1000 times, it shuts a port down: the
 tunnel; between trunk ports only the further one, never the main trunk
 port. It logs it with the command that takes the port up again and shows it
 in the TUI until `wanderlan unblock <site|port>` (`u` on the peer in the TUI;

@@ -172,7 +172,8 @@ pub enum Input {
         /// The network text or an error.
         result: Result<String, String>,
     },
-    /// The loop guard detected a loop.
+    /// The loop guard detected a loop, or an address that is most likely
+    /// at two sites (only a warning).
     Loop(LoopReport),
     /// A site asks to join with an invitation of this site.
     JoinRequest {
@@ -438,6 +439,10 @@ struct Controller {
     /// Base chains of other firewalls that drop forwarded packets (only
     /// read while this site has a breakout).
     forward_drops: Vec<String>,
+    /// The addresses the loop guard warned about (most likely the same MAC
+    /// address at two sites), by address and VLAN, with when and the hint
+    /// for the status.
+    suspects: BTreeMap<([u8; 6], Option<u16>), (Instant, String)>,
     inputs: mpsc::Sender<Input>,
     /// What the configuration sync knows (see [`SyncState`]).
     sync: SyncState,
@@ -791,6 +796,7 @@ impl Controller {
             history: shared.history.clone(),
             started_ms: history::now_ms(),
             forward_drops: Vec::new(),
+            suspects: BTreeMap::new(),
             inputs: inputs_tx.clone(),
             sync: SyncState::new(Instant::now()),
             fdb_cache: std::sync::Mutex::new(None),
@@ -2086,11 +2092,27 @@ impl Controller {
                 notes,
             } => self.upnp_event(router, id, mappings, status, notes).await,
             Input::Loop(report) => {
-                if self.runtime.blocked.insert(report.port.clone()) {
-                    let peer = self.config.as_ref().and_then(|c| {
-                        topology::peer_of(&c.network, self.tag, &report.port)
-                            .map(|s| c.network.label(s.id))
-                    });
+                let peer = self.config.as_ref().and_then(|c| {
+                    topology::peer_of(&c.network, self.tag, &report.port)
+                        .map(|s| c.network.label(s.id))
+                });
+                if !report.block {
+                    // Most likely the same MAC address at two sites: a
+                    // warning, and named in the status for a while.
+                    let now = Instant::now();
+                    self.suspects
+                        .retain(|_, (at, _)| now.duration_since(*at) < fdb_guard::SUSPECT_SHOWN);
+                    let to = peer
+                        .as_deref()
+                        .map_or_else(String::new, |p| format!(" (the tunnel to {p})"));
+                    let hint = format!(
+                        "{}{to}: the same MAC address at two sites? (a loop moves more addresses; the port is blocked then)",
+                        report.hint
+                    );
+                    self.suspects.insert((report.mac, report.vlan), (now, hint));
+                    self.events
+                        .emit(Level::Warn, peer.as_deref(), report.message);
+                } else if self.runtime.blocked.insert(report.port.clone()) {
                     // How to take it up again once the loop is fixed.
                     let net = if self.network == api::DEFAULT_NETWORK {
                         String::new()

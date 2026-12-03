@@ -1094,6 +1094,12 @@ pub struct Status {
     pub sites: Vec<SiteSummary>,
     /// Ports shut down by the loop guard.
     pub blocked: Vec<String>,
+    /// Addresses the loop guard saw moving between a tunnel and the trunk
+    /// (or two tunnels) in the last minutes while the others stayed put:
+    /// most likely the same MAC address at two sites (no port is shut down
+    /// for them), a sentence each.
+    #[serde(default)]
+    pub suspect_macs: Vec<String>,
     /// Open invitations of this site.
     #[serde(default)]
     pub invites: usize,

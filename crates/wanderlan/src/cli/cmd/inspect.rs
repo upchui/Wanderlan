@@ -85,6 +85,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     if let Some(problem) = &st.sync_problem {
         println!("WARNING: {problem}");
     }
+    for suspect in &st.suspect_macs {
+        println!("WARNING: {suspect}");
+    }
     for warning in st.shared_switch.iter().filter_map(|s| s.warning()) {
         println!("WARNING: {warning}");
     }

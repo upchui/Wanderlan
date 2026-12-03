@@ -10,6 +10,21 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The loop guard warns about one moving address, and blocks only a loop
+
+- One MAC address that moves between a tunnel and the trunk (or two
+  tunnels, or two trunk ports) 20 times within 10 s while the others stay
+  put is most likely the same address at two sites (a cloned VM): the
+  guard only warns, naming the address, its VLAN, the ports and the peer
+  ("the same MAC address at two sites? If it is a loop, more addresses
+  will follow and the port is blocked"), once in 10 minutes per address.
+  `wanderlan status` and the overview of the terminal UI name it for 15
+  minutes (`suspect_macs` in `--json`; an older client ignores it).
+- A loop moves every address that sends a broadcast: 3 addresses that move
+  5 times each within 10 s, or 1000 moves of all addresses together (also
+  of one), shut the port down as before, with the same hold-off of 30 s.
+- How it works said 5 moves within 10 s; it was 20.
+
 ### Decisions on six of the open questions
 
 - Documentation only, no change of behaviour. `docs/design-decisions.md`

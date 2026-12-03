@@ -118,6 +118,12 @@ impl Controller {
             source: p.source.clone(),
         });
         let blocked: Vec<String> = self.runtime.blocked.iter().cloned().collect();
+        let suspect_macs: Vec<String> = self
+            .suspects
+            .values()
+            .filter(|(at, _)| at.elapsed() < crate::fdb_guard::SUSPECT_SHOWN)
+            .map(|(_, hint)| hint.clone())
+            .collect();
         let Some(cfg) = &self.config else {
             let view = self.kernel_view(false, false).await;
             return Status {
@@ -136,6 +142,7 @@ impl Controller {
                 peers: Vec::new(),
                 sites: Vec::new(),
                 blocked,
+                suspect_macs,
                 invites: 0,
                 trunk_traffic: None,
                 trunks: Vec::new(),
@@ -542,6 +549,7 @@ impl Controller {
             peers,
             sites,
             blocked,
+            suspect_macs,
             invites: self.invites.list().len(),
             trunk_traffic: trunks.first().cloned(),
             trunks,
