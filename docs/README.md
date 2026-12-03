@@ -1,0 +1,24 @@
+[← README](../README.md) · [Documentation](README.md)
+
+# Documentation
+
+The [README](../README.md) says what wanderlan is for and has the
+requirements, the installation and a quick start. These pages have the
+details.
+
+| Page | What it covers |
+|------|----------------|
+| [Installation](installation.md) | The kernel modules and BPF a box needs, versions and updates, what the package installs and how the network managers leave wanderlan's interfaces alone. |
+| [Concepts](concepts.md) | Servers and clients, clients behind NAT, VLANs like a switch trunk, VLAN mappings, who may change what, identities and keys, confirmed changes and several networks on one box. |
+| [Local breakout](local-breakout.md) | A VLAN of a client reaches public addresses through the internet of its own site, with a fast path, and UPnP and NAT-PMP for its devices. |
+| [Everyday tasks](everyday-tasks.md) | Inviting sites, choosing VLANs, mappings, breakouts and trunk ports, the traffic graphs and starting over, in the terminal UI and on the command line. |
+| [Configuration](configuration.md) | `network.toml` and `local.toml`, every setting with its default, and how the files are checked. |
+| [How it works](how-it-works.md) | What the daemon builds on each site, its BPF programs, the synchronisation, path MTU and MSS, loops and the service. |
+| [Performance](performance.md) | What limits the throughput, RPS and the shaper, measuring, setting up a VM and what network cards take over. |
+| [Terminal UI](terminal-ui.md) | The views of `wanderlan`, their keys, and how a change is reviewed, applied and confirmed. |
+| [Command line](cli.md) | Every command of `wanderlan` and its options. |
+| [Troubleshooting](troubleshooting.md) | Messages and symptoms, and what to do about them. |
+| [Project decisions](design-decisions.md) | Why wanderlan is built the way it is. |
+| [Development](development.md) | Building and testing in Docker, the benchmarks and the crates. |
+| [Releases](releases.md) | How every green commit becomes a version in the APT repository, tagged releases and the signing key. |
+| [Open questions](OPEN-QUESTIONS.md) | Points that were left open during the implementation and need a decision. |

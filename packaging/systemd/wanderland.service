@@ -1,6 +1,7 @@
 [Unit]
 Description=wanderlan layer-2 site connector daemon
 Documentation=https://github.com/upchui/Wanderlan
+Documentation=https://github.com/upchui/Wanderlan/blob/main/docs/README.md file:/usr/share/doc/wanderlan/docs/README.md
 After=network-online.target
 Wants=network-online.target
 # Never give up restarting: without the daemon the sites are not connected.

@@ -10,6 +10,25 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The documentation: a short README with pictures, the details under docs/
+
+- The README is a short page: a banner, badges, a demo of the terminal UI,
+  what wanderlan is for, its features with a link each, a diagram of how
+  the sites connect, the requirements, the installation (the APT commands
+  as before, so `verify-apt.yml` and the repository test still run them),
+  the quick start and screenshots of the terminal UI and the command line.
+- What it said in detail is under `docs/`, nearly word for word, a page per
+  topic: installation (the kernel, versions, what the package installs, the
+  network managers), concepts, local breakout, everyday tasks,
+  configuration, how it works, performance, terminal UI, command line,
+  troubleshooting, project decisions, development and releases.
+  `docs/README.md` lists them, with the open questions.
+- Links between the pages lead to the sections they name; "see below" and
+  "see Troubleshooting" have become links too.
+- The package installs the pages to `/usr/share/doc/wanderlan/docs/` beside
+  the README, so its links work on a box too; the unit names them as its
+  documentation.
+
 ### `wanderlan perf` says what the network cards can take over
 
 - `wanderlan perf` names, per interface the tunnel packets leave by, what

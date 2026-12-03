@@ -30,7 +30,7 @@ runs:
         APT_GPG_PRIVATE_KEY: ${{ inputs.signing-key }}
       run: |
         if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
-          echo "::error title=APT signing key missing::The repository secret APT_GPG_PRIVATE_KEY is not set. Add the armored private key under Settings > Secrets and variables > Actions (see README, Maintainers). Nothing was published."
+          echo "::error title=APT signing key missing::The repository secret APT_GPG_PRIVATE_KEY is not set. Add the armored private key under Settings > Secrets and variables > Actions (see docs/releases.md). Nothing was published."
           exit 1
         fi
     - name: Build the repository tools image

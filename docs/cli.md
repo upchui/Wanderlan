@@ -1,0 +1,58 @@
+[← README](../README.md) · [Documentation](README.md)
+
+# Command line
+
+`wanderlan` without arguments starts the [terminal UI](terminal-ui.md);
+these are its commands.
+
+![Output of wanderlan status: this site, the known sites, the tunnel neighbours and the BPF programs](screenshots/cli-status.svg)
+
+*`wanderlan status`: this site, the known sites and the tunnel neighbours.*
+
+| Command | Purpose |
+|---------|---------|
+| `wanderlan status [--json]` | This site, all known sites with role and link, the tunnel neighbours, what the BPF programs counted (frames split, Packet Too Big sent, frames dropped for the mappings), how they get at the frames (directly or through helpers, why, and those that fell back; `--json`: `bpf_access`), where they hang (TCX links or filters of cls_bpf, and why; `bpf_attach`) and each program per interface and direction with what it does (`bpf_programs`) |
+| `wanderlan log [-f]` | Event log |
+| `wanderlan vlan <vid> [--json]` | Traffic of one VLAN on every port of this site now, its counters and MAC addresses |
+| `wanderlan invite [--name N] [--vlans V] [--native VID] [--map SOURCE:MAPPED]... [--changes server\|client\|both] [--valid DURATION\|never]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>` |
+| `wanderlan invite list` / `wanderlan invite delete <code>` | Open invitations of this site |
+| `wanderlan new [--name N] [--address IP] [--trunk IF] [--vlans V] [--confirm]` | Start a new network with this site (on an unconfigured site), like the setup wizard |
+| `wanderlan join <address>[:port] <code> [--name N] [--trunk IF]` | Join a network (on an unconfigured site) |
+| `wanderlan online <site>` / `wanderlan offline <site>` | Take a site online or offline |
+| `wanderlan manage <site> [server\|client\|both]` | Who changes the tunnel of a client to its server (without a value: who does now) |
+| `wanderlan rename <site> <new-name>` | Rename a site: this site always, a client of this site too |
+| `wanderlan role <site> server\|client <server>` | Make a site a server or a client |
+| `wanderlan site add <name> <address> [--server S\|none] [--vlans V]` | Add a site by hand (default: a client of this site, changed by it) |
+| `wanderlan site address <name> <address>` | The address a site is reached at in the transport network (its server decides) |
+| `wanderlan site remove <name>` | Remove a site with its mappings (not while it has clients) |
+| `wanderlan site vlans <name> <vlans\|default>` | The VLANs of a site |
+| `wanderlan vlans <vlans\|all>` | The VLANs of the network |
+| `wanderlan map add <client> <source> <mapped\|native>` / `wanderlan map del <site> <source>` | VLAN mappings: source VLAN = mapped VLAN on the trunk of a client |
+| `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`, `rps-transport`, `rps-trunk`, `rps-tunnel`, `skip-conntrack`, `fragments`, `shape`): shown, or one changed. Only this site's: every site sets its own |
+| `wanderlan trunk <site> <interfaces\|default>` | Trunk ports of the tunnel to a site, or (this site's name) of the default trunk; several separated by commas |
+| `wanderlan own-vlans <site> <vlans\|none>` | Own VLANs of a site (trunk and its own clients only) |
+| `wanderlan tunnel-vlans <site> <site> <vlans\|all\|none>` | The most the tunnel between two sites carries |
+| `wanderlan breakout [<site> <vlans> on\|off [--uplink IF\|auto] [--except NETS\|none] [--upnp on\|off]]` | Local breakout of VLANs of a site; without arguments the breakouts of this site, the ports its devices opened (UPnP) and its uplinks |
+| `wanderlan apply [--network F] [--local F] [--timeout 60s]` | Apply files (default: those in `/etc/wanderlan`) |
+| `wanderlan confirm` / `wanderlan rollback` | Confirm or revert the pending change |
+| `wanderlan validate <network.toml> [--local <local.toml>]` | Check files without applying them |
+| `wanderlan kernel [--json]` | What this kernel has for wanderlan: each module (loaded, built in, loadable, missing) and which function works here, and what it lacks where it does not; without the daemon, also before setting up; as root also whether the BPF programs can read the frames directly (without `CAP_PERFMON`, only with it, or not), whether they can hang on TCX links (and why not), and the programs of wanderlan on the interfaces now (TCX or cls_bpf). Exit code 1 if wanderlan cannot run on it |
+| `wanderlan init [--dir D]` / `wanderlan export` | Print or write the example configuration / print the running `network.toml` |
+| `wanderlan perf [--seconds N] [--json]` | What limits the throughput of this box: the load of the cores, receive queues and the RPS settings, split packets, connection tracking, with what helps |
+| `wanderlan speedtest <site> [--seconds N] [--json]` | Throughput to a peer both ways: TCP over the transport network and frames through the tunnel |
+| `wanderlan tune <site> [--json]` | With `rps_transport = "auto"` (or `rps_tunnel`) here or there: measure with a peer whether RPS helps, both cards keep what all their tunnels speak for (about 30 s; the tunnel interfaces 30 s more) |
+| `wanderlan probe` / `wanderlan unblock <site\|port>` | Measure the path MTU now / re-enable a port the loop guard shut down (the tunnel to a site, or a trunk port) |
+| `wanderlan reset [--yes]` | Remove everything wanderlan set up on this site |
+| `wanderlan networks [list\|add <name>\|remove <name> [--yes]]` | The [networks of this box](concepts.md#several-networks-on-one-box) |
+
+Commands that change the configuration (`new`, `online`, `offline`,
+`manage`, `role`, `rename`, `site`, `vlans`, `map`, `trunk`, `own-vlans`,
+`tunnel-vlans`, `breakout`, `settings`) take `--confirm` to confirm right away; without it, run
+`wanderlan confirm` within the commit timeout. They wait for a change that is
+still being synchronised. The daemon's socket can be chosen with `--socket`
+or `WANDERLAN_SOCKET`, the network of the box with `--net` or
+`WANDERLAN_NET` (without it: the default network).
+
+![Output of wanderlan perf: the load of the cores, the drops and the receive queues of a box, with what helps](screenshots/cli-perf.svg)
+
+*`wanderlan perf`: what limits the throughput of this box, and what helps (see [Performance](performance.md)).*

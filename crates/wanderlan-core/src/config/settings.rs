@@ -391,7 +391,7 @@ mod tests {
             let value = parse(setting, text)?;
             apply(&mut network, &mut local, me, value)
         };
-        // The fixed MSS: as the README and the validation have it.
+        // The fixed MSS: as docs/configuration.md and the validation have it.
         for wrong in ["0", "100", "535", "1461", "65535", "x"] {
             assert_eq!(
                 set(Setting::Mss, wrong).unwrap_err(),

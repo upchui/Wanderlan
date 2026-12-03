@@ -1,0 +1,134 @@
+[← README](../README.md) · [Documentation](README.md)
+
+# Everyday tasks
+
+Keys refer to the terminal UI (`wanderlan`); every change ends with `a`
+(review: the difference), `Enter` or `y` (apply) and `c` (confirm).
+
+**Invite a site.** Sites, `i`: name, VLANs, untagged VLAN, translations and
+"Changes" (who changes its tunnel later: only this site, only the new site,
+or both). CLI:
+`wanderlan invite --name lab --native 30 --map 40:140`. A code works once and
+is valid for a day (`--valid 2h`, `--valid 7d` or `--valid never`); expired
+codes are removed. Open codes with the time they are still valid: Sites, `I`
+(`d` deletes), or `wanderlan invite list` / `wanderlan invite delete <code>`.
+The logs name only the start of a code. Codes can be created on any site; the
+new site becomes a client of that site.
+
+![Output of wanderlan invite: the invitation and the command to run on the new site](screenshots/cli-invite.svg)
+
+*`wanderlan invite`: the invitation and the command for the new site.*
+
+**Take a site online or offline.** `o` on the site in Sites or in the
+list of sites of the Overview (the Overview goes straight to the review);
+or `wanderlan online <site> --confirm` / `wanderlan offline <site> --confirm`.
+A site that joined with an invitation starts offline; the Overview names
+the sites that are offline.
+
+**Add or remove a site by hand.** Sites, `n` (a client of this site unless
+"Server" says otherwise) or `d` (not while it has clients). CLI:
+`wanderlan site add lab 10.8.0.5 --server hq --vlans 10,20`,
+`wanderlan site remove lab`.
+
+**Choose the VLANs of a site.** Sites, `e` on the site, field "VLANs"
+(empty: the VLANs of the network). The VLANs of the network: VLANs (`3`),
+`v`, or Sites (`2`), `m`. CLI: `wanderlan site vlans lab 10,20` (`default`:
+those of the network), `wanderlan vlans native,10-50` (`all`: every VLAN).
+
+**Give a site VLANs of its own.** VLANs (`3`), `o`: VLANs on this site's
+trunk and towards its own clients, never to its server; possible even when
+only its server changes its tunnel. CLI: `wanderlan own-vlans <site> 50,60`
+(`none` removes them).
+
+**Put untagged traffic into a VLAN, translate a VLAN.** VLANs (`3`), `n`:
+site, source VLAN (e.g. `30`), mapped VLAN `native` (or the VLAN ID on that
+site's trunk, e.g. `130`). CLI: `wanderlan map add lab 30 native`,
+`wanderlan map add lab 40 140`, `wanderlan map del lab 30`.
+
+**Let a VLAN of a client use the internet of its own site.** Breakout (`7`),
+`n`: client,
+VLAN, uplink (empty: the default route; `Enter` on it lists the interfaces of
+this box to choose from, with their addresses and default routes) and
+exceptions; `Enter` changes one, `d` removes it. The view
+shows for this site where IPv4 and IPv6 leave now and the traffic. CLI:
+`wanderlan breakout office 10,20 on`, `wanderlan breakout office 20 on
+--uplink ens20 --except 203.0.113.0/24`, `wanderlan breakout office 20 off`;
+`wanderlan breakout` shows the breakouts of this site.
+
+**Let a client change its own tunnel, move it.** Sites, `e` on the site:
+"Changes" (only the server, only the client, or both) and "Server" (none: a
+server; or the site it is a client of). A site added by hand is a client of
+this site, changed by it. CLI: `wanderlan manage <site> server|client|both`,
+`wanderlan role <site> client <server>`, `wanderlan role <site> server`.
+
+**Limit what one tunnel carries.** VLANs (`3`), `t` lists every tunnel with
+what it carries; `Enter` limits it (e.g. `30-40`, or `none`), `d` lifts the
+limit. CLI: `wanderlan tunnel-vlans dc lab 30-40` (`all` lifts it). The
+tunnel of a client is limited as its option "Changes" says, one between
+servers by every server.
+
+**Use several trunk ports.** The trunk can be several local interfaces;
+they are bridged like the ports of a switch and all carry the same VLANs and
+mappings (the first is the main port). Settings (`8`), "Trunk", lists the
+interfaces of the host: `Space` chooses one or more, `m` makes one the main
+port, a name that is not there yet goes in the last row; interfaces that
+cannot be a trunk port are grey with the reason (in a bridge of someone
+else). A port of another segment moves here when chosen: that segment keeps
+the rest, a tunnel left without ports uses the default trunk, and the window
+says what changes before it is saved (the same in `wanderlan trunk`). An interface the tunnels run over is marked yellow with
+their peers: as the kernel routes the tunnel packets, so a VPN with its own
+routing rules (Tailscale, WireGuard) counts. It can be chosen, but bridged
+it no longer carries this host's own traffic: if the tunnels drop, do not
+confirm and the change is rolled back by itself (`--confirm` of the CLI
+waits in that case too). Or `wanderlan trunk <this site> ens19,ens20`. A missing
+further port (e.g. an unplugged adapter) is shown and left out; a loop
+between two ports shuts down the further one, never the main port.
+
+**Give a tunnel its own trunk.** Normally all tunnels share the trunk. A
+tunnel can be bridged with other local interfaces instead, as a segment of
+its own at this site (bridge `wl-<first interface>`, same VLANs and
+mappings): only the network on those interfaces reaches the other site
+through this one. So a server says for each site exactly which ports carry
+it, and a client which ports are its trunk. Settings (`8`), "Trunk per
+tunnel" (the same list of interfaces; nothing chosen is the default trunk),
+or `wanderlan trunk <site> ens20` / `ens20,ens21` (`default` to undo).
+
+```
+hq
+  ens19 ─┐
+  ens22 ─┴ br0 ───────┬── tunnel ══ office
+                      └── tunnel ══ lab
+  ens20 ── wl-ens20 ───── tunnel ══ dc
+```
+
+**Traffic graphs.** The daemon records the traffic of its tunnels and trunk
+ports (every 2 s) and every round trip of the last hour, so the graphs are
+full as soon as `wanderlan` starts. What came in is drawn above the line
+(green), what went out below it (magenta), each with a round scale of its
+own; the title shows now, the mean and the peak. `z` switches between the
+last 2 minutes, 10 minutes and the hour. The Overview shows all tunnels
+together (on a tall enough terminal) and a LOAD column per neighbour on one
+scale; the details of a neighbour its traffic and, below it, its round trips
+with the lost probes in red.
+
+**Watch the traffic of one VLAN.** Overview (`1`), `Enter` on a neighbour:
+beside its traffic graph the VLANs of the tunnel with what comes in and goes
+out now, those that carried traffic first. `Up`/`Down` chooses one, `Enter` opens it: every
+port of this site with the VLAN (tunnels and trunk ports), in and out now,
+bytes and packets, the MAC addresses behind each port, a graph, where the
+VLAN is on the trunk (mapped or not), which tunnels carry it and where this
+site passes it on. `m` shows its MAC table. CLI: `wanderlan vlan 20`.
+
+**Start over on a site.** Setup (`6`), `R`, or `sudo wanderlan reset`: the
+bridges, tunnels, all rules, the configuration and the invitations are
+removed and the site is unconfigured again, like after the installation.
+Join again with a new
+invitation; a client that joins through another site becomes that site's
+client. If the site leaves for good, delete it on its server (Sites, `d`).
+
+**Edit the files by hand.** Edit `/etc/wanderlan/network.toml` or `local.toml`,
+check with `wanderlan validate /etc/wanderlan/network.toml --local
+/etc/wanderlan/local.toml`, then `sudo wanderlan apply` and
+`sudo wanderlan confirm`. Edits that are not confirmed are restored and kept
+as `*.rejected`; edits not applied yet when another change is confirmed (one
+from another site, or one made with `wanderlan`) are kept as `*.edited`.

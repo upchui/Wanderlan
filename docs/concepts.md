@@ -1,0 +1,339 @@
+[← README](../README.md) · [Documentation](README.md)
+
+# Concepts
+
+For two sites the [example of the
+README](../README.md#quick-start-a-second-site-in-your-network) is all there is. With more sites, wanderlan
+works like plugging switches together: one site is the **server**, every
+further site is a **client** plugged into it with an invitation code, and for
+every site you decide which VLANs it gets, which VLAN its untagged traffic
+belongs to and which VLAN IDs are translated.
+
+```
+                  hq   (server, VLANs: all)
+                 /    \
+  office (client of hq)   lab (client of hq)
+  VLANs 10, 20            untagged traffic = VLAN 30
+```
+
+`office` and `lab` each have one tunnel, to `hq`. They have no tunnel to
+each other and do not even know about each other; whether traffic flows
+between two sites is decided by the VLANs alone. Gateways and DHCP servers
+of the network stay where they are; wanderlan does not route or hand out
+addresses (only a [local breakout](local-breakout.md) routes, and only the
+public destinations of its VLANs).
+
+## Servers and clients
+
+The first site of a network is a **server**. A site that joins with an
+invitation becomes a **client** of the site that invited it, like a cable
+plugged into a switch: its only tunnel leads to that site (its *server*), so
+a client only has to reach its server in the transport network. Servers are
+connected with each other (every server with every other server), so servers
+must reach each other.
+
+A client can invite sites too; they become its own clients. It is then
+**client + server**: a client in its tunnel to its server, the server in the
+tunnels to its clients. For them it works like any server: it invites them,
+takes over their changes and passes them on, and their clients can have
+clients again. A site can be made a server or the client of another site
+later. Every view shows the role (`server`, `client of hq`, `client of hq +
+server`).
+
+A site below a client + server stays below it: only its server tells a site
+where it went, and moved elsewhere that client would no longer know it (a
+server knows the whole network, so moving sites away from a server is fine).
+To move one out, make the client + server a server first, or let the site
+join again through its new server (`wanderlan reset` there, then `wanderlan
+join`).
+
+## Clients behind NAT
+
+A client opens every connection to its server itself, and its server never
+opens one towards it: the server only answers, and sends to where the
+client's packets come from. So a client works behind NAT, at home behind a
+router or on a mobile connection with a changing public address; several
+clients behind the same NAT share its address and are told apart by their
+identity.
+
+Every tunnel is **VXLAN** on the tunnel port (UDP 51822), one interface per
+neighbour. The tunnel between a client and its server runs in one of two
+modes; there is nothing to set, the two daemons find out which one fits:
+
+* **`nat`** (where every client tunnel starts): the client may sit behind
+  NAT. It sends from the tunnel port, and every 15 s a small keepalive frame
+  through its tunnel; that keeps the NAT's mapping open and shows the server
+  which address and port the NAT uses for the client (a BPF program on the
+  way in of each uplink of the server notes it in the kernel, the daemon
+  reads it there; `wanderlan status` and the peer details show it, with how
+  long ago the last keepalive came). An uplink is every interface that is
+  up, has an IPv4 address, is no port of a bridge, bond, team or Open
+  vSwitch (a port of a VRF is one) and is not wanderlan's own. Where a
+  classic `ingress` qdisc or a filter of other software is in the place of
+  the program, nothing is learned on that interface; the log says so once.
+  When the NAT changes the port (it forgot the mapping, the router
+  restarted), the server follows with the next keepalive, in place.
+* **`direct`**: the server reaches the client at its address (the same LAN,
+  a public address, a VPN). It sends there directly, both ends from a source
+  port per connection, which spreads the load over the receive queues and
+  cores of the network cards; no keepalives, nothing to learn.
+
+**How it finds out:** now and then (at the start, then every 5 minutes, every
+minute while it runs `direct`) the client asks its server for a test in one
+of its authenticated probes and listens at its tunnel interface for two
+seconds. The server sends a small test frame to the client's address at the
+tunnel port, from another port than the tunnel port: a packet that no NAT
+mapping and no firewall connection lets in unless the client is reachable
+from outside. It carries a tag of the tunnel's keys over the request, so
+nobody else can send it. If it arrives, both ends switch the tunnel to
+`direct`; after two failed tests in a row they go back to `nat`, and the
+pause before the next test doubles (up to a day), so a NAT that only stays
+open while the client sends from the tunnel port cannot make it flap. Behind
+NAT the test frame simply ends at the NAT. An older server or client never
+tests: its tunnels stay `nat`. The mode and why show in `wanderlan status`
+(`Tunnel to … : VXLAN direct: reached at …`), in the peer details of the
+terminal UI and in the log.
+
+Between servers the tunnels always run `direct`. Where connection tracking
+is loaded (a firewall), a server with clients exempts the tunnel packets
+from it (`notrack`, table `ip wanderlan`): tracking them would cost every
+packet. A stateful firewall on such a server must therefore accept UDP to
+the tunnel port by its port, not only as an established connection. The
+setting `skip_conntrack` changes it per site: `all` exempts on a server
+every tunnel packet, both ways (also to other servers), `off` none.
+
+A site with clients of its own must be reachable for them, so it cannot sit
+behind NAT itself. A carrier-grade NAT that gives the control traffic and the
+tunnel packets of one box different public addresses is not supported (the
+status says so). **Without a VPN the traffic crosses the internet
+unencrypted:** the keys of the tunnels authenticate, they do not encrypt.
+
+## VLANs like a switch trunk
+
+Every site takes part in a set of VLANs, like the allowed VLANs of a switch
+port. Without a list it takes part in **all** VLANs and in the untagged
+traffic, like a plain trunk between two switches. `native` in a list stands
+for the untagged traffic, e.g. `native,10-50`; between the sites it travels as
+VLAN 1, the default native VLAN of most switches.
+
+A tunnel carries the VLANs that **both** of its ends take part in. So two
+clients exchange traffic only in a VLAN that they and their server all have;
+a VLAN the server does not take part in does not pass it.
+
+A single tunnel can be limited further (`tunnel_vlans`): e.g. `dc – hq` carries
+only 10-20 and `dc – lab` only 30-40, although all three take part in more.
+Together with a trunk of its own for a tunnel, the same VLAN IDs on another
+interface of a site are a network of their own and still reach another site.
+
+A server passes a VLAN on between two other servers when it is the only way
+between them for that VLAN: if VLAN 30 is only on `hq – dc` and `dc – lab`,
+`hq` and `lab` meet through `dc`. Where every pair has its own tunnel with
+the VLAN, it goes directly (split horizon). If the tunnels with a VLAN form a
+ring without every direct tunnel (`a – b – c – d – a`), nobody passes it on
+inside the ring, so `a` and `c` do not meet in it; `wanderlan validate` and
+the TUI warn about that. Both rules together keep the network free of loops.
+
+Besides the VLANs its server gives it, a site can have **own VLANs**: they
+are on its trunk and go to its own clients, but never up to its server. So a
+client can build its own VLANs below it without touching what its server
+decided.
+
+## VLAN mappings
+
+A mapping gives a VLAN of the network, the **source VLAN**, another name on
+the trunk of a client, the **mapped VLAN**. It belongs to the tunnel of the
+client (`hq → lab`): a server has the VLANs of the network. A new or changed
+mapping on a server is refused; one there already (of an earlier version, or
+of a client made a server) still works, but warns until it is removed
+(`wanderlan map del <server> <source>`).
+
+* `source VLAN 30 = untagged at lab`: what arrives untagged at lab's trunk is
+  VLAN 30 everywhere else, and VLAN 30 leaves lab's trunk untagged;
+* `source VLAN 30 = VLAN 130 at lab`: VLAN 130 at lab is VLAN 30 everywhere
+  else.
+
+The VLAN mapping view (`3`) groups the mappings by tunnel (`hq → lab`), each
+by source VLAN; `/` searches (tunnel, sites, VLANs, meaning), `f` shows one
+tunnel after the other. A new mapping (`n`) chooses among the tunnels of the
+clients. In `network.toml` the mappings are in the table of their site,
+source first: `map = { 30 = "native", 40 = 140 }`. On the command line
+`wanderlan map add <site> <source> <mapped>` and an invitation's
+`--map SOURCE:MAPPED` (e.g. `30:130`: source VLAN 30 is VLAN 130 on the new
+site's trunk) name the source VLAN first too.
+
+![The VLAN view of the terminal UI: the mappings grouped by tunnel, each by source VLAN](screenshots/vlans.svg)
+
+*The VLAN view (`3`): the mappings grouped by tunnel (`hq → lab`), each by source VLAN.*
+
+The translation is one way on every kernel: part of the BPF program of the
+trunk port in each direction (see [How it works](how-it-works.md#on-each-site); `wanderlan
+status` lists it at the trunk, ingress `wl i… vlan=20x,30x,130>30`: tagged 20
+and 30 dropped, incoming 130 becomes 30; egress `wl e… vlan=30>130`). It looks
+the VLAN ID up in a decision tree (a few comparisons also for many
+mappings), rewrites it with its priority bits kept, or drops the frame; a
+trunk without mappings gets none. It runs on standard, Raspberry Pi
+(checked on Pi OS 5.15 to 6.18, `scripts/pi-kernels.sh`) and vendor
+kernels alike. Without BPF there are no mappings (the status and
+`wanderlan kernel` say why). Earlier versions translated in tc (flower and
+the actions `vlan` and `gact`), in nftables, with VLAN interfaces of the
+trunk (8021q, `wlm…`) or in a BPF filter of their own (`wl-vlan …`); what
+they left is removed with the next reconcile.
+
+The program counts the frames it drops so: `wanderlan status` says `Trunk
+ens19: 12 frames tagged with a mapped source VLAN dropped` where there were
+any (the overview of the terminal UI too; `--json`: `mapped_drops` of the
+trunk, `null` where not known, as after a restart of the daemon until the
+program changes; see [MTU and MSS](how-it-works.md#mtu-and-mss)).
+
+A site with mappings checks every 30 s whether its trunk and the trunk of a
+peer are in one switch network: a marker frame in the source VLAN through
+its tunnels that comes back at its trunk. A small BPF program on the
+ingress of the trunk looks for it there, only while the check waits for it
+(2 s at most, right before the program of wanderlan: on a TCX link
+`wl_marker`, on cls_bpf `tc filter show dev <trunk> ingress` shows `wl
+marker <VLAN>`); without BPF a packet
+socket does. There the switch sees every device of the mapped VLAN twice
+(in the mapped VLAN at its own port, in the source VLAN at the port of the
+peer's trunk). That is harmless, and the status only notes it; see
+[Troubleshooting, "DHCP replies get lost"](troubleshooting.md#dhcp-replies-get-lost).
+
+## Who knows what
+
+Servers know the whole network. A client knows only itself, its server and
+the sites below it (its clients, their clients, ...): it never learns about
+the clients of other sites, neither in the terminal UI nor in its
+configuration files. Changes made on a client (to itself and to the sites
+below it) reach the network through its server; a client + server passes the
+changes of its clients on the same way, so they travel up through every site
+on the way, and each checks them.
+
+## Who may change what
+
+The tunnel between a client and its server belongs to the two of them. The
+option **Changes** of the client says who changes it: **only the server**
+(the default of an invitation), **only the client**, or **both**. It covers
+what goes through that tunnel, and the option itself:
+
+| Change | Who |
+|--------|-----|
+| VLANs, mappings, the VLANs of its tunnel, local breakout and online state of a client; its option "Changes" | as its option says: its server, the client itself, or both |
+| Address of a client, its server (moving it, making it a server), removing it | its server |
+| The same for a server, the tunnels between servers | every server |
+| The VLANs of the network | every site that is not *restricted* |
+| Timeouts, MTU check, MSS, ports, invitations | every site, each for itself |
+| The name of a site | the site itself, always; its server too |
+
+"Its server" is always the other end of that tunnel: a client + server is
+the server of its own clients, the sites above it have no say there, and a
+client changes nothing above it. With "only the client", its server has no
+say about the tunnel until the client gives it back. A client with "only the
+server" is **restricted**: it does not change the VLANs of the network
+either. Its own VLANs (see [VLANs like a switch
+trunk](#vlans-like-a-switch-trunk)) are always its own business too. The
+daemons enforce these rules among themselves (someone with root on a site
+could bypass them); which box is behind a site, however, is protected by its
+key (see [Identities and keys](#identities-and-keys)).
+
+**Renaming a site.** Sites (`2`), `N` (only the new name), or `wanderlan
+rename <site> <new-name>`. A site may always rename itself, also a
+restricted one; its server may rename it too; a client never renames its
+server. Its identity stays, so every site
+recognises the renamed one: everything refers to it by its identity, so
+only its name changes; its tunnels stay up (they are named by the
+identity too). Older sites do not understand a rename made by their
+client; update them first.
+
+**Two sites with the same name.** Names are labels: two sites may have the
+same one (a server with two clients called `c1`, say), once both have an
+identity of their own (a box of this version joined as each). They are
+told apart by their identities: where a name is not unique, the terminal
+UI and the status show it with the start of its identity (`c1#Ab3dK9xQ`),
+and the command line takes that form (or the identity, or a name only one
+site has); for a name two sites have it lists them. A site added by hand
+(no box joined as it yet) has a placeholder that follows its name, so it
+needs a name of its own until a box joins as it.
+
+## Identities and keys
+
+Every box has an **identity**: a key pair it creates the first time it is
+configured or joins (`/var/lib/wanderlan/identity`, readable by root only).
+The public half names the site in `network.toml` (`[site."<identity>"]`),
+like a WireGuard public key; `wanderlan status` shows it, the terminal UI its first
+characters. The two sites of a tunnel derive the keys of that tunnel from
+their identities; no key travels over the network or is written to a file:
+
+* the **VNI** of the tunnel (24 bits): the kernel drops tunnel packets
+  with another one, so a second box at the same address (behind the same
+  NAT) or a cloned machine does not get into the network;
+* the **probe key**: every control probe carries a tag, and a tunnel comes
+  up only once the other site has answered with its key ("identity
+  confirmed"). A box at its address that answers with another key keeps the
+  tunnel down ("wrong key");
+* the **sync key**: a site takes a network only from the neighbour that
+  holds the key, and gives its own only to it.
+
+Joins tell boxes apart the same way. The same box joins again (also from a
+new address). A box that was reset (`wanderlan reset` deletes the identity:
+it is a new box afterwards) takes over its old entry, with all its rules,
+only if the old box does not answer any more; a second box at the address
+of a site that is still running is refused. A box with the identity of a
+site that runs elsewhere (a cloned machine) is refused too: run `wanderlan
+reset` on it first. Identities are never edited by hand: a site written
+by hand with its name keeps the identity it has.
+
+The keys **authenticate, they do not encrypt**: the traffic between the
+sites is only as private as the transport network (the VPN). The VNI is
+visible in every packet; it tells boxes apart but does not stop someone who
+can see the traffic.
+
+Until a site knows the identity of a neighbour (right after an update, for
+a moment), their tunnel takes a VNI from the two names and comes up without
+proof of identity; probes and sync are not authenticated then. Sites of
+older versions run GRE and get no tunnel until they are updated (update all
+sites).
+
+## Online, offline and confirmed changes
+
+A site that joins starts **offline**: its tunnel exists but stays down, while
+the control channel already shows whether it is reachable, its round trip and
+path MTU. Once everything is right, its server takes it online (or the client
+itself, as its option "Changes" says); online stays
+online, also across restarts, until someone takes it offline.
+
+Every change is applied immediately and must be **confirmed** within the
+commit timeout (60 s by default); otherwise the previous state comes back.
+So a change that cuts you off undoes itself.
+
+## Several networks on one box
+
+One box can take part in several independent networks, all run by the one
+daemon. The network in `/etc/wanderlan` is the **default network**; every
+further one has a name and its files in `/etc/wanderlan/networks/<name>` and
+`/var/lib/wanderlan/networks/<name>`: its own sites, its own identity of this
+box (so its own keys and VNIs), its own invitations and its own ports.
+
+```sh
+wanderlan networks add lab                 # unconfigured: then
+wanderlan --net lab                        # the setup wizard starts it, or
+wanderlan --net lab join 10.0.0.1:51831 ABCDE-FGHIJ --trunk eth1
+wanderlan --net lab status                 # every command takes --net (or WANDERLAN_NET)
+wanderlan networks                         # the networks of this box
+wanderlan networks remove lab              # reset there and gone
+```
+
+A further network gets a trunk of its own (another interface: its VLANs may
+be the same as those of the default network), or it shares a trunk with
+another network, then with VLANs of its own: a shared trunk port puts both
+segments into one bridge, and what the earlier network uses there stays its
+own. A change that would take a VLAN, a port or the breakout of another
+network of the box is refused; what a change from elsewhere (the sync) would
+take is left out, and the status says so (`LEFT OUT`). The ports are chosen
+when a network is set up or joined: if another network of the box has the
+control or tunnel port, the next free one in steps of 10 (51831, 51841, ...).
+A trunk port with VLAN mappings is not shared, and only one network of a box
+breaks out locally.
+
+The tunnels of a further network carry its tag in their names (`v` and one
+character instead of `vx`) and its name in their alias (`wanderlan
+lab/hq`). The site names of the networks are their own: a box may be `hq`
+in one network and `lab` in another.

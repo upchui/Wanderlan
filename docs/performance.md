@@ -1,0 +1,269 @@
+[← README](../README.md) · [Documentation](README.md)
+
+# Performance
+
+What limits the throughput is mostly the box, not the tunnel. Four
+settings of each site (`wanderlan settings`, Settings `8`) tune it; all of
+them only change the box itself:
+
+* **`rps_transport`** (`off`, `on`, `auto`; default `off`): a network card
+  with one receive queue (a Proxmox VM without "Multiqueue", many small
+  boxes) does all the work of what it receives on one core: unpacking the
+  tunnel packets, the bridge, filters. RPS spreads that over the cores. On
+  real hardware it can double the throughput; in a VM every hand-off
+  between cores is an expensive interrupt, and with two vCPUs it cost a
+  third (measured: 450-520 instead of 750 Mbit/s, many retransmits; that
+  was before the calibration used frames that fit the path, with frames
+  split outside, and is to be measured again). `on` spreads it on the
+  interfaces the tunnel packets come in by. `auto` measures it: whenever a
+  tunnel comes up (the client towards its uplink, between servers the one
+  with the smaller identity starts; each tunnel at most every 10 minutes by
+  itself), both boxes measure their receive rate through it with RPS off
+  and on, three times each (about 30 s of full load on the transport),
+  with frames that fit the path (where full ones would be split outside,
+  their parts would all land on one core: RPS spreads IP fragments by
+  their addresses only). A card carries the tunnels to several peers and
+  RPS is one setting of the card: each tunnel's measurement is kept, and the card
+  keeps RPS on only if it brings at least 10 % more over all its tunnels
+  and no tunnel loses more than 10 %; a tunnel that is down does not count
+  meanwhile, one that is removed drops out. Each box decides for itself
+  from what it received; a box not on `auto` is not switched by the
+  measurement of a peer, but it still starts it where it is the side that
+  starts (`auto` on one end is enough; on neither, nothing is measured).
+  One calibration at a time per box. `wanderlan tune <site>` (or `t` on the
+  peer in the terminal UI) measures again; the status and the terminal UI
+  show while it runs and what it kept.
+* **`rps_trunk`** (`off`, `on`; default `off`): the same for the trunk
+  ports. A measurement between the boxes does not show their part, so
+  there is no `auto`: compare with `wanderlan speedtest`.
+* **`rps_tunnel`** (`off`, `on`, `auto`; default `off`): RPS on the tunnel
+  interfaces (`vx…`, each with one receive queue), for the work after a
+  packet is unpacked (the bridge, the trunk, tc), spread by the flows
+  inside. It is for a tunnel through NAT: all its packets have one outer
+  source port, so the receiving box takes them on one receive queue and
+  one core, which neither more queues nor `rps_transport` change. A direct
+  tunnel has a source port per flow and is spread by the transport
+  already. For it, the BPF program on every uplink clears the flow hash of
+  the tunnel packets as they come in (`wanderlan status` shows
+  `rehash=<port>` in the program of the uplink, ingress; RPS of the
+  transport picked its core before, so that stays): the kernel keeps a
+  hash of layer 4 when it unpacks a packet, and every frame of the tunnel
+  would keep that of its one outer flow. The
+  unpacking itself stays on the core the packet came in on. `on` sets RPS
+  on every tunnel interface; `auto` measures it with the peers as
+  `rps_transport` does, in a second round right after that of the
+  transport and on top of what it kept (about 30 s more; while the
+  transport is measured, RPS of the tunnel interfaces is off), and keeps
+  it per tunnel only where it brings at least 10 % more. Not every
+  combination of both is measured: that would take twice as long again.
+  An older peer does not know this measurement: its tunnel interface is
+  left as it is.
+* **`skip_conntrack`** (`clients`, `all`, `off`; default `clients`): see
+  [Clients behind NAT](concepts.md#clients-behind-nat).
+* **`shape`** (`off`, `auto` or a rate like `500mbit`, `1.5gbit`; default
+  `off`): a shaper on every tunnel of this site, slightly below what the
+  tunnel carries. Where a buffer on the way is the bottleneck (the tap
+  device of a busy VM host towards the receiving VM, a slow uplink), TCP
+  with CUBIC fills it until it overflows, and the losses come in bursts:
+  retransmit storms that more cores or queues do not cure. With a shaper
+  the queue is in this box instead: a `cake` qdisc on the tunnel interface
+  (`bandwidth <rate> besteffort nonat`) queues per flow and, with COBALT
+  (CoDel's way), drops early and few; where both endpoints of a connection
+  negotiated ECN it marks the packets instead of dropping them (wanderlan
+  cannot switch ECN on: that is up to the end devices). It costs a little
+  of the peak throughput (the rate is below the capacity, and each packet
+  goes through the qdisc). `auto` shapes each tunnel to 90 % of what was
+  measured through it towards its peer: by `wanderlan speedtest <site>`
+  started on either box, and by the calibration where `rps_transport` or
+  `rps_tunnel` is `auto` (also `wanderlan tune <site>`; with RPS fixed at
+  both ends, the defaults, it measures nothing) (the box that measures
+  tells the peer what it received; an older peer does not take that); the
+  latest measurement counts, kept for the next start of the daemon
+  (`measured.json` in the state directory). A tunnel not measured yet has
+  no shaper (the status says `not measured yet`); towards a client, start
+  the test on the client. While a test sends through a tunnel, from either
+  side, its shaper is lifted (else the test would measure the shaper),
+  and it comes back 10 s after the last test. Where it cannot be lifted
+  (or not within 5 s), what the test measured is not taken (the log says
+  so), and a peer that cannot lift its own refuses to send for the test. A
+  fixed rate shapes every tunnel alike.
+  The rate counts the frames in the tunnel as they leave the interface
+  (Ethernet frames without the VLAN tag the tunnel adds, as the speed test
+  counts them), with no overhead for the outer headers (no `overhead`
+  keyword; with full frames the tunnel packets are about 3 % larger: IP,
+  UDP and VXLAN around each frame).
+  The BPF programs of the tunnel run before the qdisc; both stay as they
+  are when the other changes. Where the kernel has no cake (module
+  `sch_cake`; `wanderlan kernel`), the setting has no effect, and the log
+  and the status say so; a root qdisc of someone else on a tunnel is left
+  alone (the log and the status say that too). `wanderlan status` shows
+  each tunnel's shaper with what it dropped and marked, `wanderlan perf`
+  what it dropped and marked while watching.
+
+RPS only touches cards with one receive queue, on a box with more than one
+core, where nobody set it before; the old value comes back when the
+setting goes back to `off` and when wanderlan stops or resets (after a
+crash or a kill: by the cleanup, from `/var/lib/wanderlan/rps-before`).
+A transport that is a VLAN interface or a bond takes no RPS itself (the
+kernel hands their frames on from the card they came in on, after its RPS):
+`rps_transport` sets the cards below it, and `wanderlan perf` reports their
+queues.
+More queues
+are better than RPS: in a Proxmox VM "Multiqueue" = number of vCPUs on the
+network devices.
+
+Packets are also split outside: a full Ethernet frame needs a path MTU of
+1554 bytes (1500 + 18 Ethernet and VLAN + 8 VXLAN + 8 UDP + 20 IP); on a
+smaller path every such frame becomes two packets. TCP is clamped below
+that, UDP (streaming, games) is not. Where the transport can take it (a
+LAN: jumbo frames on the switch, the Proxmox bridge and the VM network
+device), an MTU of at least 1554 avoids it.
+
+`wanderlan perf` watches the box for a few seconds (best during a transfer)
+and names what limits it, with what helps: the network work, hard
+interrupts and steal time of each core, every drop it can see (the backlogs
+of the cores, the transport, trunk and tunnel interfaces, fragments that
+were never put together), lost TCP segments of the box, the receive queues,
+a tunnel through NAT that carries most of the traffic (its packets all go
+to one queue and one core of the receiver; `rps_tunnel` spreads what comes
+after the unpacking), an endpoint on the box itself
+and the CPU type of a VM. `wanderlan speedtest <site>`
+measures the throughput to a peer both ways: TCP between the boxes over
+the transport network, and frames through the tunnel (full ones and,
+where they are split, ones that fit), with the busiest core of the
+receiver. The frames are untagged IPv4/UDP in 64 flows, like real traffic:
+the bridge of the peer drops them at the tunnel port, they never reach a
+LAN. The receiver counts them before, in a small BPF program on the
+ingress of its tunnel interface that is there only while the test runs
+(right before the program of wanderlan: a TCX link `wl_speed`, on
+cls_bpf `tc filter show dev <tunnel> ingress`: `wl speed …`), so counting
+costs it next to nothing; without BPF a
+packet socket counts them. Towards a client, start it on the client (also
+`wanderlan tune`).
+
+![Output of wanderlan perf: the load of the cores, the drops and the receive queues of a box, with what helps](screenshots/cli-perf.svg)
+
+*`wanderlan perf`: what limits the throughput of this box, and what helps.*
+
+A change to the datapath is measured with `scripts/bench.sh --ref <before>
+--ref <after>` (two sites in Docker, see [Development](development.md)): TCP with one and
+several flows, packets per second with small UDP datagrams in several flows
+(offloads off, so that every packet costs what it costs), the CPU of every
+core, and every drop on the way; per measurement it says whether the
+difference stands out of the noise. `scripts/bpf-cost.sh` gives what each
+block of the BPF programs costs per packet on the kernel of the box, in
+both variants (through helpers and directly), and what the program of a
+trunk port costs per frame on a veth pair without and with a tap (cloned
+frames, which a program that writes directly copies first), as a filter of
+cls_bpf and through a TCX link, round by round right after each other
+(`--veth`: only that, to repeat it).
+`scripts/bench.sh --ref . --ref . --access-a helper` compares the variants
+on one build: A with `WANDERLAN_BPF_ACCESS=helper`, B as the daemon
+decides.
+
+`scripts/vm-bench.sh` measures in VMs on KVM like a Proxmox setup (QEMU in
+a container, virtio-net with vhost; one queue, receive rings of 256 and the
+CPU model `qemu64` unless `--queues`, `--vcpus`, `--rx-ring 1024` or `--cpu
+host` say otherwise; with `--endpoint-on-box` the receiver is the box
+itself) and shows where packets are dropped: in the backlog of a guest, at
+its interfaces, or at the tap of the host when a guest does not keep up.
+
+## Measuring and setting up a VM
+
+Measure between devices behind the trunks, not on the boxes: an iperf3 on a
+box itself costs it every segment twice (as router and as endpoint), and
+the box shares its cores with it. During such a transfer `wanderlan perf`
+on both boxes names what limits them; `wanderlan speedtest <site>`
+measures the tunnel between the boxes alone; `wanderlan tune <site>`
+measures RPS off and on again.
+
+In a Proxmox VM most of the limits are the VM's:
+
+* **Multiqueue** = number of vCPUs on each network device (Hardware →
+  Network Device → Advanced): with one queue, one vCPU takes every packet.
+* **CPU type `host`** (Hardware → Processors → Type; at least
+  `x86-64-v2-AES` where the VM moves between different hosts): the generic
+  types (`kvm64`, `qemu64`, "QEMU Virtual CPU") lack AES-NI, AVX and PCID;
+  without PCID every system call and interrupt flushes the TLB under PTI.
+* **A receive ring of 1024**: Proxmox gives the virtio devices one from
+  machine version 7.1 on; `qm showcmd <vmid> --pretty | grep queue_size`
+  shows it. With an older machine type: a newer one, or `qm set <vmid>
+  -args '-global virtio-net-pci.rx_queue_size=1024'`. The transmit ring
+  stays at 256 with the tap backend (QEMU takes no more there).
+* **The tap device on the host**: `ip -s link show tap<vmid>i<n>` (`net0`
+  is `i0`). TX drops there are packets the guest did not take in time; the
+  VM does not see them, only the retransmits they cause.
+* **vhost** on (the default for virtio): the host's kernel moves the
+  packets, not QEMU.
+* **BBR at the endpoints**: on the devices that send (not the boxes),
+  `net.core.default_qdisc=fq` and `net.ipv4.tcp_congestion_control=bbr`.
+  CUBIC slows down hard at every single drop, BBR does not.
+
+## Hardware acceleration
+
+What a network card takes over of the tunnel packets depends on the
+interface they leave by and on the card below it. wanderlan sets nothing
+for it; `wanderlan perf` shows what applies (see [What `wanderlan perf`
+shows](#what-wanderlan-perf-shows)).
+
+* **A VPN as the transport** (WireGuard, a tun or tap device, PPP): no
+  offload of a network card applies to the tunnel packets inside it.
+  WireGuard segments and checksums them in software and spreads its crypto
+  over the cores; a VPN in user space does all of it there.
+* **Small boards** (Raspberry Pi 4 and 5: `bcmgenet`, `macb`; RK3328 like
+  the NanoPi R2S: `stmmac`; USB adapters with `r8152`) have no tunnel
+  offloads: the CPU segments and checksums every tunnel packet.
+* **Server cards on a plain transport** (ice, i40e, mlx5, some ixgbe):
+  every VXLAN socket announces its port to the cards that keep a table of
+  UDP tunnel ports, so 51822 gets there by itself while the table has room
+  (`ethtool --show-tunnels <card>`). Such a card segments the tunnel
+  packets (tunnel TSO), checks their inner checksums and spreads them over
+  its receive queues by their inner flows (inner RSS), which also spreads
+  a tunnel through NAT (one outer source port) on the receiving box.
+  Behind a VLAN interface, bond or bridge the cards below it count.
+* **A VM with virtio**: a guest hands unsegmented tunnel packets to its
+  host from Linux 6.17 on, where the host offers it (`host_tunnel`, QEMU
+  10.2). A guest kernel 6.18.y or 7.1+ is needed (6.17 and 7.0 lack the
+  fix 86c51f0f2313 for the checksums of tunnel packets that are not
+  segmented); Debian 13's 6.12 has none of it. Proxmox VE turns
+  `host_tunnel` off from machine type 11.0+pve1 on and offers it per
+  network device: `host-tunnel=1`, with a QEMU machine type of 10.2 or
+  newer.
+* **The outer UDP checksum**: a tunnel whose packets leave by an Ethernet
+  interface carries one (the card computes it); the receiving kernel takes
+  the sum over the whole packet from the card's check of it, so the inner
+  TCP checksum costs no pass over the data of its own. Through WireGuard,
+  PPP or tun the tunnels are made without one: WireGuard would compute it
+  in software and gain nothing. So they are where the cards segment tunnel
+  packets only without one (`tx-udp_tnl-segmentation` on,
+  `tx-udp_tnl-csum-segmentation` off): with it the CPU would segment them.
+* **The fast path of a [local breakout](local-breakout.md)** (an nftables
+  flowtable) forwards established connections past connection tracking,
+  routing and filtering, in software: a veth pair is on the way, and no
+  card offloads a flowtable through one.
+
+wanderlan uses no tc flower, switchdev or XDP:
+
+* **tc flower and switchdev** (unpacking VXLAN and forwarding in the
+  card's eSwitch) need cards with an eSwitch and take the frames past the
+  bridge and the BPF programs of wanderlan: MSS clamping, the VLAN
+  mappings, the learning of clients and the breakout would be gone for
+  every offloaded flow.
+* **XDP** has no bridge, no unpacking of VXLAN with GRO and no IP stack for
+  the breakout; all of that would have to be built again in BPF, and of
+  the small boards only `stmmac` has native XDP (`bcmgenet`, `macb` and
+  `r8152` do not).
+
+### What `wanderlan perf` shows
+
+`wanderlan perf` names, per interface the tunnel packets leave by (with
+the peers whose tunnels do, where there are several), whether it is a VPN,
+a virtual interface without a card of this box (a container), or which
+cards are below it with their driver; whether they segment tunnel packets
+(also with an outer UDP checksum) and whether the tunnel port is in their
+port table. Advice comes only where it helps: a port table without the
+tunnel port (it may be full), tunnel offloads offered but switched off
+(`ethtool -K`), a virtio device whose host does not segment for it.
+`wanderlan perf --json` has the same in `offloads` (`interface`, `peers`,
+`driver`, `l3`, `tunnel_tso`, `tunnel_csum_tso`, `port_known`,
+`rx_queues`).

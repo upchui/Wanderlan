@@ -1,0 +1,354 @@
+[← README](../README.md) · [Documentation](README.md)
+
+# How it works
+
+## On each site
+
+The daemon creates, and removes again whenever the service ends (a stop,
+an update, a crash or a kill: systemd then runs `wanderland --cleanup`, and
+once more before every start in case that could not run):
+
+* `br0`: a bridge with VLAN filtering, STP off, no default VLAN and no
+  netfilter calls of its own (if `br_netfilter` is loaded, e.g. by Docker,
+  with `net.bridge.bridge-nf-call-iptables = 1`, untagged frames still pass
+  iptables; the daemon warns about it), counting the traffic per VLAN and port
+  (`vlan_stats_per_port`), with the trunk as a port. The kernel takes the
+  counters only from a new bridge, so a bridge of an older version is built
+  anew once (a short interruption); on a kernel without them the bridge
+  stays as it is and the traffic per VLAN is not shown;
+* `wl-<interface>`: the same for every further trunk ("trunk per tunnel");
+* `vx<identity>`: a VXLAN tunnel, named by the start of the identity of
+  the peer (13 characters of base32, `vxk3fa…`; `ip link` shows its
+  alias `wanderlan <peer>`; a peer of an older version without an identity:
+  `vx-<peer>`), so a rename keeps it and two peers with the same name have
+  their own (UDP 51822, the VNI of the two identities,
+  no learning, no DF outside, a UDP checksum only over Ethernet, MTU 1500) to its server,
+  to each of its clients and, on a server, to every other server. It sends
+  from any address of the box; where to is its default FDB entry
+  (`bridge fdb show dev <tunnel>`: `00:00:00:00:00:00 dst …`), for a client
+  behind NAT the address and port its packets come from. In `nat` mode
+  both ends send from the tunnel port, otherwise from a port per
+  connection. The ports between servers are `isolated` (split horizon: a
+  frame from one server is never forwarded to another server); the ports of
+  clients and uplinks are ordinary ports, a tree that is loop-free by itself;
+* the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
+  on every tunnel the VLANs both ends take part in;
+* on the trunk ports, the tunnels and the uplinks, at most one BPF program
+  per interface and direction,
+  on a TCX link (kernel 6.6 and later: called straight from the hook of
+  the interface, after the TCX programs of other software there, before
+  every filter of tc; the link and its program pinned in
+  `/sys/fs/bpf/wanderlan` as `<ifindex>-<i|e>` and `<ifindex>-<i|e>-prog`)
+  or else on its `clsact` qdisc (tc priority `0xc200`, handle 1, direct
+  action), that does everything wanderlan does there: the VLAN mappings of a trunk
+  port; on a tunnel, clamping the MSS of TCP SYNs (both ways) and splitting
+  the packets; on the way out of a tunnel through NAT, its source port
+  (`nat=51822`: the VXLAN interface sends from the tunnel port or the port
+  above, as Linux includes the upper end of a port range since March 2026;
+  the program gives every packet a flow hash from which the kernel picks
+  the tunnel port); on the way in of every uplink (an interface that is up,
+  with an IPv4 address, not the loopback, not of wanderlan and no port of a
+  bridge, bond, team or Open vSwitch, but maybe of a VRF: the bridge or bond
+  itself; not where a classic `ingress` qdisc or a filter of other software
+  is in its place, which the log says once), the keepalives of the clients (`learn=51822`, `l3`
+  on one without an Ethernet header such as WireGuard or PPP; a frame longer
+  than a keepalive can be, 150 bytes, costs it a comparison): their source
+  address and port go into a map of the daemon (`wl_learn`, by tunnel port
+  and VNI, with the time of the last one); there too, with `rps_tunnel`,
+  the flow hash of the tunnel packets is cleared (`rehash=51822`, see
+  [Performance](performance.md)), and on every box with tunnels the ECN of
+  a tunnel packet reaches the tagged frame inside (`ecn`: the kernel
+  combines the ECN of the outer and the inner header as RFC 6040 says only
+  for untagged frames, and every frame through a tunnel has a tag; so a CE
+  that a queue on the way set outside goes into the IPv4 or IPv6 header
+  behind the tag, an outer ECT(1) makes an inner ECT(0) ECT(1), an inner
+  Not-ECT packet under CE is dropped, and the outer ECN bits are cleared;
+  a frame without ECN bits outside costs it reading two bytes; on the way
+  into the tunnel the kernel takes the inner ECN outside already); on the
+  way out of a tunnel of a site that passes VLANs on between servers, its split horizon
+  (`split=2`: frames of the VLANs of its groups that came in through
+  another tunnel of the group, here from two, go no further, see
+  [Loops](#loops)); on the way out of
+  the other ports of the bridge of a trunk in one switch network with a
+  peer, the broadcast flag in its DHCP requests (`dhcp=ens19.30`, see
+  [Troubleshooting, "DHCP replies get lost"](troubleshooting.md#dhcp-replies-get-lost)). What it does is constants in
+  its code, so a frame it has nothing to do with leaves after a comparison
+  or two, and goes on to the programs and filters after it (of other
+  software); a change loads a new program that replaces the old one in
+  place (`BPF_LINK_UPDATE` of its TCX link, with the program in place as
+  the old one; on cls_bpf a replace of its filter). `wanderlan status`
+  (`BPF programs:`, per interface and direction, `tcx` or `cls_bpf`) shows
+  it with what it does, `wl i… vlan=20x,30x,130>30` (the direction, the
+  hash of what it does, then each part: here the VLAN rules) or `wl e…
+  mss=1406/1386 frag=1446`; on cls_bpf `tc filter show dev <interface>
+  ingress|egress` shows that name too, on TCX `bpftool net show` lists the
+  link; `bpftool prog show` names the programs `wl_i_…` and `wl_e_…`
+  (the hash: the daemon keeps what they do in
+  `/run/wanderlan/tcx-names`, for one that starts while they are there).
+  A TCX link goes with its last reference, hence the pins: the programs
+  stay while the daemon restarts, as filters do; a daemon that starts uses
+  a pin only where its link is a TCX link of that interface and direction
+  that the kernel lists there (the pin of an interface that is gone, or of
+  an index another one has now, goes). Frames split,
+  Packet Too Big sent and frames the VLAN rules drop are counted per
+  interface into a map of the daemon (`wl_count`, one value per CPU; the
+  status shows them). On cls_bpf a filter of other
+  software in that place, or a classic `ingress` qdisc instead of
+  `clsact`, is left alone (the mappings of that port, or the split horizon
+  of that tunnel, then stop with an error that says so); a TCX link takes
+  no such place. The qdisc goes
+  with the last program where nothing else is on it, on an uplink too:
+  an empty `clsact` qdisc other software added there goes with it (an empty
+  one does nothing, and wanderlan leaves nothing behind). The
+  filters of older versions (flower rules recognised by their action cookie
+  `wl:…`, `wl-vlan …`, `wl-frag-…`) are removed or replaced with the next
+  reconcile, after the program is in place (flower rules that would run
+  after it before; those that translate VLANs before a TCX program, after
+  which they would run). A program found the other way (TCX or cls_bpf) by
+  a daemon that decided otherwise moves: at once where not both translate
+  VLANs (the new one first; every other part does the same to a frame
+  twice), else the old one first (a gap of a millisecond or so; translated
+  twice, a frame could land in another VLAN). Right before it a small
+  program of wanderlan may be there for a while, which looks and lets
+  every frame pass: the counter of a speed test on a tunnel (`wl speed
+  …`), the marker of the switch check on a trunk (`wl marker …`, at most
+  2 s every 30 s) and its DHCP watch on a trunk and its tunnels (`wl watch
+  …`, while the trunk is in one switch network with a peer). On TCX each
+  is a link of the daemon right before the program of wanderlan (first
+  where there is none), not pinned: it goes with the daemon. On cls_bpf
+  it is a filter at `0xc1ff` (handles 1, 2, 3); one a stopped daemon left
+  goes with the next reconcile;
+* no nftables table `bridge wanderlan` any more. What 1.1.x had there (the
+  split horizon `wl split`, the MSS clamping in chain `wl-mss`, the
+  broadcast flag of DHCP requests `wl dhcp-bcast`, on some kernels the VLAN
+  translation) goes with the next reconcile: after the programs that do it
+  now are in place, the VLAN translation before the programs that
+  translate;
+* with a [local breakout](local-breakout.md), per VLAN and segment a veth
+  pair: `wlbp<vid>` is a port of the bridge (only in that VLAN, untagged,
+  with a static forwarding entry), `wlbo<vid>` its other end in the IP stack
+  of the box (MAC `02:77:6c:…`, address `192.0.0.8/32`, the IPv4 dummy
+  address of RFC 7600, as the sender of its ARP requests, so no real
+  address gets into the caches of the devices). The BPF program of the
+  trunk port rewrites the destination MAC of the frames that come in with a
+  public destination to that of `wlbo<vid>` (`bo=44`: the VLANs; IPv6 only
+  to a router of the VLAN, which it and the programs of the tunnels learn,
+  `gw6=44`, into a map of the daemon, `wl_rtr6`), so the bridge delivers
+  them there instead of to the tunnel; only once everything else of the
+  breakout is in place, and it stops before that goes. The programs of the
+  tunnels and trunk ports on the way out (`bodrop`) keep everything of the
+  breakout away from the tunnels (a frame for a router, even while its port
+  is gone, or one from its port), let only its answers, ARP and neighbour
+  discovery (and SSDP of its own UPnP) reach the trunk ports, and hide the
+  SSDP of the gateway of the network from a VLAN with UPnP of its own; that
+  of `wlbp<vid>` lets only the frames from a trunk port to its router
+  through. The table `inet wanderlan-breakout` marks their connections,
+  clamps the MSS and masquerades them; the table `bridge
+  wanderlan-breakout` of 1.1.x goes with the next reconcile, once the
+  programs are in place. The answers find
+  `wlbo<vid>` by their mark (routing rules and tables of protocol 87, so the
+  box never needs to know the addresses of the VLAN; a chosen uplink gets a
+  table with its default route). Forwarding is switched on where it is
+  needed (IPv4 on `wlbo*` and the uplinks, IPv6 for the whole box: the
+  kernel has no switch per interface; `accept_ra = 2` on the uplinks, so
+  they keep their router advertisements); what was changed is written down
+  first (`/var/lib/wanderlan/breakout-sysctl`) and put back when the
+  breakout ends or the service stops. The unit may write
+  `/proc/sys/net/ipv{4,6}/conf` for that, the rest of `/proc/sys` stays
+  read-only. All of it runs in the kernel; only the breakout traffic is
+  connection-tracked;
+* where connection tracking is loaded and tunnel packets skip it
+  (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
+  rules. What 1.1.x had there besides (the rules `wl learn` with their sets
+  `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
+  next reconcile, after the programs that do it now are in place;
+* with `shape` (see [Performance](performance.md)): a `cake` root qdisc on
+  each tunnel interface, handle `574c:` (`tc qdisc show dev <tunnel>`:
+  `qdisc cake 574c: root … bandwidth … besteffort … nonat`). It goes with
+  the tunnel, and with `shape = "off"`; a root qdisc with another handle
+  is someone else's and is never replaced or removed.
+
+Everything it creates carries the interface alias `wanderlan` (a tunnel
+`wanderlan <peer>`); foreign interfaces are never touched (a foreign `br0`
+or `vx*` stops the
+configuration with an error). After a restart it adopts what is there
+without changes, but the programs that use a map of the daemon that loaded
+them (those that learn where the clients are, those that learn the IPv6
+routers of a breakout or send IPv6 to them; the maps are not pinned, only
+the TCX links): a new daemon puts its own in their place, all that share a
+map. After a topology
+change it flushes the learned MAC addresses, again after 10 s and 30 s
+while the other sites follow.
+
+## Synchronisation
+
+The daemons talk to their tunnel neighbours over UDP on the control port
+every 5 s: reachability, round trip, path MTU and the revision and
+fingerprint of their configuration. Every probe carries a tag of the probe
+key and every answer one over the nonce of its request, so an answer proves
+that the neighbour holds its key now; between sites that know each other's
+identity the configuration is fetched with an authenticated exchange
+(`SYNC`), otherwise (a site of an older version, or one that does not know
+the other's identity yet) as before. Each neighbour is told the version it
+should have: servers and the uplink the whole configuration of this site, a
+client only its own part. A site that sees a newer version fetches it over
+TCP and applies it; a server that sees changes of one of its clients fetches
+the client's part and takes over what the client is responsible for (itself,
+the sites below it, the network settings), checked against the rights of the
+client and of the sites below it (their changes come through it). Changes
+received this way are confirmed automatically as soon as a neighbour answers
+with them in effect. A newer revision with the same content (a change
+elsewhere in the network that does not concern this site) is taken over
+without applying anything.
+
+If a server cannot take over a change of its client (e.g. a new client with a
+name that is already used in the network), it marks the client as `refused`
+and tells it why. After 15 s the client takes the server's configuration
+back and shows the reason in its overview and in `wanderlan status`. A
+refused configuration is not fetched again for 10 minutes.
+
+A change that is based on an outdated revision is refused ("wait for the
+sync, reload and try again"). Changes made at two servers at the same time
+(neither knew the other's yet) are put together: every network carries the
+fingerprints it was made from, so a server that gets a newer network lacking
+its own change merges both, setting by setting and site by site; where both
+changed the same, the newer one's is kept, and the log names it. If where
+both started is not known any more (e.g. after a restart), the newer network
+applies and the change made here is kept in `network.toml.lost-<revision>`
+with a warning. A client sends its change to its server before it fetches a
+newer network, and a change made on an older view is put onto the current
+one.
+
+`systemctl reload wanderland` (SIGHUP) takes the files as confirmed, without
+a countdown and rollback. A file edited by hand with the revision it had gets
+the next one, so that it reaches the other sites; a file with a lower
+revision (an old copy put back) takes the network of the peers instead.
+Invalid files change nothing; the log and the journal say why. While a change
+waits for confirmation a reload waits too: once the change is confirmed, the
+edit is put onto it (if both changed the same, the edit is kept as
+`*.edited` instead), or after a rollback the files are read as they are.
+
+## MTU and MSS
+
+The daemon measures the path MTU to every neighbour by binary search with UDP
+probes that have the DF bit set: at start, every `mtu_probe_interval` and
+when a neighbour becomes reachable again. TCP SYNs (and SYN-ACKs) entering
+or leaving a tunnel port are clamped to
+
+`MSS = path MTU − 20 (outer IP) − 8 (UDP) − 8 (VXLAN) − 18 (Ethernet + VLAN tag) − 40 (inner IP + TCP)`
+
+(IPv6: 20 bytes less; ports without a measurement use the smallest measured
+path). The BPF program of the tunnel does it, both ways (`wanderlan
+status` shows `mss=1406/1386` at the tunnel, IPv4/IPv6). SYNs that
+arrive through a tunnel for the box itself and the packets the box routes
+into the bridge are clamped too (harmless: the value fits the tunnel); the
+SYNs the box sends itself are not. A kernel without BPF (`wanderlan
+kernel`) clamps nothing. Larger packets still arrive, also with DF set: the
+tunnel packets are fragmented on the way (no DF outside) and put together
+at the other end.
+
+MSS clamping only reaches TCP that the box sees in the clear. UDP (a VPN of
+the devices such as IPsec/ESP or WireGuard, QUIC, video calls) and ping have
+no MSS, and TCP inside a VPN is encrypted: their packets depend on the
+fragments. Some paths lose them (a NAT, a firewall, a provider), and then
+every packet whose tunnel packet is larger than the path is lost, without
+a word to the sender. The box finds such a path: after each measurement of a
+path smaller than a full frame it sends one more probe of a full frame
+without DF. If it gets no answer, it logs `Fragmented packets to "<peer>"
+are lost on the way` and from then on splits the IPv4 packets towards that
+peer itself: a packet larger than the path MTU − 54 (1446 bytes on a path
+of 1500) leaves as two IPv4 fragments (DF cleared, as VPN gateways do), each
+of which fits the tunnel; the destination puts them together. The fragments
+keep the hash of their flow, so the tunnel sends them from the source port of
+the flow's other packets (the same receive queue at the peer, no
+reordering). This runs in
+the kernel, in the BPF program on the tunnel interface (`wanderlan status`
+shows `wl e… frag=1446` at the tunnel, egress); a packet that fits costs one
+comparison. The status says it at the tunnel (`wanderlan status`, the peer
+details of the terminal UI), and the log when the path heals. The setting
+`fragments` decides it per box (`wanderlan settings fragments …`, Settings
+`8`): `auto` (the default) as described, `inside` towards every peer whose
+path is smaller than a full frame, `outside` never.
+
+IPv6 may only be split by its sender. Towards such a peer the box answers an
+IPv6 packet too large as an IPv6 router does: it does not send it on, its
+sender gets an ICMPv6 Packet Too Big with the size (as if from the
+destination) and sends smaller (UDP and ping fragmented by the sender, TCP
+with a smaller MSS). TCP needs none of it: its MSS is clamped, every segment
+fits. Not split, fragmented outside as before: IPv4 with options, and UDP
+or TCP of a VM or container on the same host as the box whose checksum its
+network card still computes. A kernel without BPF (`wanderlan kernel`)
+fragments outside only; the status says so.
+
+The program counts what it does there, per tunnel: `wanderlan status` shows
+`frames split 12, Packet Too Big sent 3` below the note at the tunnel (the
+peer details of the terminal UI: `Counted`; `--json`: `split_frames`,
+`ptb_sent`), each frame once however many parts it became. The counters run
+from when the daemon put the program in place and go with it. After a
+restart of the daemon they are not known (`-`, `null`) until the program
+changes: the program in place still counts into the map of the daemon
+before, and is not replaced only for that. A frame that fits passes as
+before; a count costs a lookup and an update of a BPF map.
+
+The programs are checked on the kernels of Raspberry Pi OS (Pi 3/4/400/Zero
+2/CM4 and Pi 5; 5.15, 6.1, 6.6, 6.12, 6.18), Debian 12 and 13 and Ubuntu
+24.04 (arm64), each booted in QEMU with its own verifier and JIT, loaded
+with only the capabilities of the service, in both variants (through
+helpers and directly; the direct one without and with `CAP_PERFMON`):
+`scripts/pi-kernels.sh` says per kernel which way the daemon takes there.
+`wanderlan kernel` says it for the kernel of the box (run as root), and
+`wanderlan status` and Settings (`8`) of the terminal UI the way the
+daemon took, why, and the programs that fell back to helpers. (The
+kernels of Raspberry Pi OS 11, 5.15 and 6.1, are built without the VLAN
+filtering of the bridge, which wanderlan needs; there only the programs are
+checked.)
+
+## Loops
+
+The network itself is loop-free: split horizon between the servers, a tree
+below them. With limits per tunnel the rule is the same per VLAN: the
+tunnels that carry it fall into blocks (parts in which every two tunnels
+lie on a common cycle); a site passes a VLAN on only between tunnels of
+different blocks, so a frame crosses each block in one hop and never comes
+back. Usually the kernel's `isolated` port flag does this; a site that
+passes VLANs on between servers drops those frames in the BPF programs of
+its tunnels instead, on their way out (`wanderlan status` at the tunnel,
+egress: `wl e… split=2`, from two other tunnels; checked on every
+reconcile), and only then drops `isolated`. The programs know a tunnel by
+its interface index, so while a tunnel of such a site is new (or built
+anew), the other tunnels of its groups get their VLANs only once the
+programs know it, one round of the reconcile later.
+The LANs of two sites may still be connected by another path.
+The loop guard watches the forwarding database of every bridge: if a MAC
+address keeps moving between the trunk and a tunnel, between two tunnels or
+between two trunk ports (5 times within 10 s), it shuts a port down: the
+tunnel; between trunk ports only the further one, never the main trunk
+port. It logs it with the command that takes the port up again and shows it
+in the TUI until `wanderlan unblock <site|port>` (`u` on the peer in the TUI;
+a blocked trunk port: `U`) or a confirmed change.
+
+## Operation
+
+`wanderland` runs as the systemd service `wanderland`, as root with
+`CAP_NET_ADMIN`, `CAP_NET_RAW` (for the keepalive frames of the client
+tunnels), `CAP_BPF` (for the BPF programs on the interfaces: MSS
+clamping, VLAN mappings, split horizon, splitting packets, broadcast DHCP
+replies, clients behind NAT) and `CAP_PERFMON` (in effect in a thread of
+the daemon only while it loads a program that reads the frames directly,
+on a kernel that needs it; there the processes the daemon starts, such as
+`nft`, have it too; elsewhere it is dropped for good, nobody has it; see
+[Project decisions](design-decisions.md#cap-perfmon); `wanderlan status` says which way the programs took)
+as its only capabilities and a hardened unit. A program is released as soon as no
+interface uses it, the map of the clients with the daemon. The TCX links
+and their programs are pinned in `/sys/fs/bpf/wanderlan`, which the unit
+makes before the start and lets the daemon write (besides `/sys/devices`
+nothing else of `/sys`); a stop removes them and the cleanup the
+directory, so a stop leaves nothing behind. systemd restarts
+it after a crash: the cleanup removes what the crashed daemon left, the new
+one builds the network again within seconds. An update restarts it the
+same way. Only one daemon
+runs at a time: `wanderland` started from a shell only explains that it is
+the daemon. Logs go to the journal (`journalctl -u wanderland`) and to the
+event log (`wanderlan log`: the last 1000 events of a network, `--net` for
+another one, kept while the daemon runs); both name only the start of an
+invitation code.

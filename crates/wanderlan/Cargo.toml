@@ -54,6 +54,8 @@ assets = [
     ["../../packaging/examples/network.toml", "usr/share/doc/wanderlan/examples/network.toml", "644"],
     ["../../packaging/examples/local.toml", "usr/share/doc/wanderlan/examples/local.toml", "644"],
     ["../../README.md", "usr/share/doc/wanderlan/README.md", "644"],
+    # The pages the README links to, so its links work on the box too.
+    ["../../docs/*.md", "usr/share/doc/wanderlan/docs/", "644"],
     # NetworkManager and systemd-networkd leave wanderlan's interfaces alone
     # (read at their next start; nothing in /etc: the admin overrides them
     # there with files of the same name).

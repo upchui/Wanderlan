@@ -1,0 +1,61 @@
+[← README](../README.md) · [Documentation](README.md)
+
+# Terminal UI
+
+`wanderlan` without arguments starts the TUI: keyboard first, works over SSH
+and needs at least 80×24 (larger terminals show more). `?` shows all keys,
+starting at the section of the current view; the bar at the bottom shows the
+most important ones of each view. Columns are as wide as their content; a
+text cut short ends with `…` and the line below the list shows the selected
+row in full. Every list
+scrolls with Up/Down, PgUp/PgDn, Home and End and shows a scrollbar when it
+holds more than fits; `/` searches in Sites, VLANs, MACs and Log. `--mouse`
+enables the mouse: a click selects a row (a second click opens it), the
+wheel scrolls the list under the pointer, the keys in the bottom bar can be
+clicked.
+
+![The overview of the terminal UI on hq: the tunnel neighbours with round trip, path MTU and traffic, a graph of all tunnels and the known sites](screenshots/overview.svg)
+
+*The overview (`1`): the tunnel neighbours live, the traffic of all tunnels and every known site.*
+
+## Views
+
+| Key | View |
+|-----|------|
+| `1` | Overview: this site with its role, the tunnel neighbours live (reply, round trip, path MTU, MSS, port state, MAC addresses, throughput, config in sync or `refused`), traffic of the tunnels and of every trunk, a graph of all tunnels and the LOAD of each over time (`z`: 2 min, 10 min, 1 h), and all known sites with role and link (`via hq` for sites without a tunnel from here), each server with its clients indented below. One cursor runs through the neighbours and the sites. `Enter` on a neighbour: traffic graph, the VLANs of the tunnel with their live traffic (Up/Down, `Enter` opens one: every port, MACs, graph; `m` its MAC table, PgUp/PgDn scroll its ports), round-trip graph with the lost probes, min/avg/max round trip, jitter, probe loss, counters, where it is probed (its address and ports) and, without answers, what to check (Left/Right: the next neighbour); on a site: its details. `o` on a site takes it online or offline (to the review), `u` / `U` unblock the port of a neighbour / a trunk port, `p` measures the path MTU, `S` runs a speed test to the selected neighbour and `P` shows what limits the throughput of this box (the results of `wanderlan speedtest` and `wanderlan perf`, in a window), `t` optimizes the tunnel to the selected neighbour again (with `rps_transport` or `rps_tunnel` = `"auto"` here or there; also in its details). While a tunnel is optimized (about 30 s), a line above the neighbours, `tuning…` in its row and the status line of every view show it; its details show what was measured and kept, or the setting. |
+| `2` | Sites: name, address, VLANs, role, who changes it ("Changes"), tunnel; clients indented below their server. `Enter`: details (role, address and ports, VLANs, every tunnel with what it carries, mappings, who may change it; Up/Down: the next site). Invite (`i`), open invitations (`I`), online/offline (`o`), new (`n`), edit (`e`: name, address, VLANs, "Server", "Changes"), rename (`N`), delete (`d`), the VLANs of the network (`m`), trunk ports of this host (`l`), unblock the tunnel port to the site (`u`). |
+| `3` | VLANs: the VLANs of the network (`v`), the own VLANs of this site (`o`) and the mappings (`n`, `Enter`, `d`), grouped by tunnel (server → client), with search (`/`) and one tunnel after the other (`f`); conflicts are marked right away. `t` switches to the tunnels: what each carries, its limit (`Enter`, `d`). |
+| `4` | MAC addresses: filter (`/`; `vlan:20` for one VLAN), sort (`s`, `o`). |
+| `5` | Log: live events in local time (`t`: UTC), filter by level (`l`), site (`p`) and text (`/`). |
+| `6` | Setup: new network or join; on a configured site invite (`i`), open invitations (`I`) and reset (`R`). |
+| `7` | Breakout: the [local breakouts](local-breakout.md) of all sites, grouped by tunnel (server → client), per VLAN, with uplink and exceptions; for this site where IPv4 and IPv6 leave now (or why they go through the tunnel) and the traffic, above it the uplinks of this box. New (`n`), edit (`Enter`; `Enter` on the uplink lists the interfaces of this box to choose from), remove (`d`), search (`/`), one tunnel after the other (`f`). With UPnP on, the column `UPNP` and the detail lines show the ports its devices opened. |
+| `8` | Settings of this host only (this site, trunk, commit timeout, path MTU check, MSS, its ports, RPS transport, RPS trunk, skip conntrack, fragments, shape, and what the kernel lacks and which way wanderlan takes instead), each with an explanation, the trunk of every tunnel, and the role and rights of this site. `Enter` on a trunk lists the interfaces of the host to choose from (`Space`, `m`: main port). Saved, a setting (also a trunk) is applied at once, not kept in the draft; `c` keeps it. |
+
+<table>
+  <tr>
+    <td width="50%"><img src="screenshots/peer.svg" alt="The details of a peer: its traffic and round trips as graphs, the VLANs of the tunnel"><br><sub>The details of a peer (<code>Enter</code> in the overview): traffic, round trips with the lost probes, the VLANs of the tunnel.</sub></td>
+    <td width="50%"><img src="screenshots/sites.svg" alt="The Sites view: every server with its clients indented below it"><br><sub>Sites (<code>2</code>): every server with its clients below it.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="screenshots/log.svg" alt="The Log view: the events of the network in local time"><br><sub>Log (<code>5</code>): live events, filtered by level, site and text.</sub></td>
+    <td width="50%"><img src="screenshots/help.svg" alt="The help window: every key, starting at the section of the current view"><br><sub>Help (<code>?</code>): every key, starting at the section of the current view.</sub></td>
+  </tr>
+</table>
+
+## Changes, networks and messages
+
+Changes of the network are collected in a draft (the settings of this host
+and its trunk ports are applied when saved); the status line says how many it holds,
+and new or changed rows are marked `+` or `*`. `a` shows the difference to
+the running configuration and applies it; a banner counts down until it is
+confirmed (`c`) or rolled back (`r`, asks first), also while a window is
+open. `x` discards the draft, `q` quits; where a wrong "yes" would lose
+something (reset, discard, roll back, quitting with a draft, closing a form
+with input) Enter means no and only `y` is yes. `B` lists the networks of
+the box and switches to another (`wanderlan --net <name>` starts there); the
+top line names the network when the box has several. Messages that do not fit get
+a second line, `M` shows the last ones, and the status line of every view
+names problems of this site (an error, blocked ports, refused changes,
+tunnels that are down). When the daemon is not reachable (`no daemon` in the
+status line), the TUI shows the state of the service and its last log lines
+and keeps trying.

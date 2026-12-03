@@ -1,3 +1,5 @@
+[← README](../README.md) · [Documentation](README.md)
+
 # Open questions
 
 Points that were deliberately not decided during the implementation and
@@ -44,8 +46,8 @@ need a decision by the project owner.
    stops; it could load the split horizon alone instead.
 7. **Direct packet access and `CAP_PERFMON`.** The programs read the
    headers and write the MAC of a breakout directly where the kernel takes
-   it (a probe at the start of the daemon, see README "Project
-   decisions"). On 5.15 and early 6.1 (Raspberry Pi OS 11) the verifier
+   it (a probe at the start of the daemon, see [Project
+   decisions](design-decisions.md#cap-perfmon)). On 5.15 and early 6.1 (Raspberry Pi OS 11) the verifier
    takes that only with `CAP_PERFMON`, which the daemon raises only while it
    loads such a program; but what it loads so, it leaves without its
    hardening against Spectre (variants 1 and 4: no masking of pointer

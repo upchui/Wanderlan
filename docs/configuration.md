@@ -1,0 +1,165 @@
+[← README](../README.md) · [Documentation](README.md)
+
+# Configuration
+
+Two files in `/etc/wanderlan/`, both maintained by the daemon:
+
+* `network.toml`: the network. A server holds the whole network; a client only
+  its part of it (itself, its server, the sites below it). The daemons keep the
+  files in sync.
+* `local.toml`: this host only, never synchronised.
+
+Every reference to a site is its **identity** (the public key of its box,
+see [Identities and keys](concepts.md#identities-and-keys)): the name of a site is
+only what it is called, it may change, and two sites may have the same one.
+The daemon writes the names as comments next to the identities.
+
+`local.toml`:
+
+```toml
+self = "Ab3dK9xQ…="  # hq: which site of network.toml this host is
+trunk = "ens19"     # the interface carrying the VLANs (several: ["ens19", "ens22"])
+
+# Optional: the tunnel to dc uses a trunk of its own (a segment of its own).
+[tunnels."Hq7pR2mT…="]  # dc
+trunk = "ens20"
+```
+
+`network.toml` on `hq` (a server). Every site is a table
+`[site."<identity>"]` with everything about it: its name, its server, its
+VLANs, its mappings and the limits of its tunnels.
+
+```toml
+[network]
+# vlans = "all"               # VLANs of every site without its own list
+# The defaults of the sites without their own (`wanderlan settings`):
+commit_timeout = "60s"        # changes are rolled back unless confirmed in time
+# mtu_probe_interval = "5m"   # how often the path MTU to each peer is measured
+# mss = 1300                  # fixed TCP MSS instead of measuring
+# control_port = 51821        # UDP/TCP port for probes, sync and joining
+revision = 12                 # maintained by wanderlan
+
+[site."Ab3dK9xQ…="]
+name = "hq"
+address = "10.8.0.1"          # address in the transport network
+
+[site."Hq7pR2mT…="]           # a second server (no `server`)
+name = "dc"
+address = "10.8.0.2"
+
+[site."Zp7mW2rT…="]
+name = "office"
+address = "10.8.0.11"
+server = "Ab3dK9xQ…="  # hq     a client of hq
+changes = "server"            # only hq changes its tunnel ("client", "both")
+vlans = "10,20"               # office only takes part in VLANs 10 and 20
+map = { 20 = 120 }            # source VLAN 20 = VLAN 120 at office
+
+[site."Lx4nB8qS…="]
+name = "lab"
+address = "10.8.0.12"
+server = "Ab3dK9xQ…="  # hq
+changes = "both"              # hq and lab change its tunnel
+online = false                # joined, not taken online yet
+map = { 30 = "native" }       # source VLAN 30 = untagged at lab
+tunnel_vlans = { "Ab3dK9xQ…=" = "30-40" }  # hq: that tunnel carries at most 30-40
+# VLAN 30 reaches the internet through lab's own uplink, except 203.0.113.0/24
+breakout = { 30 = { except = ["203.0.113.0/24"] } }
+```
+
+(The identities are 44 characters each; shortened here.) `map` reads like
+the VLAN mapping view: `source VLAN = VLAN on the trunk of this site` (or
+`"native"` for the untagged traffic). The `network.toml` of `lab` contains
+only `hq` (as its server) and `lab`.
+
+Names are for people. The daemon writes, sends and compares only this form;
+a site without a box yet (added by hand) has a placeholder instead of an
+identity (marked with a comment) until a box joins as it. Edited by hand,
+a file may name sites by their names: `server = "hq"` (a name only one site
+has), `self = "hq"`, or a new site as `[site.hq]` with its address. The
+daemon replaces them with the identities when it applies or loads the file
+(also after `systemctl reload wanderland`) and writes it back in this form.
+The forms of older versions are read the same way: `[site.<name>]` tables
+(1.0.21 and later) and `[[site]]` with `name`, `[[map]]`, `[[tunnel]]`
+(1.0.20 and older); the file as it was is kept as `network.toml.v1` or
+`.v2`. Versions before this one read only those forms: update all sites,
+until then the older ones get no changes.
+
+## Settings
+
+Every site sets its own settings, each on itself (`wanderlan settings`, or
+Settings `8` in the terminal UI): the commit timeout, the path MTU check
+and a fixed MSS in its `local.toml`, its ports in its own entry of the
+network (the other sites connect there; only the site itself may change
+them). The values of `[network]` are only the defaults of the sites
+without their own; they cannot be changed any more (they would change the
+other sites).
+
+A setting takes effect when it is applied (in the TUI when it is saved;
+`c` or `--confirm` keeps it, otherwise it is rolled back after the commit
+timeout). New ports reach the other sites at once: every probe carries the
+control and tunnel port of its site, so they follow right away (and back
+after a rollback) and get the network with them later. The old control
+port keeps answering until every peer probes the new one, also for a
+client behind NAT that only learns the new port there; a peer that is
+off meanwhile still finds it when it comes back, as long as the daemon
+was not restarted in between.
+
+![The Settings view of the terminal UI: the settings of this box, each with an explanation](screenshots/settings.svg)
+
+*Settings (`8`): the settings of this box, each with an explanation.*
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `network.vlans` | all | VLANs of every site without its own list. Missing, empty or `"all"`: every VLAN and the untagged traffic. Otherwise e.g. `"native,10-50"`, `"10,20,30-40"` or `[10, "20-30"]`. |
+| `network.commit_timeout` | `60s` | Default time to confirm a change (10 s to 1 h). |
+| `network.mtu_probe_interval` | `5m` | Default interval of the path MTU measurement (at least 10 s). |
+| `network.mss` | unset | Default fixed TCP MSS (536 to 1460) instead of the measured value. |
+| `network.control_port` | `51821` | Default UDP and TCP port of the daemons. |
+| `network.tunnel_port` | control port + 1 (`51822`) | Default UDP port of the tunnels (VXLAN). |
+| `network.revision` | `0` | Revision counter of the sync; raised by the daemon. |
+| `[site."<identity>"]` | | One table per site, by the identity of its box. |
+| `site.<id>.name` | | What it is called: `a-z`, `0-9` and `-`, at most 12 characters. Two sites with identities may have the same one. |
+| `site.<id>.address` | | Unique IPv4 address of the site in the transport network (clients behind one NAT share it). |
+| `site.<id>.server` | none | The site this one is a client of (its identity); none: a server. |
+| `site.<id>.changes` | `both` | Of a client: who changes its tunnel to its server (its VLANs, mappings, the VLANs of that tunnel, breakouts, online state): `"server"`, `"client"` or `"both"`. Invitations write `"server"` unless chosen otherwise. A server has none (every server). |
+| `site.<id>.online` | `true` | `false`: the tunnels of the site stay down. Sites that join start with `false`. |
+| `site.<id>.vlans` | `network.vlans` | VLANs this site takes part in. |
+| `site.<id>.own_vlans` | none | The site's own VLANs: on its trunk and towards its own clients, never towards its server. The site itself may always change them. |
+| `site.<id>.map` | none | VLAN mappings of a client: `{ <source VLAN> = <mapped VLAN> }`. The source VLAN is the VLAN in the network (one of the VLANs of the site, not 1), the mapped VLAN its ID on the site's trunk or `"native"` (untagged), e.g. `{ 30 = "native", 40 = 140 }`. At a server: a warning (new ones are refused). |
+| `site.<id>.tunnel_vlans` | none | The most the tunnel to another site (its identity) carries (on top of the VLANs of both sites), e.g. `{ "Hq7pR2mT…=" = "30-40" }`; `"none"`: no VLAN at all. At one of the two sites. |
+| `site.<id>.control_port` | `network.control_port` | UDP and TCP port of this site's daemon. Only the site itself changes it (`wanderlan settings control-port`). |
+| `site.<id>.tunnel_port` | its own control port + 1; without one, `network.tunnel_port` | UDP port of this site's tunnels; a tunnel through NAT also sends from the one above. Only the site itself changes it. |
+| `site.<id>.breakout` | none | [Local breakout](local-breakout.md) per VLAN of a client (not of a server; its ID in the network; untagged: 1): `{ <VLAN> = { uplink = "<interface>", except = [<networks>], upnp = true } }`, all optional, e.g. `{ 10 = {}, 20 = { uplink = "ens20", except = ["203.0.113.0/24"], upnp = true } }`; `upnp`, `natpmp` (default `true`): see [UPnP](local-breakout.md#upnp-and-nat-pmp-of-a-breakout). Older sites do not read a network with it: update all sites first. |
+| `self` (local) | | Which site of `network.toml` this host is (its identity). |
+| `trunk` (local) | | The interface carrying the VLANs, or several (`["ens19", "ens22"]`, bridged like switch ports, the first is the main port). |
+| `tunnels."<identity>".trunk` (local) | `trunk` | A trunk of its own for the tunnel to that site: one interface or several. A port belongs to one segment. |
+| `commit_timeout` (local) | `network.commit_timeout` | Time to confirm a change on this site (10 s to 1 h). |
+| `mtu_probe_interval` (local) | `network.mtu_probe_interval` | How often this site measures the path MTU (at least 10 s). |
+| `mss` (local) | `network.mss` | Fixed TCP MSS (536 to 1460) on this site's tunnels instead of the measured value. |
+| `rps_transport` (local) | `"off"` | Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS): `"off"`, `"on"`, `"auto"` (measured with the peers, see [Performance](performance.md)). |
+| `rps_trunk` (local) | `"off"` | The same for the trunk ports: `"off"` or `"on"`. |
+| `rps_tunnel` (local) | `"off"` | The same for the tunnel interfaces, after the packets are unpacked (spreads the flows inside a tunnel through NAT): `"off"`, `"on"`, `"auto"`. |
+| `skip_conntrack` (local) | `"clients"` | Which tunnel packets skip connection tracking where it is loaded: `"clients"` (on a site with clients those that come in at its tunnel port, from clients and servers alike), `"all"` (on a server every tunnel packet, both ways), `"off"`. |
+| `fragments` (local) | `"auto"` | Where IPv4 packets too large for the path are split: `"auto"` (by this box towards the peers whose path loses fragments, else the tunnel packets outside), `"inside"` (by this box towards every peer whose path is smaller than a full frame), `"outside"`. See [MTU and MSS](how-it-works.md#mtu-and-mss). |
+| `shape` (local) | `"off"` | A shaper (`cake`) on every tunnel of this site: `"off"`, `"auto"` (90 % of what was measured through each tunnel towards its peer) or a rate such as `"500mbit"`, `"1.5gbit"`. See [Performance](performance.md). |
+| `breakout_fastpath` (local) | `"on"` | The fast path of the [local breakouts](local-breakout.md) of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s. `"on"` (where the kernel has flowtables), `"off"`. |
+
+Every file is checked when it is loaded or applied; problems are reported
+with file and line:
+
+```
+network.toml:24: error: site "office": vlans: VLAN ID 5000 is outside 1-4094
+network.toml:26: error: map #2: source VLAN 60 is not one of the VLANs of site "office" (10,20)
+```
+
+Identities and addresses are unique (names too for sites without a box
+yet), servers are existing sites and never form
+a circle, mappings use VLANs of their site (at most one native mapping
+per site, no mapped VLAN used twice, no source VLAN mapped twice per site),
+`self` exists, and unknown keys are errors (typos). Older files load
+too: `role` and `hub` (wanderlan 0.1) are ignored with a warning, and in the
+old form (`[[site]]`) a site with `managed_by` but without `uplink` is a
+client of its manager. `managed_by` and `self_managed` (before `changes`)
+become `changes`: a manager alone `server`, with `self_managed` `both`, the
+site itself `client`, none `both`.

@@ -1,0 +1,123 @@
+[← README](../README.md) · [Documentation](README.md)
+
+# Troubleshooting
+
+* **The TUI says the daemon is not reachable**: it shows the state of the
+  service and its last log lines; more with `systemctl status wanderland` and
+  `journalctl -u wanderland -e`.
+* **Typed `wanderland` instead of `wanderlan`**: harmless; the daemon only
+  explains what it is and never runs twice.
+* **Permission denied on the socket**: join the group `wanderlan` and log in
+  again, or use `sudo`.
+* **"Operation not supported" or "No such file or directory" when creating
+  interfaces or tables**: the kernel lacks a module (vendor kernels of small
+  boards often do). `wanderlan kernel` names what is missing and what it
+  takes with it.
+* **"the split horizon needs BPF programs"** / **"the split horizon on vx…
+  needs the BPF program of wanderlan"**: this site passes VLANs on between
+  servers (see [Loops](how-it-works.md#loops)), and its tunnels need their BPF programs
+  for it: the kernel runs none (`wanderlan kernel` says what is missing), or
+  a filter of other software sits in their place (remove it).
+* **"trunk interface … is already attached to vmbr0"**: the trunk must not be
+  part of another bridge or bond (on Proxmox: a dedicated NIC for the VM).
+* **"interface br0 already exists and was not created by wanderlan"**: remove
+  or rename it; wanderlan does not touch foreign interfaces.
+* **A new site gets no traffic**: it starts offline; take it online on its
+  server (Sites, `o`).
+* **"SYNC FAILED from …" / "Sync" in the peer details / changes refused
+  with "which cannot be applied here"**: the configuration of that peer came
+  but cannot be applied on this box (the reason follows, e.g. a kernel
+  module). Changes here wait for it, so nothing is lost on either side; it
+  is tried again by itself, less and less often (at most every 10 minutes,
+  at once when the peer has another revision).
+* **Tunnel up but no traffic in a VLAN**: the VLAN must be one of the VLANs of
+  both ends (`status` shows the VLANs per tunnel; for two clients also their
+  server's), and the switch port or VM must carry it tagged. UDP to the
+  tunnel port (51822) must pass between the site addresses:
+  `tcpdump -ni any udp port 51822`.
+* **Untagged clients get nothing (e.g. no DHCP)**: the site must take part in
+  `native` (the default "all" does), or put its untagged traffic into a VLAN
+  with a mapping. On Proxmox, switch off the firewall (or its MAC filter) on
+  the trunk NIC of the wanderlan VM: it drops frames with foreign source MAC
+  addresses, which is all bridged traffic.
+* **`wanderlan join` fails**: the code is used up, expired (after a day
+  unless created with `--valid`) or wrong, or TCP on the control port of the
+  inviting site is not reachable. A site that does not come up within the
+  commit timeout is removed again; its code works again.
+* <a id="control-probes"></a>**A neighbour "does not answer control probes"**: allow UDP and TCP on the
+  control port between the site addresses.
+* **"waiting for client … to connect"** on a server: no keepalive of the
+  client arrived yet; UDP to the tunnel port (51822) must pass from the
+  client to the server (a firewall in front of the server?). The client
+  sends one every 15 s once its own tunnel is up. A server whose kernel runs
+  no BPF programs (`wanderlan status` says so under "Kernel") never sees
+  one.
+* **"identity not confirmed yet"**: the tunnel waits for an answer to the
+  control probes with the neighbour's key; the probes do not get through
+  (see [above](#control-probes)), or the neighbour runs an older version (update it).
+* **"answers with another key"** / **"wrong key"**: another box answers at
+  the neighbour's address, e.g. one that was reset or a second box behind
+  the same NAT. A reset box joins again with an invitation; every box needs
+  its own address in the transport network.
+* **"another box joined as …"** on a site: its entry now belongs to another
+  box (a reset copy, a cloned machine). Reset this box and join again, or
+  remove the other one.
+* **A breakout VLAN does not reach the internet**: `wanderlan breakout` says
+  where IPv4 and IPv6 leave, or why they go through the tunnel, and which
+  IPv6 routers of the VLAN the box learned (none yet: IPv6 goes through the
+  tunnel until it sees one). `wanderlan status` shows `bo=<VLANs>` at the
+  trunk, ingress, where the frames go to a router. A firewall
+  on the box that drops forwarded traffic (ufw's default, Docker's `FORWARD`
+  policy) must let the traffic from `wlbo*` out to the uplink; the status
+  and the Breakout view (`7`) name such a chain. Where
+  `/proc/sys` is read-only (a container), forwarding must be on already and
+  the source checks loose (`net.ipv4.conf.all.rp_filter = 2`). A VLAN with
+  public addresses of its own (a DMZ) needs its network as an exception.
+  Two segments of one box with a breakout must not use the same addresses.
+* **Large transfers stall**: compare the path MTU in `wanderlan status` with
+  the MTU of the VPN; set `mss` if probes are filtered.
+* **Slower than expected**: `wanderlan speedtest <site>` compares the
+  transport with the tunnel; `wanderlan perf` during a transfer names what
+  limits the box (see [Performance](performance.md)). In a VM, RPS (`rps_transport`,
+  `rps_trunk`) often costs more than it gives: Multiqueue is better.
+* <a id="dhcp-replies-get-lost"></a>**DHCP replies get lost** (`WARNING: DHCP replies for VLAN 114 … get
+  lost`): the trunk of this site and that of a peer hang in one switch
+  network (the status notes that much: `Note: Trunk ens19 is in one switch
+  network with a peer`, harmless as such). The switch sees every device of
+  the mapped VLAN twice: in the mapped VLAN at its own port, in the source
+  VLAN at the port of the peer's trunk. A switch that binds a device to one
+  port (DHCP snooping, UniFi "Rogue DHCP Server Detection", DHCP guarding,
+  port security) may send its DHCP replies to the wrong port; devices lose
+  their address one by one. While a trunk is shared, wanderlan watches the
+  DHCP of the mapped VLAN (small BPF programs on the ingress of the trunk
+  and of its tunnels count the requests and replies per device, `wl watch
+  …`, read every second; without BPF packet sockets take them): once a
+  device's requests go unanswered 3 times in a row, the requests from
+  there ask for broadcast replies (the BPF programs of the other ports of
+  its bridge set the flag as they leave: `wanderlan status` shows
+  `dhcp=<trunk>.<source VLAN>` at the tunnel, egress; until the trunk is alone
+  again); only if they stay unanswered all the same, it warns. Turn those
+  features off for these VLANs, or keep the trunks in separate networks.
+  A DHCP server on this site's own LAN that answers by unicast is
+  invisible to wanderlan: there, requests may count as unanswered although
+  they are not (no harm beyond the broadcast replies and the warning).
+* **A port is BLOCKED**: the loop guard found a loop through another layer-2
+  path between sites; remove it, then `wanderlan unblock <site>` (or the
+  port; `u` on the peer in the terminal UI, `U` for a trunk port).
+* **A file `network.toml.lost-<revision>`** next to `network.toml`: this
+  site and another server changed the network at the same time, and the two
+  could not be put together (where both started was not known any more, e.g.
+  after a restart, or together they were not valid); the log says why. The
+  file is the network as it was here: make the change again if it is still
+  needed, then delete the file.
+* **A change was rolled back**: confirm within the commit timeout (`c`,
+  `wanderlan confirm`).
+* **A change did not arrive at a site**: `wanderlan log` there and on its
+  server shows why (e.g. not allowed for that site, or invalid there).
+* **"Your change was not taken over by …"** on a client, or `refused` in
+  the CONFIG column of its server: the server could not take over the
+  client's change; the reason follows (e.g. the name of a new client is
+  already used in the network, where the client cannot see it). The client
+  runs with the server's configuration again; correct the change and apply
+  it once more. The message goes away with the next change confirmed on the
+  client.
