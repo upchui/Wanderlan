@@ -14,7 +14,7 @@ use std::net::SocketAddrV4;
 use crate::api::BpfWay;
 use crate::breakout::{PORT_PREFIX, ROUTER_PREFIX, is_breakout_name, is_port_name};
 use crate::config::VlanSet;
-use crate::desired::{Desired, OWNER_ALIAS, TUNNEL_MTU};
+use crate::desired::{Desired, OWNER_ALIAS, SEGMENT_PREFIX, TUNNEL_MTU};
 use crate::sys::bpf::Access;
 use crate::sys::breakout::{BreakoutSpec, BreakoutState};
 use crate::sys::hook::{BreakoutHook, HookName, HookSpec};
@@ -617,6 +617,12 @@ pub enum PlanError {
         "interface {0} already exists and was not created by wanderlan; remove or rename it, wanderlan will not touch it"
     )]
     Foreign(String),
+    /// An interface with the name of the bridge of the default trunk exists
+    /// and is not ours.
+    #[error(
+        "interface {0} already exists and was not created by wanderlan; give wanderlan's bridge another name (`wanderlan settings bridge <name>`; before the setup `bridge = \"<name>\"` in local.toml), or remove or rename it, wanderlan will not touch it"
+    )]
+    ForeignBridge(String),
     /// The configured trunk interface does not exist.
     #[error("trunk interface {0} does not exist")]
     TrunkMissing(String),
@@ -680,6 +686,11 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
         ..desired.bridge_options
     };
     let wanted_bridges: BTreeSet<&str> = desired.bridges().collect();
+    // The bridge of the default trunk (`bridge` in local.toml).
+    let default_bridge = desired
+        .default_trunk()
+        .map(|t| t.bridge.as_str())
+        .filter(|b| !b.starts_with(SEGMENT_PREFIX));
     let mut bridge_index: BTreeMap<&str, u32> = BTreeMap::new();
     let mut rebuild = Vec::new();
     for name in desired.bridges() {
@@ -688,6 +699,9 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
             options,
         };
         match actual.links.get(name) {
+            Some(link) if !is_owned(link) && Some(name) == default_bridge => {
+                return Err(PlanError::ForeignBridge(link.name.clone()));
+            }
             Some(link) if !is_owned(link) => return Err(PlanError::Foreign(link.name.clone())),
             Some(link) => match &link.kind {
                 LinkKind::Bridge(has) => {
@@ -733,7 +747,8 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
         return Ok(rebuild);
     }
     // Our bridges: ports may move between them. Bridges whose trunk is no
-    // longer used are removed.
+    // longer used are removed, and the bridge of the default trunk under
+    // its old name: the new one is made above, its ports move there.
     let mut owned_bridges: BTreeSet<u32> = BTreeSet::new();
     for link in actual.links.values() {
         if !is_owned(link) || !matches!(link.kind, LinkKind::Bridge(_)) {
@@ -741,9 +756,15 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
         }
         owned_bridges.insert(link.index);
         if !wanted_bridges.contains(link.name.as_str()) {
+            let reason = match default_bridge {
+                Some(now) if !link.name.starts_with(SEGMENT_PREFIX) => format!(
+                    "the bridge of the default trunk is {now} now; its ports are off a bridge until they are attached there"
+                ),
+                _ => "no tunnel uses its trunk any more".into(),
+            };
             deletes.push(Change::DeleteLink {
                 name: link.name.clone(),
-                reason: "no tunnel uses its trunk any more".into(),
+                reason,
             });
         }
     }

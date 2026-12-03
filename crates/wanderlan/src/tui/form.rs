@@ -733,6 +733,12 @@ impl Form {
                 "established connections of the local breakouts past conntrack and the firewall: on, off",
                 l.breakout_fastpath.as_str(),
             ),
+            Field::text(
+                Setting::Bridge.key(),
+                "Bridge",
+                "the bridge of the trunk and the tunnels; empty: br0",
+                l.bridge.clone().unwrap_or_default(),
+            ),
         ];
         Self::new(FormKind::Local, "This host (local.toml)", fields, draft)
     }
@@ -1982,7 +1988,8 @@ mod tests {
                 "skip_conntrack",
                 "fragments",
                 "shape",
-                "breakout_fastpath"
+                "breakout_fastpath",
+                "bridge"
             ]
         );
     }

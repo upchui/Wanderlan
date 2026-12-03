@@ -1083,6 +1083,10 @@ pub struct Status {
     pub online: bool,
     /// Trunk interface.
     pub trunk: Option<String>,
+    /// The bridge of the default trunk (`bridge` in `local.toml`; an older
+    /// daemon sends none: [`crate::BRIDGE_NAME`]).
+    #[serde(default = "default_bridge")]
+    pub bridge: String,
     /// Shared VLANs.
     pub vlans: Option<String>,
     /// Network revision in effect.
@@ -1406,6 +1410,10 @@ fn default_tag() -> char {
     crate::topology::DEFAULT_TAG
 }
 
+fn default_bridge() -> String {
+    crate::BRIDGE_NAME.to_string()
+}
+
 /// The local breakout of one VLAN in one segment of this site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BreakoutStatus {
@@ -1609,13 +1617,21 @@ impl Interface {
 
     /// True for an interface that can be the trunk: physical or a VLAN,
     /// bond or veth device, not created by wanderlan, not attached to another
-    /// bridge or bond (attached to wanderlan's own bridge is fine).
-    pub fn is_trunk_candidate(&self) -> bool {
+    /// bridge or bond (attached to one of wanderlan's own bridges is fine).
+    /// `interfaces` are those of the host: they tell which are wanderlan's.
+    pub fn is_trunk_candidate(&self, interfaces: &[Interface]) -> bool {
         let kind_ok = matches!(self.kind.as_str(), "" | "vlan" | "bond" | "veth");
-        let master_ok = self.master.as_deref().is_none_or(|m| {
-            m == crate::BRIDGE_NAME || m.starts_with(crate::desired::SEGMENT_PREFIX)
-        });
-        self.is_listed() && kind_ok && master_ok
+        self.is_listed() && kind_ok && self.foreign_master(interfaces).is_none()
+    }
+
+    /// The bridge or bond it is attached to, unless that is one of
+    /// wanderlan's own (by its alias, whatever its name: `bridge` in
+    /// `local.toml` names the one of the default trunk). `interfaces` are
+    /// those of the host.
+    pub fn foreign_master(&self, interfaces: &[Interface]) -> Option<&str> {
+        self.master
+            .as_deref()
+            .filter(|m| !interfaces.iter().any(|i| i.name == *m && i.managed))
     }
 }
 

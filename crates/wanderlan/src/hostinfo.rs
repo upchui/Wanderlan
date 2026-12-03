@@ -215,7 +215,7 @@ pub fn trunk_candidates<'a>(
 ) -> Vec<&'a Interface> {
     let mut list: Vec<&Interface> = interfaces
         .iter()
-        .filter(|i| i.is_trunk_candidate() && !transport.contains(&i.name))
+        .filter(|i| i.is_trunk_candidate(interfaces) && !transport.contains(&i.name))
         .collect();
     list.sort_by(|a, b| a.name.cmp(&b.name));
     list
@@ -307,7 +307,7 @@ dead0\t0000090A\t00000000\t0000\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
             iface("ens18", "", None),
             iface("ens19", "", None),
             iface("docker0", "bridge", None),
-            iface("vx-a", "vxlan", Some("br0")),
+            iface("vx-a", "vxlan", Some("lan0")),
         ];
         let ens18 = ["ens18".to_string()];
         assert_eq!(choose_trunk(&interfaces, &ens18), Ok("ens19".into()));
@@ -318,9 +318,22 @@ dead0\t0000090A\t00000000\t0000\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
         // The address is on wg0, which runs over ens18 (the default route).
         let both = ["wg0".to_string(), "ens18".to_string()];
         assert_eq!(choose_trunk(&interfaces, &both), Ok("ens19".into()));
-        let attached = vec![iface("ens18", "", None), iface("ens19", "", Some("br0"))];
+        // In wanderlan's bridge (whatever its name), not in another one.
+        let ours = Interface {
+            managed: true,
+            ..iface("lan0", "bridge", None)
+        };
+        let attached = vec![
+            iface("ens18", "", None),
+            iface("ens19", "", Some("lan0")),
+            ours,
+        ];
         assert_eq!(choose_trunk(&attached, &ens18), Ok("ens19".into()));
-        let foreign = vec![iface("ens18", "", None), iface("ens19", "", Some("vmbr0"))];
+        let foreign = vec![
+            iface("ens18", "", None),
+            iface("ens19", "", Some("br0")),
+            iface("br0", "bridge", None),
+        ];
         assert_eq!(choose_trunk(&foreign, &ens18), Err(vec![]));
     }
 }

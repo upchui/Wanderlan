@@ -67,6 +67,7 @@ fn setting_of(name: SettingName) -> Setting {
         SettingName::Fragments => Setting::Fragments,
         SettingName::Shape => Setting::Shape,
         SettingName::BreakoutFastpath => Setting::BreakoutFastpath,
+        SettingName::Bridge => Setting::Bridge,
     }
 }
 

@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 14] = [
+pub const ROWS: [SettingRow; 15] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -52,7 +52,13 @@ pub const ROWS: [SettingRow; 14] = [
         key: "trunk",
         label: "Trunk",
         scope: Scope::Local,
-        help: "The interfaces that carry the VLANs to the switch or hypervisor (ports of br0; Enter lists those of this host). Several act like switch ports, the first is the main port. The one the tunnels run over is marked.",
+        help: "The interfaces that carry the VLANs to the switch or hypervisor (ports of the bridge below; Enter lists those of this host). Several act like switch ports, the first is the main port. The one the tunnels run over is marked.",
+    },
+    SettingRow {
+        key: "bridge",
+        label: "Bridge",
+        scope: Scope::Local,
+        help: "The name of the bridge of the trunk and the tunnels: br0, or another where this host has a br0 of its own (at most 15 characters, not wl-*, not the name of a trunk port). A new name makes a new bridge: the trunk and the tunnels are off a bridge for a moment.",
     },
     SettingRow {
         key: "commit_timeout",
@@ -254,7 +260,11 @@ fn tunnel_trunk(draft: &Draft, site: SiteId) -> String {
         Some(ports) if *ports != draft.local.trunk => format!(
             "{} (own segment {})",
             ports.join(", "),
-            bridge_for(ports.first().map_or("", String::as_str), default)
+            bridge_for(
+                ports.first().map_or("", String::as_str),
+                default,
+                draft.local.bridge()
+            )
         ),
         _ => format!("default ({})", draft.local.trunk.join(", ")),
     }

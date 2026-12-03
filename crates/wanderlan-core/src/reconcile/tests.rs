@@ -312,7 +312,8 @@ async fn foreign_interfaces_are_not_touched() {
     let err = reconcile(&net, &desired("heim"), |_| {}).await.unwrap_err();
     assert!(
         err.to_string()
-            .contains("br0 already exists and was not created by wanderlan")
+            .contains("br0 already exists and was not created by wanderlan; give wanderlan's bridge another name"),
+        "{err}"
     );
     assert!(net.take_calls().is_empty());
 
@@ -1756,6 +1757,59 @@ async fn a_tunnel_with_its_own_trunk_is_a_segment_of_its_own() {
     teardown(&net, |_| {}).await.unwrap();
     assert!(net.link("br0").is_none() && net.link("wl-ens20").is_none());
     assert_eq!(net.link("ens20").unwrap().master, None);
+}
+
+#[tokio::test]
+async fn the_bridge_of_the_default_trunk_can_have_another_name() {
+    let net = fresh();
+    run(&net, &desired("heim")).await;
+    let local = "self = \"heim\"\ntrunk = \"ens19\"\nbridge = \"lan0\"\n";
+    let d = derive(&config_with_local(local), &Runtime::default());
+    assert_eq!(d.bridges().collect::<Vec<_>>(), ["lan0"]);
+
+    // From br0: a new bridge, the old one goes and says why, the ports move.
+    let changes: Vec<String> = run(&net, &d)
+        .await
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        changes.contains(&"Deleting interface br0 (the bridge of the default trunk is lan0 now; its ports are off a bridge until they are attached there)".to_string()),
+        "{changes:#?}"
+    );
+    assert!(net.link("br0").is_none());
+    let lan0 = net.link("lan0").unwrap();
+    assert_eq!(lan0.alias.as_deref(), Some(OWNER_ALIAS));
+    assert_eq!(lan0.kind, LinkKind::Bridge(BRIDGE_OPTIONS));
+    for port in ["ens19", "vx-buero", "vx-haus2", "vx-haus3"] {
+        assert_eq!(net.link(port).unwrap().master, Some(lan0.index), "{port}");
+    }
+    assert_eq!(net.vlans("ens19").len(), 41);
+    assert_eq!(
+        net.vlans("vx-haus2").keys().copied().collect::<Vec<_>>(),
+        vec![20, 30]
+    );
+    assert!(run(&net, &d).await.is_empty(), "nothing more to do");
+
+    // A br0 of someone else next to it is left alone, also by the teardown.
+    net.insert_link(LinkState {
+        index: 0,
+        name: "br0".into(),
+        kind: LinkKind::Bridge(BRIDGE_OPTIONS),
+        link_type: crate::sys::ARPHRD_ETHER,
+        alias: None,
+        master: None,
+        admin_up: true,
+        oper_up: true,
+        mtu: 1500,
+        isolated: None,
+        traffic: crate::api::Traffic::default(),
+    });
+    assert!(run(&net, &d).await.is_empty());
+    teardown(&net, |_| {}).await.unwrap();
+    assert!(net.link("lan0").is_none());
+    assert!(net.link("br0").is_some());
+    assert_eq!(net.link("ens19").unwrap().master, None);
 }
 
 #[tokio::test]

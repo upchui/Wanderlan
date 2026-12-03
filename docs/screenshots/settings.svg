@@ -28,51 +28,52 @@
 <text x="201.6" y="63.8" fill="#1b1e24" textLength="16.8">hq</text>
 <text x="25.2" y="80.8" textLength="42">Trunk</text>
 <text x="201.6" y="80.8" textLength="42">ens19</text>
-<text x="25.2" y="97.8" textLength="117.6">Commit timeout</text>
-<text x="201.6" y="97.8" textLength="16.8">1m</text>
-<text x="235.2" y="97.8" textLength="142.8">(network default)</text>
-<text x="25.2" y="114.8" textLength="117.6">Path MTU check</text>
-<text x="201.6" y="114.8" textLength="67.2">every 5m</text>
-<text x="285.6" y="114.8" textLength="142.8">(network default)</text>
-<text x="25.2" y="131.8" textLength="58.8">TCP MSS</text>
-<text x="201.6" y="131.8" textLength="142.8">from the path MTU</text>
-<text x="25.2" y="148.8" textLength="109.2">RPS transport</text>
-<text x="201.6" y="148.8" textLength="25.2">off</text>
-<text x="243.6" y="148.8" textLength="75.6">(default)</text>
-<text x="25.2" y="165.8" textLength="75.6">RPS trunk</text>
+<text x="25.2" y="97.8" textLength="50.4">Bridge</text>
+<text x="201.6" y="97.8" textLength="25.2">br0</text>
+<text x="243.6" y="97.8" textLength="75.6">(default)</text>
+<text x="25.2" y="114.8" textLength="117.6">Commit timeout</text>
+<text x="201.6" y="114.8" textLength="16.8">1m</text>
+<text x="235.2" y="114.8" textLength="142.8">(network default)</text>
+<text x="25.2" y="131.8" textLength="117.6">Path MTU check</text>
+<text x="201.6" y="131.8" textLength="67.2">every 5m</text>
+<text x="285.6" y="131.8" textLength="142.8">(network default)</text>
+<text x="25.2" y="148.8" textLength="58.8">TCP MSS</text>
+<text x="201.6" y="148.8" textLength="142.8">from the path MTU</text>
+<text x="25.2" y="165.8" textLength="109.2">RPS transport</text>
 <text x="201.6" y="165.8" textLength="25.2">off</text>
 <text x="243.6" y="165.8" textLength="75.6">(default)</text>
-<text x="25.2" y="182.8" textLength="84">RPS tunnel</text>
+<text x="25.2" y="182.8" textLength="75.6">RPS trunk</text>
 <text x="201.6" y="182.8" textLength="25.2">off</text>
 <text x="243.6" y="182.8" textLength="75.6">(default)</text>
-<text x="25.2" y="199.8" textLength="117.6">Skip conntrack</text>
-<text x="201.6" y="199.8" textLength="117.6">client tunnels</text>
-<text x="336" y="199.8" textLength="75.6">(default)</text>
-<text x="25.2" y="216.8" textLength="75.6">Fragments</text>
-<text x="201.6" y="216.8" textLength="319.2">auto (inside where fragments are lost)</text>
-<text x="537.6" y="216.8" textLength="75.6">(default)</text>
-<text x="25.2" y="233.8" textLength="42">Shape</text>
-<text x="201.6" y="233.8" textLength="25.2">off</text>
-<text x="243.6" y="233.8" textLength="75.6">(default)</text>
-<text x="25.2" y="250.8" textLength="151.2">Breakout fast path</text>
-<text x="201.6" y="250.8" textLength="16.8">on</text>
-<text x="235.2" y="250.8" textLength="75.6">(default)</text>
-<text x="25.2" y="267.8" textLength="100.8">Control port</text>
-<text x="201.6" y="267.8" textLength="134.4">51821 (UDP, TCP)</text>
-<text x="352.8" y="267.8" textLength="142.8">(network default)</text>
-<text x="25.2" y="284.8" textLength="92.4">Tunnel port</text>
-<text x="201.6" y="284.8" textLength="92.4">51822 (UDP)</text>
-<text x="310.8" y="284.8" textLength="218.4">(follows the control port)</text>
-<text x="8.4" y="301.8" fill="#56b6c2" font-weight="bold" textLength="126">Role and rights</text>
-<text x="201.6" y="301.8" fill="#81848a" textLength="428.4">read only here; Sites (2), e on a site changes them</text>
-<text x="25.2" y="318.8" fill="#81848a" textLength="33.6">Role</text>
-<text x="201.6" y="318.8" fill="#81848a" textLength="344.4">server (connected with the other servers)</text>
-<text x="25.2" y="335.8" fill="#81848a" textLength="58.8">Clients</text>
-<text x="201.6" y="335.8" fill="#81848a" textLength="33.6">shop</text>
-<text x="25.2" y="352.8" fill="#81848a" textLength="84">Changed by</text>
-<text x="201.6" y="352.8" fill="#81848a" textLength="100.8">every server</text>
-<text x="25.2" y="369.8" fill="#81848a" textLength="58.8">Changes</text>
-<text x="201.6" y="369.8" fill="#81848a" textLength="33.6">shop</text>
+<text x="25.2" y="199.8" textLength="84">RPS tunnel</text>
+<text x="201.6" y="199.8" textLength="25.2">off</text>
+<text x="243.6" y="199.8" textLength="75.6">(default)</text>
+<text x="25.2" y="216.8" textLength="117.6">Skip conntrack</text>
+<text x="201.6" y="216.8" textLength="117.6">client tunnels</text>
+<text x="336" y="216.8" textLength="75.6">(default)</text>
+<text x="25.2" y="233.8" textLength="75.6">Fragments</text>
+<text x="201.6" y="233.8" textLength="319.2">auto (inside where fragments are lost)</text>
+<text x="537.6" y="233.8" textLength="75.6">(default)</text>
+<text x="25.2" y="250.8" textLength="42">Shape</text>
+<text x="201.6" y="250.8" textLength="25.2">off</text>
+<text x="243.6" y="250.8" textLength="75.6">(default)</text>
+<text x="25.2" y="267.8" textLength="151.2">Breakout fast path</text>
+<text x="201.6" y="267.8" textLength="16.8">on</text>
+<text x="235.2" y="267.8" textLength="75.6">(default)</text>
+<text x="25.2" y="284.8" textLength="100.8">Control port</text>
+<text x="201.6" y="284.8" textLength="134.4">51821 (UDP, TCP)</text>
+<text x="352.8" y="284.8" textLength="142.8">(network default)</text>
+<text x="25.2" y="301.8" textLength="92.4">Tunnel port</text>
+<text x="201.6" y="301.8" textLength="92.4">51822 (UDP)</text>
+<text x="310.8" y="301.8" textLength="218.4">(follows the control port)</text>
+<text x="8.4" y="318.8" fill="#56b6c2" font-weight="bold" textLength="126">Role and rights</text>
+<text x="201.6" y="318.8" fill="#81848a" textLength="428.4">read only here; Sites (2), e on a site changes them</text>
+<text x="25.2" y="335.8" fill="#81848a" textLength="33.6">Role</text>
+<text x="201.6" y="335.8" fill="#81848a" textLength="344.4">server (connected with the other servers)</text>
+<text x="25.2" y="352.8" fill="#81848a" textLength="58.8">Clients</text>
+<text x="201.6" y="352.8" fill="#81848a" textLength="33.6">shop</text>
+<text x="25.2" y="369.8" fill="#81848a" textLength="84">Changed by</text>
+<text x="201.6" y="369.8" fill="#81848a" textLength="100.8">every server</text>
 <text x="8.4" y="403.8" textLength="604.8">Which site of the network this host is (local.toml, never synchronised).</text>
 <text x="8.4" y="420.8" fill="#81848a" textLength="646.8">Saved, a setting is applied at once; c keeps it, otherwise it is rolled back.</text>
 <text x="571.2" y="488.8" fill="#e06c75" textLength="210">1 blocked, 1 down (see 1)</text>

@@ -19,6 +19,7 @@ The daemon writes the names as comments next to the identities.
 ```toml
 self = "Ab3dK9xQ…="  # hq: which site of network.toml this host is
 trunk = "ens19"     # the interface carrying the VLANs (several: ["ens19", "ens22"])
+# bridge = "lan0"   # the bridge of the trunk, where this box has a br0 of its own
 
 # Optional: the tunnel to dc uses a trunk of its own (a segment of its own).
 [tunnels."Hq7pR2mT…="]  # dc
@@ -133,6 +134,7 @@ was not restarted in between.
 | `site.<id>.breakout` | none | [Local breakout](local-breakout.md) per VLAN of a client (not of a server; its ID in the network; untagged: 1): `{ <VLAN> = { uplink = "<interface>", except = [<networks>], upnp = true } }`, all optional, e.g. `{ 10 = {}, 20 = { uplink = "ens20", except = ["203.0.113.0/24"], upnp = true } }`; `upnp`, `natpmp` (default `true`): see [UPnP](local-breakout.md#upnp-and-nat-pmp-of-a-breakout). Older sites do not read a network with it: update all sites first. |
 | `self` (local) | | Which site of `network.toml` this host is (its identity). |
 | `trunk` (local) | | The interface carrying the VLANs, or several (`["ens19", "ens22"]`, bridged like switch ports, the first is the main port). |
+| `bridge` (local) | `"br0"` | The name of the bridge of the trunk and the tunnels, for a box that has a `br0` of its own: at most 15 characters, not `wl-…`, not the name of a tunnel, a breakout or a trunk port, not the uplink of a breakout (that one may not be called `br0` either: older versions refuse it). Set it before the setup on such a box (the setup keeps it), or later with `wanderlan settings bridge <name>`: a new name makes a new bridge, and the trunk and the tunnels are off a bridge for a moment. Only the default network of a box has this bridge; further networks bridge their trunks in `wl-<trunk>`. |
 | `tunnels."<identity>".trunk` (local) | `trunk` | A trunk of its own for the tunnel to that site: one interface or several. A port belongs to one segment. |
 | `commit_timeout` (local) | `network.commit_timeout` | Time to confirm a change on this site (10 s to 1 h). |
 | `mtu_probe_interval` (local) | `network.mtu_probe_interval` | How often this site measures the path MTU (at least 10 s). |

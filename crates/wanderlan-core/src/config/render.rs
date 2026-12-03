@@ -281,6 +281,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
     if !local.trunk.is_empty() {
         let _ = writeln!(out, "trunk = {}", ports(&local.trunk));
     }
+    if let Some(bridge) = &local.bridge {
+        let _ = writeln!(out, "bridge = {}", quote(bridge));
+    }
     if let Some(t) = local.commit_timeout {
         let _ = writeln!(out, "commit_timeout = {}", duration(t));
     }

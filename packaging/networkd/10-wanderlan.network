@@ -11,10 +11,10 @@
 # which would put DHCP on them. Name= takes shell globs (fnmatch), so the
 # tunnels are named exactly.
 #
-# Not named here: br0, the bridge of the default trunk. An admin's own br0
-# (a .network file of its own) would lose its configuration, and the box
-# its management access with it. networkd leaves an interface that no
-# .network file matches alone anyway.
+# Not named here: br0, the bridge of the default trunk (or the name `bridge`
+# in local.toml gives it). An admin's own br0 (a .network file of its own)
+# would lose its configuration, and the box its management access with it.
+# networkd leaves an interface that no .network file matches alone anyway.
 #
 # A file of the same name in /etc/systemd/network replaces this one (a link
 # to /dev/null switches it off).

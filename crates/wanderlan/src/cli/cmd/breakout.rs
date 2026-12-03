@@ -211,7 +211,7 @@ fn breakout_family(f: &api::BreakoutFamily) -> String {
 /// The breakout lines of `wanderlan status` and `wanderlan breakout`.
 pub(crate) fn print_breakouts(st: &Status) {
     for b in &st.breakout {
-        let segment = if b.bridge == wanderlan_core::BRIDGE_NAME {
+        let segment = if b.bridge == st.bridge {
             String::new()
         } else {
             format!(" ({})", b.bridge)

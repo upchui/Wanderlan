@@ -37,10 +37,12 @@ const LINK_EVENTS: usize = 1024;
 fn link_new(msg: &LinkMessage) -> LinkEvent {
     let mut name = None;
     let mut master = None;
+    let mut alias = None;
     for attr in &msg.attributes {
         match attr {
             LinkAttribute::IfName(n) => name = Some(n.clone()),
             LinkAttribute::Controller(m) => master = Some(*m),
+            LinkAttribute::IfAlias(a) => alias = Some(a.as_str()),
             _ => {}
         }
     }
@@ -51,6 +53,7 @@ fn link_new(msg: &LinkMessage) -> LinkEvent {
         change: LinkChange::New {
             up: flags.contains(LinkFlags::Up) && flags.contains(LinkFlags::Running),
             master,
+            owned: crate::desired::is_owner_alias(alias),
         },
     }
 }

@@ -134,6 +134,9 @@ impl Controller {
                 address: None,
                 online: false,
                 trunk: None,
+                bridge: self
+                    .bridge_on_disk()
+                    .unwrap_or_else(|| wanderlan_core::BRIDGE_NAME.to_string()),
                 vlans: None,
                 revision: 0,
                 fingerprint: String::new(),
@@ -542,6 +545,7 @@ impl Controller {
             address: me.map(|s| s.address.to_string()),
             online: me.is_none_or(|s| s.online),
             trunk: Some(cfg.trunk().to_string()),
+            bridge: cfg.local.bridge().to_string(),
             vlans: me.map(|s| cfg.network.effective_vlans(s).to_string()),
             revision: cfg.network.revision,
             fingerprint: derived.fingerprint.clone(),

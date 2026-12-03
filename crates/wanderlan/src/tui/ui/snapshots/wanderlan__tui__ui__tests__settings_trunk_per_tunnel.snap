@@ -16,7 +16,7 @@ expression: render(&app)
 "│  Changed by           every server                                           █"
 "│  Changes              shop                                                   █"
 "│Trunk per tunnel       this host only; another trunk = own segment            █"
-"│  to office            default (ens19)                                        █"
+"│  to office            default (ens19)                                        ║"
 "│  to lab               ens20 (own segment wl-ens20)                           ║"
 "└──────────────────────────────────────────────────────────────────────────────┘"
 " Local interfaces bridged with the tunnel to lab (Enter lists those of this     "

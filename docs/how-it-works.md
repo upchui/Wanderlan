@@ -8,8 +8,10 @@ The daemon creates, and removes again whenever the service ends (a stop,
 an update, a crash or a kill: systemd then runs `wanderland --cleanup`, and
 once more before every start in case that could not run):
 
-* `br0`: a bridge with VLAN filtering, STP off, no default VLAN and no
-  netfilter calls of its own (if `br_netfilter` is loaded, e.g. by Docker,
+* `br0` (another name where `bridge` in `local.toml` gives one, see
+  [Configuration](configuration.md)): a bridge with VLAN filtering, STP
+  off, no default VLAN and no netfilter calls of its own (if
+  `br_netfilter` is loaded, e.g. by Docker,
   with `net.bridge.bridge-nf-call-iptables = 1`, untagged frames still pass
   iptables; the daemon warns about it), counting the traffic per VLAN and port
   (`vlan_stats_per_port`), with the trunk as a port. The kernel takes the
@@ -190,8 +192,8 @@ once more before every start in case that could not run):
 
 Everything it creates carries the interface alias `wanderlan` (a tunnel
 `wanderlan <peer>`); foreign interfaces are never touched (a foreign `br0`
-or `vx*` stops the
-configuration with an error). After a restart it adopts what is there
+or `vx*` stops the configuration with an error; the bridge can then have
+another name). After a restart it adopts what is there
 without changes, but the programs that use a map of the daemon that loaded
 them (those that learn where the clients are, those that learn the IPv6
 routers of a breakout or send IPv6 to them; the maps are not pinned, only

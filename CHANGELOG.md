@@ -10,6 +10,27 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The bridge of the default trunk can have another name
+
+- `bridge` in `local.toml` names the bridge of the default trunk and its
+  tunnels (`br0` by default), for a box that has a `br0` of its own.
+  `wanderlan settings bridge <name>` and the Settings of the terminal UI
+  change it. A new name makes a new bridge and removes the old one: the
+  trunk and the tunnels are off a bridge for a moment, the review warns
+  about it and the log says why the old one goes.
+- The name is checked: at most 15 characters, none that wanderlan gives
+  its other interfaces (`wl-…`, the tunnels, the breakouts), not a trunk
+  port, not the uplink of a breakout.
+- The setup (a new network, a join) keeps a `bridge` that `local.toml`
+  already has, so it can be set before on such a box. A `br0` of someone
+  else stops the configuration with an error that names the setting.
+- The status carries the name (an older daemon sends none: `br0`); the
+  command line and the terminal UI take it from there. They tell
+  wanderlan's bridges from others by their alias, whatever their name.
+- Only the default network of a box has this bridge; further networks
+  bridge their trunks in `wl-<trunk>` as before. The names of the tunnels
+  stay as they are (see the project decisions).
+
 ### The calibration also measures RPS without the cores of the card's interrupts
 
 - With `rps_transport` or `rps_tunnel` = `auto`, a card with interrupts of

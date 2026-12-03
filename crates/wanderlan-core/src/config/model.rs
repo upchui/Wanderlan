@@ -953,10 +953,13 @@ pub struct Local {
     /// Identity of this site in `network.toml`. `None` means "not
     /// configured yet".
     pub self_id: Option<SiteId>,
-    /// Trunk ports of the default segment (`br0`), the main port first:
-    /// local interfaces that carry the VLANs, bridged like the ports of a
-    /// switch.
+    /// Trunk ports of the default segment (in [`Local::bridge`]), the main
+    /// port first: local interfaces that carry the VLANs, bridged like the
+    /// ports of a switch.
     pub trunk: Vec<String>,
+    /// The name of the bridge of the default trunk; `None`:
+    /// [`crate::BRIDGE_NAME`]. Only the default network of a box has one.
+    pub bridge: Option<String>,
     /// Trunk ports of single tunnels (peer site → interfaces). Each such list
     /// is a segment of its own at this site (own bridge); all other tunnels
     /// use `trunk`.
@@ -989,6 +992,11 @@ pub struct Local {
 }
 
 impl Local {
+    /// The bridge of the default trunk: `bridge`, or [`crate::BRIDGE_NAME`].
+    pub fn bridge(&self) -> &str {
+        self.bridge.as_deref().unwrap_or(crate::BRIDGE_NAME)
+    }
+
     /// The main trunk port.
     pub fn main_trunk(&self) -> Option<&str> {
         self.trunk.first().map(String::as_str)

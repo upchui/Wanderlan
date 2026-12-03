@@ -5,7 +5,7 @@
 use crossterm::event::KeyEvent;
 use wanderlan_core::api::Interface;
 use wanderlan_core::config::{FieldPath, ifname_error};
-use wanderlan_core::desired::{SEGMENT_PREFIX, bridge_for};
+use wanderlan_core::desired::bridge_for;
 use wanderlan_core::identity::SiteId;
 
 use super::draft::Draft;
@@ -15,7 +15,7 @@ use super::input::TextInput;
 /// Whose trunk ports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortTarget {
-    /// The default trunk of this host (`br0`).
+    /// The default trunk of this host (in its bridge, `br0` by default).
     Default,
     /// The trunk of the tunnel to a site (a segment of its own).
     Tunnel(SiteId),
@@ -62,13 +62,10 @@ pub struct PortPicker {
 }
 
 /// Why `interface` cannot be a trunk port at all: it is in a bridge or bond
-/// of someone else, or of a kind a bridge does not take.
-pub(super) fn blocked(interface: &Interface) -> Option<String> {
-    if let Some(master) = interface
-        .master
-        .as_deref()
-        .filter(|m| *m != wanderlan_core::BRIDGE_NAME && !m.starts_with(SEGMENT_PREFIX))
-    {
+/// of someone else, or of a kind a bridge does not take. `interfaces` are
+/// those of the host (they tell which bridges are wanderlan's).
+pub(super) fn blocked(interface: &Interface, interfaces: &[Interface]) -> Option<String> {
+    if let Some(master) = interface.foreign_master(interfaces) {
         return Some(format!("in {master}"));
     }
     if !matches!(interface.kind.as_str(), "" | "vlan" | "bond" | "veth") {
@@ -163,7 +160,7 @@ impl PortPicker {
             PortTarget::Default if self.chosen.is_empty() => String::new(),
             PortTarget::Default => format!(
                 "{}: {}, bridged like the ports of a switch. A loop between two ports shuts the further one down, never the main port.",
-                wanderlan_core::BRIDGE_NAME,
+                draft.local.bridge(),
                 list(&self.chosen)
             ),
             PortTarget::Tunnel(_) if self.chosen.is_empty() => format!(
@@ -189,7 +186,11 @@ impl PortPicker {
                     after.assign_trunk(Some(*id), self.chosen.clone(), |i| draft.network.label(i));
                 format!(
                     "A segment of its own, bridge {}: {}. Only the network on these ports reaches {site} through this site.",
-                    bridge_for(&self.chosen[0], after.main_trunk().unwrap_or_default()),
+                    bridge_for(
+                        &self.chosen[0],
+                        after.main_trunk().unwrap_or_default(),
+                        after.bridge()
+                    ),
                     list(&self.chosen)
                 )
             }
@@ -210,7 +211,7 @@ impl PortPicker {
                 },
                 up: i.up,
                 mtu: i.mtu,
-                blocked: blocked(i),
+                blocked: blocked(i, interfaces),
                 note: self.note(draft, &i.name),
                 warning: (!i.carries.is_empty())
                     .then(|| format!("tunnels to {}", peers_text(&i.carries))),
@@ -303,7 +304,11 @@ impl PortPicker {
             return;
         }
         // Typed, the same rules as chosen from the list.
-        if let Some(why) = interfaces.iter().find(|i| i.name == name).and_then(blocked) {
+        if let Some(why) = interfaces
+            .iter()
+            .find(|i| i.name == name)
+            .and_then(|i| blocked(i, interfaces))
+        {
             self.error = Some(format!("{name} cannot be a trunk port here: {why}"));
             return;
         }

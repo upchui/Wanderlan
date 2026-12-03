@@ -321,6 +321,7 @@ impl App {
                 self.request_interfaces(fx);
             }
         }
+        self.wizard.bridge.clone_from(&status.bridge);
         self.tuning_ended(&status);
         // The cursor of the overview stays on its peer or site, also when
         // rows come or go above it.

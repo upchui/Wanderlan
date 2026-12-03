@@ -82,6 +82,8 @@ pub enum LinkChange {
         up: bool,
         /// The index of its bridge (or other master).
         master: Option<u32>,
+        /// It has wanderlan's alias ([`crate::desired::is_owner_alias`]).
+        owned: bool,
     },
     /// The interface is gone.
     Del,

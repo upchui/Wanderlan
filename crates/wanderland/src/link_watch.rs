@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use wanderlan_core::desired::is_own_interface;
+use wanderlan_core::desired::is_own_name;
 use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::observe::{LinkChange, LinkEvent, ObserveOps as _};
 
@@ -30,6 +30,9 @@ const RESTART_DELAY: Duration = Duration::from_secs(10);
 #[derive(Debug, Default)]
 struct Known {
     name: Option<String>,
+    /// It has wanderlan's alias (the bridge of the default trunk, whatever
+    /// its name).
+    owned: bool,
     /// Up, and its master.
     state: Option<(bool, Option<u32>)>,
 }
@@ -56,8 +59,10 @@ impl Filter {
             known.name.clone_from(&event.name);
         }
         let name = known.name.clone();
+        let own_link = known.owned || name.as_deref().is_some_and(is_own_name);
         let changed = match event.change {
-            LinkChange::New { up, master } => {
+            LinkChange::New { up, master, owned } => {
+                known.owned = owned;
                 known.state.replace((up, master)) != Some((up, master))
             }
             LinkChange::Del => {
@@ -80,7 +85,7 @@ impl Filter {
                 !(added && had)
             }
         };
-        if !changed || name.as_deref().is_some_and(is_own_interface) || own.busy(now, OWN_QUIET) {
+        if !changed || own_link || own.busy(now, OWN_QUIET) {
             return false;
         }
         self.due = Some(now + SETTLE);
@@ -171,7 +176,11 @@ mod tests {
         LinkEvent {
             index,
             name: Some(name.to_string()),
-            change: LinkChange::New { up, master: None },
+            change: LinkChange::New {
+                up,
+                master: None,
+                owned: false,
+            },
         }
     }
 
@@ -206,11 +215,20 @@ mod tests {
         assert!(f.event(&addr(7, true), &quiet, at(2000)));
         assert!(!f.event(&addr(7, true), &quiet, at(2100)));
         assert!(f.event(&addr(7, false), &quiet, at(3000)));
-        // wanderlan's own interfaces do not count.
-        for name in ["br0", "wl-ens20", "vbabcdefghijklm", "vx-lab", "wlbo20"] {
+        // wanderlan's own interfaces do not count: by their names, the
+        // bridge of the default trunk by its alias.
+        for name in ["wl-ens20", "vbabcdefghijklm", "vx-lab", "wlbo20"] {
             assert!(!f.event(&new(9, name, true), &quiet, at(3000)), "{name}");
             assert!(!f.event(&addr(9, false), &quiet, at(3000)), "{name}");
         }
+        let mut bridge = new(10, "lan0", true);
+        bridge.change = LinkChange::New {
+            up: true,
+            master: None,
+            owned: true,
+        };
+        assert!(!f.event(&bridge, &quiet, at(3000)));
+        assert!(!f.event(&addr(10, false), &quiet, at(3000)));
         // Nor what changes while a reconcile changes the box, and a second
         // after.
         let changing = OwnChanges {

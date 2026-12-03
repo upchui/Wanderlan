@@ -87,6 +87,21 @@ pub fn ifname_error(name: &str) -> Option<String> {
     None
 }
 
+/// Why `name` cannot be the bridge of the default trunk (`bridge` in
+/// `local.toml`), if it cannot: not a usable interface name, or one of the
+/// names wanderlan gives its other interfaces.
+pub fn bridge_name_error(name: &str) -> Option<String> {
+    if let Some(msg) = ifname_error(name) {
+        return Some(msg);
+    }
+    if is_managed_name(name, "") || crate::desired::is_subif_name(name) {
+        return Some(format!(
+            "\"{name}\" is a name wanderlan gives its other interfaces (wl-<trunk>, the tunnels, the breakouts)"
+        ));
+    }
+    None
+}
+
 #[derive(Default)]
 struct Validator {
     diags: Vec<Diagnostic>,
@@ -358,7 +373,9 @@ impl Validator {
                         path,
                         format!("site \"{name}\": breakout {vid}: uplink: {msg}"),
                     );
-                } else if is_managed_name(uplink) {
+                // A box knows the name of its bridge only locally: here
+                // the default one, as every version checks it.
+                } else if is_managed_name(uplink, crate::BRIDGE_NAME) {
                     self.error(
                         path,
                         format!(
@@ -701,6 +718,28 @@ impl Validator {
                 "trunk is missing (the local interface carrying the VLANs)".into(),
             );
         }
+        // The bridge of the default trunk: a name of its own. A trunk port
+        // with its name is told about here where `bridge` is set, with the
+        // ports where it is not (br0).
+        let bridge = local.bridge();
+        let named = local.bridge.is_some();
+        if let Some(msg) = bridge_name_error(bridge) {
+            push("bridge", format!("bridge: {msg}"));
+        } else if named
+            && local
+                .trunk
+                .iter()
+                .chain(local.tunnel_trunks.values().flatten())
+                .any(|p| p == bridge)
+        {
+            push(
+                "bridge",
+                format!(
+                    "bridge \"{bridge}\" is a trunk port of this site; the bridge needs a name of its own"
+                ),
+            );
+        }
+        let bridge_of_ports = if named { "" } else { bridge };
         // Every port: a valid name, not ours, once per list.
         let mut check_ports = |path: &str, what: &str, ports: &[String]| {
             // The default trunk's own message is above.
@@ -714,7 +753,7 @@ impl Validator {
             for port in ports {
                 if let Some(msg) = ifname_error(port) {
                     push(path, format!("{what}: {msg}"));
-                } else if is_managed_name(port) {
+                } else if is_managed_name(port, bridge_of_ports) {
                     push(
                         path,
                         format!("{what}: \"{port}\" is an interface managed by wanderlan"),
@@ -785,15 +824,22 @@ impl Validator {
                 .chain(local.tunnel_trunks.values().flatten())
                 .collect();
             for (vid, b) in &site.breakout {
-                if let Some(uplink) = b.uplink.as_ref().filter(|u| trunks.contains(u)) {
-                    self.error(
-                        FieldPath::site_field(i, &format!("breakout.{vid}.uplink")),
-                        format!(
-                            "site \"{}\": breakout {vid}: uplink \"{uplink}\" is a trunk port of this site, not an uplink",
-                            site.name
-                        ),
-                    );
-                }
+                let Some(uplink) = &b.uplink else { continue };
+                let what = if trunks.contains(uplink) {
+                    "a trunk port"
+                } else if local.bridge.as_ref() == Some(uplink) {
+                    // (br0: refused for every site above.)
+                    "the bridge"
+                } else {
+                    continue;
+                };
+                self.error(
+                    FieldPath::site_field(i, &format!("breakout.{vid}.uplink")),
+                    format!(
+                        "site \"{}\": breakout {vid}: uplink \"{uplink}\" is {what} of this site, not an uplink",
+                        site.name
+                    ),
+                );
             }
         }
         let mut unused = Vec::new();
@@ -828,10 +874,11 @@ impl Validator {
     }
 }
 
-/// True for names of interfaces wanderlan creates itself.
-fn is_managed_name(name: &str) -> bool {
+/// True for names of interfaces wanderlan creates itself, `bridge` the
+/// bridge of the default trunk (empty: none).
+fn is_managed_name(name: &str, bridge: &str) -> bool {
     crate::topology::is_tunnel_name(name)
-        || name == crate::BRIDGE_NAME
+        || name == bridge
         || name.starts_with(crate::desired::SEGMENT_PREFIX)
         || crate::breakout::is_breakout_name(name)
 }

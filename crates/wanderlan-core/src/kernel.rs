@@ -402,9 +402,10 @@ const DHCPCD_PIDS: &[&str] = &["run/dhcpcd/pid", "run/dhcpcd.pid"];
 /// takes them (`denyinterfaces`; the same as `packaging/networkd`): the
 /// bridges of further trunks (`wl-<trunk>`), the tunnels (`v`, the tag of
 /// the network and the start of the peer's identity; `vx-<name>` towards a
-/// peer of an older version) and both ends of the breakouts. Not `br0`: the
-/// box's own address may live there (its trunk port's, moved to the bridge),
-/// and dhcpcd leaves a bridge alone unless it is named in its
+/// peer of an older version) and both ends of the breakouts. Not the bridge
+/// of the default trunk (`br0`, or the name `bridge` in `local.toml` gives
+/// it): the box's own address may live there (its trunk port's, moved to
+/// the bridge), and dhcpcd leaves a bridge alone unless it is named in its
 /// configuration, as it is then on purpose.
 fn interface_globs() -> Vec<String> {
     vec![
@@ -423,7 +424,7 @@ fn interface_globs() -> Vec<String> {
 fn interface_samples() -> Vec<String> {
     let (router, port) = crate::breakout::names(1, 10);
     vec![
-        crate::desired::bridge_for("eth1", ""),
+        crate::desired::bridge_for("eth1", "", crate::BRIDGE_NAME),
         format!(
             "v{}{}",
             crate::topology::DEFAULT_TAG,
@@ -858,7 +859,7 @@ mod tests {
         );
         t.write("etc/dhcpcd.conf", &format!("hostname\n{line}\n"));
         assert_eq!(check(&t.0).hints, Vec::<String>::new());
-        // `br0` left to dhcpcd (the box's address there): no hint.
+        // The bridge left to dhcpcd (the box's address there): no hint.
         t.write(
             "etc/dhcpcd.conf",
             &format!("hostname\ninterface br0\n{line}\n"),

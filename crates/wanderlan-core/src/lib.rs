@@ -28,7 +28,8 @@ pub mod topology;
 pub mod upnp;
 pub mod view;
 
-/// Name of the bridge created by wanderlan.
+/// The default name of the bridge of the default trunk; `bridge` in
+/// `local.toml` gives it another ([`config::Local::bridge`]).
 pub const BRIDGE_NAME: &str = "br0";
 
 /// Version of the wanderlan workspace, shared by all binaries.

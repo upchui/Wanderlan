@@ -4,8 +4,9 @@
 //! and shown. Every site sets its own; nobody those of another.
 //!
 //! What is read here the daemon accepts too: the fixed MSS in its range,
-//! the trunk ports without `auto`. The other ranges (the commit timeout,
-//! the interval of the MTU check) only the validation checks.
+//! the trunk ports without `auto`, a name the bridge can have. The other
+//! ranges (the commit timeout, the interval of the MTU check) and a bridge
+//! named like a trunk port only the validation checks.
 
 use std::time::Duration;
 
@@ -41,11 +42,13 @@ pub enum Setting {
     Shape,
     /// The fast path of the local breakouts.
     BreakoutFastpath,
+    /// The name of the bridge of the default trunk.
+    Bridge,
 }
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -58,6 +61,7 @@ impl Setting {
         Self::Fragments,
         Self::Shape,
         Self::BreakoutFastpath,
+        Self::Bridge,
     ];
 
     /// Its key in `local.toml` or in the entry of the site.
@@ -75,6 +79,7 @@ impl Setting {
             Self::Fragments => "fragments",
             Self::Shape => "shape",
             Self::BreakoutFastpath => "breakout_fastpath",
+            Self::Bridge => "bridge",
         }
     }
 
@@ -108,8 +113,9 @@ fn rps_modes(setting: Setting) -> &'static [RpsMode] {
 }
 
 /// A value of a setting, as [`parse`] reads it. `None`: the network's
-/// (the tunnel port: the one that goes with the control port).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// (the tunnel port: the one that goes with the control port; the bridge:
+/// [`crate::BRIDGE_NAME`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     /// [`Setting::CommitTimeout`].
     CommitTimeout(Option<Duration>),
@@ -135,6 +141,8 @@ pub enum Value {
     Shape(Shape),
     /// [`Setting::BreakoutFastpath`].
     BreakoutFastpath(Fastpath),
+    /// [`Setting::Bridge`].
+    Bridge(Option<String>),
 }
 
 /// Reads the value of `setting` from `text`. Empty or `default`: the
@@ -182,6 +190,11 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::Fragments => Value::Fragments(choice(text, default)?),
         Setting::Shape => Value::Shape(choice(text, default)?),
         Setting::BreakoutFastpath => Value::BreakoutFastpath(choice(text, default)?),
+        Setting::Bridge if default || text == crate::BRIDGE_NAME => Value::Bridge(None),
+        Setting::Bridge => match super::bridge_name_error(text) {
+            Some(msg) => return Err(msg),
+            None => Value::Bridge(Some(text.to_string())),
+        },
     })
 }
 
@@ -279,6 +292,18 @@ pub fn apply(
                 fastpath.label()
             )
         }
+        Value::Bridge(bridge) => {
+            let before = local.bridge().to_string();
+            local.bridge = bridge;
+            let now = local.bridge();
+            if now == before {
+                format!("The bridge of the default trunk is {now}")
+            } else {
+                format!(
+                    "The bridge of the default trunk is {now} instead of {before} (the trunk and the tunnels are off a bridge for a moment)"
+                )
+            }
+        }
     })
 }
 
@@ -361,6 +386,7 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
             local.breakout_fastpath.label(),
             local.breakout_fastpath == Fastpath::default(),
         ),
+        Setting::Bridge => marked(local.bridge(), local.bridge.is_none()),
     }
 }
 

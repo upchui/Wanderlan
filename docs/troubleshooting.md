@@ -20,8 +20,11 @@
   a filter of other software sits in their place (remove it).
 * **"trunk interface … is already attached to vmbr0"**: the trunk must not be
   part of another bridge or bond (on Proxmox: a dedicated NIC for the VM).
-* **"interface br0 already exists and was not created by wanderlan"**: remove
-  or rename it; wanderlan does not touch foreign interfaces.
+* **"interface br0 already exists and was not created by wanderlan"**: give
+  wanderlan's bridge another name (`wanderlan settings bridge lan0`; before
+  the setup `bridge = "lan0"` in `local.toml`, see
+  [Configuration](configuration.md)), or remove or rename the other one;
+  wanderlan does not touch foreign interfaces.
 * **A new site gets no traffic**: it starts offline; take it online on its
   server (Sites, `o`).
 * **"SYNC FAILED from …" / "Sync" in the peer details / changes refused

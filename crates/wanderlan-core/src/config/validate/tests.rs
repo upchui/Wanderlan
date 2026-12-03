@@ -884,6 +884,48 @@ fn a_trunk_port_belongs_to_one_segment() {
     );
 }
 
+#[test]
+fn the_bridge_has_a_name_of_its_own() {
+    let local =
+        |bridge: &str| format!("self = \"haus2\"\ntrunk = \"ens19\"\nbridge = \"{bridge}\"\n");
+    let configured = |local: &str| match load(EXAMPLE_NETWORK, local).expect("valid").loaded {
+        Loaded::Configured(cfg) => cfg,
+        Loaded::Unconfigured { .. } => panic!("configured"),
+    };
+    let cfg = configured(&local("lan0"));
+    assert_eq!(cfg.local.bridge(), "lan0");
+    assert!(render_local(&cfg.local, None).contains("\nbridge = \"lan0\"\n"));
+    // The default name is no setting of its own.
+    assert_eq!(configured(&local("br0")).local.bridge, None);
+    // With another name, a br0 of someone else may be a trunk port.
+    configured("self = \"haus2\"\ntrunk = [\"ens19\", \"br0\"]\nbridge = \"lan0\"\n");
+    for (bridge, contains) in [
+        ("a-very-long-ifname", "longer than 15"),
+        ("wl-lan", "a name wanderlan gives its other interfaces"),
+        ("vx-heim", "a name wanderlan gives its other interfaces"),
+        ("wlbo10", "a name wanderlan gives its other interfaces"),
+        ("ens19", "is a trunk port of this site"),
+    ] {
+        let err = single_error(EXAMPLE_NETWORK, &local(bridge));
+        assert!(err.message.contains(contains), "{bridge}: {err}");
+        assert!(
+            err.to_string().starts_with("local.toml:3: error: "),
+            "{err}"
+        );
+    }
+    // Nor is it the uplink of a breakout.
+    let network = "[network]\nvlans = \"native,10-20\"\n\n[site.alex]\naddress = \"10.13.0.103\"\n\n[site.site2]\naddress = \"10.13.0.104\"\nserver = \"alex\"\nbreakout = { 20 = { uplink = \"lan0\" } }\n";
+    let err = single_error(
+        network,
+        "self = \"site2\"\ntrunk = \"ens19\"\nbridge = \"lan0\"\n",
+    );
+    assert!(
+        err.message
+            .contains("uplink \"lan0\" is the bridge of this site"),
+        "{err}"
+    );
+}
+
 // Format 2: `[site.<name>]` with `map` and `tunnel_vlans` inside, as
 // people write it (and older versions did).
 

@@ -217,11 +217,19 @@
 * **The history for the graphs lives in the daemon**: an hour of samples
   per tunnel and trunk port in memory (a few tens of KB each), fetched by
   the terminal UI once and then only what is new (`history` request).
-* **Fixed interface names** `br0`, `wl-<interface>`, `vx<identity>` and
-  `wlbo<vid>`/`wlbp<vid>`. A tunnel is named by the identity of its peer,
-  not by its name: names may repeat and change, the tunnel stays; its
-  alias tells the site. Site names keep at most 12 characters (older
-  sites check that).
+* **Fixed interface names** `wl-<interface>`, `vx<identity>` and
+  `wlbo<vid>`/`wlbp<vid>`; `br0` by default, another name where `bridge`
+  in `local.toml` gives one (a box with a `br0` of its own). A tunnel is
+  named by the identity of its peer, not by its name: names may repeat
+  and change, the tunnel stays; its alias tells the site. Site names keep
+  at most 12 characters (older sites check that).
+* **The names of the tunnels cannot be changed.** wanderlan knows its
+  interfaces by their alias `wanderlan`, not by their names: an interface
+  of someone else whose name looks like one of its tunnels is never taken
+  over or removed. Only one with the very name of a tunnel stops the
+  configuration, and those names hold 13 characters of the identity of
+  the peer. The bridge can have another name because `br0` is a common
+  name for a bridge of the admin.
 * **Identities in the files, names for people.** Every reference to a
   site is its identity, in the files and in what the sites exchange; the
   name is a label for people (shown everywhere, accepted by the commands

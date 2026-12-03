@@ -263,8 +263,18 @@ impl Controller {
         }
     }
 
+    /// The bridge `local.toml` names as the file is now (`None`: the
+    /// default one), also while this site is not configured: set there
+    /// before the setup on a box whose `br0` is someone else's.
+    pub(super) fn bridge_on_disk(&self) -> Option<String> {
+        let (_, local) = self.paths.read().ok()?;
+        config::parse_local(&local, None).ok()?.local.bridge
+    }
+
     /// Trunk ports that carry the box itself (as the last round saw the
-    /// interfaces), before they are attached: a warning each.
+    /// interfaces), before they are attached: a warning each. And a bridge
+    /// of the default trunk with a new name: its ports are off a bridge for
+    /// a moment.
     fn trunk_warnings(&self, cfg: &Config) -> Vec<Diagnostic> {
         let lists = std::iter::once(("trunk".to_string(), &cfg.local.trunk)).chain(
             cfg.local
@@ -282,6 +292,20 @@ impl Controller {
             warnings.extend(problems.into_iter().map(|p| {
                 Diagnostic::warning(ConfigFile::Local, config::FieldPath::local(&path), p)
             }));
+        }
+        if let Some(running) = &self.config
+            && self.tag == topology::DEFAULT_TAG
+            && running.local.bridge() != cfg.local.bridge()
+        {
+            warnings.push(Diagnostic::warning(
+                ConfigFile::Local,
+                config::FieldPath::local("bridge"),
+                format!(
+                    "the bridge {} is replaced by {}: the trunk and the tunnels are off a bridge for a moment",
+                    running.local.bridge(),
+                    cfg.local.bridge()
+                ),
+            ));
         }
         warnings
     }
@@ -336,6 +360,20 @@ impl Controller {
             return Err(ApiError::new(
                 "another change is waiting for confirmation; confirm or roll it back first",
             ));
+        }
+        // The first configuration (a setup, a join) keeps the bridge that
+        // local.toml names already.
+        if self.confirmed.is_none()
+            && cfg.local.bridge.is_none()
+            && let Some(bridge) = self.bridge_on_disk()
+        {
+            cfg.local.bridge = Some(bridge);
+            if let Some(e) = config::validate(&cfg.network, Some(&cfg.local))
+                .into_iter()
+                .find(Diagnostic::is_error)
+            {
+                return Err(ApiError::new(format!("local.toml: {}", e.message)));
+            }
         }
         // Identities are not edited by hand: a local change (also the first
         // configuration) keeps those of the confirmed network and carries the

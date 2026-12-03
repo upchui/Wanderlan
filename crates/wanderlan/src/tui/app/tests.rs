@@ -756,7 +756,8 @@ fn enter_on_a_peer_opens_its_details_and_history_grows() {
 fn settings_open_the_form_at_the_chosen_setting() {
     let mut app = connected();
     app.update(ch('8'));
-    // This site, Trunk, then Commit timeout: a setting of this host.
+    // This site, Trunk, Bridge, then Commit timeout: a setting of this host.
+    app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Enter));
@@ -769,7 +770,7 @@ fn settings_open_the_form_at_the_chosen_setting() {
     }
     // The ports (after the tuning of this host): the own entry of this site.
     app.update(key(KeyCode::Esc));
-    app.settings_selected = 12;
+    app.settings_selected = 13;
     app.update(key(KeyCode::Enter));
     assert!(
         matches!(&app.modal, Some(Modal::Form(f)) if f.kind == FormKind::OwnPorts(id("hq"))),
@@ -856,6 +857,7 @@ fn a_setting_is_applied_when_saved_and_the_draft_keeps_its_edits() {
     app.update(ch('8'));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
+    app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Enter));
     for c in "2m".chars() {
         app.update(ch(c));
@@ -903,6 +905,7 @@ fn a_setting_is_applied_when_saved_and_the_draft_keeps_its_edits() {
 fn a_refused_setting_comes_back_in_its_form() {
     let mut app = connected();
     app.update(ch('8'));
+    app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Enter));

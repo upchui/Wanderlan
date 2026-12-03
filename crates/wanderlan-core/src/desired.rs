@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 
-use crate::BRIDGE_NAME;
 use crate::config::{
     Config, ConntrackSkip, Fragments, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT, SHAPE_MIN,
     Shape, TunnelMode,
@@ -49,7 +48,8 @@ pub fn is_owner_alias(alias: Option<&str>) -> bool {
 pub const TUNNEL_MTU: u32 = 1500;
 
 /// Prefix of the bridges of additional trunks (`wl-<trunk>`). The default
-/// trunk is in [`BRIDGE_NAME`].
+/// trunk is in the bridge `bridge` of `local.toml` ([`crate::BRIDGE_NAME`]
+/// by default).
 pub const SEGMENT_PREFIX: &str = "wl-";
 /// Longest interface name Linux accepts.
 const IFNAME_MAX: usize = 15;
@@ -152,7 +152,8 @@ pub struct Desired {
     /// Bridge options (the same for every bridge).
     pub bridge_options: BridgeOptions,
     /// The trunks, each with a bridge of its own: the default trunk (in
-    /// [`BRIDGE_NAME`]) first, then the trunks of single tunnels by name.
+    /// the bridge of `local.toml`, [`crate::BRIDGE_NAME`] by default) first,
+    /// then the trunks of single tunnels by name.
     pub trunks: Vec<TrunkSpec>,
     /// Tunnels to the peer sites, sorted by name.
     pub tunnels: Vec<TunnelSpec>,
@@ -214,11 +215,12 @@ impl Desired {
     }
 }
 
-/// The bridge of `trunk`: [`BRIDGE_NAME`] for the default trunk,
-/// `wl-<trunk>` for every other (`wl-` and a hash if the name is too long).
-pub fn bridge_for(trunk: &str, default_trunk: &str) -> String {
+/// The bridge of `trunk`: `bridge` for the default trunk `default_trunk`
+/// (none if it is empty), `wl-<trunk>` for every other (`wl-` and a hash if
+/// the name is too long).
+pub fn bridge_for(trunk: &str, default_trunk: &str, bridge: &str) -> String {
     if !default_trunk.is_empty() && trunk == default_trunk {
-        return BRIDGE_NAME.to_string();
+        return bridge.to_string();
     }
     let name = format!("{SEGMENT_PREFIX}{trunk}");
     if name.len() <= IFNAME_MAX {
@@ -366,7 +368,8 @@ pub fn derive(cfg: &Config, runtime: &Runtime) -> Desired {
 }
 
 /// Computes the desired state of the network `scope` (only the default
-/// network has its main trunk in [`BRIDGE_NAME`]).
+/// network has its main trunk in the bridge of `local.toml`; the others in
+/// `wl-<trunk>`).
 pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let tag = scope.tag;
     let blocked = &runtime.blocked;
@@ -404,6 +407,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     } else {
         ""
     };
+    let bridge = cfg.local.bridge();
 
     let self_online = cfg.self_site().is_none_or(|s| s.online);
     // This site listens (and through NAT sends) on its own tunnel port; it
@@ -493,7 +497,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 None => tunnel_alias(&label),
             },
             peer_name: label,
-            bridge: bridge_for(cfg.trunk_for(peer), default_trunk),
+            bridge: bridge_for(cfg.trunk_for(peer), default_trunk, bridge),
             params: VxlanParams {
                 vni,
                 port: tunnel_port,
@@ -522,7 +526,11 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     segments.extend(extra);
     let mut trunks: Vec<TrunkSpec> = Vec::new();
     for (s, ports) in segments.into_iter().enumerate() {
-        let bridge = bridge_for(ports.first().map_or("", String::as_str), default_trunk);
+        let bridge = bridge_for(
+            ports.first().map_or("", String::as_str),
+            default_trunk,
+            bridge,
+        );
         for (i, port) in ports.iter().enumerate() {
             if trunks.iter().any(|t| t.name == *port) {
                 continue;
@@ -649,6 +657,7 @@ fn breakouts(
         }
     }
     let trunk_ports: BTreeSet<&str> = trunks.iter().map(|t| t.name.as_str()).collect();
+    let own_bridge = cfg.local.bridge();
     let mut out = Vec::new();
     for (segment, (bridge, ports)) in segments.iter().enumerate() {
         if !tunnels
@@ -678,7 +687,7 @@ fn breakouts(
                     ));
                 }
                 if let Some(dev) = uplink
-                    && (trunk_ports.contains(dev) || is_own_interface(dev))
+                    && (trunk_ports.contains(dev) || is_own_interface(dev, own_bridge))
                 {
                     return Err(format!(
                         "{dev} is a trunk port or an interface of wanderlan, not an uplink"
@@ -732,10 +741,17 @@ fn breakouts(
     out
 }
 
-/// True for the interfaces wanderlan makes itself.
-pub fn is_own_interface(name: &str) -> bool {
-    name == BRIDGE_NAME
-        || name.starts_with(SEGMENT_PREFIX)
+/// True for the interfaces wanderlan makes itself, `bridge` the bridge of
+/// the default trunk.
+fn is_own_interface(name: &str, bridge: &str) -> bool {
+    name == bridge || is_own_name(name)
+}
+
+/// True for the interfaces wanderlan makes itself whose name tells it: the
+/// bridges of the other trunks, the tunnels, the breakouts (the bridge of
+/// the default trunk can have any name; its alias tells it).
+pub fn is_own_name(name: &str) -> bool {
+    name.starts_with(SEGMENT_PREFIX)
         || topology::is_tunnel_name(name)
         || crate::breakout::is_breakout_name(name)
 }
@@ -1753,6 +1769,7 @@ mod tests {
 
     #[test]
     fn bridges_of_further_trunks() {
+        let bridge_for = |trunk, default_trunk| bridge_for(trunk, default_trunk, "br0");
         assert_eq!(bridge_for("ens19", "ens19"), "br0");
         assert_eq!(bridge_for("ens20", "ens19"), "wl-ens20");
         assert_eq!(bridge_for("enp0s31f6", "ens19"), "wl-enp0s31f6");

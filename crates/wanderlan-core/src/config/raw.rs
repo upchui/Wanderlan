@@ -212,6 +212,7 @@ struct RawLocal {
     #[serde(rename = "self")]
     self_name: Option<Spanned<String>>,
     trunk: Option<Spanned<RawPorts>>,
+    bridge: Option<Spanned<String>>,
     tunnels: Option<std::collections::BTreeMap<String, RawLocalTunnel>>,
     commit_timeout: Option<Spanned<String>>,
     mtu_probe_interval: Option<Spanned<String>>,
@@ -1416,6 +1417,10 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         .take(&trunk_path, raw.trunk)
         .map(RawPorts::into_vec)
         .unwrap_or_default();
+    // The default name is no setting of its own (written back without it).
+    let bridge = lw
+        .take(&FieldPath::local("bridge"), raw.bridge)
+        .filter(|b| b != crate::BRIDGE_NAME);
     let mut tunnel_trunks = std::collections::BTreeMap::new();
     for (site, tunnel) in raw.tunnels.unwrap_or_default() {
         let r = Ref {
@@ -1483,6 +1488,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let local = Local {
         self_id,
         trunk,
+        bridge,
         tunnel_trunks,
         commit_timeout,
         mtu_probe_interval,

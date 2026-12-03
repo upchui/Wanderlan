@@ -272,7 +272,10 @@ fn interface_line(i: &Interface, transport: bool) -> String {
 fn trunk(page: &mut Page, app: &App) {
     let w = &app.wizard;
     page.text(
-        "The trunk is the local interface that carries the VLANs (tagged) to the switch or hypervisor; it is added to the bridge br0. It must not be the interface that leads to the other sites.",
+        &format!(
+            "The trunk is the local interface that carries the VLANs (tagged) to the switch or hypervisor; it is added to the bridge {}. It must not be the interface that leads to the other sites.",
+            w.bridge
+        ),
         Style::new(),
     );
     page.blank();

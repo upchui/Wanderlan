@@ -15,7 +15,7 @@ use wanderlan_core::config::{
     DEFAULT_CONTROL_PORT, Local, Network, VlanSet, ifname_error, site_name_error,
 };
 use wanderlan_core::join;
-use wanderlan_core::{BRIDGE_NAME, topology::is_tunnel_name};
+use wanderlan_core::topology::is_tunnel_name;
 
 use super::form::trunk_candidates;
 use super::input::{Outcome, TextInput};
@@ -135,6 +135,9 @@ pub struct Wizard {
     pub code: TextInput,
     /// Problem with the current step.
     pub error: Option<String>,
+    /// The bridge of the default trunk on this box (from the status of the
+    /// daemon: `bridge` in local.toml, `br0` by default).
+    pub bridge: String,
 }
 
 impl Default for Wizard {
@@ -160,6 +163,7 @@ impl Wizard {
             target: TextInput::default(),
             code: TextInput::default(),
             error: None,
+            bridge: wanderlan_core::BRIDGE_NAME.into(),
         }
     }
 
@@ -222,7 +226,7 @@ impl Wizard {
         }
         let usable = |i: &&Interface| !self.transport.contains(&i.name);
         list.iter()
-            .position(|i| usable(i) && i.is_trunk_candidate())
+            .position(|i| usable(i) && i.is_trunk_candidate(interfaces))
             .or_else(|| list.iter().position(usable))
             .unwrap_or(0)
     }
@@ -460,7 +464,7 @@ impl Wizard {
         if let Some(e) = ifname_error(&trunk) {
             return Err(e);
         }
-        if is_tunnel_name(&trunk) || trunk == BRIDGE_NAME {
+        if is_tunnel_name(&trunk) || trunk == self.bridge {
             return Err(format!("\"{trunk}\" is an interface managed by wanderlan"));
         }
         if self.transport.contains(&trunk) {
@@ -472,7 +476,7 @@ impl Wizard {
         if let Some(why) = interfaces
             .iter()
             .find(|i| i.name == trunk)
-            .and_then(super::ports::blocked)
+            .and_then(|i| super::ports::blocked(i, interfaces))
         {
             return Err(format!("{trunk} cannot be a trunk ({why})"));
         }
