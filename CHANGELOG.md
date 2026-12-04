@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `--dry-run` refuses what the change itself would be refused for
+
+- A dry run (`wanderlan apply --dry-run` and the `--dry-run` of the other
+  commands) said "Would: ..." for a change the daemon then refused: one
+  this site may not make (a site managed elsewhere), one it could not
+  sign for the others, or one that takes what another network of the box
+  has. The daemon's check of a dry run now makes the same checks as the
+  change, and says why it would be refused (exit code 1).
+
 ### The terminal UI names only its own unconfirmed change
 
 - The banner "UNCONFIRMED CHANGE" of the terminal UI names what its last

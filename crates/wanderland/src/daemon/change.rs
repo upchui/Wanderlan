@@ -30,6 +30,16 @@ impl Controller {
     /// Gives this site ports no other network of the box takes if its own
     /// are taken (a new network, a join); true if it changed them.
     pub(super) fn choose_free_ports(&self, cfg: &mut Config) -> bool {
+        let Some(note) = self.free_ports(cfg) else {
+            return false;
+        };
+        self.events.info(note);
+        true
+    }
+
+    /// [`Self::choose_free_ports`] without the note in the log: what it
+    /// says of the change, `None` where the ports stay.
+    fn free_ports(&self, cfg: &mut Config) -> Option<String> {
         let taken = self.host.ports_of_others(&self.network);
         let uses = |control: u16, tunnel: u16| {
             [control, tunnel, tunnel.saturating_add(1)]
@@ -39,27 +49,59 @@ impl Controller {
         let me = cfg.self_id();
         let control = cfg.network.control_port_of(me);
         if !uses(control, cfg.network.tunnel_port_of(me)) {
-            return false;
+            return None;
         }
         // In steps of 10: easy to read in a firewall.
-        let Some(port) = (1..=500u16)
+        let port = (1..=500u16)
             .filter_map(|k| control.checked_add(k * 10))
             .filter(|p| *p < 65000)
-            .find(|p| !uses(*p, config::tunnel_port_for(*p)))
-        else {
-            return false;
-        };
-        let Some(site) = cfg.network.site_mut(me) else {
-            return false;
-        };
+            .find(|p| !uses(*p, config::tunnel_port_for(*p)))?;
+        let site = cfg.network.site_mut(me)?;
         site.ports.control = Some(port);
         site.ports.tunnel = None;
-        self.events.info(format!(
+        Some(format!(
             "Another network of this box has UDP/TCP {control}: this site takes port {port} (and {} for its tunnels) in network \"{}\"",
             config::tunnel_port_for(port),
             self.network
-        ));
-        true
+        ))
+    }
+
+    /// What refuses `cfg` as a change made here (its identities kept, see
+    /// [`Self::apply`]), the same for a dry run: who may change what, what
+    /// this site could not sign, what another network of the box has. A
+    /// first configuration takes ports no other network has before
+    /// (`announce`: with a note in the log).
+    async fn refuse_local(&self, cfg: &mut Config, announce: bool) -> Result<(), String> {
+        if let Some(confirmed) = &self.confirmed {
+            policy::check_edit(&confirmed.network, &cfg.network, confirmed.self_id())?;
+            // What it could not sign the others would refuse.
+            if let Some(why) = self.unsignable(&confirmed.network, &cfg.network, &[]) {
+                return Err(why);
+            }
+        }
+        // The first configuration takes ports no other network of the box
+        // has (a later change of them is checked below).
+        if self.confirmed.is_none()
+            && let Some(note) = self.free_ports(cfg)
+        {
+            if announce {
+                self.events.info(note);
+            }
+            cfg.network.revision = config::next_revision(cfg.network.revision);
+        }
+        // What another network of the box has stays its own: a change here
+        // does not take it (a synced one is applied, and the status tells
+        // what it lost).
+        let wanted = desired::derive_in(&self.scope(), cfg, &self.runtime);
+        let lost = self.host.check(&self.network, &wanted).await;
+        if lost.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "another network of this box has it: {}",
+                lost.join("; ")
+            ))
+        }
     }
 
     /// Back to the state after installation: everything wanderlan created is
@@ -316,13 +358,27 @@ impl Controller {
         warnings
     }
 
-    pub(super) fn validate(&self, input: &ConfigInput) -> Validation {
+    /// A dry run of a change made here: what [`Self::apply`] would refuse
+    /// of it too, as an error.
+    pub(super) async fn validate(&self, input: &ConfigInput) -> Validation {
         let known = self.confirmed.as_ref().map(|c| &c.network);
         match self.load_input(&input.network, &input.local, known) {
-            Ok((Loaded::Configured(cfg), mut warnings)) => {
+            Ok((Loaded::Configured(mut cfg), mut warnings)) => {
+                // The identities as `apply` keeps them.
+                if let Some(confirmed) = &self.confirmed {
+                    keep_ids(&confirmed.network, &mut cfg.network, &mut cfg.local);
+                }
+                if let Some(me) = self.own_id() {
+                    sync::claim_own_id(&mut cfg.network, &mut cfg.local, me);
+                }
                 warnings.extend(self.trunk_warnings(&cfg));
+                let refused = self.refuse_local(&mut cfg, false).await.err();
+                let valid = refused.is_none();
+                warnings.extend(refused.map(|why| {
+                    Diagnostic::error(ConfigFile::Network, config::FieldPath::root(), why)
+                }));
                 Validation {
-                    valid: true,
+                    valid,
                     diagnostics: warnings,
                     diff: self.diff_against_running(&cfg),
                 }
@@ -396,33 +452,10 @@ impl Controller {
         if let Some(base) = base_revision {
             self.check_base(base, &cfg)?;
         }
-        if source == ChangeSource::Local
-            && let Some(confirmed) = &self.confirmed
-        {
-            policy::check_edit(&confirmed.network, &cfg.network, confirmed.self_id())
-                .map_err(ApiError::new)?;
-            // What it could not sign the others would refuse.
-            if let Some(why) = self.unsignable(&confirmed.network, &cfg.network, &[]) {
-                return Err(ApiError::new(why));
-            }
-        }
         if source == ChangeSource::Local {
-            // The first configuration takes ports no other network of the
-            // box has (a later change of them is checked below).
-            if self.confirmed.is_none() && self.choose_free_ports(&mut cfg) {
-                cfg.network.revision = config::next_revision(cfg.network.revision);
-            }
-            // What another network of the box has stays its own: a change
-            // here does not take it (a synced one is applied, and the
-            // status tells what it lost).
-            let wanted = desired::derive_in(&self.scope(), &cfg, &self.runtime);
-            let lost = self.host.check(&self.network, &wanted).await;
-            if !lost.is_empty() {
-                return Err(ApiError::new(format!(
-                    "another network of this box has it: {}",
-                    lost.join("; ")
-                )));
-            }
+            self.refuse_local(&mut cfg, true)
+                .await
+                .map_err(ApiError::new)?;
         }
         let mut warnings: Vec<Diagnostic> = config::validate(&cfg.network, Some(&cfg.local))
             .into_iter()

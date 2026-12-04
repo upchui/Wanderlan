@@ -1187,7 +1187,12 @@ const STOP_LIMIT: Duration = Duration::from_secs(28);
 async fn teardown(host: &Host, limit: Duration) -> anyhow::Result<Vec<Change>> {
     tokio::time::timeout(limit, host.teardown(limit))
         .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("did not finish within {} s", limit.as_secs())))
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "did not finish within {} s",
+                limit.as_secs()
+            ))
+        })
 }
 /// How long `wanderland --cleanup` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -2861,7 +2866,7 @@ impl Controller {
             Request::Status => to_value(&self.status().await),
             Request::Subscribe => to_value(&self.events.subscribe().0),
             Request::GetConfig => to_value(&self.config_texts()),
-            Request::Validate(input) => to_value(&self.validate(&input)),
+            Request::Validate(input) => to_value(&self.validate(&input).await),
             Request::Apply(params) => {
                 let cfg = self.candidate(&params.config)?;
                 let timeout = params.timeout_secs.map(Duration::from_secs);
