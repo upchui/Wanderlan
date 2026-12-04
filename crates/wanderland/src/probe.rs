@@ -10,7 +10,10 @@
 //! (`WLP2`, see [`wire2`]): every probe carries an HMAC tag of the tunnel's
 //! probe key. The first valid answer confirms the peer (its tunnel may come
 //! up); an answer with a wrong tag means another box answers at its address.
-//! A peer with a key counts as reachable only with valid answers.
+//! A peer with a key counts as reachable only with valid answers. An answer
+//! counts for the peer that was probed (where the probe went, its sequence
+//! number), wherever it comes from: a client at a new address answers its
+//! challenge from there, and clients behind one NAT share an address.
 //!
 //! The probes between a client and its server also run the test whether
 //! the server reaches the client directly (see `wanderlan_core::nat`): the
@@ -410,6 +413,9 @@ type PendingKey = (SocketAddr, u32);
 /// A sent probe: where its answer goes, and how to check it.
 struct Waiter {
     tx: Option<oneshot::Sender<Answer>>,
+    /// The peer probed: what a valid answer says counts for it (wherever
+    /// the answer comes from).
+    peer: SiteId,
     /// For a version 2 probe: the keys and the identity of the peer.
     keys: Option<(Arc<PairKeys>, SiteId)>,
     /// An answer came that does not prove the peer's identity. The probe
@@ -991,10 +997,48 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         };
         let from = crate::net::canonical(from);
         let Some(packet) = buf.get(..n) else { continue };
+        let v1 = wire::decode(packet);
         let v2 = wire2::decode(packet);
+        // An answer counts for the peer probed (where the probe went, its
+        // number), wherever it comes from: a client at a new address answers
+        // its challenge from there, and several clients behind one NAT
+        // share an address.
+        match (v1, v2) {
+            (
+                Some(wire::Probe::Reply {
+                    seq,
+                    received,
+                    announce,
+                }),
+                _,
+            ) => {
+                // A version 1 answer proves nothing about the identity.
+                let valid = answer(&shared, from, seq, received, 0, |w| w.keys.is_none());
+                if let Some(peer) = valid {
+                    note_announce(&table, &events, peer, announce);
+                }
+                continue;
+            }
+            (_, Some(wire2::Probe::Reply(reply))) => {
+                let (seq, received, flags) = (reply.seq, reply.received, reply.flags);
+                let valid = answer(&shared, from, seq, received, flags, |w| {
+                    w.keys.as_ref().is_some_and(|(keys, id)| {
+                        reply.responder == *id
+                            && reply.flags & wire2::FLAG_UNVERIFIED == 0
+                            && wire2::verify_reply(packet, &shared.nonce, keys)
+                    })
+                });
+                if let Some(peer) = valid {
+                    note_announce(&table, &events, peer, reply.announce);
+                    note_signs(&table, peer, reply.flags);
+                }
+                continue;
+            }
+            _ => {}
+        }
         // A request of a peer with a key names it by its identity (several
-        // clients behind one NAT share an address); everything else by the
-        // address.
+        // clients behind one NAT share an address); one of a peer without
+        // by the address.
         let (peer, announce_self, passive) = {
             let cfg = shared.config.borrow();
             let peer = match v2 {
@@ -1014,138 +1058,104 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             debug!("ignoring probe from {from}, not a peer");
             continue;
         };
-        if let Some(msg) = wire::decode(packet) {
-            match msg {
-                wire::Probe::Request { seq, len, announce } => {
-                    let reply = wire::reply(seq, len, &announce_self);
-                    if let Err(e) = shared.socket.send_to(&reply, from).await {
-                        debug!("cannot answer probe from {from}: {e}");
-                    }
-                    // Unauthenticated: it counts only for a peer without a
-                    // key (anyone can send it from the peer's address).
-                    let keyed = shared.config.borrow().keys.contains_key(&peer);
-                    if direct && !keyed {
-                        note_announce(&table, &events, peer, announce);
-                        note_request(&table, &events, peer, None, false);
-                    }
+        if let Some(wire::Probe::Request { seq, len, announce }) = v1 {
+            let reply = wire::reply(seq, len, &announce_self);
+            if let Err(e) = shared.socket.send_to(&reply, from).await {
+                debug!("cannot answer probe from {from}: {e}");
+            }
+            // Unauthenticated: it counts only for a peer without a key
+            // (anyone can send it from the peer's address).
+            let keyed = shared.config.borrow().keys.contains_key(&peer);
+            if direct && !keyed {
+                note_announce(&table, &events, peer, announce);
+                note_request(&table, &events, peer, None, false);
+            }
+        } else if let Some(wire2::Probe::Request(request)) = v2 {
+            let me = shared.config.borrow().me.clone();
+            let Some(me) = me else { continue };
+            let Some(keys) = request_keys(&shared, &me.0, peer, request.sender) else {
+                continue;
+            };
+            // A wrong tag is answered too (the reply is smaller than
+            // the request): the requester sees that this box has
+            // another key than it expects here.
+            let verified = wire2::verify_request(packet, &keys);
+            let mut flags = if verified {
+                if shared.config.borrow().signs {
+                    wire2::FLAG_SIGNED
+                } else {
+                    0
                 }
-                wire::Probe::Reply {
-                    seq,
-                    received,
-                    announce,
-                } => {
-                    // A version 1 answer proves nothing about the identity.
-                    let valid = answer(&shared, from, seq, received, 0, |w| w.keys.is_none());
-                    if direct && valid {
-                        note_announce(&table, &events, peer, announce);
-                    }
+            } else {
+                debug!("probe from {from} with a tag of another key");
+                wire2::FLAG_UNVERIFIED
+            };
+            if verified {
+                note_signs(&table, peer, request.flags);
+            }
+            // A request carries nothing that tells a copy sent again
+            // from elsewhere: of a client, what it says (the test of
+            // its tunnel, its ports) counts only from the address
+            // where it answered a challenge (or before one).
+            let at_endpoint = !passive
+                || shared
+                    .endpoints
+                    .lock()
+                    .ok()
+                    .and_then(|e| e.get(&peer).copied())
+                    .is_none_or(|e| e.ip() == from.ip());
+            // And a copy of an old request changes nothing: what it
+            // says counts only if it is newer than every one before
+            // it (see `Fresh`). The answer is the same either way
+            // (the peer measures with it).
+            let counts = direct && verified && at_endpoint;
+            let seen = counts.then(|| shared.seen(peer, &request));
+            let fresh = matches!(seen, Some(Seen::Fresh | Seen::Restarted));
+            // A client is told how its tunnel runs also in the answer
+            // to a copy (without the flag it would go through NAT),
+            // but a copy gets no test frame and reports nothing.
+            if passive && verified && at_endpoint {
+                let reached = if fresh {
+                    serve_direct(&shared, &table, &events, peer, from, &request, &keys).await
+                } else {
+                    reached_now(&shared, peer, from, &request).is_some()
+                };
+                if reached {
+                    flags |= wire2::FLAG_DIRECT;
                 }
             }
-        } else if let Some(msg) = v2 {
-            match msg {
-                wire2::Probe::Request(request) => {
-                    let me = shared.config.borrow().me.clone();
-                    let Some(me) = me else { continue };
-                    let Some(keys) = request_keys(&shared, &me.0, peer, request.sender) else {
-                        continue;
-                    };
-                    // A wrong tag is answered too (the reply is smaller than
-                    // the request): the requester sees that this box has
-                    // another key than it expects here.
-                    let verified = wire2::verify_request(packet, &keys);
-                    let mut flags = if verified {
-                        if shared.config.borrow().signs {
-                            wire2::FLAG_SIGNED
-                        } else {
-                            0
-                        }
-                    } else {
-                        debug!("probe from {from} with a tag of another key");
-                        wire2::FLAG_UNVERIFIED
-                    };
-                    if verified {
-                        note_signs(&table, peer, request.flags);
-                    }
-                    // A request carries nothing that tells a copy sent again
-                    // from elsewhere: of a client, what it says (the test of
-                    // its tunnel, its ports) counts only from the address
-                    // where it answered a challenge (or before one).
-                    let at_endpoint = !passive
-                        || shared
-                            .endpoints
-                            .lock()
-                            .ok()
-                            .and_then(|e| e.get(&peer).copied())
-                            .is_none_or(|e| e.ip() == from.ip());
-                    // And a copy of an old request changes nothing: what it
-                    // says counts only if it is newer than every one before
-                    // it (see `Fresh`). The answer is the same either way
-                    // (the peer measures with it).
-                    let counts = direct && verified && at_endpoint;
-                    let seen = counts.then(|| shared.seen(peer, &request));
-                    let fresh = matches!(seen, Some(Seen::Fresh | Seen::Restarted));
-                    // A client is told how its tunnel runs also in the answer
-                    // to a copy (without the flag it would go through NAT),
-                    // but a copy gets no test frame and reports nothing.
-                    if passive && verified && at_endpoint {
-                        let reached = if fresh {
-                            serve_direct(&shared, &table, &events, peer, from, &request, &keys)
-                                .await
-                        } else {
-                            reached_now(&shared, peer, from, &request).is_some()
-                        };
-                        if reached {
-                            flags |= wire2::FLAG_DIRECT;
-                        }
-                    }
-                    let reply = wire2::reply(&request, flags, &announce_self, &me.0.id(), &keys);
-                    if let Err(e) = shared.socket.send_to(&reply, from).await {
-                        debug!("cannot answer probe from {from}: {e}");
-                    }
-                    if fresh {
-                        note_announce(&table, &events, peer, request.announce);
-                        note_request(
-                            &table,
-                            &events,
-                            peer,
-                            wire2::ports(packet, &keys),
-                            request.flags & wire2::FLAG_KNOWS_IPV6 != 0,
-                        );
-                        if seen == Some(Seen::Restarted) {
-                            let _ = events.try_send(ProbeEvent::Restarted { peer });
-                        }
-                        if !passive && let Ok(mut t) = table.write() {
-                            t.entry(peer).or_default().control_at = Some(from);
-                        }
-                    }
-                    // A client asks from where its NAT sends: the place to
-                    // probe it, once it answers a challenge there.
-                    if passive && verified {
-                        let known = shared
-                            .endpoints
-                            .lock()
-                            .ok()
-                            .and_then(|e| e.get(&peer).copied());
-                        if known != Some(from)
-                            && let Ok(mut c) = shared.candidates.lock()
-                        {
-                            c.insert(peer, from);
-                        }
-                    }
+            let reply = wire2::reply(&request, flags, &announce_self, &me.0.id(), &keys);
+            if let Err(e) = shared.socket.send_to(&reply, from).await {
+                debug!("cannot answer probe from {from}: {e}");
+            }
+            if fresh {
+                note_announce(&table, &events, peer, request.announce);
+                note_request(
+                    &table,
+                    &events,
+                    peer,
+                    wire2::ports(packet, &keys),
+                    request.flags & wire2::FLAG_KNOWS_IPV6 != 0,
+                );
+                if seen == Some(Seen::Restarted) {
+                    let _ = events.try_send(ProbeEvent::Restarted { peer });
                 }
-                wire2::Probe::Reply(reply) => {
-                    let (seq, received, flags) = (reply.seq, reply.received, reply.flags);
-                    let valid = answer(&shared, from, seq, received, flags, |w| {
-                        w.keys.as_ref().is_some_and(|(keys, id)| {
-                            reply.responder == *id
-                                && reply.flags & wire2::FLAG_UNVERIFIED == 0
-                                && wire2::verify_reply(packet, &shared.nonce, keys)
-                        })
-                    });
-                    if direct && valid {
-                        note_announce(&table, &events, peer, reply.announce);
-                        note_signs(&table, peer, reply.flags);
-                    }
+                if !passive && let Ok(mut t) = table.write() {
+                    t.entry(peer).or_default().control_at = Some(from);
+                }
+            }
+            // A client asks from where its NAT sends: the place to
+            // probe it, once it answers a challenge there.
+            if passive && verified {
+                let known = shared
+                    .endpoints
+                    .lock()
+                    .ok()
+                    .and_then(|e| e.get(&peer).copied());
+                if known != Some(from)
+                    && let Ok(mut c) = shared.candidates.lock()
+                {
+                    c.insert(peer, from);
                 }
             }
         }
@@ -1162,7 +1172,7 @@ fn note_signs(table: &ProbeTable, peer: SiteId, flags: u8) {
 
 /// Hands an answer to the probe waiting for it if `check` says that it
 /// proves the peer's identity; otherwise the probe notes it and waits on.
-/// Returns whether it was valid.
+/// Returns the peer probed if it was valid.
 fn answer(
     shared: &Shared,
     from: SocketAddr,
@@ -1170,22 +1180,19 @@ fn answer(
     received: u16,
     flags: u8,
     check: impl FnOnce(&Waiter) -> bool,
-) -> bool {
-    let Ok(mut pending) = shared.pending.lock() else {
-        return false;
-    };
-    let Some(waiter) = pending.get_mut(&(from, seq)) else {
-        return false;
-    };
+) -> Option<SiteId> {
+    let mut pending = shared.pending.lock().ok()?;
+    let waiter = pending.get_mut(&(from, seq))?;
     if !check(waiter) {
         waiter.wrong.store(true, Ordering::Relaxed);
-        return false;
+        return None;
     }
     if let Some(tx) = waiter.tx.take() {
         let _ = tx.send(Answer { received, flags });
     }
+    let peer = waiter.peer;
     pending.remove(&(from, seq));
-    true
+    Some(peer)
 }
 
 /// Notes that a request of `peer` arrived at the control port, the ports it
@@ -1476,6 +1483,7 @@ async fn probe_seq(
             key,
             Waiter {
                 tx: Some(tx),
+                peer: name,
                 keys,
                 wrong: wrong.clone(),
             },
@@ -2177,6 +2185,8 @@ mod tests {
     const OTHER: SiteId = SiteId::from_bytes([9; 32]);
     /// A peer of the tables.
     const A: SiteId = SiteId::from_bytes([10; 32]);
+    /// A further peer of the test services, sorted after [`OTHER`].
+    const THIRD: SiteId = SiteId::from_bytes([11; 32]);
 
     /// A probe service on 127.0.0.1 with an identity and keys towards the
     /// peer "other" (with identity `expect`).
@@ -2191,26 +2201,41 @@ mod tests {
         expect: Option<SiteId>,
         at: &str,
     ) -> Option<(Arc<Shared>, ProbeTable)> {
+        let (shared, table, _) = service_with(me, expect, at, |_| {}).await?;
+        Some((shared, table))
+    }
+
+    /// The keys of `me` towards `id`.
+    fn keys_to(me: &Identity, id: SiteId) -> PeerKeys {
+        PeerKeys {
+            id,
+            keys: Arc::new(me.pair(&id).unwrap()),
+        }
+    }
+
+    /// [`service_at`] with its configuration changed by `edit`, and the
+    /// events it sends.
+    async fn service_with(
+        me: &Arc<Identity>,
+        expect: Option<SiteId>,
+        at: &str,
+        edit: impl FnOnce(&mut ProbeConfig),
+    ) -> Option<(Arc<Shared>, ProbeTable, mpsc::Receiver<ProbeEvent>)> {
         let socket = UdpSocket::bind(at).await.ok()?;
         crate::sockopt::set_pmtudisc_probe(&socket).ok()?;
         let bind = socket.local_addr().unwrap();
         let mut keys = BTreeMap::new();
         if let Some(id) = expect {
-            keys.insert(
-                OTHER,
-                PeerKeys {
-                    id,
-                    keys: Arc::new(me.pair(&id).unwrap()),
-                },
-            );
+            keys.insert(OTHER, keys_to(me, id));
         }
-        let config = ProbeConfig {
+        let mut config = ProbeConfig {
             bind: Some(bind),
             peers: [(OTHER, SocketAddr::new(bind.ip(), 0))].into(),
             me: Some(Me(me.clone())),
             keys,
             ..ProbeConfig::default()
         };
+        edit(&mut config);
         let (_tx, rx) = watch::channel(config);
         // The sender stays alive with the service (leaked for the test).
         std::mem::forget(_tx);
@@ -2232,9 +2257,64 @@ mod tests {
             history: std::sync::Arc::default(),
         });
         let table: ProbeTable = Arc::new(RwLock::new(BTreeMap::new()));
-        let (events, _) = mpsc::channel(16);
+        let (events, received) = mpsc::channel(16);
         tokio::spawn(receive(shared.clone(), table.clone(), events));
-        Some((shared, table))
+        Some((shared, table, received))
+    }
+
+    /// What `peer` announced last as `table` has it.
+    fn announced(table: &ProbeTable, peer: SiteId) -> Option<u64> {
+        let t = table.read().unwrap();
+        t.get(&peer).and_then(|p| p.announce).map(|a| a.revision)
+    }
+
+    /// A probe service that announces `revision`.
+    async fn announcing(
+        me: &Arc<Identity>,
+        expect: SiteId,
+        revision: u64,
+    ) -> (Arc<Shared>, ProbeTable, mpsc::Receiver<ProbeEvent>) {
+        service_with(me, Some(expect), "127.0.0.1:0", |c| {
+            c.announce.revision = revision;
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_answer_counts_for_the_peer_probed_wherever_it_comes_from() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let c = Arc::new(Identity::from_secret([3; 32]));
+        let wait = Duration::from_millis(500);
+        let (sb, ..) = announcing(&b, a.id(), 2).await;
+        let (sc, ..) = announcing(&c, a.id(), 3).await;
+
+        // A client at another address than a has for it (its NAT's new
+        // one): its answer from there counts.
+        let elsewhere = SocketAddr::from(([192, 0, 2, 1], 0));
+        let (sa, table, _) = service_with(&a, Some(b.id()), "127.0.0.1:0", |cfg| {
+            cfg.peers.insert(OTHER, elsewhere);
+        })
+        .await
+        .unwrap();
+        let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, wait).await;
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        assert_eq!(announced(&table, OTHER), Some(2));
+
+        // Two clients behind one NAT: what each answers counts for itself
+        // only, not for the first one at the address.
+        let (sa, table, _) = service_with(&a, Some(b.id()), "127.0.0.1:0", |cfg| {
+            let at = cfg.peers[&OTHER];
+            cfg.peers.insert(THIRD, at);
+            cfg.keys.insert(THIRD, keys_to(&a, c.id()));
+        })
+        .await
+        .unwrap();
+        let out = probe_once(&sa, THIRD, port(&sc), RTT_SIZE, wait).await;
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        assert_eq!(announced(&table, THIRD), Some(3));
+        assert_eq!(announced(&table, OTHER), None);
     }
 
     fn port(shared: &Shared) -> SocketAddr {

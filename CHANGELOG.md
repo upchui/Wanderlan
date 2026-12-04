@@ -10,6 +10,21 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Probe answers count for the peer probed, not for their address
+
+- A client whose public address changed (a new one of its DSL or mobile
+  line, an IPv6 client that took the public address it has towards its
+  server) answered the challenge of its server from there, but the server
+  took answers only from the address in the network and dropped it: it
+  never learned the client's new place and sent the tunnel packets to the
+  old one until the address was changed by hand. An answer now counts for
+  the peer that was probed (where the probe went, its sequence number),
+  wherever it comes from.
+- Two clients behind one NAT: what one of them answered counted for the
+  first of the two by identity. Its network version was taken for the
+  other's, and while that one was offline its server counted the network
+  revision on every 30–40 s.
+
 ### Every run of nft has a timeout, and the nftables crate is gone
 
 - Every read of nftables (`nft -j list …`: the tables, the tables of the
