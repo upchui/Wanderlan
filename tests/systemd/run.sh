@@ -415,6 +415,11 @@ features() {
     && { wl-hooks \$(tun alpha) egress | grep -q 'frag=1446' || tc filter show dev \$(tun alpha) egress | grep -q 'wl-frag-1446'; } \
     && wanderlan status --json | jq -e '.breakout[0].ready' >/dev/null"
 }
+# synced: beta has alpha's network in effect, confirmed.
+synced() {
+  [ "$(x alpha "wanderlan status --json | jq -r .fingerprint")" = "$(x beta "wanderlan status --json | jq -r .fingerprint")" ] \
+    && x beta "wanderlan status --json | jq -e '.pending == null'"
+}
 works() { # works <when>
   wait_for 30 "VLAN 20 works $1" ping_ok
   wait_for 30 "VLAN 30 (130 at beta) works $1" x c-alpha "ping -c 2 -i 0.2 -W 1 10.30.0.2"
@@ -502,9 +507,22 @@ show_state() {
 }
 
 begin "Update from the previous version ($prev_ver) and downgrade back"
-# A version and the one before may speak different protocols (every site of
-# a network is updated together): both boxes change their version, beta is
-# the one whose leftovers are checked.
+# The mapping, the split and the breakout are set with this version, before
+# the downgrade: its network takes only signed changes and $prev_ver signs
+# none, so after the update beta would refuse a change alpha made with
+# $prev_ver (as one from anyone). A version and the one before may speak
+# different protocols (every site of a network is updated together): both
+# boxes change their version, beta is the one whose leftovers are checked.
+x c-alpha "ip link add link trunk0 name trunk0.30 type vlan id 30 && ip addr add 10.30.0.1/24 dev trunk0.30 && ip link set trunk0.30 up"
+x c-beta "ip link add link trunk0 name trunk0.130 type vlan id 130 && ip addr add 10.30.0.2/24 dev trunk0.130 && ip link set trunk0.130 up"
+check "alpha maps VLAN 30 to 130 at beta" x alpha "wanderlan map add beta 30 130 --confirm"
+# Tried again for a while: the change of alpha may still wait for its
+# confirmation at beta.
+wait_for 30 "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
+x beta "ip route replace default via 10.8.0.254"
+check "alpha lets beta break out VLAN 20" x alpha "wanderlan breakout beta 20 on --confirm"
+wait_for 60 "beta ($new_ver): the mapping on trunk0 both ways, the split on its tunnel, the breakout" features
+wait_for 30 "beta took alpha's network over (confirmed)" synced
 for s in alpha beta; do
   apt_get "$s: apt-get installs the previous version $prev_ver over $new_ver" \
     "$s" install --allow-downgrades "$DEBS/prev.deb"
@@ -512,16 +530,9 @@ done
 for s in alpha beta; do
   wait_for 30 "$s runs $prev_ver" runs "$s" "$prev_ver"
 done
+# (The previous version may still test its tunnel after its start: it then
+# makes it anew.)
 wait_for 60 "VLAN 20 works with $prev_ver at both ends" ping_ok
-x c-alpha "ip link add link trunk0 name trunk0.30 type vlan id 30 && ip addr add 10.30.0.1/24 dev trunk0.30 && ip link set trunk0.30 up"
-x c-beta "ip link add link trunk0 name trunk0.130 type vlan id 130 && ip addr add 10.30.0.2/24 dev trunk0.130 && ip link set trunk0.130 up"
-check "alpha maps VLAN 30 to 130 at beta" x alpha "wanderlan map add beta 30 130 --confirm"
-# Tried again for a while: the change of alpha may still wait for its
-# confirmation at beta, and the previous version may still test its tunnel
-# after its start (it then makes it anew).
-wait_for 30 "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
-x beta "ip route replace default via 10.8.0.254"
-check "alpha lets beta break out VLAN 20" x alpha "wanderlan breakout beta 20 on --confirm"
 wait_for 60 "beta ($prev_ver): the mapping on trunk0 both ways, the split on its tunnel, the breakout" features
 works "with $prev_ver"
 before=$(x beta "wl-state --bpf")
