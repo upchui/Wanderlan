@@ -28,7 +28,8 @@
 //! reachable, and says nothing about a peer whose identity is known (where
 //! it is, its ports, that it signs). The authenticated requests of a peer
 //! whose identity is not known are answered with the keys of the identity
-//! they claim.
+//! they claim; of them too only what they announce counts (anyone may send
+//! one from the peer's address, with a key of its own).
 //!
 //! The probes between a client and its server also run the test whether
 //! the server reaches the client directly (see `wanderlan_core::nat`): the
@@ -1064,21 +1065,21 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             }
         };
         // A request of a peer whose identity is known names it by that
-        // (several clients behind one NAT share an address); one of a peer
-        // whose identity this site does not know yet by the address.
+        // (several clients behind one NAT share an address, `keyed`); one of
+        // a peer whose identity this site does not know yet by the address.
         let (peer, announce_self, passive, me) = {
             let cfg = shared.config.borrow();
             let peer = cfg
                 .peer_with(request.sender)
-                .map(|n| (n, true))
-                .or_else(|| cfg.peer_at(from.ip()));
+                .map(|n| (n, true, true))
+                .or_else(|| cfg.peer_at(from.ip()).map(|(n, direct)| (n, direct, false)));
             let announce = peer
                 .as_ref()
-                .map_or(cfg.announce, |(n, _)| cfg.announce_of(*n));
-            let passive = peer.as_ref().is_some_and(|(n, _)| cfg.passive.contains(n));
+                .map_or(cfg.announce, |(n, ..)| cfg.announce_of(*n));
+            let passive = peer.as_ref().is_some_and(|(n, ..)| cfg.passive.contains(n));
             (peer, announce, passive, cfg.me.clone())
         };
-        let Some((peer, direct)) = peer else {
+        let Some((peer, direct, keyed)) = peer else {
             debug!("ignoring probe from {from}, not a peer");
             continue;
         };
@@ -1110,7 +1111,15 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         // only if it is newer than every one before it (see `Fresh`). The
         // answer is the same either way (the peer measures with it).
         let counts = direct && verified && at_endpoint;
-        let seen = counts.then(|| shared.seen(peer, &request));
+        // Of a peer whose identity is not known, found by the address alone
+        // (anyone may send from there, with a key of its own), only what it
+        // announces counts, as of a hello: not its ports, not where its
+        // daemon is, not that it started again.
+        if counts && !keyed {
+            note_hello(&table, &events, peer, request.announce);
+            note_request(&table, &events, peer, None);
+        }
+        let seen = (counts && keyed).then(|| shared.seen(peer, &request));
         let fresh = matches!(seen, Some(Seen::Fresh | Seen::Restarted));
         // A client is told how its tunnel runs also in the answer to a copy
         // (without the flag it would go through NAT), but a copy gets no
@@ -2598,6 +2607,37 @@ mod tests {
         let heard = table_a.read().unwrap().get(&OTHER).cloned().unwrap();
         assert!(!heard.signs && !heard.reachable && heard.identity.is_none());
         assert!(drain(&mut events_a).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_of_a_peer_without_a_key_counts_only_for_its_announce() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let wait = Duration::from_millis(500);
+        // b knows a only by its address (written by hand): a request from
+        // there proves a key, but not that it is a's.
+        let (sb, table_b, mut events_b) =
+            service_with(&b, None, "127.0.0.1:0", |_| {}).await.unwrap();
+        let (sa, ..) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
+            c.announce.revision = 4;
+            c.ports = Some(wire::Ports {
+                control: 7000,
+                tunnel: 7001,
+            });
+        })
+        .await
+        .unwrap();
+        let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, wait).await;
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        let heard = table_b.read().unwrap().get(&OTHER).cloned().unwrap();
+        assert_eq!(heard.announce.map(|a| a.revision), Some(4));
+        assert!(heard.ports.is_none() && heard.control_at.is_none());
+        assert!(!heard.signs && !heard.reachable);
+        let told = drain(&mut events_b);
+        assert!(
+            matches!(&told[..], [ProbeEvent::Announce { peer: OTHER, .. }]),
+            "{told:?}"
+        );
     }
 
     #[tokio::test]

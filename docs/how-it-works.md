@@ -290,7 +290,9 @@ path MTU) and says nothing about a neighbour whose identity is known
 (where it is, its ports, that it signs). Once a site knows the identity
 of a neighbour, it sends it requests with a tag only; a request with a
 tag of a neighbour whose identity the receiver does not know yet is
-answered with the keys of the identity it claims.
+answered with the keys of the identity it claims, and of it too only what
+it announces counts (anyone may send one from the neighbour's address,
+with a key of its own).
 
 The probes are version 3 (`WLP3`); older versions (`WLP1`, `WLP2`) do
 not read them, nor they theirs, and the log says so once per neighbour:
