@@ -84,7 +84,8 @@ pub struct Host {
     /// addresses), as the link watch tells them.
     links: watch::Sender<u64>,
     /// What is wrong with the directories of the networks (found at the
-    /// start, see `Layout::scan_report`), for the status.
+    /// start and when a network is added, see `Layout::scan_report`), for
+    /// the status.
     file_problems: std::sync::RwLock<Vec<String>>,
 }
 
@@ -172,6 +173,17 @@ impl Host {
         if let Ok(mut p) = self.file_problems.write() {
             *p = problems;
         }
+    }
+
+    /// [`Host::set_file_problems`] after another scan of the files (the
+    /// start logs them all): what is wrong now and was not before goes to
+    /// the log.
+    pub fn renew_file_problems(&self, problems: Vec<String>) {
+        let before = self.file_problems();
+        for problem in problems.iter().filter(|p| !before.contains(p)) {
+            tracing::warn!("{problem}");
+        }
+        self.set_file_problems(problems);
     }
 
     /// See [`Host::set_file_problems`].

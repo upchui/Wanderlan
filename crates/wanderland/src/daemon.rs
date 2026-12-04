@@ -1008,9 +1008,11 @@ async fn add_network(
     networks: &mut Vec<NetworkHandle>,
     name: &str,
 ) -> Result<api::NetworkInfo, ApiError> {
-    let tag = layout
-        .add(name)
-        .map_err(|e| ApiError::new(format!("{e:#}")))?;
+    let added = layout.add(name);
+    // The add scanned the files of the box again and made them safe (or
+    // found a link): the status says what is wrong with them now.
+    shared.host.renew_file_problems(layout.scan_report().1);
+    let tag = added.map_err(|e| ApiError::new(format!("{e:#}")))?;
     shared.host.add_network(name).await;
     let handle = Controller::spawn(name.to_string(), tag, layout.paths(name), shared);
     registry.add(handle.route.clone());

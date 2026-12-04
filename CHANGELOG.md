@@ -18,6 +18,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   is added, the daemon now takes the group's write permission from the
   files in its state directories (symbolic links are not followed). The
   configuration files in `/etc/wanderlan` keep their mode.
+- What `wanderlan status` says about the files of the box ("WARNING:
+  files of the box: …") was found at the start of the daemon and stayed
+  so. It is found again when a network is added.
 
 ### No symbolic link at the confirmed copy, nor for a new network
 
