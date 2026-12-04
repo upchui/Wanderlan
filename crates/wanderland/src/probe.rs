@@ -58,7 +58,7 @@
 //! have the network with it. After a change of the control port the old
 //! socket keeps answering (see [`ProbeConfig::former`]), so that a peer that
 //! still sends there (a client behind NAT, which is never contacted first)
-//! learns the new ports.
+//! learns the new ports; a hello there gets its answer too.
 //!
 //! What a request says counts only if it is newer than every request of the
 //! peer before it (see [`Fresh`]): a copy of an old one, sent again by
@@ -834,7 +834,7 @@ async fn answer_former(
 
 /// What a former socket sends to `from` for `packet`: the answer to a
 /// request, and (once in [`FORMER_NUDGE`] per peer) a request with the
-/// ports in effect.
+/// ports in effect; the answer to a hello.
 fn former_answer(
     cfg: &ProbeConfig,
     packet: &[u8],
@@ -843,8 +843,24 @@ fn former_answer(
     nudged: &mut HashMap<SiteId, Instant>,
     seq: &AtomicU32,
 ) -> Vec<Vec<u8>> {
-    let Some(wire::Probe::Request(request)) = wire::decode(packet) else {
-        return Vec::new();
+    let request = match wire::decode(packet) {
+        Some(wire::Probe::Request(request)) => request,
+        // A peer that does not know this site's identity yet still says
+        // hello here: answered as at the control port (see `answer_hello`),
+        // and nothing noted. What this site announces brings it to the
+        // sync, and the network to the new port.
+        Some(wire::Probe::Hello(hello)) => {
+            let (Some(me), Some((peer, _))) = (&cfg.me, cfg.peer_at(from.ip())) else {
+                return Vec::new();
+            };
+            // (Its own hello sent back gets no answer.)
+            if me.0.id() == hello.sender {
+                return Vec::new();
+            }
+            let reply = wire::hello_reply(&hello, &cfg.announce_of(peer), &me.0.id());
+            return vec![reply];
+        }
+        _ => return Vec::new(),
     };
     let (Some(me), Some(peer)) = (&cfg.me, cfg.peer_with(request.sender)) else {
         return Vec::new();
@@ -2493,6 +2509,44 @@ mod tests {
         let out = probe_seq(&sb, OTHER, port(&sa), RTT_SIZE, wait, 0, 2, false).await;
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
         assert_eq!(reported(), 1);
+    }
+
+    #[test]
+    fn a_former_port_answers_hellos() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Identity::from_secret([2; 32]);
+        let at = SocketAddr::from(([127, 0, 0, 1], 4000));
+        let announce = |revision| wire::Announce {
+            revision,
+            fingerprint: [0; 32],
+        };
+        let cfg = ProbeConfig {
+            peers: [(OTHER, SocketAddr::new(at.ip(), 0))].into(),
+            me: Some(Me(a.clone())),
+            announce: announce(7),
+            ..ProbeConfig::default()
+        };
+        let answers = |packet: &[u8], from: SocketAddr| {
+            let seq = AtomicU32::new(FORMER_SEQ);
+            let nonce = [0; wire::NONCE_LEN];
+            former_answer(&cfg, packet, from, &nonce, &mut HashMap::new(), &seq)
+        };
+        // A peer that does not know a's identity yet, still at the former
+        // port: it learns a's and what a announces.
+        let hello = wire::hello(5, &announce(2), &b.id());
+        let out = answers(&hello, at);
+        let [reply] = &out[..] else {
+            panic!("{out:?}");
+        };
+        let Some(wire::Probe::HelloReply(h)) = wire::decode(reply) else {
+            panic!("{reply:?}");
+        };
+        assert_eq!((h.seq, h.sender, h.announce.revision), (5, a.id(), 7));
+        // Not from the address of a peer, nor its own hello: no answer.
+        let elsewhere = SocketAddr::from(([127, 0, 0, 2], 4000));
+        assert!(answers(&hello, elsewhere).is_empty());
+        let own = wire::hello(6, &announce(2), &a.id());
+        assert!(answers(&own, at).is_empty());
     }
 
     #[tokio::test]

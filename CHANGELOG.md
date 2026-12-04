@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A former control port answers hellos again
+
+- After another control port the old one keeps answering the probes of
+  the peers that still send there, but a hello (from a peer that does not
+  know this site's identity yet, a network written by hand) got no
+  answer there: such a peer heard nothing of this site until its network
+  named the new port. The old port now answers a hello too, with what
+  this site announces, so the peer fetches the network with the new port.
+
 ### A site known only by its name must have the identity that answered
 
 - A site that knows a peer only by its name (a network written by hand)
