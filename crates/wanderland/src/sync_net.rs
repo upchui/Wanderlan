@@ -620,7 +620,9 @@ where
 
 /// The breakouts of a report (`STATE`), within its limits. Its texts go to
 /// the terminal of the server (`wanderlan breakout`): no control characters
-/// (no escape sequences), at most [`MAX_REPORT_TEXT`] characters each.
+/// (no escape sequences), no bidi controls or line breaks (nothing that
+/// reorders or moves what is shown), at most [`MAX_REPORT_TEXT`] characters
+/// each.
 pub(crate) fn parse_report(
     body: &[u8],
 ) -> std::result::Result<Vec<wanderlan_core::api::ReportedBreakout>, String> {
@@ -647,11 +649,28 @@ pub(crate) fn parse_report(
             *text = text
                 .chars()
                 .take(MAX_REPORT_TEXT)
-                .map(|c| if c.is_control() { '?' } else { c })
+                .map(|c| if shown_as_is(c) { c } else { '?' })
                 .collect();
         }
     }
     Ok(breakouts)
+}
+
+/// Whether a character of a report goes to a terminal as it is: no control
+/// character (Cc), bidi control (`Bidi_Control`: they reorder the rest of
+/// the line) or line or paragraph separator.
+fn shown_as_is(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
 }
 
 /// Hands a pushed network to the controller and waits for its decision.
@@ -1220,15 +1239,17 @@ mod tests {
         );
         assert_eq!(taken.try_recv().ok(), Some((a.id(), vec![one.clone()])));
         // Its texts go to the terminal of the server: no escape sequences,
-        // none too long.
+        // nothing that reorders the line or breaks it, none too long.
         let mut rogue = one.clone();
         rogue.ipv4.reason = Some(format!("\x1b[2J{}", "x".repeat(600)));
+        rogue.ipv6.dev = Some("e\u{202e}t\u{2067}h\u{200f}0\u{2028}ü".into());
         let kept = parse_report(serde_json::to_string(&[rogue]).unwrap().as_bytes()).unwrap();
         let reason = kept[0].ipv4.reason.clone().unwrap_or_default();
         assert!(
             reason.starts_with("?[2Jx") && reason.chars().count() == MAX_REPORT_TEXT,
             "{reason}"
         );
+        assert_eq!(kept[0].ipv6.dev.as_deref(), Some("e?t?h?0?ü"));
         // Too many breakouts, or no report: refused, nothing kept.
         let refused = |answer: PushAnswer, what: &str| {
             assert!(
