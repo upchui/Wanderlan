@@ -11,9 +11,10 @@
 //! The first valid answer confirms the peer (its tunnel may come up); an
 //! answer with a wrong tag means another box answers at its address. A peer
 //! counts as reachable only with valid answers. An answer counts for the
-//! peer that was probed (where the probe went, its sequence number),
-//! wherever it comes from: a client at a new address answers its challenge
-//! from there, and clients behind one NAT share an address. Probes of older
+//! peer that was probed, and only from the address and port the probe went
+//! to (with its sequence number), not for the peer at its source address: a
+//! client at a new address is challenged there and answers from there, and
+//! clients behind one NAT share an address. Probes of older
 //! versions (`WLP1`, `WLP2`) are not read: every site of a network runs the
 //! same version of them.
 //!
@@ -429,8 +430,8 @@ type PendingKey = (SocketAddr, u32);
 /// A sent probe: where its answer goes, and how to check it.
 struct Waiter {
     tx: Option<oneshot::Sender<Answer>>,
-    /// The peer probed: what a valid answer says counts for it (wherever
-    /// the answer comes from).
+    /// The peer probed: what a valid answer says counts for it (an answer
+    /// from where the probe went, see [`PendingKey`]).
     peer: SiteId,
     /// The keys towards the peer and its identity: what a valid answer
     /// proves.
@@ -1035,10 +1036,10 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         let Some(packet) = buf.get(..n) else { continue };
         let request = match wire::decode(packet) {
             Some(wire::Probe::Request(request)) => request,
-            // An answer counts for the peer probed (where the probe went,
-            // its number), wherever it comes from: a client at a new
-            // address answers its challenge from there, and several
-            // clients behind one NAT share an address.
+            // An answer counts for the peer probed, and only from where the
+            // probe went (with its number), not for the peer at its source
+            // address: a client at a new address answers its challenge
+            // from there, and several clients behind one NAT share one.
             Some(wire::Probe::Reply(reply)) => {
                 if let Some(peer) = answer(&shared, from, &reply, packet) {
                     note_announce(&table, &events, peer, reply.announce);
@@ -2446,7 +2447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_counts_for_the_peer_probed_wherever_it_comes_from() {
+    async fn an_answer_counts_for_the_peer_probed_from_where_the_probe_went() {
         let a = Arc::new(Identity::from_secret([1; 32]));
         let b = Arc::new(Identity::from_secret([2; 32]));
         let c = Arc::new(Identity::from_secret([3; 32]));

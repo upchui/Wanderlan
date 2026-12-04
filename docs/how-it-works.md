@@ -270,9 +270,9 @@ trip and the path MTU, announce the revision and fingerprint of the
 sender's configuration (the sync starts from there), carry the test of a
 client tunnel (see [Tunnel modes and flows](#tunnel-modes-and-flows)) and
 the ports their sender uses now (its peers follow a change at once). An
-answer counts for the neighbour that was asked (where the request went,
-its sequence number), wherever it comes from: a client at a new public
-address answers its server from there.
+answer counts for the neighbour that was asked, and only from where the
+request went (with its sequence number): a client at a new public address
+is asked there and answers its server from there.
 
 A neighbour whose identity a site does not know yet (a site written by
 hand with its name, until the sites have exchanged their claims; one that
