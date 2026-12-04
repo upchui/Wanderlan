@@ -180,7 +180,7 @@ impl Actual {
             breakout_error,
             bpf_unavailable: net.bpf_unavailable(),
             access: match net.bpf_access().map(|a| a.way) {
-                Some(BpfWay::Direct | BpfWay::DirectPerfmon) => Access::Direct,
+                Some(BpfWay::Direct) => Access::Direct,
                 _ => Access::Helper,
             },
             direct_refused: net.direct_refused(),

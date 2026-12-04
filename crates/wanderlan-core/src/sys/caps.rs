@@ -16,8 +16,7 @@
 //!   [`BpfWay::Direct`] (the programs read the headers directly and write
 //!   the frame through helpers);
 //! * not without it (5.15, early 6.1), or `WANDERLAN_BPF_ACCESS=helper`:
-//!   [`BpfWay::Helper`]. [`BpfWay::DirectPerfmon`], which raised it while
-//!   loading, is what daemons before said; none says it now.
+//!   [`BpfWay::Helper`].
 //!
 //! A program the verifier refuses in its direct variant is loaded in its
 //! helper variant instead (see [`super::netlink_tc`]). Processes the daemon
