@@ -888,8 +888,10 @@ impl Controller {
                 self.sync.push_refused = self.sync.pushed.clone().map(|fp| (fp, reason.clone()));
                 self.sync.diverged_since = Instant::now().checked_sub(RESYNC_AFTER);
             }
+            // The busy answers after it count anew.
             Err(e) => {
                 self.sync.pushed = None;
+                self.sync.push_busy = BusyPush::default();
                 self.sync.push_retry_at = Instant::now() + PUSH_RETRY;
                 self.events.emit(
                     Level::Warn,
@@ -1463,22 +1465,27 @@ fn fetches_pushed(
 }
 
 /// How long the uplink has answered busy to the push of the same network
-/// (its fingerprint, since when, and whether this site warned).
+/// (its fingerprint, since when, the last such answer, and whether this
+/// site warned).
 #[derive(Debug, Default)]
-pub(super) struct BusyPush(Option<(String, Instant, bool)>);
+pub(super) struct BusyPush(Option<(String, Instant, Instant, bool)>);
 
 impl BusyPush {
     /// Another busy answer to the push of `pushed` at `now`: true once
-    /// (a warning) when they have lasted [`BUSY_WARN_AFTER`].
+    /// (a warning) when they have lasted [`BUSY_WARN_AFTER`]. After a gap
+    /// of more than two retries since the last one (no answer, or nothing
+    /// pushed) they count anew.
     fn busy(&mut self, pushed: Option<String>, now: Instant) -> bool {
-        if let (Some((fingerprint, since, warned)), Some(pushed)) = (&mut self.0, &pushed)
+        if let (Some((fingerprint, since, last, warned)), Some(pushed)) = (&mut self.0, &pushed)
             && fingerprint == pushed
+            && now.duration_since(*last) <= PUSH_RETRY * 2
         {
+            *last = now;
             let warn = !*warned && now.duration_since(*since) >= BUSY_WARN_AFTER;
             *warned |= warn;
             return warn;
         }
-        self.0 = pushed.map(|fp| (fp, now, false));
+        self.0 = pushed.map(|fp| (fp, now, now, false));
         false
     }
 }
@@ -1711,15 +1718,26 @@ mod tests {
     fn a_push_answered_busy_for_long_is_warned_about_once() {
         let start = Instant::now();
         let mut busy = BusyPush::default();
-        let fp = || Some("aa".to_string());
-        assert!(!busy.busy(fp(), start));
-        assert!(!busy.busy(fp(), start + BUSY_WARN_AFTER / 2));
-        assert!(busy.busy(fp(), start + BUSY_WARN_AFTER));
-        assert!(!busy.busy(fp(), start + BUSY_WARN_AFTER * 2));
+        // Busy answers to the push of `fp` from `from` on, one per retry,
+        // for `long`: the times it warned.
+        let mut answers = |fp: &str, from: Duration, long: Duration| {
+            let mut warned = Vec::new();
+            let mut at = from;
+            while at <= from + long {
+                if busy.busy(Some(fp.into()), start + at) {
+                    warned.push(at - from);
+                }
+                at += PUSH_RETRY;
+            }
+            warned
+        };
+        let minute = BUSY_WARN_AFTER;
+        assert_eq!(answers("aa", Duration::ZERO, minute * 3), [minute]);
         // Another change: counted anew.
-        assert!(!busy.busy(Some("bb".into()), start + BUSY_WARN_AFTER * 2));
-        assert!(!busy.busy(Some("bb".into()), start + BUSY_WARN_AFTER * 5 / 2));
-        assert!(busy.busy(Some("bb".into()), start + BUSY_WARN_AFTER * 3));
+        assert_eq!(answers("bb", minute * 4, minute * 3), [minute]);
+        // The same change after a gap (no answer for a while): counted
+        // anew, and warned again.
+        assert_eq!(answers("bb", minute * 8, minute * 3), [minute]);
     }
 
     #[test]
