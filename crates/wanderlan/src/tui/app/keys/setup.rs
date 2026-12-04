@@ -53,7 +53,10 @@ impl App {
             wizard::Action::None => {}
             wizard::Action::Leave => {
                 self.view = View::Overview;
-                self.say(MessageKind::Info, "Setup left. Press 6 to return to it.");
+                self.say(
+                    MessageKind::Info,
+                    format!("Setup left. Press {} to return to it.", View::Setup.key()),
+                );
             }
             wizard::Action::LoadInterfaces => {
                 // The way to the inviting site (join; a new network's address

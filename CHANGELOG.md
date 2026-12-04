@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### "Press 9" leads to the setup
+
+- A site without a configuration said "Press 6 to start a new network or
+  join one" in the overview and in the editing views, and "Setup left.
+  Press 6 to return to it." when the setup was left. Since the views have
+  their new order, 6 shows the MAC table and the setup is 9. The texts now
+  take the number from the view, as does "S in 1" in the settings.
+
 ### A new client whose server does not know it as one yet tries again
 
 - A site made a client of another one sends that one its changes. If the

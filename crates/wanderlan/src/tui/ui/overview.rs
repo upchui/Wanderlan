@@ -9,7 +9,7 @@ use wanderlan_core::api::{PeerStatus, PortState, SiteState, SiteSummary, Status,
 use wanderlan_core::topology;
 
 use super::{health_style, list, port_state, titled};
-use crate::tui::app::App;
+use crate::tui::app::{App, View};
 use crate::tui::{format, theme};
 
 /// Seconds without a reply after which a reachable peer counts as degraded.
@@ -124,7 +124,10 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
             ]));
         }
         None => lines.push(Line::styled(
-            " This site is not configured yet. Press 6 to start a new network or join one.",
+            format!(
+                " This site is not configured yet. Press {} to start a new network or join one.",
+                View::Setup.key()
+            ),
             theme::warn(),
         )),
     }

@@ -13,7 +13,7 @@ use wanderlan_core::identity::SiteId;
 use wanderlan_core::policy;
 
 use super::{list, not_configured, severity_style, titled};
-use crate::tui::app::App;
+use crate::tui::app::{App, View};
 use crate::tui::draft::Draft;
 use crate::tui::{format, theme};
 
@@ -344,7 +344,8 @@ fn help_text(draft: &Draft, setting: Option<Setting>) -> String {
                 String::new()
             };
             format!(
-                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in 1) before and after.{both}"
+                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {}) before and after.{both}",
+                View::Overview.key()
             )
         }
         None => String::new(),

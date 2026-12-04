@@ -498,7 +498,8 @@ fn the_overview_bar_follows_the_selected_row() {
 /// view by its number name the number of that view: "Settings 8",
 /// "(Settings, 8)", "Sites (2)", "the NAT view (`5`)", "Log
 /// (<code>7</code>)", and the first line of the module of a view ("View 8:",
-/// "Keys of view 8:").
+/// "Keys of view 8:"). A number after "Press" names no view to check it
+/// against: it comes from `View::key()`.
 #[test]
 fn views_are_named_by_their_key() {
     fn files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
@@ -542,6 +543,21 @@ fn views_are_named_by_their_key() {
             ));
         }
         let lower = text.to_lowercase();
+        // "Press <n> to ...": the text names no view to check the number
+        // against, so it must come from `View::key()` ("Press {}").
+        for (at, word) in lower.match_indices("press ") {
+            if lower[at + word.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+            {
+                let line = lower[..at].lines().count().max(1);
+                wrong.push(format!(
+                    "{}:{line}: a view number after \"press\" (take it from View::key())",
+                    path.display()
+                ));
+            }
+        }
         for view in View::ALL {
             let title = view.title().to_lowercase();
             for (at, _) in lower.match_indices(&title) {
