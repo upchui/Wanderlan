@@ -621,8 +621,8 @@ where
 /// The breakouts of a report (`STATE`), within its limits. Its texts go to
 /// the terminal of the server (`wanderlan breakout`): no control characters
 /// (no escape sequences), no bidi controls or line breaks (nothing that
-/// reorders or moves what is shown), at most [`MAX_REPORT_TEXT`] characters
-/// each.
+/// reorders or moves what is shown), nothing invisible, at most
+/// [`MAX_REPORT_TEXT`] characters each.
 pub(crate) fn parse_report(
     body: &[u8],
 ) -> std::result::Result<Vec<wanderlan_core::api::ReportedBreakout>, String> {
@@ -658,18 +658,20 @@ pub(crate) fn parse_report(
 
 /// Whether a character of a report goes to a terminal as it is: no control
 /// character (Cc), bidi control (`Bidi_Control`: they reorder the rest of
-/// the line) or line or paragraph separator.
+/// the line), line or paragraph separator, or invisible format character
+/// (`et\u{200b}h0` looks like `eth0`): zero width space and (non-)joiner,
+/// all of U+2060–206F (word joiner, invisible operators, deprecated format
+/// characters), byte order mark, tag characters.
 fn shown_as_is(c: char) -> bool {
     !c.is_control()
         && !matches!(
             c,
             '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{2028}'
-                | '\u{2029}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
         )
 }
 
@@ -1243,6 +1245,12 @@ mod tests {
         let mut rogue = one.clone();
         rogue.ipv4.reason = Some(format!("\x1b[2J{}", "x".repeat(600)));
         rogue.ipv6.dev = Some("e\u{202e}t\u{2067}h\u{200f}0\u{2028}ü".into());
+        // Nothing invisible either (`et\u{200b}h0` looks like `eth0`), to
+        // the edges of what is replaced; the characters next to it stay.
+        let hidden = "\u{061c}\u{200b}\u{200d}\u{200e}\u{2029}\u{2060}\u{2064}\u{2065}\u{206a}\u{206f}\u{feff}\u{e0000}\u{e007f}";
+        let next = "\u{200a}\u{2010}\u{2027}\u{202f}\u{205f}\u{2070}\u{e0080}";
+        rogue.ipv4.dev = Some(hidden.into());
+        rogue.ipv4.gateway = Some(next.into());
         let kept = parse_report(serde_json::to_string(&[rogue]).unwrap().as_bytes()).unwrap();
         let reason = kept[0].ipv4.reason.clone().unwrap_or_default();
         assert!(
@@ -1250,6 +1258,8 @@ mod tests {
             "{reason}"
         );
         assert_eq!(kept[0].ipv6.dev.as_deref(), Some("e?t?h?0?ü"));
+        assert_eq!(kept[0].ipv4.dev, Some("?".repeat(hidden.chars().count())));
+        assert_eq!(kept[0].ipv4.gateway.as_deref(), Some(next));
         // Too many breakouts, or no report: refused, nothing kept.
         let refused = |answer: PushAnswer, what: &str| {
             assert!(
