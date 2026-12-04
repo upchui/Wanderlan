@@ -96,8 +96,10 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   back into the rules as they were when it came back, before the gateway
   checked them again: one whose port a port forward took meanwhile, or
   one of NAT-PMP after NAT-PMP was switched off, was forwarded again until
-  the gateway reported. They now stay out: the round that brings the
-  gateway back takes them out of the rules at once.
+  the gateway reported. They now stay out: another round right after the
+  one that brings the gateway back takes them out of the rules. Where
+  that round applied a change of the configuration, the next round that
+  succeeds does (every 30 s by default).
 
 ### A family that does not break out never leaves by a router
 

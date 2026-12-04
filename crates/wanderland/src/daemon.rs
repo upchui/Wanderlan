@@ -3142,8 +3142,9 @@ impl Controller {
     /// Reconciles; errors are logged only when they change.
     async fn reconcile(&mut self) {
         let mut result = self.reconcile_once().await;
-        // Ports of the gateways went after the rules of the round took them.
-        if std::mem::take(&mut self.upnp_rules_old) && result.is_ok() {
+        // Ports of the gateways went after the rules of the round took them
+        // (after a round that failed, with the next one that does not).
+        if result.is_ok() && std::mem::take(&mut self.upnp_rules_old) {
             result = self.reconcile_once().await;
         }
         // The loop guard needs the ports even when not everything worked
