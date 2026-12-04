@@ -1252,6 +1252,24 @@ fn breakout_view() {
 }
 
 #[test]
+fn a_stale_empty_report_of_a_client_is_old() {
+    let mut app = with_breakouts();
+    // shop reported 20 minutes ago that none of its breakouts is in place.
+    if let Some(status) = app.status.as_mut() {
+        let shop = &mut status.client_breakouts[0];
+        shop.breakouts.clear();
+        shop.stale = true;
+        shop.age_secs = 1200;
+    }
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
+    let text = render(&app);
+    assert!(
+        text.contains("old: 20m") && !text.contains("not set up"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_breakout_search_keeps_the_selection() {
     let mut app = with_breakouts();
     key(&mut app, KeyCode::Char(View::Breakout.key()));

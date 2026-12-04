@@ -193,6 +193,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     Span::styled("-", theme::dim()),
                     Span::styled("-", theme::dim()),
                     match report(site) {
+                        Some(c) if c.stale => format!("old: {}", format::age(c.age_secs)),
                         Some(_) => "not set up".into(),
                         None if client_here(site) && awaited => "no report yet".into(),
                         None if client_here(site) => "no report".into(),
