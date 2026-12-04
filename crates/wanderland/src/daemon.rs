@@ -4470,18 +4470,31 @@ fn follow_upnp(
         s.mappings.retain(|m| m.expires.is_none_or(|end| end > now));
         has_upnp(router, s.id) && !s.mappings.is_empty()
     });
+    // What a gateway takes up of what waited: no port a port forward (or
+    // the box) has now, none of NAT-PMP where that is off now.
+    let takes = |target: &crate::upnp::Target, m: &wanderlan_core::upnp::PortMapping| {
+        !target.reserved.contains(&m.external)
+            && (target.natpmp || m.via != wanderlan_core::upnp::Via::NatPmp)
+    };
     for target in list.iter_mut() {
         target.restore = match before.iter().find(|t| same(t, target)) {
             // Its gateway runs: as it was (no change for it).
             Some(running) => running.restore.clone(),
-            None => saved.remove(&target.router),
+            None => saved.remove(&target.router).map(|mut s| {
+                s.mappings.retain(|m| takes(target, m));
+                s
+            }),
         };
     }
-    // The rules: the ports of the gateways, and of those that wait those
+    // The rules: the ports of the gateways (of one that starts, what it
+    // takes up: its report comes later), and of those that wait those
     // still waiting (what was read at the start goes into them only once
     // its gateway took it up).
     mappings.retain(|id, ports| {
-        if list.iter().any(|t| t.id == *id) {
+        if let Some(target) = list.iter().find(|t| t.id == *id) {
+            if !before.iter().any(|t| same(t, target)) {
+                ports.retain(|m| takes(target, m));
+            }
             return true;
         }
         let Some(waiting) = saved.values().find(|s| s.id == *id) else {
@@ -4709,8 +4722,11 @@ mod tests {
         assert_eq!(saved["wlbo30"].mappings, left);
         assert_eq!(mappings[&30], left);
         // It is back: its gateway takes them up (once), the rules keep them
-        // until it reports.
-        let mut list = [target.clone()];
+        // until it reports; not the port a port forward took meanwhile.
+        let mut list = [crate::upnp::Target {
+            reserved: BTreeSet::from([18082]),
+            ..target.clone()
+        }];
         follow_upnp(
             &with_upnp,
             &[],
@@ -4720,12 +4736,16 @@ mod tests {
             &mut mappings,
             now + 20,
         );
+        let left = vec![long.clone()];
         assert_eq!(list[0].restore.as_ref().unwrap().mappings, left);
         assert!(saved.is_empty());
         assert_eq!(mappings[&30], left);
         // Running: as it was.
         let before = list.clone();
-        let mut again = [target.clone()];
+        let mut again = [crate::upnp::Target {
+            restore: None,
+            ..before[0].clone()
+        }];
         follow_upnp(
             &with_upnp,
             &before,

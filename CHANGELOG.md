@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### UPnP ports that waited for their uplink come back only as their gateway takes them
+
+- The ports of a gateway whose uplink was missing for a moment went
+  back into the rules as they were when it came back, before the gateway
+  checked them again: one whose port a port forward took meanwhile, or
+  one of NAT-PMP after NAT-PMP was switched off, was forwarded again until
+  the gateway reported. They now stay out from the start.
+
 ### A family that does not break out never leaves by a router
 
 - Where IPv4 or IPv6 of a breakout goes through the tunnel (no IPv6
