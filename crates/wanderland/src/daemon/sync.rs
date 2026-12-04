@@ -1691,9 +1691,11 @@ mod tests {
     /// its next probe announces that network: what it pushed counts.
     #[test]
     fn a_server_that_pushes_is_judged_by_the_network_it_pushed() {
+        // Each revision with another content (the fingerprint leaves the
+        // revision out).
         let text = |revision: u64| {
             format!(
-                "[network]\nvlans = \"10\"\nrevision = {revision}\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\nserver = \"a\"\n"
+                "[network]\nvlans = \"{revision}\"\nrevision = {revision}\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\nserver = \"a\"\n"
             )
         };
         let version = |revision| {
@@ -1705,25 +1707,36 @@ mod tests {
             )
         };
         let ours = version(5);
+        assert_ne!(version(6).fingerprint, ours.fingerprint);
         let none = BTreeSet::new();
-        let judged = |pushed, announced: &Version| {
+        let judged = |pushed, announced: &Version, failed: Option<&SyncFailed>| {
             fetches_pushed(
                 TunnelKind::Server,
                 &ours,
                 &text(pushed),
                 Some(announced.clone()),
                 &none,
-                None,
+                failed,
             )
         };
         // It still announces the network both had: the newer one it
         // pushed is fetched here (busy, it sends it again).
-        judged(6, &ours).unwrap();
+        judged(6, &ours, None).unwrap();
         // One this site does not take: refused.
-        let err = judged(4, &ours).unwrap_err();
+        let err = judged(4, &ours, None).unwrap_err();
         assert!(err.contains("does not replace"), "{err}");
         // It announces a newer one since: that one.
-        judged(4, &version(7)).unwrap();
+        judged(4, &version(7), None).unwrap();
+        // The one it pushed cannot be applied here (the failure lasts),
+        // while it still announces the old one: refused for the pushed
+        // one alone.
+        let failed = SyncFailed {
+            revision: 6,
+            why: "no such trunk".into(),
+            failures: FAILURES_LASTING,
+        };
+        let err = judged(6, &ours, Some(&failed)).unwrap_err();
+        assert!(err.contains("no such trunk"), "{err}");
     }
 
     #[test]
