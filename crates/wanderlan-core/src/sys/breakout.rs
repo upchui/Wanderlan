@@ -1462,6 +1462,11 @@ async fn delete_docker_rules(tool: &str, rules: &[Vec<String>]) -> SysResult<()>
     Ok(())
 }
 
+/// One network of the box at a time changes the rules in [`DOCKER_USER`]:
+/// each keeps them from its own round, and two at once took each other's
+/// copies (or one failed half-way, before it put them in).
+static DOCKER_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Puts the rules of the breakouts into Docker's chain [`DOCKER_USER`] of
 /// `family`, first and in their order: else its chain `FORWARD` drops
 /// them. Where they are not the first two (also where a rule of the admin
@@ -1469,6 +1474,7 @@ async fn delete_docker_rules(tool: &str, rules: &[Vec<String>]) -> SysResult<()>
 /// copy goes and they go in again on top. One listing where they are in
 /// place. True if it put them there.
 pub async fn ensure_docker_accept(family: Xtables) -> SysResult<bool> {
+    let _turn = DOCKER_TURN.lock().await;
     within(family, async {
         let tool = xtables_on_nft(family).await?;
         let rules = list_docker_user(tool).await?;
@@ -1488,6 +1494,7 @@ pub async fn ensure_docker_accept(family: Xtables) -> SysResult<bool> {
 /// Takes the rules of [`ensure_docker_accept`] out of Docker's chain again,
 /// every copy, where it has one (nothing else of it is touched).
 pub async fn remove_docker_accept() {
+    let _turn = DOCKER_TURN.lock().await;
     for family in read_forward_chains().await.docker {
         let removed = within(family, async {
             // Without iptables on nftables none were put there.

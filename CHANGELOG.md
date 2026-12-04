@@ -66,7 +66,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   DROP`) came before them and silently dropped the answers and port
   forwards of the breakouts, while the warning stayed hidden. wanderlan
   now checks in every round that its two rules are the first ones (one
-  `iptables -S` instead of two `-C`) and puts them back on top otherwise.
+  `iptables -S` instead of two `-C`) and puts them back on top otherwise,
+  one network of the box at a time: two at once took each other's copies
+  and left the chain empty for a round.
 - They are written with `iptables-nft` (or `iptables` where that is the
   one on nftables), never with an `iptables` of the old tables (legacy)
   that happens to come first in the PATH: there they did not reach
