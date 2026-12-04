@@ -2867,6 +2867,93 @@ async fn a_breakout_builds_its_pair_and_goes_again() {
     );
 }
 
+#[test]
+fn ipv6_forwarding_leaves_every_interface_its_router_advertisements() {
+    let network = with_breakout("{ 20 = {} }");
+    let mut runtime = breakout_runtime();
+    // eth0 is the IPv6 uplink; wlan0 takes router advertisements too.
+    let eth0 = runtime.uplinks.by_name.get_mut("eth0").unwrap();
+    eth0.v6 = vec!["2001:db8::2".parse().unwrap()];
+    eth0.default6 = Some(Some("fe80::1".parse().unwrap()));
+    runtime.uplinks.auto6 = Some("eth0".into());
+    for name in ["wlan0", "lo", "wl-ens20", "wlbo30"] {
+        runtime
+            .uplinks
+            .by_name
+            .insert(name.into(), crate::sys::breakout::Uplink::default());
+    }
+    let paths = crate::desired::breakout_sysctl_paths(["eth0"], &runtime.uplinks);
+    let read = |dev: &str| paths.contains(&format!("ipv6/conf/{dev}/accept_ra"));
+    assert!(
+        read("wlan0") && read("eth0") && read("default"),
+        "{paths:?}"
+    );
+    assert!(
+        !read("lo") && !read("wl-ens20") && !read("wlbo30"),
+        "{paths:?}"
+    );
+    // What the daemon read: every one takes them (1); IPv6 forwarding off.
+    runtime.sysctls = ["eth0", "wlan0", "ens19", "wlbo30", "default"]
+        .iter()
+        .map(|dev| (format!("ipv6/conf/{dev}/accept_ra"), "1".to_string()))
+        .chain([("ipv6/conf/all/forwarding".to_string(), "0".to_string())])
+        .collect();
+    let cfg = config_from(&network, "haus2");
+    let d = derive(&cfg, &runtime);
+    let sysctls = &d.breakout[0].sysctls;
+    let ra = |dev: &str| {
+        sysctls
+            .get(&format!("ipv6/conf/{dev}/accept_ra"))
+            .map(String::as_str)
+    };
+    assert_eq!(
+        (ra("eth0"), ra("wlan0")),
+        (Some("2"), Some("2")),
+        "{sysctls:?}"
+    );
+    // Not the trunk port, another router, the default of new interfaces.
+    assert_eq!(ra("ens19"), None, "{sysctls:?}");
+    assert_eq!(ra("wlbo30"), None, "{sysctls:?}");
+    assert_eq!(ra("default"), None, "{sysctls:?}");
+    // Where IPv6 forwarding was on before, 1 meant none: as it is.
+    runtime
+        .sysctls
+        .insert("ipv6/conf/all/forwarding".into(), "1".into());
+    let d = derive(&cfg, &runtime);
+    assert_eq!(
+        d.breakout[0]
+            .sysctls
+            .get("ipv6/conf/wlan0/accept_ra")
+            .map(String::as_str),
+        None
+    );
+}
+
+#[test]
+fn a_breakout_keeps_its_names_whatever_the_trunks_of_other_tunnels() {
+    // haus2 breaks out through the tunnel to its server heim, on a trunk
+    // of its own (ens21); haus3, its client, gets one that sorts before.
+    let network = with_breakout("{ 20 = {} }").replace(
+        "# uplink = \"heim\"             # would make haus3 a client of heim",
+        "uplink = \"haus2\"",
+    );
+    let names = |local: &str| {
+        let cfg = match load(&network, local).unwrap().loaded {
+            Loaded::Configured(cfg) => cfg,
+            Loaded::Unconfigured { .. } => panic!("configured"),
+        };
+        let d = derive(&cfg, &breakout_runtime());
+        let b = &d.breakout[0];
+        (b.router.clone(), b.id, b.mac)
+    };
+    let alone = names("self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\ntrunk = \"ens21\"\n");
+    assert_eq!(alone.0, "wlbo20s1");
+    let with_client = names(
+        "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\ntrunk = \"ens21\"\n[tunnels.haus3]\ntrunk = \"ens20\"\n",
+    );
+    assert_eq!(with_client, alone);
+}
+
 #[tokio::test]
 async fn without_writable_sysctls_a_family_breaks_out_only_if_forwarding_is_on() {
     let network = with_breakout("{ 20 = {} }");

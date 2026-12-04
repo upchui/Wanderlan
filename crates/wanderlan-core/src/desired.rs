@@ -714,13 +714,17 @@ fn breakouts(
     let trunk_ports: BTreeSet<&str> = trunks.iter().map(|t| t.name.as_str()).collect();
     let own_bridge = cfg.local.bridge();
     let mut out = Vec::new();
-    for (segment, (bridge, ports)) in segments.iter().enumerate() {
+    for (position, (bridge, ports)) in segments.iter().enumerate() {
         if !tunnels
             .iter()
             .any(|t| t.bridge == *bridge && t.peer == server)
         {
             continue;
         }
+        // Only the segment of the tunnel to the server breaks out: its
+        // number in the names, marks and MAC is 0 for the default segment,
+        // else 1, wherever the trunks of other tunnels sort in.
+        let segment = usize::from(position > 0);
         for (vid, (b, uplink)) in &routers {
             // On a port of the segment: the trunk, or (a mapped VLAN without
             // translation in tc or nftables) a VLAN interface of it.
@@ -771,7 +775,11 @@ fn breakouts(
             };
             let v4 = check(false);
             let v6 = check(true);
-            let sysctls = breakout_sysctls(&v4, &v6, &router, &port, runtime);
+            // Interfaces that are to take no router advertisements: the
+            // trunk ports, those wanderlan names (the bridge of the default
+            // trunk may hold the box's own address).
+            let not_taking = |d: &str| trunk_ports.contains(d) || is_own_name(d);
+            let sysctls = breakout_sysctls(&v4, &v6, &router, &port, runtime, &not_taking);
             let next_hops = [(false, &v4), (true, &v6)]
                 .into_iter()
                 .filter_map(|(v6, e)| next_hop(v6, e.as_ref().ok()?, &runtime.uplinks))
@@ -951,6 +959,7 @@ fn breakout_sysctls(
     router: &str,
     port: &str,
     runtime: &Runtime,
+    not_taking: &dyn Fn(&str) -> bool,
 ) -> BTreeMap<String, String> {
     let writable = runtime.sysctl_writable;
     let value = |path: &str| runtime.sysctls.get(path).map(String::as_str);
@@ -989,20 +998,25 @@ fn breakout_sysctls(
             // Forwarding on: router advertisements count only with 2, on
             // every interface that takes them now (else their default
             // routes go when forwarding is switched on), not only on the
-            // uplink of the breakout.
+            // uplink of the breakout. Where forwarding was on before (other
+            // software), 1 meant none already. Not on the trunk ports and
+            // the interfaces wanderlan names: a bridge of a further trunk
+            // would take those of its trunk, a router those of its VLAN.
+            let off_before = value(&conf(true, "all", "forwarding")) != Some("1");
             let taking: Vec<String> = runtime
                 .sysctls
                 .iter()
                 .filter(|(path, v)| {
-                    v.as_str() == "1"
+                    off_before
+                        && v.as_str() == "1"
                         && path.starts_with("ipv6/conf/")
                         && path.ends_with("/accept_ra")
                 })
                 .map(|(path, _)| path.clone())
                 .filter(|path| {
-                    path.split('/')
-                        .nth(2)
-                        .is_some_and(|d| d != "all" && d != "default" && d != router)
+                    path.split('/').nth(2).is_some_and(|d| {
+                        d != "all" && d != "default" && d != router && !not_taking(d)
+                    })
                 })
                 .collect();
             for path in taking {
@@ -1018,9 +1032,15 @@ fn breakout_sysctls(
 }
 
 /// The sysctls the breakouts depend on, for the given interfaces (the
-/// uplinks and the routers there are): what the daemon reads into
-/// [`Runtime::sysctls`].
-pub fn breakout_sysctl_paths<'a>(devs: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+/// uplinks and the routers there are), and `accept_ra` of every other
+/// interface of `uplinks` but loopback and those wanderlan names (an
+/// interface that takes router advertisements keeps them with IPv6
+/// forwarding on only with 2, see [`breakout_sysctls`]): what the daemon
+/// reads into [`Runtime::sysctls`].
+pub fn breakout_sysctl_paths<'a>(
+    devs: impl IntoIterator<Item = &'a str>,
+    uplinks: &Uplinks,
+) -> Vec<String> {
     let mut out = BTreeSet::new();
     for dev in devs.into_iter().chain(["all", "default"]) {
         for key in ["forwarding", "rp_filter"] {
@@ -1028,6 +1048,11 @@ pub fn breakout_sysctl_paths<'a>(devs: impl IntoIterator<Item = &'a str>) -> Vec
         }
         for key in ["forwarding", "accept_ra", "disable_ipv6"] {
             out.insert(conf(true, dev, key));
+        }
+    }
+    for name in uplinks.by_name.keys() {
+        if name != "lo" && !is_own_name(name) {
+            out.insert(conf(true, name, "accept_ra"));
         }
     }
     out.into_iter().collect()

@@ -10,6 +10,24 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### An IPv6 breakout leaves every interface its router advertisements
+
+- When a breakout switches IPv6 forwarding on, the kernel drops the
+  default routes learned from router advertisements on every interface
+  whose `accept_ra` is not 2. wanderlan set 2 only on the uplinks it read;
+  a second interface with the kernel's own SLAAC (`wlan0`, `wwan0`) lost
+  its IPv6 default route while the breakout ran. Now every interface that
+  takes them (`accept_ra = 1`) gets 2 and has it put back after, but the
+  trunk ports, wanderlan's own (the routers of other breakouts, the
+  bridges of further trunks) and the default of new interfaces; and
+  nothing changes where IPv6 forwarding was on before.
+- The names, marks, tables and MAC address of a breakout no longer depend
+  on where the trunks of other tunnels sort in: an own trunk of a client
+  whose ports sort before those of the tunnel to the server rebuilt the
+  breakout (`wlbo20s1` became `wlbo20s2`) and cut its connections. Only
+  the segment of the tunnel to the server breaks out, so it is 0 on the
+  default trunk and 1 on a trunk of its own.
+
 ### Port forwards leave the ports of the other networks alone
 
 - A port forward of a breakout could take the control or tunnel port of

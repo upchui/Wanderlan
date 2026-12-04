@@ -178,8 +178,10 @@ once more before every start in case that could not run):
   box never needs to know the addresses of the VLAN; a chosen uplink gets a
   table with its default route). Forwarding is switched on where it is
   needed (IPv4 on `wlbo*` and the uplinks, IPv6 for the whole box: the
-  kernel has no switch per interface; `accept_ra = 2` on the uplinks, so
-  they keep their router advertisements); what was changed is written down
+  kernel has no switch per interface; `accept_ra = 2` on every interface
+  that takes router advertisements, so they keep them and their default
+  routes, but on the trunk ports and wanderlan's own; nothing where IPv6
+  forwarding was on before); what was changed is written down
   first (`/var/lib/wanderlan/breakout-sysctl`) and put back when the
   breakout ends or the service stops. The unit may write
   `/proc/sys/net/ipv{4,6}/conf` for that, the rest of `/proc/sys` stays

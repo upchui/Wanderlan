@@ -3592,7 +3592,7 @@ impl Controller {
         );
         let sysctls = &self.sys.sysctls;
         let mut values: BTreeMap<String, String> =
-            desired::breakout_sysctl_paths(devs.iter().map(String::as_str))
+            desired::breakout_sysctl_paths(devs.iter().map(String::as_str), uplinks)
                 .into_iter()
                 .filter_map(|p| sysctls.read(&p).map(|v| (p, v)))
                 .collect();
