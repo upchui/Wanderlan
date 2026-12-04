@@ -10,6 +10,16 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `wanderlan apply --confirm` also waits when a trunk port carries the box
+
+- `wanderlan apply` warns of a trunk port that carries the addresses of
+  the box, its default route or its tunnel packets. With `--confirm` it
+  still confirmed such a change at once unless the port carried the
+  tunnels of this network; over a port with the box's address or default
+  route the tunnels of another network of the box may run. `--confirm`
+  now waits for those ports too and names them; `wanderlan confirm` keeps
+  the change once everything still works.
+
 ### `--dry-run` refuses a change while one waits, and an outdated one
 
 - A dry run said "Would: ..." for a change the daemon then refused: while
