@@ -407,6 +407,8 @@ pub struct PerfParams {
 
 /// How long `perf` watches by default.
 pub const PERF_SECONDS: u32 = 3;
+/// The longest `perf` watches.
+pub const PERF_MAX_SECONDS: u32 = 30;
 
 /// Result of [`Request::Perf`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1120,9 +1122,6 @@ pub struct Status {
     /// Open invitations of this site.
     #[serde(default)]
     pub invites: usize,
-    /// Traffic of the (default) trunk.
-    #[serde(default)]
-    pub trunk_traffic: Option<PortTraffic>,
     /// Every trunk with its traffic: the default trunk first, then the
     /// trunks of single tunnels (each a segment of its own).
     #[serde(default)]

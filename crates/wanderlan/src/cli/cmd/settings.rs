@@ -24,7 +24,14 @@ pub(crate) async fn settings(
     confirm: bool,
 ) -> Result<ExitCode> {
     let client = connect(socket).await?;
-    settle(&client).await?;
+    // Only a change waits for a pending one; showing does not.
+    let changing = setting.is_some_and(|name| match setting_of(name) {
+        Some(_) => value.is_some(),
+        None => mode.is_some(),
+    });
+    if changing {
+        settle(&client).await?;
+    }
     let running: ConfigTexts = client.call(Request::GetConfig).await?;
     if !running.configured {
         bail!("this site is not part of a network");
@@ -70,7 +77,12 @@ pub(crate) async fn settings(
     }
     let value = value.context("give a value, or \"default\" for the network's")?;
     let value = settings::parse(setting, value).map_err(|e| anyhow!(e))?;
+    let before = (network.clone(), local.clone());
     let done = settings::apply(&mut network, &mut local, me, value).map_err(|e| anyhow!(e))?;
+    if (&network, &local) == (&before.0, &before.1) {
+        println!("Unchanged: {done}.");
+        return Ok(ExitCode::SUCCESS);
+    }
     let local = config::render_local(&local, Some(&network));
     send_edit(&client, &network, local, running.revision, confirm, &done).await
 }

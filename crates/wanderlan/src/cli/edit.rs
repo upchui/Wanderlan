@@ -58,14 +58,31 @@ pub(super) async fn edit_site(
     confirm: bool,
     edit: impl FnOnce(&mut config::Site, &Known) -> Result<Edit>,
 ) -> Result<ExitCode> {
-    edit_network(socket, confirm, |network, known| {
+    edit_network(socket, confirm, site_edit(site, edit)).await
+}
+
+/// Like [`edit_site`] for an edit that only shows (it returns
+/// [`Edit::Nothing`]): it does not wait for a pending change.
+pub(super) async fn show_site(
+    socket: &Path,
+    site: &str,
+    edit: impl FnOnce(&mut config::Site, &Known) -> Result<Edit>,
+) -> Result<ExitCode> {
+    run_edit(socket, false, false, site_edit(site, edit)).await
+}
+
+/// The edit of one site as an edit of the network.
+fn site_edit(
+    site: &str,
+    edit: impl FnOnce(&mut config::Site, &Known) -> Result<Edit>,
+) -> impl FnOnce(&mut config::Network, &Known) -> Result<Edit> {
+    move |network, known| {
         let id = known.find(site)?;
         let Some(entry) = network.site_mut(id) else {
             bail!("there is no site \"{site}\"");
         };
         edit(entry, known)
-    })
-    .await
+    }
 }
 
 /// The running network before an edit, to find the sites a user names and
@@ -119,8 +136,21 @@ pub(super) async fn edit_network(
     confirm: bool,
     edit: impl FnOnce(&mut config::Network, &Known) -> Result<Edit>,
 ) -> Result<ExitCode> {
+    run_edit(socket, true, confirm, edit).await
+}
+
+/// [`edit_network`]; `wait`: first wait for a pending change (see
+/// [`settle`]), not needed by an edit that only shows.
+async fn run_edit(
+    socket: &Path,
+    wait: bool,
+    confirm: bool,
+    edit: impl FnOnce(&mut config::Network, &Known) -> Result<Edit>,
+) -> Result<ExitCode> {
     let client = connect(socket).await?;
-    settle(&client).await?;
+    if wait {
+        settle(&client).await?;
+    }
     let running: ConfigTexts = client.call(Request::GetConfig).await?;
     if !running.configured {
         bail!("this site is not part of a network");

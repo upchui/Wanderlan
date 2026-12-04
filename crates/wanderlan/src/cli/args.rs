@@ -104,8 +104,12 @@ pub enum Command {
     /// cores, the receive queues, the path MTU, connection tracking. Best
     /// during a transfer (e.g. a speed test from another shell).
     Perf {
-        /// How long to watch.
-        #[arg(long, default_value_t = wanderlan_core::api::PERF_SECONDS)]
+        /// How long to watch (at most 30 s).
+        #[arg(
+            long,
+            default_value_t = api::PERF_SECONDS,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(api::PERF_MAX_SECONDS))
+        )]
         seconds: u32,
         /// Print JSON.
         #[arg(long)]
@@ -137,7 +141,11 @@ pub enum Command {
         /// The peer.
         site: String,
         /// Seconds per measurement (at most 10).
-        #[arg(long, default_value_t = wanderlan_core::api::SPEEDTEST_SECONDS)]
+        #[arg(
+            long,
+            default_value_t = api::SPEEDTEST_SECONDS,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(api::SPEEDTEST_MAX_SECONDS))
+        )]
         seconds: u32,
         /// Print JSON.
         #[arg(long)]
@@ -806,6 +814,10 @@ mod tests {
         for wrong in [
             &["site", "add", "lab", "lab.example"][..],
             &["map", "del", "lab", "5000"],
+            // The daemon measures at most 10 s (perf: 30 s); 0 is none.
+            &["speedtest", "lab", "--seconds", "60"],
+            &["speedtest", "lab", "--seconds", "0"],
+            &["perf", "--seconds", "31"],
         ] {
             assert!(
                 Args::try_parse_from(std::iter::once("wanderlan").chain(wrong.iter().copied()))

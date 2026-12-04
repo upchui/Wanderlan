@@ -81,10 +81,24 @@ pub(crate) async fn join_network(
     println!("Waiting until \"{}\" answers ...", joined.via);
     // As long as the daemon waits for the confirmation (the commit timeout
     // of the network), and a little more.
+    // From here on the join went through: only a rollback undoes it (an
+    // error is an exit code, not an `Err`, so a network added for the join
+    // stays).
+    let lost = |e: &dyn std::fmt::Display| {
+        eprintln!(
+            "Error: the join went through, but the daemon does not answer any more ({e}); see {} whether \"{}\" confirmed it.",
+            wl("status"),
+            joined.via
+        );
+        Ok(ExitCode::FAILURE)
+    };
     let mut deadline = std::time::Instant::now() + Duration::from_secs(120);
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let st: Status = client.call(Request::Status).await?;
+        let st: Status = match client.call(Request::Status).await {
+            Ok(st) => st,
+            Err(e) => return lost(&e),
+        };
         if st.state == SiteState::Unconfigured {
             bail!(
                 "\"{}\" did not answer in time; the change was rolled back. Check that this site reaches it in the transport network (TCP and UDP {port}, the tunnels UDP {}) and join again (the invitation works again).",
@@ -100,7 +114,9 @@ pub(crate) async fn join_network(
             // only then can it take this site online.
             let mut in_sync = false;
             for _ in 0..30 {
-                let st: Status = client.call(Request::Status).await?;
+                let Ok(st) = client.call::<Status>(Request::Status).await else {
+                    break;
+                };
                 in_sync = st.peers.iter().any(|p| {
                     // Its name, with the start of its identity where
                     // another site has the same name.
@@ -146,11 +162,12 @@ pub(crate) async fn join_network(
             return Ok(ExitCode::SUCCESS);
         }
     }
-    bail!(
-        "no confirmation in time; see {} and {}",
+    eprintln!(
+        "Error: no confirmation in time; see {} and {}",
         wl("status"),
         wl("log")
-    )
+    );
+    Ok(ExitCode::FAILURE)
 }
 
 /// Who may take this site online after it joined, by its running

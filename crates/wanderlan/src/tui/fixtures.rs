@@ -254,7 +254,6 @@ pub fn status() -> Status {
         blocked: vec!["vx-lab".into()],
         suspect_macs: Vec::new(),
         invites: 1,
-        trunk_traffic: None,
         trunks: Vec::new(),
     }
 }
@@ -298,7 +297,6 @@ pub fn unconfigured_status() -> Status {
         blocked: Vec::new(),
         suspect_macs: Vec::new(),
         invites: 0,
-        trunk_traffic: None,
         trunks: Vec::new(),
     }
 }

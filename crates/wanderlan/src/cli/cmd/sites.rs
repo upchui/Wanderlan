@@ -12,7 +12,7 @@ use wanderlan_core::identity::SiteId;
 
 use crate::cli::args::{MapAction, SiteAction};
 use crate::cli::edit::{
-    Edit, edit_network, edit_site, running_config, send_apply, send_edit, settle,
+    Edit, Known, edit_network, edit_site, running_config, send_apply, send_edit, settle, show_site,
 };
 use crate::cli::{connect, role_text, wl};
 
@@ -125,7 +125,7 @@ pub(crate) async fn manage(
     let wanted: Option<config::Changes> = changes
         .map(|c| c.parse().map_err(|e: String| anyhow!(e)))
         .transpose()?;
-    edit_site(socket, &site, confirm, |entry, known| {
+    let edit = move |entry: &mut config::Site, known: &Known| {
         let changes = wanted.unwrap_or(entry.changes);
         let Some(server) = entry.uplink else {
             bail!(
@@ -157,8 +157,13 @@ pub(crate) async fn manage(
         }
         entry.changes = changes;
         Ok(Edit::Done(format!("{}: {who}", entry.name)))
-    })
-    .await
+    };
+    // Without a value it only shows: no need to wait for a pending change.
+    if wanted.is_some() {
+        edit_site(socket, &site, confirm, edit).await
+    } else {
+        show_site(socket, &site, edit).await
+    }
 }
 
 /// `wanderlan rename`: the site and everything that names it, also
@@ -468,7 +473,10 @@ pub(crate) async fn set_tunnel_vlans(
     let find = |text: &str| network.find(text).map(|s| s.id).map_err(|e| anyhow!(e));
     let (a_id, b_id) = (find(a)?, find(b)?);
     let (a, b) = (&network.label(a_id), &network.label(b_id));
-    if wanderlan_core::topology::tunnel_vlans(&network, a_id, b_id).is_none() {
+    // Without a tunnel only a limit left from before (a role changed) can
+    // go: validation warns about it.
+    let tunnel = wanderlan_core::topology::tunnel_vlans(&network, a_id, b_id).is_some();
+    if !tunnel && (limit.is_some() || network.tunnel_limit(a_id, b_id).is_none()) {
         bail!("\"{a}\" and \"{b}\" have no tunnel with each other");
     }
     let show = |v: &config::VlanSet| {
@@ -498,6 +506,9 @@ pub(crate) async fn set_tunnel_vlans(
     )
     .await?;
     let done = match &limit {
+        None if !tunnel => {
+            format!("The limit of {a} and {b} is removed (they have no tunnel with each other)")
+        }
         Some(l) => format!(
             "The tunnel between {a} and {b} carries VLANs {} (limited to {})",
             show(&carries),

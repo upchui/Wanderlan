@@ -11,7 +11,7 @@ use wanderlan_core::forward::{from_text, parse_from, parse_target};
 
 use crate::cli::args::ForwardAction;
 use crate::cli::connect;
-use crate::cli::edit::{Edit, edit_network, running_config, settle};
+use crate::cli::edit::{Edit, edit_network, running_config};
 
 /// `wanderlan forward`.
 pub(crate) async fn forward(socket: &Path, action: Option<ForwardAction>) -> Result<ExitCode> {
@@ -162,8 +162,9 @@ fn find(forwards: &[Forward], which: &str) -> Option<usize> {
 /// `wanderlan forward` without arguments: the forwards of every client of
 /// the network this site knows, with how those of this site are.
 async fn show(socket: &Path) -> Result<ExitCode> {
+    // Only shown: no need to wait for a pending change (what runs is
+    // shown, also a change still to be confirmed).
     let client = connect(socket).await?;
-    settle(&client).await?;
     let running: ConfigTexts = client.call(Request::GetConfig).await?;
     if !running.configured {
         bail!("this site is not part of a network");

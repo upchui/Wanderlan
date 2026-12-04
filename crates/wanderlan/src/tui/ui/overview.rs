@@ -206,7 +206,7 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
             Span::styled(format!("in {}bit/s", format::rate(rx)), theme::ok()),
             Span::styled(format!("  out {}bit/s", format::rate(tx)), theme::warn()),
         ];
-        if let Some(t) = &status.trunk_traffic {
+        if let Some(t) = status.trunks.first() {
             spans.push(Span::styled(format!("  trunk {} ", t.name), theme::dim()));
             spans.push(Span::raw(format!(
                 "in {}bit/s out {}bit/s",

@@ -223,7 +223,8 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         }) => {
             let added = add_chosen_network(&socket).await?;
             let joined = join_network(&socket, &target, &code, name, trunk).await;
-            // A network added for a join that did not work goes again.
+            // A network added for a join that did not work goes again (an
+            // error after the join went through is an exit code instead).
             if joined.is_err()
                 && let Some(name) = added
             {
@@ -252,7 +253,7 @@ async fn connect_to(socket: &Path, network: Option<String>) -> Result<Client> {
     let list: Vec<api::NetworkInfo> = client
         .call(Request::Networks)
         .await
-        .map_err(|e| anyhow!("the daemon cannot choose a network (an older version?): {e}"))?;
+        .map_err(|e| anyhow!("the daemon cannot choose a network: {e}"))?;
     if !list.iter().any(|n| n.name == name) {
         let names: Vec<&str> = list.iter().map(|n| n.name.as_str()).collect();
         bail!(

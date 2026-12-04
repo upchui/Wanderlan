@@ -108,7 +108,7 @@ pub(crate) async fn add_chosen_network(socket: &Path) -> Result<Option<String>> 
     let list: Vec<api::NetworkInfo> = client
         .call(Request::Networks)
         .await
-        .map_err(|e| anyhow!("the daemon cannot choose a network (an older version?): {e}"))?;
+        .map_err(|e| anyhow!("the daemon cannot choose a network: {e}"))?;
     if list.iter().any(|n| n.name == name) {
         return Ok(None);
     }

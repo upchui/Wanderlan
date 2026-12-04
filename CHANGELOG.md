@@ -10,6 +10,32 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Commands that only show no longer wait for a pending change
+
+- `wanderlan forward` (and `forward list`), `wanderlan settings` without a
+  value, `settings tunnel-mode <site>` without a mode and `wanderlan manage
+  <site>` without a value only show: they no longer fail while a change of
+  this site waits for confirmation, and no longer wait up to two minutes
+  while a joining site or a change from another site is confirmed (like
+  `status`, `breakout` and `upnp`). They show what runs, a change still to
+  be confirmed included.
+- `wanderlan settings <name> <value>` with the value the setting already
+  has says "Unchanged" and applies nothing, as `tunnel-mode` and the other
+  commands did; it no longer makes a change that must be confirmed.
+- `--seconds` of `wanderlan speedtest` (1–10) and `wanderlan perf` (1–30)
+  is checked: the daemon measures no longer than that, and the time
+  announced was wrong (or overflowed) above it.
+- `wanderlan tunnel-vlans <a> <b> all` removes a limit left for two sites
+  that no longer have a tunnel with each other (validation warns about it);
+  before only editing the file did.
+- `wanderlan --net <name> join` resets the network it added only when the
+  join did not go through (refused, or rolled back because the inviting
+  site did not answer). An error after that (the daemon restarted, no
+  confirmation seen in time) ends with exit code 1 and leaves the joined
+  network alone.
+- The status no longer carries `trunk_traffic`: it was the first entry of
+  `trunks`.
+
 ### RPS follows a tunnel to its new card and keeps its record in the state directory
 
 - A tunnel whose packets come in by another card now (a route to its peer
