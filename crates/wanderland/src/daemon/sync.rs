@@ -27,6 +27,16 @@ pub(super) struct SyncFailed {
     /// Tries in a row.
     failures: u32,
 }
+
+impl SyncFailed {
+    /// The pause before it is tried again: it doubles with each try, up to
+    /// [`FETCH_BACKOFF_MAX`].
+    fn pause(&self) -> Duration {
+        FETCH_BACKOFF
+            .saturating_mul(1 << self.failures.saturating_sub(1).min(5))
+            .min(FETCH_BACKOFF_MAX)
+    }
+}
 /// How long a rejected configuration is not fetched again.
 const REJECT_TTL: Duration = Duration::from_secs(600);
 /// How long a client waits after a push that failed (no answer).
@@ -685,7 +695,7 @@ impl Controller {
             // site fetches that network (refused, it would take its change
             // back); else refused, or it would send it forever.
             Some(kind) if self.peer_keys.contains_key(&peer) => {
-                return match self.fetches_from(peer, kind) {
+                return match self.fetches_from(peer, kind, &text) {
                     Ok(()) => sync_net::PushAnswer::Busy,
                     Err(why) => {
                         sync_net::PushAnswer::Refused(format!("not a client here, and {why}"))
@@ -719,33 +729,31 @@ impl Controller {
     }
 
     /// Whether this site fetches the network that `peer`, a server or the
-    /// uplink here (`kind`), announces, as [`Self::maybe_sync`] decides it
-    /// (see [`fetches`]); else why not. One that announced nothing yet may
-    /// still be fetched from.
-    fn fetches_from(&self, peer: SiteId, kind: TunnelKind) -> Result<(), String> {
+    /// uplink here (`kind`), pushed (`text`) or announces, as
+    /// [`Self::maybe_sync`] decides it (see [`fetches_pushed`]); else why
+    /// not.
+    fn fetches_from(&self, peer: SiteId, kind: TunnelKind, text: &str) -> Result<(), String> {
         let Some(confirmed) = &self.confirmed else {
             return Ok(());
         };
-        let announce = self
+        let announced = self
             .probes
             .read()
             .ok()
-            .and_then(|t| t.get(&peer).and_then(|p| p.announce));
-        let Some(announce) = announce else {
-            return Ok(());
-        };
+            .and_then(|t| t.get(&peer).and_then(|p| p.announce))
+            .map(|a| Version {
+                revision: a.revision,
+                fingerprint: fingerprint_hex(&a.fingerprint),
+            });
         let ours = self
             .derived()
             .confirmed
             .unwrap_or_else(|| Version::of(&confirmed.network));
-        let theirs = Version {
-            revision: announce.revision,
-            fingerprint: fingerprint_hex(&announce.fingerprint),
-        };
-        fetches(
+        fetches_pushed(
             kind,
             &ours,
-            &theirs,
+            text,
+            announced,
             &self.sync.rejected.active(Instant::now()),
             self.sync.sync_failed.get(&peer),
         )
@@ -1363,9 +1371,7 @@ impl Controller {
                     let news = failed.failures == 0 || failed.why != e.message;
                     failed.why.clone_from(&e.message);
                     failed.failures = failed.failures.saturating_add(1);
-                    let pause = FETCH_BACKOFF
-                        .saturating_mul(1 << failed.failures.saturating_sub(1).min(5))
-                        .min(FETCH_BACKOFF_MAX);
+                    let pause = failed.pause();
                     self.sync.fetch_backoff.insert(id, Instant::now() + pause);
                     let text = format!(
                         "Cannot apply the configuration from \"{peer}\" (revision {revision}): {}; again in {} s",
@@ -1390,7 +1396,9 @@ impl Controller {
 /// its uplink (`kind`), by the rules of `maybe_sync`: newer (from the
 /// uplink a higher revision: this site sends it its own changes), within
 /// the revisions it takes, not rejected here and not one that could not be
-/// applied here. Else why not.
+/// applied here for long. Else why not. One that failed here (`failed`) is
+/// tried again after a pause: it is fetched until the pause is the longest
+/// ([`FETCH_BACKOFF_MAX`]; the failure lasts).
 fn fetches(
     kind: TunnelKind,
     ours: &Version,
@@ -1399,9 +1407,11 @@ fn fetches(
     failed: Option<&SyncFailed>,
 ) -> Result<(), String> {
     let revision = theirs.revision;
-    if let Some(failed) =
-        failed.filter(|f| f.revision == revision && theirs.fingerprint != ours.fingerprint)
-    {
+    if let Some(failed) = failed.filter(|f| {
+        f.revision == revision
+            && theirs.fingerprint != ours.fingerprint
+            && f.pause() >= FETCH_BACKOFF_MAX
+    }) {
         return Err(format!(
             "its network (revision {revision}) cannot be applied here: {}",
             failed.why
@@ -1426,6 +1436,30 @@ fn fetches(
         ));
     }
     Ok(())
+}
+
+/// [`fetches`] for a server or the uplink here that pushed its network
+/// (`text`; it takes this site for its server): that network or the one it
+/// announced (`announced`), whichever is newer. Its last announce may be
+/// from before the change it pushes (it made itself a client of this site
+/// a moment ago, its next probe says so). One that announced nothing yet
+/// and pushed nothing readable may still be fetched from.
+fn fetches_pushed(
+    kind: TunnelKind,
+    ours: &Version,
+    text: &str,
+    announced: Option<Version>,
+    rejected: &BTreeSet<String>,
+    failed: Option<&SyncFailed>,
+) -> Result<(), String> {
+    let pushed = config::parse_network(text)
+        .ok()
+        .and_then(|p| p.network)
+        .map(|n| Version::of(&n));
+    match pushed.into_iter().chain(announced).max() {
+        Some(theirs) => fetches(kind, ours, &theirs, rejected, failed),
+        None => Ok(()),
+    }
 }
 
 /// How long the uplink has answered busy to the push of the same network
@@ -1608,20 +1642,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("rolled back or refused here"), "{err}");
-        // One that could not be applied here.
-        let failed = SyncFailed {
+        // One that could not be applied here: tried again after a pause,
+        // refused once the pause is the longest (the failure lasts).
+        let mut failed = SyncFailed {
             revision: 6,
             why: "no such trunk".into(),
             failures: 1,
         };
-        let err = fetches(
-            TunnelKind::Server,
-            &ours,
-            &version(6, "aa"),
-            &none,
-            Some(&failed),
-        )
-        .unwrap_err();
+        let theirs = version(6, "aa");
+        while failed.pause() < FETCH_BACKOFF_MAX {
+            fetches(TunnelKind::Server, &ours, &theirs, &none, Some(&failed)).unwrap();
+            failed.failures += 1;
+        }
+        let err = fetches(TunnelKind::Server, &ours, &theirs, &none, Some(&failed)).unwrap_err();
         assert!(err.contains("no such trunk"), "{err}");
         // Not newer: the same revision with the smaller fingerprint, or
         // the same revision from the uplink (this site sends its own).
@@ -1633,6 +1666,45 @@ mod tests {
             let err = fetches(kind, &ours, &theirs, &none, None).unwrap_err();
             assert!(err.contains("does not replace"), "{err}");
         }
+    }
+
+    /// A server here that made itself a client of this site pushes before
+    /// its next probe announces that network: what it pushed counts.
+    #[test]
+    fn a_server_that_pushes_is_judged_by_the_network_it_pushed() {
+        let text = |revision: u64| {
+            format!(
+                "[network]\nvlans = \"10\"\nrevision = {revision}\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\nserver = \"a\"\n"
+            )
+        };
+        let version = |revision| {
+            Version::of(
+                &config::parse_network(&text(revision))
+                    .unwrap()
+                    .network
+                    .unwrap(),
+            )
+        };
+        let ours = version(5);
+        let none = BTreeSet::new();
+        let judged = |pushed, announced: &Version| {
+            fetches_pushed(
+                TunnelKind::Server,
+                &ours,
+                &text(pushed),
+                Some(announced.clone()),
+                &none,
+                None,
+            )
+        };
+        // It still announces the network both had: the newer one it
+        // pushed is fetched here (busy, it sends it again).
+        judged(6, &ours).unwrap();
+        // One this site does not take: refused.
+        let err = judged(4, &ours).unwrap_err();
+        assert!(err.contains("does not replace"), "{err}");
+        // It announces a newer one since: that one.
+        judged(4, &version(7)).unwrap();
     }
 
     #[test]

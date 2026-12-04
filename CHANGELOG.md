@@ -10,6 +10,19 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A server judges a push by the network it gets
+
+- A server made a client of another site sends that site its network at
+  once, often before its next probe (every 5 s) announces it there. The
+  other site, which still took it for its server, judged the push by the
+  network announced last, the old one: it refused the change, and the
+  new client fetched its network and lost the change. It now judges by
+  the network it gets (or a newer one announced since). And a network
+  that could not be applied there was refused at the first failure,
+  though it is tried again after a pause: the push is now answered
+  `busy` while it is tried again, and refused once the pause is the
+  longest (10 minutes).
+
 ### The rules in Docker's chain go at every stop
 
 - The stop and `wanderland --cleanup` took wanderlan's rules out of
