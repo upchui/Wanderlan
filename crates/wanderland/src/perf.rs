@@ -272,21 +272,29 @@ impl Link {
     }
 
     /// The incoming packets dropped that count as lost (see
-    /// [`RX_DROPPED`]), without those the backlogs of the cores dropped
-    /// (`backlog`, counted there too: softnet_stat names them).
-    fn rx_lost(self, backlog: u64) -> u64 {
-        let rx = self.rx_dropped.saturating_sub(backlog);
-        if rx > RX_DROPPED.max(self.rx / 1000) {
-            rx
+    /// [`RX_DROPPED`]); those the backlog of a core dropped are among them
+    /// on the card they came in on.
+    fn rx_lost(self) -> u64 {
+        if self.rx_dropped > RX_DROPPED.max(self.rx / 1000) {
+            self.rx_dropped
         } else {
             0
         }
     }
 
     /// The packets it lost: see [`Link::rx_lost`].
-    fn lost(self, backlog: u64) -> u64 {
-        self.rx_lost(backlog) + self.tx_dropped + self.missed
+    fn lost(self) -> u64 {
+        self.rx_lost() + self.tx_dropped + self.missed
     }
+}
+
+/// The packets the interfaces lost, without the `backlog` drops of the
+/// cores (counted there already, softnet_stat names them; each also counts
+/// at the card it came in on, which one is not known).
+fn link_lost(links: &BTreeMap<String, Link>, backlog: u64) -> u64 {
+    let rx: u64 = links.values().map(|l| l.rx_lost()).sum();
+    let rest: u64 = links.values().map(|l| l.tx_dropped + l.missed).sum();
+    rx.saturating_sub(backlog) + rest
 }
 
 /// What helps a tunnel through NAT that carries most of the tunnel packets,
@@ -339,13 +347,30 @@ fn direct_over_vpn(underlay: &[offload::Underlay], direct: &BTreeSet<String>) ->
         .collect()
 }
 
+/// The value of `/proc/sys/net/core/<name>`, if it can be read.
+fn net_core(name: &str) -> Option<u64> {
+    std::fs::read_to_string(format!("/proc/sys/net/core/{name}"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
 /// What `net.core.netdev_max_backlog` should be raised to: 4096, or twice
 /// what it is where that is more already.
 fn more_backlog() -> u64 {
-    std::fs::read_to_string("/proc/sys/net/core/netdev_max_backlog")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(4096, |now| (now * 2).max(4096))
+    net_core("netdev_max_backlog").map_or(4096, |now| (now * 2).max(4096))
+}
+
+/// What lets a round of network work take more: `net.core.netdev_budget`
+/// (packets) at least 600 or twice what it is, and
+/// `net.core.netdev_budget_usecs` twice what it is (never less: its default
+/// is two clock ticks, 8000 µs with HZ=250; left out where it cannot be
+/// read), as a `sysctl` command.
+fn more_budget(packets: Option<u64>, usecs: Option<u64>) -> String {
+    let packets = packets.map_or(600, |now| (now * 2).max(600));
+    let usecs = usecs.map_or_else(String::new, |now| {
+        format!(" net.core.netdev_budget_usecs={}", now * 2)
+    });
+    format!("sysctl -w net.core.netdev_budget={packets}{usecs}")
 }
 
 /// `core 1`, `cores 0, 2`.
@@ -585,9 +610,17 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         .collect();
     underlay.sort();
     underlay.dedup();
+    // Those of the trunks the same way.
+    let mut trunk_nics: Vec<String> = input
+        .trunks
+        .iter()
+        .flat_map(|n| tuning::real_nics(n))
+        .collect();
+    trunk_nics.sort();
+    trunk_nics.dedup();
     let virtio: BTreeSet<&String> = underlay
         .iter()
-        .chain(&input.trunks)
+        .chain(&trunk_nics)
         .filter(|n| offload::driver(n).as_deref() == Some("virtio_net"))
         .collect();
     let vm = cpu_flags(&cpuinfo).1.contains("hypervisor") || !virtio.is_empty();
@@ -600,7 +633,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
                 "Little tunnel traffic while watching ({per_second} packets/s; busiest core {cpu} at {share} % network work): the load says little"
             ),
             fix: Some(format!(
-                "watch during a transfer, e.g. `wanderlan speedtest <site>` in another shell (all cores: {all} %)"
+                "watch during a transfer between devices behind the trunks (what the box does as router), or `wanderlan speedtest <site>` in another shell (all cores: {all} %)"
             )),
         }),
         Some((cpu, share, all)) if share >= BUSY_CORE && cpus > 1 => findings.push(Finding {
@@ -651,7 +684,17 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let backlog = softnet1.since(&softnet0);
     let dropped: u64 = backlog.iter().map(|(_, d, _)| u64::from(*d)).sum();
     let squeezed: u64 = backlog.iter().map(|(_, _, s)| u64::from(*s)).sum();
-    let link_lost: u64 = links.values().map(|l| l.lost(dropped)).sum();
+    let link_lost = link_lost(&links, dropped);
+    // The frames of a speed test are more than the way takes, on purpose:
+    // what is dropped meanwhile is no problem of the box.
+    let (drop_level, by_test) = if testing {
+        (
+            FindingLevel::Hint,
+            " (a speed test ran meanwhile: its frames are more than the way takes, on purpose)",
+        )
+    } else {
+        (FindingLevel::Problem, "")
+    };
     if dropped > 0 {
         let at: Vec<u32> = backlog
             .iter()
@@ -659,9 +702,9 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             .map(|(c, _, _)| *c)
             .collect();
         findings.push(Finding {
-            level: FindingLevel::Problem,
+            level: drop_level,
             text: format!(
-                "{dropped} packets dropped while watching because the backlog of {} was full (softnet_stat)",
+                "{dropped} packets dropped while watching because the backlog of {} was full (softnet_stat){by_test}",
                 cores(&at)
             ),
             fix: Some(format!(
@@ -683,9 +726,10 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
                 "The network work of {} ran out of budget {squeezed} times while watching (time_squeeze): more packets waited than one round may take",
                 cores(&at)
             ),
-            fix: Some(
-                "`sysctl -w net.core.netdev_budget=600 net.core.netdev_budget_usecs=4000` lets a round take more; more cores (queues) take load off".into(),
-            ),
+            fix: Some(format!(
+                "`{}` lets a round take more; more cores (queues) take load off",
+                more_budget(net_core("netdev_budget"), net_core("netdev_budget_usecs"))
+            )),
         });
     }
 
@@ -695,12 +739,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let mut nics: Vec<(&String, RpsMode, &str)> = underlay
         .iter()
         .map(|n| (n, input.rps_transport, "rps-transport"))
-        .chain(
-            input
-                .trunks
-                .iter()
-                .map(|n| (n, input.rps_trunk, "rps-trunk")),
-        )
+        .chain(trunk_nics.iter().map(|n| (n, input.rps_trunk, "rps-trunk")))
         .collect();
     // Stable: of the same NIC the first (the transport) stays.
     nics.sort_by(|a, b| a.0.cmp(b.0));
@@ -822,12 +861,17 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     }
 
     // Drops of the interfaces.
+    let incoming = if dropped > 0 {
+        "incoming (with those of the backlogs above that came in here)"
+    } else {
+        "incoming"
+    };
     for (nic, l) in &links {
-        if l.lost(dropped) == 0 {
+        if l.lost() == 0 {
             continue;
         }
         let parts: Vec<String> = [
-            (l.rx_lost(dropped), "incoming"),
+            (l.rx_lost(), incoming),
             (l.tx_dropped, "outgoing"),
             (l.missed, "missed by the card (its ring was full)"),
         ]
@@ -836,9 +880,9 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         .map(|(n, what)| format!("{n} {what}"))
         .collect();
         findings.push(Finding {
-            level: FindingLevel::Problem,
+            level: drop_level,
             text: format!(
-                "{nic} dropped packets while watching: {}",
+                "{nic} dropped packets while watching: {}{by_test}",
                 parts.join(", ")
             ),
             fix: Some(if l.missed > 0 {
@@ -970,7 +1014,8 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     if retransmits >= RETRANSMITS && retransmits * 1000 >= delta("Tcp.OutSegs") {
         lost.push(format!("{retransmits} TCP segments of this box sent again"));
     }
-    if !lost.is_empty() {
+    // (Lost to a speed test: neither CUBIC nor the end devices.)
+    if !lost.is_empty() && !testing {
         findings.push(Finding {
             level: FindingLevel::Hint,
             text: format!(
@@ -1175,5 +1220,43 @@ mod tests {
                 "Tunnel to \"b\" (vxb): no shaper (shape = auto): not measured yet (`wanderlan speedtest b`)",
             ]
         );
+    }
+
+    #[test]
+    fn a_round_gets_more_never_less() {
+        // HZ=250: two clock ticks are 8000 µs; 4000 would be one.
+        assert_eq!(
+            more_budget(Some(300), Some(8000)),
+            "sysctl -w net.core.netdev_budget=600 net.core.netdev_budget_usecs=16000"
+        );
+        assert_eq!(
+            more_budget(Some(1000), Some(2000)),
+            "sysctl -w net.core.netdev_budget=2000 net.core.netdev_budget_usecs=4000"
+        );
+        assert_eq!(
+            more_budget(None, None),
+            "sysctl -w net.core.netdev_budget=600"
+        );
+    }
+
+    #[test]
+    fn the_drops_of_the_backlogs_count_once() {
+        let link = |rx_dropped, tx_dropped| Link {
+            rx: 100_000,
+            rx_dropped,
+            tx_dropped,
+            ..Link::default()
+        };
+        // 1000 in the backlog of a core, counted at eth0 too; vxb dropped
+        // 300 of its own.
+        let links: BTreeMap<String, Link> = [
+            ("eth0".to_string(), link(1000, 0)),
+            ("vxb".to_string(), link(300, 2)),
+        ]
+        .into();
+        assert_eq!(link_lost(&links, 1000), 302);
+        assert_eq!(links["vxb"].lost(), 302, "not hidden by the backlog");
+        // A few now and then are no loss.
+        assert_eq!(link(10, 0).rx_lost(), 0);
     }
 }

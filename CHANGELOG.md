@@ -10,6 +10,24 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### wanderlan perf suggests a larger budget and keeps a speed test apart
+
+- The hint for a round of network work that ran out of time suggested
+  `netdev_budget_usecs=4000`: half the default on kernels with HZ=250
+  (8000 µs: Debian, Proxmox, arm64), so rounds ran out of time more often.
+  It now suggests twice what is set (and `netdev_budget` at least 600 or
+  twice), never less.
+- While a speed test runs, its drops are hints that say so (its frames are
+  more than the way takes, on purpose), and its losses get no advice about
+  CUBIC, BBR or the tap device of a VM host. The hint for little traffic
+  suggests a transfer between devices behind the trunks.
+- The receive queues and RPS of a trunk that is a VLAN interface or a bond
+  are those of the cards below it, as `rps_trunk` sets them (it showed the
+  queues of the VLAN interface and advice that could not take effect).
+- The drops of the backlogs are taken off the drops of all interfaces
+  together, once: taken off each one, they hid what another interface
+  dropped for reasons of its own.
+
 ### The shaper counts the tunnel packets
 
 - **Update every site of a network together:** what a box tells its peer
