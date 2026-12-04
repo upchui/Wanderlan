@@ -78,9 +78,12 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   now checks in every round that its two rules are the first ones (one
   `iptables -S` instead of two `-C`) and puts them back on top otherwise,
   one network of the box at a time: two at once took each other's copies
-  and left the chain empty for a round. The new pair goes on top before
-  the old one goes (by its handle in nftables), so no packet of a
-  breakout is dropped meanwhile.
+  and left the chain empty for a round. Where nft names the old pair, the
+  new one goes on top before the old one goes (by its handle), so no
+  packet of a breakout is dropped meanwhile; where it does not (another
+  rule on the routers with a comment of its own, say), the old pair
+  still goes first. An old pair that stays goes in the next round,
+  without a warning.
 - They are written with `iptables-nft` (or `iptables` where that is the
   one on nftables), never with an `iptables` of the old tables (legacy)
   that happens to come first in the PATH: there they did not reach

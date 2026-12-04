@@ -1556,12 +1556,17 @@ pub async fn ensure_docker_accept(family: Xtables) -> SysResult<bool> {
                 )
             })
             .collect();
-        if !script.is_empty() {
-            super::nft_ip::apply_script(
+        // The new pair is in place on top: where the old one stays, the
+        // next round finds it below and does this again (no warning: the
+        // rules work).
+        if !script.is_empty()
+            && let Err(e) = super::nft_ip::apply_script(
                 &format!("delete the old rules of the breakouts in {DOCKER_USER}"),
                 &script,
             )
-            .await?;
+            .await
+        {
+            tracing::debug!("{e}");
         }
         Ok(true)
     })
