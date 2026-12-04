@@ -550,7 +550,7 @@ where
 
 /// Serves `STATE <client id> <client nonce>`: a client of this site reports
 /// its breakouts (see [`report_state`]); the controller keeps them for the
-/// status.
+/// status, and its decision is the answer.
 async fn serve_state<R, W>(
     args: &str,
     from: SocketAddr,
@@ -594,15 +594,12 @@ where
     }
     let answer = match parse_report(&body) {
         Ok(breakouts) => {
-            let report = Input::BreakoutReport {
+            let report = |reply| Input::BreakoutReport {
                 peer: client,
                 breakouts,
+                reply,
             };
-            if inputs.send(report).await.is_err() {
-                PushAnswer::Refused("this site is shutting down".into())
-            } else {
-                PushAnswer::Ok
-            }
+            decided(report, inputs).await
         }
         Err(why) => PushAnswer::Refused(why),
     };
@@ -663,9 +660,17 @@ async fn push_to_controller(
     text: String,
     inputs: &mpsc::Sender<Input>,
 ) -> PushAnswer {
+    decided(|reply| Input::SyncPush { peer, text, reply }, inputs).await
+}
+
+/// Hands `input` (with where the decision goes) to the controller and waits
+/// for its decision.
+async fn decided(
+    input: impl FnOnce(oneshot::Sender<PushAnswer>) -> Input,
+    inputs: &mpsc::Sender<Input>,
+) -> PushAnswer {
     let (reply, answer) = oneshot::channel();
-    let input = Input::SyncPush { peer, text, reply };
-    if inputs.send(input).await.is_err() {
+    if inputs.send(input(reply)).await.is_err() {
         return PushAnswer::Busy;
     }
     match tokio::time::timeout(JOIN_TIMEOUT, answer).await {
@@ -1176,7 +1181,22 @@ mod tests {
             ),
             ..Offer::default()
         };
+        // The controller takes the report (and says so).
         let (inputs, mut rx) = mpsc::channel(8);
+        let (taken_tx, mut taken) = mpsc::unbounded_channel();
+        let controller = tokio::spawn(async move {
+            while let Some(input) = rx.recv().await {
+                if let Input::BreakoutReport {
+                    peer,
+                    breakouts,
+                    reply,
+                } = input
+                {
+                    let _ = taken_tx.send((peer, breakouts));
+                    let _ = reply.send(PushAnswer::Ok);
+                }
+            }
+        });
         let server = tokio::spawn(async move {
             loop {
                 let (stream, from) = listener.accept().await.unwrap();
@@ -1197,12 +1217,7 @@ mod tests {
                 .unwrap(),
             PushAnswer::Ok
         );
-        match rx.recv().await {
-            Some(Input::BreakoutReport { peer, breakouts }) => {
-                assert_eq!((peer, breakouts), (a.id(), vec![one.clone()]));
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(taken.try_recv().ok(), Some((a.id(), vec![one.clone()])));
         // Its texts go to the terminal of the server: no escape sequences,
         // none too long.
         let mut rogue = one.clone();
@@ -1251,7 +1266,8 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(rx.try_recv().is_err());
+        assert!(taken.try_recv().is_err());
         server.abort();
+        controller.abort();
     }
 }

@@ -18,10 +18,12 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   (authenticated like the sync; when it changes, else every 5 minutes):
   where IPv4 and IPv6 leave or why they go through the tunnel, whether
   the frames reach its router, and the warning about another firewall
-  that drops what it forwards (Docker's `FORWARD` policy, say). The
-  Breakout view (`4`) and `wanderlan breakout` of the server show it,
-  `wanderlan status --json` has it as `client_breakouts`; a client of an
-  older version reports nothing ("no report").
+  that drops what it forwards (Docker's `FORWARD` policy, say), or that
+  none of them is in place (skipped, say). The Breakout view (`4`) and
+  `wanderlan breakout` of the server show it, `wanderlan status --json`
+  has it as `client_breakouts`; a client of an older version reports
+  nothing ("no report"; "no report yet" in the first minutes after the
+  server started).
 
 ### A breakout passes Docker's firewall by itself
 

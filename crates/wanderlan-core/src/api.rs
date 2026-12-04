@@ -1197,6 +1197,11 @@ pub struct Status {
     /// report them ([`ClientBreakouts`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_breakouts: Vec<ClientBreakouts>,
+    /// This daemon (a server) started a short while ago: a client without
+    /// a report in [`Self::client_breakouts`] may not have sent one yet
+    /// (later it is of an older version).
+    #[serde(default)]
+    pub client_reports_awaited: bool,
     /// The interfaces of this box that can be an uplink (only looked at
     /// while this site has a breakout or a port forward).
     #[serde(default)]

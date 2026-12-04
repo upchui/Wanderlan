@@ -12,7 +12,9 @@
 //! the client tries again after [`REPORT_REFRESH`] (a site without
 //! breakouts not), once the report changed, or at once to another server.
 //! The server keeps the reports in memory only, empty ones too; one older
-//! than [`REPORT_STALE`] is shown as stale.
+//! than [`REPORT_STALE`] is shown as stale. Until [`REPORT_AWAITED`] after
+//! its start, a client without a report may not have sent it yet; after
+//! that, it is of an older version.
 
 use wanderlan_core::api::{ClientBreakouts, ReportedBreakout};
 
@@ -25,6 +27,9 @@ const REPORT_CHECK: Duration = Duration::from_secs(10);
 const REPORT_REFRESH: Duration = Duration::from_secs(300);
 /// A report older than this is stale (three refreshes missed).
 const REPORT_STALE: Duration = Duration::from_secs(3 * 300 + 60);
+/// How long a server waits after its start for the reports of its clients
+/// (a refresh, and a minute to spare).
+const REPORT_AWAITED: Duration = Duration::from_secs(300 + 60);
 
 /// What a client reported to its server.
 #[derive(Debug, Default)]
@@ -157,9 +162,15 @@ impl Controller {
 
     /// A server: a client (`peer`, its identity) reported its breakouts.
     /// Kept for a client of this site only, in memory; an empty report too
-    /// (none of its breakouts is in place).
-    pub(super) fn breakout_report(&mut self, peer: SiteId, breakouts: Vec<ReportedBreakout>) {
-        let Some(cfg) = &self.config else { return };
+    /// (none of its breakouts is in place). The answer to the client.
+    pub(super) fn breakout_report(
+        &mut self,
+        peer: SiteId,
+        breakouts: Vec<ReportedBreakout>,
+    ) -> sync_net::PushAnswer {
+        let Some(cfg) = &self.config else {
+            return sync_net::PushAnswer::Refused("this site is not configured".into());
+        };
         let me = cfg.self_id();
         let site = self
             .peer_keys
@@ -175,10 +186,17 @@ impl Controller {
                 "A report of breakouts from {}, no client of this site",
                 peer.fingerprint()
             );
-            return;
+            return sync_net::PushAnswer::Refused("not a client of this site".into());
         };
         self.client_reports
             .insert(client, (Instant::now(), breakouts));
+        sync_net::PushAnswer::Ok
+    }
+
+    /// A server started a short while ago: a client of it without a report
+    /// may not have sent one yet ([`REPORT_AWAITED`]).
+    pub(super) fn client_reports_awaited(&self) -> bool {
+        self.started.elapsed() < REPORT_AWAITED
     }
 
     /// The breakouts of the clients of this site with a breakout as they

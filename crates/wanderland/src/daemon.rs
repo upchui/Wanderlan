@@ -212,6 +212,8 @@ pub enum Input {
         peer: SiteId,
         /// Its breakouts; none: it has none (any more).
         breakouts: Vec<api::ReportedBreakout>,
+        /// Where the decision goes.
+        reply: oneshot::Sender<sync_net::PushAnswer>,
     },
     /// The server answered a report of this site's breakouts.
     Reported {
@@ -467,6 +469,9 @@ struct Controller {
     history: SharedHistory,
     /// When the daemon started (ms since the Unix epoch).
     started_ms: u64,
+    /// When the daemon started, for how long it waits for the reports of
+    /// its clients (see `report`).
+    started: Instant,
     /// Base chains of other firewalls that drop forwarded packets (only
     /// read while this site has a breakout).
     forward_drops: Vec<String>,
@@ -876,6 +881,7 @@ impl Controller {
             vlan_rates: shared.vlan_rates.clone(),
             history: shared.history.clone(),
             started_ms: history::now_ms(),
+            started: Instant::now(),
             forward_drops: Vec::new(),
             reporting: report::Reporting::default(),
             client_reports: BTreeMap::new(),
@@ -2423,7 +2429,13 @@ impl Controller {
                 let _ = reply.send(answer);
             }
             Input::Pushed { peer, result } => self.push_answered(peer, result),
-            Input::BreakoutReport { peer, breakouts } => self.breakout_report(peer, breakouts),
+            Input::BreakoutReport {
+                peer,
+                breakouts,
+                reply,
+            } => {
+                let _ = reply.send(self.breakout_report(peer, breakouts));
+            }
             Input::Reported {
                 server,
                 report,

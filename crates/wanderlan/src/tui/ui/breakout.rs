@@ -77,6 +77,12 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                 .collect()
         })
     };
+    // (Shortly after the start of this site, a client may not have
+    // reported yet.)
+    let awaited = app
+        .status
+        .as_ref()
+        .is_some_and(|s| s.client_reports_awaited);
     let client_here = |site: SiteId| {
         me.is_some_and(|me| network.site(site).is_some_and(|s| s.uplink == Some(me)))
     };
@@ -188,6 +194,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     Span::styled("-", theme::dim()),
                     match report(site) {
                         Some(_) => "not set up".into(),
+                        None if client_here(site) && awaited => "no report yet".into(),
                         None if client_here(site) => "no report".into(),
                         None => String::new(),
                     },
@@ -303,6 +310,10 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             Some(_) if states.is_empty() => lines.push(Line::styled(
                 format!(" {name} reports no breakout of this VLAN (not taken over, or skipped)"),
                 theme::warn(),
+            )),
+            None if client_here(*site) && awaited => lines.push(Line::styled(
+                format!(" No report from {name} yet (this site started a short while ago)"),
+                theme::dim(),
             )),
             None if client_here(*site) => lines.push(Line::styled(
                 format!(" No report from {name} (an older version reports nothing)"),
