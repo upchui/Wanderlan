@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A busy network no longer costs the others their UPnP ports at a stop
+
+- At a stop each network writes its UPnP and NAT-PMP ports to `upnp.json`
+  for the next start. The daemon asked the networks one after the other
+  within one wait of 5 s, so one busy with something else could use it
+  all, and the networks after it kept nothing. All networks are now asked
+  at once within the same 5 s. Then they get 2 s of their own to end, and
+  the log says how long one that did not end had.
+
 ### The state files of an older version are no longer writable by the group
 
 - The daemon writes the files of its state 0640, but those an older

@@ -717,24 +717,22 @@ pub async fn run(args: Args) -> Result<()> {
     // networks still run; each network then keeps them in upnp.json for the
     // next start, with the ends of their last renewals (written at most
     // every UPNP_RENEWALS while it runs: a short lease would have ended in
-    // the file). One deadline for all networks, to keep their files and to
-    // end.
+    // the file). All networks at once, under one deadline: a busy one
+    // does not keep the others from their files.
     crate::upnp::stop_all(Duration::from_secs(5)).await;
-    let networks_by = Instant::now() + STOP_WAIT;
-    for network in &networks {
-        let (done, written) = oneshot::channel();
-        let asked = network.inputs.send(Input::Stopping { done });
-        if let Ok(Ok(())) = tokio::time::timeout_at(networks_by, asked).await {
-            let _ = tokio::time::timeout_at(networks_by, written).await;
-        }
-    }
+    keep_files(
+        networks.iter().map(|n| n.inputs.clone()),
+        Instant::now() + STOP_WAIT,
+    )
+    .await;
     // The netlink connection stays until everything is removed; the
     // controllers are gone before (none changes the box after the teardown).
+    let aborted = Instant::now();
     for network in &networks {
         network.task.abort();
     }
     for network in networks {
-        stopped(&network.name, network.task, networks_by).await;
+        stopped(&network.name, network.task, aborted, STOP_ABORTED).await;
     }
     let limit = STOP_TEARDOWN.min(stop_by.saturating_duration_since(Instant::now()));
     let mut connection = None;
@@ -1060,7 +1058,7 @@ async fn remove_network(
     // Its services end with it (see `Services`); it is gone before its
     // files are.
     handle.task.abort();
-    stopped(name, handle.task, Instant::now() + STOP_WAIT).await;
+    stopped(name, handle.task, Instant::now(), STOP_WAIT).await;
     registry.remove(name);
     shared.host.remove_network(name).await;
     if let Err(e) = layout.remove(name) {
@@ -1109,22 +1107,44 @@ impl Controller {
 /// How long a reset of a network may take before its removal gives up
 /// (longer than a reconcile may, see `host`).
 const RESET_WAIT: Duration = Duration::from_secs(150);
-/// How long an aborted controller may take to stop; at the stop of the
-/// daemon, all of them together (also to keep their files before).
+/// How long an aborted controller may take to stop where its network is
+/// removed; at the stop of the daemon, how long all networks together may
+/// take to keep their files.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long the aborted controllers may take to stop at the stop of the
+/// daemon, all of them together (after [`STOP_WAIT`]).
+const STOP_ABORTED: Duration = Duration::from_secs(2);
 
 /// The warning about bridge netfilter was given (by one of the networks).
 static NETFILTER_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Waits until the aborted controller `task` of network `name` stopped (at
-/// its next await), until `by` at most: it must not change the box or
-/// write files after what follows. One that ended already is not waited
-/// for (its end may have been taken by [`first_stopped`]).
-async fn stopped(name: &str, task: JoinHandle<anyhow::Error>, by: Instant) {
-    if !task.is_finished() && tokio::time::timeout_at(by, task).await.is_err() {
+/// Has every network keep what is kept for the next start (see
+/// [`Input::Stopping`]), all of them at once, until `by` at most: one that
+/// is busy does not keep the others from their files.
+async fn keep_files(inputs: impl Iterator<Item = mpsc::Sender<Input>>, by: Instant) {
+    let mut kept = tokio::task::JoinSet::new();
+    for inputs in inputs {
+        kept.spawn(async move {
+            let (done, written) = oneshot::channel();
+            if inputs.send(Input::Stopping { done }).await.is_ok() {
+                let _ = written.await;
+            }
+        });
+    }
+    let all = async { while kept.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout_at(by, all).await;
+}
+
+/// Waits until the controller `task` of network `name`, aborted at
+/// `aborted`, stopped (at its next await), for `wait` after that at most:
+/// it must not change the box or write files after what follows. One that
+/// ended already is not waited for (its end may have been taken by
+/// [`first_stopped`]).
+async fn stopped(name: &str, task: JoinHandle<anyhow::Error>, aborted: Instant, wait: Duration) {
+    if !task.is_finished() && tokio::time::timeout_at(aborted + wait, task).await.is_err() {
         warn!(
-            "Network \"{name}\" did not stop within {} s",
-            STOP_WAIT.as_secs()
+            "Network \"{name}\" did not stop within {:.1} s",
+            aborted.elapsed().as_secs_f64()
         );
     }
 }
@@ -4333,15 +4353,39 @@ mod tests {
     #[tokio::test]
     async fn the_networks_that_do_not_stop_share_one_deadline() {
         let start = Instant::now();
-        let by = start + Duration::from_millis(200);
         for name in ["a", "b", "c", "d"] {
             let task = tokio::spawn(async {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 anyhow::anyhow!("never")
             });
-            stopped(name, task, by).await;
+            stopped(name, task, start, Duration::from_millis(200)).await;
         }
         assert!(start.elapsed() < Duration::from_millis(600));
+    }
+
+    /// A network that does not take its `Stopping` (busy) does not keep
+    /// the one after it from its files: all are asked at once.
+    #[tokio::test]
+    async fn a_busy_network_does_not_keep_the_others_from_their_files() {
+        let (busy, _never_read) = mpsc::channel::<Input>(1);
+        let (idle, mut inputs) = mpsc::channel::<Input>(1);
+        let kept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let noted = kept.clone();
+        tokio::spawn(async move {
+            if let Some(Input::Stopping { done }) = inputs.recv().await
+                && done.send(()).is_ok()
+            {
+                noted.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let start = Instant::now();
+        let by = start + Duration::from_millis(300);
+        keep_files([busy, idle].into_iter(), by).await;
+        assert!(
+            kept.load(std::sync::atomic::Ordering::SeqCst),
+            "the second network was waited for"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
