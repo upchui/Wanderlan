@@ -1030,12 +1030,14 @@ pub struct Opened {
     pub to: std::net::SocketAddr,
 }
 
-/// True if a port forward or a mapping of `specs` in place still lets
-/// `conn` in, from its sender to its device and port. A table written anew
-/// ends no connection that is open (connection tracking keeps an
-/// established TCP connection for days): one that none lets in any more (a
-/// forward removed, switched off, narrowed, to another device; a mapping
-/// that closed) is cut ([`BreakoutOps::set_breakout`]).
+/// True if a port forward or a mapping of `specs` still lets `conn` in,
+/// from its sender to its device and port. A table written anew ends no
+/// connection that is open (connection tracking keeps an established TCP
+/// connection for days): one that none lets in any more (a forward
+/// removed, switched off, narrowed, to another device; a mapping that
+/// closed) is cut ([`BreakoutOps::set_breakout`]). By the settings only:
+/// an uplink that is missing for the moment (a DHCP lease renewed, a
+/// router advertisement run out) cuts nothing.
 pub fn still_open(specs: &[BreakoutSpec], conn: &Opened) -> bool {
     let base = conn.mark & MARK_MASK;
     if ![
@@ -1056,25 +1058,31 @@ pub fn still_open(specs: &[BreakoutSpec], conn: &Opened) -> bool {
     let proto = |tcp: bool, udp: bool| (conn.proto == 6 && tcp) || (conn.proto == 17 && udp);
     let to = |ip: IpAddr, port: u16| conn.to == std::net::SocketAddr::new(ip, port);
     match base {
-        FWD_MARK_BASE | REFLECT_MARK_BASE => spec.forwards_on().any(|(f, _)| {
-            proto(f.proto.tcp(), f.proto.udp())
+        // (An IPv6 forward only with a breakout, see
+        // [`BreakoutSpec::forward_egress`].)
+        FWD_MARK_BASE | REFLECT_MARK_BASE => spec.forwards.iter().any(|f| {
+            (spec.public || !f.is_v6())
+                && proto(f.proto.tcp(), f.proto.udp())
                 && f.ports.contains(conn.port)
                 && to(f.to, f.to_port.unwrap_or(conn.port))
                 && if base == REFLECT_MARK_BASE {
-                    spec.reflects(f)
+                    f.reflection && spec.public
                 } else {
                     f.from.is_empty() || f.from.iter().any(|n| n.contains(&conn.from))
                 }
         }),
+        // Without its uplink its gateway does not run: its mappings are
+        // not known for the moment.
         crate::upnp::UPNP_MARK_BASE => {
-            spec.upnp_uplink().is_some()
-                && spec.mappings.iter().any(|m| {
-                    proto(
-                        m.proto == crate::upnp::Proto::Tcp,
-                        m.proto == crate::upnp::Proto::Udp,
-                    ) && m.external == conn.port
-                        && to(IpAddr::V4(m.client), m.port)
-                })
+            spec.upnp
+                && (spec.upnp_uplink().is_none()
+                    || spec.mappings.iter().any(|m| {
+                        proto(
+                            m.proto == crate::upnp::Proto::Tcp,
+                            m.proto == crate::upnp::Proto::Udp,
+                        ) && m.external == conn.port
+                            && to(IpAddr::V4(m.client), m.port)
+                    }))
         }
         _ => true,
     }
@@ -1796,8 +1804,8 @@ mod tests {
     }
 
     /// A connection of a forward stays while the forward lets it in as it
-    /// is; one removed, narrowed or sent elsewhere is cut, and so is one of
-    /// a mapping that closed.
+    /// is, also while its uplink is missing; one removed, narrowed or sent
+    /// elsewhere is cut, and so is one of a mapping that closed.
     #[test]
     fn only_the_connections_of_what_is_open_stay() {
         use crate::forward::{Forward, PortRange, Proto};
@@ -1870,8 +1878,26 @@ mod tests {
         }];
         let mapped = conn(s.upnp_mark(), 17, 18080, "10.30.0.13:8080");
         assert!(open(std::slice::from_ref(&s), &mapped));
+        // Its uplink is missing for a moment (a DHCP lease renewed): its
+        // gateway is down, the connections stay, as those of the forwards.
+        let mut gone = s.clone();
+        gone.v4 = Err("no IPv4 default route".into());
+        gone.mappings.clear();
+        assert!(open(std::slice::from_ref(&gone), &mapped));
+        assert!(open(std::slice::from_ref(&gone), &cam));
+        assert!(open(std::slice::from_ref(&gone), &game));
+        assert!(open(
+            std::slice::from_ref(&gone),
+            &Opened {
+                mark: s.reflect_mark(),
+                ..cam.clone()
+            }
+        ));
         s.mappings.clear();
         assert!(!open(std::slice::from_ref(&s), &mapped));
+        // UPnP switched off.
+        gone.upnp = false;
+        assert!(!open(std::slice::from_ref(&gone), &mapped));
         // The breakout's own connections are not looked at.
         assert!(open(&[], &conn(s.mark(), 6, 443, "1.1.1.1:443")));
     }

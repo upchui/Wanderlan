@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### An uplink missing for a moment no longer cuts the connections of port forwards
+
+- The open connections of a port forward, of NAT reflection and of a UPnP
+  or NAT-PMP mapping were cut whenever the uplink of their breakout was
+  missing for a moment (a DHCP lease renewed, a router advertisement run
+  out). They are now cut only when the settings close them: a forward
+  removed, switched off, narrowed or sent to another device, a mapping
+  that closed, UPnP switched off.
+
 ### A new network reaches the peers together with its signatures
 
 - A site offered a new network (a change, the claim of its identity, its
