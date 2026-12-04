@@ -2480,6 +2480,41 @@ mod tests {
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
         assert_eq!(announced(&table, THIRD), Some(3));
         assert_eq!(announced(&table, OTHER), None);
+
+        // But only from where the probe went: a probe to a relay that
+        // passes it on to b, and b's answer, valid for that probe, comes
+        // back from b itself (another port) instead of from the relay: it
+        // does not count, not even for the peer probed.
+        let (sa, table, _) = service_with(&a, Some(b.id()), "127.0.0.1:0", |_| {})
+            .await
+            .unwrap();
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let via = relay.local_addr().unwrap();
+        let pass_on = |back: Arc<UdpSocket>| {
+            let relay = relay.clone();
+            let b_at = port(&sb);
+            async move {
+                let mut buf = vec![0u8; 2048];
+                let (n, prober) = relay.recv_from(&mut buf).await.unwrap();
+                relay.send_to(&buf[..n], b_at).await.unwrap();
+                let (n, from) = relay.recv_from(&mut buf).await.unwrap();
+                assert_eq!(from, b_at);
+                back.send_to(&buf[..n], prober).await.unwrap();
+            }
+        };
+        let (out, ()) = tokio::join!(
+            probe_once(&sa, OTHER, via, RTT_SIZE, wait),
+            pass_on(sb.socket.clone())
+        );
+        assert_eq!(out, Outcome::Lost);
+        assert_eq!(announced(&table, OTHER), None);
+        // The same from the relay, where the probe went: it counts.
+        let (out, ()) = tokio::join!(
+            probe_once(&sa, OTHER, via, RTT_SIZE, wait),
+            pass_on(relay.clone())
+        );
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        assert_eq!(announced(&table, OTHER), Some(2));
     }
 
     #[tokio::test]
