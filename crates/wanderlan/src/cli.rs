@@ -7,7 +7,7 @@ mod edit;
 use std::path::Path;
 use std::process::ExitCode;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 use wanderlan_core::api::{self, ConfigTexts, Confirmed, Done, Request, UnblockParams};
 
 use crate::client::Client;
@@ -283,10 +283,12 @@ async fn connect_to(socket: &Path, network: Option<String>) -> Result<Client> {
     let Some(name) = network else {
         return Ok(client);
     };
+    // (The cause stays: `wanderlan check` tells a daemon gone from one
+    // that answers.)
     let list: Vec<api::NetworkInfo> = client
         .call(Request::Networks)
         .await
-        .map_err(|e| anyhow!("the daemon cannot choose a network: {e}"))?;
+        .context("the daemon cannot choose a network")?;
     if !list.iter().any(|n| n.name == name) {
         let names: Vec<&str> = list.iter().map(|n| n.name.as_str()).collect();
         bail!(
@@ -301,4 +303,39 @@ async fn connect_to(socket: &Path, network: Option<String>) -> Result<Client> {
 /// client with clients of its own.
 fn role_text(uplink: Option<&str>, has_clients: bool) -> String {
     wanderlan_core::topology::role(uplink, has_clients)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::ClientError;
+    use tokio::io::AsyncBufReadExt as _;
+
+    /// A daemon that drops the connection while the network is chosen:
+    /// the error keeps it as the cause (`wanderlan check` makes it
+    /// CRITICAL, not UNKNOWN).
+    #[tokio::test]
+    async fn a_daemon_gone_while_the_network_is_chosen_stays_the_cause() {
+        let dir = std::env::temp_dir().join(format!("wanderlan-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("api.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // The request is read, then the connection goes.
+            let mut lines = tokio::io::BufReader::new(stream).lines();
+            let _ = lines.next_line().await;
+        });
+        let e = connect_to(&socket, Some("lab".into())).await.unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(e.downcast_ref::<ClientError>(), Some(ClientError::Closed)),
+            "{e:#}"
+        );
+        assert_eq!(
+            format!("{e:#}"),
+            "the daemon cannot choose a network: the connection to the daemon was closed"
+        );
+    }
 }

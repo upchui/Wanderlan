@@ -10,6 +10,13 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `wanderlan check --net` is CRITICAL when the daemon goes away
+
+- `wanderlan check --net <name>` answered UNKNOWN (exit code 3) when the
+  daemon closed the connection while the network was chosen. Without
+  `--net` that is CRITICAL (exit code 2): a daemon that goes away is a
+  site that does not work. With `--net` it is CRITICAL now too.
+
 ### The stop also ends in time while a speed test runs
 
 - After everything was removed, the daemon still waited for the work it
