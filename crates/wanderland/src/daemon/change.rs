@@ -323,20 +323,19 @@ impl Controller {
     }
 
     /// Trunk ports that carry the box itself (as the last round saw the
-    /// interfaces), before they are attached: a warning each. And a bridge
+    /// interfaces), before they are attached: a warning each, for a port
+    /// that is not in the same trunk of the confirmed configuration (one
+    /// there is attached, also while it keeps an address for a while; a
+    /// change that waits does not attach its ports for good). And a bridge
     /// of the default trunk with a new name: its ports are off a bridge for
     /// a moment.
     fn trunk_warnings(&self, cfg: &Config) -> Vec<Diagnostic> {
-        let lists = std::iter::once(("trunk".to_string(), &cfg.local.trunk)).chain(
-            cfg.local
-                .tunnel_trunks
-                .iter()
-                .map(|(site, ports)| (format!("tunnels.{site}.trunk"), ports)),
-        );
+        let confirmed = self.confirmed.as_ref().map(|c| &c.local);
         let mut warnings = Vec::new();
-        for (path, ports) in lists {
+        for (site, ports) in cfg.local.new_trunk_ports(confirmed) {
+            let path = site.map_or_else(|| "trunk".to_string(), |s| format!("tunnels.{s}.trunk"));
             let problems = crate::trunk_check::trunk_problems(
-                ports,
+                &ports,
                 &self.runtime.uplinks,
                 &self.underlay_nics,
             );

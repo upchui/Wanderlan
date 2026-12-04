@@ -12,7 +12,7 @@ use wanderlan_core::config::settings::{self, Setting};
 
 use crate::cli::args::{ChangeArgs, SettingName};
 use crate::cli::connect;
-use crate::cli::edit::{finish, running_config, send_edit, settle};
+use crate::cli::edit::{carrying_trunks, finish, running_config, send_edit, settle};
 
 /// `wanderlan settings`: shows the settings of this site or changes one,
 /// always of this site (local.toml, or its own ports in the network).
@@ -161,21 +161,6 @@ pub(crate) async fn set_trunk(
             }
         }
     }
-    // Ports the tunnels run over (as the kernel routes them): allowed, but
-    // bridged they no longer carry this host's own traffic.
-    let interfaces: Vec<Interface> = client.call(Request::Interfaces).await?;
-    let risky: Vec<String> = ports
-        .iter()
-        .filter_map(|p| interfaces.iter().find(|i| i.name == *p))
-        .filter(|i| !i.carries.is_empty())
-        .map(|i| format!("{} carries the tunnels to {}", i.name, i.carries.join(", ")))
-        .collect();
-    if !back && !risky.is_empty() {
-        eprintln!(
-            "WARNING: {}. As a bridge port it no longer carries this host's own traffic; if the tunnels drop, do not confirm: the change is rolled back by itself.",
-            risky.join("; ")
-        );
-    }
     let before = local.clone();
     // Ports of another segment move here; that segment keeps the rest.
     let moved = local
@@ -193,6 +178,18 @@ pub(crate) async fn set_trunk(
             println!("The tunnel to {site} already uses {now}.");
         }
         return Ok(ExitCode::SUCCESS);
+    }
+    // Ports the tunnels run over (as the kernel routes them) that become
+    // trunk ports: allowed, but bridged they no longer carry this host's
+    // own traffic.
+    let interfaces: Vec<Interface> = client.call(Request::Interfaces).await?;
+    let risky = carrying_trunks(&local, Some(&before), &interfaces);
+    if !risky.is_empty() {
+        let texts: Vec<&str> = risky.values().map(String::as_str).collect();
+        eprintln!(
+            "WARNING: {}. As a bridge port it no longer carries this host's own traffic; if the tunnels drop, do not confirm: the change is rolled back by itself.",
+            texts.join("; ")
+        );
     }
     let done = if own {
         format!("The default trunk is {}", local.trunk.join(", "))

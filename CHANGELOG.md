@@ -10,6 +10,17 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `--confirm` waits only for a trunk port the change attaches
+
+- The daemon warned of every trunk port with an address of the box, also
+  of one attached long ago that keeps an address for a while (an IPv6
+  address until its lifetime ends, say). As `--confirm` waits for such a
+  port, every change of the configuration was left to the countdown and
+  rolled back unless confirmed. The warning, and with it the wait, now
+  come only for a port that the change makes a port of that trunk;
+  `wanderlan apply` and `wanderlan trunk` judge the ports the tunnels run
+  over the same way.
+
 ### `--confirm` waits for a trunk port that carries the box in every command
 
 - `wanderlan apply --confirm` already left a change unconfirmed when the

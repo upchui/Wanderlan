@@ -1067,6 +1067,30 @@ impl Local {
         self.tunnel_trunks.get(&peer).unwrap_or(&self.trunk)
     }
 
+    /// The ports of each trunk here (`None`: the default one, else that of
+    /// the tunnel to a site) that are not in the same trunk of `before`
+    /// (all of them without it): those a change from `before` attaches. A
+    /// port in the same trunk already is attached, also while it keeps an
+    /// address of its own for a while.
+    pub fn new_trunk_ports(&self, before: Option<&Local>) -> Vec<(Option<SiteId>, Vec<String>)> {
+        std::iter::once((None, &self.trunk))
+            .chain(
+                self.tunnel_trunks
+                    .iter()
+                    .map(|(site, ports)| (Some(*site), ports)),
+            )
+            .map(|(site, ports)| {
+                let had: &[String] = match (before, site) {
+                    (None, _) => &[],
+                    (Some(b), None) => &b.trunk,
+                    (Some(b), Some(site)) => b.tunnel_trunks.get(&site).map_or(&[], Vec::as_slice),
+                };
+                let new = ports.iter().filter(|p| !had.contains(p)).cloned();
+                (site, new.collect())
+            })
+            .collect()
+    }
+
     /// The first trunk port of the tunnel to `peer` (it names the segment).
     pub fn trunk_for(&self, peer: SiteId) -> Option<&str> {
         self.trunk_ports_for(peer).first().map(String::as_str)

@@ -1,14 +1,14 @@
 //! Editing the running configuration of this site and applying it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use wanderlan_core::api::{
-    Applied, ApplyParams, ChangeSource, ConfigInput, ConfigTexts, Confirmed, Request, Status,
-    ValidateParams, Validation,
+    Applied, ApplyParams, ChangeSource, ConfigInput, ConfigTexts, Confirmed, Interface, Request,
+    Status, ValidateParams, Validation,
 };
 use wanderlan_core::config::{self, ConfigFile, Diagnostic};
 use wanderlan_core::identity::SiteId;
@@ -321,9 +321,87 @@ pub(super) fn carrying_box(warnings: &[Diagnostic]) -> BTreeMap<String, String> 
         .collect()
 }
 
+/// The ports that a change from `before` (see
+/// [`config::Local::new_trunk_ports`]) makes trunk ports of `local` and that
+/// carry tunnels (`carrying`, as the interfaces were before the change),
+/// each with it in words.
+pub(super) fn carrying_trunks(
+    local: &config::Local,
+    before: Option<&config::Local>,
+    carrying: &[Interface],
+) -> BTreeMap<String, String> {
+    let ports: BTreeSet<String> = local
+        .new_trunk_ports(before)
+        .into_iter()
+        .flat_map(|(_, ports)| ports)
+        .collect();
+    carrying
+        .iter()
+        .filter(|i| !i.carries.is_empty() && ports.contains(&i.name))
+        .map(|i| {
+            let text = format!(
+                "trunk port {} carries the tunnels to {}",
+                i.name,
+                i.carries.join(", ")
+            );
+            (i.name.clone(), text)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trunk_port_that_carries_the_tunnels_holds_the_confirmation() {
+        let interface = |name: &str, carries: &[&str]| Interface {
+            name: name.into(),
+            kind: String::new(),
+            up: true,
+            master: None,
+            mtu: 1500,
+            managed: false,
+            carries: carries.iter().map(ToString::to_string).collect(),
+        };
+        let carrying = [
+            interface("eth0", &["office"]),
+            interface("eth2", &["lab"]),
+            interface("eth3", &[]),
+        ];
+        let mut local = config::Local {
+            trunk: vec!["eth1".into(), "eth3".into()],
+            ..config::Local::default()
+        };
+        assert!(carrying_trunks(&local, None, &carrying).is_empty());
+        let before = local.clone();
+        // The default trunk, or one of a tunnel of its own.
+        local.trunk.push("eth0".into());
+        let lab = SiteId::provisional("lab");
+        local.tunnel_trunks.insert(lab, vec!["eth2".into()]);
+        let held = |local: &config::Local, before| {
+            carrying_trunks(local, before, &carrying)
+                .into_values()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            held(&local, Some(&before)),
+            [
+                "trunk port eth0 carries the tunnels to office",
+                "trunk port eth2 carries the tunnels to lab"
+            ]
+        );
+        // A port in the same trunk before is attached already, though the
+        // tunnels run over it (by an address it keeps for a while); one
+        // that moves from another trunk is not.
+        let mut before = local.clone();
+        before.tunnel_trunks.clear();
+        before.trunk.push("eth2".into());
+        assert_eq!(
+            held(&local, Some(&before)),
+            ["trunk port eth2 carries the tunnels to lab"]
+        );
+    }
 
     /// The trunk check of the daemon also holds `--confirm`: a port with
     /// the box's address or default route (the tunnels of another network
