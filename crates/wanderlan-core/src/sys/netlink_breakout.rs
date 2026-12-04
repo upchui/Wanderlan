@@ -737,7 +737,12 @@ impl BreakoutOps for LinuxSystem {
             )
             .await?;
         }
-        cut_closed(specs).await;
+        // The uplinks with their addresses: where each connection came in.
+        let uplinks = self.net.uplinks().await.unwrap_or_else(|e| {
+            tracing::debug!("{e}");
+            Uplinks::default()
+        });
+        cut_closed(specs, &uplinks).await;
         // The routing rules last: with them the rest of a breakout is in
         // place ([`BreakoutState::holds`]).
         for rule in &want.rules {
@@ -774,7 +779,7 @@ impl BreakoutOps for LinuxSystem {
         {
             errors.push(e.to_string());
         }
-        cut_closed(&[]).await;
+        cut_closed(&[], &Uplinks::default()).await;
         let ours = match self.net.link_flags().await {
             Ok(names) => self.net.ours(&names).await,
             Err(e) => Err(e),
@@ -809,14 +814,19 @@ impl BreakoutOps for LinuxSystem {
 }
 
 /// Cuts the connections of port forwards and mappings that none of `specs`
-/// lets in any more ([`still_open`]), once their tables are written. A
-/// failure is logged (a kernel without `nf_conntrack_netlink`): the tables
-/// are in place either way. Off the runtime's threads: each answer may take
-/// up to [`ct::TIMEOUT_SECS`].
-async fn cut_closed(specs: &[BreakoutSpec]) {
+/// lets in any more ([`still_open`]), once their tables are written; the
+/// uplink each came in at is that of `uplinks` with the address it came
+/// to. A failure is logged (a kernel without `nf_conntrack_netlink`): the
+/// tables are in place either way. Off the runtime's threads: each answer
+/// may take up to [`ct::TIMEOUT_SECS`].
+async fn cut_closed(specs: &[BreakoutSpec], uplinks: &Uplinks) {
     let specs = specs.to_vec();
+    let at = uplink_of_address(uplinks);
     let cut = tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
-        let found = ct::opened()?;
+        let mut found = ct::opened()?;
+        for f in &mut found {
+            f.conn.uplink = at.get(&f.at).cloned().flatten();
+        }
         let closed: Vec<&ct::Found> = found
             .iter()
             .filter(|f| !still_open(&specs, &f.conn))
@@ -835,6 +845,22 @@ async fn cut_closed(specs: &[BreakoutSpec]) {
             "Cut the connections of port forwards or mappings that are no longer open: {e}"
         ),
     }
+}
+
+/// The interface of each address of `uplinks`; `None` for one that
+/// several have (where a connection came in is not known then).
+fn uplink_of_address(uplinks: &Uplinks) -> BTreeMap<IpAddr, Option<String>> {
+    let mut out = BTreeMap::new();
+    for (name, uplink) in &uplinks.by_name {
+        let addresses = (uplink.v4.iter().copied().map(IpAddr::V4))
+            .chain(uplink.v6.iter().copied().map(IpAddr::V6));
+        for address in addresses {
+            out.entry(address)
+                .and_modify(|had: &mut Option<String>| *had = None)
+                .or_insert_with(|| Some(name.clone()));
+        }
+    }
+    out
 }
 
 /// Connection tracking over netlink (ctnetlink, `NETLINK_NETFILTER`): the
@@ -868,19 +894,22 @@ mod ct {
     const CTA_TUPLE_IP: u16 = 1;
     const CTA_TUPLE_PROTO: u16 = 2;
     const CTA_IP_V4_SRC: u16 = 1;
+    const CTA_IP_V4_DST: u16 = 2;
     const CTA_IP_V6_SRC: u16 = 3;
+    const CTA_IP_V6_DST: u16 = 4;
     const CTA_PROTO_NUM: u16 = 1;
     const CTA_PROTO_SRC_PORT: u16 = 2;
     const CTA_PROTO_DST_PORT: u16 = 3;
     /// How long an answer may take.
     const TIMEOUT_SECS: libc::time_t = 5;
 
-    /// A connection found: what it is, its family and its original tuple
-    /// (the attributes in it, as the kernel sent them: it is deleted by
-    /// them).
+    /// A connection found: what it is (its uplink not yet known), the
+    /// address it came to, its family and its original tuple (the
+    /// attributes in it, as the kernel sent them: it is deleted by them).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(super) struct Found {
         pub(super) conn: Opened,
+        pub(super) at: IpAddr,
         family: u8,
         orig: Vec<u8>,
     }
@@ -973,16 +1002,16 @@ mod ct {
         attrs.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v)
     }
 
-    /// A tuple: its source and source port, its destination port, its
-    /// protocol (`None` for one without ports).
-    fn tuple(payload: &[u8]) -> Option<(IpAddr, u16, u16, u8)> {
+    /// A tuple: its source and destination, source port and destination
+    /// port, its protocol (`None` for one without ports).
+    fn tuple(payload: &[u8]) -> Option<(IpAddr, IpAddr, u16, u16, u8)> {
         let t = attrs(payload);
         let ip = attrs(find(&t, CTA_TUPLE_IP)?);
-        let src = match find(&ip, CTA_IP_V4_SRC) {
-            Some(a) => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(a).ok()?)),
-            None => IpAddr::V6(Ipv6Addr::from(
-                <[u8; 16]>::try_from(find(&ip, CTA_IP_V6_SRC)?).ok()?,
-            )),
+        let address = |v4, v6| match find(&ip, v4) {
+            Some(a) => Some(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(a).ok()?))),
+            None => Some(IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(find(&ip, v6)?).ok()?,
+            ))),
         };
         let proto = attrs(find(&t, CTA_TUPLE_PROTO)?);
         let num = *find(&proto, CTA_PROTO_NUM)?.first()?;
@@ -992,7 +1021,8 @@ mod ct {
                 .map(u16::from_be_bytes)
         };
         Some((
-            src,
+            address(CTA_IP_V4_SRC, CTA_IP_V6_SRC)?,
+            address(CTA_IP_V4_DST, CTA_IP_V6_DST)?,
             port(CTA_PROTO_SRC_PORT)?,
             port(CTA_PROTO_DST_PORT)?,
             num,
@@ -1006,8 +1036,8 @@ mod ct {
         let a = attrs(body.get(4..)?);
         let orig = find(&a, CTA_TUPLE_ORIG)?;
         let mark = u32::from_be_bytes(find(&a, CTA_MARK)?.try_into().ok()?);
-        let (from, _, port, proto) = tuple(orig)?;
-        let (to, to_port, _, _) = tuple(find(&a, CTA_TUPLE_REPLY)?)?;
+        let (from, at, _, port, proto) = tuple(orig)?;
+        let (to, _, to_port, _, _) = tuple(find(&a, CTA_TUPLE_REPLY)?)?;
         Some(Found {
             conn: Opened {
                 mark,
@@ -1015,7 +1045,9 @@ mod ct {
                 from,
                 port,
                 to: SocketAddr::new(to, to_port),
+                uplink: None,
             },
+            at,
             family,
             orig: orig.to_vec(),
         })
@@ -1129,7 +1161,7 @@ mod ct {
         /// A connection as ctnetlink sends it: its tuples, its mark.
         fn connection(mark: u32) -> Vec<u8> {
             let tuple = |src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16| {
-                let ip = [attr(CTA_IP_V4_SRC, &src), attr(2, &dst)].concat();
+                let ip = [attr(CTA_IP_V4_SRC, &src), attr(CTA_IP_V4_DST, &dst)].concat();
                 let proto = [
                     attr(CTA_PROTO_NUM, &[6]),
                     attr(CTA_PROTO_SRC_PORT, &sport.to_be_bytes()),
@@ -1170,8 +1202,11 @@ mod ct {
                     from: "198.51.100.7".parse().unwrap(),
                     port: 443,
                     to: "10.30.0.5:8443".parse().unwrap(),
+                    uplink: None,
                 }
             );
+            // The address of the box it came to (its uplink's).
+            assert_eq!(found[0].at, "192.0.2.1".parse::<IpAddr>().unwrap());
             assert_eq!(found[0].family, 2);
             // Deleted by its original tuple, as it came.
             let delete = attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &found[0].orig);
@@ -1214,5 +1249,28 @@ mod tests {
         let e = expected_fdb("wlbp4094s3").unwrap();
         assert_eq!((e.vid, e.mac), (4094, crate::breakout::mac(3, 4094)));
         assert!(expected_fdb("wlbo10").is_none());
+    }
+
+    #[test]
+    fn a_connection_came_in_at_the_uplink_with_its_address() {
+        let mut uplinks = Uplinks::default();
+        let uplink = |v4: &str, v6: &str| Uplink {
+            v4: vec![v4.parse().unwrap()],
+            v6: vec![v6.parse().unwrap()],
+            ..Uplink::default()
+        };
+        uplinks
+            .by_name
+            .insert("eth0".into(), uplink("192.0.2.2", "2001:db8::2"));
+        uplinks
+            .by_name
+            .insert("eth1".into(), uplink("198.51.100.2", "2001:db8::2"));
+        let at = uplink_of_address(&uplinks);
+        let of = |a: &str| at.get(&a.parse::<IpAddr>().unwrap()).cloned().flatten();
+        assert_eq!(of("192.0.2.2").as_deref(), Some("eth0"));
+        assert_eq!(of("198.51.100.2").as_deref(), Some("eth1"));
+        // On both: not known.
+        assert_eq!(of("2001:db8::2"), None);
+        assert_eq!(of("203.0.113.9"), None);
     }
 }

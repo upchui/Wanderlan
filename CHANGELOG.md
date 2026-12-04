@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A port forward moved to another uplink cuts its connections over the old one
+
+- The open connections of a port forward or UPnP port are cut when the
+  settings close them, but a move to another uplink (the `uplink` of the
+  forward or of the breakout) was not among those: what came in at the
+  old uplink stayed open, its answers leaving by the new one. Such a
+  connection is now cut too. Only a fixed uplink counts: the interface
+  of the default route changing for a moment cuts nothing.
+
 ### Unreadable output of nft no longer leaves the port forwards behind
 
 - Output of `nft -j` that could not be read still counted as "no table"

@@ -181,6 +181,15 @@ impl BreakoutSpec {
         crate::upnp::UPNP_MARK_BASE | u32::from(self.id)
     }
 
+    /// The uplink a family leaves by where it is a fixed one (the setting,
+    /// not the interface of the default route) and in place.
+    pub fn fixed_uplink(&self, v6: bool) -> Option<&str> {
+        match if v6 { &self.v6 } else { &self.v4 } {
+            Ok(Egress::Fixed { dev, .. }) => Some(dev),
+            _ => None,
+        }
+    }
+
     /// The uplink of its UPnP: the one IPv4 leaves by, where it has UPnP.
     pub fn upnp_uplink(&self) -> Option<&str> {
         self.v4.as_ref().ok().filter(|_| self.upnp).map(Egress::dev)
@@ -1028,16 +1037,21 @@ pub struct Opened {
     pub port: u16,
     /// The device and port it went to (the sender of the answers).
     pub to: std::net::SocketAddr,
+    /// The interface that has the address it came to: the uplink it came
+    /// in at. `None` where that is not known (the address gone).
+    pub uplink: Option<String>,
 }
 
 /// True if a port forward or a mapping of `specs` still lets `conn` in,
-/// from its sender to its device and port. A table written anew ends no
-/// connection that is open (connection tracking keeps an established TCP
-/// connection for days): one that none lets in any more (a forward
-/// removed, switched off, narrowed, to another device; a mapping that
-/// closed) is cut ([`BreakoutOps::set_breakout`]). By the settings only:
-/// an uplink that is missing for the moment (a DHCP lease renewed, a
-/// router advertisement run out) cuts nothing.
+/// from its sender to its device and port, at its uplink. A table written
+/// anew ends no connection that is open (connection tracking keeps an
+/// established TCP connection for days): one that none lets in any more
+/// (a forward removed, switched off, narrowed, to another device or
+/// another uplink; a mapping that closed) is cut
+/// ([`BreakoutOps::set_breakout`]). By the settings only: an uplink that
+/// is missing for the moment (a DHCP lease renewed, a router advertisement
+/// run out) cuts nothing, nor does the interface of the default route
+/// that changes (only a fixed uplink counts).
 pub fn still_open(specs: &[BreakoutSpec], conn: &Opened) -> bool {
     let base = conn.mark & MARK_MASK;
     if ![
@@ -1057,6 +1071,11 @@ pub fn still_open(specs: &[BreakoutSpec], conn: &Opened) -> bool {
     };
     let proto = |tcp: bool, udp: bool| (conn.proto == 6 && tcp) || (conn.proto == 17 && udp);
     let to = |ip: IpAddr, port: u16| conn.to == std::net::SocketAddr::new(ip, port);
+    // Came in at the fixed uplink, where there is one and both are known.
+    let at = |fixed: Option<&str>| match (fixed, conn.uplink.as_deref()) {
+        (Some(fixed), Some(came)) => fixed == came,
+        _ => true,
+    };
     match base {
         // (An IPv6 forward only with a breakout, see
         // [`BreakoutSpec::forward_egress`].)
@@ -1066,9 +1085,11 @@ pub fn still_open(specs: &[BreakoutSpec], conn: &Opened) -> bool {
                 && f.ports.contains(conn.port)
                 && to(f.to, f.to_port.unwrap_or(conn.port))
                 && if base == REFLECT_MARK_BASE {
+                    // (From the VLAN, to any address of the box.)
                     f.reflection && spec.public
                 } else {
-                    f.from.is_empty() || f.from.iter().any(|n| n.contains(&conn.from))
+                    (f.from.is_empty() || f.from.iter().any(|n| n.contains(&conn.from)))
+                        && at(f.uplink.as_deref().or(spec.fixed_uplink(f.is_v6())))
                 }
         }),
         // Without its uplink its gateway does not run: its mappings are
@@ -1076,13 +1097,14 @@ pub fn still_open(specs: &[BreakoutSpec], conn: &Opened) -> bool {
         crate::upnp::UPNP_MARK_BASE => {
             spec.upnp
                 && (spec.upnp_uplink().is_none()
-                    || spec.mappings.iter().any(|m| {
-                        proto(
-                            m.proto == crate::upnp::Proto::Tcp,
-                            m.proto == crate::upnp::Proto::Udp,
-                        ) && m.external == conn.port
-                            && to(IpAddr::V4(m.client), m.port)
-                    }))
+                    || (at(spec.fixed_uplink(false))
+                        && spec.mappings.iter().any(|m| {
+                            proto(
+                                m.proto == crate::upnp::Proto::Tcp,
+                                m.proto == crate::upnp::Proto::Udp,
+                            ) && m.external == conn.port
+                                && to(IpAddr::V4(m.client), m.port)
+                        })))
         }
         _ => true,
     }
@@ -1864,6 +1886,7 @@ mod tests {
             from: "198.51.100.7".parse().unwrap(),
             port,
             to: to.parse().unwrap(),
+            uplink: None,
         };
         let fwd = s.fwd_mark();
         let open = |specs: &[BreakoutSpec], c: &Opened| still_open(specs, c);
@@ -1894,6 +1917,48 @@ mod tests {
         let mut moved = s.clone();
         moved.forwards[0].to = "10.30.0.9".parse().unwrap();
         assert!(!open(std::slice::from_ref(&moved), &cam));
+        // Where it came in: only a fixed uplink counts (the interface of
+        // the default route may change for a moment).
+        let came_in = |c: &Opened, dev: &str| Opened {
+            uplink: Some(dev.into()),
+            ..c.clone()
+        };
+        let fixed = |dev: &str| -> Result<Egress, String> {
+            Ok(Egress::Fixed {
+                dev: dev.into(),
+                gateway: None,
+            })
+        };
+        assert!(open(std::slice::from_ref(&s), &came_in(&cam, "ens20")));
+        let mut there = s.clone();
+        there.v4 = fixed("ens18");
+        assert!(open(std::slice::from_ref(&there), &came_in(&cam, "ens18")));
+        assert!(open(std::slice::from_ref(&there), &cam), "not known");
+        // The forwards moved to another uplink: what came in at the old
+        // one is cut; reflection comes from the VLAN, to any address.
+        let mut elsewhere = s.clone();
+        elsewhere.v4 = fixed("ens20");
+        assert!(!open(
+            std::slice::from_ref(&elsewhere),
+            &came_in(&cam, "ens18")
+        ));
+        assert!(open(
+            std::slice::from_ref(&elsewhere),
+            &came_in(&cam, "ens20")
+        ));
+        assert!(open(
+            std::slice::from_ref(&elsewhere),
+            &Opened {
+                mark: s.reflect_mark(),
+                ..came_in(&cam, "ens18")
+            }
+        ));
+        // By the forward's own uplink, also while it is missing.
+        let mut own = s.clone();
+        own.forwards[0].uplink = Some("ens20".into());
+        own.v4 = Err("the uplink ens20 does not exist".into());
+        assert!(!open(std::slice::from_ref(&own), &came_in(&cam, "ens18")));
+        assert!(open(std::slice::from_ref(&own), &came_in(&cam, "ens20")));
         // The breakout is gone.
         assert!(!open(&[], &cam));
         // A mapping, while it is there.
@@ -1909,6 +1974,17 @@ mod tests {
         }];
         let mapped = conn(s.upnp_mark(), 17, 18080, "10.30.0.13:8080");
         assert!(open(std::slice::from_ref(&s), &mapped));
+        // Its uplink fixed to another one now.
+        let mut elsewhere = s.clone();
+        elsewhere.v4 = fixed("ens20");
+        assert!(!open(
+            std::slice::from_ref(&elsewhere),
+            &came_in(&mapped, "ens18")
+        ));
+        assert!(open(
+            std::slice::from_ref(&elsewhere),
+            &came_in(&mapped, "ens20")
+        ));
         // Its uplink is missing for a moment (a DHCP lease renewed): its
         // gateway is down, the connections stay, as those of the forwards.
         let mut gone = s.clone();
