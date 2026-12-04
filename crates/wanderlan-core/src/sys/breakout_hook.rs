@@ -60,10 +60,11 @@
 //!   `learn6`, a router advertisement or a neighbour advertisement with the
 //!   router flag (the top bit of byte 4 of ICMPv6); its source MAC under
 //!   the number of the VLAN into [`super::hook::ROUTERS6_MAP`] with the
-//!   time, where it is not there or older than
-//!   [`super::hook::ROUTERS6_TIMEOUT_SECS`] (`add` to a set with a timeout:
-//!   an element that counts stays as it is). Not from a source MAC the
-//!   bridge drops before prerouting (multicast, zero);
+//!   time, where it is not there or older than half of
+//!   [`super::hook::ROUTERS6_TIMEOUT_SECS`] (unlike `add` to a set with a
+//!   timeout, which left an element that counts as it was: a router that
+//!   keeps advertising never drops out). Not from a source MAC the bridge
+//!   drops before prerouting (multicast, zero);
 //! * only unicast frames go on (`meta pkttype { broadcast, multicast }
 //!   accept`: `skb->pkt_type`, the same at tc ingress), and only of a trunk
 //!   port (`iifname != @trunks accept`: only its program diverts);
@@ -74,8 +75,11 @@
 //!   192.0.0.8 with port forwards (the answers to the box); IPv4 to
 //!   any address outside `keep4`; IPv6 to a router learned in the VLAN (its
 //!   destination MAC in the map, not older than the timeout) and to any
-//!   address outside `keep6`. All of them write the same MAC: the cheapest
-//!   is looked at first.
+//!   address outside `keep6` and outside the /48 of its source (the
+//!   prefixes of the network itself: its other VLANs, the server site; a
+//!   neighbour in the same /48 of a provider stays in the tunnel too; 1.1.x
+//!   sent all of it out). All of them write the same MAC: the cheapest is
+//!   looked at first.
 //!
 //! Outgoing, frames the bridge forwards (forward), each condition a drop:
 //!
@@ -788,7 +792,7 @@ fn learn6(a: &mut Asm, h: Bytes, learn: &[(i32, u16)], next: Label) {
     a.ldx(Size::DW, R2, R0, 0);
     a.mov(R3, R9);
     a.alu(SUB, R3, R2);
-    a.jmp64(JLT, R3, TIMEOUT_NS, R4, next);
+    a.jmp64(JLT, R3, TIMEOUT_NS / 2, R4, next);
     a.bind(put);
     a.stx(Size::DW, R10, S_VAL, R9);
     a.ld_map_fd(R1, MAP_ROUTERS6);
@@ -822,8 +826,14 @@ fn divert6(a: &mut Asm, h: Bytes, divert: &[&Divert], next: Label) {
             a.swap64(R3);
             let keep = merged(keep.clone(), |v: u128| v.checked_add(1));
             tree128(a, &keep, skip, out);
-            // the destination MAC a router of the VLAN that still counts.
+            // not in the /48 of the source (the network's own prefixes),
             a.bind(out);
+            h.ldx(a, Size::DW, R3, 22);
+            a.swap64(R3);
+            a.alu(XOR, R3, R2);
+            a.alui(RSH, R3, 16);
+            a.jmpi(JEQ, R3, 0, skip);
+            // the destination MAC a router of the VLAN that still counts.
             key(a, h, Some(d.vlan.id), false);
             lookup(a);
             a.jmpi(JEQ, R0, 0, skip);
@@ -1550,6 +1560,7 @@ mod tests {
                         SUB => r[dst].wrapping_sub(v),
                         AND => r[dst] & v,
                         OR => r[dst] | v,
+                        XOR => r[dst] ^ v,
                         LSH => r[dst] << (v & 63),
                         RSH => r[dst] >> (v & 63),
                         MOV => v,
@@ -1759,7 +1770,7 @@ mod tests {
                 q(30),
                 &no_router6,
                 pass,
-                61,
+                66,
                 1,
             ),
             (
@@ -1769,7 +1780,7 @@ mod tests {
                 q(30),
                 &public6,
                 pass,
-                75,
+                80,
                 1,
             ),
             ("an RA", &trunk_in, 0, q(30), &ra, pass, 86, 1),
@@ -1848,6 +1859,62 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// IPv6 to the /48 of its source (another VLAN of the network, the
+    /// server site) stays in the tunnel, also to a router that counts; from
+    /// another prefix (or a link-local address) it goes to the router.
+    #[test]
+    fn ipv6_to_the_own_prefix_stays_in_the_tunnel() {
+        let now = 1 << 40;
+        let mut routers = BTreeMap::from([(key(ID, ROUTER6), now - 1)]);
+        let insns = hookgen::program(&trunk_in());
+        let mut diverted = |source: [u8; 16]| {
+            let mut frame = v6(ROUTER6, DEVICE, PUBLIC6, &[], 6, &tcp(5000, 443));
+            frame[22..38].copy_from_slice(&source);
+            let skb = Skb {
+                came_in_on: 0,
+                tag: Some((0x8100, 30)),
+                frame: frame.clone(),
+            };
+            run(&insns, &skb, &mut routers, now).frame != frame
+        };
+        let mut own = PUBLIC6;
+        own[15] = 9;
+        let mut other = PUBLIC6;
+        other[5] = 1;
+        assert!(!diverted(own), "the same /48");
+        assert!(diverted(other), "another /48");
+        let mut link_local = [0; 16];
+        link_local[..2].copy_from_slice(&[0xfe, 0x80]);
+        link_local[15] = 2;
+        assert!(diverted(link_local));
+    }
+
+    /// A router that keeps advertising is renewed once its time is older
+    /// than half the timeout, so it never drops out; within that, nothing
+    /// is written.
+    #[test]
+    fn a_router_that_keeps_advertising_stays() {
+        let now = 1 << 44;
+        let insns = hookgen::program(&trunk_in());
+        let skb = Skb {
+            came_in_on: 0,
+            tag: Some((0x8100, 30)),
+            frame: ra(ROUTER6, &[]),
+        };
+        let half = TIMEOUT_NS / 2;
+        for (seen, renewed) in [(now - half + 1, false), (now - half - 1, true)] {
+            let mut routers = BTreeMap::from([(key(ID, ROUTER6), seen)]);
+            run(&insns, &skb, &mut routers, now);
+            let at = routers[&key(ID, ROUTER6)];
+            assert_eq!(
+                at == now,
+                renewed,
+                "seen {} s ago",
+                (now - seen) / 1_000_000_000
+            );
+        }
     }
 
     /// The decisions that depend on how nftables read the tag in the

@@ -10,6 +10,27 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A port forward that closes cuts its open connections
+
+- A port forward removed, switched off, narrowed (`from`) or sent to another
+  device, and a UPnP or NAT-PMP mapping that closes, now cut their open
+  connections in connection tracking (ctnetlink, by their marks). Before, a
+  connection that was open kept going until its timeout (days for an
+  established TCP connection), past the forward that was gone.
+- IPv6 to the /48 of the device's own address stays in the tunnel: the
+  global prefixes of the network (its other VLANs, the server site) were
+  sent out of the box's uplink with NAT66, where they were blocked at the
+  edge of the network. A prefix of the network outside that /48 goes into
+  the exceptions.
+- A learned IPv6 router is renewed by its advertisements once its time is
+  older than an hour: it no longer drops out two hours after it was first
+  seen, which sent IPv6 through the tunnel until its next advertisement
+  and broke the connections that had broken out.
+- The table of the port mappings looks up the address of a packet of the
+  uplink (`fib`) only after its protocol, port and state matched, with one
+  rule per protocol and breakout instead of one lookup per mapping for
+  every packet; the input chain of the breakout looks at the routers once.
+
 ### The split of packets leaves short and fitting frames alone
 
 - IPv4 split for a path that loses fragments: a frame shorter than its

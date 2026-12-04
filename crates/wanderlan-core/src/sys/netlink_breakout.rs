@@ -24,7 +24,7 @@ use rtnetlink::{IpVersion, RouteMessageBuilder};
 use super::breakout::{
     BreakoutOps, BreakoutSpec, BreakoutState, RouteSpec, Router6, RuleSpec, StaticFdb, TABLE,
     Uplink, Uplinks, delete_script, nft_script, parse_flowtable, parse_old_bridge, parse_tables,
-    wanted,
+    still_open, wanted,
 };
 use super::linux::LinuxSystem;
 use super::netlink::Netlink;
@@ -732,6 +732,7 @@ impl BreakoutOps for LinuxSystem {
             )
             .await?;
         }
+        cut_closed(specs);
         // The routing rules last: with them the rest of a breakout is in
         // place ([`BreakoutState::holds`]).
         for rule in &want.rules {
@@ -766,6 +767,7 @@ impl BreakoutOps for LinuxSystem {
         {
             errors.push(e.to_string());
         }
+        cut_closed(&[]);
         let ours = match self.net.link_flags().await {
             Ok(names) => self.net.ours(&names).await,
             Err(e) => Err(e),
@@ -796,6 +798,378 @@ impl BreakoutOps for LinuxSystem {
 
     async fn routers6(&self) -> SysResult<Vec<Router6>> {
         self.net.routers6()
+    }
+}
+
+/// Cuts the connections of port forwards and mappings that none of `specs`
+/// lets in any more ([`still_open`]), once their tables are written. A
+/// failure is logged (a kernel without `nf_conntrack_netlink`): the tables
+/// are in place either way.
+fn cut_closed(specs: &[BreakoutSpec]) {
+    let cut = ct::opened().and_then(|found| {
+        let closed: Vec<&ct::Found> = found
+            .iter()
+            .filter(|f| !still_open(specs, &f.conn))
+            .collect();
+        for f in &closed {
+            ct::delete(f)?;
+        }
+        Ok(closed.len())
+    });
+    match cut {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            "Cut {n} connections of port forwards or mappings that are no longer open"
+        ),
+        Err(e) => tracing::warn!(
+            "Cut the connections of port forwards or mappings that are no longer open: {e}"
+        ),
+    }
+}
+
+/// Connection tracking over netlink (ctnetlink, `NETLINK_NETFILTER`): the
+/// connections of the port forwards and mappings, read by their marks, and
+/// deleted one by one.
+mod ct {
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    use crate::sys::breakout::{OPENED_MARKS, Opened};
+
+    const NETLINK_NETFILTER: i32 = 12;
+    /// Message types: the subsystem (ctnetlink, 1) and its message.
+    const CT_NEW: u16 = 1 << 8;
+    const CT_GET: u16 = 1 << 8 | 1;
+    const CT_DELETE: u16 = 1 << 8 | 2;
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+    const NLM_F_REQUEST: u16 = 1;
+    const NLM_F_ACK: u16 = 4;
+    const NLM_F_DUMP: u16 = 0x300;
+    /// The flag of an attribute that holds attributes.
+    const NLA_F_NESTED: u16 = 1 << 15;
+    // Attributes of a connection,
+    const CTA_TUPLE_ORIG: u16 = 1;
+    const CTA_TUPLE_REPLY: u16 = 2;
+    const CTA_MARK: u16 = 8;
+    const CTA_MARK_MASK: u16 = 21;
+    // of a tuple,
+    const CTA_TUPLE_IP: u16 = 1;
+    const CTA_TUPLE_PROTO: u16 = 2;
+    const CTA_IP_V4_SRC: u16 = 1;
+    const CTA_IP_V6_SRC: u16 = 3;
+    const CTA_PROTO_NUM: u16 = 1;
+    const CTA_PROTO_SRC_PORT: u16 = 2;
+    const CTA_PROTO_DST_PORT: u16 = 3;
+    /// How long an answer may take.
+    const TIMEOUT_SECS: libc::time_t = 5;
+
+    /// A connection found: what it is, its family and its original tuple
+    /// (the attributes in it, as the kernel sent them: it is deleted by
+    /// them).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct Found {
+        pub(super) conn: Opened,
+        family: u8,
+        orig: Vec<u8>,
+    }
+
+    /// The connections with the marks of the port forwards and mappings
+    /// ([`OPENED_MARKS`]), of both families.
+    pub(super) fn opened() -> io::Result<Vec<Found>> {
+        let fd = socket()?;
+        let (value, mask) = OPENED_MARKS;
+        let attrs = [
+            attr(CTA_MARK, &value.to_be_bytes()),
+            attr(CTA_MARK_MASK, &mask.to_be_bytes()),
+        ]
+        .concat();
+        send(&fd, &message(CT_GET, NLM_F_REQUEST | NLM_F_DUMP, 0, &attrs))?;
+        let mut out = Vec::new();
+        receive(&fd, |kind, body| {
+            if kind == CT_NEW {
+                out.extend(parse(body));
+            }
+        })?;
+        // (A kernel that does not filter by them sends all.)
+        out.retain(|f| f.conn.mark & mask == value);
+        Ok(out)
+    }
+
+    /// Deletes the connection `found` (one gone meanwhile is no error).
+    pub(super) fn delete(found: &Found) -> io::Result<()> {
+        let fd = socket()?;
+        let attrs = attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &found.orig);
+        send(
+            &fd,
+            &message(CT_DELETE, NLM_F_REQUEST | NLM_F_ACK, found.family, &attrs),
+        )?;
+        match receive(&fd, |_, _| {}) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// A message of ctnetlink: the netlink header, that of nfnetlink
+    /// (`family`, version 0), `attrs`.
+    fn message(kind: u16, flags: u16, family: u8, attrs: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(16 + 4 + attrs.len()).unwrap_or(u32::MAX);
+        let mut m = Vec::new();
+        m.extend_from_slice(&len.to_ne_bytes());
+        m.extend_from_slice(&kind.to_ne_bytes());
+        m.extend_from_slice(&flags.to_ne_bytes());
+        m.extend_from_slice(&1u32.to_ne_bytes());
+        m.extend_from_slice(&0u32.to_ne_bytes());
+        m.extend_from_slice(&[family, 0, 0, 0]);
+        m.extend_from_slice(attrs);
+        m
+    }
+
+    /// An attribute, padded to 4 bytes.
+    fn attr(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(4 + payload.len()).unwrap_or(u16::MAX);
+        let mut a = Vec::new();
+        a.extend_from_slice(&len.to_ne_bytes());
+        a.extend_from_slice(&kind.to_ne_bytes());
+        a.extend_from_slice(payload);
+        a.resize(a.len().next_multiple_of(4), 0);
+        a
+    }
+
+    /// The attributes in `buf`: type (without its flags) and payload.
+    fn attrs(mut buf: &[u8]) -> Vec<(u16, &[u8])> {
+        let mut out = Vec::new();
+        while buf.len() >= 4 {
+            let len = usize::from(u16::from_ne_bytes([buf[0], buf[1]]));
+            let kind = u16::from_ne_bytes([buf[2], buf[3]]) & 0x3fff;
+            if len < 4 || len > buf.len() {
+                break;
+            }
+            out.push((kind, &buf[4..len]));
+            buf = &buf[len.next_multiple_of(4).min(buf.len())..];
+        }
+        out
+    }
+
+    fn find<'a>(attrs: &[(u16, &'a [u8])], kind: u16) -> Option<&'a [u8]> {
+        attrs.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v)
+    }
+
+    /// A tuple: its source and source port, its destination port, its
+    /// protocol (`None` for one without ports).
+    fn tuple(payload: &[u8]) -> Option<(IpAddr, u16, u16, u8)> {
+        let t = attrs(payload);
+        let ip = attrs(find(&t, CTA_TUPLE_IP)?);
+        let src = match find(&ip, CTA_IP_V4_SRC) {
+            Some(a) => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(a).ok()?)),
+            None => IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(find(&ip, CTA_IP_V6_SRC)?).ok()?,
+            )),
+        };
+        let proto = attrs(find(&t, CTA_TUPLE_PROTO)?);
+        let num = *find(&proto, CTA_PROTO_NUM)?.first()?;
+        let port = |kind| {
+            find(&proto, kind)
+                .and_then(|p| <[u8; 2]>::try_from(p).ok())
+                .map(u16::from_be_bytes)
+        };
+        Some((
+            src,
+            port(CTA_PROTO_SRC_PORT)?,
+            port(CTA_PROTO_DST_PORT)?,
+            num,
+        ))
+    }
+
+    /// The connection in a message of ctnetlink (after the netlink
+    /// header); `None` for one without ports or mark.
+    fn parse(body: &[u8]) -> Option<Found> {
+        let family = *body.first()?;
+        let a = attrs(body.get(4..)?);
+        let orig = find(&a, CTA_TUPLE_ORIG)?;
+        let mark = u32::from_be_bytes(find(&a, CTA_MARK)?.try_into().ok()?);
+        let (from, _, port, proto) = tuple(orig)?;
+        let (to, to_port, _, _) = tuple(find(&a, CTA_TUPLE_REPLY)?)?;
+        Some(Found {
+            conn: Opened {
+                mark,
+                proto,
+                from,
+                port,
+                to: SocketAddr::new(to, to_port),
+            },
+            family,
+            orig: orig.to_vec(),
+        })
+    }
+
+    /// A socket of `NETLINK_NETFILTER`, its answers within
+    /// [`TIMEOUT_SECS`].
+    #[allow(unsafe_code)]
+    fn socket() -> io::Result<OwnedFd> {
+        // SAFETY: socket(2) with constant arguments.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                NETLINK_NETFILTER,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the kernel just returned this descriptor; nobody else
+        // owns it.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let timeout = libc::timeval {
+            tv_sec: TIMEOUT_SECS,
+            tv_usec: 0,
+        };
+        let size = libc::socklen_t::try_from(std::mem::size_of::<libc::timeval>()).unwrap_or(16);
+        // SAFETY: a timeval for SO_RCVTIMEO, alive for the call, with its
+        // size.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw const timeout).cast(),
+                size,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+
+    /// Sends `msg` to the kernel.
+    #[allow(unsafe_code)]
+    fn send(fd: &OwnedFd, msg: &[u8]) -> io::Result<()> {
+        // SAFETY: `msg` is alive for the call, with its length.
+        let n = unsafe { libc::send(fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The answer to the message sent: `each(type, body)` for its messages
+    /// up to the end of a dump or the acknowledgement; an error the kernel
+    /// sent as one.
+    #[allow(unsafe_code)]
+    fn receive(fd: &OwnedFd, mut each: impl FnMut(u16, &[u8])) -> io::Result<()> {
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            // SAFETY: `buf` is alive for the call, with its length.
+            let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if let Some(done) = messages(&buf[..n], &mut each) {
+                return done;
+            }
+        }
+    }
+
+    /// The messages in what one receive got: `Some` with the end of the
+    /// answer (a dump done, an acknowledgement or an error), `None` where
+    /// more is to come.
+    fn messages(mut got: &[u8], each: &mut impl FnMut(u16, &[u8])) -> Option<io::Result<()>> {
+        let code = |body: &[u8]| {
+            body.get(..4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map_or(0, i32::from_ne_bytes)
+        };
+        while got.len() >= 16 {
+            let len = usize::try_from(u32::from_ne_bytes([got[0], got[1], got[2], got[3]]))
+                .unwrap_or(usize::MAX);
+            if len < 16 || len > got.len() {
+                return Some(Err(io::ErrorKind::InvalidData.into()));
+            }
+            let kind = u16::from_ne_bytes([got[4], got[5]]);
+            let body = &got[16..len];
+            match kind {
+                NLMSG_DONE | NLMSG_ERROR => {
+                    return Some(match code(body) {
+                        0 => Ok(()),
+                        e => Err(io::Error::from_raw_os_error(-e)),
+                    });
+                }
+                _ => each(kind, body),
+            }
+            got = &got[len.next_multiple_of(4).min(got.len())..];
+        }
+        None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A connection as ctnetlink sends it: its tuples, its mark.
+        fn connection(mark: u32) -> Vec<u8> {
+            let tuple = |src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16| {
+                let ip = [attr(CTA_IP_V4_SRC, &src), attr(2, &dst)].concat();
+                let proto = [
+                    attr(CTA_PROTO_NUM, &[6]),
+                    attr(CTA_PROTO_SRC_PORT, &sport.to_be_bytes()),
+                    attr(CTA_PROTO_DST_PORT, &dport.to_be_bytes()),
+                ]
+                .concat();
+                [
+                    attr(CTA_TUPLE_IP | NLA_F_NESTED, &ip),
+                    attr(CTA_TUPLE_PROTO | NLA_F_NESTED, &proto),
+                ]
+                .concat()
+            };
+            let orig = tuple([198, 51, 100, 7], [192, 0, 2, 1], 40000, 443);
+            let reply = tuple([10, 30, 0, 5], [198, 51, 100, 7], 8443, 40000);
+            let attrs = [
+                attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &orig),
+                attr(CTA_TUPLE_REPLY | NLA_F_NESTED, &reply),
+                attr(CTA_MARK, &mark.to_be_bytes()),
+            ]
+            .concat();
+            message(CT_NEW, 2, 2, &attrs)
+        }
+
+        #[test]
+        fn a_connection_is_read_from_its_message() {
+            let msg = connection(0x5745_000a);
+            let mut found = Vec::new();
+            let done = messages(&msg, &mut |kind, body| {
+                assert_eq!(kind, CT_NEW);
+                found.extend(parse(body));
+            });
+            assert!(done.is_none(), "more to come");
+            assert_eq!(
+                found[0].conn,
+                Opened {
+                    mark: 0x5745_000a,
+                    proto: 6,
+                    from: "198.51.100.7".parse().unwrap(),
+                    port: 443,
+                    to: "10.30.0.5:8443".parse().unwrap(),
+                }
+            );
+            assert_eq!(found[0].family, 2);
+            // Deleted by its original tuple, as it came.
+            let delete = attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &found[0].orig);
+            assert!(msg.windows(delete.len()).any(|w| w == delete.as_slice()));
+            // The end of a dump; an error.
+            let done = message(NLMSG_DONE, 2, 0, &[]);
+            assert!(matches!(
+                messages(&done[..20], &mut |_, _| {}),
+                Some(Ok(()))
+            ));
+            let mut error = message(NLMSG_ERROR, 0, 0, &[]);
+            error[16..20].copy_from_slice(&(-libc::ENOENT).to_ne_bytes());
+            let e = messages(&error, &mut |_, _| {}).unwrap().unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENOENT));
+        }
     }
 }
 

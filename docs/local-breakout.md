@@ -13,13 +13,18 @@ answers come back to them. Everything else keeps going through the tunnel:
 * private destinations (10/8, 172.16/12, 192.168/16, 100.64/10, link-local,
   ULA `fc00::/7`, multicast, the NAT64 prefixes), so the NAS, the printers
   and the other VLANs are reached as before;
+* IPv6 to the /48 of the device's own address: the global prefixes of the
+  network (its other VLANs, the server site) are reached through the tunnel
+  too. A neighbour of the same provider in that /48 does as well; a prefix
+  of the network outside it goes into the exceptions;
 * the **exceptions** of the VLAN, e.g. a service that only lets in the
   public address of the central site (`except = ["203.0.113.0/24"]`).
 
 IPv6 breaks out only what goes **to a router of the VLAN**: the box learns
 its MAC address from its router advertisements and its neighbour
-advertisements (router flag), for 2 hours from the first one (then anew
-from the next), and `wanderlan status` lists those it knows per VLAN. So
+advertisements (router flag), for 2 hours from the last one (renewed at
+most once an hour, so a router that keeps advertising never drops out), and
+`wanderlan status` lists those it knows per VLAN. So
 devices of the VLAN with global addresses still reach each other directly,
 and until a router was seen IPv6 stays in the tunnel (also for a while
 after the service restarted: it learns them anew). The router's own public
@@ -125,7 +130,8 @@ switches. On the command line: `wanderlan upnp` lists them,
 `wanderlan upnp close 44 10.44.0.23` every one of a device. A device that
 still wants a port asks for it again; for good, switch UPnP off.
 
-Nothing stays open that no device wants any more:
+Nothing stays open that no device wants any more (a port that closes cuts
+its open connections too):
 
 * every few minutes the box asks the devices with ports by ARP whether
   they are there: the kernel asks, in the neighbour table of its router end

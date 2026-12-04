@@ -227,9 +227,12 @@ pub struct ToPort {
 /// Name of the map of the IPv6 routers learned in the VLANs of the
 /// breakouts (LRU hash, owned by the daemon, not pinned): key `(id << 48) |
 /// MAC` (u64, the MAC in its 48 low bits as read big-endian from the
-/// frame), value the time it was first seen (u64, nanoseconds of
-/// `CLOCK_MONOTONIC`); an entry counts for [`ROUTERS6_TIMEOUT_SECS`] from
-/// then (as the dynamic sets `gw6_<id>` did: added, not refreshed).
+/// frame), value the time it was seen (u64, nanoseconds of
+/// `CLOCK_MONOTONIC`; renewed by an advertisement once it is older than
+/// half of [`ROUTERS6_TIMEOUT_SECS`]); an entry counts for
+/// [`ROUTERS6_TIMEOUT_SECS`] from then. (The dynamic sets `gw6_<id>` of
+/// 1.1.x added it and never renewed it: a router that kept advertising
+/// dropped out every two hours until its next advertisement.)
 pub const ROUTERS6_MAP: &str = "wl_rtr6";
 /// Entries of the map.
 pub const ROUTERS6_MAP_SIZE: u32 = 1024;

@@ -116,8 +116,11 @@ each forward; `wanderlan forward` and `wanderlan status` too.
   opened that a new forward takes closes.
 * Established connections of a forward take the [fast
   path](local-breakout.md) of the breakouts where it is on. A change of a
-  forward takes every connection back to the full way at once, so a forward
-  that is removed or switched off never stays open.
+  forward takes every connection back to the full way at once, and the
+  connections it no longer lets in (removed, switched off, `from`
+  narrowed, another device) are cut in connection tracking: a forward that
+  is removed or switched off never stays open, not even for a connection
+  that was open.
 * Another firewall of the box with a drop policy on forwarded packets
   (Docker, ufw) stops the forwards as it stops the breakouts; the status
   says so.

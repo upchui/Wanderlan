@@ -751,6 +751,7 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
     // discovery answers).
     out.push_str("  chain input {\n");
     out.push_str("    type filter hook input priority filter; policy accept;\n");
+    out.push_str("    iifname != @routers accept\n");
     out.push_str(
         "    iifname @routers icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept\n",
     );
@@ -951,13 +952,26 @@ fn upnp_body(specs: &[BreakoutSpec]) -> String {
     let _ = writeln!(out, "  comment \"@COMMENT@\"");
     out.push_str("  chain mapped_mark {\n");
     out.push_str("    type filter hook prerouting priority mangle; policy accept;\n");
+    // Every packet of the uplink passes here: the lookup of its address
+    // (`fib`) only after the cheap tests, one rule per protocol.
     for (spec, dev) in &with {
-        for m in &spec.mappings {
+        for proto in [crate::upnp::Proto::Tcp, crate::upnp::Proto::Udp] {
+            let ports: BTreeSet<u16> = spec
+                .mappings
+                .iter()
+                .filter(|m| m.proto == proto)
+                .map(|m| m.external)
+                .collect();
+            let ports: Vec<String> = ports.iter().map(ToString::to_string).collect();
+            let ports = match ports.as_slice() {
+                [] => continue,
+                [one] => one.clone(),
+                more => format!("{{ {} }}", more.join(", ")),
+            };
             let _ = writeln!(
                 out,
-                "    iifname \"{dev}\" fib daddr type local {} dport {} ct state new ct mark set 0x{:08x}",
-                m.proto.lower(),
-                m.external,
+                "    iifname \"{dev}\" {} dport {ports} ct state new fib daddr type local ct mark set 0x{:08x}",
+                proto.lower(),
                 spec.upnp_mark()
             );
         }
@@ -986,6 +1000,84 @@ fn upnp_body(specs: &[BreakoutSpec]) -> String {
     out.push_str("  }\n");
     out.push_str("}\n");
     out
+}
+
+/// The connection marks of the port forwards, of NAT reflection and of the
+/// port mappings ([`FWD_MARK_BASE`], [`REFLECT_MARK_BASE`],
+/// [`crate::upnp::UPNP_MARK_BASE`]) as one value and mask: connection
+/// tracking finds their connections by it ([`still_open`]).
+pub const OPENED_MARKS: (u32, u32) = (0x5744_0000, 0xfffc_0000);
+const _: () = {
+    let (value, mask) = OPENED_MARKS;
+    assert!(crate::upnp::UPNP_MARK_BASE & mask == value);
+    assert!(FWD_MARK_BASE & mask == value && REFLECT_MARK_BASE & mask == value);
+    assert!(MARK_BASE & mask != value);
+};
+
+/// A connection a port forward or a port mapping let in, as connection
+/// tracking has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    /// Its connection mark (see [`OPENED_MARKS`]).
+    pub mark: u32,
+    /// Its protocol (6: TCP, 17: UDP).
+    pub proto: u8,
+    /// Its sender, as it came in.
+    pub from: IpAddr,
+    /// The port it came to.
+    pub port: u16,
+    /// The device and port it went to (the sender of the answers).
+    pub to: std::net::SocketAddr,
+}
+
+/// True if a port forward or a mapping of `specs` in place still lets
+/// `conn` in, from its sender to its device and port. A table written anew
+/// ends no connection that is open (connection tracking keeps an
+/// established TCP connection for days): one that none lets in any more (a
+/// forward removed, switched off, narrowed, to another device; a mapping
+/// that closed) is cut ([`BreakoutOps::set_breakout`]).
+pub fn still_open(specs: &[BreakoutSpec], conn: &Opened) -> bool {
+    let base = conn.mark & MARK_MASK;
+    if ![
+        FWD_MARK_BASE,
+        REFLECT_MARK_BASE,
+        crate::upnp::UPNP_MARK_BASE,
+    ]
+    .contains(&base)
+    {
+        return true;
+    }
+    let Some(spec) = specs
+        .iter()
+        .find(|s| u32::from(s.id) == conn.mark & !MARK_MASK)
+    else {
+        return false;
+    };
+    let proto = |tcp: bool, udp: bool| (conn.proto == 6 && tcp) || (conn.proto == 17 && udp);
+    let to = |ip: IpAddr, port: u16| conn.to == std::net::SocketAddr::new(ip, port);
+    match base {
+        FWD_MARK_BASE | REFLECT_MARK_BASE => spec.forwards_on().any(|(f, _)| {
+            proto(f.proto.tcp(), f.proto.udp())
+                && f.ports.contains(conn.port)
+                && to(f.to, f.to_port.unwrap_or(conn.port))
+                && if base == REFLECT_MARK_BASE {
+                    spec.reflects(f)
+                } else {
+                    f.from.is_empty() || f.from.iter().any(|n| n.contains(&conn.from))
+                }
+        }),
+        crate::upnp::UPNP_MARK_BASE => {
+            spec.upnp_uplink().is_some()
+                && spec.mappings.iter().any(|m| {
+                    proto(
+                        m.proto == crate::upnp::Proto::Tcp,
+                        m.proto == crate::upnp::Proto::Udp,
+                    ) && m.external == conn.port
+                        && to(IpAddr::V4(m.client), m.port)
+                })
+        }
+        _ => true,
+    }
 }
 
 /// The `nft -f` script that replaces the table of the port mappings by
@@ -1255,14 +1347,17 @@ pub trait BreakoutOps: Send + Sync {
     /// Puts everything of `specs` in place (their veth pairs exist and are
     /// attached) and removes the rest: sysctls first, then the addresses,
     /// forwarding entries and routes, the table (in its place the table of
-    /// 1.1.x goes), the routing rules last ([`BreakoutState::holds`]). Which
+    /// 1.1.x goes), the connections of port forwards and mappings that are
+    /// no longer open ([`still_open`]), the routing rules last
+    /// ([`BreakoutState::holds`]). Which
     /// frames go to a router is up to the programs on the interfaces: the
     /// reconciliation puts that of a breakout in place only after this, and
     /// takes it away before.
     fn set_breakout(&self, specs: &[BreakoutSpec]) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Removes everything of the breakouts (but their veth pairs) and puts
-    /// the sysctls back.
+    /// Removes everything of the breakouts (but their veth pairs; with the
+    /// connections of their port forwards and mappings) and puts the
+    /// sysctls back.
     fn delete_breakout(&self) -> impl Future<Output = SysResult<()>> + Send;
 
     /// The IPv6 routers the programs learned in the VLANs of the breakouts
@@ -1278,8 +1373,9 @@ pub struct Router6 {
     pub id: u16,
     /// Its MAC address.
     pub mac: [u8; 6],
-    /// How long ago it was seen first (it counts for
-    /// [`super::hook::ROUTERS6_TIMEOUT_SECS`] from then).
+    /// How long ago it was seen (renewed at most every hour while it
+    /// advertises; it counts for [`super::hook::ROUTERS6_TIMEOUT_SECS`]
+    /// from then).
     pub age: std::time::Duration,
 }
 
@@ -1680,7 +1776,7 @@ mod tests {
         let upnp = upnp_script(std::slice::from_ref(&s));
         assert!(upnp.starts_with(&delete_upnp_script()));
         for needle in [
-            "iifname \"ens18\" fib daddr type local tcp dport 18080 ct state new ct mark set 0x5744000a",
+            "iifname \"ens18\" tcp dport 18080 ct state new fib daddr type local ct mark set 0x5744000a",
             "ct direction original ct mark 0x5744000a meta mark set 0x5742000a",
             "iifname \"ens18\" fib daddr type local tcp dport 18080 dnat ip to 10.30.0.13:8080",
         ] {
@@ -1702,6 +1798,87 @@ mod tests {
             body.contains("tcp dport 2869 accept") && !body.contains("5351"),
             "{body}"
         );
+    }
+
+    /// A connection of a forward stays while the forward lets it in as it
+    /// is; one removed, narrowed or sent elsewhere is cut, and so is one of
+    /// a mapping that closed.
+    #[test]
+    fn only_the_connections_of_what_is_open_stay() {
+        use crate::forward::{Forward, PortRange, Proto};
+        let mut s = spec(10);
+        let mut camera = Forward::new(
+            10,
+            Proto::Tcp,
+            PortRange::single(443),
+            "10.30.0.5".parse().unwrap(),
+        );
+        camera.to_port = Some(8443);
+        let games = Forward::new(
+            10,
+            Proto::Both,
+            PortRange {
+                first: 27015,
+                last: 27030,
+            },
+            "10.30.0.6".parse().unwrap(),
+        );
+        s.forwards = vec![camera.clone(), games.clone()];
+        let conn = |mark: u32, proto: u8, port: u16, to: &str| Opened {
+            mark,
+            proto,
+            from: "198.51.100.7".parse().unwrap(),
+            port,
+            to: to.parse().unwrap(),
+        };
+        let fwd = s.fwd_mark();
+        let open = |specs: &[BreakoutSpec], c: &Opened| still_open(specs, c);
+        let cam = conn(fwd, 6, 443, "10.30.0.5:8443");
+        let game = conn(fwd, 17, 27020, "10.30.0.6:27020");
+        assert!(open(std::slice::from_ref(&s), &cam));
+        assert!(open(std::slice::from_ref(&s), &game));
+        assert!(!open(
+            std::slice::from_ref(&s),
+            &conn(fwd, 17, 443, "10.30.0.5:8443")
+        ));
+        assert!(open(
+            std::slice::from_ref(&s),
+            &Opened {
+                mark: s.reflect_mark(),
+                ..cam.clone()
+            }
+        ));
+        // The camera goes: its connection is cut, that of the games stays.
+        let mut without = s.clone();
+        without.forwards = vec![games.clone()];
+        assert!(!open(std::slice::from_ref(&without), &cam));
+        assert!(open(std::slice::from_ref(&without), &game));
+        // Only from 203.0.113.0/24 now; to another device.
+        let mut narrowed = s.clone();
+        narrowed.forwards[0].from = ["203.0.113.0/24".parse().unwrap()].into();
+        assert!(!open(std::slice::from_ref(&narrowed), &cam));
+        let mut moved = s.clone();
+        moved.forwards[0].to = "10.30.0.9".parse().unwrap();
+        assert!(!open(std::slice::from_ref(&moved), &cam));
+        // The breakout is gone.
+        assert!(!open(&[], &cam));
+        // A mapping, while it is there.
+        s.upnp = true;
+        s.mappings = vec![crate::upnp::PortMapping {
+            proto: crate::upnp::Proto::Udp,
+            external: 18080,
+            client: "10.30.0.13".parse().unwrap(),
+            port: 8080,
+            description: "game".into(),
+            expires: None,
+            via: crate::upnp::Via::Upnp,
+        }];
+        let mapped = conn(s.upnp_mark(), 17, 18080, "10.30.0.13:8080");
+        assert!(open(std::slice::from_ref(&s), &mapped));
+        s.mappings.clear();
+        assert!(!open(std::slice::from_ref(&s), &mapped));
+        // The breakout's own connections are not looked at.
+        assert!(open(&[], &conn(s.mark(), 6, 443, "1.1.1.1:443")));
     }
 
     #[test]
