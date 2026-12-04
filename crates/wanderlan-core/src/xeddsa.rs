@@ -108,6 +108,16 @@ pub fn verify(public: &[u8; 32], message: &[&[u8]], signature: &Signature) -> bo
     check.compress().to_bytes() == cap_r
 }
 
+/// True if `public` is a key a box can hold: an X25519 public key below the
+/// field prime whose Edwards point is not of small order (anyone could sign
+/// for such a point, and it gives no tunnel keys).
+pub fn is_key(public: &[u8; 32]) -> bool {
+    canonical(public)
+        && MontgomeryPoint(*public)
+            .to_edwards(0)
+            .is_some_and(|p| !p.is_small_order())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +212,12 @@ mod tests {
         }
         assert_eq!(carry, 0);
         assert!(!verify(me.id().as_bytes(), &[b"x"], &other));
+        // Keys: one a box holds; the points 0 and 1 (of small order).
+        assert!(is_key(me.id().as_bytes()));
+        assert!(!is_key(&[0; 32]));
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert!(!is_key(&one));
         // A u that is not below the prime (2^255 - 19 itself).
         let mut prime = [0xffu8; 32];
         prime[0] = 0xed;

@@ -30,9 +30,6 @@
 //! changed ([`crate::signed`]); [`authorized`] tells whose signature counts
 //! for a part, and every site checks it when it takes over a network, also
 //! from a server.
-//!
-//! A change that brings an address of IPv6 also waits for the versions of
-//! the peers ([`ipv6_gate`]): an older one cannot read such a network.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -726,52 +723,6 @@ fn check_rekeys(
     Ok(())
 }
 
-/// Why a change from `old` to `new`, taken at site `me`, cannot be taken
-/// now: it brings a site address of IPv6 (one no site had at that place)
-/// while a peer of `me` that would see it has not said that it knows such
-/// sites (`knows`: what its probes said, `None` if none came). An older
-/// version could not read the network any more (it refuses it, loudly,
-/// and stays at the last one it read). Every direct peer would see it
-/// (a network has one family: such a change moves every site to IPv6, or
-/// adds one to a network over IPv6); a peer whose address is one of IPv6
-/// already knows them. The clients of other servers are left to their
-/// servers: those see the change only after it is taken.
-pub fn ipv6_gate(
-    old: &Network,
-    new: &Network,
-    me: SiteId,
-    knows: impl Fn(SiteId) -> Option<bool>,
-) -> Result<(), String> {
-    let brings = new
-        .sites
-        .iter()
-        .any(|s| s.address.is_ipv6() && old.site(s.id).is_none_or(|o| o.address != s.address));
-    if !brings {
-        return Ok(());
-    }
-    for t in topology::tunnels_for(old, me) {
-        let peer = t.peer;
-        if peer.address.is_ipv6() || new.site(peer.id).is_none() {
-            continue;
-        }
-        let label = old.label(peer.id);
-        match knows(peer.id) {
-            Some(true) => {}
-            Some(false) => {
-                return Err(format!(
-                    "site \"{label}\" runs a version of wanderland that does not know sites with IPv6 addresses: update \"{label}\" first"
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "site \"{label}\" has not said yet whether it knows sites with IPv6 addresses (it does not answer, or runs an older version): update \"{label}\" first, or wait until it answers"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
@@ -1187,52 +1138,5 @@ mod tests {
             err.contains(&format!("site \"x#{}\"", real(8).fingerprint())),
             "{err}"
         );
-    }
-
-    #[test]
-    fn an_ipv6_address_waits_for_the_peers_that_would_see_it() {
-        // heim and buero are servers, lab a client of heim, other a client
-        // of buero.
-        let mut old = Network::new(VlanSet::from_range(10, 20));
-        for (name, last) in [("heim", 1), ("buero", 2)] {
-            old.sites.push(Site {
-                id: id(name),
-                ..Site::new(name, Ipv4Addr::new(10, 0, 0, last))
-            });
-        }
-        for (name, last, up) in [("lab", 3, "heim"), ("other", 4, "buero")] {
-            old.sites.push(Site {
-                id: id(name),
-                uplink: Some(id(up)),
-                ..Site::new(name, Ipv4Addr::new(10, 0, 0, last))
-            });
-        }
-        let mut new = old.clone();
-        for (i, site) in new.sites.iter_mut().enumerate() {
-            site.address = format!("2001:db8::{}", i + 1).parse().unwrap();
-        }
-        let all = |_| Some(true);
-        assert_eq!(ipv6_gate(&old, &new, id("heim"), all), Ok(()));
-        // buero runs an older version: refused, by its name.
-        let old_buero = |p: SiteId| Some(p != id("buero"));
-        let refused = ipv6_gate(&old, &new, id("heim"), old_buero).unwrap_err();
-        assert!(refused.contains("update \"buero\" first"), "{refused}");
-        // A peer that said nothing yet: refused too.
-        let silent = |p: SiteId| (p != id("lab")).then_some(true);
-        assert!(ipv6_gate(&old, &new, id("heim"), silent).is_err());
-        // The client of another server is that server's.
-        let other = |p: SiteId| Some(p != id("other"));
-        assert_eq!(ipv6_gate(&old, &new, id("heim"), other), Ok(()));
-        // Nothing of IPv6 new: no question asked.
-        assert_eq!(ipv6_gate(&old, &old, id("heim"), |_| None), Ok(()));
-        assert_eq!(ipv6_gate(&new, &new, id("heim"), |_| None), Ok(()));
-        // A site joining a network over IPv6: its peers know them already.
-        let mut joined = new.clone();
-        joined.sites.push(Site {
-            id: id("new"),
-            uplink: Some(id("heim")),
-            ..Site::new("new", "2001:db8::9".parse::<std::net::IpAddr>().unwrap())
-        });
-        assert_eq!(ipv6_gate(&new, &joined, id("heim"), |_| None), Ok(()));
     }
 }

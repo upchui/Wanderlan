@@ -316,17 +316,8 @@ impl Controller {
         match self.load_input(&input.network, &input.local, known) {
             Ok((Loaded::Configured(cfg), mut warnings)) => {
                 warnings.extend(self.trunk_warnings(&cfg));
-                // What would be refused when applied (see `apply`).
-                let refused = self
-                    .confirmed
-                    .as_ref()
-                    .and_then(|c| self.ipv6_gate(&c.network, &cfg.network, c.self_id()).err());
-                let valid = refused.is_none();
-                warnings.extend(refused.map(|why| {
-                    Diagnostic::error(ConfigFile::Network, config::FieldPath::root(), why)
-                }));
                 Validation {
-                    valid,
+                    valid: true,
                     diagnostics: warnings,
                     diff: self.diff_against_running(&cfg),
                 }
@@ -404,8 +395,6 @@ impl Controller {
             && let Some(confirmed) = &self.confirmed
         {
             policy::check_edit(&confirmed.network, &cfg.network, confirmed.self_id())
-                .map_err(ApiError::new)?;
-            self.ipv6_gate(&confirmed.network, &cfg.network, confirmed.self_id())
                 .map_err(ApiError::new)?;
             // What it could not sign the others would refuse.
             if let Some(why) = self.unsignable(&confirmed.network, &cfg.network, &[]) {

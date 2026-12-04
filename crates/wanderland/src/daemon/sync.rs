@@ -1054,12 +1054,6 @@ impl Controller {
                 };
                 match merged {
                     Ok(merged) => {
-                        let me = self.confirmed.as_ref().map(Config::self_id);
-                        if let Some(me) = me
-                            && let Err(why) = self.ipv6_gate(&own, &merged.network, me)
-                        {
-                            return self.refuse_client(id, Some(fingerprint), why);
-                        }
                         for (_, old, new) in wanderlan_core::rename::renames(&own, &merged.network)
                         {
                             self.events.emit(

@@ -356,17 +356,10 @@ on the box any more (a new prefix) takes the public address the box has
 towards its server instead, for its probes, its tunnel and its connections
 alike: its server learns it from them as it learns a client behind NAT. A
 server keeps its address (the others send there); the status says when it
-is gone. A
-change that brings an IPv6 address (an edit, files read again with
-SIGHUP, the change of a client its server takes over, a join) is refused
-with "update <site> first" while a
-direct peer of the site that takes it, whose own address is still IPv4,
-has sent no probe since the daemon started (every version that speaks the
-probes of this one knows such sites): an older version could not read such
-a network (it refuses it, says why in its log and stays at the last one). The clients of
-other servers are not seen from there: their servers pass the network on.
-A join over IPv6 speaks version 3 of the join protocol, a join over IPv4
-version 2 as before, which older versions take both ways.
+is gone. A join speaks version 4 of the join protocol, over IPv4 and IPv6
+alike; an inviting site refuses another version ("update both sites"),
+and an identity of the joining box that is no key (the placeholder of a
+site named by hand, a point of small order).
 
 Every network text carries the signatures of its parts as header lines
 (`# wanderlan: sig <number> <signer> <signature> <part>`), which older

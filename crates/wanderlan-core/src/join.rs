@@ -18,38 +18,18 @@ use crate::config::{
 };
 use crate::identity::SiteId;
 
-/// Version of the join protocol.
-/// Version 2: the joiner sends its identity (`id`).
-pub const PROTOCOL: u32 = 2;
-/// Version 3: the same, from a box that knows sites with IPv6 addresses. A
-/// box sends it only for a join over IPv6 ([`protocol_for`]): a join over
-/// IPv4 stays at version 2, which older versions take both ways.
-pub const PROTOCOL_IPV6: u32 = 3;
+/// Version of the join protocol: 4 (2 and 3 were those of older versions,
+/// which another network text and fingerprint would not read).
+pub const PROTOCOL: u32 = 4;
 
-/// The protocol of a join to `target`: [`PROTOCOL_IPV6`] over IPv6, else
-/// [`PROTOCOL`].
-pub fn protocol_for(target: IpAddr) -> u32 {
-    if target.is_ipv6() {
-        PROTOCOL_IPV6
-    } else {
-        PROTOCOL
-    }
-}
-
-/// Why an inviting site refuses a join with `protocol` from `from`, if it
-/// does: a version it does not speak, or a box that does not know IPv6
-/// sites joining over IPv6 (it could not read the network it would get).
-pub fn protocol_error(protocol: u32, from: IpAddr) -> Option<String> {
-    match protocol {
-        PROTOCOL if from.is_ipv6() => Some(
-            "the joining box does not know sites with IPv6 addresses (join protocol 2); update it"
-                .into(),
-        ),
-        PROTOCOL | PROTOCOL_IPV6 => None,
-        other => Some(format!(
-            "this site speaks join protocol {PROTOCOL} and {PROTOCOL_IPV6}, not {other}; update both sites"
-        )),
-    }
+/// Why an inviting site refuses a join with `protocol`, if it does: a
+/// version it does not speak.
+pub fn protocol_error(protocol: u32) -> Option<String> {
+    (protocol != PROTOCOL).then(|| {
+        format!(
+            "this site speaks join protocol {PROTOCOL}, not {protocol}; update both sites to the same version"
+        )
+    })
 }
 /// Characters of an invitation code (Crockford base32: no I, L, O, U).
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -72,7 +52,6 @@ pub struct JoinRequest {
     #[serde(default)]
     pub version: String,
     /// Identity of the joining box ([`SiteId`] as text).
-    #[serde(default)]
     pub id: String,
     /// The proof that the box holds the key of its identity, asked for
     /// ([`JoinReply::Prove`]) when that identity is already a site.
@@ -81,7 +60,7 @@ pub struct JoinRequest {
     /// The consent of the box to take over the entry the inviting site
     /// names ([`JoinReply::Prove`] with `takeover`): the signature of its
     /// key over both identities ([`crate::signed::takeover_message`]),
-    /// base64. Older versions send none.
+    /// base64. Only sent when asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<String>,
 }
@@ -128,7 +107,6 @@ pub enum JoinReply {
         /// Name of the inviting site.
         via: String,
         /// `network.toml` including the new site.
-        #[serde(alias = "mesh")]
         network: String,
     },
     /// Another change is waiting for confirmation; try again shortly.
@@ -149,7 +127,7 @@ pub enum JoinReply {
     /// this nonce (the identity of the inviting site gives the keys). Also
     /// asked when the box would take over the entry of another identity
     /// (`takeover`): it asks again with its consent too
-    /// ([`JoinRequest::takeover`]); older versions ignore the field.
+    /// ([`JoinRequest::takeover`]).
     Prove {
         /// The identity of the inviting site.
         id: String,
@@ -211,6 +189,10 @@ pub enum JoinError {
     /// The rules of the invitation cannot be read.
     #[error("{0}")]
     InvalidRules(String),
+    /// The joiner sent an identity that is no key of a box (a placeholder
+    /// of a site named by hand, or a point anyone could sign for).
+    #[error("the joining box sent no wanderlan identity")]
+    InvalidIdentity,
 }
 
 /// What [`add_site`] decided.
@@ -347,6 +329,11 @@ pub fn add_site(
     rules: &SiteRules,
 ) -> Result<Admission, JoinError> {
     let Joiner { address, id, .. } = joiner;
+    // A placeholder has no key: the site would have none, and the next
+    // reading of the network would give it another placeholder.
+    if id.is_provisional() {
+        return Err(JoinError::InvalidIdentity);
+    }
     let (name, name_is_default) = match rules.name.as_deref() {
         Some(n) => (n, false),
         None => (joiner.name, joiner.name_is_default),
@@ -1038,17 +1025,26 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_joins_speak_protocol_3() {
-        let v4: IpAddr = Ipv4Addr::new(10, 0, 0, 1).into();
-        let v6: IpAddr = "2001:db8::1".parse().unwrap();
-        // Over IPv4 as before, so that older versions take it both ways.
-        assert_eq!(protocol_for(v4), PROTOCOL);
-        assert_eq!(protocol_for(v6), PROTOCOL_IPV6);
-        assert_eq!(protocol_error(PROTOCOL, v4), None);
-        assert_eq!(protocol_error(PROTOCOL_IPV6, v4), None);
-        assert_eq!(protocol_error(PROTOCOL_IPV6, v6), None);
-        assert!(protocol_error(PROTOCOL, v6).is_some_and(|e| e.contains("update it")));
-        assert!(protocol_error(1, v4).is_some());
+    fn one_join_protocol_and_a_key_as_identity() {
+        assert_eq!(protocol_error(PROTOCOL), None);
+        // Older versions (2 over IPv4, 3 over IPv6): refused, by version.
+        for old in [1, 2, 3] {
+            assert!(protocol_error(old).is_some_and(|e| e.contains("update both sites")));
+        }
+        // A request without an identity does not read.
+        let request = r#"{"protocol":4,"code":"ABCDE-12345","name":"x"}"#;
+        assert!(serde_json::from_str::<JoinRequest>(request).is_err());
+        // The placeholder of a site named by hand is no identity.
+        let joiner = Joiner {
+            name: "evil",
+            name_is_default: false,
+            address: NEW.into(),
+            id: SiteId::provisional("evil"),
+        };
+        assert_eq!(
+            add_site(&network(), site1(), joiner, &BTreeSet::new(), &none()),
+            Err(JoinError::InvalidIdentity)
+        );
     }
 
     #[test]

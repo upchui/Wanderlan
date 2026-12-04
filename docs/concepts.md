@@ -156,10 +156,7 @@ with the address of the inviting site in brackets where a port follows:
 A network over IPv4 moves to IPv6 with one change of every address at
 once (in the terminal UI, which applies its draft as one change, or in
 `network.toml`; one address alone would leave tunnels between the
-families): every site must run a version that knows sites with IPv6
-addresses first. A daemon refuses such a change ("update <site> first")
-while one of its peers has not said so in its probes; an older version
-would refuse the network it gets and stay at the last one it read.
+families).
 
 ## VLANs like a switch trunk
 

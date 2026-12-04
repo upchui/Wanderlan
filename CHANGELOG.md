@@ -10,6 +10,27 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Joins speak one protocol and take only identities that are keys
+
+- **Update every site of a network together:** the join protocol is
+  version 4, over IPv4 and IPv6 alike (2 and 3 are gone, and with them
+  the case for older boxes over IPv6); an inviting site refuses another
+  version with "update both sites to the same version". The request must
+  carry the identity of the joining box, and the answer names the network
+  `network` only (no more `mesh`).
+- An inviting site refuses a joining box whose identity is no key: the
+  placeholder of a site named by hand (it was added without keys, its
+  tunnel without proof, and the next reading of the network gave it
+  another placeholder), or a point of small order. A placeholder in the
+  network also kept the network out of stage 2.
+- A box that takes over the entry of another identity always consents
+  with its key; without the consent the join is refused (before, only in
+  stage 2).
+- A change that brings an IPv6 address no longer waits until every direct
+  peer said in its probes that it knows such sites: every site of this
+  version does, and the wait refused such a change while one peer was off
+  (an edit, files read with SIGHUP, a client's change, a join).
+
 ### A site gives its network only to sites that prove their key
 
 - **Update every site of a network together:** the plain `NETWORK`

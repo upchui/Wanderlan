@@ -1208,18 +1208,6 @@ fn fingerprint_hex(bytes: &[u8; 32]) -> String {
 /// have any more. A file written without the `id` lines (an older format,
 /// with names) changes no identity; what `local` says about such a site
 /// (`self`, the trunk of its tunnel) follows.
-/// Why files read with SIGHUP do not replace `known` (the network in
-/// effect, if there is one): they bring an address of IPv6 that a peer
-/// could not read ([`wanderlan_core::policy::ipv6_gate`], `knows` what the
-/// probes heard). The network in effect stays then.
-fn reload_refusal(
-    known: Option<&Network>,
-    cfg: &Config,
-    knows: impl Fn(SiteId) -> Option<bool>,
-) -> Option<String> {
-    wanderlan_core::policy::ipv6_gate(known?, &cfg.network, cfg.self_id(), knows).err()
-}
-
 fn keep_ids(old: &Network, new: &mut Network, local: &mut config::Local) {
     let names: BTreeSet<String> = new.sites.iter().map(|s| s.name.clone()).collect();
     let provisional: Vec<(SiteId, String, IpAddr)> = new
@@ -1739,14 +1727,6 @@ impl Controller {
                 keep_ids(old, &mut cfg.network, &mut cfg.local);
                 edit = self.edited_by_hand(old, &mut cfg.network);
             }
-            // An address of IPv6 waits for the peers, as with every change.
-            let knows = self.peers_knowing_ipv6();
-            if let Some(why) = reload_refusal(known.as_ref(), &cfg, |p| knows.get(&p).copied()) {
-                self.events.error(format!(
-                    "The configuration files are not taken: {why}; nothing was changed"
-                ));
-                return;
-            }
             // Written back as the daemon writes them (with the identities
             // found again), else kept as they are.
             let written = if self.files_hold(&cfg) {
@@ -1944,28 +1924,6 @@ impl Controller {
                 .map(|t| (t.peer.id, t.peer.address))
                 .collect()
         })
-    }
-
-    /// [`policy::ipv6_gate`] with what the probes heard from the peers: a
-    /// change from `old` to `new` at site `me` that brings an address of
-    /// IPv6 waits until every peer that would see it said that it knows
-    /// such sites.
-    fn ipv6_gate(&self, old: &Network, new: &Network, me: SiteId) -> Result<(), String> {
-        let knows = self.peers_knowing_ipv6();
-        wanderlan_core::policy::ipv6_gate(old, new, me, |p| knows.get(&p).copied())
-    }
-
-    /// What the probes heard from the peers: each that sent a request knows
-    /// sites with IPv6 addresses (those not heard from yet are missing).
-    fn peers_knowing_ipv6(&self) -> BTreeMap<SiteId, bool> {
-        self.probes.read().map_or_else(
-            |_| BTreeMap::new(),
-            |t| {
-                t.iter()
-                    .filter_map(|(id, p)| p.requested_at.map(|_| (*id, true)))
-                    .collect()
-            },
-        )
     }
 
     /// This site's address where it is one of IPv6: the connections of this
@@ -4199,40 +4157,6 @@ mod tests {
         assert_eq!(new.sites[0].id, old.sites[0].id);
         assert_eq!(new.sites[1].id, old.sites[1].id, "renamed: by its address");
         assert!(!new.sites[2].has_identity(), "a new site has none");
-    }
-
-    #[test]
-    fn a_reload_that_brings_ipv6_waits_for_the_peers() {
-        let text = "[network]\nvlans = \"10\"\n\n[site.a]\naddress = \"10.0.0.1\"\nid = \"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\"\n\n[site.b]\naddress = \"10.0.0.2\"\nid = \"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\"\n";
-        let old = config::parse_network(text).unwrap().network.unwrap();
-        let (a, b) = (old.sites[0].id, old.sites[1].id);
-        // The files move both to IPv6.
-        let mut network = old.clone();
-        network.sites[0].address = "2001:db8::1".parse().unwrap();
-        network.sites[1].address = "2001:db8::2".parse().unwrap();
-        let cfg = Config {
-            network,
-            local: config::Local {
-                self_id: Some(a),
-                trunk: vec!["ens19".into()],
-                ..config::Local::default()
-            },
-        };
-        // b runs an older version (or said nothing yet): the files are not
-        // taken, the network in effect stays.
-        let refused = reload_refusal(Some(&old), &cfg, |_| Some(false)).unwrap();
-        assert!(refused.contains("update \"b\" first"), "{refused}");
-        assert!(reload_refusal(Some(&old), &cfg, |_| None).is_some());
-        // b knows them: taken.
-        assert_eq!(reload_refusal(Some(&old), &cfg, |p| Some(p == b)), None);
-        // Nothing in effect yet (the first files): nothing to wait for.
-        assert_eq!(reload_refusal(None, &cfg, |_| None), None);
-        // Files without a new IPv6 address: as before.
-        let same = Config {
-            network: old.clone(),
-            ..cfg.clone()
-        };
-        assert_eq!(reload_refusal(Some(&old), &same, |_| None), None);
     }
 
     #[test]

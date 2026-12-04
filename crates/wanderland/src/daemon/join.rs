@@ -51,7 +51,7 @@ impl Controller {
                 "too many wrong invitation codes from this address; wait a minute".into(),
             );
         }
-        if let Some(why) = join::protocol_error(request.protocol, from) {
+        if let Some(why) = join::protocol_error(request.protocol) {
             return error(format!(
                 "this site (wanderland {}): {why}",
                 wanderlan_core::version_line()
@@ -78,9 +78,16 @@ impl Controller {
         if self.pending.is_some() {
             return JoinReply::Busy;
         }
-        let Ok(id) = request.id.parse::<SiteId>() else {
+        // A key a box holds: not the placeholder of a site named by hand,
+        // nor a point anyone could sign for (no keys, no proof).
+        let id = request
+            .id
+            .parse::<SiteId>()
+            .ok()
+            .filter(|id| !id.is_provisional() && wanderlan_core::xeddsa::is_key(id.as_bytes()));
+        let Some(id) = id else {
             return error(format!(
-                "the joining site sent no valid identity (wanderland {}); update it",
+                "the joining site sent no valid identity (wanderland {})",
                 request.version
             ));
         };
@@ -122,14 +129,6 @@ impl Controller {
                 return error(e.to_string());
             }
         };
-        // A site of IPv6 waits for the versions of the peers.
-        if let Err(why) =
-            self.ipv6_gate(&confirmed.network, &admission.network, confirmed.self_id())
-        {
-            self.events
-                .warn(format!("The site at {from} cannot join now: {why}"));
-            return error(why);
-        }
         // The entry it takes over, if it joins again with another identity.
         let rekeyed: Vec<(SiteId, SiteId)> = if admission.added {
             Vec::new()
@@ -144,8 +143,7 @@ impl Controller {
                 .collect()
         };
         // A box that takes over the entry of another identity consents to it
-        // with its key: asked once (an older version cannot; where only
-        // signed changes count, it may not then).
+        // with its key: asked once.
         let mut consent = None;
         if let Some((old, new)) = rekeyed.first().copied()
             && !old.is_provisional()
@@ -179,13 +177,12 @@ impl Controller {
                         takeover: Some(old.to_string()),
                     };
                 }
-                None if self.signing.enforced => {
+                None => {
                     return error(format!(
-                        "the joining box does not consent with its key to take over site \"{}\" (wanderland {}): this network takes only signed changes; update it",
-                        admission.name, request.version
+                        "the joining box does not consent with its key to take over site \"{}\"",
+                        admission.name
                     ));
                 }
-                None => {}
             }
         }
         // Only what this site may sign, where only signed changes count:
@@ -491,8 +488,7 @@ impl Controller {
             params.name
         ));
         let request = JoinRequest {
-            // 3 over IPv6, else 2 (which older versions take).
-            protocol: join::protocol_for(target.ip()),
+            protocol: join::PROTOCOL,
             code: params.code.clone(),
             name: params.name.clone(),
             name_is_default: params.name_is_default,
