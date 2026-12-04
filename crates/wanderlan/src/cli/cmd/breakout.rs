@@ -268,6 +268,9 @@ fn print_client_breakouts(st: &Status) {
         } else {
             println!("  {} ({age} ago):", c.site);
         }
+        if c.breakouts.is_empty() {
+            println!("    none of its breakouts in place (not taken over, or skipped)");
+        }
         for b in &c.breakouts {
             let segment = b
                 .segment
