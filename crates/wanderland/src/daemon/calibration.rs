@@ -21,9 +21,10 @@ const CALIBRATE_RETRY: Duration = Duration::from_secs(30);
 /// A peer that optimizes the tunnel to this box and says nothing for so
 /// long has stopped.
 pub(super) const TUNING_SILENT: Duration = Duration::from_secs(90);
-/// A calibration takes about this long at most: the result of the tunnel
-/// interface comes within it after the transport's of the same one.
-const CALIBRATION_SPAN: Duration = Duration::from_secs(120);
+/// A calibration takes about this long at most (longer where the pace of
+/// its frames is raised): the result of the tunnel interface comes within
+/// it after the transport's of the same one.
+const CALIBRATION_SPAN: Duration = Duration::from_secs(300);
 
 /// What the calibrations of the peers kept here of the transport, and
 /// when: the tunnel interface's result of the same calibration comes right
@@ -349,8 +350,8 @@ impl Controller {
             .as_ref()
             .map_or_else(|| peer.fingerprint(), |c| c.network.label(peer));
         // Asked by itself where this box does not measure, for the peer's
-        // side: only what was measured counts (an older peer, one that is
-        // not reachable yet, the settings at both ends are not news).
+        // side: only what was measured counts (a peer that is not reachable
+        // yet, the settings at both ends are not news).
         let quiet = automatic && self.config.as_ref().is_none_or(|c| !auto_rps(&c.local));
         let status = |state, here, there, error| api::TuningStatus {
             state,

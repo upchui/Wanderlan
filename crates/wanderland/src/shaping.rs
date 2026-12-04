@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
-use wanderlan_core::api::{ShaperStatus, Speedtest};
+use wanderlan_core::api::{ShaperStatus, SpeedRun, Speedtest};
 use wanderlan_core::config::{SHAPE_AUTO_PERCENT, Shape, format_rate};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::sys::shape::ShapeState;
@@ -114,16 +114,45 @@ impl Drop for Lifted {
     }
 }
 
-/// What a speed test measured through the tunnel (`up`: towards the peer),
-/// in bit/s of the frames in it: with the frames that fit the path where
-/// those were measured (TCP is clamped to them), else with full ones.
-pub fn measured(test: &Speedtest, up: bool) -> Option<u64> {
-    test.runs
+/// What TCP carried in a speed test (`up`: towards the peer), bit/s; none
+/// where it failed.
+pub fn tcp_of(runs: &[SpeedRun], up: bool) -> Option<u64> {
+    runs.iter()
+        .find(|r| r.frame.is_none() && r.up == up && r.error.is_none())
+        .map(|r| r.bits_per_second)
+        .filter(|bps| *bps > 0)
+}
+
+/// What `shape = "auto"` takes of `bps` measured through a tunnel, where
+/// TCP carried `tcp` the same way: nothing where nothing arrived, and an
+/// error (why) where it collapsed under the test frames, to less than half
+/// of TCP's rate (a router or policer that gave way under them: the tunnel
+/// carries more than that).
+pub fn for_auto(bps: u64, tcp: Option<u64>) -> Result<Option<u64>, String> {
+    match tcp {
+        _ if bps == 0 => Ok(None),
+        Some(tcp) if bps.saturating_mul(2) < tcp => Err(format!(
+            "{} through the tunnel, {} over TCP",
+            format_rate(bps),
+            format_rate(tcp)
+        )),
+        _ => Ok(Some(bps)),
+    }
+}
+
+/// What a speed test measured through the tunnel (`up`: towards the peer)
+/// for `shape = "auto"` ([`for_auto`]), in bit/s of the frames in it: with
+/// the frames that fit the path where those were measured (TCP is clamped
+/// to them), else with full ones.
+pub fn measured(test: &Speedtest, up: bool) -> Result<Option<u64>, String> {
+    let tunnel = test
+        .runs
         .iter()
         .filter(|r| r.up == up && r.error.is_none() && r.bits_per_second > 0)
         .filter_map(|r| Some((r.frame?, r.bits_per_second)))
         .min_by_key(|(frame, _)| *frame)
-        .map(|(_, bps)| bps)
+        .map(|(_, bps)| bps);
+    tunnel.map_or(Ok(None), |bps| for_auto(bps, tcp_of(&test.runs, up)))
 }
 
 /// What was measured through the tunnels towards each peer (bit/s), as
@@ -238,12 +267,38 @@ mod tests {
                 run(Some(1364), false, 0),
             ],
         };
-        assert_eq!(measured(&test, true), Some(450));
+        assert_eq!(measured(&test, true), Ok(Some(450)));
         assert_eq!(
             measured(&test, false),
-            Some(600),
+            Ok(Some(600)),
             "where the fitting failed"
         );
+    }
+
+    #[test]
+    fn a_rate_that_collapsed_under_the_frames_is_not_taken() {
+        let runs = |tunnel| Speedtest {
+            peer: "b".into(),
+            address: "10.0.0.2".into(),
+            seconds: 5,
+            pmtu: None,
+            runs: vec![
+                run(None, true, 92_000_000),
+                run(Some(1514), true, tunnel),
+                run(None, false, 0),
+                run(Some(1514), false, 100_000),
+            ],
+        };
+        // Less through the tunnel than TCP: its encapsulation, a slower way.
+        assert_eq!(measured(&runs(65_000_000), true), Ok(Some(65_000_000)));
+        // Less than half: it gave way under the frames.
+        assert_eq!(
+            measured(&runs(100_000), true),
+            Err("100kbit through the tunnel, 92mbit over TCP".into())
+        );
+        // Without a TCP rate to compare with: taken.
+        assert_eq!(measured(&runs(1), false), Ok(Some(100_000)));
+        assert_eq!(for_auto(0, Some(1)), Ok(None));
     }
 
     #[test]

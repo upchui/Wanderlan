@@ -144,6 +144,8 @@ struct Nic {
     mode: RpsMode,
     /// A setting for a measurement (`auto`).
     lease: Option<Lease>,
+    /// A peer that held it for [`HOLD`], and until when it waits.
+    rest: Option<(String, Instant)>,
     /// What each tunnel received through it, by peer (`auto`).
     tunnels: BTreeMap<String, Measured>,
     /// The NICs whose interrupts [`Rps::NoIrq`] stays away from: itself,
@@ -170,7 +172,16 @@ struct Lease {
     until: Instant,
     /// The peer the calibration is with: only it changes or ends the lease.
     peer: String,
+    /// Since when it holds the NIC without a break.
+    since: Instant,
 }
+
+/// How long one peer may hold the setting of a NIC for its measurements
+/// without a break (a calibration with its tries takes a few minutes at
+/// most); then it waits [`HOLD_REST`], and the others get their turn.
+const HOLD: Duration = Duration::from_secs(600);
+/// See [`HOLD`].
+const HOLD_REST: Duration = Duration::from_secs(60);
 
 /// What a NIC answers while another calibration measures on it.
 pub const LEASED: &str = "is being measured with another peer";
@@ -203,6 +214,44 @@ impl Nic {
                 |(cpus, _)| mask(&cpus),
             ),
         }
+    }
+
+    /// Sets `rps` for a measurement with `peer` until `lease` from `now`,
+    /// or why not: another peer measures on it, or `peer` held it for
+    /// [`HOLD`] (its lease ends, and it waits [`HOLD_REST`]).
+    fn lease_to(
+        &mut self,
+        name: &str,
+        peer: &str,
+        rps: Rps,
+        now: Instant,
+        lease: Duration,
+    ) -> Result<(), String> {
+        let leased = || Err(format!("RPS of {name} {LEASED}"));
+        if self
+            .rest
+            .as_ref()
+            .is_some_and(|(p, until)| p == peer && *until > now)
+        {
+            return leased();
+        }
+        let since = match &self.lease {
+            Some(l) if l.until > now && l.peer != peer => return leased(),
+            Some(l) if l.until > now => l.since,
+            _ => now,
+        };
+        if now.duration_since(since) >= HOLD {
+            self.lease = None;
+            self.rest = Some((peer.to_string(), now + HOLD_REST));
+            return leased();
+        }
+        self.lease = Some(Lease {
+            rps,
+            until: now + lease,
+            peer: peer.to_string(),
+            since,
+        });
+        Ok(())
     }
 
     /// Writes what [`Nic::rps`] says.
@@ -533,6 +582,7 @@ fn prepare(nic: &str) -> Result<Nic, String> {
         original,
         mode: RpsMode::Off,
         lease: None,
+        rest: None,
         tunnels: BTreeMap::new(),
         irq_from: vec![nic.to_string()],
         written: None,
@@ -568,24 +618,33 @@ pub fn try_setting(nic: &str, peer: &str, rps: Rps, lease: Duration) -> Result<(
 fn try_setting_one(nic: &str, peer: &str, rps: Rps, lease: Duration) -> Result<(), String> {
     with(|state| {
         let entry = state.nics.get_mut(nic).ok_or("not looked after")?;
-        if entry
-            .lease
-            .as_ref()
-            .is_some_and(|l| l.peer != peer && l.until > Instant::now())
-        {
-            return Err(format!("RPS of {nic} {LEASED}"));
+        let had = entry.lease.is_some();
+        let result = entry.lease_to(nic, peer, rps, Instant::now(), lease);
+        // Set, or a lease that ended: as it says now.
+        if result.is_ok() || (had && entry.lease.is_none()) {
+            let value = entry.value(nic);
+            write(&entry.path, &value)?;
+            entry.written = Some(value);
         }
-        entry.lease = Some(Lease {
-            rps,
-            until: Instant::now() + lease,
-            peer: peer.to_string(),
-        });
-        let value = entry.value(nic);
-        write(&entry.path, &value)?;
-        entry.written = Some(value);
-        Ok(())
+        result
     })
     .unwrap_or_else(|| Err("internal error".into()))
+}
+
+/// `peer` measures with RPS of `nic` (every NIC below it, [`real_nics`])
+/// now (it holds its lease): what it measured with it may be kept.
+pub fn leased(nic: &str, peer: &str) -> bool {
+    let now = Instant::now();
+    real_nics(nic).iter().all(|real| {
+        with(|state| {
+            state
+                .nics
+                .get(real)
+                .and_then(|n| n.lease.as_ref())
+                .is_some_and(|l| l.peer == peer && l.until > now)
+        })
+        .unwrap_or(false)
+    })
 }
 
 /// The cores [`Rps::NoIrq`] of `nic` (of every NIC below it, [`real_nics`])
@@ -1172,6 +1231,7 @@ mod tests {
             original: "0".into(),
             mode: RpsMode::Auto,
             lease: None,
+            rest: None,
             tunnels: BTreeMap::from([
                 ("a".to_string(), measured(1_000, 2_000, true)),
                 ("b".to_string(), measured(1_000, 500, false)),
@@ -1188,10 +1248,48 @@ mod tests {
         // A measurement sets it for a while, whatever was decided.
         nic.lease = Some(Lease {
             rps: Rps::NoIrq,
-            until: at,
+            until: at + Duration::from_secs(60),
             peer: "c".into(),
+            since: at,
         });
         assert_eq!(nic.rps(), Rps::NoIrq);
+        // Another peer waits while it lasts; then it may.
+        let lease = Duration::from_secs(60);
+        assert!(nic.lease_to("eth0", "d", Rps::On, at, lease).is_err());
+        assert!(nic.lease_to("eth0", "c", Rps::On, at, lease).is_ok());
+        let later = at + lease;
+        assert!(nic.lease_to("eth0", "d", Rps::Off, later, lease).is_ok());
+    }
+
+    #[test]
+    fn a_peer_holds_a_nic_for_a_while_only() {
+        let at = Instant::now();
+        let lease = Duration::from_secs(60);
+        let mut nic = Nic {
+            path: PathBuf::new(),
+            ifindex: 1,
+            original: "0".into(),
+            mode: RpsMode::Auto,
+            lease: None,
+            rest: None,
+            tunnels: BTreeMap::new(),
+            irq_from: Vec::new(),
+            written: None,
+        };
+        // Renewed again and again: until HOLD, then the others' turn.
+        let mut now = at;
+        while now < at + HOLD {
+            assert!(nic.lease_to("eth0", "c", Rps::On, now, lease).is_ok());
+            now += Duration::from_secs(30);
+        }
+        let held = nic.lease_to("eth0", "c", Rps::On, now, lease);
+        assert!(held.is_err_and(|e| e.contains(LEASED)));
+        assert!(nic.lease.is_none(), "its lease ended");
+        assert!(nic.lease_to("eth0", "c", Rps::Off, now, lease).is_err());
+        assert!(nic.lease_to("eth0", "d", Rps::Off, now, lease).is_ok());
+        // After its rest it may again.
+        let rested = now + HOLD_REST + lease;
+        assert!(nic.lease_to("eth0", "c", Rps::Off, rested, lease).is_ok());
     }
 
     #[test]

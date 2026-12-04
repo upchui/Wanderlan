@@ -10,6 +10,42 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The speed test paces its frames and counts what arrives steadily
+
+- **Update every site of a network together:** the speed test and the
+  calibration speak a new protocol; with an older peer they fail (it
+  refuses, or answers something else).
+- The frames through the tunnel are paced: at first twice what TCP carried
+  that way, twice as fast again while at least 90 % of them arrive (three
+  times at most, the last time as fast as the sender can). Sent at the full
+  speed of a fast card straight away, a router or policer in front of a
+  slower uplink could give way and let through a fraction of what it
+  carries otherwise, and `shape = auto` took that. The calibration
+  measures TCP each way first (2 s) for the same pace.
+- The receiver looks at the count every 10 ms: the rate is what arrived
+  per second while the frames came steadily (from a fifth to nine tenths
+  of the sending time after the first one), the busiest core that of the
+  same time. Before, it was all that arrived until a moment after the end,
+  over the sending time: a buffer of half a second on the way added 25 %
+  to a calibration run of 2 s (and `shape = auto` shaped above the
+  capacity), and the connection and the lift of the shaper lowered the
+  share of the busiest core.
+- `shape = auto` takes no rate that is less than half of what TCP carried
+  the same way (it collapsed under the frames); the log says so.
+- A calibration whose shaper cannot be lifted measures nothing (it
+  measured the shaper and let the peer's RPS decide by that).
+- A box sends test traffic for one peer (TCP and frames towards it) for at
+  most 300 s within 10 minutes; a peer holds the RPS of a card for its
+  measurements at most 10 minutes in a row (then it waits a minute and the
+  others get their turn); the result of a peer's calibration is kept only
+  right after it measured with the card, and only rates that can be. A
+  peer can still make RPS look worse for its tunnel than it is (it sends
+  the frames), which keeps RPS of that card off; `docs/performance.md`
+  says so.
+- No more ways for older peers: an answer to `rps-*` says whether the box
+  has the third setting (no extra measurement with it to find out), one
+  `keep-rps` and one `keep-rps-tunnel`, six values in its answer.
+
 ### The group wanderlan writes no directory of the daemon, and no link is followed
 
 - The daemon made its directories (`confirmed/` and those of the other

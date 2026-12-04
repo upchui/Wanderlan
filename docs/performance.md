@@ -65,8 +65,6 @@ box itself:
   hardly depends on the transport's (where it does, the calibration may
   keep a pair that is not the best; see [Project
   decisions](design-decisions.md#rps-tunnel-on-top)).
-  An older peer does not know this measurement: its tunnel interface is
-  left as it is.
 * **`skip_conntrack`** (`clients`, `all`, `off`; default `clients`): see
   [Clients behind NAT](concepts.md#clients-behind-nat).
 * **`tunnel-mode <site>`** (`auto`, `nat`; per tunnel, default `auto`): a
@@ -98,7 +96,7 @@ box itself:
   started on either box, and by the calibration where `rps_transport` or
   `rps_tunnel` is `auto` (also `wanderlan tune <site>`; with RPS fixed at
   both ends, the defaults, it measures nothing) (the box that measures
-  tells the peer what it received; an older peer does not take that); the
+  tells the peer what it received); the
   latest measurement counts, kept for the next start of the daemon
   (`measured.json` in the state directory). A tunnel not measured yet has
   no shaper (the status says `not measured yet`); towards a client, start
@@ -106,8 +104,11 @@ box itself:
   side, its shaper is lifted (else the test would measure the shaper),
   and it comes back 10 s after the last test. Where it cannot be lifted
   (or not within 5 s), what the test measured is not taken (the log says
-  so), and a peer that cannot lift its own refuses to send for the test. A
-  fixed rate shapes every tunnel alike.
+  so), and a peer that cannot lift its own refuses to send for the test
+  (a calibration then measures nothing). Nor is a rate taken that
+  collapsed under the test frames: less than half of what TCP carried the
+  same way (a router or policer that gave way under them; the log says
+  so). A fixed rate shapes every tunnel alike.
   The rate counts the frames in the tunnel as they leave the interface
   (Ethernet frames without the VLAN tag the tunnel adds, as the speed test
   counts them), with no overhead for the outer headers (no `overhead`
@@ -156,9 +157,7 @@ IRQ cores).
   again.
 * **Kept** only where it brings at least 10 % more than what the card keeps
   without it, and no tunnel loses more than 10 %. Every tunnel of the card
-  must have measured it. An older peer does not know the setting: where
-  this box starts the calibration, the peer has RPS on in the third round;
-  where the older peer starts it, it measures off and on only.
+  must have measured it.
 * **irqbalance** may move the interrupts later; the setting follows them
   within 30 s.
 
@@ -191,8 +190,24 @@ ingress of its tunnel interface that is there only while the test runs
 (right before the program of wanderlan: a TCX link `wl_speed`, on
 cls_bpf `tc filter show dev <tunnel> ingress`: `wl speed …`), so counting
 costs it next to nothing; without BPF a
-packet socket counts them. Towards a client, start it on the client (also
-`wanderlan tune`).
+packet socket counts them. It looks at the count every 10 ms: the rate is
+what arrived per second while the frames came steadily (from a fifth to
+nine tenths of the sending time after the first one), and the busiest core
+is that of the same time; what a full buffer on the way still lets through
+after the sender stopped does not count. The frames are paced: at first
+twice what TCP carried that way, twice as fast again while at least 90 %
+of them arrive (the way takes more; three times at most, the last time as
+fast as the sender can). Sent at the full speed of a fast card straight
+away, a router or policer in front of a slower uplink can give way and let
+through far less than it carries otherwise. The calibration measures TCP
+each way first (2 s) for the same pace. A box sends test traffic for one
+peer (TCP and frames towards it) for at most 300 s within 10 minutes, a
+peer holds the RPS of a card here for its measurements at most 10 minutes
+in a row (then the others get their turn), and the result of a peer's
+calibration is kept here only right after it measured with it; a peer can
+still say that RPS is worse for its tunnel than it is (it sends the
+frames), which keeps RPS of that card off. Towards a client, start it on
+the client (also `wanderlan tune`).
 
 ![Output of wanderlan perf: the load of the cores, the drops and the receive queues of a box, with what helps](screenshots/cli-perf.svg)
 
