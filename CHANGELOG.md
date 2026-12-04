@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The shaper's overhead is read back and put right
+
+- The shaper of a tunnel got the overhead of its encapsulation (54 bytes,
+  74 over IPv6) only where the box could read its interfaces at that
+  moment, and kept a missing one for good: small packets then counted
+  for less than they take. The overhead is now read back from the kernel
+  and put right where it differs.
+
 ### Unreadable output of nft no longer counts as the old table gone
 
 - Output of `nft -j` that could not be read counted as "no table `bridge

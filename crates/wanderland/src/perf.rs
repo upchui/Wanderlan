@@ -1205,6 +1205,7 @@ mod tests {
             kind: "cake".into(),
             handle: CAKE_HANDLE,
             rate: Some(12_500_000),
+            overhead: Some(54),
             counts: QdiscCounts {
                 drops,
                 ecn_marks: Some(marks),

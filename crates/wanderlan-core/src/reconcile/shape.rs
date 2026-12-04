@@ -1,6 +1,6 @@
 //! The shapers of the tunnels in the plan ([`crate::sys::shape`]):
-//! wanderlan's cake on every tunnel with a rate, at that rate (changed in
-//! place), and removed from those without one; a tunnel that goes takes
+//! wanderlan's cake on every tunnel with a rate, at that rate and with the
+//! overhead of its family (changed in place), and removed from those without one; a tunnel that goes takes
 //! its own along. A root qdisc of someone else on a tunnel is never
 //! touched: its shaper is left out ([`left_out`]). The programs of the
 //! tunnel (its clsact qdisc) are not part of it: they stay as they are.
@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use super::{Actual, Change, is_owned};
 use crate::desired::Desired;
-use crate::sys::shape::cake_rate;
+use crate::sys::shape::{RootQdisc, cake_overhead, cake_rate};
 use crate::topology::is_tunnel_name;
 
 /// The changes of the shapers. `going`: links this plan deletes.
@@ -34,10 +34,17 @@ pub(super) fn shape_changes(
             .find(|t| t.name == link.name)
             .and_then(|t| t.shape);
         let dev = || link.name.clone();
+        // An overhead missing or wrong (the links could not be read when
+        // it was put in place) is put right, where both are known.
+        let overhead = cake_overhead(&link.kind).map(i32::from);
+        let as_wanted = |bps, root: &RootQdisc| {
+            root.rate == Some(cake_rate(bps))
+                && (overhead.is_none() || root.overhead.is_none() || root.overhead == overhead)
+        };
         match (want, state.roots.get(&link.index)) {
             // Someone else's: left alone.
             (_, Some(root)) if !root.ours() => {}
-            (Some(bps), Some(root)) if root.rate == Some(cake_rate(bps)) => {}
+            (Some(bps), Some(root)) if as_wanted(bps, root) => {}
             // A kernel without cake.
             (Some(_), None) if state.unavailable.is_some() => {}
             (Some(rate), _) => out.push(Change::SetShaper { dev: dev(), rate }),

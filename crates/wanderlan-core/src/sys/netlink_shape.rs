@@ -11,9 +11,9 @@ use super::netlink::Netlink;
 use super::netlink_tc::errno;
 use super::shape::{
     CAKE_HANDLE, CAKE_KIND, QdiscCounts, RootQdisc, ShapeOps, ShapeState, cake_options,
-    ecn_marks_of, rate_of,
+    cake_overhead, ecn_marks_of, overhead_of, rate_of,
 };
-use super::{LinkKind, NetOps as _, SysError, SysResult};
+use super::{NetOps as _, SysError, SysResult};
 use crate::config::format_rate;
 
 /// `TC_H_ROOT`: the parent of a root qdisc.
@@ -65,6 +65,7 @@ fn root_of(q: &TcMessage) -> Option<(u32, RootQdisc)> {
         kind,
         handle,
         rate: None,
+        overhead: None,
         counts: QdiscCounts::default(),
     };
     for attribute in &q.attributes {
@@ -72,10 +73,13 @@ fn root_of(q: &TcMessage) -> Option<(u32, RootQdisc)> {
             // (The options of a kind the crate does not know come as one
             // attribute.)
             TcAttribute::Options(options) if cake => {
-                root.rate = options.iter().find_map(|o| match o {
-                    TcOption::Other(nla) => rate_of(&value_of(nla)),
-                    _ => None,
-                });
+                for o in options {
+                    if let TcOption::Other(nla) = o {
+                        let value = value_of(nla);
+                        root.rate = root.rate.or(rate_of(&value));
+                        root.overhead = root.overhead.or(overhead_of(&value));
+                    }
+                }
             }
             TcAttribute::Stats2(stats) => {
                 for s in stats {
@@ -155,15 +159,14 @@ impl ShapeOps for Netlink {
     async fn set_shaper(&self, index: u32, bps: u64) -> SysResult<()> {
         let op = format!("put the shaper (cake, {}) in place", format_rate(bps));
         // The encapsulation of the tunnel, by its family (a change of the
-        // rate is rare: the links are read for it).
+        // rate is rare: the links are read for it). Where they cannot be
+        // read, the plan sees the overhead missing and puts it in place
+        // the next time.
         let overhead = self.links().await.ok().and_then(|links| {
             links
                 .iter()
                 .find(|l| l.index == index)
-                .and_then(|l| match &l.kind {
-                    LinkKind::Vxlan(p) => Some(p.family().encap()),
-                    _ => None,
-                })
+                .and_then(|l| cake_overhead(&l.kind))
         });
         let result = match self.put_cake(&op, index, bps, overhead, true).await {
             // `nonat` is cake's default: left out where it is refused.
@@ -266,9 +269,17 @@ mod tests {
                 let ours = root().await.unwrap();
                 assert!(ours.ours(), "{ours:?}");
                 assert_eq!(ours.rate, Some(12_500_000));
+                assert_eq!(ours.overhead, Some(0), "no tunnel: none");
                 assert_eq!(ours.counts.ecn_marks, Some(0), "one tin, nothing marked");
                 assert!(clsact().await);
+                // The overhead read back (a change without one keeps it:
+                // the plan compares it).
+                net.put_cake("overhead", a, 100_000_000, Some(74), false)
+                    .await
+                    .unwrap();
+                assert_eq!(root().await.unwrap().overhead, Some(74));
                 net.set_shaper(a, 1_500_000_000).await.unwrap();
+                assert_eq!(root().await.unwrap().overhead, Some(74));
                 assert_eq!(root().await.unwrap().rate, Some(187_500_000));
                 assert!(clsact().await, "the programs' qdisc stays");
                 net.del_shaper(a).await.unwrap();

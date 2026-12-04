@@ -310,9 +310,21 @@ impl FakeNet {
                 kind: kind.into(),
                 handle,
                 rate: None,
+                overhead: None,
                 counts: super::shape::QdiscCounts::default(),
             };
             s.roots.insert(index, root);
+        }
+    }
+
+    /// Another overhead in the root qdisc of a link (by name), as a cake put
+    /// in place without one has (0).
+    pub fn set_root_overhead(&self, name: &str, overhead: i32) {
+        let mut s = self.lock();
+        if let Some(index) = s.links.values().find(|l| l.name == name).map(|l| l.index)
+            && let Some(root) = s.roots.get_mut(&index)
+        {
+            root.overhead = Some(overhead);
         }
     }
 
@@ -1363,10 +1375,16 @@ impl super::shape::ShapeOps for FakeNet {
             return Err(err("set shaper", "a root qdisc of someone else replaced"));
         }
         let counts = s.roots.get(&index).map(|r| r.counts).unwrap_or_default();
+        let overhead = s
+            .links
+            .get(&index)
+            .and_then(|l| super::shape::cake_overhead(&l.kind))
+            .map_or(0, i32::from);
         let root = super::shape::RootQdisc {
             kind: super::shape::CAKE_KIND.into(),
             handle: super::shape::CAKE_HANDLE,
             rate: Some(super::shape::cake_rate(bps)),
+            overhead: Some(overhead),
             counts,
         };
         s.roots.insert(index, root);

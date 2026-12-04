@@ -3028,6 +3028,18 @@ async fn the_tunnels_get_a_shaper_and_lose_it_again() {
     );
     assert_eq!(cake(&net, "vx-buero"), Some(25_000_000));
     assert_eq!(net.hook("vx-buero", Direction::Egress), program);
+    // The overhead of its family, also where it went missing (put in place
+    // while the links could not be read).
+    assert_eq!(net.root("vx-buero").unwrap().overhead, Some(54));
+    net.set_root_overhead("vx-buero", 0);
+    assert_eq!(
+        run(&net, &d).await,
+        vec![Change::SetShaper {
+            dev: "vx-buero".into(),
+            rate: 200_000_000
+        }]
+    );
+    assert_eq!(net.root("vx-buero").unwrap().overhead, Some(54));
     // Off: the shapers go, the program and its qdisc stay.
     let changes = run(&net, &shaped(None)).await;
     assert_eq!(

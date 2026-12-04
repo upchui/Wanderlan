@@ -70,6 +70,8 @@ pub struct RootQdisc {
     pub handle: u32,
     /// For cake: its rate in bytes per second (0: no shaping).
     pub rate: Option<u64>,
+    /// For cake: its overhead in bytes (0 where none was given).
+    pub overhead: Option<i32>,
     /// What it counted.
     pub counts: QdiscCounts,
 }
@@ -121,6 +123,15 @@ pub fn cake_rate(bps: u64) -> u64 {
     bps / 8
 }
 
+/// The overhead of wanderlan's cake on a tunnel of `kind`: the
+/// encapsulation of its family (`None` for anything but a tunnel).
+pub fn cake_overhead(kind: &super::LinkKind) -> Option<u16> {
+    match kind {
+        super::LinkKind::Vxlan(p) => Some(p.family().encap()),
+        _ => None,
+    }
+}
+
 /// The options (`TCA_OPTIONS`) of wanderlan's cake at `bps` bit/s:
 /// `bandwidth`, `besteffort`, `overhead` (the encapsulation of the tunnel;
 /// none where it is not known) and, with `nat`, `nonat` (cake's default; a
@@ -168,6 +179,13 @@ fn find(nested: &[u8], kind: u16) -> Option<&[u8]> {
 pub fn rate_of(options: &[u8]) -> Option<u64> {
     let value = find(options, TCA_CAKE_BASE_RATE64)?;
     Some(u64::from_ne_bytes(value.get(..8)?.try_into().ok()?))
+}
+
+/// The overhead (bytes) in the options of a cake qdisc as the kernel dumps
+/// them.
+pub fn overhead_of(options: &[u8]) -> Option<i32> {
+    let value = find(options, TCA_CAKE_OVERHEAD)?;
+    Some(i32::from_ne_bytes(value.get(..4)?.try_into().ok()?))
 }
 
 /// The packets cake marked with ECN, summed over its tins, from its
@@ -228,9 +246,11 @@ mod tests {
         );
         let plain = [&want[..20], &want[28..]].concat();
         assert_eq!(bytes(&cake_options(100_000_000, None, true)), plain);
-        // The rate as the kernel dumps it back.
+        // The rate and the overhead as the kernel dumps them back.
         assert_eq!(rate_of(&want), Some(12_500_000));
         assert_eq!(rate_of(&want[12..]), None, "no rate");
+        assert_eq!(overhead_of(&want), Some(54));
+        assert_eq!(overhead_of(&plain), None, "no overhead");
         assert_eq!(cake_rate(1_500_000_000), 187_500_000);
         assert!(options.iter().all(|o| !o.is_nested()));
     }
@@ -262,6 +282,7 @@ mod tests {
             kind: kind.into(),
             handle,
             rate: None,
+            overhead: None,
             counts: QdiscCounts::default(),
         };
         assert!(root("cake", CAKE_HANDLE).ours());
