@@ -3279,7 +3279,9 @@ impl Controller {
     }
 
     /// The breakouts with UPnP whose router end is in place, for the gateway
-    /// service; what is gone of the others goes from the runtime too.
+    /// service; what is gone of the others goes from the runtime too, but
+    /// the ports of one whose uplink is missing for the moment wait for it
+    /// ([`follow_upnp`]).
     fn update_upnp(&mut self, desired: &desired::Desired) {
         // Those of the networks (the one above the tunnel port too); what
         // else listens on the box, the gateway reads at each request.
@@ -3293,14 +3295,6 @@ impl Controller {
             }
         }
         let site = self.own_id().map(|id| id.to_string()).unwrap_or_default();
-        // What was saved goes to its gateway when that starts (once), and
-        // only while its breakout has UPnP (its uplink may come later).
-        self.upnp_saved.retain(|router, saved| {
-            desired
-                .breakout
-                .iter()
-                .any(|b| b.router == *router && b.id == saved.id && b.upnp)
-        });
         let before = self.upnp.borrow().list.clone();
         let mut list: Vec<crate::upnp::Target> = desired
             .breakout
@@ -3328,21 +3322,21 @@ impl Controller {
                 })
             })
             .collect();
-        for target in &mut list {
-            target.restore = match before
-                .iter()
-                .find(|t| t.router == target.router && t.id == target.id)
-            {
-                // Its gateway runs: as it was (no change for it).
-                Some(running) => running.restore.clone(),
-                None => self.upnp_saved.remove(&target.router),
-            };
-        }
-        self.runtime
-            .upnp
-            .retain(|id, _| list.iter().any(|t| t.id == *id));
-        self.upnp_status
-            .retain(|router, _| list.iter().any(|t| t.router == *router));
+        let with_upnp: Vec<(&str, u16)> = desired
+            .breakout
+            .iter()
+            .filter(|b| b.upnp)
+            .map(|b| (b.router.as_str(), b.id))
+            .collect();
+        follow_upnp(
+            &with_upnp,
+            &before,
+            &mut list,
+            &mut self.upnp_saved,
+            &mut self.upnp_status,
+            &mut self.runtime.upnp,
+            now_secs(),
+        );
         self.upnp.send_if_modified(|t| {
             let changed = t.list != list;
             if changed {
@@ -3442,28 +3436,9 @@ impl Controller {
     fn save_upnp(&mut self) {
         let mut all = self.upnp_saved.clone();
         for target in &self.upnp.borrow().list {
-            let Some(status) = self.upnp_status.get(&target.router) else {
-                // Its gateway did not report yet: what it takes up.
-                if let Some(saved) = &target.restore {
-                    all.insert(target.router.clone(), saved.clone());
-                }
-                continue;
-            };
-            if status.mappings.is_empty() {
-                continue;
+            if let Some(saved) = gateway_saved(target, self.upnp_status.get(&target.router)) {
+                all.insert(target.router.clone(), saved);
             }
-            all.insert(
-                target.router.clone(),
-                crate::upnp::Saved {
-                    id: target.id,
-                    mappings: status.mappings.clone(),
-                    macs: status
-                        .devices
-                        .iter()
-                        .filter_map(|d| Some((d.address.parse().ok()?, d.mac.clone()?)))
-                        .collect(),
-                },
-            );
         }
         let text = serde_json::to_string_pretty(&all).unwrap_or_default();
         // A renewal moves only the ends of its ports: written at most every
@@ -4363,6 +4338,95 @@ fn check_kernel() -> Vec<String> {
     lacks.into_iter().chain(hints.iter().cloned()).collect()
 }
 
+/// What a gateway has for `upnp.json`: its ports and the MAC addresses of
+/// their devices as it reported them last (none without ports), else what
+/// it takes up (it did not report yet).
+fn gateway_saved(
+    target: &crate::upnp::Target,
+    status: Option<&api::UpnpStatus>,
+) -> Option<crate::upnp::Saved> {
+    let Some(status) = status else {
+        return target.restore.clone();
+    };
+    if status.mappings.is_empty() {
+        return None;
+    }
+    Some(crate::upnp::Saved {
+        id: target.id,
+        mappings: status.mappings.clone(),
+        macs: status
+            .devices
+            .iter()
+            .filter_map(|d| Some((d.address.parse().ok()?, d.mac.clone()?)))
+            .collect(),
+    })
+}
+
+/// The gateways of [`Controller::update_upnp`]: `with_upnp` the breakouts
+/// with UPnP (router end, number), `list` the gateways that run from now
+/// on (their uplink is there), `before` those that ran, `saved` what waits
+/// for its gateway (`upnp.json`), `status` and `mappings` (those of the
+/// rules, [`Runtime::upnp`]) what the gateways reported, at `now` (seconds
+/// since the epoch).
+///
+/// A gateway that stops while its breakout keeps UPnP (its uplink missing
+/// for the moment: a DHCP lease renewed) leaves its ports in `saved`, with
+/// their ends: its gateway takes them up when the uplink is back, and
+/// meanwhile they stay in `upnp.json` and in `mappings`, so that the rules
+/// keep their connections then ([`still_open`]). They go with the UPnP of
+/// their breakout, or when their end passed. A new gateway takes what
+/// waits for it (once); one that runs keeps what it took. What `saved`
+/// held at the start goes into the rules only with its gateway's report
+/// (it checks the ports again).
+///
+/// [`still_open`]: wanderlan_core::sys::breakout::still_open
+fn follow_upnp(
+    with_upnp: &[(&str, u16)],
+    before: &[crate::upnp::Target],
+    list: &mut [crate::upnp::Target],
+    saved: &mut crate::upnp::SavedAll,
+    status: &mut BTreeMap<String, api::UpnpStatus>,
+    mappings: &mut BTreeMap<u16, Vec<wanderlan_core::upnp::PortMapping>>,
+    now: u64,
+) {
+    let has_upnp = |router: &str, id: u16| with_upnp.contains(&(router, id));
+    let same =
+        |a: &crate::upnp::Target, b: &crate::upnp::Target| a.router == b.router && a.id == b.id;
+    for gone in before {
+        if !list.iter().any(|t| same(t, gone))
+            && has_upnp(&gone.router, gone.id)
+            && let Some(had) = gateway_saved(gone, status.get(&gone.router))
+        {
+            saved.insert(gone.router.clone(), had);
+        }
+    }
+    saved.retain(|router, s| {
+        s.mappings.retain(|m| m.expires.is_none_or(|end| end > now));
+        has_upnp(router, s.id) && !s.mappings.is_empty()
+    });
+    for target in list.iter_mut() {
+        target.restore = match before.iter().find(|t| same(t, target)) {
+            // Its gateway runs: as it was (no change for it).
+            Some(running) => running.restore.clone(),
+            None => saved.remove(&target.router),
+        };
+    }
+    // The rules: the ports of the gateways, and of those that wait those
+    // still waiting (what was read at the start goes into them only once
+    // its gateway took it up).
+    mappings.retain(|id, ports| {
+        if list.iter().any(|t| t.id == *id) {
+            return true;
+        }
+        let Some(waiting) = saved.values().find(|s| s.id == *id) else {
+            return false;
+        };
+        ports.retain(|m| waiting.mappings.contains(m));
+        !ports.is_empty()
+    });
+    status.retain(|router, _| list.iter().any(|t| t.router == *router));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4499,5 +4563,154 @@ mod tests {
             ancestry_of(&with_base("[network]\n".into(), &ancestry_of(&text))).render(),
             fp
         );
+    }
+
+    /// The ports of a gateway whose uplink is missing for a moment wait for
+    /// it (in the rules and in `upnp.json`) and go to its gateway when it
+    /// is back; those whose end passed meanwhile go.
+    #[test]
+    fn the_ports_of_a_gateway_wait_for_its_uplink() {
+        use wanderlan_core::upnp::{PortMapping, Proto, Via};
+        let mapping = |external: u16, expires: Option<u64>| PortMapping {
+            proto: Proto::Udp,
+            external,
+            client: "10.30.0.13".parse().unwrap(),
+            port: 8080,
+            description: "game".into(),
+            expires,
+            via: Via::Upnp,
+        };
+        let target = crate::upnp::Target {
+            id: 30,
+            vid: 30,
+            router: "wlbo30".into(),
+            mark: 0x5742_001e,
+            uplink: "eth0".into(),
+            address: None,
+            reserved: BTreeSet::new(),
+            seed: "site net 30".into(),
+            natpmp: true,
+            restore: None,
+        };
+        let with_upnp = [("wlbo30", 30)];
+        let now = 1_000;
+        let long = mapping(18080, Some(now + 600));
+        let short = mapping(18081, Some(now + 5));
+        let lasting = mapping(18082, None);
+        let ports = vec![long.clone(), short.clone(), lasting.clone()];
+        let mut saved = crate::upnp::SavedAll::new();
+        let mut status = BTreeMap::from([(
+            "wlbo30".to_string(),
+            api::UpnpStatus {
+                mappings: ports.clone(),
+                devices: vec![api::UpnpDevice {
+                    address: "10.30.0.13".into(),
+                    mac: Some("52:54:00:00:00:13".into()),
+                    missing_since: None,
+                }],
+                ..api::UpnpStatus::default()
+            },
+        )]);
+        let mut mappings = BTreeMap::from([(30, ports.clone())]);
+        // The uplink is missing: the gateway stops, its ports wait.
+        follow_upnp(
+            &with_upnp,
+            std::slice::from_ref(&target),
+            &mut [],
+            &mut saved,
+            &mut status,
+            &mut mappings,
+            now,
+        );
+        assert!(status.is_empty());
+        assert_eq!(saved["wlbo30"].mappings, ports);
+        assert_eq!(
+            saved["wlbo30"].macs[&"10.30.0.13".parse::<std::net::Ipv4Addr>().unwrap()],
+            "52:54:00:00:00:13"
+        );
+        assert_eq!(mappings[&30], ports, "the rules keep their connections");
+        // Still missing, later: the port whose end passed goes.
+        follow_upnp(
+            &with_upnp,
+            &[],
+            &mut [],
+            &mut saved,
+            &mut status,
+            &mut mappings,
+            now + 10,
+        );
+        let left = vec![long.clone(), lasting.clone()];
+        assert_eq!(saved["wlbo30"].mappings, left);
+        assert_eq!(mappings[&30], left);
+        // It is back: its gateway takes them up (once), the rules keep them
+        // until it reports.
+        let mut list = [target.clone()];
+        follow_upnp(
+            &with_upnp,
+            &[],
+            &mut list,
+            &mut saved,
+            &mut status,
+            &mut mappings,
+            now + 20,
+        );
+        assert_eq!(list[0].restore.as_ref().unwrap().mappings, left);
+        assert!(saved.is_empty());
+        assert_eq!(mappings[&30], left);
+        // Running: as it was.
+        let before = list.clone();
+        let mut again = [target.clone()];
+        follow_upnp(
+            &with_upnp,
+            &before,
+            &mut again,
+            &mut saved,
+            &mut status,
+            &mut mappings,
+            now + 30,
+        );
+        assert_eq!(again, before);
+        // Missing again, and UPnP goes meanwhile: nothing waits any more.
+        follow_upnp(
+            &with_upnp,
+            &before,
+            &mut [],
+            &mut saved,
+            &mut status,
+            &mut mappings,
+            now + 40,
+        );
+        assert_eq!(saved["wlbo30"].mappings, left, "what it took up");
+        follow_upnp(
+            &[],
+            &[],
+            &mut [],
+            &mut saved,
+            &mut status,
+            &mut mappings,
+            now + 50,
+        );
+        assert!(saved.is_empty() && mappings.is_empty());
+        // Read at the start, its uplink still missing: it waits, but the
+        // rules get it only from its gateway (which checks it again).
+        saved.insert(
+            "wlbo30".into(),
+            crate::upnp::Saved {
+                id: 30,
+                mappings: left.clone(),
+                macs: BTreeMap::new(),
+            },
+        );
+        follow_upnp(
+            &with_upnp,
+            &[],
+            &mut [],
+            &mut saved,
+            &mut status,
+            &mut mappings,
+            now + 60,
+        );
+        assert_eq!(saved["wlbo30"].mappings, left);
+        assert!(mappings.is_empty());
     }
 }

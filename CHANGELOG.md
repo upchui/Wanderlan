@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### UPnP ports wait for an uplink that is missing for a moment
+
+- While the uplink of a breakout with UPnP was missing (a DHCP lease
+  renewed), its gateway stopped and its ports were forgotten, also in
+  `upnp.json`. When the uplink came back, the open connections of the
+  ports were cut and the devices had to ask for them again. The ports now
+  wait for the uplink, with their leases: their connections stay, and the
+  gateway takes them up again. A port whose lease ends meanwhile goes.
+
 ### `wanderlan apply --confirm` also waits when a trunk port carries the box
 
 - `wanderlan apply` warns of a trunk port that carries the addresses of

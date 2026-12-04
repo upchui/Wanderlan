@@ -790,8 +790,6 @@ async fn gateway(
     };
     // A device is asked a few times before its time is up.
     let every = (gone_after() / 4).clamp(5, 60);
-    // The daemon stops: no report (`upnp.json` keeps the ports).
-    let mut quiet = false;
     // Its sockets, anew when its router end was created anew (they are
     // bound to the interface) or NAT-PMP was switched.
     'sockets: loop {
@@ -803,10 +801,7 @@ async fn gateway(
                     report(&inputs, &target, &state).await;
                     tokio::select! {
                         _ = stop.changed() => break 'sockets,
-                        _ = down.changed() => {
-                            quiet = true;
-                            break 'sockets;
-                        }
+                        _ = down.changed() => break 'sockets,
                         () = tokio::time::sleep(Duration::from_secs(10)) => {}
                     }
                 }
@@ -841,7 +836,6 @@ async fn gateway(
                 }
                 _ = down.changed() => {
                     notify(&ssdp, &base, false).await;
-                    quiet = true;
                     break 'sockets;
                 }
                 r = config.changed() => {
@@ -952,9 +946,11 @@ async fn gateway(
     }
     lock(&claims).remove(&target.router);
     outward(&target, &state).await;
-    if !quiet {
-        report(&inputs, &target, &state).await;
-    }
+    // No report: the controller let it go (its breakout went, its uplink
+    // is missing for the moment, the daemon stops) and keeps what is to
+    // stay (`upnp.json`, the ports waiting for the uplink). A late one
+    // would take those ports out of the rules of the gateway that came
+    // back meanwhile.
 }
 
 /// `ssdp:alive` (or `ssdp:byebye`) of every part of the gateway.
