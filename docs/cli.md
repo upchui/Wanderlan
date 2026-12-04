@@ -53,7 +53,9 @@ these are its commands.
 Commands that change the configuration (`apply`, `new`, `online`,
 `offline`, `manage`, `role`, `rename`, `site`, `vlans`, `map`, `trunk`,
 `own-vlans`, `tunnel-vlans`, `breakout`, `forward`, `settings`) take the
-same three flags: `--confirm` confirms right away; without it, run
+same three flags: `--confirm` confirms right away (not where the daemon
+warns that a trunk port carries the box's addresses, its default route or
+the tunnel packets: then the countdown runs, with the reason); without it, run
 `wanderlan confirm` within the commit timeout, or within `--timeout`
 (e.g. `--timeout 5m`). `--dry-run` applies nothing: it prints the diff
 against what runs and what the daemon's check finds (exit code 1 if it
