@@ -10,6 +10,16 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A tunnel that moved to another card is optimized there from both ends
+
+- Between two servers only the one with the smaller identity optimized a
+  tunnel by itself. When the tunnel packets of the other one came in by
+  another card (a new route, a second uplink), its RPS setting for the
+  old card ended, but nothing measured the new one. The box whose card
+  changed now starts the optimization of the moved tunnels itself. (A
+  server still cannot start one with its client; the client does when its
+  own card changes or by hand with `t`.)
+
 ### "Press 9" leads to the setup
 
 - A site without a configuration said "Press 6 to start a new network or

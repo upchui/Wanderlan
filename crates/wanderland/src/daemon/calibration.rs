@@ -671,8 +671,8 @@ impl Controller {
 
     /// A tunnel that came up: the receive work is calibrated with its peer
     /// (see `speedtest::calibrate`), by the side that can reach the other
-    /// (a client towards its uplink; between servers the smaller identity),
-    /// at most every [`CALIBRATE_AGAIN`] per interface. Also where this
+    /// (see [`starts_calibration`]), at most every [`CALIBRATE_AGAIN`] per
+    /// interface. Also where this
     /// box's setting is not `auto` (the peer's may be); with `auto` on
     /// neither side nothing is measured.
     pub(super) fn calibrate_new_tunnels(&mut self, cfg: &Config, desired: &desired::Desired) {
@@ -730,12 +730,9 @@ impl Controller {
         let me = self.own_id();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {
             let peer = tunnel.peer.id;
-            let starts = match tunnel.kind {
-                TunnelKind::Uplink => true,
-                TunnelKind::Client => false,
-                TunnelKind::Server => me.is_some_and(|me| me < peer),
-            };
-            if !starts || !new.contains(&peer) {
+            if !starts_calibration(tunnel.kind, me, peer, moved.contains(&peer))
+                || !new.contains(&peer)
+            {
                 continue;
             }
             let Some(nic) = self.underlay_by_peer.get(&peer).cloned() else {
@@ -754,9 +751,38 @@ impl Controller {
     }
 }
 
+/// This box starts the calibration of its tunnel of `kind` to `peer` by
+/// itself: a client towards its uplink, between servers the smaller
+/// identity, or the one whose interface for the tunnel changed (`moved`:
+/// the other end does not learn of it, and its setting for the new
+/// interface comes only from a measurement there). A server never starts
+/// one with its client: it cannot reach it (behind NAT).
+fn starts_calibration(kind: TunnelKind, me: Option<SiteId>, peer: SiteId, moved: bool) -> bool {
+    match kind {
+        TunnelKind::Uplink => true,
+        TunnelKind::Client => false,
+        TunnelKind::Server => moved || me.is_some_and(|me| me < peer),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_whose_interface_for_a_tunnel_changed_calibrates_it() {
+        let (a, b) = (SiteId::provisional("a"), SiteId::provisional("b"));
+        let (small, big) = (a.min(b), a.max(b));
+        let starts = |kind, me, peer, moved| starts_calibration(kind, Some(me), peer, moved);
+        // Between servers the smaller identity starts.
+        assert!(starts(TunnelKind::Server, small, big, false));
+        assert!(!starts(TunnelKind::Server, big, small, false));
+        // The other one too where its interface for the tunnel changed.
+        assert!(starts(TunnelKind::Server, big, small, true));
+        // A client towards its uplink, never a server towards its client.
+        assert!(starts(TunnelKind::Uplink, big, small, false));
+        assert!(!starts(TunnelKind::Client, small, big, true));
+    }
 
     #[test]
     fn the_tunnel_result_of_a_peer_joins_only_the_transport_result_of_its_calibration() {
