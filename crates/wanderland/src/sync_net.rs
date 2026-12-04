@@ -1,17 +1,20 @@
 //! Configuration sync and joining over TCP on `<address>:<control_port>`.
 //!
-//! * `NETWORK`: the server answers with the confirmed `network.toml` as the asking
-//!   peer may see it (canonical form; a client gets only its view, see
-//!   `wanderlan_core::view`) and closes the connection. Only direct peers
-//!   (and peers removed within the last minutes) are served.
 //! * `JOIN <json>` ([`JoinRequest`]): a new site asks to join with an
 //!   invitation code; open to every address, the controller checks the code.
 //!   The answer is one JSON line ([`JoinReply`]).
-//! * `SYNC <id> <nonce>`: like `NETWORK`, authenticated with the sync key of
-//!   the tunnel ([`wanderlan_core::identity::PairKeys`]), between sites that
-//!   know each other's identity. Both send a nonce; each side proves its key
-//!   with a tag over both nonces and its body, so neither a replay nor a box
-//!   at a peer's address gets or gives a network:
+//! * `SYNC <id> <nonce>`: the server answers with the confirmed
+//!   `network.toml` as the asking peer may see it (canonical form; a client
+//!   gets only its view, see `wanderlan_core::view`), authenticated with the
+//!   sync key of the tunnel ([`wanderlan_core::identity::PairKeys`]). Only
+//!   peers whose identity the server knows are served (direct peers, and
+//!   peers removed within the last minutes). Both send a nonce; each side
+//!   proves its key with a tag over both nonces and its body, so neither a
+//!   replay nor a box at a peer's address gets or gives a network. A site
+//!   that does not know the identity of the server yet (a site written by
+//!   hand with its name) takes the one the server gives and fetches with
+//!   it ([`fetch_trusting`]); the server still checks the asking site's
+//!   key:
 //!
 //!   ```text
 //!   C: SYNC <client id> <client nonce>
@@ -22,7 +25,7 @@
 //!   ```
 //!
 //!   A client pushes its changes this way: its server never connects to it
-//!   (it may be behind NAT).
+//!   (it may be behind NAT). Only a client of the server pushes.
 //! * `SPEED <id> <nonce> <measurement>`: one measurement of a speed test,
 //!   authenticated like `SYNC` (see [`crate::speedtest`]).
 
@@ -37,7 +40,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use wanderlan_core::identity::{PairKeys, SiteId, TAG_LEN};
+use wanderlan_core::identity::{Identity, PairKeys, SiteId, TAG_LEN};
 use wanderlan_core::join::{JoinReply, JoinRequest};
 
 use crate::daemon::Input;
@@ -80,13 +83,11 @@ pub struct Offer {
     /// Former addresses (another control port before): served on until
     /// every peer uses the new one.
     pub former: Vec<SocketAddr>,
-    /// What each allowed address gets: the confirmed network.toml as that
-    /// peer may see it (shared, so every connection does not copy it).
-    pub views: Arc<BTreeMap<IpAddr, String>>,
     /// This box's identity, for `SYNC`.
     pub me: Option<SiteId>,
-    /// The peers whose identity is known, by identity: where they are and
-    /// the keys towards them. They also get their view with `SYNC`.
+    /// The peers whose identity is known, by identity: where they are, the
+    /// keys towards them and the confirmed network.toml as they may see it
+    /// (`SYNC`).
     pub keyed: Arc<BTreeMap<SiteId, Keyed>>,
 }
 
@@ -335,12 +336,7 @@ async fn serve(
     if let Some(args) = line.strip_prefix("SPEED ") {
         return crate::speedtest::serve(args, from, offer, inputs, &mut reader, &mut write).await;
     }
-    if line == "NETWORK" {
-        let Some(view) = offer.views.get(&from.ip()) else {
-            bail!("{from} is not a peer");
-        };
-        write.write_all(view.as_bytes()).await?;
-    } else if let Some(json) = line.strip_prefix("JOIN ") {
+    if let Some(json) = line.strip_prefix("JOIN ") {
         let reply = match serde_json::from_str::<JoinRequest>(json) {
             Ok(request) => ask_controller(from.ip(), request, inputs).await,
             Err(e) => JoinReply::Error {
@@ -440,6 +436,9 @@ where
     }
     let reply: String = if body.is_empty() {
         keyed.view.to_string()
+    } else if !keyed.client {
+        // A server or the uplink has the network fetched from it.
+        PushAnswer::Refused("only a client sends its network".into()).text()
     } else {
         let text = String::from_utf8(body).context("the pushed network is not text")?;
         push_to_controller(client, text, inputs).await.text()
@@ -557,11 +556,35 @@ pub async fn fetch_sync(
     expect: SiteId,
     keys: &PairKeys,
 ) -> Result<String> {
-    let text = exchange(peer, local, me, expect, keys, "").await?;
+    let text = exchange(peer, local, me, Server::Known(expect, keys), "").await?;
     if text.trim().is_empty() {
         bail!("{peer} sent an empty configuration");
     }
     Ok(text)
+}
+
+/// Fetches the network configuration from a peer whose identity this site
+/// does not know yet (a site written by hand with its name): it takes the
+/// identity the peer answers with (and the peer checks this site's key, it
+/// serves only sites it knows). Over IPv6 from `local`.
+pub async fn fetch_trusting(
+    peer: SocketAddr,
+    local: Option<IpAddr>,
+    me: &Identity,
+) -> Result<String> {
+    let text = exchange(peer, local, me.id(), Server::Unknown(me), "").await?;
+    if text.trim().is_empty() {
+        bail!("{peer} sent an empty configuration");
+    }
+    Ok(text)
+}
+
+/// The server of an exchange: its identity and the keys towards it, or
+/// (not known yet) the identity of this box to derive them with.
+#[derive(Clone, Copy)]
+enum Server<'a> {
+    Known(SiteId, &'a PairKeys),
+    Unknown(&'a Identity),
 }
 
 /// Pushes this site's network to its server (`SYNC` with a body).
@@ -573,7 +596,7 @@ pub async fn push_sync(
     keys: &PairKeys,
     network: &str,
 ) -> Result<PushAnswer> {
-    exchange(peer, local, me, expect, keys, network)
+    exchange(peer, local, me, Server::Known(expect, keys), network)
         .await
         .map(|text| PushAnswer::parse(&text))
 }
@@ -584,13 +607,12 @@ async fn exchange(
     peer: SocketAddr,
     local: Option<IpAddr>,
     me: SiteId,
-    expect: SiteId,
-    keys: &PairKeys,
+    server: Server<'_>,
     body: &str,
 ) -> Result<String> {
     tokio::time::timeout(
         EXCHANGE_TIMEOUT,
-        exchange_steps(peer, local, me, expect, keys, body),
+        exchange_steps(peer, local, me, server, body),
     )
     .await
     .with_context(|| format!("timeout while exchanging with {peer}"))?
@@ -601,8 +623,7 @@ async fn exchange_steps(
     peer: SocketAddr,
     local: Option<IpAddr>,
     me: SiteId,
-    expect: SiteId,
-    keys: &PairKeys,
+    server_is: Server<'_>,
     body: &str,
 ) -> Result<String> {
     let stream = tokio::time::timeout(TIMEOUT, crate::net::connect(peer, local))
@@ -629,13 +650,25 @@ async fn exchange_steps(
     let (Some(server), Some(server_nonce)) = (server, server_nonce) else {
         bail!("{peer} does not speak the authenticated sync (an older wanderland?)");
     };
-    if server != expect {
-        bail!(
-            "{peer} answers with identity {}, not {}: another box at that address?",
-            server.fingerprint(),
-            expect.fingerprint()
-        );
-    }
+    let derived;
+    let keys = match server_is {
+        Server::Known(expect, keys) => {
+            if server != expect {
+                bail!(
+                    "{peer} answers with identity {}, not {}: another box at that address?",
+                    server.fingerprint(),
+                    expect.fingerprint()
+                );
+            }
+            keys
+        }
+        Server::Unknown(identity) => {
+            derived = identity
+                .pair(&server)
+                .with_context(|| format!("{peer} answers with an identity that is no key"))?;
+            &derived
+        }
+    };
     let tag = keys.sync_tag(&[LABEL_REQUEST, &client_nonce, &server_nonce, body.as_bytes()]);
     write
         .write_all(format!("{} {}\n", hex_encode(&tag), body.len()).as_bytes())
@@ -654,30 +687,9 @@ async fn exchange_steps(
     String::from_utf8(answer).context("the answer is not text")
 }
 
-/// Fetches the network configuration from a peer (over IPv6 from `local`).
-pub async fn fetch(peer: SocketAddr, local: Option<IpAddr>) -> Result<String> {
-    let mut stream = tokio::time::timeout(TIMEOUT, crate::net::connect(peer, local))
-        .await
-        .context("timeout while connecting")?
-        .with_context(|| format!("cannot connect to {peer}"))?;
-    stream.write_all(b"NETWORK\n").await?;
-    let mut text = String::new();
-    tokio::time::timeout(
-        TIMEOUT,
-        (&mut stream).take(MAX_SIZE).read_to_string(&mut text),
-    )
-    .await
-    .context("timeout while reading")??;
-    if text.trim().is_empty() {
-        bail!("{peer} sent an empty configuration");
-    }
-    Ok(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wanderlan_core::identity::Identity;
 
     #[tokio::test]
     async fn the_authenticated_sync_needs_both_keys() {
@@ -689,7 +701,6 @@ mod tests {
         let offer = Offer {
             bind: None,
             former: Vec::new(),
-            views: Arc::new([(IpAddr::from([127, 0, 0, 1]), "the network\n".to_string())].into()),
             me: Some(b.id()),
             keyed: Arc::new(
                 [(
@@ -735,8 +746,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown identity"), "{err:#}");
-        // The plain request still works for peers without identity.
-        assert_eq!(fetch(addr, None).await.unwrap(), "the network\n");
+        // a does not know b's identity yet (its file names b by its name):
+        // it takes the one b gives; b still knows only a.
+        assert_eq!(
+            fetch_trusting(addr, None, &a).await.unwrap(),
+            "the network\n"
+        );
+        let err = fetch_trusting(addr, None, &c).await.unwrap_err();
+        assert!(err.to_string().contains("unknown identity"), "{err:#}");
+        // No plain request any more, and a server does not push.
+        let mut plain = TcpStream::connect(addr).await.unwrap();
+        plain.write_all(b"NETWORK\n").await.unwrap();
+        let mut text = String::new();
+        let _ = plain.read_to_string(&mut text).await;
+        assert_eq!(text, "");
+        assert_eq!(
+            push_sync(addr, None, a.id(), b.id(), &ab, "[network]\n")
+                .await
+                .unwrap(),
+            PushAnswer::Refused("only a client sends its network".into())
+        );
         server.abort();
     }
 

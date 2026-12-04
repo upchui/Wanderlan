@@ -349,9 +349,11 @@ A tunnel needs the identities of both sites: until a site knows that of a
 neighbour (a site no box has joined as yet, or right after the start of a
 site written by hand, until the sites have exchanged their identities)
 there is no tunnel between them, and the status says why; nor is the
-neighbour probed (its own probes are answered). Sites of older versions
-without identities get no tunnel until they are updated (update all
-sites).
+neighbour probed (its own probes are answered). A site written by hand
+with its name takes the network from that neighbour with the identity the
+neighbour gives; the neighbour gives it only to sites whose identity it
+knows. Sites of older versions without identities get no tunnel until
+they are updated (update all sites).
 
 ## Signed changes
 

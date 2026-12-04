@@ -30,8 +30,9 @@ expect_ping c-site4 10.20.0.13 "VLAN 20: site4 reaches site5"
 begin "Upgrade from an older build: its configuration file is moved and converted"
 
 rev=$(jqs site4 .revision)
-# The network as the sites exchange it: the sites by their identities.
-x site1 "exec 3<>/dev/tcp/${ADDR[site4]}/51821 && printf 'NETWORK\n' >&3 && cat <&3" >"$RUN_DIR/site4-wire.toml"
+# The network as the sites write and exchange it: the sites by their
+# identities.
+x site4 "wanderlan export" >"$RUN_DIR/site4-wire.toml"
 check "the sites exchange the network with the identities" \
   eval "grep -q '^\[site\.\"' '$RUN_DIR/site4-wire.toml' && ! grep -q '^\[\[site\]\]' '$RUN_DIR/site4-wire.toml'"
 # What an older build wrote: format 1, `[[site]]` with the `id` line and

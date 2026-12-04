@@ -332,12 +332,14 @@ fingerprint; a peer that announces another fingerprint for the content a
 site has, another version that computes it otherwise, is not fetched from
 again and again). Every probe carries a tag of the probe key and every
 answer one over the nonce of its request, so an answer proves that the
-neighbour holds its key now; between sites that know each other's
-identity the configuration is fetched with an authenticated exchange
-(`SYNC`), otherwise (a site of an older version, or one that does not know
-the other's identity yet) as before. Each neighbour is told the version it
-should have: servers and the uplink the whole configuration of this site, a
-client only its own part. A site that sees a newer version fetches it over
+neighbour holds its key now. The configuration is fetched with an
+authenticated exchange (`SYNC`): a site gives it only to a neighbour whose
+identity it knows, which proves it holds its key. A site that does not
+know the identity of the neighbour yet (one written by hand with its name)
+takes the one the neighbour answers with; there is no unauthenticated
+request any more. Only a client sends its network to its server. Each
+neighbour is told the version it should have: servers and the uplink the
+whole configuration of this site, a client only its own part. A site that sees a newer version fetches it over
 TCP and applies it; a server that sees changes of one of its clients fetches
 the client's part and takes over what the client is responsible for (itself,
 the sites below it, the network settings), checked against the rights of the

@@ -461,6 +461,10 @@ impl Controller {
         let Some(target) = self.control_target(peer) else {
             return;
         };
+        // Its key proves this box in every exchange.
+        let Some(me) = self.identity.clone() else {
+            return;
+        };
         let label = self.peer_label(peer);
         self.sync.fetch_announced = version
             .clone()
@@ -492,13 +496,15 @@ impl Controller {
         }
         self.fetching = true;
         let inputs = self.inputs.clone();
-        // Authenticated where both know each other's identity.
-        let keyed = self.own_id().zip(self.peer_keys.get(&peer).cloned());
+        // Authenticated with the key of the peer; one whose identity this
+        // site does not know yet (named by hand) gives it (and serves this
+        // site only if it knows this one's).
+        let keys = self.peer_keys.get(&peer).cloned();
         let local = self.own_address();
         tokio::spawn(async move {
-            let result = match keyed {
-                Some((me, k)) => sync_net::fetch_sync(target, local, me, k.id, &k.keys).await,
-                None => sync_net::fetch(target, local).await,
+            let result = match keys {
+                Some(k) => sync_net::fetch_sync(target, local, me.id(), k.id, &k.keys).await,
+                None => sync_net::fetch_trusting(target, local, &me).await,
             }
             .map_err(|e| format!("{e:#}"));
             let _ = inputs.send(Input::Fetched { peer, mode, result }).await;
@@ -656,7 +662,12 @@ impl Controller {
         if self.pending.is_some() || self.fetching {
             return sync_net::PushAnswer::Busy;
         }
-        if !self.peer_keys.contains_key(&peer) {
+        let client = self.confirmed.as_ref().is_some_and(|cfg| {
+            topology::tunnels_for(&cfg.network, cfg.self_id())
+                .iter()
+                .any(|t| t.peer.id == peer && t.kind == TunnelKind::Client)
+        });
+        if !client || !self.peer_keys.contains_key(&peer) {
             return sync_net::PushAnswer::Refused("not a client with a key".into());
         }
         // A refused change comes again every few seconds: the same answer

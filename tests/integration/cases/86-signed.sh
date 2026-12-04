@@ -12,8 +12,9 @@ done
 check "the status tells the stage" x site1 "wanderlan status | grep -q '^Signed changes: stage 2'"
 check "site3 keeps the signatures and the stage in its state directory" \
   x site3 "grep -qx 'stage 2' /var/lib/wanderlan/signatures && grep -q '^sig ' /var/lib/wanderlan/signatures"
-check "the network travels with the signatures (header lines)" \
-  x site1 "exec 3<>/dev/tcp/${ADDR[site3]}/51821 && printf 'NETWORK\n' >&3 && cat <&3 | grep -q '^# wanderlan: sig [0-9]* '"
+id3=$(jqs site3 .site_id)
+check "the network travels with the signatures (site1 has the one of site3's ports)" \
+  x site1 "awk -v id='$id3' '\$1 == \"sig\" && \$3 == id && \$5 == \"ports\" && \$6 == id { found = 1 } END { exit !found }' /var/lib/wanderlan/signatures"
 
 begin "Signatures: a server with a manipulated network text is refused"
 

@@ -148,7 +148,6 @@ impl Controller {
         // this site, or one in grace that became a client elsewhere) and a
         // removed site only its own view of the network.
         let mut announce_to = BTreeMap::new();
-        let mut views = BTreeMap::new();
         let mut texts: BTreeMap<SiteId, String> = BTreeMap::new();
         let mut expected = BTreeMap::new();
         let announce = match &self.confirmed {
@@ -163,10 +162,8 @@ impl Controller {
                     self.signing.generation,
                 );
                 let uplink = c.self_site().and_then(|s| s.uplink);
-                for (name, addr) in peers.iter().chain(responders.iter()) {
-                    // By address only what no current peer has: a former
-                    // peer behind the same NAT fetches with its key.
-                    let by_address = peers.contains_key(name) || !peers.values().any(|a| a == addr);
+                // Each gets it with its key (`SYNC`), none by its address.
+                for name in peers.keys().chain(responders.keys()) {
                     let client = c
                         .network
                         .site(*name)
@@ -186,16 +183,9 @@ impl Controller {
                             ),
                             None => wire.clone(),
                         };
-                        texts.insert(*name, text.clone());
-                        if by_address {
-                            views.insert(*addr, text);
-                        }
+                        texts.insert(*name, text);
                     } else {
-                        let own = &self.view_cache.own;
-                        texts.insert(*name, own.clone());
-                        if by_address {
-                            views.insert(*addr, own.clone());
-                        }
+                        texts.insert(*name, self.view_cache.own.clone());
                     }
                 }
                 version(&own_version)
@@ -354,7 +344,6 @@ impl Controller {
         self.offer.send_replace(Offer {
             bind,
             former,
-            views: Arc::new(views),
             me: self.own_id(),
             keyed: Arc::new(keyed),
         });

@@ -10,6 +10,24 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A site gives its network only to sites that prove their key
+
+- **Update every site of a network together:** the plain `NETWORK`
+  request is gone; a site of an older version that does not know the
+  identity of a peer gets nothing from a site of this version.
+- `NETWORK` answered with the network (a server's whole network, a
+  client's view) to every connection from the address of a peer, also of
+  a peer with a key. Every box behind the same NAT as a client, or behind
+  a server's address, got it without a key. A site now gives it only with
+  `SYNC`, to a peer whose identity it knows and that proves its key.
+- A site that does not know the identity of a peer yet (a site written by
+  hand with its name, as in the sync case of the integration test) takes
+  the one the peer answers `SYNC` with; the peer still serves only sites
+  it knows.
+- Only a client of a site sends it its network (`SYNC` with a body). A
+  server or the uplink that did so was merged as if it were a client; it
+  gets `refused` now.
+
 ### The fingerprint of a network leaves out the comments
 
 - **Update every site of a network together:** the fingerprint of every
