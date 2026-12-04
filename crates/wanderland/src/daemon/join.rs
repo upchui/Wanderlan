@@ -39,7 +39,7 @@ impl Controller {
             f.back()
                 .is_some_and(|t| now.duration_since(*t) <= JOIN_FAILURE_WINDOW)
         });
-        let failures = self.join_failures.entry(from).or_default();
+        let failures = self.join_failures.entry(join_source(from)).or_default();
         while failures
             .front()
             .is_some_and(|t| now.duration_since(*t) > JOIN_FAILURE_WINDOW)
@@ -70,9 +70,7 @@ impl Controller {
         }
         let Some(invite) = self.invites.find_free(&request.code, now_secs()).cloned() else {
             failures.push_back(now);
-            self.events.warn(format!(
-                "Join attempt from {from} with an unknown or used invitation code"
-            ));
+            self.wrong_invitation(from);
             return error("unknown, expired or already used invitation code".into());
         };
         if self.pending.is_some() {

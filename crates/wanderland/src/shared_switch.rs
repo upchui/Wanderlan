@@ -73,6 +73,10 @@ pub const REPLY_WAIT: Duration = Duration::from_secs(10);
 pub const UNANSWERED: u8 = 3;
 /// A client that asked nothing for so long is forgotten.
 const FORGET: Duration = Duration::from_secs(600);
+/// The most clients one DHCP watch keeps: a device on the LAN that floods
+/// requests from made-up addresses (a starvation tool) fills no more
+/// memory; new ones wait until others are forgotten.
+const MAX_CLIENTS: usize = 4096;
 /// How often the map of the DHCP watch is read.
 pub const POLL: Duration = Duration::from_secs(1);
 /// The most requests of one client a read of the map hands on (a client
@@ -198,6 +202,8 @@ struct Client {
 pub struct DhcpWatch {
     clients: HashMap<[u8; 6], Client>,
     broadcast: bool,
+    /// It was full and said so (once until there is room again).
+    full: bool,
 }
 
 impl DhcpWatch {
@@ -240,7 +246,14 @@ impl DhcpWatch {
         mac: [u8; 6],
     ) -> Vec<([u8; 6], DhcpEvent)> {
         if request {
-            if from_trunk {
+            let known = self.clients.contains_key(&mac);
+            if from_trunk && !known && self.clients.len() >= MAX_CLIENTS {
+                if !std::mem::replace(&mut self.full, true) {
+                    tracing::warn!(
+                        "The DHCP watch keeps {MAX_CLIENTS} clients at most: new ones are not watched until others are forgotten (a device floods requests?)"
+                    );
+                }
+            } else if from_trunk {
                 let client = self.clients.entry(mac).or_insert(Client {
                     pending: Vec::new(),
                     unanswered: 0,
@@ -292,6 +305,7 @@ impl DhcpWatch {
             }
             !forget
         });
+        self.full &= self.clients.len() >= MAX_CLIENTS;
         events
     }
 }
@@ -1272,5 +1286,32 @@ mod tests {
             w.frame(at(93), false, &bootp(2, a)),
             [(a, DhcpEvent::Recovered)]
         );
+    }
+
+    #[test]
+    fn a_flood_of_made_up_clients_fills_no_more_than_the_cap() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mac = |n: usize| {
+            let b = u32::try_from(n).unwrap_or(u32::MAX).to_be_bytes();
+            [2, 0, b[0], b[1], b[2], b[3]]
+        };
+        let mut w = DhcpWatch::default();
+        let known = mac(0);
+        for n in 0..MAX_CLIENTS + 100 {
+            w.bootp(at(0), true, true, mac(n));
+        }
+        assert_eq!(w.clients.len(), MAX_CLIENTS);
+        // One it knows still counts.
+        w.bootp(at(1), true, true, known);
+        assert_eq!(w.clients[&known].pending.len(), 2);
+        // Once the others are forgotten, a new one is watched.
+        for s in [5, 20] {
+            w.bootp(at(s), true, true, known);
+        }
+        w.tick(at(FORGET.as_secs() + 1));
+        assert_eq!(w.clients.len(), 1);
+        w.bootp(at(FORGET.as_secs() + 2), true, true, mac(MAX_CLIENTS + 1));
+        assert_eq!(w.clients.len(), 2);
     }
 }

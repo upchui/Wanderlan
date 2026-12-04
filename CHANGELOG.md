@@ -10,6 +10,47 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The daemon takes one lock per box and stops its networks before the teardown
+
+- The lock that keeps a second daemon from running is
+  `/run/wanderlan/wanderland.lock`, whatever `--socket` says: a daemon or
+  `--cleanup` with another socket took a lock of its own and tore down the
+  network of the running one.
+- Only the socket directory of wanderlan (the default, or one the daemon
+  made) gets group `wanderlan` and mode 0750: with `--socket /tmp/x.sock`
+  it took /tmp from everyone else.
+- At a stop, and when a network is removed, its controller has stopped
+  before the teardown, before RPS is put back and before its files go (an
+  aborted one could still change the box or write into its state
+  directory). The removal waits 150 s at most for the reset of the
+  network, and a reset that removes everything is bounded like a
+  reconcile (it held the lock of the box without a limit).
+- A change of the files is not applied where its pending marker cannot be
+  written (a full or read-only state directory): a restart would have kept
+  it as an edit by hand, also one that cuts the box off. Where a first
+  configuration from the files is rolled back, the commented templates of
+  `network.toml` and `local.toml` come back.
+- Warnings are logged once (the events log them already), the one about
+  bridge netfilter once per box, not per network; errors of the start go
+  to stderr or the journal once.
+- At the start the box is read once for both seeds of a run before (two
+  full reads per network before, also unconfigured); the MSS rules of
+  nftables of 1.1.x are no longer read. The path MTU seeded from the MSS
+  of an IPv6 tunnel is no longer 20 bytes too small (it took the overhead
+  of IPv4, so the box split sooner until the next measurement).
+- `upnp.json` is no longer written for every renewal of a port (two
+  fsyncs on a busy box, flash writes on small ones): a change of the ports
+  or devices at once, one of their ends only at most every 10 minutes and
+  when the daemon stops.
+- Wrong invitation codes count per /64 for IPv6, and their warning comes
+  at most once a minute, with how many came: from many addresses they
+  buried every other event.
+- The DHCP watch of a shared switch keeps 4096 clients at most: a device
+  that floods requests from made-up addresses no longer fills the memory.
+- The rates of the interfaces come from `/proc/net/dev` every 2 s (a full
+  dump of the links with all their attributes before; the links only
+  while someone watches the VLANs).
+
 ### wanderlan perf suggests a larger budget and keeps a speed test apart
 
 - The hint for a round of network work that ran out of time suggested

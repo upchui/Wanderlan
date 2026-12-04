@@ -439,9 +439,12 @@ impl Controller {
         let fingerprint = config::fingerprint(&cfg.network);
         let previous = self.config.clone();
         // Before it is applied: a restart while it is (even one it causes)
-        // starts from the confirmed copy, not from the edit.
+        // starts from the confirmed copy, not from the edit. Without the
+        // marker, a restart would take the edit for one by hand and keep it.
         if from_files && let Err(e) = self.paths.set_marker() {
-            warn!("{e:#}");
+            return Err(ApiError::new(format!(
+                "nothing was applied: the change could not be marked as pending ({e:#})"
+            )));
         }
         self.set_config(Some(cfg));
         let changes = match self.reconcile_once().await {
@@ -834,6 +837,11 @@ impl Controller {
                     "The confirmed configuration files were restored; the rejected ones are kept as *.rejected",
                 ),
                 Err(e) => self.events.error(format!("{e:#}")),
+            }
+            // A first configuration has no confirmed files: its files went
+            // aside, the templates come back.
+            if let Err(e) = self.paths.ensure_files() {
+                self.events.error(format!("{e:#}"));
             }
         }
         self.events.emit(

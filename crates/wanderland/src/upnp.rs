@@ -134,6 +134,12 @@ fn shutdown() -> &'static watch::Sender<bool> {
     SHUTDOWN.get_or_init(|| watch::channel(false).0)
 }
 
+/// The daemon stops: what the gateways report now is what the next start
+/// takes up.
+pub fn stopping() -> bool {
+    *shutdown().borrow()
+}
+
 /// The gateways that run, in every network of the box.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 

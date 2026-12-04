@@ -1,6 +1,8 @@
 //! Throughput of the interfaces (tunnels and trunk), sampled from the
-//! interface counters, and of every VLAN on every bridge port, sampled from
-//! the bridge's per-VLAN counters.
+//! interface counters (`/proc/net/dev`: the byte counters of every
+//! interface, without a dump of everything netlink knows of each), and of
+//! every VLAN on every bridge port, sampled from the bridge's per-VLAN
+//! counters.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
@@ -68,6 +70,22 @@ pub struct VlanRate {
 /// The VLAN counters of one sample, by port index and VLAN.
 type VlanSample = BTreeMap<(u32, u16), VlanCounters>;
 
+/// The bytes received and sent of every interface, from the text of
+/// `/proc/net/dev`: `<name>: <rx bytes> <rx packets> … (8 columns) <tx
+/// bytes> …`.
+fn dev_counters(text: &str) -> Vec<(String, u64, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let (name, values) = line.split_once(':')?;
+            let values: Vec<u64> = values
+                .split_whitespace()
+                .map(|v| v.parse().ok())
+                .collect::<Option<_>>()?;
+            Some((name.trim().to_string(), *values.first()?, *values.get(8)?))
+        })
+        .collect()
+}
+
 /// Bit/s from two byte counters `secs` apart (0 if the counter went back).
 fn rate(new: u64, old: u64, secs: f64) -> u64 {
     #[allow(
@@ -123,22 +141,21 @@ pub fn spawn(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            let Ok(links) = sys.links().await else {
+            let Ok(text) = std::fs::read_to_string("/proc/net/dev") else {
                 continue;
             };
             let now = Instant::now();
             let mut out = BTreeMap::new();
             let mut next = BTreeMap::new();
-            for link in &links {
-                let (rx_bytes, tx_bytes) = (link.traffic.rx_bytes, link.traffic.tx_bytes);
-                if let Some((then, rx, tx)) = last.get(&link.name) {
+            for (name, rx_bytes, tx_bytes) in dev_counters(&text) {
+                if let Some((then, rx, tx)) = last.get(&name) {
                     let secs = now.duration_since(*then).as_secs_f64();
                     out.insert(
-                        link.name.clone(),
+                        name.clone(),
                         (rate(rx_bytes, *rx, secs), rate(tx_bytes, *tx, secs)),
                     );
                 }
-                next.insert(link.name.clone(), (now, rx_bytes, tx_bytes));
+                next.insert(name, (now, rx_bytes, tx_bytes));
             }
             last = next;
             if let Ok(mut h) = history.write() {
@@ -165,6 +182,8 @@ pub fn spawn(
                     Vec::new()
                 }
             };
+            // The names of the ports (only while someone watches).
+            let links = sys.links().await.unwrap_or_default();
             let secs = last_vlans
                 .as_ref()
                 .map_or(0.0, |(then, _)| now.duration_since(*then).as_secs_f64());
@@ -189,6 +208,22 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_byte_counters_of_every_interface_are_read() {
+        let text = "Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:  123456     100    0    0    0     0          0         0   123456     100    0    0    0     0       0          0
+vx-buero: 98765432 70000 0 3 0 0 0 12 4321 50 0 0 0 0 0 0
+";
+        assert_eq!(
+            dev_counters(text),
+            [
+                ("lo".to_string(), 123_456, 123_456),
+                ("vx-buero".to_string(), 98_765_432, 4321),
+            ]
+        );
+    }
 
     #[test]
     fn vlan_rates_from_two_samples() {

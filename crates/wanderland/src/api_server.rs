@@ -187,7 +187,12 @@ pub fn spawn(path: PathBuf, registry: Arc<Registry>) -> Result<JoinHandle<()>> {
 
 /// Creates the socket file (replacing a stale one) with its permissions.
 fn bind(path: &Path) -> Result<(UnixListener, FileId)> {
+    // Its directory only where it is wanderlan's own: the default, or one
+    // made here (not /tmp or /run of a socket given by hand).
+    let mut own_dir = false;
     if let Some(dir) = path.parent() {
+        own_dir =
+            !dir.exists() || Path::new(wanderlan_core::api::SOCKET_PATH).parent() == Some(dir);
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
     match std::fs::remove_file(path) {
@@ -197,17 +202,19 @@ fn bind(path: &Path) -> Result<(UnixListener, FileId)> {
     }
     let listener =
         UnixListener::bind(path).with_context(|| format!("cannot listen on {}", path.display()))?;
-    restrict(path)?;
+    restrict(path, own_dir)?;
     let id = file_id(path).with_context(|| format!("{} disappeared", path.display()))?;
     Ok((listener, id))
 }
 
-/// Socket permissions: owner root, group wanderlan, mode 0660.
-fn restrict(path: &Path) -> Result<()> {
+/// Socket permissions: owner root, group wanderlan, mode 0660; the same
+/// group and mode 0750 for its directory where it is wanderlan's own
+/// (`own_dir`).
+fn restrict(path: &Path, own_dir: bool) -> Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
         .with_context(|| format!("cannot set permissions of {}", path.display()))?;
     if let Some(gid) = group_id(GROUP) {
-        if let Some(dir) = path.parent() {
+        if let Some(dir) = path.parent().filter(|_| own_dir) {
             let _ = std::os::unix::fs::chown(dir, None, Some(gid));
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750));
         }

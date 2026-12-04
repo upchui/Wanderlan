@@ -504,7 +504,17 @@ impl Host {
                 .await
                 .map(|applied| applied.changes)
         } else {
-            let result = reconcile::teardown(&self.sys, on_change).await;
+            // (As a reconcile: a hanging call must not block the others.)
+            let result =
+                tokio::time::timeout(RECONCILE_TIMEOUT, reconcile::teardown(&self.sys, on_change))
+                    .await
+                    .map_err(|_| {
+                        ReconcileError::Sys(SysError::new(
+                            "remove what wanderlan made",
+                            format!("no answer within {} s", RECONCILE_TIMEOUT.as_secs()),
+                        ))
+                    })
+                    .and_then(|r| r);
             if result.is_ok() {
                 self.applied.send_modify(|g| *g += 1);
             }

@@ -105,11 +105,11 @@ fn main() -> ExitCode {
     }
     // Held until the process ends: a second daemon would steal the API
     // socket and tear down the network of the running one when it stops.
-    let _lock = match lock(&args.socket) {
+    // (Errors go to stderr or the journal through the log, once.)
+    let _lock = match lock(Path::new(LOCK)) {
         Ok(lock) => lock,
         Err(e) => {
             tracing::error!("{e:#}");
-            eprintln!("{e:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -145,7 +145,6 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 tracing::error!("{e:#}");
-                eprintln!("{e:#}");
                 ExitCode::FAILURE
             }
         };
@@ -169,18 +168,20 @@ fn log_panics() {
     }));
 }
 
-/// Takes the lock that makes sure only one daemon runs. The lock file lives
-/// next to the API socket.
-fn lock(socket: &Path) -> anyhow::Result<File> {
+/// The lock that makes sure only one daemon runs on the box (also one with
+/// another `--socket`: the box, its interfaces and programs are the same).
+const LOCK: &str = "/run/wanderlan/wanderland.lock";
+
+/// Takes the lock at `path` that makes sure only one daemon runs.
+fn lock(path: &Path) -> anyhow::Result<File> {
     use anyhow::Context as _;
-    let dir = socket.parent().unwrap_or_else(|| Path::new("/run"));
+    let dir = path.parent().unwrap_or_else(|| Path::new("/run"));
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let path = dir.join("wanderland.lock");
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
+        .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
@@ -201,12 +202,12 @@ mod tests {
     #[test]
     fn a_second_daemon_cannot_take_the_lock() {
         let dir = std::env::temp_dir().join(format!("wl-lock-{}", std::process::id()));
-        let socket = dir.join("wanderlan.sock");
-        let first = lock(&socket).unwrap();
-        let second = lock(&socket).unwrap_err().to_string();
+        let path = dir.join("wanderland.lock");
+        let first = lock(&path).unwrap();
+        let second = lock(&path).unwrap_err().to_string();
         assert!(second.contains("already running"), "{second}");
         drop(first);
-        let again = lock(&socket);
+        let again = lock(&path);
         assert!(again.is_ok(), "the lock is free again");
         drop(again);
         std::fs::remove_dir_all(dir).unwrap();

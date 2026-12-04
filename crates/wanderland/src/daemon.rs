@@ -483,7 +483,11 @@ struct Controller {
     reload_wanted: bool,
     generation: u64,
     invites: Invites,
+    /// Wrong invitation codes by where they came from ([`join_source`]).
     join_failures: BTreeMap<IpAddr, VecDeque<Instant>>,
+    /// The last warning about a wrong invitation code, and how many came
+    /// since ([`Controller::wrong_invitation`]).
+    join_refused: (Option<Instant>, u32),
     /// The nonces sent to boxes that join with an identity already in the
     /// network (they prove it holds the key), with when.
     join_nonces: BTreeMap<(IpAddr, SiteId), (Vec<u8>, Instant)>,
@@ -523,8 +527,9 @@ struct Controller {
     /// What the gateways had before the start (`upnp.json`), until their
     /// breakout is in place again.
     upnp_saved: crate::upnp::SavedAll,
-    /// What `upnp.json` holds, as written last.
-    upnp_written: Option<String>,
+    /// What `upnp.json` holds, as written last: the text, the same without
+    /// the ends of the ports (`expires`), and when.
+    upnp_written: Option<(String, String, Instant)>,
     /// The interfaces the tunnel packets leave and come in by.
     underlay_nics: BTreeSet<String>,
     /// The interface the tunnel to each peer runs by.
@@ -688,9 +693,13 @@ pub async fn run(args: Args) -> Result<()> {
     // The UPnP gateways close their ports at the router in front (and keep
     // them in upnp.json for the next start) while the networks still run.
     crate::upnp::stop_all(Duration::from_secs(5)).await;
-    // The netlink connection stays until everything is removed.
+    // The netlink connection stays until everything is removed; the
+    // controllers are gone before (none changes the box after the teardown).
     for network in &networks {
         network.task.abort();
+    }
+    for network in networks {
+        stopped(&network.name, network.task).await;
     }
     let mut connection = None;
     for (name, task) in tasks {
@@ -827,6 +836,7 @@ impl Controller {
             generation: 0,
             invites,
             join_failures: BTreeMap::new(),
+            join_refused: (None, 0),
             join_nonces: BTreeMap::new(),
             joining: false,
             last_repeated: None,
@@ -889,14 +899,21 @@ impl Controller {
         reconcile_interval: u64,
     ) -> anyhow::Error {
         self.startup();
-        self.seed_measurements().await;
-        self.seed_identities().await;
-        if let Some(warning) = bridge_netfilter_warning() {
-            warn!("{warning}");
+        // What a run before left (a crash or a kill without the cleanup of
+        // the unit, which removes everything before a start), read once.
+        if self.config.is_some()
+            && let Ok(actual) = reconcile::Actual::observe(&self.sys).await
+        {
+            self.seed_measurements(&actual);
+            self.seed_identities(&actual);
+        }
+        // (Logged by the events; once per box, as the check of the kernel.)
+        if let Some(warning) = bridge_netfilter_warning()
+            && !NETFILTER_SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             self.events.warn(warning);
         }
         for warning in check_kernel() {
-            warn!("{warning}");
             self.events.warn(warning);
         }
         let mut ticker = tokio::time::interval(Duration::from_secs(reconcile_interval));
@@ -990,13 +1007,18 @@ async fn remove_network(
     if asked.await.is_err() {
         return Err(ApiError::new(format!("network \"{name}\" does not answer")));
     }
-    let value = answer
+    // (The reset is bounded by the host; the main loop must not hang here.)
+    let value = tokio::time::timeout(RESET_WAIT, answer)
         .await
-        .map_err(|_| ApiError::new(format!("network \"{name}\" does not answer")))??;
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ApiError::new(format!("network \"{name}\" does not answer")))??;
     let mut report: ResetReport = serde_json::from_value(value).map_err(api_err)?;
     let handle = networks.remove(at);
-    // Its services end with it (see `Services`).
+    // Its services end with it (see `Services`); it is gone before its
+    // files are.
     handle.task.abort();
+    stopped(name, handle.task).await;
     registry.remove(name);
     shared.host.remove_network(name).await;
     if let Err(e) = layout.remove(name) {
@@ -1004,6 +1026,64 @@ async fn remove_network(
     }
     info!("Network \"{name}\" removed");
     Ok(report)
+}
+
+/// Warnings about wrong invitation codes come at most this often (with how
+/// many came since).
+const JOIN_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// Where wrong invitation codes are counted: by address, an IPv6 address by
+/// its /64 (one host may have all of it).
+fn join_source(from: IpAddr) -> IpAddr {
+    match from.to_canonical() {
+        IpAddr::V6(a) => IpAddr::V6((u128::from(a) & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    }
+}
+
+impl Controller {
+    /// A join with a wrong invitation code from `from`: a warning, at most
+    /// one per [`JOIN_WARN_EVERY`] (with how many came since): from many
+    /// addresses they would bury the other events.
+    fn wrong_invitation(&mut self, from: IpAddr) {
+        let now = Instant::now();
+        let (last, since) = &mut self.join_refused;
+        *since += 1;
+        if last.is_some_and(|at| now.duration_since(at) < JOIN_WARN_EVERY) {
+            debug!("Join attempt from {from} with an unknown or used invitation code");
+            return;
+        }
+        *last = Some(now);
+        let text = match std::mem::take(since) {
+            1 => format!("Join attempt from {from} with an unknown or used invitation code"),
+            n => format!(
+                "{n} join attempts with an unknown or used invitation code, the last from {from}"
+            ),
+        };
+        self.events.warn(text);
+    }
+}
+
+/// How long a reset of a network may take before its removal gives up
+/// (longer than a reconcile may, see `host`).
+const RESET_WAIT: Duration = Duration::from_secs(150);
+/// How long an aborted controller may take to stop.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// The warning about bridge netfilter was given (by one of the networks).
+static NETFILTER_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Waits until the aborted controller `task` of network `name` stopped (at
+/// its next await): it must not change the box or write files after what
+/// follows. One that ended already is not waited for (its end may have been
+/// taken by [`first_stopped`]).
+async fn stopped(name: &str, task: JoinHandle<anyhow::Error>) {
+    if !task.is_finished() && tokio::time::timeout(STOP_WAIT, task).await.is_err() {
+        warn!(
+            "Network \"{name}\" did not stop within {} s",
+            STOP_WAIT.as_secs()
+        );
+    }
 }
 
 /// Waits until the controller of a network ends (it never should), with
@@ -1048,6 +1128,10 @@ fn interface_list(
         })
         .collect()
 }
+
+/// How often `upnp.json` is written at most where only the ends of its
+/// ports moved (renewals).
+const UPNP_RENEWALS: Duration = Duration::from_secs(600);
 
 /// How long the teardown at a stop may take (below systemd's 30 s).
 const STOP_TEARDOWN: Duration = Duration::from_secs(25);
@@ -1258,6 +1342,11 @@ impl Controller {
                 ),
                 Ok(false) => self.paths.clear_marker(),
                 Err(e) => self.events.error(format!("{e:#}")),
+            }
+            // A first configuration has no confirmed files: its files went
+            // aside, the templates come back.
+            if let Err(e) = self.paths.ensure_files() {
+                self.events.error(format!("{e:#}"));
             }
         } else {
             self.fall_back_to_confirmed();
@@ -1499,25 +1588,17 @@ impl Controller {
         self.settle_signing(Some(&before), true, true, None);
     }
 
-    /// Takes the MSS a previous run left on the tunnels as preliminary
-    /// measurements, so that a restart does not change it back and forth:
-    /// the IPv4 MSS in the name of the outgoing program of a tunnel
-    /// (`mss=1406/1386`), else that of the nftables rules of 1.1.x.
-    async fn seed_measurements(&mut self) {
+    /// Takes the MSS a previous run left on the tunnels (`actual`) as
+    /// preliminary measurements, so that a restart does not change it back
+    /// and forth: the IPv4 MSS in the name of the outgoing program of a
+    /// tunnel (`mss=1406/1386`), that of the path through a tunnel of its
+    /// family.
+    fn seed_measurements(&mut self, actual: &reconcile::Actual) {
         let Some(cfg) = &self.config else { return };
         if cfg.mss().is_some() {
             return;
         }
-        let Ok(actual) = reconcile::Actual::observe(&self.sys).await else {
-            return;
-        };
-        let mut clamped: BTreeMap<&str, u16> = actual
-            .nft
-            .iter()
-            .flat_map(|nft| &nft.mss)
-            .filter(|r| r.dir == PortDir::Out && !r.ipv6)
-            .map(|r| (r.port.as_str(), r.mss))
-            .collect();
+        let mut clamped: BTreeMap<&str, u16> = BTreeMap::new();
         for link in actual.links.values() {
             // (On a TCX link or a filter.)
             let mss = actual
@@ -1539,21 +1620,19 @@ impl Controller {
             if let Some(peer) = topology::peer_of(&cfg.network, self.tag, port)
                 && peers.contains_key(&peer.id)
             {
-                self.runtime.pmtu.insert(
-                    peer.id,
-                    mss.saturating_add(wanderlan_core::mtu::MSS_OVERHEAD),
-                );
+                let family = wanderlan_core::mtu::Family::of(peer.address);
+                self.runtime
+                    .pmtu
+                    .insert(peer.id, mss.saturating_add(family.mss_overhead()));
             }
         }
     }
 
-    /// Takes the tunnels left by a previous run with the VNI they should
-    /// have as confirmed, so that a restart does not take them down until
-    /// the peers answer again (the kernel checks the VNI on every packet).
-    async fn seed_identities(&mut self) {
-        let Ok(actual) = reconcile::Actual::observe(&self.sys).await else {
-            return;
-        };
+    /// Takes the tunnels left by a previous run (`actual`) with the VNI they
+    /// should have as confirmed, so that a restart does not take them down
+    /// until the peers answer again (the kernel checks the VNI on every
+    /// packet).
+    fn seed_identities(&mut self, actual: &reconcile::Actual) {
         let ifname = |id: SiteId| {
             self.config
                 .as_ref()
@@ -2960,7 +3039,6 @@ impl Controller {
         });
         if trunk_warning != self.last_trunk_warning {
             if let Some(text) = &trunk_warning {
-                warn!("{text}");
                 self.events.warn(text.clone());
             }
             self.last_trunk_warning = trunk_warning;
@@ -3258,7 +3336,22 @@ impl Controller {
             );
         }
         let text = serde_json::to_string_pretty(&all).unwrap_or_default();
-        if self.upnp_written.as_ref() == Some(&text) {
+        // A renewal moves only the ends of its ports: written at most every
+        // UPNP_RENEWALS (a port whose end passed by the next start is not
+        // taken up; its device asks again), and when the daemon stops.
+        let mut lasting = all.clone();
+        for saved in lasting.values_mut() {
+            for m in &mut saved.mappings {
+                m.expires = None;
+            }
+        }
+        let lasting = serde_json::to_string(&lasting).unwrap_or_default();
+        if let Some((written, written_lasting, at)) = &self.upnp_written
+            && (*written == text
+                || (*written_lasting == lasting
+                    && at.elapsed() < UPNP_RENEWALS
+                    && !crate::upnp::stopping()))
+        {
             return;
         }
         let path = self.paths.upnp();
@@ -3276,7 +3369,7 @@ impl Controller {
             crate::files::write_atomic(&path, &text)
         };
         match written {
-            Ok(()) => self.upnp_written = Some(text),
+            Ok(()) => self.upnp_written = Some((text, lasting, Instant::now())),
             Err(e) => self.error_once(format!(
                 "Cannot keep the UPnP ports for the next start in {}: {e:#}",
                 path.display()
@@ -4140,6 +4233,22 @@ fn check_kernel() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrong_invitation_codes_count_per_ipv6_network() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            join_source(ip("2001:db8:1:2:aaaa::1")),
+            join_source(ip("2001:db8:1:2:bbbb::7"))
+        );
+        assert_eq!(join_source(ip("2001:db8:1:2::1")), ip("2001:db8:1:2::"));
+        assert_ne!(
+            join_source(ip("2001:db8:1:2::1")),
+            join_source(ip("2001:db8:1:3::1"))
+        );
+        assert_eq!(join_source(ip("192.0.2.7")), ip("192.0.2.7"));
+        assert_eq!(join_source(ip("::ffff:192.0.2.7")), ip("192.0.2.7"));
+    }
 
     #[test]
     fn a_file_without_ids_keeps_the_identities() {
