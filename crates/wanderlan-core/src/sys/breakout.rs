@@ -1261,7 +1261,8 @@ pub async fn read_forward_chains() -> ForwardChains {
 pub const DOCKER_USER: &str = "DOCKER-USER";
 /// The comment of the rules of the breakouts in [`DOCKER_USER`].
 const DOCKER_COMMENT: &str = "wanderlan breakout";
-/// How long the rules of one family in [`DOCKER_USER`] may take all told.
+/// How long the rules of one family in [`DOCKER_USER`] may take all told
+/// (and the listing of the chains before they go).
 const IPTABLES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A family of iptables.
@@ -1586,7 +1587,16 @@ pub async fn remove_docker_accept_unless(kept: impl FnOnce() -> bool) {
     if kept() {
         return;
     }
-    for family in read_forward_chains().await.docker {
+    // At most as long as the rules of one family: the teardown at a stop
+    // does this first, and nft may take up to 30 s.
+    let Ok(chains) = tokio::time::timeout(IPTABLES_TIMEOUT, read_forward_chains()).await else {
+        tracing::warn!(
+            "list nftables chains: no answer within {} s, the rules of the breakouts may stay in {DOCKER_USER}",
+            IPTABLES_TIMEOUT.as_secs()
+        );
+        return;
+    };
+    for family in chains.docker {
         let removed = within(family, async {
             // Without iptables on nftables none were put there.
             let Ok(tool) = xtables_on_nft(family).await else {
