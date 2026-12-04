@@ -1429,6 +1429,16 @@ impl Sysctls {
             .map(|v| v.trim().to_string())
     }
 
+    /// True if `path` is one of an interface that is not there (any more):
+    /// a container stopped meanwhile. Its sysctls went with it.
+    fn interface_gone(&self, path: &str) -> bool {
+        of_interface(path)
+            && matches!(
+                std::fs::metadata(self.path(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+    }
+
     /// True if the sysctls can be written (not in a container or a unit
     /// that makes them read-only).
     pub fn writable(&self) -> bool {
@@ -1518,6 +1528,14 @@ impl Sysctls {
             if current.as_deref() == Some(value.as_str()) {
                 continue;
             }
+            // An interface gone since it was read: nothing to set, nothing
+            // to put back.
+            if current.is_none() && self.interface_gone(path) {
+                if record.changed.remove(path).is_some() {
+                    self.save(&record)?;
+                }
+                continue;
+            }
             if !own_interface(path) && !record.changed.contains_key(path) {
                 record.changed.insert(
                     path.clone(),
@@ -1532,7 +1550,15 @@ impl Sysctls {
                 // Written down before it is changed.
                 self.save(&record)?;
             }
-            self.write(path, value)?;
+            if let Err(e) = self.write(path, value) {
+                // (Gone in between.)
+                if !self.interface_gone(path) {
+                    return Err(e);
+                }
+                if record.changed.remove(path).is_some() {
+                    self.save(&record)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1572,6 +1598,14 @@ const IP_FORWARD: &str = "ipv4/ip_forward";
 /// True for IPv4 forwarding of one interface.
 fn is_v4_forwarding(path: &str) -> bool {
     path.starts_with("ipv4/conf/") && path.ends_with("/forwarding")
+}
+
+/// True for the sysctls of one interface (not `all`, not `default`).
+fn of_interface(path: &str) -> bool {
+    let mut parts = path.split('/');
+    matches!(parts.next(), Some("ipv4" | "ipv6"))
+        && parts.next() == Some("conf")
+        && parts.next().is_some_and(|d| d != "all" && d != "default")
 }
 
 /// True for the sysctls of the breakout's own interfaces.
@@ -2164,6 +2198,27 @@ mod tests {
             sysctls.read("ipv4/conf/ens18/rp_filter").as_deref(),
             Some("0")
         );
+        // An interface gone since it was read (a container stopped): no
+        // failure, and its entry leaves the record.
+        std::fs::create_dir_all(root.join("ipv6/conf/veth1")).unwrap();
+        std::fs::write(root.join("ipv6/conf/veth1/accept_ra"), "1\n").unwrap();
+        let ra: BTreeMap<String, String> =
+            [(conf(true, "veth1", "accept_ra"), "2".to_string())].into();
+        sysctls.apply(&ra).unwrap();
+        assert!(sysctls.changed().contains_key("ipv6/conf/veth1/accept_ra"));
+        std::fs::remove_dir_all(root.join("ipv6/conf/veth1")).unwrap();
+        let more: BTreeMap<String, String> = ra
+            .into_iter()
+            .chain([(conf(true, "veth2", "accept_ra"), "2".to_string())])
+            .collect();
+        sysctls.apply(&more).unwrap();
+        assert!(sysctls.changed().is_empty(), "{:?}", sysctls.changed());
+        // Not so for the whole box.
+        std::fs::remove_dir_all(root.join("ipv6/conf/all")).unwrap();
+        let all: BTreeMap<String, String> =
+            [(conf(true, "all", "forwarding"), "1".to_string())].into();
+        assert!(sysctls.apply(&all).is_err());
+        std::fs::create_dir_all(root.join("ipv6/conf/all")).unwrap();
         // After a reboot the record is void.
         sysctls.apply(&wanted).unwrap();
         assert!(!sysctls.changed().is_empty());

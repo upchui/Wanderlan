@@ -2857,11 +2857,19 @@ fn ipv6_forwarding_leaves_every_interface_its_router_advertisements() {
     eth0.default6 = Some(Some("fe80::1".parse().unwrap()));
     runtime.uplinks.auto6 = Some("eth0".into());
     for name in ["wlan0", "lo", "wl-ens20", "wlbo30"] {
-        runtime
-            .uplinks
-            .by_name
-            .insert(name.into(), crate::sys::breakout::Uplink::default());
+        runtime.uplinks.by_name.insert(
+            name.into(),
+            crate::sys::breakout::Uplink {
+                up: true,
+                ..Default::default()
+            },
+        );
     }
+    // A container's interface, still down.
+    runtime
+        .uplinks
+        .by_name
+        .insert("veth1".into(), crate::sys::breakout::Uplink::default());
     let paths = crate::desired::breakout_sysctl_paths(["eth0"], &runtime.uplinks);
     let read = |dev: &str| paths.contains(&format!("ipv6/conf/{dev}/accept_ra"));
     assert!(
@@ -2869,7 +2877,7 @@ fn ipv6_forwarding_leaves_every_interface_its_router_advertisements() {
         "{paths:?}"
     );
     assert!(
-        !read("lo") && !read("wl-ens20") && !read("wlbo30"),
+        !read("lo") && !read("wl-ens20") && !read("wlbo30") && !read("veth1"),
         "{paths:?}"
     );
     // What the daemon read: every one takes them (1); IPv6 forwarding off.

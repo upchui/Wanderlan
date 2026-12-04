@@ -1028,10 +1028,12 @@ fn breakout_sysctls(
 
 /// The sysctls the breakouts depend on, for the given interfaces (the
 /// uplinks and the routers there are), and `accept_ra` of every other
-/// interface of `uplinks` but loopback and those wanderlan names (an
-/// interface that takes router advertisements keeps them with IPv6
-/// forwarding on only with 2, see [`breakout_sysctls`]): what the daemon
-/// reads into [`Runtime::sysctls`].
+/// interface of `uplinks` that is up but loopback and those wanderlan
+/// names (an interface that takes router advertisements keeps them with
+/// IPv6 forwarding on only with 2, see [`breakout_sysctls`]): what the
+/// daemon reads into [`Runtime::sysctls`]. One that is down takes none for
+/// now: left out, interfaces that come and go (those of containers, made
+/// down and taken up later) change the breakouts less often.
 pub fn breakout_sysctl_paths<'a>(
     devs: impl IntoIterator<Item = &'a str>,
     uplinks: &Uplinks,
@@ -1045,8 +1047,8 @@ pub fn breakout_sysctl_paths<'a>(
             out.insert(conf(true, dev, key));
         }
     }
-    for name in uplinks.by_name.keys() {
-        if name != "lo" && !is_own_name(name) {
+    for (name, uplink) in &uplinks.by_name {
+        if uplink.up && name != "lo" && !is_own_name(name) {
             out.insert(conf(true, name, "accept_ra"));
         }
     }

@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### An interface that goes away no longer fails the breakout
+
+- An interface that went away while the breakout was put in place (a
+  container stopped) failed it with "No such file or directory" at its
+  `accept_ra`, again every round. Its sysctls now count as gone with it.
+  Only interfaces that are up are taken into account for `accept_ra`, so
+  one that is made and still down (a container that starts) no longer
+  changes the breakouts.
+
 ### An uplink missing for a moment no longer cuts the connections of port forwards
 
 - The open connections of a port forward, of NAT reflection and of a UPnP
