@@ -657,7 +657,6 @@ impl Controller {
             }
         }
         self.confirmed = Some(cfg.clone());
-        self.set_config(Some(cfg.clone()));
         // Signed: what this site changed itself (or let join), and what
         // came with it.
         let own = matches!(
@@ -671,12 +670,14 @@ impl Controller {
                 .lineage
                 .as_ref()
                 .is_some_and(|l| l.source != config::fingerprint(&cfg.network));
-        self.settle_signing(
-            pending.previous.as_ref().map(|c| &c.network),
-            own,
-            fresh,
-            pending.records.clone(),
-        );
+        self.switch_signed(Some(cfg), |c| {
+            c.settle_signing(
+                pending.previous.as_ref().map(|p| &p.network),
+                own,
+                fresh,
+                pending.records.clone(),
+            );
+        });
         let Some(cfg) = self.confirmed.clone() else {
             return Err(ApiError::new("there is no configuration"));
         };

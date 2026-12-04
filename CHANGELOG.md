@@ -10,6 +10,19 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A new network reaches the peers together with its signatures
+
+- A site offered a new network (a change, the claim of its identity, its
+  files edited by hand) to its peers a moment before it signed it. A peer
+  that fetched it right then got the change without its signature: a
+  site written by hand with its name does so at once, with the answer to
+  its hello, so with a network written by hand nearly every claim went
+  out so. The peer took it over with "not signed as it must be: site …
+  has another identity without a signature", which stayed in its
+  `wanderlan status` as a warning, or in stage 2 refused it and did not
+  fetch it again for a while. The peers now learn of a new network only
+  with its signatures.
+
 ### The screenshots show the views in their new order
 
 - The images of the terminal UI in `docs/screenshots` and the demo are

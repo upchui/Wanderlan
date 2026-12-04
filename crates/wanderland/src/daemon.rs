@@ -475,6 +475,11 @@ struct Controller {
     kernel_cache: std::sync::Mutex<Option<Arc<KernelView>>>,
     /// What the peers get of the confirmed network.
     view_cache: ViewCache,
+    /// The peers learn of a new confirmed network only with its signatures
+    /// ([`Self::switch_signed`]): `publish` waits meanwhile, and whether it
+    /// was called.
+    publish_held: bool,
+    publish_due: bool,
     /// How often the network is reconciled.
     reconcile_interval: Duration,
     fetching: bool,
@@ -837,6 +842,8 @@ impl Controller {
             csum_cache: std::sync::Mutex::new(BTreeMap::new()),
             kernel_cache: std::sync::Mutex::new(None),
             view_cache: ViewCache::default(),
+            publish_held: false,
+            publish_due: false,
             reconcile_interval: Duration::from_secs(shared.reconcile_interval),
             fetching: false,
             reload_wanted: false,
@@ -1393,11 +1400,12 @@ impl Controller {
             self.files_lineage(saved.as_ref(), &cfg.network, edit);
         }
         self.confirmed = cfg.clone();
-        self.set_config(cfg);
         // An edit by hand is a change of this site: signed as such. The
         // same file may be at other sites already: they get the signatures
         // with the next revision.
-        self.settle_signing(saved.as_ref().filter(|_| edit), edit, false, None);
+        self.switch_signed(cfg, |c| {
+            c.settle_signing(saved.as_ref().filter(|_| edit), edit, false, None);
+        });
         self.claim_identity();
     }
 
@@ -1594,8 +1602,11 @@ impl Controller {
         ));
         self.follow_lineage(&cfg.network, None);
         self.confirmed = Some(cfg.clone());
-        self.set_config(Some(cfg));
-        self.settle_signing(Some(&before), true, true, None);
+        // (A peer that knows this site only by its name fetches the claim
+        // at once, with the answer to its hello.)
+        self.switch_signed(Some(cfg), |c| {
+            c.settle_signing(Some(&before), true, true, None);
+        });
     }
 
     /// Takes the MSS a previous run left on the tunnels (`actual`) as
@@ -1823,11 +1834,28 @@ impl Controller {
             }
             self.files_lineage(known.as_ref(), &cfg.network, edit);
             self.confirmed = Some(cfg.clone());
-            self.set_config(Some(cfg));
-            self.settle_signing(known.as_ref().filter(|_| edit), edit, false, None);
+            self.switch_signed(Some(cfg), |c| {
+                c.settle_signing(known.as_ref().filter(|_| edit), edit, false, None);
+            });
             self.claim_identity();
             self.last_error = None;
             self.reconcile().await;
+        }
+    }
+
+    /// [`Self::set_config`] with the confirmed network that just changed,
+    /// and `settle` its signatures (`settle_signing`) before the peers
+    /// learn of it: one that fetches at once (with the answer to its hello,
+    /// within a millisecond) would get the change without its records and
+    /// take it for one without a signature (in stage 2 refuse it, and not
+    /// fetch the same network again for a while).
+    fn switch_signed(&mut self, cfg: Option<Config>, settle: impl FnOnce(&mut Self)) {
+        let held = std::mem::replace(&mut self.publish_held, true);
+        self.set_config(cfg);
+        settle(self);
+        self.publish_held = held;
+        if !held && std::mem::take(&mut self.publish_due) {
+            self.publish();
         }
     }
 

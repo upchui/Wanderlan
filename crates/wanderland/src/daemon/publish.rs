@@ -97,6 +97,11 @@ fn fingerprint_bytes(hex: &str) -> [u8; 32] {
 impl Controller {
     /// Updates the probe service and the sync server.
     pub(super) fn publish(&mut self) {
+        // (Once the signatures of the new network are settled.)
+        if self.publish_held {
+            self.publish_due = true;
+            return;
+        }
         let peers = self.direct_peers();
         let now = Instant::now();
         // Former peers still answer for a while; a current peer at the same
