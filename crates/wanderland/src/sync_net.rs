@@ -6,7 +6,7 @@
 //! * `SYNC <id> <nonce>`: the server answers with the confirmed
 //!   `network.toml` as the asking peer may see it (canonical form; a client
 //!   gets only its view, see `wanderlan_core::view`), authenticated with the
-//!   sync key of the tunnel ([`wanderlan_core::identity::PairKeys`]). Only
+//!   sync key of the tunnel ([`wanderlan_core::identity::PairKeys`]). The
 //!   peers whose identity the server knows are served (direct peers, and
 //!   peers removed within the last minutes). Both send a nonce; each side
 //!   proves its key with a tag over both nonces and its body, so neither a
@@ -14,7 +14,10 @@
 //!   that does not know the identity of the server yet (a site written by
 //!   hand with its name) takes the one the server gives and fetches with
 //!   it ([`fetch_trusting`]); the server still checks the asking site's
-//!   key:
+//!   key. A direct peer the server knows only by its name in turn fetches
+//!   from its address with the identity it claims (a key no site of the
+//!   network has, see [`Unnamed`]), and pushes nothing: else two sites
+//!   that know each other only by their names never get the other's claim.
 //!
 //!   ```text
 //!   C: SYNC <client id> <client nonce>
@@ -89,6 +92,53 @@ pub struct Offer {
     /// keys towards them and the confirmed network.toml as they may see it
     /// (`SYNC`).
     pub keyed: Arc<BTreeMap<SiteId, Keyed>>,
+    /// The direct peers known here only by their name (see [`Unnamed`]).
+    pub unnamed: Arc<Unnamed>,
+}
+
+/// The direct peers this site knows only by their name (a network written
+/// by hand, before the sites exchanged the claims of their identities; no
+/// box joined as them yet), by their address. A box that asks from there
+/// (`SYNC`) with an identity it claims, and proves the key of, fetches what
+/// that site may see; it pushes nothing. Without that, two sites that both
+/// know the other only by its name would never get the other's claim. Such
+/// a site is told apart by its address only, as its tunnel was before the
+/// identities.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unnamed {
+    /// This box's identity: the keys towards the claimed one come from it.
+    pub me: Option<crate::probe::Me>,
+    /// The sites by their address: their name and the network as they may
+    /// see it.
+    pub sites: BTreeMap<IpAddr, (String, Arc<str>)>,
+    /// The identities sites of the network have: none of them is taken as
+    /// the claim of another site.
+    pub taken: Arc<std::collections::BTreeSet<SiteId>>,
+}
+
+impl Unnamed {
+    /// The site known here only by its name at `from` as a peer that claims
+    /// `id`: the keys towards that identity, if it is a key no site of the
+    /// network has.
+    fn peer(&self, id: SiteId, from: IpAddr) -> Option<Keyed> {
+        if id.is_provisional()
+            || !wanderlan_core::xeddsa::is_key(id.as_bytes())
+            || self.taken.contains(&id)
+        {
+            return None;
+        }
+        let (name, view) = self.sites.get(&from)?;
+        let keys = self.me.as_ref()?.0.pair(&id)?;
+        Some(Keyed {
+            name: name.clone(),
+            address: from,
+            client: false,
+            view: view.clone(),
+            keys: Arc::new(keys),
+            tunnel: None,
+            underlay: None,
+        })
+    }
 }
 
 /// A peer whose identity is known.
@@ -407,8 +457,18 @@ where
     let mut parts = args.split_whitespace();
     let client = parts.next().and_then(|t| t.parse::<SiteId>().ok());
     let client_nonce = parts.next().and_then(hex_decode::<NONCE_LEN>);
-    let found = client.and_then(|id| offer.keyed.get(&id).map(|k| (id, k)));
-    let (Some(me), Some(client_nonce), Some((client, keyed))) = (offer.me, client_nonce, found)
+    // A peer whose identity is known by it; else a site known here only by
+    // its name, at its address, by the identity it claims (`named`: false).
+    let unnamed = match client {
+        Some(id) if !offer.keyed.contains_key(&id) => offer.unnamed.peer(id, from.ip()),
+        _ => None,
+    };
+    let found = client.and_then(|id| match offer.keyed.get(&id) {
+        Some(k) => Some((id, k, true)),
+        None => unnamed.as_ref().map(|k| (id, k, false)),
+    });
+    let (Some(me), Some(client_nonce), Some((client, keyed, named))) =
+        (offer.me, client_nonce, found)
     else {
         write.write_all(b"NO unknown identity\n").await?;
         bail!("{from} asked with an unknown identity");
@@ -433,6 +493,13 @@ where
         .sync_verify(&[LABEL_REQUEST, &client_nonce, &server_nonce, &body], &tag)
     {
         bail!("{from} sent a wrong sync tag");
+    }
+    // Nothing is taken from a site known only by its name: it fetches.
+    if !named && !body.is_empty() {
+        bail!(
+            "{from} sent its network as {}, a site known here only by its name",
+            client.fingerprint()
+        );
     }
     let reply: String = if body.is_empty() {
         keyed.view.to_string()
@@ -717,6 +784,7 @@ mod tests {
                 )]
                 .into(),
             ),
+            unnamed: Arc::default(),
         };
         let (inputs, _rx) = mpsc::channel(1);
         let server = tokio::spawn(async move {
@@ -766,6 +834,85 @@ mod tests {
                 .unwrap(),
             PushAnswer::Refused("only a client sends its network".into())
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_site_known_only_by_its_name_fetches_from_its_address() {
+        let a = Identity::from_secret([1; 32]);
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let c = Identity::from_secret([3; 32]);
+        let d = Identity::from_secret([4; 32]);
+        // b knows neither a nor c by its identity: a site "a" at 127.0.0.1,
+        // one "c" at 127.0.0.2; d is a site with an identity elsewhere.
+        let serve_at = |sites: Vec<(IpAddr, &str)>| {
+            let b = b.clone();
+            let taken: std::collections::BTreeSet<SiteId> = [b.id(), d.id()].into();
+            let sites: BTreeMap<IpAddr, (String, Arc<str>)> = sites
+                .into_iter()
+                .map(|(ip, name)| (ip, (name.to_string(), Arc::from(format!("for {name}\n")))))
+                .collect();
+            async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let offer = Offer {
+                    me: Some(b.id()),
+                    unnamed: Arc::new(Unnamed {
+                        me: Some(crate::probe::Me(b)),
+                        sites,
+                        taken: Arc::new(taken),
+                    }),
+                    ..Offer::default()
+                };
+                // A push of a site known only by its name never gets there.
+                let (inputs, _) = mpsc::channel(1);
+                let task = tokio::spawn(async move {
+                    loop {
+                        let (stream, from) = listener.accept().await.unwrap();
+                        let _ = serve(stream, from, &offer, &inputs).await;
+                    }
+                });
+                (addr, task)
+            }
+        };
+        let (addr, server) = serve_at(vec![
+            (IpAddr::from([127, 0, 0, 1]), "a"),
+            (IpAddr::from([127, 0, 0, 2]), "c"),
+        ])
+        .await;
+        // a (written by hand with its name at b) fetches what it may see,
+        // with the key it claims, and b's identity comes with it.
+        assert_eq!(fetch_trusting(addr, None, &a).await.unwrap(), "for a\n");
+        let ab = a.pair(&b.id()).unwrap();
+        assert_eq!(
+            fetch_sync(addr, None, a.id(), b.id(), &ab).await.unwrap(),
+            "for a\n"
+        );
+        // It proves the key it claims: with another one it gets nothing.
+        let cb = c.pair(&b.id()).unwrap();
+        assert!(fetch_sync(addr, None, a.id(), b.id(), &cb).await.is_err());
+        // It sends nothing: a site known only by its name only fetches.
+        assert!(
+            push_sync(addr, None, a.id(), b.id(), &ab, "[network]\n")
+                .await
+                .is_err()
+        );
+        // The identity of a site of the network is no claim of another
+        // one, nor is a placeholder.
+        let err = fetch_trusting(addr, None, &d).await.unwrap_err();
+        assert!(err.to_string().contains("unknown identity"), "{err:#}");
+        let placeholder = SiteId::provisional("a");
+        let line = format!("SYNC {placeholder} {}\n", hex_encode(&[0; NONCE_LEN]));
+        let mut plain = TcpStream::connect(addr).await.unwrap();
+        plain.write_all(line.as_bytes()).await.unwrap();
+        let mut text = String::new();
+        let _ = plain.read_to_string(&mut text).await;
+        assert_eq!(text, "NO unknown identity\n");
+        server.abort();
+        // Only from its address: a box elsewhere gets nothing.
+        let (addr, server) = serve_at(vec![(IpAddr::from([127, 0, 0, 2]), "c")]).await;
+        let err = fetch_trusting(addr, None, &a).await.unwrap_err();
+        assert!(err.to_string().contains("unknown identity"), "{err:#}");
         server.abort();
     }
 

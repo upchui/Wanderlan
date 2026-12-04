@@ -205,9 +205,10 @@ where
 }
 
 /// Wire format of the control probes (UDP on the site address), version 3
-/// (`WLP3`), between sites that know each other's identity.
+/// (`WLP3`).
 ///
-/// Every probe carries an HMAC tag with the probe key of the tunnel
+/// Between sites that know each other's identity every probe carries an
+/// HMAC tag with the probe key of the tunnel
 /// ([`crate::identity::PairKeys`]). A request carries the sender's identity,
 /// a nonce of its run and the ports it uses now, all under its tag. The tag
 /// of the reply covers that nonce, the sequence number and the identity of
@@ -216,6 +217,15 @@ where
 /// proves that the peer holds its private key now (no replayed answer). The
 /// padding of MTU probes is outside the tags, so a large probe costs as much
 /// as a small one.
+///
+/// A site sends a peer whose identity it does not know yet (a site written
+/// by hand with its name) a hello instead ([`Probe::Hello`]): a kind of its
+/// own without tag, nonce, ports or padding, with the identity its sender
+/// claims and the revision and fingerprint of its network. The answer
+/// ([`Probe::HelloReply`]) carries the same of the responder and is no
+/// larger. Nothing in either is proven: they only start the sync, whose
+/// exchange proves the keys, and no decoding makes a [`Request`] or a
+/// [`Reply`] of them.
 ///
 /// Older versions (`WLP1`, `WLP2`) do not read these probes, nor these
 /// theirs: every site of a network runs the same version.
@@ -238,9 +248,15 @@ pub mod wire {
     const REPLY_SIGNED: usize = 4 + 1 + 1 + 4 + 2 + 8 + 32;
     /// Size of a reply.
     pub const REPLY_LEN: usize = REPLY_SIGNED + TAG_LEN;
+    /// Size of a hello and of its answer: magic, kind, flags, seq,
+    /// revision, fingerprint, identity of the sender (the start of a
+    /// request, at the same places).
+    pub const HELLO_LEN: usize = 4 + 1 + 1 + 4 + 8 + 32 + KEY_LEN;
 
     const KIND_REQUEST: u8 = 1;
     const KIND_REPLY: u8 = 2;
+    const KIND_HELLO: u8 = 3;
+    const KIND_HELLO_REPLY: u8 = 4;
     const LABEL_REQUEST: &[u8] = b"wlp3 request";
     const LABEL_REPLY: &[u8] = b"wlp3 reply";
 
@@ -312,6 +328,20 @@ pub mod wire {
         pub announce: Announce,
     }
 
+    /// A hello or its answer, as decoded: anonymous, nothing in it is
+    /// proven (anyone can send it, from any address).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Hello {
+        /// Sequence number (in an answer: of the hello it answers).
+        pub seq: u32,
+        /// Flags (none yet).
+        pub flags: u8,
+        /// The sender's configuration state.
+        pub announce: Announce,
+        /// The identity the sender claims.
+        pub sender: SiteId,
+    }
+
     /// A decoded probe.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Probe {
@@ -319,6 +349,11 @@ pub mod wire {
         Request(Request),
         /// An echo reply.
         Reply(Reply),
+        /// A hello: an anonymous request to a peer whose identity the
+        /// sender does not know.
+        Hello(Hello),
+        /// The answer to a hello, as anonymous.
+        HelloReply(Hello),
     }
 
     /// Encodes a request whose IP packet is `ip_size` bytes long (at least
@@ -376,6 +411,29 @@ pub mod wire {
         buf
     }
 
+    /// Encodes a hello of `sender` (this site), without a tag.
+    pub fn hello(seq: u32, announce: &Announce, sender: &SiteId) -> Vec<u8> {
+        hello_of_kind(KIND_HELLO, seq, announce, sender)
+    }
+
+    /// Encodes the answer of `responder` (this site) to `hello`, without a
+    /// tag and as large as the hello.
+    pub fn hello_reply(hello: &Hello, announce: &Announce, responder: &SiteId) -> Vec<u8> {
+        hello_of_kind(KIND_HELLO_REPLY, hello.seq, announce, responder)
+    }
+
+    fn hello_of_kind(kind: u8, seq: u32, announce: &Announce, sender: &SiteId) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(HELLO_LEN);
+        buf.extend_from_slice(MAGIC);
+        buf.push(kind);
+        buf.push(0);
+        buf.extend_from_slice(&seq.to_be_bytes());
+        buf.extend_from_slice(&announce.revision.to_be_bytes());
+        buf.extend_from_slice(&announce.fingerprint);
+        buf.extend_from_slice(sender.as_bytes());
+        buf
+    }
+
     fn array<const N: usize>(buf: &[u8], at: usize) -> Option<[u8; N]> {
         buf.get(at..at + N)?.try_into().ok()
     }
@@ -389,7 +447,8 @@ pub mod wire {
 
     /// Decodes a probe; `None` for anything malformed (and for the probes
     /// of older versions, see [`older`]). The tag is checked with
-    /// [`verify_request`] or [`verify_reply`].
+    /// [`verify_request`] or [`verify_reply`]; a hello and its answer have
+    /// none.
     pub fn decode(buf: &[u8]) -> Option<Probe> {
         if buf.get(..4)? != MAGIC {
             return None;
@@ -417,6 +476,19 @@ pub mod wire {
                 received: u16::from_be_bytes(array(buf, 10)?),
                 announce: announce(buf, 12)?,
             })),
+            kind @ (KIND_HELLO | KIND_HELLO_REPLY) if buf.len() == HELLO_LEN => {
+                let hello = Hello {
+                    seq,
+                    flags,
+                    announce: announce(buf, 10)?,
+                    sender: SiteId::from_bytes(array(buf, 50)?),
+                };
+                Some(if kind == KIND_HELLO {
+                    Probe::Hello(hello)
+                } else {
+                    Probe::HelloReply(hello)
+                })
+            }
             _ => None,
         }
     }
@@ -571,6 +643,69 @@ mod tests {
         assert_eq!(wire::decode(&old), None);
         assert_eq!(wire::decode(&rep[..50]), None);
         assert_eq!(wire::decode(b"XXXX\x01\0\0\0\0"), None);
+    }
+
+    #[test]
+    fn a_hello_and_its_answer_prove_nothing() {
+        use crate::identity::Identity;
+        let a = Identity::from_secret([1; 32]);
+        let b = Identity::from_secret([2; 32]);
+        let ab = a.pair(&b.id()).unwrap();
+        let ba = b.pair(&a.id()).unwrap();
+        let announce = Announce {
+            revision: 7,
+            fingerprint: [9; 32],
+        };
+        let hello = wire::hello(42, &announce, &a.id());
+        assert_eq!(hello.len(), wire::HELLO_LEN);
+        assert_eq!(wire::HELLO_LEN, 82);
+        let Some(Probe::Hello(decoded)) = wire::decode(&hello) else {
+            panic!("a hello");
+        };
+        assert_eq!((decoded.seq, decoded.flags), (42, 0));
+        assert_eq!(decoded.announce, announce);
+        assert_eq!(decoded.sender, a.id());
+        // The answer: the responder's identity and announce, no larger.
+        let theirs = Announce {
+            revision: 8,
+            fingerprint: [3; 32],
+        };
+        let answer = wire::hello_reply(&decoded, &theirs, &b.id());
+        assert_eq!(answer.len(), hello.len());
+        let Some(Probe::HelloReply(r)) = wire::decode(&answer) else {
+            panic!("an answer to a hello");
+        };
+        assert_eq!((r.seq, r.announce, r.sender), (42, theirs, b.id()));
+        // Neither is ever an authenticated request or reply: no decoding
+        // makes one of them, and no key verifies them.
+        for packet in [&hello, &answer] {
+            assert!(!matches!(
+                wire::decode(packet),
+                Some(Probe::Request(_) | Probe::Reply(_))
+            ));
+            for keys in [&ab, &ba] {
+                assert!(!wire::verify_request(packet, keys));
+                for id in [a.id(), b.id()] {
+                    let nonce = [0; wire::NONCE_LEN];
+                    assert!(!wire::verify_reply(packet, &nonce, &id, keys));
+                }
+            }
+        }
+        // Nor the other way round: a request with the kind of a hello is
+        // nothing, and its start a hello without a tag.
+        let nonce = [5u8; wire::NONCE_LEN];
+        let req = wire::request(42, 10, 0, &announce, &a.id(), &nonce, None, &ab);
+        let mut as_hello = req.clone();
+        as_hello[4] = 3;
+        assert_eq!(wire::decode(&as_hello), None);
+        let cut = &as_hello[..wire::HELLO_LEN];
+        assert_eq!(wire::decode(cut), Some(Probe::Hello(decoded)));
+        assert!(!wire::verify_request(cut, &ba));
+        // No padding: a hello has the one size.
+        let mut padded = hello.clone();
+        padded.push(0);
+        assert_eq!(wire::decode(&padded), None);
+        assert_eq!(wire::decode(&hello[..wire::HELLO_LEN - 1]), None);
     }
 
     fn block_on<F: Future>(f: F) -> F::Output {

@@ -10,6 +10,29 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A network written by hand with names comes up again
+
+- Since the control probes of version 3 and the end of the plain
+  `NETWORK` request, two sites that knew each other only by their names
+  (the sites of a network written by hand, at their first start) neither
+  probed each other nor gave each other their network: no claim of an
+  identity got through, and no tunnel came up.
+- A site sends a neighbour whose identity it does not know a **hello**
+  every 5 s: `WLP3` kind 3, 82 bytes, without a tag, with the identity it
+  claims and the revision and fingerprint of its network. Every hello
+  from the address of a neighbour gets an answer as large (kind 4) with
+  the identity and the announce of the responder. Of a neighbour whose
+  identity is not known only what it announces there counts (it starts
+  the sync); a hello confirms no identity, answers no request with a tag,
+  makes no neighbour reachable and says nothing about a neighbour whose
+  identity is known. Once the identity is known, only requests with a tag
+  go there.
+- A site gives a box that asks from the address of a neighbour it knows
+  only by its name (`SYNC`) what that neighbour may see, with the identity
+  the box claims: a key that no site of the network has, which it proves
+  with the sync tag; it fetches only, nothing it sends is taken. With the
+  identity the other answers with, the two sites get each other's claims.
+
 ### The note under a speed test says that its frames speed up
 
 - The note under the table of `wanderlan speedtest` (and of the terminal

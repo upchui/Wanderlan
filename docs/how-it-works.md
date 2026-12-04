@@ -278,11 +278,28 @@ and sends each tunnel neighbour whose identity it knows a request every
 trip and the path MTU, announce the revision and fingerprint of the
 sender's configuration (the sync starts from there), carry the test of a
 client tunnel (see [Tunnel modes and flows](#tunnel-modes-and-flows)) and
-the ports their sender uses now (its peers follow a change at once). A
-site that no box has joined as yet (no identity) is not probed. An answer
-counts for the neighbour that was asked (where the request went, its
-sequence number), wherever it comes from: a client at a new public
+the ports their sender uses now (its peers follow a change at once). An
+answer counts for the neighbour that was asked (where the request went,
+its sequence number), wherever it comes from: a client at a new public
 address answers its server from there.
+
+A neighbour whose identity a site does not know yet (a site written by
+hand with its name, until the sites have exchanged their claims; one that
+no box has joined as yet) gets a **hello** every 5 s instead: the
+identity the sender claims and the revision and fingerprint of its
+configuration, without a tag. A site answers every hello from the address
+of one of its neighbours alike, with its own identity and what it
+announces to that one. Of a neighbour whose identity is not known only
+what it announces in hellos and their answers counts: it starts the sync,
+whose exchange proves the keys (see [Synchronisation](#synchronisation)),
+and the claims of the identities come with the networks. A hello is a
+kind of its own: its answer never answers a request with a tag, it
+confirms no identity, makes no neighbour reachable (no round trip, no
+path MTU) and says nothing about a neighbour whose identity is known
+(where it is, its ports, that it signs). Once a site knows the identity
+of a neighbour, it sends it requests with a tag only; a request with a
+tag of a neighbour whose identity the receiver does not know yet is
+answered with the keys of the identity it claims.
 
 The probes are version 3 (`WLP3`); older versions (`WLP1`, `WLP2`) do
 not read them, nor they theirs, and the log says so once per neighbour:
@@ -312,11 +329,20 @@ the tag is HMAC-SHA256 with the probe key of the tunnel (see
 | revision and fingerprint of the responder's configuration | 8 + 32 |
 | tag over the nonce of the request, the identity of the responder and all of the above | 16 |
 
+| Hello, and its answer: field | Bytes |
+|---|---|
+| `WLP3`, kind 3 (a hello) or 4 (its answer) | 5 |
+| flags (none yet) | 1 |
+| sequence number (of the hello it answers) | 4 |
+| revision and fingerprint of the sender's configuration | 8 + 32 |
+| identity the sender claims | 32 |
+
 A request without padding is 118 bytes (146 as an IPv4 packet, 166 over
-IPv6), a reply 68 (96 and 116). The reply does not carry the identity of
-the responder: the requester knows whom it asked, and a request sent back
-to its own sender gets no valid answer there (the keys of a tunnel are the
-same at both ends). A request counts only if it is newer than every one
+IPv6), a reply 68 (96 and 116), a hello and its answer 82 each (110 and
+130). The reply does not carry the identity of the responder: the
+requester knows whom it asked, and a request sent back to its own sender
+gets no valid answer there (the keys of a tunnel are the same at both
+ends). A request counts only if it is newer than every one
 of the same run of the peer before it (nonce and sequence number), so a
 copy sent again changes nothing; after a change of the control port the
 old socket answers on and sends the peer a request with the new ports.
@@ -333,11 +359,17 @@ site has, another version that computes it otherwise, is not fetched from
 again and again). Every probe carries a tag of the probe key and every
 answer one over the nonce of its request, so an answer proves that the
 neighbour holds its key now. The configuration is fetched with an
-authenticated exchange (`SYNC`): a site gives it only to a neighbour whose
+authenticated exchange (`SYNC`): a site gives it to a neighbour whose
 identity it knows, which proves it holds its key. A site that does not
 know the identity of the neighbour yet (one written by hand with its name)
-takes the one the neighbour answers with; there is no unauthenticated
-request any more. Only a client sends its network to its server. Each
+takes the one the neighbour answers with; and a neighbour that a site
+knows only by its name gets what it may see from that site when it asks
+from its address, with the identity it claims (a key that no site of the
+network has, which it proves; the address is all such a site is known
+by). So two sites that know each other only by their names (the start of
+a network written by hand) exchange their claims; there is no
+unauthenticated request any more. Only a client sends its network to its
+server (a client known only by its name sends nothing). Each
 neighbour is told the version it should have: servers and the uplink the
 whole configuration of this site, a client only its own part. A site that sees a newer version fetches it over
 TCP and applies it; a server that sees changes of one of its clients fetches

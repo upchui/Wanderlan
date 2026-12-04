@@ -341,11 +341,13 @@ impl Controller {
                 ))
             }))
             .collect();
+        let unnamed = self.unnamed_peers(&peers, &texts);
         self.offer.send_replace(Offer {
             bind,
             former,
             me: self.own_id(),
             keyed: Arc::new(keyed),
+            unnamed: Arc::new(unnamed),
         });
         // Keepalives through the tunnel to the uplink through NAT.
         let interfaces: Vec<String> = self.config.as_ref().map_or_else(Vec::new, |cfg| {
@@ -398,6 +400,42 @@ impl Controller {
         };
         self.former_binds.retain(|(a, _)| !taken(a.port()));
         self.last_bind = Some(new);
+    }
+
+    /// The direct peers this site knows only by their name, with what each
+    /// gets (`texts`; see [`sync_net::Unnamed`]). None while the own entry
+    /// does not carry this box's identity (its claim is not in the network
+    /// yet, or another box joined as this site).
+    fn unnamed_peers(
+        &self,
+        peers: &BTreeMap<SiteId, IpAddr>,
+        texts: &BTreeMap<SiteId, String>,
+    ) -> sync_net::Unnamed {
+        let (Some(identity), Some(cfg)) = (&self.identity, &self.config) else {
+            return sync_net::Unnamed::default();
+        };
+        if cfg.self_id() != identity.id() {
+            return sync_net::Unnamed::default();
+        }
+        let sites = peers
+            .iter()
+            .filter(|(id, _)| id.is_provisional())
+            .filter_map(|(id, address)| {
+                let view = Arc::from(texts.get(id)?.as_str());
+                Some((*address, (self.peer_label(*id), view)))
+            })
+            .collect();
+        let taken = cfg
+            .network
+            .sites
+            .iter()
+            .filter_map(config::Site::own_id)
+            .collect();
+        sync_net::Unnamed {
+            me: Some(Me(identity.clone())),
+            sites,
+            taken: Arc::new(taken),
+        }
     }
 
     /// A former control port is closed once every direct peer has sent a

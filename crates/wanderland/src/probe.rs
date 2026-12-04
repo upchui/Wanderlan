@@ -8,16 +8,27 @@
 //!
 //! The probes run between sites that know each other's identity (`WLP3`,
 //! see [`wire`]): every probe carries an HMAC tag of the tunnel's probe key.
-//! A peer whose identity is not known (no box joined as that site yet) is
-//! not probed; its requests are answered with the identity they claim. The
-//! first valid answer confirms the peer (its tunnel may come up); an answer
-//! with a wrong tag means another box answers at its address. A peer counts
-//! as reachable only with valid answers. An answer counts for the peer that
-//! was probed (where the probe went, its sequence number), wherever it
-//! comes from: a client at a new address answers its challenge from there,
-//! and clients behind one NAT share an address. Probes of older versions
-//! (`WLP1`, `WLP2`) are not read: every site of a network runs the same
-//! version of them.
+//! The first valid answer confirms the peer (its tunnel may come up); an
+//! answer with a wrong tag means another box answers at its address. A peer
+//! counts as reachable only with valid answers. An answer counts for the
+//! peer that was probed (where the probe went, its sequence number),
+//! wherever it comes from: a client at a new address answers its challenge
+//! from there, and clients behind one NAT share an address. Probes of older
+//! versions (`WLP1`, `WLP2`) are not read: every site of a network runs the
+//! same version of them.
+//!
+//! A peer whose identity this site does not know yet (a site written by
+//! hand with its name, or no box joined as it yet) gets a hello every few
+//! seconds instead (see [`hello_peer`]): anonymous, with the identity this
+//! site claims and the revision and fingerprint of its network, answered
+//! alike from the address of a peer. Of such a peer only what it announces
+//! counts: that starts the sync, whose exchange proves the keys, and the
+//! claims of the identities come with the networks. A hello or its answer
+//! never answers an authenticated probe, proves no identity, makes no peer
+//! reachable, and says nothing about a peer whose identity is known (where
+//! it is, its ports, that it signs). The authenticated requests of a peer
+//! whose identity is not known are answered with the keys of the identity
+//! they claim.
 //!
 //! The probes between a client and its server also run the test whether
 //! the server reaches the client directly (see `wanderlan_core::nat`): the
@@ -191,7 +202,7 @@ pub struct ProbeConfig {
     /// This box's identity; without it nothing is probed or answered.
     pub me: Option<Me>,
     /// The keys towards the peers whose identity is known: only those are
-    /// probed.
+    /// probed; the others get hellos (see [`hello_peer`]).
     pub keys: BTreeMap<SiteId, PeerKeys>,
     /// Peers this site never sends anything to first (its clients with a
     /// key, maybe behind NAT): probed only where their authenticated probes
@@ -535,6 +546,9 @@ struct Shared {
     /// the control port (see [`run`]).
     seq: Arc<AtomicU32>,
     config: watch::Receiver<ProbeConfig>,
+    /// The hellos waiting for their answer: apart from `pending`, so that
+    /// an answer to a hello never answers an authenticated probe.
+    hellos: Mutex<HashMap<PendingKey, oneshot::Sender<wire::Hello>>>,
     /// The nonce of this run, in every request.
     nonce: wire::Nonce,
     /// When this run began: a peer that took the run before it takes this
@@ -691,6 +705,7 @@ async fn run(
             pending: Mutex::new(HashMap::new()),
             seq,
             config: config.clone(),
+            hellos: Mutex::new(HashMap::new()),
             nonce,
             began,
             claimed: Mutex::new(HashMap::new()),
@@ -914,15 +929,21 @@ async fn bind_socket(bind: SocketAddr) -> anyhow::Result<UdpSocket> {
     Ok(UdpSocket::from_std(socket)?)
 }
 
-/// What a probe task is for: where a peer is probed, with which key, and
-/// whether only where its requests come from (a passive client): a change
-/// starts its prober anew.
-type Target = (SocketAddr, SiteId, bool);
+/// What the task of a peer is for: a change starts it anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// Probes (a peer whose identity is known): where, with which key, and
+    /// whether only where its requests come from (a passive client).
+    Probe(SocketAddr, SiteId, bool),
+    /// Hellos to a peer whose identity is not known (see [`hello_peer`]).
+    Hello(SocketAddr),
+}
 
 /// Starts and stops the per-peer tasks to match the configured peers. A
 /// peer with another address or identity gets a new task and starts over;
-/// one whose identity is not known gets none (no box joined as that site
-/// yet; nothing could prove that the answers are its).
+/// one whose identity is not known gets hellos only (no box joined as that
+/// site yet, or the sites have not exchanged their claims: nothing could
+/// prove that the answers are its), until it is known.
 fn sync_probers(
     probers: &mut BTreeMap<SiteId, (Target, JoinHandle<()>)>,
     config: &ProbeConfig,
@@ -932,9 +953,11 @@ fn sync_probers(
 ) {
     let target = |name: &SiteId| {
         config.me.as_ref()?;
-        let id = config.keys.get(name)?.id;
-        let addr = config.peers.get(name)?;
-        Some((*addr, id, config.passive.contains(name)))
+        let addr = *config.peers.get(name)?;
+        Some(match config.keys.get(name) {
+            Some(k) => Target::Probe(addr, k.id, config.passive.contains(name)),
+            None => Target::Hello(addr),
+        })
     };
     probers.retain(|name, (current, task)| {
         // A task that ended (it never should) is started again below.
@@ -968,13 +991,11 @@ fn sync_probers(
         let Some(current) = target(name) else {
             continue;
         };
-        let task = tokio::spawn(probe_peer(
-            shared.clone(),
-            *name,
-            *addr,
-            table.clone(),
-            events.clone(),
-        ));
+        let (shared, table, events) = (shared.clone(), table.clone(), events.clone());
+        let task = match current {
+            Target::Probe(..) => tokio::spawn(probe_peer(shared, *name, *addr, table, events)),
+            Target::Hello(to) => tokio::spawn(hello_peer(shared, *name, to, table, events)),
+        };
         probers.insert(*name, (current, task));
     }
 }
@@ -1006,6 +1027,23 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 if let Some(peer) = answer(&shared, from, &reply, packet) {
                     note_announce(&table, &events, peer, reply.announce);
                 }
+                continue;
+            }
+            // The answer to a hello: for the hello that went there with its
+            // number, never for an authenticated probe.
+            Some(wire::Probe::HelloReply(hello)) => {
+                let waiting = shared
+                    .hellos
+                    .lock()
+                    .ok()
+                    .and_then(|mut h| h.remove(&(from, hello.seq)));
+                if let Some(tx) = waiting {
+                    let _ = tx.send(hello);
+                }
+                continue;
+            }
+            Some(wire::Probe::Hello(hello)) => {
+                answer_hello(&shared, &table, &events, from, &hello).await;
                 continue;
             }
             // Of an older version: said once per peer (at its address).
@@ -1118,6 +1156,43 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 c.insert(peer, from);
             }
         }
+    }
+}
+
+/// Answers a hello from the address of a peer (or of a former one that is
+/// still answered) with this site's identity and what it announces to that
+/// peer. The hello proves nothing: of a direct peer whose identity this
+/// site does not know, what it announces counts (it starts the sync, which
+/// proves the keys), and that it probes this control port; of a peer whose
+/// identity is known, nothing.
+async fn answer_hello(
+    shared: &Shared,
+    table: &ProbeTable,
+    events: &mpsc::Sender<ProbeEvent>,
+    from: SocketAddr,
+    hello: &wire::Hello,
+) {
+    let (peer, direct, keyed, announce, me) = {
+        let cfg = shared.config.borrow();
+        let Some((peer, direct)) = cfg.peer_at(from.ip()) else {
+            debug!("ignoring hello from {from}, not a peer");
+            return;
+        };
+        let keyed = cfg.keys.contains_key(&peer);
+        (peer, direct, keyed, cfg.announce_of(peer), cfg.me.clone())
+    };
+    // Without an identity this site has nothing to say; its own hello sent
+    // back gets no answer.
+    let Some(me) = me.filter(|m| m.0.id() != hello.sender) else {
+        return;
+    };
+    if direct && !keyed {
+        note_hello(table, events, peer, hello.announce);
+        note_request(table, events, peer, None);
+    }
+    let reply = wire::hello_reply(hello, &announce, &me.0.id());
+    if let Err(e) = shared.socket.send_to(&reply, from).await {
+        debug!("cannot answer hello from {from}: {e}");
     }
 }
 
@@ -1333,13 +1408,36 @@ fn note_announce(
     peer: SiteId,
     announce: wire::Announce,
 ) {
+    note_announced(table, events, peer, announce, true);
+}
+
+/// Notes what a peer whose identity this site does not know announced in a
+/// hello or in the answer to one: like [`note_announce`], but nothing about
+/// the peer (a hello proves nothing, not that it signs).
+fn note_hello(
+    table: &ProbeTable,
+    events: &mpsc::Sender<ProbeEvent>,
+    peer: SiteId,
+    announce: wire::Announce,
+) {
+    note_announced(table, events, peer, announce, false);
+}
+
+/// [`note_announce`] (`authenticated`) or [`note_hello`].
+fn note_announced(
+    table: &ProbeTable,
+    events: &mpsc::Sender<ProbeEvent>,
+    peer: SiteId,
+    announce: wire::Announce,
+    authenticated: bool,
+) {
     let changed = match table.write() {
         Ok(mut t) => {
             let entry = t.entry(peer).or_default();
             let changed = entry.announce != Some(announce);
             entry.announce = Some(announce);
             entry.announced_at = Some(Instant::now());
-            entry.signs = true;
+            entry.signs |= authenticated;
             changed
         }
         Err(_) => false,
@@ -1492,7 +1590,8 @@ impl Drop for WithoutDf<'_> {
     }
 }
 
-/// Removes a waiting probe when the wait ends, however it ends.
+/// Removes a waiting probe or hello when the wait ends, however it ends
+/// (each has a sequence number of its own).
 struct PendingGuard<'a> {
     shared: &'a Shared,
     key: PendingKey,
@@ -1503,7 +1602,71 @@ impl Drop for PendingGuard<'_> {
         if let Ok(mut p) = self.shared.pending.lock() {
             p.remove(&self.key);
         }
+        if let Ok(mut h) = self.shared.hellos.lock() {
+            h.remove(&self.key);
+        }
     }
+}
+
+/// Hellos to a peer whose identity this site does not know yet (a site
+/// written by hand with its name), one every [`RTT_INTERVAL`] at `to`: what
+/// the answer announces counts (it starts the sync, which proves the keys
+/// and brings the claims of the identities); the identity the peer claims
+/// in it is only told. Nothing more: no reachability, no round trip, no
+/// path MTU, no identity confirmed (its tunnel needs the keys anyway).
+async fn hello_peer(
+    shared: Arc<Shared>,
+    name: SiteId,
+    to: SocketAddr,
+    table: ProbeTable,
+    events: mpsc::Sender<ProbeEvent>,
+) {
+    let mut claimed: Option<SiteId> = None;
+    loop {
+        let sent = Instant::now();
+        if let Some(answer) = hello_once(&shared, name, to, RTT_TIMEOUT).await {
+            if claimed != Some(answer.sender) {
+                claimed = Some(answer.sender);
+                info!(
+                    "\"{}\" ({to}) answers as identity {}, which this site takes with the network (sync) only",
+                    label(&shared, name),
+                    answer.sender.fingerprint()
+                );
+            }
+            // Its identity may have become known meanwhile: then only its
+            // authenticated probes count.
+            if !shared.config.borrow().keys.contains_key(&name) {
+                note_hello(&table, &events, name, answer.announce);
+            }
+        }
+        tokio::time::sleep(RTT_INTERVAL.saturating_sub(sent.elapsed())).await;
+    }
+}
+
+/// Sends one hello to `name` at `to` and waits for its answer from there
+/// (`None`: none came in time, or this box has no identity).
+async fn hello_once(
+    shared: &Shared,
+    name: SiteId,
+    to: SocketAddr,
+    timeout: Duration,
+) -> Option<wire::Hello> {
+    let (announce, me) = {
+        let cfg = shared.config.borrow();
+        (cfg.announce_of(name), cfg.me.clone())
+    };
+    let me = me?;
+    let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
+    let packet = wire::hello(seq, &announce, &me.0.id());
+    let (tx, rx) = oneshot::channel();
+    let key = (to, seq);
+    if let Ok(mut h) = shared.hellos.lock() {
+        h.insert(key, tx);
+    }
+    // Removed again also when the task is aborted while waiting.
+    let _pending = PendingGuard { shared, key };
+    shared.socket.send_to(&packet, to).await.ok()?;
+    tokio::time::timeout(timeout, rx).await.ok()?.ok()
 }
 
 /// Probing loop for one peer: reachability every few seconds, path MTU when
@@ -2226,6 +2389,7 @@ mod tests {
             pending: Mutex::new(HashMap::new()),
             seq: Arc::new(AtomicU32::new(1)),
             config: rx,
+            hellos: Mutex::new(HashMap::new()),
             nonce: crate::random::bytes().unwrap(),
             began: Instant::now(),
             claimed: Mutex::new(HashMap::new()),
@@ -2382,6 +2546,128 @@ mod tests {
         let (unknown, _) = service(&a, None).await;
         let out = probe_once(&unknown, OTHER, port(&sb), RTT_SIZE, wait).await;
         assert_eq!(out, Outcome::Lost);
+    }
+
+    /// The events of a service so far.
+    fn drain(events: &mut mpsc::Receiver<ProbeEvent>) -> Vec<ProbeEvent> {
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn hellos_bring_the_announces_of_peers_whose_identity_is_not_known() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let wait = Duration::from_millis(500);
+        // Neither knows the other's identity (a network written by hand).
+        let (sa, table_a, mut events_a) = service_with(&a, None, "127.0.0.1:0", |c| {
+            c.announce.revision = 5;
+        })
+        .await
+        .unwrap();
+        let (sb, table_b, mut events_b) = service_with(&b, None, "127.0.0.1:0", |c| {
+            c.announce.revision = 6;
+        })
+        .await
+        .unwrap();
+        // The answer names b and what it announces.
+        let answer = hello_once(&sa, OTHER, port(&sb), wait).await.unwrap();
+        assert_eq!((answer.sender, answer.announce.revision), (b.id(), 6));
+        // b took what a announced, and nothing else: no reachability, no
+        // identity, not that a signs.
+        let heard = table_b.read().unwrap().get(&OTHER).cloned().unwrap();
+        assert_eq!(heard.announce.map(|a| a.revision), Some(5));
+        assert!(heard.requested_at.is_some());
+        assert!(!heard.signs && !heard.reachable);
+        assert!(heard.identity.is_none() && heard.last_reply_at.is_none());
+        assert!(heard.ports.is_none() && heard.control_at.is_none());
+        let told = drain(&mut events_b);
+        assert!(
+            matches!(&told[..], [ProbeEvent::Announce { peer: OTHER, announce }] if announce.revision == 5),
+            "{told:?}"
+        );
+        // The task of a peer without a key sends hellos and takes the
+        // announce of the answers alike.
+        let task = tokio::spawn(hello_peer(
+            sa.clone(),
+            OTHER,
+            port(&sb),
+            table_a.clone(),
+            mpsc::channel(16).0,
+        ));
+        let mut tries = 0;
+        while announced(&table_a, OTHER).is_none() && tries < 50 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tries += 1;
+        }
+        task.abort();
+        assert_eq!(announced(&table_a, OTHER), Some(6));
+        let heard = table_a.read().unwrap().get(&OTHER).cloned().unwrap();
+        assert!(!heard.signs && !heard.reachable && heard.identity.is_none());
+        assert!(drain(&mut events_a).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hello_never_counts_as_authenticated() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let wait = Duration::from_millis(500);
+        // b knows a's identity: a hello from a's address is answered (a
+        // learns b's announce), but counts for nothing at b.
+        let (sb, table_b, mut events_b) = service_with(&b, Some(a.id()), "127.0.0.1:0", |c| {
+            c.announce.revision = 6;
+        })
+        .await
+        .unwrap();
+        let (sa, _) = service(&a, None).await;
+        let answer = hello_once(&sa, OTHER, port(&sb), wait).await.unwrap();
+        assert_eq!((answer.sender, answer.announce.revision), (b.id(), 6));
+        assert!(table_b.read().unwrap().get(&OTHER).is_none());
+        assert!(drain(&mut events_b).is_empty());
+
+        // An answer to a hello never answers an authenticated probe, even
+        // with its sequence number from the address probed.
+        let fake = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fake_at = fake.local_addr().unwrap();
+        let claimed = b.id();
+        let responder = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, from)) = fake.recv_from(&mut buf).await {
+                let Some(wire::Probe::Request(r)) = wire::decode(&buf[..n]) else {
+                    continue;
+                };
+                let hello = wire::Hello {
+                    seq: r.seq,
+                    flags: 0,
+                    announce: wire::Announce {
+                        revision: 9,
+                        fingerprint: [0; 32],
+                    },
+                    sender: claimed,
+                };
+                let answer = wire::hello_reply(&hello, &hello.announce, &claimed);
+                let _ = fake.send_to(&answer, from).await;
+            }
+        });
+        let (keyed, table_keyed, mut events_keyed) =
+            service_with(&a, Some(b.id()), "127.0.0.1:0", |_| {})
+                .await
+                .unwrap();
+        let out = probe_once(&keyed, OTHER, fake_at, RTT_SIZE, wait).await;
+        assert_eq!(out, Outcome::Lost);
+        assert_eq!(announced(&table_keyed, OTHER), None);
+        assert!(drain(&mut events_keyed).is_empty());
+        responder.abort();
+
+        // A peer with a key is probed, only one without gets hellos.
+        let (events, _rx) = mpsc::channel(16);
+        for (service, hellos) in [(&keyed, false), (&sa, true)] {
+            let mut probers = BTreeMap::new();
+            let cfg = service.config.borrow().clone();
+            sync_probers(&mut probers, &cfg, service, &table_keyed, &events);
+            let (target, task) = probers.remove(&OTHER).unwrap();
+            task.abort();
+            assert_eq!(matches!(target, Target::Hello(_)), hellos, "{target:?}");
+        }
     }
 
     #[tokio::test]
