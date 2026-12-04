@@ -219,7 +219,8 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   a confirmed copy there, and the warning says why.
 - `wanderlan network add` made the directories of the new network through
   a link where `networks` or that directory was. It refuses now ("… is
-  no directory of its own").
+  no directory of its own"), also where a state directory left behind has
+  a link at its confirmed copy (the daemon would leave that network out).
 
 ### A site known only by its name may be renamed meanwhile
 
