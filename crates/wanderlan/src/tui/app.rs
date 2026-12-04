@@ -199,6 +199,10 @@ pub struct App {
     /// The answer to the last apply from here, as a review in the state
     /// Applied: `a` shows it again while the change waits.
     unconfirmed: Option<Review>,
+    /// What runs while that change waits (revision and fingerprints, from
+    /// the first status after its apply): another change in its place runs
+    /// something else.
+    unconfirmed_runs: Option<String>,
     /// A join to this site ended; the next configuration tells how.
     join_ended: Option<String>,
     /// This site joined (via, site): the configuration it runs tells who
@@ -273,6 +277,7 @@ impl App {
             apply_when_settled: false,
             applying: None,
             unconfirmed: None,
+            unconfirmed_runs: None,
             join_ended: None,
             joined_hint: None,
             join_wait: None,

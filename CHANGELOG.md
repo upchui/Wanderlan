@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The terminal UI names only its own unconfirmed change
+
+- The banner "UNCONFIRMED CHANGE" of the terminal UI names what its last
+  apply changed, and `a` shows it again. Where that change was confirmed
+  or rolled back elsewhere and another one applied (`wanderlan apply`)
+  before the UI looked again, the new change got the old name and the old
+  review. The name now belongs to what runs while the change waits;
+  another change shows the banner without it.
+
 ### `wanderlan check` answers UNKNOWN to wrong arguments
 
 - A monitoring check that cannot ask is UNKNOWN (exit code 3). `wanderlan

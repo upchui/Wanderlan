@@ -300,6 +300,26 @@ impl App {
                 self.on_pending_ended(status.state, fx);
             }
         }
+        // The answer to the apply from here belongs to the change that
+        // waits since: one in its place (that one confirmed or rolled back
+        // elsewhere and another applied between two statuses) runs other
+        // content and does not get its label.
+        if self.unconfirmed.is_some()
+            && status
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.source == ChangeSource::Local)
+        {
+            let runs = format!(
+                "{} {} {}",
+                status.revision, status.fingerprint, status.local_fingerprint
+            );
+            match &self.unconfirmed_runs {
+                None => self.unconfirmed_runs = Some(runs),
+                Some(before) if *before != runs => self.unconfirmed = None,
+                Some(_) => {}
+            }
+        }
         if status.invites == 0 {
             self.invitation = None;
         }
@@ -600,6 +620,7 @@ impl App {
         }
         let origin = shown.as_ref().map_or(Origin::Draft, |r| r.origin);
         // Kept for `a` while the change waits (a setting opens no window).
+        self.unconfirmed_runs = None;
         self.unconfirmed = Some(shown.unwrap_or_else(|| Review {
             origin,
             label: label.clone(),

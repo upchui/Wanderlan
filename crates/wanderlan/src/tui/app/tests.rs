@@ -797,6 +797,50 @@ fn a_shows_what_the_unconfirmed_change_did() {
 }
 
 #[test]
+fn a_change_in_place_of_the_one_applied_here_does_not_get_its_label() {
+    let mut app = connected();
+    if let Some(d) = &mut app.draft {
+        d.network.vlans = VlanSet::from_range(10, 60);
+        d.revalidate();
+    }
+    app.update(ch('a'));
+    app.update(key(KeyCode::Enter));
+    app.update(reply(
+        Request::Apply(ApplyParams {
+            config: ConfigInput {
+                network: String::new(),
+                local: String::new(),
+            },
+            base_revision: Some(7),
+            timeout_secs: None,
+        }),
+        Reply::Applied(Applied {
+            confirm_within_secs: 60,
+            diff: String::new(),
+            changes: Vec::new(),
+            warnings: Vec::new(),
+        }),
+    ));
+    app.update(key(KeyCode::Esc));
+    with_pending(&mut app, ChangeSource::Local);
+    with_pending(&mut app, ChangeSource::Local);
+    assert_eq!(
+        app.unconfirmed().map(|r| r.label.as_str()),
+        Some("the draft (1 change)")
+    );
+    // Confirmed elsewhere and another one applied (by the command line)
+    // between two statuses: it runs something else.
+    let mut status = fixtures::status();
+    status.local_fingerprint = "another".into();
+    status.pending = Some(PendingChange {
+        remaining_secs: 60,
+        source: ChangeSource::Local,
+    });
+    app.update(reply(Request::Status, Reply::Status(Box::new(status))));
+    assert!(app.unconfirmed().is_none());
+}
+
+#[test]
 fn an_invitation_carries_the_rules_of_the_form() {
     let mut app = connected();
     app.update(ch('2'));
