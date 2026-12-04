@@ -1106,39 +1106,40 @@ pub fn delete_upnp_script() -> String {
 }
 
 /// The hash of the table of the port mappings in the output of `nft -j
-/// list tables`, if it is there.
-pub fn parse_upnp_table(json: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    value
-        .get("nftables")?
-        .as_array()?
-        .iter()
-        .find_map(|object| {
-            let table = object.get("table")?;
-            (table.get("name").and_then(|n| n.as_str()) == Some(UPNP_TABLE)).then(|| {
-                table
-                    .get("comment")
-                    .and_then(|c| c.as_str())
-                    .and_then(|c| c.strip_prefix(UPNP_COMMENT_PREFIX))
-                    .unwrap_or("?")
-                    .to_string()
-            })
-        })
+/// list tables`, if it is there. Output that cannot be read is an error,
+/// not a table gone.
+pub fn parse_upnp_table(json: &str) -> SysResult<Option<String>> {
+    let value = super::nft::read_json("list nftables tables", json)?;
+    Ok(listed(&value)
+        .filter_map(|object| object.get("table"))
+        .find(|table| table.get("name").and_then(|n| n.as_str()) == Some(UPNP_TABLE))
+        .map(|table| {
+            table
+                .get("comment")
+                .and_then(|c| c.as_str())
+                .and_then(|c| c.strip_prefix(UPNP_COMMENT_PREFIX))
+                .unwrap_or("?")
+                .to_string()
+        }))
 }
 
-/// The base chains of other tables on the forward hook that drop what they
-/// do not accept (Docker, ufw): a packet must pass all of them, so the
-/// breakout's forwarding does not work through them. From `nft -j list
-/// chains`.
-pub fn forward_drops(json: &str) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
-        return Vec::new();
-    };
+/// The objects in the list "nftables" of what [`super::nft::read_json`]
+/// read.
+fn listed(value: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
     value
         .get("nftables")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
+}
+
+/// The base chains of other tables on the forward hook that drop what they
+/// do not accept (Docker, ufw): a packet must pass all of them, so the
+/// breakout's forwarding does not work through them. From `nft -j list
+/// chains`; output that cannot be read is an error.
+pub fn forward_drops(json: &str) -> SysResult<Vec<String>> {
+    let value = super::nft::read_json("list nftables chains", json)?;
+    Ok(listed(&value)
         .filter_map(|item| item.get("chain"))
         .filter(|c| {
             c.get("hook").and_then(serde_json::Value::as_str) == Some("forward")
@@ -1154,15 +1155,19 @@ pub fn forward_drops(json: &str) -> Vec<String> {
                 text("name")
             )
         })
-        .collect()
+        .collect())
 }
 
-/// Reads [`forward_drops`] from the system.
+/// Reads [`forward_drops`] from the system (none where that fails: only
+/// the status hints at them).
 pub async fn read_forward_drops() -> Vec<String> {
-    match super::nft_ip::nft_json("list nftables chains", &["list", "chains"]).await {
-        Ok(json) => forward_drops(&json),
-        Err(_) => Vec::new(),
-    }
+    super::nft_ip::nft_json("list nftables chains", &["list", "chains"])
+        .await
+        .and_then(|json| forward_drops(&json))
+        .unwrap_or_else(|e| {
+            tracing::debug!("{e}");
+            Vec::new()
+        })
 }
 
 /// Whether this kernel (and nft) can have the fast path, or why not (what
@@ -1200,16 +1205,11 @@ pub async fn probe_fastpath() -> Result<(), String> {
 }
 
 /// The devices of the flowtable of the fast path in the output of `nft -j
-/// list flowtables` (one device is a string there, several a list).
-pub fn parse_flowtable(json: &str) -> BTreeSet<String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
-        return BTreeSet::new();
-    };
-    value
-        .get("nftables")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
+/// list flowtables` (one device is a string there, several a list); output
+/// that cannot be read is an error.
+pub fn parse_flowtable(json: &str) -> SysResult<BTreeSet<String>> {
+    let value = super::nft::read_json("list nftables flowtables", json)?;
+    Ok(listed(&value)
         .filter_map(|item| item.get("flowtable"))
         .filter(|f| {
             let is = |k: &str, v: &str| f.get(k).and_then(serde_json::Value::as_str) == Some(v);
@@ -1223,7 +1223,7 @@ pub fn parse_flowtable(json: &str) -> BTreeSet<String> {
                 .collect(),
             _ => Vec::new(),
         })
-        .collect()
+        .collect())
 }
 
 /// The hash of the rules (16 hex digits).
@@ -1257,30 +1257,25 @@ pub fn delete_script(old_bridge: bool) -> String {
 
 /// The hash of the table from `nft -j list tables`: `None` without it,
 /// `"?"` without the comment of wanderlan.
-pub fn parse_tables(json: &str) -> Option<String> {
-    tables(json)
+pub fn parse_tables(json: &str) -> SysResult<Option<String>> {
+    Ok(tables(json)?
         .into_iter()
         .find(|(family, _)| family == "inet")
-        .map(|(_, hash)| hash)
+        .map(|(_, hash)| hash))
 }
 
 /// True if the table `bridge wanderlan-breakout` of 1.1.x is in the output
 /// of `nft -j list tables`.
-pub fn parse_old_bridge(json: &str) -> bool {
-    tables(json).iter().any(|(family, _)| family == "bridge")
+pub fn parse_old_bridge(json: &str) -> SysResult<bool> {
+    Ok(tables(json)?.iter().any(|(family, _)| family == "bridge"))
 }
 
 /// The tables named [`TABLE`] in the output of `nft -j list tables`: their
-/// family and the hash in their comment (`"?"` without).
-fn tables(json: &str) -> Vec<(String, String)> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
-        return Vec::new();
-    };
-    value
-        .get("nftables")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
+/// family and the hash in their comment (`"?"` without). Output that
+/// cannot be read is an error, not the tables gone.
+fn tables(json: &str) -> SysResult<Vec<(String, String)>> {
+    let value = super::nft::read_json("list nftables tables", json)?;
+    Ok(listed(&value)
         .filter_map(|object| object.get("table"))
         .filter(|table| table.get("name").and_then(|n| n.as_str()) == Some(TABLE))
         .map(|table| {
@@ -1297,7 +1292,7 @@ fn tables(json: &str) -> Vec<(String, String)> {
                 .to_string();
             (family, hash)
         })
-        .collect()
+        .collect())
 }
 
 /// The interfaces the uplinks can be: what the box knows about each.
@@ -1973,7 +1968,12 @@ mod tests {
             {"chain": {"family": "ip", "table": "filter", "name": "FORWARD", "hook": "forward", "policy": "drop"}},
             {"chain": {"family": "inet", "table": "wanderlan-breakout", "name": "forward", "hook": "forward", "policy": "drop"}},
             {"chain": {"family": "inet", "table": "x", "name": "fw", "hook": "forward", "policy": "accept"}}]}"#;
-        assert_eq!(forward_drops(json), ["table ip filter chain FORWARD"]);
+        assert_eq!(
+            forward_drops(json).unwrap(),
+            ["table ip filter chain FORWARD"]
+        );
+        // Output that cannot be read is no "none".
+        assert!(forward_drops("").is_err());
     }
 
     #[test]
@@ -2128,13 +2128,14 @@ mod tests {
             {"flowtable": {"family": "inet", "name": "ft", "table": "wanderlan-breakout", "hook": "ingress", "prio": 0, "dev": ["ens18", "wlbo44"]}},
             {"flowtable": {"family": "inet", "name": "ft", "table": "other", "hook": "ingress", "prio": 0, "dev": "eth9"}}]}"#;
         assert_eq!(
-            parse_flowtable(json),
+            parse_flowtable(json).unwrap(),
             ["ens18", "wlbo44"].map(String::from).into()
         );
         // One device alone is no list.
         let one = r#"{"nftables": [{"flowtable": {"family": "inet", "name": "ft", "table": "wanderlan-breakout", "dev": "wlbo44"}}]}"#;
-        assert_eq!(parse_flowtable(one), ["wlbo44".to_string()].into());
-        assert!(parse_flowtable(r#"{"nftables": []}"#).is_empty());
+        assert_eq!(parse_flowtable(one).unwrap(), ["wlbo44".to_string()].into());
+        assert!(parse_flowtable(r#"{"nftables": []}"#).unwrap().is_empty());
+        assert!(parse_flowtable("{\"nftables\": [").is_err());
     }
 
     #[test]
@@ -2143,13 +2144,25 @@ mod tests {
             {"table": {"family": "bridge", "name": "wanderlan-breakout", "comment": "wanderlan breakout abc"}},
             {"table": {"family": "inet", "name": "wanderlan-breakout", "comment": "wanderlan breakout abc"}}]}"#;
         // (1.1.x wrote both.)
-        assert_eq!(parse_tables(json).as_deref(), Some("abc"));
-        assert!(parse_old_bridge(json));
+        assert_eq!(parse_tables(json).unwrap().as_deref(), Some("abc"));
+        assert!(parse_old_bridge(json).unwrap());
         let other =
             r#"{"nftables": [{"table": {"family": "inet", "name": "wanderlan-breakout"}}]}"#;
-        assert_eq!(parse_tables(other).as_deref(), Some("?"));
-        assert!(!parse_old_bridge(other));
-        assert_eq!(parse_tables(r#"{"nftables": []}"#), None);
+        assert_eq!(parse_tables(other).unwrap().as_deref(), Some("?"));
+        assert!(!parse_old_bridge(other).unwrap());
+        assert_eq!(parse_tables(r#"{"nftables": []}"#).unwrap(), None);
+        // The table of the port mappings, by its comment too.
+        let upnp = r#"{"nftables": [{"table": {"family": "inet", "name": "wanderlan-upnp", "comment": "wanderlan upnp def"}}]}"#;
+        assert_eq!(parse_upnp_table(upnp).unwrap().as_deref(), Some("def"));
+        assert_eq!(parse_upnp_table(other).unwrap(), None);
+        // Output that cannot be read (cut off, an error of nft, without
+        // its list) is an error, not the tables gone: the tables are then
+        // removed all the same at the end ([`BreakoutOps::delete_breakout`]).
+        for unreadable in ["", "{\"nftables\": [", "{\"error\": 1}"] {
+            assert!(parse_tables(unreadable).is_err(), "{unreadable}");
+            assert!(parse_old_bridge(unreadable).is_err(), "{unreadable}");
+            assert!(parse_upnp_table(unreadable).is_err(), "{unreadable}");
+        }
     }
 
     #[test]

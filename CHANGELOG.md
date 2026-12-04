@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Unreadable output of nft no longer leaves the port forwards behind
+
+- Output of `nft -j` that could not be read still counted as "no table"
+  for the tables of the breakout and of the UPnP ports, and as "none"
+  for the flowtable and the firewalls in the way: when the daemon
+  stopped, the rules of the port forwards and UPnP ports could stay. It
+  is now an error, which the reconciliation reports, and the stop
+  removes the tables all the same.
+
 ### An interface plugged in later asks for its IPv6 router again
 
 - With a breakout over IPv6, every interface that takes router

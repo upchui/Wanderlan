@@ -599,12 +599,14 @@ struct Tables {
     upnp: Option<String>,
 }
 
+/// [`Tables`]; output of `nft` that cannot be read is an error, not the
+/// tables gone.
 async fn tables() -> SysResult<Tables> {
     let json = list_tables().await?;
     Ok(Tables {
-        nft: parse_tables(&json),
-        old_bridge: parse_old_bridge(&json),
-        upnp: super::breakout::parse_upnp_table(&json),
+        nft: parse_tables(&json)?,
+        old_bridge: parse_old_bridge(&json)?,
+        upnp: super::breakout::parse_upnp_table(&json)?,
     })
 }
 
@@ -615,7 +617,7 @@ async fn fastpath_devices(nft: Option<&String>) -> SysResult<BTreeSet<String>> {
         return Ok(BTreeSet::new());
     }
     let json = nft_json("list nftables flowtables", &["list", "flowtables"]).await?;
-    Ok(parse_flowtable(&json))
+    parse_flowtable(&json)
 }
 
 impl BreakoutOps for LinuxSystem {

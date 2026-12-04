@@ -314,7 +314,7 @@ fn text<'a>(object: &'a serde_json::Value, key: &str) -> &'a str {
 
 /// The output of `nft -j` read: what is no output of it (cut off, not JSON,
 /// without its list) is an error, not an empty ruleset.
-fn read_json(what: &str, json: &str) -> SysResult<serde_json::Value> {
+pub(super) fn read_json(what: &str, json: &str) -> SysResult<serde_json::Value> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| SysError::new(what, format!("unreadable output of nft -j: {e}")))?;
     if value
