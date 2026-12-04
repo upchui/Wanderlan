@@ -71,11 +71,8 @@ pub enum NatProblem {
 /// Where the authenticated control traffic of a client comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
-    /// It cannot be known: the client has no key (and answers no
-    /// challenge).
-    Unknown,
-    /// The client has a key, but has not answered a challenge yet (since
-    /// the start of the daemon).
+    /// It has not answered a challenge yet (since the start of the daemon;
+    /// a tunnel is there only with the keys of both sites).
     Unconfirmed,
     /// It answered a challenge from this address.
     At(IpAddr),
@@ -83,10 +80,9 @@ pub enum Control {
 
 /// The endpoint to send a client's tunnel packets to: the most recently
 /// refreshed entry, from the address its authenticated control traffic
-/// comes from. The port cannot be authenticated; the address must match.
-/// Only a client without a key gets the newest entry from anywhere (the
-/// keepalives are not authenticated). Addresses are compared without the
-/// IPv4-mapped form.
+/// comes from. The port cannot be authenticated; the address must match
+/// (the keepalives are not authenticated). Addresses are compared without
+/// the IPv4-mapped form.
 pub fn choose_endpoint(learned: &[Learned], control: Control) -> Result<SocketAddr, NatProblem> {
     let addr = |l: &Learned| SocketAddr::new(l.addr.ip().to_canonical(), l.addr.port());
     let newest = learned
@@ -94,7 +90,6 @@ pub fn choose_endpoint(learned: &[Learned], control: Control) -> Result<SocketAd
         .min_by_key(|l| l.age)
         .ok_or(NatProblem::Nothing)?;
     let control = match control {
-        Control::Unknown => return Ok(addr(newest)),
         Control::Unconfirmed => return Err(NatProblem::Unconfirmed),
         Control::At(ip) => ip.to_canonical(),
     };
@@ -211,7 +206,7 @@ mod tests {
     #[test]
     fn the_newest_entry_from_the_control_address_wins() {
         assert_eq!(
-            choose_endpoint(&[], Control::Unknown),
+            choose_endpoint(&[], Control::Unconfirmed),
             Err(NatProblem::Nothing)
         );
         let entries = [
@@ -223,11 +218,6 @@ mod tests {
         assert_eq!(
             choose_endpoint(&entries, control),
             Ok("203.0.113.7:40500".parse().unwrap())
-        );
-        // A client without a key: the newest.
-        assert_eq!(
-            choose_endpoint(&entries, Control::Unknown),
-            Ok("198.51.100.9:5000".parse().unwrap())
         );
         // A client with a key that has not answered a challenge yet: none
         // (anyone can send a keepalive).

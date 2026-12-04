@@ -2605,14 +2605,12 @@ impl Controller {
             .collect();
         let mut endpoints = BTreeMap::new();
         for (peer, tunnel) in &clients {
-            // A client with a key proves where it is with a challenge first
-            // (empty after every start): a keepalive proves nothing.
+            // A client (its tunnel is there only with its key) proves where
+            // it is with a challenge first (empty after every start): a
+            // keepalive proves nothing.
             let control = match self.control_endpoints.get(peer) {
                 Some(at) => wanderlan_core::nat::Control::At(at.ip()),
-                None if self.peer_keys.contains_key(peer) => {
-                    wanderlan_core::nat::Control::Unconfirmed
-                }
-                None => wanderlan_core::nat::Control::Unknown,
+                None => wanderlan_core::nat::Control::Unconfirmed,
             };
             let of_client = learned.get(*tunnel).map_or(&[][..], Vec::as_slice);
             match wanderlan_core::nat::choose_endpoint(of_client, control) {
