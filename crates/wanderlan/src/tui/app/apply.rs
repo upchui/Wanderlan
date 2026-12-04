@@ -137,8 +137,9 @@ impl App {
                 Some(review) => self.modal = Some(Modal::Review(review)),
                 None => {
                     let text = format!(
-                        "A change is waiting for confirmation ({} s left): c keeps it, r rolls it back; the log (5) lists what it changed.",
-                        p.remaining_secs
+                        "A change is waiting for confirmation ({} s left): c keeps it, r rolls it back; the log ({}) lists what it changed.",
+                        p.remaining_secs,
+                        View::Log.key()
                     );
                     self.say(MessageKind::Info, text);
                 }
@@ -149,16 +150,17 @@ impl App {
             return;
         }
         let Some(draft) = &self.draft else {
-            self.say(
-                MessageKind::Info,
-                "This site is not configured yet; run the setup (6) first.",
-            );
+            self.not_configured();
             return;
         };
         if !self.draft_dirty() {
             self.say(
                 MessageKind::Info,
-                "The draft has no changes. Edit sites (2) or VLANs (3) first.",
+                format!(
+                    "The draft has no changes. Edit sites ({}) or VLANs ({}) first.",
+                    View::Sites.key(),
+                    View::Vlans.key()
+                ),
             );
             return;
         }

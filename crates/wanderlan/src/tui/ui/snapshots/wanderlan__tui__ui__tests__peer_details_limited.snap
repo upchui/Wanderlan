@@ -2,7 +2,7 @@
 source: crates/wanderlan/src/tui/ui/tests.rs
 expression: render(&app)
 ---
-" 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
+" 1 Overview 2 Sites 3 VLANs 4 Breakout 5 NAT 6 MACs 7 Log 8 Settings 9 Setup    "
 "┌ office (10.8.0.2) via vx-office   Left/Right: other peer  Esc: close ────────┐"
 "│ Tunnel       up   reachable   config revision 7, same as here                │"
 "│ Round trip   12ms  min 11ms avg 13ms max 16ms jitter 0.7ms  lost 0 % of 60   │"
@@ -11,7 +11,7 @@ expression: render(&app)
 "│ VXLAN        direct (the servers reach each other)   VNI 1193046             │"
 "│ Mode         auto   (n: always through NAT, one flow; e.g. over IPsec)       │"
 "│ Path MTU     1420   TCP MSS 1326   MACs behind it 12                         │"
-"│ Tuning       RPS transport off (setting)   (Settings 9: auto measures it; t: │"
+"│ Tuning       RPS transport off (setting)   (Settings 8: auto measures it; t: │"
 "│ VLANs        10-50 (limited on this tunnel)   trunk ens19                    │"
 "│ Received     1.2Mbit/s now, 1.2 GB in 1000000 pkts, 0 err, 0 drop            │"
 "│ Sent         345.6kbit/s now, 345.7 MB in 400000 pkts, 0 err, 0 drop         │"

@@ -73,7 +73,7 @@ exception, the uplink or its gateway, UPnP) or of the setting takes every
 connection back to the full way at once. It needs `nf_flow_table_inet` and
 `nft_flow_offload` (`wanderlan kernel`); `wanderlan breakout` says whether
 it is on, and why not. `breakout_fastpath = "off"` in `local.toml`
-(`wanderlan settings breakout-fastpath off`, or Settings `9`) turns it off.
+(`wanderlan settings breakout-fastpath off`, or Settings `8`) turns it off.
 
 **Only clients break out.** A server is where the gateways and firewalls of
 its VLANs are: its devices reach them locally, a breakout would only bypass
@@ -86,7 +86,7 @@ server.
 
 ![The Breakout view of the terminal UI: the breakouts of all sites per VLAN, with uplink, exceptions and where IPv4 and IPv6 leave](screenshots/breakout.svg)
 
-*The Breakout view (`7`): the breakouts per tunnel and VLAN, and for this site where IPv4 and IPv6 leave now.*
+*The Breakout view (`4`): the breakouts per tunnel and VLAN, and for this site where IPv4 and IPv6 leave now.*
 
 ## UPnP and NAT-PMP of a breakout
 
@@ -96,7 +96,7 @@ comes in there reaches them through the tunnel, as their answers go back.
 With a breakout their answers to the internet leave locally, so ports
 opened at the gateway of the network do not work for them.
 
-`upnp = true` on a breakout (Breakout `7`, field "UPnP", or
+`upnp = true` on a breakout (Breakout `4`, field "UPnP", or
 `wanderlan breakout <site> <vlan> on --upnp on`; off by default) makes the
 box the gateway of that VLAN for it:
 
@@ -120,7 +120,7 @@ other, switch NAT-PMP off and keep UPnP: `natpmp = false` (field "NAT-PMP",
 or `wanderlan breakout <site> <vlan> on --natpmp off`); on by default. Older
 sites do not read a network with `natpmp = false`: update all sites first.
 
-Only IPv4 (IGD 1 and NAT-PMP have no IPv6 port mappings). Breakout (`7`)
+Only IPv4 (IGD 1 and NAT-PMP have no IPv6 port mappings). Breakout (`4`)
 shows the number of open ports (`UPNP`); `p` opens the ports of the
 selected VLAN: each port, its device (address, MAC, whether it is there),
 how long it has left, and how the ports reach the internet. There `d`
@@ -154,4 +154,4 @@ breakout and its ports do not need it.
 A breakout bypasses the firewall of the network, so it is part of the
 client's tunnel: **who changes the tunnel decides** ("Changes", see [Who may change
 what](concepts.md#who-may-change-what);
-Breakout (`7`), or `wanderlan breakout`).
+Breakout (`4`), or `wanderlan breakout`).

@@ -1,4 +1,4 @@
-//! View 6: the setup wizard.
+//! View 9: the setup wizard.
 
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};

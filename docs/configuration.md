@@ -95,7 +95,7 @@ until then the older ones get no changes.
 ## Settings
 
 Every site sets its own settings, each on itself (`wanderlan settings`, or
-Settings `9` in the terminal UI): the commit timeout, the path MTU check
+Settings `8` in the terminal UI): the commit timeout, the path MTU check
 and a fixed MSS in its `local.toml`, its ports in its own entry of the
 network (the other sites connect there; only the site itself may change
 them). The values of `[network]` are only the defaults of the sites
@@ -114,7 +114,7 @@ was not restarted in between.
 
 ![The Settings view of the terminal UI: the settings of this box, each with an explanation](screenshots/settings.svg)
 
-*Settings (`9`): the settings of this box, each with an explanation.*
+*Settings (`8`): the settings of this box, each with an explanation.*
 
 | Key | Default | Meaning |
 |-----|---------|---------|

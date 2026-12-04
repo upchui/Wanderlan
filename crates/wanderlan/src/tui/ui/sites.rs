@@ -1,4 +1,4 @@
-//! View 2: the sites of the draft (network and host settings: Settings, 9).
+//! View 2: the sites of the draft (network and host settings: Settings, 8).
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};

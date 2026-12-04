@@ -25,7 +25,7 @@ use wanderlan_core::api::{
 
 use super::draw;
 use super::tests::{connected, key, reply, typed, with_breakouts, with_forwards};
-use crate::tui::app::{App, Reply};
+use crate::tui::app::{App, Reply, View};
 use crate::tui::fixtures;
 
 // ---- the SVG of a terminal ------------------------------------------------
@@ -1004,19 +1004,19 @@ fn tui() {
     live.key(KeyCode::Char('3'));
     save("vlans", &live, 120, 24);
     live.app.log.zone = crate::tui::localtime::from_rule("CET-1CEST,M3.5.0,M10.5.0/3");
-    live.key(KeyCode::Char('5'));
+    live.key(KeyCode::Char(View::Log.key()));
     save("log", &live, 120, 24);
-    live.key(KeyCode::Char('9'));
+    live.key(KeyCode::Char(View::Settings.key()));
     save("settings", &live, 120, 30);
     live.key(KeyCode::Char('1'));
     live.key(KeyCode::Char('?'));
     save("help", &live, 120, 40);
     let mut breakouts = Live::new(with_breakouts());
-    breakouts.key(KeyCode::Char('7'));
+    breakouts.key(KeyCode::Char(View::Breakout.key()));
     breakouts.key(KeyCode::Down);
     save("breakout", &breakouts, 120, 24);
     let mut nat = Live::new(with_forwards());
-    nat.key(KeyCode::Char('8'));
+    nat.key(KeyCode::Char(View::Nat.key()));
     save("nat", &nat, 120, 24);
 }
 
@@ -1063,11 +1063,11 @@ fn demo() {
     shot(&live, 2.5);
     // The local breakouts of this site (hq a client of office there).
     live.switch(with_breakouts());
-    live.key(KeyCode::Char('7'));
+    live.key(KeyCode::Char(View::Breakout.key()));
     live.key(KeyCode::Down);
     shot(&live, 2.5);
     live.switch(connected());
-    live.key(KeyCode::Char('9'));
+    live.key(KeyCode::Char(View::Settings.key()));
     shot(&live, 2.5);
     live.key(KeyCode::Char('?'));
     shot(&live, 2.5);

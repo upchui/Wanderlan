@@ -174,7 +174,10 @@ impl App {
     pub(super) fn not_configured(&mut self) {
         self.say(
             MessageKind::Info,
-            "This site is not configured yet; run the setup (6) first.",
+            format!(
+                "This site is not configured yet; run the setup ({}) first.",
+                View::Setup.key()
+            ),
         );
     }
 }

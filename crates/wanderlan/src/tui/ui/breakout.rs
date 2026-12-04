@@ -1,4 +1,4 @@
-//! View 7: the local internet breakouts, per site and VLAN. Their public
+//! View 4: the local internet breakouts, per site and VLAN. Their public
 //! IPv4 and IPv6 destinations leave through that site's own uplink instead
 //! of the tunnel; for this site with what it does now.
 

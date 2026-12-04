@@ -27,7 +27,7 @@ Each forward has:
   at, **NAT reflection** (on by default), and **on or off** (off: kept in
   the list, the port is closed).
 
-In the terminal UI: NAT (`8`), `n` adds one, `Enter` changes it, `Space`
+In the terminal UI: NAT (`5`), `n` adds one, `Enter` changes it, `Space`
 switches it off and on, `d` removes it. On the command line:
 `wanderlan forward add lab 30 tcp 443 10.30.0.5:8443 --name camera`,
 `wanderlan forward off lab camera`, `wanderlan forward remove lab 1`, and
@@ -35,7 +35,7 @@ switches it off and on, `d` removes it. On the command line:
 
 ![The NAT view of the terminal UI: the port forwards of the clients, grouped by tunnel](screenshots/nat.svg)
 
-*The NAT view (`8`): the port forwards per tunnel, for this site whether each is open.*
+*The NAT view (`5`): the port forwards per tunnel, for this site whether each is open.*
 
 ## Only clients, at their own trunk
 

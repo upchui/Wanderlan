@@ -1,4 +1,4 @@
-//! Keys of view 8: NAT, the port forwards of the clients.
+//! Keys of view 5: NAT, the port forwards of the clients.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::identity::SiteId;

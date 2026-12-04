@@ -1,4 +1,4 @@
-//! Keys of view 5: the event log.
+//! Keys of view 7: the event log.
 
 use crossterm::event::{KeyCode, KeyEvent};
 

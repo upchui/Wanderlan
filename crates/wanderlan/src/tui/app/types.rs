@@ -30,32 +30,33 @@ pub enum View {
     Sites,
     /// Shared VLANs and mappings.
     Vlans,
-    /// Learned MAC addresses.
-    Macs,
-    /// Event log.
-    Log,
-    /// Setup wizard.
-    Setup,
-    /// All settings of the network and of this host.
-    Settings,
     /// The local internet breakouts of the sites, per VLAN.
     Breakout,
     /// NAT: the port forwards of the clients.
     Nat,
+    /// Learned MAC addresses.
+    Macs,
+    /// Event log.
+    Log,
+    /// All settings of the network and of this host.
+    Settings,
+    /// Setup wizard.
+    Setup,
 }
 
 impl View {
-    /// All views in tab order.
+    /// All views in tab order: by task, what is changed most first, the
+    /// setup last.
     pub const ALL: [Self; 9] = [
         Self::Overview,
         Self::Sites,
         Self::Vlans,
-        Self::Macs,
-        Self::Log,
-        Self::Setup,
         Self::Breakout,
         Self::Nat,
+        Self::Macs,
+        Self::Log,
         Self::Settings,
+        Self::Setup,
     ];
 
     /// Tab title.
@@ -64,12 +65,12 @@ impl View {
             Self::Overview => "Overview",
             Self::Sites => "Sites",
             Self::Vlans => "VLANs",
-            Self::Macs => "MACs",
-            Self::Log => "Log",
-            Self::Setup => "Setup",
-            Self::Settings => "Settings",
             Self::Breakout => "Breakout",
             Self::Nat => "NAT",
+            Self::Macs => "MACs",
+            Self::Log => "Log",
+            Self::Settings => "Settings",
+            Self::Setup => "Setup",
         }
     }
 
@@ -106,12 +107,7 @@ pub fn tab_layout(width: u16) -> (Option<&'static str>, Vec<Tab>) {
     let labels_with = |after: &str| -> Vec<(View, String)> {
         View::ALL
             .iter()
-            .map(|&view| {
-                (
-                    view,
-                    format!(" {} {}{after}", view.index() + 1, view.title()),
-                )
-            })
+            .map(|&view| (view, format!(" {} {}{after}", view.key(), view.title())))
             .collect()
     };
     let mut labels = labels_with(" ");

@@ -55,7 +55,7 @@ pub const SECTIONS: &[Section] = &[
                config differs, late replies). Red: unreachable or blocked by the loop guard. \
                The graphs show what came in above the line (green) and what went out \
                below it (magenta), each on its own scale; the daemon records the last hour, \
-               LOAD compares the tunnels. With RPS transport auto (Settings 9) here or at the \
+               LOAD compares the tunnels. With RPS transport auto (Settings 8) here or at the \
                peer, optimizing a tunnel (by itself when it comes up, or t) measures for about \
                30 s with the peer whether spreading the receive work over the cores (RPS) helps, with full \
                load on the transport meanwhile: a line above the peers, \"tuning…\" in its \
@@ -107,54 +107,7 @@ pub const SECTIONS: &[Section] = &[
                the limit; below it says which VLANs this site passes on.",
     },
     Section {
-        title: "4 MAC table",
-        keys: &[
-            (
-                "/",
-                "filter (all words must match; Enter keeps, Esc clears)",
-            ),
-            ("s", "sort by the next column (MAC, VLAN, port, age)"),
-            ("o", "reverse the order"),
-            ("Up/Down, PgUp/PgDn", "scroll"),
-        ],
-        text: "A filter word vlan:20 shows VLAN 20 only.",
-    },
-    Section {
-        title: "5 Log",
-        keys: &[
-            ("l", "level filter: all, warn and error, error"),
-            ("p", "peer filter: all, then each peer"),
-            ("/", "search the messages"),
-            ("t", "local time / UTC"),
-            ("Up/Down, PgUp/PgDn", "scroll"),
-            ("End / Home", "follow new events / oldest event"),
-        ],
-        text: "",
-    },
-    Section {
-        title: "Forms",
-        keys: &[
-            ("Tab, Up/Down", "next / previous field"),
-            ("Left/Right, Space", "change a choice"),
-            ("Enter", "save into the draft"),
-            ("Esc", "cancel"),
-        ],
-        text: "Problems are marked at the field as you type.",
-    },
-    Section {
-        title: "6 Setup",
-        keys: &[
-            ("Enter", "next step"),
-            ("Esc", "previous step; leave on the first"),
-            ("i", "on a configured site: invite a new site"),
-            ("I", "on a configured site: the open invitations"),
-            ("R", "on a configured site: reset it (removes everything)"),
-        ],
-        text: "Unconfigured: start a new network, or join one with an invitation \
-               (address of the inviting site and the code).",
-    },
-    Section {
-        title: "7 Breakout",
+        title: "4 Breakout",
         keys: &[
             ("Up/Down", "select a breakout"),
             ("n", "a VLAN of a client uses its own uplink"),
@@ -187,7 +140,7 @@ pub const SECTIONS: &[Section] = &[
                device can give another one's address.",
     },
     Section {
-        title: "8 NAT",
+        title: "5 NAT",
         keys: &[
             ("Up/Down", "select a port forward"),
             ("n", "forward a port of a client to a device"),
@@ -212,7 +165,32 @@ pub const SECTIONS: &[Section] = &[
                UPnP are under Breakout, p.",
     },
     Section {
-        title: "9 Settings",
+        title: "6 MAC table",
+        keys: &[
+            (
+                "/",
+                "filter (all words must match; Enter keeps, Esc clears)",
+            ),
+            ("s", "sort by the next column (MAC, VLAN, port, age)"),
+            ("o", "reverse the order"),
+            ("Up/Down, PgUp/PgDn", "scroll"),
+        ],
+        text: "A filter word vlan:20 shows VLAN 20 only.",
+    },
+    Section {
+        title: "7 Log",
+        keys: &[
+            ("l", "level filter: all, warn and error, error"),
+            ("p", "peer filter: all, then each peer"),
+            ("/", "search the messages"),
+            ("t", "local time / UTC"),
+            ("Up/Down, PgUp/PgDn", "scroll"),
+            ("End / Home", "follow new events / oldest event"),
+        ],
+        text: "",
+    },
+    Section {
+        title: "8 Settings",
         keys: &[
             ("Up/Down", "choose a setting"),
             ("Enter", "change it"),
@@ -227,6 +205,28 @@ pub const SECTIONS: &[Section] = &[
                the mode per tunnel switches between auto and always through NAT. \
                Saved, a setting is applied at once, not kept in the draft: c keeps it, otherwise \
                it is rolled back after the commit timeout. The other sites follow new ports at once.",
+    },
+    Section {
+        title: "9 Setup",
+        keys: &[
+            ("Enter", "next step"),
+            ("Esc", "previous step; leave on the first"),
+            ("i", "on a configured site: invite a new site"),
+            ("I", "on a configured site: the open invitations"),
+            ("R", "on a configured site: reset it (removes everything)"),
+        ],
+        text: "Unconfigured: start a new network, or join one with an invitation \
+               (address of the inviting site and the code).",
+    },
+    Section {
+        title: "Forms",
+        keys: &[
+            ("Tab, Up/Down", "next / previous field"),
+            ("Left/Right, Space", "change a choice"),
+            ("Enter", "save into the draft"),
+            ("Esc", "cancel"),
+        ],
+        text: "Problems are marked at the field as you type.",
     },
     Section {
         title: "Trunk ports",
@@ -350,7 +350,7 @@ pub fn setting_line(label: &str) -> u16 {
 /// The line of the help screen where the section of `view` starts (the
 /// help opens there).
 pub fn section_line(view: View) -> u16 {
-    let number = format!("{} ", view.index() + 1);
+    let number = format!("{} ", view.key());
     lines()
         .iter()
         .position(|l| matches!(l, HelpLine::Title(t) if t.starts_with(&number)))

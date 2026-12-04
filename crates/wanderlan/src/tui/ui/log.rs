@@ -1,4 +1,4 @@
-//! View 5: the event log, newest at the bottom.
+//! View 7: the event log, newest at the bottom.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};

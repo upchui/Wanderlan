@@ -1,4 +1,4 @@
-//! View 8: NAT, the port forwards of the clients. A port of the uplink of
+//! View 5: NAT, the port forwards of the clients. A port of the uplink of
 //! a client leads to a device of one of its VLANs; for this site with
 //! whether it is open now.
 

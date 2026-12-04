@@ -19,10 +19,10 @@ browser.
 | `peer.svg` | The details of the peer `office` (Enter) at 100×40: traffic and round trips over 10 minutes, the traffic per VLAN |
 | `sites.svg` | Sites (`2`) as a tree: `shop` is a client of `hq` |
 | `vlans.svg` | VLANs (`3`) at 120×24: the VLANs of the network and the mappings of a client |
-| `log.svg` | Log (`5`): the events of the network, in local time |
-| `breakout.svg` | Breakout (`7`): the uplinks of the box and the local breakout per VLAN |
-| `nat.svg` | NAT (`8`): the uplinks of the box and the port forwards of the clients |
-| `settings.svg` | Settings (`9`) of this site |
+| `log.svg` | Log (`7`): the events of the network, in local time |
+| `breakout.svg` | Breakout (`4`): the uplinks of the box and the local breakout per VLAN |
+| `nat.svg` | NAT (`5`): the uplinks of the box and the port forwards of the clients |
+| `settings.svg` | Settings (`8`) of this site |
 | `help.svg` | Help (`?`) of the overview |
 | `demo.gif` | A tour of about 30 s at 120×40: the overview with its graph moving on, the details of `office`, then `lab` (blocked by the loop guard) and `home`, the sites as a tree and searched for "ho", VLANs, Breakout, Settings, Help, and back to the overview |
 

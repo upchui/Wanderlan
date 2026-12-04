@@ -1,4 +1,4 @@
-//! Keys of view 6: the setup wizard.
+//! Keys of view 9: the setup wizard.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::Request;

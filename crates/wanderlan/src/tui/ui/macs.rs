@@ -1,4 +1,4 @@
-//! View 4: learned MAC addresses, filterable and sortable.
+//! View 6: learned MAC addresses, filterable and sortable.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};

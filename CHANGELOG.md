@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The views of the terminal UI follow the tasks
+
+- The tabs are in a new order: 1 Overview, 2 Sites, 3 VLANs, 4 Breakout,
+  5 NAT, 6 MACs, 7 Log, 8 Settings, 9 Setup (before 4 MACs, 5 Log,
+  6 Setup, 7 Breakout, 8 NAT, 9 Settings). The digit keys, the tab bar,
+  the mouse, the help and every text and page of the docs that names a
+  view by its number follow it; a test checks those numbers, also in the
+  first line of the module of each view.
+
 ### A network written by hand with names comes up again
 
 - Since the control probes of version 3 and the end of the plain

@@ -1,4 +1,4 @@
-//! Keys of view 9: the settings of this host.
+//! Keys of view 8: the settings of this host.
 
 use crossterm::event::{KeyCode, KeyEvent};
 

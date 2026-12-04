@@ -51,7 +51,7 @@ site, source VLAN (e.g. `30`), mapped VLAN `native` (or the VLAN ID on that
 site's trunk, e.g. `130`). CLI: `wanderlan map add lab 30 native`,
 `wanderlan map add lab 40 140`, `wanderlan map del lab 30`.
 
-**Let a VLAN of a client use the internet of its own site.** Breakout (`7`),
+**Let a VLAN of a client use the internet of its own site.** Breakout (`4`),
 `n`: client,
 VLAN, uplink (empty: the default route; `Enter` on it lists the interfaces of
 this box to choose from, with their addresses and default routes) and
@@ -61,7 +61,7 @@ shows for this site where IPv4 and IPv6 leave now and the traffic. CLI:
 --uplink ens20 --except 203.0.113.0/24`, `wanderlan breakout office 20 off`;
 `wanderlan breakout` shows the breakouts of this site.
 
-**Forward a port to a device, as a router does.** NAT (`8`), `n`: client,
+**Forward a port to a device, as a router does.** NAT (`5`), `n`: client,
 protocol, the port outside (or a range), VLAN and address of the device, its
 port if another one; optional the senders it takes and the uplink. `Enter`
 changes one, `Space` switches it off and on, `d` removes it. The view shows
@@ -85,7 +85,7 @@ servers by every server.
 
 **Use several trunk ports.** The trunk can be several local interfaces;
 they are bridged like the ports of a switch and all carry the same VLANs and
-mappings (the first is the main port). Settings (`9`), "Trunk", lists the
+mappings (the first is the main port). Settings (`8`), "Trunk", lists the
 interfaces of the host: `Space` chooses one or more, `m` makes one the main
 port, a name that is not there yet goes in the last row; interfaces that
 cannot be a trunk port are grey with the reason (in a bridge of someone
@@ -105,7 +105,7 @@ tunnel can be bridged with other local interfaces instead, as a segment of
 its own at this site (bridge `wl-<first interface>`, same VLANs and
 mappings): only the network on those interfaces reaches the other site
 through this one. So a server says for each site exactly which ports carry
-it, and a client which ports are its trunk. Settings (`9`), "Trunk per
+it, and a client which ports are its trunk. Settings (`8`), "Trunk per
 tunnel" (the same list of interfaces; nothing chosen is the default trunk),
 or `wanderlan trunk <site> ens20` / `ens20,ens21` (`default` to undo).
 
@@ -119,12 +119,12 @@ hq
 
 **Send a tunnel through NAT.** Over an IPsec VPN or through a router that
 takes only answered connections the fast way, a direct tunnel can be slow:
-Settings (`9`), "Mode per tunnel", `Enter` on the tunnel (or `n` in the
+Settings (`8`), "Mode per tunnel", `Enter` on the tunnel (or `n` in the
 details of the neighbour), then `c`; `wanderlan settings tunnel-mode <site>
 nat --confirm`. A speed test (`S`) before and after shows whether it helps;
 `auto` sets it back. See [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows).
 
-**Change the ports.** Settings (`9`), "Control port" or "Tunnel port", or
+**Change the ports.** Settings (`8`), "Control port" or "Tunnel port", or
 `wanderlan settings control-port 52821`; the other sites follow at once.
 Open the new ports towards them before confirming.
 
@@ -146,7 +146,7 @@ bytes and packets, the MAC addresses behind each port, a graph, where the
 VLAN is on the trunk (mapped or not), which tunnels carry it and where this
 site passes it on. `m` shows its MAC table. CLI: `wanderlan vlan 20`.
 
-**Start over on a site.** Setup (`6`), `R`, or `sudo wanderlan reset`: the
+**Start over on a site.** Setup (`9`), `R`, or `sudo wanderlan reset`: the
 bridges, tunnels, all rules, the configuration and the invitations are
 removed and the site is unconfigured again, like after the installation.
 Join again with a new

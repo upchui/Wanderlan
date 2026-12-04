@@ -12,7 +12,7 @@ use wanderlan_core::config::{VlanSet, parse_network, render_network};
 
 use super::draw;
 use crate::client::ClientError;
-use crate::tui::app::{App, MessageKind, Modal, Msg, Reply};
+use crate::tui::app::{App, MessageKind, Modal, Msg, Reply, View};
 use crate::tui::fixtures::{self, id};
 
 fn render(app: &App) -> String {
@@ -107,7 +107,7 @@ fn vlans_with_conflict() {
 #[test]
 fn mac_table() {
     let mut app = connected();
-    key(&mut app, KeyCode::Char('4'));
+    key(&mut app, KeyCode::Char(View::Macs.key()));
     reply(&mut app, Request::MacTable, Reply::Macs(fixtures::macs()));
     insta::assert_snapshot!(render(&app));
 }
@@ -115,7 +115,7 @@ fn mac_table() {
 #[test]
 fn log() {
     let mut app = connected();
-    key(&mut app, KeyCode::Char('5'));
+    key(&mut app, KeyCode::Char(View::Log.key()));
     insta::assert_snapshot!(render(&app));
 }
 
@@ -173,7 +173,7 @@ fn daemon_not_running() {
 #[test]
 fn settings_view() {
     let mut app = connected();
-    key(&mut app, KeyCode::Char('9'));
+    key(&mut app, KeyCode::Char(View::Settings.key()));
     key(&mut app, KeyCode::Down);
     insta::assert_snapshot!(render(&app));
 }
@@ -188,7 +188,7 @@ fn settings_explained_in_full_with_the_mode_per_tunnel() {
         d.local
             .set_tunnel_pin(id("lab"), wanderlan_core::config::TunnelPin::Nat);
     }
-    key(&mut app, KeyCode::Char('9'));
+    key(&mut app, KeyCode::Char(View::Settings.key()));
     app.settings_selected = ROWS
         .iter()
         .position(|r| r.key == "fragments")
@@ -215,7 +215,7 @@ fn settings_trunk_per_tunnel() {
             .tunnel_trunks
             .insert(id("lab"), vec!["ens20".into()]);
     }
-    key(&mut app, KeyCode::Char('9'));
+    key(&mut app, KeyCode::Char(View::Settings.key()));
     // Down to "to lab": the fixed rows, then office, then lab.
     for _ in 0..super::settings::ROWS.len() + 1 {
         key(&mut app, KeyCode::Down);
@@ -435,7 +435,7 @@ fn the_help_bar_always_offers_help_and_quit() {
         d.network.sites[2].uplink = Some(id("hq"));
         d.revalidate();
     }
-    for view in crate::tui::app::View::ALL {
+    for view in View::ALL {
         key(&mut app, KeyCode::Char(view.key()));
         let screen = render(&app);
         let bar = screen.lines().last().unwrap_or_default();
@@ -443,26 +443,26 @@ fn the_help_bar_always_offers_help_and_quit() {
             (bar.contains("? help") || bar.contains("? more")) && bar.contains("q quit"),
             "{view:?}: {bar}"
         );
-        if view != crate::tui::app::View::Setup {
+        if view != View::Setup {
             assert!(bar.contains("a apply"), "{view:?}: {bar}");
         }
     }
     // At 80 columns the search stays, and "more" says that keys are left
     // out (? lists them).
     for (view, tunnels) in [
-        ('2', false),
-        ('3', false),
-        ('3', true),
-        ('5', false),
-        ('7', false),
-        ('8', false),
+        (View::Sites, false),
+        (View::Vlans, false),
+        (View::Vlans, true),
+        (View::Breakout, false),
+        (View::Nat, false),
+        (View::Log, false),
     ] {
-        key(&mut app, KeyCode::Char(view));
+        key(&mut app, KeyCode::Char(view.key()));
         app.vlans_tunnels = tunnels;
         let screen = render(&app);
         let bar = screen.lines().last().unwrap_or_default();
-        assert!(bar.contains("/ search"), "{view}: {bar}");
-        assert!(bar.contains("? more"), "{view}: {bar}");
+        assert!(bar.contains("/ search"), "{view:?}: {bar}");
+        assert!(bar.contains("? more"), "{view:?}: {bar}");
         if tunnels {
             assert!(bar.contains("t mappings"), "{bar}");
         }
@@ -495,11 +495,12 @@ fn the_overview_bar_follows_the_selected_row() {
 }
 
 /// The texts (of the terminal UI and the docs) that send the user to a
-/// view by its number name the number of that view: "Settings 9",
-/// "(Settings, 9)", "Sites (2)".
+/// view by its number name the number of that view: "Settings 8",
+/// "(Settings, 8)", "Sites (2)", "the NAT view (`5`)", "Log
+/// (<code>7</code>)", and the first line of the module of a view ("View 8:",
+/// "Keys of view 8:").
 #[test]
 fn views_are_named_by_their_key() {
-    use crate::tui::app::View;
     fn files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -520,6 +521,26 @@ fn views_are_named_by_their_key() {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let first = text.lines().next().unwrap_or_default();
+        if let Some(digit) = first
+            .strip_prefix("//! View ")
+            .or_else(|| first.strip_prefix("//! Keys of view "))
+            .and_then(|n| n.chars().next())
+            && let Some(view) = View::ALL.iter().find(|v| {
+                v.title().to_lowercase() == stem || (stem == "wizard" && **v == View::Setup)
+            })
+            && digit != view.key()
+        {
+            wrong.push(format!(
+                "{}: \"{first}\" (it is {})",
+                path.display(),
+                view.key()
+            ));
+        }
         let lower = text.to_lowercase();
         for view in View::ALL {
             let title = view.title().to_lowercase();
@@ -535,16 +556,23 @@ fn views_are_named_by_their_key() {
                 let Some(rest) = text.get(at + title.len()..) else {
                     continue;
                 };
-                let Some(after) = [" (`", " (", ", ", " `", " "]
-                    .iter()
-                    .find_map(|sep| rest.strip_prefix(sep))
-                else {
+                // " view", a comma, then a space or a line break, "(" and
+                // "`" or "<code>" before the digit.
+                let rest = rest.strip_prefix(" view").unwrap_or(rest);
+                let rest = rest.strip_prefix(',').unwrap_or(rest);
+                let after = rest.trim_start_matches([' ', '\n']);
+                if after.len() == rest.len() {
                     continue;
-                };
+                }
+                let after = after.strip_prefix('(').unwrap_or(after);
+                let after = after
+                    .strip_prefix('`')
+                    .or_else(|| after.strip_prefix("<code>"))
+                    .unwrap_or(after);
                 let mut chars = after.chars();
                 if let (Some(digit), Some(end)) = (chars.next(), chars.next())
                     && digit.is_ascii_digit()
-                    && "):,`".contains(end)
+                    && "):,`<".contains(end)
                     && digit != view.key()
                 {
                     wrong.push(format!(
@@ -703,7 +731,7 @@ fn sites_search() {
 fn log_search_in_local_time() {
     let mut app = connected();
     app.log.zone = crate::tui::localtime::from_rule("CET-1CEST,M3.5.0,M10.5.0/3");
-    key(&mut app, KeyCode::Char('5'));
+    key(&mut app, KeyCode::Char(View::Log.key()));
     key(&mut app, KeyCode::Char('/'));
     typed(&mut app, "loop");
     key(&mut app, KeyCode::Enter);
@@ -786,7 +814,7 @@ fn the_mouse_selects_opens_and_scrolls() {
 #[test]
 fn several_trunk_ports_in_the_settings() {
     let mut app = connected();
-    key(&mut app, KeyCode::Char('9'));
+    key(&mut app, KeyCode::Char(View::Settings.key()));
     // The trunk row: the fixed network rows, then "This site", then "Trunk".
     let trunk_row = super::settings::ROWS
         .iter()
@@ -844,7 +872,7 @@ fn trunk_ports_of_a_tunnel() {
         Request::Interfaces,
         Reply::Interfaces(fixtures::interfaces()),
     );
-    key(&mut app, KeyCode::Char('9'));
+    key(&mut app, KeyCode::Char(View::Settings.key()));
     // "to lab": the fixed rows, then office, then lab.
     for _ in 0..=super::settings::ROWS.len() {
         key(&mut app, KeyCode::Down);
@@ -1073,7 +1101,7 @@ pub(super) fn with_forwards() -> App {
 #[test]
 fn nat_view() {
     let mut app = with_forwards();
-    key(&mut app, KeyCode::Char('8'));
+    key(&mut app, KeyCode::Char(View::Nat.key()));
     insta::assert_snapshot!(render(&app));
     // The one without NAT reflection, not open yet.
     key(&mut app, KeyCode::Down);
@@ -1089,7 +1117,7 @@ fn nat_view() {
 #[test]
 fn a_port_forward_is_added_switched_and_removed() {
     let mut app = with_forwards();
-    key(&mut app, KeyCode::Char('8'));
+    key(&mut app, KeyCode::Char(View::Nat.key()));
     key(&mut app, KeyCode::Char('n'));
     insta::assert_snapshot!(render(&app));
     // Port outside a range: the port inside goes.
@@ -1139,7 +1167,7 @@ fn a_port_forward_is_added_switched_and_removed() {
 #[test]
 fn breakout_view() {
     let mut app = with_breakouts();
-    key(&mut app, KeyCode::Char('7'));
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
     key(&mut app, KeyCode::Down);
     insta::assert_snapshot!(render(&app));
 }
@@ -1147,7 +1175,7 @@ fn breakout_view() {
 #[test]
 fn the_breakout_search_keeps_the_selection() {
     let mut app = with_breakouts();
-    key(&mut app, KeyCode::Char('7'));
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
     let selected = |app: &App| {
         app.breakout_rows()
             .get(app.breakouts_selected)
@@ -1171,7 +1199,7 @@ fn the_breakout_search_keeps_the_selection() {
 #[test]
 fn breakout_form() {
     let mut app = with_breakouts();
-    key(&mut app, KeyCode::Char('7'));
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
     key(&mut app, KeyCode::Char('n'));
     insta::assert_snapshot!(render(&app));
     // NAT-PMP only with UPnP on.
@@ -1229,7 +1257,7 @@ fn upnp_ports_window() {
     if let Some(site) = app.draft.as_mut().and_then(|d| d.network.site_mut(hq)) {
         site.breakout.entry(10).or_default().upnp = true;
     }
-    key(&mut app, KeyCode::Char('7'));
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
     app.breakouts_selected = app
         .breakout_rows()
         .iter()
@@ -1274,7 +1302,7 @@ fn breakout_uplinks() {
             ..UplinkStatus::default()
         });
     }
-    key(&mut app, KeyCode::Char('7'));
+    key(&mut app, KeyCode::Char(View::Breakout.key()));
     key(&mut app, KeyCode::Char('n'));
     // Site, VLAN, then the uplink.
     key(&mut app, KeyCode::Tab);
@@ -1318,17 +1346,16 @@ fn breakout_uplinks() {
 /// that view (or in "Everywhere"), and `?` opens the help there.
 #[test]
 fn help_bar_keys_are_explained() {
-    use crate::tui::app::View;
     use crate::tui::help;
     let mut app = connected();
     let views = [
         View::Overview,
         View::Sites,
         View::Vlans,
-        View::Macs,
-        View::Log,
         View::Breakout,
         View::Nat,
+        View::Macs,
+        View::Log,
         View::Settings,
     ];
     for (view, tunnels) in views
@@ -1338,7 +1365,7 @@ fn help_bar_keys_are_explained() {
     {
         app.view = view;
         app.vlans_tunnels = tunnels;
-        let number = format!("{} ", view.index() + 1);
+        let number = format!("{} ", view.key());
         let explained: Vec<&str> = help::SECTIONS
             .iter()
             .filter(|s| s.title.starts_with(&number) || s.title == "Everywhere")

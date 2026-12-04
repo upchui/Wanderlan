@@ -3,7 +3,7 @@
 # Performance
 
 What limits the throughput is mostly the box, not the tunnel. These
-settings of each site (`wanderlan settings`, Settings `9`; the mode of a
+settings of each site (`wanderlan settings`, Settings `8`; the mode of a
 tunnel also with `n` in its details) tune it; all of them only change the
 box itself:
 

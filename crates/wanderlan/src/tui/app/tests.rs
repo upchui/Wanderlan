@@ -173,15 +173,33 @@ fn digits_tab_and_help_switch_views() {
     assert_eq!(app.view, View::Sites);
     app.update(key(KeyCode::Tab));
     assert_eq!(app.view, View::Vlans);
-    let fx = app.update(ch('4'));
+    let fx = app.update(ch('6'));
     assert_eq!(app.view, View::Macs);
     assert!(requests(&fx).contains(&&Request::MacTable));
     app.update(key(KeyCode::BackTab));
-    assert_eq!(app.view, View::Vlans);
+    assert_eq!(app.view, View::Nat);
     app.update(ch('?'));
     assert!(matches!(app.modal, Some(Modal::Help { .. })));
     app.update(key(KeyCode::Esc));
     assert!(app.modal.is_none());
+    // By task: the network, then what a client does with its uplink, then
+    // what is looked up, the settings of this box and the setup last.
+    let order = [
+        View::Overview,
+        View::Sites,
+        View::Vlans,
+        View::Breakout,
+        View::Nat,
+        View::Macs,
+        View::Log,
+        View::Settings,
+        View::Setup,
+    ];
+    for (digit, view) in ('1'..='9').zip(order) {
+        app.update(ch(digit));
+        assert_eq!(app.view, view, "{digit}");
+        assert_eq!(view.key(), digit);
+    }
 }
 
 #[test]
@@ -935,7 +953,7 @@ fn a_restricted_site_changes_no_vlans() {
     app.update(ch('e'));
     assert!(refused(&app));
     // The settings of this host stay its own.
-    app.update(ch('9'));
+    app.update(ch(View::Settings.key()));
     app.settings_selected = 2;
     app.update(key(KeyCode::Enter));
     assert!(matches!(app.modal, Some(Modal::Form(_))));
@@ -997,7 +1015,7 @@ fn enter_on_a_peer_opens_its_details_and_history_grows() {
 #[test]
 fn settings_open_the_form_at_the_chosen_setting() {
     let mut app = connected();
-    app.update(ch('9'));
+    app.update(ch(View::Settings.key()));
     // This site, Trunk, Bridge, then Commit timeout: a setting of this host.
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
@@ -1031,7 +1049,7 @@ fn picker(app: &App) -> &PortPicker {
 #[test]
 fn a_tunnel_gets_its_own_trunk_in_the_settings() {
     let mut app = connected();
-    app.update(ch('9'));
+    app.update(ch(View::Settings.key()));
     // The fixed settings come first, then one row per tunnel (office, lab, ...).
     app.settings_selected = crate::tui::ui::settings::ROWS.len() + 1;
     let fx = app.update(key(KeyCode::Enter));
@@ -1096,7 +1114,7 @@ fn a_setting_is_applied_when_saved_and_the_draft_keeps_its_edits() {
     let site = &mut app.draft.as_mut().unwrap().network.sites[1];
     site.online = !site.online;
     let draft = app.draft.clone();
-    app.update(ch('9'));
+    app.update(ch(View::Settings.key()));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
@@ -1146,7 +1164,7 @@ fn a_setting_is_applied_when_saved_and_the_draft_keeps_its_edits() {
 #[test]
 fn a_refused_setting_comes_back_in_its_form() {
     let mut app = connected();
-    app.update(ch('9'));
+    app.update(ch(View::Settings.key()));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
     app.update(key(KeyCode::Down));
@@ -1363,7 +1381,7 @@ fn confirm_and_roll_back_work_in_windows() {
 #[test]
 fn enter_is_no_where_a_wrong_yes_hurts() {
     let mut app = connected();
-    app.update(ch('6'));
+    app.update(ch(View::Setup.key()));
     app.update(ch('R'));
     assert!(matches!(
         &app.modal,
@@ -1552,7 +1570,7 @@ fn joining_ends_with_a_message_when_the_connection_is_lost() {
 #[test]
 fn an_unanswered_request_is_sent_again_after_a_while() {
     let mut app = connected();
-    let fx = app.update(ch('4'));
+    let fx = app.update(ch(View::Macs.key()));
     assert!(requests(&fx).contains(&&Request::MacTable));
     // No answer: after a few seconds it is asked again.
     let again = (0..6)
@@ -1760,7 +1778,7 @@ fn mappings_and_breakouts_are_grouped_by_tunnel_and_filtered() {
     app.update(key(KeyCode::Enter));
     assert_eq!(app.visible_maps(), [0]);
 
-    app.update(ch('7'));
+    app.update(ch(View::Breakout.key()));
     assert_eq!(app.breakout_rows().len(), 4);
     app.update(ch('f'));
     assert_eq!(app.breakout_rows(), [(id("cabin"), 10), (id("cabin"), 20)]);

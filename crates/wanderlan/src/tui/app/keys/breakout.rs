@@ -1,4 +1,4 @@
-//! Keys of view 7: the local internet breakouts.
+//! Keys of view 4: the local internet breakouts.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::identity::SiteId;

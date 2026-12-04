@@ -99,7 +99,7 @@
   trunk, ingress, where the frames go to a router. A firewall
   on the box that drops forwarded traffic (ufw's default, Docker's `FORWARD`
   policy) must let the traffic from `wlbo*` out to the uplink; the status
-  and the Breakout view (`7`) name such a chain. Where
+  and the Breakout view (`4`) name such a chain. Where
   `/proc/sys` is read-only (a container), forwarding must be on already and
   the source checks loose (`net.ipv4.conf.all.rp_filter = 2`). A VLAN with
   public addresses of its own (a DMZ) needs its network as an exception.

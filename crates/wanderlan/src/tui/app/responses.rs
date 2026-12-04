@@ -388,7 +388,10 @@ impl App {
         if self.view != View::Setup {
             self.say(
                 MessageKind::Error,
-                "The join was rolled back: the setup (6) says what to check.",
+                format!(
+                    "The join was rolled back: the setup ({}) says what to check.",
+                    View::Setup.key()
+                ),
             );
         }
         true
@@ -839,8 +842,9 @@ impl App {
             self.say(
                 MessageKind::Error,
                 format!(
-                    "Reset incomplete: {}. Press R again; the log (5) has details.",
-                    report.problems.join("; ")
+                    "Reset incomplete: {}. Press R again; the log ({}) has details.",
+                    report.problems.join("; "),
+                    View::Log.key()
                 ),
             );
         }
