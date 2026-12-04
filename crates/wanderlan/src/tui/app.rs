@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use wanderlan_core::api::{
     ChangeSource, Interface, Invitation, PeerStatus, PendingChange, SiteState, Status,
-    TrafficPoint, VlanTraffic,
+    TrafficPoint, VlanTraffic, VlanTrafficParams,
 };
 use wanderlan_core::identity::SiteId;
 
@@ -158,12 +158,13 @@ pub struct App {
     pub measurement: Option<Measurement>,
     /// The traffic and round trips the daemon recorded (the graphs).
     pub recorded: HistoryStore,
-    /// Why the daemon gave none (an older version).
-    pub recorded_error: Option<String>,
     /// The time range of the graphs (z).
     pub graph_range: Range,
-    /// The traffic per VLAN and port, as read last.
+    /// The traffic per VLAN and port, as read last for the window that is
+    /// open (see [`App::vlan_traffic_wanted`]).
     pub vlan_traffic: Option<VlanTraffic>,
+    /// What [`App::vlan_traffic`] is for (and asked for).
+    vlan_traffic_for: Option<VlanTrafficParams>,
     /// Why it could not be read.
     pub vlan_traffic_error: Option<String>,
     /// Traffic history per VLAN (all ports), oldest first, by the time of
@@ -247,9 +248,9 @@ impl App {
             setting_pending: None,
             measurement: None,
             recorded: HistoryStore::default(),
-            recorded_error: None,
             graph_range: Range::default(),
             vlan_traffic: None,
+            vlan_traffic_for: None,
             vlan_traffic_error: None,
             vlan_history: BTreeMap::new(),
             settings_selected: 0,
@@ -290,6 +291,7 @@ impl App {
             Msg::Response { request, result } => self.on_response(request, result, &mut fx),
             Msg::Event(event) => self.log.push(event),
         }
+        self.follow_vlan_window(&mut fx);
         // A result that came while another window was open: its window
         // once that one is closed.
         if self.modal.is_none()

@@ -28,6 +28,14 @@ fn reply(request: Request, reply: Reply) -> Msg {
     }
 }
 
+/// The answer to the traffic per VLAN the open window asks for.
+fn vlan_reply(app: &App, traffic: VlanTraffic) -> Msg {
+    reply(
+        Request::VlanTraffic(app.vlan_traffic_wanted().unwrap_or_default()),
+        Reply::VlanTraffic(traffic),
+    )
+}
+
 /// An app connected to a daemon that reports the fixture status and config.
 fn connected() -> App {
     let mut app = App::new("/run/wanderlan/wanderlan.sock", false);
@@ -561,6 +569,66 @@ fn lost_connection_while_applying_marks_the_review_failed() {
     };
     assert!(matches!(review.state, ReviewState::Failed(_)));
     assert!(matches!(app.conn, Conn::Down { .. }));
+}
+
+#[test]
+fn the_apply_waits_for_a_change_from_a_peer_in_its_review_only() {
+    let draft_vlans = |app: &mut App| {
+        if let Some(d) = &mut app.draft {
+            d.network.vlans = VlanSet::from_range(10, 60);
+            d.revalidate();
+        }
+    };
+    let settled = |app: &mut App| {
+        let mut fx = app.update(reply(
+            Request::Status,
+            Reply::Status(Box::new(fixtures::status())),
+        ));
+        fx.extend(app.update(reply(
+            Request::GetConfig,
+            Reply::Config(fixtures::config_texts()),
+        )));
+        fx
+    };
+    let office = ChangeSource::Sync {
+        peer: "office".into(),
+    };
+    // The review stays open: applied once the change settled.
+    let mut app = connected();
+    draft_vlans(&mut app);
+    app.update(ch('a'));
+    with_pending(&mut app, office.clone());
+    app.update(key(KeyCode::Enter));
+    let fx = settled(&mut app);
+    assert!(
+        requests(&fx).iter().any(|r| matches!(r, Request::Apply(_))),
+        "{fx:?}"
+    );
+    // Closed: no apply, and a window opened meanwhile keeps its input.
+    let mut app = connected();
+    draft_vlans(&mut app);
+    app.update(ch('a'));
+    with_pending(&mut app, office);
+    app.update(key(KeyCode::Enter));
+    app.update(key(KeyCode::Esc));
+    app.update(ch('2'));
+    app.update(ch('e'));
+    assert!(matches!(app.modal, Some(Modal::Form(_))));
+    let fx = settled(&mut app);
+    assert!(matches!(app.modal, Some(Modal::Form(_))), "{:?}", app.modal);
+    assert!(!requests(&fx).iter().any(|r| matches!(r, Request::Apply(_))));
+}
+
+#[test]
+fn the_banner_offers_no_c_while_the_nat_search_is_typed() {
+    let mut app = connected();
+    with_pending(&mut app, ChangeSource::Local);
+    app.update(ch(View::Nat.key()));
+    assert!(app.confirm_keys_live());
+    app.update(ch('/'));
+    app.update(ch('c'));
+    assert!(!app.confirm_keys_live(), "c and r go into the search");
+    assert_eq!(app.forwards_filter.input.value(), "c");
 }
 
 #[test]
@@ -1301,13 +1369,12 @@ fn from_the_peer_details_to_one_vlan_and_back() {
     let mut app = connected();
     let fx = app.update(key(KeyCode::Enter));
     assert!(
-        requests(&fx).contains(&&Request::VlanTraffic),
+        requests(&fx)
+            .iter()
+            .any(|r| matches!(r, Request::VlanTraffic(p) if p.peer.as_deref() == Some("office"))),
         "the VLANs are read right away"
     );
-    app.update(reply(
-        Request::VlanTraffic,
-        Reply::VlanTraffic(fixtures::vlan_traffic()),
-    ));
+    app.update(vlan_reply(&app, fixtures::vlan_traffic()));
     // office's VLANs, those that carried traffic first: 10, 20, then 30.
     app.update(key(KeyCode::Down));
     assert!(matches!(
@@ -1326,22 +1393,41 @@ fn from_the_peer_details_to_one_vlan_and_back() {
         app.modal
     );
     assert!(requests(&fx).contains(&&Request::MacTable), "its MACs");
-    // Up/Down: the VLANs of this site in order.
+    // Up/Down: the VLANs of this site in order (10-50), each read at once.
+    let fx = app.update(key(KeyCode::Down));
+    assert!(matches!(&app.modal, Some(Modal::Vlan { vid: 11, .. })));
+    assert!(
+        requests(&fx)
+            .iter()
+            .any(|r| matches!(r, Request::VlanTraffic(p) if p.vid == Some(11))),
+        "only that VLAN"
+    );
     app.update(key(KeyCode::Down));
-    assert!(matches!(&app.modal, Some(Modal::Vlan { vid: 20, .. })));
-    // Refreshed while open (once the last request is answered).
+    app.update(key(KeyCode::Up));
+    app.update(key(KeyCode::Up));
+    assert!(matches!(&app.modal, Some(Modal::Vlan { vid: 10, .. })));
+    // An answer for the VLAN before is not this one's.
     app.update(reply(
-        Request::VlanTraffic,
+        Request::VlanTraffic(VlanTrafficParams {
+            vid: Some(12),
+            peer: None,
+        }),
         Reply::VlanTraffic(fixtures::vlan_traffic()),
     ));
+    assert!(app.vlan_traffic.is_none());
+    // Refreshed while open (once the last request is answered).
+    app.update(vlan_reply(&app, fixtures::vlan_traffic()));
+    assert!(app.vlan_traffic.is_some());
     let polled = (0..4)
         .flat_map(|_| app.update(Msg::Tick))
-        .filter(|e| matches!(e, Effect::Request(Request::VlanTraffic)))
+        .filter(|e| matches!(e, Effect::Request(Request::VlanTraffic(_))))
         .count();
     assert!(polled >= 1, "polled while the window is open");
     // Esc goes back to the peer, with the VLAN chosen.
     app.update(key(KeyCode::Esc));
-    assert!(matches!(&app.modal, Some(Modal::Peer { name, vlan: Some(20) }) if name == "office"));
+    assert!(matches!(&app.modal, Some(Modal::Peer { name, vlan: Some(10) }) if name == "office"));
+    app.update(vlan_reply(&app, fixtures::vlan_traffic()));
+    app.update(key(KeyCode::Down));
     // m in the VLAN window: the MAC table of this VLAN.
     app.update(key(KeyCode::Enter));
     app.update(ch('m'));
@@ -1358,6 +1444,7 @@ fn the_vlan_history_follows_the_answers() {
         vid: 20,
         back: None,
     });
+    app.update(Msg::Tick);
     // One point per sample of the daemon: the same sample again, or one
     // without rates, adds none.
     let sampled = |at: Option<u64>| VlanTraffic {
@@ -1365,7 +1452,7 @@ fn the_vlan_history_follows_the_answers() {
         ..fixtures::vlan_traffic()
     };
     for at in [Some(2_000), Some(2_000), None, Some(4_000), Some(6_000)] {
-        app.update(reply(Request::VlanTraffic, Reply::VlanTraffic(sampled(at))));
+        app.update(vlan_reply(&app, sampled(at)));
     }
     let samples = app.vlan_history.get(&20).expect("VLAN 20");
     assert_eq!(samples.len(), 3);
@@ -1375,18 +1462,12 @@ fn the_vlan_history_follows_the_answers() {
     assert_eq!(samples[0].1, 2_700_000);
     assert_eq!(samples[0].2, 2_100_000);
     // An answer without ports (a read error) keeps the history.
-    app.update(reply(
-        Request::VlanTraffic,
-        Reply::VlanTraffic(VlanTraffic::default()),
-    ));
+    app.update(vlan_reply(&app, VlanTraffic::default()));
     assert_eq!(app.vlan_history.get(&20).map(VecDeque::len), Some(3));
     assert_eq!(app.vlan_history.len(), 1, "only VLAN 20");
     // Closed: nothing kept.
     app.modal = None;
-    app.update(reply(
-        Request::VlanTraffic,
-        Reply::VlanTraffic(fixtures::vlan_traffic()),
-    ));
+    app.update(vlan_reply(&app, fixtures::vlan_traffic()));
     assert!(app.vlan_history.is_empty());
 }
 

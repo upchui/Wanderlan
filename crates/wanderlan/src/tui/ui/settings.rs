@@ -1,4 +1,4 @@
-//! View 8: the settings of this host only, each with an explanation
+//! View 9: the settings of this host only, each with an explanation
 //! (every site sets its own). Enter opens the form with the focus on that setting; saved,
 //! a setting is applied at once (c keeps it, like every change), not kept in the draft.
 

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, anyhow};
 use wanderlan_core::api::{
-    self, MacEntry, PortState, Request, Status, VlanPortTraffic, VlanTraffic,
+    self, MacEntry, PortState, Request, Status, VlanPortTraffic, VlanTraffic, VlanTrafficParams,
 };
 use wanderlan_core::config;
 
@@ -311,16 +311,21 @@ pub(crate) async fn vlan(socket: &Path, vid: &str, json: bool) -> Result<ExitCod
             })?,
     };
     let client = connect(socket).await?;
-    let mut traffic: VlanTraffic = client.call(Request::VlanTraffic).await?;
+    let only = || {
+        Request::VlanTraffic(VlanTrafficParams {
+            vid: Some(vid),
+            peer: None,
+        })
+    };
+    let mut traffic: VlanTraffic = client.call(only()).await?;
     // The daemon counts per VLAN only while someone asks: without rates yet,
     // ask again once it has measured (two of its 2 s samples).
-    let measured = traffic.ports.iter().any(|p| p.rx_bps > 0 || p.tx_bps > 0);
-    if traffic.available && !measured {
+    if traffic.available && traffic.sampled_ms.is_none() {
         if !json {
             eprintln!("Measuring the traffic for 4 s ...");
         }
         tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
-        traffic = client.call(Request::VlanTraffic).await?;
+        traffic = client.call(only()).await?;
     }
     let macs: Vec<MacEntry> = client.call(Request::MacTable).await?;
     let ports: Vec<&VlanPortTraffic> = traffic.ports.iter().filter(|p| p.vid == vid).collect();

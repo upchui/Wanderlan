@@ -32,6 +32,12 @@ pub(super) fn reply(app: &mut App, request: Request, reply: Reply) {
     });
 }
 
+/// The answer to the traffic per VLAN the open window asks for.
+pub(super) fn vlan_reply(app: &mut App, traffic: wanderlan_core::api::VlanTraffic) {
+    let request = Request::VlanTraffic(app.vlan_traffic_wanted().unwrap_or_default());
+    reply(app, request, Reply::VlanTraffic(traffic));
+}
+
 pub(super) fn connected() -> App {
     let mut app = App::new("/run/wanderlan/wanderlan.sock", false);
     app.start();
@@ -414,6 +420,72 @@ fn the_help_bar_always_offers_help_and_quit() {
     }
 }
 
+/// The texts (of the terminal UI and the docs) that send the user to a
+/// view by its number name the number of that view: "Settings 9",
+/// "(Settings, 9)", "Sites (2)".
+#[test]
+fn views_are_named_by_their_key() {
+    use crate::tui::app::View;
+    fn files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs" || e == "md") {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paths = Vec::new();
+    files(&root.join("src/tui"), &mut paths);
+    files(&root.join("../../docs"), &mut paths);
+    paths.push(root.join("../../README.md"));
+    let mut wrong = Vec::new();
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let lower = text.to_lowercase();
+        for view in View::ALL {
+            let title = view.title().to_lowercase();
+            for (at, _) in lower.match_indices(&title) {
+                if lower[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+                {
+                    continue;
+                }
+                // (Lowercase has the same length here: the titles are ASCII.)
+                let Some(rest) = text.get(at + title.len()..) else {
+                    continue;
+                };
+                let Some(after) = [" (`", " (", ", ", " `", " "]
+                    .iter()
+                    .find_map(|sep| rest.strip_prefix(sep))
+                else {
+                    continue;
+                };
+                let mut chars = after.chars();
+                if let (Some(digit), Some(end)) = (chars.next(), chars.next())
+                    && digit.is_ascii_digit()
+                    && "):,`".contains(end)
+                    && digit != view.key()
+                {
+                    wrong.push(format!(
+                        "{}: \"{} {digit}\" (it is {})",
+                        path.display(),
+                        view.title(),
+                        view.key()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_long_message_gets_two_lines() {
     let mut app = connected();
@@ -711,11 +783,7 @@ fn trunk_ports_of_a_tunnel() {
 fn peer_details_with_its_vlans() {
     let mut app = connected();
     key(&mut app, KeyCode::Enter);
-    reply(
-        &mut app,
-        Request::VlanTraffic,
-        Reply::VlanTraffic(fixtures::vlan_traffic()),
-    );
+    vlan_reply(&mut app, fixtures::vlan_traffic());
     key(&mut app, KeyCode::Down);
     insta::assert_snapshot!(render(&app));
 }
@@ -725,21 +793,13 @@ fn one_vlan_live() {
     let mut app = connected();
     reply(&mut app, Request::MacTable, Reply::Macs(fixtures::macs()));
     key(&mut app, KeyCode::Enter);
-    reply(
-        &mut app,
-        Request::VlanTraffic,
-        Reply::VlanTraffic(fixtures::vlan_traffic()),
-    );
+    vlan_reply(&mut app, fixtures::vlan_traffic());
     // 10, then 20.
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Enter);
     assert!(matches!(app.modal, Some(Modal::Vlan { vid: 20, .. })));
     // The window records what comes while it is open.
-    reply(
-        &mut app,
-        Request::VlanTraffic,
-        Reply::VlanTraffic(fixtures::vlan_traffic()),
-    );
+    vlan_reply(&mut app, fixtures::vlan_traffic());
     insta::assert_snapshot!(render(&app));
 }
 
@@ -750,7 +810,7 @@ fn no_traffic_per_vlan_without_counters() {
     let mut traffic = fixtures::vlan_traffic();
     traffic.available = false;
     traffic.note = Some("the kernel has no per-VLAN counters per port".into());
-    reply(&mut app, Request::VlanTraffic, Reply::VlanTraffic(traffic));
+    vlan_reply(&mut app, traffic);
     assert!(render(&app).contains("No traffic per VLAN"));
 }
 

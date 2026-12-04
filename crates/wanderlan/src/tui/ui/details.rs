@@ -11,7 +11,7 @@ use wanderlan_core::config::LocalVid;
 use wanderlan_core::{policy, topology};
 
 use super::{health_style, list, port_state, titled};
-use crate::tui::app::App;
+use crate::tui::app::{App, View};
 use crate::tui::{format, theme, traffic};
 
 fn label(text: &str) -> Span<'static> {
@@ -175,7 +175,10 @@ fn tuning_line(
             label("Tuning"),
             Span::raw(format!("RPS transport {}{tunnel} (setting)", mode.as_str())),
             Span::styled(
-                "   (Settings 8: auto measures it; t: the peer's side)",
+                format!(
+                    "   (Settings {}: auto measures it; t: the peer's side)",
+                    View::Settings.key()
+                ),
                 theme::dim(),
             ),
         ]);
@@ -244,7 +247,7 @@ fn identity_line(peer: &PeerStatus) -> Line<'static> {
         Some(IdentityState::Confirmed) => ("confirmed", theme::ok()),
         Some(IdentityState::Waiting) => ("not confirmed yet", theme::warn()),
         Some(IdentityState::WrongKey) => ("WRONG KEY at its address", theme::bad()),
-        None => ("no key (older version)", theme::dim()),
+        None => ("no key yet (known by its name)", theme::dim()),
     };
     Line::from(vec![
         label("Identity"),
@@ -643,7 +646,10 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
         lines.push(Line::from(vec![
             label("Trunk here"),
             Span::raw(ports.join(", ")),
-            dim("   a segment of its own on this host (Settings, 8)"),
+            dim(&format!(
+                "   a segment of its own on this host (Settings, {})",
+                View::Settings.key()
+            )),
         ]));
     }
     let title = format!(" {name}   Up/Down: next site   PgUp/PgDn: scroll   e: edit   Esc: close ");

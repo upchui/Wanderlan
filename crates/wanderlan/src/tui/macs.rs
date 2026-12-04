@@ -4,7 +4,6 @@ use std::cmp::Ordering;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::MacEntry;
-use wanderlan_core::topology::TUNNEL_PREFIX;
 
 use super::input::TextInput;
 
@@ -65,13 +64,9 @@ pub struct MacState {
 }
 
 /// The site behind the port of an entry: the peer of a tunnel port (as
-/// the daemon names it; an older one only by the name of the port), `None`
-/// for a port of this site.
+/// the daemon names it), `None` for a port of this site.
 pub fn entry_site(entry: &MacEntry) -> Option<&str> {
-    entry
-        .peer
-        .as_deref()
-        .or_else(|| entry.port.strip_prefix(TUNNEL_PREFIX))
+    entry.peer.as_deref()
 }
 
 impl MacState {
@@ -237,11 +232,6 @@ mod tests {
         assert_eq!(
             entry_site(&entry("vxk3faaaaaaaaaa", Some("office"))),
             Some("office")
-        );
-        assert_eq!(
-            entry_site(&entry("vx-office", None)),
-            Some("office"),
-            "older"
         );
         assert_eq!(entry_site(&entry("ens19", None)), None);
         // The filter finds it by its site.

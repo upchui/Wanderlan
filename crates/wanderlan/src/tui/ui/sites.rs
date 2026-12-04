@@ -1,4 +1,4 @@
-//! View 2: the sites of the draft (network and host settings: Settings, 8).
+//! View 2: the sites of the draft (network and host settings: Settings, 9).
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -12,7 +12,7 @@ use wanderlan_core::{policy, topology};
 use super::{
     diagnostic_line, health_style, list, not_configured, port_state, severity_style, titled,
 };
-use crate::tui::app::App;
+use crate::tui::app::{App, View};
 use crate::tui::draft::{Draft, is_within};
 use crate::tui::{format, theme};
 
@@ -235,7 +235,10 @@ fn detail_lines(app: &App, draft: &Draft) -> Vec<Line<'static>> {
             .map(|p| p.join(", "))
         {
             lines.push(Line::styled(
-                format!(" The tunnel to {name} has its own trunk {trunk} here (Settings, 8)."),
+                format!(
+                    " The tunnel to {name} has its own trunk {trunk} here (Settings, {}).",
+                    View::Settings.key()
+                ),
                 theme::dim(),
             ));
         }

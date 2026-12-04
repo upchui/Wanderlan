@@ -456,11 +456,23 @@ impl Draft {
         let (old_network, old_local) = running
             .map(|r| (r.network_text(), r.local_text()))
             .unwrap_or_default();
+        let old = running.and_then(|r| r.network.as_ref());
+        let names = |id: &str| {
+            [Some(&self.network), old]
+                .into_iter()
+                .flatten()
+                .find_map(|n| {
+                    n.sites
+                        .iter()
+                        .find(|s| s.id.to_string() == id)
+                        .map(|s| n.label(s.id))
+                })
+        };
         diff::config_diff(
             (&old_network, &old_local),
             (&self.network_text(), &self.local_text()),
-            "running",
-            "draft",
+            ("running", "draft"),
+            &names,
         )
     }
 }

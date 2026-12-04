@@ -1,7 +1,7 @@
 //! The connection to the daemon: connecting (again), and the requests
 //! the timer sends.
 
-use wanderlan_core::api::{ApiError, HistoryParams, Request};
+use wanderlan_core::api::{ApiError, HistoryParams, Request, VlanTrafficParams};
 
 use super::*;
 use crate::client::ClientError;
@@ -14,8 +14,6 @@ impl App {
         self.diagnosis = None;
         self.in_flight = InFlight::default();
         self.seen = None;
-        // Maybe another daemon now: asked for its history again.
-        self.recorded_error = None;
         self.log.resubscribe();
         self.request_status(fx);
         self.request_config(fx);
@@ -119,7 +117,7 @@ impl App {
                     self.request_status(fx);
                 }
                 // What the daemon recorded since the last answer.
-                if self.recorded_error.is_none() && self.may_send(self.in_flight.history) {
+                if self.may_send(self.in_flight.history) {
                     self.in_flight.history = Some(self.ticks);
                     fx.push(Effect::Request(Request::History(HistoryParams {
                         since_ms: self.recorded.next_since(),
@@ -166,9 +164,47 @@ impl App {
     }
 
     pub(super) fn request_vlan_traffic(&mut self, fx: &mut Vec<Effect>) {
-        if self.is_connected() && self.may_send(self.in_flight.vlans) {
+        if let Some(wanted) = self.vlan_traffic_wanted()
+            && self.is_connected()
+            && self.may_send(self.in_flight.vlans)
+        {
             self.in_flight.vlans = Some(self.ticks);
-            fx.push(Effect::Request(Request::VlanTraffic));
+            fx.push(Effect::Request(Request::VlanTraffic(wanted)));
+        }
+    }
+
+    /// What the window that is open shows of the traffic per VLAN: the
+    /// VLANs of one peer, or one VLAN on every port (all of them are
+    /// thousands of entries with every VLAN in the network).
+    pub fn vlan_traffic_wanted(&self) -> Option<VlanTrafficParams> {
+        match &self.modal {
+            Some(Modal::Peer { name, .. }) => Some(VlanTrafficParams {
+                peer: Some(name.clone()),
+                vid: None,
+            }),
+            Some(Modal::Vlan { vid, .. }) => Some(VlanTrafficParams {
+                vid: Some(*vid),
+                peer: None,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Another window (another peer or VLAN) than the traffic per VLAN is
+    /// for: what was read goes, and that of the window is asked for at once.
+    pub(super) fn follow_vlan_window(&mut self, fx: &mut Vec<Effect>) {
+        let wanted = self.vlan_traffic_wanted();
+        if wanted == self.vlan_traffic_for {
+            return;
+        }
+        self.vlan_traffic = None;
+        self.vlan_traffic_error = None;
+        let shown = wanted.as_ref().and_then(|w| w.vid);
+        self.vlan_history.retain(|vid, _| Some(*vid) == shown);
+        self.vlan_traffic_for = wanted;
+        if self.vlan_traffic_for.is_some() {
+            self.in_flight.vlans = None;
+            self.request_vlan_traffic(fx);
         }
     }
 

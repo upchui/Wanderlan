@@ -10,6 +10,35 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A speed test in the terminal UI no longer holds up confirm and rollback
+
+- The daemon answers the requests of one connection one after the other: a
+  speed test (about 35 s), `P`, `t` and a join in the terminal UI held up
+  everything behind it, the countdown froze and a `c` could reach the
+  daemon only after the rollback. They run on a connection of their own
+  now.
+- The peer and VLAN windows ask only for their own traffic per VLAN (the
+  request `vlan_traffic` takes `vid` and `peer`), not for every VLAN on
+  every port every 2 s (with all VLANs and a few tunnels some 24 000
+  entries); `wanderlan vlan <vid>` asks for its VLAN and waits for rates
+  only while the daemon has none. Up/Down in the VLAN window go through the
+  VLANs of this site. The CLI and the daemon of a box must have the same
+  version for it (as always after an update).
+- Every part of the diff in the review names the sites (or `network`,
+  `this host`) whose lines it changes: the context above a change could be
+  that of the next site.
+- Closing a review that waits for a change from another site to settle
+  (Esc) no longer applies it later, and no longer closes a window opened
+  meanwhile with its input.
+- The texts that sent to the settings by `8` (NAT since that view came)
+  say `9`; a test checks every view number in the terminal UI and the docs.
+- While the search of the NAT view is typed, the banner no longer offers
+  `c` and `r`.
+- The terminal UI no longer keeps workarounds for older daemons (the
+  history request given up after an error, MAC entries named by their port,
+  "no key (older version)"), and uses the diff of wanderlan-core instead of
+  its own copy (one dependency less).
+
 ### Commands that only show no longer wait for a pending change
 
 - `wanderlan forward` (and `forward list`), `wanderlan settings` without a

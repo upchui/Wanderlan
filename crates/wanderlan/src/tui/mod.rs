@@ -191,8 +191,22 @@ async fn event_loop(
                         let client = c.client.clone();
                         let tx = answers_tx.clone();
                         let generation = c.generation;
+                        // The daemon answers the requests of a connection one
+                        // after the other: one that takes long (a speed test
+                        // for half a minute) gets a connection of its own, so
+                        // that status, confirm and rollback are not held up.
+                        let own = long_running(&request).then(|| socket.to_path_buf());
+                        let network = network.clone();
                         tokio::spawn(async move {
-                            let result = perform(&client, request.clone()).await;
+                            let result = match own {
+                                Some(socket) => match Client::connect(&socket).await {
+                                    Ok((client, _)) => {
+                                        perform(&client.for_network(network), request.clone()).await
+                                    }
+                                    Err(e) => Err(e),
+                                },
+                                None => perform(&client, request.clone()).await,
+                            };
                             let _ = tx.send((generation, Msg::Response { request, result }));
                         });
                     } else {
@@ -266,6 +280,16 @@ async fn event_loop(
     }
 }
 
+/// True for a request the daemon answers only after a while (it measures
+/// or waits for another site).
+fn long_running(request: &Request) -> bool {
+    match request {
+        Request::Speedtest(_) | Request::Perf(_) | Request::Join(_) => true,
+        Request::Tune(p) => !p.detach,
+        _ => false,
+    }
+}
+
 /// Sends a request and decodes the answer into the matching [`Reply`].
 async fn perform(client: &Client, request: Request) -> Result<Reply, ClientError> {
     Ok(match request {
@@ -276,7 +300,7 @@ async fn perform(client: &Client, request: Request) -> Result<Reply, ClientError
         r @ Request::Confirm => Reply::Confirmed(client.call(r).await?),
         r @ Request::Interfaces => Reply::Interfaces(client.call(r).await?),
         r @ Request::MacTable => Reply::Macs(client.call(r).await?),
-        r @ Request::VlanTraffic => Reply::VlanTraffic(client.call(r).await?),
+        r @ Request::VlanTraffic(_) => Reply::VlanTraffic(client.call(r).await?),
         r @ Request::History(_) => Reply::Traffic(Box::new(client.call(r).await?)),
         r @ Request::Validate(_) => {
             let _: api::Validation = client.call(r).await?;

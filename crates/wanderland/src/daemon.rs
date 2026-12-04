@@ -2836,7 +2836,7 @@ impl Controller {
             }
             Request::Interfaces => to_value(&self.interfaces().await?),
             Request::MacTable => to_value(&self.mac_table().await?),
-            Request::VlanTraffic => to_value(&self.vlan_traffic().await?),
+            Request::VlanTraffic(params) => to_value(&self.vlan_traffic(&params).await?),
             Request::History(params) => to_value(&self.history(params.since_ms)),
             Request::Unblock(params) => {
                 // A port, or the site its tunnel leads to.
@@ -4011,7 +4011,7 @@ impl Controller {
         }
     }
 
-    async fn vlan_traffic(&self) -> Result<VlanTraffic, ApiError> {
+    async fn vlan_traffic(&self, wanted: &api::VlanTrafficParams) -> Result<VlanTraffic, ApiError> {
         let links = self.links(KERNEL_TTL).await.map_err(api_err)?;
         let bridges = self.own_bridges(&links);
         let without: Vec<&str> = links
@@ -4063,7 +4063,9 @@ impl Controller {
         };
         let ports = rates
             .into_iter()
-            .filter(|((port, _), _)| ports_of_ours.contains(port.as_str()))
+            .filter(|((port, vid), _)| {
+                ports_of_ours.contains(port.as_str()) && wanted.vid.is_none_or(|v| v == *vid)
+            })
             .map(|((port, vid), r)| VlanPortTraffic {
                 peer: self.config.as_ref().and_then(|c| {
                     topology::peer_of(&c.network, self.tag, &port).map(|s| c.network.label(s.id))
@@ -4077,6 +4079,7 @@ impl Controller {
                 rx_packets: r.counters.rx_packets,
                 tx_packets: r.counters.tx_packets,
             })
+            .filter(|t| wanted.peer.is_none() || t.peer == wanted.peer)
             .collect();
         Ok(VlanTraffic {
             available: note.is_none(),

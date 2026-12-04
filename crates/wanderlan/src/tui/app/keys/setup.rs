@@ -104,8 +104,14 @@ impl App {
             lines: diff::config_diff(
                 (&old_network, &old_local),
                 (&network_text, &local_text),
-                "running",
-                "setup",
+                ("running", "setup"),
+                &|id: &str| {
+                    network
+                        .sites
+                        .iter()
+                        .find(|s| s.id.to_string() == id)
+                        .map(|s| network.label(s.id))
+                },
             ),
             network: network_text,
             local: local_text,

@@ -2,7 +2,7 @@
 
 use wanderlan_core::api::{
     ApiError, Applied, ChangeSource, ConfigTexts, Confirmed, Interface, Invitation, Joined,
-    Request, ResetReport, SiteState, Status, TrafficPoint, VlanTraffic,
+    Request, ResetReport, SiteState, Status, TrafficPoint, VlanTraffic, VlanTrafficParams,
 };
 use wanderlan_core::policy;
 
@@ -35,7 +35,9 @@ impl App {
                 self.in_flight.macs = None;
                 self.macs.set_entries(entries);
             }
-            (_, Ok(Reply::VlanTraffic(traffic))) => self.on_vlan_traffic(traffic),
+            (Request::VlanTraffic(params), Ok(Reply::VlanTraffic(traffic))) => {
+                self.on_vlan_traffic(&params, traffic);
+            }
             (_, Ok(Reply::Traffic(history))) => {
                 self.in_flight.history = None;
                 self.recorded.merge(*history);
@@ -178,18 +180,14 @@ impl App {
                 self.macs.error = Some(error.to_string());
                 return;
             }
-            Request::VlanTraffic => {
+            Request::VlanTraffic(_) => {
                 self.in_flight.vlans = None;
                 self.vlan_traffic_error = Some(error.to_string());
                 return;
             }
-            // An older daemon does not know the request: not asked again
-            // (until the next connection); anything else is tried again.
+            // Asked again with the next tick.
             Request::History(_) => {
                 self.in_flight.history = None;
-                if matches!(error, ClientError::Api(_)) {
-                    self.recorded_error = Some(error.to_string());
-                }
                 return;
             }
             Request::Interfaces => {
@@ -634,14 +632,15 @@ impl App {
 
     /// Stores the traffic per VLAN and records one sample per VLAN (an
     /// answer without ports, e.g. after a read error, keeps the history).
-    fn on_vlan_traffic(&mut self, traffic: VlanTraffic) {
+    fn on_vlan_traffic(&mut self, params: &VlanTrafficParams, traffic: VlanTraffic) {
+        // Asked for another window before: not what this one shows.
+        if self.vlan_traffic_for.as_ref() != Some(params) {
+            return;
+        }
         self.in_flight.vlans = None;
         self.vlan_traffic_error = None;
-        // Only the VLAN the window shows (with all VLANs there are thousands).
-        let shown = match &self.modal {
-            Some(Modal::Vlan { vid, .. }) => Some(*vid),
-            _ => None,
-        };
+        // Only the VLAN the window shows.
+        let shown = params.vid;
         self.vlan_history.retain(|vid, _| Some(*vid) == shown);
         // One point per sample of the daemon, at its time: an answer with
         // the sample before (asked again within 2 s) or without rates adds

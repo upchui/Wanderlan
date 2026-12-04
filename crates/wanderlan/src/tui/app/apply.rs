@@ -26,10 +26,12 @@ impl App {
             return;
         }
         self.apply_when_settled = false;
-        if let Some(Modal::Review(mut review)) = self.modal.take() {
-            if review.state == ReviewState::Ready {
-                self.start_apply(&mut review, fx);
-            }
+        // Only into the review that waits (another window stays as it is).
+        if let Some(Modal::Review(review)) = &mut self.modal
+            && review.state == ReviewState::Ready
+        {
+            let mut review = review.clone();
+            self.start_apply(&mut review, fx);
             self.modal = Some(Modal::Review(review));
         }
     }
@@ -58,21 +60,12 @@ impl App {
     /// True if c and r reach the pending change in the window that is
     /// open: no text is typed there and nothing would be lost by closing it.
     pub fn confirm_keys_live(&self) -> bool {
-        let typing = [
-            &self.sites_filter,
-            &self.maps_filter,
-            &self.tunnels_filter,
-            &self.breakouts_filter,
-            &self.log.text,
-        ]
-        .iter()
-        .any(|f| f.editing);
         let wizard_text = self.view == View::Setup
             && self.is_connected()
             && self.status.is_some()
             && self.wizard.captures_text(&self.interfaces);
         match &self.modal {
-            None => !typing && !wizard_text && !(self.view == View::Macs && self.macs.editing),
+            None => !self.typing() && !wizard_text,
             Some(Modal::Form(_) | Modal::Ask(_) | Modal::Uplinks(_)) => false,
             Some(Modal::Review(r)) => r.state != ReviewState::Applying,
             Some(Modal::Ports(p)) => {

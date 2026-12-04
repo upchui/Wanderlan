@@ -81,6 +81,11 @@ impl View {
             .unwrap_or_default()
     }
 
+    /// The key that shows it, its number in the tab bar (`1`-`9`).
+    pub fn key(self) -> char {
+        char::from_digit(u32::try_from(self.index() + 1).unwrap_or_default(), 10).unwrap_or('?')
+    }
+
     pub(super) fn offset(self, by: isize) -> Self {
         let n = Self::ALL.len().cast_signed();
         let i = (self.index().cast_signed() + by).rem_euclid(n);

@@ -59,8 +59,9 @@ pub enum Request {
     Interfaces,
     /// Learned MAC addresses → [`Vec<MacEntry>`].
     MacTable,
-    /// Traffic per VLAN and bridge port → [`VlanTraffic`].
-    VlanTraffic,
+    /// Traffic per VLAN and bridge port, of one VLAN or one peer →
+    /// [`VlanTraffic`].
+    VlanTraffic(VlanTrafficParams),
     /// The traffic of the tunnels and trunk ports and the round trips of
     /// the last hour, newer than `since_ms` → [`History`].
     History(HistoryParams),
@@ -101,6 +102,19 @@ pub enum Request {
     /// Closes ports a device opened at a breakout of this site (UPnP,
     /// NAT-PMP) → [`UpnpClosed`].
     UpnpClose(UpnpCloseParams),
+}
+
+/// Parameters of [`Request::VlanTraffic`]: what to report (with neither,
+/// every VLAN on every port: thousands of entries with all VLANs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlanTrafficParams {
+    /// Only this VLAN (of the network), on every port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vid: Option<u16>,
+    /// Only the VLANs on the tunnel to this peer (its name as
+    /// [`VlanPortTraffic::peer`] has it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
 }
 
 /// Parameters of [`Request::UpnpClose`]: one port, or every port of a

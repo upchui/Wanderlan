@@ -303,11 +303,32 @@ impl App {
             }
             _ => return Some(Modal::Vlan { vid, back }),
         };
-        let vid = self
-            .vlan_traffic
-            .as_ref()
-            .map_or(vid, |t| traffic::next_vlan(t, vid, step));
+        let vid = traffic::next_vlan(&self.vlans_here(), vid, step);
         Some(Modal::Vlan { vid, back })
+    }
+
+    /// Every VLAN on a port of this site, ascending: on its trunk (also
+    /// its own ones) and in its tunnels.
+    fn vlans_here(&self) -> Vec<u16> {
+        use wanderlan_core::topology;
+        let Some((network, me)) = self
+            .running
+            .as_ref()
+            .and_then(|r| r.network.as_ref().zip(r.local.self_id))
+        else {
+            return Vec::new();
+        };
+        let Some(site) = network.site(me) else {
+            return Vec::new();
+        };
+        let mut ids: std::collections::BTreeSet<u16> = network.vlans_of(site).iter().collect();
+        ids.extend(network.own_vlans(site).iter());
+        for tunnel in topology::tunnels_for(network, me) {
+            if let Some(vlans) = topology::tunnel_vlans(network, me, tunnel.peer.id) {
+                ids.extend(vlans.iter());
+            }
+        }
+        ids.into_iter().collect()
     }
 
     /// The network shown (the default one until the status tells).
@@ -540,7 +561,12 @@ impl App {
                 _ => {}
             },
             ReviewState::Ready | ReviewState::Failed(_) => match key.code {
-                KeyCode::Esc | KeyCode::Char('n') => return None,
+                // Closed: no apply follows once a change of the daemon's
+                // own settled.
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    self.apply_when_settled = false;
+                    return None;
+                }
                 KeyCode::Enter | KeyCode::Char('y') => self.start_apply(&mut review, fx),
                 _ => {}
             },

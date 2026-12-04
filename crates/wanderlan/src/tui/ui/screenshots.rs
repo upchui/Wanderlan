@@ -975,11 +975,8 @@ impl Live {
     /// The traffic per VLAN, sampled now (the window of a peer asks).
     fn vlan_traffic(&mut self) {
         let traffic = vlan_traffic(&history_at(self.now_ms));
-        reply(
-            &mut self.app,
-            Request::VlanTraffic,
-            Reply::VlanTraffic(traffic),
-        );
+        let request = Request::VlanTraffic(self.app.vlan_traffic_wanted().unwrap_or_default());
+        reply(&mut self.app, request, Reply::VlanTraffic(traffic));
     }
 
     fn svg(&self, width: u16, height: u16) -> String {

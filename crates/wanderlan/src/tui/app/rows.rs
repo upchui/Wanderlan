@@ -301,6 +301,22 @@ impl App {
         filter.editing.then_some(filter)
     }
 
+    /// True while the search of the current view is typed (see
+    /// [`App::typing_filter`]).
+    pub fn typing(&self) -> bool {
+        let filter = match self.view {
+            View::Sites => &self.sites_filter,
+            View::Vlans if self.vlans_tunnels => &self.tunnels_filter,
+            View::Vlans => &self.maps_filter,
+            View::Breakout => &self.breakouts_filter,
+            View::Nat => &self.forwards_filter,
+            View::Log => &self.log.text,
+            View::Macs => return self.macs.editing,
+            _ => return false,
+        };
+        filter.editing
+    }
+
     /// The sites of the overview's network list, in its order (servers
     /// with their clients below).
     pub fn overview_sites(&self) -> Vec<&SiteSummary> {

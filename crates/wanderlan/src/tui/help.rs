@@ -55,7 +55,7 @@ pub const SECTIONS: &[Section] = &[
                config differs, late replies). Red: unreachable or blocked by the loop guard. \
                The graphs show what came in above the line (green) and what went out \
                below it (magenta), each on its own scale; the daemon records the last hour, \
-               LOAD compares the tunnels. With RPS transport auto (Settings 8) here or at the \
+               LOAD compares the tunnels. With RPS transport auto (Settings 9) here or at the \
                peer, optimizing a tunnel (by itself when it comes up, or t) measures for about \
                30 s with the peer whether spreading the receive work over the cores (RPS) helps, with full \
                load on the transport meanwhile: a line above the peers, \"tuning…\" in its \
@@ -425,16 +425,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
             },
         };
     }
-    let typing = match app.view {
-        View::Sites => app.sites_filter.editing,
-        View::Vlans if app.vlans_tunnels => app.tunnels_filter.editing,
-        View::Vlans => app.maps_filter.editing,
-        View::Breakout => app.breakouts_filter.editing,
-        View::Nat => app.forwards_filter.editing,
-        View::Log => app.log.text.editing,
-        _ => false,
-    };
-    if typing {
+    if app.typing() {
         return vec![("Enter", "keep filter"), ("Esc", "clear filter")];
     }
     let common: [Binding; 2] = [("?", "help"), ("q", "quit")];
@@ -503,9 +494,6 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("o", "own VLANs"),
                 ("/", "search"),
             ],
-            View::Macs if app.macs.editing => {
-                return vec![("Enter", "keep filter"), ("Esc", "clear filter")];
-            }
             View::Macs => vec![
                 ("/", "filter"),
                 ("s", "sort"),

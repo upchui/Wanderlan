@@ -48,7 +48,8 @@ clicked.
 Changes of the network are collected in a draft (the settings of this host
 and its trunk ports are applied when saved); the status line says how many it holds,
 and new or changed rows are marked `+` or `*`. `a` shows the difference to
-the running configuration and applies it; a banner counts down until it is
+the running configuration (every part of it names the sites whose lines
+change, as in `@@ -18,7 +18,7 @@ site shop`) and applies it; a banner counts down until it is
 confirmed (`c`) or rolled back (`r`, asks first), also while a window is
 open. `x` discards the draft, `q` quits; where a wrong "yes" would lose
 something (reset, discard, roll back, quitting with a draft, closing a form

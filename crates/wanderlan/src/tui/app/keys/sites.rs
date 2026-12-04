@@ -105,7 +105,8 @@ impl App {
                 let name = draft.network.label(site.id);
                 if draft.local.self_id == Some(site.id) {
                     let text = format!(
-                        "{name} is this site and cannot be removed (change \"This site\" in the settings, 8, first)."
+                        "{name} is this site and cannot be removed (change \"This site\" in the settings, {}, first).",
+                        View::Settings.key()
                     );
                     self.say(MessageKind::Error, text);
                     return;

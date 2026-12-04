@@ -17,14 +17,6 @@ pub fn peer_vlans<'a>(traffic: &'a VlanTraffic, peer: &str) -> Vec<&'a VlanPortT
     list
 }
 
-/// Every VLAN on a port of this site, ascending.
-pub fn vlan_ids(traffic: &VlanTraffic) -> Vec<u16> {
-    let mut ids: Vec<u16> = traffic.ports.iter().map(|p| p.vid).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
 /// The ports of one VLAN: the tunnels by peer, then the trunk ports.
 pub fn vlan_ports(traffic: &VlanTraffic, vid: u16) -> Vec<&VlanPortTraffic> {
     let mut list: Vec<&VlanPortTraffic> = traffic.ports.iter().filter(|p| p.vid == vid).collect();
@@ -53,9 +45,9 @@ pub fn vlan_tunnel_totals(traffic: &VlanTraffic) -> std::collections::BTreeMap<u
     totals
 }
 
-/// The VLAN after or before `vid` (`step` +1 or -1), staying at the ends.
-pub fn next_vlan(traffic: &VlanTraffic, vid: u16, step: isize) -> u16 {
-    let ids = vlan_ids(traffic);
+/// The VLAN of `ids` (ascending) after or before `vid` (`step` +1 or -1),
+/// staying at the ends.
+pub fn next_vlan(ids: &[u16], vid: u16, step: isize) -> u16 {
     let pick = match (ids.binary_search(&vid), step >= 0) {
         // On the list: its neighbour.
         (Ok(at), true) => ids.get(at + 1),
@@ -114,15 +106,15 @@ mod tests {
         assert_eq!(ports, ["vx-lab", "vx-office", "ens19"], "the trunk last");
         // Over the tunnels only: vx-lab and vx-office, not ens19.
         assert_eq!(vlan_tunnel_totals(&t)[&20], (5050, 2525));
-        assert_eq!(vlan_ids(&t), [10, 20, 30]);
-        assert_eq!(next_vlan(&t, 20, 1), 30);
-        assert_eq!(next_vlan(&t, 20, -1), 10);
-        assert_eq!(next_vlan(&t, 30, 1), 30, "stays at the end");
-        assert_eq!(next_vlan(&t, 10, -1), 10);
-        assert_eq!(next_vlan(&t, 15, 1), 20, "a VLAN not on a port");
-        assert_eq!(next_vlan(&t, 15, -1), 10);
+        let ids = [10, 20, 30];
+        assert_eq!(next_vlan(&ids, 20, 1), 30);
+        assert_eq!(next_vlan(&ids, 20, -1), 10);
+        assert_eq!(next_vlan(&ids, 30, 1), 30, "stays at the end");
+        assert_eq!(next_vlan(&ids, 10, -1), 10);
+        assert_eq!(next_vlan(&ids, 15, 1), 20, "a VLAN not in the list");
+        assert_eq!(next_vlan(&ids, 15, -1), 10);
         // Gone at the end: Up is the last one, Down stays.
-        assert_eq!(next_vlan(&t, 40, -1), 30);
-        assert_eq!(next_vlan(&t, 40, 1), 40);
+        assert_eq!(next_vlan(&ids, 40, -1), 30);
+        assert_eq!(next_vlan(&ids, 40, 1), 40);
     }
 }
