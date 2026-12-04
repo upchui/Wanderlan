@@ -88,9 +88,11 @@ if [[ $fastpath == "off: this kernel"* ]]; then
 else
   check "site3: the flowtable of the breakout holds wlbo44 and $updev" \
     x site3 "devs=\$(nft list flowtable inet wanderlan-breakout ft | grep devices) && grep -qw wlbo44 <<<\"\$devs\" && grep -qw $updev <<<\"\$devs\""
+  # A byte a second: a new table (a next hop learned meanwhile, say) empties
+  # the flowtable, and only the next packet of a connection puts it back.
   x router "(timeout 30 nc -l 5003 >/dev/null) >/dev/null 2>&1 & sleep 1"
-  x c-site3 "(sleep 20 | timeout 30 nc 203.0.113.1 5003 >/dev/null) >/dev/null 2>&1 &"
-  wait_for 10 "an idle TCP connection of c-site3 takes the fast path" \
+  x c-site3 "(for i in \$(seq 20); do echo; sleep 1; done | timeout 30 nc 203.0.113.1 5003 >/dev/null) >/dev/null 2>&1 &"
+  wait_for 10 "a quiet TCP connection of c-site3 takes the fast path" \
     x site3 "conntrack -L -p tcp --dport 5003 2>/dev/null | grep -q OFFLOAD"
   # 4 MB with a pause in the middle: it is in the flowtable meanwhile, and
   # the rest comes through it.
