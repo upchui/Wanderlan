@@ -46,7 +46,7 @@ pub enum Request {
     /// Running configuration → [`ConfigTexts`].
     GetConfig,
     /// Validates a configuration without applying it → [`Validation`].
-    Validate(ConfigInput),
+    Validate(ValidateParams),
     /// Applies a configuration; it must be confirmed in time → [`Applied`].
     Apply(ApplyParams),
     /// Applies the files in `/etc/wanderlan` as they are → [`Applied`].
@@ -157,6 +157,18 @@ pub struct ConfigInput {
     pub network: String,
     /// Contents of `local.toml`.
     pub local: String,
+}
+
+/// Parameters of [`Request::Validate`]: a dry run of [`Request::Apply`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidateParams {
+    /// The configuration to check.
+    #[serde(flatten)]
+    pub config: ConfigInput,
+    /// Revision the change is based on, as for [`ApplyParams`]: the dry
+    /// run is refused where the change would be.
+    #[serde(default)]
+    pub base_revision: Option<u64>,
 }
 
 /// Parameters of [`Request::Apply`].
@@ -1914,6 +1926,36 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+        // A dry run of an older client: without its base.
+        let req: RequestEnvelope = serde_json::from_str(
+            r#"{"id":4,"method":"validate","params":{"network":"m","local":"l"}}"#,
+        )
+        .unwrap();
+        let texts = ConfigInput {
+            network: "m".into(),
+            local: "l".into(),
+        };
+        assert_eq!(
+            req.request,
+            Request::Validate(ValidateParams {
+                config: texts.clone(),
+                base_revision: None,
+            })
+        );
+        let with_base = Request::Validate(ValidateParams {
+            config: texts.clone(),
+            base_revision: Some(7),
+        });
+        let text = serde_json::to_string(&with_base).unwrap();
+        assert_eq!(
+            text,
+            r#"{"method":"validate","params":{"network":"m","local":"l","base_revision":7}}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), with_base);
+        // An older daemon reads the texts alone.
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let old: ConfigInput = serde_json::from_value(value["params"].clone()).unwrap();
+        assert_eq!(old, texts);
     }
 
     #[test]

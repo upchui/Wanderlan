@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use wanderlan_core::api::{
     Applied, ApplyParams, ChangeSource, ConfigInput, ConfigTexts, Confirmed, Request, Status,
-    Validation,
+    ValidateParams, Validation,
 };
 use wanderlan_core::config;
 use wanderlan_core::identity::SiteId;
@@ -244,7 +244,12 @@ pub(super) async fn finish(
     hold: Option<&str>,
 ) -> Result<ExitCode> {
     if change.dry_run {
-        let checked: Validation = client.call(Request::Validate(config)).await?;
+        let checked: Validation = client
+            .call(Request::Validate(ValidateParams {
+                config,
+                base_revision: Some(base_revision),
+            }))
+            .await?;
         let (errors, rest): (Vec<_>, Vec<_>) =
             checked.diagnostics.iter().partition(|d| d.is_error());
         for d in errors.iter().chain(rest.iter()) {

@@ -13,6 +13,9 @@ use super::*;
 /// Shortest accepted confirmation timeout.
 const MIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Why a change is refused while another one waits.
+const WAITING: &str = "another change is waiting for confirmation; confirm or roll it back first";
+
 /// Loads both texts; returns the configuration or the diagnostics.
 fn load_texts(network: &str, local: &str) -> Result<(Loaded, Vec<Diagnostic>), Vec<Diagnostic>> {
     config::load(network, local).map(|o| (o.loaded, o.warnings))
@@ -358,13 +361,22 @@ impl Controller {
         warnings
     }
 
-    /// A dry run of a change made here: what [`Self::apply`] would refuse
-    /// of it too, as an error.
-    pub(super) async fn validate(&self, input: &ConfigInput) -> Validation {
+    /// A dry run of a change made here, based on `base_revision`: what
+    /// [`Self::apply`] would refuse of it too, as an error. A change of a
+    /// peer or a join that waits ends by itself (the commands wait for
+    /// it): only one made here refuses it.
+    pub(super) async fn validate(
+        &self,
+        input: &ConfigInput,
+        base_revision: Option<u64>,
+    ) -> Validation {
         let known = self.confirmed.as_ref().map(|c| &c.network);
         match self.load_input(&input.network, &input.local, known) {
             Ok((Loaded::Configured(mut cfg), mut warnings)) => {
-                // The identities as `apply` keeps them.
+                // (An error of the bridge on disk is one of local.toml.)
+                let bridge = self.keep_bridge(&mut cfg);
+                // The identities as `apply` keeps them (this box's own only
+                // where it has one: a dry run does not make it).
                 if let Some(confirmed) = &self.confirmed {
                     keep_ids(&confirmed.network, &mut cfg.network, &mut cfg.local);
                 }
@@ -372,11 +384,18 @@ impl Controller {
                     sync::claim_own_id(&mut cfg.network, &mut cfg.local, me);
                 }
                 warnings.extend(self.trunk_warnings(&cfg));
-                let refused = self.refuse_local(&mut cfg, false).await.err();
+                let refused = match bridge {
+                    Err(e) => Some(e),
+                    Ok(()) => self
+                        .refuse_dry_run(&mut cfg, base_revision)
+                        .await
+                        .err()
+                        .map(|why| {
+                            Diagnostic::error(ConfigFile::Network, config::FieldPath::root(), why)
+                        }),
+                };
                 let valid = refused.is_none();
-                warnings.extend(refused.map(|why| {
-                    Diagnostic::error(ConfigFile::Network, config::FieldPath::root(), why)
-                }));
+                warnings.extend(refused);
                 Validation {
                     valid,
                     diagnostics: warnings,
@@ -394,6 +413,46 @@ impl Controller {
                 diff: String::new(),
             },
         }
+    }
+
+    /// What refuses a dry run of a change made here besides its texts and
+    /// its bridge (see [`Self::validate`]): one made here waits already,
+    /// the configuration changed since `base_revision`, and what
+    /// [`Self::refuse_local`] finds.
+    async fn refuse_dry_run(
+        &self,
+        cfg: &mut Config,
+        base_revision: Option<u64>,
+    ) -> Result<(), String> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.source == ChangeSource::Local)
+        {
+            return Err(WAITING.into());
+        }
+        if let Some(base) = base_revision {
+            self.check_base(base, cfg).map_err(|e| e.message)?;
+        }
+        self.refuse_local(cfg, false).await
+    }
+
+    /// The first configuration (a setup, a join) keeps the bridge that
+    /// local.toml names already; the error of local.toml if it cannot.
+    fn keep_bridge(&self, cfg: &mut Config) -> Result<(), Diagnostic> {
+        if self.confirmed.is_none()
+            && cfg.local.bridge.is_none()
+            && let Some(bridge) = self.bridge_on_disk()
+        {
+            cfg.local.bridge = Some(bridge);
+            if let Some(e) = config::validate(&cfg.network, Some(&cfg.local))
+                .into_iter()
+                .find(Diagnostic::is_error)
+            {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn candidate(&self, input: &ConfigInput) -> Result<Config, ApiError> {
@@ -420,24 +479,10 @@ impl Controller {
         let lineage = self.sync.next_lineage.take();
         let records = self.signing.incoming.take();
         if self.pending.is_some() {
-            return Err(ApiError::new(
-                "another change is waiting for confirmation; confirm or roll it back first",
-            ));
+            return Err(ApiError::new(WAITING));
         }
-        // The first configuration (a setup, a join) keeps the bridge that
-        // local.toml names already.
-        if self.confirmed.is_none()
-            && cfg.local.bridge.is_none()
-            && let Some(bridge) = self.bridge_on_disk()
-        {
-            cfg.local.bridge = Some(bridge);
-            if let Some(e) = config::validate(&cfg.network, Some(&cfg.local))
-                .into_iter()
-                .find(Diagnostic::is_error)
-            {
-                return Err(ApiError::new(format!("local.toml: {}", e.message)));
-            }
-        }
+        self.keep_bridge(&mut cfg)
+            .map_err(|e| ApiError::new(format!("local.toml: {}", e.message)))?;
         // Identities are not edited by hand: a local change (also the first
         // configuration) keeps those of the confirmed network and carries the
         // identity of this box in its own entry, whatever the editor wrote.

@@ -2907,7 +2907,7 @@ impl Controller {
             Request::Status => to_value(&self.status().await),
             Request::Subscribe => to_value(&self.events.subscribe().0),
             Request::GetConfig => to_value(&self.config_texts()),
-            Request::Validate(input) => to_value(&self.validate(&input).await),
+            Request::Validate(p) => to_value(&self.validate(&p.config, p.base_revision).await),
             Request::Apply(params) => {
                 let cfg = self.candidate(&params.config)?;
                 let timeout = params.timeout_secs.map(Duration::from_secs);

@@ -10,6 +10,16 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `--dry-run` refuses a change while one waits, and an outdated one
+
+- A dry run said "Would: ..." for a change the daemon then refused: while
+  a change made on this box waits for confirmation, and where the
+  configuration changed since the command read it (here or at a peer).
+  It now refuses both, as the change does (exit code 1). A dry run of a
+  first configuration (`wanderlan new --dry-run`) checks the bridge that
+  `local.toml` names, as the setup does, and an error there points at
+  `local.toml`.
+
 ### `wanderlan check --net` is CRITICAL when the daemon goes away
 
 - `wanderlan check --net <name>` answered UNKNOWN (exit code 3) when the
