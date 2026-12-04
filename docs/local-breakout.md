@@ -69,17 +69,19 @@ the breakouts of its clients do, also a firewall there that drops them.
 Another firewall of the box that drops forwarded packets stops a breakout
 too. **Docker** does so (the policy of its chain `FORWARD`): where its chain
 `DOCKER-USER` exists (iptables on nftables, its default) and its `FORWARD`
-drops, wanderlan puts two rules there, first, for as long as the box has a
-breakout: out of the
+drops, wanderlan puts two rules there, first, for as long as a breakout or a
+port forward of the box is configured (also while its VLAN is not on the
+trunk yet): out of the
 routers (`wlbo+`) everything (its own table lets only what goes to public
 destinations out of the uplink), into them the answers and what a port
 forward or UPnP port sends there. It writes them with `iptables-nft` (or
-`iptables` where that is the one on nftables) and checks every 30 s that
-they are still the first two: a rule inserted later (`iptables -I
-DOCKER-USER …`, as Docker's documentation shows) would come before them, so
-they go back on top, before the old ones go. Where that fails, the status
-names Docker's chain and says why. On a box with ufw as well they come before
-ufw's rules. Other firewalls (ufw, firewalld) are the admin's: the status
+`iptables` where that is the one on nftables) and checks in every round
+(every 30 s by default, and when an interface or address of the box
+changes) that they are still the first two: a rule inserted later
+(`iptables -I DOCKER-USER …`, as Docker's documentation shows) would come
+before them, so they go back on top, before the old ones go. Where that
+fails, the status names Docker's chain and says why. On a box with ufw as
+well they come before ufw's rules. Other firewalls (ufw, firewalld) are the admin's: the status
 names their chain, which must let the traffic of `wlbo*` through.
 
 The connections of the devices take a **fast path**: once one is

@@ -1571,7 +1571,16 @@ pub async fn ensure_docker_accept(family: Xtables) -> SysResult<bool> {
 /// Takes the rules of [`ensure_docker_accept`] out of Docker's chain again,
 /// every copy, where it has one (nothing else of it is touched).
 pub async fn remove_docker_accept() {
+    remove_docker_accept_unless(|| false).await;
+}
+
+/// [`remove_docker_accept`], unless `kept` (asked in the turn of the rules:
+/// a network that keeps them says so before it puts them in).
+pub async fn remove_docker_accept_unless(kept: impl FnOnce() -> bool) {
     let _turn = DOCKER_TURN.lock().await;
+    if kept() {
+        return;
+    }
     for family in read_forward_chains().await.docker {
         let removed = within(family, async {
             // Without iptables on nftables none were put there.

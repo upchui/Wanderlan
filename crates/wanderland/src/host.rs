@@ -72,6 +72,10 @@ pub struct Host {
     ports: std::sync::Mutex<BTreeMap<String, Vec<u16>>>,
     /// The trunk ports of each network (no uplink of a breakout).
     trunks: std::sync::Mutex<BTreeMap<String, Vec<String>>>,
+    /// The networks whose site breaks out or forwards ports, as configured
+    /// (set up or not): they keep the rules of the breakouts in Docker's
+    /// chain.
+    breakouts: std::sync::Mutex<BTreeSet<String>>,
     /// Counts the reconciles that changed the box.
     applied: watch::Sender<u64>,
     /// Counts the reconciles that made a change (also one that failed
@@ -160,6 +164,7 @@ impl Host {
             order: std::sync::RwLock::new(networks),
             ports: std::sync::Mutex::new(BTreeMap::new()),
             trunks: std::sync::Mutex::new(BTreeMap::new()),
+            breakouts: std::sync::Mutex::new(BTreeSet::new()),
             applied: watch::Sender::new(0),
             changed: AtomicU64::new(0),
             own: std::sync::Mutex::new(OwnChanges::default()),
@@ -256,6 +261,7 @@ impl Host {
             .retain(|n| n != network);
         state.wants.remove(network);
         self.ports_lock().remove(network);
+        self.note_breakout(network, false);
     }
 
     fn ports_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<u16>>> {
@@ -282,6 +288,30 @@ impl Host {
             .filter(|(n, _)| *n != network)
             .flat_map(|(_, p)| p.iter().copied())
             .collect()
+    }
+
+    /// Network `network` breaks out or forwards ports (`breaks`), or no
+    /// longer.
+    pub fn note_breakout(&self, network: &str, breaks: bool) {
+        let mut breakouts = self
+            .breakouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if breaks {
+            breakouts.insert(network.to_string());
+        } else {
+            breakouts.remove(network);
+        }
+    }
+
+    /// True if another network of the box than `network` breaks out or
+    /// forwards ports.
+    pub fn others_break_out(&self, network: &str) -> bool {
+        self.breakouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|n| n != network)
     }
 
     /// The box as the networks in `wants` want it (`replace`: network,
@@ -383,6 +413,11 @@ impl Host {
             None => {
                 ports.remove(network);
             }
+        }
+        drop(ports);
+        // Without a configuration it breaks out no more.
+        if desired.is_none() {
+            self.note_breakout(network, false);
         }
     }
 

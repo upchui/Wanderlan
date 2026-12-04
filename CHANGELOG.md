@@ -58,6 +58,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   configured, though: with its VLAN not on the trunk yet, or a stop
   between the two, they stayed behind. They now go at every stop and
   cleanup, first, also where the interfaces of the box cannot be read.
+  And while the daemon runs, a breakout or port forward removed before
+  its VLAN was on the trunk left them too: they now go with the last one
+  configured on the box (another network's keeps them).
 
 ### The rules of the breakouts stay first in Docker's chain
 
@@ -119,7 +122,8 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   its own there, first: the
   packets out of the routers (`wlbo+`), and into them the answers and
   what a port forward or UPnP port sends there. They go with the last
-  breakout and at the stop. ufw and firewalld still only get the warning.
+  breakout or port forward and at the stop. ufw and firewalld still only
+  get the warning.
 
 ### A port forward moved to another uplink cuts its connections over the old one
 
