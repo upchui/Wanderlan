@@ -10,6 +10,16 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The acceptance test waits for the tunnel by the status, bench.sh numbers like version.sh
+
+- `tests/repotest/run.sh` waited 30 rounds for an interface `vx-buero`,
+  which a site that joined with an invitation never has (its tunnel is
+  named after its identity): about 40 s that checked nothing. It now
+  waits until `wanderlan status` says the tunnel to buero is up.
+- `scripts/bench.sh` numbers a commit with `scripts/version.sh --ref`
+  instead of a rule of its own, which went back after a commit that added
+  a line `version = …` of a dependency to `Cargo.toml`.
+
 ### The APT repository serves its indices by hash
 
 - Every publication rewrote `InRelease` and `Packages(.gz)` under the same

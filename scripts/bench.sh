@@ -149,20 +149,6 @@ WINDOW=$((DURATION - 2)) # the CPU window: from 1.5 s to 0.5 s before the end
 
 # ---- the sides -------------------------------------------------------------
 
-# The version of a commit, like scripts/version.sh for HEAD.
-ref_version() {
-  local commit=$1 base since count major minor patch
-  base=$(git show "$commit:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -n 1)
-  since=$(git log -1 --format=%H -G '^version = ' "$commit" -- Cargo.toml)
-  if [ -z "$since" ]; then
-    echo "$base"
-    return
-  fi
-  count=$(git rev-list --count "$since..$commit")
-  IFS=. read -r major minor patch <<<"$base"
-  echo "$major.$minor.$((patch + count))"
-}
-
 SIDES=(0)
 [ -z "${refs[1]}" ] || SIDES=(0 1)
 SID=(A B)
@@ -175,8 +161,8 @@ for i in "${SIDES[@]}"; do
   else
     COMMIT[i]=$(git rev-parse --verify --quiet "${refs[i]}^{commit}") || die "unknown ref: ${refs[i]}"
     NAME[i]=${refs[i]//[^A-Za-z0-9_.-]/-}
-    VERSION[i]=$(ref_version "${COMMIT[i]}")
-    LABEL[i]=$(git rev-parse --short=7 "${COMMIT[i]}")
+    VERSION[i]=$(scripts/version.sh --ref "${COMMIT[i]}")
+    LABEL[i]=$(scripts/version.sh --ref "${COMMIT[i]}" --commit)
   fi
   IMAGE[i]="wanderlan-bench:${NAME[i]}"
   PROJ[i]=$PROJECT
