@@ -69,9 +69,10 @@ the breakouts of its clients do, also a firewall there that drops them.
 Another firewall of the box that drops forwarded packets stops a breakout
 too. **Docker** does so (the policy of its chain `FORWARD`): where its chain
 `DOCKER-USER` exists (iptables on nftables, its default) and its `FORWARD`
-drops, wanderlan puts two rules there, first, for as long as a breakout or a
-port forward of the box is configured (also while its VLAN is not on the
-trunk yet): out of the
+drops, wanderlan puts two rules there, first, for as long as a client site
+of the box (a server has none) has a breakout or a port forward configured
+that is not switched off (`enabled = false`), also while its VLAN is not on
+the trunk yet: out of the
 routers (`wlbo+`) everything (its own table lets only what goes to public
 destinations out of the uplink), into them the answers and what a port
 forward or UPnP port sends there. It writes them with `iptables-nft` (or

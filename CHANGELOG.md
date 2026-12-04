@@ -59,15 +59,15 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 
 - The stop and `wanderland --cleanup` took wanderlan's rules out of
   Docker's `DOCKER-USER` only where something of a breakout was in place
-  in the kernel. They go in as soon as a breakout or a port forward is
-  configured, though: with its VLAN not on the trunk yet, or a stop
-  between the two, they stayed behind. They now go at every stop and
-  cleanup, first, also where the interfaces of the box cannot be read.
-  And while the daemon runs, a breakout or port forward removed before
-  its VLAN was on the trunk left them too, as did a reset or the removal
-  of its network while other networks of the box stayed: they now go
-  with the last one configured on the box, also by a reset or removal
-  (another network's keeps them, also one not in place yet).
+  in the kernel. They go in as soon as a client has a breakout or an
+  enabled port forward configured, though: with its VLAN not on the
+  trunk yet, or a stop between the two, they stayed behind. They now go
+  at every stop and cleanup, first, also where the interfaces of the box
+  cannot be read. And while the daemon runs, a breakout or port forward
+  removed before its VLAN was on the trunk left them too, as did a reset
+  or the removal of its network while other networks of the box stayed:
+  they now go with the last one configured on the box, also by a reset
+  or removal (another network's keeps them, also one not in place yet).
 
 ### The rules of the breakouts stay first in Docker's chain
 
