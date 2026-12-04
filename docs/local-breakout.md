@@ -16,7 +16,12 @@ answers come back to them. Everything else keeps going through the tunnel:
 * IPv6 to the /48 of the device's own address: the global prefixes of the
   network (its other VLANs, the server site) are reached through the tunnel
   too. A neighbour of the same provider in that /48 does as well; a prefix
-  of the network outside it goes into the exceptions;
+  of the network outside it goes into the exceptions. The /48 is that of
+  the source address, whatever its prefix: a device that also takes an
+  address of the provider at its own site (from a router of that site in
+  the VLAN) and sends from it into that provider's /48 keeps this in the
+  tunnel too, where the network's gateway does not route it back. The
+  exceptions cannot change that: they only keep more in the tunnel;
 * the **exceptions** of the VLAN, e.g. a service that only lets in the
   public address of the central site (`except = ["203.0.113.0/24"]`).
 
