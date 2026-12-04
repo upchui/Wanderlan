@@ -1,5 +1,6 @@
 //! Editing the running configuration of this site and applying it.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -9,7 +10,7 @@ use wanderlan_core::api::{
     Applied, ApplyParams, ChangeSource, ConfigInput, ConfigTexts, Confirmed, Request, Status,
     ValidateParams, Validation,
 };
-use wanderlan_core::config;
+use wanderlan_core::config::{self, ConfigFile, Diagnostic};
 use wanderlan_core::identity::SiteId;
 
 use crate::cli::args::ChangeArgs;
@@ -233,8 +234,9 @@ pub(super) async fn send_edit(
 /// Applies a configuration as `change` says: with `--dry-run` only checked
 /// (its diff and diagnostics printed, exit code 1 if it has errors), else
 /// applied, with `--timeout` to confirm, or confirmed right away with
-/// `--confirm` unless `hold` says why not (then the countdown). Prints what
-/// changed on the system.
+/// `--confirm` unless `hold` says why not, or a trunk port the daemon warns
+/// of (see [`carrying_box`]; then the countdown). Prints what changed on
+/// the system.
 pub(super) async fn finish(
     client: &Client,
     config: ConfigInput,
@@ -272,6 +274,13 @@ pub(super) async fn finish(
         },
     )
     .await?;
+    // A trunk port that carries the box itself holds it too.
+    let warned = carrying_box(&applied.warnings);
+    let why: Vec<&str> = hold
+        .into_iter()
+        .chain(warned.values().map(String::as_str))
+        .collect();
+    let hold = (!why.is_empty()).then(|| why.join("; "));
     match hold {
         None if change.confirm => {
             let c: Confirmed = client.call(Request::Confirm).await?;
@@ -293,4 +302,60 @@ pub(super) async fn finish(
         println!("  {c}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The trunk ports the daemon warned of in `warnings` (its trunk check):
+/// they carry the addresses of the box, its default route or its tunnel
+/// packets (those of the other networks of the box too, over the same
+/// port), each with it in words.
+pub(super) fn carrying_box(warnings: &[Diagnostic]) -> BTreeMap<String, String> {
+    warnings
+        .iter()
+        .filter(|w| !w.is_error() && w.file == ConfigFile::Local)
+        .filter_map(|w| {
+            let (port, _) = w.message.strip_prefix("trunk port ")?.split_once(' ')?;
+            let (what, _) = w.message.split_once(": ")?;
+            what.contains(" carries ")
+                .then(|| (port.to_string(), what.to_string()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The trunk check of the daemon also holds `--confirm`: a port with
+    /// the box's address or default route (the tunnels of another network
+    /// of the box may run over it).
+    #[test]
+    fn a_trunk_port_the_daemon_warns_of_holds_the_confirmation() {
+        let warning = |path: &str, message: &str| {
+            Diagnostic::warning(ConfigFile::Local, config::FieldPath::local(path), message)
+        };
+        let warnings = [
+            warning(
+                "trunk",
+                "trunk port eth0 carries the addresses of this box (192.168.1.5, 2001:db8::5) and the default route: a port of the bridge does not (the bridge takes its frames), and the box may be cut off (a change not confirmed rolls back after commit_timeout)",
+            ),
+            warning(
+                "tunnels.lab.trunk",
+                "trunk port wg0 carries the tunnel packets: a port of the bridge does not (the bridge takes its frames), and the box may be cut off (a change not confirmed rolls back after commit_timeout)",
+            ),
+            // Others are not about what the port carries.
+            warning(
+                "tunnels.lab.trunk",
+                "the trunk of the tunnel to \"lab\" is the default trunk anyway",
+            ),
+            warning(
+                "bridge",
+                "the bridge br0 is replaced by br1: the trunk and the tunnels are off a bridge for a moment",
+            ),
+        ];
+        let held = carrying_box(&warnings);
+        assert_eq!(held.keys().collect::<Vec<_>>(), ["eth0", "wg0"]);
+        assert!(held["eth0"].ends_with("2001:db8::5) and the default route"));
+        assert_eq!(held["wg0"], "trunk port wg0 carries the tunnel packets");
+        assert!(carrying_box(&warnings[2..]).is_empty());
+    }
 }

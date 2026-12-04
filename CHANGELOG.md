@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `--confirm` waits for a trunk port that carries the box in every command
+
+- `wanderlan apply --confirm` already left a change unconfirmed when the
+  daemon warned that a trunk port carries the addresses of the box, its
+  default route or the tunnel packets; `wanderlan trunk … --confirm` and
+  the other commands that edit the configuration still confirmed it at
+  once, and a change that cut the box off stayed. They now leave it to
+  the countdown too, with the reason.
+
 ### A server judges a push by the network it gets
 
 - A server made a client of another site sends that site its network at
