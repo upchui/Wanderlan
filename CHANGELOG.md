@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A site known only by its name may be renamed meanwhile
+
+- A site that knows a peer only by its name (a network written by hand)
+  takes the peer's network only if it gives that site the identity of the
+  box that answered at its address. A peer renamed meanwhile was refused
+  for good (`... its network has no entry of that site with it; not
+  used`). Its network is now also taken if its entry with that identity
+  has the address it was fetched from.
+
 ### A change that is never fetched is refused instead of sent without end
 
 - A site made a client of another one sends that one its changes. While

@@ -1482,18 +1482,26 @@ async fn fetch_trusting(
     ours: &Network,
 ) -> anyhow::Result<String> {
     let (server, text) = sync_net::fetch_trusting(target, local, me).await?;
-    trusted(ours, peer, server, &text)?;
+    trusted(ours, peer, server, target.ip(), &text)?;
     Ok(text)
 }
 
 /// Whether the network `text`, fetched from `peer` (a site whose identity
 /// this site does not know yet), may be taken: the box that answered at the
-/// address of that site proved the key of `server`, and the network must
-/// give that site exactly this identity (its entry, or the one that claims
-/// it, see [`wanderlan_core::rename::rekeys`]). Else this site would take
-/// an identity for it that no box proved, or none. A text that cannot be
-/// read is left to the takeover, which takes nothing of it.
-fn trusted(ours: &Network, peer: SiteId, server: SiteId, text: &str) -> anyhow::Result<()> {
+/// address of that site (`at`) proved the key of `server`, and the network
+/// must give that site exactly this identity (its entry, or the one that
+/// claims it, see [`wanderlan_core::rename::rekeys`]), or have an entry
+/// with this identity at that address (the site renamed meanwhile). Else
+/// this site would take an identity for it that no box proved, or none. A
+/// text that cannot be read is left to the takeover, which takes nothing of
+/// it.
+fn trusted(
+    ours: &Network,
+    peer: SiteId,
+    server: SiteId,
+    at: IpAddr,
+    text: &str,
+) -> anyhow::Result<()> {
     let Ok(Some(theirs)) = config::parse_network_in(text, Some(ours)).map(|p| p.network) else {
         return Ok(());
     };
@@ -1507,6 +1515,7 @@ fn trusted(ours: &Network, peer: SiteId, server: SiteId, text: &str) -> anyhow::
     let proved = server.fingerprint();
     match entry {
         Some(id) if id == server => Ok(()),
+        None if theirs.site(server).is_some_and(|s| s.address == at) => Ok(()),
         Some(id) if id.is_provisional() => anyhow::bail!(
             "the box there answers as identity {proved}, but its network gives that site no identity of its own; not used"
         ),
@@ -1515,7 +1524,7 @@ fn trusted(ours: &Network, peer: SiteId, server: SiteId, text: &str) -> anyhow::
             id.fingerprint()
         ),
         None => anyhow::bail!(
-            "the box there answers as identity {proved}, but its network has no entry of that site with it; not used"
+            "the box there answers as identity {proved}, but its network has no entry of that site with it at {at}; not used"
         ),
     }
 }
@@ -1540,23 +1549,36 @@ mod tests {
             theirs.revision += 1;
             render_network(&theirs)
         };
+        // Fetched from the address of a.
+        let at: IpAddr = "10.0.0.1".parse().unwrap();
         // a claimed the identity that answered: taken.
-        trusted(&ours, a, proved, &fetched(Some(proved))).unwrap();
+        trusted(&ours, a, proved, at, &fetched(Some(proved))).unwrap();
         // Another one, or none of its own: not taken.
-        let err = trusted(&ours, a, proved, &fetched(Some(other))).unwrap_err();
+        let err = trusted(&ours, a, proved, at, &fetched(Some(other))).unwrap_err();
         assert!(err.to_string().contains(&other.fingerprint()), "{err:#}");
-        let err = trusted(&ours, a, proved, &fetched(None)).unwrap_err();
+        let err = trusted(&ours, a, proved, at, &fetched(None)).unwrap_err();
         assert!(
             err.to_string().contains("no identity of its own"),
             "{err:#}"
         );
-        // Nor without an entry of a.
-        let mut gone = ours.clone();
-        gone.rekey(a, proved);
-        if let Some(site) = gone.site_mut(proved) {
+        // a renamed meanwhile, with the identity that answered at its
+        // address: taken.
+        let mut renamed = ours.clone();
+        renamed.rekey(a, proved);
+        if let Some(site) = renamed.site_mut(proved) {
+            site.name = "a2".into();
+        }
+        renamed.revision += 1;
+        trusted(&ours, a, proved, at, &render_network(&renamed)).unwrap();
+        // That identity at another address: not taken.
+        if let Some(site) = renamed.site_mut(proved) {
             site.address = "10.0.0.9".parse().unwrap();
         }
-        let err = trusted(&ours, a, proved, &render_network(&gone)).unwrap_err();
+        let err = trusted(&ours, a, proved, at, &render_network(&renamed)).unwrap_err();
+        assert!(err.to_string().contains("no entry"), "{err:#}");
+        // Nor without an entry of a.
+        let gone = "[network]\nvlans = \"10\"\nrevision = 4\n\n[site.b]\naddress = \"10.0.0.2\"\n";
+        let err = trusted(&ours, a, proved, at, gone).unwrap_err();
         assert!(err.to_string().contains("no entry"), "{err:#}");
     }
 
