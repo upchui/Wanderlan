@@ -10,6 +10,17 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The service starts without IPv6 and keeps /sys/devices/system read-only
+
+- On a kernel booted with `ipv6.disable=1` the service never started
+  (status 226/NAMESPACE, again every 2 s): the unit made
+  `/proc/sys/net/ipv6/conf` writable, which such a kernel does not have.
+  It is optional now, like the pins in `/sys/fs/bpf/wanderlan`; the
+  daemon itself already worked without IPv6.
+- `/sys/devices/system` (CPUs and memory on and off line) is read-only for
+  the daemon. The rest of `/sys/devices` stays writable for RPS: NICs
+  hang anywhere below it, and systemd takes no patterns.
+
 ### A tunnel can be set to always run through NAT
 
 - `[tunnels."<identity>"] mode = "nat"` in `local.toml` keeps the tunnel

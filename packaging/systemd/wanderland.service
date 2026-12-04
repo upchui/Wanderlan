@@ -74,11 +74,18 @@ ConfigurationDirectory=wanderlan
 ProtectSystem=strict
 # The local breakout turns on forwarding (on its interfaces and uplinks, and
 # for IPv6) while it is configured, and puts it back afterwards; the rest of
-# /proc/sys stays read-only (ProtectKernelTunables). A NIC with one receive
-# queue gets its receive work spread over the CPUs (RPS, in
-# /sys/devices/…/queues/rx-0/rps_cpus) and the old value back on stop. The
-# pins of the TCX links: see ExecStartPre above.
-ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf /proc/sys/net/ipv6/conf /sys/devices -/sys/fs/bpf/wanderlan
+# /proc/sys stays read-only (ProtectKernelTunables). "-": a kernel without
+# IPv6 (ipv6.disable=1) has no /proc/sys/net/ipv6, and a path that is not
+# there would keep the daemon from starting. A NIC with one receive queue
+# gets its receive work spread over the CPUs (RPS, in
+# /sys/devices/…/queues/rx-0/rps_cpus, only if a setting rps_* asks for it)
+# and the old value back on stop. NICs hang anywhere below /sys/devices
+# (PCI, platform devices of small boards, virtual ones), and systemd takes
+# no patterns, so all of it is writable but /sys/devices/system (CPUs and
+# memory on and off line), where no NIC is. The pins of the TCX links: see
+# ExecStartPre above.
+ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf -/proc/sys/net/ipv6/conf /sys/devices -/sys/fs/bpf/wanderlan
+ReadOnlyPaths=-/sys/devices/system
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
