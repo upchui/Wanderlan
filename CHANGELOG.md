@@ -10,6 +10,18 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### No symbolic link at the confirmed copy, nor for a new network
+
+- A network with a symbolic link where one of its directories belongs is
+  left out, but one at its confirmed copy (`confirmed/` in its state
+  directory) was followed: the daemon wrote the copy to the link's target
+  and put back what it found there. Such a network is left out now too;
+  the default network (which is never left out) neither writes nor reads
+  a confirmed copy there, and the warning says why.
+- `wanderlan network add` made the directories of the new network through
+  a link where `networks` or that directory was. It refuses now ("… is
+  no directory of its own").
+
 ### A site known only by its name may be renamed meanwhile
 
 - A site that knows a peer only by its name (a network written by hand)

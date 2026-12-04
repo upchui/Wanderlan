@@ -97,7 +97,9 @@ impl Layout {
 
     /// [`Layout::scan`], and what is wrong with the files of the networks
     /// (a second network with the tag of another one is left out, as is one
-    /// with a symbolic link where one of its directories belongs). A tag
+    /// with a symbolic link where one of its directories belongs, its
+    /// confirmed copy included; the default network does not follow one
+    /// there, see [`Paths::confirmed_copy`]). A tag
     /// file of an older version (without the number of the network) gets
     /// one, in the order of the times of the files. The directories of the
     /// networks are made writable by root only ([`Layout::secure`]).
@@ -122,7 +124,8 @@ impl Layout {
                 continue;
             }
             let paths = self.paths(&name);
-            let own = [&paths.state_dir, &paths.config_dir];
+            let confirmed = paths.confirmed_dir();
+            let own = [&paths.state_dir, &paths.config_dir, &confirmed];
             if let Some(bad) = own.into_iter().find(|d| !no_link(d)) {
                 warnings.push(format!(
                     "network \"{name}\" is left out: {} is no directory of its own",
@@ -252,6 +255,19 @@ impl Layout {
             anyhow::bail!("this box has as many networks as it can have");
         };
         let paths = self.paths(name);
+        // Not through a symbolic link (see `scan_report`): neither where the
+        // networks are nor where this one goes.
+        let networks = [
+            self.state_dir.join(NETWORKS_DIR),
+            self.config_dir.join(NETWORKS_DIR),
+        ];
+        let own = [&paths.state_dir, &paths.config_dir];
+        if let Some(bad) = networks.iter().chain(own).find(|d| !no_link(d)) {
+            anyhow::bail!(
+                "{} is no directory of its own (a symbolic link?); wanderland does not follow it",
+                bad.display()
+            );
+        }
         // Files of a network of that name (left behind, or copied): kept.
         if paths.config_dir.exists() {
             anyhow::bail!(
@@ -330,6 +346,20 @@ impl Paths {
         self.state_dir.join("confirmed")
     }
 
+    /// [`Paths::confirmed_dir`] if it is a directory or not there yet: a
+    /// symbolic link there is not followed (see [`Layout::secure`]), nothing
+    /// is read from or written to the confirmed copy.
+    fn confirmed_copy(&self) -> Result<PathBuf> {
+        let dir = self.confirmed_dir();
+        if !no_link(&dir) {
+            anyhow::bail!(
+                "{} is no directory of its own (a symbolic link?); wanderland does not follow it",
+                dir.display()
+            );
+        }
+        Ok(dir)
+    }
+
     fn marker(&self) -> PathBuf {
         self.state_dir.join("pending-files")
     }
@@ -343,11 +373,10 @@ impl Paths {
     /// version. Returns a line per moved or converted file.
     pub fn migrate(&self) -> Result<Vec<String>> {
         let mut moved = Vec::new();
-        // The configuration directory, and the confirmed copy (state).
-        let dirs = [
-            (self.config_dir.clone(), true),
-            (self.confirmed_dir(), false),
-        ];
+        // The configuration directory, and the confirmed copy (state; not
+        // one in a link, which the warnings of the scan name).
+        let mut dirs = vec![(self.config_dir.clone(), true)];
+        dirs.extend(self.confirmed_copy().ok().map(|d| (d, false)));
         for (dir, config) in &dirs {
             let write = if *config { write_config } else { write_atomic };
             for suffix in ["", ".rejected"] {
@@ -424,7 +453,7 @@ impl Paths {
     /// The network of the confirmed copy in the state directory, if it has
     /// one: what was in effect last (the files may have been edited since).
     pub fn confirmed_network(&self) -> Option<wanderlan_core::config::Network> {
-        let text = read_optional(&self.confirmed_dir().join("network.toml")).ok()?;
+        let text = read_optional(&self.confirmed_copy().ok()?.join("network.toml")).ok()?;
         wanderlan_core::config::parse_network(&text).ok()?.network
     }
 
@@ -454,7 +483,7 @@ impl Paths {
     /// Copies the current files into the state directory as the confirmed
     /// version (used at startup and after confirming).
     pub fn save_copy(&self) -> Result<()> {
-        let dir = self.confirmed_dir();
+        let dir = self.confirmed_copy()?;
         create_dir(&dir)?;
         let (network, local) = self.read()?;
         write_atomic(&dir.join("network.toml"), &network)?;
@@ -464,7 +493,7 @@ impl Paths {
     /// Restores the confirmed files after a rejected file change. The
     /// rejected files are kept as `*.rejected`.
     pub fn restore_confirmed(&self) -> Result<bool> {
-        let dir = self.confirmed_dir();
+        let dir = self.confirmed_copy()?;
         if !dir.join("network.toml").exists() {
             // Nothing confirmed yet (a first configuration from files): the
             // rejected files are set aside, the site is unconfigured again.
@@ -504,7 +533,7 @@ impl Paths {
         if valid(&network, &local) {
             return Ok(false);
         }
-        let dir = self.confirmed_dir();
+        let dir = self.confirmed_copy()?;
         if !dir.join("network.toml").exists() {
             return Ok(false);
         }
@@ -522,7 +551,7 @@ impl Paths {
     /// confirmed copy) as `<file>.edited`, before the daemon writes the
     /// files again; returns the files kept.
     pub fn keep_edits(&self) -> Result<Vec<PathBuf>> {
-        let dir = self.confirmed_dir();
+        let dir = self.confirmed_copy()?;
         let mut kept = Vec::new();
         if !dir.join("network.toml").exists() {
             return Ok(kept);
@@ -1305,6 +1334,34 @@ mod tests {
         std::fs::remove_file(&lab.config_dir).unwrap();
         std::fs::create_dir_all(&lab.config_dir).unwrap();
         assert_eq!(names(&layout).0, ["default", "lab"]);
+        // Its confirmed copy as a link: left out too, and no copy is saved
+        // there.
+        let elsewhere = target.join("confirmed");
+        std::os::unix::fs::symlink(&elsewhere, lab.confirmed_dir()).unwrap();
+        assert_eq!(names(&layout).0, ["default"]);
+        assert!(lab.save_copy().is_err());
+        assert!(!elsewhere.join("network.toml").exists());
+        std::fs::remove_file(lab.confirmed_dir()).unwrap();
+        // The confirmed copy of the default network as a link: named, and
+        // neither written nor read.
+        let default = layout.paths(wanderlan_core::api::DEFAULT_NETWORK);
+        std::os::unix::fs::symlink(&elsewhere, default.confirmed_dir()).unwrap();
+        let (networks, warnings) = names(&layout);
+        assert_eq!(networks, ["default", "lab"]);
+        assert!(
+            warnings.iter().any(|w| w.contains("symbolic link")),
+            "{warnings:?}"
+        );
+        assert!(default.save_copy().is_err());
+        assert!(!elsewhere.join("network.toml").exists());
+        let planted =
+            "[network]\nvlans = \"10\"\nrevision = 3\n\n[site.a]\naddress = \"10.0.0.1\"\n";
+        std::fs::write(elsewhere.join("network.toml"), planted).unwrap();
+        assert!(default.restore_confirmed().is_err());
+        assert!(default.keep_edits().is_err());
+        assert!(default.confirmed_network().is_none());
+        std::fs::remove_file(default.confirmed_dir()).unwrap();
+        assert_eq!(mode(&elsewhere), 0o770);
         let all = layout.state_dir.join(NETWORKS_DIR);
         let moved = base.join("moved");
         std::fs::rename(&all, &moved).unwrap();
@@ -1317,6 +1374,42 @@ mod tests {
                 .any(|w| w.contains("besides the default one are left out")),
             "{warnings:?}"
         );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A network is not added through a symbolic link: neither one where
+    /// the networks are nor one left where its directory goes.
+    #[test]
+    fn a_network_is_not_added_through_a_link() {
+        let base = std::env::temp_dir().join(format!("wl-add-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let layout = Layout {
+            config_dir: base.join("etc"),
+            state_dir: base.join("lib"),
+        };
+        let target = base.join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        let empty = |d: &Path| std::fs::read_dir(d).unwrap().next().is_none();
+        let lab = layout.paths("lab");
+        std::fs::create_dir_all(layout.state_dir.join(NETWORKS_DIR)).unwrap();
+        std::os::unix::fs::symlink(&target, &lab.state_dir).unwrap();
+        let err = layout.add("lab").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no directory of its own"),
+            "{err:#}"
+        );
+        assert!(empty(&target));
+        assert!(!lab.config_dir.exists());
+        std::fs::remove_file(&lab.state_dir).unwrap();
+        // The directory of the networks as a link.
+        let all = layout.state_dir.join(NETWORKS_DIR);
+        std::fs::remove_dir(&all).unwrap();
+        std::os::unix::fs::symlink(&target, &all).unwrap();
+        assert!(layout.add("lab").is_err());
+        assert!(empty(&target));
+        // Without the links it is added.
+        std::fs::remove_file(&all).unwrap();
+        assert_eq!(layout.add("lab").unwrap(), 'a');
         std::fs::remove_dir_all(base).unwrap();
     }
 
