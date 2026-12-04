@@ -37,7 +37,7 @@ use wanderlan_core::identity::{Identity, Keyring, PeerIdentity, SiteId};
 use wanderlan_core::join::{JoinReply, JoinRequest};
 use wanderlan_core::loopguard::format_mac;
 use wanderlan_core::merge3::Ancestry;
-use wanderlan_core::mtu::wire2;
+use wanderlan_core::mtu::wire;
 use wanderlan_core::reconcile::{self, Change};
 use wanderlan_core::sync::Version;
 use wanderlan_core::sys::breakout::BreakoutOps as _;
@@ -1955,14 +1955,14 @@ impl Controller {
         wanderlan_core::policy::ipv6_gate(old, new, me, |p| knows.get(&p).copied())
     }
 
-    /// What the probes heard from the peers: whether each knows sites with
-    /// IPv6 addresses (those not heard from yet are missing).
+    /// What the probes heard from the peers: each that sent a request knows
+    /// sites with IPv6 addresses (those not heard from yet are missing).
     fn peers_knowing_ipv6(&self) -> BTreeMap<SiteId, bool> {
         self.probes.read().map_or_else(
             |_| BTreeMap::new(),
             |t| {
                 t.iter()
-                    .filter_map(|(id, p)| p.knows_ipv6.map(|k| (*id, k)))
+                    .filter_map(|(id, p)| p.requested_at.map(|_| (*id, true)))
                     .collect()
             },
         )
@@ -2477,7 +2477,7 @@ impl Controller {
     /// A direct peer says in its probes which ports it uses now: they count
     /// at once (its entry in the network follows with the sync, after the
     /// change is confirmed there).
-    async fn peer_ports(&mut self, peer: SiteId, ports: wire2::Ports) {
+    async fn peer_ports(&mut self, peer: SiteId, ports: wire::Ports) {
         let Some(cfg) = &self.config else { return };
         if !self.direct_peers().contains_key(&peer) {
             return;

@@ -48,7 +48,9 @@
   inviting site is not reachable. A site that does not come up within the
   commit timeout is removed again; its code works again.
 * <a id="control-probes"></a>**A neighbour "does not answer control probes"**: allow UDP and TCP on the
-  control port between the site addresses.
+  control port between the site addresses. "sends control probes of an
+  older version of wanderlan" in the log: the two run versions whose
+  probes do not understand each other; update every site of the network.
 * **"waiting for client … to connect"** on a server: no keepalive of the
   client arrived yet; UDP to the tunnel port (51822) must pass from the
   client to the server (a firewall in front of the server?). The client

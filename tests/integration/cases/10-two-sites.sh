@@ -64,8 +64,8 @@ check "it sends a UDP checksum (it leaves by Ethernet, not by WireGuard)" \
 wait_for 30 "site1's network.toml names both sites by their identities" \
   eval '[ "$(x site1 "grep -c \"^\\[site\\.\\\"\" /etc/wanderlan/network.toml")" = 2 ]'
 check "and local.toml this site" x site1 "grep -q '^self = \".*\"  # site1\$' /etc/wanderlan/local.toml"
-check "the probes are authenticated (version 2)" \
-  x site1 "timeout 8 tcpdump -c 1 -nli any -A 'udp port 51821' 2>/dev/null | grep -q WLP2"
+check "the probes are authenticated (version 3)" \
+  x site1 "timeout 8 tcpdump -c 1 -nli any -A 'udp port 51821' 2>/dev/null | grep -q WLP3"
 
 client_vlan c-site1 60 10.60.0.1/24
 client_vlan c-site2 60 10.60.0.2/24

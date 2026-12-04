@@ -10,6 +10,31 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The control probes are smaller and speak one version
+
+- **Update every site of a network together**: the control probes are
+  version 3 (`WLP3`), which older versions do not read, nor this one
+  theirs. A neighbour of an older version counts as not answering, and the
+  log says once per neighbour that it "sends control probes of an older
+  version of wanderlan".
+- The ports of the sender go under the tag of the request (before: behind
+  it, with a magic and a tag of their own, so that older versions took
+  them for padding); the reply no longer carries the identity of the
+  responder (its tag covers it, so a request sent back to its sender still
+  gets no valid answer there). A request without padding is 118 bytes
+  instead of 138, a reply 68 instead of 100: a probe and its answer take
+  242 bytes over IPv4 instead of 294, every 5 s each way per neighbour, and
+  a request costs one HMAC instead of two.
+- Version 1 (`WLP1`, without a tag) is gone: a site that no box has joined
+  as yet (no identity) is not probed; its requests are answered with the
+  identity they claim, as before.
+- The flags that told older versions apart are gone: a neighbour counts as
+  signing its changes (stage 2 of the signatures waits for it) once one of
+  its probes counted, and as knowing sites with IPv6 addresses once it sent
+  a request since the start; every version that speaks these probes does
+  both.
+- `docs/how-it-works.md` describes the probes and their format.
+
 ### A request from a former control port no longer ends a direct client tunnel
 
 - After a client moved its control port, a request its old socket sent

@@ -6,14 +6,18 @@
 //! largest packet that reaches the peer unfragmented. Requests and replies
 //! also announce the sender's network revision for the configuration sync.
 //!
-//! Peers whose identity is known are probed with version 2 of the probes
-//! (`WLP2`, see [`wire2`]): every probe carries an HMAC tag of the tunnel's
-//! probe key. The first valid answer confirms the peer (its tunnel may come
-//! up); an answer with a wrong tag means another box answers at its address.
-//! A peer with a key counts as reachable only with valid answers. An answer
-//! counts for the peer that was probed (where the probe went, its sequence
-//! number), wherever it comes from: a client at a new address answers its
-//! challenge from there, and clients behind one NAT share an address.
+//! The probes run between sites that know each other's identity (`WLP3`,
+//! see [`wire`]): every probe carries an HMAC tag of the tunnel's probe key.
+//! A peer whose identity is not known (no box joined as that site yet) is
+//! not probed; its requests are answered with the identity they claim. The
+//! first valid answer confirms the peer (its tunnel may come up); an answer
+//! with a wrong tag means another box answers at its address. A peer counts
+//! as reachable only with valid answers. An answer counts for the peer that
+//! was probed (where the probe went, its sequence number), wherever it
+//! comes from: a client at a new address answers its challenge from there,
+//! and clients behind one NAT share an address. Probes of older versions
+//! (`WLP1`, `WLP2`) are not read: every site of a network runs the same
+//! version of them.
 //!
 //! The probes between a client and its server also run the test whether
 //! the server reaches the client directly (see `wanderlan_core::nat`): the
@@ -28,8 +32,8 @@
 //! `wanderlan_core::sys::frag`). The socket sends without DF only for that
 //! probe; no measurement leaves meanwhile.
 //!
-//! A request also carries the ports its sender uses now (behind its tag, see
-//! [`wire2::Ports`]): the peers follow a change of them at once, before they
+//! A request also carries the ports its sender uses now (under its tag, see
+//! [`wire::Ports`]): the peers follow a change of them at once, before they
 //! have the network with it. After a change of the control port the old
 //! socket keeps answering (see [`ProbeConfig::former`]), so that a peer that
 //! still sends there (a client behind NAT, which is never contacted first)
@@ -42,12 +46,9 @@
 //! The probes run over the family of the network's addresses: over IPv6
 //! the outer header takes 20 bytes more, the path MTU is searched from the
 //! IPv6 minimum (see [`mtu::Family`]), and no probe without DF goes out
-//! (no router fragments IPv6; such a tunnel splits inside). Every request
-//! says that its sender knows sites with IPv6 addresses
-//! ([`wire2::FLAG_KNOWS_IPV6`]): a change that brings one waits until
-//! every peer that would see it said so (see [`PeerProbe::knows_ipv6`]).
+//! (no router fragments IPv6; such a tunnel splits inside).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -59,7 +60,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use wanderlan_core::identity::{Identity, PairKeys, PeerIdentity, SiteId};
-use wanderlan_core::mtu::{self, wire, wire2};
+use wanderlan_core::mtu::{self, wire};
 use wanderlan_core::nat;
 
 use crate::former::Formers;
@@ -80,8 +81,10 @@ const MTU_ATTEMPTS: usize = 3;
 const LOST_LIMIT: u32 = 3;
 /// Probes kept for the round-trip statistics (5 minutes at 5 s).
 const RTT_WINDOW: usize = 60;
-/// Size of reachability probes (IP packet; larger than a version 2 request).
-const RTT_SIZE: u16 = 160;
+/// Size of reachability probes (IP packet over IPv4): a request without
+/// padding, 146 bytes.
+#[allow(clippy::cast_possible_truncation)]
+const RTT_SIZE: u16 = (wire::IP_UDP + wire::REQUEST_HEADER) as u16;
 /// Identities claimed in requests whose keys are kept (peers this site has
 /// no identity for yet).
 const CLAIMED_MAX: usize = 64;
@@ -159,7 +162,7 @@ pub struct ProbeConfig {
     /// port (and the one above, the source of a tunnel through NAT) when a
     /// tunnel comes up, so the socket for the tests of the client tunnels
     /// never does.
-    pub ports: Option<wire2::Ports>,
+    pub ports: Option<wire::Ports>,
     /// Direct peers by name: where their daemon listens (each site has its
     /// own control port).
     pub peers: BTreeMap<SiteId, SocketAddr>,
@@ -175,10 +178,10 @@ pub struct ProbeConfig {
     /// What this site announces to single peers instead: to a client the
     /// version of the client's view of the network.
     pub announce_to: BTreeMap<SiteId, wire::Announce>,
-    /// This box's identity; without it only version 1 probes.
+    /// This box's identity; without it nothing is probed or answered.
     pub me: Option<Me>,
-    /// The keys towards the peers whose identity is known: probed with
-    /// version 2; every other peer with version 1.
+    /// The keys towards the peers whose identity is known: only those are
+    /// probed.
     pub keys: BTreeMap<SiteId, PeerKeys>,
     /// Peers this site never sends anything to first (its clients with a
     /// key, maybe behind NAT): probed only where their authenticated probes
@@ -198,9 +201,6 @@ pub struct ProbeConfig {
     pub names: BTreeMap<SiteId, String>,
     /// The ports the other networks of the box take.
     pub other_ports: BTreeSet<u16>,
-    /// This site signs its changes: its probes say so
-    /// ([`wire2::FLAG_SIGNED`]).
-    pub signs: bool,
 }
 
 /// The tunnel of a client to its uplink, for the test.
@@ -292,7 +292,7 @@ pub struct PeerProbe {
     #[serde(skip)]
     pub announced_at: Option<Instant>,
     /// Last answered probe on the monotonic clock (a clock step at boot
-    /// does not move it). For a peer with a key only valid answers count.
+    /// does not move it). Only valid answers count.
     #[serde(skip)]
     pub last_reply_at: Option<Instant>,
     /// What the probes found about the peer's identity (peers with a key).
@@ -309,19 +309,14 @@ pub struct PeerProbe {
     pub control_at: Option<SocketAddr>,
     /// The ports the peer says it uses now (in its authenticated requests).
     #[serde(skip)]
-    pub ports: Option<wire2::Ports>,
-    /// Whether the last request of the peer that counted said that it
-    /// knows sites with IPv6 addresses (`None`: none came yet, since the
-    /// start of this daemon). Older versions do not say so, and could not
-    /// read a network with such an address.
-    #[serde(skip)]
-    pub knows_ipv6: Option<bool>,
+    pub ports: Option<wire::Ports>,
     /// When a request of the peer arrived last at the socket of this
     /// daemon's control port (not at a former one).
     #[serde(skip)]
     pub requested_at: Option<Instant>,
-    /// The peer says in its authenticated probes that it signs its changes
-    /// ([`wire2::FLAG_SIGNED`]).
+    /// The peer signs its changes: an authenticated probe of it counted
+    /// (a request or an answer; every version that speaks these probes
+    /// signs).
     #[serde(skip)]
     pub signs: bool,
     #[serde(skip)]
@@ -403,7 +398,7 @@ pub enum ProbeEvent {
     /// The daemon of a peer started again (its probes carry a new nonce).
     Restarted { peer: SiteId },
     /// A peer uses other ports now (said in its authenticated requests).
-    Ports { peer: SiteId, ports: wire2::Ports },
+    Ports { peer: SiteId, ports: wire::Ports },
 }
 
 /// A probe waiting for its reply: from where it was sent to, with that
@@ -416,8 +411,10 @@ struct Waiter {
     /// The peer probed: what a valid answer says counts for it (wherever
     /// the answer comes from).
     peer: SiteId,
-    /// For a version 2 probe: the keys and the identity of the peer.
-    keys: Option<(Arc<PairKeys>, SiteId)>,
+    /// The keys towards the peer and its identity: what a valid answer
+    /// proves.
+    keys: Arc<PairKeys>,
+    id: SiteId,
     /// An answer came that does not prove the peer's identity. The probe
     /// still waits for a valid one (a forged answer does not end it).
     wrong: Arc<AtomicBool>,
@@ -426,13 +423,12 @@ struct Waiter {
 /// The valid answer to a probe.
 struct Answer {
     received: u16,
-    /// Its flags (version 2).
     flags: u8,
 }
 
 /// The run of a peer's daemon whose requests count.
 struct Run {
-    nonce: wire2::Nonce,
+    nonce: wire::Nonce,
     /// The highest sequence number taken per lane (`seq >> 31`): the socket
     /// of its control port counts from 1, a former one from [`FORMER_SEQ`].
     top: [Option<u32>; 2],
@@ -441,7 +437,7 @@ struct Run {
 }
 
 impl Run {
-    fn new(nonce: wire2::Nonce, seq: u32, now: Instant) -> Self {
+    fn new(nonce: wire::Nonce, seq: u32, now: Instant) -> Self {
         let mut top = [None; 2];
         top[lane(seq)] = Some(seq);
         Self {
@@ -472,12 +468,12 @@ fn lane(seq: u32) -> usize {
 /// What is left open: right after this daemon starts nothing is known, and
 /// a copy of an old run sent steadily from then on counts as the run for as
 /// long as it has requests of that run to send. A run counter under the tag
-/// of a request extension would close that; left for later.
+/// of a request would close that; left for later.
 #[derive(Default)]
 struct Fresh {
     run: Option<Run>,
     /// The runs replaced, the last first (at most [`OLD_NONCES`]).
-    old: VecDeque<wire2::Nonce>,
+    old: VecDeque<wire::Nonce>,
 }
 
 /// How a verified request stands against those before it.
@@ -492,7 +488,7 @@ enum Seen {
 }
 
 impl Fresh {
-    fn check(&mut self, nonce: wire2::Nonce, seq: u32, now: Instant) -> Seen {
+    fn check(&mut self, nonce: wire::Nonce, seq: u32, now: Instant) -> Seen {
         if self.old.contains(&nonce) {
             return Seen::Stale;
         }
@@ -529,8 +525,8 @@ struct Shared {
     /// the control port (see [`run`]).
     seq: Arc<AtomicU32>,
     config: watch::Receiver<ProbeConfig>,
-    /// The nonce of this run, in every version 2 request.
-    nonce: wire2::Nonce,
+    /// The nonce of this run, in every request.
+    nonce: wire::Nonce,
     /// When this run began: a peer that took the run before it takes this
     /// one once that one has been quiet for [`NONCE_SWITCH`].
     began: Instant,
@@ -546,7 +542,7 @@ struct Shared {
     test_socket: Option<UdpSocket>,
     /// The last test frame per passive peer: to which address, when, for
     /// which run of the peer (its nonce).
-    tests: Mutex<HashMap<SiteId, (IpAddr, Instant, wire2::Nonce)>>,
+    tests: Mutex<HashMap<SiteId, (IpAddr, Instant, wire::Nonce)>>,
     /// What was last reported per peer as [`ProbeEvent::Direct`].
     reported: Mutex<HashMap<SiteId, Option<IpAddr>>>,
     /// Which requests of each peer count (kept over another socket).
@@ -577,7 +573,7 @@ impl Shared {
     }
 
     /// How the verified request of `peer` stands against those before it.
-    fn seen(&self, peer: SiteId, request: &wire2::Request) -> Seen {
+    fn seen(&self, peer: SiteId, request: &wire::Request) -> Seen {
         let mut fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
         let fresh = fresh.entry(peer).or_default();
         fresh.check(request.nonce, request.seq, Instant::now())
@@ -626,12 +622,12 @@ async fn run(
     // numbers and when it began, for every socket of the control port. A
     // peer takes the requests from another port (or a socket opened again)
     // at once; with another nonce only after NONCE_SWITCH (see `Fresh`).
-    let mut own: Option<(wire2::Nonce, Arc<AtomicU32>, Instant)> = None;
+    let mut own: Option<(wire::Nonce, Arc<AtomicU32>, Instant)> = None;
     // The former sockets send their requests with the nonce too (with their
     // own, a peer would take every one of them for a restart of this
     // daemon), and count their sequence numbers in the second lane, all of
     // them on from where the last one was.
-    let (nonce_now, _) = watch::channel([0u8; wire2::NONCE_LEN]);
+    let (nonce_now, _) = watch::channel([0u8; wire::NONCE_LEN]);
     let former_seq = Arc::new(AtomicU32::new(FORMER_SEQ));
     // Which requests of each peer count, also after another socket here.
     let fresh: Arc<Mutex<HashMap<SiteId, Fresh>>> = Arc::default();
@@ -785,7 +781,7 @@ const FORMER_NUDGE: Duration = Duration::from_secs(2);
 async fn answer_former(
     socket: Arc<UdpSocket>,
     config: watch::Receiver<ProbeConfig>,
-    nonce: watch::Receiver<wire2::Nonce>,
+    nonce: watch::Receiver<wire::Nonce>,
     seq: Arc<AtomicU32>,
 ) {
     let mut buf = vec![0u8; 65536];
@@ -818,18 +814,11 @@ fn former_answer(
     cfg: &ProbeConfig,
     packet: &[u8],
     from: SocketAddr,
-    nonce: &wire2::Nonce,
+    nonce: &wire::Nonce,
     nudged: &mut HashMap<SiteId, Instant>,
     seq: &AtomicU32,
 ) -> Vec<Vec<u8>> {
-    if let Some(wire::Probe::Request { seq, len, .. }) = wire::decode(packet) {
-        return cfg
-            .peer_at(from.ip())
-            .map(|(peer, _)| wire::reply(seq, len, &cfg.announce_of(peer)))
-            .into_iter()
-            .collect();
-    }
-    let Some(wire2::Probe::Request(request)) = wire2::decode(packet) else {
+    let Some(wire::Probe::Request(request)) = wire::decode(packet) else {
         return Vec::new();
     };
     let (Some(me), Some(peer)) = (&cfg.me, cfg.peer_with(request.sender)) else {
@@ -838,34 +827,32 @@ fn former_answer(
     let Some(keys) = cfg.keys.get(&peer).map(|k| &k.keys) else {
         return Vec::new();
     };
-    if !wire2::verify_request(packet, keys) {
+    if !wire::verify_request(packet, keys) {
         return Vec::new();
     }
     let announce = cfg.announce_of(peer);
-    let signed = if cfg.signs { wire2::FLAG_SIGNED } else { 0 };
     // A client tunnel that runs direct stays so.
-    let flags = signed
-        | if cfg.direct.get(&peer) == Some(&from.ip()) {
-            wire2::FLAG_DIRECT
-        } else {
-            0
-        };
-    let mut out = vec![wire2::reply(&request, flags, &announce, &me.0.id(), keys)];
+    let flags = if cfg.direct.get(&peer) == Some(&from.ip()) {
+        wire::FLAG_DIRECT
+    } else {
+        0
+    };
+    let mut out = vec![wire::reply(&request, flags, &announce, &me.0.id(), keys)];
     let now = Instant::now();
     let due = nudged
         .get(&peer)
         .is_none_or(|at| now.duration_since(*at) >= FORMER_NUDGE);
     if due && cfg.ports.is_some() {
         nudged.insert(peer, now);
-        out.push(wire2::request(
+        out.push(wire::request(
             seq.fetch_add(1, Ordering::Relaxed),
             RTT_SIZE,
-            wire2::FLAG_KNOWS_IPV6 | signed,
+            0,
             &announce,
             &me.0.id(),
             nonce,
-            keys,
             cfg.ports,
+            keys,
         ));
     }
     out
@@ -899,8 +886,8 @@ async fn test_socket(avoid: &[u16], local: IpAddr) -> std::io::Result<UdpSocket>
 
 /// The nonce of a new run. Without random bytes one from the clock: a
 /// fixed one would make the next run's requests copies of this one's.
-fn new_nonce() -> wire2::Nonce {
-    crate::random::bytes::<{ wire2::NONCE_LEN }>().unwrap_or_else(|e| {
+fn new_nonce() -> wire::Nonce {
+    crate::random::bytes::<{ wire::NONCE_LEN }>().unwrap_or_else(|e| {
         warn!("{e:#}; the probes of this run use a nonce from the clock");
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -917,13 +904,15 @@ async fn bind_socket(bind: SocketAddr) -> anyhow::Result<UdpSocket> {
     Ok(UdpSocket::from_std(socket)?)
 }
 
-/// What a probe task is for: the peer's address and identity.
-/// Where a peer is probed, with which key, and whether only where its
-/// requests come from (a passive client): a change starts its prober anew.
-type Target = (SocketAddr, Option<SiteId>, bool);
+/// What a probe task is for: where a peer is probed, with which key, and
+/// whether only where its requests come from (a passive client): a change
+/// starts its prober anew.
+type Target = (SocketAddr, SiteId, bool);
 
 /// Starts and stops the per-peer tasks to match the configured peers. A
-/// peer with another address or identity gets a new task and starts over.
+/// peer with another address or identity gets a new task and starts over;
+/// one whose identity is not known gets none (no box joined as that site
+/// yet; nothing could prove that the answers are its).
 fn sync_probers(
     probers: &mut BTreeMap<SiteId, (Target, JoinHandle<()>)>,
     config: &ProbeConfig,
@@ -932,13 +921,10 @@ fn sync_probers(
     events: &mpsc::Sender<ProbeEvent>,
 ) {
     let target = |name: &SiteId| {
-        config.peers.get(name).map(|addr| {
-            (
-                *addr,
-                config.keys.get(name).map(|k| k.id),
-                config.passive.contains(name),
-            )
-        })
+        config.me.as_ref()?;
+        let id = config.keys.get(name)?.id;
+        let addr = config.peers.get(name)?;
+        Some((*addr, id, config.passive.contains(name)))
     };
     probers.retain(|name, (current, task)| {
         // A task that ended (it never should) is started again below.
@@ -969,6 +955,9 @@ fn sync_probers(
         if probers.contains_key(name) {
             continue;
         }
+        let Some(current) = target(name) else {
+            continue;
+        };
         let task = tokio::spawn(probe_peer(
             shared.clone(),
             *name,
@@ -976,9 +965,7 @@ fn sync_probers(
             table.clone(),
             events.clone(),
         ));
-        if let Some(current) = target(name) {
-            probers.insert(*name, (current, task));
-        }
+        probers.insert(*name, (current, task));
     }
 }
 
@@ -986,6 +973,8 @@ fn sync_probers(
 /// (handed to the waiting probe).
 async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<ProbeEvent>) {
     let mut buf = vec![0u8; 65536];
+    // The peers whose probes of an older version were reported.
+    let mut older: HashSet<SiteId> = HashSet::new();
     loop {
         let (n, from) = match shared.socket.recv_from(&mut buf).await {
             Ok(r) => r,
@@ -997,219 +986,166 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         };
         let from = crate::net::canonical(from);
         let Some(packet) = buf.get(..n) else { continue };
-        let v1 = wire::decode(packet);
-        let v2 = wire2::decode(packet);
-        // An answer counts for the peer probed (where the probe went, its
-        // number), wherever it comes from: a client at a new address answers
-        // its challenge from there, and several clients behind one NAT
-        // share an address.
-        match (v1, v2) {
-            (
-                Some(wire::Probe::Reply {
-                    seq,
-                    received,
-                    announce,
-                }),
-                _,
-            ) => {
-                // A version 1 answer proves nothing about the identity.
-                let valid = answer(&shared, from, seq, received, 0, |w| w.keys.is_none());
-                if let Some(peer) = valid {
-                    note_announce(&table, &events, peer, announce);
-                }
-                continue;
-            }
-            (_, Some(wire2::Probe::Reply(reply))) => {
-                let (seq, received, flags) = (reply.seq, reply.received, reply.flags);
-                let valid = answer(&shared, from, seq, received, flags, |w| {
-                    w.keys.as_ref().is_some_and(|(keys, id)| {
-                        reply.responder == *id
-                            && reply.flags & wire2::FLAG_UNVERIFIED == 0
-                            && wire2::verify_reply(packet, &shared.nonce, keys)
-                    })
-                });
-                if let Some(peer) = valid {
+        let request = match wire::decode(packet) {
+            Some(wire::Probe::Request(request)) => request,
+            // An answer counts for the peer probed (where the probe went,
+            // its number), wherever it comes from: a client at a new
+            // address answers its challenge from there, and several
+            // clients behind one NAT share an address.
+            Some(wire::Probe::Reply(reply)) => {
+                if let Some(peer) = answer(&shared, from, &reply, packet) {
                     note_announce(&table, &events, peer, reply.announce);
-                    note_signs(&table, peer, reply.flags);
                 }
                 continue;
             }
-            _ => {}
-        }
-        // A request of a peer with a key names it by its identity (several
-        // clients behind one NAT share an address); one of a peer without
-        // by the address.
-        let (peer, announce_self, passive) = {
+            // Of an older version: said once per peer (at its address).
+            None => {
+                let peer = if wire::older(packet) {
+                    shared.config.borrow().peer_at(from.ip())
+                } else {
+                    None
+                };
+                if let Some((peer, _)) = peer
+                    && older.insert(peer)
+                {
+                    warn!(
+                        "\"{}\" ({from}) sends control probes of an older version of wanderlan, which this one does not read: update every site of the network",
+                        label(&shared, peer)
+                    );
+                }
+                continue;
+            }
+        };
+        // A request of a peer whose identity is known names it by that
+        // (several clients behind one NAT share an address); one of a peer
+        // whose identity this site does not know yet by the address.
+        let (peer, announce_self, passive, me) = {
             let cfg = shared.config.borrow();
-            let peer = match v2 {
-                Some(wire2::Probe::Request(r)) => cfg
-                    .peer_with(r.sender)
-                    .map(|n| (n, true))
-                    .or_else(|| cfg.peer_at(from.ip())),
-                _ => cfg.peer_at(from.ip()),
-            };
+            let peer = cfg
+                .peer_with(request.sender)
+                .map(|n| (n, true))
+                .or_else(|| cfg.peer_at(from.ip()));
             let announce = peer
                 .as_ref()
                 .map_or(cfg.announce, |(n, _)| cfg.announce_of(*n));
             let passive = peer.as_ref().is_some_and(|(n, _)| cfg.passive.contains(n));
-            (peer, announce, passive)
+            (peer, announce, passive, cfg.me.clone())
         };
         let Some((peer, direct)) = peer else {
             debug!("ignoring probe from {from}, not a peer");
             continue;
         };
-        if let Some(wire::Probe::Request { seq, len, announce }) = v1 {
-            let reply = wire::reply(seq, len, &announce_self);
-            if let Err(e) = shared.socket.send_to(&reply, from).await {
-                debug!("cannot answer probe from {from}: {e}");
-            }
-            // Unauthenticated: it counts only for a peer without a key
-            // (anyone can send it from the peer's address).
-            let keyed = shared.config.borrow().keys.contains_key(&peer);
-            if direct && !keyed {
-                note_announce(&table, &events, peer, announce);
-                note_request(&table, &events, peer, None, false);
-            }
-        } else if let Some(wire2::Probe::Request(request)) = v2 {
-            let me = shared.config.borrow().me.clone();
-            let Some(me) = me else { continue };
-            let Some(keys) = request_keys(&shared, &me.0, peer, request.sender) else {
-                continue;
-            };
-            // A wrong tag is answered too (the reply is smaller than
-            // the request): the requester sees that this box has
-            // another key than it expects here.
-            let verified = wire2::verify_request(packet, &keys);
-            let mut flags = if verified {
-                if shared.config.borrow().signs {
-                    wire2::FLAG_SIGNED
-                } else {
-                    0
-                }
+        let Some(me) = me else { continue };
+        let Some(keys) = request_keys(&shared, &me.0, peer, request.sender) else {
+            continue;
+        };
+        // A wrong tag is answered too (the reply is smaller than the
+        // request): the requester sees that this box has another key than
+        // it expects here.
+        let verified = wire::verify_request(packet, &keys);
+        let mut flags = 0;
+        if !verified {
+            debug!("probe from {from} with a tag of another key");
+            flags |= wire::FLAG_UNVERIFIED;
+        }
+        // A request carries nothing that tells a copy sent again from
+        // elsewhere: of a client, what it says (the test of its tunnel, its
+        // ports) counts only from the address where it answered a
+        // challenge (or before one).
+        let at_endpoint = !passive
+            || shared
+                .endpoints
+                .lock()
+                .ok()
+                .and_then(|e| e.get(&peer).copied())
+                .is_none_or(|e| e.ip() == from.ip());
+        // And a copy of an old request changes nothing: what it says counts
+        // only if it is newer than every one before it (see `Fresh`). The
+        // answer is the same either way (the peer measures with it).
+        let counts = direct && verified && at_endpoint;
+        let seen = counts.then(|| shared.seen(peer, &request));
+        let fresh = matches!(seen, Some(Seen::Fresh | Seen::Restarted));
+        // A client is told how its tunnel runs also in the answer to a copy
+        // (without the flag it would go through NAT), but a copy gets no
+        // test frame and reports nothing. Nor does a request from a former
+        // control port of the client (the second lane): it brings the
+        // ports, not the test.
+        if passive && verified && at_endpoint {
+            let reached = if fresh && lane(request.seq) == 0 {
+                serve_direct(&shared, &table, &events, peer, from, &request, &keys).await
             } else {
-                debug!("probe from {from} with a tag of another key");
-                wire2::FLAG_UNVERIFIED
+                reached_now(&shared, peer, from, &request).is_some()
             };
-            // A request carries nothing that tells a copy sent again
-            // from elsewhere: of a client, what it says (the test of
-            // its tunnel, its ports) counts only from the address
-            // where it answered a challenge (or before one).
-            let at_endpoint = !passive
-                || shared
-                    .endpoints
-                    .lock()
-                    .ok()
-                    .and_then(|e| e.get(&peer).copied())
-                    .is_none_or(|e| e.ip() == from.ip());
-            // And a copy of an old request changes nothing: what it
-            // says counts only if it is newer than every one before
-            // it (see `Fresh`). The answer is the same either way
-            // (the peer measures with it).
-            let counts = direct && verified && at_endpoint;
-            let seen = counts.then(|| shared.seen(peer, &request));
-            let fresh = matches!(seen, Some(Seen::Fresh | Seen::Restarted));
-            // A client is told how its tunnel runs also in the answer
-            // to a copy (without the flag it would go through NAT),
-            // but a copy gets no test frame and reports nothing. Nor
-            // does a request from a former control port of the client
-            // (the second lane): it brings the ports, not the test.
-            if passive && verified && at_endpoint {
-                let reached = if fresh && lane(request.seq) == 0 {
-                    serve_direct(&shared, &table, &events, peer, from, &request, &keys).await
-                } else {
-                    reached_now(&shared, peer, from, &request).is_some()
-                };
-                if reached {
-                    flags |= wire2::FLAG_DIRECT;
-                }
+            if reached {
+                flags |= wire::FLAG_DIRECT;
             }
-            let reply = wire2::reply(&request, flags, &announce_self, &me.0.id(), &keys);
-            if let Err(e) = shared.socket.send_to(&reply, from).await {
-                debug!("cannot answer probe from {from}: {e}");
+        }
+        let reply = wire::reply(&request, flags, &announce_self, &me.0.id(), &keys);
+        if let Err(e) = shared.socket.send_to(&reply, from).await {
+            debug!("cannot answer probe from {from}: {e}");
+        }
+        if fresh {
+            note_announce(&table, &events, peer, request.announce);
+            note_request(&table, &events, peer, request.ports);
+            if seen == Some(Seen::Restarted) {
+                let _ = events.try_send(ProbeEvent::Restarted { peer });
             }
-            if fresh {
-                note_signs(&table, peer, request.flags);
-                note_announce(&table, &events, peer, request.announce);
-                note_request(
-                    &table,
-                    &events,
-                    peer,
-                    wire2::ports(packet, &keys),
-                    request.flags & wire2::FLAG_KNOWS_IPV6 != 0,
-                );
-                if seen == Some(Seen::Restarted) {
-                    let _ = events.try_send(ProbeEvent::Restarted { peer });
-                }
-                if !passive && let Ok(mut t) = table.write() {
-                    t.entry(peer).or_default().control_at = Some(from);
-                }
+            if !passive && let Ok(mut t) = table.write() {
+                t.entry(peer).or_default().control_at = Some(from);
             }
-            // A client asks from where its NAT sends: the place to
-            // probe it, once it answers a challenge there.
-            if passive && verified {
-                let known = shared
-                    .endpoints
-                    .lock()
-                    .ok()
-                    .and_then(|e| e.get(&peer).copied());
-                if known != Some(from)
-                    && let Ok(mut c) = shared.candidates.lock()
-                {
-                    c.insert(peer, from);
-                }
+        }
+        // A client asks from where its NAT sends: the place to probe it,
+        // once it answers a challenge there.
+        if passive && verified {
+            let known = shared
+                .endpoints
+                .lock()
+                .ok()
+                .and_then(|e| e.get(&peer).copied());
+            if known != Some(from)
+                && let Ok(mut c) = shared.candidates.lock()
+            {
+                c.insert(peer, from);
             }
         }
     }
 }
 
-/// Notes whether `peer` says in an authenticated probe (its `flags`) that
-/// it signs its changes.
-fn note_signs(table: &ProbeTable, peer: SiteId, flags: u8) {
-    if let Ok(mut t) = table.write() {
-        t.entry(peer).or_default().signs = flags & wire2::FLAG_SIGNED != 0;
-    }
-}
-
-/// Hands an answer to the probe waiting for it if `check` says that it
-/// proves the peer's identity; otherwise the probe notes it and waits on.
-/// Returns the peer probed if it was valid.
-fn answer(
-    shared: &Shared,
-    from: SocketAddr,
-    seq: u32,
-    received: u16,
-    flags: u8,
-    check: impl FnOnce(&Waiter) -> bool,
-) -> Option<SiteId> {
+/// Hands `reply` (as received in `packet` from `from`) to the probe waiting
+/// for it if it proves the peer's identity (its tag); otherwise the probe
+/// notes it and waits on. Returns the peer probed if it was valid.
+fn answer(shared: &Shared, from: SocketAddr, reply: &wire::Reply, packet: &[u8]) -> Option<SiteId> {
     let mut pending = shared.pending.lock().ok()?;
-    let waiter = pending.get_mut(&(from, seq))?;
-    if !check(waiter) {
+    let waiter = pending.get_mut(&(from, reply.seq))?;
+    let valid = reply.flags & wire::FLAG_UNVERIFIED == 0
+        && wire::verify_reply(packet, &shared.nonce, &waiter.id, &waiter.keys);
+    if !valid {
         waiter.wrong.store(true, Ordering::Relaxed);
         return None;
     }
     if let Some(tx) = waiter.tx.take() {
-        let _ = tx.send(Answer { received, flags });
+        let _ = tx.send(Answer {
+            received: reply.received,
+            flags: reply.flags,
+        });
     }
     let peer = waiter.peer;
-    pending.remove(&(from, seq));
+    pending.remove(&(from, reply.seq));
     Some(peer)
 }
 
-/// Notes that a request of `peer` arrived at the control port, the ports it
-/// says it uses (a change is told to the controller, kept as known only
-/// once told, so a full queue gets it with the next request) and whether it
-/// knows sites with IPv6 addresses.
+/// Notes that a request of `peer` arrived at the control port and the ports
+/// it says it uses (a change is told to the controller, kept as known only
+/// once told, so a full queue gets it with the next request).
 fn note_request(
     table: &ProbeTable,
     events: &mpsc::Sender<ProbeEvent>,
     peer: SiteId,
-    ports: Option<wire2::Ports>,
-    knows_ipv6: bool,
+    ports: Option<wire::Ports>,
 ) {
     let Ok(mut t) = table.write() else { return };
     let entry = t.entry(peer).or_default();
     entry.requested_at = Some(Instant::now());
-    entry.knows_ipv6 = Some(knows_ipv6);
     if let Some(ports) = ports
         && entry.ports != Some(ports)
         && events.try_send(ProbeEvent::Ports { peer, ports }).is_ok()
@@ -1228,7 +1164,7 @@ async fn serve_direct(
     events: &mpsc::Sender<ProbeEvent>,
     peer: SiteId,
     from: SocketAddr,
-    request: &wire2::Request,
+    request: &wire::Request,
     keys: &PairKeys,
 ) -> bool {
     let (test, running, pinned) = {
@@ -1253,7 +1189,7 @@ async fn serve_direct(
             *nonce == request.nonce && now.duration_since(*at) < TEST_MIN_GAP
         });
         let packet = match vni {
-            Some(vni) if request.flags & wire2::FLAG_TEST_ME != 0 && port != 0 && !recent => {
+            Some(vni) if request.flags & wire::FLAG_TEST_ME != 0 && port != 0 && !recent => {
                 tests.insert(peer, (from.ip(), now, request.nonce));
                 Some(nat::direct_test_packet(
                     vni,
@@ -1300,14 +1236,14 @@ async fn serve_direct(
 /// (after a restart of this daemon too). Nowhere where the tunnel is set to
 /// run through NAT here (`pinned`), whatever the client says.
 fn reached_at(
-    request: &wire2::Request,
+    request: &wire::Request,
     from: SocketAddr,
     tested: Option<IpAddr>,
     running: Option<IpAddr>,
     pinned: bool,
 ) -> Option<IpAddr> {
     let ip = from.ip();
-    let claimed = request.flags & wire2::FLAG_REACHED != 0;
+    let claimed = request.flags & wire::FLAG_REACHED != 0;
     (!pinned && claimed && (tested == Some(ip) || running == Some(ip))).then_some(ip)
 }
 
@@ -1317,7 +1253,7 @@ fn reached_now(
     shared: &Shared,
     peer: SiteId,
     from: SocketAddr,
-    request: &wire2::Request,
+    request: &wire::Request,
 ) -> Option<IpAddr> {
     let (running, pinned) = {
         let cfg = shared.config.borrow();
@@ -1351,7 +1287,7 @@ fn report_direct(
     }
 }
 
-/// The keys to check and answer a version 2 request of `peer` that claims
+/// The keys to check and answer a request of `peer` that claims
 /// the identity `sender`: the keys of its known identity, or (if this site
 /// does not know it yet) those of the claimed one. `None` if the claim
 /// contradicts the known identity.
@@ -1377,7 +1313,8 @@ fn request_keys(
     }
 }
 
-/// Notes what a peer announced; a change is told to the controller unless
+/// Notes what a peer announced in an authenticated probe that counted (and
+/// so that it signs its changes); a change is told to the controller unless
 /// its queue is full (the table holds it, the controller looks every
 /// second): the answers to the probes never wait for the controller.
 fn note_announce(
@@ -1392,6 +1329,7 @@ fn note_announce(
             let changed = entry.announce != Some(announce);
             entry.announce = Some(announce);
             entry.announced_at = Some(Instant::now());
+            entry.signs = true;
             changed
         }
         Err(_) => false,
@@ -1422,7 +1360,7 @@ impl Outcome {
 }
 
 /// Sends one probe of `size` bytes (IP packet) to `name` and waits for the
-/// reply: version 2 if the peer's identity is known, else version 1.
+/// reply (nothing is sent to a peer whose identity is not known: lost).
 async fn probe_once(
     shared: &Shared,
     name: SiteId,
@@ -1447,34 +1385,30 @@ async fn probe_seq(
     seq: u32,
     fragmented: bool,
 ) -> Outcome {
-    let (announce, me, keys, ports, signs) = {
+    let (announce, me, keys, ports) = {
         let cfg = shared.config.borrow();
         (
             cfg.announce_of(name),
             cfg.me.clone(),
             cfg.keys.get(&name).cloned(),
             cfg.ports,
-            cfg.signs,
         )
+    };
+    let (Some(me), Some(PeerKeys { id, keys })) = (me, keys) else {
+        return Outcome::Lost;
     };
     // Encoded by the size of the packet over IPv4 (the payload is the same).
     let wire_size = mtu::Family::of(peer.ip()).as_v4_size(size);
-    let (packet, keys) = match (me, keys) {
-        (Some(me), Some(k)) => (
-            wire2::request(
-                seq,
-                wire_size,
-                flags | wire2::FLAG_KNOWS_IPV6 | if signs { wire2::FLAG_SIGNED } else { 0 },
-                &announce,
-                &me.0.id(),
-                &shared.nonce,
-                &k.keys,
-                ports,
-            ),
-            Some((k.keys, k.id)),
-        ),
-        _ => (wire::request(seq, wire_size, &announce), None),
-    };
+    let packet = wire::request(
+        seq,
+        wire_size,
+        flags,
+        &announce,
+        &me.0.id(),
+        &shared.nonce,
+        ports,
+        &keys,
+    );
     let (tx, rx) = oneshot::channel();
     let key = (peer, seq);
     let wrong = Arc::new(AtomicBool::new(false));
@@ -1485,6 +1419,7 @@ async fn probe_seq(
                 tx: Some(tx),
                 peer: name,
                 keys,
+                id,
                 wrong: wrong.clone(),
             },
         );
@@ -1689,7 +1624,7 @@ async fn probe_peer(
         {
             match open_test_tap(&shared, name, &u.interface, seq) {
                 Ok(wait) => {
-                    flags |= wire2::FLAG_TEST_ME;
+                    flags |= wire::FLAG_TEST_ME;
                     tap = Some(wait);
                 }
                 Err(why) => t.untestable(why, Instant::now()),
@@ -1916,13 +1851,13 @@ async fn fragments_lost(
 /// What makes a prober go on before its next probe is due: other ports of
 /// this site (the peer learns them with the next request), another
 /// interval of the path MTU measurement.
-fn wake_key(cfg: &ProbeConfig) -> (Option<wire2::Ports>, Option<Duration>) {
+fn wake_key(cfg: &ProbeConfig) -> (Option<wire::Ports>, Option<Duration>) {
     (cfg.ports, cfg.mtu_interval)
 }
 
 /// Waits until the next probe is due, or until [`wake_key`] differs from
 /// `sent` (what the last probe was made with).
-async fn pause(shared: &Shared, sent: (Option<wire2::Ports>, Option<Duration>)) {
+async fn pause(shared: &Shared, sent: (Option<wire::Ports>, Option<Duration>)) {
     let mut config = shared.config.clone();
     let sleep = tokio::time::sleep(RTT_INTERVAL);
     tokio::pin!(sleep);
@@ -2001,7 +1936,7 @@ impl UplinkTest {
 
     /// The flags of every request to the uplink.
     fn flags(&self) -> u8 {
-        if self.reached { wire2::FLAG_REACHED } else { 0 }
+        if self.reached { wire::FLAG_REACHED } else { 0 }
     }
 
     /// The tunnel runs direct: both ends say so.
@@ -2063,7 +1998,7 @@ impl UplinkTest {
     /// longer runs the tunnel direct (it sees this site at another address,
     /// it was reset) gets a new test soon.
     fn answer(&mut self, flags: u8, now: Instant) {
-        let direct = flags & wire2::FLAG_DIRECT != 0;
+        let direct = flags & wire::FLAG_DIRECT != 0;
         if self.server_direct && !direct && self.reached {
             let earliest = self
                 .last
@@ -2413,14 +2348,14 @@ mod tests {
         let out = probe_once(&sa, OTHER, port(&sc2), RTT_SIZE, wait).await;
         assert_eq!(out, Outcome::WrongKey);
 
-        // Without keys: version 1 between the same services.
-        let (sv1, _) = service(&a, None).await;
-        let out = probe_once(&sv1, OTHER, port(&sb), RTT_SIZE, wait).await;
-        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        // Without the identity of the peer nothing is sent.
+        let (unknown, _) = service(&a, None).await;
+        let out = probe_once(&unknown, OTHER, port(&sb), RTT_SIZE, wait).await;
+        assert_eq!(out, Outcome::Lost);
     }
 
     #[tokio::test]
-    async fn probes_run_over_ipv6_and_say_that_they_know_it() {
+    async fn probes_run_over_ipv6() {
         let a = Arc::new(Identity::from_secret([1; 32]));
         let b = Arc::new(Identity::from_secret([2; 32]));
         let wait = Duration::from_millis(500);
@@ -2435,13 +2370,10 @@ mod tests {
         let full = mtu::Family::V6.probe_max();
         let out = probe_once(&sa, OTHER, port(&sb), full, wait).await;
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
-        // b heard that a knows sites with IPv6 addresses.
-        let knows = table_b
-            .read()
-            .unwrap()
-            .get(&OTHER)
-            .and_then(|p| p.knows_ipv6);
-        assert_eq!(knows, Some(true));
+        // b took a's requests (a signs its changes, as every site that
+        // speaks these probes).
+        let signs = table_b.read().unwrap().get(&OTHER).map(|p| p.signs);
+        assert_eq!(signs, Some(true));
     }
 
     #[test]
@@ -2470,10 +2402,10 @@ mod tests {
         assert_eq!(t.result(false, now), None);
         assert_eq!(t.next, now + TEST_NAT);
         assert_eq!(t.result(true, now), Some(true));
-        assert_eq!(t.flags(), wire2::FLAG_REACHED);
+        assert_eq!(t.flags(), wire::FLAG_REACHED);
         // Direct only once the server says so too.
         assert!(!t.direct());
-        t.answer(wire2::FLAG_DIRECT, now);
+        t.answer(wire::FLAG_DIRECT, now);
         assert!(t.direct());
         // One failed test: still direct, tested again soon.
         assert_eq!(t.result(false, now), None);
@@ -2499,17 +2431,18 @@ mod tests {
 
     #[test]
     fn a_client_set_to_nat_here_is_never_reached() {
-        let request = |flags| wire2::Request {
+        let request = |flags| wire::Request {
             seq: 1,
             len: usize::from(RTT_SIZE),
             flags,
             announce: wire::Announce::default(),
             sender: A,
-            nonce: [1; wire2::NONCE_LEN],
+            nonce: [1; wire::NONCE_LEN],
+            ports: None,
         };
         let from = SocketAddr::from(([192, 0, 2, 7], 51821));
         let ip = from.ip();
-        let reached = request(wire2::FLAG_REACHED);
+        let reached = request(wire::FLAG_REACHED);
         // Tested at its address and the frame came through: direct; it
         // stays so while the client says so.
         assert_eq!(reached_at(&reached, from, Some(ip), None, false), Some(ip));
@@ -2524,9 +2457,9 @@ mod tests {
 
     #[test]
     fn only_requests_newer_than_all_before_count() {
-        let a = [1; wire2::NONCE_LEN];
-        let b = [2; wire2::NONCE_LEN];
-        let c = [3; wire2::NONCE_LEN];
+        let a = [1; wire::NONCE_LEN];
+        let b = [2; wire::NONCE_LEN];
+        let c = [3; wire::NONCE_LEN];
         let t0 = Instant::now();
         let mut f = Fresh::default();
         assert_eq!(f.check(a, 5, t0), Seen::Fresh);

@@ -348,9 +348,10 @@ can see the traffic.
 A tunnel needs the identities of both sites: until a site knows that of a
 neighbour (a site no box has joined as yet, or right after the start of a
 site written by hand, until the sites have exchanged their identities)
-there is no tunnel between them, and the status says why. Sites of older
-versions without identities get no tunnel until they are updated (update
-all sites).
+there is no tunnel between them, and the status says why; nor is the
+neighbour probed (its own probes are answered). Sites of older versions
+without identities get no tunnel until they are updated (update all
+sites).
 
 ## Signed changes
 

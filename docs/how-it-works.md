@@ -270,13 +270,65 @@ policies (no interface of its own, the default of strongSwan and of many
 routers) it cannot see: if the transport is one, compare the two the same
 way.
 
+## Control probes
+
+Every daemon listens on UDP at its site address and control port (51821)
+and sends each tunnel neighbour whose identity it knows a request every
+5 s; the neighbour answers. The probes measure reachability, the round
+trip and the path MTU, announce the revision and fingerprint of the
+sender's configuration (the sync starts from there), carry the test of a
+client tunnel (see [Tunnel modes and flows](#tunnel-modes-and-flows)) and
+the ports their sender uses now (its peers follow a change at once). A
+site that no box has joined as yet (no identity) is not probed. An answer
+counts for the neighbour that was asked (where the request went, its
+sequence number), wherever it comes from: a client at a new public
+address answers its server from there.
+
+The probes are version 3 (`WLP3`); older versions (`WLP1`, `WLP2`) do
+not read them, nor they theirs, and the log says so once per neighbour:
+every site of a network runs the same version. All numbers big-endian;
+the tag is HMAC-SHA256 with the probe key of the tunnel (see
+[Identities and keys](concepts.md#identities-and-keys)), cut to
+16 bytes.
+
+| Request: field | Bytes |
+|---|---|
+| `WLP3`, kind 1 | 5 |
+| flags: 1 send me a test frame, 2 your last test frame reached me (a client to its server) | 1 |
+| sequence number | 4 |
+| revision and fingerprint of the sender's configuration | 8 + 32 |
+| identity of the sender | 32 |
+| nonce of the sender's run | 16 |
+| control port and tunnel port of the sender | 2 + 2 |
+| tag over all of the above | 16 |
+| zeros up to the size measured (path MTU probes), not under the tag | |
+
+| Reply: field | Bytes |
+|---|---|
+| `WLP3`, kind 2 | 5 |
+| flags: 1 the request's tag was wrong here, 2 the server runs the tunnel direct | 1 |
+| sequence number of the request | 4 |
+| payload length of the request as it arrived | 2 |
+| revision and fingerprint of the responder's configuration | 8 + 32 |
+| tag over the nonce of the request, the identity of the responder and all of the above | 16 |
+
+A request without padding is 118 bytes (146 as an IPv4 packet, 166 over
+IPv6), a reply 68 (96 and 116). The reply does not carry the identity of
+the responder: the requester knows whom it asked, and a request sent back
+to its own sender gets no valid answer there (the keys of a tunnel are the
+same at both ends). A request counts only if it is newer than every one
+of the same run of the peer before it (nonce and sequence number), so a
+copy sent again changes nothing; after a change of the control port the
+old socket answers on and sends the peer a request with the new ports.
+
 ## Synchronisation
 
 The daemons talk to their tunnel neighbours over UDP on the control port
-every 5 s: reachability, round trip, path MTU and the revision and
-fingerprint of their configuration. Every probe carries a tag of the probe
-key and every answer one over the nonce of its request, so an answer proves
-that the neighbour holds its key now; between sites that know each other's
+every 5 s (see [Control probes](#control-probes)): reachability, round
+trip, path MTU and the revision and fingerprint of their configuration.
+Every probe carries a tag of the probe key and every answer one over the
+nonce of its request, so an answer proves that the neighbour holds its key
+now; between sites that know each other's
 identity the configuration is fetched with an authenticated exchange
 (`SYNC`), otherwise (a site of an older version, or one that does not know
 the other's identity yet) as before. Each neighbour is told the version it
@@ -298,14 +350,14 @@ on the box any more (a new prefix) takes the public address the box has
 towards its server instead, for its probes, its tunnel and its connections
 alike: its server learns it from them as it learns a client behind NAT. A
 server keeps its address (the others send there); the status says when it
-is gone. Every probe says that its
-sender knows sites with IPv6 addresses (a flag older versions ignore). A
+is gone. A
 change that brings an IPv6 address (an edit, files read again with
 SIGHUP, the change of a client its server takes over, a join) is refused
 with "update <site> first" while a
 direct peer of the site that takes it, whose own address is still IPv4,
-has not said so: an older version could not read such a network (it
-refuses it, says why in its log and stays at the last one). The clients of
+has sent no probe since the daemon started (every version that speaks the
+probes of this one knows such sites): an older version could not read such
+a network (it refuses it, says why in its log and stays at the last one). The clients of
 other servers are not seen from there: their servers pass the network on.
 A join over IPv6 speaks version 3 of the join protocol, a join over IPv4
 version 2 as before, which older versions take both ways.
@@ -333,8 +385,9 @@ signature is kept. Signatures that came without a change of the network
 spread too: a site that signed parts without a signature counts the
 revision on, a peer that signs fetches a network with the same content for
 its signatures (instead of only taking the revision over), and a client
-sends its uplink the signatures it made. Every probe of this version says
-that its sender signs (a flag older versions ignore). The signatures of the
+sends its uplink the signatures it made. Every site that speaks the probes
+of this version signs: a neighbour counts as signing once one of its
+probes counted. The signatures of the
 network in effect and its stage are kept in `signatures` in the state
 directory.
 

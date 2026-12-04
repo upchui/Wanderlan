@@ -111,8 +111,8 @@ impl Family {
     }
 
     /// The size of the IPv4 packet with the UDP payload of a packet of
-    /// `ip_size` bytes of this family: the probes ([`wire`], [`wire2`]) are
-    /// encoded by the size of their packet over IPv4.
+    /// `ip_size` bytes of this family: the probes ([`wire`]) are encoded by
+    /// the size of their packet over IPv4.
     pub const fn as_v4_size(self, ip_size: u16) -> u16 {
         ip_size.saturating_sub(self.outer_ip() - OUTER_IP)
     }
@@ -166,19 +166,48 @@ where
     Some(good)
 }
 
-/// Wire format of the control probes (UDP on the site address).
+/// Wire format of the control probes (UDP on the site address), version 3
+/// (`WLP3`), between sites that know each other's identity.
+///
+/// Every probe carries an HMAC tag with the probe key of the tunnel
+/// ([`crate::identity::PairKeys`]). A request carries the sender's identity,
+/// a nonce of its run and the ports it uses now, all under its tag. The tag
+/// of the reply covers that nonce, the sequence number and the identity of
+/// the responder (not sent: the requester knows whom it asked, and a request
+/// sent back to its own sender gets no valid answer there), so a valid reply
+/// proves that the peer holds its private key now (no replayed answer). The
+/// padding of MTU probes is outside the tags, so a large probe costs as much
+/// as a small one.
+///
+/// Older versions (`WLP1`, `WLP2`) do not read these probes, nor these
+/// theirs: every site of a network runs the same version.
 pub mod wire {
+    use crate::identity::{KEY_LEN, PairKeys, SiteId, TAG_LEN};
+
     /// Magic bytes at the start of every probe.
-    pub const MAGIC: &[u8; 4] = b"WLP1";
-    /// Header size of a request (magic, kind, seq, revision, fingerprint).
-    pub const REQUEST_HEADER: usize = 4 + 1 + 4 + 8 + 32;
-    /// Size of a reply.
-    pub const REPLY_LEN: usize = 4 + 1 + 4 + 2 + 8 + 32;
+    pub const MAGIC: &[u8; 4] = b"WLP3";
     /// IPv4 + UDP header bytes in front of the probe payload.
     pub const IP_UDP: usize = 28;
+    /// Bytes of the nonce of a request.
+    pub const NONCE_LEN: usize = 16;
+    /// The signed part of a request: magic, kind, flags, seq, revision,
+    /// fingerprint, sender, nonce, control port, tunnel port.
+    const REQUEST_SIGNED: usize = 4 + 1 + 1 + 4 + 8 + 32 + KEY_LEN + NONCE_LEN + 2 + 2;
+    /// Header size of a request (the signed part and the tag).
+    pub const REQUEST_HEADER: usize = REQUEST_SIGNED + TAG_LEN;
+    /// The signed part of a reply: magic, kind, flags, seq, received,
+    /// revision, fingerprint.
+    const REPLY_SIGNED: usize = 4 + 1 + 1 + 4 + 2 + 8 + 32;
+    /// Size of a reply.
+    pub const REPLY_LEN: usize = REPLY_SIGNED + TAG_LEN;
 
     const KIND_REQUEST: u8 = 1;
     const KIND_REPLY: u8 = 2;
+    const LABEL_REQUEST: &[u8] = b"wlp3 request";
+    const LABEL_REPLY: &[u8] = b"wlp3 reply";
+
+    /// The nonce of a request.
+    pub type Nonce = [u8; NONCE_LEN];
 
     /// Configuration state announced with every probe (used by the sync).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -188,123 +217,6 @@ pub mod wire {
         /// SHA-256 fingerprint of the sender's network.
         pub fingerprint: [u8; 32],
     }
-
-    /// A decoded probe.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Probe {
-        /// Echo request; `len` is the received payload length.
-        Request {
-            seq: u32,
-            len: usize,
-            announce: Announce,
-        },
-        /// Echo reply; `received` is the payload length the peer received.
-        Reply {
-            seq: u32,
-            received: u16,
-            announce: Announce,
-        },
-    }
-
-    /// Encodes a request whose IP packet is `ip_size` bytes long.
-    pub fn request(seq: u32, ip_size: u16, announce: &Announce) -> Vec<u8> {
-        let len = usize::from(ip_size)
-            .saturating_sub(IP_UDP)
-            .max(REQUEST_HEADER);
-        let mut buf = Vec::with_capacity(len);
-        buf.extend_from_slice(MAGIC);
-        buf.push(KIND_REQUEST);
-        buf.extend_from_slice(&seq.to_be_bytes());
-        buf.extend_from_slice(&announce.revision.to_be_bytes());
-        buf.extend_from_slice(&announce.fingerprint);
-        buf.resize(len, 0);
-        buf
-    }
-
-    /// Encodes a reply.
-    pub fn reply(seq: u32, received: usize, announce: &Announce) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(REPLY_LEN);
-        buf.extend_from_slice(MAGIC);
-        buf.push(KIND_REPLY);
-        buf.extend_from_slice(&seq.to_be_bytes());
-        buf.extend_from_slice(&u16::try_from(received).unwrap_or(u16::MAX).to_be_bytes());
-        buf.extend_from_slice(&announce.revision.to_be_bytes());
-        buf.extend_from_slice(&announce.fingerprint);
-        buf
-    }
-
-    fn array<const N: usize>(buf: &[u8], at: usize) -> Option<[u8; N]> {
-        buf.get(at..at + N)?.try_into().ok()
-    }
-
-    /// Decodes a probe; returns `None` for anything malformed.
-    pub fn decode(buf: &[u8]) -> Option<Probe> {
-        if buf.get(..4)? != MAGIC {
-            return None;
-        }
-        let seq = u32::from_be_bytes(array(buf, 5)?);
-        match *buf.get(4)? {
-            KIND_REQUEST => Some(Probe::Request {
-                seq,
-                len: buf.len(),
-                announce: Announce {
-                    revision: u64::from_be_bytes(array(buf, 9)?),
-                    fingerprint: array(buf, 17)?,
-                },
-            }),
-            KIND_REPLY if buf.len() == REPLY_LEN => Some(Probe::Reply {
-                seq,
-                received: u16::from_be_bytes(array(buf, 9)?),
-                announce: Announce {
-                    revision: u64::from_be_bytes(array(buf, 11)?),
-                    fingerprint: array(buf, 19)?,
-                },
-            }),
-            _ => None,
-        }
-    }
-}
-
-/// Version 2 of the probes, between sites that know each other's identity:
-/// every probe carries an HMAC tag with the probe key of the tunnel
-/// ([`crate::identity::PairKeys`]). A request carries the sender's identity
-/// and a nonce of its run; the tag of the reply covers that nonce and the
-/// sequence number, so a valid reply proves that the peer holds its private
-/// key now (no replayed answer). The padding of MTU probes is outside the
-/// tags, so a large probe costs as much as a small one.
-pub mod wire2 {
-    use super::wire::{Announce, IP_UDP};
-    use crate::identity::{KEY_LEN, PairKeys, SiteId, TAG_LEN};
-
-    /// Magic bytes at the start of every probe of this version.
-    pub const MAGIC: &[u8; 4] = b"WLP2";
-    /// Bytes of the nonce of a request.
-    pub const NONCE_LEN: usize = 16;
-    /// The signed part of a request: magic, kind, flags, seq, revision,
-    /// fingerprint, sender, nonce.
-    const REQUEST_SIGNED: usize = 4 + 1 + 1 + 4 + 8 + 32 + KEY_LEN + NONCE_LEN;
-    /// Header size of a request (the signed part and the tag).
-    pub const REQUEST_HEADER: usize = REQUEST_SIGNED + TAG_LEN;
-    /// The signed part of a reply: magic, kind, flags, seq, received,
-    /// revision, fingerprint, responder.
-    const REPLY_SIGNED: usize = 4 + 1 + 1 + 4 + 2 + 8 + 32 + KEY_LEN;
-    /// Size of a reply.
-    pub const REPLY_LEN: usize = REPLY_SIGNED + TAG_LEN;
-
-    const KIND_REQUEST: u8 = 1;
-    const KIND_REPLY: u8 = 2;
-    const LABEL_REQUEST: &[u8] = b"wlp2 request";
-    const LABEL_REPLY: &[u8] = b"wlp2 reply";
-
-    /// Magic bytes of the ports a request may carry behind its tag.
-    const PORTS_MAGIC: &[u8; 4] = b"WLPP";
-    /// Size of the ports behind the tag of a request: magic, control port,
-    /// tunnel port and their own tag (older versions take it for padding).
-    pub const PORTS_LEN: usize = 4 + 2 + 2 + TAG_LEN;
-    const LABEL_PORTS: &[u8] = b"wlp2 ports";
-
-    /// The nonce of a request.
-    pub type Nonce = [u8; NONCE_LEN];
 
     /// The ports a site uses now, carried by its requests: its peers follow
     /// a change at once, before they have the network with it.
@@ -329,14 +241,6 @@ pub mod wire2 {
     /// Flag of a request of a client to its server: your last test frame
     /// reached me.
     pub const FLAG_REACHED: u8 = 2;
-    /// Flag of every request of a version that knows sites with IPv6
-    /// addresses (an older one could not read a network with one, and
-    /// ignores the flag). A daemon takes a change that brings such an
-    /// address only once every peer that would see it sent the flag.
-    pub const FLAG_KNOWS_IPV6: u8 = 4;
-    /// Flag of a request and of a reply: the sender signs its changes of the
-    /// network (see [`crate::signed`]). Older versions ignore it.
-    pub const FLAG_SIGNED: u8 = 8;
 
     /// A request, as decoded (its tag not checked yet).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,7 +249,7 @@ pub mod wire2 {
         pub seq: u32,
         /// Received payload length.
         pub len: usize,
-        /// Flags ([`FLAG_TEST_ME`], [`FLAG_REACHED`], [`FLAG_KNOWS_IPV6`]).
+        /// Flags ([`FLAG_TEST_ME`], [`FLAG_REACHED`]).
         pub flags: u8,
         /// The sender's configuration state.
         pub announce: Announce,
@@ -353,6 +257,8 @@ pub mod wire2 {
         pub sender: SiteId,
         /// The sender's nonce.
         pub nonce: Nonce,
+        /// The ports the sender uses now (`None`: it sent none).
+        pub ports: Option<Ports>,
     }
 
     /// A reply, as decoded (its tag not checked yet).
@@ -366,11 +272,9 @@ pub mod wire2 {
         pub received: u16,
         /// The responder's configuration state.
         pub announce: Announce,
-        /// The responder's identity.
-        pub responder: SiteId,
     }
 
-    /// A decoded probe of this version.
+    /// A decoded probe.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Probe {
         /// An echo request.
@@ -379,8 +283,8 @@ pub mod wire2 {
         Reply(Reply),
     }
 
-    /// Encodes a request whose IP packet is `ip_size` bytes long (larger if
-    /// the ports do not fit otherwise).
+    /// Encodes a request whose IP packet is `ip_size` bytes long (at least
+    /// its header).
     #[allow(clippy::too_many_arguments)]
     pub fn request(
         seq: u32,
@@ -389,11 +293,12 @@ pub mod wire2 {
         announce: &Announce,
         sender: &SiteId,
         nonce: &Nonce,
-        keys: &PairKeys,
         ports: Option<Ports>,
+        keys: &PairKeys,
     ) -> Vec<u8> {
-        let header = REQUEST_HEADER + if ports.is_some() { PORTS_LEN } else { 0 };
-        let len = usize::from(ip_size).saturating_sub(IP_UDP).max(header);
+        let len = usize::from(ip_size)
+            .saturating_sub(IP_UDP)
+            .max(REQUEST_HEADER);
         let mut buf = Vec::with_capacity(len);
         buf.extend_from_slice(MAGIC);
         buf.push(KIND_REQUEST);
@@ -403,37 +308,16 @@ pub mod wire2 {
         buf.extend_from_slice(&announce.fingerprint);
         buf.extend_from_slice(sender.as_bytes());
         buf.extend_from_slice(nonce);
+        let (control, tunnel) = ports.map_or((0, 0), |p| (p.control, p.tunnel));
+        buf.extend_from_slice(&control.to_be_bytes());
+        buf.extend_from_slice(&tunnel.to_be_bytes());
         let tag = keys.probe_tag(&[LABEL_REQUEST, &buf]);
         buf.extend_from_slice(&tag);
-        if let Some(ports) = ports {
-            let mut ext = Vec::with_capacity(PORTS_LEN);
-            ext.extend_from_slice(PORTS_MAGIC);
-            ext.extend_from_slice(&ports.control.to_be_bytes());
-            ext.extend_from_slice(&ports.tunnel.to_be_bytes());
-            let tag = keys.probe_tag(&[LABEL_PORTS, &buf, &ext]);
-            buf.extend_from_slice(&ext);
-            buf.extend_from_slice(&tag);
-        }
         buf.resize(len, 0);
         buf
     }
 
-    /// The ports the request in `buf` carries, if their tag is valid for
-    /// `keys` (the request's own tag is checked with [`verify_request`]).
-    pub fn ports(buf: &[u8], keys: &PairKeys) -> Option<Ports> {
-        let signed = buf.get(..REQUEST_HEADER)?;
-        let ext = buf.get(REQUEST_HEADER..REQUEST_HEADER + 8)?;
-        let tag = buf.get(REQUEST_HEADER + 8..REQUEST_HEADER + PORTS_LEN)?;
-        if ext.get(..4)? != PORTS_MAGIC || !keys.probe_verify(&[LABEL_PORTS, signed, ext], tag) {
-            return None;
-        }
-        Some(Ports {
-            control: u16::from_be_bytes(array(ext, 4)?),
-            tunnel: u16::from_be_bytes(array(ext, 6)?),
-        })
-    }
-
-    /// Encodes the reply to `request`.
+    /// Encodes the reply of `responder` (this site) to `request`.
     pub fn reply(
         request: &Request,
         flags: u8,
@@ -449,8 +333,7 @@ pub mod wire2 {
         buf.extend_from_slice(&u16::try_from(request.len).unwrap_or(u16::MAX).to_be_bytes());
         buf.extend_from_slice(&announce.revision.to_be_bytes());
         buf.extend_from_slice(&announce.fingerprint);
-        buf.extend_from_slice(responder.as_bytes());
-        let tag = keys.probe_tag(&[LABEL_REPLY, &request.nonce, &buf]);
+        let tag = keys.probe_tag(&[LABEL_REPLY, &request.nonce, responder.as_bytes(), &buf]);
         buf.extend_from_slice(&tag);
         buf
     }
@@ -466,8 +349,9 @@ pub mod wire2 {
         })
     }
 
-    /// Decodes a probe of this version; `None` for anything malformed. The
-    /// tag is checked with [`verify_request`] or [`verify_reply`].
+    /// Decodes a probe; `None` for anything malformed (and for the probes
+    /// of older versions, see [`older`]). The tag is checked with
+    /// [`verify_request`] or [`verify_reply`].
     pub fn decode(buf: &[u8]) -> Option<Probe> {
         if buf.get(..4)? != MAGIC {
             return None;
@@ -475,23 +359,33 @@ pub mod wire2 {
         let flags = *buf.get(5)?;
         let seq = u32::from_be_bytes(array(buf, 6)?);
         match *buf.get(4)? {
-            KIND_REQUEST if buf.len() >= REQUEST_HEADER => Some(Probe::Request(Request {
-                seq,
-                len: buf.len(),
-                flags,
-                announce: announce(buf, 10)?,
-                sender: SiteId::from_bytes(array(buf, 50)?),
-                nonce: array(buf, 50 + KEY_LEN)?,
-            })),
+            KIND_REQUEST if buf.len() >= REQUEST_HEADER => {
+                let at = 50 + KEY_LEN + NONCE_LEN;
+                let control = u16::from_be_bytes(array(buf, at)?);
+                let tunnel = u16::from_be_bytes(array(buf, at + 2)?);
+                Some(Probe::Request(Request {
+                    seq,
+                    len: buf.len(),
+                    flags,
+                    announce: announce(buf, 10)?,
+                    sender: SiteId::from_bytes(array(buf, 50)?),
+                    nonce: array(buf, 50 + KEY_LEN)?,
+                    ports: (control != 0 && tunnel != 0).then_some(Ports { control, tunnel }),
+                }))
+            }
             KIND_REPLY if buf.len() == REPLY_LEN => Some(Probe::Reply(Reply {
                 seq,
                 flags,
                 received: u16::from_be_bytes(array(buf, 10)?),
                 announce: announce(buf, 12)?,
-                responder: SiteId::from_bytes(array(buf, 52)?),
             })),
             _ => None,
         }
+    }
+
+    /// True for a probe of an older version (`WLP1`, `WLP2`).
+    pub fn older(buf: &[u8]) -> bool {
+        matches!(buf.get(..4), Some(b"WLP1" | b"WLP2"))
     }
 
     /// True if the request in `buf` carries a valid tag of `keys`.
@@ -505,11 +399,13 @@ pub mod wire2 {
         }
     }
 
-    /// True if the reply in `buf` answers the request with `nonce` and
-    /// carries a valid tag of `keys`.
-    pub fn verify_reply(buf: &[u8], nonce: &Nonce, keys: &PairKeys) -> bool {
+    /// True if the reply in `buf` answers the request with `nonce`, comes
+    /// from `responder` and carries a valid tag of `keys`.
+    pub fn verify_reply(buf: &[u8], nonce: &Nonce, responder: &SiteId, keys: &PairKeys) -> bool {
         match (buf.get(..REPLY_SIGNED), buf.get(REPLY_SIGNED..REPLY_LEN)) {
-            (Some(signed), Some(tag)) => keys.probe_verify(&[LABEL_REPLY, nonce, signed], tag),
+            (Some(signed), Some(tag)) => {
+                keys.probe_verify(&[LABEL_REPLY, nonce, responder.as_bytes(), signed], tag)
+            }
             _ => false,
         }
     }
@@ -557,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn wire2_roundtrip_and_tags() {
+    fn wire_roundtrip_and_tags() {
         use crate::identity::Identity;
         let a = Identity::from_secret([1; 32]);
         let b = Identity::from_secret([2; 32]);
@@ -567,81 +463,76 @@ mod tests {
             revision: 7,
             fingerprint: [9; 32],
         };
-        let nonce = [5u8; wire2::NONCE_LEN];
-        let req = wire2::request(
-            42,
-            1400,
-            wire2::FLAG_TEST_ME,
-            &announce,
-            &a.id(),
-            &nonce,
-            &ab,
-            None,
-        );
+        let nonce = [5u8; wire::NONCE_LEN];
+        let ports = wire::Ports {
+            control: 52821,
+            tunnel: 52833,
+        };
+        let request = |ip_size, flags, ports| {
+            wire::request(42, ip_size, flags, &announce, &a.id(), &nonce, ports, &ab)
+        };
+        let req = request(1400, wire::FLAG_TEST_ME, Some(ports));
         assert_eq!(req.len(), 1400 - 28);
-        let wire2::Probe::Request(decoded) = wire2::decode(&req).unwrap() else {
+        let Some(Probe::Request(decoded)) = wire::decode(&req) else {
             panic!("a request");
         };
         assert_eq!(decoded.seq, 42);
-        assert_eq!(decoded.flags, wire2::FLAG_TEST_ME);
+        assert_eq!(decoded.flags, wire::FLAG_TEST_ME);
         assert_eq!(decoded.len, 1372);
         assert_eq!(decoded.sender, a.id());
         assert_eq!(decoded.nonce, nonce);
         assert_eq!(decoded.announce, announce);
-        assert!(wire2::verify_request(&req, &ba));
-        // The padding is not signed; everything else is.
+        assert_eq!(decoded.ports, Some(ports));
+        assert!(wire::verify_request(&req, &ba));
+        // The padding is not signed; everything else is, the flags and the
+        // ports too.
         let mut padded = req.clone();
         padded[1000] = 0xff;
-        assert!(wire2::verify_request(&padded, &ba));
-        let mut forged = req.clone();
-        forged[12] ^= 1;
-        assert!(!wire2::verify_request(&forged, &ba));
-        // The flags are signed too.
-        let mut flagged = req.clone();
-        flagged[5] |= wire2::FLAG_REACHED;
-        assert!(!wire2::verify_request(&flagged, &ba));
-        let small = wire2::request(1, 10, 0, &announce, &a.id(), &nonce, &ab, None);
-        assert_eq!(small.len(), wire2::REQUEST_HEADER);
-        assert_eq!(wire2::REQUEST_HEADER, 114);
+        assert!(wire::verify_request(&padded, &ba));
+        for at in [5, 12, 60, 90, 99, 101] {
+            let mut forged = req.clone();
+            forged[at] ^= 1;
+            assert!(!wire::verify_request(&forged, &ba), "byte {at}");
+        }
+        // A request without padding: its header only.
+        let small = request(10, 0, None);
+        assert_eq!(small.len(), wire::REQUEST_HEADER);
+        assert_eq!(wire::REQUEST_HEADER, 118);
+        let Some(Probe::Request(bare)) = wire::decode(&small) else {
+            panic!("a request");
+        };
+        assert_eq!(bare.ports, None);
 
-        let rep = wire2::reply(&decoded, 0, &announce, &b.id(), &ba);
-        assert_eq!(rep.len(), wire2::REPLY_LEN);
-        assert_eq!(wire2::REPLY_LEN, 100);
-        let wire2::Probe::Reply(r) = wire2::decode(&rep).unwrap() else {
+        let rep = wire::reply(&decoded, wire::FLAG_DIRECT, &announce, &b.id(), &ba);
+        assert_eq!(rep.len(), wire::REPLY_LEN);
+        assert_eq!(wire::REPLY_LEN, 68);
+        let Some(Probe::Reply(r)) = wire::decode(&rep) else {
             panic!("a reply");
         };
-        assert_eq!((r.seq, r.received, r.responder), (42, 1372, b.id()));
-        assert!(wire2::verify_reply(&rep, &nonce, &ab));
+        assert_eq!((r.seq, r.received, r.flags), (42, 1372, wire::FLAG_DIRECT));
+        assert_eq!(r.announce, announce);
+        assert!(wire::verify_reply(&rep, &nonce, &b.id(), &ab));
         // An answer to another request (a replay) does not count.
-        assert!(!wire2::verify_reply(&rep, &[6; wire2::NONCE_LEN], &ab));
+        let other = [6; wire::NONCE_LEN];
+        assert!(!wire::verify_reply(&rep, &other, &b.id(), &ab));
+        // Nor one of the requester itself (its request sent back to it):
+        // the keys of a pair are the same at both ends.
+        let back = wire::reply(&decoded, 0, &announce, &a.id(), &ab);
+        assert!(!wire::verify_reply(&back, &nonce, &b.id(), &ab));
         // A box with another key cannot answer.
         let c = Identity::from_secret([3; 32]);
         let ca = c.pair(&a.id()).unwrap();
-        let fake = wire2::reply(&decoded, 0, &announce, &b.id(), &ca);
-        assert!(!wire2::verify_reply(&fake, &nonce, &ab));
-        // Without ports there are none; with them they need their tag.
-        assert_eq!(wire2::ports(&req, &ba), None);
-        let ports = wire2::Ports {
-            control: 52821,
-            tunnel: 52833,
-        };
-        let small = wire2::request(1, 160, 0, &announce, &a.id(), &nonce, &ab, Some(ports));
-        assert_eq!(small.len(), wire2::REQUEST_HEADER + wire2::PORTS_LEN);
-        assert!(wire2::verify_request(&small, &ba));
-        assert_eq!(wire2::ports(&small, &ba), Some(ports));
-        let mut moved = small.clone();
-        moved[wire2::REQUEST_HEADER + 5] ^= 1;
-        assert_eq!(wire2::ports(&moved, &ba), None);
-        assert_eq!(wire2::ports(&small, &ca), None);
-        let large = wire2::request(1, 1400, 0, &announce, &a.id(), &nonce, &ab, Some(ports));
-        assert_eq!(
-            (large.len(), wire2::ports(&large, &ba)),
-            (1372, Some(ports))
-        );
-        // Version 1 does not read version 2 and the other way round.
-        assert_eq!(wire::decode(&req), None);
-        assert_eq!(wire2::decode(&wire::reply(1, 2, &announce)), None);
-        assert_eq!(wire2::decode(&rep[..50]), None);
+        let fake = wire::reply(&decoded, 0, &announce, &b.id(), &ca);
+        assert!(!wire::verify_reply(&fake, &nonce, &b.id(), &ab));
+        // Older versions do not read these, nor these theirs.
+        assert!(wire::older(b"WLP1\x01\0\0\0\0"));
+        assert!(wire::older(b"WLP2\x02"));
+        assert!(!wire::older(&req));
+        let mut old = req.clone();
+        old[..4].copy_from_slice(b"WLP2");
+        assert_eq!(wire::decode(&old), None);
+        assert_eq!(wire::decode(&rep[..50]), None);
+        assert_eq!(wire::decode(b"XXXX\x01\0\0\0\0"), None);
     }
 
     fn block_on<F: Future>(f: F) -> F::Output {
@@ -664,37 +555,5 @@ mod tests {
         }
         assert_eq!(block_on(search(576, 1542, |_| async { false })), None);
         assert_eq!(block_on(search(1542, 1542, |_| async { true })), Some(1542));
-    }
-
-    #[test]
-    fn wire_roundtrip() {
-        let announce = Announce {
-            revision: 7,
-            fingerprint: [9; 32],
-        };
-        let req = wire::request(42, 1400, &announce);
-        assert_eq!(req.len(), 1400 - 28);
-        assert_eq!(
-            wire::decode(&req),
-            Some(Probe::Request {
-                seq: 42,
-                len: 1372,
-                announce
-            })
-        );
-        let small = wire::request(1, 10, &announce);
-        assert_eq!(small.len(), wire::REQUEST_HEADER);
-        let rep = wire::reply(42, 1372, &announce);
-        assert_eq!(
-            wire::decode(&rep),
-            Some(Probe::Reply {
-                seq: 42,
-                received: 1372,
-                announce
-            })
-        );
-        assert_eq!(wire::decode(b"WLP1"), None);
-        assert_eq!(wire::decode(b"XXXX\x01\0\0\0\0"), None);
-        assert_eq!(wire::decode(&rep[..20]), None);
     }
 }

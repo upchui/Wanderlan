@@ -18,15 +18,15 @@
 //! their queues and cores. No keepalives, nothing learned.
 //!
 //! **The test.** Now and then the client asks for a test in one of its
-//! authenticated probes ([`crate::mtu::wire2::FLAG_TEST_ME`]); its server
+//! authenticated probes ([`crate::mtu::wire::FLAG_TEST_ME`]); its server
 //! answers with a test frame ([`direct_test_packet`]) to the client's
 //! address at the tunnel port, sent from another port than the tunnel
 //! port: a packet that no mapping of a NAT and no connection of a firewall
 //! lets in unless the client is reachable from outside. The frame carries a
 //! tag of the pair's keys over the request, so only the server can send it
 //! and only for this request. If it arrives, the client says so in its
-//! probes ([`crate::mtu::wire2::FLAG_REACHED`]), the server runs the tunnel
-//! direct and tells it in its answers ([`crate::mtu::wire2::FLAG_DIRECT`]);
+//! probes ([`crate::mtu::wire::FLAG_REACHED`]), the server runs the tunnel
+//! direct and tells it in its answers ([`crate::mtu::wire::FLAG_DIRECT`]);
 //! the client follows. Both ends of a tunnel in different modes still work
 //! while the test holds, so neither waits for the other.
 //!
@@ -42,7 +42,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use crate::identity::PairKeys;
-use crate::mtu::wire2::Nonce;
+use crate::mtu::wire::Nonce;
 use crate::sys::nft_ip::{KEEPALIVE_ETHERTYPE, Learned};
 
 /// Interval of the keepalive frames (a NAT forgets an idle UDP flow after
@@ -177,7 +177,7 @@ mod tests {
         let server = Identity::from_secret([2; 32]);
         let at_client = client.pair(&server.id()).unwrap();
         let at_server = server.pair(&client.id()).unwrap();
-        let nonce = [7u8; crate::mtu::wire2::NONCE_LEN];
+        let nonce = [7u8; crate::mtu::wire::NONCE_LEN];
         let packet = direct_test_packet(at_server.vni(), &at_server, &nonce, 42);
         assert_eq!(packet[0], 0x08);
         assert_eq!(

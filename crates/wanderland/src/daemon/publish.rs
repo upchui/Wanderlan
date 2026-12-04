@@ -259,7 +259,7 @@ impl Controller {
             bind,
             former: former.clone(),
             // In every request: the peers follow a change at once.
-            ports: self.config.as_ref().map(|cfg| wire2::Ports {
+            ports: self.config.as_ref().map(|cfg| wire::Ports {
                 control: cfg.control_port(),
                 tunnel: cfg.tunnel_port(),
             }),
@@ -270,7 +270,6 @@ impl Controller {
             announce,
             announce_to,
             me: self.identity.clone().map(Me),
-            signs: self.identity.is_some(),
             // Former peers (in grace) are told apart by their key too.
             keys: self
                 .peer_keys
