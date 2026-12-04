@@ -2040,6 +2040,9 @@ pub async fn teardown<N: System>(
 ) -> Result<Vec<Change>, ReconcileError> {
     let mut applied = Vec::new();
     let mut failed = Vec::new();
+    // The rules in Docker's chain, also where no breakout was in place, and
+    // before what may fail.
+    net.delete_docker_accept().await;
     let mut last = observe_for_teardown(net).await?;
     for _ in 0..2 {
         let changes = plan_teardown(&last.0);
@@ -2057,8 +2060,6 @@ pub async fn teardown<N: System>(
         }
         last = observe_for_teardown(net).await?;
     }
-    // The rules in Docker's chain, also where no breakout was in place.
-    net.delete_docker_accept().await;
     let (actual, problems) = last;
     let pending = plan_teardown(&actual);
     if pending.is_empty() {

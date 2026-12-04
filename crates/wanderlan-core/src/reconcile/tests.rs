@@ -399,6 +399,11 @@ async fn teardown_removes_everything_we_created() {
     assert!(net.vlans("ens19").is_empty());
     // Nothing left to do.
     assert!(teardown(&net, |_| {}).await.unwrap().is_empty());
+    // Also where the links cannot be read.
+    net.fail_links();
+    net.take_calls();
+    assert!(teardown(&net, |_| {}).await.is_err());
+    assert_eq!(net.take_calls(), ["delete_docker_accept"]);
 }
 
 #[tokio::test]
@@ -2832,12 +2837,13 @@ async fn a_breakout_builds_its_pair_and_goes_again() {
 
     // The teardown takes it all, the routers first (the trunk port still
     // sends frames to them until its program goes, after the tunnels), then
-    // what they routed with.
+    // what they routed with; before all, the rules in Docker's chain.
     run(&net, &d).await;
     net.take_calls();
     teardown(&net, |_| {}).await.unwrap();
     let calls = net.take_calls();
-    let first: Vec<&str> = calls.iter().take(3).map(String::as_str).collect();
+    assert_eq!(calls[0], "delete_docker_accept");
+    let first: Vec<&str> = calls.iter().skip(1).take(3).map(String::as_str).collect();
     assert_eq!(
         first,
         [

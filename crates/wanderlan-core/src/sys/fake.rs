@@ -81,6 +81,8 @@ pub struct FakeState {
     pub nft_delete_fails: bool,
     /// Reading the tc state fails.
     pub tc_state_fails: bool,
+    /// Reading the links fails.
+    pub links_fail: bool,
     /// VLAN interfaces cannot be created (one of the user's own has the
     /// Where the VXLAN interfaces send to (their default FDB entry), by
     /// index.
@@ -198,6 +200,11 @@ impl FakeNet {
     /// Reading the tc state fails from now on.
     pub fn fail_tc_state(&self) {
         self.lock().tc_state_fails = true;
+    }
+
+    /// Reading the links fails from now on.
+    pub fn fail_links(&self) {
+        self.lock().links_fail = true;
     }
 
     /// Behaves like a kernel without per-VLAN counters per port.
@@ -622,7 +629,11 @@ impl FakeState {
 
 impl NetOps for FakeNet {
     async fn links(&self) -> SysResult<Vec<LinkState>> {
-        Ok(self.lock().links.values().cloned().collect())
+        let s = self.lock();
+        if s.links_fail {
+            return Err(err("list links", "Operation not permitted"));
+        }
+        Ok(s.links.values().cloned().collect())
     }
 
     async fn address_links(&self) -> SysResult<(BTreeSet<u32>, BTreeSet<u32>)> {
