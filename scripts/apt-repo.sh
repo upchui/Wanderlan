@@ -130,9 +130,12 @@ done
 # publications never meet (GitHub Pages and other caches keep each file on
 # its own, for up to 10 minutes). SHA256 only, like Debian's archive: one
 # copy per index. The Release of the run before is not one of them.
+# apt-ftparchive keeps only the newest three copies of a directory by
+# itself; By-Hash-Keep leaves the removal to the hour below.
 rm -f dists/stable/Release dists/stable/InRelease dists/stable/Release.gpg
 apt-ftparchive \
   -o APT::FTPArchive::DoByHash=true \
+  -o APT::FTPArchive::By-Hash-Keep=100000 \
   -o APT::FTPArchive::Release::MD5=false \
   -o APT::FTPArchive::Release::SHA1=false \
   -o APT::FTPArchive::Release::SHA512=false \

@@ -60,8 +60,18 @@ publish "${round[@]}"
 # it as the plain version (1.0.1 < ... < 1.0.12; 1.0.9 < 1.0.10); 1.0.5
 # is tagged.
 publish "$(mkdeb 1.0.0-1 amd64)" "$(mkdeb 1.0.0-1 arm64)"
+# The indices of 1.0.8, four publications before the last one: their
+# copies by hash must still be there (see below).
+indices() { # the hashes of the indices of each architecture now
+  for arch in amd64 arm64; do
+    for index in Packages Packages.gz; do
+      echo "$arch $(sha256sum < "$pages/apt/dists/stable/main/binary-$arch/$index" | cut -d' ' -f1)"
+    done
+  done
+}
 for i in $(seq 1 12); do
   publish "$(mkdeb "1.0.$i" amd64)" "$(mkdeb "1.0.$i" arm64)"
+  if [ "$i" = 8 ]; then indices > "$work/earlier"; fi
 done
 
 expected=$(printf '%s\n' 0.1.0-1 1.0.5 1.0.10 1.0.11 1.0.12 | sort)
@@ -136,6 +146,13 @@ for arch in amd64 arm64; do
   # Those of the earlier rounds stay (replaced less than an hour ago).
   [ "$(by_hash "$arch" | wc -l)" -gt 2 ] || fail "the earlier indices ($arch) are gone at once"
 done
+# Also those of a few publications back: only the script removes copies
+# (after an hour), not apt-ftparchive (by itself it keeps the newest three
+# of a directory).
+while read -r arch sum; do
+  [ -f "$rel/main/binary-$arch/by-hash/SHA256/$sum" ] \
+    || fail "the index $sum of 1.0.8 ($arch) is gone from by-hash within the hour"
+done < "$work/earlier"
 # An hour later (by-hash.replaced made older), the next publication keeps
 # only its own indices and those it replaced.
 for arch in amd64 arm64; do

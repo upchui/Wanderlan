@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The APT repository keeps the indices of the last hour
+
+- The copies of the package indices by hash were meant to stay an hour
+  after they were replaced, for an `apt update` that got the signed list
+  of a publication just before. `apt-ftparchive` by itself kept only the
+  newest three of them, so after a few publications in a row such an
+  `apt update` could fail with a missing index. It now leaves the
+  removal to the hour of the publishing script.
+
 ### `wanderlan apply --confirm` waits when the trunk carries the tunnels
 
 - `wanderlan trunk --confirm` does not confirm a trunk port the tunnels
