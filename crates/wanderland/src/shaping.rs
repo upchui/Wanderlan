@@ -140,18 +140,22 @@ pub fn on_the_wire(bps: u64, frame: u16, family: Family) -> u64 {
 /// What `shape = "auto"` takes of `bps` measured through a tunnel of
 /// `family` with frames of `frame` bytes, where TCP carried `tcp` the same
 /// way ([`on_the_wire`]): nothing where nothing arrived, and an error (why)
-/// where it collapsed under the test frames, to less than half of TCP's
-/// rate (a router or policer that gave way under them: the tunnel carries
-/// more than that).
+/// where it collapsed under the test frames: they were `lost` on the way
+/// (see [`crate::speedtest::frames_lost`]), and less than half of TCP's
+/// rate arrived (a router or policer that gave way under them: the tunnel
+/// carries more than that). Where nearly all of them arrived, nothing gave
+/// way, however far below TCP: the sender sent no more (single frames cost
+/// a box more than TCP with its offloads).
 pub fn for_auto(
     bps: u64,
+    lost: bool,
     frame: u16,
     family: Family,
     tcp: Option<u64>,
 ) -> Result<Option<u64>, String> {
     match tcp {
         _ if bps == 0 => Ok(None),
-        Some(tcp) if bps.saturating_mul(2) < tcp => Err(format!(
+        Some(tcp) if lost && bps.saturating_mul(2) < tcp => Err(format!(
             "{} through the tunnel, {} over TCP",
             format_rate(bps),
             format_rate(tcp)
@@ -168,10 +172,12 @@ pub fn measured(test: &Speedtest, up: bool, family: Family) -> Result<Option<u64
         .runs
         .iter()
         .filter(|r| r.up == up && r.error.is_none() && r.bits_per_second > 0)
-        .filter_map(|r| Some((r.frame?, r.bits_per_second)))
+        .filter_map(|r| Some((r.frame?, r)))
         .min_by_key(|(frame, _)| *frame);
-    tunnel.map_or(Ok(None), |(frame, bps)| {
-        for_auto(bps, frame, family, tcp_of(&test.runs, up))
+    let tcp = tcp_of(&test.runs, up);
+    tunnel.map_or(Ok(None), |(frame, run)| {
+        let lost = crate::speedtest::frames_lost(run);
+        for_auto(run.bits_per_second, lost, frame, family, tcp)
     })
 }
 
@@ -325,7 +331,37 @@ mod tests {
         );
         // Without a TCP rate to compare with: taken.
         assert_eq!(measured(&runs(1), false, v6).map(|m| m.is_some()), Ok(true));
-        assert_eq!(for_auto(0, 1514, v6, Some(1)), Ok(None));
+        assert_eq!(for_auto(0, true, 1514, v6, Some(1)), Ok(None));
+    }
+
+    #[test]
+    fn a_rate_whose_frames_all_arrived_is_taken_however_far_below_tcp() {
+        // A box in front of a fast way: TCP with its offloads carries twice
+        // what the sender gets out in single frames, and every one arrives.
+        let counted = |sent, arrived| SpeedRun {
+            sent: Some(sent),
+            arrived: Some(arrived),
+            ..run(Some(1364), true, 18_000_000_000)
+        };
+        let test = |frames| Speedtest {
+            peer: "b".into(),
+            address: "10.0.0.2".into(),
+            seconds: 2,
+            pmtu: Some(1400),
+            runs: vec![run(None, true, 38_000_000_000), frames],
+        };
+        let v4 = Family::V4;
+        assert_eq!(
+            measured(&test(counted(3_000_000, 3_000_000)), true, v4),
+            Ok(Some(on_the_wire(18_000_000_000, 1364, v4)))
+        );
+        // Nearly all (90 %): nothing gave way either.
+        assert!(measured(&test(counted(3_000_000, 2_700_000)), true, v4).is_ok());
+        // Fewer: it gave way under them.
+        assert!(measured(&test(counted(3_000_000, 2_699_999)), true, v4).is_err());
+        // The calibration says so of its runs.
+        assert!(for_auto(100, false, 1364, v4, Some(1000)).is_ok_and(|m| m.is_some()));
+        assert!(for_auto(100, true, 1364, v4, Some(1000)).is_err());
     }
 
     #[test]

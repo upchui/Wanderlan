@@ -108,9 +108,13 @@ box itself:
   (or not within 5 s), what the test measured is not taken (the log says
   so), and a peer that cannot lift its own refuses to send for the test
   (a calibration then measures nothing). Nor is a rate taken that
-  collapsed under the test frames: less than half of what TCP carried the
-  same way (a router or policer that gave way under them; the log says
-  so). A fixed rate shapes every tunnel alike.
+  collapsed under the test frames: frames were lost on the way (fewer
+  than 90 % arrived) and less than half of what TCP carried the same way
+  arrived (a router or policer that gave way under them; the log says
+  so). Where nearly all of them arrived, nothing gave way: the sender sent
+  no more (single frames cost a box more than TCP with its offloads, so
+  on a fast way they may stay far below it), and the rate is taken. A
+  fixed rate shapes every tunnel alike.
   The rate counts the tunnel packets as they leave the box (the outer IP
   packets: what a slow uplink carries, without its own framing): cake
   takes the Ethernet header off each frame and adds the encapsulation, 54

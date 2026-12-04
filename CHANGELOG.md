@@ -338,7 +338,10 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   capacity), and the connection and the lift of the shaper lowered the
   share of the busiest core.
 - `shape = auto` takes no rate that is less than half of what TCP carried
-  the same way (it collapsed under the frames); the log says so.
+  the same way where test frames were lost on the way (fewer than 90 %
+  arrived: it collapsed under them); the log says so. Where nearly all of
+  them arrived, the sender sent no more (single frames cost a box more
+  than TCP with its offloads), and the rate is taken.
 - A calibration whose shaper cannot be lifted measures nothing (it
   measured the shaper and let the peer's RPS decide by that).
 - A box sends test traffic for one peer (TCP and frames towards it) for at

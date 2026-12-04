@@ -76,8 +76,11 @@
 //! takes more), at last as fast as the sender can. Sent at the full speed
 //! of the sender's card straight away, a router or policer in front of a
 //! slower uplink may give way under them and let through far less than it
-//! carries otherwise. A test that carried less than half of TCP's rate has
-//! collapsed under the frames: `shape = "auto"` does not take it.
+//! carries otherwise. A test that lost frames on the way ([`frames_lost`])
+//! and carried less than half of TCP's rate has collapsed under them:
+//! `shape = "auto"` does not take it. Where nearly all of them arrived,
+//! nothing gave way: the sender sent no more (single frames cost a box more
+//! than TCP with its offloads), and what arrived counts.
 //!
 //! A calibration ([`calibrate`]) measures TCP each way first (for the
 //! pace), then both ways with RPS off and on, on both boxes, a few times
@@ -1409,13 +1412,7 @@ impl Pace {
         let Some(pace) = self.of(up) else {
             return false;
         };
-        let nearly = |part: u64, all: u64| {
-            u128::from(part) * 100 >= u128::from(all) * u128::from(ARRIVED_ALL)
-        };
-        run.sent
-            .zip(run.arrived)
-            .is_some_and(|(sent, arrived)| nearly(arrived, sent))
-            && nearly(sent, pace)
+        !frames_lost(run) && nearly_all(sent, pace)
     }
 
     /// Twice as fast that way; after [`RAISES`] as fast as the sender can.
@@ -1430,6 +1427,20 @@ impl Pace {
             .filter(|_| *raised < RAISES)
             .map(|p| p.saturating_mul(2));
     }
+}
+
+/// `part` is at least [`ARRIVED_ALL`] % of `all`.
+fn nearly_all(part: u64, all: u64) -> bool {
+    u128::from(part) * 100 >= u128::from(all) * u128::from(ARRIVED_ALL)
+}
+
+/// Test frames of `run` were lost on the way: fewer than [`ARRIVED_ALL`] %
+/// of them arrived (or that is not known). Where nearly all arrived,
+/// nothing gave way under them: the sender sent no more.
+pub fn frames_lost(run: &SpeedRun) -> bool {
+    !run.sent
+        .zip(run.arrived)
+        .is_some_and(|(sent, arrived)| nearly_all(arrived, sent))
 }
 
 /// A measurement that failed.
@@ -1546,19 +1557,19 @@ fn fitting_frame(family: mtu::Family, pmtu: Option<u16>) -> u16 {
 
 /// One measurement of a calibration: what arrived (bit/s), with frames that
 /// fit the path (split ones would all land on one core of the receiver: RPS
-/// spreads IP fragments by their addresses only), at the pace of that way.
-/// Tried twice; a measurement that fails does not count as nothing
-/// arriving.
-async fn measure(peer: &Peer, up: bool, pace: &mut Pace) -> Result<u64, String> {
+/// spreads IP fragments by their addresses only), at the pace of that way,
+/// and whether frames were lost on the way ([`frames_lost`]). Tried twice;
+/// a measurement that fails does not count as nothing arriving.
+async fn measure(peer: &Peer, up: bool, pace: &mut Pace) -> Result<(u64, bool), String> {
     let size = fitting_frame(mtu::Family::of(peer.control.ip()), peer.pmtu);
-    match peer.flood(up, RUN_SECONDS, size, pace).await {
-        Ok(run) => Ok(run.bits_per_second),
+    let run = match peer.flood(up, RUN_SECONDS, size, pace).await {
+        Ok(run) => run,
         Err(_) => peer
             .flood(up, RUN_SECONDS, size, pace)
             .await
-            .map(|run| run.bits_per_second)
-            .map_err(|e| format!("a measurement failed: {e:#}")),
-    }
+            .map_err(|e| format!("a measurement failed: {e:#}"))?,
+    };
+    Ok((run.bits_per_second, frames_lost(&run)))
 }
 
 /// What was measured for one box in a calibration.
@@ -1575,6 +1586,9 @@ pub struct Side {
     pub why_not: Option<String>,
     /// What its NIC keeps from all of its tunnels.
     pub card: Option<crate::tuning::Decision>,
+    /// Test frames to it were lost on the way in a run ([`frames_lost`]);
+    /// else the sender set the rate, and nothing gave way.
+    pub lost: bool,
 }
 
 impl Side {
@@ -1796,9 +1810,11 @@ async fn measure_stage(
             rps
         }
     };
-    // Setting × runs: what this box received (down) and the peer (up).
+    // Setting × runs: what this box received (down) and the peer (up), and
+    // whether test frames were lost on the way each way in any run.
     let mut down = vec![[0u64; RUNS]; settings.len()];
     let mut up = vec![[0u64; RUNS]; settings.len()];
+    let (mut lost_down, mut lost_up) = (false, false);
     for run in 0..RUNS {
         for (i, rps) in settings.iter().copied().enumerate() {
             if let Some(off) = off {
@@ -1815,8 +1831,12 @@ async fn measure_stage(
                     Err(e) => return Err(format!("{e:#}")),
                 }
             }
-            up[i][run] = measure(peer, true, pace).await?;
-            down[i][run] = measure(peer, false, pace).await?;
+            let (bps, lost) = measure(peer, true, pace).await?;
+            up[i][run] = bps;
+            lost_up |= lost;
+            let (bps, lost) = measure(peer, false, pace).await?;
+            down[i][run] = bps;
+            lost_down |= lost;
         }
     }
     let rates = |runs: &mut [[u64; RUNS]], noirq: bool| Rates {
@@ -1845,6 +1865,7 @@ async fn measure_stage(
         rates: here_rates,
         why_not: can.here_why.clone(),
         card: None,
+        lost: lost_down,
     };
     if let (Some(nic), None) = (&can.here, &can.here_why) {
         let decided = crate::tuning::record(nic, &peer.id.to_string(), here_rates)?;
@@ -1857,6 +1878,7 @@ async fn measure_stage(
         rates: there_rates,
         why_not: can.there_why.clone(),
         card: None,
+        lost: lost_up,
     };
     if can.there_why.is_none() {
         match peer.keep_rps(stage, there_rates).await {
@@ -1880,6 +1902,7 @@ fn unmeasured(nic: Option<String>, why: Option<String>) -> Side {
         rates: Rates::default(),
         why_not: why,
         card: None,
+        lost: false,
     }
 }
 
@@ -1982,15 +2005,16 @@ pub async fn calibrate(
     // What the tunnel carries with the settings kept (the tunnel's stage
     // came last, on top of the transport's), for the shapers of both ends:
     // as they count it, and not where it collapsed under the frames.
+    let kept = |side: &Side| (side.kept(), side.lost);
     let kept = match (&here_tunnel, &there_tunnel) {
-        (Some(h), Some(t)) if measured_tunnel => Some((h.kept(), t.kept())),
-        _ if measured_transport => Some((here.kept(), there.kept())),
+        (Some(h), Some(t)) if measured_tunnel => Some((kept(h), kept(t))),
+        _ if measured_transport => Some((kept(&here), kept(&there))),
         _ => None,
     };
     let family = mtu::Family::of(peer.control.ip());
     let size = fitting_frame(family, peer.pmtu);
-    let auto = |bps: u64, tcp: Option<u64>, way: &str| {
-        crate::shaping::for_auto(bps, size, family, tcp)
+    let auto = |(bps, lost): (u64, bool), tcp: Option<u64>, way: &str| {
+        crate::shaping::for_auto(bps, lost, size, family, tcp)
             .inspect_err(|why| {
                 warn!(
                     "The tunnel {way} \"{}\" collapsed under the calibration ({why}): what it carried is not taken for shape = auto",

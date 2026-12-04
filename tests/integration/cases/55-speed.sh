@@ -71,6 +71,8 @@ fi
 # The shaper (shape): cake on every tunnel of site1 at the rate set, its rate
 # changed in place, gone with off; a root qdisc of someone else stays. auto:
 # 90 % of what the speed test above measured (site5 too: site1 told it).
+# The frames stay below half of TCP's rate here (TCP has its offloads), but
+# every one arrives: nothing collapsed, the rate counts.
 peer_json() { # peer_json <site> <peer> <jq filter>: true if it holds
   x "$1" "wanderlan status --json | jq -e '.peers[] | select(.name == \"$2\") | $3'"
 }
