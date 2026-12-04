@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A new client whose server does not know it as one yet tries again
+
+- A site made a client of another one sends that one its changes. If the
+  other one did not have that network yet and still took the site for a
+  server (or its uplink), it answered `refused: only a client sends its
+  network`, and the site took its change back. It answers `busy` now:
+  the site sends it again shortly, and the other one fetches the network
+  meanwhile.
+
 ### The group reads the state of the daemon but does not write it
 
 - The daemon wrote the files of its state (`signatures`, the confirmed

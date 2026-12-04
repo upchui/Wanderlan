@@ -666,13 +666,21 @@ impl Controller {
         if self.pending.is_some() || self.fetching {
             return sync_net::PushAnswer::Busy;
         }
-        let client = self.confirmed.as_ref().is_some_and(|cfg| {
+        let kind = self.confirmed.as_ref().and_then(|cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())
-                .iter()
-                .any(|t| t.peer.id == peer && t.kind == TunnelKind::Client)
+                .into_iter()
+                .find(|t| t.peer.id == peer)
+                .map(|t| t.kind)
         });
-        if !client || !self.peer_keys.contains_key(&peer) {
-            return sync_net::PushAnswer::Refused("not a client with a key".into());
+        match kind {
+            Some(TunnelKind::Client) if self.peer_keys.contains_key(&peer) => {}
+            // Still a server here (or the uplink): a client of this site in
+            // a network this site does not have yet (it fetches it). Again
+            // shortly; refused, it would take its change back.
+            Some(_) if self.peer_keys.contains_key(&peer) => {
+                return sync_net::PushAnswer::Busy;
+            }
+            _ => return sync_net::PushAnswer::Refused("not a client with a key".into()),
         }
         // A refused change comes again every few seconds: the same answer
         // at once, without reading it, warning or publishing again.

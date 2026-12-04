@@ -505,8 +505,11 @@ where
     let reply: String = if body.is_empty() {
         keyed.view.to_string()
     } else if !keyed.client {
-        // A server or the uplink has the network fetched from it.
-        PushAnswer::Refused("only a client sends its network".into()).text()
+        // A server or the uplink has the network fetched from it. One that
+        // pushes is a client of this site in a network this site does not
+        // have yet (it fetches it): again shortly, as a refusal would make
+        // it take its change back.
+        PushAnswer::Busy.text()
     } else {
         let text = String::from_utf8(body).context("the pushed network is not text")?;
         push_to_controller(client, text, inputs).await.text()
@@ -828,7 +831,9 @@ mod tests {
         );
         let err = fetch_trusting(addr, None, &c).await.unwrap_err();
         assert!(err.to_string().contains("unknown identity"), "{err:#}");
-        // No plain request any more, and a server does not push.
+        // No plain request any more, and a server does not push: one that
+        // does is a client of b in a network b does not have yet, it tries
+        // again (refused, it would take its change back).
         let mut plain = TcpStream::connect(addr).await.unwrap();
         plain.write_all(b"NETWORK\n").await.unwrap();
         let mut text = String::new();
@@ -838,7 +843,7 @@ mod tests {
             push_sync(addr, None, a.id(), b.id(), &ab, "[network]\n")
                 .await
                 .unwrap(),
-            PushAnswer::Refused("only a client sends its network".into())
+            PushAnswer::Busy
         );
         server.abort();
     }
