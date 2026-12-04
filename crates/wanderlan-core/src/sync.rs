@@ -6,8 +6,14 @@
 //! content, e.g. a site taken offline and online again, so that the revision
 //! numbers agree everywhere), or the same revision with a different content
 //! whose fingerprint is larger (a deterministic tie-break for concurrent
-//! edits). Rejected fingerprints are never fetched again, so a configuration
-//! that cannot be applied here does not loop.
+//! edits). A rejected fingerprint is not fetched again for a while (10
+//! minutes in the daemon), so a configuration that cannot be applied here
+//! does not loop; one that did not fit this site is tried again after a
+//! change made here.
+//!
+//! The fingerprint is made of the content only, without the revision and
+//! without the comments the daemon writes ([`fingerprint`]): every site
+//! must compute the same one for the same network.
 
 use std::collections::BTreeSet;
 
@@ -220,6 +226,73 @@ mod tests {
             "same content, higher revision: adopt the revision"
         );
         assert!(!v(3, "bb").is_newer_than(&ours), "the same version");
+    }
+
+    /// The fingerprint every site computes for a network: a change of it
+    /// (of the form it is made of, of the escaping of a text, of how a
+    /// duration is written) makes sites of two versions fetch from each
+    /// other without end. Every field, a placeholder and a name twice.
+    #[test]
+    fn the_fingerprint_of_a_network_stays_the_same() {
+        let id = |n: u8| SiteId::from_bytes([n; 32]).to_string();
+        let (a, b, c, d) = (id(1), id(2), id(3), id(4));
+        let text = format!(
+            r#"[network]
+revision = 7
+vlans = "10-50"
+control_port = 51821
+tunnel_port = 51833
+mtu_probe_interval = "5m"
+commit_timeout = "2m"
+mss = 1360
+
+[site."{a}"]
+name = "hq"
+address = "10.0.0.1"
+own_vlans = "40"
+control_port = 52821
+tunnel_port = 52833
+tunnel_vlans = {{ "{b}" = "10-20" }}
+
+[site."{b}"]
+name = "dc \"2\""
+address = "10.0.0.2"
+
+[site."{c}"]
+name = "lab"
+address = "10.0.0.3"
+server = "{a}"
+changes = "both"
+online = false
+vlans = "native,10-30"
+map = {{ 30 = 130, 20 = "native" }}
+breakout = {{ 10 = {{ uplink = "ens20", except = ["203.0.113.0/24"], upnp = true }} }}
+forward = [
+  {{ name = "web", vlan = 10, proto = "tcp", port = 443, to = "10.10.0.5:8443", from = ["198.51.100.0/24"] }},
+]
+
+[site."{d}"]
+name = "lab"
+address = "10.0.0.4"
+server = "{a}"
+
+[site.new]
+address = "10.0.0.5"
+server = "{a}"
+"#
+        );
+        let network = parse_network(&text).unwrap().network.unwrap();
+        assert_eq!(network.sites.len(), 5);
+        assert_eq!(
+            fingerprint(&network),
+            "93267b87aaa9f22ddc1c6bfda92602a1438b449bf39f44edfe157e7126b5bf6a"
+        );
+        // Neither the revision nor the comments count.
+        let later = Network {
+            revision: 8,
+            ..network.clone()
+        };
+        assert_eq!(fingerprint(&later), fingerprint(&network));
     }
 
     #[test]

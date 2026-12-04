@@ -10,6 +10,25 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The fingerprint of a network leaves out the comments
+
+- **Update every site of a network together:** the fingerprint of every
+  network changes once, sites of this version and of an older one take
+  each other's network for another one.
+- The fingerprint is made of the content without the revision and without
+  any comment: the help at the top of `network.toml`, the names after the
+  identities and the note of a placeholder. Every new wording of the help
+  (the lines about port forwards, say) changed the fingerprint of every
+  network, and two builds on either side fetched from each other every
+  second without end. A test pins the fingerprint of a network with every
+  field.
+- A server or uplink that announces another fingerprint at the same
+  revision for the content a site has (a version that computes it
+  otherwise) counts as having the same network: no fetch every second.
+- The doc of the sync rules says what happens to a rejected network: not
+  fetched again for 10 minutes, one that did not fit this site again after
+  a change made here.
+
 ### The signatures keep the history they need and nothing made up
 
 - A client gets the tombstone of the VLAN limit of the tunnel to its

@@ -325,10 +325,14 @@ old socket answers on and sends the peer a request with the new ports.
 
 The daemons talk to their tunnel neighbours over UDP on the control port
 every 5 s (see [Control probes](#control-probes)): reachability, round
-trip, path MTU and the revision and fingerprint of their configuration.
-Every probe carries a tag of the probe key and every answer one over the
-nonce of its request, so an answer proves that the neighbour holds its key
-now; between sites that know each other's
+trip, path MTU and the revision and fingerprint of their configuration
+(SHA-256 over its canonical form without the revision and without
+comments, so that a new wording of the help in `network.toml` changes no
+fingerprint; a peer that announces another fingerprint for the content a
+site has, another version that computes it otherwise, is not fetched from
+again and again). Every probe carries a tag of the probe key and every
+answer one over the nonce of its request, so an answer proves that the
+neighbour holds its key now; between sites that know each other's
 identity the configuration is fetched with an authenticated exchange
 (`SYNC`), otherwise (a site of an older version, or one that does not know
 the other's identity yet) as before. Each neighbour is told the version it

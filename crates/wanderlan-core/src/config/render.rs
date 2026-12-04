@@ -78,10 +78,20 @@ pub fn render_network(network: &Network) -> String {
 }
 
 /// The form of `network.toml`: the sites by their identity, every
-/// reference an identity with the name as a comment.
-fn render_form(network: &Network, with_revision: bool) -> String {
-    let mut out = String::from(NETWORK_HEADER);
-    network_section(&mut out, network, with_revision);
+/// reference an identity with the name as a comment. Not `annotated`: the
+/// body the fingerprint is made of, without the revision and without any
+/// comment (a change of their wording changes no fingerprint).
+fn render_form(network: &Network, annotated: bool) -> String {
+    let mut out = String::from(if annotated { NETWORK_HEADER } else { "" });
+    network_section(&mut out, network, annotated);
+    // A comment after a line, if annotated.
+    let note = |text: String| {
+        if annotated {
+            format!("  # {}", comment(&text))
+        } else {
+            String::new()
+        }
+    };
     let holders: Vec<SiteId> = network.tunnels.iter().map(|t| holder(network, t)).collect();
     let mut owners: Vec<SiteId> = network.sites.iter().map(|s| s.id).collect();
     for id in network
@@ -102,9 +112,9 @@ fn render_form(network: &Network, with_revision: bool) -> String {
         let site = network.site(id);
         // A placeholder until a box joins as the site (it has no key).
         let placeholder = if site.is_some_and(|s| !s.has_identity()) {
-            "  # no box has joined as this site yet"
+            note("no box has joined as this site yet".into())
         } else {
-            ""
+            String::new()
         };
         let _ = writeln!(out, "\n[site.{}]{placeholder}", quote(&id.to_string()));
         if let Some(site) = site {
@@ -113,9 +123,9 @@ fn render_form(network: &Network, with_revision: bool) -> String {
             if let Some(up) = site.uplink {
                 let _ = writeln!(
                     out,
-                    "server = {}  # {}",
+                    "server = {}{}",
                     quote(&up.to_string()),
-                    comment(&network.label(up))
+                    note(network.label(up))
                 );
             }
             // Who changes the tunnel to its server: only a client has one.
@@ -157,9 +167,9 @@ fn render_form(network: &Network, with_revision: bool) -> String {
             let (entries, names): (Vec<String>, Vec<String>) = limits.into_iter().unzip();
             let _ = writeln!(
                 out,
-                "tunnel_vlans = {{ {} }}  # {}",
+                "tunnel_vlans = {{ {} }}{}",
                 entries.join(", "),
-                comment(&names.join(", "))
+                note(names.join(", "))
             );
         }
     }
@@ -441,12 +451,14 @@ fn ports(ports: &[String]) -> String {
     }
 }
 
-/// SHA-256 over the canonical network form without the revision, hex
-/// encoded.
+/// SHA-256 over the canonical network form without the revision and
+/// without comments (the help at the top, the names after the
+/// identities), hex encoded.
 ///
 /// Two networks with the same content have the same fingerprint regardless of
 /// their revision counter, of formatting or comments in the source file and
-/// of the order of their mappings and tunnel limits.
+/// of the order of their mappings and tunnel limits; another wording of the
+/// comments the daemon writes changes none.
 pub fn fingerprint(network: &Network) -> String {
     let mut canonical = network.clone();
     canonical.canonicalize();

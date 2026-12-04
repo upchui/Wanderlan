@@ -157,6 +157,13 @@ pub(super) struct SyncState {
     /// The uplink refused that push: the fingerprint and why (its view may
     /// not say so, e.g. after a restart there).
     pub(super) push_refused: Option<(String, String)>,
+    /// The fetch from a server or the uplink running now: the version that
+    /// peer announced.
+    fetch_announced: Option<(SiteId, Version)>,
+    /// Servers and the uplink that announce another fingerprint for the
+    /// content this site has (a version that computes it otherwise): ours
+    /// and theirs. Taken for the same, not fetched again and again.
+    same_content: BTreeMap<SiteId, (String, String)>,
 }
 
 impl SyncState {
@@ -187,6 +194,8 @@ impl SyncState {
             push_retry_at: now,
             pushed: None,
             push_refused: None,
+            fetch_announced: None,
+            same_content: BTreeMap::new(),
         }
     }
 }
@@ -259,10 +268,14 @@ impl Controller {
                 revision: announce.revision,
                 fingerprint: fingerprint_hex(&announce.fingerprint),
             };
+            let same = theirs.fingerprint == ours.fingerprint
+                || self
+                    .sync
+                    .same_content
+                    .get(name)
+                    .is_some_and(|(o, t)| *o == ours.fingerprint && *t == theirs.fingerprint);
             match kind {
-                TunnelKind::Server | TunnelKind::Uplink
-                    if theirs.fingerprint == ours.fingerprint =>
-                {
+                TunnelKind::Server | TunnelKind::Uplink if same => {
                     // Same content, only a newer revision number: no fetch,
                     // unless the peer signs (its signatures come along). A
                     // peer that may have counted on at the same time as this
@@ -449,6 +462,10 @@ impl Controller {
             return;
         };
         let label = self.peer_label(peer);
+        self.sync.fetch_announced = version
+            .clone()
+            .filter(|_| mode == FetchMode::Replace)
+            .map(|v| (peer, v));
         match (&mode, version) {
             (FetchMode::Merge, Some(v)) => self.events.emit(
                 Level::Info,
@@ -600,6 +617,7 @@ impl Controller {
         result: Result<String, String>,
     ) {
         self.fetching = false;
+        let announced = self.sync.fetch_announced.take();
         let text = match result {
             Ok(t) => t,
             Err(e) => {
@@ -621,7 +639,8 @@ impl Controller {
         if self.pending.is_some() {
             return;
         }
-        self.take_over(peer, mode, text).await;
+        self.take_over(peer, mode, text, announced.map(|(_, v)| v))
+            .await;
     }
 
     /// A client pushed its network: taken over like a fetched one (what the
@@ -707,7 +726,7 @@ impl Controller {
         );
         // It is not silent.
         self.sync.silent_clients.remove(&peer);
-        match self.take_over(peer, FetchMode::Merge, text).await {
+        match self.take_over(peer, FetchMode::Merge, text, None).await {
             TakeOver::Applied => sync_net::PushAnswer::Ok,
             TakeOver::Refused(reason) => sync_net::PushAnswer::Refused(reason),
             // Sent again soon.
@@ -936,8 +955,15 @@ impl Controller {
         );
     }
 
-    /// Takes over a network from `peer` (fetched, or pushed by a client).
-    async fn take_over(&mut self, id: SiteId, mode: FetchMode, text: String) -> TakeOver {
+    /// Takes over a network from `peer` (fetched, or pushed by a client);
+    /// `announced_as` is the version it announced (fetched as newer).
+    async fn take_over(
+        &mut self,
+        id: SiteId,
+        mode: FetchMode,
+        text: String,
+        announced_as: Option<Version>,
+    ) -> TakeOver {
         let Some(local) = self.confirmed.as_ref().map(|c| c.local.clone()) else {
             return TakeOver::Failed("this site is not configured".into());
         };
@@ -1056,6 +1082,21 @@ impl Controller {
                     .is_some_and(|c| config::fingerprint(&c.network) == fingerprint)
                 {
                     let revision = network.revision;
+                    // Announced with another fingerprint at this revision:
+                    // the peer computes it otherwise (another version). The
+                    // same content from now on, not fetched every second.
+                    if let Some(v) = announced_as
+                        && v.revision == revision
+                        && v.fingerprint != fingerprint
+                    {
+                        debug!(
+                            "\"{peer}\" announces fingerprint {} for the network this site has; taken as the same",
+                            v.fingerprint
+                        );
+                        self.sync
+                            .same_content
+                            .insert(id, (fingerprint.clone(), v.fingerprint));
+                    }
                     self.signing.fetched_same.retain(|(_, r)| *r >= revision);
                     self.signing.fetched_same.insert((id, revision));
                     self.take_records(id, network.revision, &received);
