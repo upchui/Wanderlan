@@ -172,7 +172,12 @@ impl Controller {
             .chain(&self.tunnels_up)
             .map(ToString::to_string)
             .collect();
-        crate::tuning::tunnels(&BTreeSet::new(), &BTreeSet::new(), &removed);
+        crate::tuning::tunnels(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &removed,
+            &BTreeMap::new(),
+        );
         self.tunnels_up.clear();
         self.tunnel_peers.clear();
         self.last_rps_transport = None;

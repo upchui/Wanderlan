@@ -670,10 +670,24 @@ impl Controller {
         let names = |set: &mut dyn Iterator<Item = &SiteId>| -> BTreeSet<String> {
             set.map(ToString::to_string).collect()
         };
+        // Where the packets of each tunnel come in now (where known): a
+        // tunnel that moved to another card leaves the old one's decision.
+        let carried: BTreeMap<String, BTreeSet<String>> = desired
+            .tunnels
+            .iter()
+            .filter_map(|t| {
+                let under = self.underlay_by_peer.get(&t.peer)?;
+                let mut nics: BTreeSet<String> =
+                    crate::tuning::real_nics(under).into_iter().collect();
+                nics.insert(t.name.clone());
+                Some((t.peer.to_string(), nics))
+            })
+            .collect();
         crate::tuning::tunnels(
             &names(&mut up.iter()),
             &names(&mut configured.difference(&up)),
             &names(&mut self.tunnel_peers.difference(&configured)),
+            &carried,
         );
         // Set to `auto` just now: the tunnels that are up are measured too.
         let auto = config::RpsMode::Auto;
@@ -681,11 +695,16 @@ impl Controller {
         let to_auto = self
             .last_rps_transport
             .is_some_and(|(t, v)| (now.0 == auto && t != auto) || (now.1 == auto && v != auto));
+        // Also those that moved to another interface: measured there.
+        let moved = std::mem::take(&mut self.underlay_moved);
         let new: Vec<SiteId> = if to_auto {
             self.calibration_tried.retain(|(_, p), _| !up.contains(p));
             up.iter().copied().collect()
         } else {
-            up.difference(&self.tunnels_up).copied().collect()
+            up.difference(&self.tunnels_up)
+                .chain(moved.intersection(&up))
+                .copied()
+                .collect()
         };
         self.tunnels_up = up;
         self.tunnel_peers = configured;

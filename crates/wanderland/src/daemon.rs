@@ -532,6 +532,9 @@ struct Controller {
     upnp_written: Option<(String, String, Instant)>,
     /// The interfaces the tunnel packets leave and come in by.
     underlay_nics: BTreeSet<String>,
+    /// The peers whose tunnel moved to another interface since the last
+    /// round (calibrated there).
+    underlay_moved: BTreeSet<SiteId>,
     /// The interface the tunnel to each peer runs by.
     underlay_by_peer: BTreeMap<SiteId, String>,
     /// The peers whose tunnel was up at the last reconcile: one that comes
@@ -597,6 +600,7 @@ struct Shared {
 pub async fn run(args: Args) -> Result<()> {
     info!("wanderland {} starting", wanderlan_core::version_line());
     // RPS an earlier run could not put back itself (a crash, a kill).
+    crate::tuning::set_state_dir(&args.state_dir);
     crate::tuning::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
     let mut sigterm = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
@@ -856,6 +860,7 @@ impl Controller {
             upnp_saved,
             upnp_written: None,
             underlay_nics: BTreeSet::new(),
+            underlay_moved: BTreeSet::new(),
             underlay_by_peer: BTreeMap::new(),
             tunnels_up: BTreeSet::new(),
             tunnel_peers: BTreeSet::new(),
@@ -1171,6 +1176,7 @@ pub async fn cleanup(args: &Args) -> Result<()> {
         warn!("Cleanup: {e}");
     }
     // RPS as it was before (the daemon puts it back itself when it can).
+    crate::tuning::set_state_dir(&args.state_dir);
     crate::tuning::restore_recorded();
     // The socket also after a failure.
     let _ = std::fs::remove_file(&args.socket);
@@ -3015,6 +3021,17 @@ impl Controller {
         self.runtime.underlay_ether = ether;
         self.underlay_nics = underlay.values().cloned().collect();
         if self.underlay_by_peer != underlay {
+            // A tunnel that moved to another interface is calibrated there
+            // (see `calibrate_new_tunnels`).
+            for (peer, nic) in &underlay {
+                if self
+                    .underlay_by_peer
+                    .get(peer)
+                    .is_some_and(|old| old != nic)
+                {
+                    self.underlay_moved.insert(*peer);
+                }
+            }
             self.underlay_by_peer = underlay;
             // The peers learn which interface a calibration changes.
             self.publish();

@@ -10,6 +10,19 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### RPS follows a tunnel to its new card and keeps its record in the state directory
+
+- A tunnel whose packets come in by another card now (a route to its peer
+  changed, a second uplink) drops out of the RPS decision of the old card
+  and is calibrated on the new one; its measurement on the old card kept
+  RPS there on, or off, for a tunnel it no longer carried. Only where the
+  new card is known, and only the tunnels of the network that moved.
+- The record of the RPS values before wanderlan (`rps-before`) is in the
+  state directory of the daemon (`--state-dir`, `/var/lib/wanderlan` by
+  default; the directory is made where it is missing), and the log warns
+  where it cannot be written: without it RPS stayed as set after a crash,
+  and the next start took it for set by someone else.
+
 ### The daemon takes one lock per box and stops its networks before the teardown
 
 - The lock that keeps a second daemon from running is

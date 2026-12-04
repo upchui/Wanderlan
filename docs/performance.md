@@ -29,7 +29,9 @@ box itself:
   RPS is one setting of the card: each tunnel's measurement is kept, and the card
   keeps RPS on only if it brings at least 10 % more over all its tunnels
   and no tunnel loses more than 10 %; a tunnel that is down does not count
-  meanwhile, one that is removed drops out. Each box decides for itself
+  meanwhile, one that is removed drops out, and one whose packets come in
+  by another card now (a route to its peer changed) drops out of the old
+  card's decision and is measured on the new card. Each box decides for itself
   from what it received; a box not on `auto` is not switched by the
   measurement of a peer, but it still starts it where it is the side that
   starts (`auto` on one end is enough; on neither, nothing is measured).
@@ -132,7 +134,9 @@ box itself:
 RPS only touches cards with one receive queue, on a box with more than one
 core, where nobody set it before; the old value comes back when the
 setting goes back to `off` and when wanderlan stops or resets (after a
-crash or a kill: by the cleanup, from `/var/lib/wanderlan/rps-before`).
+crash or a kill: by the cleanup, from `rps-before` in the state directory,
+`/var/lib/wanderlan` or `--state-dir`; the log warns where it cannot be
+written).
 A transport that is a VLAN interface or a bond takes no RPS itself (the
 kernel hands their frames on from the card they came in on, after its RPS):
 `rps_transport` sets the cards below it, and `wanderlan perf` reports their

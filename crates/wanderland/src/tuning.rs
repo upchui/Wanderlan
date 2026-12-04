@@ -38,18 +38,39 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use wanderlan_core::config::RpsMode;
 
 /// Where the NICs are.
 const NET: &str = "/sys/class/net";
-/// The NICs whose RPS wanderlan may have changed, with their old values:
-/// put back by `wanderland --cleanup` and at the start, if the daemon could
-/// not do it itself (a crash, a kill).
-pub const RECORD: &str = "/var/lib/wanderlan/rps-before";
+/// The NICs whose RPS wanderlan may have changed, with their old values, in
+/// the state directory ([`set_state_dir`]): put back by `wanderland
+/// --cleanup` and at the start, if the daemon could not do it itself (a
+/// crash, a kill).
+const RECORD: &str = "rps-before";
+/// The state directory where none is set.
+const STATE_DIR: &str = "/var/lib/wanderlan";
+/// The state directory of the daemon (`--state-dir`).
+static STATE_DIR_SET: OnceLock<PathBuf> = OnceLock::new();
+/// The record could not be written (said once, until it can again).
+static RECORD_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the record in `dir` (the daemon's `--state-dir`), before anything
+/// is set or put back.
+pub fn set_state_dir(dir: &Path) {
+    let _ = STATE_DIR_SET.set(dir.to_path_buf());
+}
+
+/// Where the record is ([`RECORD`]).
+fn record_path() -> PathBuf {
+    STATE_DIR_SET
+        .get()
+        .map_or_else(|| Path::new(STATE_DIR).join(RECORD), |dir| dir.join(RECORD))
+}
 /// The boot the record belongs to (after a reboot the NICs start anew).
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 /// The online CPUs, e.g. `0-3,8`.
@@ -699,27 +720,51 @@ fn record_one(nic: &str, peer: &str, rates: Rates) -> Result<Decision, String> {
     .unwrap_or_else(|| Err("internal error".into()))
 }
 
-/// The tunnels to `up` are up, those to `down` down (their measurements
-/// count again when they come back), those to `removed` are no longer
-/// configured (their measurements are gone). Their NICs get the setting the
-/// tunnels that are up speak for (off without any).
-pub fn tunnels(up: &BTreeSet<String>, down: &BTreeSet<String>, removed: &BTreeSet<String>) {
+/// The tunnels of a network now: those to `up` are up, those to `down`
+/// down (their measurements count again when they come back), those to
+/// `removed` are no longer configured (their measurements are gone), and
+/// `carried` names the NICs the packets of a tunnel come in by now, where
+/// that is known (its measurement leaves the NICs it moved away from; those
+/// of other networks and of tunnels not named stay). Their NICs get the
+/// setting the tunnels that are up speak for (off without any).
+pub fn tunnels(
+    up: &BTreeSet<String>,
+    down: &BTreeSet<String>,
+    removed: &BTreeSet<String>,
+    carried: &BTreeMap<String, BTreeSet<String>>,
+) {
     with(|state| {
         for (name, nic) in &mut state.nics {
             let before = nic.rps();
-            nic.tunnels.retain(|peer, _| !removed.contains(peer));
-            for (peer, measured) in &mut nic.tunnels {
-                if up.contains(peer) {
-                    measured.up = true;
-                } else if down.contains(peer) {
-                    measured.up = false;
-                }
-            }
+            nic.follow(name, up, down, removed, carried);
             if nic.rps() != before {
                 nic.apply(name);
             }
         }
     });
+}
+
+impl Nic {
+    /// What [`tunnels`] says of this NIC (`name`).
+    fn follow(
+        &mut self,
+        name: &str,
+        up: &BTreeSet<String>,
+        down: &BTreeSet<String>,
+        removed: &BTreeSet<String>,
+        carried: &BTreeMap<String, BTreeSet<String>>,
+    ) {
+        self.tunnels.retain(|peer, _| {
+            !removed.contains(peer) && carried.get(peer).is_none_or(|nics| nics.contains(name))
+        });
+        for (peer, measured) in &mut self.tunnels {
+            if up.contains(peer) {
+                measured.up = true;
+            } else if down.contains(peer) {
+                measured.up = false;
+            }
+        }
+    }
 }
 
 /// Ends the settings for measurements whose time is up (every second).
@@ -799,12 +844,12 @@ fn boot_id() -> String {
 /// Writes the record of the NICs looked after now (removes it without
 /// any).
 fn save(state: &State) {
-    let path = Path::new(RECORD);
+    let path = record_path();
     if state.nics.is_empty() {
-        if let Err(e) = std::fs::remove_file(path)
+        if let Err(e) = std::fs::remove_file(&path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            debug!("Cannot remove {RECORD}: {e}");
+            debug!("Cannot remove {}: {e}", path.display());
         }
         return;
     }
@@ -822,19 +867,29 @@ fn save(state: &State) {
             .collect(),
     };
     let tmp = path.with_extension("new");
-    let written = serde_json::to_string_pretty(&record)
-        .map_err(std::io::Error::other)
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| serde_json::to_string_pretty(&record).map_err(std::io::Error::other))
         .and_then(|text| std::fs::write(&tmp, text))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if let Err(e) = written {
-        debug!("Cannot write {RECORD}: {e}");
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    match written {
+        // Without it, RPS stays as set after a crash, and the next start
+        // takes it for set by someone else.
+        Err(e) if !RECORD_FAILED.swap(true, Ordering::Relaxed) => warn!(
+            "Cannot write {}: {e}; after a crash RPS would stay as wanderlan set it",
+            path.display()
+        ),
+        Err(e) => debug!("Cannot write {}: {e}", path.display()),
+        Ok(()) => RECORD_FAILED.store(false, Ordering::Relaxed),
     }
 }
 
 /// Puts back what an earlier run of the daemon changed and could not put
 /// back itself (a crash, a kill): `wanderland --cleanup` and the start.
 pub fn restore_recorded() {
-    let Ok(text) = std::fs::read_to_string(RECORD) else {
+    let path = record_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
         return;
     };
     match serde_json::from_str::<Record>(&text) {
@@ -847,10 +902,10 @@ pub fn restore_recorded() {
             }
         }
         Ok(_) => {}
-        Err(e) => debug!("{RECORD}: {e}"),
+        Err(e) => debug!("{}: {e}", path.display()),
     }
-    if let Err(e) = std::fs::remove_file(RECORD) {
-        debug!("Cannot remove {RECORD}: {e}");
+    if let Err(e) = std::fs::remove_file(&path) {
+        debug!("Cannot remove {}: {e}", path.display());
     }
 }
 
@@ -1259,6 +1314,52 @@ mod tests {
         assert!(nic.lease_to("eth0", "c", Rps::On, at, lease).is_ok());
         let later = at + lease;
         assert!(nic.lease_to("eth0", "d", Rps::Off, later, lease).is_ok());
+    }
+
+    #[test]
+    fn a_tunnel_that_moved_leaves_the_card_it_came_in_by() {
+        let measured = |off, on| Measured {
+            rates: Rates {
+                off,
+                on,
+                noirq: None,
+            },
+            at: Instant::now(),
+            up: true,
+        };
+        let mut eth0 = Nic {
+            path: PathBuf::new(),
+            ifindex: 1,
+            original: "0".into(),
+            mode: RpsMode::Auto,
+            lease: None,
+            rest: None,
+            tunnels: BTreeMap::from([
+                ("p".to_string(), measured(1_000, 2_000)),
+                ("q".to_string(), measured(1_000, 950)),
+                ("other".to_string(), measured(1_000, 1_000)),
+            ]),
+            irq_from: Vec::new(),
+            written: None,
+        };
+        assert_eq!(eth0.rps(), Rps::On, "p speaks for it");
+        let set = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|n| (*n).to_string()).collect()
+        };
+        // p comes in by eth1 now; q still by eth0; `other` (of another
+        // network) is not named.
+        let carried = BTreeMap::from([
+            ("p".to_string(), set(&["eth1", "vxp"])),
+            ("q".to_string(), set(&["eth0", "vxq"])),
+        ]);
+        let none = BTreeSet::new();
+        eth0.follow("eth0", &set(&["p", "q"]), &none, &none, &carried);
+        assert_eq!(
+            eth0.tunnels.keys().collect::<Vec<_>>(),
+            ["other", "q"],
+            "p left eth0"
+        );
+        assert_eq!(eth0.rps(), Rps::Off, "q alone keeps it off");
     }
 
     #[test]
