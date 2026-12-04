@@ -20,11 +20,16 @@ begin "Signatures: a server with a manipulated network text is refused"
 
 # (Read before: `jqs` in a pipe would eat the lines of the next command.)
 id5=$(jqs site5 .site_id)
-fp=$(jqs site1 .fingerprint)
 # Every server has the same network first: the manipulated one must be
-# newer than what each of them has.
+# newer than what each of them has. Confirmed too: the status shows a
+# change while it waits, the files only once it is confirmed, and those of
+# site3 are copied below (an older network there, in which site4 was not
+# yet a server, would not answer site4's probes).
+wait_eq 60 "site1 has no change waiting" null jqs site1 .pending
+fp=$(jqs site1 .fingerprint)
 for s in site2 site3 site4; do
-  wait_eq 60 "$s has the network of site1" "$fp" jqs "$s" .fingerprint
+  wait_eq 60 "$s has the network of site1, confirmed" "$fp null" \
+    jqs "$s" '"\(.fingerprint) \(.pending)"'
 done
 rev3=$(jqs site3 .revision)
 # A key no box holds (the bytes 1 to 32).
