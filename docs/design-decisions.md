@@ -228,6 +228,25 @@
   skipping them saves. A bypass of the bridge for known unicast would gain
   under 5 % and cost a second implementation of the learning and of the
   loop handling.
+* <a id="overhead"></a>**54 bytes per packet (74 over IPv6), and every VLAN stays tagged in the
+  tunnels.** A frame through a tunnel carries an outer IPv4 header (20),
+  UDP (8), VXLAN (8), its Ethernet header (14) and its VLAN tag (4). That is
+  about the least a layer-2 tunnel through NAT can carry with the VXLAN of
+  the kernel and its offloads (GRO, GSO, checksums of the cards). The tag
+  could go for one VLAN (it crossing the tunnels untagged), saving 4 bytes,
+  0.3 % of a full frame: the split horizon, the DHCP rewrite, the breakout
+  and the switch check find the VLAN by the tag, the control frames rely on
+  untagged frames being dropped at the tunnel ports, and the kernel's
+  path-MTU handling for bridged frames would start answering big frames of
+  that VLAN with ICMP instead of letting them be split. The VLAN in the VNI
+  instead of the tag needs one tunnel device for all peers (no split
+  horizon, shaper or counters per tunnel). GRE, FOU or L2TPv3 over UDP are
+  as large as VXLAN once they cross NAT and tell two clients behind one NAT
+  apart; without UDP they do not cross NAT. An encapsulation of its own in
+  BPF loses GRO and GSO (measured 10–19 % less TCP). What was cut instead
+  is the waste around the packets: the control probes (one version, one
+  tag), the path MTU measured again from its last value, and a shaper that
+  counts the tunnel headers.
 * <a id="ecn-tagged"></a>**ECN of the tagged frames in wanderlan's own program.** The kernel
   combines the ECN of the outer and the inner header when it unpacks a
   VXLAN packet (`vxlan_rcv`) only for an untagged inner frame, and every
