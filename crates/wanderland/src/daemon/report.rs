@@ -46,6 +46,33 @@ pub(super) struct Reporting {
     sending: bool,
 }
 
+impl Reporting {
+    /// Whether a client sends `report` to `server` now (see the top of this
+    /// module): not what that server took, or did not take, less than
+    /// [`REPORT_REFRESH`] ago; that of a site without breakouts not again.
+    fn due(
+        &self,
+        server: SiteId,
+        report: &[ReportedBreakout],
+        has_breakout: bool,
+        now: Instant,
+    ) -> bool {
+        // The same report again after a while, taken or not; not that of a
+        // site without breakouts (its server shows nothing of it).
+        let again = |at: Instant| has_breakout && now.duration_since(at) >= REPORT_REFRESH;
+        let same = |to: &SiteId, what: &Vec<ReportedBreakout>| *to == server && *what == report;
+        let due = match &self.taken {
+            Some((to, last, at)) if same(to, last) => again(*at),
+            _ => true,
+        };
+        let waits = self
+            .failed
+            .as_ref()
+            .is_some_and(|(to, what, at)| same(to, what) && !again(*at));
+        due && !waits
+    }
+}
+
 impl Controller {
     /// A client: sends the state of its breakouts to its server where it is
     /// due (see the top of this module).
@@ -87,20 +114,7 @@ impl Controller {
         } else {
             Vec::new()
         };
-        // The same report again after a while, taken or not; not that of a
-        // site without breakouts (its server shows nothing of it).
-        let again = |at: Instant| has_breakout && now.duration_since(at) >= REPORT_REFRESH;
-        let same = |to: &SiteId, what: &Vec<ReportedBreakout>| *to == server && *what == report;
-        let due = match &self.reporting.taken {
-            Some((to, last, at)) if same(to, last) => again(*at),
-            _ => true,
-        };
-        let waits = self
-            .reporting
-            .failed
-            .as_ref()
-            .is_some_and(|(to, what, at)| same(to, what) && !again(*at));
-        if !due || waits {
+        if !self.reporting.due(server, &report, has_breakout, now) {
             return;
         }
         let Some(target) = self.control_target(server) else {
@@ -220,5 +234,67 @@ impl Controller {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_sends_its_report_when_it_is_due() {
+        let server = SiteId::from_bytes([1; 32]);
+        let other = SiteId::from_bytes([2; 32]);
+        let one = vec![ReportedBreakout {
+            vid: 13,
+            ready: true,
+            ..Default::default()
+        }];
+        let two = vec![ReportedBreakout {
+            vid: 13,
+            ..Default::default()
+        }];
+        let start = Instant::now();
+        let later = |d: Duration| start + d;
+        let soon = REPORT_REFRESH - Duration::from_secs(1);
+        // Its server took one: the same goes again only after a refresh,
+        // another one, or to another server, at once.
+        let mut reporting = Reporting {
+            taken: Some((server, one.clone(), start)),
+            ..Reporting::default()
+        };
+        assert!(!reporting.due(server, &one, true, start));
+        assert!(!reporting.due(server, &one, true, later(soon)));
+        assert!(reporting.due(server, &one, true, later(REPORT_REFRESH)));
+        assert!(reporting.due(server, &two, true, start));
+        assert!(reporting.due(other, &one, true, start));
+        // It did not take the next one (it may have): the one before goes
+        // again at once, the same only after a refresh, to another server at
+        // once.
+        reporting.taken = None;
+        reporting.failed = Some((server, two.clone(), start));
+        assert!(reporting.due(server, &one, true, start));
+        assert!(!reporting.due(server, &two, true, start));
+        assert!(!reporting.due(server, &two, true, later(soon)));
+        assert!(reporting.due(server, &two, true, later(REPORT_REFRESH)));
+        assert!(reporting.due(other, &two, true, start));
+        // A site without breakouts sends its empty report once, taken or
+        // not; to another server at once.
+        let none = Vec::new();
+        let long = later(10 * REPORT_REFRESH);
+        assert!(Reporting::default().due(server, &none, false, start));
+        for reporting in [
+            Reporting {
+                taken: Some((server, none.clone(), start)),
+                ..Reporting::default()
+            },
+            Reporting {
+                failed: Some((server, none.clone(), start)),
+                ..Reporting::default()
+            },
+        ] {
+            assert!(!reporting.due(server, &none, false, long));
+            assert!(reporting.due(other, &none, false, start));
+        }
     }
 }
