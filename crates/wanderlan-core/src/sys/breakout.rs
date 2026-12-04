@@ -1462,6 +1462,45 @@ async fn delete_docker_rules(tool: &str, rules: &[Vec<String>]) -> SysResult<()>
     Ok(())
 }
 
+/// The handles of the copies of the rules of the breakouts that `rules`
+/// (the listing of iptables) has, from what `nft -j -a list chain <family>
+/// filter DOCKER-USER` printed (`json`): those on a router (`iifname` or
+/// `oifname "wlbo*"`) with the comment, as iptables-nft 1.8.11 writes it
+/// (a match `comment` whose text nft does not show) or as the comment of
+/// the rule (older ones may). None where nft does not name as many as
+/// iptables lists (another rule on the routers with a comment, say): no
+/// handle of another rule.
+fn docker_copies(rules: &[Vec<String>], json: &str) -> Option<Vec<u64>> {
+    let value = super::nft::read_json("list Docker's chain", json).ok()?;
+    fn text(v: Option<&serde_json::Value>) -> Option<&str> {
+        v.and_then(serde_json::Value::as_str)
+    }
+    let routers = format!("{ROUTER_PREFIX}*");
+    let handles: Vec<u64> = listed(&value)
+        .filter_map(|item| item.get("rule"))
+        .filter(|rule| {
+            let exprs = rule
+                .get("expr")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let on_router = exprs.iter().any(|e| {
+                matches!(
+                    text(e.pointer("/match/left/meta/key")),
+                    Some("iifname" | "oifname")
+                ) && text(e.pointer("/match/right")) == Some(routers.as_str())
+            });
+            let commented = text(rule.get("comment")) == Some(DOCKER_COMMENT)
+                || exprs
+                    .iter()
+                    .any(|e| text(e.pointer("/xt/name")) == Some("comment"));
+            on_router && commented
+        })
+        .filter_map(|rule| rule.get("handle").and_then(serde_json::Value::as_u64))
+        .collect();
+    (handles.len() == rules.iter().filter(|r| is_docker_rule(r)).count()).then_some(handles)
+}
+
 /// One network of the box at a time changes the rules in [`DOCKER_USER`]:
 /// each keeps them from its own round, and two at once took each other's
 /// copies (or one failed half-way, before it put them in).
@@ -1470,9 +1509,12 @@ static DOCKER_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Puts the rules of the breakouts into Docker's chain [`DOCKER_USER`] of
 /// `family`, first and in their order: else its chain `FORWARD` drops
 /// them. Where they are not the first two (also where a rule of the admin
-/// came before them since, inserted as Docker's documentation shows), every
-/// copy goes and they go in again on top. One listing where they are in
-/// place. True if it put them there.
+/// came before them since, inserted as Docker's documentation shows), they
+/// go in again on top, and then the copies that were there go, by their
+/// handle (their words would take the new ones on top first): there is no
+/// moment without them. Where nft does not name the copies (see
+/// [`docker_copies`]), they go first. One listing where they are in place.
+/// True if it put them there.
 pub async fn ensure_docker_accept(family: Xtables) -> SysResult<bool> {
     let _turn = DOCKER_TURN.lock().await;
     within(family, async {
@@ -1481,10 +1523,45 @@ pub async fn ensure_docker_accept(family: Xtables) -> SysResult<bool> {
         if docker_rules_first(&rules) {
             return Ok(false);
         }
-        delete_docker_rules(tool, &rules).await?;
+        let chain = [
+            "-a",
+            "list",
+            "chain",
+            family.family(),
+            "filter",
+            DOCKER_USER,
+        ];
+        let copies = if rules.iter().any(|r| is_docker_rule(r)) {
+            super::nft_ip::nft_json("list Docker's chain", &chain)
+                .await
+                .ok()
+                .and_then(|json| docker_copies(&rules, &json))
+        } else {
+            Some(Vec::new())
+        };
+        if copies.is_none() {
+            delete_docker_rules(tool, &rules).await?;
+        }
         for (at, rule) in (1..).zip(&docker_rules()) {
             let at = at.to_string();
             xtables(tool, &["-w", "5", "-I", DOCKER_USER, &at], rule).await?;
+        }
+        let script: String = copies
+            .unwrap_or_default()
+            .iter()
+            .map(|h| {
+                format!(
+                    "delete rule {} filter {DOCKER_USER} handle {h}\n",
+                    family.family()
+                )
+            })
+            .collect();
+        if !script.is_empty() {
+            super::nft_ip::apply_script(
+                &format!("delete the old rules of the breakouts in {DOCKER_USER}"),
+                &script,
+            )
+            .await?;
         }
         Ok(true)
     })
@@ -2412,6 +2489,26 @@ mod tests {
             words(r#"-m comment --comment "a \"b\" c" -j ACCEPT"#),
             ["-m", "comment", "--comment", "a \"b\" c", "-j", "ACCEPT"]
         );
+        // The same chain as nft 1.1.3 lists it (`nft -j -a list chain ip
+        // filter DOCKER-USER`), with a rule of another on the routers last:
+        // iptables-nft 1.8.11 keeps a comment as a match whose text nft
+        // does not show.
+        let json = r#"{"nftables": [{"metainfo": {"version": "1.1.3", "release_name": "Commodore Bullmoose #4", "json_schema_version": 1}}, {"chain": {"family": "ip", "table": "filter", "name": "DOCKER-USER", "handle": 1}}, {"rule": {"family": "ip", "table": "filter", "chain": "DOCKER-USER", "handle": 5, "expr": [{"match": {"op": "!=", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"prefix": {"addr": "192.0.2.0", "len": 24}}}}, {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "eth0"}}, {"counter": {"packets": 0, "bytes": 0}}, {"drop": null}]}}, {"rule": {"family": "ip", "table": "filter", "chain": "DOCKER-USER", "handle": 2, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wlbo*"}}, {"xt": {"type": "match", "name": "comment"}}, {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}, {"rule": {"family": "ip", "table": "filter", "chain": "DOCKER-USER", "handle": 3, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "wlbo*"}}, {"xt": {"type": "match", "name": "conntrack"}}, {"xt": {"type": "match", "name": "comment"}}, {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}, {"rule": {"family": "ip", "table": "filter", "chain": "DOCKER-USER", "handle": 4, "expr": [{"counter": {"packets": 0, "bytes": 0}}, {"return": null}]}}, {"rule": {"family": "ip", "table": "filter", "chain": "DOCKER-USER", "handle": 6, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wlbo*"}}, {"xt": {"type": "match", "name": "comment"}}, {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}]}"#;
+        // nft names three, iptables lists two of wanderlan's: none goes by
+        // its handle.
+        let with_other = listed_rules(&format!(
+            "{listing}-A DOCKER-USER -i wlbo+ -m comment --comment other -j ACCEPT\n"
+        ));
+        assert_eq!(docker_copies(&with_other, json), None);
+        // Without it, the two.
+        let mut chain: serde_json::Value = serde_json::from_str(json).unwrap();
+        chain["nftables"].as_array_mut().unwrap().pop();
+        assert_eq!(docker_copies(&rules, &chain.to_string()), Some(vec![2, 3]));
+        // The comment as that of the rule (as nft lists it).
+        let json = r#"{"nftables": [{"rule": {"family": "ip", "table": "filter", "chain": "DOCKER-USER", "handle": 2, "comment": "wanderlan breakout", "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wlbo*"}}, {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}]}"#;
+        assert_eq!(docker_copies(&rules[1..2], json), Some(vec![2]));
+        assert_eq!(docker_copies(&rules, json), None);
+        assert_eq!(docker_copies(&rules, ""), None);
     }
 
     #[test]
