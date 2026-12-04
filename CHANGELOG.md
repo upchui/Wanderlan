@@ -10,6 +10,21 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The path MTU is measured again from its last value
+
+- Every `mtu_probe_interval` (5 min) each end searched the path MTU to
+  each neighbour from 576 bytes (1280 over IPv6) up: seven probes and
+  their answers on a path of 1500, more behind a smaller hop (each size
+  too large waited three times), and a full frame without DF after each
+  search. A later measurement now starts at the last result: where the
+  path is as it was, two probes tell (that size arrives, one byte more,
+  sent once, does not), else the search goes on above or below it. The
+  probe of fragments goes out after a measurement that found another path
+  MTU, else once an hour. On a path of 1500 some 23 KB per pair of
+  neighbours every 5 minutes become about 3 KB.
+- `wanderlan probe` (`p` in the terminal UI) searches anew, with the
+  probe of fragments.
+
 ### The control probes are smaller and speak one version
 
 - **Update every site of a network together**: the control probes are

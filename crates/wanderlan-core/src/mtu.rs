@@ -1,8 +1,9 @@
 //! Path MTU measurement and MSS calculation.
 //!
 //! The daemon measures the path MTU to every peer with UDP probes that have
-//! the DF bit set, using a binary search over the probe size. The TCP MSS for
-//! traffic through the tunnel is derived from it:
+//! the DF bit set, using a binary search over the probe size ([`search`]),
+//! later from the last result ([`search_from`]). The TCP MSS for traffic
+//! through the tunnel is derived from it:
 //!
 //! `MSS = PMTU - 20 (outer IPv4) - 8 (UDP) - 8 (VXLAN) - 18 (Ethernet + VLAN tag) - 40 (inner IPv4 + TCP)`
 //!
@@ -153,8 +154,45 @@ where
     if !probe(lo).await {
         return None;
     }
-    // Invariant: lo works, hi does not.
-    let (mut good, mut bad) = (lo, hi);
+    Some(bisect(lo, hi, &mut probe).await)
+}
+
+/// [`search`] from the last result `last`: where the path is as it was, two
+/// probes confirm it (`last` works, one byte more does not; `probe` may try
+/// that one only once, a loss keeps the last value). Otherwise it searches
+/// on above or below `last`. Without a last result, or with one outside
+/// `lo..=hi`, the full [`search`].
+pub async fn search_from<F, Fut>(lo: u16, hi: u16, last: Option<u16>, mut probe: F) -> Option<u16>
+where
+    F: FnMut(u16) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let Some(last) = last.filter(|l| (lo..=hi).contains(l)) else {
+        return search(lo, hi, probe).await;
+    };
+    if !probe(last).await {
+        // Smaller now.
+        if last == lo || !probe(lo).await {
+            return None;
+        }
+        return Some(bisect(lo, last, &mut probe).await);
+    }
+    if last == hi || !probe(last + 1).await {
+        return Some(last);
+    }
+    // Larger now.
+    if probe(hi).await {
+        return Some(hi);
+    }
+    Some(bisect(last + 1, hi, &mut probe).await)
+}
+
+/// The largest working size between `good` (works) and `bad` (does not).
+async fn bisect<F, Fut>(mut good: u16, mut bad: u16, probe: &mut F) -> u16
+where
+    F: FnMut(u16) -> Fut,
+    Fut: Future<Output = bool>,
+{
     while bad - good > 1 {
         let mid = good + (bad - good) / 2;
         if probe(mid).await {
@@ -163,7 +201,7 @@ where
             bad = mid;
         }
     }
-    Some(good)
+    good
 }
 
 /// Wire format of the control probes (UDP on the site address), version 3
@@ -413,7 +451,7 @@ pub mod wire {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     use super::wire::{Announce, Probe};
     use super::*;
@@ -555,5 +593,37 @@ mod tests {
         }
         assert_eq!(block_on(search(576, 1542, |_| async { false })), None);
         assert_eq!(block_on(search(1542, 1542, |_| async { true })), Some(1542));
+    }
+
+    #[test]
+    fn a_later_search_starts_at_the_last_result() {
+        let run = |last: Option<u16>, limit: u16| {
+            let sizes = RefCell::new(Vec::new());
+            let found = block_on(search_from(PROBE_MIN, PROBE_MAX, last, |size| {
+                sizes.borrow_mut().push(size);
+                async move { size <= limit }
+            }));
+            (found, sizes.into_inner())
+        };
+        // The path as it was: two probes, one where a full frame fits.
+        assert_eq!(run(Some(1500), 1500), (Some(1500), vec![1500, 1501]));
+        let full = run(Some(PROBE_MAX), 2000);
+        assert_eq!(full, (Some(PROBE_MAX), vec![PROBE_MAX]));
+        // Smaller or larger now: found all the same, with no more probes
+        // than a search from scratch and one or two.
+        for last in [576, 1000, 1492, 1500, 1554] {
+            for limit in [576, 577, 1000, 1400, 1492, 1499, 1500, 1501, 1554] {
+                let (found, sizes) = run(Some(last), limit);
+                assert_eq!(found, Some(limit), "from {last}");
+                let count = sizes.len();
+                assert!(count <= 13, "{count} probes from {last} to {limit}");
+            }
+        }
+        // Without a last result, or one out of range: from scratch.
+        assert_eq!(run(None, 1400).0, Some(1400));
+        assert_eq!(run(Some(9000), 1400).0, Some(1400));
+        // Nothing fits.
+        assert_eq!(run(Some(1500), 500).0, None);
+        assert_eq!(run(Some(PROBE_MIN), 500), (None, vec![PROBE_MIN]));
     }
 }

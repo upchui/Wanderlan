@@ -25,12 +25,19 @@
 //! tunnel interface for a moment; the server sends it from a socket of its
 //! own (not the tunnel port) and follows what the client says about it.
 //!
-//! After each measurement of a path smaller than a full frame, one more
-//! probe of a full frame goes out without DF: the kernel fragments it like
-//! the tunnel packets. If no answer comes, the path loses fragments, and
-//! this box splits the IPv4 packets towards that peer itself (see
-//! `wanderlan_core::sys::frag`). The socket sends without DF only for that
-//! probe; no measurement leaves meanwhile.
+//! The first measurement of the path MTU searches the whole range; a later
+//! one starts at the last result (see [`mtu::search_from`]): where the path
+//! is as it was, two probes tell (that size, and one byte more sent once).
+//! A measurement asked for (`wanderlan probe`, `p` in the terminal UI, a
+//! reset) starts from scratch.
+//!
+//! After a measurement of a path smaller than a full frame that found
+//! another path MTU (and else once an hour), one more probe of a full frame
+//! goes out without DF: the kernel fragments it like the tunnel packets. If
+//! no answer comes, the path loses fragments, and this box splits the IPv4
+//! packets towards that peer itself (see `wanderlan_core::sys::frag`). The
+//! socket sends without DF only for that probe; no measurement leaves
+//! meanwhile.
 //!
 //! A request also carries the ports its sender uses now (under its tag, see
 //! [`wire::Ports`]): the peers follow a change of them at once, before they
@@ -75,6 +82,9 @@ const MTU_TIMEOUT: Duration = Duration::from_millis(400);
 const MTU_TIMEOUT_MAX: Duration = Duration::from_secs(2);
 /// When a measurement failed: try again after this long.
 const MTU_RETRY: Duration = Duration::from_secs(30);
+/// How often the probe of fragments goes out again while the path MTU
+/// stays the same.
+const FRAGMENTS_AGAIN: Duration = Duration::from_secs(3600);
 /// Attempts per probe size before a size counts as too large.
 const MTU_ATTEMPTS: usize = 3;
 /// Consecutive lost probes after which a peer counts as unreachable.
@@ -1519,8 +1529,13 @@ async fn probe_peer(
     };
     let mut next_mtu: Option<Instant> = Some(Instant::now());
     let mut last_pmtu: Option<u16> = None;
-    // Whether fragmented packets reach the peer, as last reported.
+    // The next measurement starts from scratch (asked for), not at the
+    // last result.
+    let mut from_scratch = false;
+    // Whether fragmented packets reach the peer, as last reported, and when
+    // that was tested last (`None`: test with the next measurement).
     let mut last_lost: Option<bool> = None;
+    let mut fragments_at: Option<Instant> = None;
     // The last good measurement, and the interval it was made for.
     let mut measured_at: Option<Instant> = None;
     let mut every = shared.config.borrow().mtu_interval;
@@ -1538,6 +1553,8 @@ async fn probe_peer(
         if current != generation {
             generation = current;
             next_mtu = Some(Instant::now());
+            from_scratch = true;
+            fragments_at = None;
         }
         // Another interval counts from the last measurement; measured at
         // once when the measurement starts (no fixed MSS any more).
@@ -1733,10 +1750,18 @@ async fn probe_peer(
             // A loaded uplink answers late: wait at least twice the round trip.
             let timeout = (rtt * 2).clamp(MTU_TIMEOUT, MTU_TIMEOUT_MAX);
             let family = mtu::Family::of(target.ip());
-            let measured = mtu::search(family.probe_min(), family.probe_max(), |size| {
+            // From the last result: where the path is as it was, that one
+            // and the one a byte larger, sent once (a loss keeps the last
+            // value).
+            let last = last_pmtu.filter(|_| !from_scratch);
+            from_scratch = false;
+            let above = last.map(|l| l.saturating_add(1));
+            let (lo, hi) = (family.probe_min(), family.probe_max());
+            let measured = mtu::search_from(lo, hi, last, |size| {
                 let shared = shared.clone();
+                let attempts = if Some(size) == above { 1 } else { MTU_ATTEMPTS };
                 async move {
-                    for _ in 0..MTU_ATTEMPTS {
+                    for _ in 0..attempts {
                         let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
                         let outcome =
                             probe_seq(&shared, name, target, size, timeout, flags, seq, false)
@@ -1770,7 +1795,8 @@ async fn probe_peer(
                 entry.pmtu = pmtu;
                 entry.pmtu_measured = Some(SystemTime::now());
             }
-            if pmtu != last_pmtu {
+            let changed = pmtu != last_pmtu;
+            if changed {
                 match pmtu {
                     Some(p) => info!(
                         "Path MTU to \"{}\" is {p} bytes (TCP MSS {})",
@@ -1785,7 +1811,11 @@ async fn probe_peer(
                 last_pmtu = pmtu;
                 let _ = events.send(ProbeEvent::Pmtu { peer: name, pmtu }).await;
             }
-            if measured.is_some() {
+            // Whether fragments get through: after another path MTU, and
+            // else now and then.
+            let fragments_due = fragments_at.is_none_or(|at| at.elapsed() >= FRAGMENTS_AGAIN);
+            if measured.is_some() && (changed || fragments_due) {
+                fragments_at = Some(Instant::now());
                 let lost = fragments_lost(&shared, name, target, pmtu, timeout, flags).await;
                 if lost != last_lost {
                     let who = label(&shared, name);
