@@ -949,8 +949,9 @@ async fn exchange_steps(
         .write_all(format!("{} {}\n", hex_encode(&tag), body.len()).as_bytes())
         .await?;
     write.write_all(body.as_bytes()).await?;
-    // A push waits for the decision of the server (up to JOIN_TIMEOUT).
-    let wait = if body.is_empty() || kind == Kind::State {
+    // A push and a report wait for the decision of the server (up to
+    // JOIN_TIMEOUT); a fetch (no body) does not.
+    let wait = if kind == Kind::Sync && body.is_empty() {
         TIMEOUT
     } else {
         JOIN_TIMEOUT + TIMEOUT
