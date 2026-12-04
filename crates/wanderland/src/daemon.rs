@@ -573,6 +573,9 @@ struct Controller {
     /// What `upnp.json` holds, as written last: the text, the same without
     /// the ends of the ports (`expires`), and when.
     upnp_written: Option<(String, String, Instant)>,
+    /// The rules of the last round have ports of the gateways that went
+    /// after them (see `update_upnp`): another round follows at once.
+    upnp_rules_old: bool,
     /// The interfaces the tunnel packets leave and come in by.
     underlay_nics: BTreeSet<String>,
     /// The peers whose tunnel moved to another interface since the last
@@ -929,6 +932,7 @@ impl Controller {
             upnp_closes,
             upnp_saved,
             upnp_written: None,
+            upnp_rules_old: false,
             underlay_nics: BTreeSet::new(),
             underlay_moved: BTreeSet::new(),
             underlay_by_peer: BTreeMap::new(),
@@ -3141,7 +3145,11 @@ impl Controller {
 
     /// Reconciles; errors are logged only when they change.
     async fn reconcile(&mut self) {
-        let result = self.reconcile_once().await;
+        let mut result = self.reconcile_once().await;
+        // Ports of the gateways went after the rules of the round took them.
+        if std::mem::take(&mut self.upnp_rules_old) && result.is_ok() {
+            result = self.reconcile_once().await;
+        }
         // The loop guard needs the ports even when not everything worked
         // (tunnels from before a restart forward traffic all the same); on
         // success `reconcile_once` has updated them.
@@ -3378,7 +3386,10 @@ impl Controller {
             .filter(|b| b.upnp)
             .map(|b| (b.router.as_str(), b.id))
             .collect();
-        follow_upnp(
+        // The rules of this round took the ports as they were before: where
+        // some went, they follow at once (the report of a gateway that
+        // starts has only what it took up: no change for `upnp_event`).
+        self.upnp_rules_old |= follow_upnp(
             &with_upnp,
             &before,
             &mut list,
@@ -3575,11 +3586,8 @@ impl Controller {
         }
         self.upnp_status.insert(router, status);
         self.save_upnp();
-        // What the rules take: a renewal (only `expires`) changes none.
         let rules = |list: &[wanderlan_core::upnp::PortMapping]| {
-            list.iter()
-                .map(|m| (m.proto, m.external, m.client, m.port))
-                .collect::<BTreeSet<_>>()
+            list.iter().map(rule_port).collect::<BTreeSet<_>>()
         };
         let before = self
             .runtime
@@ -4467,6 +4475,8 @@ fn gateway_saved(
 /// held at the start goes into the rules only with its gateway's report
 /// (it checks the ports again).
 ///
+/// True if what the rules take of `mappings` changed ([`rule_port`]).
+///
 /// [`still_open`]: wanderlan_core::sys::breakout::still_open
 fn follow_upnp(
     with_upnp: &[(&str, u16)],
@@ -4476,7 +4486,14 @@ fn follow_upnp(
     status: &mut BTreeMap<String, api::UpnpStatus>,
     mappings: &mut BTreeMap<u16, Vec<wanderlan_core::upnp::PortMapping>>,
     now: u64,
-) {
+) -> bool {
+    let rules = |mappings: &BTreeMap<u16, Vec<wanderlan_core::upnp::PortMapping>>| {
+        mappings
+            .iter()
+            .flat_map(|(id, list)| list.iter().map(|m| (*id, rule_port(m))))
+            .collect::<BTreeSet<_>>()
+    };
+    let taken = rules(mappings);
     let has_upnp = |router: &str, id: u16| with_upnp.contains(&(router, id));
     let same =
         |a: &crate::upnp::Target, b: &crate::upnp::Target| a.router == b.router && a.id == b.id;
@@ -4526,6 +4543,15 @@ fn follow_upnp(
         !ports.is_empty()
     });
     status.retain(|router, _| list.iter().any(|t| t.router == *router));
+    rules(mappings) != taken
+}
+
+/// What the rules take of a port of a gateway: a renewal (only `expires`)
+/// changes none.
+fn rule_port(
+    m: &wanderlan_core::upnp::PortMapping,
+) -> (wanderlan_core::upnp::Proto, u16, std::net::Ipv4Addr, u16) {
+    (m.proto, m.external, m.client, m.port)
 }
 
 #[cfg(test)]
@@ -4714,7 +4740,7 @@ mod tests {
         )]);
         let mut mappings = BTreeMap::from([(30, ports.clone())]);
         // The uplink is missing: the gateway stops, its ports wait.
-        follow_upnp(
+        assert!(!follow_upnp(
             &with_upnp,
             std::slice::from_ref(&target),
             &mut [],
@@ -4722,7 +4748,7 @@ mod tests {
             &mut status,
             &mut mappings,
             now,
-        );
+        ));
         assert!(status.is_empty());
         assert_eq!(saved["wlbo30"].mappings, ports);
         assert_eq!(
@@ -4731,7 +4757,7 @@ mod tests {
         );
         assert_eq!(mappings[&30], ports, "the rules keep their connections");
         // Still missing, later: the port whose end passed goes.
-        follow_upnp(
+        assert!(follow_upnp(
             &with_upnp,
             &[],
             &mut [],
@@ -4739,17 +4765,18 @@ mod tests {
             &mut status,
             &mut mappings,
             now + 10,
-        );
+        ));
         let left = vec![long.clone(), lasting.clone()];
         assert_eq!(saved["wlbo30"].mappings, left);
         assert_eq!(mappings[&30], left);
         // It is back: its gateway takes them up (once), the rules keep them
-        // until it reports; not the port a port forward took meanwhile.
+        // until it reports; not the port a port forward took meanwhile,
+        // which leaves the rules at once (its report changes nothing).
         let mut list = [crate::upnp::Target {
             reserved: BTreeSet::from([18082]),
             ..target.clone()
         }];
-        follow_upnp(
+        assert!(follow_upnp(
             &with_upnp,
             &[],
             &mut list,
@@ -4757,7 +4784,7 @@ mod tests {
             &mut status,
             &mut mappings,
             now + 20,
-        );
+        ));
         let left = vec![long.clone()];
         assert_eq!(list[0].restore.as_ref().unwrap().mappings, left);
         assert!(saved.is_empty());
@@ -4768,7 +4795,7 @@ mod tests {
             restore: None,
             ..before[0].clone()
         }];
-        follow_upnp(
+        assert!(!follow_upnp(
             &with_upnp,
             &before,
             &mut again,
@@ -4776,7 +4803,7 @@ mod tests {
             &mut status,
             &mut mappings,
             now + 30,
-        );
+        ));
         assert_eq!(again, before);
         // Missing again, and UPnP goes meanwhile: nothing waits any more.
         follow_upnp(
