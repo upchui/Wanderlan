@@ -1317,6 +1317,8 @@ pub struct Uplinks {
 pub struct Uplink {
     /// Operationally up.
     pub up: bool,
+    /// Set up (`IFF_UP`), with a carrier or still without.
+    pub admin_up: bool,
     /// A point-to-point interface (WireGuard, PPP, ...): routes need no
     /// gateway.
     pub pointopoint: bool,

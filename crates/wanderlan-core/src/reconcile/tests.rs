@@ -2861,6 +2861,7 @@ fn ipv6_forwarding_leaves_every_interface_its_router_advertisements() {
             name.into(),
             crate::sys::breakout::Uplink {
                 up: true,
+                admin_up: true,
                 ..Default::default()
             },
         );
@@ -2870,10 +2871,20 @@ fn ipv6_forwarding_leaves_every_interface_its_router_advertisements() {
         .uplinks
         .by_name
         .insert("veth1".into(), crate::sys::breakout::Uplink::default());
+    // One set up whose carrier is still to come (a cable plugged in
+    // later): its 2 is to be there before the carrier, when the kernel
+    // asks for router advertisements.
+    runtime.uplinks.by_name.insert(
+        "usb0".into(),
+        crate::sys::breakout::Uplink {
+            admin_up: true,
+            ..Default::default()
+        },
+    );
     let paths = crate::desired::breakout_sysctl_paths(["eth0"], &runtime.uplinks);
     let read = |dev: &str| paths.contains(&format!("ipv6/conf/{dev}/accept_ra"));
     assert!(
-        read("wlan0") && read("eth0") && read("default"),
+        read("wlan0") && read("eth0") && read("default") && read("usb0"),
         "{paths:?}"
     );
     assert!(

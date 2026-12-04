@@ -55,6 +55,7 @@ fn link_new(msg: &LinkMessage) -> LinkEvent {
         name,
         change: LinkChange::New {
             up: flags.contains(LinkFlags::Up) && flags.contains(LinkFlags::Running),
+            admin_up: flags.contains(LinkFlags::Up),
             master,
             owned: crate::desired::is_owner_alias(alias),
         },

@@ -10,6 +10,17 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### An interface plugged in later asks for its IPv6 router again
+
+- With a breakout over IPv6, every interface that takes router
+  advertisements gets `accept_ra` 2. An interface counted only once it had
+  a carrier, so one set up without (a cable plugged in later, a USB
+  adapter) got 2 a moment after its carrier came: too late for the router
+  solicitation the kernel sends then, and its IPv6 default route waited
+  for the next advertisement of its router, up to several minutes. An
+  interface now counts once it is set up, and setting one up makes the
+  networks look at once.
+
 ### UPnP ports wait for an uplink that is missing for a moment
 
 - While the uplink of a breakout with UPnP was missing (a DHCP lease

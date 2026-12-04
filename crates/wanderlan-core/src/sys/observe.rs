@@ -80,6 +80,8 @@ pub enum LinkChange {
     New {
         /// Up, with a carrier.
         up: bool,
+        /// Set up (`IFF_UP`), with a carrier or still without.
+        admin_up: bool,
         /// The index of its bridge (or other master).
         master: Option<u32>,
         /// It has wanderlan's alias ([`crate::desired::is_owner_alias`]).

@@ -101,8 +101,9 @@ fn is_default(msg: &RouteMessage) -> bool {
 }
 
 impl Netlink {
-    /// Interface names by index, and the up/point-to-point flags.
-    async fn link_flags(&self) -> SysResult<BTreeMap<u32, (String, bool, bool)>> {
+    /// Interface names by index, and the flags up (operationally),
+    /// point-to-point and set up (`IFF_UP`, with a carrier or without).
+    async fn link_flags(&self) -> SysResult<BTreeMap<u32, (String, bool, bool, bool)>> {
         let _dump = self.dump_guard().await;
         let mut stream = self.handle().link().get().execute();
         let mut out = BTreeMap::new();
@@ -122,7 +123,8 @@ impl Netlink {
             }
             let p2p = msg.header.flags.contains(LinkFlags::Pointopoint)
                 || msg.header.flags.contains(LinkFlags::Noarp);
-            out.insert(msg.header.index, (name, up, p2p));
+            let admin_up = msg.header.flags.contains(LinkFlags::Up);
+            out.insert(msg.header.index, (name, up, p2p, admin_up));
         }
         Ok(out)
     }
@@ -185,11 +187,12 @@ impl Netlink {
         let links = self.link_flags().await?;
         let mut by_index: BTreeMap<u32, Uplink> = links
             .iter()
-            .map(|(i, (_, up, p2p))| {
+            .map(|(i, (_, up, p2p, admin_up))| {
                 (
                     *i,
                     Uplink {
                         up: *up,
+                        admin_up: *admin_up,
                         pointopoint: *p2p,
                         ..Uplink::default()
                     },
@@ -321,13 +324,13 @@ impl Netlink {
                 }
             }
         }
-        let name_of = |i: Option<u32>| i.and_then(|i| links.get(&i)).map(|(n, _, _)| n.clone());
+        let name_of = |i: Option<u32>| i.and_then(|i| links.get(&i)).map(|(n, ..)| n.clone());
         let auto4 = name_of(self.route_to(IpAddr::V4(PROBE4)).await);
         let auto6 = name_of(self.route_to(IpAddr::V6(PROBE6)).await);
         Ok(Uplinks {
             by_name: by_index
                 .into_iter()
-                .filter_map(|(i, u)| links.get(&i).map(|(n, _, _)| (n.clone(), u)))
+                .filter_map(|(i, u)| links.get(&i).map(|(n, ..)| (n.clone(), u)))
                 .collect(),
             auto4,
             auto6,
@@ -338,7 +341,7 @@ impl Netlink {
     /// messages to delete them.
     async fn ours(
         &self,
-        names: &BTreeMap<u32, (String, bool, bool)>,
+        names: &BTreeMap<u32, (String, bool, bool, bool)>,
     ) -> SysResult<(Vec<(RuleSpec, RuleMessage)>, Vec<(RouteSpec, RouteMessage)>)> {
         let mut rules = Vec::new();
         let mut routes = Vec::new();
@@ -389,7 +392,7 @@ impl Netlink {
                 }
                 let dev = route_oif(&msg)
                     .and_then(|i| names.get(&i))
-                    .map(|(n, _, _)| n.clone())
+                    .map(|(n, ..)| n.clone())
                     .unwrap_or_default();
                 routes.push((
                     RouteSpec {
@@ -408,7 +411,7 @@ impl Netlink {
     /// The routers that have their address.
     async fn router_addresses(
         &self,
-        names: &BTreeMap<u32, (String, bool, bool)>,
+        names: &BTreeMap<u32, (String, bool, bool, bool)>,
     ) -> SysResult<BTreeSet<String>> {
         let _dump = self.dump_guard().await;
         let mut stream = self.handle().address().get().execute();
@@ -418,7 +421,7 @@ impl Netlink {
             .await
             .map_err(|e| SysError::new("list addresses", e))?
         {
-            let Some((name, _, _)) = names.get(&msg.header.index) else {
+            let Some((name, ..)) = names.get(&msg.header.index) else {
                 continue;
             };
             let is_router_address = msg.attributes.iter().any(|a| {
@@ -624,7 +627,7 @@ impl BreakoutOps for LinuxSystem {
         let names = self.net.link_flags().await?;
         let (rules, routes) = self.net.ours(&names).await?;
         let mut fdb = BTreeSet::new();
-        for (index, (name, _, _)) in &names {
+        for (index, (name, ..)) in &names {
             if !crate::breakout::is_port_name(name) {
                 continue;
             }
@@ -667,7 +670,7 @@ impl BreakoutOps for LinuxSystem {
         let index_of = |name: &str| -> SysResult<u32> {
             names
                 .iter()
-                .find(|(_, (n, _, _))| n == name)
+                .find(|(_, (n, ..))| n == name)
                 .map(|(i, _)| *i)
                 .ok_or_else(|| {
                     SysError::new("set up the breakout", format!("interface {name} vanished"))

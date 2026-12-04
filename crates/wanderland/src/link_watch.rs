@@ -33,8 +33,11 @@ struct Known {
     /// It has wanderlan's alias (the bridge of the default trunk, whatever
     /// its name).
     owned: bool,
-    /// Up, and its master.
-    state: Option<(bool, Option<u32>)>,
+    /// Up (with a carrier), set up (with or without), and its master. Set
+    /// up counts of its own: an interface's `accept_ra` is to be in place
+    /// before its carrier comes (see
+    /// [`wanderlan_core::desired::breakout_sysctl_paths`]).
+    state: Option<(bool, bool, Option<u32>)>,
 }
 
 /// What the watch knows of the interfaces, and when the networks are told.
@@ -69,8 +72,14 @@ impl Filter {
         let name = known.name.clone();
         let own_link = known.owned || name.as_deref().is_some_and(is_own_name);
         let changed = match event.change {
-            LinkChange::New { up, master, .. } => {
-                known.state.replace((up, master)) != Some((up, master))
+            LinkChange::New {
+                up,
+                admin_up,
+                master,
+                ..
+            } => {
+                let state = (up, admin_up, master);
+                known.state.replace(state) != Some(state)
             }
             LinkChange::Del => {
                 self.links.remove(&event.index);
@@ -186,6 +195,7 @@ mod tests {
             name: Some(name.to_string()),
             change: LinkChange::New {
                 up,
+                admin_up: up,
                 master: None,
                 owned: false,
             },
@@ -219,6 +229,21 @@ mod tests {
         assert!(!f.fire(at(1600)), "once");
         // The same again (a wireless event, say) is no change.
         assert!(!f.event(&new(7, "ppp0", true), &quiet, at(2000)));
+        // Set up, its carrier still to come (a cable plugged in later): a
+        // change of its own (its accept_ra before the carrier).
+        assert!(f.event(&new(11, "eth2", false), &quiet, at(2000)));
+        let set_up = LinkEvent {
+            change: LinkChange::New {
+                up: false,
+                admin_up: true,
+                master: None,
+                owned: false,
+            },
+            ..new(11, "eth2", false)
+        };
+        assert!(f.event(&set_up, &quiet, at(2000)));
+        assert!(!f.event(&set_up, &quiet, at(2000)));
+        assert!(f.event(&new(11, "eth2", true), &quiet, at(2000)));
         // Its address (named by the index): tentative, renewed, usable.
         assert!(f.event(&addr(7, true), &quiet, at(2000)));
         assert!(!f.event(&addr(7, true), &quiet, at(2100)));
@@ -232,6 +257,7 @@ mod tests {
         let mut bridge = new(10, "lan0", true);
         bridge.change = LinkChange::New {
             up: true,
+            admin_up: true,
             master: None,
             owned: true,
         };
