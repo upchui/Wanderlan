@@ -297,6 +297,12 @@ pub enum Input {
     },
     /// SIGHUP: the files were changed by hand.
     Reload,
+    /// The daemon stops: what is kept for the next start is written now
+    /// (`upnp.json` with the last renewals of the ports); `done` hears it.
+    Stopping {
+        /// Told once it is written.
+        done: oneshot::Sender<()>,
+    },
     /// The inviting site answered our join request.
     JoinAnswer {
         /// What the user asked for.
@@ -704,9 +710,20 @@ pub async fn run(args: Args) -> Result<()> {
         }
     };
 
-    // The UPnP gateways close their ports at the router in front (and keep
-    // them in upnp.json for the next start) while the networks still run.
+    // The UPnP gateways close their ports at the router in front while the
+    // networks still run; each network then keeps them in upnp.json for the
+    // next start, with the ends of their last renewals (written at most
+    // every UPNP_RENEWALS while it runs: a short lease would have ended in
+    // the file).
     crate::upnp::stop_all(Duration::from_secs(5)).await;
+    let kept_by = Instant::now() + STOP_WAIT;
+    for network in &networks {
+        let (done, written) = oneshot::channel();
+        let asked = network.inputs.send(Input::Stopping { done });
+        if let Ok(Ok(())) = tokio::time::timeout_at(kept_by, asked).await {
+            let _ = tokio::time::timeout_at(kept_by, written).await;
+        }
+    }
     // The netlink connection stays until everything is removed; the
     // controllers are gone before (none changes the box after the teardown).
     for network in &networks {
@@ -2169,6 +2186,10 @@ impl Controller {
     async fn handle(&mut self, input: Input) {
         match input {
             Input::Reload => self.reload_files().await,
+            Input::Stopping { done } => {
+                self.save_upnp();
+                let _ = done.send(());
+            }
             Input::Api {
                 request: Request::Join(params),
                 reply,

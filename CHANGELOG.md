@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### UPnP ports with short leases come back after a restart
+
+- `upnp.json` keeps the UPnP and NAT-PMP ports of a breakout for the next
+  start, but while the daemon runs a renewal is written at most every ten
+  minutes. It was meant to be written when the daemon stops too, but
+  nothing did: a port with a lease shorter than that could have ended in
+  the file by the next start, and its device had to ask for it again.
+  Each network now writes the file when the daemon stops.
+
 ### The APT repository keeps the indices of the last hour
 
 - The copies of the package indices by hash were meant to stay an hour
