@@ -6,11 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use futures_util::{StreamExt as _, TryStreamExt as _};
+use futures_util::StreamExt as _;
 use rtnetlink::packet_core::{
-    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage,
-    NetlinkPayload,
+    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST,
+    NetlinkMessage, NetlinkPayload,
 };
+use rtnetlink::packet_route::address::{AddressAttribute, AddressMessage};
 use rtnetlink::packet_route::link::{
     BridgeStpState, BridgeVlanInfoFlags, InfoBridge, InfoBridgePort, InfoData, InfoPortData,
     InfoVxlan, LinkAttribute, LinkExtentMask, LinkFlags, LinkInfo, LinkMessage, State, VxlanDf,
@@ -35,6 +36,8 @@ const ALL_ZEROS_MAC: [u8; 6] = [0; 6];
 const ENOENT: i32 = 2;
 /// `ENODEV`: the interface is gone.
 const ENODEV: i32 = 19;
+/// How often a dump runs that the kernel says was interrupted.
+pub(super) const DUMP_TRIES: usize = 3;
 
 /// Network operations over an rtnetlink connection.
 ///
@@ -98,36 +101,84 @@ impl Netlink {
         self.dump.lock().await
     }
 
+    /// Runs the dump `msg` and returns what the kernel sent. Where it says
+    /// that its list changed meanwhile (`NLM_F_DUMP_INTR`: on 5.15 and 6.1
+    /// an interface removed between two parts of a dump makes another one
+    /// skip), the dump runs again, at most [`DUMP_TRIES`] times; the last
+    /// one counts as it is.
+    pub(crate) async fn run_dump(
+        &self,
+        op: &str,
+        msg: RouteNetlinkMessage,
+    ) -> SysResult<Vec<RouteNetlinkMessage>> {
+        let _dump = self.dump_guard().await;
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let mut req = NetlinkMessage::from(msg.clone());
+            req.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+            let mut handle = self.handle.clone();
+            let mut responses = handle.request(req).map_err(|e| SysError::new(op, e))?;
+            let mut out = Vec::new();
+            let mut interrupted = false;
+            while let Some(resp) = responses.next().await {
+                interrupted |= resp.header.flags & NLM_F_DUMP_INTR != 0;
+                match resp.payload {
+                    NetlinkPayload::Error(err) if err.code.is_some() => {
+                        return Err(SysError::new(op, rtnetlink::Error::NetlinkError(err)));
+                    }
+                    NetlinkPayload::InnerMessage(m) => out.push(m),
+                    _ => {}
+                }
+            }
+            if !interrupted || tries >= DUMP_TRIES {
+                return Ok(out);
+            }
+            tracing::debug!("{op}: the list changed during the dump; once more");
+        }
+    }
+
     /// The addresses of the default FDB entries of all VXLAN interfaces,
     /// by index (a dump of every forwarding table: only for a change).
     async fn tunnel_remotes(&self) -> SysResult<super::TunnelRemotes> {
-        let _dump = self.dump_guard().await;
         let mut msg = NeighbourMessage::default();
         msg.header.family = AddressFamily::Bridge;
-        let mut req = NetlinkMessage::from(RouteNetlinkMessage::GetNeighbour(msg));
-        req.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
-        let mut handle = self.handle.clone();
-        let mut responses = handle
-            .request(req)
-            .map_err(|e| SysError::new("list the remotes of the VXLAN interfaces", e))?;
         let mut out: BTreeMap<u32, Vec<(IpAddr, Option<u16>)>> = BTreeMap::new();
-        while let Some(resp) = responses.next().await {
-            match resp.payload {
-                NetlinkPayload::Error(err) if err.code.is_some() => {
-                    return Err(SysError::new(
-                        "list the remotes of the VXLAN interfaces",
-                        rtnetlink::Error::NetlinkError(err),
-                    ));
-                }
-                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(m)) => {
-                    if let Some((index, address, port)) = parse_remote(&m) {
-                        out.entry(index).or_default().push((address, port));
-                    }
-                }
-                _ => {}
+        for m in self
+            .run_dump(
+                "list the remotes of the VXLAN interfaces",
+                RouteNetlinkMessage::GetNeighbour(msg),
+            )
+            .await?
+        {
+            if let RouteNetlinkMessage::NewNeighbour(m) = m
+                && let Some((index, address, port)) = parse_remote(&m)
+            {
+                out.entry(index).or_default().push((address, port));
             }
         }
         Ok(out)
+    }
+
+    /// Labels the new link `name` `alias` by its name (one request), and
+    /// deletes it again where that fails.
+    async fn label(&self, name: &str, alias: &str) -> SysResult<()> {
+        let set = LinkUnspec::new_with_name(name)
+            .alias(alias.to_string())
+            .build();
+        let Err(e) = self.handle.link().set(set).execute().await else {
+            return Ok(());
+        };
+        let gone = self
+            .handle
+            .link()
+            .del_with_message(LinkUnspec::new_with_name(name).build())
+            .execute()
+            .await;
+        if let Err(again) = gone {
+            tracing::warn!("{name} could not be labelled ({e}), nor deleted again: {again}");
+        }
+        Err(SysError::new(format!("label {name} \"{alias}\""), e))
     }
 
     /// The underlying rtnetlink handle (used by other backends).
@@ -569,79 +620,61 @@ fn vlan_message(index: u32, bridge_self: bool, vlans: &[(u16, VlanFlags)]) -> Li
 
 impl NetOps for Netlink {
     async fn links(&self) -> SysResult<Vec<LinkState>> {
-        let _dump = self.dump_guard().await;
-        let mut stream = self.handle.link().get().execute();
-        let mut out = Vec::new();
-        while let Some(msg) = stream
-            .try_next()
-            .await
-            .map_err(|e| SysError::new("list network interfaces", e))?
-        {
-            out.push(parse_link(&msg));
-        }
-        Ok(out)
+        let msg = RouteNetlinkMessage::GetLink(LinkMessage::default());
+        Ok(self
+            .run_dump("list network interfaces", msg)
+            .await?
+            .iter()
+            .filter_map(|m| match m {
+                RouteNetlinkMessage::NewLink(m) => Some(parse_link(m)),
+                _ => None,
+            })
+            .collect())
     }
 
-    async fn ipv4_links(&self) -> SysResult<BTreeSet<u32>> {
-        let _dump = self.dump_guard().await;
-        let mut request = self.handle.address().get();
-        request.message_mut().header.family = AddressFamily::Inet;
-        let mut stream = request.execute();
-        let mut out = BTreeSet::new();
-        while let Some(msg) = stream
-            .try_next()
-            .await
-            .map_err(|e| SysError::new("list IPv4 addresses", e))?
-        {
-            if msg.header.family == AddressFamily::Inet {
-                out.insert(msg.header.index);
+    async fn address_links(&self) -> SysResult<(BTreeSet<u32>, BTreeSet<u32>)> {
+        // One dump of both families.
+        let msg = RouteNetlinkMessage::GetAddress(AddressMessage::default());
+        let (mut v4, mut v6) = (BTreeSet::new(), BTreeSet::new());
+        for m in self.run_dump("list addresses", msg).await? {
+            let RouteNetlinkMessage::NewAddress(m) = m else {
+                continue;
+            };
+            match m.header.family {
+                AddressFamily::Inet => {
+                    v4.insert(m.header.index);
+                }
+                AddressFamily::Inet6 => {
+                    let usable = m.attributes.iter().any(|a| {
+                        matches!(
+                            a,
+                            AddressAttribute::Address(IpAddr::V6(v6)) if is_global_or_ula(*v6)
+                        )
+                    });
+                    if usable {
+                        v6.insert(m.header.index);
+                    }
+                }
+                _ => {}
             }
         }
-        Ok(out)
-    }
-
-    async fn ipv6_links(&self) -> SysResult<BTreeSet<u32>> {
-        let _dump = self.dump_guard().await;
-        let mut request = self.handle.address().get();
-        request.message_mut().header.family = AddressFamily::Inet6;
-        let mut stream = request.execute();
-        let mut out = BTreeSet::new();
-        while let Some(msg) = stream
-            .try_next()
-            .await
-            .map_err(|e| SysError::new("list IPv6 addresses", e))?
-        {
-            let usable = msg.attributes.iter().any(|a| {
-                matches!(
-                    a,
-                    rtnetlink::packet_route::address::AddressAttribute::Address(IpAddr::V6(v6))
-                        if is_global_or_ula(*v6)
-                )
-            });
-            if msg.header.family == AddressFamily::Inet6 && usable {
-                out.insert(msg.header.index);
-            }
-        }
-        Ok(out)
+        Ok((v4, v6))
     }
 
     async fn port_vlans(&self) -> SysResult<BTreeMap<u32, PortVlans>> {
-        let _dump = self.dump_guard().await;
-        let mut stream = self
-            .handle
-            .link()
-            .get()
-            .set_filter_mask(
-                AddressFamily::Bridge,
-                vec![LinkExtentMask::BrvlanCompressed],
-            )
-            .execute();
+        let mut msg = LinkMessage::default();
+        msg.header.interface_family = AddressFamily::Bridge;
+        msg.attributes.push(LinkAttribute::ExtMask(vec![
+            LinkExtentMask::BrvlanCompressed,
+        ]));
         let mut out: BTreeMap<u32, PortVlans> = BTreeMap::new();
-        while let Some(msg) = stream
-            .try_next()
-            .await
-            .map_err(|e| SysError::new("list bridge VLANs", e))?
+        for m in self
+            .run_dump("list bridge VLANs", RouteNetlinkMessage::GetLink(msg))
+            .await?
         {
+            let RouteNetlinkMessage::NewLink(msg) = m else {
+                continue;
+            };
             let mut range_start: Option<u16> = None;
             for attr in &msg.attributes {
                 let LinkAttribute::AfSpecBridge(specs) = attr else {
@@ -690,7 +723,12 @@ impl NetOps for Netlink {
         match first {
             Ok(()) if stats => {
                 // An old kernel may ignore the attributes it does not know.
-                let created = self.links().await?.into_iter().find(|l| l.name == name);
+                // (The bridge is there: a failed look is no failed create.)
+                let created = self
+                    .links()
+                    .await
+                    .ok()
+                    .and_then(|links| links.into_iter().find(|l| l.name == name));
                 if let Some(LinkState {
                     kind: LinkKind::Bridge(got),
                     ..
@@ -888,6 +926,10 @@ impl NetOps for Netlink {
             .execute()
             .await
             .map_err(|e| SysError::new(format!("delete interface #{index}"), e))
+    }
+
+    async fn label_new(&self, name: &str, alias: &str) -> SysResult<()> {
+        self.label(name, alias).await
     }
 
     async fn update_link(&self, index: u32, update: &LinkUpdate) -> SysResult<()> {

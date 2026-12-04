@@ -46,11 +46,13 @@ impl NetOps for LinuxSystem {
     async fn links(&self) -> SysResult<Vec<LinkState>> {
         self.net.links().await
     }
-    async fn ipv4_links(&self) -> SysResult<std::collections::BTreeSet<u32>> {
-        self.net.ipv4_links().await
-    }
-    async fn ipv6_links(&self) -> SysResult<std::collections::BTreeSet<u32>> {
-        self.net.ipv6_links().await
+    async fn address_links(
+        &self,
+    ) -> SysResult<(
+        std::collections::BTreeSet<u32>,
+        std::collections::BTreeSet<u32>,
+    )> {
+        self.net.address_links().await
     }
     async fn port_vlans(&self) -> SysResult<BTreeMap<u32, PortVlans>> {
         self.net.port_vlans().await
@@ -100,6 +102,9 @@ impl NetOps for LinuxSystem {
     }
     async fn delete_link(&self, index: u32) -> SysResult<()> {
         self.net.delete_link(index).await
+    }
+    async fn label_new(&self, name: &str, alias: &str) -> SysResult<()> {
+        self.net.label_new(name, alias).await
     }
     async fn update_link(&self, index: u32, update: &LinkUpdate) -> SysResult<()> {
         self.net.update_link(index, update).await

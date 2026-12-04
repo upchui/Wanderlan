@@ -32,6 +32,9 @@ const FDB_EVENTS: usize = 8192;
 /// Link events waiting for the link watch at most (more are dropped: a
 /// burst makes the networks reconcile all the same).
 const LINK_EVENTS: usize = 1024;
+/// Receive buffer of the link watch socket (containers starting, a new
+/// IPv6 prefix: bursts of messages).
+const LINK_RX_BUFFER: usize = 1024 * 1024;
 
 /// A link event of a new or changed interface.
 fn link_new(msg: &LinkMessage) -> LinkEvent {
@@ -88,8 +91,17 @@ fn link_addr(msg: &AddressMessage, added: bool) -> Option<LinkEvent> {
 
 /// The link event of a message of the link watch, if it is one.
 fn link_event(payload: NetlinkPayload<RouteNetlinkMessage>) -> Option<LinkEvent> {
-    let NetlinkPayload::InnerMessage(msg) = payload else {
-        return None;
+    let msg = match payload {
+        NetlinkPayload::InnerMessage(msg) => msg,
+        // The buffer of the socket overflowed (ENOBUFS): messages were lost.
+        NetlinkPayload::Overrun(_) => {
+            return Some(LinkEvent {
+                index: 0,
+                name: None,
+                change: LinkChange::Lost,
+            });
+        }
+        _ => return None,
     };
     match msg {
         RouteNetlinkMessage::NewLink(m) => Some(link_new(&m)),
@@ -342,12 +354,22 @@ impl ObserveOps for Netlink {
     }
 
     fn watch_links(&self) -> SysResult<mpsc::Receiver<LinkEvent>> {
-        let (connection, handle, mut messages) = new_multicast_connection(&[
+        let (mut connection, handle, mut messages) = new_multicast_connection(&[
             MulticastGroup::Link,
             MulticastGroup::Ipv4Ifaddr,
             MulticastGroup::Ipv6Ifaddr,
         ])
         .map_err(|e| SysError::new("watch the interfaces", e))?;
+        // A larger buffer loses fewer messages in a burst; where it still
+        // overflows, the kernel says so (ENOBUFS) and the watch reports it
+        // ([`LinkChange::Lost`]).
+        if let Err(e) = connection
+            .socket_mut()
+            .socket_mut()
+            .set_rx_buf_sz(LINK_RX_BUFFER)
+        {
+            tracing::debug!("cannot enlarge the link watch buffer: {e}");
+        }
         let (tx, rx) = mpsc::channel(LINK_EVENTS);
         // As the FDB watch: both end together once the receiver is dropped.
         tokio::spawn(async move {

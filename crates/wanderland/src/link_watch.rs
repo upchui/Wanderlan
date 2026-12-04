@@ -54,6 +54,11 @@ impl Filter {
     /// wanderlan's, not made by a reconcile; the networks are told
     /// [`SETTLE`] after the last one ([`Self::due`]).
     pub fn event(&mut self, event: &LinkEvent, own: &OwnChanges, now: Instant) -> bool {
+        // Changes were lost: whatever they were, the networks look anew.
+        if event.change == LinkChange::Lost {
+            self.due = Some(now + SETTLE);
+            return true;
+        }
         let known = self.links.entry(event.index).or_default();
         if event.name.is_some() {
             known.name.clone_from(&event.name);
@@ -72,6 +77,7 @@ impl Filter {
                 self.addresses.retain(|(i, ..)| *i != event.index);
                 true
             }
+            LinkChange::Lost => true,
             LinkChange::Addr {
                 address,
                 added,
@@ -249,5 +255,14 @@ mod tests {
             ..new(8, "wg0", false)
         };
         assert!(f.event(&del, &quiet, at(6000)));
+        // Lost changes count (also while a reconcile changes the box).
+        let lost = LinkEvent {
+            index: 0,
+            name: None,
+            change: LinkChange::Lost,
+        };
+        assert!(f.fire(at(7000)));
+        assert!(f.event(&lost, &changing, at(8000)));
+        assert_eq!(f.due(), Some(at(9000)));
     }
 }

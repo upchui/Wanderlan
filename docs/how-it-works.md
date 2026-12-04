@@ -198,9 +198,11 @@ once more before every start in case that could not run):
   is someone else's and is never replaced or removed.
 
 Everything it creates carries the interface alias `wanderlan` (a tunnel
-`wanderlan <peer>`); foreign interfaces are never touched (a foreign `br0`
-or `vx*` stops the configuration with an error; the bridge can then have
-another name). After a restart it adopts what is there
+`wanderlan <peer>`; the kernel takes no alias with a new interface, so it
+is set right after, in a task that a stop of the daemon does not cut
+short, and an interface that cannot get it is deleted again); foreign
+interfaces are never touched (a foreign `br0` or `vx*` stops the
+configuration with an error; the bridge can then have another name). After a restart it adopts what is there
 without changes, but the programs that use a map of the daemon that loaded
 them (those that learn where the clients are, those that learn the IPv6
 routers of a breakout or send IPv6 to them; the maps are not pinned, only

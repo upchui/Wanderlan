@@ -122,9 +122,9 @@ pub struct FakeState {
 }
 
 /// A fake implementation of [`NetOps`].
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct FakeNet {
-    state: Mutex<FakeState>,
+    state: std::sync::Arc<Mutex<FakeState>>,
 }
 
 fn err(op: &str, msg: &str) -> SysError {
@@ -623,12 +623,9 @@ impl NetOps for FakeNet {
         Ok(self.lock().links.values().cloned().collect())
     }
 
-    async fn ipv4_links(&self) -> SysResult<BTreeSet<u32>> {
-        Ok(self.lock().ipv4.clone())
-    }
-
-    async fn ipv6_links(&self) -> SysResult<BTreeSet<u32>> {
-        Ok(self.lock().ipv6.clone())
+    async fn address_links(&self) -> SysResult<(BTreeSet<u32>, BTreeSet<u32>)> {
+        let s = self.lock();
+        Ok((s.ipv4.clone(), s.ipv6.clone()))
     }
 
     async fn port_vlans(&self) -> SysResult<BTreeMap<u32, PortVlans>> {

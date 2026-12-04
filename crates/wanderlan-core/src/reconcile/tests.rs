@@ -3282,6 +3282,24 @@ async fn a_move_loads_the_new_program_before_the_old_one_goes() {
 }
 
 #[tokio::test]
+async fn a_refused_move_keeps_the_qdisc_of_the_old_program() {
+    // From filters to TCX links: the kernel refuses the new program of a
+    // tunnel (it clamps the MSS). The old one stays, and so does its qdisc,
+    // which would take it along.
+    let d = measured("heim", "buero", 1400);
+    let net = fresh();
+    run(&net, &d).await;
+    let before = net.tc("vx-buero");
+    assert!(before.clsact && !before.hooks.is_empty(), "{before:?}");
+    net.set_tcx(true);
+    net.refuse_mss_programs();
+    assert!(reconcile(&net, &d, |_| {}).await.is_err());
+    let after = net.tc("vx-buero");
+    assert!(after.clsact, "{after:?}");
+    assert_eq!(after.hooks.len(), before.hooks.len(), "{after:?}");
+}
+
+#[tokio::test]
 async fn a_tcx_link_that_fails_puts_the_programs_on_filters() {
     let net = fresh();
     net.set_tcx(true);

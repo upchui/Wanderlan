@@ -10,6 +10,33 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A new interface gets its label even when the daemon stops meanwhile
+
+- The kernel takes no alias with a new interface, so wanderlan labels a
+  bridge, tunnel or breakout pair right after creating it. Both steps now
+  run in a task of their own: a reconcile that runs into its timeout, or
+  the stop of the daemon, no longer leaves an interface with one of
+  wanderlan's names but without its label, which stopped every reconcile
+  after ("was not created by wanderlan") until it was removed by hand. The
+  label is set by name in one request; where that fails, the interface is
+  deleted again by name. A failed look at a new bridge (whether the kernel
+  gave it the counters per VLAN) no longer fails its creation.
+- A program whose move between a filter of `cls_bpf` and a TCX link the
+  kernel refuses keeps its clsact qdisc too: the old program stays, as
+  intended, instead of going with the qdisc.
+- After it creates or deletes an interface, a reconcile reads only the
+  interfaces again, not everything (the VLANs, the addresses, the tc
+  state, the remotes of every tunnel, the breakout with its `nft` calls):
+  a server that starts with 30 tunnels no longer reads the whole state 30
+  times more. One dump of the addresses gives both families.
+- The dumps of interfaces, addresses, bridge VLANs, FDB remotes and tc run
+  again when the kernel marks them as interrupted (`NLM_F_DUMP_INTR`: on
+  5.15 and 6.1 an interface removed during the dump can make another one
+  skip, a trunk port then seemed missing for a round).
+- The link watch has a larger buffer, and where it still overflows (a
+  burst of containers or addresses) the networks look anew a second
+  later, instead of waiting for the periodic reconcile.
+
 ### CI compiles each version once and keeps the compiled dependencies
 
 - The integration and systemd jobs install the .deb of the build job

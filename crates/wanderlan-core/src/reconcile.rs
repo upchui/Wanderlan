@@ -111,12 +111,7 @@ impl Actual {
         uplinks: bool,
         places: Option<&BTreeSet<String>>,
     ) -> Result<Self, SysError> {
-        let links: BTreeMap<String, LinkState> = net
-            .links()
-            .await?
-            .into_iter()
-            .map(|l| (l.name.clone(), l))
-            .collect();
+        let links = links_by_name(net).await?;
         // The kernel names the port only where it is not the interface's.
         // A change that did not finish leaves the old address first: it is
         // set anew (which removes the others). Only those of our tunnels:
@@ -135,7 +130,7 @@ impl Actual {
         }
         let vlans = net.port_vlans().await?;
         let (ipv4, ipv6) = if uplinks {
-            (net.ipv4_links().await?, net.ipv6_links().await?)
+            net.address_links().await?
         } else {
             (BTreeSet::new(), BTreeSet::new())
         };
@@ -1448,6 +1443,7 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
     match change {
         Change::CreateBridge { name, options } => {
             net.create_bridge(name, options).await?;
+            net.label_new(name, OWNER_ALIAS).await?;
         }
         Change::SetBridgeOptions { name, options } => {
             net.set_bridge_options(index_of(name)?, name, options)
@@ -1457,10 +1453,12 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
             name,
             params,
             udp_csum,
+            alias,
             ..
         } => {
             net.create_vxlan(name, params, *udp_csum, TUNNEL_MTU)
                 .await?;
+            net.label_new(name, alias).await?;
         }
         Change::SetRemote { name, remote } => {
             let link = actual
@@ -1572,7 +1570,12 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         Change::DeleteNftTable => net.delete_table().await?,
         Change::SetLearn { table } => net.set_learn(table).await?,
         Change::DeleteLearn => net.delete_learn().await?,
-        Change::CreateVeth { router, port, mac } => net.create_veth(router, port, *mac).await?,
+        Change::CreateVeth { router, port, mac } => {
+            // (A veth goes with its peer, also where a label fails.)
+            net.create_veth(router, port, *mac).await?;
+            net.label_new(router, OWNER_ALIAS).await?;
+            net.label_new(port, OWNER_ALIAS).await?;
+        }
         Change::SetBreakout { specs } => net.set_breakout(specs).await?,
         Change::DeleteBreakout => net.delete_breakout().await?,
         Change::SetShaper { dev, rate } => net.set_shaper(index_of(dev)?, *rate).await?,
@@ -1595,18 +1598,46 @@ fn peer_name(name: &str) -> String {
 /// Returns true if the change creates or deletes a link, which invalidates
 /// interface indices of the current snapshot.
 fn changes_links(change: &Change) -> bool {
+    creates_link(change) || matches!(change, Change::DeleteLink { .. })
+}
+
+/// Returns true if the change creates a link (and labels it as ours).
+fn creates_link(change: &Change) -> bool {
     matches!(
         change,
-        Change::CreateBridge { .. }
-            | Change::CreateTunnel { .. }
-            | Change::CreateVeth { .. }
-            | Change::DeleteLink { .. }
+        Change::CreateBridge { .. } | Change::CreateTunnel { .. } | Change::CreateVeth { .. }
     )
+}
+
+/// [`apply`] of a change that creates a link, in a task of its own: the
+/// kernel takes no label with a new link, and the link and its label come
+/// together also where the reconcile is dropped meanwhile (its timeout, the
+/// stop of the daemon). An unlabelled link with a name of wanderlan would
+/// stop every reconcile after ([`PlanError::Foreign`]).
+async fn apply_whole<N: System + Clone + 'static>(
+    net: &N,
+    change: &Change,
+) -> Result<(), SysError> {
+    let what = change.to_string();
+    let (net, change) = (net.clone(), change.clone());
+    tokio::spawn(async move { apply(&net, &Actual::default(), &change).await })
+        .await
+        .map_err(|e| SysError::new(what, e))?
+}
+
+/// All links by name.
+async fn links_by_name<N: System>(net: &N) -> Result<BTreeMap<String, LinkState>, SysError> {
+    Ok(net
+        .links()
+        .await?
+        .into_iter()
+        .map(|l| (l.name.clone(), l))
+        .collect())
 }
 
 /// Brings the system into the desired state. Calls `log` for every change
 /// before it is applied and returns all applied changes.
-pub async fn reconcile<N: System>(
+pub async fn reconcile<N: System + Clone + 'static>(
     net: &N,
     desired: &Desired,
     log: impl FnMut(&Change),
@@ -1619,7 +1650,7 @@ pub async fn reconcile<N: System>(
 /// [`reconcile`], and the state it saw last, in which nothing was left to
 /// do (the tc state of the interfaces of wanderlan and of those where
 /// something of it is: [`Actual::observe_with`] with the trunk ports).
-pub async fn reconcile_seen<N: System>(
+pub async fn reconcile_seen<N: System + Clone + 'static>(
     net: &N,
     desired: &Desired,
     mut log: impl FnMut(&Change),
@@ -1744,6 +1775,10 @@ pub async fn reconcile_seen<N: System>(
             };
             let (failing, result) = match (loaded, &first) {
                 (Err(e), Some(set)) => (set, Err(e)),
+                _ if creates_link(&change) => {
+                    log(&change);
+                    (&change, apply_whole(net, &change).await)
+                }
                 _ => {
                     log(&change);
                     (&change, apply(net, &actual, &change).await)
@@ -1823,20 +1858,10 @@ pub async fn reconcile_seen<N: System>(
                 },
             }
             if changes_links(&change) {
-                match &change {
-                    Change::CreateBridge { name, .. } => {
-                        mark_owned(net, name, OWNER_ALIAS).await?;
-                    }
-                    Change::CreateTunnel { name, alias, .. } => {
-                        mark_owned(net, name, alias).await?;
-                    }
-                    Change::CreateVeth { router, port, .. } => {
-                        mark_owned(net, router, OWNER_ALIAS).await?;
-                        mark_owned(net, port, OWNER_ALIAS).await?;
-                    }
-                    _ => {}
-                }
-                actual = observe().await?;
+                // Only the links are read anew: `apply` needs no more (the
+                // indexes), the rest of the round goes by what it saw at its
+                // start, and the next round reads all.
+                actual.links = links_by_name(net).await?;
             }
             applied.push(change);
         }
@@ -1890,6 +1915,8 @@ impl Refused {
                 moved: true,
                 ..
             } => self.hooks.contains(&(dev.clone(), *direction)),
+            // The qdisc would take the filters that stay with it.
+            Change::DelClsact { dev } => self.hooks.iter().any(|(d, _)| d == dev),
             _ => false,
         }
     }
@@ -1996,31 +2023,6 @@ fn note_left_out(left: &[String]) {
     }
 }
 
-/// Sets the owner alias on a freshly created link. If that fails the link is
-/// removed again so that no unmarked interface is left behind.
-async fn mark_owned<N: System>(net: &N, name: &str, alias: &str) -> Result<(), SysError> {
-    let link = net
-        .links()
-        .await?
-        .into_iter()
-        .find(|l| l.name == name)
-        .ok_or_else(|| {
-            SysError::new(
-                format!("mark {name} as managed"),
-                "interface not found after creation",
-            )
-        })?;
-    let update = LinkUpdate {
-        alias: Some(alias.to_string()),
-        ..LinkUpdate::default()
-    };
-    if let Err(e) = net.update_link(link.index, &update).await {
-        let _ = net.delete_link(link.index).await;
-        return Err(e);
-    }
-    Ok(())
-}
-
 /// Returns true if the changes alter which tunnel ports exist or how they
 /// forward (creation, deletion, isolation, attaching).
 pub fn ports_changed(changes: &[Change]) -> bool {
@@ -2095,12 +2097,7 @@ pub async fn teardown<N: System>(
 /// and without the tc state the rest is still removed (only rules on the
 /// trunk may then stay, which is reported).
 async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>), SysError> {
-    let links = net
-        .links()
-        .await?
-        .into_iter()
-        .map(|l| (l.name.clone(), l))
-        .collect();
+    let links = links_by_name(net).await?;
     let mut problems = Vec::new();
     let tc = net.tc_state().await.unwrap_or_else(|e| {
         problems.push(e.to_string());

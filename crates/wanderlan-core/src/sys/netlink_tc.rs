@@ -42,8 +42,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use rtnetlink::packet_core::{
-    NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage,
-    NetlinkPayload,
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+    NetlinkMessage, NetlinkPayload,
 };
 use rtnetlink::packet_route::RouteNetlinkMessage;
 use rtnetlink::packet_route::tc::{
@@ -503,24 +503,34 @@ impl Netlink {
         } else {
             Some(self.dump_guard().await)
         };
-        let mut req = NetlinkMessage::from(msg);
-        req.header.flags = NLM_F_REQUEST | flags;
-        let mut handle = self.handle().clone();
-        let mut responses = handle.request(req).map_err(|e| SysError::new(op, e))?;
-        let mut out = Vec::new();
-        while let Some(resp) = responses.next().await {
-            match resp.payload {
-                NetlinkPayload::Error(err) if err.code.is_some() => {
-                    return Err(SysError::new(op, rtnetlink::Error::NetlinkError(err)));
+        // A dump the kernel says was interrupted (its list changed
+        // meanwhile) runs again, as in [`Netlink::run_dump`].
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let mut req = NetlinkMessage::from(msg.clone());
+            req.header.flags = NLM_F_REQUEST | flags;
+            let mut handle = self.handle().clone();
+            let mut responses = handle.request(req).map_err(|e| SysError::new(op, e))?;
+            let mut out = Vec::new();
+            let mut interrupted = false;
+            while let Some(resp) = responses.next().await {
+                interrupted |= resp.header.flags & NLM_F_DUMP_INTR != 0;
+                match resp.payload {
+                    NetlinkPayload::Error(err) if err.code.is_some() => {
+                        return Err(SysError::new(op, rtnetlink::Error::NetlinkError(err)));
+                    }
+                    NetlinkPayload::InnerMessage(
+                        RouteNetlinkMessage::NewQueueDiscipline(m)
+                        | RouteNetlinkMessage::NewTrafficFilter(m),
+                    ) => out.push(m),
+                    _ => {}
                 }
-                NetlinkPayload::InnerMessage(
-                    RouteNetlinkMessage::NewQueueDiscipline(m)
-                    | RouteNetlinkMessage::NewTrafficFilter(m),
-                ) => out.push(m),
-                _ => {}
+            }
+            if !interrupted || flags & NLM_F_DUMP == 0 || tries >= super::netlink::DUMP_TRIES {
+                return Ok(out);
             }
         }
-        Ok(out)
     }
 
     async fn dump_filters(&self, index: u32, direction: Direction) -> SysResult<Vec<TcMessage>> {

@@ -96,6 +96,9 @@ pub enum LinkChange {
         /// Not usable yet (IPv6: the duplicate address detection runs).
         tentative: bool,
     },
+    /// Changes were lost (the buffer of the watch overflowed): any
+    /// interface may have changed (the event names none).
+    Lost,
 }
 
 /// Read access to the forwarding database.

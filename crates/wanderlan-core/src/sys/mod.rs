@@ -237,12 +237,11 @@ pub trait NetOps: Send + Sync {
     /// Lists all links.
     fn links(&self) -> impl Future<Output = SysResult<Vec<LinkState>>> + Send;
 
-    /// The interfaces with an IPv4 address, by index.
-    fn ipv4_links(&self) -> impl Future<Output = SysResult<BTreeSet<u32>>> + Send;
-
-    /// The interfaces with a global or unique local IPv6 address (not only
-    /// a link-local one), by index.
-    fn ipv6_links(&self) -> impl Future<Output = SysResult<BTreeSet<u32>>> + Send;
+    /// The interfaces with an IPv4 address, and those with a global or
+    /// unique local IPv6 address (not only a link-local one), by index.
+    fn address_links(
+        &self,
+    ) -> impl Future<Output = SysResult<(BTreeSet<u32>, BTreeSet<u32>)>> + Send;
 
     /// Lists the VLAN entries of all bridge ports (and bridges), by index.
     fn port_vlans(&self) -> impl Future<Output = SysResult<BTreeMap<u32, PortVlans>>> + Send;
@@ -315,6 +314,32 @@ pub trait NetOps: Send + Sync {
 
     /// Deletes a link.
     fn delete_link(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Labels the link `name` just created as wanderlan's (`alias`: the
+    /// kernel takes none with a new link), and deletes it again where that
+    /// fails: no link with a name of wanderlan stays without its label.
+    fn label_new(&self, name: &str, alias: &str) -> impl Future<Output = SysResult<()>> + Send {
+        async move {
+            let index = self
+                .links()
+                .await?
+                .into_iter()
+                .find(|l| l.name == name)
+                .map(|l| l.index)
+                .ok_or_else(|| {
+                    SysError::new(format!("label {name}"), "not there after creation")
+                })?;
+            let update = LinkUpdate {
+                alias: Some(alias.to_string()),
+                ..LinkUpdate::default()
+            };
+            if let Err(e) = self.update_link(index, &update).await {
+                let _ = self.delete_link(index).await;
+                return Err(e);
+            }
+            Ok(())
+        }
+    }
 
     /// Changes basic link attributes.
     fn update_link(
