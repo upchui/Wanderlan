@@ -17,18 +17,23 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   address until its lifetime ends, say). As `--confirm` waits for such a
   port, every change of the configuration was left to the countdown and
   rolled back unless confirmed. The warning, and with it the wait, now
-  come only for a port that the change makes a port of that trunk;
-  `wanderlan apply` and `wanderlan trunk` judge the ports the tunnels run
-  over the same way.
+  come only for a port that the change attaches: one that is not both in
+  a trunk of the confirmed configuration and a port of a bridge now. A
+  bridged port that only moves to another trunk does not hold it; the
+  port of a tunnel's own trunk does when the tunnel comes (until then it
+  is on no bridge). The warning in the log of each round no longer comes
+  for an attached port either (it came again with each new temporary
+  address). `wanderlan apply` and `wanderlan trunk` judge the ports the
+  tunnels run over the same way.
 
-### `--confirm` waits for a trunk port that carries the box in every command
+### `--confirm` waits in every command for a trunk port it attaches that carries the box
 
 - `wanderlan apply --confirm` already left a change unconfirmed when the
-  daemon warned that a trunk port carries the addresses of the box, its
-  default route or the tunnel packets; `wanderlan trunk … --confirm` and
-  the other commands that edit the configuration still confirmed it at
-  once, and a change that cut the box off stayed. They now leave it to
-  the countdown too, with the reason.
+  daemon warned that it attaches a trunk port that carries the addresses
+  of the box, its default route or the tunnel packets;
+  `wanderlan trunk … --confirm` and the other commands that edit the
+  configuration still confirmed it at once, and a change that cut the box
+  off stayed. They now leave it to the countdown too, with the reason.
 
 ### A server judges a push by the network it gets
 
@@ -164,15 +169,15 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   wait for the uplink, with their leases: their connections stay, and the
   gateway takes them up again. A port whose lease ends meanwhile goes.
 
-### `wanderlan apply --confirm` also waits when a trunk port carries the box
+### `wanderlan apply --confirm` also waits when it attaches a trunk port that carries the box
 
-- `wanderlan apply` warns of a trunk port that carries the addresses of
-  the box, its default route or its tunnel packets. With `--confirm` it
-  still confirmed such a change at once unless the port carried the
-  tunnels of this network; over a port with the box's address or default
-  route the tunnels of another network of the box may run. `--confirm`
-  now waits for those ports too and names them; `wanderlan confirm` keeps
-  the change once everything still works.
+- `wanderlan apply` warns of a trunk port it attaches that carries the
+  addresses of the box, its default route or its tunnel packets. With
+  `--confirm` it still confirmed such a change at once unless the port
+  carried the tunnels of this network; over a port with the box's address
+  or default route the tunnels of another network of the box may run.
+  `--confirm` now waits for those ports too and names them;
+  `wanderlan confirm` keeps the change once everything still works.
 
 ### `--dry-run` refuses a change while one waits, and an outdated one
 

@@ -1068,11 +1068,24 @@ impl Local {
     }
 
     /// The ports of each trunk here (`None`: the default one, else that of
-    /// the tunnel to a site) that are not in the same trunk of `before`
-    /// (all of them without it): those a change from `before` attaches. A
-    /// port in the same trunk already is attached, also while it keeps an
-    /// address of its own for a while.
-    pub fn new_trunk_ports(&self, before: Option<&Local>) -> Vec<(Option<SiteId>, Vec<String>)> {
+    /// the tunnel to a site) that a change from `before` (the confirmed
+    /// configuration; all of them without it) attaches. A port is attached
+    /// already where it is in a trunk of `before` and a port of a bridge now
+    /// (`bridged`): also while it keeps an address of its own for a while,
+    /// and in another trunk than before (tunnels with the same ports share
+    /// a segment). One of `before` that is not bridged is not: the trunk of
+    /// a tunnel that is not built has no segment.
+    pub fn new_trunk_ports(
+        &self,
+        before: Option<&Local>,
+        bridged: &BTreeSet<String>,
+    ) -> Vec<(Option<SiteId>, Vec<String>)> {
+        let attached = |port: &String| {
+            bridged.contains(port)
+                && before.is_some_and(|b| {
+                    b.trunk.contains(port) || b.tunnel_trunks.values().any(|t| t.contains(port))
+                })
+        };
         std::iter::once((None, &self.trunk))
             .chain(
                 self.tunnel_trunks
@@ -1080,12 +1093,7 @@ impl Local {
                     .map(|(site, ports)| (Some(*site), ports)),
             )
             .map(|(site, ports)| {
-                let had: &[String] = match (before, site) {
-                    (None, _) => &[],
-                    (Some(b), None) => &b.trunk,
-                    (Some(b), Some(site)) => b.tunnel_trunks.get(&site).map_or(&[], Vec::as_slice),
-                };
-                let new = ports.iter().filter(|p| !had.contains(p)).cloned();
+                let new = ports.iter().filter(|p| !attached(p)).cloned();
                 (site, new.collect())
             })
             .collect()
@@ -1314,6 +1322,44 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("the tunnel to lab has the same ports")),
             "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_trunk_port_is_attached_where_it_was_confirmed_and_is_bridged() {
+        let confirmed = Local {
+            trunk: ports(&["eth1"]),
+            tunnel_trunks: BTreeMap::from([(id("lab"), ports(&["eth2"]))]),
+            ..Local::default()
+        };
+        let new = |local: &Local, before, bridged: &[&str]| {
+            let bridged: BTreeSet<String> = ports(bridged).into_iter().collect();
+            local
+                .new_trunk_ports(before, &bridged)
+                .into_iter()
+                .flat_map(|(_, p)| p)
+                .collect::<Vec<_>>()
+        };
+        // The trunk of a tunnel not built is on no bridge: its port is new
+        // once the tunnel comes.
+        assert_eq!(new(&confirmed, Some(&confirmed), &["eth1"]), ["eth2"]);
+        // A bridged port that moves to another trunk stays attached.
+        let mut local = confirmed.clone();
+        local.tunnel_trunks.insert(id("dc"), ports(&["eth1"]));
+        local.trunk = ports(&["eth2"]);
+        local.tunnel_trunks.remove(&id("lab"));
+        assert!(new(&local, Some(&confirmed), &["eth1", "eth2"]).is_empty());
+        // A port only in the running configuration (a change that waits)
+        // is new, though bridged.
+        local.trunk.push("eth3".into());
+        assert_eq!(
+            new(&local, Some(&confirmed), &["eth1", "eth2", "eth3"]),
+            ["eth3"]
+        );
+        // Without a confirmed configuration all of them are.
+        assert_eq!(
+            new(&local, None, &["eth1", "eth2", "eth3"]),
+            ["eth2", "eth3", "eth1"]
         );
     }
 

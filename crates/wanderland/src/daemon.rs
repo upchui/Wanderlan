@@ -3210,11 +3210,16 @@ impl Controller {
         self.refresh_breakout(&cfg).await;
         // A trunk port with the box's address, default route or tunnel
         // packets, seen before it is attached: once per text (again when it
-        // comes back after being gone).
-        let trunks: Vec<String> = std::iter::once(&cfg.local.trunk)
-            .chain(cfg.local.tunnel_trunks.values())
-            .flatten()
-            .cloned()
+        // comes back after being gone). Not one attached already (as the
+        // last reconcile saw the links), which may keep an address for a
+        // while: no change waits for it.
+        let bridged = self.bridged_ports(self.reconcile_interval).await;
+        let confirmed = self.confirmed.as_ref().map(|c| &c.local);
+        let trunks: Vec<String> = cfg
+            .local
+            .new_trunk_ports(confirmed, &bridged)
+            .into_iter()
+            .flat_map(|(_, ports)| ports)
             .collect::<BTreeSet<String>>()
             .into_iter()
             .collect();

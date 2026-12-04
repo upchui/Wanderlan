@@ -54,9 +54,11 @@ Commands that change the configuration (`apply`, `new`, `online`,
 `offline`, `manage`, `role`, `rename`, `site`, `vlans`, `map`, `trunk`,
 `own-vlans`, `tunnel-vlans`, `breakout`, `forward`, `settings`) take the
 same three flags: `--confirm` confirms right away, except where the change
-makes a port a trunk port that carries the box's addresses, its default
-route or the tunnel packets (the daemon warns of it; `apply` and `trunk`
-also look which ports the tunnels run over): then the change is applied
+attaches a trunk port that carries the box's addresses, its default route
+or the tunnel packets (one is attached already where it is in a trunk of
+the confirmed configuration and a port of a bridge; the daemon warns of the
+others; `apply` and `trunk` also look which ports the tunnels run over):
+then the change is applied
 and its countdown runs, with the reason, and the command still ends with
 exit code 0. Without it, run
 `wanderlan confirm` within the commit timeout, or within `--timeout`

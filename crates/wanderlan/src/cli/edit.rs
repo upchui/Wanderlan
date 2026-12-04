@@ -322,17 +322,23 @@ pub(super) fn carrying_box(warnings: &[Diagnostic]) -> BTreeMap<String, String> 
         .collect()
 }
 
-/// The ports that a change from `before` (see
-/// [`config::Local::new_trunk_ports`]) makes trunk ports of `local` and that
-/// carry tunnels (`carrying`, as the interfaces were before the change),
-/// each with it in words.
+/// The ports that a change from `before` (the confirmed configuration: the
+/// running one once no change waits) attaches as trunk ports of `local`
+/// and that carry tunnels (`carrying`, as the interfaces were before the
+/// change: one a port of a bridge then is attached already where `before`
+/// has it, see [`config::Local::new_trunk_ports`]), each with it in words.
 pub(super) fn carrying_trunks(
     local: &config::Local,
     before: Option<&config::Local>,
     carrying: &[Interface],
 ) -> BTreeMap<String, String> {
+    let bridged: BTreeSet<String> = carrying
+        .iter()
+        .filter(|i| i.master.is_some())
+        .map(|i| i.name.clone())
+        .collect();
     let ports: BTreeSet<String> = local
-        .new_trunk_ports(before)
+        .new_trunk_ports(before, &bridged)
         .into_iter()
         .flat_map(|(_, ports)| ports)
         .collect();
@@ -356,19 +362,19 @@ mod tests {
 
     #[test]
     fn a_trunk_port_that_carries_the_tunnels_holds_the_confirmation() {
-        let interface = |name: &str, carries: &[&str]| Interface {
+        let interface = |name: &str, carries: &[&str], master: Option<&str>| Interface {
             name: name.into(),
             kind: String::new(),
             up: true,
-            master: None,
+            master: master.map(Into::into),
             mtu: 1500,
             managed: false,
             carries: carries.iter().map(ToString::to_string).collect(),
         };
         let carrying = [
-            interface("eth0", &["office"]),
-            interface("eth2", &["lab"]),
-            interface("eth3", &[]),
+            interface("eth0", &["office"], Some("br0")),
+            interface("eth2", &["lab"], None),
+            interface("eth3", &[], None),
         ];
         let mut local = config::Local {
             trunk: vec!["eth1".into(), "eth3".into()],
@@ -392,9 +398,9 @@ mod tests {
                 "trunk port eth2 carries the tunnels to lab"
             ]
         );
-        // A port in the same trunk before is attached already, though the
-        // tunnels run over it (by an address it keeps for a while); one
-        // that moves from another trunk is not.
+        // A port of a trunk before that is a port of a bridge is attached
+        // already, though the tunnels run over it (by an address it keeps
+        // for a while); one on no bridge is not.
         let mut before = local.clone();
         before.tunnel_trunks.clear();
         before.trunk.push("eth2".into());

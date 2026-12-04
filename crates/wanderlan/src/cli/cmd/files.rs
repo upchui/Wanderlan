@@ -94,7 +94,8 @@ pub(crate) async fn apply(
     }
     // The ports the tunnels run over now: one of them that the change makes
     // a trunk port holds `--confirm` (as in `wanderlan trunk`). Which are
-    // trunk ports already: `local.toml` before it (none if unreadable).
+    // attached already: those of `local.toml` before it (none if
+    // unreadable) that are ports of a bridge now.
     let (carrying, before) = if change.confirm {
         let interfaces: Vec<Interface> = client.call(Request::Interfaces).await?;
         let carrying: Vec<Interface> = interfaces

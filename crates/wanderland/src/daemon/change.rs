@@ -322,17 +322,35 @@ impl Controller {
         config::parse_local(&local, None).ok()?.local.bridge
     }
 
+    /// The ports of a bridge, as the links at most `max_age` old show them
+    /// (none where they cannot be read): a trunk port of the confirmed
+    /// configuration among them is attached (see
+    /// [`config::Local::new_trunk_ports`]).
+    pub(super) async fn bridged_ports(&self, max_age: Duration) -> BTreeSet<String> {
+        self.links(max_age).await.map_or_else(
+            |_| BTreeSet::new(),
+            |links| {
+                links
+                    .iter()
+                    .filter(|l| l.master.is_some())
+                    .map(|l| l.name.clone())
+                    .collect()
+            },
+        )
+    }
+
     /// Trunk ports that carry the box itself (as the last round saw the
     /// interfaces), before they are attached: a warning each, for a port
-    /// that is not in the same trunk of the confirmed configuration (one
-    /// there is attached, also while it keeps an address for a while; a
-    /// change that waits does not attach its ports for good). And a bridge
-    /// of the default trunk with a new name: its ports are off a bridge for
-    /// a moment.
-    fn trunk_warnings(&self, cfg: &Config) -> Vec<Diagnostic> {
+    /// that is not attached already (see [`config::Local::new_trunk_ports`]:
+    /// one is, also while it keeps an address for a while; a change that
+    /// waits does not attach its ports for good). And a bridge of the
+    /// default trunk with a new name: its ports are off a bridge for a
+    /// moment.
+    async fn trunk_warnings(&self, cfg: &Config) -> Vec<Diagnostic> {
         let confirmed = self.confirmed.as_ref().map(|c| &c.local);
+        let bridged = self.bridged_ports(KERNEL_TTL).await;
         let mut warnings = Vec::new();
-        for (site, ports) in cfg.local.new_trunk_ports(confirmed) {
+        for (site, ports) in cfg.local.new_trunk_ports(confirmed, &bridged) {
             let path = site.map_or_else(|| "trunk".to_string(), |s| format!("tunnels.{s}.trunk"));
             let problems = crate::trunk_check::trunk_problems(
                 &ports,
@@ -382,7 +400,7 @@ impl Controller {
                 if let Some(me) = self.own_id() {
                     sync::claim_own_id(&mut cfg.network, &mut cfg.local, me);
                 }
-                warnings.extend(self.trunk_warnings(&cfg));
+                warnings.extend(self.trunk_warnings(&cfg).await);
                 let refused = match bridge {
                     Err(e) => Some(e),
                     Ok(()) => self
@@ -511,7 +529,7 @@ impl Controller {
             Ok(uplinks) => self.runtime.uplinks = uplinks,
             Err(e) => debug!("{e}"),
         }
-        warnings.extend(self.trunk_warnings(&cfg));
+        warnings.extend(self.trunk_warnings(&cfg).await);
         let diff = self.diff_against_running(&cfg);
         // Within the range of commit_timeout: a huge value from the API
         // would never roll back (or overflow the deadline).
