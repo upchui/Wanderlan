@@ -10,6 +10,13 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Unreadable output of nft no longer counts as the old table gone
+
+- Output of `nft -j` that could not be read counted as "no table `bridge
+  wanderlan`", which is not looked for again while the daemon runs: what
+  1.1.x left in it stayed. It is now an error, and the next round reads
+  again.
+
 ### An interface that goes away no longer fails the breakout
 
 - An interface that went away while the breakout was put in place (a

@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::SysResult;
 use super::nft_ip::{apply_script, list_tables, nft_json};
 use super::tc::{COOKIE_PREFIX, Direction, TcRule};
+use super::{SysError, SysResult};
 
 /// Name of the nftables table (family bridge).
 pub const TABLE: &str = "wanderlan";
@@ -312,25 +312,43 @@ fn text<'a>(object: &'a serde_json::Value, key: &str) -> &'a str {
         .unwrap_or_default()
 }
 
+/// The output of `nft -j` read: what is no output of it (cut off, not JSON,
+/// without its list) is an error, not an empty ruleset.
+fn read_json(what: &str, json: &str) -> SysResult<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| SysError::new(what, format!("unreadable output of nft -j: {e}")))?;
+    if value
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+    {
+        return Err(SysError::new(
+            what,
+            "unreadable output of nft -j: no list \"nftables\"",
+        ));
+    }
+    Ok(value)
+}
+
 /// True if the table is in the output of `nft -j list tables`.
-fn table_there(json: &str) -> bool {
-    let json: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+fn table_there(json: &str) -> SysResult<bool> {
+    let json = read_json("list nftables tables", json)?;
     let bridge = |t: &serde_json::Value| text(t, "family") == "bridge" && text(t, "name") == TABLE;
-    objects(&json, "table").any(bridge)
+    Ok(objects(&json, "table").any(bridge))
 }
 
 /// The rules of the output of `nft -j list table bridge wanderlan`: their
 /// chain and comment.
-fn rules_of(json: &str) -> Vec<(String, String)> {
-    let json: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
-    objects(&json, "rule")
+fn rules_of(json: &str) -> SysResult<Vec<(String, String)>> {
+    let json = read_json("list nftables table bridge wanderlan", json)?;
+    Ok(objects(&json, "rule")
         .map(|r| (text(r, "chain").to_string(), text(r, "comment").to_string()))
-        .collect()
+        .collect())
 }
 
 impl NftOps for NftCli {
     async fn nft_state(&self) -> SysResult<Option<NftState>> {
-        if !table_there(&list_tables().await?) {
+        if !table_there(&list_tables().await?)? {
             return Ok(None);
         }
         let ruleset = nft_json(
@@ -338,7 +356,7 @@ impl NftOps for NftCli {
             &["list", "table", "bridge", TABLE],
         )
         .await?;
-        let rules = rules_of(&ruleset);
+        let rules = rules_of(&ruleset)?;
         let rules: Vec<(&str, &str)> = rules
             .iter()
             .map(|(chain, comment)| (chain.as_str(), comment.as_str()))
@@ -557,16 +575,20 @@ mod tests {
         );
     }
 
-    /// Counts the reads of the table.
+    /// Counts the reads of the table (failing while `fail` is set).
     #[derive(Default)]
     struct Counting {
         reads: std::sync::atomic::AtomicUsize,
+        fail: std::sync::atomic::AtomicBool,
     }
 
     impl NftOps for Counting {
         async fn nft_state(&self) -> SysResult<Option<NftState>> {
             self.reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(SysError::new("list", "unreadable output of nft -j"));
+            }
             Ok(Some(NftState::default()))
         }
         async fn delete_table(&self) -> SysResult<()> {
@@ -594,6 +616,19 @@ mod tests {
         short.delete_table().await.unwrap();
         assert_eq!(short.nft_state().await.unwrap(), None);
         assert_eq!(reads(&short), 2, "gone for good");
+        // A read that failed is not remembered: the next one reads again.
+        let flaky = CachedNft::new(Counting::default(), Duration::from_secs(60));
+        flaky
+            .inner
+            .fail
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(flaky.nft_state().await.is_err());
+        flaky
+            .inner
+            .fail
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(flaky.nft_state().await.unwrap(), Some(NftState::default()));
+        assert_eq!(reads(&flaky), 2);
     }
 
     /// The table and its rules from the output of `nft -j`.
@@ -602,9 +637,15 @@ mod tests {
         let tables = r#"{"nftables": [{"metainfo": {"version": "1.1.3"}},
             {"table": {"family": "inet", "name": "wanderlan", "handle": 1}},
             {"table": {"family": "bridge", "name": "wanderlan", "handle": 2}}]}"#;
-        assert!(table_there(tables));
-        assert!(!table_there(&tables.replace("bridge", "ip")));
-        assert!(!table_there("no json"));
+        assert!(table_there(tables).unwrap());
+        assert!(!table_there(&tables.replace("bridge", "ip")).unwrap());
+        // What nft did not write (cut off, something else) says nothing
+        // about the table: an error, not "gone" (which is never looked at
+        // again).
+        assert!(table_there("no json").is_err());
+        assert!(table_there(&tables[..40]).is_err());
+        assert!(table_there("{}").is_err());
+        assert!(rules_of("").is_err());
         let table = r#"{"nftables": [{"metainfo": {"version": "1.1.3"}},
             {"table": {"family": "bridge", "name": "wanderlan", "handle": 2}},
             {"chain": {"family": "bridge", "table": "wanderlan", "name": "wl-mss", "handle": 1}},
@@ -613,7 +654,7 @@ mod tests {
             {"rule": {"family": "bridge", "table": "wanderlan", "chain": "forward", "handle": 4,
               "expr": []}}]}"#;
         assert_eq!(
-            rules_of(table),
+            rules_of(table).unwrap(),
             [
                 ("wl-mss".to_string(), "wl mss oif vx-a ip 1318".to_string()),
                 ("forward".to_string(), String::new()),
