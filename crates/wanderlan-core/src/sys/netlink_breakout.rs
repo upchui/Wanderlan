@@ -727,9 +727,9 @@ impl BreakoutOps for LinuxSystem {
                 )
                 .await?;
             }
-            // The last breakout went (the daemon goes on; at the stop the
-            // teardown does it): its rules in Docker's chain too.
-            super::breakout::remove_docker_accept().await;
+            // (Its rules in Docker's chain go with the last breakout
+            // configured on the box, which the daemon knows, and at the
+            // teardown.)
         } else if nft != want.nft
             || old_bridge
             || fastpath_devices(nft.as_ref()).await? != want.fastpath

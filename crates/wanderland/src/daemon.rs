@@ -476,9 +476,6 @@ struct Controller {
     /// Base chains of other firewalls that drop forwarded packets (only
     /// read while this site has a breakout).
     forward_drops: Vec<String>,
-    /// This network put the rules of the breakouts into Docker's chain
-    /// (see `refresh_breakout`).
-    docker_rules: bool,
     /// What this site (a client) reported of its breakouts to its server.
     reporting: report::Reporting,
     /// The breakouts the clients of this site (a server) reported, with
@@ -890,7 +887,6 @@ impl Controller {
             started_ms: history::now_ms(),
             started: Instant::now(),
             forward_drops: Vec::new(),
-            docker_rules: false,
             reporting: report::Reporting::default(),
             client_reports: BTreeMap::new(),
             suspects: BTreeMap::new(),
@@ -3787,27 +3783,23 @@ impl Controller {
         if !breaks {
             self.runtime.sysctls.clear();
             self.forward_drops.clear();
-            // Its rules in Docker's chain go with the last one configured,
-            // also where none was set up (else they go with it), unless
-            // another network of the box keeps them.
-            if std::mem::take(&mut self.docker_rules) {
-                wanderlan_core::sys::breakout::remove_docker_accept_unless(|| {
-                    self.host.others_break_out(&self.network)
-                })
-                .await;
-            }
+            // The rules in Docker's chain go with the last one configured
+            // on the box, also where none was set up, unless another
+            // network of the box keeps them.
+            self.host.remove_docker_rules().await;
             return;
         }
         // Where Docker's chain FORWARD drops what it does not accept, its
         // chain DOCKER-USER, where it goes first, accepts the packets of
-        // the breakouts, first (taken out again with them, see
-        // `set_breakout` and above, and at the end).
+        // the breakouts, first (taken out again with the last one of the
+        // box, see above and `Host::reset`, and at the end).
         let chains = wanderlan_core::sys::breakout::read_forward_chains().await;
         let mut accepted = Vec::new();
         let mut failed = Vec::new();
         for family in chains.docker_dropping() {
-            self.docker_rules = true;
-            match wanderlan_core::sys::breakout::ensure_docker_accept(family).await {
+            let ensured = wanderlan_core::sys::breakout::ensure_docker_accept(family).await;
+            self.host.note_docker_rules();
+            match ensured {
                 Ok(added) => {
                     if added {
                         self.events.info(format!(

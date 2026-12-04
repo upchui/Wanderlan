@@ -76,6 +76,9 @@ pub struct Host {
     /// (set up or not): they keep the rules of the breakouts in Docker's
     /// chain.
     breakouts: std::sync::Mutex<BTreeSet<String>>,
+    /// A network put the rules of the breakouts into Docker's chain, and
+    /// none took them out since (see [`Self::remove_docker_rules`]).
+    docker_rules: AtomicBool,
     /// Counts the reconciles that changed the box.
     applied: watch::Sender<u64>,
     /// Counts the reconciles that made a change (also one that failed
@@ -165,6 +168,7 @@ impl Host {
             ports: std::sync::Mutex::new(BTreeMap::new()),
             trunks: std::sync::Mutex::new(BTreeMap::new()),
             breakouts: std::sync::Mutex::new(BTreeSet::new()),
+            docker_rules: AtomicBool::new(false),
             applied: watch::Sender::new(0),
             changed: AtomicU64::new(0),
             own: std::sync::Mutex::new(OwnChanges::default()),
@@ -304,14 +308,38 @@ impl Host {
         }
     }
 
-    /// True if another network of the box than `network` breaks out or
-    /// forwards ports.
-    pub fn others_break_out(&self, network: &str) -> bool {
-        self.breakouts
+    /// True if a network of the box breaks out or forwards ports.
+    fn breaks_out(&self) -> bool {
+        !self
+            .breakouts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|n| n != network)
+            .is_empty()
+    }
+
+    /// A network put the rules of the breakouts into Docker's chain (or
+    /// tried to: also half of them stay): they go with the last network of
+    /// the box that breaks out or forwards ports. Noted after they went
+    /// in: a removal that had the turn of the rules before cannot take the
+    /// note away.
+    pub fn note_docker_rules(&self) {
+        self.docker_rules.store(true, Ordering::Relaxed);
+    }
+
+    /// Takes the rules of the breakouts out of Docker's chain where a
+    /// network put them there and no network of the box breaks out or
+    /// forwards ports any more (as configured: also one never set up). Each
+    /// network notes that it does ([`Self::note_breakout`]) before it puts
+    /// them in; asked in the turn of the rules, so a network that just
+    /// began to keep them is not undone.
+    pub async fn remove_docker_rules(&self) {
+        if !self.docker_rules.load(Ordering::Relaxed) {
+            return;
+        }
+        wanderlan_core::sys::breakout::remove_docker_accept_unless(|| {
+            self.breaks_out() || !self.docker_rules.swap(false, Ordering::Relaxed)
+        })
+        .await;
     }
 
     /// The box as the networks in `wants` want it (`replace`: network,
@@ -566,9 +594,15 @@ impl Host {
             on_change(c);
         };
         if others {
-            self.apply(&state.wants, network, None, on_change)
+            let result = self
+                .apply(&state.wants, network, None, on_change)
                 .await
-                .map(|applied| applied.changes)
+                .map(|applied| applied.changes);
+            drop((changes, state));
+            // Its rules in Docker's chain, unless another network keeps
+            // them (the teardown below takes them out by itself).
+            self.remove_docker_rules().await;
+            result
         } else {
             // (As a reconcile: a hanging call must not block the others.)
             let result =

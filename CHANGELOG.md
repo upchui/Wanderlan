@@ -64,8 +64,10 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   between the two, they stayed behind. They now go at every stop and
   cleanup, first, also where the interfaces of the box cannot be read.
   And while the daemon runs, a breakout or port forward removed before
-  its VLAN was on the trunk left them too: they now go with the last one
-  configured on the box (another network's keeps them).
+  its VLAN was on the trunk left them too, as did a reset or the removal
+  of its network while other networks of the box stayed: they now go
+  with the last one configured on the box, also by a reset or removal
+  (another network's keeps them, also one not in place yet).
 
 ### The rules of the breakouts stay first in Docker's chain
 
