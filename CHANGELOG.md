@@ -10,6 +10,16 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A site known only by its name must have the identity that answered
+
+- A site that knows a peer only by its name (a network written by hand)
+  fetches the network from the peer's address and takes the identity the
+  box there proves. It took the network even if that network gave the
+  peer another identity, or none of its own. It now takes it only if the
+  peer's entry carries exactly the identity that answered; else it says
+  "Cannot fetch the configuration from …: the box there answers as
+  identity …, but its network gives that site …".
+
 ### The shaper's overhead is read back and put right
 
 - The shaper of a tunnel got the overhead of its encapsulation (54 bytes,

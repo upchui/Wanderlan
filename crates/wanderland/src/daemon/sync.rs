@@ -494,17 +494,21 @@ impl Controller {
             ),
             (_, None) => {}
         }
-        self.fetching = true;
-        let inputs = self.inputs.clone();
         // Authenticated with the key of the peer; one whose identity this
         // site does not know yet (named by hand) gives it (and serves this
-        // site only if it knows this one's).
+        // site only if it knows this one's), and its network must give that
+        // site this identity (see `trusted`).
         let keys = self.peer_keys.get(&peer).cloned();
+        let Some(ours) = self.confirmed.as_ref().map(|c| c.network.clone()) else {
+            return;
+        };
+        self.fetching = true;
+        let inputs = self.inputs.clone();
         let local = self.own_address();
         tokio::spawn(async move {
             let result = match keys {
                 Some(k) => sync_net::fetch_sync(target, local, me.id(), k.id, &k.keys).await,
-                None => sync_net::fetch_trusting(target, local, &me).await,
+                None => fetch_trusting(target, local, &me, peer, &ours).await,
             }
             .map_err(|e| format!("{e:#}"));
             let _ = inputs.send(Input::Fetched { peer, mode, result }).await;
@@ -1340,9 +1344,93 @@ fn keep_claims(old: &Network, network: &mut Network, received: &Records) -> bool
     changed
 }
 
+/// [`sync_net::fetch_trusting`] from `peer` at `target`: its network only
+/// if it gives that site the identity that answered (see [`trusted`]).
+async fn fetch_trusting(
+    target: SocketAddr,
+    local: Option<IpAddr>,
+    me: &Identity,
+    peer: SiteId,
+    ours: &Network,
+) -> anyhow::Result<String> {
+    let (server, text) = sync_net::fetch_trusting(target, local, me).await?;
+    trusted(ours, peer, server, &text)?;
+    Ok(text)
+}
+
+/// Whether the network `text`, fetched from `peer` (a site whose identity
+/// this site does not know yet), may be taken: the box that answered at the
+/// address of that site proved the key of `server`, and the network must
+/// give that site exactly this identity (its entry, or the one that claims
+/// it, see [`wanderlan_core::rename::rekeys`]). Else this site would take
+/// an identity for it that no box proved, or none. A text that cannot be
+/// read is left to the takeover, which takes nothing of it.
+fn trusted(ours: &Network, peer: SiteId, server: SiteId, text: &str) -> anyhow::Result<()> {
+    let Ok(Some(theirs)) = config::parse_network_in(text, Some(ours)).map(|p| p.network) else {
+        return Ok(());
+    };
+    let entry = if theirs.site(peer).is_some() {
+        Some(peer)
+    } else {
+        wanderlan_core::rename::rekeys(ours, &theirs)
+            .into_iter()
+            .find_map(|(from, to)| (from == peer).then_some(to))
+    };
+    let proved = server.fingerprint();
+    match entry {
+        Some(id) if id == server => Ok(()),
+        Some(id) if id.is_provisional() => anyhow::bail!(
+            "the box there answers as identity {proved}, but its network gives that site no identity of its own; not used"
+        ),
+        Some(id) => anyhow::bail!(
+            "the box there answers as identity {proved}, but its network gives that site identity {}; not used",
+            id.fingerprint()
+        ),
+        None => anyhow::bail!(
+            "the box there answers as identity {proved}, but its network has no entry of that site with it; not used"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_network_fetched_trusting_must_give_the_site_the_identity_that_answered() {
+        let text = "[network]\nvlans = \"10\"\nrevision = 3\n\n[site.a]\naddress = \"10.0.0.1\"\n\n[site.b]\naddress = \"10.0.0.2\"\nserver = \"a\"\n";
+        let ours = config::parse_network(text).unwrap().network.unwrap();
+        // b knows a only by its name.
+        let a = SiteId::provisional("a");
+        let proved = Identity::from_secret([1; 32]).id();
+        let other = Identity::from_secret([2; 32]).id();
+        let fetched = |id: Option<SiteId>| {
+            let mut theirs = ours.clone();
+            if let Some(id) = id {
+                theirs.rekey(a, id);
+            }
+            theirs.revision += 1;
+            render_network(&theirs)
+        };
+        // a claimed the identity that answered: taken.
+        trusted(&ours, a, proved, &fetched(Some(proved))).unwrap();
+        // Another one, or none of its own: not taken.
+        let err = trusted(&ours, a, proved, &fetched(Some(other))).unwrap_err();
+        assert!(err.to_string().contains(&other.fingerprint()), "{err:#}");
+        let err = trusted(&ours, a, proved, &fetched(None)).unwrap_err();
+        assert!(
+            err.to_string().contains("no identity of its own"),
+            "{err:#}"
+        );
+        // Nor without an entry of a.
+        let mut gone = ours.clone();
+        gone.rekey(a, proved);
+        if let Some(site) = gone.site_mut(proved) {
+            site.address = "10.0.0.9".parse().unwrap();
+        }
+        let err = trusted(&ours, a, proved, &render_network(&gone)).unwrap_err();
+        assert!(err.to_string().contains("no entry"), "{err:#}");
+    }
 
     #[test]
     fn a_rejected_configuration_gets_another_chance_later() {

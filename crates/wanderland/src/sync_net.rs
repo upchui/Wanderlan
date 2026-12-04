@@ -13,7 +13,8 @@
 //!   replay nor a box at a peer's address gets or gives a network. A site
 //!   that does not know the identity of the server yet (a site written by
 //!   hand with its name) takes the one the server gives and fetches with
-//!   it ([`fetch_trusting`]); the server still checks the asking site's
+//!   it ([`fetch_trusting`]), and takes the network only if it gives that
+//!   site exactly this identity; the server still checks the asking site's
 //!   key. A direct peer the server knows only by its name in turn fetches
 //!   from its address with the identity it claims (a key no site of the
 //!   network has, see [`Unnamed`]), and pushes nothing: else two sites
@@ -623,7 +624,7 @@ pub async fn fetch_sync(
     expect: SiteId,
     keys: &PairKeys,
 ) -> Result<String> {
-    let text = exchange(peer, local, me, Server::Known(expect, keys), "").await?;
+    let (_, text) = exchange(peer, local, me, Server::Known(expect, keys), "").await?;
     if text.trim().is_empty() {
         bail!("{peer} sent an empty configuration");
     }
@@ -633,17 +634,20 @@ pub async fn fetch_sync(
 /// Fetches the network configuration from a peer whose identity this site
 /// does not know yet (a site written by hand with its name): it takes the
 /// identity the peer answers with (and the peer checks this site's key, it
-/// serves only sites it knows). Over IPv6 from `local`.
+/// serves only sites it knows). Returns that identity with the network: the
+/// network counts only if its entry of that site carries exactly this
+/// identity (the caller checks), else the box that answers there could
+/// give that site an identity no box proved. Over IPv6 from `local`.
 pub async fn fetch_trusting(
     peer: SocketAddr,
     local: Option<IpAddr>,
     me: &Identity,
-) -> Result<String> {
-    let text = exchange(peer, local, me.id(), Server::Unknown(me), "").await?;
+) -> Result<(SiteId, String)> {
+    let (server, text) = exchange(peer, local, me.id(), Server::Unknown(me), "").await?;
     if text.trim().is_empty() {
         bail!("{peer} sent an empty configuration");
     }
-    Ok(text)
+    Ok((server, text))
 }
 
 /// The server of an exchange: its identity and the keys towards it, or
@@ -665,18 +669,19 @@ pub async fn push_sync(
 ) -> Result<PushAnswer> {
     exchange(peer, local, me, Server::Known(expect, keys), network)
         .await
-        .map(|text| PushAnswer::parse(&text))
+        .map(|(_, text)| PushAnswer::parse(&text))
 }
 
 /// One authenticated exchange: `body` there, the answer back, within
 /// [`EXCHANGE_TIMEOUT`] (a push or a fetch that hangs holds back the next).
+/// Returns the identity the server proved, with its answer.
 async fn exchange(
     peer: SocketAddr,
     local: Option<IpAddr>,
     me: SiteId,
     server: Server<'_>,
     body: &str,
-) -> Result<String> {
+) -> Result<(SiteId, String)> {
     tokio::time::timeout(
         EXCHANGE_TIMEOUT,
         exchange_steps(peer, local, me, server, body),
@@ -692,7 +697,7 @@ async fn exchange_steps(
     me: SiteId,
     server_is: Server<'_>,
     body: &str,
-) -> Result<String> {
+) -> Result<(SiteId, String)> {
     let stream = tokio::time::timeout(TIMEOUT, crate::net::connect(peer, local))
         .await
         .context("timeout while connecting")?
@@ -751,7 +756,8 @@ async fn exchange_steps(
     if !keys.sync_verify(&[LABEL_REPLY, &client_nonce, &server_nonce, &answer], &tag) {
         bail!("{peer} answered with a wrong tag; not used");
     }
-    String::from_utf8(answer).context("the answer is not text")
+    let answer = String::from_utf8(answer).context("the answer is not text")?;
+    Ok((server, answer))
 }
 
 #[cfg(test)]
@@ -818,7 +824,7 @@ mod tests {
         // it takes the one b gives; b still knows only a.
         assert_eq!(
             fetch_trusting(addr, None, &a).await.unwrap(),
-            "the network\n"
+            (b.id(), "the network\n".to_string())
         );
         let err = fetch_trusting(addr, None, &c).await.unwrap_err();
         assert!(err.to_string().contains("unknown identity"), "{err:#}");
@@ -882,7 +888,10 @@ mod tests {
         .await;
         // a (written by hand with its name at b) fetches what it may see,
         // with the key it claims, and b's identity comes with it.
-        assert_eq!(fetch_trusting(addr, None, &a).await.unwrap(), "for a\n");
+        assert_eq!(
+            fetch_trusting(addr, None, &a).await.unwrap(),
+            (b.id(), "for a\n".to_string())
+        );
         let ab = a.pair(&b.id()).unwrap();
         assert_eq!(
             fetch_sync(addr, None, a.id(), b.id(), &ab).await.unwrap(),
