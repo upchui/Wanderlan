@@ -817,12 +817,13 @@ impl BreakoutOps for LinuxSystem {
 /// lets in any more ([`still_open`]), once their tables are written; the
 /// uplink each came in at is that of `uplinks` with the address it came
 /// to. A failure is logged (a kernel without `nf_conntrack_netlink`): the
-/// tables are in place either way. Off the runtime's threads: each answer
-/// may take up to [`ct::TIMEOUT_SECS`].
+/// tables are in place either way; one connection that cannot be cut does
+/// not keep the others. Off the runtime's threads: each answer may take up
+/// to [`ct::TIMEOUT_SECS`].
 async fn cut_closed(specs: &[BreakoutSpec], uplinks: &Uplinks) {
     let specs = specs.to_vec();
     let at = uplink_of_address(uplinks);
-    let cut = tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
+    let cut = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         let mut found = ct::opened()?;
         for f in &mut found {
             f.conn.uplink = at.get(&f.at).cloned().flatten();
@@ -831,16 +832,24 @@ async fn cut_closed(specs: &[BreakoutSpec], uplinks: &Uplinks) {
             .iter()
             .filter(|f| !still_open(&specs, &f.conn))
             .collect();
-        ct::delete(&closed)?;
-        Ok(closed.len())
+        let (went, error) = ct::delete(&closed);
+        Ok((went, closed.len() - went, error))
     })
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(e)));
     match cut {
-        Ok(0) => {}
-        Ok(n) => tracing::info!(
-            "Cut {n} connections of port forwards or mappings that are no longer open"
-        ),
+        Ok((went, left, error)) => {
+            if went > 0 {
+                tracing::info!(
+                    "Cut {went} connections of port forwards or mappings that are no longer open"
+                );
+            }
+            if let Some(e) = error {
+                tracing::warn!(
+                    "Cannot cut {left} connections of port forwards or mappings that are no longer open: {e}"
+                );
+            }
+        }
         Err(e) => tracing::warn!(
             "Cut the connections of port forwards or mappings that are no longer open: {e}"
         ),
@@ -937,24 +946,52 @@ mod ct {
     }
 
     /// Deletes the connections `found`, one after the other over one socket
-    /// (one gone meanwhile is no error).
-    pub(super) fn delete(found: &[&Found]) -> io::Result<()> {
+    /// ([`each`]): how many went, and the first error of the others.
+    pub(super) fn delete(found: &[&Found]) -> (usize, Option<io::Error>) {
         if found.is_empty() {
-            return Ok(());
+            return (0, None);
         }
-        let fd = socket()?;
-        for f in found {
+        let fd = match socket() {
+            Ok(fd) => fd,
+            Err(e) => return (0, Some(e)),
+        };
+        each(found, |f| {
             let attrs = attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &f.orig);
             send(
                 &fd,
                 &message(CT_DELETE, NLM_F_REQUEST | NLM_F_ACK, f.family, &attrs),
             )?;
-            match receive(&fd, |_, _| {}) {
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-                other => other?,
+            receive(&fd, |_, _| {})
+        })
+    }
+
+    /// `delete_one` for each of `items`: how many went (one gone meanwhile
+    /// too), and the first error of the others. One that fails does not
+    /// keep the rest, unless no answer came in time: the rest would wait
+    /// as long, each.
+    fn each<T>(
+        items: &[T],
+        mut delete_one: impl FnMut(&T) -> io::Result<()>,
+    ) -> (usize, Option<io::Error>) {
+        let mut went = 0;
+        let mut first = None;
+        for item in items {
+            match delete_one(item) {
+                Ok(()) => went += 1,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => went += 1,
+                Err(e) => {
+                    let late = matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    );
+                    first = first.or(Some(e));
+                    if late {
+                        break;
+                    }
+                }
             }
         }
-        Ok(())
+        (went, first)
     }
 
     /// A message of ctnetlink: the netlink header, that of nfnetlink
@@ -1221,6 +1258,34 @@ mod ct {
             error[16..20].copy_from_slice(&(-libc::ENOENT).to_ne_bytes());
             let e = messages(&error, &mut |_, _| {}).unwrap().unwrap_err();
             assert_eq!(e.raw_os_error(), Some(libc::ENOENT));
+        }
+
+        /// One connection that cannot be deleted does not keep the others;
+        /// one gone meanwhile went; no answer in time ends it.
+        #[test]
+        fn a_failed_delete_does_not_keep_the_others() {
+            let answers = [0, libc::EPERM, libc::ENOENT, 0, libc::EBUSY];
+            let mut asked = 0;
+            let (went, first) = each(&answers, |code| {
+                asked += 1;
+                match code {
+                    0 => Ok(()),
+                    e => Err(io::Error::from_raw_os_error(*e)),
+                }
+            });
+            assert_eq!((asked, went), (5, 3));
+            assert_eq!(first.unwrap().raw_os_error(), Some(libc::EPERM));
+            let mut asked = 0;
+            let (went, first) = each(&[0, libc::EAGAIN, 0], |code| {
+                asked += 1;
+                match code {
+                    0 => Ok(()),
+                    e => Err(io::Error::from_raw_os_error(*e)),
+                }
+            });
+            assert_eq!((asked, went), (2, 1));
+            assert_eq!(first.unwrap().kind(), io::ErrorKind::WouldBlock);
+            assert!(each(&[0, 0], |_| Ok(())).1.is_none());
         }
     }
 }
