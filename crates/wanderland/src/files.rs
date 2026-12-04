@@ -267,12 +267,14 @@ impl Layout {
         };
         let paths = self.paths(name);
         // Not through a symbolic link (see `scan_report`): neither where the
-        // networks are nor where this one goes.
+        // networks are nor where this one goes (its confirmed copy too, in
+        // a state directory left behind).
         let networks = [
             self.state_dir.join(NETWORKS_DIR),
             self.config_dir.join(NETWORKS_DIR),
         ];
-        let own = [&paths.state_dir, &paths.config_dir];
+        let confirmed = paths.confirmed_dir();
+        let own = [&paths.state_dir, &paths.config_dir, &confirmed];
         if let Some(bad) = networks.iter().chain(own).find(|d| !no_link(d)) {
             anyhow::bail!(
                 "{} is no directory of its own (a symbolic link?); wanderland does not follow it",
@@ -1494,6 +1496,17 @@ mod tests {
         assert!(empty(&target));
         assert!(!lab.config_dir.exists());
         std::fs::remove_file(&lab.state_dir).unwrap();
+        // Its confirmed copy as a link, in a state directory left behind.
+        std::fs::create_dir(&lab.state_dir).unwrap();
+        std::os::unix::fs::symlink(&target, lab.confirmed_dir()).unwrap();
+        let err = layout.add("lab").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("confirmed is no directory of its own"),
+            "{err:#}"
+        );
+        assert!(!lab.config_dir.exists());
+        std::fs::remove_file(lab.confirmed_dir()).unwrap();
+        std::fs::remove_dir(&lab.state_dir).unwrap();
         // The directory of the networks as a link.
         let all = layout.state_dir.join(NETWORKS_DIR);
         std::fs::remove_dir(&all).unwrap();
