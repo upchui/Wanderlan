@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The screenshots show the views in their new order
+
+- The images of the terminal UI in `docs/screenshots` and the demo are
+  made again (`scripts/screenshots.sh tui` and `gif`): the tabs in the new
+  order, the help bar as it is now, the mode of a tunnel in the peer
+  window without IPsec, "Settings 8" where the settings are view 8. The
+  outputs of the command line (`cli`) are as they were.
+
 ### The form of a site sets how the tunnel from here runs
 
 - "Edit site <name>" in the terminal UI (Sites, `e`) has a last field

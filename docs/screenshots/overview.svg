@@ -33,7 +33,7 @@
 <g id="bff"><circle cx="2.1" cy="2.12" r="1.45"/><circle cx="2.1" cy="6.38" r="1.45"/><circle cx="2.1" cy="10.62" r="1.45"/><circle cx="6.3" cy="2.12" r="1.45"/><circle cx="6.3" cy="6.38" r="1.45"/><circle cx="6.3" cy="10.62" r="1.45"/><circle cx="2.1" cy="14.88" r="1.45"/><circle cx="6.3" cy="14.88" r="1.45"/></g>
 </defs>
 <g transform="translate(14 44)">
-<path fill="#56b6c2" d="M92.4 0h100.8v17h-100.8zM537.6 289h134.4v17h-134.4zM0 663h58.8v17h-58.8zM142.8 663h25.2v17h-25.2zM277.2 663h25.2v17h-25.2zM386.4 663h25.2v17h-25.2zM504 663h25.2v17h-25.2zM630 663h75.6v17h-75.6zM781.2 663h25.2v17h-25.2zM865.2 663h25.2v17h-25.2z"/>
+<path fill="#56b6c2" d="M92.4 0h100.8v17h-100.8zM537.6 289h134.4v17h-134.4zM0 663h58.8v17h-58.8zM126 663h25.2v17h-25.2zM226.8 663h25.2v17h-25.2zM344.4 663h25.2v17h-25.2zM453.6 663h25.2v17h-25.2zM520.8 663h75.6v17h-75.6zM655.2 663h25.2v17h-25.2zM730.8 663h42v17h-42zM823.2 663h25.2v17h-25.2zM890.4 663h25.2v17h-25.2z"/>
 <path fill="#98c379" d="M8.4 289h529.2v17h-529.2zM672 289h327.6v17h-327.6z"/>
 <path fill="#1b1e24" d="M537.6 299.62h33.6v6.38h-33.6zM571.2 293.25h8.4v12.75h-8.4zM579.6 295.38h8.4v10.62h-8.4zM588 301.75h50.4v4.25h-50.4zM638.4 299.62h8.4v6.38h-8.4zM646.8 293.25h8.4v12.75h-8.4zM655.2 295.38h8.4v10.62h-8.4zM663.6 299.62h8.4v6.38h-8.4z"/>
 <path fill="#56b6c2" d="M537.6 320.88h134.4v2.12h-134.4zM537.6 337.88h134.4v2.12h-134.4zM537.6 354.88h134.4v2.12h-134.4z"/>
@@ -417,12 +417,12 @@
 <text x="100.8" y="12.8" fill="#1b1e24" font-weight="bold" textLength="84">1 Overview</text>
 <text x="201.6" y="12.8" textLength="58.8">2 Sites</text>
 <text x="277.2" y="12.8" textLength="58.8">3 VLANs</text>
-<text x="352.8" y="12.8" textLength="50.4">4 MACs</text>
-<text x="420" y="12.8" textLength="42">5 Log</text>
-<text x="478.8" y="12.8" textLength="58.8">6 Setup</text>
-<text x="554.4" y="12.8" textLength="84">7 Breakout</text>
-<text x="655.2" y="12.8" textLength="42">8 NAT</text>
-<text x="714" y="12.8" textLength="84">9 Settings</text>
+<text x="352.8" y="12.8" textLength="84">4 Breakout</text>
+<text x="453.6" y="12.8" textLength="42">5 NAT</text>
+<text x="512.4" y="12.8" textLength="50.4">6 MACs</text>
+<text x="579.6" y="12.8" textLength="42">7 Log</text>
+<text x="638.4" y="12.8" textLength="84">8 Settings</text>
+<text x="739.2" y="12.8" textLength="58.8">9 Setup</text>
 <text x="8.4" y="29.8" font-weight="bold" textLength="16.8">hq</text>
 <text x="42" y="29.8" fill="#56b6c2" font-weight="bold" textLength="50.4">server</text>
 <text x="109.2" y="29.8" fill="#81848a" textLength="58.8">address</text>
@@ -557,21 +557,25 @@
 <text x="798" y="658.8" fill="#81848a" textLength="142.8">draft: no changes</text>
 <text x="957.6" y="658.8" fill="#98c379" textLength="42">hq r7</text>
 <text x="8.4" y="675.8" fill="#1b1e24" textLength="42">Enter</text>
-<text x="67.2" y="675.8" textLength="58.8">details</text>
-<text x="151.2" y="675.8" fill="#1b1e24">o</text>
-<text x="176.4" y="675.8" textLength="84">on/offline</text>
-<text x="285.6" y="675.8" fill="#1b1e24">u</text>
-<text x="310.8" y="675.8" textLength="58.8">unblock</text>
-<text x="394.8" y="675.8" fill="#1b1e24">t</text>
-<text x="420" y="675.8" textLength="67.2">optimize</text>
-<text x="512.4" y="675.8" fill="#1b1e24">p</text>
-<text x="537.6" y="675.8" textLength="75.6">probe MTU</text>
-<text x="638.4" y="675.8" fill="#1b1e24" textLength="58.8">Up/Down</text>
-<text x="714" y="675.8" textLength="50.4">choose</text>
-<text x="789.6" y="675.8" fill="#1b1e24">?</text>
-<text x="814.8" y="675.8" textLength="33.6">help</text>
-<text x="873.6" y="675.8" fill="#1b1e24">q</text>
-<text x="898.8" y="675.8" textLength="33.6">quit</text>
+<text x="58.8" y="675.8" textLength="58.8">details</text>
+<text x="134.4" y="675.8" fill="#1b1e24">t</text>
+<text x="151.2" y="675.8" textLength="67.2">optimize</text>
+<text x="235.2" y="675.8" fill="#1b1e24">S</text>
+<text x="252" y="675.8" textLength="84">speed test</text>
+<text x="352.8" y="675.8" fill="#1b1e24">p</text>
+<text x="369.6" y="675.8" textLength="75.6">probe MTU</text>
+<text x="462" y="675.8" fill="#1b1e24">P</text>
+<text x="478.8" y="675.8" textLength="33.6">perf</text>
+<text x="529.2" y="675.8" fill="#1b1e24" textLength="58.8">Up/Down</text>
+<text x="596.4" y="675.8" textLength="50.4">choose</text>
+<text x="663.6" y="675.8" fill="#1b1e24">z</text>
+<text x="680.4" y="675.8" textLength="42">range</text>
+<text x="739.2" y="675.8" fill="#1b1e24" textLength="25.2">1-9</text>
+<text x="772.8" y="675.8" textLength="42">views</text>
+<text x="831.6" y="675.8" fill="#1b1e24">?</text>
+<text x="848.4" y="675.8" textLength="33.6">help</text>
+<text x="898.8" y="675.8" fill="#1b1e24">q</text>
+<text x="915.6" y="675.8" textLength="33.6">quit</text>
 </g>
 </g>
 </svg>

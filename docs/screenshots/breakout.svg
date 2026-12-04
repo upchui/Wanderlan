@@ -7,7 +7,7 @@
 <circle cx="60" cy="15" r="6" fill="#98c379"/>
 <text x="518" y="19.5" text-anchor="middle" font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="13" fill="#8b929e">wanderlan</text>
 <g transform="translate(14 44)">
-<path fill="#56b6c2" d="M546 0h100.8v17h-100.8zM0 391h25.2v17h-25.2zM75.6 391h58.8v17h-58.8zM193.2 391h25.2v17h-25.2zM294 391h25.2v17h-25.2zM386.4 391h25.2v17h-25.2zM487.2 391h25.2v17h-25.2zM588 391h75.6v17h-75.6zM739.2 391h25.2v17h-25.2zM823.2 391h25.2v17h-25.2z"/>
+<path fill="#56b6c2" d="M344.4 0h100.8v17h-100.8zM0 391h25.2v17h-25.2zM58.8 391h58.8v17h-58.8zM159.6 391h25.2v17h-25.2zM243.6 391h25.2v17h-25.2zM319.2 391h25.2v17h-25.2zM403.2 391h25.2v17h-25.2zM487.2 391h75.6v17h-75.6zM621.6 391h42v17h-42zM714 391h25.2v17h-25.2zM781.2 391h25.2v17h-25.2z"/>
 <path fill="#98c379" d="M226.8 153h75.6v17h-75.6z"/>
 <path fill="#d4d7dd" d="M8.4 153h218.4v17h-218.4zM302.4 153h33.6v17h-33.6zM386.4 153h613.2v17h-613.2z"/>
 <path fill="#e5c07b" d="M336 153h50.4v17h-50.4z"/>
@@ -17,12 +17,12 @@
 <text x="100.8" y="12.8" textLength="84">1 Overview</text>
 <text x="201.6" y="12.8" textLength="58.8">2 Sites</text>
 <text x="277.2" y="12.8" textLength="58.8">3 VLANs</text>
-<text x="352.8" y="12.8" textLength="50.4">4 MACs</text>
-<text x="420" y="12.8" textLength="42">5 Log</text>
-<text x="478.8" y="12.8" textLength="58.8">6 Setup</text>
-<text x="554.4" y="12.8" fill="#1b1e24" font-weight="bold" textLength="84">7 Breakout</text>
-<text x="655.2" y="12.8" textLength="42">8 NAT</text>
-<text x="714" y="12.8" textLength="84">9 Settings</text>
+<text x="352.8" y="12.8" fill="#1b1e24" font-weight="bold" textLength="84">4 Breakout</text>
+<text x="453.6" y="12.8" textLength="42">5 NAT</text>
+<text x="512.4" y="12.8" textLength="50.4">6 MACs</text>
+<text x="579.6" y="12.8" textLength="42">7 Log</text>
+<text x="638.4" y="12.8" textLength="84">8 Settings</text>
+<text x="739.2" y="12.8" textLength="58.8">9 Setup</text>
 <text x="16.8" y="29.8" fill="#56b6c2" font-weight="bold" textLength="159.6">Uplinks of this box</text>
 <text x="16.8" y="46.8" font-weight="bold" textLength="42">ens18</text>
 <text x="67.2" y="46.8" fill="#81848a" textLength="126">(default route)</text>
@@ -63,23 +63,25 @@
 <text x="798" y="386.8" fill="#81848a" textLength="142.8">draft: no changes</text>
 <text x="957.6" y="386.8" fill="#98c379" textLength="42">hq r7</text>
 <text x="8.4" y="403.8" fill="#1b1e24">n</text>
-<text x="33.6" y="403.8" textLength="25.2">new</text>
-<text x="84" y="403.8" fill="#1b1e24" textLength="42">Enter</text>
-<text x="142.8" y="403.8" textLength="33.6">edit</text>
-<text x="201.6" y="403.8" fill="#1b1e24">d</text>
-<text x="226.8" y="403.8" textLength="50.4">remove</text>
-<text x="302.4" y="403.8" fill="#1b1e24">p</text>
-<text x="327.6" y="403.8" textLength="42">ports</text>
-<text x="394.8" y="403.8" fill="#1b1e24">f</text>
-<text x="420" y="403.8" textLength="50.4">tunnel</text>
-<text x="495.6" y="403.8" fill="#1b1e24">/</text>
-<text x="520.8" y="403.8" textLength="50.4">search</text>
-<text x="596.4" y="403.8" fill="#1b1e24" textLength="58.8">Up/Down</text>
-<text x="672" y="403.8" textLength="50.4">choose</text>
-<text x="747.6" y="403.8" fill="#1b1e24">?</text>
-<text x="772.8" y="403.8" textLength="33.6">help</text>
-<text x="831.6" y="403.8" fill="#1b1e24">q</text>
-<text x="856.8" y="403.8" textLength="33.6">quit</text>
+<text x="25.2" y="403.8" textLength="25.2">new</text>
+<text x="67.2" y="403.8" fill="#1b1e24" textLength="42">Enter</text>
+<text x="117.6" y="403.8" textLength="33.6">edit</text>
+<text x="168" y="403.8" fill="#1b1e24">d</text>
+<text x="184.8" y="403.8" textLength="50.4">remove</text>
+<text x="252" y="403.8" fill="#1b1e24">p</text>
+<text x="268.8" y="403.8" textLength="42">ports</text>
+<text x="327.6" y="403.8" fill="#1b1e24">f</text>
+<text x="344.4" y="403.8" textLength="50.4">tunnel</text>
+<text x="411.6" y="403.8" fill="#1b1e24">/</text>
+<text x="428.4" y="403.8" textLength="50.4">search</text>
+<text x="495.6" y="403.8" fill="#1b1e24" textLength="58.8">Up/Down</text>
+<text x="562.8" y="403.8" textLength="50.4">choose</text>
+<text x="630" y="403.8" fill="#1b1e24" textLength="25.2">1-9</text>
+<text x="663.6" y="403.8" textLength="42">views</text>
+<text x="722.4" y="403.8" fill="#1b1e24">?</text>
+<text x="739.2" y="403.8" textLength="33.6">help</text>
+<text x="789.6" y="403.8" fill="#1b1e24">q</text>
+<text x="806.4" y="403.8" textLength="33.6">quit</text>
 </g>
 </g>
 </svg>
