@@ -2057,6 +2057,8 @@ pub async fn teardown<N: System>(
         }
         last = observe_for_teardown(net).await?;
     }
+    // The rules in Docker's chain, also where no breakout was in place.
+    net.delete_docker_accept().await;
     let (actual, problems) = last;
     let pending = plan_teardown(&actual);
     if pending.is_empty() {

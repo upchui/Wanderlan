@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The rules in Docker's chain go at every stop
+
+- The stop and `wanderland --cleanup` took wanderlan's rules out of
+  Docker's `DOCKER-USER` only where something of a breakout was in place
+  in the kernel. They go in as soon as a breakout is configured, though:
+  with its VLAN not on the trunk yet, or a stop between the two, they
+  stayed behind. They now go at every stop and cleanup.
+
 ### The rules of the breakouts stay first in Docker's chain
 
 - A rule the admin inserted into `DOCKER-USER` after wanderlan's (as

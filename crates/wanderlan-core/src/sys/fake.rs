@@ -1512,4 +1512,8 @@ impl super::breakout::BreakoutOps for FakeNet {
     async fn routers6(&self) -> SysResult<Vec<super::breakout::Router6>> {
         Ok(self.lock().routers6.clone())
     }
+
+    async fn delete_docker_accept(&self) {
+        self.lock().calls.push("delete_docker_accept".into());
+    }
 }

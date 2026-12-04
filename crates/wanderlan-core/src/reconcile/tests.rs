@@ -382,8 +382,15 @@ async fn trunk_problems_are_reported() {
 async fn teardown_removes_everything_we_created() {
     let net = fresh();
     run(&net, &desired("heim")).await;
+    net.take_calls();
     let changes = teardown(&net, |_| {}).await.unwrap();
     assert_eq!(changes.len(), 4, "bridge and three tunnels");
+    // The rules of the breakouts in Docker's chain go also without one in
+    // place (they go in while one is configured).
+    assert!(
+        net.take_calls()
+            .contains(&"delete_docker_accept".to_string())
+    );
     let state = net.state();
     let names: Vec<&str> = state.links.values().map(|l| l.name.as_str()).collect();
     assert_eq!(names, vec!["ens19", "eth0"]);

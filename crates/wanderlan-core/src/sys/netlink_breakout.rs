@@ -727,8 +727,8 @@ impl BreakoutOps for LinuxSystem {
                 )
                 .await?;
             }
-            // The last breakout went (the daemon goes on; at the stop
-            // `delete_breakout` does it): its rules in Docker's chain too.
+            // The last breakout went (the daemon goes on; at the stop the
+            // teardown does it): its rules in Docker's chain too.
             super::breakout::remove_docker_accept().await;
         } else if nft != want.nft
             || old_bridge
@@ -783,7 +783,6 @@ impl BreakoutOps for LinuxSystem {
             errors.push(e.to_string());
         }
         cut_closed(&[], &Uplinks::default()).await;
-        super::breakout::remove_docker_accept().await;
         let ours = match self.net.link_flags().await {
             Ok(names) => self.net.ours(&names).await,
             Err(e) => Err(e),
@@ -814,6 +813,10 @@ impl BreakoutOps for LinuxSystem {
 
     async fn routers6(&self) -> SysResult<Vec<Router6>> {
         self.net.routers6()
+    }
+
+    async fn delete_docker_accept(&self) {
+        super::breakout::remove_docker_accept().await;
     }
 }
 

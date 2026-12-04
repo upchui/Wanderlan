@@ -1688,10 +1688,18 @@ pub trait BreakoutOps: Send + Sync {
     /// takes it away before.
     fn set_breakout(&self, specs: &[BreakoutSpec]) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Removes everything of the breakouts (but their veth pairs; with the
+    /// Removes everything of the breakouts (but their veth pairs, and their
+    /// rules in Docker's chain: [`Self::delete_docker_accept`]; with the
     /// connections of their port forwards and mappings) and puts the
     /// sysctls back.
     fn delete_breakout(&self) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Takes the rules of the breakouts out of Docker's chain
+    /// ([`remove_docker_accept`]). The teardown does it whether a breakout
+    /// is in place or not: the rules go in while the site has one
+    /// configured, also before it is in place (its VLAN not on the trunk
+    /// yet, a stop in between).
+    fn delete_docker_accept(&self) -> impl Future<Output = ()> + Send;
 
     /// The IPv6 routers the programs learned in the VLANs of the breakouts
     /// ([`super::hook::ROUTERS6_MAP`]) that still count (seen first within
