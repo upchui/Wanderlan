@@ -10,6 +10,21 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A request from a former control port no longer ends a direct client tunnel
+
+- After a client moved its control port, a request its old socket sent
+  back to its server (with the new ports) counted at the server as a
+  test that no longer reached the client: the server took a direct tunnel
+  through NAT and back again a few seconds later (after a restart of the
+  server: for 20 s or more). Such a request now brings the ports only.
+- Whether a peer signs its changes is taken only from a request that
+  counts: a copy of an old request (from before an update of the peer)
+  could make it look unsigned until its next request.
+- The probe of fragments clears DF on the socket of the control probes
+  for one packet; a probe task stopped while that packet waited to leave
+  left the socket without DF, and every later probe of the path MTU
+  measured the largest size. DF now comes back however the send ends.
+
 ### Probe answers count for the peer probed, not for their address
 
 - A client whose public address changed (a new one of its DSL or mobile

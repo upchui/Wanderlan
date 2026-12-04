@@ -28,6 +28,31 @@ pub fn set_pmtudisc(socket: &impl AsRawFd, mode: libc::c_int) -> io::Result<()> 
     set(fd, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &mode)
 }
 
+/// `IP_MTU_DISCOVER` of a socket of IPv4.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub fn pmtudisc(socket: &impl AsRawFd) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: the socket is open; `value` and `len` live for the call and
+    // `len` is the size of `value`.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            std::ptr::from_mut(&mut value).cast(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(value)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// `IPV6_ADDR_PREFERENCES` and `IPV6_PREFER_SRC_PUBLIC` of `linux/in6.h`
 /// (RFC 5014).
 const IPV6_ADDR_PREFERENCES: libc::c_int = 72;

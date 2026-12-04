@@ -1090,9 +1090,6 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 debug!("probe from {from} with a tag of another key");
                 wire2::FLAG_UNVERIFIED
             };
-            if verified {
-                note_signs(&table, peer, request.flags);
-            }
             // A request carries nothing that tells a copy sent again
             // from elsewhere: of a client, what it says (the test of
             // its tunnel, its ports) counts only from the address
@@ -1113,9 +1110,11 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
             let fresh = matches!(seen, Some(Seen::Fresh | Seen::Restarted));
             // A client is told how its tunnel runs also in the answer
             // to a copy (without the flag it would go through NAT),
-            // but a copy gets no test frame and reports nothing.
+            // but a copy gets no test frame and reports nothing. Nor
+            // does a request from a former control port of the client
+            // (the second lane): it brings the ports, not the test.
             if passive && verified && at_endpoint {
-                let reached = if fresh {
+                let reached = if fresh && lane(request.seq) == 0 {
                     serve_direct(&shared, &table, &events, peer, from, &request, &keys).await
                 } else {
                     reached_now(&shared, peer, from, &request).is_some()
@@ -1129,6 +1128,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
                 debug!("cannot answer probe from {from}: {e}");
             }
             if fresh {
+                note_signs(&table, peer, request.flags);
                 note_announce(&table, &events, peer, request.announce);
                 note_request(
                     &table,
@@ -1523,12 +1523,28 @@ async fn send_fragmented(
     peer: SocketAddr,
 ) -> std::io::Result<usize> {
     let _df = shared.df.lock().await;
-    crate::sockopt::set_pmtudisc(&*shared.socket, libc::IP_PMTUDISC_DONT)?;
-    let sent = shared.socket.send_to(packet, peer).await;
-    if let Err(e) = crate::sockopt::set_pmtudisc(&*shared.socket, libc::IP_PMTUDISC_PROBE) {
-        warn!("The control probes cannot set DF again: {e}");
+    let _without = WithoutDf::set(&shared.socket)?;
+    shared.socket.send_to(packet, peer).await
+}
+
+/// A socket that sends without DF while this lives: DF again when it ends,
+/// however it ends (also when the prober is aborted while the socket
+/// waits to send).
+struct WithoutDf<'a>(&'a UdpSocket);
+
+impl<'a> WithoutDf<'a> {
+    fn set(socket: &'a UdpSocket) -> std::io::Result<Self> {
+        crate::sockopt::set_pmtudisc(socket, libc::IP_PMTUDISC_DONT)?;
+        Ok(Self(socket))
     }
-    sent
+}
+
+impl Drop for WithoutDf<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = crate::sockopt::set_pmtudisc_probe(self.0) {
+            warn!("The control probes cannot set DF again: {e}");
+        }
+    }
 }
 
 /// Removes a waiting probe when the wait ends, however it ends.
@@ -2315,6 +2331,53 @@ mod tests {
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
         assert_eq!(announced(&table, THIRD), Some(3));
         assert_eq!(announced(&table, OTHER), None);
+    }
+
+    #[tokio::test]
+    async fn a_request_from_a_former_port_is_no_test_of_the_tunnel() {
+        let a = Arc::new(Identity::from_secret([1; 32]));
+        let b = Arc::new(Identity::from_secret([2; 32]));
+        let wait = Duration::from_millis(500);
+        // b is a client of a; their tunnel runs direct.
+        let (sa, _, mut events) = service_with(&a, Some(b.id()), "127.0.0.1:0", |cfg| {
+            cfg.passive.insert(OTHER);
+            cfg.direct.insert(OTHER, IpAddr::from([127, 0, 0, 1]));
+        })
+        .await
+        .unwrap();
+        let (sb, _) = service(&b, Some(a.id())).await;
+        let mut reported = || {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter(|e| matches!(e, ProbeEvent::Direct { .. }))
+                .count()
+        };
+        // A request from the client's former control port (it says
+        // nothing about the test): the tunnel stays direct.
+        let seq = FORMER_SEQ + 1;
+        let out = probe_seq(&sb, OTHER, port(&sa), RTT_SIZE, wait, 0, seq, false).await;
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        assert_eq!(reported(), 0);
+        // The same from its control port: no longer reached.
+        let out = probe_seq(&sb, OTHER, port(&sa), RTT_SIZE, wait, 0, 2, false).await;
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        assert_eq!(reported(), 1);
+    }
+
+    #[tokio::test]
+    async fn df_comes_back_when_a_send_without_it_is_aborted() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        crate::sockopt::set_pmtudisc_probe(&*socket).unwrap();
+        let held = socket.clone();
+        let task = tokio::spawn(async move {
+            let _without = WithoutDf::set(&held).unwrap();
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        let mode = || crate::sockopt::pmtudisc(&*socket).unwrap();
+        assert_eq!(mode(), libc::IP_PMTUDISC_DONT);
+        task.abort();
+        let _ = task.await;
+        assert_eq!(mode(), libc::IP_PMTUDISC_PROBE);
     }
 
     fn port(shared: &Shared) -> SocketAddr {
