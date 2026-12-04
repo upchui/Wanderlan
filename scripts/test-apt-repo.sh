@@ -118,4 +118,40 @@ for arch in amd64 arm64; do
 done
 test -f "$pages/index.html" -a -f "$pages/.nojekyll" || fail "index.html or .nojekyll missing"
 echo "indices and signatures OK"
+
+# The indices by hash: Release says so and lists only SHA256 (not itself),
+# and each index is there under its hash.
+grep -qx 'Acquire-By-Hash: yes' "$rel/Release" || fail "Release lacks Acquire-By-Hash"
+grep -Eq '^(MD5Sum|SHA1|SHA512):' "$rel/Release" && fail "Release lists other hashes than SHA256"
+grep -q ' Release$' "$rel/Release" && fail "Release lists a Release"
+by_hash() { # <arch>: the by-hash files there, by name
+  find "$rel/main/binary-$1/by-hash/SHA256" -type f -printf '%f\n' | sort
+}
+for arch in amd64 arm64; do
+  for index in Packages Packages.gz; do
+    sum=$(sha256sum < "$rel/main/binary-$arch/$index" | cut -d' ' -f1)
+    cmp -s "$rel/main/binary-$arch/$index" "$rel/main/binary-$arch/by-hash/SHA256/$sum" \
+      || fail "$index ($arch) is not in by-hash/SHA256 under its hash"
+  done
+  # Those of the earlier rounds stay (replaced less than an hour ago).
+  [ "$(by_hash "$arch" | wc -l)" -gt 2 ] || fail "the earlier indices ($arch) are gone at once"
+done
+# An hour later (by-hash.replaced made older), the next publication keeps
+# only its own indices and those it replaced.
+for arch in amd64 arm64; do
+  for index in Packages Packages.gz; do sha256sum < "$rel/main/binary-$arch/$index" | cut -d' ' -f1; done
+done > "$work/replaced-now"
+sed -i 's/^[0-9]*/1/' "$pages/apt/by-hash.replaced"
+publish "$(mkdeb 1.0.13 amd64)" "$(mkdeb 1.0.13 arm64)"
+for arch in amd64 arm64; do
+  expected=$(
+    for index in Packages Packages.gz; do sha256sum < "$rel/main/binary-$arch/$index" | cut -d' ' -f1; done
+    grep -xFf <(by_hash "$arch") "$work/replaced-now"
+  )
+  [ "$(by_hash "$arch")" = "$(sort <<<"$expected")" ] \
+    || fail "by-hash ($arch) holds:"$'\n'"$(by_hash "$arch")"$'\n'"expected:"$'\n'"$expected"
+  [ "$(grep -c . <<<"$expected")" = 4 ] || fail "by-hash ($arch): not the new and the replaced indices"
+done
+grep -q "/binary-amd64/by-hash/SHA256/" "$pages/apt/by-hash.replaced" || fail "by-hash.replaced lists nothing"
+echo "by-hash OK: indices by hash, those of the last hour kept, older ones gone"
 echo "apt repository test passed"

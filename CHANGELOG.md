@@ -10,6 +10,19 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The APT repository serves its indices by hash
+
+- Every publication rewrote `InRelease` and `Packages(.gz)` under the same
+  names, and GitHub Pages caches each file on its own for up to 10
+  minutes: an `apt update` right after a publication could get an
+  `InRelease` and a `Packages.gz` of two publications and fail with "Hash
+  Sum mismatch". The indices are now also under
+  `by-hash/SHA256/<sha256>` (`Acquire-By-Hash: yes`), so apt fetches
+  exactly the files its `InRelease` names; those of earlier publications
+  stay an hour after they were replaced.
+- `Release` lists only SHA256, like Debian's archive (no MD5Sum, SHA1 or
+  SHA512), and no longer the `Release` of the publication before.
+
 ### apt remove leaves no lock file, and postrm forgets versions before 1.1.31
 
 - `apt remove` left `/run/wanderlan/wanderland.lock` (and the directory)

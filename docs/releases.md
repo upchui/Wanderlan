@@ -13,7 +13,10 @@ tests, systemd test) is published by `publish.yml`:
   summaries and the release title add the commit;
 * into the signed repository on the branch `gh-pages` (one commit without
   history), suite `stable`; the newest 20 versions per architecture stay,
-  tagged releases forever;
+  tagged releases forever; apt fetches the indices by their hash
+  (`Acquire-By-Hash`), so a cache that still serves the `InRelease` of the
+  publication before never mixes it with newer indices (those of the last
+  hour stay);
 * `verify-apt.yml` then installs it from GitHub Pages with the [commands of the
   README](../README.md#installation)
   on Debian 13, Debian 12 and Ubuntu 24.04, also exactly this version and a

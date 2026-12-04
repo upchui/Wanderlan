@@ -7,7 +7,9 @@
 #     wanderlan-aptrepo scripts/apt-repo.sh <pages-dir> <deb>...
 #
 # Layout: <pages>/key.gpg, <pages>/apt/dists/stable/{Release,InRelease,Release.gpg},
-# <pages>/apt/dists/stable/main/binary-{amd64,arm64}/Packages(.gz),
+# <pages>/apt/dists/stable/main/binary-{amd64,arm64}/Packages(.gz) and their
+# copies by-hash/SHA256/<sha256> (with those of the last hour, listed in
+# <pages>/apt/by-hash.replaced),
 # <pages>/apt/pool/main/w/wanderlan/*.deb. Older packages stay in the pool,
 # so `apt install wanderlan=<version>` can downgrade.
 #
@@ -123,7 +125,17 @@ for arch in amd64 arm64; do
   apt-ftparchive --arch "$arch" packages pool/main > "$dir/Packages"
   gzip -9 -n -k -f "$dir/Packages"
 done
+# The indices also by hash (Acquire-By-Hash): apt fetches Packages(.gz)
+# under the hash its InRelease names, so an InRelease and an index of two
+# publications never meet (GitHub Pages and other caches keep each file on
+# its own, for up to 10 minutes). SHA256 only, like Debian's archive: one
+# copy per index. The Release of the run before is not one of them.
+rm -f dists/stable/Release dists/stable/InRelease dists/stable/Release.gpg
 apt-ftparchive \
+  -o APT::FTPArchive::DoByHash=true \
+  -o APT::FTPArchive::Release::MD5=false \
+  -o APT::FTPArchive::Release::SHA1=false \
+  -o APT::FTPArchive::Release::SHA512=false \
   -o APT::FTPArchive::Release::Origin=wanderlan \
   -o APT::FTPArchive::Release::Label=wanderlan \
   -o APT::FTPArchive::Release::Suite=stable \
@@ -135,6 +147,23 @@ apt-ftparchive \
 mv /tmp/Release dists/stable/Release
 sign --clearsign -o dists/stable/InRelease dists/stable/Release
 sign --armor --detach-sign -o dists/stable/Release.gpg dists/stable/Release
+
+# The copies of earlier indices stay an hour after they were replaced, for
+# a client that got an InRelease from before. by-hash.replaced holds when
+# each was replaced ("<seconds> <path>"); the current ones are not in it.
+now=$(date +%s)
+current=$(awk '/^SHA256:/ {s = 1; next} /^[^ ]/ {s = 0}
+  s {d = $3; sub(/[^\/]*$/, "", d); print "dists/stable/" d "by-hash/SHA256/" $1}' dists/stable/Release)
+declare -A replaced=()
+if [ -f by-hash.replaced ]; then
+  while read -r t f; do replaced[$f]=$t; done < by-hash.replaced
+fi
+while read -r f; do
+  if grep -qxF "$f" <<<"$current"; then continue; fi
+  t=${replaced[$f]:-$now}
+  if [ $((now - t)) -gt 3600 ]; then rm "$f"; else echo "$t $f"; fi
+done < <(find dists -path '*/by-hash/*' -type f | sort) > by-hash.replaced.new
+mv by-hash.replaced.new by-hash.replaced
 
 cd "$pages"
 gpg --batch --armor --export "$keyid" > key.gpg
