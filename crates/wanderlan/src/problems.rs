@@ -98,6 +98,13 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             format!("left out: {}", status.conflicts.join("; ")),
         ));
     }
+    if !status.file_problems.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            "files",
+            format!("files of the box: {}", status.file_problems.join("; ")),
+        ));
+    }
     if !status.suspect_macs.is_empty() {
         out.push(Problem::new(
             Warning,

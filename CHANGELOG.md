@@ -10,6 +10,20 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The group reads the state of the daemon but does not write it
+
+- The daemon wrote the files of its state (`signatures`, the confirmed
+  copy in `confirmed/`, the marker of a pending file change,
+  `upnp.json`, `measured.json`, `direct.json`, the tags of the networks)
+  under the unit's umask, 0660: a member of the group `wanderlan` could
+  edit them, the confirmed copy a rollback puts back say. They are 0640
+  now. The configuration files in `/etc/wanderlan` stay as they were.
+- What the daemon finds wrong with the directories of the networks at its
+  start (one it cannot make writable by root only, a symbolic link where
+  one belongs, a network left out) was only in the log. `wanderlan
+  status` says it now ("WARNING: files of the box: …"), as do the status
+  line of the terminal UI ("files") and `wanderlan check` (a warning).
+
 ### A network in a symbolic link is left out
 
 - A symbolic link where the directory of a network belongs (under

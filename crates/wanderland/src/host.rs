@@ -83,6 +83,9 @@ pub struct Host {
     /// Counts the changes of the box made by others (interfaces,
     /// addresses), as the link watch tells them.
     links: watch::Sender<u64>,
+    /// What is wrong with the directories of the networks (found at the
+    /// start, see `Layout::scan_report`), for the status.
+    file_problems: std::sync::RwLock<Vec<String>>,
 }
 
 /// What wanderlan changes on the box itself: what the link watch hears
@@ -160,7 +163,23 @@ impl Host {
             changed: AtomicU64::new(0),
             own: std::sync::Mutex::new(OwnChanges::default()),
             links: watch::Sender::new(0),
+            file_problems: std::sync::RwLock::new(Vec::new()),
         })
+    }
+
+    /// What is wrong with the directories of the networks, for the status.
+    pub fn set_file_problems(&self, problems: Vec<String>) {
+        if let Ok(mut p) = self.file_problems.write() {
+            *p = problems;
+        }
+    }
+
+    /// See [`Host::set_file_problems`].
+    pub fn file_problems(&self) -> Vec<String> {
+        self.file_problems
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_default()
     }
 
     /// Tells when the box was changed (by any network).

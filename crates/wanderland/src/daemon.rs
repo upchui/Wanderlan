@@ -637,11 +637,13 @@ pub async fn run(args: Args) -> Result<()> {
         state_dir: args.state_dir.clone(),
     };
     let (found, problems) = layout.scan_report();
-    for problem in problems {
+    for problem in &problems {
         warn!("{problem}");
     }
     let names: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
     let host = Host::new(sys.clone(), names);
+    // In the status of every network too.
+    host.set_file_problems(problems);
     // One for the box: a new uplink makes every network reconcile.
     tasks.push(("link watch", crate::link_watch::spawn(&sys, host.clone())));
     let shared = Shared {

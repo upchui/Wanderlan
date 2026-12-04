@@ -1224,6 +1224,11 @@ pub struct Status {
     /// or while this site is not configured).
     #[serde(default)]
     pub signatures: Option<SignatureStatus>,
+    /// What is wrong with the directories of the networks of the box, as
+    /// the daemon found them at its start: one it could not make writable
+    /// by root only, a symbolic link where one belongs, a network left out.
+    #[serde(default)]
+    pub file_problems: Vec<String>,
 }
 
 /// How far the network signs its changes (see [`crate::signed`]).

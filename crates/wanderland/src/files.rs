@@ -11,8 +11,9 @@
 //! The daemon runs as root with the group `wanderlan`, whose members use it
 //! without root: the directories it makes are not writable by the group
 //! (0750, also those an older version made, see [`Layout::scan_report`]),
-//! and it follows no symbolic link when it reads a file
-//! ([`read_optional`]), so nobody gets it to copy a file of root's.
+//! nor are the files of its state (0640, see [`write_atomic`]), and it
+//! follows no symbolic link when it reads a file ([`read_optional`]), so
+//! nobody gets it to copy a file of root's.
 
 use std::path::{Path, PathBuf};
 
@@ -262,8 +263,8 @@ impl Layout {
         for dir in [&paths.config_dir, &paths.state_dir] {
             create_dir(dir)?;
         }
-        write_atomic(&paths.network(), TEMPLATE_NETWORK)?;
-        write_atomic(&paths.local(), TEMPLATE_LOCAL)?;
+        write_config(&paths.network(), TEMPLATE_NETWORK)?;
+        write_config(&paths.local(), TEMPLATE_LOCAL)?;
         write_atomic(&paths.state_dir.join(TAG_FILE), &format!("{tag} {seq}\n"))?;
         Ok(tag)
     }
@@ -342,7 +343,13 @@ impl Paths {
     /// version. Returns a line per moved or converted file.
     pub fn migrate(&self) -> Result<Vec<String>> {
         let mut moved = Vec::new();
-        for dir in [self.config_dir.clone(), self.confirmed_dir()] {
+        // The configuration directory, and the confirmed copy (state).
+        let dirs = [
+            (self.config_dir.clone(), true),
+            (self.confirmed_dir(), false),
+        ];
+        for (dir, config) in &dirs {
+            let write = if *config { write_config } else { write_atomic };
             for suffix in ["", ".rejected"] {
                 let old = dir.join(format!("{OLD_NAME}.toml{suffix}"));
                 if !old.exists() {
@@ -352,16 +359,14 @@ impl Paths {
                 let text = read_optional(&old)?;
                 let current = read_optional(&new)?;
                 if !carries_configuration(&current) && carries_configuration(&text) {
-                    write_atomic(&new, &rename_table(&text))?;
+                    write(&new, &rename_table(&text))?;
                     moved.push(format!("Moved {} to {}", old.display(), new.display()));
                 }
                 remove_optional(&old)?;
             }
         }
-        for (dir, backup) in [
-            (self.config_dir.clone(), true),
-            (self.confirmed_dir(), false),
-        ] {
+        for (dir, config) in &dirs {
+            let write = if *config { write_config } else { write_atomic };
             let path = dir.join("network.toml");
             let text = read_optional(&path)?;
             let Ok(parsed) = wanderlan_core::config::parse_network(&text) else {
@@ -373,16 +378,16 @@ impl Paths {
             // Written with names (by hand, or by an older version): from now
             // on with the identities (an empty network has no sites to name).
             if parsed.format != CURRENT_FORMAT && !network.sites.is_empty() {
-                if backup {
+                if *config {
                     let copy = self.old_format_copy(parsed.format);
-                    write_atomic(&copy, &text)?;
+                    write_config(&copy, &text)?;
                     moved.push(format!(
                         "{} was converted to format {CURRENT_FORMAT}; the old file is kept as {}",
                         path.display(),
                         copy.display()
                     ));
                 }
-                write_atomic(&path, &render_network(&network))?;
+                write(&path, &render_network(&network))?;
             }
             // `local.toml` names the sites by their identity.
             let local_path = dir.join("local.toml");
@@ -390,7 +395,7 @@ impl Paths {
             if wanderlan_core::config::local_uses_names(&local_text)
                 && let Ok(local) = wanderlan_core::config::parse_local(&local_text, Some(&network))
             {
-                write_atomic(&local_path, &render_local(&local.local, Some(&network)))?;
+                write(&local_path, &render_local(&local.local, Some(&network)))?;
             }
         }
         Ok(moved)
@@ -410,7 +415,7 @@ impl Paths {
             (self.local(), TEMPLATE_LOCAL),
         ] {
             if !path.exists() {
-                write_atomic(&path, template)?;
+                write_config(&path, template)?;
             }
         }
         Ok(())
@@ -442,8 +447,8 @@ impl Paths {
     pub fn write_files(&self, cfg: &Config) -> Result<()> {
         let network = render_network(&cfg.network);
         let local = render_local(&cfg.local, Some(&cfg.network));
-        write_atomic(&self.network(), &network)?;
-        write_atomic(&self.local(), &local)
+        write_config(&self.network(), &network)?;
+        write_config(&self.local(), &local)
     }
 
     /// Copies the current files into the state directory as the confirmed
@@ -482,8 +487,8 @@ impl Paths {
             let saved = read_optional(&dir.join(name))?;
             let now = read_optional(&current)?;
             if now != saved {
-                write_atomic(&self.config_dir.join(format!("{name}.rejected")), &now)?;
-                write_atomic(&current, &saved)?;
+                write_config(&self.config_dir.join(format!("{name}.rejected")), &now)?;
+                write_config(&current, &saved)?;
             }
         }
         self.clear_marker();
@@ -526,7 +531,7 @@ impl Paths {
             let now = read_optional(&self.config_dir.join(name))?;
             if now != read_optional(&dir.join(name))? {
                 let aside = self.config_dir.join(format!("{name}.edited"));
-                write_atomic(&aside, &now)?;
+                write_config(&aside, &now)?;
                 kept.push(aside);
             }
         }
@@ -611,8 +616,8 @@ impl Paths {
                 attempt(Err(e).with_context(|| format!("cannot remove {}", confirmed.display())))
             }
         }
-        attempt(write_atomic(&self.network(), TEMPLATE_NETWORK));
-        attempt(write_atomic(&self.local(), TEMPLATE_LOCAL));
+        attempt(write_config(&self.network(), TEMPLATE_NETWORK));
+        attempt(write_config(&self.local(), TEMPLATE_LOCAL));
         for path in self.kept_aside_files() {
             attempt(remove_optional(&path));
         }
@@ -833,8 +838,17 @@ fn create_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("cannot create {}", dir.display()))
 }
 
-/// Writes a file via a temporary file and rename.
+/// Writes a file of the daemon's state via a temporary file and rename:
+/// the group `wanderlan` reads it but does not write it (mode 0640, whatever
+/// the umask; the unit's would let the group write it).
 pub fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    write_file(path, content, Some(0o640))
+}
+
+/// [`write_atomic`] for a configuration file (`network.toml`, `local.toml`
+/// and the copies kept next to them): its mode as the umask makes it, as
+/// always.
+fn write_config(path: &Path, content: &str) -> Result<()> {
     write_file(path, content, None)
 }
 
@@ -1214,6 +1228,30 @@ mod tests {
         std::fs::remove_file(paths.local()).unwrap();
         std::os::unix::fs::symlink(&secret, paths.local()).unwrap();
         assert!(paths.read().is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// The group reads the files of the daemon's state but does not write
+    /// them, whatever the umask.
+    #[test]
+    fn the_group_does_not_write_the_state_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (base, paths) = temp_paths("state-modes");
+        std::fs::write(paths.network(), "network").unwrap();
+        std::fs::write(paths.local(), "local").unwrap();
+        paths.save_copy().unwrap();
+        paths.set_marker().unwrap();
+        write_atomic(&paths.signatures(), "signed").unwrap();
+        let confirmed = paths.confirmed_dir();
+        for file in [
+            confirmed.join("network.toml"),
+            confirmed.join("local.toml"),
+            paths.marker(),
+            paths.signatures(),
+        ] {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640, "{}", file.display());
+        }
         std::fs::remove_dir_all(base).unwrap();
     }
 

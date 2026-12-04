@@ -79,8 +79,11 @@ sudo usermod -aG wanderlan $USER    # then log in again
 
 The group reads the directories the daemon makes, but does not write them
 (0750, also those an older version made with the write permission of the
-group), and the daemon follows no symbolic link when it reads its files: a
-member of the group does not get it to copy a file of root's.
+group), nor the files of its state in `/var/lib/wanderlan` (0640), and the
+daemon follows no symbolic link when it reads its files: a member of the
+group does not get it to copy a file of root's. A symbolic link where a
+directory of a network belongs leaves that network out; `wanderlan status`
+names it.
 
 ## Stopping, updating and removing
 
