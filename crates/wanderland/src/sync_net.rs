@@ -90,6 +90,8 @@ const LABEL_STATE_REPLY: &[u8] = b"wanderlan state reply";
 pub(crate) const MAX_REPORT: usize = 64 * 1024;
 /// Most breakouts in one report.
 pub(crate) const MAX_REPORTED: usize = 64;
+/// Longest text of a report kept, in characters.
+const MAX_REPORT_TEXT: usize = 512;
 
 /// What the server offers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -619,17 +621,38 @@ where
     Ok(())
 }
 
-/// The breakouts of a report (`STATE`), within its limits.
+/// The breakouts of a report (`STATE`), within its limits. Its texts go to
+/// the terminal of the server (`wanderlan breakout`): no control characters
+/// (no escape sequences), at most [`MAX_REPORT_TEXT`] characters each.
 pub(crate) fn parse_report(
     body: &[u8],
 ) -> std::result::Result<Vec<wanderlan_core::api::ReportedBreakout>, String> {
     if body.len() > MAX_REPORT {
         return Err(format!("a report of more than {MAX_REPORT} bytes"));
     }
-    let breakouts: Vec<wanderlan_core::api::ReportedBreakout> =
+    let mut breakouts: Vec<wanderlan_core::api::ReportedBreakout> =
         serde_json::from_slice(body).map_err(|e| format!("not a report: {e}"))?;
     if breakouts.len() > MAX_REPORTED {
         return Err(format!("more than {MAX_REPORTED} breakouts in a report"));
+    }
+    for b in &mut breakouts {
+        let texts = [
+            &mut b.segment,
+            &mut b.blocked,
+            &mut b.ipv4.dev,
+            &mut b.ipv4.gateway,
+            &mut b.ipv4.reason,
+            &mut b.ipv6.dev,
+            &mut b.ipv6.gateway,
+            &mut b.ipv6.reason,
+        ];
+        for text in texts.into_iter().flatten() {
+            *text = text
+                .chars()
+                .take(MAX_REPORT_TEXT)
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect();
+        }
     }
     Ok(breakouts)
 }
@@ -1180,6 +1203,16 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // Its texts go to the terminal of the server: no escape sequences,
+        // none too long.
+        let mut rogue = one.clone();
+        rogue.ipv4.reason = Some(format!("\x1b[2J{}", "x".repeat(600)));
+        let kept = parse_report(serde_json::to_string(&[rogue]).unwrap().as_bytes()).unwrap();
+        let reason = kept[0].ipv4.reason.clone().unwrap_or_default();
+        assert!(
+            reason.starts_with("?[2Jx") && reason.chars().count() == MAX_REPORT_TEXT,
+            "{reason}"
+        );
         // Too many breakouts, or no report: refused, nothing kept.
         let refused = |answer: PushAnswer, what: &str| {
             assert!(
