@@ -711,8 +711,10 @@ pub async fn run(args: Args) -> Result<()> {
     };
 
     // The whole stop stays below systemd's TimeoutStopSec: the teardown
-    // gets what is left (see `STOP_LIMIT`).
+    // gets what is left (see `STOP_LIMIT`), the end of the runtime the rest
+    // (see `stop_left`).
     let stop_by = Instant::now() + STOP_LIMIT;
+    let _ = STOP_BY.set(stop_by.into_std());
     // The UPnP gateways close their ports at the router in front while the
     // networks still run; each network then keeps them in upnp.json for the
     // next start, with the ends of their last renewals (written at most
@@ -1146,6 +1148,23 @@ async fn stopped(name: &str, task: JoinHandle<anyhow::Error>, aborted: Instant, 
             "Network \"{name}\" did not stop within {:.1} s",
             aborted.elapsed().as_secs_f64()
         );
+    }
+}
+
+/// When the stop of the daemon must be over (see [`STOP_LIMIT`]), once it
+/// began.
+static STOP_BY: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// How long the end of the runtime may wait for its blocking tasks where
+/// the daemon ended without a stop (an error at its start).
+const RUNTIME_END: Duration = Duration::from_secs(2);
+
+/// How long the end of the runtime may wait for its blocking tasks (a
+/// speed test that sends, say): what is left of the stop's [`STOP_LIMIT`].
+/// One still running then ends with the process.
+pub fn stop_left() -> Duration {
+    match STOP_BY.get() {
+        Some(by) => by.saturating_duration_since(std::time::Instant::now()),
+        None => RUNTIME_END,
     }
 }
 

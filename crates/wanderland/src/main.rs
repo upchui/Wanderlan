@@ -149,7 +149,11 @@ fn main() -> ExitCode {
             }
         };
     }
-    match runtime.block_on(daemon::run(args)) {
+    let result = runtime.block_on(daemon::run(args));
+    // Dropped, the runtime would wait for its blocking tasks (a speed test
+    // that sends, say) without end, past systemd's TimeoutStopSec.
+    runtime.shutdown_timeout(daemon::stop_left());
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e:#}");

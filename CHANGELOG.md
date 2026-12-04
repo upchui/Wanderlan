@@ -10,6 +10,13 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The stop also ends in time while a speed test runs
+
+- After everything was removed, the daemon still waited for the work it
+  runs outside its own tasks, such as a speed test that sends, without a
+  limit. That could take it past systemd's 30 seconds, and systemd killed
+  it. It now waits only for what is left of the 28 s of the stop.
+
 ### A busy network no longer costs the others their UPnP ports at a stop
 
 - At a stop each network writes its UPnP and NAT-PMP ports to `upnp.json`
