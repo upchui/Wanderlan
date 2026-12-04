@@ -7,12 +7,12 @@
 //! a valid signature), sends the records with the
 //! network and checks every network it takes over; what is not signed as
 //! it must be is only reported (the log, the status). **Stage 2** begins
-//! by itself once every site of the network has an identity, every direct
-//! peer says in its probes that it signs, and every part of the network
-//! this site checks carries a valid signature: from then on a network with
-//! a change that is not signed as it must be is refused. A site stays in
-//! stage 2 (a peer that stops saying so does not bring it back); a reset
-//! starts anew.
+//! by itself once every site of the network has an identity, an
+//! authenticated probe of every direct peer counted (every version that
+//! speaks them signs, see `crate::probe::PeerProbe::signs`), and every part
+//! of the network this site checks carries a valid signature: from then on
+//! a network with a change that is not signed as it must be is refused. A
+//! site stays in stage 2; a reset starts anew.
 //!
 //! Records spread without a change of the network too: a site that signed
 //! parts that were never signed counts its revision on, and a peer
@@ -588,8 +588,9 @@ impl Controller {
         self.set_config(Some(cfg));
     }
 
-    /// Stage 2, once every site has an identity, every direct peer says it
-    /// signs and every part this site checks carries a valid signature.
+    /// Stage 2, once every site has an identity, a probe of every direct
+    /// peer counted (it signs) and every part this site checks carries a
+    /// valid signature.
     pub(super) fn maybe_enforce(&mut self) {
         if self.signing.enforced || self.identity.is_none() {
             return;
@@ -611,7 +612,8 @@ impl Controller {
         );
     }
 
-    /// The direct peers that do not say (yet) that they sign their changes.
+    /// The direct peers of which no authenticated probe counted yet (not
+    /// known to sign their changes).
     fn unsigned_peers(&self) -> Vec<SiteId> {
         let peers = self.direct_peers();
         let Ok(table) = self.probes.read() else {

@@ -391,9 +391,9 @@ working together:
    others, but takes a network with a part that is not signed as it must
    be all the same; it says so in its log and in `wanderlan status`. Sites
    of older versions ignore the signatures.
-2. Once every site has an identity, every neighbour says in its probes that
-   it signs, and every part this site checks is signed, it takes only
-   signed changes. It stays so (a reset starts anew); a site of an older
+2. Once every site has an identity, every neighbour was heard in its
+   probes (every site that speaks them signs), and every part this site
+   checks is signed, it takes only signed changes. It stays so (a reset starts anew); a site of an older
    version may still run in the network then, but its own changes are
    refused: update it.
 
