@@ -113,6 +113,75 @@ fn tunnel_reason(
     }
 }
 
+/// One family of a breakout for the status: the interface it leaves by, or
+/// why it goes through the tunnel.
+fn breakout_family(r: &Result<Egress, String>) -> BreakoutFamily {
+    match r {
+        Ok(egress) => BreakoutFamily {
+            dev: Some(egress.dev().to_string()),
+            gateway: match egress {
+                Egress::Fixed {
+                    gateway: Some(g), ..
+                } => Some(g.to_string()),
+                Egress::Fixed { gateway: None, .. } => Some("direct".into()),
+                Egress::Main { .. } => None,
+            },
+            reason: None,
+        },
+        Err(why) => BreakoutFamily {
+            reason: Some(why.clone()),
+            ..BreakoutFamily::default()
+        },
+    }
+}
+
+/// Whether frames go to the router of a breakout: the pair is in place, and
+/// the program of each trunk port of its segment there is sends them (which
+/// it does only while everything else of it is in place); as `links` and
+/// the programs of `view` tell.
+fn breakout_ready<'a>(
+    desired: &'a desired::Desired,
+    links: &'a [wanderlan_core::sys::LinkState],
+    view: &KernelView,
+) -> impl Fn(&wanderlan_core::sys::breakout::BreakoutSpec) -> bool + 'a {
+    // The VLANs the programs of the trunk ports of the segments with a
+    // breakout send to their routers (as their names say).
+    let mut diverted: BTreeMap<&str, Vec<u16>> = BTreeMap::new();
+    for trunk in desired
+        .trunks
+        .iter()
+        .filter(|t| desired.breakout.iter().any(|b| b.bridge == t.bridge))
+    {
+        if let Some(link) = links.iter().find(|l| l.name == trunk.name) {
+            // (Its name where it is one of a program: as `hook_name`.)
+            let name = view
+                .hook(link.index, Direction::Ingress)
+                .filter(|h| hook::parse_name(&h.name).is_some())
+                .map_or("", |h| h.name.as_str());
+            diverted.insert(
+                trunk.name.as_str(),
+                wanderlan_core::datapath::diverted_vlans(name),
+            );
+        }
+    }
+    move |b: &wanderlan_core::sys::breakout::BreakoutSpec| {
+        let router = links.iter().find(|l| l.name == b.router);
+        let port = links.iter().find(|l| l.name == b.port);
+        router.is_some_and(|l| l.admin_up)
+            && port.is_some_and(|l| l.admin_up && l.master.is_some())
+            && b.active()
+            && {
+                let mut trunks = desired
+                    .trunks
+                    .iter()
+                    .filter(|t| t.bridge == b.bridge)
+                    .filter_map(|t| diverted.get(t.name.as_str()))
+                    .peekable();
+                trunks.peek().is_some() && trunks.all(|vids| vids.contains(&b.vid))
+            }
+    }
+}
+
 impl Controller {
     pub(super) async fn status(&self) -> Status {
         let links = self.links(KERNEL_TTL).await.unwrap_or_default();
@@ -415,116 +484,14 @@ impl Controller {
                 }
             })
             .collect();
-        let family = |r: &Result<Egress, String>| match r {
-            Ok(egress) => BreakoutFamily {
-                dev: Some(egress.dev().to_string()),
-                gateway: match egress {
-                    Egress::Fixed {
-                        gateway: Some(g), ..
-                    } => Some(g.to_string()),
-                    Egress::Fixed { gateway: None, .. } => Some("direct".into()),
-                    Egress::Main { .. } => None,
-                },
-                reason: None,
-            },
-            Err(why) => BreakoutFamily {
-                reason: Some(why.clone()),
-                ..BreakoutFamily::default()
-            },
-        };
         // The IPv6 routers the programs learned (only where IPv6 breaks out).
         let routers6 = if wants_routers6 {
             view.routers6.as_deref().unwrap_or_default()
         } else {
             &[]
         };
-        // The VLANs the programs of the trunk ports of the segments with a
-        // breakout send to their routers (as their names say).
-        let mut diverted: BTreeMap<&str, Vec<u16>> = BTreeMap::new();
-        for trunk in desired
-            .trunks
-            .iter()
-            .filter(|t| desired.breakout.iter().any(|b| b.bridge == t.bridge))
-        {
-            if let Some(link) = links.iter().find(|l| l.name == trunk.name) {
-                // (Its name where it is one of a program: as `hook_name`.)
-                let name = view
-                    .hook(link.index, Direction::Ingress)
-                    .filter(|h| hook::parse_name(&h.name).is_some())
-                    .map_or("", |h| h.name.as_str());
-                diverted.insert(
-                    trunk.name.as_str(),
-                    wanderlan_core::datapath::diverted_vlans(name),
-                );
-            }
-        }
-        // Frames go to a router: the pair is in place, and the program of
-        // each trunk port of its segment there is sends them (which it does
-        // only while everything else of it is in place).
-        let ready = |b: &wanderlan_core::sys::breakout::BreakoutSpec| {
-            let router = links.iter().find(|l| l.name == b.router);
-            let port = links.iter().find(|l| l.name == b.port);
-            router.is_some_and(|l| l.admin_up)
-                && port.is_some_and(|l| l.admin_up && l.master.is_some())
-                && b.active()
-                && {
-                    let mut trunks = desired
-                        .trunks
-                        .iter()
-                        .filter(|t| t.bridge == b.bridge)
-                        .filter_map(|t| diverted.get(t.name.as_str()))
-                        .peekable();
-                    trunks.peek().is_some() && trunks.all(|vids| vids.contains(&b.vid))
-                }
-        };
-        let breakout = desired
-            .breakout
-            .iter()
-            .filter(|b| b.public)
-            .map(|b| {
-                let router = links.iter().find(|l| l.name == b.router);
-                let mut learned: Vec<&wanderlan_core::sys::breakout::Router6> =
-                    routers6.iter().filter(|r| r.id == b.id).collect();
-                learned.sort_by_key(|r| r.age);
-                let (rx_bps, tx_bps) = rates.get(&b.router).copied().unwrap_or_default();
-                BreakoutStatus {
-                    vid: b.vid,
-                    bridge: b.bridge.clone(),
-                    router: b.router.clone(),
-                    uplink: me
-                        .and_then(|s| s.breakout.get(&b.vid))
-                        .and_then(|c| c.uplink.clone()),
-                    except: b.except.iter().map(ToString::to_string).collect(),
-                    ipv4: family(&b.v4),
-                    ipv6: family(&b.v6),
-                    ready: ready(b),
-                    blocked: (!self.forward_drops.is_empty()).then(|| {
-                        format!(
-                            "{} drops forwarded packets (its policy): it must accept those of {} (e.g. ufw: route allow; Docker's chain DOCKER-USER wanderlan fills itself where iptables runs on nftables)",
-                            self.forward_drops.join(", "),
-                            b.router
-                        )
-                    }),
-                    rx_bps,
-                    tx_bps,
-                    traffic: router.map(|l| l.traffic).unwrap_or_default(),
-                    upnp: b
-                        .upnp
-                        .then(|| self.upnp_status.get(&b.router).cloned().unwrap_or_default()),
-                    routers6: learned
-                        .iter()
-                        .map(|r| api::Router6 {
-                            mac: wanderlan_core::breakout::mac_text(&r.mac),
-                            age_secs: r.age.as_secs(),
-                        })
-                        .collect(),
-                    fastpath: Some(super::fastpath_status(
-                        b.fastpath,
-                        cfg.local.breakout_fastpath,
-                    )),
-                }
-            })
-            .collect();
+        let ready = breakout_ready(&desired, &links, &view);
+        let breakout = self.breakout_status(cfg, &desired, &links, &ready, &rates, routers6);
         let forwards = self.forward_status(me, &desired, &ready);
         let trunk_names: BTreeSet<&str> = desired.trunks.iter().map(|t| t.name.as_str()).collect();
         // The trunk ports of the other networks of the box are none either.
@@ -618,6 +585,86 @@ impl Controller {
             signatures: self.signature_status(),
             file_problems: self.host.file_problems(),
         }
+    }
+
+    /// The local breakouts of this site as the status has them, without
+    /// the rest of the status (the FDB, the peers): for its report to its
+    /// server, which takes neither their traffic nor their IPv6 routers.
+    pub(super) async fn breakout_now(&self) -> Vec<BreakoutStatus> {
+        let Some(cfg) = &self.config else {
+            return Vec::new();
+        };
+        let links = self.links(KERNEL_TTL).await.unwrap_or_default();
+        let desired = self
+            .derived()
+            .desired
+            .unwrap_or_else(|| Arc::new(desired::derive(cfg, &self.runtime)));
+        let view = self.kernel_view(false, false).await;
+        let ready = breakout_ready(&desired, &links, &view);
+        self.breakout_status(cfg, &desired, &links, &ready, &BTreeMap::new(), &[])
+    }
+
+    /// The local breakouts of this site as they are on this box (`links`;
+    /// `ready` as [`breakout_ready`] tells), with their traffic of `rates`
+    /// and the IPv6 routers learned (`routers6`).
+    fn breakout_status(
+        &self,
+        cfg: &config::Config,
+        desired: &desired::Desired,
+        links: &[wanderlan_core::sys::LinkState],
+        ready: &dyn Fn(&wanderlan_core::sys::breakout::BreakoutSpec) -> bool,
+        rates: &BTreeMap<String, (u64, u64)>,
+        routers6: &[wanderlan_core::sys::breakout::Router6],
+    ) -> Vec<BreakoutStatus> {
+        let me = cfg.self_site();
+        desired
+            .breakout
+            .iter()
+            .filter(|b| b.public)
+            .map(|b| {
+                let router = links.iter().find(|l| l.name == b.router);
+                let mut learned: Vec<&wanderlan_core::sys::breakout::Router6> =
+                    routers6.iter().filter(|r| r.id == b.id).collect();
+                learned.sort_by_key(|r| r.age);
+                let (rx_bps, tx_bps) = rates.get(&b.router).copied().unwrap_or_default();
+                BreakoutStatus {
+                    vid: b.vid,
+                    bridge: b.bridge.clone(),
+                    router: b.router.clone(),
+                    uplink: me
+                        .and_then(|s| s.breakout.get(&b.vid))
+                        .and_then(|c| c.uplink.clone()),
+                    except: b.except.iter().map(ToString::to_string).collect(),
+                    ipv4: breakout_family(&b.v4),
+                    ipv6: breakout_family(&b.v6),
+                    ready: ready(b),
+                    blocked: (!self.forward_drops.is_empty()).then(|| {
+                        format!(
+                            "{} drops forwarded packets (its policy): it must accept those of {} (e.g. ufw: route allow; Docker's chain DOCKER-USER wanderlan fills itself where iptables runs on nftables)",
+                            self.forward_drops.join(", "),
+                            b.router
+                        )
+                    }),
+                    rx_bps,
+                    tx_bps,
+                    traffic: router.map(|l| l.traffic).unwrap_or_default(),
+                    upnp: b
+                        .upnp
+                        .then(|| self.upnp_status.get(&b.router).cloned().unwrap_or_default()),
+                    routers6: learned
+                        .iter()
+                        .map(|r| api::Router6 {
+                            mac: wanderlan_core::breakout::mac_text(&r.mac),
+                            age_secs: r.age.as_secs(),
+                        })
+                        .collect(),
+                    fastpath: Some(super::fastpath_status(
+                        b.fastpath,
+                        cfg.local.breakout_fastpath,
+                    )),
+                }
+            })
+            .collect()
     }
 
     /// The port forwards of this site (`me`) as they are on this box; a

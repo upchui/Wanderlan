@@ -76,12 +76,11 @@ impl Controller {
         let has_breakout = !site.breakout.is_empty();
         let report: Vec<ReportedBreakout> = if has_breakout {
             // (As many as a server takes.)
-            let status = self.status().await;
-            status
-                .breakout
+            self.breakout_now()
+                .await
                 .iter()
                 .take(sync_net::MAX_REPORTED)
-                .map(|b| ReportedBreakout::of(b, &status.bridge))
+                .map(|b| ReportedBreakout::of(b, cfg.local.bridge()))
                 .collect()
         } else {
             Vec::new()
