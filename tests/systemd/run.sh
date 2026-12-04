@@ -502,10 +502,17 @@ show_state() {
 }
 
 begin "Update from the previous version ($prev_ver) and downgrade back"
-apt_get "beta: apt-get installs the previous version $prev_ver over $new_ver" \
-  beta install --allow-downgrades "$DEBS/prev.deb"
-wait_for 30 "beta runs $prev_ver" runs beta "$prev_ver"
-wait_for 30 "VLAN 20 works between $new_ver (alpha) and $prev_ver (beta)" ping_ok
+# A version and the one before may speak different protocols (every site of
+# a network is updated together): both boxes change their version, beta is
+# the one whose leftovers are checked.
+for s in alpha beta; do
+  apt_get "$s: apt-get installs the previous version $prev_ver over $new_ver" \
+    "$s" install --allow-downgrades "$DEBS/prev.deb"
+done
+for s in alpha beta; do
+  wait_for 30 "$s runs $prev_ver" runs "$s" "$prev_ver"
+done
+wait_for 60 "VLAN 20 works with $prev_ver at both ends" ping_ok
 x c-alpha "ip link add link trunk0 name trunk0.30 type vlan id 30 && ip addr add 10.30.0.1/24 dev trunk0.30 && ip link set trunk0.30 up"
 x c-beta "ip link add link trunk0 name trunk0.130 type vlan id 130 && ip addr add 10.30.0.2/24 dev trunk0.130 && ip link set trunk0.130 up"
 check "alpha maps VLAN 30 to 130 at beta" x alpha "wanderlan map add beta 30 130 --confirm"
@@ -523,7 +530,9 @@ check "beta ($prev_ver) uses BPF programs ($(grep -c '^prog' <<<"$before")), the
 
 cursor=$(journal_cursor beta)
 apt_get "beta: apt-get updates to $new_ver" beta install "$DEBS/wanderlan.deb"
+apt_get "alpha: apt-get updates to $new_ver" alpha install "$DEBS/wanderlan.deb"
 wait_for 30 "beta runs $new_ver" runs beta "$new_ver"
+wait_for 30 "alpha runs $new_ver" runs alpha "$new_ver"
 after_change update
 # $prev_ver clamped the MSS in nftables (table bridge wanderlan); now the
 # program of the tunnel does, and that table is gone. Its breakout sent the
@@ -545,7 +554,9 @@ works "after a restart"
 before=$(x beta "wl-state --bpf")
 cursor=$(journal_cursor beta)
 apt_get "beta: apt-get downgrades to $prev_ver" beta install --allow-downgrades "$DEBS/prev.deb"
+apt_get "alpha: apt-get downgrades to $prev_ver" alpha install --allow-downgrades "$DEBS/prev.deb"
 wait_for 30 "beta runs $prev_ver again" runs beta "$prev_ver"
+wait_for 30 "alpha runs $prev_ver again" runs alpha "$prev_ver"
 after_change downgrade
 state=$(settled beta)
 show_state beta "$state" "what of wanderlan is on beta after the downgrade"
@@ -555,7 +566,9 @@ works "after a restart"
 before=$(x beta "wl-state --bpf")
 cursor=$(journal_cursor beta)
 apt_get "beta: apt-get updates to $new_ver again" beta install "$DEBS/wanderlan.deb"
+apt_get "alpha: apt-get updates to $new_ver again" alpha install "$DEBS/wanderlan.deb"
 wait_for 30 "beta runs $new_ver again" runs beta "$new_ver"
+wait_for 30 "alpha runs $new_ver again" runs alpha "$new_ver"
 after_change update
 healthy
 
