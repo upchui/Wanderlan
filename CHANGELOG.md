@@ -10,6 +10,23 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The shaper counts the tunnel packets
+
+- **Update every site of a network together:** what a box tells its peer
+  it measured through the tunnel is now in bit/s of the tunnel packets.
+- wanderlan's cake gets `overhead 54` (74 over IPv6): it takes the
+  Ethernet header off each frame and adds outer IP, UDP, VXLAN, the inner
+  Ethernet header and the VLAN tag, so it counts the outer IP packets.
+  Before, it counted the frames: a TCP ACK of 66 bytes is a tunnel packet
+  of 106, so a download's ACKs and a call on a slow uplink overran a
+  shaper at 90 % of the capacity.
+- What the speed test and the calibration measure is converted to that
+  for `shape = auto`; a fixed rate means the same. A value in
+  `measured.json` of an older version counted the frames: it shapes about
+  3 % lower until the next measurement. A cake already in place keeps its
+  options until its rate changes (the unit removes everything before each
+  start).
+
 ### The speed test paces its frames and counts what arrives steadily
 
 - **Update every site of a network together:** the speed test and the

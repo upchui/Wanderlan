@@ -40,8 +40,9 @@
 //!   `keep-rps-tunnel`: the same for RPS of S's tunnel interface to C
 //!   (`rps_tunnel`).
 //! * `measured` (with `<down bit/s>/<up bit/s>` after the magic): what the
-//!   client's test or calibration measured through the tunnel; S keeps the
-//!   down part as what its tunnel to C carries towards C (its
+//!   client's test or calibration measured through the tunnel, in bit/s of
+//!   the tunnel packets on the transport ([`crate::shaping::on_the_wire`]);
+//!   S keeps the down part as what its tunnel to C carries towards C (its
 //!   shaper with `shape = "auto"`, see [`crate::shaping`]); answers `OK`.
 //!   Neither box is busy for it.
 //!
@@ -1182,8 +1183,9 @@ impl Peer {
             .and_then(|ok| parse_kept(ok).ok_or_else(|| format!("answered something else: {ok}"))))
     }
 
-    /// Tells the peer what was measured through the tunnel (bit/s, `down`
-    /// from it, `up` to it): its shaper follows with `shape = "auto"`.
+    /// Tells the peer what was measured through the tunnel (bit/s of the
+    /// tunnel packets on the transport, `down` from it, `up` to it): its
+    /// shaper follows with `shape = "auto"`.
     async fn report(&self, down: u64, up: u64) {
         let ask = Ask {
             what: What::Measured,
@@ -1503,7 +1505,7 @@ pub async fn run(
             peer.name
         );
     };
-    let up = match crate::shaping::measured(&test, true) {
+    let up = match crate::shaping::measured(&test, true, family) {
         Ok(up) => up,
         Err(why) => {
             collapsed("to", &why);
@@ -1523,7 +1525,7 @@ pub async fn run(
         }
     }
     // (The peer lifted its own shaper for what it sent, or refused.)
-    match crate::shaping::measured(&test, false) {
+    match crate::shaping::measured(&test, false, family) {
         Ok(Some(down)) => peer.report(down, up.unwrap_or(0)).await,
         Ok(None) => {}
         Err(why) => collapsed("from", &why),
@@ -1652,8 +1654,9 @@ pub struct Calibration {
     /// That of the peer.
     pub there_tunnel: Option<Side>,
     /// What the tunnel carried towards the peer with the settings kept
-    /// (bit/s), for `shape = "auto"` here: none where nothing was measured,
-    /// or where it collapsed under the frames.
+    /// (bit/s of the tunnel packets on the transport), for `shape = "auto"`
+    /// here: none where nothing was measured, or where it collapsed under
+    /// the frames.
     pub measured_up: Option<u64>,
     /// The stage of the tunnel interfaces failed (why): an automatic
     /// calibration is tried again, as one that failed as a whole.
@@ -1978,14 +1981,16 @@ pub async fn calibrate(
     drop(lifted);
     // What the tunnel carries with the settings kept (the tunnel's stage
     // came last, on top of the transport's), for the shapers of both ends:
-    // not where it collapsed under the frames.
+    // as they count it, and not where it collapsed under the frames.
     let kept = match (&here_tunnel, &there_tunnel) {
         (Some(h), Some(t)) if measured_tunnel => Some((h.kept(), t.kept())),
         _ if measured_transport => Some((here.kept(), there.kept())),
         _ => None,
     };
+    let family = mtu::Family::of(peer.control.ip());
+    let size = fitting_frame(family, peer.pmtu);
     let auto = |bps: u64, tcp: Option<u64>, way: &str| {
-        crate::shaping::for_auto(bps, tcp)
+        crate::shaping::for_auto(bps, size, family, tcp)
             .inspect_err(|why| {
                 warn!(
                     "The tunnel {way} \"{}\" collapsed under the calibration ({why}): what it carried is not taken for shape = auto",

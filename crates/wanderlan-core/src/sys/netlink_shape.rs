@@ -13,7 +13,7 @@ use super::shape::{
     CAKE_HANDLE, CAKE_KIND, QdiscCounts, RootQdisc, ShapeOps, ShapeState, cake_options,
     ecn_marks_of, rate_of,
 };
-use super::{SysError, SysResult};
+use super::{LinkKind, NetOps as _, SysError, SysResult};
 use crate::config::format_rate;
 
 /// `TC_H_ROOT`: the parent of a root qdisc.
@@ -97,10 +97,17 @@ fn root_of(q: &TcMessage) -> Option<(u32, RootQdisc)> {
 impl Netlink {
     /// Puts wanderlan's cake on interface `index` (or changes it), with
     /// `nonat` or without.
-    async fn put_cake(&self, op: &str, index: u32, bps: u64, nat: bool) -> SysResult<()> {
+    async fn put_cake(
+        &self,
+        op: &str,
+        index: u32,
+        bps: u64,
+        overhead: Option<u16>,
+        nat: bool,
+    ) -> SysResult<()> {
         let mut msg = cake_message(index)?;
         msg.attributes.push(TcAttribute::Options(
-            cake_options(bps, nat)
+            cake_options(bps, overhead, nat)
                 .into_iter()
                 .map(TcOption::Other)
                 .collect(),
@@ -147,9 +154,22 @@ impl ShapeOps for Netlink {
 
     async fn set_shaper(&self, index: u32, bps: u64) -> SysResult<()> {
         let op = format!("put the shaper (cake, {}) in place", format_rate(bps));
-        let result = match self.put_cake(&op, index, bps, true).await {
+        // The encapsulation of the tunnel, by its family (a change of the
+        // rate is rare: the links are read for it).
+        let overhead = self.links().await.ok().and_then(|links| {
+            links
+                .iter()
+                .find(|l| l.index == index)
+                .and_then(|l| match &l.kind {
+                    LinkKind::Vxlan(p) => Some(p.family().encap()),
+                    _ => None,
+                })
+        });
+        let result = match self.put_cake(&op, index, bps, overhead, true).await {
             // `nonat` is cake's default: left out where it is refused.
-            Err(e) if errno(&e) == Some(EOPNOTSUPP) => self.put_cake(&op, index, bps, false).await,
+            Err(e) if errno(&e) == Some(EOPNOTSUPP) => {
+                self.put_cake(&op, index, bps, overhead, false).await
+            }
             other => other,
         };
         if let Err(e) = &result
@@ -193,8 +213,8 @@ mod tests {
         use rtnetlink::packet_core::NLM_F_EXCL;
 
         use super::super::*;
+        use crate::sys::LinkUpdate;
         use crate::sys::tc::TcOps as _;
-        use crate::sys::{LinkUpdate, NetOps as _};
 
         async fn index(net: &Netlink, name: &str) -> u32 {
             net.links()

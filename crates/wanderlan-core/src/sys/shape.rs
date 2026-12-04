@@ -1,16 +1,19 @@
 //! The shaper of the tunnels (setting `shape`): a `cake` root qdisc on a
-//! tunnel interface, `bandwidth <rate> besteffort nonat`.
+//! tunnel interface, `bandwidth <rate> besteffort overhead <54|74> nonat`.
 //!
 //! Where a buffer on the way to a peer is the bottleneck (the tap device of
 //! a busy VM host, a slow uplink), TCP fills it until it overflows, and the
 //! losses come in bursts (CUBIC overshoots, retransmits). A shaper slightly
 //! below the tunnel's capacity moves that queue into this box: cake queues
 //! per flow and drops early (COBALT, CoDel's way), or marks with ECN where
-//! both endpoints of a connection negotiated it. The rate counts the frames
-//! in the tunnel as they leave the interface (inner Ethernet frames without
-//! the VLAN tag the tunnel adds), as the speed test measures them: no
-//! overhead is configured (no `overhead`, `atm` or `mpu` keyword), cake's
-//! default without one.
+//! both endpoints of a connection negotiated it. The rate counts the tunnel
+//! packets as they leave the box: cake takes the inner Ethernet header off
+//! each frame and adds the encapsulation (`overhead`: outer IP, UDP, VXLAN,
+//! the inner Ethernet header and the VLAN tag the tunnel adds; 54 bytes,
+//! 74 over IPv6, [`crate::mtu::Family::encap`]), so it counts the outer IP
+//! packets. Without it, a small packet (a TCP ACK of 66 bytes in a tunnel
+//! packet of 106) would count for less than half of what it takes on the
+//! way.
 //!
 //! wanderlan knows its own qdisc by its handle ([`CAKE_HANDLE`], `574c:`,
 //! "WL") and kind: any other root qdisc but the kernel's default (handle 0)
@@ -35,6 +38,9 @@ pub const CAKE_KIND: &str = "cake";
 pub const TCA_CAKE_BASE_RATE64: u16 = 2;
 /// `TCA_CAKE_DIFFSERV_MODE` (u32).
 pub const TCA_CAKE_DIFFSERV_MODE: u16 = 3;
+/// `TCA_CAKE_OVERHEAD` (s32): bytes added to every packet for the rate,
+/// after its network offset (the Ethernet header) was taken off.
+pub const TCA_CAKE_OVERHEAD: u16 = 6;
 /// `TCA_CAKE_NAT` (u32, 0 or 1).
 pub const TCA_CAKE_NAT: u16 = 11;
 /// `CAKE_DIFFSERV_BESTEFFORT`: one tin for all traffic.
@@ -98,9 +104,10 @@ pub trait ShapeOps: Send + Sync {
     /// The root qdiscs (a failure to read them is in the state).
     fn shape_state(&self) -> impl Future<Output = ShapeState> + Send;
 
-    /// Puts wanderlan's cake on interface `index` with `bps` (bit/s), or
-    /// changes the rate of the one there. The interface has no root qdisc
-    /// of someone else.
+    /// Puts wanderlan's cake on interface `index` with `bps` (bit/s of the
+    /// tunnel packets, with the encapsulation of its family as overhead),
+    /// or changes the rate of the one there. The interface has no root
+    /// qdisc of someone else.
     fn set_shaper(&self, index: u32, bps: u64) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Removes wanderlan's cake from interface `index` (the kernel's
@@ -115,10 +122,11 @@ pub fn cake_rate(bps: u64) -> u64 {
 }
 
 /// The options (`TCA_OPTIONS`) of wanderlan's cake at `bps` bit/s:
-/// `bandwidth`, `besteffort` and, with `nat`, `nonat` (cake's default; a
+/// `bandwidth`, `besteffort`, `overhead` (the encapsulation of the tunnel;
+/// none where it is not known) and, with `nat`, `nonat` (cake's default; a
 /// kernel whose cake cannot reach connection tracking refuses the
 /// attribute, so it is left out there).
-pub fn cake_options(bps: u64, nat: bool) -> Vec<DefaultNla> {
+pub fn cake_options(bps: u64, overhead: Option<u16>, nat: bool) -> Vec<DefaultNla> {
     let mut out = vec![
         DefaultNla::new(TCA_CAKE_BASE_RATE64, cake_rate(bps).to_ne_bytes().to_vec()),
         DefaultNla::new(
@@ -126,6 +134,12 @@ pub fn cake_options(bps: u64, nat: bool) -> Vec<DefaultNla> {
             CAKE_DIFFSERV_BESTEFFORT.to_ne_bytes().to_vec(),
         ),
     ];
+    if let Some(overhead) = overhead {
+        out.push(DefaultNla::new(
+            TCA_CAKE_OVERHEAD,
+            i32::from(overhead).to_ne_bytes().to_vec(),
+        ));
+    }
     if nat {
         out.push(DefaultNla::new(TCA_CAKE_NAT, 0_u32.to_ne_bytes().to_vec()));
     }
@@ -185,12 +199,13 @@ mod tests {
         v.to_ne_bytes()
     }
 
-    /// `bandwidth 100mbit besteffort nonat` as tc sends it: the rate in
-    /// bytes per second (u64), the diffserv mode 3, NAT 0; each attribute a
-    /// header of length and type, its value padded to 4 bytes.
+    /// `bandwidth 100mbit besteffort overhead 54 nonat` as tc sends it: the
+    /// rate in bytes per second (u64), the diffserv mode 3, the overhead
+    /// (s32), NAT 0; each attribute a header of length and type, its value
+    /// padded to 4 bytes.
     #[test]
     fn the_options_of_cake_are_those_of_tc() {
-        let options = cake_options(100_000_000, true);
+        let options = cake_options(100_000_000, Some(54), true);
         let mut want = Vec::new();
         want.extend(u16s(12));
         want.extend(u16s(2)); // TCA_CAKE_BASE_RATE64
@@ -199,12 +214,20 @@ mod tests {
         want.extend(u16s(3)); // TCA_CAKE_DIFFSERV_MODE
         want.extend(3_u32.to_ne_bytes()); // CAKE_DIFFSERV_BESTEFFORT
         want.extend(u16s(8));
+        want.extend(u16s(6)); // TCA_CAKE_OVERHEAD
+        want.extend(54_i32.to_ne_bytes());
+        want.extend(u16s(8));
         want.extend(u16s(11)); // TCA_CAKE_NAT
         want.extend(0_u32.to_ne_bytes());
         assert_eq!(bytes(&options), want);
         // Without NAT (a cake without connection tracking): the same less
-        // the last attribute.
-        assert_eq!(bytes(&cake_options(100_000_000, false)), want[..20]);
+        // the last attribute; without an overhead, less that one.
+        assert_eq!(
+            bytes(&cake_options(100_000_000, Some(54), false)),
+            want[..28]
+        );
+        let plain = [&want[..20], &want[28..]].concat();
+        assert_eq!(bytes(&cake_options(100_000_000, None, true)), plain);
         // The rate as the kernel dumps it back.
         assert_eq!(rate_of(&want), Some(12_500_000));
         assert_eq!(rate_of(&want[12..]), None, "no rate");

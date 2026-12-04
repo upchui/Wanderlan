@@ -86,7 +86,8 @@ box itself:
   with CUBIC fills it until it overflows, and the losses come in bursts:
   retransmit storms that more cores or queues do not cure. With a shaper
   the queue is in this box instead: a `cake` qdisc on the tunnel interface
-  (`bandwidth <rate> besteffort nonat`) queues per flow and, with COBALT
+  (`bandwidth <rate> besteffort overhead 54 nonat`, `overhead 74` over
+  IPv6) queues per flow and, with COBALT
   (CoDel's way), drops early and few; where both endpoints of a connection
   negotiated ECN it marks the packets instead of dropping them (wanderlan
   cannot switch ECN on: that is up to the end devices). It costs a little
@@ -109,11 +110,17 @@ box itself:
   collapsed under the test frames: less than half of what TCP carried the
   same way (a router or policer that gave way under them; the log says
   so). A fixed rate shapes every tunnel alike.
-  The rate counts the frames in the tunnel as they leave the interface
-  (Ethernet frames without the VLAN tag the tunnel adds, as the speed test
-  counts them), with no overhead for the outer headers (no `overhead`
-  keyword; with full frames the tunnel packets are about 3 % larger: IP,
-  UDP and VXLAN around each frame).
+  The rate counts the tunnel packets as they leave the box (the outer IP
+  packets: what a slow uplink carries, without its own framing): cake
+  takes the Ethernet header off each frame and adds the encapsulation, 54
+  bytes over IPv4 (IP, UDP, VXLAN, the inner Ethernet header and the VLAN
+  tag), 74 over IPv6. A small packet costs the way much more than its
+  frame: a TCP ACK of 66 bytes is a tunnel packet of 106, so a download's
+  ACKs and a call on a slow uplink would overrun a rate that counts the
+  frames only. A fixed rate means the same; what the speed test measured
+  is converted to it for `auto` (`measured.json` keeps it so; a value of
+  an older version, which counted the frames, shapes about 3 % lower until
+  the next measurement).
   The BPF programs of the tunnel run before the qdisc; both stay as they
   are when the other changes. Where the kernel has no cake (module
   `sch_cake`; `wanderlan kernel`), the setting has no effect, and the log
