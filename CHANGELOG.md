@@ -81,9 +81,10 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   that drops what it forwards (Docker's `FORWARD` policy, say), or that
   none of them is in place (skipped, say). The Breakout view (`4`) and
   `wanderlan breakout` of the server show it, `wanderlan status --json`
-  has it as `client_breakouts`; a client of an older version reports
-  nothing ("no report"; "no report yet" in the first minutes after the
-  server started).
+  has it as `client_breakouts`. A client of an older version reports
+  nothing: the Breakout view shows "no report" for it ("no report yet"
+  in the first minutes after the server started, `client_reports_awaited`
+  in `wanderlan status --json`), `wanderlan breakout` leaves it out.
 
 ### A breakout passes Docker's firewall by itself
 

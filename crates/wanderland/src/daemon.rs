@@ -210,7 +210,8 @@ pub enum Input {
     BreakoutReport {
         /// The client (its identity).
         peer: SiteId,
-        /// Its breakouts; none: it has none (any more).
+        /// Its breakouts; none: it has none (any more), or none of them
+        /// is in place.
         breakouts: Vec<api::ReportedBreakout>,
         /// Where the decision goes.
         reply: oneshot::Sender<sync_net::PushAnswer>,
