@@ -95,7 +95,8 @@ impl Layout {
     }
 
     /// [`Layout::scan`], and what is wrong with the files of the networks
-    /// (a second network with the tag of another one is left out). A tag
+    /// (a second network with the tag of another one is left out, as is one
+    /// with a symbolic link where one of its directories belongs). A tag
     /// file of an older version (without the number of the network) gets
     /// one, in the order of the times of the files. The directories of the
     /// networks are made writable by root only ([`Layout::secure`]).
@@ -103,9 +104,29 @@ impl Layout {
         let mut warnings = self.secure();
         let mut found: Vec<Found> = Vec::new();
         let dir = self.state_dir.join(NETWORKS_DIR);
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        // A link is not followed (see `secure`): the networks in it are not
+        // this daemon's.
+        let others = [&dir, &self.config_dir.join(NETWORKS_DIR)];
+        let linked = others.into_iter().find(|d| !no_link(d));
+        if let Some(linked) = linked {
+            warnings.push(format!(
+                "the networks besides the default one are left out: {} is no directory of its own",
+                linked.display()
+            ));
+        }
+        let entries = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        for entry in entries.filter(|_| linked.is_none()) {
             let name = entry.file_name().to_string_lossy().into_owned();
             if wanderlan_core::api::network_name_error(&name).is_some() {
+                continue;
+            }
+            let paths = self.paths(&name);
+            let own = [&paths.state_dir, &paths.config_dir];
+            if let Some(bad) = own.into_iter().find(|d| !no_link(d)) {
+                warnings.push(format!(
+                    "network \"{name}\" is left out: {} is no directory of its own",
+                    bad.display()
+                ));
                 continue;
             }
             let file = entry.path().join(TAG_FILE);
@@ -189,13 +210,18 @@ impl Layout {
     /// directories of the networks that an older version made (0770 under
     /// the unit's umask): a member of the group could put a link to a file
     /// of root's there for the daemon to copy. A link where a directory
-    /// belongs is left alone (named in the warnings), as is its target.
-    /// Parents first: a directory made safe has no link put in its place.
+    /// belongs is left alone (named in the warnings), as are its target and
+    /// what is in it. Parents first, and what is in a directory is looked at
+    /// only once it is safe: a directory made safe has no link put in its
+    /// place.
     fn secure(&self) -> Vec<String> {
-        let mut dirs = vec![self.state_dir.join("confirmed")];
+        let mut warnings = Vec::new();
+        secure_dir(&self.state_dir.join("confirmed"), &mut warnings);
         for base in [&self.state_dir, &self.config_dir] {
             let networks = base.join(NETWORKS_DIR);
-            dirs.push(networks.clone());
+            if !secure_dir(&networks, &mut warnings) {
+                continue;
+            }
             let mut each: Vec<PathBuf> = std::fs::read_dir(&networks)
                 .into_iter()
                 .flatten()
@@ -204,32 +230,9 @@ impl Layout {
                 .collect();
             each.sort();
             for dir in each {
-                dirs.push(dir.clone());
-                if *base == self.state_dir {
-                    dirs.push(dir.join("confirmed"));
+                if secure_dir(&dir, &mut warnings) && *base == self.state_dir {
+                    secure_dir(&dir.join("confirmed"), &mut warnings);
                 }
-            }
-        }
-        let mut warnings = Vec::new();
-        for dir in dirs {
-            let Ok(meta) = std::fs::symlink_metadata(&dir) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                warnings.push(format!(
-                    "{} is a symbolic link where a directory of wanderland belongs; not followed",
-                    dir.display()
-                ));
-                continue;
-            }
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = meta.permissions().mode() & 0o7777;
-            if !meta.is_dir() || mode & 0o022 == 0 {
-                continue;
-            }
-            let safe = std::fs::Permissions::from_mode(mode & !0o022);
-            if let Err(e) = std::fs::set_permissions(&dir, safe) {
-                warnings.push(format!("cannot protect {}: {e}", dir.display()));
             }
         }
         warnings
@@ -782,6 +785,43 @@ pub fn read_optional(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// Takes the write permission of the group and of others from `dir` (see
+/// [`Layout::secure`]). True if it is a directory: not one that is missing,
+/// a file, or a symbolic link (named in `warnings`, not followed).
+fn secure_dir(dir: &Path, warnings: &mut Vec<String>) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        warnings.push(format!(
+            "{} is a symbolic link where a directory of wanderland belongs; not followed",
+            dir.display()
+        ));
+        return false;
+    }
+    if !meta.is_dir() {
+        return false;
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode & 0o022 != 0 {
+        let safe = std::fs::Permissions::from_mode(mode & !0o022);
+        if let Err(e) = std::fs::set_permissions(dir, safe) {
+            warnings.push(format!("cannot protect {}: {e}", dir.display()));
+        }
+    }
+    true
+}
+
+/// True if `dir` is a directory or not there (yet): no symbolic link and
+/// no file where a directory of wanderland belongs.
+fn no_link(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Creates `dir` and the directories above it that are missing, writable by
 /// root only (0750; the group `wanderlan` reads them).
 fn create_dir(dir: &Path) -> Result<()> {
@@ -1174,6 +1214,71 @@ mod tests {
         std::fs::remove_file(paths.local()).unwrap();
         std::os::unix::fs::symlink(&secret, paths.local()).unwrap();
         assert!(paths.read().is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A symbolic link where a directory of a network belongs: the network
+    /// is left out, and nothing in the link's target is touched.
+    #[test]
+    fn a_network_in_a_link_is_left_out() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!("wl-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let layout = Layout {
+            config_dir: base.join("etc"),
+            state_dir: base.join("lib"),
+        };
+        layout.add("lab").unwrap();
+        layout.add("dev").unwrap();
+        // Elsewhere, writable by the group: a tag and a confirmed copy.
+        let target = base.join("elsewhere");
+        std::fs::create_dir_all(target.join("confirmed")).unwrap();
+        std::fs::write(target.join(TAG_FILE), "c 9\n").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(
+            target.join("confirmed"),
+            std::fs::Permissions::from_mode(0o770),
+        )
+        .unwrap();
+        let names = |l: &Layout| -> (Vec<String>, Vec<String>) {
+            let (networks, warnings) = l.scan_report();
+            (networks.into_iter().map(|(n, _)| n).collect(), warnings)
+        };
+        // The state directory of "dev" is a link there.
+        let dev = layout.paths("dev");
+        std::fs::remove_dir_all(&dev.state_dir).unwrap();
+        std::os::unix::fs::symlink(&target, &dev.state_dir).unwrap();
+        let (networks, warnings) = names(&layout);
+        assert_eq!(networks, ["default", "lab"]);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("network \"dev\" is left out")),
+            "{warnings:?}"
+        );
+        assert_eq!(mode(&target.join("confirmed")), 0o770);
+        // Its configuration directory as a link: left out too.
+        let lab = layout.paths("lab");
+        std::fs::remove_dir_all(&lab.config_dir).unwrap();
+        std::os::unix::fs::symlink(&target, &lab.config_dir).unwrap();
+        assert_eq!(names(&layout).0, ["default"]);
+        // The directory of the networks itself as a link: none of them.
+        std::fs::remove_file(&dev.state_dir).unwrap();
+        std::fs::remove_file(&lab.config_dir).unwrap();
+        std::fs::create_dir_all(&lab.config_dir).unwrap();
+        assert_eq!(names(&layout).0, ["default", "lab"]);
+        let all = layout.state_dir.join(NETWORKS_DIR);
+        let moved = base.join("moved");
+        std::fs::rename(&all, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &all).unwrap();
+        let (networks, warnings) = names(&layout);
+        assert_eq!(networks, ["default"]);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("besides the default one are left out")),
+            "{warnings:?}"
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 

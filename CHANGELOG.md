@@ -10,6 +10,16 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A network in a symbolic link is left out
+
+- A symbolic link where the directory of a network belongs (under
+  `/var/lib/wanderlan/networks` or `/etc/wanderlan/networks`) was named
+  in the log, but the daemon still ran the network from the link's
+  target, and made the `confirmed/` directory there writable by root
+  only. Such a network is left out now ("network … is left out: … is no
+  directory of its own"), as are all networks besides the default one if
+  `networks` itself is a link, and nothing below a link is touched.
+
 ### A former control port answers hellos again
 
 - After another control port the old one keeps answering the probes of
