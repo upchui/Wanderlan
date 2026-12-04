@@ -10,6 +10,12 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The note under a speed test says that its frames speed up
+
+- The note under the table of `wanderlan speedtest` (and of the terminal
+  UI) said that the frames are sent as fast as the sender can; since the
+  speed test paces them it says that they speed up while they arrive.
+
 ### A speed test over IPv6 says when full frames are split
 
 - The note of `wanderlan speedtest` (and of the terminal UI) that full

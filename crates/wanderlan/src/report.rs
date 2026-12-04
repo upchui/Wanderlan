@@ -394,7 +394,7 @@ fn table_lines(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
         ));
     }
     out.push(
-        "Frames are sent as fast as the sender can: what arrives per second is what the way takes (\"lost\": what it could not take; ≥: all arrived, the sender was the limit). Core: the busiest core of the receiver and its share of network work.".into(),
+        "Frames speed up while they arrive: what arrives per second is what the way takes (\"lost\": what it could not take; ≥: all arrived, the sender was the limit). Core: the busiest core of the receiver and its share of network work.".into(),
     );
     out
 }
