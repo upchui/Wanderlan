@@ -11,7 +11,8 @@
 //! The daemon runs as root with the group `wanderlan`, whose members use it
 //! without root: the directories it makes are not writable by the group
 //! (0750, also those an older version made, see [`Layout::scan_report`]),
-//! nor are the files of its state (0640, see [`write_atomic`]), and it
+//! nor are the files of its state (0640, see [`write_atomic`]; also those
+//! an older version wrote, see [`Layout::secure`]), and it
 //! follows no symbolic link when it reads a file ([`read_optional`]), so
 //! nobody gets it to copy a file of root's.
 
@@ -217,10 +218,16 @@ impl Layout {
     /// belongs is left alone (named in the warnings), as are its target and
     /// what is in it. Parents first, and what is in a directory is looked at
     /// only once it is safe: a directory made safe has no link put in its
-    /// place.
+    /// place. The files of the state an older version wrote (0660) lose it
+    /// too ([`secure_files`]); those in the configuration directories keep
+    /// their mode (the group edits them).
     fn secure(&self) -> Vec<String> {
         let mut warnings = Vec::new();
-        secure_dir(&self.state_dir.join("confirmed"), &mut warnings);
+        secure_files(&self.state_dir, &mut warnings);
+        let confirmed = self.state_dir.join("confirmed");
+        if secure_dir(&confirmed, &mut warnings) {
+            secure_files(&confirmed, &mut warnings);
+        }
         for base in [&self.state_dir, &self.config_dir] {
             let networks = base.join(NETWORKS_DIR);
             if !secure_dir(&networks, &mut warnings) {
@@ -235,7 +242,11 @@ impl Layout {
             each.sort();
             for dir in each {
                 if secure_dir(&dir, &mut warnings) && *base == self.state_dir {
-                    secure_dir(&dir.join("confirmed"), &mut warnings);
+                    secure_files(&dir, &mut warnings);
+                    let confirmed = dir.join("confirmed");
+                    if secure_dir(&confirmed, &mut warnings) {
+                        secure_files(&confirmed, &mut warnings);
+                    }
                 }
             }
         }
@@ -847,6 +858,38 @@ fn secure_dir(dir: &Path, warnings: &mut Vec<String>) -> bool {
     true
 }
 
+/// Takes the write permission of the group and of others from the regular
+/// files in `dir` (see [`Layout::secure`]); a secret stays readable by its
+/// owner only. A symbolic link is not followed (`O_NOFOLLOW`), and the
+/// mode is changed on the file opened (`fchmod`): nothing else gets it, also
+/// if the file is replaced meanwhile.
+fn secure_files(dir: &Path, warnings: &mut Vec<String>) {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        // Non-blocking: a FIFO put in its place does not hold it up.
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path);
+        let Ok(file) = opened else { continue };
+        let Ok(meta) = file.metadata() else { continue };
+        let mode = meta.permissions().mode() & 0o7777;
+        if meta.is_file()
+            && mode & 0o022 != 0
+            && let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode & !0o022))
+        {
+            warnings.push(format!("cannot protect {}: {e}", path.display()));
+        }
+    }
+}
+
 /// True if `dir` is a directory or not there (yet): no symbolic link and
 /// no file where a directory of wanderland belongs.
 fn no_link(dir: &Path) -> bool {
@@ -1281,6 +1324,56 @@ mod tests {
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o640, "{}", file.display());
         }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// The files of the state an older version wrote (0660) are not
+    /// writable by the group after the start; a secret stays private, the
+    /// configuration files keep their mode, and no link is followed.
+    #[test]
+    fn the_state_files_of_an_older_version_lose_the_group_write() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!("wl-old-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let layout = Layout {
+            config_dir: base.join("etc"),
+            state_dir: base.join("lib"),
+        };
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        layout.add("lab").unwrap();
+        let lab = layout.paths("lab");
+        let default = layout.paths(wanderlan_core::api::DEFAULT_NETWORK);
+        lab.save_copy().unwrap();
+        default.save_copy().unwrap();
+        write_private(&default.identity(), "key").unwrap();
+        write_atomic(&default.signatures(), "signed").unwrap();
+        let old = [
+            lab.state_dir.join(TAG_FILE),
+            lab.confirmed_dir().join("network.toml"),
+            default.signatures(),
+            default.confirmed_dir().join("local.toml"),
+        ];
+        for file in &old {
+            set(file, 0o660);
+        }
+        set(&default.identity(), 0o620);
+        set(&lab.network(), 0o660);
+        // A link in the state directory to a file elsewhere.
+        let elsewhere = base.join("elsewhere");
+        std::fs::write(&elsewhere, "x").unwrap();
+        set(&elsewhere, 0o666);
+        std::os::unix::fs::symlink(&elsewhere, layout.state_dir.join("linked")).unwrap();
+        let (_, warnings) = layout.scan_report();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for file in &old {
+            assert_eq!(mode(file), 0o640, "{}", file.display());
+        }
+        assert_eq!(mode(&default.identity()), 0o600);
+        assert_eq!(mode(&lab.network()), 0o660);
+        assert_eq!(mode(&elsewhere), 0o666);
         std::fs::remove_dir_all(base).unwrap();
     }
 

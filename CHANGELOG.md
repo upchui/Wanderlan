@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The state files of an older version are no longer writable by the group
+
+- The daemon writes the files of its state 0640, but those an older
+  version wrote (0660) stayed so: the tags of the networks for good, the
+  others until they were written again. At its start, and when a network
+  is added, the daemon now takes the group's write permission from the
+  files in its state directories (symbolic links are not followed). The
+  configuration files in `/etc/wanderlan` keep their mode.
+
 ### No symbolic link at the confirmed copy, nor for a new network
 
 - A network with a symbolic link where one of its directories belongs is
