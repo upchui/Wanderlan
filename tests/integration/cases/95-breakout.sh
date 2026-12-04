@@ -40,11 +40,13 @@ seen() { # seen <comment>: packets the router counted for it
     jq "[.nftables[].rule? | select(.comment == \"$1\") | .expr[] | .counter? | select(.) | .packets] | add // 0"
 }
 
-check "wanderlan breakout site3 44 on" x site3 "wanderlan breakout site3 44 on --confirm"
+# Set at the server, as from its terminal UI: the client takes it with its
+# view (the changes below are made at site3 and go the other way).
+check "site2: wanderlan breakout site3 44 on" x site2 "wanderlan breakout site3 44 on --confirm"
+wait_for 30 "site3 took its breakout over from site2 by sync" \
+  x site3 "grep -q '^breakout = { 44 = {} }' /etc/wanderlan/network.toml"
 wait_eq 30 "site3: the breakout of VLAN 44 is in place" "true wlbo44" \
   jqs site3 '.breakout[0] | "\(.ready) \(.router)"'
-wait_for 30 "site2 took the breakout of site3 over by sync" \
-  x site2 "grep -q '^breakout = { 44 = {} }' /etc/wanderlan/network.toml"
 expect_ping c-site3 203.0.113.1 "VLAN 44: IPv4 to the internet through site3's uplink"
 check "the program of trunk0 sends VLAN 44 to its router, no table of the bridge does" \
   x site3 "wl-hooks trunk0 ingress | grep -q ' bo=44' && ! nft list table bridge wanderlan-breakout 2>/dev/null"
