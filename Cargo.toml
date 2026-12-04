@@ -20,7 +20,6 @@ humantime = "2.4.0"
 insta = "1"
 ipnet = { version = "2.12.2", features = ["serde"] }
 libc = "0.2.191"
-nftables = { version = "0.6.3", features = ["tokio"] }
 netlink-packet-core = "0.9.0"
 ratatui = "0.30"
 serde = { version = "1.0.229", features = ["derive"] }

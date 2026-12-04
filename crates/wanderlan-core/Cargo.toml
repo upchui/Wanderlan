@@ -16,7 +16,6 @@ hmac.workspace = true
 humantime.workspace = true
 libc.workspace = true
 ipnet.workspace = true
-nftables.workspace = true
 netlink-packet-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,7 +25,7 @@ sha2.workspace = true
 similar.workspace = true
 thiserror.workspace = true
 toml.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "process"] }
 tracing.workspace = true
 x25519-dalek.workspace = true
 

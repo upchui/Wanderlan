@@ -10,6 +10,23 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Every run of nft has a timeout, and the nftables crate is gone
+
+- Every read of nftables (`nft -j list …`: the tables, the tables of the
+  breakout and of the learning, the flowtable, the chains for the status)
+  runs within 30 seconds, as the writes did; a hung `nft` stopped the
+  reconciliation for good before.
+- A round of the reconciliation lists the tables once instead of up to
+  four times (the breakout, the port mappings, the learning, the table of
+  1.1.x share it; a write of the daemon forgets it).
+- The table `bridge wanderlan` of 1.1.x is looked for until it is found
+  gone or deleted, then no more while the daemon runs (it was listed
+  every two minutes for good).
+- The `nftables` crate and the nine crates behind it (three of them
+  proc-macro crates) are gone: `nft` is run directly, its JSON read with
+  `serde_json`. The package still depends on the `nftables` package for
+  the `nft` program.
+
 ### A port forward that closes cuts its open connections
 
 - A port forward removed, switched off, narrowed (`from`) or sent to another

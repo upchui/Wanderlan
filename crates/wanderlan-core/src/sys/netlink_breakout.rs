@@ -28,7 +28,7 @@ use super::breakout::{
 };
 use super::linux::LinuxSystem;
 use super::netlink::Netlink;
-use super::nft_ip::apply_script;
+use super::nft_ip::{apply_script, list_tables, nft_json};
 use super::{SysError, SysResult};
 use crate::breakout::{ROUTER_ADDRESS, RT_PROTOCOL, is_breakout_name};
 
@@ -587,25 +587,22 @@ impl Netlink {
     }
 }
 
-/// `nft -j list tables`: the hash of the table of the breakout, and whether
-/// the table `bridge wanderlan-breakout` of 1.1.x is there.
-async fn nft_tables() -> SysResult<(Option<String>, bool)> {
+/// The tables of the breakout, from one `nft -j list tables`: the hash of
+/// the table of the breakout, whether the table `bridge wanderlan-breakout`
+/// of 1.1.x is there, and the hash of the table of the port mappings.
+struct Tables {
+    nft: Option<String>,
+    old_bridge: bool,
+    upnp: Option<String>,
+}
+
+async fn tables() -> SysResult<Tables> {
     let json = list_tables().await?;
-    Ok((parse_tables(&json), parse_old_bridge(&json)))
-}
-
-/// The hash of the table of the port mappings, if it is there.
-async fn upnp_hash() -> SysResult<Option<String>> {
-    Ok(super::breakout::parse_upnp_table(&list_tables().await?))
-}
-
-async fn list_tables() -> SysResult<String> {
-    nftables::helper::get_current_ruleset_raw_async(
-        nftables::helper::DEFAULT_NFT,
-        ["list", "tables"],
-    )
-    .await
-    .map_err(|e| SysError::new("list nftables tables", e))
+    Ok(Tables {
+        nft: parse_tables(&json),
+        old_bridge: parse_old_bridge(&json),
+        upnp: super::breakout::parse_upnp_table(&json),
+    })
 }
 
 /// The devices of the flowtable of the fast path (none without the table:
@@ -614,12 +611,7 @@ async fn fastpath_devices(nft: Option<&String>) -> SysResult<BTreeSet<String>> {
     if nft.is_none() {
         return Ok(BTreeSet::new());
     }
-    let json = nftables::helper::get_current_ruleset_raw_async(
-        nftables::helper::DEFAULT_NFT,
-        ["list", "flowtables"],
-    )
-    .await
-    .map_err(|e| SysError::new("list nftables flowtables", e))?;
+    let json = nft_json("list nftables flowtables", &["list", "flowtables"]).await?;
     Ok(parse_flowtable(&json))
 }
 
@@ -644,12 +636,16 @@ impl BreakoutOps for LinuxSystem {
                 fdb.insert(entry);
             }
         }
-        let (nft, old_bridge) = nft_tables().await?;
+        let Tables {
+            nft,
+            old_bridge,
+            upnp,
+        } = tables().await?;
         Ok(BreakoutState {
             fastpath: fastpath_devices(nft.as_ref()).await?,
             nft,
             old_bridge,
-            upnp: upnp_hash().await?,
+            upnp,
             rules: rules.into_iter().map(|(r, _)| r).collect(),
             routes: routes.into_iter().map(|(r, _)| r).collect(),
             addresses: self.net.router_addresses(&names).await?,
@@ -703,7 +699,12 @@ impl BreakoutOps for LinuxSystem {
         }
         // The port mappings in a table of their own, so that they change
         // without the table of the breakout.
-        if upnp_hash().await? != want.upnp {
+        let Tables {
+            nft,
+            old_bridge,
+            upnp,
+        } = tables().await?;
+        if upnp != want.upnp {
             apply_script(
                 &format!("apply nftables table inet {}", super::breakout::UPNP_TABLE),
                 &super::breakout::upnp_script(specs),
@@ -713,7 +714,6 @@ impl BreakoutOps for LinuxSystem {
         // The table (and in its place the table of 1.1.x, in one go); also
         // where its flowtable lost an interface (up to kernel 6.15 it does
         // not take one back that comes again).
-        let (nft, old_bridge) = nft_tables().await?;
         if specs.is_empty() {
             if nft.is_some() || old_bridge {
                 apply_script(
@@ -747,9 +747,11 @@ impl BreakoutOps for LinuxSystem {
         let mut errors = Vec::new();
         // The table first (and that of 1.1.x, which still sent frames to
         // the routers). Deleting the table is harmless without it.
-        let tables = nft_tables().await;
-        let old_bridge = tables.as_ref().is_ok_and(|(_, old)| *old);
-        if !matches!(tables, Ok((None, false)))
+        let read = tables().await;
+        let old_bridge = read.as_ref().is_ok_and(|t| t.old_bridge);
+        let nft = !matches!(&read, Ok(t) if t.nft.is_none() && !t.old_bridge);
+        let upnp = !matches!(&read, Ok(t) if t.upnp.is_none());
+        if nft
             && let Err(e) = apply_script(
                 "delete the nftables table of the breakout",
                 &delete_script(old_bridge),
@@ -758,7 +760,7 @@ impl BreakoutOps for LinuxSystem {
         {
             errors.push(e.to_string());
         }
-        if !matches!(upnp_hash().await, Ok(None))
+        if upnp
             && let Err(e) = apply_script(
                 "delete the nftables table of the port mappings",
                 &super::breakout::delete_upnp_script(),

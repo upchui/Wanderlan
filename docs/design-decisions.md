@@ -254,8 +254,11 @@
   best setting hardly depends on the transport's
   ([Performance](performance.md)).
 * **netlink everywhere except nftables**: links, bridges, VLANs, VXLAN with its FDB entry and tc
-  use rtnetlink; nftables is driven through its JSON interface (the
-  `nftables` crate, hence the dependency on the `nftables` package).
+  use rtnetlink; nftables is driven by the `nft` program (hence the
+  dependency on the `nftables` package): tables written as a whole with
+  `nft -f`, read with `nft -j` (its JSON, read with `serde_json`), every
+  run of it within 30 seconds. Connections of port forwards that close are
+  cut through ctnetlink.
 * **The history for the graphs lives in the daemon**: an hour of samples
   per tunnel and trunk port in memory (a few tens of KB each), fetched by
   the terminal UI once and then only what is new (`history` request).

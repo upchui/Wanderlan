@@ -32,9 +32,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use nftables::helper;
 use tokio::io::AsyncWriteExt as _;
 
 pub use super::hook::{LEARN_MAP, LearnKey};
@@ -375,13 +376,86 @@ fn family_script(
     }
 }
 
-/// How long one `nft` call may take.
+/// How long one `nft` call may take (a stuck lock would block the
+/// reconciliation).
 const NFT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The program of nftables.
+const NFT: &str = "nft";
+
+/// The result of a run of `nft` within [`NFT_TIMEOUT`] (killed after it).
+fn nft_output(
+    what: &str,
+    output: Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed>,
+) -> SysResult<Vec<u8>> {
+    let output = output
+        .map_err(|_| {
+            SysError::new(
+                what,
+                format!("nft did not answer within {} s", NFT_TIMEOUT.as_secs()),
+            )
+        })?
+        .map_err(|e| SysError::new(what, e))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(SysError::new(
+            what,
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ))
+    }
+}
+
+/// What `nft -j <args>` prints (a read: `list …`), within [`NFT_TIMEOUT`].
+pub(crate) async fn nft_json(what: &str, args: &[&str]) -> SysResult<String> {
+    let run = tokio::process::Command::new(NFT)
+        .arg("-j")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = nft_output(what, tokio::time::timeout(NFT_TIMEOUT, run).await)?;
+    String::from_utf8(out).map_err(|e| SysError::new(what, e))
+}
+
+/// How long the list of the tables is taken from memory ([`list_tables`]):
+/// within one round of the reconciliation, which asks for it for the
+/// tables of the learning, of the breakout and of the port mappings.
+const TABLES_TTL: Duration = Duration::from_secs(2);
+/// The list of the tables as last read: when, and the count of the writes
+/// ([`WRITES`]) it was read after.
+static TABLES: Mutex<Option<(Instant, u64, String)>> = Mutex::new(None);
+/// Writes through [`apply_script`] (begun): a list read before one is old.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// `nft -j list tables`: at most one run within [`TABLES_TTL`] and none
+/// after a write of this process ([`apply_script`]).
+pub(crate) async fn list_tables() -> SysResult<String> {
+    let lock = || {
+        TABLES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let writes = WRITES.load(Ordering::SeqCst);
+    if let Some((at, read_after, json)) = lock().as_ref()
+        && *read_after == writes
+        && at.elapsed() < TABLES_TTL
+    {
+        return Ok(json.clone());
+    }
+    let json = nft_json("list nftables tables", &["list", "tables"]).await?;
+    if WRITES.load(Ordering::SeqCst) == writes {
+        *lock() = Some((Instant::now(), writes, json.clone()));
+    }
+    Ok(json)
+}
 
 /// Runs `nft -f -` with `script`.
 pub(crate) async fn apply_script(what: &str, script: &str) -> SysResult<()> {
+    WRITES.fetch_add(1, Ordering::SeqCst);
     let run = async {
-        let mut child = tokio::process::Command::new(helper::DEFAULT_NFT.unwrap_or("nft"))
+        let mut child = tokio::process::Command::new(NFT)
             .args(["-f", "-"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
@@ -393,23 +467,9 @@ pub(crate) async fn apply_script(what: &str, script: &str) -> SysResult<()> {
         }
         child.wait_with_output().await
     };
-    let output = tokio::time::timeout(NFT_TIMEOUT, run)
-        .await
-        .map_err(|_| {
-            SysError::new(
-                what,
-                format!("nft did not answer within {} s", NFT_TIMEOUT.as_secs()),
-            )
-        })?
-        .map_err(|e| SysError::new(what, e))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(SysError::new(
-            what,
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ))
-    }
+    let result = nft_output(what, tokio::time::timeout(NFT_TIMEOUT, run).await).map(drop);
+    WRITES.fetch_add(1, Ordering::SeqCst);
+    result
 }
 
 /// Reads the state from `nft -j list table ip wanderlan` (or `ip6`, whose
@@ -592,10 +652,7 @@ async fn read_tables((ip, ip6): (bool, bool)) -> SysResult<Option<LearnState>> {
 
 /// Which of the tables are there: (`ip wanderlan`, `ip6 wanderlan`).
 async fn present() -> SysResult<(bool, bool)> {
-    let tables = helper::get_current_ruleset_raw_async(helper::DEFAULT_NFT, ["list", "tables"])
-        .await
-        .map_err(|e| SysError::new("list nftables tables", e))?;
-    Ok(tables_there(&tables))
+    Ok(tables_there(&list_tables().await?))
 }
 
 /// The tables of wanderlan in the JSON of `nft -j list tables`: (`ip`,
@@ -607,9 +664,11 @@ fn tables_there(json: &str) -> (bool, bool) {
 
 /// The table of `family` as JSON (it is there).
 async fn read_table(family: &str) -> SysResult<String> {
-    helper::get_current_ruleset_raw_async(helper::DEFAULT_NFT, ["list", "table", family, TABLE])
-        .await
-        .map_err(|e| SysError::new(format!("list nftables table {family} wanderlan"), e))
+    nft_json(
+        &format!("list nftables table {family} wanderlan"),
+        &["list", "table", family, TABLE],
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -9,24 +9,22 @@
 //! ([`DhcpRule`], in the base chain), and on kernels without the tc action
 //! `vlan` the VLAN translation of the trunks ([`VlanRule`], two more base
 //! chains). Every rule carries a comment that encodes it, so it is read back
-//! through the JSON interface of nftables (`nft -j`, the `nftables` crate)
-//! without parsing expressions.
+//! through the JSON interface of nftables (`nft -j`) without parsing
+//! expressions. A table that is not there stays away (this version never
+//! writes it): once it is found gone or deleted, it is not looked for
+//! again while the daemon runs ([`CachedNft`]).
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nftables::batch::Batch;
-use nftables::helper;
-use nftables::schema::{NfListObject, NfObject, Table};
-use nftables::types::NfFamily;
 use sha2::{Digest, Sha256};
 
+use super::SysResult;
+use super::nft_ip::{apply_script, list_tables, nft_json};
 use super::tc::{COOKIE_PREFIX, Direction, TcRule};
-use super::{SysError, SysResult};
 
 /// Name of the nftables table (family bridge).
 pub const TABLE: &str = "wanderlan";
@@ -292,80 +290,66 @@ pub trait NftOps: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct NftCli;
 
-fn table() -> Table<'static> {
-    Table {
-        family: NfFamily::Bridge,
-        name: Cow::Borrowed(TABLE),
-        ..Table::default()
-    }
+/// The objects of the output of `nft -j`, of the kind `kind` (`table`,
+/// `rule`).
+fn objects<'a>(
+    value: &'a serde_json::Value,
+    kind: &'a str,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    value
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(move |o| o.get(kind))
 }
 
-fn nft_error(op: &str, e: impl std::error::Error + Send + Sync + 'static) -> SysError {
-    SysError::new(op, e)
+/// The text of the field `key` of an object of `nft -j` (empty without).
+fn text<'a>(object: &'a serde_json::Value, key: &str) -> &'a str {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
 }
 
-/// How long one `nft` call may take (a stuck lock would block everything).
-const NFT_TIMEOUT: Duration = Duration::from_secs(30);
+/// True if the table is in the output of `nft -j list tables`.
+fn table_there(json: &str) -> bool {
+    let json: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let bridge = |t: &serde_json::Value| text(t, "family") == "bridge" && text(t, "name") == TABLE;
+    objects(&json, "table").any(bridge)
+}
 
-/// Runs an `nft` call with [`NFT_TIMEOUT`].
-async fn timed<T, E: std::error::Error + Send + Sync + 'static>(
-    op: &str,
-    call: impl Future<Output = Result<T, E>>,
-) -> SysResult<T> {
-    match tokio::time::timeout(NFT_TIMEOUT, call).await {
-        Ok(result) => result.map_err(|e| nft_error(op, e)),
-        Err(_) => Err(SysError::new(
-            op,
-            format!("nft did not answer within {} s", NFT_TIMEOUT.as_secs()),
-        )),
-    }
+/// The rules of the output of `nft -j list table bridge wanderlan`: their
+/// chain and comment.
+fn rules_of(json: &str) -> Vec<(String, String)> {
+    let json: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    objects(&json, "rule")
+        .map(|r| (text(r, "chain").to_string(), text(r, "comment").to_string()))
+        .collect()
 }
 
 impl NftOps for NftCli {
     async fn nft_state(&self) -> SysResult<Option<NftState>> {
-        let tables = timed(
-            "list nftables tables",
-            helper::get_current_ruleset_with_args_async(
-                helper::DEFAULT_NFT,
-                ["list", "tables", "bridge"],
-            ),
-        )
-        .await?;
-        let exists = tables
-            .objects
-            .iter()
-            .any(|o| matches!(o, NfObject::ListObject(NfListObject::Table(t)) if t.name == TABLE));
-        if !exists {
+        if !table_there(&list_tables().await?) {
             return Ok(None);
         }
-        let ruleset = timed(
+        let ruleset = nft_json(
             "list nftables table bridge wanderlan",
-            helper::get_current_ruleset_with_args_async(
-                helper::DEFAULT_NFT,
-                ["list", "table", "bridge", TABLE],
-            ),
+            &["list", "table", "bridge", TABLE],
         )
         .await?;
-        let rules: Vec<(&str, &str)> = ruleset
-            .objects
+        let rules = rules_of(&ruleset);
+        let rules: Vec<(&str, &str)> = rules
             .iter()
-            .filter_map(|obj| match obj {
-                NfObject::ListObject(NfListObject::Rule(rule)) => Some((
-                    rule.chain.as_ref(),
-                    rule.comment.as_deref().unwrap_or_default(),
-                )),
-                _ => None,
-            })
+            .map(|(chain, comment)| (chain.as_str(), comment.as_str()))
             .collect();
         Ok(Some(parse_rules(&rules)))
     }
 
     async fn delete_table(&self) -> SysResult<()> {
-        let mut batch = Batch::new();
-        batch.delete(NfListObject::Table(table()));
-        timed(
+        apply_script(
             "delete nftables table bridge wanderlan",
-            helper::apply_ruleset_async(&batch.to_nftables()),
+            &format!("delete table bridge {TABLE}\n"),
         )
         .await
     }
@@ -403,7 +387,8 @@ fn parse_rules(rules: &[(&str, &str)]) -> NftState {
 type CachedRules = (Instant, Option<NftState>);
 
 /// [`NftOps`] that remembers the table. Reading it runs `nft` twice, so a
-/// read within `ttl` of the last read or delete answers from memory.
+/// read within `ttl` of the last read or delete answers from memory; once
+/// there is none, always (this version never writes it).
 #[derive(Debug, Clone)]
 pub struct CachedNft<N> {
     inner: N,
@@ -428,7 +413,7 @@ impl<N> CachedNft<N> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .as_ref()
-            .filter(|(at, _)| at.elapsed() < self.ttl)
+            .filter(|(at, rules)| rules.is_none() || at.elapsed() < self.ttl)
             .map(|(_, rules)| rules.clone())
     }
 
@@ -601,10 +586,38 @@ mod tests {
         cached.delete_table().await.unwrap();
         assert_eq!(cached.nft_state().await.unwrap(), None);
         assert_eq!(reads(&cached), 1);
-        // After the ttl it reads again.
+        // After the ttl it reads again, until the table is gone.
         let short = CachedNft::new(Counting::default(), Duration::ZERO);
         short.nft_state().await.unwrap();
         short.nft_state().await.unwrap();
         assert_eq!(reads(&short), 2);
+        short.delete_table().await.unwrap();
+        assert_eq!(short.nft_state().await.unwrap(), None);
+        assert_eq!(reads(&short), 2, "gone for good");
+    }
+
+    /// The table and its rules from the output of `nft -j`.
+    #[test]
+    fn the_table_is_read_from_json() {
+        let tables = r#"{"nftables": [{"metainfo": {"version": "1.1.3"}},
+            {"table": {"family": "inet", "name": "wanderlan", "handle": 1}},
+            {"table": {"family": "bridge", "name": "wanderlan", "handle": 2}}]}"#;
+        assert!(table_there(tables));
+        assert!(!table_there(&tables.replace("bridge", "ip")));
+        assert!(!table_there("no json"));
+        let table = r#"{"nftables": [{"metainfo": {"version": "1.1.3"}},
+            {"table": {"family": "bridge", "name": "wanderlan", "handle": 2}},
+            {"chain": {"family": "bridge", "table": "wanderlan", "name": "wl-mss", "handle": 1}},
+            {"rule": {"family": "bridge", "table": "wanderlan", "chain": "wl-mss", "handle": 3,
+              "comment": "wl mss oif vx-a ip 1318", "expr": []}},
+            {"rule": {"family": "bridge", "table": "wanderlan", "chain": "forward", "handle": 4,
+              "expr": []}}]}"#;
+        assert_eq!(
+            rules_of(table),
+            [
+                ("wl-mss".to_string(), "wl mss oif vx-a ip 1318".to_string()),
+                ("forward".to_string(), String::new()),
+            ]
+        );
     }
 }

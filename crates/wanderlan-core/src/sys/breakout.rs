@@ -1151,12 +1151,7 @@ pub fn forward_drops(json: &str) -> Vec<String> {
 
 /// Reads [`forward_drops`] from the system.
 pub async fn read_forward_drops() -> Vec<String> {
-    match nftables::helper::get_current_ruleset_raw_async(
-        nftables::helper::DEFAULT_NFT,
-        ["list", "chains"],
-    )
-    .await
-    {
+    match super::nft_ip::nft_json("list nftables chains", &["list", "chains"]).await {
         Ok(json) => forward_drops(&json),
         Err(_) => Vec::new(),
     }
