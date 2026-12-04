@@ -9,8 +9,9 @@ commands that change something take `--confirm` (confirm right away),
 difference and what the check finds; see [Command line](cli.md)).
 
 **Invite a site.** Sites, `i`: name, VLANs, untagged VLAN, translations and
-"Changes" (who changes its tunnel later: only this site, only the new site,
-or both). CLI:
+"Changes" (who changes its tunnel later, its VLANs, mappings, breakouts,
+port forwards and online state: only this site, only the new site, or both;
+a client allowed to can open ports of its uplink to its VLANs). CLI:
 `wanderlan invite --name lab --native 30 --map 40:140`. A code works once and
 is valid for a day (`--valid 2h`, `--valid 7d` or `--valid never`); expired
 codes are removed. Open codes with the time they are still valid: Sites, `I`
@@ -115,6 +116,17 @@ hq
                       └── tunnel ══ lab
   ens20 ── wl-ens20 ───── tunnel ══ dc
 ```
+
+**Send a tunnel through NAT.** Over an IPsec VPN or through a router that
+takes only answered connections the fast way, a direct tunnel can be slow:
+Settings (`9`), "Mode per tunnel", `Enter` on the tunnel (or `n` in the
+details of the neighbour), then `c`; `wanderlan settings tunnel-mode <site>
+nat --confirm`. A speed test (`S`) before and after shows whether it helps;
+`auto` sets it back. See [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows).
+
+**Change the ports.** Settings (`9`), "Control port" or "Tunnel port", or
+`wanderlan settings control-port 52821`; the other sites follow at once.
+Open the new ports towards them before confirming.
 
 **Traffic graphs.** The daemon records the traffic of its tunnels and trunk
 ports (every 2 s) and every round trip of the last hour, so the graphs are

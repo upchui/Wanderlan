@@ -189,7 +189,8 @@ pub enum Command {
         change: ChangeArgs,
     },
     /// Set who changes the tunnel of a client to its server: its VLANs,
-    /// mappings, the VLANs of that tunnel, breakouts and online state.
+    /// mappings, the VLANs of that tunnel, breakouts, port forwards and
+    /// online state.
     /// "server": only its server, "client": only the client, "both". Its
     /// address, its server and removing it stay with its server.
     ///
@@ -579,8 +580,9 @@ pub struct RuleArgs {
     /// new site's trunk (repeatable).
     #[arg(long = "map", value_name = "SOURCE:MAPPED", value_parser = parse_translation)]
     maps: Vec<api::Translation>,
-    /// Who changes the tunnel of the new site later: "server" (only this
-    /// site, the default), "client" (only the new site) or "both".
+    /// Who changes the tunnel of the new site later (its VLANs, mappings,
+    /// breakouts, port forwards, online state): "server" (only this site,
+    /// the default), "client" (only the new site) or "both".
     #[arg(long, value_parser = ["server", "client", "both"])]
     changes: Option<String>,
     /// How long the invitation is valid, e.g. 2h or 7d, or "never" (until

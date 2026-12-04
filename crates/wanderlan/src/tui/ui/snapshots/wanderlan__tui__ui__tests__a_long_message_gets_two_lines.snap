@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 424
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -26,4 +25,4 @@ expression: render(&app)
 "└──────────────────────────────────────────────────────────────────────────────┘"
 " this site ("cabin") may not change site "office":     draft: no changes  hq r7 "
 " its VLANs, mappings and online state are managed by only "hq"; ma… M shows all "
-" Enter  details   o  on/offline   u  unblock   t  optimize   ?  help   q  quit  "
+" Enter details  t optimize  S speed test  p probe MTU  P perf  ? more  q quit   "

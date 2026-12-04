@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 364
 expression: "render_size(&app, 120, 24)"
 ---
 " wanderlan  1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 NAT  9 Settings                         "
@@ -26,4 +25,4 @@ expression: "render_size(&app, 120, 24)"
 "                                                                                                                        "
 "                                                                                                                        "
 "                                                                    1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
-" t  tunnels   n  new   Enter  edit   d  delete   f  tunnel   v  VLANs   o  own VLANs   /  search   ?  help   q  quit    "
+" t tunnels  n new  Enter edit  d delete  f tunnel  v VLANs  o own VLANs  / search  1-9 views  ? help  q quit            "

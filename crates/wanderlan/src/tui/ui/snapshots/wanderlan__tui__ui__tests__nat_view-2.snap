@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 949
 expression: "render_size(&app, 120, 24)"
 ---
 " wanderlan  1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 NAT  9 Settings                         "
@@ -26,4 +25,4 @@ expression: "render_size(&app, 120, 24)"
 " From anyone; comes in at ens20 (the breakout of VLAN 20); NAT reflection off                                           "
 "                                                                                                                        "
 "                                                                    1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
-" n  new   Enter  edit   Space  on/off   d  remove   f  tunnel   /  search   Up/Down  choose   ?  help   q  quit         "
+" n new  Enter edit  Space on/off  d remove  f tunnel  / search  Up/Down choose  1-9 views  ? help  q quit               "

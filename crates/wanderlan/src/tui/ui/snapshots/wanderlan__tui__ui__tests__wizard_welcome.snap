@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 154
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -26,4 +25,4 @@ expression: render(&app)
 "│                                                                              │"
 "└──────────────────────────────────────────────────────────────────────────────┘"
 "                                                                unconfigured r0 "
-" Up/Down  choose   Enter  start   Esc  leave setup   ?  help   q  quit          "
+" Up/Down choose  Enter start  Esc leave setup  ? help  q quit                   "

@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 957
 expression: render(&app)
 ---
 "                                                                                "
@@ -26,4 +25,4 @@ expression: render(&app)
 "  │                  senders it takes, e.g. 198.51.100.0/24, 203.0.113.7;    ║  "
 "1 └──────────────────────────────────────────────────────────────────────────┘  "
 "                                                                                "
-" Tab  next field   Left/Right  choose   Enter  save to draft   Esc  cancel      "
+" Tab next field  Left/Right choose  Enter save to draft  Esc cancel             "

@@ -1,0 +1,28 @@
+---
+source: crates/wanderlan/src/tui/ui/tests.rs
+expression: render(&app)
+---
+" 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
+"┌ Settings (Enter: change, Up/Down: more) ─────────────────────────────────────┐"
+"│  Clients              shop                                                   ║"
+"│  Changed by           every server                                           ║"
+"│  Changes              shop                                                   ║"
+"│Trunk per tunnel       this host only; another trunk = own segment            ║"
+"│  to office            default (ens19)                                        ║"
+"│  to lab               default (ens19)                                        ║"
+"│  to home              default (ens19)                                        ║"
+"│  to cabin             default (ens19)                                        █"
+"│  to shop              default (ens19)                                        █"
+"│Mode per tunnel        this host only; Enter: nat or auto, at once            █"
+"│  to office            auto (direct now)                                      █"
+"│  to lab               nat (set here): always through NAT, one flow           ║"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+" How the tunnel to lab runs. auto: as the daemons find out (direct: a flow per  "
+" connection, spread over the cores). nat: one answered flow from tunnel port to "
+" tunnel port, often faster over IPsec and through routers that take only        "
+" answered connections the fast way. Enter switches at once (c keeps it);        "
+" compare with a speed test (S in 1) before and after. Between servers it sets   "
+" how this end sends: set it on lab too.                                         "
+" Saved, a setting is applied at once; c keeps it, otherwise it is rolled back.  "
+"                              1 blocked, 1 down (see 1)  draft: 1 change  hq r7 "
+" Enter nat/auto  Up/Down choose  a apply  x discard  ? help  q quit             "

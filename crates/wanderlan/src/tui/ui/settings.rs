@@ -229,9 +229,13 @@ pub enum Setting {
     Fixed(usize),
     /// The trunk of the tunnel to a site (index in the network).
     TunnelTrunk(usize),
+    /// How the tunnel to a site runs: `auto` or always through NAT (index
+    /// in the network).
+    TunnelMode(usize),
 }
 
-/// Every selectable setting: the fixed ones, then the trunk of every tunnel.
+/// Every selectable setting: the fixed ones, then the trunk of every
+/// tunnel, then the mode of every tunnel.
 pub fn settings(draft: Option<&Draft>) -> Vec<Setting> {
     let mut out: Vec<Setting> = (0..ROWS.len()).map(Setting::Fixed).collect();
     if let Some(d) = draft {
@@ -241,16 +245,32 @@ pub fn settings(draft: Option<&Draft>) -> Vec<Setting> {
             .iter()
             .map(|t| t.peer.id)
             .collect();
-        out.extend(
-            d.network
-                .sites
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| peers.contains(&s.id))
-                .map(|(i, _)| Setting::TunnelTrunk(i)),
-        );
+        let tunnels: Vec<usize> = d
+            .network
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| peers.contains(&s.id))
+            .map(|(i, _)| i)
+            .collect();
+        out.extend(tunnels.iter().map(|i| Setting::TunnelTrunk(*i)));
+        out.extend(tunnels.iter().map(|i| Setting::TunnelMode(*i)));
     }
     out
+}
+
+/// How the tunnel to `site` runs as set here, and (`auto`) how it runs now.
+fn tunnel_mode(app: &App, draft: &Draft, site: SiteId) -> String {
+    if draft.local.pinned_nat(site) {
+        return "nat (set here): always through NAT, one flow".into();
+    }
+    match app.peer(&draft.network.label(site)) {
+        Some(peer) if peer.tunnel == wanderlan_core::config::TunnelMode::Direct => {
+            "auto (direct now)".into()
+        }
+        Some(_) => "auto (through NAT now)".into(),
+        None => "auto".into(),
+    }
 }
 
 /// The trunk of the tunnel to `site`, for display.
@@ -279,6 +299,25 @@ fn help_text(draft: &Draft, setting: Option<Setting>) -> String {
                 "Local interfaces bridged with the tunnel to {name} (Enter lists those of this host); none: the default trunk. Others make it a segment of its own (bridge wl-<first>): only their network reaches {name}."
             )
         }
+        Some(Setting::TunnelMode(i)) => {
+            let Some(site) = draft.network.sites.get(i) else {
+                return String::new();
+            };
+            let name = draft.network.label(site.id);
+            let me = draft.local.self_id;
+            let servers = site.uplink.is_none()
+                && me
+                    .and_then(|me| draft.network.site(me))
+                    .is_some_and(|s| s.uplink.is_none());
+            let both = if servers {
+                format!(" Between servers it sets how this end sends: set it on {name} too.")
+            } else {
+                String::new()
+            };
+            format!(
+                "How the tunnel to {name} runs. auto: as the daemons find out (direct: a flow per connection, spread over the cores). nat: one answered flow from tunnel port to tunnel port, often faster over IPsec and through routers that take only answered connections the fast way. Enter switches at once (c keeps it); compare with a speed test (S in 1) before and after.{both}"
+            )
+        }
         None => String::new(),
     }
 }
@@ -288,9 +327,27 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         not_configured(frame, area);
         return;
     };
-    let [table, help] = Layout::vertical([Constraint::Min(8), Constraint::Length(5)]).areas(area);
     let selectable = settings(Some(draft));
     let selected = selectable.get(app.settings_selected).copied();
+    // The explanation in full where it fits: the area grows with it (the
+    // list keeps 8 rows); what is cut says so.
+    let text_width = usize::from(area.width.saturating_sub(2));
+    let mut wrapped = format::wrap(&help_text(draft, selected), text_width);
+    let help_height = u16::try_from(wrapped.len() + 1)
+        .unwrap_or(u16::MAX)
+        .min(area.height.saturating_sub(8))
+        .max(5);
+    let room = usize::from(help_height - 1);
+    if wrapped.len() > room {
+        wrapped.truncate(room);
+        if let Some(last) = wrapped.last_mut() {
+            let more = "… ? shows all";
+            let keep = text_width.saturating_sub(more.chars().count() + 1);
+            *last = format!("{} {more}", last.chars().take(keep).collect::<String>());
+        }
+    }
+    let [table, help] =
+        Layout::vertical([Constraint::Min(8), Constraint::Length(help_height)]).areas(area);
     // Only this host: what other sites do they decide themselves.
     let mut rows = vec![Row::new(vec![
         Cell::from(Span::styled("This host", theme::header())),
@@ -405,6 +462,37 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             .style(severity_style(draft.worst_at(&path))),
         );
     }
+    if selectable
+        .iter()
+        .any(|s| matches!(s, Setting::TunnelMode(_)))
+    {
+        rows.push(Row::new(vec![
+            Cell::from(Span::styled("Mode per tunnel", theme::header())),
+            Cell::from(Span::styled(
+                "this host only; Enter: nat or auto, at once",
+                theme::dim(),
+            )),
+        ]));
+    }
+    for setting in &selectable {
+        let Setting::TunnelMode(i) = *setting else {
+            continue;
+        };
+        let Some(site) = draft.network.sites.get(i) else {
+            continue;
+        };
+        if selected == Some(*setting) {
+            selected_row = rows.len();
+        }
+        let path = FieldPath::local(&format!("tunnels.{}.mode", site.id));
+        rows.push(
+            Row::new(vec![
+                Cell::from(format!("  to {}", draft.network.label(site.id))),
+                Cell::from(tunnel_mode(app, draft, site.id)),
+            ])
+            .style(severity_style(draft.worst_at(&path))),
+        );
+    }
     let widths = [Constraint::Length(22), Constraint::Min(20)];
     let total = rows.len();
     let title = if total > usize::from(table.height.saturating_sub(2)) {
@@ -426,12 +514,10 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             header: false,
         },
     );
-    let text = help_text(draft, selected);
-    let mut lines: Vec<Line> = format::wrap(&text, usize::from(help.width.saturating_sub(2)))
+    let mut lines: Vec<Line> = wrapped
         .into_iter()
         .map(|l| Line::raw(format!(" {l}")))
         .collect();
-    lines.truncate(3);
     lines.extend([Line::styled(
         " Saved, a setting is applied at once; c keeps it, otherwise it is rolled back.",
         theme::dim(),

@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 493
 expression: "render_size(&optimizing(), 120, 30)"
 ---
 " wanderlan  1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 NAT  9 Settings                         "
@@ -32,4 +31,4 @@ expression: "render_size(&optimizing(), 120, 30)"
 "│                                                                                                                      │"
 "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
 "                                                                                               draft: no changes  hq r7 "
-" Enter  details   o  on/offline   u  unblock   t  optimize   p  probe MTU   Up/Down  choose   ?  help   q  quit         "
+" Enter details  t optimize  S speed test  p probe MTU  P perf  Up/Down choose  z range  1-9 views  ? help  q quit       "

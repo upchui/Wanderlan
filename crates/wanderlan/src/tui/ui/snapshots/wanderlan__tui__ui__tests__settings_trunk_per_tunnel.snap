@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 188
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -9,14 +8,14 @@ expression: render(&app)
 "│  Fragments            auto (inside where fragments are lost)  (default)      ║"
 "│  Shape                off  (default)                                         ║"
 "│  Breakout fast path   on  (default)                                          ║"
-"│  Control port         51821 (UDP, TCP)  (network default)                    ║"
+"│  Control port         51821 (UDP, TCP)  (network default)                    █"
 "│  Tunnel port          51822 (UDP)  (follows the control port)                █"
 "│Role and rights        read only here; Sites (2), e on a site changes them    █"
 "│  Role                 server (connected with the other servers)              █"
 "│  Clients              shop                                                   █"
 "│  Changed by           every server                                           █"
-"│  Changes              shop                                                   █"
-"│Trunk per tunnel       this host only; another trunk = own segment            █"
+"│  Changes              shop                                                   ║"
+"│Trunk per tunnel       this host only; another trunk = own segment            ║"
 "│  to office            default (ens19)                                        ║"
 "│  to lab               ens20 (own segment wl-ens20)                           ║"
 "└──────────────────────────────────────────────────────────────────────────────┘"
@@ -26,4 +25,4 @@ expression: render(&app)
 " Saved, a setting is applied at once; c keeps it, otherwise it is rolled back.  "
 "                                                                                "
 "                              1 blocked, 1 down (see 1)  draft: 1 change  hq r7 "
-" Enter  change   Up/Down  choose   a  apply   x  discard   ?  help   q  quit    "
+" Enter change  Up/Down choose  a apply  x discard  ? help  q quit               "

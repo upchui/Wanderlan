@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 249
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -18,12 +17,12 @@ expression: render(&app)
 "│ │                  source:mapped, e.g. 30:130, 40:140 (source VLAN 30 is   │ │"
 "│ │                  VLAN 130 on its trunk)                                  │ │"
 "│ │ Changes            only the server                                       │ │"
-"│ │                  who changes its VLANs, mappings, breakouts, online      │ │"
+"│ │                  who changes its VLANs, mappings, breakouts, port        │ │"
+"│ │                  forwards, online                                        │ │"
 "│ │ Valid                                                                    │ │"
-"│ │                  how long the code works: 2h, 7d, never; empty: a day    │ │"
-"└ │                                                                          │ ┘"
+"└ │                  how long the code works: 2h, 7d, never; empty: a day    │ ┘"
+"  │                                                                          │  "
 "  └──────────────────────────────────────────────────────────────────────────┘  "
 "                                                                                "
-"                                                                                "
 "                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
-" Tab  next field   Left/Right  choose   Enter  create invitation   Esc  cancel  "
+" Tab next field  Left/Right choose  Enter create invitation  Esc cancel         "

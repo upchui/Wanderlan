@@ -69,9 +69,18 @@ impl App {
                 }
             }
             // At the section of this view; Up and Home lead to the rest.
+            // In the settings: the explanation of the chosen one in full.
             KeyCode::Char('?') => {
+                use crate::tui::ui::settings::{ROWS, Setting, settings};
+                let setting = match settings(self.draft.as_ref()).get(self.settings_selected) {
+                    Some(Setting::Fixed(i)) if self.view == View::Settings => ROWS.get(*i),
+                    _ => None,
+                };
                 self.modal = Some(Modal::Help {
-                    scroll: crate::tui::help::section_line(self.view),
+                    scroll: setting.map_or_else(
+                        || crate::tui::help::section_line(self.view),
+                        |row| crate::tui::help::setting_line(row.label),
+                    ),
                 });
             }
             KeyCode::Char('M') => self.modal = Some(Modal::Messages { scroll: 0 }),

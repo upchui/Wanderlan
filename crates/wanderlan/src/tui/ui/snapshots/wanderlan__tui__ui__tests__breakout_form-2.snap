@@ -25,4 +25,4 @@ expression: render(&app)
 "  │                  off: UPnP alone (TCP, cannot be forged)                 ║  "
 "  └──────────────────────────────────────────────────────────────────────────┘  "
 "                                                                                "
-" Tab  next field   Left/Right  choose   Enter  save to draft   Esc  cancel      "
+" Tab next field  Left/Right choose  Enter save to draft  Esc cancel             "

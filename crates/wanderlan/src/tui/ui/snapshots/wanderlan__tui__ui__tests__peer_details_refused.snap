@@ -25,4 +25,4 @@ expression: render(&app)
 "│└────────────────────────────────────────────────┘└──────────────────────────┘│"
 "└──────────────────────────────────────────────────────────────────────────────┘"
 "                 1 blocked, 1 refused, 1 down (see 1)  draft: no changes  hq r7 "
-" Up/Down  VLAN   Enter  open VLAN   Left/Right  other peer   Esc  close         "
+" Up/Down VLAN  Enter open VLAN  Left/Right other peer  t optimize  Esc close    "

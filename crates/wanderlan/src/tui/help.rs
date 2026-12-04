@@ -75,7 +75,7 @@ pub const SECTIONS: &[Section] = &[
             ("o", "take the site online / offline (in the draft)"),
             ("n", "new site by hand"),
             ("Enter", "details: role, VLANs, tunnels, mappings, rights"),
-            ("e", "edit the site; \"Changes\": who may change its VLANs"),
+            ("e", "edit the site; \"Changes\": who changes its tunnel"),
             ("N", "new name: this site always, and its clients"),
             ("d, Del", "delete the site and its VLAN mappings"),
             ("m", "the VLANs of the network"),
@@ -84,7 +84,10 @@ pub const SECTIONS: &[Section] = &[
         ],
         text: "Servers are connected with each other; a client has one tunnel, to its \
                server. Edit a site to limit it to some VLANs (like the allowed VLANs \
-               of a switch port), to choose who may change it and what it is connected to.",
+               of a switch port), to choose who may change it and what it is connected to. \
+               \"Changes\" of a client says who changes its tunnel: its VLANs, mappings, \
+               breakouts, port forwards and online state (a client allowed to may open \
+               ports of its uplink to its VLANs).",
     },
     Section {
         title: "3 VLANs",
@@ -210,9 +213,18 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "9 Settings",
-        keys: &[("Up/Down", "choose a setting"), ("Enter", "change it")],
+        keys: &[
+            ("Up/Down", "choose a setting"),
+            ("Enter", "change it"),
+            (
+                "Enter on a mode",
+                "nat or auto for that tunnel, at once (c keeps it)",
+            ),
+            ("?", "the explanation of the chosen setting in full"),
+        ],
         text: "The settings of this host only, each with an explanation: every site sets \
-               its own. Trunk and the trunk per tunnel open a list of the interfaces of this host. \
+               its own. Trunk and the trunk per tunnel open a list of the interfaces of this host; \
+               the mode per tunnel switches between auto and always through NAT. \
                Saved, a setting is applied at once, not kept in the draft: c keeps it, otherwise \
                it is rolled back after the commit timeout. The other sites follow new ports at once.",
     },
@@ -288,7 +300,11 @@ pub enum HelpLine {
     Blank,
 }
 
-/// The help screen as lines.
+/// Heading of the explanations of the settings at the end of the help.
+const SETTINGS_TITLE: &str = "Every setting of this host (Settings)";
+
+/// The help screen as lines: the sections, then every setting of this
+/// host with its explanation in full (`?` in the settings opens it there).
 pub fn lines() -> Vec<HelpLine> {
     let mut out = Vec::new();
     for section in SECTIONS {
@@ -303,8 +319,32 @@ pub fn lines() -> Vec<HelpLine> {
         }
         out.push(HelpLine::Blank);
     }
-    out.pop();
+    out.push(HelpLine::Title(SETTINGS_TITLE));
+    for row in &super::ui::settings::ROWS {
+        out.push(HelpLine::Key(row.label, ""));
+        out.extend(
+            format::wrap(row.help, TEXT_WIDTH)
+                .into_iter()
+                .map(HelpLine::Text),
+        );
+    }
     out
+}
+
+/// The line of the help screen that explains the setting `label` (see
+/// [`lines`]); the start of the help if there is none.
+pub fn setting_line(label: &str) -> u16 {
+    let lines = lines();
+    let block = lines
+        .iter()
+        .position(|l| *l == HelpLine::Title(SETTINGS_TITLE))
+        .unwrap_or_default();
+    lines
+        .iter()
+        .skip(block)
+        .position(|l| matches!(l, HelpLine::Key(k, "") if *k == label))
+        .and_then(|i| u16::try_from(block + i).ok())
+        .unwrap_or(0)
 }
 
 /// The line of the help screen where the section of `view` starts (the
@@ -325,14 +365,21 @@ pub fn max_scroll() -> u16 {
 
 /// How much a key of the help bar matters: lower is shown first when the
 /// bar is too narrow for all keys. Help, quit and close always fit; the
-/// draft keys come right after the most important key of the view.
-pub fn priority(index: usize, key: &str) -> usize {
-    match key {
-        "?" | "q" | "Esc" | "Ctrl-C" => 0,
-        "a" | "x" => 3,
+/// draft keys and the search come right after the most important key of
+/// the view; moving the cursor (which every list does) comes last.
+pub fn priority(index: usize, (key, what): &Binding) -> usize {
+    match (*key, *what) {
+        ("?" | "q" | "Esc" | "Ctrl-C", _) => 0,
         _ if index == 0 => 2,
+        ("a" | "x" | "/", _) => 3,
+        ("Up/Down", "choose") | ("PgUp/PgDn" | "Home", _) => 1000 + index,
         _ => 2 * index + 2,
     }
+}
+
+/// The width of a key of the help bar: ` key ` and `what `.
+pub fn bar_width((key, what): &Binding) -> usize {
+    key.chars().count() + what.chars().count() + 3
 }
 
 /// Keys shown in the help bar for the current context, most important
@@ -434,16 +481,30 @@ pub fn bar(app: &App) -> Vec<Binding> {
         Vec::new()
     } else {
         match app.view {
-            View::Overview => vec![
-                ("Enter", "details"),
-                ("o", "on/offline"),
-                ("u", "unblock"),
-                ("t", "optimize"),
-                ("p", "probe MTU"),
-                ("Up/Down", "choose"),
-                ("S", "speed test"),
-                ("P", "perf"),
-            ],
+            View::Overview => {
+                // What the selected row offers: a peer, or a site of the
+                // network list.
+                let mut keys = vec![("Enter", "details")];
+                match app.selected_peer() {
+                    Some(peer) => {
+                        if peer.port_state == wanderlan_core::api::PortState::Blocked {
+                            keys.push(("u", "unblock"));
+                        }
+                        keys.extend([("t", "optimize"), ("S", "speed test")]);
+                    }
+                    None => keys.push(("o", "on/offline")),
+                }
+                if app.blocked_trunk_port().is_some() {
+                    keys.push(("U", "unblock trunk"));
+                }
+                keys.extend([
+                    ("p", "probe MTU"),
+                    ("P", "perf"),
+                    ("Up/Down", "choose"),
+                    ("z", "range"),
+                ]);
+                keys
+            }
             View::Sites => vec![
                 ("Enter", "details"),
                 ("e", "edit"),
@@ -457,7 +518,17 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("l", "trunk ports"),
                 ("/", "search"),
             ],
-            View::Settings => vec![("Enter", "change"), ("Up/Down", "choose")],
+            View::Settings => {
+                use super::ui::settings::{Setting, settings};
+                let mode = matches!(
+                    settings(app.draft.as_ref()).get(app.settings_selected),
+                    Some(Setting::TunnelMode(_))
+                );
+                vec![
+                    ("Enter", if mode { "nat/auto" } else { "change" }),
+                    ("Up/Down", "choose"),
+                ]
+            }
             View::Breakout => vec![
                 ("n", "new"),
                 ("Enter", "edit"),
@@ -477,9 +548,9 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("Up/Down", "choose"),
             ],
             View::Vlans if app.vlans_tunnels => vec![
+                ("t", "mappings"),
                 ("Enter", "limit"),
                 ("d", "no limit"),
-                ("t", "mappings"),
                 ("v", "VLANs"),
                 ("o", "own VLANs"),
                 ("/", "search"),

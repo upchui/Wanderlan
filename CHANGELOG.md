@@ -10,6 +10,34 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The help bar says when keys are left out, and settings explain in full
+
+- The bar at the bottom of the terminal UI ends in `? more` when not every
+  key fits; the search (`/`) and the draft keys stay before the rest, the
+  cursor keys are the first left out. Its keys are closer together (two
+  columns less per key). In the Overview it offers what the selected row can do: on a
+  neighbour `t`, `S` and `u` (only where it is blocked), on a site `o`;
+  `U` while a trunk port is blocked. In the tunnel list of VLANs `t`
+  (back to the mappings) stays.
+- Settings (`9`): an explanation is no longer cut after three lines without
+  a word: the area below the list grows with it, and what still does not
+  fit ends in `… ? shows all`; `?` there opens the help at the chosen
+  setting, which now explains every setting in full at its end.
+- Settings has a "Mode per tunnel" row for every tunnel: `auto` (and how
+  it runs now) or `nat`; `Enter` switches it at once, like `n` in the
+  details of a neighbour.
+- A paste no longer acts as keys (with `a` and `y` in it, it applied the
+  draft): the terminal UI asks the terminal for bracketed paste, and the
+  pasted text goes into the text field that has the keys, as one line (its
+  lines joined by `, `, control characters as spaces), or is dropped with a
+  message. In text fields Ctrl-W deletes the word before the cursor,
+  Ctrl-K the rest of the line.
+- "Changes" (who changes the tunnel of a client) names the port forwards
+  everywhere: the forms, the help, `wanderlan manage` and `invite
+  --changes`; a client allowed to may open ports of its uplink.
+- everyday-tasks.md says how to send a tunnel through NAT and how to
+  change the ports.
+
 ### wanderlan check for monitoring, and --dry-run and --timeout for every change
 
 - `wanderlan check [--json] [--timeout 10s]`: `OK`, `WARNING` or

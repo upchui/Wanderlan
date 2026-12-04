@@ -321,6 +321,87 @@ fn n_in_the_peer_details_sets_its_tunnel_to_nat_at_once() {
 }
 
 #[test]
+fn enter_on_a_tunnel_mode_in_the_settings_sets_it_at_once() {
+    use crate::tui::ui::settings::{Setting, settings};
+    let mut app = connected();
+    app.update(ch(View::Settings.key()));
+    let office = app
+        .draft
+        .as_ref()
+        .and_then(|d| d.network.sites.iter().position(|s| s.name == "office"))
+        .expect("office");
+    app.settings_selected = settings(app.draft.as_ref())
+        .iter()
+        .position(|s| *s == Setting::TunnelMode(office))
+        .expect("a mode row for office");
+    let fx = app.update(key(KeyCode::Enter));
+    let apply = requests(&fx)
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Apply(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("apply request");
+    assert!(
+        apply
+            .config
+            .local
+            .contains(&format!("[tunnels.\"{}\"]\nmode = \"nat\"\n", id("office"))),
+        "{}",
+        apply.config.local
+    );
+    assert!(!app.draft_dirty());
+}
+
+#[test]
+fn question_mark_in_the_settings_explains_the_chosen_one_in_full() {
+    use crate::tui::help::{HelpLine, lines, setting_line};
+    use crate::tui::ui::settings::ROWS;
+    let mut app = connected();
+    app.update(ch(View::Settings.key()));
+    let fragments = ROWS
+        .iter()
+        .position(|r| r.key == "fragments")
+        .expect("fragments");
+    app.settings_selected = fragments;
+    app.update(ch('?'));
+    let Some(Modal::Help { scroll }) = app.modal else {
+        panic!("{:?}", app.modal);
+    };
+    assert_eq!(scroll, setting_line("Fragments"));
+    assert_eq!(
+        lines()[usize::from(scroll)],
+        HelpLine::Key(ROWS[fragments].label, "")
+    );
+}
+
+#[test]
+fn a_paste_goes_into_a_text_field_and_nowhere_else() {
+    let mut app = connected();
+    if let Some(d) = &mut app.draft {
+        d.network.vlans = VlanSet::from_range(10, 60);
+        d.revalidate();
+    }
+    app.update(ch(View::Sites.key()));
+    let before = app.draft.clone();
+    // Outside a text field it would be keys: a, y applies the draft.
+    let fx = app.update(Msg::Paste("fd00::1\nay\n".into()));
+    assert!(fx.is_empty(), "{fx:?}");
+    assert!(app.modal.is_none());
+    assert_eq!(app.draft, before);
+    assert!(
+        app.message
+            .as_ref()
+            .is_some_and(|m| m.text.contains("text field"))
+    );
+    // In the search: one line.
+    app.update(ch('/'));
+    app.update(Msg::Paste("off\nice\n".into()));
+    assert_eq!(app.sites_filter.input.value(), "off, ice");
+    assert!(app.sites_filter.editing, "the newline did not press Enter");
+}
+
+#[test]
 fn t_optimizes_the_tunnel_to_the_selected_peer() {
     use wanderlan_core::api::{TuneParams, TuningState, TuningStatus};
     let mut app = connected();

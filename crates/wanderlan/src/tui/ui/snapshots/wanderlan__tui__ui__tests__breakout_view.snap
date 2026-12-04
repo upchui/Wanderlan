@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 1004
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -26,4 +25,4 @@ expression: render(&app)
 " IPv4: public destinations leave out of ens20 via 192.0.2.1, masqueraded        "
 " Through the tunnel also: 203.0.113.0/24                                        "
 "                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
-" n  new   Enter  edit   d  remove   p  ports   f  tunnel   ?  help   q  quit    "
+" n new  Enter edit  d remove  p ports  f tunnel  / search  ? more  q quit       "

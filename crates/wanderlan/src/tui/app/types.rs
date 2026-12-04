@@ -478,6 +478,8 @@ pub enum Msg {
     Key(KeyEvent),
     /// A mouse event (only with `--mouse`).
     Mouse(MouseEvent),
+    /// Text pasted into the terminal (bracketed paste).
+    Paste(String),
     /// One second passed.
     Tick,
     /// The connection to the daemon is established.

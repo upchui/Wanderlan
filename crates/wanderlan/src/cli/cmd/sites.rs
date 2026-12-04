@@ -144,7 +144,8 @@ pub(crate) async fn manage(
                 entry.name
             ),
         };
-        let who = format!("{who} its tunnel (VLANs, mappings, breakouts, online state)");
+        let who =
+            format!("{who} its tunnel (VLANs, mappings, breakouts, port forwards, online state)");
         if wanted.is_none() {
             return Ok(Edit::Nothing(format!(
                 "{}: {who}. Change it with {}.",

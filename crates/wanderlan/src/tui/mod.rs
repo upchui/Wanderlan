@@ -34,7 +34,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event as TermEvent, EventStream, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as TermEvent, EventStream, MouseEventKind,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -81,7 +82,9 @@ fn setup(mouse: bool) -> io::Result<Term> {
     enable_raw_mode()?;
     let terminal = (|| {
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        // A paste arrives as one event, not as keys (terminals without it
+        // ignore the request).
+        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
         if mouse {
             execute!(stdout, EnableMouseCapture)?;
         }
@@ -100,7 +103,12 @@ fn restore(mouse: bool) {
         let _ = execute!(stdout, DisableMouseCapture);
     }
     let _ = disable_raw_mode();
-    let _ = execute!(stdout, LeaveAlternateScreen, cursor::Show);
+    let _ = execute!(
+        stdout,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        cursor::Show
+    );
 }
 
 /// An open connection. The generation tells answers of an old connection
@@ -243,6 +251,7 @@ async fn event_loop(
                 return Err(e).context("cannot read terminal input");
             }
             Wake::Terminal(Some(Ok(TermEvent::Key(key)))) => Msg::Key(key),
+            Wake::Terminal(Some(Ok(TermEvent::Paste(text)))) => Msg::Paste(text),
             // Only clicks and the wheel do something: a moving mouse
             // neither updates nor redraws.
             Wake::Terminal(Some(Ok(TermEvent::Mouse(m))))

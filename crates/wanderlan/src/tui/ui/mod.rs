@@ -402,30 +402,36 @@ fn status_badge(app: &App) -> Line<'static> {
 }
 
 fn draw_help_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let keys = help::bar(app);
-    let width = |(key, what): &(&str, &str)| key.chars().count() + what.chars().count() + 5;
+    let mut keys = help::bar(app);
     // The most important keys that fit, shown in their own order.
     let mut order: Vec<usize> = (0..keys.len()).collect();
-    order.sort_by_key(|&i| (help::priority(i, keys[i].0), i));
+    order.sort_by_key(|&i| (help::priority(i, &keys[i]), i));
     let mut shown = vec![false; keys.len()];
     let mut used = 0usize;
     for i in order {
-        let w = width(&keys[i]);
+        let w = help::bar_width(&keys[i]);
         if used + w <= usize::from(area.width) {
             used += w;
             shown[i] = true;
         }
     }
+    // Keys left out: `?` lists them ("more" is as wide as "help").
+    if shown.contains(&false)
+        && let Some(i) = keys.iter().position(|k| *k == ("?", "help"))
+    {
+        keys[i].1 = "more";
+    }
     let mut spans = Vec::new();
     let mut hits = Vec::new();
     let mut x = area.x;
-    for (i, (key, what)) in keys.iter().enumerate() {
+    for (i, binding) in keys.iter().enumerate() {
         if shown[i] {
-            let w = u16::try_from(width(&keys[i])).unwrap_or_default();
+            let (key, what) = binding;
+            let w = u16::try_from(help::bar_width(binding)).unwrap_or_default();
             hits.push((x, x + w, *key));
             x += w;
             spans.push(Span::styled(format!(" {key} "), theme::key()));
-            spans.push(Span::raw(format!(" {what}  ")));
+            spans.push(Span::raw(format!("{what} ")));
         }
     }
     *app.scrolls.bar.borrow_mut() = hits;

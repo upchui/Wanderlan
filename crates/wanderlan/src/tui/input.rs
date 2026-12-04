@@ -68,6 +68,29 @@ impl TextInput {
                 self.cursor = self.len();
                 Outcome::Moved
             }
+            // The text after the cursor.
+            KeyCode::Char('k') if ctrl => {
+                let at = self.byte_index(self.cursor);
+                self.value.truncate(at);
+                Outcome::Edited
+            }
+            // The word before the cursor (up to a space or a comma), with
+            // the spaces and commas after it: "10.0.0.0/8, 203.0.113.7"
+            // loses the last entry, then "10.0.0.0/8, " the first.
+            KeyCode::Char('w') if ctrl => {
+                let before: Vec<char> = self.value.chars().take(self.cursor).collect();
+                let mut start = before.len();
+                while start > 0 && matches!(before[start - 1], ' ' | ',') {
+                    start -= 1;
+                }
+                while start > 0 && !matches!(before[start - 1], ' ' | ',') {
+                    start -= 1;
+                }
+                let (from, to) = (self.byte_index(start), self.byte_index(self.cursor));
+                self.value.replace_range(from..to, "");
+                self.cursor = start;
+                Outcome::Edited
+            }
             KeyCode::Char(c) if !ctrl && !alt => {
                 let at = self.byte_index(self.cursor);
                 self.value.insert(at, c);
@@ -117,9 +140,59 @@ impl TextInput {
     }
 }
 
+/// The most a paste puts into a field.
+const PASTE_MAX: usize = 1000;
+
+/// Pasted text for a field of one line: its lines trimmed and joined by
+/// ", " (the lists of every field take that; a trailing newline does not
+/// press Enter), control characters (escape sequences, tabs) as spaces, at
+/// most [`PASTE_MAX`] characters.
+pub fn paste_text(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(PASTE_MAX)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paste_is_one_line_without_control_characters() {
+        assert_eq!(
+            paste_text("198.51.100.0/24\r\n 203.0.113.7\n\n"),
+            "198.51.100.0/24, 203.0.113.7"
+        );
+        assert_eq!(paste_text("a\u{1b}[31mb\tc"), "a [31mb c");
+    }
+
+    #[test]
+    fn ctrl_w_and_ctrl_k_delete_a_word_and_the_rest() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let mut input = TextInput::new("10.0.0.0/8, 203.0.113.7");
+        input.handle(&ctrl('w'));
+        assert_eq!(input.value(), "10.0.0.0/8, ");
+        input.handle(&ctrl('w'));
+        assert_eq!(input.value(), "");
+        // Only before the cursor.
+        let mut input = TextInput::new("10,20 30");
+        input.handle(&key(KeyCode::Left));
+        input.handle(&key(KeyCode::Left));
+        input.handle(&key(KeyCode::Left));
+        input.handle(&ctrl('w'));
+        assert_eq!(input.value(), "10, 30");
+        let mut input = TextInput::new("native,10-50");
+        input.handle(&key(KeyCode::Home));
+        input.handle(&key(KeyCode::Right));
+        input.handle(&ctrl('k'));
+        assert_eq!(input.value(), "n");
+    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)

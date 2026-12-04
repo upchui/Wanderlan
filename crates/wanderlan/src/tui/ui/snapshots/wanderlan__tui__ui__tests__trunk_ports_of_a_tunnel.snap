@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 707
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -9,14 +8,14 @@ expression: render(&app)
 "│  Fragments            auto (inside where fragments are lost)  (default)      ║"
 "│  Shape                off  (default)                                         ║"
 "│  Breakout fast path   on  (default)                                          ║"
-"│                                                                              ║"
+"│                                                                              █"
 "│ ┌ Trunk ports of the tunnel to lab ────────────────────────────────────────┐ █"
 "│ │    #  INTERFACE       KIND      STATE MTU   NOTE                         │ █"
 "│ │[ ]    br-lan          bridge    up    1500  a bridge                     │ █"
 "│ │[ ]    ens18           physical  up    1500  tunnels to office            │ █"
 "│ │[ ]    ens19           physical  up    1500  in the default trunk         │ █"
-"│ │[ ]    eth1            physical  down  1500  in br-lan                    │ █"
-"│ │ other:                   an interface that is not there yet              │ █"
+"│ │[ ]    eth1            physical  down  1500  in br-lan                    │ ║"
+"│ │ other:                   an interface that is not there yet              │ ║"
 "│ │                                                                          │ ║"
 "│ │ Nothing chosen: the tunnel to lab uses the default trunk (ens19).        │ ║"
 "└ └──────────────────────────────────────────────────────────────────────────┘ ┘"
@@ -26,4 +25,4 @@ expression: render(&app)
 " Saved, a setting is applied at once; c keeps it, otherwise it is rolled back.  "
 "                                                                                "
 "                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
-" Space  choose   m  main port   Enter  apply   Esc  cancel                      "
+" Space choose  m main port  Enter apply  Esc cancel                             "

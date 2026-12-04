@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 106
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -26,4 +25,4 @@ expression: render(&app)
 "│                                                                              │"
 "└──────────────────────────────────────────────────────────────────────────────┘"
 "                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
-" /  filter   s  sort   o  order   PgUp/PgDn  page   ?  help   q  quit           "
+" / filter  s sort  o order  PgUp/PgDn page  1-9 views  ? help  q quit           "

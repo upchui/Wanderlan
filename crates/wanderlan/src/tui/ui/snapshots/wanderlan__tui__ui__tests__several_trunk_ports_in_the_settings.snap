@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 665
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -11,7 +10,7 @@ expression: render(&app)
 "│                                                                              █"
 "│ ┌ Trunk ports of this host ────────────────────────────────────────────────┐ █"
 "│ │    #  INTERFACE       KIND      STATE MTU   NOTE                         │ █"
-"│ │[ ]    br-lan          bridge    up    1500  a bridge                     │ █"
+"│ │[ ]    br-lan          bridge    up    1500  a bridge                     │ ║"
 "│ │[ ]    ens18           physical  up    1500  tunnels to office            │ ║"
 "│ │[x] 2  ens19           physical  up    1500                               │ ║"
 "│ │[ ]    eth1            physical  down  1500  in br-lan                    │ ║"
@@ -26,4 +25,4 @@ expression: render(&app)
 " Saved, a setting is applied at once; c keeps it, otherwise it is rolled back.  "
 "                                                                                "
 "                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
-" Space  choose   m  main port   Enter  apply   Esc  cancel                      "
+" Space choose  m main port  Enter apply  Esc cancel                             "

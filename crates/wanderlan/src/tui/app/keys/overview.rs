@@ -6,6 +6,15 @@ use wanderlan_core::api::{PortState, Request};
 use super::*;
 
 impl App {
+    /// A trunk port the loop guard shut down (not the port of a tunnel).
+    pub fn blocked_trunk_port(&self) -> Option<String> {
+        let s = self.status.as_ref()?;
+        s.blocked
+            .iter()
+            .find(|b| !s.peers.iter().any(|p| p.port == **b))
+            .cloned()
+    }
+
     /// Opens the details of a peer and reads its VLANs.
     fn open_peer(&mut self, name: String, fx: &mut Vec<Effect>) {
         self.modal = Some(Modal::Peer { name, vlan: None });
@@ -31,18 +40,10 @@ impl App {
                 self.ask_unblock(port);
             }
             // A trunk port the loop guard shut (no peer row to select).
-            KeyCode::Char('U') => {
-                let port = self.status.as_ref().and_then(|s| {
-                    s.blocked
-                        .iter()
-                        .find(|b| !s.peers.iter().any(|p| p.port == **b))
-                        .cloned()
-                });
-                match port {
-                    Some(port) => self.ask_unblock(Some((port, PortState::Blocked))),
-                    None => self.say(MessageKind::Info, "No trunk port is blocked."),
-                }
-            }
+            KeyCode::Char('U') => match self.blocked_trunk_port() {
+                Some(port) => self.ask_unblock(Some((port, PortState::Blocked))),
+                None => self.say(MessageKind::Info, "No trunk port is blocked."),
+            },
             // A site of the list online or offline: straight to the review.
             KeyCode::Char('o') => {
                 let id = self

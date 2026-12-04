@@ -279,7 +279,7 @@ impl Form {
             Field::choice(
                 "changes",
                 "Changes",
-                "of a client: who changes its tunnel (VLANs, mappings, breakouts, online); a server: every server",
+                "of a client: who changes its tunnel (VLANs, mappings, breakouts, port forwards, online); a server: every server",
                 choices,
                 current,
             ),
@@ -330,7 +330,7 @@ impl Form {
             Field::choice(
                 "changes",
                 "Changes",
-                "who changes its VLANs, mappings, breakouts, online",
+                "who changes its VLANs, mappings, breakouts, port forwards, online",
                 Changes::ALL.iter().map(|c| c.label().to_string()).collect(),
                 Changes::Server.label(),
             ),
@@ -891,6 +891,13 @@ impl Form {
         if let Some(f) = self.field_mut(key) {
             f.error.get_or_insert_with(|| message.into());
         }
+    }
+
+    /// True if the focused field takes text (a paste goes there).
+    pub fn typing(&self) -> bool {
+        self.fields
+            .get(self.focus)
+            .is_some_and(|f| f.enabled && matches!(f.input, Input::Text(_)))
     }
 
     /// Handles a key. The caller revalidates on [`FormEvent::Changed`].

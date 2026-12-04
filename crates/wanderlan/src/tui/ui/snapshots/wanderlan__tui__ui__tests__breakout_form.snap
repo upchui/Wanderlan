@@ -25,4 +25,4 @@ expression: render(&app)
 "  │                  off: nothing from outside gets in (going out works)     ║  "
 "  └──────────────────────────────────────────────────────────────────────────┘  "
 "                                                                                "
-" Tab  next field   Left/Right  choose   Enter  save to draft   Esc  cancel      "
+" Tab next field  Left/Right choose  Enter save to draft  Esc cancel             "

@@ -284,6 +284,7 @@ impl App {
         match msg {
             Msg::Key(key) => self.on_key(&key, &mut fx),
             Msg::Mouse(mouse) => self.on_mouse(mouse, &mut fx),
+            Msg::Paste(text) => self.on_paste(&text, &mut fx),
             Msg::Tick => self.on_tick(&mut fx),
             Msg::Connected => self.on_connected(&mut fx),
             Msg::ConnectFailed(e) | Msg::Disconnected(e) => self.on_down(&e, &mut fx),
@@ -356,6 +357,46 @@ impl App {
             self.messages.truncate(MESSAGE_HISTORY);
         }
         self.message = Some(message);
+    }
+
+    /// True if a text field has the keys: that of a form, a search being
+    /// typed, or a field of the setup.
+    fn takes_text(&self) -> bool {
+        match &self.modal {
+            Some(Modal::Form(form)) => form.typing(),
+            Some(_) => false,
+            None => {
+                self.typing()
+                    || (self.view == View::Setup
+                        && self.is_connected()
+                        && self.status.is_some()
+                        && self.wizard.captures_text(&self.interfaces))
+            }
+        }
+    }
+
+    /// Pasted text goes into the text field that has the keys, as typed
+    /// (one line, see [`input::paste_text`]); elsewhere it would act as
+    /// keys (a, y: apply the draft), so it is dropped.
+    fn on_paste(&mut self, text: &str, fx: &mut Vec<Effect>) {
+        if self.too_small {
+            return;
+        }
+        if !self.takes_text() {
+            self.say(
+                MessageKind::Info,
+                "A paste goes into a text field: open a form or press / first.",
+            );
+            return;
+        }
+        for c in super::input::paste_text(text).chars() {
+            // A field that stops taking text (the setup went on) gets no
+            // more of it.
+            if !self.takes_text() {
+                break;
+            }
+            self.on_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), fx);
+        }
     }
 
     fn on_key(&mut self, key: &KeyEvent, fx: &mut Vec<Effect>) {

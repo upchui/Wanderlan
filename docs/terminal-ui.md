@@ -5,14 +5,19 @@
 `wanderlan` without arguments starts the TUI: keyboard first, works over SSH
 and needs at least 80×24 (larger terminals show more). `?` shows all keys,
 starting at the section of the current view; the bar at the bottom shows the
-most important ones of each view. Columns are as wide as their content; a
+most important ones of each view (in the Overview those of the selected row:
+a neighbour or a site), and ends in `? more` when not all of them fit. Columns are as wide as their content; a
 text cut short ends with `…` and the line below the list shows the selected
 row in full. Every list
 scrolls with Up/Down, PgUp/PgDn, Home and End and shows a scrollbar when it
 holds more than fits; `/` searches in Sites, VLANs, MACs and Log. `--mouse`
 enables the mouse: a click selects a row (a second click opens it), the
 wheel scrolls the list under the pointer, the keys in the bottom bar can be
-clicked.
+clicked. Pasted text goes into the text field that has the keys (a form, a
+search, the setup) as one line, its lines joined by `, `; elsewhere it is
+dropped, so that it never acts as keys. In a text field Ctrl-A/Ctrl-E (or
+Home/End) go to the start or the end, Ctrl-U and Ctrl-K delete before or
+after the cursor, Ctrl-W the word before it.
 
 ![The overview of the terminal UI on hq: the tunnel neighbours with round trip, path MTU and traffic, a graph of all tunnels and the known sites](screenshots/overview.svg)
 
@@ -30,7 +35,7 @@ clicked.
 | `6` | Setup: new network or join; on a configured site invite (`i`), open invitations (`I`) and reset (`R`). |
 | `7` | Breakout: the [local breakouts](local-breakout.md) of all sites, grouped by tunnel (server → client), per VLAN, with uplink and exceptions; for this site where IPv4 and IPv6 leave now (or why they go through the tunnel) and the traffic, above it the uplinks of this box. New (`n`), edit (`Enter`; `Enter` on the uplink lists the interfaces of this box to choose from), remove (`d`), search (`/`), one tunnel after the other (`f`). With UPnP on, the column `UPNP` and the detail lines show the ports its devices opened. |
 | `8` | NAT: the [port forwards](port-forwards.md) of the clients, grouped by tunnel (server → client): name, protocol, the port outside, the device, VLAN; for this site whether it is open now (or why not, and what to know: a private uplink address, a port the box uses itself), above it the uplinks of this box with their addresses. New (`n`), edit (`Enter`; `Enter` on the uplink lists the interfaces of this box to choose from), on/off (`Space`), remove (`d`), search (`/`), one tunnel after the other (`f`). |
-| `9` | Settings of this host only (this site, trunk, bridge, commit timeout, path MTU check, MSS, its ports, RPS transport, RPS trunk, skip conntrack, fragments, shape, and what the kernel lacks and which way wanderlan takes instead), each with an explanation, the trunk of every tunnel, and the role and rights of this site. `Enter` on a trunk lists the interfaces of the host to choose from (`Space`, `m`: main port). Saved, a setting (also a trunk) is applied at once, not kept in the draft; `c` keeps it. |
+| `9` | Settings of this host only (this site, trunk, bridge, commit timeout, path MTU check, MSS, its ports, RPS transport, RPS trunk, RPS tunnel, skip conntrack, fragments, shape, breakout fast path, and what the kernel lacks and which way wanderlan takes instead), each with an explanation (in full where it fits; `?` shows the one chosen in full), the trunk and the mode of every tunnel (`Enter` on a mode: `auto` or always through NAT, at once), and the role and rights of this site. `Enter` on a trunk lists the interfaces of the host to choose from (`Space`, `m`: main port). Saved, a setting (also a trunk) is applied at once, not kept in the draft; `c` keeps it. |
 
 <table>
   <tr>

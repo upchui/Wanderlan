@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 1100
 expression: "render_size(&app, 120, 24)"
 ---
 " wanderlan  1 Overview  2 Sites  3 VLANs  4 MACs  5 Log  6 Setup  7 Breakout  8 NAT  9 Settings                         "
@@ -26,4 +25,4 @@ expression: "render_size(&app, 120, 24)"
 " IPv4: public destinations leave out of ens18, masqueraded                                                              "
 " IPv6: public destinations leave out of ens18, masqueraded                                                              "
 "                                                                      1 blocked, 1 down (see 1)  draft: 1 change  hq r7 "
-" Up/Down  choose   d  close port   D  all of device   e  UPnP settings   Esc  close                                     "
+" Up/Down choose  d close port  D all of device  e UPnP settings  Esc close                                              "

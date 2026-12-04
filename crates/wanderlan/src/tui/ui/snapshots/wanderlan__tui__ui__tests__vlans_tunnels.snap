@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 315
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -26,4 +25,4 @@ expression: render(&app)
 "tunnels form a ring, which no site passes on; the limit of their direct tunnel  "
 "(20-30) leaves them out; add them to it or break the ring                       "
 "                              1 blocked, 1 down (see 1)  draft: 1 change  hq r7 "
-" Enter  limit   d  no limit   a  apply   x  discard   ?  help   q  quit         "
+" t mappings  Enter limit  v VLANs  / search  a apply  x discard  ? more  q quit "

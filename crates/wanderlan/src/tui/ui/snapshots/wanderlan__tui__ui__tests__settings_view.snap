@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/ui/tests.rs
-assertion_line: 172
 expression: render(&app)
 ---
 " 1 Overview 2 Sites 3 VLANs 4 MACs 5 Log 6 Setup 7 Breakout 8 NAT 9 Settings    "
@@ -11,7 +10,7 @@ expression: render(&app)
 "│  Bridge               br0  (default)                                         █"
 "│  Commit timeout       1m  (network default)                                  █"
 "│  Path MTU check       every 5m  (network default)                            █"
-"│  TCP MSS              from the path MTU                                      █"
+"│  TCP MSS              from the path MTU                                      ║"
 "│  RPS transport        off  (default)                                         ║"
 "│  RPS trunk            off  (default)                                         ║"
 "│  RPS tunnel           off  (default)                                         ║"
@@ -26,4 +25,4 @@ expression: render(&app)
 " Saved, a setting is applied at once; c keeps it, otherwise it is rolled back.  "
 "                                                                                "
 "                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
-" Enter  change   Up/Down  choose   1-9  views   ?  help   q  quit               "
+" Enter change  Up/Down choose  1-9 views  ? help  q quit                        "

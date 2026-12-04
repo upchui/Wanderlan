@@ -60,6 +60,18 @@ impl App {
                         form.focus_on(row.key);
                         self.modal = Some(Modal::Form(form));
                     }
+                    // At once, like n in the peer details (c keeps it).
+                    Some(Setting::TunnelMode(site)) => {
+                        let Some(id) = self
+                            .draft
+                            .as_ref()
+                            .and_then(|d| d.network.sites.get(site))
+                            .map(|s| s.id)
+                        else {
+                            return;
+                        };
+                        self.toggle_tunnel_mode(&id.to_string(), fx);
+                    }
                     Some(Setting::TunnelTrunk(site)) => {
                         let Some(id) = self
                             .draft

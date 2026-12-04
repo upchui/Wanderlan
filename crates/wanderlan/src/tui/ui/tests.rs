@@ -178,6 +178,35 @@ fn settings_view() {
     insta::assert_snapshot!(render(&app));
 }
 
+/// A long explanation is shown in full where it fits (the help area grows
+/// with it), and the mode of each tunnel has a row of its own.
+#[test]
+fn settings_explained_in_full_with_the_mode_per_tunnel() {
+    use super::settings::{ROWS, Setting, settings};
+    let mut app = connected();
+    if let Some(d) = &mut app.draft {
+        d.local
+            .set_tunnel_pin(id("lab"), wanderlan_core::config::TunnelPin::Nat);
+    }
+    key(&mut app, KeyCode::Char('9'));
+    app.settings_selected = ROWS
+        .iter()
+        .position(|r| r.key == "fragments")
+        .expect("fragments");
+    let screen = render(&app);
+    assert!(screen.contains("clamped."), "{screen}");
+    let lab = app
+        .draft
+        .as_ref()
+        .and_then(|d| d.network.sites.iter().position(|s| s.name == "lab"))
+        .expect("lab");
+    app.settings_selected = settings(app.draft.as_ref())
+        .iter()
+        .position(|s| *s == Setting::TunnelMode(lab))
+        .expect("a mode row for lab");
+    insta::assert_snapshot!(render(&app));
+}
+
 #[test]
 fn settings_trunk_per_tunnel() {
     let mut app = connected();
@@ -406,17 +435,62 @@ fn the_help_bar_always_offers_help_and_quit() {
         d.network.sites[2].uplink = Some(id("hq"));
         d.revalidate();
     }
-    for view in ['1', '2', '3', '4', '5', '6', '7', '8'] {
-        key(&mut app, KeyCode::Char(view));
+    for view in crate::tui::app::View::ALL {
+        key(&mut app, KeyCode::Char(view.key()));
         let screen = render(&app);
         let bar = screen.lines().last().unwrap_or_default();
         assert!(
-            bar.contains("?  help") && bar.contains("q  quit"),
-            "view {view}: {bar}"
+            (bar.contains("? help") || bar.contains("? more")) && bar.contains("q quit"),
+            "{view:?}: {bar}"
         );
-        if view != '6' {
-            assert!(bar.contains("a  apply"), "view {view}: {bar}");
+        if view != crate::tui::app::View::Setup {
+            assert!(bar.contains("a apply"), "{view:?}: {bar}");
         }
+    }
+    // At 80 columns the search stays, and "more" says that keys are left
+    // out (? lists them).
+    for (view, tunnels) in [
+        ('2', false),
+        ('3', false),
+        ('3', true),
+        ('5', false),
+        ('7', false),
+        ('8', false),
+    ] {
+        key(&mut app, KeyCode::Char(view));
+        app.vlans_tunnels = tunnels;
+        let screen = render(&app);
+        let bar = screen.lines().last().unwrap_or_default();
+        assert!(bar.contains("/ search"), "{view}: {bar}");
+        assert!(bar.contains("? more"), "{view}: {bar}");
+        if tunnels {
+            assert!(bar.contains("t mappings"), "{bar}");
+        }
+    }
+}
+
+/// The overview's bar offers what the selected row can do: a peer (and u
+/// only on a blocked one), or a site of the network list.
+#[test]
+fn the_overview_bar_follows_the_selected_row() {
+    let mut app = connected();
+    let bar = |app: &App| crate::tui::help::bar(app);
+    let peers = app.status.as_ref().map_or(0, |s| s.peers.len());
+    let keys = |app: &App| bar(app).iter().map(|(k, _)| *k).collect::<Vec<_>>();
+    assert!(keys(&app).contains(&"S"));
+    assert!(!keys(&app).contains(&"o"));
+    // lab is blocked by the loop guard.
+    app.overview_selected = app
+        .status
+        .as_ref()
+        .and_then(|s| s.peers.iter().position(|p| p.name == "lab"))
+        .expect("lab");
+    assert!(keys(&app).contains(&"u"));
+    app.overview_selected = peers;
+    let on_site = keys(&app);
+    assert!(on_site.contains(&"o"), "{on_site:?}");
+    for no in ["t", "S", "u"] {
+        assert!(!on_site.contains(&no), "{on_site:?}");
     }
 }
 
