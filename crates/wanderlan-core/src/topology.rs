@@ -25,8 +25,6 @@ use crate::identity::{IFNAME_PART_LEN, SiteId};
 /// Prefix of the tunnel (VXLAN) interfaces of the default network towards
 /// a peer without an identity (`vx-<name>`).
 pub const TUNNEL_PREFIX: &str = "vx-";
-/// Prefix of the GRETAP interfaces of older versions (removed on upgrade).
-pub const LEGACY_TUNNEL_PREFIX: &str = "gt-";
 /// The tag of the default network in interface names (`vx…`); every other
 /// network of a box has a tag of its own (a lowercase letter or a digit).
 pub const DEFAULT_TAG: char = 'x';
@@ -58,10 +56,9 @@ pub fn tunnel_tag(name: &str) -> Option<char> {
     by_id.then_some(tag)
 }
 
-/// True for the name of a tunnel interface of wanderlan, of any network
-/// (also of an older version).
+/// True for the name of a tunnel interface of wanderlan, of any network.
 pub fn is_tunnel_name(name: &str) -> bool {
-    name.starts_with(LEGACY_TUNNEL_PREFIX) || tunnel_tag(name).is_some()
+    tunnel_tag(name).is_some()
 }
 
 /// What a tunnel connects, seen from the local site.

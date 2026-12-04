@@ -21,8 +21,8 @@ once more before every start in case that could not run):
 * `wl-<interface>`: the same for every further trunk ("trunk per tunnel");
 * `vx<identity>`: a VXLAN tunnel, named by the start of the identity of
   the peer (13 characters of base32, `vxk3fa…`; `ip link` shows its
-  alias `wanderlan <peer>`; a peer of an older version without an identity:
-  `vx-<peer>`), so a rename keeps it and two peers with the same name have
+  alias `wanderlan <peer>`; none to a peer without an identity), so a
+  rename keeps it and two peers with the same name have
   their own (UDP 51822, the VNI of the two identities,
   no learning, no DF outside, a UDP checksum only over Ethernet, MTU 1500) to its server,
   to each of its clients and, on a server, to every other server. It sends

@@ -3,13 +3,19 @@ use std::net::Ipv4Addr;
 
 use super::*;
 use crate::config::{Config, Loaded, load};
-use crate::desired::{BRIDGE_OPTIONS, Runtime, derive};
+use crate::desired::{BRIDGE_OPTIONS, Runtime};
 use crate::sys::fake::FakeNet;
 use crate::sys::hook::{Count, DhcpFrom, HookName, HookSpec, Mss, SplitFrom};
 use crate::sys::tc::{Direction, IfTc, SwitchFilter, TcAction, TcRule};
 use crate::sys::{BridgeOptions, LinkKind, LinkState, NetOps, VlanFlags};
 
 const NETWORK: &str = include_str!("../config/testdata/network-v1.toml");
+
+/// [`crate::desired::derive`] with a key for every peer
+/// ([`crate::desired::keyed`]: the sites of the tests have no identities).
+fn derive(cfg: &Config, runtime: &Runtime) -> Desired {
+    crate::desired::derive(cfg, &crate::desired::keyed(cfg, runtime))
+}
 
 fn config_from(network: &str, self_name: &str) -> Config {
     let local = format!("self = \"{self_name}\"\ntrunk = \"ens19\"\n");
@@ -974,7 +980,7 @@ async fn translation_rules_are_in_place_once() {
 
 #[tokio::test]
 async fn what_an_older_version_left_for_the_mappings_goes() {
-    // Its flower rules in tc and its VLAN interface (8021q) of a mapping.
+    // Its flower rules in tc of a mapping.
     let net = fresh();
     net.add_old_rule(
         "ens19",
@@ -984,7 +990,6 @@ async fn what_an_older_version_left_for_the_mappings_goes() {
             action: TcAction::Translate(30),
         },
     );
-    net.add_old_subif("wlm1a2b3c.130");
     let changes = run(&net, &desired("haus3")).await;
     // The program first: the flower rule runs before it and ends the
     // classification, so the two never act on one frame.
@@ -998,7 +1003,6 @@ async fn what_an_older_version_left_for_the_mappings_goes() {
         .expect("the flower rule goes");
     assert!(program < old, "{changes:#?}");
     assert!(net.tc("ens19").old.is_empty());
-    assert!(net.link("wlm1a2b3c.130").is_none());
     assert_eq!(
         rules(&net, Direction::Egress),
         [(30, TcAction::Translate(130))]
@@ -2488,30 +2492,6 @@ async fn a_filter_of_someone_else_on_an_uplink_is_left_alone() {
     assert!(run(&net, &server).await.is_empty());
     teardown(&net, |_| {}).await.unwrap();
     assert!(net.tc("eth0").clsact, "the qdisc of the other filter stays");
-}
-
-#[tokio::test]
-async fn the_gretap_tunnels_of_an_older_version_are_removed() {
-    let net = fresh();
-    let mut old = net.link("eth0").unwrap();
-    old.name = "gt-buero".into();
-    old.kind = LinkKind::Other("gretap".into());
-    old.alias = Some(OWNER_ALIAS.into());
-    net.insert_link(old);
-    let d = desired("heim");
-    let changes: Vec<String> = run(&net, &d)
-        .await
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert!(
-        changes
-            .iter()
-            .any(|c| c == "Deleting interface gt-buero (the tunnels run in VXLAN now)"),
-        "{changes:?}"
-    );
-    assert!(net.link("gt-buero").is_none());
-    assert!(net.link("vx-buero").is_some());
 }
 
 /// The example network with haus2 a client of heim (only clients break

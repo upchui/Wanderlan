@@ -682,11 +682,18 @@ fn mss_of(rules: &BTreeSet<MssRule>, port: &str, dir: PortDir) -> Option<Mss> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::config::{Loaded, load};
-    use crate::desired::{Runtime, derive};
+    use crate::desired::Runtime;
     use crate::sys::nft::SplitRule;
     use crate::sys::tc::TcAction;
     use crate::sys::{LinkKind, LinkState};
+
+    /// [`crate::desired::derive`] with a key for every peer
+    /// ([`crate::desired::keyed`]: the sites of the tests have no identities).
+    fn derive(cfg: &Config, runtime: &Runtime) -> Desired {
+        crate::desired::derive(cfg, &crate::desired::keyed(cfg, runtime))
+    }
 
     const NETWORK: &str = include_str!("config/testdata/network-v1.toml");
 

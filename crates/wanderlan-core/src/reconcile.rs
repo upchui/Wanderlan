@@ -26,7 +26,7 @@ use crate::sys::{
     BridgeOptions, LinkKind, LinkState, LinkUpdate, PortVlans, SysError, System, VlanFlags,
     VxlanParams,
 };
-use crate::topology::{LEGACY_TUNNEL_PREFIX, is_tunnel_name};
+use crate::topology::is_tunnel_name;
 
 mod hooks;
 mod shape;
@@ -801,13 +801,6 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
         if !is_owned(link) || !is_tunnel_name(&link.name) {
             continue;
         }
-        if link.name.starts_with(LEGACY_TUNNEL_PREFIX) {
-            deletes.push(Change::DeleteLink {
-                name: link.name.clone(),
-                reason: "the tunnels run in VXLAN now".into(),
-            });
-            continue;
-        }
         match (wanted.get(link.name.as_str()), &link.kind) {
             (None, _) => deletes.push(Change::DeleteLink {
                 name: link.name.clone(),
@@ -877,16 +870,6 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
             deletes.push(Change::DeleteLink {
                 name: link.name.clone(),
                 reason: "it is not the veth pair of a breakout".into(),
-            });
-        }
-    }
-    // The VLAN interfaces of mappings an older version made (8021q,
-    // `wlm…`): the mappings are BPF programs now.
-    for link in actual.links.values() {
-        if is_owned(link) && crate::desired::is_subif_name(&link.name) {
-            deletes.push(Change::DeleteLink {
-                name: link.name.clone(),
-                reason: "VLAN mappings are translated in BPF now".into(),
             });
         }
     }

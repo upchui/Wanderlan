@@ -3647,11 +3647,9 @@ impl Controller {
         }
     }
 
-    /// True for a tunnel interface of this network (of any version).
+    /// True for a tunnel interface of this network.
     fn is_own_tunnel(&self, name: &str) -> bool {
         topology::tunnel_tag(name) == Some(self.tag)
-            || (self.tag == topology::DEFAULT_TAG
-                && name.starts_with(topology::LEGACY_TUNNEL_PREFIX))
     }
 
     /// True for a tunnel interface of another network of the box (in a

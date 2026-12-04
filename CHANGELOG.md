@@ -10,6 +10,26 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A tunnel needs the identities of both sites
+
+- A peer without a key (a site no box has joined as yet, a site of a much
+  older version) got a tunnel with a VNI from the two names, which came up
+  without any proof of identity; anyone who could reach the tunnel port
+  and knew the two names could compute the VNI. Now there is no tunnel to
+  such a peer, and the status says why ("no box has joined as site … yet",
+  or that this site does not carry the identity of this box yet). Every
+  site of a network updates together: a site of a version without
+  identities gets no tunnel.
+- A network written by hand gets its tunnels once the sites have claimed
+  their identities and exchanged them (a few seconds after the start),
+  not before with a VNI from the names.
+- The GRETAP tunnels (`gt-…`) and the VLAN interfaces of mappings
+  (`wlm….<vid>`) of older versions are no longer looked for in every
+  reconcile: the cleanup at every stop and start of the service removes
+  every interface labelled `wanderlan`, whatever its name. An interface
+  of the admin named `gt-…` or `wlm….<vid>` is no longer taken for one of
+  wanderlan's (as trunk port, bridge, uplink).
+
 ### An IPv6 breakout leaves every interface its router advertisements
 
 - When a breakout switches IPv6 forwarding on, the kernel drops the

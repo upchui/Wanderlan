@@ -95,7 +95,7 @@ pub fn bridge_name_error(name: &str) -> Option<String> {
     if let Some(msg) = ifname_error(name) {
         return Some(msg);
     }
-    if is_managed_name(name, "") || crate::desired::is_subif_name(name) {
+    if is_managed_name(name, "") {
         return Some(format!(
             "\"{name}\" is a name wanderlan gives its other interfaces (wl-<trunk>, the tunnels, the breakouts)"
         ));

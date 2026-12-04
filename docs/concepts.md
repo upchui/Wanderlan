@@ -230,7 +230,9 @@ kernels alike. Without BPF there are no mappings (the status and
 `wanderlan kernel` say why). Earlier versions translated in tc (flower and
 the actions `vlan` and `gact`), in nftables, with VLAN interfaces of the
 trunk (8021q, `wlm…`) or in a BPF filter of their own (`wl-vlan …`); what
-they left is removed with the next reconcile.
+they left in tc and nftables is removed with the next reconcile, their
+interfaces when the service stops or starts (`wanderland --cleanup`
+removes every interface labelled `wanderlan`).
 
 The program counts the frames it drops so: `wanderlan status` says `Trunk
 ens19: 12 frames tagged with a mapped source VLAN dropped` where there were
@@ -343,11 +345,12 @@ sites is only as private as the transport network (the VPN). The VNI is
 visible in every packet; it tells boxes apart but does not stop someone who
 can see the traffic.
 
-Until a site knows the identity of a neighbour (right after an update, for
-a moment), their tunnel takes a VNI from the two names and comes up without
-proof of identity; probes and sync are not authenticated then. Sites of
-older versions run GRE and get no tunnel until they are updated (update all
-sites).
+A tunnel needs the identities of both sites: until a site knows that of a
+neighbour (a site no box has joined as yet, or right after the start of a
+site written by hand, until the sites have exchanged their identities)
+there is no tunnel between them, and the status says why. Sites of older
+versions without identities get no tunnel until they are updated (update
+all sites).
 
 ## Signed changes
 

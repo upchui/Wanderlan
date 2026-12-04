@@ -81,23 +81,6 @@ pub struct TrunkSpec {
     pub down_reason: Option<String>,
 }
 
-/// Start of the names of the VLAN interfaces older versions made for the
-/// mappings on kernels that translated VLANs neither in tc nor in nftables
-/// (8021q, `wlm<hash>.<mapped VLAN>`).
-pub const SUBIF_PREFIX: &str = "wlm";
-
-/// True if `name` is one of those VLAN interfaces (they go: the mappings
-/// are BPF programs now).
-pub fn is_subif_name(name: &str) -> bool {
-    name.strip_prefix(SUBIF_PREFIX)
-        .and_then(|rest| rest.split_once('.'))
-        .is_some_and(|(hash, vid)| {
-            matches!(hash.len(), 4 | 6)
-                && hash.chars().all(|c| c.is_ascii_hexdigit())
-                && vid.parse::<u16>().is_ok()
-        })
-}
-
 /// One tunnel port (VXLAN).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelSpec {
@@ -255,8 +238,8 @@ pub struct Runtime {
     /// nor those whose cards segment tunnel packets only without one.
     pub underlay_ether: BTreeSet<SiteId>,
     /// VNIs of the tunnels to peers whose identity is known (both sites
-    /// have one, the keys derive from them); the others use a VNI from the
-    /// two names and come up without proof of identity.
+    /// have one, the keys derive from them); there is no tunnel to the
+    /// others.
     pub vnis: BTreeMap<SiteId, u32>,
     /// What the probes found about the identity of the peers with a key. A
     /// tunnel with a key comes up only once its peer is confirmed.
@@ -385,7 +368,6 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let blocked = &runtime.blocked;
     let network = &cfg.network;
     let me = cfg.self_id();
-    let my_name = cfg.self_name();
     let local_address = cfg
         .self_site()
         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |s| s.address);
@@ -447,8 +429,20 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         // the way down also the own VLANs of the upper site), at most its
         // own limit.
         let carried = topology::tunnel_vlans(network, me, peer).unwrap_or_default();
-        let keyed = runtime.vnis.get(&peer).copied();
-        let vni = keyed.unwrap_or_else(|| fallback_vni(my_name, &t.peer.name));
+        // Only with the keys of the two identities (they give the VNI and
+        // prove the peer): none to a site no box has joined as yet, nor
+        // before this site carries the identity of this box.
+        let Some(vni) = runtime.vnis.get(&peer).copied() else {
+            let why = if t.peer.has_identity() {
+                format!(
+                    "no key towards site \"{label}\" yet: this site does not carry the identity of this box yet"
+                )
+            } else {
+                format!("no box has joined as site \"{label}\" yet")
+            };
+            unbuilt.insert(peer, why);
+            continue;
+        };
         // One VNI per UDP port on a box (the kernel refuses a second).
         if let Some(other) = vni_of.get(&vni) {
             unbuilt.insert(
@@ -481,10 +475,8 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             Some("this site is offline".to_string())
         } else if !t.peer.online {
             Some(format!("site \"{label}\" is offline"))
-        } else if keyed.is_some() {
-            identity_reason(&label, t.peer.address, identity.unwrap_or_default())
         } else {
-            None
+            identity_reason(&label, t.peer.address, identity.unwrap_or_default())
         };
         // Servers send directly to each other. Through NAT the client sends
         // from the tunnel port and its server answers where the client's
@@ -1092,16 +1084,33 @@ fn identity_reason(peer: &str, address: IpAddr, state: PeerIdentity) -> Option<S
     }
 }
 
-/// The VNI of a tunnel to a peer whose identity is not known (yet): the
-/// same at both ends, from the two names (FNV-1a, 24 bits, never 0).
-fn fallback_vni(a: &str, b: &str) -> u32 {
-    let (low, high) = if a < b { (a, b) } else { (b, a) };
-    let hash = format!("wanderlan {low}\0{high}")
-        .bytes()
-        .fold(0x811c_9dc5_u32, |h, byte| {
-            (h ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-        });
-    (hash & 0x00ff_ffff).max(1)
+/// Tests: `runtime` with a key for every peer of `cfg` that has none (its
+/// identity confirmed, the VNI from the two names), as the sites of the
+/// tests have no identities of their own.
+#[cfg(test)]
+pub(crate) fn keyed(cfg: &Config, runtime: &Runtime) -> Runtime {
+    let mut out = runtime.clone();
+    let me = cfg.self_name();
+    for t in topology::tunnels_for(&cfg.network, cfg.self_id()) {
+        if out.vnis.contains_key(&t.peer.id) {
+            continue;
+        }
+        let (low, high) = if *me < *t.peer.name {
+            (me, t.peer.name.as_str())
+        } else {
+            (t.peer.name.as_str(), me)
+        };
+        let hash = format!("wanderlan {low}\0{high}")
+            .bytes()
+            .fold(0x811c_9dc5_u32, |h, byte| {
+                (h ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+            });
+        out.vnis.insert(t.peer.id, (hash & 0x00ff_ffff).max(1));
+        out.identity
+            .entry(t.peer.id)
+            .or_insert(PeerIdentity::Confirmed);
+    }
+    out
 }
 
 /// MSS clamping per tunnel port: a fixed value from the configuration, or
@@ -1317,6 +1326,30 @@ mod tests {
     use super::*;
     use crate::config::{Loaded, TunnelPin, load};
     use std::net::SocketAddrV4;
+
+    /// [`super::derive`] with a key for every peer ([`keyed`]: the sites of
+    /// the tests have no identities).
+    fn derive(cfg: &Config, runtime: &Runtime) -> Desired {
+        super::derive(cfg, &keyed(cfg, runtime))
+    }
+
+    #[test]
+    fn no_tunnel_without_a_key() {
+        let cfg = config("heim");
+        let d = super::derive(&cfg, &Runtime::default());
+        assert!(d.tunnels.is_empty());
+        assert!(
+            d.unbuilt[&"buero".into()].contains("no box has joined as site \"buero\" yet"),
+            "{:?}",
+            d.unbuilt
+        );
+        // With a key the tunnel waits for the proof of the identity.
+        let mut runtime = Runtime::default();
+        runtime.vnis.insert("buero".into(), 7);
+        let d = super::derive(&cfg, &runtime);
+        let buero = d.tunnels.iter().find(|t| t.peer_name == "buero").unwrap();
+        assert!(!buero.enabled, "{:?}", buero.down_reason);
+    }
 
     const NETWORK: &str = include_str!("config/testdata/network-v1.toml");
     /// A server with a client behind NAT.

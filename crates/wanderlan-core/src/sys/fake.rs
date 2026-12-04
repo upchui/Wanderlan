@@ -166,16 +166,6 @@ impl FakeNet {
         index
     }
 
-    /// A VLAN interface of a mapping an older version made (8021q, owned).
-    pub fn add_old_subif(&self, name: &str) -> u32 {
-        let index = self.add_physical(name);
-        if let Some(link) = self.lock().links.get_mut(&index) {
-            link.kind = LinkKind::Other("vlan".into());
-            link.alias = Some(crate::desired::OWNER_ALIAS.to_string());
-        }
-        index
-    }
-
     /// Inserts an arbitrary link (for "foreign interface" scenarios).
     pub fn insert_link(&self, mut link: LinkState) -> u32 {
         let mut s = self.lock();
