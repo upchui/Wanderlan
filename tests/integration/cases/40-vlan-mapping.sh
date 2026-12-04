@@ -56,24 +56,6 @@ check "wanderlan status says so" \
 client_vlan_del c-site5 30
 client_vlan c-site5 130 10.30.0.13/24
 
-# What an older version left (a restart without teardown): its flower rule
-# in tc (at an earlier priority than the BPF filter, so it gets the frames
-# first) and its VLAN interface of a mapping (8021q, `wlm…`). The next
-# reconcile takes both away. The daemon is held while they are put there
-# and seen (its round every few seconds would take them away before).
-x site5 'kill -STOP "$(cat /run/wanderland.pid)"'
-x site5 "tc filter add dev trunk0 ingress prio 49152 protocol 802.1Q handle 130 flower vlan_id 130 action vlan modify id 30 cookie \$(printf 'wl:i130>30' | od -An -tx1 | tr -d ' \\n')"
-x site5 "ip link add link trunk0 name wlm1a2b3c.130 type vlan id 130 && ip link set wlm1a2b3c.130 alias wanderlan"
-check "site5 carries the leftovers of an older version" \
-  x site5 "tc filter show dev trunk0 ingress | grep -q flower && ip link show wlm1a2b3c.130 >/dev/null"
-x site5 'kill -CONT "$(cat /run/wanderland.pid)"'
-x site5 "wl-daemon reload"
-wait_for 30 "site5: the flower rule and the VLAN interface of an older version are gone" \
-  x site5 "! tc filter show dev trunk0 ingress | grep -q flower && ! ip link show wlm1a2b3c.130 >/dev/null 2>&1"
-check "site5: the BPF filters are still in place" \
-  x site5 "wl-hooks trunk0 ingress | grep -q '^wl i[0-9a-f]* vlan=' && wl-hooks trunk0 egress | grep -q '^wl e[0-9a-f]* vlan='"
-expect_ping c-site5 10.30.0.1 "mapped VLAN 130 at site5 reaches VLAN 30 at site1 again"
-
 # Conflicting mappings are rejected.
 NETWORK_EXTRA='[[map]]
 site = "site5"
@@ -99,3 +81,23 @@ else
   fail "site5: reloading the configuration made $changes changes"
   daemon_log_since site5 "$mark"
 fi
+
+# What an older version left where it was killed and its cleanup did not
+# run: its flower rule in tc (at an earlier priority than the BPF filter,
+# so it gets the frames first) and its VLAN interface of a mapping (8021q,
+# `wlm…`). The cleanup before every start (`wanderland --cleanup`, which the
+# unit runs first) removes everything labelled `wanderlan`, whatever its
+# name, and the rules of older versions in tc; the daemon then builds
+# everything anew.
+x site5 'kill -KILL "$(cat /run/wanderland.pid)"; rm -f /run/wanderland.pid'
+x site5 "tc filter add dev trunk0 ingress prio 49152 protocol 802.1Q handle 130 flower vlan_id 130 action vlan modify id 30 cookie \$(printf 'wl:i130>30' | od -An -tx1 | tr -d ' \\n')"
+x site5 "ip link add link trunk0 name wlm1a2b3c.130 type vlan id 130 && ip link set wlm1a2b3c.130 alias wanderlan"
+check "site5 carries the leftovers of an older version" \
+  x site5 "tc filter show dev trunk0 ingress | grep -q flower && ip link show wlm1a2b3c.130 >/dev/null"
+x site5 "wanderland --cleanup >/dev/null 2>&1"
+check "site5: the cleanup before the start removed the flower rule and the VLAN interface of an older version" \
+  x site5 "! tc filter show dev trunk0 ingress | grep -q flower && ! ip link show wlm1a2b3c.130 >/dev/null 2>&1"
+x site5 "wl-daemon start"
+wait_for 30 "site5: the BPF filters are in place again" \
+  x site5 "wl-hooks trunk0 ingress | grep -q '^wl i[0-9a-f]* vlan=' && wl-hooks trunk0 egress | grep -q '^wl e[0-9a-f]* vlan='"
+expect_ping c-site5 10.30.0.1 "mapped VLAN 130 at site5 reaches VLAN 30 at site1 again"
