@@ -5,12 +5,13 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 use wanderlan_core::api::{
-    Applied, ApplyFilesParams, ApplyParams, ConfigInput, ConfigTexts, Confirmed, Request,
+    Applied, ApplyFilesParams, ApplyParams, ConfigInput, ConfigTexts, Confirmed, Interface,
+    Request,
 };
 use wanderlan_core::config::{self, ConfigFile, Severity};
 
 use crate::cli::args::ChangeArgs;
-use crate::cli::edit::{finish, settle};
+use crate::cli::edit::{finish, running_config, settle};
 use crate::cli::{connect, wl};
 
 const EXAMPLE_NETWORK: &str = include_str!("../../../../../packaging/examples/network.toml");
@@ -91,6 +92,17 @@ pub(crate) async fn apply(
     if !change.dry_run {
         settle(&client).await?;
     }
+    // The ports the tunnels run over now: one of them in the trunk of the
+    // change holds `--confirm` (as in `wanderlan trunk`).
+    let carrying: Vec<Interface> = if change.confirm {
+        let interfaces: Vec<Interface> = client.call(Request::Interfaces).await?;
+        interfaces
+            .into_iter()
+            .filter(|i| !i.carries.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let timeout_secs = change.timeout.map(|t| t.as_secs().max(1));
     let request = if files {
         Request::ApplyFiles(ApplyFilesParams { timeout_secs })
@@ -141,7 +153,32 @@ pub(crate) async fn apply(
             for line in &applied.changes {
                 println!("  {line}");
             }
-            if change.confirm {
+            let hold = if change.confirm && !carrying.is_empty() {
+                // What is applied now (also the files of /etc/wanderlan).
+                let now = client.call::<ConfigTexts>(Request::GetConfig).await;
+                match now.map_err(anyhow::Error::from).and_then(|t| running_config(&t)) {
+                    Ok((_, local)) => {
+                        let risky = carrying_trunks(&local, &carrying);
+                        (!risky.is_empty()).then(|| {
+                            format!(
+                                "{} (a port of the bridge no longer carries this host's own traffic)",
+                                risky.join("; ")
+                            )
+                        })
+                    }
+                    Err(e) => Some(format!("its trunk could not be checked ({e:#})")),
+                }
+            } else {
+                None
+            };
+            if let Some(why) = hold {
+                // Confirming now could keep a change that cuts this site off.
+                println!(
+                    "Applied now, not confirmed: {why}. Check that everything still works, then run {} within {} seconds, otherwise it is rolled back.",
+                    wl("confirm"),
+                    applied.confirm_within_secs
+                );
+            } else if change.confirm {
                 let c: Confirmed = client.call(Request::Confirm).await?;
                 println!("Applied and confirmed (network revision {}).", c.revision);
             } else {
@@ -162,5 +199,63 @@ pub(crate) async fn apply(
             Ok(ExitCode::FAILURE)
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// The ports of the trunks of `local` that carry tunnels (`carrying`, as
+/// the interfaces were before the change), in words.
+fn carrying_trunks(local: &config::Local, carrying: &[Interface]) -> Vec<String> {
+    let ports: std::collections::BTreeSet<&String> = local
+        .trunk
+        .iter()
+        .chain(local.tunnel_trunks.values().flatten())
+        .collect();
+    carrying
+        .iter()
+        .filter(|i| ports.contains(&i.name))
+        .map(|i| {
+            format!(
+                "trunk port {} carries the tunnels to {}",
+                i.name,
+                i.carries.join(", ")
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wanderlan_core::identity::SiteId;
+
+    #[test]
+    fn a_trunk_port_that_carries_the_tunnels_holds_the_confirmation() {
+        let interface = |name: &str, carries: &[&str]| Interface {
+            name: name.into(),
+            kind: String::new(),
+            up: true,
+            master: None,
+            mtu: 1500,
+            managed: false,
+            carries: carries.iter().map(ToString::to_string).collect(),
+        };
+        let carrying = [interface("eth0", &["office"]), interface("eth2", &["lab"])];
+        let mut local = config::Local {
+            trunk: vec!["eth1".into()],
+            ..config::Local::default()
+        };
+        assert!(carrying_trunks(&local, &carrying).is_empty());
+        // The default trunk, or one of a tunnel of its own.
+        local.trunk.push("eth0".into());
+        local
+            .tunnel_trunks
+            .insert(SiteId::provisional("lab"), vec!["eth2".into()]);
+        assert_eq!(
+            carrying_trunks(&local, &carrying),
+            [
+                "trunk port eth0 carries the tunnels to office",
+                "trunk port eth2 carries the tunnels to lab"
+            ]
+        );
     }
 }

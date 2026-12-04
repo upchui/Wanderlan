@@ -10,6 +10,16 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `wanderlan apply --confirm` waits when the trunk carries the tunnels
+
+- `wanderlan trunk --confirm` does not confirm a trunk port the tunnels
+  run over: bridged, it no longer carries this host's own traffic, and a
+  site cut off that way is rolled back only without confirmation.
+  `wanderlan apply --confirm` confirmed such a change right away. It now
+  waits in that case too and says which port carries the tunnels to
+  which sites; `wanderlan confirm` keeps the change once everything still
+  works.
+
 ### A tunnel that moved to another card is optimized there from both ends
 
 - Between two servers only the one with the smaller identity optimized a
