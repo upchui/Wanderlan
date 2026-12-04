@@ -7,13 +7,13 @@
 
 use wanderlan_core::api::ConfigTexts;
 use wanderlan_core::config::{
-    Diagnostic, FieldPath, Local, LocalVid, Network, Severity, Site, TunnelVlans, VlanSet,
-    parse_local, parse_network, render_local, render_network, validate,
+    Diagnostic, FieldPath, Local, LocalVid, Network, Severity, Site, TunnelPin, TunnelVlans,
+    VlanSet, parse_local, parse_network, render_local, render_network, validate,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::topology;
 
-use super::diff::{self, DiffLine};
+use super::diff::{self, DiffKind, DiffLine};
 
 /// The configuration the daemon runs, as returned by `get_config`.
 #[derive(Debug, Clone, PartialEq)]
@@ -451,7 +451,34 @@ impl Draft {
         rows
     }
 
-    /// Diff of the draft against the running configuration.
+    /// The tunnels of this box the draft sets to `nat` or back to `auto`
+    /// against `running`, in words ("Tunnel to lab through NAT (this
+    /// box)"), by name.
+    pub fn tunnel_mode_changes(&self, running: Option<&Running>) -> Vec<String> {
+        let Some(before) = running.map(|r| &r.local) else {
+            return Vec::new();
+        };
+        let mut changes: Vec<String> = before
+            .tunnel_modes
+            .keys()
+            .chain(self.local.tunnel_modes.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| before.tunnel_pin(**id) != self.local.tunnel_pin(**id))
+            .map(|id| {
+                let name = self.network.label(*id);
+                match self.local.tunnel_pin(*id) {
+                    TunnelPin::Nat => format!("Tunnel to {name} through NAT (this box)"),
+                    TunnelPin::Auto => format!("Tunnel to {name} auto again (this box)"),
+                }
+            })
+            .collect();
+        changes.sort();
+        changes
+    }
+
+    /// Diff of the draft against the running configuration, below what
+    /// it changes in the tunnels of this box.
     pub fn diff(&self, running: Option<&Running>) -> Vec<DiffLine> {
         let (old_network, old_local) = running
             .map(|r| (r.network_text(), r.local_text()))
@@ -468,12 +495,27 @@ impl Draft {
                         .map(|s| n.label(s.id))
                 })
         };
-        diff::config_diff(
+        let mut lines: Vec<DiffLine> = self
+            .tunnel_mode_changes(running)
+            .into_iter()
+            .map(|text| DiffLine {
+                kind: DiffKind::Header,
+                text,
+            })
+            .collect();
+        if !lines.is_empty() {
+            lines.push(DiffLine {
+                kind: DiffKind::Note,
+                text: String::new(),
+            });
+        }
+        lines.extend(diff::config_diff(
             (&old_network, &old_local),
             (&self.network_text(), &self.local_text()),
             ("running", "draft"),
             &names,
-        )
+        ));
+        lines
     }
 }
 
@@ -545,6 +587,35 @@ mod tests {
         assert_eq!(running.revision, 7);
         assert_eq!(running.network.as_ref().unwrap().sites.len(), 6);
         assert_eq!(running.local.self_id, Some(id("hq")));
+    }
+
+    /// The review names a tunnel of this box set to `nat` or back to
+    /// `auto` above the diff.
+    #[test]
+    fn the_review_names_the_tunnels_set_here() {
+        let mut running = Running::parse(&fixtures::config_texts()).unwrap();
+        let mut draft = Draft::from_running(&running).unwrap();
+        assert!(draft.tunnel_mode_changes(Some(&running)).is_empty());
+        draft.local.set_tunnel_pin(id("office"), TunnelPin::Nat);
+        draft.local.set_tunnel_pin(id("lab"), TunnelPin::Nat);
+        assert_eq!(
+            draft.tunnel_mode_changes(Some(&running)),
+            [
+                "Tunnel to lab through NAT (this box)",
+                "Tunnel to office through NAT (this box)"
+            ]
+        );
+        let diff = draft.diff(Some(&running));
+        assert_eq!(diff[0].text, "Tunnel to lab through NAT (this box)");
+        assert_eq!(diff[0].kind, DiffKind::Header);
+        // Running with nat, the draft back to auto.
+        running.local.set_tunnel_pin(id("lab"), TunnelPin::Nat);
+        draft.local.set_tunnel_pin(id("lab"), TunnelPin::Auto);
+        draft.local.set_tunnel_pin(id("office"), TunnelPin::Auto);
+        assert_eq!(
+            draft.tunnel_mode_changes(Some(&running)),
+            ["Tunnel to lab auto again (this box)"]
+        );
     }
 
     #[test]

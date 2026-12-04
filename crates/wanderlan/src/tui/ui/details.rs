@@ -632,13 +632,33 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
             Span::raw(maps.join(", ")),
         ]));
     }
-    // Which ports of this host carry the tunnel to the site.
-    if let Some(ports) = app
+    // How the tunnel from this box to the site runs: set here (in the
+    // draft), else as the daemons found out.
+    let from_here = app.has_tunnel_to(id).then(|| {
+        let pinned = app.draft.as_ref().is_some_and(|d| d.local.pinned_nat(id));
+        match app.peer(&app.running_name(id)) {
+            _ if pinned => "through NAT (set here)",
+            Some(p) if p.tunnel == wanderlan_core::config::TunnelMode::Direct => "direct",
+            Some(_) => "through NAT",
+            None => "auto",
+        }
+    });
+    let trunk = app
         .draft
         .as_ref()
-        .and_then(|d| d.local.tunnel_trunks.get(&id))
-    {
+        .and_then(|d| d.local.tunnel_trunks.get(&id));
+    if from_here.is_some() || trunk.is_some() {
         lines.push(Line::raw(""));
+    }
+    if let Some(state) = from_here {
+        lines.push(Line::from(vec![
+            dim(" Tunnel from here: "),
+            Span::raw(state),
+            dim("   e: auto or nat"),
+        ]));
+    }
+    // Which ports of this host carry the tunnel to the site.
+    if let Some(ports) = trunk {
         lines.push(Line::from(vec![
             label("Trunk here"),
             Span::raw(ports.join(", ")),

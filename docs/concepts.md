@@ -102,7 +102,7 @@ answered both ways (see [Tunnel modes and
 flows](how-it-works.md#tunnel-modes-and-flows)). A speed test before and
 after shows which of the two the network carries faster.
 `wanderlan settings tunnel-mode <site> nat` (or `n` in the peer details of
-the terminal UI) keeps the tunnel to that site in `nat` for good:
+the terminal UI, or "Tunnel from here" in the form of the site) keeps the tunnel to that site in `nat` for good:
 `[tunnels."<identity>"] mode = "nat"` in `local.toml` of this box. It takes
 effect at once, without a restart. One end of a client tunnel is enough: a
 client set so asks for no test, a server set so tests the client no more and

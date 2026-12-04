@@ -87,7 +87,10 @@ pub const SECTIONS: &[Section] = &[
                of a switch port), to choose who may change it and what it is connected to. \
                \"Changes\" of a client says who changes its tunnel: its VLANs, mappings, \
                breakouts, port forwards and online state (a client allowed to may open \
-               ports of its uplink to its VLANs).",
+               ports of its uplink to its VLANs). \"Tunnel from here\" (only for a site \
+               this box has a tunnel to) sets this box's tunnel to it: auto (direct where \
+               the other end is reached, else through NAT) or nat (always through NAT, one \
+               flow); only on this box, into the draft like the rest.",
     },
     Section {
         title: "3 VLANs",

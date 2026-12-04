@@ -14,10 +14,10 @@ use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
     Changes, Diagnostic, FieldPath, Forward, ForwardProto, LocalVid, Network, PortRange, Severity,
-    Site, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
+    Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
 };
 use wanderlan_core::identity::SiteId;
-use wanderlan_core::policy;
+use wanderlan_core::{policy, topology};
 
 use super::draft::{Draft, is_within};
 use super::format;
@@ -190,6 +190,9 @@ impl Form {
             candidate: None,
         };
         form.update_enabled();
+        // On the first field that can be changed (a site whose rights
+        // leave only the tunnel from here).
+        form.focus = form.fields.iter().position(|f| f.enabled).unwrap_or(0);
         form.revalidate(draft);
         form
     }
@@ -285,6 +288,24 @@ impl Form {
             ),
             own_vlans_field(existing),
         ];
+        // How this box's tunnel to it runs (local.toml), whatever the
+        // rights: only for a site this box has a tunnel to.
+        if let (Some(site), Some(me)) = (existing, me)
+            && topology::tunnels_for(network, me)
+                .iter()
+                .any(|t| t.peer.id == site.id)
+        {
+            fields.push(Field::choice(
+                "tunnel_mode",
+                "Tunnel from here",
+                TUNNEL_FROM_HERE_HINT,
+                [TunnelPin::Auto, TunnelPin::Nat]
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                draft.local.tunnel_pin(site.id).as_str(),
+            ));
+        }
         for f in &mut fields {
             let (allowed, who) = match f.key {
                 "address" | "server" => (may_manage, "its server decides this"),
@@ -1143,6 +1164,9 @@ impl Form {
     fn path_of(&self, key: &str, draft: &Draft) -> FieldPath {
         let i = self.index(draft).unwrap_or_default();
         match &self.kind {
+            FormKind::Site(Some(id)) if key == "tunnel_mode" => {
+                FieldPath::local(&format!("tunnels.{id}.mode"))
+            }
             FormKind::Site(_)
             | FormKind::Invite
             | FormKind::OwnVlans(_)
@@ -1250,6 +1274,14 @@ impl Form {
                     kept("vlans"),
                     kept("own_vlans"),
                 );
+                // The tunnel from here: a setting of this box in the draft
+                // (before a rename moves it to a new identity).
+                if let Some(id) = id
+                    && touched("tunnel_mode")
+                {
+                    let pin = self.value("tunnel_mode").parse().unwrap_or_default();
+                    candidate.local.set_tunnel_pin(id, pin);
+                }
                 match index.and_then(|i| candidate.network.sites.get_mut(i)) {
                     Some(slot) => {
                         let mut site = site;
@@ -1939,6 +1971,10 @@ fn own_vlans_field(site: Option<&Site>) -> Field {
 /// The "Server" choice of a server.
 const NO_SERVER: &str = "none (a server)";
 
+/// What "Tunnel from here" of a site sets.
+const TUNNEL_FROM_HERE_HINT: &str = "this box's tunnel to it: auto (direct where the other end \
+    is reached, else through NAT) or nat (always through NAT, one flow); only on this box";
+
 /// What UPnP of a breakout does (a line break starts a new line).
 const UPNP_HINT: &str = "on: devices of this VLAN (game consoles, NAS, torrent clients) \
     open ports on the uplink themselves, and the internet reaches them there (a router in \
@@ -2086,6 +2122,51 @@ mod tests {
         assert_eq!(home.ports.control, Some(52821));
         assert!(home.breakout.contains_key(&20));
         assert_eq!(home.uplink, with.network.sites[i].uplink, "untouched");
+    }
+
+    /// "Tunnel from here" sets how this box's tunnel to the site runs, in
+    /// local.toml of the draft; only for a site this box has a tunnel to.
+    #[test]
+    fn the_tunnel_from_here_is_a_setting_of_this_box() {
+        let d = draft();
+        let at = |d: &Draft, name: &str| d.network.sites.iter().position(|s| s.name == name);
+        let mut form = Form::site(&d, at(&d, "lab"));
+        assert_eq!(form.fields.last().map(|f| f.key), Some("tunnel_mode"));
+        assert_eq!(form.value("tunnel_mode"), "auto");
+        form.focus_on("tunnel_mode");
+        press(&mut form, &d, KeyCode::Right);
+        let candidate = form.submit(&d).unwrap();
+        assert!(candidate.local.pinned_nat(id("lab")));
+        assert_eq!(candidate.network_text(), d.network_text(), "only this box");
+        // Back to auto: no entry.
+        let mut form = Form::site(&candidate, at(&candidate, "lab"));
+        assert_eq!(form.value("tunnel_mode"), "nat");
+        form.focus_on("tunnel_mode");
+        press(&mut form, &candidate, KeyCode::Left);
+        assert!(
+            form.submit(&candidate)
+                .unwrap()
+                .local
+                .tunnel_modes
+                .is_empty()
+        );
+        // Untouched, it stays as it is.
+        let mut form = Form::site(&candidate, at(&candidate, "lab"));
+        form.focus_on("vlans");
+        type_text(&mut form, &candidate, ",40");
+        assert!(form.submit(&candidate).unwrap().local.pinned_nat(id("lab")));
+        // Not for this site itself, a new site or a client of another
+        // server (no tunnel from here).
+        assert!(Form::site(&d, at(&d, "hq")).field("tunnel_mode").is_none());
+        assert!(Form::site(&d, None).field("tunnel_mode").is_none());
+        let mut other = d.clone();
+        let cabin = at(&other, "cabin").unwrap();
+        other.network.sites[cabin].uplink = Some(id("office"));
+        assert!(
+            Form::site(&other, Some(cabin))
+                .field("tunnel_mode")
+                .is_none()
+        );
     }
 
     #[test]

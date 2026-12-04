@@ -1,0 +1,28 @@
+---
+source: crates/wanderlan/src/tui/ui/tests.rs
+expression: review
+---
+" 1 Overview 2 Sites 3 VLANs 4 Breakout 5 NAT 6 MACs 7 Log 8 Settings 9 Setup    "
+"┌ Review: draft against the running configuration ─────────────────────────────┐"
+"│Tunnel to lab through NAT (this box)                                          │"
+"│                                                                              │"
+"│network.toml: unchanged                                                       │"
+"│                                                                              │"
+"│--- local.toml (running)                                                      │"
+"│+++ local.toml (draft)                                                        │"
+"│@@ -2,3 +2,7 @@ this host: tunnel to lab                                      │"
+"│                                                                              │"
+"│ self = "d2FuZGVybAACaHEAAAAAAAAAAAAAAAAAAAAAAAAAAAA="  # hq                  │"
+"│ trunk = "ens19"                                                              │"
+"│+                                                                             │"
+"│+# The tunnel to "lab" always runs through NAT (one flow).                    │"
+"│+[tunnels."d2FuZGVybAADbGFiAAAAAAAAAAAAAAAAAAAAAAAAAAA="]                     │"
+"│+mode = "nat"                                                                 │"
+"│                                                                              │"
+"│──────────────────────────────────────────────────────────────────────────────│"
+"│Enter applies the change. Then confirm it with c within 1m; otherwise it is   │"
+"│rolled back automatically.                                                    │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+" Saved in the draft. Press a  1 blocked, 1 down (see 1)  draft: 1 change  hq r7 "
+" to review and apply the changes.                                               "
+" Enter apply  Up/Down scroll  Esc back                                          "

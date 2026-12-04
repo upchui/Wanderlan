@@ -751,6 +751,49 @@ fn site_details() {
     assert!(render(&app).contains(" shop "), "{}", render(&app));
 }
 
+/// "Tunnel from here" in the form of a site: a setting of this box that
+/// goes into the draft, is named in the review and shown in the details
+/// of the site.
+#[test]
+fn the_tunnel_from_here_in_the_site_form() {
+    let mut app = connected();
+    key(&mut app, KeyCode::Char(View::Sites.key()));
+    app.sites_selected = app
+        .draft
+        .as_ref()
+        .and_then(|d| d.network.sites.iter().position(|s| s.name == "lab"))
+        .expect("lab");
+    key(&mut app, KeyCode::Enter);
+    let details = render(&app);
+    assert!(details.contains("Tunnel from here: direct"), "{details}");
+    key(&mut app, KeyCode::Char('e'));
+    if let Some(Modal::Form(form)) = &mut app.modal {
+        form.focus_on("tunnel_mode");
+    }
+    key(&mut app, KeyCode::Right);
+    insta::assert_snapshot!(render(&app));
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        app.draft
+            .as_ref()
+            .is_some_and(|d| d.local.pinned_nat(id("lab")))
+    );
+    key(&mut app, KeyCode::Enter);
+    let details = render(&app);
+    assert!(
+        details.contains("Tunnel from here: through NAT (set here)"),
+        "{details}"
+    );
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('a'));
+    let review = render(&app);
+    assert!(
+        review.contains("Tunnel to lab through NAT (this box)"),
+        "{review}"
+    );
+    insta::assert_snapshot!(review);
+}
+
 #[test]
 fn the_mouse_selects_opens_and_scrolls() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};

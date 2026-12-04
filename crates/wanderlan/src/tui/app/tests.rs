@@ -946,12 +946,30 @@ fn a_restricted_site_changes_no_vlans() {
     app.update(ch('2'));
     app.update(ch('m'));
     assert!(refused(&app));
-    // Its server (a client changes nothing above it).
+    // Its server (a client changes nothing above it): only how the tunnel
+    // from here runs, a setting of this box.
     app.message = None;
     app.update(ch('2'));
     app.sites_selected = 1;
     app.update(ch('e'));
-    assert!(refused(&app));
+    match &app.modal {
+        Some(Modal::Form(form)) => {
+            let enabled: Vec<&str> = form
+                .fields
+                .iter()
+                .filter(|f| f.enabled)
+                .map(|f| f.key)
+                .collect();
+            assert_eq!(enabled, ["tunnel_mode"]);
+            assert_eq!(form.fields[form.focus].key, "tunnel_mode");
+        }
+        other => panic!("{other:?}"),
+    }
+    app.modal = None;
+    // Another server, without a tunnel from here: nothing.
+    app.sites_selected = 2;
+    app.update(ch('e'));
+    assert!(app.modal.is_none());
     // The settings of this host stay its own.
     app.update(ch(View::Settings.key()));
     app.settings_selected = 2;

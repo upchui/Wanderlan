@@ -10,6 +10,21 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The form of a site sets how the tunnel from here runs
+
+- "Edit site <name>" in the terminal UI (Sites, `e`) has a last field
+  "Tunnel from here" for a site this box has a tunnel to: `auto` (direct
+  where the other end is reached, else through NAT) or `nat` (always
+  through NAT, one flow), only on this box. Saved, it goes into the draft
+  (`[tunnels."<identity>"] mode` in `local.toml`) and through the review,
+  which names it ("Tunnel to lab through NAT (this box)"), apply and
+  confirm. The form opens for such a site also where the rights leave
+  nothing else to change, on its first field that can be changed.
+- The details of a site say how the tunnel from this box to it runs:
+  "Tunnel from here: direct", "through NAT" or "through NAT (set here)".
+  `n` in the peer window and "Mode per tunnel" in the settings still set
+  it at once.
+
 ### The NAT pin of a tunnel is explained by what it does
 
 - The peer window says `Mode  auto   (direct where reached; n pins it to

@@ -79,9 +79,24 @@ impl App {
         self.allowed(site, false)
     }
 
+    /// True if this box has a tunnel to `site` (in the draft).
+    pub fn has_tunnel_to(&self, site: SiteId) -> bool {
+        self.draft.as_ref().is_some_and(|d| {
+            d.local.self_id.is_some_and(|me| {
+                wanderlan_core::topology::tunnels_for(&d.network, me)
+                    .iter()
+                    .any(|t| t.peer.id == site)
+            })
+        })
+    }
+
     /// True if this site may change anything of `site` the site form
-    /// offers: its tunnel, or where it is; otherwise says why not.
+    /// offers: its tunnel, where it is, or how the tunnel from here to it
+    /// runs (a setting of this box, always); otherwise says why not.
     pub(super) fn may_edit(&mut self, site: SiteId) -> bool {
+        if self.has_tunnel_to(site) {
+            return true;
+        }
         let manages = self
             .running
             .as_ref()
