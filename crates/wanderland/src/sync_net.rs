@@ -70,7 +70,7 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// it does: as long as its steps may take together (the connection, the
 /// server's `OK`, its decision on a push and the answer), also for a server
 /// that stops reading a push.
-const EXCHANGE_TIMEOUT: Duration =
+pub(crate) const EXCHANGE_TIMEOUT: Duration =
     Duration::from_secs(4 * TIMEOUT.as_secs() + JOIN_TIMEOUT.as_secs());
 /// Connections served at the same time at most; more are closed at once.
 const MAX_CONNECTIONS: usize = 64;

@@ -1471,14 +1471,20 @@ fn fetches_pushed(
 pub(super) struct BusyPush(Option<(String, Instant, Instant, bool)>);
 
 impl BusyPush {
+    /// The longest time between two busy answers to pushes in a row: the
+    /// pause before the next push and the longest exchange (an uplink
+    /// whose controller is stuck answers busy only after
+    /// `sync_net::JOIN_TIMEOUT`).
+    const GAP: Duration = PUSH_RETRY.saturating_add(sync_net::EXCHANGE_TIMEOUT);
+
     /// Another busy answer to the push of `pushed` at `now`: true once
-    /// (a warning) when they have lasted [`BUSY_WARN_AFTER`]. After a gap
-    /// of more than two retries since the last one (no answer, or nothing
-    /// pushed) they count anew.
+    /// (a warning) when they have lasted [`BUSY_WARN_AFTER`]. After a
+    /// longer gap since the last one than [`Self::GAP`] (no answer, or
+    /// nothing pushed) they count anew.
     fn busy(&mut self, pushed: Option<String>, now: Instant) -> bool {
         if let (Some((fingerprint, since, last, warned)), Some(pushed)) = (&mut self.0, &pushed)
             && fingerprint == pushed
-            && now.duration_since(*last) <= PUSH_RETRY * 2
+            && now.duration_since(*last) <= Self::GAP
         {
             *last = now;
             let warn = !*warned && now.duration_since(*since) >= BUSY_WARN_AFTER;
@@ -1718,26 +1724,30 @@ mod tests {
     fn a_push_answered_busy_for_long_is_warned_about_once() {
         let start = Instant::now();
         let mut busy = BusyPush::default();
-        // Busy answers to the push of `fp` from `from` on, one per retry,
-        // for `long`: the times it warned.
-        let mut answers = |fp: &str, from: Duration, long: Duration| {
+        // Busy answers to the push of `fp` from `from` on, one every
+        // `every`, for `long`: the times it warned.
+        let mut answers = |fp: &str, from: Duration, every: Duration, long: Duration| {
             let mut warned = Vec::new();
             let mut at = from;
             while at <= from + long {
                 if busy.busy(Some(fp.into()), start + at) {
                     warned.push(at - from);
                 }
-                at += PUSH_RETRY;
+                at += every;
             }
             warned
         };
-        let minute = BUSY_WARN_AFTER;
-        assert_eq!(answers("aa", Duration::ZERO, minute * 3), [minute]);
+        let (minute, retry) = (BUSY_WARN_AFTER, PUSH_RETRY);
+        assert_eq!(answers("aa", Duration::ZERO, retry, minute * 3), [minute]);
         // Another change: counted anew.
-        assert_eq!(answers("bb", minute * 4, minute * 3), [minute]);
+        assert_eq!(answers("bb", minute * 4, retry, minute * 3), [minute]);
         // The same change after a gap (no answer for a while): counted
         // anew, and warned again.
-        assert_eq!(answers("bb", minute * 8, minute * 3), [minute]);
+        assert_eq!(answers("bb", minute * 9, retry, minute * 3), [minute]);
+        // An uplink whose controller is stuck answers busy after 30 s,
+        // pushed again 5 s later: warned after a minute all the same.
+        let every = Duration::from_secs(36);
+        assert_eq!(answers("cc", minute * 14, every, minute * 3), [every * 2]);
     }
 
     #[test]

@@ -42,6 +42,12 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   though it is tried again after a pause: the push is now answered
   `busy` while it is tried again, and refused once the pause is the
   longest (10 minutes).
+- The site that sends the change counted the `busy` answers for its
+  warning from the first one on, also across pushes that got no answer:
+  after those it warned at once, and a later long run of `busy` answers
+  was never said. It now counts anew after a push without an answer or a
+  longer pause than a push can take (an uplink whose daemon is stuck
+  answers only after 30 s).
 
 ### The rules in Docker's chain go at every stop
 
