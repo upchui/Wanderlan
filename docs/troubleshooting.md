@@ -166,7 +166,8 @@ down, a refused change, a trunk port missing, a change waiting for
 confirmation, ...), 2 CRITICAL (an error, a port blocked by the loop guard,
 every tunnel down, an unconfigured site, the daemon not running or not
 answering within `--timeout`), 3 UNKNOWN (no permission on the socket, a
-network the box does not have). `--json` gives the same as an object. It
+network the box does not have, a wrong `--net` or another argument it does
+not take). `--json` gives the same as an object. It
 needs the group `wanderlan` (or root), and checks the network chosen with
 `--net`.
 

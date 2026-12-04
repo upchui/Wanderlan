@@ -16,7 +16,7 @@ use args::Command;
 use cmd::breakout::{breakout, upnp};
 use cmd::files::{apply, init, validate};
 use cmd::forward::forward;
-use cmd::inspect::{check, status, vlan};
+use cmd::inspect::{check, check_unknown, status, vlan};
 use cmd::invite::invite;
 use cmd::join::{join_network, new_network};
 use cmd::log::log;
@@ -55,6 +55,31 @@ fn wl(rest: &str) -> String {
     format!("`wanderlan{net}{sep}{rest}`")
 }
 
+/// `wanderlan check` that failed before it asked the daemon: its answer
+/// UNKNOWN (exit code 3), as a monitoring check gives it. `None` for every
+/// other command.
+pub fn check_failed(args: &Args, why: &str) -> Option<ExitCode> {
+    match &args.command {
+        Some(Command::Check { json, .. }) => Some(check_unknown(why, *json)),
+        _ => None,
+    }
+}
+
+/// A command line that clap refuses: for `wanderlan check` UNKNOWN (exit
+/// code 3, the error on stderr too), else as clap has it (help and version
+/// included).
+pub fn parse_failed(e: &clap::Error, args: &[String]) -> ExitCode {
+    if let Some(json) = args::check_line(args)
+        && e.use_stderr()
+    {
+        let _ = e.print();
+        let text = e.to_string();
+        let first = text.lines().next().unwrap_or_default();
+        return check_unknown(first.strip_prefix("error: ").unwrap_or(first), json);
+    }
+    e.exit()
+}
+
 /// Runs the selected subcommand.
 pub async fn run(args: Args) -> Result<ExitCode> {
     let socket = args.socket.clone();
@@ -62,7 +87,11 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         && name != api::DEFAULT_NETWORK
         && let Some(e) = api::network_name_error(name)
     {
-        bail!("--net: {e}");
+        let why = format!("--net: {e}");
+        if let Some(code) = check_failed(&args, &why) {
+            return Ok(code);
+        }
+        bail!("{why}");
     }
     let _ = NETWORK.set(args.net.clone());
     match args.command {

@@ -431,12 +431,12 @@ impl Level {
 pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duration) -> ExitCode {
     use crate::client::ClientError;
     use crate::problems::{Problem, Severity, problems};
-    let answer = tokio::time::timeout(timeout, async {
+    let reply = tokio::time::timeout(timeout, async {
         let client = connect(socket).await?;
         Ok::<Status, anyhow::Error>(client.call(Request::Status).await?)
     })
     .await;
-    let (level, summary, list): (Level, String, Vec<Problem>) = match answer {
+    let (level, summary, list): (Level, String, Vec<Problem>) = match reply {
         Err(_) => (
             Level::Critical,
             format!(
@@ -446,7 +446,8 @@ pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duratio
             Vec::new(),
         ),
         // Not running or gone: the site does not work. Anything else (no
-        // permission, no such network) says nothing about it.
+        // permission, no such network, the daemon cannot choose it) says
+        // nothing about it.
         Ok(Err(e)) => {
             let level = match e.downcast_ref::<ClientError>() {
                 Some(
@@ -481,6 +482,18 @@ pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duratio
             (level, summary, list)
         }
     };
+    answer(level, &summary, &list, json)
+}
+
+/// `wanderlan check` that failed before it asked the daemon (its command
+/// line, `--net`): UNKNOWN, exit code 3.
+pub(crate) fn check_unknown(why: &str, json: bool) -> ExitCode {
+    answer(Level::Unknown, why, &[], json)
+}
+
+/// Prints the answer of `wanderlan check` and gives its exit code.
+fn answer(level: Level, summary: &str, list: &[crate::problems::Problem], json: bool) -> ExitCode {
+    use crate::problems::Severity;
     if json {
         let severity = |s: Severity| match s {
             Severity::Warning => "warning",
@@ -505,7 +518,7 @@ pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duratio
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     } else {
         println!("{}: {summary}", level.word());
-        for p in &list {
+        for p in list {
             println!("  {}", p.text);
         }
     }

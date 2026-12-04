@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `wanderlan check` answers UNKNOWN to wrong arguments
+
+- A monitoring check that cannot ask is UNKNOWN (exit code 3). `wanderlan
+  check` with a wrong `--net` (or `WANDERLAN_NET`) ended with exit code 1,
+  read as WARNING, and with an argument it does not take (`--timeout
+  soon`) with clap's 2, read as CRITICAL. Both now print `UNKNOWN: ...`
+  (with `--json` as the object) and end with 3; help and version stay as
+  they were.
+
 ### The stop stays within systemd's 30 seconds with several networks
 
 - At a stop the daemon waited up to 5 s for each network of the box in

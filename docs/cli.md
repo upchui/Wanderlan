@@ -12,7 +12,7 @@ these are its commands.
 | Command | Purpose |
 |---------|---------|
 | `wanderlan status [--json]` | This site, all known sites with role and link, the tunnel neighbours, what the BPF programs counted (frames split, Packet Too Big sent, frames dropped for the mappings), how they get at the frames (directly or through helpers, why, and those that fell back; `--json`: `bpf_access`), where they hang (TCX links or filters of cls_bpf, and why; `bpf_attach`) and each program per interface and direction with what it does (`bpf_programs`) |
-| `wanderlan check [--json] [--timeout 10s]` | A check for monitoring (Nagios, Icinga, a systemd timer): `OK`, `WARNING` or `CRITICAL` with what is wrong, in the words of the status line of the terminal UI, then a line per problem; exit code 0, 1, 2 (also when the daemon does not run or answer), or 3 (`UNKNOWN`: no permission, no such network). See [Monitoring](troubleshooting.md#monitoring) |
+| `wanderlan check [--json] [--timeout 10s]` | A check for monitoring (Nagios, Icinga, a systemd timer): `OK`, `WARNING` or `CRITICAL` with what is wrong, in the words of the status line of the terminal UI, then a line per problem; exit code 0, 1, 2 (also when the daemon does not run or answer), or 3 (`UNKNOWN`: no permission, no such network, wrong arguments). See [Monitoring](troubleshooting.md#monitoring) |
 | `wanderlan log [-f\|--follow]` | Event log |
 | `wanderlan vlan <vid> [--json]` | Traffic of one VLAN on every port of this site now, its counters and MAC addresses |
 | `wanderlan invite [--name N] [--vlans V] [--native VID] [--map SOURCE:MAPPED]... [--changes server\|client\|both] [--valid DURATION\|never]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>` |

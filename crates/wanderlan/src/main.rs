@@ -13,14 +13,27 @@ use std::process::ExitCode;
 use clap::Parser;
 
 fn main() -> ExitCode {
-    let args = cli::Args::parse();
+    let args = match cli::Args::try_parse() {
+        Ok(args) => args,
+        Err(e) => {
+            let line: Vec<String> = std::env::args_os()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            return cli::parse_failed(&e, &line);
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("wanderlan: cannot start the async runtime: {e}");
+            let why = format!("cannot start the async runtime: {e}");
+            if let Some(code) = cli::check_failed(&args, &why) {
+                return code;
+            }
+            eprintln!("wanderlan: {why}");
             return ExitCode::FAILURE;
         }
     };

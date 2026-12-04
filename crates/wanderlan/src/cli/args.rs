@@ -42,7 +42,7 @@ pub enum Command {
     /// line OK, WARNING or CRITICAL with what is wrong, then a line per
     /// problem. Exit code 0 (OK), 1 (WARNING), 2 (CRITICAL: also a daemon
     /// that does not run or answer), 3 (UNKNOWN: no permission, no such
-    /// network).
+    /// network, wrong arguments).
     Check {
         /// Print JSON.
         #[arg(long)]
@@ -783,11 +783,66 @@ pub enum SettingName {
     TunnelMode,
 }
 
+/// Whether a command line (without the program) that clap refuses is
+/// `wanderlan check`: its first word that is neither an option nor the
+/// value of `--socket` or `--net`. `Some(json)`: it is, with `--json` or
+/// not.
+pub fn check_line(args: &[String]) -> Option<bool> {
+    let mut words = args.iter().map(String::as_str);
+    let mut command = None;
+    while let Some(word) = words.next() {
+        match word {
+            "--socket" | "--net" => {
+                words.next();
+            }
+            "--" => {
+                command = words.next();
+                break;
+            }
+            w if w.starts_with('-') => {}
+            w => {
+                command = Some(w);
+                break;
+            }
+        }
+    }
+    (command == Some("check")).then(|| args.iter().any(|a| a == "--json"))
+}
+
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory as _;
 
     use super::*;
+
+    #[test]
+    fn a_refused_command_line_of_check_is_told_apart() {
+        let line =
+            |words: &[&str]| -> Vec<String> { words.iter().map(|w| w.to_string()).collect() };
+        let wrong = line(&["check", "--timeout", "soon"]);
+        assert!(
+            Args::try_parse_from(
+                std::iter::once("wanderlan").chain(wrong.iter().map(String::as_str))
+            )
+            .is_err()
+        );
+        assert_eq!(check_line(&wrong), Some(false));
+        assert_eq!(
+            check_line(&line(&["--socket", "/run/x", "check", "--json", "-x"])),
+            Some(true)
+        );
+        assert_eq!(
+            check_line(&line(&["--net=lab", "check", "--bogus"])),
+            Some(false)
+        );
+        // A network or a socket called "check" is not the command.
+        assert_eq!(
+            check_line(&line(&["--net", "check", "status", "--bogus"])),
+            None
+        );
+        assert_eq!(check_line(&line(&["status", "check"])), None);
+        assert_eq!(check_line(&line(&["--bogus"])), None);
+    }
 
     fn parse(args: &[&str]) -> Option<Command> {
         Args::try_parse_from(std::iter::once("wanderlan").chain(args.iter().copied()))
