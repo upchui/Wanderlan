@@ -1926,7 +1926,7 @@ mod tests {
         /// breakout, one to the router address (UPnP) and to NAT-PMP, a tag
         /// of 802.1Q in the frame.
         fn frames() -> Vec<(String, Vec<u8>)> {
-            use super::cost::{tcp, udp, v4, v6};
+            use super::cost::{for_this_host, tcp, udp, v4, v6};
             let mut out: Vec<(String, Vec<u8>)> = super::cost::frames()
                 .into_iter()
                 .map(|(what, f)| (what.to_string(), f))
@@ -1997,10 +1997,11 @@ mod tests {
             out.push(with("802.1Q in the frame", udp4.clone(), &|f| {
                 f.splice(12..12, [0x81, 0, 0, 30]);
             }));
-            // Tunnel packets with ECN bits outside, a tagged frame inside
-            // (to port 51822, no UDP checksum but where it says so): CE
-            // around IPv4 ECT(0) and around Not-ECT (dropped), ECT(1) around
-            // IPv6 ECT(0), CE around two tags.
+            // Tunnel packets for this host with ECN bits outside, a tagged
+            // frame inside (to port 51822, no UDP checksum but where it says
+            // so): CE around IPv4 ECT(0) and around Not-ECT (dropped),
+            // ECT(1) around IPv6 ECT(0), CE around two tags; CE around IPv4
+            // ECT(0) for another host (left alone).
             let tos = |f: &mut Vec<u8>, ip: usize, ecn: u8| {
                 f[ip + 1] = (f[ip + 1] & !3) | ecn;
                 f[ip + 10..ip + 12].fill(0);
@@ -2025,7 +2026,7 @@ mod tests {
                     f[40..42].fill(0);
                 }
                 tos(&mut f, 14, outer);
-                f
+                for_this_host(f)
             };
             let tagged = |mut f: Vec<u8>, tags: &[[u8; 4]]| -> Vec<u8> {
                 for tag in tags.iter().rev() {
@@ -2058,6 +2059,11 @@ mod tests {
                 "tunnel: CE around two tags".into(),
                 tunnel(3, tagged(ect0.clone(), &[[0x88, 0xa8, 0, 40], q30]), false),
             ));
+            out.push(with(
+                "tunnel for another host: CE around tagged IPv4 ECT(0)",
+                tunnel(3, tagged(ect0.clone(), &[q30]), false),
+                &|f| f[..6].copy_from_slice(&[2, 0, 0, 0, 0, 2]),
+            ));
             // The same over IPv6 (its ECN bits outside in the traffic class,
             // which no checksum covers).
             let tunnel6 = |outer: u8, inner: Vec<u8>, sum: bool| -> Vec<u8> {
@@ -2069,7 +2075,7 @@ mod tests {
                     f[60..62].fill(0);
                 }
                 f[15] |= outer << 4;
-                f
+                for_this_host(f)
             };
             out.push((
                 format!("tunnel over IPv6: CE around tagged IPv4 ECT(0), {WITH_UDP_CHECKSUM}"),
@@ -2124,12 +2130,41 @@ mod tests {
             sum == 0xffff
         }
 
+        /// Where `out` is a part of the split of `frame`, a datagram that
+        /// was no fragment (IPv4 without options in both, `frame` no
+        /// fragment, `out` one): whether the ID the split gave it (random,
+        /// see [`crate::sys::frag`]) is not 0 and its header checksum
+        /// right; the ID and the header checksum are zeroed in `out` (they
+        /// differ from run to run). Else `None`, `out` as it was.
+        fn new_id_masked(frame: &[u8], out: &mut [u8]) -> Option<bool> {
+            let ipv4 = |f: &[u8]| f.len() >= 34 && f[12..14] == [8, 0] && f[14] == 0x45;
+            let fragment = |f: &[u8]| u16::from_be_bytes([f[20], f[21]]) & 0x3fff != 0;
+            if !(ipv4(frame) && ipv4(out) && !fragment(frame) && fragment(out)) {
+                return None;
+            }
+            let mut sum: u32 = out[14..34]
+                .chunks(2)
+                .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+                .sum();
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            let right = out[18..20] != [0, 0] && sum == 0xffff;
+            out[18..20].fill(0);
+            out[24..26].fill(0);
+            Some(right)
+        }
+
         /// Both variants of every program give the same verdict and the same
         /// frame for every frame of [`frames`], as forwarded from a trunk
         /// port, from a port of a breakout and from the box itself (where
         /// the kernel takes an interface for a test run, 6.1 on). The direct
         /// variant with `CAP_PERFMON` where the kernel takes it only so (the
-        /// daemon takes the helpers there).
+        /// daemon takes the helpers there). The first part of a split
+        /// datagram that was no fragment (the frame a test run gives back)
+        /// has an ID of its own, random, in each: the same but for the ID
+        /// and the header checksum, each ID not 0 and each header checksum
+        /// right (one ID in all parts: the tests of [`crate::sys::frag`]).
         #[test]
         #[ignore = "needs CAP_BPF and CAP_PERFMON"]
         fn both_variants_give_the_same_verdict_and_frame() {
@@ -2157,12 +2192,23 @@ mod tests {
                 for (what, frame) in &frames {
                     for came_in_on in [7, 21, 0] {
                         let run = |prog: &OwnedFd| test_run_from(prog, frame, came_in_on);
-                        let (helper, direct) = (run(&loaded[0]), run(&loaded[1]));
+                        let (mut helper, mut direct) = (run(&loaded[0]), run(&loaded[1]));
                         if came_in_on != 0 && helper.is_err() {
                             // (Before 6.1: no interface for a test run.)
                             continue;
                         }
                         runs += 1;
+                        for (variant, result) in [("helper", &mut helper), ("direct", &mut direct)]
+                        {
+                            if let Ok((_, out)) = result
+                                && new_id_masked(frame, out) == Some(false)
+                            {
+                                differ.push(format!(
+                                    "{} / {what} / from {came_in_on}: {variant}: a part with ID 0 or a wrong header checksum",
+                                    spec.name()
+                                ));
+                            }
+                        }
                         if helper != direct {
                             differ.push(format!(
                                 "{} / {what} / from {came_in_on}:\n  helper {helper:?}\n  direct {direct:?}",
@@ -2290,6 +2336,14 @@ mod tests {
             l4
         }
 
+        /// `frame` to this host in a test run (the frames of [`v4`] and
+        /// [`v6`] are for another host: the blocks of an uplink leave a
+        /// tunnel packet to it alone).
+        pub(super) fn for_this_host(mut frame: Vec<u8>) -> Vec<u8> {
+            frame[..6].copy_from_slice(&TEST_RUN_HOST);
+            frame
+        }
+
         /// An Ethernet frame with IPv4 (DF, no options) and `l4`.
         pub(super) fn v4(proto: u8, l4: Vec<u8>) -> Vec<u8> {
             let len = u16::try_from(l4.len()).unwrap();
@@ -2327,10 +2381,10 @@ mod tests {
         /// The frames: an ACK, a SYN (MSS 1460, SACK, timestamps, window
         /// scale), a small datagram, an IPv4 packet too large for a path of
         /// 1500 bytes (1446 inside the tunnel), a full IPv6 segment that
-        /// fits it, and tunnel packets as an uplink gets them (UDP to port
-        /// 51822, VXLAN, a full frame inside, over IPv4 and IPv6; one with
-        /// CE outside around a tagged IPv4 ECT(0) frame, which the first
-        /// run writes).
+        /// fits it, and tunnel packets as an uplink gets them (for this
+        /// host, UDP to port 51822, VXLAN, a full frame inside, over IPv4
+        /// and IPv6; one with CE outside around a tagged IPv4 ECT(0) frame,
+        /// which the first run writes).
         pub(super) fn frames() -> Vec<(&'static str, Vec<u8>)> {
             let syn = [
                 2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7,
@@ -2366,9 +2420,12 @@ mod tests {
                 ("UDP 64 B", v4(UDP, udp(64))),
                 ("IPv4 1500 B (UDP)", v4(UDP, udp(1472))),
                 ("IPv6 TCP 1446 B", v6(TCP, tcp(ACK, &TS, 1374))),
-                ("tunnel packet 1500 B", v4(UDP, tunnel)),
-                ("tunnel packet over IPv6 1500 B", v6(UDP, tunnel6)),
-                ("tunnel packet, CE", marked),
+                ("tunnel packet 1500 B", for_this_host(v4(UDP, tunnel))),
+                (
+                    "tunnel packet over IPv6 1500 B",
+                    for_this_host(v6(UDP, tunnel6)),
+                ),
+                ("tunnel packet, CE", for_this_host(marked)),
             ]
         }
 

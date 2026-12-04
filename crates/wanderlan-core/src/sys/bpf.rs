@@ -1126,9 +1126,18 @@ fn raise_memlock() {
 
 // --- For the tests ----------------------------------------------------------
 
+/// The destination MAC address of a frame for this host in a test run: that
+/// of the loopback device, all zero. `BPF_PROG_TEST_RUN` sets `pkt_type` as
+/// for a frame coming in on that device (`eth_type_trans`): a frame to any
+/// other unicast address is for another host (`PACKET_OTHERHOST`), which
+/// the blocks of ECN, the flow hash and learning leave alone.
+#[cfg(test)]
+pub(super) const TEST_RUN_HOST: [u8; 6] = [0; 6];
+
 /// Runs the program `prog` once on `frame` (`BPF_PROG_TEST_RUN`: a frame of
-/// its own, as if it came in on no interface; `ingress_ifindex` 0): what it
-/// returned, and the frame as it left.
+/// its own, as if it came in on no interface; `ingress_ifindex` 0; for this
+/// host where its destination is [`TEST_RUN_HOST`]): what it returned, and
+/// the frame as it left.
 #[cfg(test)]
 pub(super) fn test_run(prog: &OwnedFd, frame: &[u8]) -> Result<(u32, Vec<u8>), String> {
     test_run_from(prog, frame, 0)

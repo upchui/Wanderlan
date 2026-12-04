@@ -507,8 +507,8 @@ mod tests {
 
         use super::rfc6040;
         use crate::sys::bpf::{
-            Access, TC_ACT_SHOT, TC_ACT_UNSPEC, restricted, restricted_async, restricted_perfmon,
-            test_run,
+            Access, TC_ACT_SHOT, TC_ACT_UNSPEC, TEST_RUN_HOST, restricted, restricted_async,
+            restricted_perfmon, test_run,
         };
         use crate::sys::hook::{HookSpec, TunnelPackets};
         use crate::sys::hookgen;
@@ -1122,20 +1122,28 @@ mod tests {
             });
         }
 
-        /// Tunnel packets over IPv4 and IPv6 through the block alone
-        /// (`BPF_PROG_TEST_RUN`), without and with the way of IPv6, both
-        /// variants: every outer and inner ECN, inner IPv4 and IPv6,
-        /// untagged and tagged, without and with a UDP checksum. A tagged
-        /// frame comes out as built with the outer ECN cleared and the
-        /// inner one as RFC 6040 says, every checksum as computed anew (the
-        /// UDP checksum over IPv6 the one it came with, but for a change
-        /// inside: no pseudo header holds the traffic class), or is
+        /// Tunnel packets for this host over IPv4 and IPv6 through the
+        /// block alone (`BPF_PROG_TEST_RUN`), without and with the way of
+        /// IPv6, both variants: every outer and inner ECN, inner IPv4 and
+        /// IPv6, untagged and tagged, without and with a UDP checksum. A
+        /// tagged frame comes out as built with the outer ECN cleared and
+        /// the inner one as RFC 6040 says, every checksum as computed anew
+        /// (the UDP checksum over IPv6 the one it came with, but for a
+        /// change inside: no pseudo header holds the traffic class), or is
         /// dropped; an untagged one, and one over IPv6 where the block does
-        /// not look at IPv6, as it came.
+        /// not look at IPv6, as it came. So does a tagged one for another
+        /// host (to LOCAL_MAC here: a macvlan of the uplink), also one the
+        /// block would write or drop.
         #[test]
         #[ignore = "needs CAP_BPF and CAP_PERFMON"]
         fn the_block_writes_as_rfc_6040_says_over_both_families() {
             let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
+            // For this host in a test run (built to LOCAL_MAC, for another
+            // host there).
+            let here = |mut f: Vec<u8>| {
+                f[..6].copy_from_slice(&TEST_RUN_HOST);
+                f
+            };
             for access in Access::ALL {
                 for with6 in [false, true] {
                     let spec = HookSpec {
@@ -1165,10 +1173,10 @@ mod tests {
                                 })
                             })
                         }) {
-                            let sent = build(o, &inner(v6, i, vid), sum);
+                            let sent = here(build(o, &inner(v6, i, vid), sum));
                             let looked_at = vid.is_some() && (with6 || !outside6);
                             let want = if looked_at {
-                                rfc6040(o, i).map(|e| build(0, &inner(v6, e, vid), sum))
+                                rfc6040(o, i).map(|e| here(build(0, &inner(v6, e, vid), sum)))
                             } else {
                                 Some(sent.clone())
                             };
@@ -1187,6 +1195,21 @@ mod tests {
                                     assert_eq!(out, want, "{what}");
                                 }
                             }
+                        }
+                        // For another host: CE around ECT(0) (written for
+                        // this host) and around Not-ECT (dropped), as they
+                        // came.
+                        for i in [2, 0] {
+                            let sent = build(3, &inner(false, i, Some(VLANS[1])), true);
+                            let what = format!(
+                                "{access:?}, IPv6 {with6}: outer {} CE, inner IPv4 {} in VLAN {}, for another host",
+                                if outside6 { "IPv6" } else { "IPv4" },
+                                name(i),
+                                VLANS[1]
+                            );
+                            let (ret, out) = test_run(&prog, &sent).unwrap();
+                            assert_eq!(ret, TC_ACT_UNSPEC as u32, "{what}");
+                            assert_eq!(out, sent, "{what}");
                         }
                     }
                 }

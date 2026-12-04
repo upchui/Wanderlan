@@ -203,7 +203,7 @@ mod tests {
         use std::os::fd::OwnedFd;
 
         use super::*;
-        use crate::sys::bpf::{restricted, restricted_perfmon, test_run};
+        use crate::sys::bpf::{TEST_RUN_HOST, restricted, restricted_perfmon, test_run};
 
         /// `__sk_buff.hash`.
         const SKB_HASH: i16 = 68;
@@ -232,10 +232,10 @@ mod tests {
             a.finish()
         }
 
-        /// An Ethernet frame with IPv4 (`options` words of them) and UDP
-        /// to `dport`, `payload` bytes.
+        /// An Ethernet frame for this host with IPv4 (`options` words of
+        /// them) and UDP to `dport`, `payload` bytes.
         fn frame(dport: u16, options: u8, payload: usize) -> Vec<u8> {
-            let mut f = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 8, 0];
+            let mut f = [&TEST_RUN_HOST[..], &[2, 0, 0, 0, 0, 1, 8, 0]].concat();
             let ihl = 5 + options;
             let total = 4 * usize::from(ihl) + 8 + payload;
             f.extend_from_slice(&[0x40 | ihl, 0]);
@@ -250,10 +250,11 @@ mod tests {
             f
         }
 
-        /// An Ethernet frame with IPv6 (an extension header of 8 bytes
-        /// before UDP where `ext`) and UDP to `dport`, `payload` bytes.
+        /// An Ethernet frame for this host with IPv6 (an extension header
+        /// of 8 bytes before UDP where `ext`) and UDP to `dport`, `payload`
+        /// bytes.
         fn frame6(dport: u16, ext: bool, payload: usize) -> Vec<u8> {
-            let mut f = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x86, 0xdd];
+            let mut f = [&TEST_RUN_HOST[..], &[2, 0, 0, 0, 0, 1, 0x86, 0xdd]].concat();
             let len = 8 * usize::from(ext) + 8 + payload;
             f.extend_from_slice(&[0x60, 0, 0, 0]);
             f.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
@@ -271,12 +272,13 @@ mod tests {
             f
         }
 
-        /// A tunnel packet loses its hash (with and without IP options,
-        /// to either port; over IPv6 where the block looks at it), any
-        /// other frame keeps it: UDP to another port, TCP, IPv6 behind an
-        /// extension header, a frame too short. Both variants (the direct
-        /// one with `CAP_PERFMON` where the kernel takes it only so),
-        /// without and with the way of IPv6.
+        /// A tunnel packet for this host loses its hash (with and without
+        /// IP options, to either port; over IPv6 where the block looks at
+        /// it), any other frame keeps it: one for another host (each way),
+        /// UDP to another port, TCP, IPv6 behind an extension header, a
+        /// frame too short. Both variants (the direct one with
+        /// `CAP_PERFMON` where the kernel takes it only so), without and
+        /// with the way of IPv6.
         #[test]
         #[ignore = "needs CAP_BPF and CAP_PERFMON"]
         fn tunnel_packets_lose_their_hash() {
@@ -287,12 +289,23 @@ mod tests {
             v4_as_v6[12..14].copy_from_slice(&[0x86, 0xdd]);
             let mut tcp6 = frame6(4789, false, 1400);
             tcp6[20] = 6;
+            // To another MAC address (a macvlan of the uplink).
+            let other = |mut f: Vec<u8>| {
+                f[..6].copy_from_slice(&[2, 0, 0, 0, 0, 2]);
+                f
+            };
             // What it is, and whether it loses its hash without and with
             // the way of IPv6.
             let cases: Vec<(&str, Vec<u8>, [bool; 2])> = vec![
                 ("tunnel packet", frame(4789, 0, 1400), [true; 2]),
                 ("to the other port", frame(51822, 0, 100), [true; 2]),
                 ("behind IP options", frame(51822, 3, 100), [true; 2]),
+                ("for another host", other(frame(4789, 0, 1400)), [false; 2]),
+                (
+                    "behind IP options, for another host",
+                    other(frame(51822, 3, 100)),
+                    [false; 2],
+                ),
                 ("UDP to another port", frame(4790, 0, 1400), [false; 2]),
                 (
                     "behind options, another port",
@@ -308,6 +321,11 @@ mod tests {
                     "IPv6 to the other port",
                     frame6(51822, false, 100),
                     [false, true],
+                ),
+                (
+                    "IPv6 for another host",
+                    other(frame6(4789, false, 1400)),
+                    [false; 2],
                 ),
                 (
                     "IPv6 UDP to another port",

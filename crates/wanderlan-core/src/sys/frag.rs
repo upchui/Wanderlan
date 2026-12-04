@@ -861,8 +861,12 @@ mod tests {
         }
 
         /// [`reassemble`], the last part with the MF of the packet split
-        /// (`more`: a fragment that more of its datagram follow).
+        /// (`more`: a fragment that more of its datagram follow). Every
+        /// part carries one ID (a datagram that was no fragment one of its
+        /// own, see [`one_new_id`]).
         fn reassemble_of(parts: &[Vec<u8>], more: bool) -> Vec<u8> {
+            let ids: BTreeSet<[u8; 2]> = parts.iter().map(|p| [p[18], p[19]]).collect();
+            assert_eq!(ids.len(), 1, "one ID in every part: {ids:?}");
             let mut payload = Vec::new();
             for p in parts {
                 let ip = &p[14..34];
@@ -885,6 +889,15 @@ mod tests {
                 );
             }
             payload
+        }
+
+        /// The parts of a datagram that was no fragment, split by the
+        /// program: one ID in all of them, not 0 (random, the datagram's
+        /// own not kept).
+        fn one_new_id(parts: &[Vec<u8>]) {
+            let ids: BTreeSet<[u8; 2]> = parts.iter().map(|p| [p[18], p[19]]).collect();
+            assert_eq!(ids.len(), 1, "one ID in every part: {ids:?}");
+            assert!(!ids.contains(&[0, 0]), "a new ID, not 0");
         }
 
         /// `frame` with a trailer after its packet (as padding or the FCS a
@@ -973,6 +986,7 @@ mod tests {
             let first = parts.iter().find(|p| offset(p) == 0).unwrap();
             assert_eq!(first.len(), 14 + 20 + 976, "the first part fills the limit");
             assert_eq!(reassemble(&parts), sent[34..]);
+            one_new_id(&parts);
             // The same with a trailer (sent where the MTU leaves room for
             // it): cut, then split as well.
             let mtu = LinkUpdate {
@@ -984,6 +998,7 @@ mod tests {
             let parts = receive(&rx);
             assert_eq!(parts.len(), 2, "{:?}", shape(&parts));
             assert_eq!(reassemble(&parts), sent[34..]);
+            one_new_id(&parts);
 
             // A datagram with ID 0 (Linux, DF from a socket without a peer):
             // its parts get one of their own, the same in each.
@@ -996,9 +1011,7 @@ mod tests {
             let parts = receive(&rx);
             assert_eq!(parts.len(), 2, "{:?}", shape(&parts));
             assert_eq!(reassemble(&parts), zero[34..]);
-            let ids: BTreeSet<[u8; 2]> = parts.iter().map(|p| [p[18], p[19]]).collect();
-            assert_eq!(ids.len(), 1, "one ID in every part: {ids:?}");
-            assert!(!ids.contains(&[0, 0]), "a new ID");
+            one_new_id(&parts);
 
             // A frame that fits passes as it is.
             let small = frame(1000, 17, true, None);
@@ -1092,6 +1105,7 @@ mod tests {
             assert_eq!(parts.len(), 3, "{shape:?}");
             assert!(parts.iter().all(|p| p.len() <= 14 + 600), "{shape:?}");
             assert_eq!(reassemble(&parts), sent[34..]);
+            one_new_id(&parts);
             // A fragment (more of its datagram follow) with a trailer: no
             // copy of a split (that has an offset and nothing after its
             // part), cut and split the same.
@@ -1138,6 +1152,7 @@ mod tests {
                 let parts = receive(&rx);
                 assert_eq!(parts.len(), 2, "{:?}", shape(&parts));
                 assert_eq!(reassemble(&parts), sent[34..]);
+                one_new_id(&parts);
                 send(&tx, &frame(1000, 17, true, None));
                 assert_eq!(receive(&rx).len(), 1);
                 send(&tx, &frame6(1500, 17, None));
@@ -1222,6 +1237,7 @@ mod tests {
             );
             assert!(parts.iter().all(|p| p[11] == MARKED), "seen after ours");
             assert_eq!(reassemble(&parts), sent[34..]);
+            one_new_id(&parts);
             // A frame that fits: as it is, on to the marker.
             let small = frame(500, 17, true, None);
             send(&tx, &small);
