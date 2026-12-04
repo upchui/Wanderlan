@@ -66,10 +66,12 @@
 //! least: a frame that is no IPv4 leaves after two instructions (where the
 //! block looks at IPv6, one that is no IPv6 either after three), one longer
 //! than a keepalive can be (150 bytes: Ethernet, IPv4 with 40 bytes of
-//! options, UDP, VXLAN and the keepalive frame of 60 bytes) after four; a
-//! shorter IPv4 one costs one `bpf_skb_load_bytes` of its headers (IP, UDP,
-//! VXLAN, the inner Ethernet header) and leaves after its destination port
-//! (15 instructions in all for one tunnel port; an IPv6 one 14). Only a
+//! options, UDP, VXLAN and the keepalive frame of 60 bytes) after four, one
+//! shorter than the headers of one (64 bytes: a TCP acknowledgement, a
+//! frame of the minimum size) after five; one in between costs one
+//! `bpf_skb_load_bytes` of its headers (IP, UDP, VXLAN, the inner Ethernet
+//! header) and leaves after its destination port (16 instructions in all
+//! for one tunnel port; an IPv6 one 15). Only a
 //! packet to a tunnel port is looked at further, the header checksum and
 //! the map last. IP options cost a second load (and a third for more than
 //! 28 bytes of them): their words count for the checksum, and UDP starts
@@ -90,8 +92,6 @@ use std::collections::BTreeSet;
 use super::bpf::*;
 use super::hook::Learn;
 
-/// The Ethernet header in front of the IP header (an uplink with one).
-const ETH: i32 = 14;
 /// The IPv4 header without options.
 const IP: i32 = 20;
 /// The IPv6 header (UDP right after it).
@@ -99,13 +99,10 @@ const IP6: i32 = 40;
 /// What the rules read after the IP header: UDP (8 bytes), VXLAN (8), the
 /// inner Ethernet header (14).
 const TAIL: i32 = 30;
-const PROTO_UDP: i32 = 17;
 /// The flags of a VXLAN header: the VNI is valid.
 const VXLAN_FLAGS: i32 = 0x08;
 /// The Ethernet type of the keepalives ([`crate::nat`]).
 const KEEPALIVE: u16 = 0x88b5;
-/// `skb->pkt_type` of a frame for another host.
-const PACKET_OTHERHOST: i32 = 3;
 /// The longest frame a keepalive comes in: Ethernet, IPv4 with the most
 /// options (60 bytes), UDP and VXLAN, the keepalive frame. A longer one is
 /// not looked at.
@@ -142,11 +139,6 @@ const NEXT_HEADER: i16 = 6;
 const SADDR6: i16 = 8;
 const SHIFT6: i16 = (IP6 - IP) as i16;
 
-/// A 16-bit value as `__sk_buff` and the frame hold it.
-fn be16(v: u16) -> i32 {
-    i32::from(v.to_be())
-}
-
 /// `vnis` as sorted ranges, consecutive ones joined (a VNI has 24 bits:
 /// larger ones left out).
 fn ranges(vnis: &BTreeSet<u32>) -> Vec<(i32, i32)> {
@@ -161,28 +153,6 @@ fn ranges(vnis: &BTreeSet<u32>) -> Vec<(i32, i32)> {
         }
     }
     out
-}
-
-/// Loads `len` bytes of the frame, at the offset in r2, onto the stack at
-/// `to`; on to `failed` where the frame is shorter.
-fn load(a: &mut Asm, to: i16, len: i32, failed: Label) {
-    a.mov(R1, R6);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(to));
-    a.movi(R4, len);
-    a.call(SKB_LOAD_BYTES);
-    a.jmpi(JNE, R0, 0, failed);
-}
-
-/// On to `hit` where the port in `reg` (as on the wire) is one of `ports`
-/// (as on the wire, sorted), else to `miss`. `hit` follows right after.
-fn port_of(a: &mut Asm, reg: u8, ports: &[i32], hit: Label, miss: Label) {
-    if let [port] = ports {
-        a.jmpi(JNE, reg, *port, miss);
-    } else {
-        let ranges: Vec<(i32, i32, Label)> = ports.iter().map(|&p| (p, p, hit)).collect();
-        a.tree(reg, &ranges, miss);
-    }
 }
 
 /// On to `next` unless the receive path lets the frame through to IP: not
@@ -263,13 +233,13 @@ pub(super) fn emit(a: &mut Asm, access: Access, learn: &Learn, next: Label) {
     a.jmpi(JNE, R2, be16(0x0800), v6.unwrap_or(next));
     a.ldx(Size::W, R2, R6, SKB_LEN);
     a.jmpi(JGT, R2, LONGEST, next);
+    a.jmpi(JLT, R2, off + IP + TAIL, next);
     let h = read(a, access, (off, IP + TAIL), S_HDR, R5, next);
     h.ldx(a, Size::B, R2, 0);
     a.jmpi(JNE, R2, 0x45, options);
     h.ldx(a, Size::H, R2, DPORT);
     port_of(a, R2, &ports, fast, next);
     // r8: the length of the header; r9: the sum of its options.
-    a.bind(fast);
     a.movi(R8, IP);
     a.movi(R9, 0);
     a.ja(candidate);
@@ -301,7 +271,7 @@ pub(super) fn emit(a: &mut Asm, access: Access, learn: &Learn, next: Label) {
         } else {
             if word == 12 {
                 a.movi(R2, off + 48);
-                load(a, S_X, 12, next);
+                load_at(a, S_X, 12, next);
             }
             S_X + 4 * (word - 12)
         };
@@ -311,14 +281,13 @@ pub(super) fn emit(a: &mut Asm, access: Access, learn: &Learn, next: Label) {
     a.bind(words);
     a.mov(R2, R8);
     a.alui(ADD, R2, off);
-    load(a, S_HDR + SPORT, TAIL, next);
+    load_at(a, S_HDR + SPORT, TAIL, next);
     h.now_on_stack(a, S_HDR);
     a.ldx(Size::H, R2, R10, S_HDR + DPORT);
     port_of(a, R2, &ports, candidate, next);
 
     // To a tunnel port: UDP, a keepalive's VXLAN header and inner Ethernet
     // type, no later fragment.
-    a.bind(candidate);
     h.ldx(a, Size::B, R2, PROTOCOL);
     a.jmpi(JNE, R2, PROTO_UDP, next);
     h.ldx(a, Size::B, R2, VX_FLAGS);
@@ -419,13 +388,13 @@ fn emit6(
     a.jmpi(JNE, R2, be16(0x86dd), next);
     a.ldx(Size::W, R2, R6, SKB_LEN);
     a.jmpi(JGT, R2, LONGEST6, next);
+    a.jmpi(JLT, R2, off + IP6 + TAIL, next);
     let h = read(a, access, (off, IP6 + TAIL), S_HDR, R5, next);
     h.ldx(a, Size::H, R2, DPORT + SHIFT6);
     port_of(a, R2, &ports, candidate, next);
 
     // To a tunnel port: UDP right after the header (behind an extension
     // header it is not learned), version 6, a keepalive.
-    a.bind(candidate);
     h.ldx(a, Size::B, R2, NEXT_HEADER);
     a.jmpi(JNE, R2, PROTO_UDP, next);
     h.ldx(a, Size::B, R2, 0);
@@ -1338,21 +1307,22 @@ mod tests {
         let mut long6 = other6.clone();
         long6.resize(131, 0);
         for v6 in [false, true] {
-            for (spec, cost) in [(one(v6), 15), (spec(false, v6), 17)] {
+            for (spec, cost) in [(one(v6), 16), (spec(false, v6), 18)] {
                 let insns = hookgen::program(&spec);
                 let run = |frame: &[u8]| run(&insns, frame, &skb(frame, None));
                 assert_eq!(run(&arp), passed(2 + usize::from(v6) + 3, 0), "no IP");
                 assert_eq!(run(&long), passed(4 + 3, 0), "long");
                 assert_eq!(run(&other), passed(cost + 3, 1), "UDP to another port");
                 assert_eq!(run(&tcp), passed(cost + 3, 1), "TCP");
-                // A packet too short for a keepalive: the load fails.
-                assert_eq!(run(&other[..60]), passed(11 + 3, 1), "short");
+                // A packet too short for a keepalive: no load.
+                assert_eq!(run(&other[..60]), passed(5 + 3, 0), "short");
                 // A keepalive: on to the map, and no further load.
                 let keepalive = Packet::default().frame();
                 assert_eq!(run(&keepalive).loads, 1);
                 if v6 {
                     assert_eq!(run(&other6), passed(cost - 1 + 3, 1), "IPv6");
                     assert_eq!(run(&long6), passed(5 + 3, 0), "IPv6, long");
+                    assert_eq!(run(&other6[..80]), passed(6 + 3, 0), "IPv6, short");
                     let keepalive = Packet {
                         v6: true,
                         ..Packet::default()

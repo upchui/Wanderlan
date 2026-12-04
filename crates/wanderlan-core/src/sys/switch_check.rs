@@ -173,7 +173,6 @@ impl Drop for Held {
 
 // --- The programs -----------------------------------------------------------
 
-const ETH: i32 = 14;
 /// Where the marker program puts the frame on the stack (at most 32
 /// bytes), then the key and the value of its map.
 const M_HEAD: i16 = -32;
@@ -181,11 +180,6 @@ const M_KEY: i16 = -40;
 const M_VAL: i16 = -48;
 /// The most of a marker the program compares.
 pub const MARKER_HEAD_MAX: usize = 32;
-
-/// A 16-bit value as `__sk_buff` and the frame hold it.
-fn be16(v: u16) -> i32 {
-    i32::from(v.to_be())
-}
 
 /// Jumps to `fail` unless the bytes on the stack at `at` are `bytes`: four,
 /// two or one at a time, as their place on the stack is aligned (the
@@ -486,8 +480,6 @@ struct Attached {
     name: String,
     /// The program (the filter holds a reference of its own).
     _prog: OwnedFd,
-    /// The clsact qdisc was added for it.
-    added_clsact: bool,
     /// Its TCX link, instead of a filter ([`super::tcx`]).
     link: Option<OwnedFd>,
     /// While it is in place.
@@ -515,7 +507,6 @@ async fn attach(
             filter,
             name,
             _prog: prog,
-            added_clsact: false,
             link: Some(link),
             _held: held,
         });
@@ -557,7 +548,6 @@ async fn attach(
         filter,
         name,
         _prog: prog,
-        added_clsact,
         link: None,
         _held: held,
     };
@@ -823,8 +813,7 @@ impl Watch {
             set_maps(&mut insns, &[(MAP_DHCP, self.map.fd().as_raw_fd())]);
             let program = (WATCH_PROGRAM, spec.name());
             match attach(&self.net, index, SwitchFilter::Watch, &insns, program).await {
-                Ok(mut filter) => {
-                    filter.added_clsact |= before.is_some_and(|(_, f)| f.added_clsact);
+                Ok(filter) => {
                     self.on.insert(name.clone(), (spec.clone(), filter));
                 }
                 // Gone meanwhile.

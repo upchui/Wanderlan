@@ -102,23 +102,13 @@ const S_TCP: i16 = -40;
 /// The IP header (IPv4 without options) and 20 bytes after it.
 const S_HDR: i16 = -104;
 
-/// An EtherType or a 16-bit value as `__sk_buff` and the frame hold it.
-fn be16(v: u16) -> i32 {
-    i32::from(v.to_be())
-}
-
 /// Loads `len` bytes of the frame, at the offset in register `at`, onto the
 /// stack at `to`; jumps to `failed` where the frame is shorter.
 fn load(a: &mut Asm, at: u8, to: i16, len: i32, failed: Label) {
-    a.mov(R1, R6);
     if at != R2 {
         a.mov(R2, at);
     }
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(to));
-    a.movi(R4, len);
-    a.call(SKB_LOAD_BYTES);
-    a.jmpi(JNE, R0, 0, failed);
+    load_at(a, to, len, failed);
 }
 
 /// Outgoing, a frame the bridge did not forward (of the box itself: it

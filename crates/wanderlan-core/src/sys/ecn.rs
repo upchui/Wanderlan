@@ -61,14 +61,16 @@
 //! first two bytes (directly, see [`super::hookgen`], or with the helper).
 //! Only the others are looked at further (IPv4 without options or IPv6
 //! without an extension header, UDP to a tunnel port, a tag), and written.
+//! A tunnel packet for another host (`PACKET_OTHERHOST`: one to a macvlan
+//! of the uplink) is left to its own decapsulator. One the box routes on
+//! (to a site behind it, to the same tunnel port) cannot be told from its
+//! own: it is combined and cleared here as if the box unpacked it.
 //! The code for IPv6 lies after a jump of the way of IPv4: an IPv4 frame
 //! costs the same with it as without.
 
 use super::bpf::*;
 use super::hook::TunnelPackets;
 
-/// The Ethernet header in front of the IP header (an uplink with one).
-const ETH: i32 = 14;
 /// What it reads of a tunnel packet with ECN bits after the outer IP
 /// header: UDP (8), VXLAN (8), the inner Ethernet header with a tag (18)
 /// and the inner IP header up to its checksum (12).
@@ -80,7 +82,6 @@ const S_HDR: i16 = -480;
 /// learning's key, which is written before this block and read by its
 /// helper only).
 const S_NEW: i16 = -504;
-const PROTO_UDP: i32 = 17;
 // Where the fields are in what it read: in the outer IPv4 header,
 const TOS: i16 = 1;
 const FRAG: i16 = 6;
@@ -100,11 +101,6 @@ const BPF_F_RECOMPUTE_CSUM: i32 = 1;
 /// `bpf_l4_csum_replace`: a checksum of 0 (none, UDP) stays 0, a result of
 /// 0 becomes 0xffff.
 const BPF_F_MARK_MANGLED_0: i32 = 1 << 5;
-
-/// A 16-bit value as `__sk_buff` and the frame hold it.
-fn be16(v: u16) -> i32 {
-    i32::from(v.to_be())
-}
 
 /// The outer IP header of the tunnel packet.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,13 +221,11 @@ fn dispatch(a: &mut Asm, h: Bytes, outer: Outer, ports: &[i32], next: Label) -> 
     let tagged = a.label();
     let at = outer.len();
     h.ldx(a, Size::H, R2, at + DPORT);
-    if let [only] = ports {
-        a.jmpi(JNE, R2, *only, next);
-    } else {
-        let ranges: Vec<(i32, i32, Label)> = ports.iter().map(|&p| (p, p, port)).collect();
-        a.tree(R2, &ranges, next);
-    }
-    a.bind(port);
+    port_of(a, R2, ports, port, next);
+    // Not one for another host (to a macvlan of the uplink): its own
+    // decapsulator combines the ECN.
+    a.ldx(Size::W, R2, R6, SKB_PKT_TYPE);
+    a.jmpi(JEQ, R2, PACKET_OTHERHOST, next);
     h.ldx(a, Size::H, R2, at + INNER_TYPE);
     a.jmpi(JEQ, R2, be16(0x8100), tagged);
     a.jmpi(JNE, R2, be16(0x88a8), next);

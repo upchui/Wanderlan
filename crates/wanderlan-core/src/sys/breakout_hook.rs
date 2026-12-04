@@ -140,8 +140,6 @@ use super::hook::{BreakoutHook, Divert, ROUTERS6_TIMEOUT_SECS, ToPort};
 use crate::breakout::ROUTER_ADDRESS;
 use crate::upnp::{IGD_PORT, NATPMP_PORT, SSDP_PORT};
 
-/// The Ethernet header (the VLAN tag is not in the frame here).
-const ETH: i32 = 14;
 /// The IPv4 header without options, the IPv6 header.
 const IP: i32 = 20;
 const IP6: i32 = 40;
@@ -152,7 +150,6 @@ const ETH_P_IPV6: u16 = 0x86dd;
 const ETH_P_ARP: u16 = 0x0806;
 const ETH_P_8021Q: u16 = 0x8100;
 const PROTO_TCP: i32 = 6;
-const PROTO_UDP: i32 = 17;
 const PROTO_ICMPV6: i32 = 58;
 /// The IPv6 extension headers `ipv6_find_hdr` walks (no next header, 59,
 /// ends it as a protocol).
@@ -200,11 +197,6 @@ const S_OPT: i16 = -24;
 const S_KEY: i16 = -112;
 const S_VAL: i16 = -120;
 const S_MAC: i16 = -128;
-
-/// A 16-bit value as `__sk_buff` and the frame hold it.
-fn be16(v: u16) -> i32 {
-    i32::from(v.to_be())
-}
 
 /// How long a learned router counts, in nanoseconds.
 const TIMEOUT_NS: u64 = ROUTERS6_TIMEOUT_SECS * 1_000_000_000;
@@ -263,17 +255,6 @@ fn merged<T: Copy + Ord>(mut ranges: Vec<(T, T)>, next: impl Fn(T) -> Option<T>)
 fn tree_to(a: &mut Asm, reg: u8, ranges: &[(i32, i32)], to: Label, none: Label) {
     let leaves: Vec<(i32, i32, Label)> = ranges.iter().map(|&(f, t)| (f, t, to)).collect();
     a.tree(reg, &leaves, none);
-}
-
-/// Loads `len` bytes of the frame, at the offset in r2, onto the stack at
-/// `to`; on to `failed` where the frame is shorter.
-fn load(a: &mut Asm, to: i16, len: i32, failed: Label) {
-    a.mov(R1, R6);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(to));
-    a.movi(R4, len);
-    a.call(SKB_LOAD_BYTES);
-    a.jmpi(JNE, R0, 0, failed);
 }
 
 /// Reads the start of the frame: Ethernet, the IP header (IPv6 where `v6`,
@@ -395,11 +376,11 @@ fn walk(a: &mut Asm, h: Bytes, done: Label, none: Label) {
         // length.
         a.bind(opt);
         a.mov(R2, R9);
-        load(a, S_OPT, 2, none);
+        load_at(a, S_OPT, 2, none);
         a.ja(length);
         a.bind(routing);
         a.mov(R2, R9);
-        load(a, S_OPT, 4, none);
+        load_at(a, S_OPT, 4, none);
         a.bind(length);
         a.ldx(Size::B, R3, R10, S_OPT + 1);
         a.alui(ADD, R3, 1);
@@ -412,7 +393,7 @@ fn walk(a: &mut Asm, h: Bytes, done: Label, none: Label) {
         // header).
         a.bind(fragment);
         a.mov(R2, R9);
-        load(a, S_OPT, 4, none);
+        load_at(a, S_OPT, 4, none);
         a.ldx(Size::H, R3, R10, S_OPT + 2);
         a.swap16(R3);
         a.alui(AND, R3, 0xfff8);
@@ -429,7 +410,7 @@ fn walk(a: &mut Asm, h: Bytes, done: Label, none: Label) {
         // An authentication header ends the walk as the protocol.
         a.bind(auth);
         a.mov(R2, R9);
-        load(a, S_OPT, 2, none);
+        load_at(a, S_OPT, 2, none);
         a.movi(R2, AUTH);
         a.ja(done);
         a.bind(next);
@@ -464,7 +445,7 @@ fn th(a: &mut Asm, h: Bytes, v6: bool, off: i32, size: Size, dst: u8, none: Labe
     a.bind(slow);
     a.mov(R2, R9);
     a.alui(ADD, R2, off);
-    load(a, S_OPT, n, none);
+    load_at(a, S_OPT, n, none);
     a.ldx(size, dst, R10, S_OPT);
     a.bind(got);
 }

@@ -56,7 +56,6 @@ const EEXIST: i32 = 17;
 /// `ENODEV`: the interface is gone (with all its filters).
 const ENODEV: i32 = 19;
 
-const ETH: i32 = 14;
 /// What the program reads: the IPv4 header, UDP, the magic.
 const READ: i32 = 32;
 /// Where it puts that on the stack, then the key of the map.
@@ -66,11 +65,6 @@ const S_KEY: i16 = -40;
 const PROTOCOL: i16 = 9;
 const DPORT: i16 = 22;
 const MAGIC: i16 = 28;
-
-/// A 16-bit value as `__sk_buff` and the frame hold it.
-fn be16(v: u16) -> i32 {
-    i32::from(v.to_be())
-}
 
 /// The program that counts the test frames with `magic` (the map a
 /// placeholder, [`MAP_COUNT`]).

@@ -53,8 +53,9 @@
 //! The rare ways of the blocks count into a map of the daemon
 //! ([`HookSpec::count`], [`count`]): a frame split, a Packet Too Big sent,
 //! a frame the VLAN rules drop. The way of a frame that fits or that no rule
-//! drops stays as it was; the count costs a lookup and an update of the map
-//! (24 instructions, two helper calls).
+//! drops stays as it was; the count costs a lookup of the map and an add
+//! to the value it found (16 instructions, one helper call; the first of an
+//! interface and kind an update of the map too).
 //!
 //! A frame the program lets pass leaves with `TC_ACT_UNSPEC`: the filters
 //! after ours (of other software) still see it.
@@ -201,14 +202,14 @@ pub fn counts(spec: &HookSpec) -> bool {
 
 /// One more in the counter `what` of the interface the program runs on
 /// (`__sk_buff.ifindex`: the program is the same on every interface), in
-/// the map of the counters (a placeholder, see [`load`]): the value of this
-/// CPU onto the stack, one added, written back with the helper (one way for
-/// a value found and a new one); a new entry starts with 1, a full map takes
-/// none. r6 the skb; r0 to r5 and the stack at [`S_COUNT_KEY`] and
+/// the map of the counters (a placeholder, see [`load`]): one added to the
+/// value of this CPU where the lookup found it (no other CPU writes it); a
+/// new entry starts with 1 (the helper writes it), a full map takes none.
+/// r6 the skb; r0 to r5 and the stack at [`S_COUNT_KEY`] and
 /// [`S_COUNT_VAL`] are used.
 pub(super) fn count(a: &mut Asm, what: Count) {
     let new = a.label();
-    let update = a.label();
+    let done = a.label();
     // The key: the interface in the low half, what in the high.
     a.ldx(Size::W, R2, R6, SKB_IFINDEX);
     a.movi(R3, what as i32);
@@ -222,11 +223,10 @@ pub(super) fn count(a: &mut Asm, what: Count) {
     a.jmpi(JEQ, R0, 0, new);
     a.ldx(Size::DW, R3, R0, 0);
     a.alui(ADD, R3, 1);
-    a.stx(Size::DW, R10, S_COUNT_VAL, R3);
-    a.ja(update);
+    a.stx(Size::DW, R0, 0, R3);
+    a.ja(done);
     a.bind(new);
     a.sti(Size::DW, R10, S_COUNT_VAL, 1);
-    a.bind(update);
     a.ld_map_fd(R1, MAP_COUNTERS);
     a.mov(R2, R10);
     a.alui(ADD, R2, i32::from(S_COUNT_KEY));
@@ -234,6 +234,7 @@ pub(super) fn count(a: &mut Asm, what: Count) {
     a.alui(ADD, R3, i32::from(S_COUNT_VAL));
     a.movi(R4, 0);
     a.call(MAP_UPDATE_ELEM);
+    a.bind(done);
 }
 
 /// The maps of the daemon a program may use (each `None` where there is
@@ -1228,10 +1229,13 @@ mod tests {
     }
 
     /// The helpers that do not write onto the stack (they may read it):
-    /// map lookup and update, ktime, store bytes, l4 checksum, clone
-    /// redirect, VLAN push and pop, redirect, csum diff, get hash, change
-    /// tail, clear the hash, set hash, adjust room, l3 checksum.
-    const READ_ONLY: [i32; 16] = [1, 2, 5, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50];
+    /// map lookup and update, ktime, a random number, store bytes, l4
+    /// checksum, clone redirect, VLAN push and pop, redirect, csum diff,
+    /// get hash, change tail, clear the hash, set hash, adjust room, l3
+    /// checksum.
+    const READ_ONLY: [i32; 17] = [
+        1, 2, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50,
+    ];
 
     /// The writes onto the stack of a program that the verifier refuses
     /// without `CAP_PERFMON` on 5.15 and 6.1 (6.1.21, 6.1.192): a narrow
@@ -1552,7 +1556,7 @@ mod tests {
     /// of the maps: their sizes by the placeholder in r1) or writes.
     fn helper_args(helper: i32) -> usize {
         match helper {
-            KTIME_GET_NS => 0,
+            KTIME_GET_NS | GET_PRANDOM_U32 => 0,
             SKB_VLAN_POP | GET_HASH_RECALC | SET_HASH_INVALID => 1,
             MAP_LOOKUP_ELEM | REDIRECT | SET_HASH => 2,
             CLONE_REDIRECT | SKB_VLAN_PUSH | SKB_CHANGE_TAIL => 3,

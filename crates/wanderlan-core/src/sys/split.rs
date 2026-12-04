@@ -62,11 +62,6 @@ const S_TAG: i16 = -8;
 /// The protocol of the tags that count (802.1Q).
 const TPID: u16 = 0x8100;
 
-/// A 16-bit value as `__sk_buff` and the frame hold it.
-fn be16(v: u16) -> i32 {
-    i32::from(v.to_be())
-}
-
 /// `vlans` sorted, overlapping and touching ranges merged into one (empty
 /// ones left out).
 fn merged(mut vlans: Vec<(u16, u16)>) -> Vec<(i32, i32)> {

@@ -71,11 +71,8 @@
 use super::bpf::*;
 use super::hook::DhcpFrom;
 
-/// The Ethernet header (the VLAN tag is not in the frame here).
-const ETH: i32 = 14;
 /// The IPv4 header without options.
 const IP: i32 = 20;
-const PROTO_UDP: i32 = 17;
 /// The DHCP server port.
 const SERVER_PORT: u16 = 67;
 /// The UDP checksum and the flags of BOOTP (8 bytes of UDP header, then
@@ -96,22 +93,6 @@ const S_IP: i16 = -40;
 /// where the blocks after this one write (`mss` up to -104): this slot
 /// holds a spill once written.
 const S_SET: i16 = -112;
-
-/// A 16-bit value as `__sk_buff` and the frame hold it.
-fn be16(v: u16) -> i32 {
-    i32::from(v.to_be())
-}
-
-/// Loads `len` bytes of the frame, at the offset in r2, onto the stack at
-/// `to`; on to `failed` where the frame is shorter.
-fn load(a: &mut Asm, to: i16, len: i32, failed: Label) {
-    a.mov(R1, R6);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(to));
-    a.movi(R4, len);
-    a.call(SKB_LOAD_BYTES);
-    a.jmpi(JNE, R0, 0, failed);
-}
 
 /// Writes 2 bytes from the stack at `from` into the frame at `at` bytes
 /// after r7 (the UDP header), as they are (flags 0).
@@ -199,7 +180,7 @@ pub(super) fn emit(a: &mut Asm, access: Access, from: &[DhcpFrom], next: Label) 
     a.alui(ADD, R7, ETH);
     a.jmpi(JEQ, R2, IP, ports);
     a.mov(R2, R7);
-    load(a, S_IP + 20, 4, next);
+    load_at(a, S_IP + 20, 4, next);
     h.now_on_stack(a, S_ETH);
     a.bind(ports);
     h.ldx(a, Size::H, R2, 24);

@@ -60,13 +60,10 @@
 use super::bpf::*;
 use super::hook::TunnelPackets;
 
-/// The Ethernet header in front of the IP header (an uplink with one).
-const ETH: i32 = 14;
 /// What it reads: the IPv4 header without options and the ports of UDP.
 const LEN: i32 = 24;
 /// The same over IPv6: its header and the ports.
 const LEN6: i32 = 44;
-const PROTO_UDP: i32 = 17;
 /// Where it loads the header (as the block that learns does: no 8-byte
 /// store of the programs of an uplink is there).
 const S_HDR: i16 = -480;
@@ -79,21 +76,15 @@ const DPORT: i16 = 22;
 const NEXT_HEADER: i16 = 6;
 const DPORT6: i16 = 42;
 
-/// A 16-bit value as `__sk_buff` and the frame hold it.
-fn be16(v: u16) -> i32 {
-    i32::from(v.to_be())
-}
-
-/// On to `hit` (right after) where the port in `reg` (as on the wire) is
-/// one of `ports` (as on the wire, sorted), else to `miss`.
-fn port_of(a: &mut Asm, reg: u8, ports: &[i32], hit: Label, miss: Label) {
-    if let [port] = ports {
-        a.jmpi(JNE, reg, *port, miss);
-    } else {
-        let ranges: Vec<(i32, i32, Label)> = ports.iter().map(|&p| (p, p, hit)).collect();
-        a.tree(reg, &ranges, miss);
-    }
-    a.bind(hit);
+/// Clears the hash of a tunnel packet for this host, else on to `next`
+/// (one for another host, to a macvlan of the uplink, keeps it: another
+/// decapsulator unpacks it). Only after the port matched: no other frame
+/// pays for it.
+fn clear(a: &mut Asm, next: Label) {
+    a.ldx(Size::W, R2, R6, SKB_PKT_TYPE);
+    a.jmpi(JEQ, R2, PACKET_OTHERHOST, next);
+    a.mov(R1, R6);
+    a.call(SET_HASH_INVALID);
 }
 
 /// The block that clears the hash of the tunnel packets `rehash` names,
@@ -121,8 +112,7 @@ pub(super) fn emit(a: &mut Asm, access: Access, rehash: &TunnelPackets, next: La
     a.jmpi(JNE, R2, 0x45, options);
     h.ldx(a, Size::H, R2, DPORT);
     port_of(a, R2, &ports, hit, next);
-    a.mov(R1, R6);
-    a.call(SET_HASH_INVALID);
+    clear(a, next);
     a.ja(next);
 
     // IPv6 (r2 the protocol of the frame): UDP right after the header.
@@ -135,8 +125,7 @@ pub(super) fn emit(a: &mut Asm, access: Access, rehash: &TunnelPackets, next: La
         a.jmpi(JNE, R2, PROTO_UDP, next);
         h.ldx(a, Size::H, R2, DPORT6);
         port_of(a, R2, &ports, hit6, next);
-        a.mov(R1, R6);
-        a.call(SET_HASH_INVALID);
+        clear(a, next);
         a.ja(next);
     }
 
@@ -149,16 +138,10 @@ pub(super) fn emit(a: &mut Asm, access: Access, rehash: &TunnelPackets, next: La
     a.jmpi(JLT, R2, 5, next);
     a.alui(LSH, R2, 2);
     a.alui(ADD, R2, off + 2);
-    a.mov(R1, R6);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(S_PORT));
-    a.movi(R4, 2);
-    a.call(SKB_LOAD_BYTES);
-    a.jmpi(JNE, R0, 0, next);
+    load_at(a, S_PORT, 2, next);
     a.ldx(Size::H, R2, R10, S_PORT);
     port_of(a, R2, &ports, hit_options, next);
-    a.mov(R1, R6);
-    a.call(SET_HASH_INVALID);
+    clear(a, next);
 }
 
 #[cfg(test)]

@@ -436,6 +436,31 @@ impl Bytes {
     }
 }
 
+/// The Ethernet header in front of the IP header (a VLAN tag is in the
+/// metadata of the skb there, not in the frame).
+pub(super) const ETH: i32 = 14;
+/// The protocol number of UDP.
+pub(super) const PROTO_UDP: i32 = 17;
+
+/// A 16-bit value (an Ethernet type, a port) as `__sk_buff` and the frame
+/// hold it.
+pub(super) fn be16(v: u16) -> i32 {
+    i32::from(v.to_be())
+}
+
+/// On to `hit`, bound right after, where the port in `reg` (as on the
+/// wire) is one of `ports` (as on the wire, sorted), else to `miss`: one
+/// comparison for one port, a tree for more.
+pub(super) fn port_of(a: &mut Asm, reg: u8, ports: &[i32], hit: Label, miss: Label) {
+    if let [port] = ports {
+        a.jmpi(JNE, reg, *port, miss);
+    } else {
+        let ranges: Vec<(i32, i32, Label)> = ports.iter().map(|&p| (p, p, hit)).collect();
+        a.tree(reg, &ranges, miss);
+    }
+    a.bind(hit);
+}
+
 /// Two registers of r2 to r5 other than `not`, for a bounds check.
 fn scratch(not: u8) -> (u8, u8) {
     let mut free = [R2, R3, R4, R5].into_iter().filter(|r| *r != not);
@@ -476,6 +501,12 @@ pub(super) fn reads_direct(insns: &[Insn]) -> bool {
 /// clears the bytes then). r0 to r4 used.
 pub(super) fn load_bytes(a: &mut Asm, at: i32, len: i32, to: i16, failed: Label) {
     a.movi(R2, at);
+    load_at(a, to, len, failed);
+}
+
+/// [`load_bytes`] from the offset in r2 (one that varies: behind IP
+/// options, IPv6 extension headers, in the TCP options).
+pub(super) fn load_at(a: &mut Asm, to: i16, len: i32, failed: Label) {
     a.mov(R1, R6);
     a.mov(R3, R10);
     a.alui(ADD, R3, i32::from(to));
@@ -567,6 +598,8 @@ pub(super) const SKB_PKT_TYPE: i16 = 4;
 /// `skb->pkt_type` of broadcast and multicast frames.
 pub(super) const PACKET_BROADCAST: i32 = 1;
 pub(super) const PACKET_MULTICAST: i32 = 2;
+/// `skb->pkt_type` of a frame for another host (to another MAC address).
+pub(super) const PACKET_OTHERHOST: i32 = 3;
 pub(super) const SKB_PROTOCOL: i16 = 16;
 /// The VLAN tag in the metadata (outgoing, the bridge's): whether there is
 /// one, its TCI, its protocol (network order).
@@ -587,6 +620,7 @@ pub(super) const SKB_DATA_END: i16 = 80;
 pub(super) const MAP_LOOKUP_ELEM: i32 = 1;
 pub(super) const MAP_UPDATE_ELEM: i32 = 2;
 pub(super) const KTIME_GET_NS: i32 = 5;
+pub(super) const GET_PRANDOM_U32: i32 = 7;
 pub(super) const SKB_STORE_BYTES: i32 = 9;
 pub(super) const L3_CSUM_REPLACE: i32 = 10;
 pub(super) const L4_CSUM_REPLACE: i32 = 11;

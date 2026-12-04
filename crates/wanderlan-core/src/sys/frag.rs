@@ -4,8 +4,8 @@
 //! normally fragmented outside: the VXLAN interface sends without DF, the
 //! peer puts the fragments together. Some paths lose fragments (a NAT, a
 //! firewall, a provider). Towards such a peer a block ([`emit`], the first
-//! after the split horizon) of the program on the egress of its tunnel
-//! interface ([`super::hook`])
+//! after the split horizon and the drops of the local breakouts) of the
+//! program on the egress of its tunnel interface ([`super::hook`])
 //! splits an IPv4 packet that does not fit into IPv4 fragments that each
 //! fit, DF cleared (as VPN gateways do); the destination host puts them
 //! together. No tunnel packet needs fragmenting outside any more.
@@ -24,8 +24,9 @@
 //! The split, from the last part to the first: the header is made that of
 //! the part, a copy of the frame goes to the egress of the same interface
 //! (`bpf_clone_redirect`), where the whole program runs again and this
-//! block (before it only the split horizon, which lets the copy pass as
-//! its frame) removes the payload before the part
+//! block (before it only the split horizon and the drops of the breakouts,
+//! which let the copy pass as its frame) removes the payload before the
+//! part
 //! (`bpf_skb_adjust_room`); the frame itself loses that part at its end
 //! (`bpf_skb_change_tail`). What is left is the first part. The frame is
 //! only cut at its end and a copy only before its part: kernels before 6.6
@@ -35,11 +36,17 @@
 //! before it (a multiple of the payload of a part). Any other frame longer
 //! than its packet has a trailer (padding, the FCS a card left; a fragment
 //! may have one too): the trailer is cut first, and the packet is split
-//! as any other. Before the first header is written, the frame
-//! gets the hash of its flow (`bpf_get_hash_recalc`, from the header of the
-//! packet): the parts keep it, so the tunnel sends them from the source
-//! port of the flow, not from one of the fragments' own hash (addresses
-//! only), and they are not reordered against the packets of the flow.
+//! as any other; a frame shorter than its packet says (cut, or a header
+//! that lies) is left as it is. Before the first header is written, the
+//! frame gets the hash of its flow (`bpf_get_hash_recalc`, from the header
+//! of the packet): the parts keep it, so the tunnel sends them from the
+//! source port of the flow, not from one of the fragments' own hash
+//! (addresses only), and they are not reordered against the packets of the
+//! flow. A datagram that was no fragment (no MF, offset 0) gets an ID of
+//! its own for its parts (random, not 0): its sender may have given every
+//! such datagram the same one (Linux sends those with DF from a socket
+//! without a peer with 0), and the parts of two datagrams with one ID
+//! would be put together wrong where a part is lost. Fragments keep theirs.
 //!
 //! IPv6 may only be split by its sender. An IPv6 packet too large is
 //! answered as an IPv6 router answers it: the frame itself becomes an
@@ -48,7 +55,8 @@
 //! (`bpf_redirect` to the ingress), to the sender; the sender sends smaller
 //! (UDP and ping fragmented, TCP with a smaller MSS). Not for an error, a
 //! multicast frame or sender, or UDP/TCP whose checksum the card still
-//! computes; not where the limit is below the IPv6 minimum of 1280.
+//! computes; not for a packet that fits in a frame with a trailer; not
+//! where the limit is below the IPv6 minimum of 1280.
 //!
 //! Where the program counts ([`super::hook::HookSpec::count`]), a frame
 //! split and a Packet Too Big sent each add one to their counter of the
@@ -107,9 +115,6 @@ pub fn limit_of(name: &str) -> Option<u16> {
 const HDR: i16 = -24;
 /// The UDP checksum on the stack.
 const UDP_CHECK: i16 = -32;
-/// Ethernet header in front of the IP header (the VLAN tag is not in the
-/// frame here).
-const ETH: i32 = 14;
 const IP: i32 = 20;
 /// The IPv6 header, the minimum MTU, and what a Packet Too Big quotes of
 /// the packet (the answer fills the minimum MTU).
@@ -194,18 +199,6 @@ fn store(a: &mut Asm, to: i32, from: i16, len: i32, failed: Label) {
     a.jmpi(JNE, R0, 0, failed);
 }
 
-/// Loads `len` bytes of the frame at `at` onto the stack at `to`; jumps to
-/// `failed` if that fails.
-fn load_frame(a: &mut Asm, at: i32, to: i16, len: i32, failed: Label) {
-    a.mov(R1, R6);
-    a.movi(R2, at);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(to));
-    a.movi(R4, len);
-    a.call(SKB_LOAD_BYTES);
-    a.jmpi(JNE, R0, 0, failed);
-}
-
 /// The IPv6 branch (see the module doc): the frame becomes a Packet Too Big
 /// to its sender (the program ends with the result of `bpf_redirect`;
 /// counted where `count`), or stays as it is (`ok`).
@@ -215,14 +208,20 @@ fn ipv6(a: &mut Asm, l: i32, count: bool, ok: Label, drop: Label) {
     let l4 = a.label();
     let answer = a.label();
     // Not to multicast, not from multicast or nobody.
-    load_frame(a, 0, S6_ETH_IN, ETH, ok);
+    load_bytes(a, 0, ETH, S6_ETH_IN, ok);
     a.ldx(Size::B, R2, R10, S6_ETH_IN);
     a.alui(AND, R2, 1);
     a.jmpi(JNE, R2, 0, ok);
-    load_frame(a, ETH, S6_HDR, IP6, ok);
+    load_bytes(a, ETH, IP6, S6_HDR, ok);
     a.ldx(Size::B, R2, R10, S6_HDR);
     a.alui(RSH, R2, 4);
     a.jmpi(JNE, R2, 6, ok);
+    // A packet that fits, in a frame with a trailer (padding, the FCS a
+    // card left): as it is.
+    a.ldx(Size::H, R2, R10, S6_HDR + 4);
+    a.swap16(R2);
+    a.alui(ADD, R2, IP6);
+    a.jmpi(JLE, R2, l, ok);
     a.ldx(Size::B, R2, R10, S6_HDR + 8);
     a.jmpi(JEQ, R2, 0xff, ok);
     a.ldx(Size::DW, R2, R10, S6_HDR + 8);
@@ -232,7 +231,7 @@ fn ipv6(a: &mut Asm, l: i32, count: bool, ok: Label, drop: Label) {
     // r7: the next header. No error answers an error.
     a.ldx(Size::B, R7, R10, S6_HDR + 6);
     a.jmpi(JNE, R7, 58, not_icmp);
-    load_frame(a, ETH + IP6, S6_L4, 1, ok);
+    load_bytes(a, ETH + IP6, 1, S6_L4, ok);
     a.ldx(Size::B, R2, R10, S6_L4);
     a.jmpi(JLT, R2, 128, ok);
     a.ja(answer);
@@ -245,13 +244,8 @@ fn ipv6(a: &mut Asm, l: i32, count: bool, ok: Label, drop: Label) {
     a.bind(tcp);
     a.movi(R8, ETH + IP6 + 16);
     a.bind(l4);
-    a.mov(R1, R6);
     a.mov(R2, R8);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(S6_L4));
-    a.movi(R4, 2);
-    a.call(SKB_LOAD_BYTES);
-    a.jmpi(JNE, R0, 0, ok);
+    load_at(a, S6_L4, 2, ok);
     copy8(a, S6_HDR + 8, S6_PSEUDO, 32);
     // Its last 8 bytes in one store (see `st8`): the length of the payload
     // as 32 bits, the next header.
@@ -271,8 +265,8 @@ fn ipv6(a: &mut Asm, l: i32, count: bool, ok: Label, drop: Label) {
     // addresses of the frame, swapped), and the last way on to `ok`; after
     // the first `st8` only `drop` or the end (see `st8`).
     a.bind(answer);
-    load_frame(a, 6, S6_ETH_OUT, 6, ok);
-    load_frame(a, 0, S6_ETH_OUT + 6, 6, ok);
+    load_bytes(a, 6, 6, S6_ETH_OUT, ok);
+    load_bytes(a, 0, 6, S6_ETH_OUT + 6, ok);
     a.sti(
         Size::H,
         R10,
@@ -316,7 +310,7 @@ fn ipv6(a: &mut Asm, l: i32, count: bool, ok: Label, drop: Label) {
     let mut at = ETH + IP6;
     while at < total {
         let len = (total - at).min(S6_PART_LEN);
-        load_frame(a, at, S6_PART, len, drop);
+        load_bytes(a, at, len, S6_PART, drop);
         a.movi(R1, 0);
         a.movi(R2, 0);
         a.mov(R3, R10);
@@ -382,7 +376,8 @@ fn store_header(a: &mut Asm, failed: Label) {
 /// skb: on to `ok` with the frame (split, the first part, or as it was);
 /// to `drop` where a part left already and the rest cannot be made right.
 /// Nothing is left in the registers. Only blocks that decide the same for a
-/// copy as for its frame may come before it (the split horizon): the copies
+/// copy as for its frame may come before it (the split horizon, the drops
+/// of the local breakouts): the copies
 /// it sends go through the whole program again, are trimmed here and then
 /// meet every later block once, as every part does. With `count`, a frame
 /// split and a Packet Too Big sent are counted.
@@ -413,13 +408,7 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     }
     a.jmpi(JNE, R2, i32::from(0x0800u16.to_be()), ok);
     // The IP header onto the stack.
-    a.mov(R1, R6);
-    a.movi(R2, ETH);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(HDR));
-    a.movi(R4, IP);
-    a.call(SKB_LOAD_BYTES);
-    a.jmpi(JNE, R0, 0, ok);
+    load_bytes(a, ETH, IP, HDR, ok);
     a.ldx(Size::B, R2, R10, HDR);
     a.jmpi(JNE, R2, 0x45, ok);
     // r7: the length of the packet; r8: flags and fragment offset.
@@ -430,11 +419,13 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     // A frame longer than its packet (r2 its end): a copy made below, or
     // one with a trailer. A copy is a fragment whose header says its part,
     // the end of the frame, after exactly the payload of the parts before
-    // it (k of them): that goes.
+    // it (k of them): that goes. One shorter (cut, a header that lies) is
+    // left as it is (the stack drops it).
     a.mov(R2, R7);
     a.alui(ADD, R2, ETH);
     a.ldx(Size::W, R3, R6, SKB_LEN);
-    a.jmp(JGE, R2, R3, whole);
+    a.jmp(JGT, R2, R3, ok);
+    a.jmp(JEQ, R2, R3, whole);
     // (Only where there are copies: the verifier takes no code that is
     // never reached.)
     if parts > 1 {
@@ -476,13 +467,7 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     a.jmpi(JNE, R3, 17, split);
     // UDP: its checksum still to be computed (the field holds the sum of
     // the pseudo header, as Linux and virtio leave it): as it is.
-    a.mov(R1, R6);
-    a.movi(R2, ETH + IP + 6);
-    a.mov(R3, R10);
-    a.alui(ADD, R3, i32::from(UDP_CHECK));
-    a.movi(R4, 2);
-    a.call(SKB_LOAD_BYTES);
-    a.jmpi(JNE, R0, 0, ok);
+    load_bytes(a, ETH + IP + 6, 2, UDP_CHECK, ok);
     a.ldx(Size::W, R2, R10, HDR + 12);
     a.ldx(Size::W, R3, R10, HDR + 16);
     a.alu(ADD, R2, R3);
@@ -522,6 +507,21 @@ pub(super) fn emit(a: &mut Asm, limit: u16, count: bool, ok: Label, drop: Label)
     // alone).
     a.mov(R1, R6);
     a.call(GET_HASH_RECALC);
+    // A datagram that was no fragment (no MF, offset 0): an ID of its own,
+    // random and not 0, in every part (see the module doc).
+    let keep_id = a.label();
+    let id = a.label();
+    a.mov(R2, R8);
+    a.alui(AND, R2, 0x3fff);
+    a.jmpi(JNE, R2, 0, keep_id);
+    a.call(GET_PRANDOM_U32);
+    a.mov(R2, R0);
+    a.alui(AND, R2, 0xffff);
+    a.jmpi(JNE, R2, 0, id);
+    a.movi(R2, 1);
+    a.bind(id);
+    a.stx(Size::H, R10, HDR + 4, R2);
+    a.bind(keep_id);
     for k in (1..parts).rev() {
         let skip = a.label();
         let size = a.label();
@@ -677,6 +677,7 @@ mod tests {
     /// `scripts/kernel-tests.sh`, on kernels in QEMU `scripts/pi-kernels.sh`.
     #[allow(unsafe_code)]
     mod in_kernel {
+        use std::collections::BTreeSet;
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
         use super::super::{FRAG_HANDLE, FRAG_PRIO, MIN_LIMIT, filter_name, legacy_program};
@@ -984,10 +985,31 @@ mod tests {
             assert_eq!(parts.len(), 2, "{:?}", shape(&parts));
             assert_eq!(reassemble(&parts), sent[34..]);
 
+            // A datagram with ID 0 (Linux, DF from a socket without a peer):
+            // its parts get one of their own, the same in each.
+            let mut zero = frame(1500, 17, true, None);
+            zero[18..20].copy_from_slice(&[0, 0]);
+            zero[24..26].copy_from_slice(&[0, 0]);
+            let c = checksum(&zero[14..34]);
+            zero[24..26].copy_from_slice(&c.to_be_bytes());
+            send(&tx, &zero);
+            let parts = receive(&rx);
+            assert_eq!(parts.len(), 2, "{:?}", shape(&parts));
+            assert_eq!(reassemble(&parts), zero[34..]);
+            let ids: BTreeSet<[u8; 2]> = parts.iter().map(|p| [p[18], p[19]]).collect();
+            assert_eq!(ids.len(), 1, "one ID in every part: {ids:?}");
+            assert!(!ids.contains(&[0, 0]), "a new ID");
+
             // A frame that fits passes as it is.
             let small = frame(1000, 17, true, None);
             send(&tx, &small);
             assert_eq!(receive(&rx), vec![small]);
+            // So does one shorter than its packet says (left to the stack,
+            // which drops it).
+            let mut cut = frame(1500, 1, false, None);
+            cut.truncate(14 + 1470);
+            send(&tx, &cut);
+            assert_eq!(receive(&rx), vec![cut]);
 
             // TCP, and UDP whose checksum the card still computes: as they are.
             let tcp = frame(1500, 6, true, None);
@@ -1034,10 +1056,15 @@ mod tests {
             let mut sum = pseudo6(&p[22..38], &p[38..54], 1240, 58);
             sum.extend_from_slice(&p[54..]);
             assert_eq!(checksum(&sum), 0, "ICMPv6 checksum");
-            // IPv6 that fits, and UDP whose checksum the card computes: on.
+            // IPv6 that fits, also with a trailer, and UDP whose checksum
+            // the card computes: on.
             let small = frame6(1400, 17, None);
             send(&tx, &small);
             assert_eq!(receive6(&rx, false), vec![small]);
+            let full = with_trailer(&frame6(1446, 17, None));
+            send(&tx, &full);
+            assert_eq!(receive6(&rx, false), vec![full]);
+            assert!(receive6(&tx, true).is_empty(), "no Packet Too Big");
             let partial = !checksum(&pseudo6(&SRC6, &DST6, 1460, 17));
             let partial = frame6(1500, 17, Some(partial.to_be_bytes()));
             send(&tx, &partial);
@@ -1079,6 +1106,10 @@ mod tests {
             assert_eq!(parts.len(), 3, "{lengths:?}");
             assert!(lengths.iter().all(|l| *l <= 14 + 600), "{lengths:?}");
             assert_eq!(reassemble_of(&parts, true), fragment[34..]);
+            assert!(
+                parts.iter().all(|p| p[18..20] == [0x12, 0x34]),
+                "a fragment keeps its ID"
+            );
 
             net.del_hook(a, Direction::Egress).await.unwrap();
             assert_eq!(limit(&tc(&net, a).await), None);

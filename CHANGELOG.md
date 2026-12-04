@@ -10,6 +10,28 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The split of packets leaves short and fitting frames alone
+
+- IPv4 split for a path that loses fragments: a frame shorter than its
+  packet says (cut, or a header that lies) is left as it is; before, its
+  parts carried copied or zeroed data that the receiver put together as a
+  valid datagram.
+- The parts of a datagram that was no fragment get an ID of their own
+  (random, never 0). Linux sends DF datagrams of a socket without a peer
+  (QUIC, DNS, games) with ID 0: the parts of two of them were put together
+  wrong at the receiver where one part was lost.
+- IPv6: a packet that fits, in a frame with a trailer (padding, the FCS a
+  card left), goes on; before, it was answered with a Packet Too Big that
+  its sender could not follow (a black hole for full-size segments).
+- The ECN and the flow hash of tunnel packets for another host (a macvlan
+  of the uplink) are left to their own decapsulator.
+- Savings: learning on the uplinks drops frames too short for a keepalive
+  before it loads anything (TCP acknowledgements, minimum-size frames); a
+  count of the programs adds to the value it found instead of writing it
+  back with a second helper; the VLAN rewrite no longer reads the tag
+  protocol it already knows. The blocks share their helpers (`be16`, the
+  loads, the port match) in `sys/bpf.rs`.
+
 ### A BPF probe that fails for the moment is tried again
 
 - The daemon finds out once whether the kernel runs its BPF programs at

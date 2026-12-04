@@ -155,12 +155,12 @@ pub(super) fn emit(
         .any(|(_, action)| matches!(action, TcAction::Translate(_)))
     {
         a.bind(rewrite);
-        a.ldx(Size::W, R9, R6, SKB_VLAN_PROTO);
         a.mov(R1, R6);
         a.call(SKB_VLAN_POP);
         a.jmpi(JNE, R0, 0, drop);
+        // (802.1Q: no other tag gets here.)
         a.mov(R1, R6);
-        a.mov(R2, R9);
+        a.movi(R2, i32::from(ETH_P_8021Q.to_be()));
         a.mov(R3, R8);
         a.call(SKB_VLAN_PUSH);
         a.jmpi(JNE, R0, 0, drop);
