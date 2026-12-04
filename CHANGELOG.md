@@ -10,6 +10,17 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### apt remove leaves no lock file, and postrm forgets versions before 1.1.31
+
+- `apt remove` left `/run/wanderlan/wanderland.lock` (and the directory)
+  until the next reboot: the cleanup in prerm runs after systemd removed
+  the directory and made it again for its lock. When the cleanup got the
+  lock (no daemon runs), prerm removes both.
+- postrm no longer removes the pins in `/sys/fs/bpf/wanderlan` on a
+  downgrade to a version before 1.1.31. The cleanup of the installed
+  version in prerm already removes them where no daemon runs, and a
+  running daemon removes its own when it stops.
+
 ### The service starts without IPv6 and keeps /sys/devices/system read-only
 
 - On a kernel booted with `ipv6.disable=1` the service never started
