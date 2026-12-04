@@ -77,6 +77,11 @@ and the group `wanderlan`. Its members can use `wanderlan` without root:
 sudo usermod -aG wanderlan $USER    # then log in again
 ```
 
+The group reads the directories the daemon makes, but does not write them
+(0750, also those an older version made with the write permission of the
+group), and the daemon follows no symbolic link when it reads its files: a
+member of the group does not get it to copy a file of root's.
+
 ## Stopping, updating and removing
 
 The system stays clean: when the service stops, for whatever reason (a

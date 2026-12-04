@@ -10,6 +10,18 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The group wanderlan writes no directory of the daemon, and no link is followed
+
+- The daemon made its directories (`confirmed/` and those of the other
+  networks under `/etc/wanderlan/networks` and `/var/lib/wanderlan/networks`)
+  0770 under the unit's umask. A member of the group could put a symbolic
+  link to a file of root's there (the identity of the box, say), and a
+  rollback copied that file to `local.toml`, which the group reads. The
+  daemon makes them 0750 now, and takes the write permission of the group
+  from those an older version made at its start.
+- The daemon follows no symbolic link when it reads its files: a link is
+  refused with "it is a symbolic link, which wanderland does not follow".
+
 ### Joins speak one protocol and take only identities that are keys
 
 - **Update every site of a network together:** the join protocol is

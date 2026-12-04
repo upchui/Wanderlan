@@ -7,6 +7,12 @@
 //! a restart during a pending change falls back to the confirmed state; so
 //! does a restart with files that do not load (a crash between writing the
 //! two).
+//!
+//! The daemon runs as root with the group `wanderlan`, whose members use it
+//! without root: the directories it makes are not writable by the group
+//! (0750, also those an older version made, see [`Layout::scan_report`]),
+//! and it follows no symbolic link when it reads a file
+//! ([`read_optional`]), so nobody gets it to copy a file of root's.
 
 use std::path::{Path, PathBuf};
 
@@ -91,8 +97,10 @@ impl Layout {
     /// [`Layout::scan`], and what is wrong with the files of the networks
     /// (a second network with the tag of another one is left out). A tag
     /// file of an older version (without the number of the network) gets
-    /// one, in the order of the times of the files.
+    /// one, in the order of the times of the files. The directories of the
+    /// networks are made writable by root only ([`Layout::secure`]).
     pub fn scan_report(&self) -> (Vec<(String, char)>, Vec<String>) {
+        let mut warnings = self.secure();
         let mut found: Vec<Found> = Vec::new();
         let dir = self.state_dir.join(NETWORKS_DIR);
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -101,7 +109,7 @@ impl Layout {
                 continue;
             }
             let file = entry.path().join(TAG_FILE);
-            let Ok(text) = std::fs::read_to_string(&file) else {
+            let Ok(text) = read_optional(&file) else {
                 continue;
             };
             let mut words = text.split_whitespace();
@@ -132,7 +140,6 @@ impl Layout {
                 &b.name,
             ))
         });
-        let mut warnings = Vec::new();
         let mut kept: Vec<Found> = Vec::new();
         for f in found {
             if let Some(first) = kept.iter().find(|k| k.tag == f.tag) {
@@ -172,10 +179,60 @@ impl Layout {
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|e| std::fs::read_to_string(e.path().join(TAG_FILE)).ok())
+            .filter_map(|e| read_optional(&e.path().join(TAG_FILE)).ok())
             .filter_map(|t| t.split_whitespace().nth(1)?.parse::<u64>().ok())
             .max()
             .unwrap_or(0)
+    }
+
+    /// Takes the write permission of the group and of others from the
+    /// directories of the networks that an older version made (0770 under
+    /// the unit's umask): a member of the group could put a link to a file
+    /// of root's there for the daemon to copy. A link where a directory
+    /// belongs is left alone (named in the warnings), as is its target.
+    /// Parents first: a directory made safe has no link put in its place.
+    fn secure(&self) -> Vec<String> {
+        let mut dirs = vec![self.state_dir.join("confirmed")];
+        for base in [&self.state_dir, &self.config_dir] {
+            let networks = base.join(NETWORKS_DIR);
+            dirs.push(networks.clone());
+            let mut each: Vec<PathBuf> = std::fs::read_dir(&networks)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            each.sort();
+            for dir in each {
+                dirs.push(dir.clone());
+                if *base == self.state_dir {
+                    dirs.push(dir.join("confirmed"));
+                }
+            }
+        }
+        let mut warnings = Vec::new();
+        for dir in dirs {
+            let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                warnings.push(format!(
+                    "{} is a symbolic link where a directory of wanderland belongs; not followed",
+                    dir.display()
+                ));
+                continue;
+            }
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = meta.permissions().mode() & 0o7777;
+            if !meta.is_dir() || mode & 0o022 == 0 {
+                continue;
+            }
+            let safe = std::fs::Permissions::from_mode(mode & !0o022);
+            if let Err(e) = std::fs::set_permissions(&dir, safe) {
+                warnings.push(format!("cannot protect {}: {e}", dir.display()));
+            }
+        }
+        warnings
     }
 
     /// Adds network `name` (unconfigured) and gives it a tag.
@@ -200,8 +257,7 @@ impl Layout {
         }
         let seq = self.last_seq() + 1;
         for dir in [&paths.config_dir, &paths.state_dir] {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("cannot create {}", dir.display()))?;
+            create_dir(dir)?;
         }
         write_atomic(&paths.network(), TEMPLATE_NETWORK)?;
         write_atomic(&paths.local(), TEMPLATE_LOCAL)?;
@@ -391,8 +447,7 @@ impl Paths {
     /// version (used at startup and after confirming).
     pub fn save_copy(&self) -> Result<()> {
         let dir = self.confirmed_dir();
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("cannot create {}", dir.display()))?;
+        create_dir(&dir)?;
         let (network, local) = self.read()?;
         write_atomic(&dir.join("network.toml"), &network)?;
         write_atomic(&dir.join("local.toml"), &local)
@@ -700,13 +755,42 @@ fn remove_optional(path: &Path) -> Result<()> {
     }
 }
 
-/// Reads a file, treating a missing file as empty.
+/// Reads a file, treating a missing file as empty. A symbolic link is not
+/// followed but refused: the daemon reads as root, and copies what it read
+/// to places the group `wanderlan` reads.
 pub fn read_optional(path: &Path) -> Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
-    }
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            anyhow::bail!(
+                "cannot read {}: it is a symbolic link, which wanderland does not follow",
+                path.display()
+            )
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(text)
+}
+
+/// Creates `dir` and the directories above it that are missing, writable by
+/// root only (0750; the group `wanderlan` reads them).
+fn create_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o750)
+        .create(dir)
+        .with_context(|| format!("cannot create {}", dir.display()))
 }
 
 /// Writes a file via a temporary file and rename.
@@ -722,7 +806,7 @@ pub fn write_private(path: &Path, content: &str) -> Result<()> {
 
 fn write_file(path: &Path, content: &str, mode: Option<u32>) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    create_dir(dir)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1042,6 +1126,54 @@ mod tests {
         result.unwrap();
         assert!(paths.state_dir.exists());
         assert_eq!(std::fs::read_dir(&paths.state_dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A member of the group `wanderlan` may not get the daemon to copy a
+    /// file of root's (its identity, say) to where the group reads it.
+    #[test]
+    fn the_group_writes_no_directory_and_no_link_is_followed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!("wl-secure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let layout = Layout {
+            config_dir: base.join("etc"),
+            state_dir: base.join("lib"),
+        };
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        layout.add("lab").unwrap();
+        let paths = layout.paths("lab");
+        paths.save_copy().unwrap();
+        for dir in [&paths.config_dir, &paths.state_dir, &paths.confirmed_dir()] {
+            assert_eq!(mode(dir), 0o750, "{}", dir.display());
+        }
+        // Made by an older version: no longer writable by the group after
+        // the start.
+        set(&paths.state_dir, 0o770);
+        set(&paths.confirmed_dir(), 0o770);
+        let (_, warnings) = layout.scan_report();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(mode(&paths.state_dir), 0o750);
+        assert_eq!(mode(&paths.confirmed_dir()), 0o750);
+        // A link to a secret in the confirmed copy: a rollback refuses it.
+        let secret = base.join("secret");
+        std::fs::write(&secret, "key").unwrap();
+        let copy = paths.confirmed_dir().join("local.toml");
+        std::fs::remove_file(&copy).unwrap();
+        std::os::unix::fs::symlink(&secret, &copy).unwrap();
+        std::fs::write(paths.local(), "edited").unwrap();
+        paths.set_marker().unwrap();
+        let err = paths.restore_confirmed().unwrap_err();
+        assert!(format!("{err:#}").contains("symbolic link"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(paths.local()).unwrap(), "edited");
+        assert!(paths.keep_edits().is_err());
+        // In the configuration directory: not read either.
+        std::fs::remove_file(paths.local()).unwrap();
+        std::os::unix::fs::symlink(&secret, paths.local()).unwrap();
+        assert!(paths.read().is_err());
         std::fs::remove_dir_all(base).unwrap();
     }
 
