@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A set of VLANs is a bitmap
+
+- `VlanSet` holds a bit per VLAN ID (512 bytes) instead of a tree of up to
+  4094 entries: the sets of all VLANs every reconcile, status request and
+  change derives (the VLANs of a site, of each tunnel, of each trunk) cost
+  no allocation, a lookup is one bit, an intersection 64 words.
+- The VLANs of each tunnel are computed from the tunnel itself, without
+  working out (and sorting) all tunnels of the site once more per tunnel.
+
 ### A tunnel needs the identities of both sites
 
 - A peer without a key (a site no box has joined as yet, a site of a much

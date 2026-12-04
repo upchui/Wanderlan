@@ -157,6 +157,12 @@ pub fn tunnel_vlans(network: &Network, a: SiteId, b: SiteId) -> Option<VlanSet> 
     let tunnel = tunnels_for(network, a)
         .into_iter()
         .find(|t| t.peer.id == b)?;
+    Some(vlans_of(network, me, &tunnel))
+}
+
+/// [`tunnel_vlans`] of `tunnel`, one of the tunnels of site `me`
+/// ([`tunnels_for`] it).
+pub fn vlans_of(network: &Network, me: &Site, tunnel: &Tunnel<'_>) -> VlanSet {
     let peer = tunnel.peer;
     let with_own = |s: &Site| -> VlanSet {
         network
@@ -171,10 +177,10 @@ pub fn tunnel_vlans(network: &Network, a: SiteId, b: SiteId) -> Option<VlanSet> 
         TunnelKind::Server => (network.effective_vlans(me), network.effective_vlans(peer)),
     };
     let vlans = ours.intersection(&theirs);
-    Some(match network.tunnel_limit(a, b) {
+    match network.tunnel_limit(me.id, peer.id) {
         Some(limit) => vlans.intersection(limit),
         None => vlans,
-    })
+    }
 }
 
 /// All tunnels of the network as unordered site pairs (smaller identity

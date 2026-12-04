@@ -428,7 +428,10 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         // What the tunnel carries: the VLANs both ends take part in (on
         // the way down also the own VLANs of the upper site), at most its
         // own limit.
-        let carried = topology::tunnel_vlans(network, me, peer).unwrap_or_default();
+        let carried = cfg
+            .self_site()
+            .map(|site| topology::vlans_of(network, site, &t))
+            .unwrap_or_default();
         // Only with the keys of the two identities (they give the VNI and
         // prove the peer): none to a site no box has joined as yet, nor
         // before this site carries the identity of this box.

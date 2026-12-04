@@ -3,7 +3,6 @@
 //! VLAN 1 is the native VLAN, like on most switches: untagged traffic on the
 //! trunks. It is written `native`; between the sites it travels as VLAN 1.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -14,9 +13,27 @@ pub const VID_MAX: u16 = 4094;
 /// The native VLAN: untagged traffic on the trunks.
 pub const NATIVE_VID: u16 = 1;
 
-/// A set of VLAN IDs in the range 1..=4094.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
-pub struct VlanSet(BTreeSet<u16>);
+/// Words of a [`VlanSet`]: a bit per VLAN ID 0 to 4095.
+const WORDS: usize = 64;
+/// Every VLAN ID of a [`VlanSet`] (bits 0 and 4095 stay clear).
+const ALL: [u64; WORDS] = {
+    let mut words = [u64::MAX; WORDS];
+    words[0] &= !1;
+    words[WORDS - 1] &= !(1 << 63);
+    words
+};
+
+/// A set of VLAN IDs in the range 1..=4094: a bit per ID (512 bytes), so
+/// that the sets of all VLANs every derive builds cost no allocation and
+/// an intersection is 64 words.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct VlanSet([u64; WORDS]);
+
+impl Default for VlanSet {
+    fn default() -> Self {
+        Self([0; WORDS])
+    }
+}
 
 /// Error returned when parsing a VLAN set fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -39,17 +56,19 @@ impl VlanSet {
 
     /// Creates a set from an inclusive range.
     pub fn from_range(first: u16, last: u16) -> Self {
-        Self((first..=last).collect())
+        let mut set = Self::new();
+        set.insert_range(first, last);
+        set
     }
 
     /// Every VLAN and the native VLAN (untagged traffic).
     pub fn all() -> Self {
-        Self::from_range(VID_MIN, VID_MAX)
+        Self(ALL)
     }
 
     /// True if the set holds every VLAN and the native VLAN.
     pub fn is_all(&self) -> bool {
-        self.0.len() == usize::from(VID_MAX - VID_MIN + 1)
+        self.0 == ALL
     }
 
     /// True if the native VLAN (untagged traffic) is part of the set.
@@ -57,10 +76,24 @@ impl VlanSet {
         self.contains(NATIVE_VID)
     }
 
+    /// Adds a VLAN ID (one beyond 4095 has no place and is left out).
+    fn insert(&mut self, vid: u16) {
+        if let Some(word) = self.0.get_mut(usize::from(vid / 64)) {
+            *word |= 1 << (vid % 64);
+        }
+    }
+
+    /// Adds the VLAN IDs `first..=last`.
+    fn insert_range(&mut self, first: u16, last: u16) {
+        for vid in first..=last {
+            self.insert(vid);
+        }
+    }
+
     /// Adds a single VLAN ID after checking its range.
     pub fn insert_checked(&mut self, vid: i64) -> Result<(), VlanSetError> {
         let vid = check_vid(vid)?;
-        self.0.insert(vid);
+        self.insert(vid);
         Ok(())
     }
 
@@ -72,11 +105,11 @@ impl VlanSet {
             return Err(VlanSetError::Syntax(item.to_string()));
         }
         if item.eq_ignore_ascii_case("native") || item.eq_ignore_ascii_case("untagged") {
-            self.0.insert(NATIVE_VID);
+            self.insert(NATIVE_VID);
             return Ok(());
         }
         if item.eq_ignore_ascii_case("all") {
-            self.0.extend(VID_MIN..=VID_MAX);
+            self.insert_range(VID_MIN, VID_MAX);
             return Ok(());
         }
         match item.split_once('-') {
@@ -86,11 +119,11 @@ impl VlanSet {
                 if first > last {
                     return Err(VlanSetError::Reversed(first, last));
                 }
-                self.0.extend(first..=last);
+                self.insert_range(first, last);
             }
             None => {
                 let vid = parse_vid(item, item)?;
-                self.0.insert(vid);
+                self.insert(vid);
             }
         }
         Ok(())
@@ -98,32 +131,51 @@ impl VlanSet {
 
     /// Returns true if the VLAN ID is part of the set.
     pub fn contains(&self, vid: u16) -> bool {
-        self.0.contains(&vid)
+        self.0
+            .get(usize::from(vid / 64))
+            .is_some_and(|word| word & (1 << (vid % 64)) != 0)
     }
 
     /// Number of VLAN IDs in the set.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     /// Returns true if the set is empty.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.iter().all(|w| *w == 0)
     }
 
     /// Iterates over the VLAN IDs in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
-        self.0.iter().copied()
+        (0u16..).zip(self.0.iter()).flat_map(|(at, word)| {
+            let mut left = *word;
+            std::iter::from_fn(move || {
+                let bit = u16::try_from(left.trailing_zeros())
+                    .ok()
+                    .filter(|b| *b < 64)?;
+                left &= left - 1;
+                Some(at * 64 + bit)
+            })
+        })
     }
 
     /// Removes a VLAN ID.
     pub fn remove(&mut self, vid: u16) -> bool {
-        self.0.remove(&vid)
+        let had = self.contains(vid);
+        if let Some(word) = self.0.get_mut(usize::from(vid / 64)) {
+            *word &= !(1 << (vid % 64));
+        }
+        had
     }
 
     /// VLAN IDs contained in both sets.
     pub fn intersection(&self, other: &Self) -> Self {
-        Self(self.0.intersection(&other.0).copied().collect())
+        let mut out = self.clone();
+        for (word, theirs) in out.0.iter_mut().zip(other.0.iter()) {
+            *word &= theirs;
+        }
+        out
     }
 
     /// Returns the set as a list of inclusive ranges in ascending order.
@@ -172,7 +224,11 @@ impl FromStr for VlanSet {
 
 impl FromIterator<u16> for VlanSet {
     fn from_iter<I: IntoIterator<Item = u16>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
+        let mut set = Self::new();
+        for vid in iter {
+            set.insert(vid);
+        }
+        set
     }
 }
 
@@ -238,6 +294,23 @@ mod tests {
         assert_eq!("1-4094".parse::<VlanSet>().unwrap().to_string(), "all");
         assert_eq!(all.ranges(), vec![(1, 4094)]);
         assert!(!"2-4094".parse::<VlanSet>().unwrap().is_all());
+    }
+
+    #[test]
+    fn a_set_at_the_edges_of_its_words() {
+        let mut set: VlanSet = [1, 63, 64, 65, 127, 128, 4094].into_iter().collect();
+        assert_eq!(set.len(), 7);
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            [1, 63, 64, 65, 127, 128, 4094]
+        );
+        assert_eq!(set.ranges(), [(1, 1), (63, 65), (127, 128), (4094, 4094)]);
+        assert!(set.remove(64) && !set.remove(64));
+        assert!(!set.contains(64) && set.contains(65) && !set.contains(4095));
+        let both = set.intersection(&VlanSet::from_range(60, 4094));
+        assert_eq!(both.to_string(), "63,65,127-128,4094");
+        assert_eq!(VlanSet::all().len(), 4094);
+        assert!(VlanSet::new().is_empty() && !both.is_empty());
     }
 
     #[test]
