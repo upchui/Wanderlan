@@ -179,7 +179,8 @@ pub(super) struct Programs {
     /// The map of the counters of the programs, the same way.
     count: Option<Map>,
     /// Whether this kernel runs programs of wanderlan at all was found out
-    /// (once, with the smallest program: [`super::bpf::probe`]).
+    /// (once, with the smallest program: [`super::bpf::probe`]; again after
+    /// a failure of the moment).
     probed: bool,
     /// Why this kernel runs none (the probe failed, or tc has no `bpf`
     /// filter or `clsact` qdisc).
@@ -261,7 +262,9 @@ impl Programs {
     /// The descriptor of the program with the hash `hash`: loaded with
     /// `load` once (with the maps it `uses`), kept while a filter uses it.
     /// Before the first program, `probe` finds out whether this kernel runs
-    /// any; its failure is remembered ([`TcOps::bpf_unavailable`]). A
+    /// any; its failure is remembered ([`TcOps::bpf_unavailable`]), but for
+    /// one of the moment (no memory, a signal while the verifier ran:
+    /// [`super::bpf::LoadError::transient`]), after which it probes again. A
     /// program the verifier refuses is an error of its own (its filter is
     /// missing, the others work): it is loaded again the next time. One that
     /// uses a map needs its id (else it would look like one a daemon before
@@ -270,14 +273,18 @@ impl Programs {
         &mut self,
         hash: u32,
         uses: Uses,
-        probe: impl FnOnce() -> Result<(), String>,
+        probe: impl FnOnce() -> Result<(), super::bpf::LoadError>,
         load: impl FnOnce(hookgen::Maps<'_>) -> Result<OwnedFd, String>,
     ) -> Result<u32, String> {
         if !self.probed {
-            self.probed = true;
-            if let Err(why) = probe() {
-                self.unavailable.get_or_insert(why);
+            match probe() {
+                Err(e) if e.transient() => return Err(e.message),
+                Err(e) => {
+                    self.unavailable.get_or_insert(e.message);
+                }
+                Ok(()) => {}
             }
+            self.probed = true;
         }
         if let Some(why) = &self.unavailable {
             return Err(why.clone());
@@ -1499,7 +1506,7 @@ mod tests {
         );
 
         let mut without = Programs::default();
-        let no = || Err("no BPF".to_string());
+        let no = || Err(crate::sys::bpf::LoadError::other("no BPF".into()));
         let all = Uses {
             learn: true,
             routers6: true,
@@ -1518,5 +1525,22 @@ mod tests {
             "no map without BPF"
         );
         assert_eq!(without.unavailable.as_deref(), Some("no BPF"));
+
+        // A failure of the moment (a signal while the verifier ran) is no
+        // kernel without programs: probed again the next time.
+        let mut busy = Programs::default();
+        let eagain = || {
+            Err(crate::sys::bpf::LoadError {
+                errno: Some(libc::EAGAIN),
+                message: "busy".into(),
+            })
+        };
+        assert_eq!(
+            busy.fd(1, none, eagain, |_| panic!("loaded")),
+            Err("busy".into())
+        );
+        assert_eq!(busy.unavailable, None);
+        assert!(busy.fd(1, none, || Ok(()), fd).is_ok(), "probed again");
+        assert!(busy.fd(2, none, || panic!("probed again"), fd).is_ok());
     }
 }

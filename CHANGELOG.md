@@ -10,6 +10,22 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A BPF probe that fails for the moment is tried again
+
+- The daemon finds out once whether the kernel runs its BPF programs at
+  all. A failure of the moment there (no memory on a small board at its
+  start, `EAGAIN` from a signal while the verifier ran) switched every
+  program off until a restart: no VLAN mappings, no split horizon, no
+  breakout, no MSS clamping. Now only a lasting failure is kept; after one
+  of the moment the next reconcile probes again.
+- A program too large for the jumps of BPF (a trunk port with many VLANs
+  that break out, each with many exceptions) counts as refused by the
+  kernel, as one the verifier finds too complex: its helper variant
+  (smaller) is tried, and for a tunnel the reduced program after that.
+  Before, the reconcile stopped at it in every round.
+- Gone: `caps::access` and `BpfWay::label` (no callers); `hookgen::program`
+  is for the tests only.
+
 ### A set of VLANs is a bitmap
 
 - `VlanSet` holds a bit per VLAN ID (512 bytes) instead of a tree of up to

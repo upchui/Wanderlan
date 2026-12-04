@@ -912,20 +912,37 @@ impl LoadError {
         }
     }
 
-    /// The kernel refused the program (the verifier: `EACCES`, `EINVAL`,
-    /// `E2BIG` where it is too complex for it; or else, e.g. a JIT that
-    /// cannot compile it): it refuses it again, another program may pass.
-    /// A failure of the moment is none: no memory (`ENOMEM`, `EAGAIN`,
-    /// `EBUSY`, `EINTR`), `EPERM` (before 5.11 `RLIMIT_MEMLOCK`, or a
-    /// capability), or the kernel not asked at all: the same program may
-    /// pass the next time.
-    pub fn refused(&self) -> bool {
+    /// A program too large for the jumps of BPF (an offset of 16 bits), or
+    /// one with a jump to a place never set: never asked for, it is refused
+    /// as the verifier refuses one too complex for it (`E2BIG`), so that a
+    /// smaller variant is tried ([`LoadError::refused`]).
+    pub(super) fn too_large(message: String) -> Self {
+        Self {
+            errno: Some(libc::E2BIG),
+            message,
+        }
+    }
+
+    /// A failure of the moment: no memory (`ENOMEM`), a signal while the
+    /// verifier ran or a busy kernel (`EAGAIN`, `EBUSY`, `EINTR`). The same
+    /// program may pass the next time.
+    pub fn transient(&self) -> bool {
         self.errno.is_some_and(|errno| {
-            !matches!(
+            matches!(
                 errno,
-                libc::ENOMEM | libc::EAGAIN | libc::EBUSY | libc::EINTR | libc::EPERM
+                libc::ENOMEM | libc::EAGAIN | libc::EBUSY | libc::EINTR
             )
         })
+    }
+
+    /// The kernel refused the program (the verifier: `EACCES`, `EINVAL`,
+    /// `E2BIG` where it is too complex for it, [`LoadError::too_large`];
+    /// or else, e.g. a JIT that cannot compile it): it refuses it again,
+    /// another program may pass. None of that: a failure of the moment
+    /// ([`LoadError::transient`]), `EPERM` (before 5.11 `RLIMIT_MEMLOCK`,
+    /// or a capability), or the kernel not asked at all.
+    pub fn refused(&self) -> bool {
+        self.errno.is_some_and(|errno| errno != libc::EPERM) && !self.transient()
     }
 }
 
@@ -978,17 +995,18 @@ pub fn load_program(insns: &[Insn], name: &str) -> Result<OwnedFd, LoadError> {
 
 /// Whether this kernel runs BPF programs of wanderlan at all, with the
 /// capabilities of the caller: loads the smallest (`r0 = -1; exit`). The
-/// error says why not.
-pub fn probe() -> Result<(), String> {
+/// error says why not, and whether it may pass the next time
+/// ([`LoadError::transient`]).
+pub fn probe() -> Result<(), LoadError> {
     probe_program().map(drop)
 }
 
 /// The smallest program (`r0 = -1; exit`: every frame goes on), loaded.
-pub fn probe_program() -> Result<OwnedFd, String> {
+pub fn probe_program() -> Result<OwnedFd, LoadError> {
     let mut a = Asm::default();
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
-    load(&a.finish(), "wl_probe")
+    load_program(&a.finish(), "wl_probe")
 }
 
 /// A program with the direct access of [`Access::Direct`]: a [`read`]

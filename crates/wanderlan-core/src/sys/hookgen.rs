@@ -102,9 +102,13 @@ use super::tc::{Direction, TcAction};
 use super::{breakout_hook, dhcp, ecn, frag, learn, mss, nat, rehash, split, vlan};
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
-/// see [`load`]).
-pub fn program(spec: &HookSpec) -> Vec<Insn> {
-    assemble(spec).finish()
+/// see [`load`]), for the tests: one too large for the jumps of BPF fails
+/// them.
+#[cfg(test)]
+pub(super) fn program(spec: &HookSpec) -> Vec<Insn> {
+    assemble(spec)
+        .try_finish()
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The program for `spec`, its jumps not yet resolved: those of a large
@@ -252,11 +256,13 @@ pub struct Maps<'a> {
 /// IPv6 routers where it learns them or diverts IPv6 to them
 /// ([`breakout_hook::uses_routers6`]), that of the counters where it counts
 /// ([`counts`]). The error says why not, also where the program is too
-/// large for the jumps of BPF.
+/// large for the jumps of BPF: refused then, as one the verifier finds too
+/// complex ([`LoadError::too_large`]), so that its helper variant (smaller)
+/// is tried, and the reduced spec of a tunnel after that.
 pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
     let mut insns = assemble(spec)
         .try_finish()
-        .map_err(|e| LoadError::other(format!("load the BPF program: {e}")))?;
+        .map_err(|e| LoadError::too_large(format!("load the BPF program: {e}")))?;
     let mut fds = Vec::new();
     if spec.learn.is_some() {
         let Some(map) = maps.learn else {
@@ -1137,9 +1143,11 @@ mod tests {
                     );
                 }
             }
+            // Refused as the verifier refuses a program too complex: the
+            // helper variant and the reduced spec are tried.
             let why = load(&spec(24, access), Maps::default()).unwrap_err();
             assert!(
-                why.errno.is_none() && why.message.contains("too many for BPF"),
+                why.refused() && !why.transient() && why.message.contains("too many for BPF"),
                 "{why}"
             );
         }

@@ -23,7 +23,11 @@ pub const ACCESS: &str = "Direct packet access";
 /// (no root).
 pub fn access() -> Function {
     use crate::sys::{bpf, caps};
-    let probe = |c: u64| caps::with_caps(c, || (bpf::probe(), bpf::probe_direct()));
+    let probe = |c: u64| {
+        caps::with_caps(c, || {
+            (bpf::probe().map_err(|e| e.message), bpf::probe_direct())
+        })
+    };
     let unknown = |why: String| {
         (
             Verdict::Unknown,

@@ -29,8 +29,6 @@ use std::sync::OnceLock;
 
 use crate::api::{BpfAccess, BpfWay};
 
-use super::bpf::Access;
-
 /// The numbers of the capabilities wanderlan uses.
 pub const CAP_NET_ADMIN: u32 = 12;
 pub const CAP_NET_RAW: u32 = 13;
@@ -146,23 +144,14 @@ pub fn decided() -> Option<&'static BpfAccess> {
     DECIDED.get()
 }
 
-/// The variant of the programs for the way decided: [`Access::Direct`]
-/// where they get at the frames directly.
-pub fn access() -> Access {
-    match decided().map(|d| d.way) {
-        Some(BpfWay::Direct | BpfWay::DirectPerfmon) => Access::Direct,
-        _ => Access::Helper,
-    }
-}
-
 /// At the very start of the daemon, before any other thread: drops
 /// `CAP_PERFMON` for good (see the module doc) and decides the way of the
 /// programs with `probe` (whether the kernel takes direct access without
 /// it), where `bpf` (whether it runs BPF programs at all) does not fail;
 /// `force` is [`ACCESS_ENV`]. Once per process.
-pub fn start(
+pub fn start<E: std::fmt::Display>(
     force: Option<&str>,
-    bpf: impl Fn() -> Result<(), String>,
+    bpf: impl Fn() -> Result<(), E>,
     probe: impl Fn() -> Result<(), String>,
 ) -> &'static BpfAccess {
     DECIDED.get_or_init(|| {
@@ -206,17 +195,6 @@ fn decide(
                 "without CAP_PERFMON the kernel refuses direct access, and with it the verifier would leave out its hardening against Spectre ({e})"
             ),
         ),
-    }
-}
-
-impl BpfWay {
-    /// In words.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Direct => "direct",
-            Self::DirectPerfmon => "direct, CAP_PERFMON while loading",
-            Self::Helper => "helpers",
-        }
     }
 }
 
