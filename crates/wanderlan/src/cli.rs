@@ -16,7 +16,7 @@ use args::Command;
 use cmd::breakout::{breakout, upnp};
 use cmd::files::{apply, init, validate};
 use cmd::forward::forward;
-use cmd::inspect::{status, vlan};
+use cmd::inspect::{check, status, vlan};
 use cmd::invite::invite;
 use cmd::join::{join_network, new_network};
 use cmd::log::log;
@@ -86,11 +86,12 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         Some(Command::Kernel { json }) => kernel(json).await,
         Some(Command::Init { dir, force }) => init(dir.as_deref(), force),
         Some(Command::Status { json }) => status(&socket, json).await,
+        Some(Command::Check { json, timeout }) => Ok(check(&socket, json, timeout).await),
         Some(Command::Apply {
             network,
             local,
-            timeout,
-        }) => apply(&socket, network.as_deref(), local.as_deref(), timeout).await,
+            change,
+        }) => apply(&socket, network.as_deref(), local.as_deref(), change).await,
         Some(Command::Confirm) => {
             let client = connect(&socket).await?;
             let c: Confirmed = client.call(Request::Confirm).await?;
@@ -138,41 +139,39 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             json,
         }) => speedtest(&socket, &site, seconds, json).await,
         Some(Command::Invite { action, rules }) => invite(&socket, action, rules).await,
-        Some(Command::Online { site, confirm }) => set_online(&socket, &site, true, confirm).await,
-        Some(Command::Offline { site, confirm }) => {
-            set_online(&socket, &site, false, confirm).await
-        }
+        Some(Command::Online { site, change }) => set_online(&socket, &site, true, change).await,
+        Some(Command::Offline { site, change }) => set_online(&socket, &site, false, change).await,
         Some(Command::Role {
             site,
             role,
             uplink,
-            confirm,
-        }) => set_role(&socket, site, role, uplink, confirm).await,
+            change,
+        }) => set_role(&socket, site, role, uplink, change).await,
         Some(Command::Trunk {
             site,
             interface,
-            confirm,
-        }) => set_trunk(&socket, &site, &interface, confirm).await,
+            change,
+        }) => set_trunk(&socket, &site, &interface, change).await,
         Some(Command::Settings {
             setting,
             value,
             mode,
-            confirm,
-        }) => settings(&socket, setting, value.as_deref(), mode.as_deref(), confirm).await,
+            change,
+        }) => settings(&socket, setting, value.as_deref(), mode.as_deref(), change).await,
         Some(Command::OwnVlans {
             site,
             vlans,
-            confirm,
-        }) => set_own_vlans(&socket, site, vlans, confirm).await,
+            change,
+        }) => set_own_vlans(&socket, site, vlans, change).await,
         Some(Command::Site { action }) => site_command(&socket, action).await,
         Some(Command::Map { action }) => map_command(&socket, action).await,
-        Some(Command::Vlans { vlans, confirm }) => set_network_vlans(&socket, vlans, confirm).await,
+        Some(Command::Vlans { vlans, change }) => set_network_vlans(&socket, vlans, change).await,
         Some(Command::TunnelVlans {
             site,
             other,
             vlans,
-            confirm,
-        }) => set_tunnel_vlans(&socket, &site, &other, &vlans, confirm).await,
+            change,
+        }) => set_tunnel_vlans(&socket, &site, &other, &vlans, change).await,
         Some(Command::Breakout {
             site,
             vlans,
@@ -181,32 +180,37 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             except,
             upnp,
             natpmp,
-            confirm,
+            change,
         }) => {
             breakout(
-                &socket, site, vlans, state, uplink, except, upnp, natpmp, confirm,
+                &socket, site, vlans, state, uplink, except, upnp, natpmp, change,
             )
             .await
         }
         Some(Command::Rename {
             site,
             new_name,
-            confirm,
-        }) => rename(&socket, &site, &new_name, confirm).await,
+            change,
+        }) => rename(&socket, &site, &new_name, change).await,
         Some(Command::Manage {
             site,
             changes,
-            confirm,
-        }) => manage(&socket, site, changes, confirm).await,
+            change,
+        }) => manage(&socket, site, changes, change).await,
         Some(Command::New {
             name,
             address,
             trunk,
             vlans,
-            confirm,
+            change,
         }) => {
-            let added = add_chosen_network(&socket).await?;
-            let made = new_network(&socket, name, address, trunk, vlans, confirm).await;
+            // A dry run adds no network: it needs one the box has.
+            let added = if change.dry_run {
+                None
+            } else {
+                add_chosen_network(&socket).await?
+            };
+            let made = new_network(&socket, name, address, trunk, vlans, change).await;
             // A network added for it goes again if it did not work.
             if made.is_err()
                 && let Some(name) = added

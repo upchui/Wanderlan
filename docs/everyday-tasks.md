@@ -3,7 +3,10 @@
 # Everyday tasks
 
 Keys refer to the terminal UI (`wanderlan`); every change ends with `a`
-(review: the difference), `Enter` or `y` (apply) and `c` (confirm).
+(review: the difference), `Enter` or `y` (apply) and `c` (confirm). The
+commands that change something take `--confirm` (confirm right away),
+`--timeout 5m` (longer to confirm) and `--dry-run` (only show the
+difference and what the check finds; see [Command line](cli.md)).
 
 **Invite a site.** Sites, `i`: name, VLANs, untagged VLAN, translations and
 "Changes" (who changes its tunnel later: only this site, only the new site,

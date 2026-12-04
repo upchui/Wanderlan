@@ -2,15 +2,15 @@
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use wanderlan_core::api::{
-    Applied, ApplyFilesParams, ApplyParams, ConfigInput, ConfigTexts, Request,
+    Applied, ApplyFilesParams, ApplyParams, ConfigInput, ConfigTexts, Confirmed, Request,
 };
 use wanderlan_core::config::{self, ConfigFile, Severity};
 
-use crate::cli::edit::settle;
+use crate::cli::args::ChangeArgs;
+use crate::cli::edit::{finish, settle};
 use crate::cli::{connect, wl};
 
 const EXAMPLE_NETWORK: &str = include_str!("../../../../../packaging/examples/network.toml");
@@ -79,12 +79,20 @@ pub(crate) async fn apply(
     socket: &Path,
     network: Option<&Path>,
     local: Option<&Path>,
-    timeout: Option<Duration>,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     let client = connect(socket).await?;
-    settle(&client).await?;
-    let timeout_secs = timeout.map(|t| t.as_secs().max(1));
-    let request = if network.is_none() && local.is_none() {
+    let files = network.is_none() && local.is_none();
+    if change.dry_run && files {
+        bail!(
+            "--dry-run needs the files to check (--network, --local); `wanderlan validate` checks files without the daemon"
+        );
+    }
+    if !change.dry_run {
+        settle(&client).await?;
+    }
+    let timeout_secs = change.timeout.map(|t| t.as_secs().max(1));
+    let request = if files {
         Request::ApplyFiles(ApplyFilesParams { timeout_secs })
     } else {
         let running: ConfigTexts = client.call(Request::GetConfig).await?;
@@ -99,11 +107,23 @@ pub(crate) async fn apply(
             Some(p) => read(p)?,
             None => running.local.clone(),
         };
+        let config = ConfigInput {
+            network: network_text,
+            local: local_text,
+        };
+        if change.dry_run {
+            return finish(
+                &client,
+                config,
+                running.revision,
+                change,
+                "apply them",
+                None,
+            )
+            .await;
+        }
         Request::Apply(ApplyParams {
-            config: ConfigInput {
-                network: network_text,
-                local: local_text,
-            },
+            config,
             base_revision: Some(running.revision),
             timeout_secs,
         })
@@ -118,18 +138,24 @@ pub(crate) async fn apply(
             } else {
                 print!("{}", applied.diff);
             }
-            for change in &applied.changes {
-                println!("  {change}");
+            for line in &applied.changes {
+                println!("  {line}");
             }
-            println!(
-                "Applied. Run {} within {} seconds, otherwise the previous configuration is restored.",
-                wl("confirm"),
-                applied.confirm_within_secs
-            );
+            if change.confirm {
+                let c: Confirmed = client.call(Request::Confirm).await?;
+                println!("Applied and confirmed (network revision {}).", c.revision);
+            } else {
+                println!(
+                    "Applied. Run {} within {} seconds, otherwise the previous configuration is restored.",
+                    wl("confirm"),
+                    applied.confirm_within_secs
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(crate::client::ClientError::Api(e)) if !e.diagnostics.is_empty() => {
-            for d in &e.diagnostics {
+            let (errors, rest): (Vec<_>, Vec<_>) = e.diagnostics.iter().partition(|d| d.is_error());
+            for d in errors.iter().chain(rest.iter()) {
                 eprintln!("{d}");
             }
             eprintln!("{}", e.message);

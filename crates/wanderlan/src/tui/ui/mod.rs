@@ -27,7 +27,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
-use wanderlan_core::api::{PeerStatus, PortState, SiteState};
+use wanderlan_core::api::{PeerStatus, PortState};
 use wanderlan_core::config::{Diagnostic, Severity};
 
 use super::app::{App, Busy, Conn, MessageKind, Modal, URGENT_SECS, View, banner_text, tab_layout};
@@ -331,57 +331,12 @@ fn problems(app: &App) -> Option<(String, Style)> {
     if app.view == View::Overview && app.modal.is_none() {
         return None;
     }
-    let s = app.status.as_ref()?;
-    let mut bad = Vec::new();
-    let mut warn = Vec::new();
-    if s.state == SiteState::Error || s.last_error.is_some() {
-        bad.push("error".to_string());
-    }
-    if !s.blocked.is_empty() {
-        bad.push(format!("{} blocked", s.blocked.len()));
-    }
-    if s.sync_problem.is_some() {
-        warn.push("not taken over".to_string());
-    }
-    if s.address_problem.is_some() {
-        warn.push("address not here".to_string());
-    }
-    if !s.missing_ports.is_empty() {
-        warn.push(format!("{} port missing", s.missing_ports.len()));
-    }
-    if !s.conflicts.is_empty() {
-        warn.push(format!("{} left out", s.conflicts.len()));
-    }
-    if !s.suspect_macs.is_empty() {
-        warn.push(format!("{} MAC at two sites?", s.suspect_macs.len()));
-    }
-    if s.shared_switch.iter().any(|x| !x.lost.is_empty()) {
-        warn.push("DHCP lost".to_string());
-    }
-    let refused = s.peers.iter().filter(|p| p.refused.is_some()).count();
-    if refused > 0 {
-        warn.push(format!("{refused} refused"));
-    }
-    // Tunnels that should run but do not (offline sites are meant so).
-    let down = s
-        .peers
-        .iter()
-        .filter(|p| matches!(p.port_state, PortState::Down | PortState::Missing) || !p.reachable)
-        .filter(|p| p.port_state != PortState::Offline)
-        .count();
-    if down > 0 {
-        warn.push(format!("{down} down"));
-    }
-    if bad.is_empty() && warn.is_empty() {
-        return None;
-    }
-    let style = if bad.is_empty() {
-        theme::warn()
-    } else {
-        theme::bad()
+    let (words, worst) = crate::problems::status_line(app.status.as_ref()?)?;
+    let style = match worst {
+        crate::problems::Severity::Critical => theme::bad(),
+        crate::problems::Severity::Warning => theme::warn(),
     };
-    bad.extend(warn);
-    Some((format!("{} (see 1)", bad.join(", ")), style))
+    Some((format!("{words} (see 1)"), style))
 }
 
 /// The tunnels being optimized now, for the status line of every view (the

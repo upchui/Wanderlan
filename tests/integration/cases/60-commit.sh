@@ -47,3 +47,24 @@ fi
 x site1 "wanderlan apply --network /tmp/network-40.toml --timeout 60s" >/dev/null
 check "manual rollback works" x site1 "wanderlan rollback"
 check "VLANs 10-50 again after the manual rollback" test "$(vlan_summary site1 trunk0)" = "10-50"
+
+begin "Dry run: a change is shown and checked, nothing is applied"
+
+out=$(x site1 "wanderlan vlans 10-40 --dry-run" 2>&1)
+if grep -q '^+vlans = "10-40"' <<<"$out" && grep -q 'Nothing applied (dry run)' <<<"$out"; then
+  pass "vlans --dry-run shows the diff"
+else
+  fail "unexpected vlans --dry-run output: $out"
+fi
+check "a dry run leaves nothing pending" test "$(jqs site1 .pending)" = null
+check "a dry run changes no VLAN (10-50 on trunk0)" test "$(vlan_summary site1 trunk0)" = "10-50"
+check "a dry run of an invalid configuration exits with 1" \
+  x site1 "wanderlan apply --network /tmp/network-bad.toml --dry-run; [ \$? -eq 1 ]"
+out=$(x site1 "wanderlan vlans 10-40 --timeout 45s" 2>&1)
+if grep -q 'within 45 seconds' <<<"$out"; then
+  pass "--timeout of a command sets the time to confirm"
+else
+  fail "unexpected vlans --timeout output: $out"
+fi
+check "that change is rolled back by hand" x site1 "wanderlan rollback"
+check "VLANs 10-50 again" test "$(vlan_summary site1 trunk0)" = "10-50"

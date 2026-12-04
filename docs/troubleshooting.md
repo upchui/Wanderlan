@@ -151,3 +151,24 @@
   runs with the server's configuration again; correct the change and apply
   it once more. The message goes away with the next change confirmed on the
   client.
+
+## Monitoring
+
+`wanderlan check` tells a monitoring system how a site is: one line `OK`,
+`WARNING` or `CRITICAL` with what is wrong, in the words of the status line
+of the terminal UI (`1 blocked, 1 down`), then a line per problem with what
+to do. The exit code is that of a Nagios plugin: 0 OK, 1 WARNING (a tunnel
+down, a refused change, a trunk port missing, a change waiting for
+confirmation, ...), 2 CRITICAL (an error, a port blocked by the loop guard,
+every tunnel down, an unconfigured site, the daemon not running or not
+answering within `--timeout`), 3 UNKNOWN (no permission on the socket, a
+network the box does not have). `--json` gives the same as an object. It
+needs the group `wanderlan` (or root), and checks the network chosen with
+`--net`.
+
+* **Nagios, Icinga (NRPE)**: `command[wanderlan]=/usr/bin/wanderlan check`;
+  the tunnels need a moment after a start, so give it a few attempts before
+  it alerts.
+* **A systemd timer**: a service with `ExecStart=/usr/bin/wanderlan check`
+  and `OnFailure=` the unit that sends the alert, started by a timer every
+  few minutes.

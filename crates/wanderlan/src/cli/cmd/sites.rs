@@ -6,13 +6,13 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Result, anyhow, bail};
-use wanderlan_core::api::{ApplyParams, ConfigInput, ConfigTexts, Confirmed, Request};
+use wanderlan_core::api::{ConfigTexts, Request};
 use wanderlan_core::config;
 use wanderlan_core::identity::SiteId;
 
-use crate::cli::args::{MapAction, SiteAction};
+use crate::cli::args::{ChangeArgs, MapAction, SiteAction};
 use crate::cli::edit::{
-    Edit, Known, edit_network, edit_site, running_config, send_apply, send_edit, settle, show_site,
+    Edit, Known, edit_network, edit_site, running_config, send_edit, settle, show_site,
 };
 use crate::cli::{connect, role_text, wl};
 
@@ -20,10 +20,10 @@ pub(crate) async fn set_online(
     socket: &Path,
     site: &str,
     online: bool,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     let word = if online { "online" } else { "offline" };
-    edit_site(socket, site, confirm, |entry, _| {
+    edit_site(socket, site, change, |entry, _| {
         if entry.online == online {
             return Ok(Edit::Nothing(format!("{site} is already {word}.")));
         }
@@ -39,7 +39,7 @@ pub(crate) async fn set_role(
     site: String,
     role: String,
     uplink: Option<String>,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     let uplink = match (role.as_str(), uplink) {
         ("server", None) => None,
@@ -51,7 +51,7 @@ pub(crate) async fn set_role(
             bail!("name its server: wanderlan role {site} client <server>")
         }
     };
-    edit_site(socket, &site, confirm, |entry, known| {
+    edit_site(socket, &site, change, |entry, known| {
         let uplink = uplink.as_deref().map(|up| known.find(up)).transpose()?;
         let role = role_text(uplink.map(|up| known.label(up)).as_deref(), false);
         if entry.uplink == uplink {
@@ -90,7 +90,7 @@ pub(crate) async fn set_own_vlans(
     socket: &Path,
     site: String,
     vlans: String,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     let own = match vlans.trim() {
         "" | "none" => None,
@@ -99,7 +99,7 @@ pub(crate) async fn set_own_vlans(
                 .map_err(|e| anyhow!("{text}: {e}"))?,
         ),
     };
-    edit_site(socket, &site, confirm, |entry, _| {
+    edit_site(socket, &site, change, |entry, _| {
         if entry.own_vlans == own {
             return Ok(Edit::Nothing(format!(
                 "{} already has these own VLANs.",
@@ -120,7 +120,7 @@ pub(crate) async fn manage(
     socket: &Path,
     site: String,
     changes: Option<String>,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     let wanted: Option<config::Changes> = changes
         .map(|c| c.parse().map_err(|e: String| anyhow!(e)))
@@ -160,7 +160,7 @@ pub(crate) async fn manage(
     };
     // Without a value it only shows: no need to wait for a pending change.
     if wanted.is_some() {
-        edit_site(socket, &site, confirm, edit).await
+        edit_site(socket, &site, change, edit).await
     } else {
         show_site(socket, &site, edit).await
     }
@@ -173,13 +173,15 @@ pub(crate) async fn rename(
     socket: &Path,
     site: &str,
     new: &str,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     if let Some(msg) = config::site_name_error(new) {
         bail!("\"{new}\": {msg}");
     }
     let client = connect(socket).await?;
-    settle(&client).await?;
+    if !change.dry_run {
+        settle(&client).await?;
+    }
     let running: ConfigTexts = client.call(Request::GetConfig).await?;
     if !running.configured {
         bail!("this site is not part of a network");
@@ -215,7 +217,7 @@ pub(crate) async fn rename(
         format!("Site \"{old}\" is called \"{new}\"")
     };
     let local = config::render_local(&local, Some(&network));
-    send_edit(&client, &network, local, running.revision, confirm, &done).await
+    send_edit(&client, Some(&running), &network, local, change, &done).await
 }
 
 /// `wanderlan site add|remove|vlans`.
@@ -226,7 +228,7 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
             address,
             server,
             vlans,
-            confirm,
+            change,
         } => {
             if let Some(msg) = config::site_name_error(&name) {
                 bail!("\"{name}\": {msg}");
@@ -237,7 +239,7 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
                         .map_err(|e| anyhow!("{text}: {e}"))
                 })
                 .transpose()?;
-            edit_network(socket, confirm, |network, known| {
+            edit_network(socket, change, |network, known| {
                 // Known by its name until its box joins: one site per name.
                 if network.named(&name).next().is_some() {
                     bail!(
@@ -267,9 +269,9 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
         SiteAction::Remove {
             name,
             with_clients,
-            confirm,
+            change,
         } => {
-            edit_network(socket, confirm, |network, known| {
+            edit_network(socket, change, |network, known| {
                 let id = known.find(&name)?;
                 if id == known.me {
                     bail!(
@@ -311,7 +313,7 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
         SiteAction::Vlans {
             name,
             vlans,
-            confirm,
+            change,
         } => {
             let vlans = match vlans.trim() {
                 "" | "default" => None,
@@ -320,7 +322,7 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
                         .map_err(|e| anyhow!("{text}: {e}"))?,
                 ),
             };
-            edit_site(socket, &name, confirm, |entry, _| {
+            edit_site(socket, &name, change, |entry, _| {
                 if entry.vlans == vlans {
                     return Ok(Edit::Nothing(format!(
                         "{} has these VLANs already.",
@@ -338,9 +340,9 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
         SiteAction::Address {
             name,
             address,
-            confirm,
+            change,
         } => {
-            edit_site(socket, &name, confirm, |entry, _| {
+            edit_site(socket, &name, change, |entry, _| {
                 if entry.address == address {
                     return Ok(Edit::Nothing(format!(
                         "{} is at {address} already.",
@@ -359,13 +361,13 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
 pub(crate) async fn set_network_vlans(
     socket: &Path,
     vlans: String,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     let vlans = match vlans.trim() {
         "" | "all" => config::VlanSet::all(),
         text => text.parse().map_err(|e| anyhow!("{text}: {e}"))?,
     };
-    edit_network(socket, confirm, |network, _| {
+    edit_network(socket, change, |network, _| {
         if network.vlans == vlans {
             return Ok(Edit::Nothing(format!(
                 "The network has the VLANs {vlans} already."
@@ -384,7 +386,7 @@ pub(crate) async fn map_command(socket: &Path, action: MapAction) -> Result<Exit
             site,
             source,
             mapped,
-            confirm,
+            change,
         } => {
             let local = if mapped.trim().eq_ignore_ascii_case("native") {
                 config::LocalVid::Native
@@ -394,7 +396,7 @@ pub(crate) async fn map_command(socket: &Path, action: MapAction) -> Result<Exit
                     _ => bail!("\"{mapped}\": the mapped VLAN is \"native\" or a VLAN ID (1-4094)"),
                 }
             };
-            edit_network(socket, confirm, |network, known| {
+            edit_network(socket, change, |network, known| {
                 let id = known.find(&site)?;
                 let there = match local {
                     config::LocalVid::Native => format!("untagged at {site}"),
@@ -425,9 +427,9 @@ pub(crate) async fn map_command(socket: &Path, action: MapAction) -> Result<Exit
         MapAction::Del {
             site,
             source,
-            confirm,
+            change,
         } => {
-            edit_network(socket, confirm, |network, known| {
+            edit_network(socket, change, |network, known| {
                 let id = known.find(&site)?;
                 let Some(i) = network
                     .maps
@@ -452,7 +454,7 @@ pub(crate) async fn set_tunnel_vlans(
     a: &str,
     b: &str,
     vlans: &str,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     let limit = match vlans.trim() {
         "" | "all" => None,
@@ -464,7 +466,9 @@ pub(crate) async fn set_tunnel_vlans(
         .filter(|v| !v.is_all()),
     };
     let client = connect(socket).await?;
-    settle(&client).await?;
+    if !change.dry_run {
+        settle(&client).await?;
+    }
     let running: ConfigTexts = client.call(Request::GetConfig).await?;
     if !running.configured {
         bail!("this site is not part of a network");
@@ -493,18 +497,6 @@ pub(crate) async fn set_tunnel_vlans(
     let (a, b) = (a.clone(), b.clone());
     network.set_tunnel_limit(a_id, b_id, limit.clone());
     let carries = wanderlan_core::topology::tunnel_vlans(&network, a_id, b_id).unwrap_or_default();
-    let applied = send_apply(
-        &client,
-        ApplyParams {
-            config: ConfigInput {
-                network: config::render_network(&network),
-                local: running.local,
-            },
-            base_revision: Some(running.revision),
-            timeout_secs: None,
-        },
-    )
-    .await?;
     let done = match &limit {
         None if !tunnel => {
             format!("The limit of {a} and {b} is removed (they have no tunnel with each other)")
@@ -519,15 +511,6 @@ pub(crate) async fn set_tunnel_vlans(
             show(&carries)
         ),
     };
-    if confirm {
-        let c: Confirmed = client.call(Request::Confirm).await?;
-        println!("{done} (network revision {}).", c.revision);
-    } else {
-        println!(
-            "{done} now. Run {} within {} seconds to keep it, otherwise it is rolled back.",
-            wl("confirm"),
-            applied.confirm_within_secs
-        );
-    }
-    Ok(ExitCode::SUCCESS)
+    let local = running.local.clone();
+    send_edit(&client, Some(&running), &network, local, change, &done).await
 }

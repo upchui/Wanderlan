@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use wanderlan_core::api::{self, Request, Status};
 use wanderlan_core::config;
 
-use crate::cli::args::UpnpAction;
+use crate::cli::args::{ChangeArgs, UpnpAction};
 use crate::cli::connect;
 use crate::cli::edit::{Edit, edit_network};
 use crate::report::format_rate;
@@ -25,14 +25,14 @@ pub(crate) async fn breakout(
     except: Option<String>,
     upnp: Option<String>,
     natpmp: Option<String>,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     if site.is_none()
         && uplink.is_none()
         && except.is_none()
         && upnp.is_none()
         && natpmp.is_none()
-        && !confirm
+        && change == ChangeArgs::default()
     {
         return show_breakout(socket).await;
     }
@@ -51,7 +51,7 @@ pub(crate) async fn breakout(
         let u = u.trim().to_string();
         (!u.is_empty() && u != "auto").then_some(u)
     });
-    edit_network(socket, confirm, |network, known| {
+    edit_network(socket, change, |network, known| {
         let id = known.find(&site)?;
         let Some(entry) = network.site_mut(id) else {
             bail!("there is no site \"{site}\"");

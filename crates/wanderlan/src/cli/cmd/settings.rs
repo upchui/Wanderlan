@@ -6,13 +6,13 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum as _;
-use wanderlan_core::api::{ApplyParams, ConfigInput, ConfigTexts, Confirmed, Interface, Request};
+use wanderlan_core::api::{ConfigInput, ConfigTexts, Interface, Request};
 use wanderlan_core::config;
 use wanderlan_core::config::settings::{self, Setting};
 
-use crate::cli::args::SettingName;
-use crate::cli::edit::{running_config, send_apply, send_edit, settle};
-use crate::cli::{connect, wl};
+use crate::cli::args::{ChangeArgs, SettingName};
+use crate::cli::connect;
+use crate::cli::edit::{finish, running_config, send_edit, settle};
 
 /// `wanderlan settings`: shows the settings of this site or changes one,
 /// always of this site (local.toml, or its own ports in the network).
@@ -21,7 +21,7 @@ pub(crate) async fn settings(
     setting: Option<SettingName>,
     value: Option<&str>,
     mode: Option<&str>,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     let client = connect(socket).await?;
     // Only a change waits for a pending one; showing does not.
@@ -29,7 +29,7 @@ pub(crate) async fn settings(
         Some(_) => value.is_some(),
         None => mode.is_some(),
     });
-    if changing {
+    if changing && !change.dry_run {
         settle(&client).await?;
     }
     let running: ConfigTexts = client.call(Request::GetConfig).await?;
@@ -70,7 +70,7 @@ pub(crate) async fn settings(
             return Ok(ExitCode::SUCCESS);
         }
         let local = config::render_local(&local, Some(&network));
-        return send_edit(&client, &network, local, running.revision, confirm, &done).await;
+        return send_edit(&client, Some(&running), &network, local, change, &done).await;
     };
     if mode.is_some() {
         bail!("give one value");
@@ -84,7 +84,7 @@ pub(crate) async fn settings(
         return Ok(ExitCode::SUCCESS);
     }
     let local = config::render_local(&local, Some(&network));
-    send_edit(&client, &network, local, running.revision, confirm, &done).await
+    send_edit(&client, Some(&running), &network, local, change, &done).await
 }
 
 /// The setting a name of the command line stands for (`None`: the mode
@@ -113,10 +113,12 @@ pub(crate) async fn set_trunk(
     socket: &Path,
     site: &str,
     interface: &str,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     let client = connect(socket).await?;
-    settle(&client).await?;
+    if !change.dry_run {
+        settle(&client).await?;
+    }
     let running: ConfigTexts = client.call(Request::GetConfig).await?;
     if !running.configured {
         bail!("this site is not part of a network");
@@ -192,18 +194,6 @@ pub(crate) async fn set_trunk(
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let applied = send_apply(
-        &client,
-        ApplyParams {
-            config: ConfigInput {
-                network: running.network,
-                local: config::render_local(&local, Some(&network)),
-            },
-            base_revision: Some(running.revision),
-            timeout_secs: None,
-        },
-    )
-    .await?;
     let done = if own {
         format!("The default trunk is {}", local.trunk.join(", "))
     } else if !local.tunnel_trunks.contains_key(&site_id) {
@@ -217,22 +207,10 @@ pub(crate) async fn set_trunk(
     for note in &moved {
         println!("{note}.");
     }
-    if confirm && risky.is_empty() {
-        let _: Confirmed = client.call(Request::Confirm).await?;
-        println!("{done}.");
-    } else if confirm {
-        // Confirming now would keep a change that cuts this site off.
-        println!(
-            "{done} now, not confirmed: the tunnels run over it. Check that they stay up, then run {} within {} seconds, otherwise it is rolled back.",
-            wl("confirm"),
-            applied.confirm_within_secs
-        );
-    } else {
-        println!(
-            "{done} now. Run {} within {} seconds to keep it, otherwise it is rolled back.",
-            wl("confirm"),
-            applied.confirm_within_secs
-        );
-    }
-    Ok(ExitCode::SUCCESS)
+    let config = ConfigInput {
+        network: running.network,
+        local: config::render_local(&local, Some(&network)),
+    };
+    let hold = (!risky.is_empty()).then_some("the tunnels run over it");
+    finish(&client, config, running.revision, change, &done, hold).await
 }

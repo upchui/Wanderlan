@@ -3,6 +3,7 @@
 mod cli;
 mod client;
 mod hostinfo;
+mod problems;
 mod report;
 mod service;
 mod tui;

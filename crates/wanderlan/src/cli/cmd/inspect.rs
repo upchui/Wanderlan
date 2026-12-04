@@ -392,3 +392,119 @@ pub(crate) async fn vlan(socket: &Path, vid: &str, json: bool) -> Result<ExitCod
     }
     Ok(ExitCode::SUCCESS)
 }
+
+/// The levels of a monitoring check, with their exit codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Ok,
+    Warning,
+    Critical,
+    Unknown,
+}
+
+impl Level {
+    fn code(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Warning => 1,
+            Self::Critical => 2,
+            Self::Unknown => 3,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Ok => "OK",
+            Self::Warning => "WARNING",
+            Self::Critical => "CRITICAL",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+/// `wanderlan check`: the problems of this site (see
+/// [`crate::problems::problems`]) as a monitoring check. Never an error:
+/// what goes wrong is its answer.
+pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duration) -> ExitCode {
+    use crate::client::ClientError;
+    use crate::problems::{Problem, Severity, problems};
+    let answer = tokio::time::timeout(timeout, async {
+        let client = connect(socket).await?;
+        Ok::<Status, anyhow::Error>(client.call(Request::Status).await?)
+    })
+    .await;
+    let (level, summary, list): (Level, String, Vec<Problem>) = match answer {
+        Err(_) => (
+            Level::Critical,
+            format!(
+                "the daemon did not answer within {}",
+                humantime::format_duration(timeout)
+            ),
+            Vec::new(),
+        ),
+        // Not running or gone: the site does not work. Anything else (no
+        // permission, no such network) says nothing about it.
+        Ok(Err(e)) => {
+            let level = match e.downcast_ref::<ClientError>() {
+                Some(
+                    ClientError::NotRunning { .. }
+                    | ClientError::Connect { .. }
+                    | ClientError::Closed,
+                ) => Level::Critical,
+                _ => Level::Unknown,
+            };
+            (level, format!("{e:#}"), Vec::new())
+        }
+        Ok(Ok(st)) => {
+            let list = problems(&st);
+            let level = match list.iter().map(|p| p.severity).max() {
+                None => Level::Ok,
+                Some(Severity::Warning) => Level::Warning,
+                Some(Severity::Critical) => Level::Critical,
+            };
+            let summary = if list.is_empty() {
+                let up = st.peers.iter().filter(|p| p.reachable).count();
+                format!(
+                    "site {}, {up} tunnel{} up",
+                    st.site.as_deref().unwrap_or("?"),
+                    if up == 1 { "" } else { "s" }
+                )
+            } else {
+                list.iter()
+                    .map(|p| p.short.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            (level, summary, list)
+        }
+    };
+    if json {
+        let severity = |s: Severity| match s {
+            Severity::Warning => "warning",
+            Severity::Critical => "critical",
+        };
+        let problems: Vec<serde_json::Value> = list
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "level": severity(p.severity),
+                    "short": p.short,
+                    "text": p.text,
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "level": level.word().to_lowercase(),
+            "code": level.code(),
+            "summary": summary,
+            "problems": problems,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!("{}: {summary}", level.word());
+        for p in &list {
+            println!("  {}", p.text);
+        }
+    }
+    ExitCode::from(level.code())
+}

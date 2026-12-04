@@ -38,6 +38,19 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Check this site for monitoring (Nagios, Icinga, a systemd timer): a
+    /// line OK, WARNING or CRITICAL with what is wrong, then a line per
+    /// problem. Exit code 0 (OK), 1 (WARNING), 2 (CRITICAL: also a daemon
+    /// that does not run or answer), 3 (UNKNOWN: no permission, no such
+    /// network).
+    Check {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        /// How long to wait for the daemon's answer.
+        #[arg(long, default_value = "10s", value_parser = humantime::parse_duration)]
+        timeout: Duration,
+    },
     /// Check a network.toml (and optionally a local.toml) for errors.
     Validate {
         /// The network.toml to check.
@@ -56,9 +69,8 @@ pub enum Command {
         /// local.toml to apply (default: the running one).
         #[arg(long)]
         local: Option<PathBuf>,
-        /// Time to confirm, e.g. 60s (default: commit_timeout).
-        #[arg(long, value_parser = humantime::parse_duration)]
-        timeout: Option<Duration>,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Make the pending change permanent.
     Confirm,
@@ -166,17 +178,15 @@ pub enum Command {
     Online {
         /// The site.
         site: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Take a site offline: its tunnels go down until it is online again.
     Offline {
         /// The site.
         site: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Set who changes the tunnel of a client to its server: its VLANs,
     /// mappings, the VLANs of that tunnel, breakouts and online state.
@@ -191,9 +201,8 @@ pub enum Command {
         /// "server", "client" or "both"; without it: who does now.
         #[arg(value_parser = ["server", "client", "both"])]
         changes: Option<String>,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Rename a site: this site always, a client of this site too.
     /// Everything that names it follows, on every site.
@@ -204,9 +213,8 @@ pub enum Command {
         site: String,
         /// Its new name (a-z, 0-9 and -, at most 12 characters).
         new_name: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Make a site a server (connected with the other servers) or a client
     /// of another site (its only tunnel leads there).
@@ -221,9 +229,8 @@ pub enum Command {
         /// For "client": its server, the site it is plugged into.
         #[arg(value_name = "SERVER")]
         uplink: Option<String>,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Set the own VLANs of a site: on its trunk and towards its own clients
     /// only, never towards its server. A site may always set its own.
@@ -235,9 +242,8 @@ pub enum Command {
         site: String,
         /// VLANs, e.g. 50,60-70, or "none".
         vlans: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// The local internet breakout of VLANs of a client: their public IPv4
     /// and IPv6 destinations leave through that site's own uplink
@@ -275,9 +281,8 @@ pub enum Command {
         /// open a port to another).
         #[arg(long, value_parser = ["on", "off"])]
         natpmp: Option<String>,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Limit the VLANs of the tunnel between two sites (on top of the VLANs
     /// both take part in), or lift the limit ("all"). "none": the tunnel
@@ -292,9 +297,8 @@ pub enum Command {
         other: String,
         /// VLANs, e.g. 30-40; "all" (no limit) or "none".
         vlans: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Sites by hand: add one, remove one, or set its VLANs. A new site
     /// usually joins with an invitation instead (`wanderlan invite`).
@@ -313,9 +317,8 @@ pub enum Command {
         /// VLANs, e.g. native,10-50, or "all" (every VLAN and the untagged
         /// traffic).
         vlans: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// VLAN mappings: a VLAN of the network (the source VLAN) has another
     /// ID on the trunk of one site (the mapped VLAN), or is untagged there
@@ -341,9 +344,8 @@ pub enum Command {
         value: Option<String>,
         /// For tunnel-mode: nat or auto (without it: shown).
         mode: Option<String>,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// The trunk ports: of the tunnel to a site (a segment of its own on this
     /// site; "default": the default trunk again), or with this site's own
@@ -356,9 +358,8 @@ pub enum Command {
         site: String,
         /// Local interfaces (e.g. ens20 or ens20,ens21), or "default".
         interface: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Start a new network with this site as its first site, like the
     /// setup in `wanderlan`; other sites join with `wanderlan invite`.
@@ -381,9 +382,8 @@ pub enum Command {
         /// the untagged traffic).
         #[arg(long)]
         vlans: Option<String>,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Join an existing network with an invitation.
     ///
@@ -432,6 +432,22 @@ pub enum Command {
     },
 }
 
+/// How a change is applied: the flags every command that changes the
+/// configuration takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::Args)]
+pub struct ChangeArgs {
+    /// Confirm the change right away.
+    #[arg(long, conflicts_with = "dry_run")]
+    pub confirm: bool,
+    /// Only show what would change (the diff and what the check finds);
+    /// nothing is applied.
+    #[arg(long, conflicts_with = "timeout")]
+    pub dry_run: bool,
+    /// Time to confirm, e.g. 60s (default: the commit timeout).
+    #[arg(long, value_parser = humantime::parse_duration, conflicts_with = "confirm")]
+    pub timeout: Option<Duration>,
+}
+
 /// What `wanderlan forward` does.
 #[derive(Debug, Subcommand)]
 pub enum ForwardAction {
@@ -475,9 +491,8 @@ pub enum ForwardAction {
         /// Add it switched off.
         #[arg(long)]
         off: bool,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Remove a forward: its number in the list, or its name.
     Remove {
@@ -485,9 +500,8 @@ pub enum ForwardAction {
         site: String,
         /// Its number (as listed) or its name.
         which: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Switch a forward on again.
     On {
@@ -495,9 +509,8 @@ pub enum ForwardAction {
         site: String,
         /// Its number (as listed) or its name.
         which: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Switch a forward off (it stays in the list).
     Off {
@@ -505,9 +518,8 @@ pub enum ForwardAction {
         site: String,
         /// Its number (as listed) or its name.
         which: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 }
 
@@ -639,9 +651,8 @@ pub enum SiteAction {
         /// Its VLANs, e.g. 10,20; default: those of the network.
         #[arg(long)]
         vlans: Option<String>,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Remove a site with its VLAN mappings and tunnel limits (with its
     /// clients only with --with-clients).
@@ -653,9 +664,8 @@ pub enum SiteAction {
         /// for good; they join again as new sites.
         #[arg(long)]
         with_clients: bool,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Set the VLANs of a site; "default": those of the network.
     Vlans {
@@ -663,9 +673,8 @@ pub enum SiteAction {
         name: String,
         /// VLANs, e.g. 10,20 or native,30-40, or "default".
         vlans: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Set the address a site is reached at in the transport network (its
     /// server decides; a server: every server).
@@ -675,9 +684,8 @@ pub enum SiteAction {
         /// Its address in the transport network (e.g. the VPN), IPv4 or
         /// IPv6.
         address: IpAddr,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 }
 
@@ -694,9 +702,8 @@ pub enum MapAction {
         source: u16,
         /// Its ID on the trunk of the site, or "native" (untagged there).
         mapped: String,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Delete the mapping of a source VLAN at a site.
     #[command(alias = "delete", alias = "remove", alias = "rm")]
@@ -706,9 +713,8 @@ pub enum MapAction {
         /// The source VLAN of the mapping.
         #[arg(value_parser = clap::value_parser!(u16).range(1..=4094))]
         source: u16,
-        /// Confirm the change right away.
-        #[arg(long)]
-        confirm: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 }
 
@@ -798,7 +804,24 @@ mod tests {
         assert!(matches!(
             parse(&["site", "rm", "lab", "--confirm"]),
             Some(Command::Site {
-                action: SiteAction::Remove { confirm: true, .. }
+                action: SiteAction::Remove {
+                    change: ChangeArgs { confirm: true, .. },
+                    ..
+                }
+            })
+        ));
+        assert!(matches!(
+            parse(&["vlans", "10-20", "--dry-run"]),
+            Some(Command::Vlans {
+                change: ChangeArgs { dry_run: true, .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["apply", "--confirm"]),
+            Some(Command::Apply {
+                change: ChangeArgs { confirm: true, .. },
+                ..
             })
         ));
         assert!(matches!(
@@ -818,6 +841,10 @@ mod tests {
             &["speedtest", "lab", "--seconds", "60"],
             &["speedtest", "lab", "--seconds", "0"],
             &["perf", "--seconds", "31"],
+            // A dry run applies nothing to confirm.
+            &["vlans", "all", "--dry-run", "--confirm"],
+            &["online", "lab", "--dry-run", "--timeout", "2m"],
+            &["online", "lab", "--confirm", "--timeout", "2m"],
         ] {
             assert!(
                 Args::try_parse_from(std::iter::once("wanderlan").chain(wrong.iter().copied()))
@@ -825,5 +852,59 @@ mod tests {
                 "{wrong:?}"
             );
         }
+    }
+
+    /// docs/cli.md names every command, its subcommands and their flags;
+    /// the flags of the changes (`--confirm`, `--dry-run`, `--timeout`) in
+    /// the paragraph that names the commands taking them.
+    #[test]
+    fn the_command_reference_names_every_command_and_flag() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md");
+        let doc = std::fs::read_to_string(&path).expect("docs/cli.md");
+        let shared = doc
+            .split("\n\n")
+            .find(|p| p.contains("`--dry-run` applies nothing"))
+            .expect("the paragraph on the flags of the changes")
+            .replace('\n', " ");
+        let mut missing = Vec::new();
+        let args = Args::command();
+        for long in args.get_arguments().filter_map(clap::Arg::get_long) {
+            if !doc.contains(&format!("--{long}")) {
+                missing.push(format!("--{long}"));
+            }
+        }
+        let flags = |c: &clap::Command, top: &str, rows: &str, missing: &mut Vec<String>| {
+            let changes = c.get_arguments().any(|a| a.get_long() == Some("dry-run"));
+            for long in c.get_arguments().filter_map(clap::Arg::get_long) {
+                let found = if changes && ["confirm", "dry-run", "timeout"].contains(&long) {
+                    shared.contains(&format!("`{top}`"))
+                } else {
+                    rows.contains(&format!("--{long}"))
+                };
+                if !found {
+                    missing.push(format!("{} --{long}", c.get_name()));
+                }
+            }
+        };
+        for sub in args.get_subcommands() {
+            let top = sub.get_name();
+            let rows: Vec<&str> = doc
+                .lines()
+                .filter(|l| l.contains(&format!("`wanderlan {top}")))
+                .collect();
+            let rows = rows.join("\n");
+            if rows.is_empty() {
+                missing.push(format!("wanderlan {top}"));
+                continue;
+            }
+            flags(sub, top, &rows, &mut missing);
+            for action in sub.get_subcommands() {
+                if !rows.contains(action.get_name()) {
+                    missing.push(format!("wanderlan {top} {}", action.get_name()));
+                }
+                flags(action, top, &rows, &mut missing);
+            }
+        }
+        assert!(missing.is_empty(), "docs/cli.md lacks {missing:#?}");
     }
 }

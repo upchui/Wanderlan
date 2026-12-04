@@ -11,7 +11,7 @@ mod diff;
 mod draft;
 mod filter;
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 mod form;
 pub(crate) mod format;
 mod help;

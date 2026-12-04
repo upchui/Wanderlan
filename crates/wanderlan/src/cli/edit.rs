@@ -7,10 +7,12 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use wanderlan_core::api::{
     Applied, ApplyParams, ChangeSource, ConfigInput, ConfigTexts, Confirmed, Request, Status,
+    Validation,
 };
 use wanderlan_core::config;
 use wanderlan_core::identity::SiteId;
 
+use crate::cli::args::ChangeArgs;
 use crate::cli::{connect, wl};
 use crate::client::Client;
 
@@ -55,10 +57,10 @@ pub(super) async fn settle(client: &Client) -> Result<()> {
 pub(super) async fn edit_site(
     socket: &Path,
     site: &str,
-    confirm: bool,
+    change: ChangeArgs,
     edit: impl FnOnce(&mut config::Site, &Known) -> Result<Edit>,
 ) -> Result<ExitCode> {
-    edit_network(socket, confirm, site_edit(site, edit)).await
+    edit_network(socket, change, site_edit(site, edit)).await
 }
 
 /// Like [`edit_site`] for an edit that only shows (it returns
@@ -68,7 +70,7 @@ pub(super) async fn show_site(
     site: &str,
     edit: impl FnOnce(&mut config::Site, &Known) -> Result<Edit>,
 ) -> Result<ExitCode> {
-    run_edit(socket, false, false, site_edit(site, edit)).await
+    run_edit(socket, false, ChangeArgs::default(), site_edit(site, edit)).await
 }
 
 /// The edit of one site as an edit of the network.
@@ -133,10 +135,10 @@ pub(super) enum Edit {
 /// and applies it like the TUI would. Who may is checked by the daemon.
 pub(super) async fn edit_network(
     socket: &Path,
-    confirm: bool,
+    change: ChangeArgs,
     edit: impl FnOnce(&mut config::Network, &Known) -> Result<Edit>,
 ) -> Result<ExitCode> {
-    run_edit(socket, true, confirm, edit).await
+    run_edit(socket, true, change, edit).await
 }
 
 /// [`edit_network`]; `wait`: first wait for a pending change (see
@@ -144,11 +146,12 @@ pub(super) async fn edit_network(
 async fn run_edit(
     socket: &Path,
     wait: bool,
-    confirm: bool,
+    change: ChangeArgs,
     edit: impl FnOnce(&mut config::Network, &Known) -> Result<Edit>,
 ) -> Result<ExitCode> {
     let client = connect(socket).await?;
-    if wait {
+    // A dry run compares with what runs, also a change still pending.
+    if wait && !change.dry_run {
         settle(&client).await?;
     }
     let running: ConfigTexts = client.call(Request::GetConfig).await?;
@@ -170,7 +173,7 @@ async fn run_edit(
         }
         Edit::Done(done) => {
             let local = running.local.clone();
-            send_edit(&client, &network, local, running.revision, confirm, &done).await
+            send_edit(&client, Some(&running), &network, local, change, &done).await
         }
     }
 }
@@ -197,37 +200,92 @@ pub(super) async fn send_apply(client: &Client, params: ApplyParams) -> Result<A
     }
 }
 
-/// Applies an edited network (and `local.toml`), confirmed right away or
-/// with the usual countdown.
+/// Applies an edited network (and `local.toml`) in place of `running`
+/// (`None`: the first configuration), confirmed right away or with the
+/// usual countdown (see [`finish`]). A dry run first says what the daemon
+/// would refuse of who may change what.
 pub(super) async fn send_edit(
     client: &Client,
+    running: Option<&ConfigTexts>,
     network: &config::Network,
     local: String,
-    base_revision: u64,
-    confirm: bool,
+    change: ChangeArgs,
     done: &str,
 ) -> Result<ExitCode> {
+    if change.dry_run
+        && let Some(running) = running
+    {
+        let (old, old_local) = running_config(running)?;
+        if let Some(me) = old_local.self_id
+            && let Err(e) = wanderlan_core::policy::check_edit(&old, network, me)
+        {
+            bail!("{e}");
+        }
+    }
+    let config = ConfigInput {
+        network: config::render_network(network),
+        local,
+    };
+    let base_revision = running.map_or(0, |r| r.revision);
+    finish(client, config, base_revision, change, done, None).await
+}
+
+/// Applies a configuration as `change` says: with `--dry-run` only checked
+/// (its diff and diagnostics printed, exit code 1 if it has errors), else
+/// applied, with `--timeout` to confirm, or confirmed right away with
+/// `--confirm` unless `hold` says why not (then the countdown). Prints what
+/// changed on the system.
+pub(super) async fn finish(
+    client: &Client,
+    config: ConfigInput,
+    base_revision: u64,
+    change: ChangeArgs,
+    done: &str,
+    hold: Option<&str>,
+) -> Result<ExitCode> {
+    if change.dry_run {
+        let checked: Validation = client.call(Request::Validate(config)).await?;
+        let (errors, rest): (Vec<_>, Vec<_>) =
+            checked.diagnostics.iter().partition(|d| d.is_error());
+        for d in errors.iter().chain(rest.iter()) {
+            eprintln!("{d}");
+        }
+        print!("{}", checked.diff);
+        if !checked.valid {
+            eprintln!("Would be refused: {done}. Nothing applied (dry run).");
+            return Ok(ExitCode::FAILURE);
+        }
+        println!("Would: {done}. Nothing applied (dry run).");
+        return Ok(ExitCode::SUCCESS);
+    }
     let applied = send_apply(
         client,
         ApplyParams {
-            config: ConfigInput {
-                network: config::render_network(network),
-                local,
-            },
+            config,
             base_revision: Some(base_revision),
-            timeout_secs: None,
+            timeout_secs: change.timeout.map(|t| t.as_secs().max(1)),
         },
     )
     .await?;
-    if confirm {
-        let c: Confirmed = client.call(Request::Confirm).await?;
-        println!("{done} (network revision {}).", c.revision);
-    } else {
-        println!(
+    match hold {
+        None if change.confirm => {
+            let c: Confirmed = client.call(Request::Confirm).await?;
+            println!("{done} (network revision {}).", c.revision);
+        }
+        // Confirming now could keep a change that cuts this site off.
+        Some(why) if change.confirm => println!(
+            "{done} now, not confirmed: {why}. Check that everything still works, then run {} within {} seconds, otherwise it is rolled back.",
+            wl("confirm"),
+            applied.confirm_within_secs
+        ),
+        _ => println!(
             "{done} now. Run {} within {} seconds to keep it, otherwise it is rolled back.",
             wl("confirm"),
             applied.confirm_within_secs
-        );
+        ),
+    }
+    for c in &applied.changes {
+        println!("  {c}");
     }
     Ok(ExitCode::SUCCESS)
 }

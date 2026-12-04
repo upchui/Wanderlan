@@ -9,7 +9,7 @@ use wanderlan_core::api::{ConfigTexts, Request, Status};
 use wanderlan_core::config::{self, Forward, ForwardProto, PortRange};
 use wanderlan_core::forward::{from_text, parse_from, parse_target};
 
-use crate::cli::args::ForwardAction;
+use crate::cli::args::{ChangeArgs, ForwardAction};
 use crate::cli::connect;
 use crate::cli::edit::{Edit, edit_network, running_config};
 
@@ -28,7 +28,7 @@ pub(crate) async fn forward(socket: &Path, action: Option<ForwardAction>) -> Res
             uplink,
             reflection,
             off,
-            confirm,
+            change,
         } => {
             let vlan = if vlan.trim() == "native" {
                 config::NATIVE_VID
@@ -54,7 +54,7 @@ pub(crate) async fn forward(socket: &Path, action: Option<ForwardAction>) -> Res
                 .filter(|u| !u.is_empty() && u != "auto");
             f.reflection = reflection.is_none_or(|r| r == "on");
             f.enabled = !off;
-            edit_network(socket, confirm, |network, known| {
+            edit_network(socket, change, |network, known| {
                 let id = known.find(&site)?;
                 let Some(entry) = network.site_mut(id) else {
                     bail!("there is no site \"{site}\"");
@@ -81,9 +81,9 @@ pub(crate) async fn forward(socket: &Path, action: Option<ForwardAction>) -> Res
         ForwardAction::Remove {
             site,
             which,
-            confirm,
+            change,
         } => {
-            change(socket, &site, &which, confirm, |entry, i| {
+            change_forward(socket, &site, &which, change, |entry, i| {
                 let gone = entry.forward.remove(i);
                 Some(format!("{} forwards {} no more", entry.name, gone.title()))
             })
@@ -92,9 +92,9 @@ pub(crate) async fn forward(socket: &Path, action: Option<ForwardAction>) -> Res
         ForwardAction::On {
             site,
             which,
-            confirm,
+            change,
         } => {
-            change(socket, &site, &which, confirm, |entry, i| {
+            change_forward(socket, &site, &which, change, |entry, i| {
                 let f = &mut entry.forward[i];
                 (!f.enabled).then(|| {
                     f.enabled = true;
@@ -106,9 +106,9 @@ pub(crate) async fn forward(socket: &Path, action: Option<ForwardAction>) -> Res
         ForwardAction::Off {
             site,
             which,
-            confirm,
+            change,
         } => {
-            change(socket, &site, &which, confirm, |entry, i| {
+            change_forward(socket, &site, &which, change, |entry, i| {
                 let f = &mut entry.forward[i];
                 f.enabled.then(|| {
                     f.enabled = false;
@@ -122,14 +122,14 @@ pub(crate) async fn forward(socket: &Path, action: Option<ForwardAction>) -> Res
 
 /// Changes the forward `which` (its number as listed, or its name) of
 /// `site`; `apply` says what it did, `None`: nothing to do.
-async fn change(
+async fn change_forward(
     socket: &Path,
     site: &str,
     which: &str,
-    confirm: bool,
+    change: ChangeArgs,
     apply: impl FnOnce(&mut config::Site, usize) -> Option<String>,
 ) -> Result<ExitCode> {
-    edit_network(socket, confirm, |network, known| {
+    edit_network(socket, change, |network, known| {
         let id = known.find(site)?;
         let Some(entry) = network.site_mut(id) else {
             bail!("there is no site \"{site}\"");

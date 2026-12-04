@@ -1,0 +1,236 @@
+//! What is wrong at a site, read from its status: the status line of the
+//! terminal UI and `wanderlan check` say it in the same words.
+
+use wanderlan_core::api::{ChangeSource, PortState, SiteState, Status};
+
+/// How bad a problem is (the levels of a monitoring check).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    /// Something to look at; the site works.
+    Warning,
+    /// The site does not work as it should.
+    Critical,
+}
+
+/// One problem of a site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// How bad it is.
+    pub severity: Severity,
+    /// In a few words, for a status line ("2 blocked").
+    pub short: String,
+    /// In full, with what to do.
+    pub text: String,
+}
+
+impl Problem {
+    fn new(severity: Severity, short: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            severity,
+            short: short.into(),
+            text: text.into(),
+        }
+    }
+}
+
+/// The tunnels that should run but do not: down, missing, or without
+/// answers (a site taken offline is meant so).
+fn down(status: &Status) -> Vec<&str> {
+    status
+        .peers
+        .iter()
+        .filter(|p| matches!(p.port_state, PortState::Down | PortState::Missing) || !p.reachable)
+        .filter(|p| p.port_state != PortState::Offline)
+        .map(|p| p.name.as_str())
+        .collect()
+}
+
+/// The problems of the site, the worst kinds first. A change waiting for
+/// confirmation and an unconfigured site are among them; the terminal UI
+/// shows those elsewhere ([`status_line`] leaves them out).
+pub fn problems(status: &Status) -> Vec<Problem> {
+    use Severity::{Critical, Warning};
+    let mut out = Vec::new();
+    if status.state == SiteState::Unconfigured {
+        out.push(Problem::new(
+            Critical,
+            "not configured",
+            "this site is not part of a network",
+        ));
+    }
+    if status.state == SiteState::Error || status.last_error.is_some() {
+        let why = status
+            .last_error
+            .clone()
+            .unwrap_or_else(|| "the site is in error".into());
+        out.push(Problem::new(Critical, "error", why));
+    }
+    if !status.blocked.is_empty() {
+        out.push(Problem::new(
+            Critical,
+            format!("{} blocked", status.blocked.len()),
+            format!(
+                "shut down by the loop guard: {} (`wanderlan unblock <port>` once the loop is gone)",
+                status.blocked.join(", ")
+            ),
+        ));
+    }
+    if let Some(p) = &status.sync_problem {
+        out.push(Problem::new(Warning, "not taken over", p.clone()));
+    }
+    if let Some(p) = &status.address_problem {
+        out.push(Problem::new(Warning, "address not here", p.clone()));
+    }
+    if !status.missing_ports.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!("{} port missing", status.missing_ports.len()),
+            format!(
+                "trunk port missing (unplugged?): {}; the other ports keep working",
+                status.missing_ports.join(", ")
+            ),
+        ));
+    }
+    if !status.conflicts.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!("{} left out", status.conflicts.len()),
+            format!("left out: {}", status.conflicts.join("; ")),
+        ));
+    }
+    if !status.suspect_macs.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!("{} MAC at two sites?", status.suspect_macs.len()),
+            status.suspect_macs.join("; "),
+        ));
+    }
+    let lost: Vec<String> = status
+        .shared_switch
+        .iter()
+        .filter(|x| !x.lost.is_empty())
+        .map(|x| format!("{} ({})", x.here(), x.lost.join(", ")))
+        .collect();
+    if !lost.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            "DHCP lost",
+            format!(
+                "DHCP lost in a switch network shared with a peer: {}",
+                lost.join("; ")
+            ),
+        ));
+    }
+    let refused: Vec<String> = status
+        .peers
+        .iter()
+        .filter_map(|p| p.refused.as_ref().map(|why| format!("{}: {why}", p.name)))
+        .collect();
+    if !refused.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!("{} refused", refused.len()),
+            format!("changes refused by peers: {}", refused.join("; ")),
+        ));
+    }
+    let down = down(status);
+    // Every tunnel that should run is down: the site is cut off.
+    let expected = status
+        .peers
+        .iter()
+        .filter(|p| p.port_state != PortState::Offline)
+        .count();
+    if !down.is_empty() {
+        let severity = if down.len() == expected {
+            Critical
+        } else {
+            Warning
+        };
+        out.push(Problem::new(
+            severity,
+            format!("{} down", down.len()),
+            format!("down or without answers: {}", down.join(", ")),
+        ));
+    }
+    if let Some(p) = &status.pending {
+        let what = match &p.source {
+            ChangeSource::Local => "a change of this site".to_string(),
+            ChangeSource::Sync { peer } => format!("a change from {peer}"),
+            ChangeSource::Join { site } => format!("the join of {site}"),
+        };
+        out.push(Problem::new(
+            Warning,
+            "change pending",
+            format!(
+                "{what} waits for confirmation ({} s left)",
+                p.remaining_secs
+            ),
+        ));
+    }
+    out.sort_by_key(|p| std::cmp::Reverse(p.severity));
+    out
+}
+
+/// The problems in a few words for the status line of the terminal UI,
+/// and the worst level; `None` without any. A pending change and an
+/// unconfigured site are not among them (the banner and the setup show
+/// those).
+pub fn status_line(status: &Status) -> Option<(String, Severity)> {
+    let list: Vec<Problem> = problems(status)
+        .into_iter()
+        .filter(|p| p.short != "change pending" && p.short != "not configured")
+        .collect();
+    let worst = list.iter().map(|p| p.severity).max()?;
+    let words: Vec<&str> = list.iter().map(|p| p.short.as_str()).collect();
+    Some((words.join(", "), worst))
+}
+
+#[cfg(test)]
+mod tests {
+    use wanderlan_core::api::PendingChange;
+
+    use super::*;
+    use crate::tui::fixtures;
+
+    #[test]
+    fn the_status_line_and_the_check_say_the_same() {
+        let status = fixtures::status();
+        let (line, worst) = status_line(&status).expect("problems");
+        // lab is blocked by the loop guard, shop does not answer.
+        assert_eq!(line, "1 blocked, 1 down");
+        assert_eq!(worst, Severity::Critical);
+        let all = problems(&status);
+        assert!(all[0].text.contains("vx-lab"), "{all:?}");
+        assert!(
+            all.iter()
+                .any(|p| p.text.contains("shop") && p.short == "1 down")
+        );
+    }
+
+    #[test]
+    fn a_site_cut_off_is_critical() {
+        let mut status = fixtures::status();
+        status.blocked.clear();
+        assert_eq!(
+            status_line(&status).map(|(_, s)| s),
+            Some(Severity::Warning),
+            "one tunnel of several down"
+        );
+        for p in &mut status.peers {
+            p.reachable = false;
+        }
+        let worst = problems(&status).first().map(|p| p.severity);
+        assert_eq!(worst, Some(Severity::Critical));
+        // A pending change is for the check only.
+        status.pending = Some(PendingChange {
+            remaining_secs: 30,
+            source: ChangeSource::Local,
+        });
+        assert!(
+            problems(&status)
+                .iter()
+                .any(|p| p.short == "change pending")
+        );
+        assert!(!status_line(&status).is_some_and(|(l, _)| l.contains("pending")));
+    }
+}

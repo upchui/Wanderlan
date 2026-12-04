@@ -11,6 +11,7 @@ use wanderlan_core::api::{ConfigTexts, Interface, JoinParams, Joined, Request, S
 use wanderlan_core::config;
 use wanderlan_core::{join, policy};
 
+use crate::cli::args::ChangeArgs;
 use crate::cli::edit::{running_config, send_edit};
 use crate::cli::{connect, wl};
 use crate::client::Client;
@@ -191,7 +192,7 @@ pub(crate) async fn new_network(
     address: Option<IpAddr>,
     trunk: Option<String>,
     vlans: Option<String>,
-    confirm: bool,
+    change: ChangeArgs,
 ) -> Result<ExitCode> {
     let client = connect(socket).await?;
     let st: Status = client.call(Request::Status).await?;
@@ -249,7 +250,9 @@ pub(crate) async fn new_network(
         "Network started: site \"{name}\" at {address}, trunk {trunk}, VLANs {}",
         cfg.network.vlans
     );
-    let code = send_edit(&client, &cfg.network, local, 0, confirm, &done).await?;
-    println!("The other sites join with an invitation: {}.", wl("invite"));
+    let code = send_edit(&client, None, &cfg.network, local, change, &done).await?;
+    if !change.dry_run {
+        println!("The other sites join with an invitation: {}.", wl("invite"));
+    }
     Ok(code)
 }

@@ -10,6 +10,28 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### wanderlan check for monitoring, and --dry-run and --timeout for every change
+
+- `wanderlan check [--json] [--timeout 10s]`: `OK`, `WARNING` or
+  `CRITICAL` with what is wrong, a line per problem, and the exit code of a
+  Nagios plugin (0, 1, 2, or 3 for `UNKNOWN`). A daemon that does not run or
+  answer is `CRITICAL`, no permission or an unknown network `UNKNOWN`. It
+  says the problems in the words of the status line of the terminal UI:
+  both come from one place now. Every tunnel down (none taken offline)
+  turns the status line red.
+- Every command that changes the configuration takes `--confirm`,
+  `--dry-run` and `--timeout <duration>`: `--dry-run` prints the diff
+  against what runs and what the daemon's check finds (exit code 1 if it
+  would be refused; who may change what is checked here too) and applies
+  nothing, without waiting for a pending change (`new --dry-run` adds no
+  network to the box); `--timeout` gives longer (or shorter) to confirm. `apply` takes
+  `--confirm` and `--dry-run` (with files) too. After an apply the commands
+  print what changed on the system.
+- `docs/cli.md` names `check`, `upnp`, `breakout --natpmp`, `settings
+  breakout-fastpath`, `forward list`, `--mouse` and the ranges of
+  `--seconds`; a test checks it against the commands and flags of the
+  command line. troubleshooting.md has a section on monitoring.
+
 ### A speed test in the terminal UI no longer holds up confirm and rollback
 
 - The daemon answers the requests of one connection one after the other: a
