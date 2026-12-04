@@ -10,6 +10,27 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The terminal UI names an unconfirmed change, follows a join, and a speed test says what it means
+
+- After an apply the banner names what was applied where it fits ("the
+  draft (2 changes)", "Commit timeout 2m", "the tunnel to lab through
+  NAT"), and while the change waits `a` shows again what the daemon
+  changed on the system and its warnings; before, that answer was dropped
+  when no review was open (every setting, the trunk ports, `n`). Only the
+  review that applies takes the answer, and a second apply waits for the
+  first.
+- A join in the setup stays on its page ("hq accepted: this site is barn,
+  7 sites. Waiting until hq answers its probes (37 s left)") until it is
+  confirmed (then the Overview) or rolled back: then the summary again,
+  its fields kept, with the ports to open, in the words of `wanderlan join`.
+- `wanderlan speedtest` and `S` say what the result means: the busiest
+  core of a box as the limit, a sender that could not send faster, a
+  tunnel far below TCP with losses (a slow path for its flows: try
+  `tunnel-mode nat`), the transport as the limit, an uplink slower one way,
+  split frames. Each test shows the one before with the same peer for
+  comparison: the daemon keeps the last test per peer (in memory) and
+  answers with `previous` (`SpeedtestResult`, the test itself unchanged).
+
 ### The help bar says when keys are left out, and settings explain in full
 
 - The bar at the bottom of the terminal UI ends in `? more` when not every

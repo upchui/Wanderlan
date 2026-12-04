@@ -164,6 +164,28 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                 &format!("Asking {target} to let this site join ..."),
                 theme::bold(),
             );
+            if let Some(joined) = app.joined() {
+                page.blank();
+                page.text(
+                    &format!(
+                        "{via} accepted: this site is {}, {} sites.",
+                        joined.site,
+                        joined.sites,
+                        via = joined.via
+                    ),
+                    Style::new(),
+                );
+                let left = app
+                    .pending()
+                    .map_or_else(String::new, |p| format!(" ({} s left)", p.remaining_secs));
+                page.text(
+                    &format!(
+                        "Waiting until {} answers its probes{left}; otherwise the join is rolled back.",
+                        joined.via
+                    ),
+                    theme::warn(),
+                );
+            }
         }
     }
     page.error(w.error.as_ref());

@@ -101,11 +101,7 @@ pub(crate) async fn join_network(
             Err(e) => return lost(&e),
         };
         if st.state == SiteState::Unconfigured {
-            bail!(
-                "\"{}\" did not answer in time; the change was rolled back. Check that this site reaches it in the transport network (TCP and UDP {port}, the tunnels UDP {}) and join again (the invitation works again).",
-                joined.via,
-                port.saturating_add(1)
-            );
+            bail!("{}", crate::report::join_rolled_back(&joined.via, port));
         }
         if let Some(p) = &st.pending {
             deadline = std::time::Instant::now() + Duration::from_secs(p.remaining_secs + 10);

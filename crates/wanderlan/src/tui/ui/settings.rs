@@ -155,6 +155,35 @@ fn value(draft: &Draft, key: &str) -> String {
     }
 }
 
+/// What a setting of this host changed from `old` to `new`, in words for
+/// the banner ("Commit timeout 2m", "the trunk to lab").
+pub fn changed(old: &Draft, new: &Draft) -> String {
+    let mut out: Vec<String> = ROWS
+        .iter()
+        .filter(|r| value(old, r.key) != value(new, r.key))
+        .map(|r| format!("{} {}", r.label, value(new, r.key)))
+        .collect();
+    for site in &new.network.sites {
+        let name = new.network.label(site.id);
+        if old.local.tunnel_trunks.get(&site.id) != new.local.tunnel_trunks.get(&site.id) {
+            out.push(format!("the trunk to {name}"));
+        }
+        if old.local.pinned_nat(site.id) != new.local.pinned_nat(site.id) {
+            let how = if new.local.pinned_nat(site.id) {
+                "through NAT"
+            } else {
+                "auto"
+            };
+            out.push(format!("the tunnel to {name} {how}"));
+        }
+    }
+    match out.len() {
+        0 => "a setting of this host".to_string(),
+        1 | 2 => out.join(", "),
+        n => format!("{} and {} more", out[0], n - 1),
+    }
+}
+
 /// The role of this site, who manages it, which sites it manages and which
 /// sites are its clients.
 fn permissions(draft: &Draft) -> [(&'static str, String); 4] {

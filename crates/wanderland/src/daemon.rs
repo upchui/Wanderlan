@@ -556,6 +556,9 @@ struct Controller {
     /// The optimization of the tunnel to each peer (for the status), and
     /// when the peer last said something about one it runs.
     tuning: BTreeMap<SiteId, (api::TuningStatus, Instant)>,
+    /// The last speed test with each peer and when it ended (the next one
+    /// shows it for comparison).
+    speedtests: Arc<std::sync::Mutex<BTreeMap<SiteId, (api::Speedtest, Instant)>>>,
     /// How a client tunnel runs now (direct at an address, or through NAT),
     /// as its test found while that tunnel was measured: taken once the
     /// measurement ended ([`Self::tunnel_direct`]).
@@ -869,6 +872,7 @@ impl Controller {
             calibrations_waiting: BTreeMap::new(),
             calibration_tried: BTreeMap::new(),
             tuning: BTreeMap::new(),
+            speedtests: Arc::default(),
             deferred_direct: BTreeMap::new(),
             tuning_waiters: BTreeMap::new(),
             kept_here: KeptHere::default(),

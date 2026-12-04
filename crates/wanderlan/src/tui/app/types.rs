@@ -280,6 +280,9 @@ pub enum ReviewState {
 pub struct Review {
     /// Source of the configuration.
     pub origin: Origin,
+    /// What it changes in a few words ("the draft (2 changes)", "Commit
+    /// timeout 2m"): the banner and the title name it once applied.
+    pub label: String,
     /// `network.toml` to apply.
     pub network: String,
     /// `local.toml` to apply.
@@ -461,7 +464,7 @@ pub enum Reply {
     /// Answer to `perf`.
     Perf(Box<wanderlan_core::api::Perf>),
     /// Answer to `speedtest`.
-    Speedtest(Box<wanderlan_core::api::Speedtest>),
+    Speedtest(Box<wanderlan_core::api::SpeedtestResult>),
     /// Answer to `upnp_close`.
     UpnpClosed(wanderlan_core::api::UpnpClosed),
     /// An empty answer.

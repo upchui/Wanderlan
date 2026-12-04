@@ -1363,7 +1363,9 @@ fn help_bar_keys_are_explained() {
 
 #[test]
 fn speed_test_window() {
-    use wanderlan_core::api::{SpeedRun, Speedtest, SpeedtestParams};
+    use wanderlan_core::api::{
+        PreviousSpeedtest, SpeedRun, Speedtest, SpeedtestParams, SpeedtestResult,
+    };
     let mut app = connected();
     let name = app.selected_peer().map(|p| p.name.clone()).expect("a peer");
     // S on a peer: a window that waits for the result.
@@ -1423,7 +1425,21 @@ fn speed_test_window() {
             site: name,
             seconds: Some(5),
         }),
-        Reply::Speedtest(Box::new(test)),
+        Reply::Speedtest(Box::new(SpeedtestResult {
+            previous: Some(PreviousSpeedtest {
+                age_secs: 720,
+                test: Speedtest {
+                    runs: vec![
+                        run(None, true, 930_000_000),
+                        run(None, false, 600_000_000),
+                        run(Some(1400), true, 60_000_000),
+                        run(Some(1400), false, 580_000_000),
+                    ],
+                    ..test.clone()
+                },
+            }),
+            test,
+        })),
     );
     assert!(matches!(&app.modal, Some(Modal::Help { .. })));
     key(&mut app, KeyCode::Esc);

@@ -129,6 +129,22 @@ impl App {
             self.say(MessageKind::Error, "Not connected to the daemon.");
             return;
         }
+        // A change of this site waits: what it did, again.
+        if let Some(p) = self.pending()
+            && p.source == ChangeSource::Local
+        {
+            match self.unconfirmed().cloned() {
+                Some(review) => self.modal = Some(Modal::Review(review)),
+                None => {
+                    let text = format!(
+                        "A change is waiting for confirmation ({} s left): c keeps it, r rolls it back; the log (5) lists what it changed.",
+                        p.remaining_secs
+                    );
+                    self.say(MessageKind::Info, text);
+                }
+            }
+            return;
+        }
         if self.refuse_while_busy() || self.blocked_by_pending() {
             return;
         }
@@ -155,8 +171,14 @@ impl App {
             return;
         }
         let Some(draft) = &self.draft else { return };
+        let label = match draft.changes(self.running.as_ref()) {
+            0 => "the draft".to_string(),
+            1 => "the draft (1 change)".to_string(),
+            n => format!("the draft ({n} changes)"),
+        };
         self.modal = Some(Modal::Review(Review {
             origin: Origin::Draft,
+            label,
             network: draft.network_text(),
             local: draft.local_text(),
             base_revision: draft.base_revision,
@@ -239,6 +261,11 @@ impl App {
                 .is_some_and(|p| p.source != ChangeSource::Local);
             return;
         }
+        // One apply at a time: the answer goes to the one that runs.
+        if self.busy.is_some() {
+            self.say(MessageKind::Info, "Still busy; try again in a moment.");
+            return;
+        }
         review.state = ReviewState::Applying;
         if review.origin == Origin::Draft {
             // What comes back if the change is rolled back (also when the
@@ -249,19 +276,23 @@ impl App {
             review.network.clone(),
             review.local.clone(),
             review.base_revision,
+            review.label.clone(),
             fx,
         );
     }
 
     /// Sends a configuration to the daemon; it answers with the countdown.
+    /// `label` says what it changes (see [`Review::label`]).
     fn send_apply(
         &mut self,
         network: String,
         local: String,
         base_revision: u64,
+        label: String,
         fx: &mut Vec<Effect>,
     ) {
         self.apply_when_settled = false;
+        self.applying = Some(label);
         self.busy = Some(Busy::Applying);
         fx.push(Effect::Request(Request::Apply(ApplyParams {
             config: ConfigInput { network, local },
@@ -296,8 +327,36 @@ impl App {
         }
         // The answer is about this one, not about one refused before.
         self.setting_pending = None;
-        self.send_apply(new.network_text(), new.local_text(), new.base_revision, fx);
+        let label = self
+            .running
+            .as_ref()
+            .and_then(Draft::from_running)
+            .map_or_else(
+                || "a setting of this host".to_string(),
+                |old| crate::tui::ui::settings::changed(&old, new),
+            );
+        self.send_apply(
+            new.network_text(),
+            new.local_text(),
+            new.base_revision,
+            label,
+            fx,
+        );
         SettingApply::Sent
+    }
+
+    /// The join of this site that waits for the inviting site (see
+    /// `App::follow_join`).
+    pub fn joined(&self) -> Option<&Joined> {
+        self.join_wait.as_ref().map(|(j, _)| j)
+    }
+
+    /// What the change of this site waiting for confirmation did (the
+    /// answer to its apply from here), while it waits.
+    pub fn unconfirmed(&self) -> Option<&Review> {
+        self.pending()
+            .filter(|p| p.source == ChangeSource::Local)
+            .and(self.unconfirmed.as_ref())
     }
 
     /// True if the apply that runs is that of a setting (see

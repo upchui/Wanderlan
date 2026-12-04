@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use wanderlan_core::api::{
     ApiError, Applied, ApplyParams, ChangeSource, ConfigInput, Confirmed, Event, HistoryParams,
-    Level, PendingChange, Request, ResetReport, SiteState,
+    Level, PendingChange, Request, ResetReport, SiteState, Status,
 };
 use wanderlan_core::config::VlanSet;
 
@@ -602,7 +602,7 @@ fn banner_names_the_source_and_the_remaining_time() {
         remaining_secs: 9,
         source: ChangeSource::Local,
     };
-    let text = banner_text(&local, false);
+    let text = banner_text(&local, false, None, 80);
     assert!(text.contains("UNCONFIRMED CHANGE: rollback in 9 s"));
     assert!(text.contains("c confirm"));
     let synced = PendingChange {
@@ -611,11 +611,26 @@ fn banner_names_the_source_and_the_remaining_time() {
             peer: "office".into(),
         },
     };
-    assert!(banner_text(&synced, false).contains("CHANGE FROM office"));
-    assert!(banner_text(&local, true).contains("Esc, then c"));
+    assert!(banner_text(&synced, false, None, 80).contains("CHANGE FROM office"));
+    assert!(banner_text(&local, true, None, 80).contains("Esc, then c"));
     // A change from a peer settles by itself: no keys offered.
-    assert!(banner_text(&synced, false).contains("confirmed by itself once office answers"));
-    assert!(!banner_text(&synced, false).contains("c confirm"));
+    assert!(
+        banner_text(&synced, false, None, 80).contains("confirmed by itself once office answers")
+    );
+    assert!(!banner_text(&synced, false, None, 80).contains("c confirm"));
+    // What the change did, where it fits; a shows it.
+    let named = banner_text(&local, false, Some("Commit timeout 2m"), 120);
+    assert!(
+        named.contains("UNCONFIRMED: Commit timeout 2m: rollback in 9 s"),
+        "{named}"
+    );
+    assert!(named.contains("a: what it did"), "{named}");
+    let short = banner_text(&local, false, Some("Commit timeout 2m"), 80);
+    assert!(
+        short.contains("UNCONFIRMED CHANGE") && short.contains("a: what"),
+        "{short}"
+    );
+    assert!(short.chars().count() <= 80, "{short}");
 }
 
 #[test]
@@ -710,6 +725,57 @@ fn the_banner_offers_no_c_while_the_nat_search_is_typed() {
     app.update(ch('c'));
     assert!(!app.confirm_keys_live(), "c and r go into the search");
     assert_eq!(app.forwards_filter.input.value(), "c");
+}
+
+#[test]
+fn a_shows_what_the_unconfirmed_change_did() {
+    let mut app = connected();
+    if let Some(d) = &mut app.draft {
+        d.network.vlans = VlanSet::from_range(10, 60);
+        d.revalidate();
+    }
+    app.update(ch('a'));
+    app.update(key(KeyCode::Enter));
+    let applied = Applied {
+        confirm_within_secs: 60,
+        diff: String::new(),
+        changes: vec!["VLANs 51-60 added to br0".into()],
+        warnings: Vec::new(),
+    };
+    app.update(reply(
+        Request::Apply(ApplyParams {
+            config: ConfigInput {
+                network: String::new(),
+                local: String::new(),
+            },
+            base_revision: Some(7),
+            timeout_secs: None,
+        }),
+        Reply::Applied(applied.clone()),
+    ));
+    assert!(
+        app.message
+            .as_ref()
+            .is_some_and(|m| m.text.contains("Applied: the draft (1 change)")),
+        "{:?}",
+        app.message
+    );
+    app.update(key(KeyCode::Esc));
+    with_pending(&mut app, ChangeSource::Local);
+    // Closed: a opens it again, with what the daemon did.
+    app.update(ch('a'));
+    let Some(Modal::Review(review)) = &app.modal else {
+        panic!("{:?}", app.modal);
+    };
+    assert_eq!(review.state, ReviewState::Applied(applied));
+    assert_eq!(review.label, "the draft (1 change)");
+    app.update(key(KeyCode::Esc));
+    // Confirmed: nothing to show any more.
+    app.update(reply(
+        Request::Confirm,
+        Reply::Confirmed(Confirmed { revision: 8 }),
+    ));
+    assert!(app.unconfirmed().is_none());
 }
 
 #[test]
@@ -1409,6 +1475,69 @@ fn the_tunnel_search_can_be_changed_when_nothing_matches() {
     assert!(!app.tunnels_filter.editing);
     app.update(ch('/'));
     assert!(app.tunnels_filter.editing, "/ works without a row");
+}
+
+#[test]
+fn the_setup_says_how_a_join_ended() {
+    use wanderlan_core::api::{JoinParams, Joined};
+    let status = |app: &mut App, s: Status| {
+        app.update(reply(Request::Status, Reply::Status(Box::new(s))));
+    };
+    let start = || {
+        let mut app = App::new("/run/wanderlan/wanderlan.sock", false);
+        app.start();
+        app.update(Msg::Connected);
+        status(&mut app, fixtures::unconfigured_status());
+        app.wizard.target.set("10.8.0.1");
+        app.wizard.step = Step::Joining;
+        app.update(reply(
+            Request::Join(JoinParams {
+                target: "10.8.0.1".into(),
+                code: "K7F3Q-9QX2M".into(),
+                name: "barn".into(),
+                name_is_default: false,
+                trunk: "ens19".into(),
+            }),
+            Reply::Joined(Joined {
+                site: "barn".into(),
+                via: "hq".into(),
+                sites: 7,
+                revision: 8,
+            }),
+        ));
+        // A status from before the join changes nothing.
+        status(&mut app, fixtures::unconfigured_status());
+        assert_eq!(app.wizard.step, Step::Joining);
+        let mut joining = fixtures::status();
+        joining.pending = Some(PendingChange {
+            remaining_secs: 37,
+            source: ChangeSource::Sync { peer: "hq".into() },
+        });
+        status(&mut app, joining);
+        assert_eq!(app.wizard.step, Step::Joining, "still waiting for hq");
+        app
+    };
+    // hq did not answer: rolled back, back to the summary with what to check.
+    let mut app = start();
+    status(&mut app, fixtures::unconfigured_status());
+    assert_eq!(app.wizard.step, Step::Summary);
+    let error = app.wizard.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("\"hq\" did not answer") && error.contains("UDP 51822"),
+        "{error}"
+    );
+    assert_eq!(app.wizard.target.value(), "10.8.0.1", "the fields stay");
+    // hq answered: confirmed, to the overview.
+    let mut app = start();
+    status(&mut app, fixtures::status());
+    assert_eq!(app.view, View::Overview);
+    assert!(
+        app.message
+            .as_ref()
+            .is_some_and(|m| m.text.contains("Joined via hq as barn")),
+        "{:?}",
+        app.message
+    );
 }
 
 #[test]

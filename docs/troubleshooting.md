@@ -43,10 +43,14 @@
   with a mapping. On Proxmox, switch off the firewall (or its MAC filter) on
   the trunk NIC of the wanderlan VM: it drops frames with foreign source MAC
   addresses, which is all bridged traffic.
-* **`wanderlan join` fails**: the code is used up, expired (after a day
-  unless created with `--valid`) or wrong, or TCP on the control port of the
-  inviting site is not reachable. A site that does not come up within the
-  commit timeout is removed again; its code works again.
+* **`wanderlan join` fails** (or the setup of the terminal UI): the code is
+  used up, expired (after a day unless created with `--valid`) or wrong, or
+  TCP on the control port of the inviting site is not reachable. A site the
+  inviting site took in but that does not answer its probes within the
+  commit timeout is removed again, and the join is rolled back; allow UDP on
+  the control port and the tunnel port (control port + 1) between the two
+  boxes, in both firewalls. Its code works again; the setup goes back to its
+  summary with the same fields.
 * <a id="control-probes"></a>**A neighbour "does not answer control probes"**: allow UDP and TCP on the
   control port between the site addresses. "sends control probes of an
   older version of wanderlan" in the log: the two run versions whose

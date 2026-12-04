@@ -59,7 +59,12 @@ pub fn draw(frame: &mut Frame, app: &App) {
         // Without the daemon the seconds are not known.
         let (text, urgent) = if app.is_connected() {
             (
-                banner_text(p, !app.confirm_keys_live()),
+                banner_text(
+                    p,
+                    !app.confirm_keys_live(),
+                    app.unconfirmed().map(|r| r.label.as_str()),
+                    usize::from(banner.width),
+                ),
                 p.remaining_secs <= URGENT_SECS,
             )
         } else {

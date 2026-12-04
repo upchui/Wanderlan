@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use wanderlan_core::api::{
-    ChangeSource, Interface, Invitation, PeerStatus, PendingChange, SiteState, Status,
+    ChangeSource, Interface, Invitation, Joined, PeerStatus, PendingChange, SiteState, Status,
     TrafficPoint, VlanTraffic, VlanTrafficParams,
 };
 use wanderlan_core::identity::SiteId;
@@ -194,11 +194,19 @@ pub struct App {
     /// The review waits for a change from a peer or a join to settle,
     /// then applies.
     apply_when_settled: bool,
+    /// What the apply that runs changes (see [`Review::label`]).
+    applying: Option<String>,
+    /// The answer to the last apply from here, as a review in the state
+    /// Applied: `a` shows it again while the change waits.
+    unconfirmed: Option<Review>,
     /// A join to this site ended; the next configuration tells how.
     join_ended: Option<String>,
     /// This site joined (via, site): the configuration it runs tells who
     /// may take it online.
     joined_hint: Option<(String, String)>,
+    /// The join of this site went through: the setup waits until it is
+    /// confirmed or rolled back (the bool: a configured status was seen).
+    join_wait: Option<(Joined, bool)>,
     wizard_offered: bool,
     in_flight: InFlight,
     seen: Option<(u64, String, bool, SiteState)>,
@@ -263,8 +271,11 @@ impl App {
             applied_draft: None,
             restore_draft: None,
             apply_when_settled: false,
+            applying: None,
+            unconfirmed: None,
             join_ended: None,
             joined_hint: None,
+            join_wait: None,
             wizard_offered: false,
             in_flight: InFlight::default(),
             seen: None,
@@ -501,8 +512,15 @@ impl App {
     }
 }
 
-/// Text of the countdown banner, if a change waits for confirmation.
-pub fn banner_text(pending: &PendingChange, needs_esc: bool) -> String {
+/// Text of the countdown banner, if a change waits for confirmation, at
+/// most `width` long where it can: with what the change did (`label`) and
+/// `a` to show it, if known.
+pub fn banner_text(
+    pending: &PendingChange,
+    needs_esc: bool,
+    label: Option<&str>,
+    width: usize,
+) -> String {
     let what = match &pending.source {
         ChangeSource::Local => "UNCONFIRMED CHANGE".to_string(),
         // Confirmed by the daemon itself once the other side answers.
@@ -524,10 +542,20 @@ pub fn banner_text(pending: &PendingChange, needs_esc: bool) -> String {
     } else {
         "c confirm  |  r roll back now"
     };
-    format!(
-        " {what}: rollback in {} s  |  {keys} ",
-        pending.remaining_secs
-    )
+    let secs = pending.remaining_secs;
+    let plain = format!(" {what}: rollback in {secs} s  |  {keys} ");
+    let Some(label) = label.filter(|_| !needs_esc) else {
+        return plain;
+    };
+    [
+        format!(
+            " UNCONFIRMED: {label}: rollback in {secs} s  |  c confirm  |  r roll back  |  a: what it did "
+        ),
+        format!(" {what}: rollback in {secs} s | c confirm | r roll back | a: what "),
+    ]
+    .into_iter()
+    .find(|t| t.chars().count() <= width)
+    .unwrap_or(plain)
 }
 
 #[cfg(test)]

@@ -101,12 +101,12 @@ pub(crate) async fn speedtest(
     seconds: u32,
     json: bool,
 ) -> Result<ExitCode> {
-    use wanderlan_core::api::{Speedtest, SpeedtestParams};
+    use wanderlan_core::api::{SpeedtestParams, SpeedtestResult};
     let client = connect(socket).await?;
     if !json {
         println!("Measuring for about {} s …", seconds * 6 + 5);
     }
-    let test: Speedtest = client
+    let test: SpeedtestResult = client
         .call(Request::Speedtest(SpeedtestParams {
             site: site.to_string(),
             seconds: Some(seconds),

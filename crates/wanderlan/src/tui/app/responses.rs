@@ -289,7 +289,8 @@ impl App {
             self.seen = Some(seen);
         }
         let had_pending = self.pending().is_some();
-        if had_pending && status.pending.is_none() {
+        let join_ended = self.follow_join(&status);
+        if had_pending && status.pending.is_none() && !join_ended {
             // A join ended: whether the site is there the configuration
             // tells (requested with the status change).
             if let Some(ChangeSource::Join { site }) = self.pending().map(|p| p.source.clone()) {
@@ -342,9 +343,61 @@ impl App {
             .min(count.saturating_sub(1));
     }
 
+    /// How the join of this site goes (after the Joined answer): confirmed
+    /// once the status is configured without a pending change (to the
+    /// overview), rolled back once it is unconfigured again after it was
+    /// configured (back to the summary, with what to check). True when it
+    /// ended now.
+    fn follow_join(&mut self, status: &Status) -> bool {
+        if self.wizard.step != Step::Joining {
+            self.join_wait = None;
+            return false;
+        }
+        let Some((joined, configured)) = &mut self.join_wait else {
+            return false;
+        };
+        if status.state != SiteState::Unconfigured {
+            *configured = true;
+            if status.pending.is_some() {
+                return false;
+            }
+            let text = format!(
+                "Joined via {} as {} ({} sites).",
+                joined.via, joined.site, joined.sites
+            );
+            self.join_wait = None;
+            self.wizard = Wizard::new();
+            self.view = View::Overview;
+            self.say(MessageKind::Success, text);
+            return true;
+        }
+        // A status from before the join is unconfigured too.
+        if !*configured {
+            return false;
+        }
+        let port = wanderlan_core::join::parse_target(
+            self.wizard.target.value(),
+            wanderlan_core::config::DEFAULT_CONTROL_PORT,
+        )
+        .map_or(wanderlan_core::config::DEFAULT_CONTROL_PORT, |t| t.port());
+        let text = crate::report::join_rolled_back(&joined.via, port);
+        self.join_wait = None;
+        self.joined_hint = None;
+        self.wizard.step = Step::Summary;
+        self.wizard.error = Some(text);
+        if self.view != View::Setup {
+            self.say(
+                MessageKind::Error,
+                "The join was rolled back: the setup (6) says what to check.",
+            );
+        }
+        true
+    }
+
     /// The pending change disappeared without a confirm/rollback from here:
     /// the timer ran out or someone else decided.
     fn on_pending_ended(&mut self, state: SiteState, fx: &mut Vec<Effect>) {
+        self.unconfirmed = None;
         if let Some(Modal::Review(review)) = &self.modal
             && matches!(review.state, ReviewState::Applied(_))
         {
@@ -521,23 +574,54 @@ impl App {
     }
 
     fn on_applied(&mut self, applied: Applied, fx: &mut Vec<Effect>) {
-        if self.setting_applying() {
+        let setting = self.setting_applying();
+        if setting {
             self.setting_pending = None;
         }
         self.busy = None;
         let secs = applied.confirm_within_secs;
-        let mut origin = Origin::Draft;
-        if let Some(Modal::Review(review)) = &mut self.modal {
-            origin = review.origin;
-            review.state = ReviewState::Applied(applied);
+        let label = self
+            .applying
+            .take()
+            .unwrap_or_else(|| "the change".to_string());
+        // Only the review that applies gets the answer (not one opened
+        // while a setting was applied).
+        let mut shown = None;
+        if !setting
+            && let Some(Modal::Review(review)) = &mut self.modal
+            && review.state == ReviewState::Applying
+        {
+            review.state = ReviewState::Applied(applied.clone());
             review.scroll = 0;
+            shown = Some(review.clone());
         }
+        let origin = shown.as_ref().map_or(Origin::Draft, |r| r.origin);
+        // Kept for `a` while the change waits (a setting opens no window).
+        self.unconfirmed = Some(shown.unwrap_or_else(|| Review {
+            origin,
+            label: label.clone(),
+            network: String::new(),
+            local: String::new(),
+            base_revision: 0,
+            commit_timeout: std::time::Duration::ZERO,
+            lines: Vec::new(),
+            problems: Vec::new(),
+            scroll: 0,
+            state: ReviewState::Applied(applied.clone()),
+        }));
         if origin == Origin::Wizard {
             self.wizard.step = Step::Applied;
         }
+        let warnings = match applied.warnings.len() {
+            0 => String::new(),
+            1 => ", 1 warning".to_string(),
+            n => format!(", {n} warnings"),
+        };
         self.say(
             MessageKind::Success,
-            format!("Applied. Press c within {secs} s to keep it, otherwise it is rolled back."),
+            format!(
+                "Applied: {label}{warnings}. Press c within {secs} s to keep it (a shows what it did), otherwise it is rolled back."
+            ),
         );
         self.request_status(fx);
         self.request_config(fx);
@@ -581,6 +665,7 @@ impl App {
 
     fn on_confirmed(&mut self, confirmed: &Confirmed, fx: &mut Vec<Effect>) {
         self.busy = None;
+        self.unconfirmed = None;
         self.clear_pending();
         self.applied_draft = None;
         self.restore_draft = None;
@@ -670,13 +755,15 @@ impl App {
         self.vlan_traffic = Some(traffic);
     }
 
+    /// The inviting site took this one in: the setup waits until it is
+    /// confirmed (once that site answers) or rolled back, see
+    /// [`App::follow_join`].
     fn on_joined(&mut self, joined: &Joined, fx: &mut Vec<Effect>) {
-        self.wizard = Wizard::new();
-        self.view = View::Overview;
+        self.join_wait = Some((joined.clone(), false));
         self.say(
             MessageKind::Success,
             format!(
-                "Joined via {via} as {site} ({} sites); confirmed automatically as soon as {via} answers.",
+                "{via} accepted: this site is {site} ({} sites); confirmed as soon as {via} answers.",
                 joined.sites,
                 via = joined.via,
                 site = joined.site,
@@ -764,6 +851,7 @@ impl App {
 
     fn on_rolled_back(&mut self, fx: &mut Vec<Effect>) {
         self.busy = None;
+        self.unconfirmed = None;
         self.clear_pending();
         if self.wizard.step == Step::Applied {
             self.wizard.step = Step::Summary;

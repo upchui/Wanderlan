@@ -102,6 +102,16 @@ pub(crate) fn format_rate(bps: u64) -> String {
     crate::tui::format::rate_unit(bps)
 }
 
+/// Why a join was rolled back and what to check: the inviting site `via`
+/// (at control port `port`) took this site in but did not answer its
+/// probes in time (the command line and the terminal UI say it so).
+pub fn join_rolled_back(via: &str, port: u16) -> String {
+    format!(
+        "\"{via}\" did not answer in time; the change was rolled back. Check that this site reaches it in the transport network (TCP and UDP {port}, the tunnels UDP {}, in both firewalls) and join again (the invitation works again).",
+        port.saturating_add(1)
+    )
+}
+
 /// The findings of `wanderlan perf` as lines (also the terminal UI's).
 pub fn perf_lines(perf: &wanderlan_core::api::Perf) -> Vec<String> {
     use wanderlan_core::api::FindingLevel;
@@ -120,8 +130,205 @@ pub fn perf_lines(perf: &wanderlan_core::api::Perf) -> Vec<String> {
     out
 }
 
-/// The result of `wanderlan speedtest` as lines (also the terminal UI's).
-pub fn speedtest_lines(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
+/// The result of `wanderlan speedtest` as lines (also the terminal UI's):
+/// the table, what it means, and the test before for comparison.
+pub fn speedtest_lines(result: &wanderlan_core::api::SpeedtestResult) -> Vec<String> {
+    let test = &result.test;
+    let mut out = table_lines(test);
+    let verdict = speedtest_verdict(test);
+    if !verdict.is_empty() {
+        out.push(String::new());
+        out.extend(verdict);
+    }
+    if let Some(before) = &result.previous {
+        out.push(String::new());
+        out.extend(comparison(test, before));
+    }
+    out
+}
+
+/// What arrived in one direction: TCP (`frame` none) or the tunnel with the
+/// smallest or the largest frames, if it did not fail.
+fn speed_run(
+    test: &wanderlan_core::api::Speedtest,
+    up: bool,
+    tunnel: Option<bool>,
+) -> Option<&wanderlan_core::api::SpeedRun> {
+    let runs = test
+        .runs
+        .iter()
+        .filter(|r| r.up == up && r.error.is_none() && r.frame.is_some() == tunnel.is_some());
+    match tunnel {
+        None => runs.into_iter().next(),
+        Some(false) => runs.min_by_key(|r| r.frame),
+        Some(true) => runs.max_by_key(|r| r.frame),
+    }
+}
+
+/// `part` of `whole` in percent.
+fn percent(part: u64, whole: u64) -> u64 {
+    part.saturating_mul(100).checked_div(whole).unwrap_or(0)
+}
+
+/// What a speed test means, one finding per direction (and both together),
+/// in the form of `wanderlan perf`: the CPU of the receiver as the limit, a
+/// sender that could not send faster, a tunnel far below TCP with losses
+/// (a slow path for its flows), or the transport as the limit.
+pub fn speedtest_verdict(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
+    let peer = &test.peer;
+    let mut out = Vec::new();
+    let mut say = |level: &str, text: String, fix: Option<String>| {
+        out.push(format!("{level} {text}"));
+        if let Some(fix) = fix {
+            out.push(format!("        → {fix}"));
+        }
+    };
+    for up in [true, false] {
+        let (way, receiver) = if up {
+            (format!("here → {peer}"), peer.clone())
+        } else {
+            (format!("{peer} → here"), "this box".to_string())
+        };
+        let (Some(tcp), Some(fit)) = (speed_run(test, up, None), speed_run(test, up, Some(false)))
+        else {
+            continue;
+        };
+        let share = percent(fit.bits_per_second, tcp.bits_per_second);
+        let lost = match (fit.sent, fit.arrived) {
+            (Some(sent), Some(arrived)) if sent > 0 => {
+                Some(percent(sent.saturating_sub(arrived), sent))
+            }
+            _ => None,
+        };
+        let core = fit.busiest_core.or(tcp.busiest_core);
+        if let Some((n, busy)) = core.filter(|(_, busy)| *busy >= 90) {
+            say(
+                "PROBLEM",
+                format!(
+                    "{way}: core {n} of {receiver} does {busy} % network work at {}: its CPU is the limit, not the network",
+                    format_rate(fit.bits_per_second)
+                ),
+                Some(format!(
+                    "`wanderlan perf` on {receiver} during a test; `wanderlan tune {peer}`"
+                )),
+            );
+        } else if lost == Some(0) && share < 85 {
+            say(
+                "hint   ",
+                format!(
+                    "{way}: everything arrived, the sending box could not send faster ({share} % of TCP); the network may carry more"
+                ),
+                None,
+            );
+        } else if share <= 50 && lost.is_some_and(|l| l >= 1) && core.is_none_or(|(_, b)| b < 60) {
+            say(
+                "PROBLEM",
+                format!(
+                    "{way}: the tunnel carries {share} % of TCP and loses frames: its flows probably take a slow path (IPsec, FastTrack, flow offloading)"
+                ),
+                Some(format!(
+                    "if it runs direct: `wanderlan settings tunnel-mode {peer} nat`, then test again (auto sets it back)"
+                )),
+            );
+        } else if share >= 85 {
+            say(
+                "ok     ",
+                format!(
+                    "{way}: the tunnel carries about as much as TCP ({share} %): the transport is the limit, not wanderlan"
+                ),
+                None,
+            );
+        } else {
+            say(
+                "hint   ",
+                format!("{way}: the tunnel carries {share} % of TCP"),
+                Some(format!(
+                    "`wanderlan perf` on {receiver} during a test says what limits"
+                )),
+            );
+        }
+        // Frames split outside: two parts, put together on one core.
+        if let Some(full) = speed_run(test, up, Some(true))
+            && full.frame != fit.frame
+            && percent(full.bits_per_second, fit.bits_per_second) < 80
+        {
+            say(
+                "hint   ",
+                format!(
+                    "{way}: full frames carry {} % less than frames that fit (split outside); TCP is clamped to fit, UDP (streaming, games) is not",
+                    100 - percent(full.bits_per_second, fit.bits_per_second)
+                ),
+                Some("a transport MTU of at least 1554 avoids it".into()),
+            );
+        }
+    }
+    if let (Some(a), Some(b)) = (speed_run(test, true, None), speed_run(test, false, None)) {
+        let (slow, fast, way) = if a.bits_per_second < b.bits_per_second {
+            (a, b, format!("here → {peer}"))
+        } else {
+            (b, a, format!("{peer} → here"))
+        };
+        let share = percent(slow.bits_per_second, fast.bits_per_second);
+        if share < 75 && slow.busiest_core.is_none_or(|(_, busy)| busy < 90) {
+            say(
+                "hint   ",
+                format!(
+                    "{way} is {} % slower already over TCP: an asymmetric uplink (DSL, cable, LTE) or a busy link, not the tunnel",
+                    100 - share
+                ),
+                None,
+            );
+        }
+    }
+    out
+}
+
+/// The test before next to this one: the tunnel with frames that fit and
+/// TCP, each way.
+fn comparison(
+    test: &wanderlan_core::api::Speedtest,
+    before: &wanderlan_core::api::PreviousSpeedtest,
+) -> Vec<String> {
+    let peer = &test.peer;
+    let age = humantime::format_duration(std::time::Duration::from_secs(before.age_secs));
+    let mut out = vec![format!("Before ({age} ago):")];
+    let mut transport_moved = false;
+    for (tunnel, label) in [(Some(false), "tunnel"), (None, "TCP")] {
+        for up in [true, false] {
+            let way = if up {
+                format!("here → {peer}")
+            } else {
+                format!("{peer} → here")
+            };
+            let (Some(old), Some(new)) = (
+                speed_run(&before.test, up, tunnel),
+                speed_run(test, up, tunnel),
+            ) else {
+                continue;
+            };
+            let (old, new) = (old.bits_per_second, new.bits_per_second);
+            let change = i128::from(new) * 100 / i128::from(old.max(1)) - 100;
+            if tunnel.is_none() && change.abs() > 15 {
+                transport_moved = true;
+            }
+            out.push(format!(
+                "  {label:<6} {way:<22} {} → {} ({change:+} %)",
+                format_rate(old),
+                format_rate(new)
+            ));
+        }
+    }
+    if transport_moved {
+        out.push(
+            "  The transport itself measured differently (TCP): compare the tunnel with care."
+                .into(),
+        );
+    }
+    out
+}
+
+/// The table of a speed test and what it measured.
+fn table_lines(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
     use wanderlan_core::api::SpeedRun;
     let mut out = Vec::new();
     let peer = &test.peer;
@@ -190,4 +397,68 @@ pub fn speedtest_lines(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
 /// Formats a bit rate.
 pub fn rate(bps: u64) -> String {
     format!("{}bit/s", crate::tui::format::rate(bps))
+}
+
+#[cfg(test)]
+mod tests {
+    use wanderlan_core::api::{SpeedRun, Speedtest};
+
+    use super::*;
+
+    fn run(frame: Option<u16>, up: bool, mbit: u64, lost: u64, core: Option<u32>) -> SpeedRun {
+        SpeedRun {
+            frame,
+            up,
+            bits_per_second: mbit * 1_000_000,
+            sent: frame.map(|_| 1000),
+            arrived: frame.map(|_| 1000 - lost * 10),
+            busiest_core: core.map(|share| (3, share)),
+            error: None,
+        }
+    }
+
+    fn test(runs: Vec<SpeedRun>) -> Speedtest {
+        Speedtest {
+            peer: "office".into(),
+            address: "10.8.0.2".into(),
+            seconds: 5,
+            pmtu: None,
+            runs,
+        }
+    }
+
+    #[test]
+    fn the_verdict_names_what_limits() {
+        // Here → office: the tunnel far below TCP with losses (a slow path
+        // for its flows); back: a core of this box at its limit.
+        let lines = speedtest_verdict(&test(vec![
+            run(None, true, 900, 0, None),
+            run(None, false, 880, 0, None),
+            run(Some(1400), true, 60, 5, Some(20)),
+            run(Some(1400), false, 590, 1, Some(97)),
+        ]));
+        assert!(
+            lines[0].starts_with("PROBLEM here → office: the tunnel carries 6 %"),
+            "{lines:#?}"
+        );
+        assert!(lines[1].contains("tunnel-mode office nat"), "{lines:#?}");
+        assert!(
+            lines[2].starts_with("PROBLEM office → here: core 3 of this box"),
+            "{lines:#?}"
+        );
+        // As much as TCP: the transport is the limit; an asymmetric uplink.
+        let lines = speedtest_verdict(&test(vec![
+            run(None, true, 900, 0, None),
+            run(None, false, 300, 0, None),
+            run(Some(1400), true, 860, 1, None),
+            run(Some(1400), false, 290, 1, None),
+        ]));
+        assert!(lines[0].starts_with("ok      here → office"), "{lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("office → here is 67 % slower already over TCP")),
+            "{lines:#?}"
+        );
+    }
 }

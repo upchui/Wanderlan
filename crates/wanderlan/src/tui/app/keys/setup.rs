@@ -101,6 +101,7 @@ impl App {
             .unwrap_or_default();
         self.modal = Some(Modal::Review(Review {
             origin: Origin::Wizard,
+            label: "the setup".into(),
             lines: diff::config_diff(
                 (&old_network, &old_local),
                 (&network_text, &local_text),

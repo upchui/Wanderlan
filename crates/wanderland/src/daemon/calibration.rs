@@ -101,14 +101,29 @@ impl Controller {
             .unwrap_or(api::SPEEDTEST_SECONDS)
             .clamp(1, api::SPEEDTEST_MAX_SECONDS);
         let inputs = self.inputs.clone();
+        let last = self.speedtests.clone();
         tokio::spawn(async move {
             let result = match peer {
                 // Its shaper is lifted meanwhile; what the tunnel carried
                 // towards the peer is what `auto` shapes below.
-                Ok(peer) => crate::speedtest::run(peer, seconds, Some(inputs))
-                    .await
-                    .map_err(ApiError::new)
-                    .and_then(|r| to_value(&r)),
+                Ok(peer) => {
+                    let id = peer.id;
+                    crate::speedtest::run(peer, seconds, Some(inputs))
+                        .await
+                        .map_err(ApiError::new)
+                        .and_then(|test| {
+                            // The one before with this peer, to compare.
+                            let previous = last
+                                .lock()
+                                .ok()
+                                .and_then(|mut l| l.insert(id, (test.clone(), Instant::now())))
+                                .map(|(test, at)| api::PreviousSpeedtest {
+                                    age_secs: at.elapsed().as_secs(),
+                                    test,
+                                });
+                            to_value(&api::SpeedtestResult { test, previous })
+                        })
+                }
                 Err(e) => Err(e),
             };
             let _ = reply.send(result);

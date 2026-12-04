@@ -73,7 +73,7 @@ pub enum Request {
     /// → [`Perf`].
     Perf(PerfParams),
     /// Measures the throughput to a peer: the transport and the tunnel, in
-    /// both directions → [`Speedtest`].
+    /// both directions → [`SpeedtestResult`].
     Speedtest(SpeedtestParams),
     /// Measures with a peer whether spreading the receive work over the
     /// cores (RPS) helps, and keeps the better setting on both → [`Tune`].
@@ -524,6 +524,27 @@ pub struct Speedtest {
     pub pmtu: Option<u16>,
     /// The measurements.
     pub runs: Vec<SpeedRun>,
+}
+
+/// The answer to [`Request::Speedtest`]: the test, and the one before with
+/// the same peer (before and after a change).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedtestResult {
+    /// The test.
+    #[serde(flatten)]
+    pub test: Speedtest,
+    /// The test before with this peer, since the daemon started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<PreviousSpeedtest>,
+}
+
+/// A speed test of before (see [`SpeedtestResult`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviousSpeedtest {
+    /// How long ago it ended, in seconds.
+    pub age_secs: u64,
+    /// The test.
+    pub test: Speedtest,
 }
 
 /// Parameters of [`Request::Tune`].

@@ -18,9 +18,11 @@ const FOOTER_MAX: usize = 8;
 pub fn draw(frame: &mut Frame, app: &App, review: &Review, area: Rect) {
     frame.render_widget(Clear, area);
     let title = match (review.origin, &review.state) {
-        (_, ReviewState::Applied(_)) => " Applied - waiting for confirmation ",
-        (Origin::Draft, _) => " Review: draft against the running configuration ",
-        (Origin::Wizard, _) => " Review: setup against the running configuration ",
+        (_, ReviewState::Applied(_)) => {
+            format!(" Applied: {} - waiting for confirmation ", review.label)
+        }
+        (Origin::Draft, _) => " Review: draft against the running configuration ".to_string(),
+        (Origin::Wizard, _) => " Review: setup against the running configuration ".to_string(),
     };
     let block = titled(title);
     let inner = block.inner(area);

@@ -56,7 +56,11 @@ and new or changed rows are marked `+` or `*`. `a` shows the difference to
 the running configuration (every part of it names the sites whose lines
 change, as in `@@ -18,7 +18,7 @@ site shop`) and applies it; a banner counts down until it is
 confirmed (`c`) or rolled back (`r`, asks first), also while a window is
-open. `x` discards the draft, `q` quits; where a wrong "yes" would lose
+open. The banner names what was applied where it fits (the draft, a
+setting), and while the change waits `a` shows again what it changed on
+the system and the warnings of the daemon. A join in the setup waits on
+its page until the inviting site answers: then the Overview, or, rolled
+back, the summary again with what to check. `x` discards the draft, `q` quits; where a wrong "yes" would lose
 something (reset, discard, roll back, quitting with a draft, closing a form
 with input) Enter means no and only `y` is yes. `B` lists the networks of
 the box and switches to another (`wanderlan --net <name>` starts there); the

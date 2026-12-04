@@ -603,7 +603,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ],
                 Step::Summary => vec![("Enter", "apply / join"), ("Esc", "back")],
                 Step::Applied => vec![("c", "confirm"), ("r", "roll back")],
-                Step::Joining => vec![],
+                Step::Joining => vec![("1-9", "views")],
                 _ => vec![("Up/Down", "choose"), ("Enter", "next"), ("Esc", "back")],
             },
         }
