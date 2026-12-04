@@ -40,8 +40,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   the network it gets (or a newer one announced since). And a network
   that could not be applied there was refused at the first failure,
   though it is tried again after a pause: the push is now answered
-  `busy` while it is tried again, and refused once the pause is the
-  longest (10 minutes).
+  `busy` while it is tried again, and refused from the third failure in
+  a row on (after about a minute and a half; a failure that passes gets
+  two more tries, one that lasts does not keep the change waiting long).
 - The site that sends the change counted the `busy` answers for its
   warning from the first one on, also across pushes that got no answer:
   after those it warned at once, and a later long run of `busy` answers
@@ -234,12 +235,13 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - A site made a client of another one sends that one its changes. While
   the other one did not know the site as its client yet, it answered
   `busy`, also when it would never fetch the site's network: one it had
-  rolled back or refused, one that could not be applied there, or one
-  that does not replace its own. The site sent its change every 5 seconds
-  without end, and nobody was told. The other one answers `busy` now only
-  while it fetches that network, and otherwise refuses the change with
-  the reason; the site takes it back, as before. A change answered `busy`
-  for over a minute is now said once in the events of the site.
+  rolled back or refused, one that could not be applied there (three
+  times in a row), or one that does not replace its own. The site sent
+  its change every 5 seconds without end, and nobody was told. The other
+  one answers `busy` now only while it fetches that network, and
+  otherwise refuses the change with the reason; the site takes it back,
+  as before. A change answered `busy` for over a minute is now said once
+  in the events of the site.
 
 ### A join and the sync also pass a path that loses large packets
 

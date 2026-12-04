@@ -16,6 +16,11 @@ const FETCH_BACKOFF: Duration = Duration::from_secs(30);
 /// The longest pause before a configuration that could not be applied
 /// here is tried again (the pause doubles from [`FETCH_BACKOFF`]).
 const FETCH_BACKOFF_MAX: Duration = Duration::from_secs(600);
+/// The failures in a row after which a configuration that could not be
+/// applied here counts as one that cannot be (see [`fetches`]): a passing
+/// error gets two more tries, a lasting one is known after about a minute
+/// and a half.
+const FAILURES_LASTING: u32 = 3;
 
 /// A configuration of a peer that could not be applied here.
 #[derive(Debug, Clone)]
@@ -1399,8 +1404,8 @@ impl Controller {
 /// uplink a higher revision: this site sends it its own changes), within
 /// the revisions it takes, not rejected here and not one that could not be
 /// applied here for long. Else why not. One that failed here (`failed`) is
-/// tried again after a pause: it is fetched until the pause is the longest
-/// ([`FETCH_BACKOFF_MAX`]; the failure lasts).
+/// tried again after a pause: it is fetched until it failed
+/// [`FAILURES_LASTING`] times in a row (the failure lasts).
 fn fetches(
     kind: TunnelKind,
     ours: &Version,
@@ -1412,7 +1417,7 @@ fn fetches(
     if let Some(failed) = failed.filter(|f| {
         f.revision == revision
             && theirs.fingerprint != ours.fingerprint
-            && f.pause() >= FETCH_BACKOFF_MAX
+            && f.failures >= FAILURES_LASTING
     }) {
         return Err(format!(
             "its network (revision {revision}) cannot be applied here: {}",
@@ -1656,17 +1661,18 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("rolled back or refused here"), "{err}");
         // One that could not be applied here: tried again after a pause,
-        // refused once the pause is the longest (the failure lasts).
+        // refused from the third failure in a row on (the failure lasts).
         let mut failed = SyncFailed {
             revision: 6,
             why: "no such trunk".into(),
             failures: 1,
         };
         let theirs = version(6, "aa");
-        while failed.pause() < FETCH_BACKOFF_MAX {
+        for failures in [1, 2] {
+            failed.failures = failures;
             fetches(TunnelKind::Server, &ours, &theirs, &none, Some(&failed)).unwrap();
-            failed.failures += 1;
         }
+        failed.failures = 3;
         let err = fetches(TunnelKind::Server, &ours, &theirs, &none, Some(&failed)).unwrap_err();
         assert!(err.contains("no such trunk"), "{err}");
         // Not newer: the same revision with the smaller fingerprint, or
