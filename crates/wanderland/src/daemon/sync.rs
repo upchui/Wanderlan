@@ -6,7 +6,7 @@
 use wanderlan_core::config::{Diagnostic, render_network};
 use wanderlan_core::merge3;
 use wanderlan_core::policy;
-use wanderlan_core::signed::Records;
+use wanderlan_core::signed::{Records, Takeback};
 use wanderlan_core::sync;
 
 use super::*;
@@ -288,6 +288,7 @@ impl Controller {
                         self.sync.relayed.clear();
                         self.sync.own_change_up = false;
                         self.signing.added.clear();
+                        self.signing.changed.clear();
                         self.signing.before = Records::default();
                         // But not the signatures signed here since.
                         if self.signing.unsent
@@ -1146,13 +1147,21 @@ impl Controller {
         // Every change signed by a site that may make it (stage 2: else
         // refused). From the uplink, what this site and the sites below it
         // signed may go back: the uplink has the last word on what it knows.
+        // A newer network that replaces this site's change sets back only
+        // what that change changed.
         let from_uplink = self
             .confirmed
             .as_ref()
             .and_then(Config::self_site)
             .and_then(|s| s.uplink)
             == Some(id);
-        let takeback = mode == FetchMode::Resync || from_uplink || lost;
+        let takeback = if mode == FetchMode::Resync || from_uplink {
+            Takeback::All
+        } else if lost {
+            Takeback::Changed
+        } else {
+            Takeback::None
+        };
         let incoming =
             match self.check_signed(id, &network, &received, takeback, mode == FetchMode::Merge) {
                 Ok(incoming) => incoming,

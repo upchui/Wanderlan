@@ -368,10 +368,11 @@ signed it; the signatures travel with the network.
 A site that takes over a network checks every part that changed: it must be
 signed by a site that may change it, as the network the site has says, and
 not be older than the signature it has (an old state sent again; only the
-uplink of a client, or the newer network that replaces a change made here,
-may set back what this site and the sites below it signed, to a state that
-is signed, and remove what their own change added). The site that sends
-the network does not count, nor does the way it came: a server that
+uplink of a client may set back what this site and the sites below it
+signed, to a state that is signed, and remove what their own change added;
+the newer network of another server that replaces a change made here only
+the parts that change changed, to no older state than before it). The site
+that sends the network does not count, nor does the way it came: a server that
 rewrites the network of another server's client signs it with its own key,
 and the others refuse it. A site signs only what it changed itself, and
 parts that were never signed (the network as it was before an update): it

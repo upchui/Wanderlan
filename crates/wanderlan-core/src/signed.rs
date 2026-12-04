@@ -26,8 +26,10 @@
 //! (never above the revision a record comes with); a site does not take a
 //! record older than the one it has (a replay of an old state), except a
 //! signed older state of what it and the sites below it signed, set back by
-//! its uplink or by the newer network that replaces its change. An identity
-//! change carries the consent of the new key ([`Record::consented`]).
+//! its uplink, or by the newer network that replaces its change (only the
+//! parts of that change, to no older state than before it, see
+//! [`Takeback`]). An identity change carries the consent of the new key
+//! ([`Record::consented`]).
 //!
 //! A site that takes over a network checks every unit that changed: it
 //! must carry the signature of a site that may change it, judged by the
@@ -56,8 +58,10 @@ const WORD: &str = "sig ";
 const PROOF: &str = "proof ";
 /// What a signature covers first: another version changes every message.
 const LABEL: &[u8] = b"wanderlan signed unit v1";
-/// Tombstones and identity changes kept at most: a site that comes back
-/// after more of them takes the rest without the history.
+/// Tombstones and identity changes kept at most (the newest). A site that
+/// comes back after more removals or identity changes than that finds no
+/// signature for those it missed: in stage 2 it refuses the network then
+/// (until it is reset and joins again).
 pub const HISTORY: usize = 256;
 
 /// A part of the network that the same sites change (see the module doc).
@@ -536,6 +540,21 @@ impl Record {
             && content(network, &self.unit).is_none()
     }
 
+    /// True if it is history of `network` that a site keeps: a tombstone of
+    /// a site, of the limit of a tunnel between two of its sites (only
+    /// there does its removal count, see [`check`]), or an identity change
+    /// that led to one of its sites. Without checking the signature.
+    fn is_history(&self, network: &Network) -> bool {
+        match self.unit {
+            Unit::Site(_) => self.is_tombstone(network),
+            Unit::Limit([a, b]) => {
+                network.site(a).is_some() && network.site(b).is_some() && self.is_tombstone(network)
+            }
+            Unit::Identity(_, to) => network.site(to).is_some(),
+            _ => false,
+        }
+    }
+
     /// The line of the record (after the header or in a file).
     pub fn line(&self) -> String {
         let proof = self
@@ -662,10 +681,13 @@ impl Records {
     /// Takes over the records of `received` that are valid for `network`
     /// and win over the ones here (an invalid one always loses), where
     /// `may_sign` says their signer may sign them, none numbered after
-    /// `revision` (the revision of the network they came with). Tombstones
-    /// and identity changes that led to a site of the network are history:
-    /// taken where `may_sign` says so or a site of the network signed them.
-    /// Returns true if anything changed.
+    /// `revision` (the revision of the network they came with). The history
+    /// (see `Record::is_history`) is taken where `may_sign` says so, a
+    /// tombstone also where a server of the network signed it (a client
+    /// signs only the removals below it, which come with the change). The
+    /// signatures are checked last, of as many records at most as the
+    /// network has units and history: a text full of made-up records costs
+    /// nothing. Returns true if anything changed.
     pub fn take(
         &mut self,
         received: &Records,
@@ -673,23 +695,34 @@ impl Records {
         revision: u64,
         may_sign: impl Fn(&Record) -> bool,
     ) -> bool {
+        let present: BTreeSet<Unit> = units(network).into_iter().collect();
+        let mut budget = present.len() + HISTORY;
+        let server = |id: SiteId| network.site(id).is_some_and(|s| s.uplink.is_none());
         let mut changed = false;
         for record in received.iter() {
-            if record.seq > revision || record.seq > network.revision || !record.verifies(network) {
+            if record.seq > revision || record.seq > network.revision {
                 continue;
             }
-            let history = record.is_tombstone(network)
-                || matches!(record.unit, Unit::Identity(_, to) if network.site(to).is_some());
+            let history = record.is_history(network);
+            if !history && !present.contains(&record.unit) {
+                continue;
+            }
             let identity = matches!(record.unit, Unit::Identity(..));
             // An identity change only as its check found it (`may_sign`),
-            // a tombstone also from a site of the network.
+            // a tombstone also from a server of the network.
             let taken = if history {
-                record.consented()
-                    && (may_sign(record) || (!identity && network.site(record.signer).is_some()))
+                (may_sign(record) || (!identity && server(record.signer))) && record.consented()
             } else {
                 !identity && may_sign(record)
             };
             if !taken {
+                continue;
+            }
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            if !record.verifies(network) {
                 continue;
             }
             let wins = match self.0.get(&record.unit) {
@@ -722,7 +755,7 @@ impl Records {
             let keep = match unit {
                 Unit::Identity(..) => true,
                 Unit::Site(_) | Unit::Limit(_) => {
-                    content(network, unit).is_none() && record.verifies(network)
+                    record.is_history(network) && record.verifies(network)
                 }
                 _ => false,
             };
@@ -740,8 +773,10 @@ impl Records {
     }
 
     /// What the client `client` gets with its view `view`: the records of
-    /// the units of its view, the identity changes of its sites and the
-    /// tombstones its sites signed (never one of its server's).
+    /// the units of its view, the identity changes of its sites, the
+    /// tombstones of sites its sites signed (never one of its server's: the
+    /// removals of sites outside its view) and those of the limits of the
+    /// tunnels of its view, the one to its server too.
     pub fn for_view(&self, view: &Network, client: SiteId) -> Self {
         let present: BTreeSet<Unit> = units(view).into_iter().collect();
         let uplink = view.site(client).and_then(|s| s.uplink);
@@ -753,7 +788,7 @@ impl Records {
                     _ if present.contains(unit) => true,
                     Unit::Identity(_, to) => view.site(*to).is_some(),
                     Unit::Site(_) => inside(record.signer),
-                    Unit::Limit([a, b]) => inside(*a) && inside(*b),
+                    Unit::Limit([a, b]) => view.site(*a).is_some() && view.site(*b).is_some(),
                     _ => false,
                 })
                 .map(|(u, r)| (*u, r.clone()))
@@ -887,6 +922,24 @@ pub fn rekeys(old: &Network, new: &Network, records: &[&Records]) -> Vec<(SiteId
     out
 }
 
+/// What a site that takes over a network lets go back to an older signed
+/// state of what it and the sites below it signed ([`check`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Takeback {
+    /// Nothing: no record older than the one it has.
+    #[default]
+    None,
+    /// Everything they signed, to any signed state, and what their own
+    /// change added to nothing: a client takes its uplink's network (the
+    /// uplink has the last word on what it knows).
+    All,
+    /// Only the parts their changes changed since a server or the uplink
+    /// last gave this site a network ([`Change::changed`]), each to no
+    /// older state than it had before: the newer network of another server
+    /// replaces a change of this site.
+    Changed,
+}
+
 /// A network a site takes over, to be checked ([`check`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Change<'a> {
@@ -900,14 +953,17 @@ pub struct Change<'a> {
     pub stored: &'a Records,
     /// This site.
     pub me: SiteId,
-    /// From the uplink of this site, or after this site's change was lost:
-    /// what this site and the sites below it signed may go back to an older
-    /// signed state (its uplink has the last word on what it knows), and
-    /// what their own change added (`added`) to nothing.
-    pub takeback: bool,
+    /// What this site and the sites below it signed may go back to an
+    /// older signed state, and what their own change added (`added`) to
+    /// nothing.
+    pub takeback: Takeback,
     /// The sites and tunnel limits a change of this site or of the sites
     /// below it added that may not have been taken over yet.
     pub added: &'a BTreeSet<Unit>,
+    /// The parts a change of this site or of the sites below it changed
+    /// since a server or its uplink last gave it a network, each with the
+    /// number of the record it had before ([`Takeback::Changed`]).
+    pub changed: &'a BTreeMap<Unit, u64>,
     /// The records a change of this site replaced (another site signed
     /// them: the state of a join, say): a takeback may go back to exactly
     /// them.
@@ -1060,8 +1116,15 @@ pub fn check(c: &Change<'_>) -> Checked {
             continue;
         }
         let stored = c.stored.get(&original(&unit));
-        // What this site or a site below it signed, its uplink may set back.
-        let back_ok = c.takeback && stored.is_some_and(|r| mine(r.signer));
+        // What this site or a site below it signed may go back, as far as
+        // the takeback lets it: the lowest number taken then.
+        let floor = match c.takeback {
+            Takeback::None => None,
+            Takeback::All => Some(0),
+            Takeback::Changed => c.changed.get(&original(&unit)).copied(),
+        }
+        .filter(|_| stored.is_some_and(|r| mine(r.signer)));
+        let back_ok = floor.is_some();
         if back_ok && after.is_none() && c.added.contains(&original(&unit)) {
             // Added by a change of its own that was not taken: gone again.
             continue;
@@ -1097,8 +1160,8 @@ pub fn check(c: &Change<'_>) -> Checked {
             ));
             continue;
         }
-        let have = stored.map_or(0, |r| r.seq);
-        if record.seq < have && !back_ok {
+        let have = floor.unwrap_or_else(|| stored.map_or(0, |r| r.seq));
+        if record.seq < have {
             out.problems.push(format!(
                 "{} goes back to an older signed state (number {}, here {have})",
                 what(),

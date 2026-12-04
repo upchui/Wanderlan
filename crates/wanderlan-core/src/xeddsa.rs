@@ -94,20 +94,17 @@ pub fn verify(public: &[u8; 32], message: &[&[u8]], signature: &Signature) -> bo
     let mut s = [0u8; 32];
     s.copy_from_slice(&signature[32..]);
     s[31] &= 0x7f;
-    // s below 2^253.
-    if s[31] & 0xe0 != 0 {
+    // s below the group order: s + order would check too, and the same
+    // signature would go around in two forms.
+    let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s)) else {
         return false;
-    }
+    };
     let mut parts: Vec<&[u8]> = Vec::with_capacity(message.len() + 2);
     parts.push(&cap_r);
     parts.push(&cap_a);
     parts.extend_from_slice(message);
     let h = hash(false, &parts);
-    let check = EdwardsPoint::vartime_double_scalar_mul_basepoint(
-        &h,
-        &-a_point,
-        &Scalar::from_bytes_mod_order(s),
-    );
+    let check = EdwardsPoint::vartime_double_scalar_mul_basepoint(&h, &-a_point, &s);
     check.compress().to_bytes() == cap_r
 }
 
@@ -191,6 +188,20 @@ mod tests {
         let mut big = sig;
         big[63] |= 0x20;
         assert!(!verify(me.id().as_bytes(), &[b"x"], &big));
+        // s plus the group order (the same signature in another form).
+        const ORDER: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+        ];
+        let mut other = sig;
+        let mut carry = 0u16;
+        for (i, byte) in ORDER.iter().enumerate() {
+            let [low, high] = (u16::from(other[32 + i]) + u16::from(*byte) + carry).to_le_bytes();
+            other[32 + i] = low;
+            carry = u16::from(high);
+        }
+        assert_eq!(carry, 0);
+        assert!(!verify(me.id().as_bytes(), &[b"x"], &other));
         // A u that is not below the prime (2^255 - 19 itself).
         let mut prime = [0xffu8; 32];
         prime[0] = 0xed;

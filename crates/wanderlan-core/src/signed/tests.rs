@@ -9,6 +9,8 @@ const RANDOM: [u8; RANDOM_LEN] = [3; RANDOM_LEN];
 static NONE: BTreeSet<Unit> = BTreeSet::new();
 /// No record a change of the checking site replaced.
 static NO_RECORDS: Records = Records(BTreeMap::new());
+/// Nothing a change of the checking site changed.
+static NO_CHANGES: BTreeMap<Unit, u64> = BTreeMap::new();
 
 fn key(n: u8) -> Identity {
     Identity::from_secret([n; 32])
@@ -76,9 +78,10 @@ fn change<'a>(
         received,
         stored,
         me: id(me),
-        takeback: false,
+        takeback: Takeback::None,
         relayed: false,
         added: &NONE,
+        changed: &NO_CHANGES,
         before: &NO_RECORDS,
     }
 }
@@ -325,12 +328,12 @@ fn a_client_checks_its_view_and_takes_back_its_own_change() {
     let mut back = view.clone();
     back.revision = 12;
     let from_uplink = Change {
-        takeback: true,
+        takeback: Takeback::All,
         ..change(&renamed, &back, &stored, &mine, 3)
     };
     assert!(check(&from_uplink).problems.is_empty());
     let found = check(&Change {
-        takeback: false,
+        takeback: Takeback::None,
         ..from_uplink
     });
     assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
@@ -460,7 +463,7 @@ fn a_forged_takeback_is_refused() {
     let mut back = old.clone();
     back.revision = 12;
     let found = check(&Change {
-        takeback: true,
+        takeback: Takeback::All,
         ..change(&mine, &back, &stored, &ours, 1)
     });
     assert!(found.problems.is_empty(), "{:?}", found.problems);
@@ -470,7 +473,7 @@ fn a_forged_takeback_is_refused() {
     forged.site_mut(id(1)).unwrap().ports.control = Some(52999);
     forged.site_mut(id(3)).unwrap().online = false;
     let found = check(&Change {
-        takeback: true,
+        takeback: Takeback::All,
         ..change(&mine, &forged, &stored, &ours, 1)
     });
     assert_eq!(found.problems.len(), 2, "{:?}", found.problems);
@@ -494,7 +497,7 @@ fn a_forged_takeback_is_refused() {
     }
     let own: BTreeSet<Unit> = [Unit::Site(id(7))].into();
     let gone = Change {
-        takeback: true,
+        takeback: Takeback::All,
         added: &own,
         ..change(&added, &back, &stored, &with_g, 1)
     };
@@ -571,7 +574,7 @@ fn a_site_that_joins_moves_its_ports_and_both_ends_agree() {
     back.revision = 13;
     let from_a = at_a.for_view(&view, id(5));
     let takeback = Change {
-        takeback: true,
+        takeback: Takeback::All,
         before: &kept,
         ..change(&moved, &back, &from_a, &at_x, 5)
     };
@@ -664,4 +667,128 @@ fn the_history_of_removed_sites_stays_bounded() {
             .get(&Unit::Site(id(3)))
             .is_none()
     );
+}
+
+/// A server removes the limit of the tunnel to its client: the client gets
+/// the tombstone with its view (its uplink is in it) and takes the change.
+#[test]
+fn a_client_takes_the_removal_of_the_limit_of_its_tunnel() {
+    let mut full = network();
+    full.set_tunnel_limit(id(1), id(3), Some(VlanSet::from_range(10, 20)));
+    let stored_full = signed(&full, 10);
+    let view = crate::view::view_for(&full, id(3));
+    let stored = stored_full.for_view(&view, id(3));
+    let limit = Unit::Limit(crate::config::site_pair(id(1), id(3)));
+    assert!(stored.get(&limit).is_some());
+    let mut removed = full.clone();
+    removed.revision = 11;
+    removed.set_tunnel_limit(id(1), id(3), None);
+    let mut records = stored_full.clone();
+    records.insert(sign(&removed, limit, 11, 1));
+    let now = crate::view::view_for(&removed, id(3));
+    let received = records.for_view(&now, id(3));
+    assert!(received.get(&limit).is_some(), "the tombstone comes along");
+    let found = check(&Change {
+        takeback: Takeback::All,
+        ..change(&view, &now, &received, &stored, 3)
+    });
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    assert!(found.signed.contains(&limit));
+    let mut kept = stored.clone();
+    assert!(kept.take(&received, &now, now.revision, |r| {
+        found.signed.contains(&r.unit)
+    }));
+    kept.settle(&now);
+    assert!(kept.get(&limit).is_some(), "kept as history");
+}
+
+/// A client may not fill the history with tombstones of sites and tunnels
+/// that never were (they would push the real ones out): none is taken, a
+/// real one of a server is.
+#[test]
+fn made_up_tombstones_of_a_client_are_not_taken() {
+    let network = network();
+    let mut have = signed(&network, 10);
+    let may = |r: &Record| signed::may_sign(&network, id(1), r);
+    let mut flood = Records::default();
+    for n in 0..20u16 {
+        let mut bytes = [7u8; 32];
+        bytes[..2].copy_from_slice(&n.to_be_bytes());
+        let made_up = SiteId::from_bytes(bytes);
+        flood.insert(sign(&network, Unit::Site(made_up), 10, 3));
+        let pair = crate::config::site_pair(made_up, id(3));
+        flood.insert(sign(&network, Unit::Limit(pair), 10, 3));
+    }
+    assert!(!have.take(&flood, &network, 10, may));
+    flood.insert(sign(&network, Unit::Site(id(8)), 10, 2));
+    assert!(have.take(&flood, &network, 10, may));
+    have.settle(&network);
+    assert!(have.get(&Unit::Site(id(8))).is_some(), "b's tombstone");
+    assert_eq!(have.len(), units(&network).len() + 1);
+}
+
+/// The newer network of another server replaces a change of this server:
+/// what that change changed goes back to the state before it, but nothing
+/// else this site signed (the tunnel of its client) to an older state, and
+/// nothing to one older than before the change.
+#[test]
+fn a_lost_change_goes_back_only_where_it_changed() {
+    let old = network();
+    let stored = signed(&old, 10);
+    // a changes its ports; the others have not taken it.
+    let mut mine = old.clone();
+    mine.revision = 11;
+    mine.site_mut(id(1)).unwrap().ports.control = Some(52000);
+    let mut ours = stored.clone();
+    ours.insert(sign(&mine, Unit::Ports(id(1)), 11, 1));
+    let changed: BTreeMap<Unit, u64> = [(Unit::Ports(id(1)), 10)].into();
+    // b's newer network without it: the ports go back.
+    let mut theirs = old.clone();
+    theirs.revision = 12;
+    let lost = Change {
+        takeback: Takeback::Changed,
+        changed: &changed,
+        ..change(&mine, &theirs, &stored, &ours, 1)
+    };
+    let found = check(&lost);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // With c's tunnel at an older state a signed: refused (only the uplink
+    // of a client may set back everything).
+    let mut older = old.clone();
+    older.site_mut(id(3)).unwrap().online = false;
+    let mut replay = theirs.clone();
+    replay.site_mut(id(3)).unwrap().online = false;
+    let mut received = stored.clone();
+    received.insert(sign(&older, Unit::Tunnel(id(3)), 5, 1));
+    let replayed = Change {
+        new: &replay,
+        received: &received,
+        ..lost
+    };
+    let found = check(&replayed);
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    assert!(
+        found.problems[0].contains("goes back to an older signed state"),
+        "{:?}",
+        found.problems
+    );
+    assert!(
+        check(&Change {
+            takeback: Takeback::All,
+            ..replayed
+        })
+        .problems
+        .is_empty()
+    );
+    // Its ports to a state older than before the change: refused.
+    let mut ports = theirs.clone();
+    ports.site_mut(id(1)).unwrap().ports.control = Some(51999);
+    let mut received = stored.clone();
+    received.insert(sign(&ports, Unit::Ports(id(1)), 4, 1));
+    let found = check(&Change {
+        new: &ports,
+        received: &received,
+        ..lost
+    });
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
 }

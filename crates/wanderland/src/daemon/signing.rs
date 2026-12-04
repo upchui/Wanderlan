@@ -33,6 +33,9 @@ const STAGE_2: &str = "stage 2";
 /// signature, a site or tunnel limit a change of this site added.
 const DOUBT: &str = "doubt ";
 const ADDED: &str = "added ";
+/// Before a part a change of this site changed, with the number its record
+/// had before.
+const CHANGED: &str = "changed ";
 /// Before a record a change of this site replaced (in the file).
 const BEFORE: &str = "before ";
 /// Networks refused for their signatures, remembered at most.
@@ -113,6 +116,11 @@ pub(super) struct Signing {
     /// passed on) added, until its uplink or the other servers have it: an
     /// uplink that refuses the change sets them back without a tombstone.
     pub(super) added: BTreeSet<Unit>,
+    /// The parts a change of this site (or of a client it took over)
+    /// changed, with the number of the record each had before, until a
+    /// server or its uplink gives it a network: a newer network of another
+    /// server that replaces the change sets back these, no older.
+    pub(super) changed: BTreeMap<Unit, u64>,
     /// The records of other sites a change of this site replaced (the state
     /// of the join, say), until its uplink or the other servers have the
     /// change: an uplink that refuses it sets them back to exactly these.
@@ -124,6 +132,9 @@ pub(super) struct Signing {
 
 /// Units kept in [`Signing::added`] at most.
 const ADDED_MAX: usize = 256;
+/// Units kept in [`Signing::changed`] at most (a site that no other server
+/// gives a network gathers them).
+const CHANGED_MAX: usize = 4096;
 
 impl Controller {
     /// Reads the records and the stage of the network (at the start).
@@ -138,6 +149,13 @@ impl Controller {
                     }
                     if let Some(unit) = line.strip_prefix(ADDED).and_then(Unit::parse) {
                         self.signing.added.insert(unit);
+                    }
+                    if let Some((seq, unit)) = line
+                        .strip_prefix(CHANGED)
+                        .and_then(|t| t.split_once(' '))
+                        .and_then(|(seq, unit)| Some((seq.parse().ok()?, Unit::parse(unit)?)))
+                    {
+                        self.signing.changed.insert(unit, seq);
                     }
                     if let Some(record) = line.strip_prefix(BEFORE).and_then(Record::parse_line) {
                         self.signing.before.insert(record);
@@ -161,6 +179,9 @@ impl Controller {
         }
         for unit in &self.signing.added {
             text.push_str(&format!("{ADDED}{unit}\n"));
+        }
+        for (unit, seq) in &self.signing.changed {
+            text.push_str(&format!("{CHANGED}{seq} {unit}\n"));
         }
         text.push_str(&self.signing.before.render(BEFORE));
         text.push_str(&self.signing.records.render(""));
@@ -326,8 +347,12 @@ impl Controller {
         let network = &cfg.network;
         let before = self.signing.records.clone();
         let (doubtful, added) = (self.signing.doubtful.clone(), self.signing.added.clone());
-        let kept_before = self.signing.before.clone();
+        let (kept_before, changed) = (self.signing.before.clone(), self.signing.changed.clone());
         let me = cfg.self_id();
+        // The change of a client, taken over here.
+        let merged = incoming
+            .as_ref()
+            .is_some_and(|i| !i.upstream && i.checked.is_some());
         if let Some(Incoming {
             records,
             checked,
@@ -345,8 +370,25 @@ impl Controller {
                 // Taken over there, or set back.
                 self.signing.added.clear();
                 self.signing.before = Records::default();
+                self.signing.changed.clear();
             }
             self.signing.added.extend(added);
+        }
+        // What a change of this site (or of its client) changed, with the
+        // number each part had before.
+        if (own || merged)
+            && let Some(old) = previous
+        {
+            let mut all: BTreeSet<Unit> = signed::units(old).into_iter().collect();
+            all.extend(signed::units(network));
+            for unit in all {
+                if signed::content(old, &unit) != signed::content(network, &unit) {
+                    self.signing
+                        .changed
+                        .entry(unit)
+                        .or_insert_with(|| before.seq(&unit));
+                }
+            }
         }
         let made = match (previous, self.own_id()) {
             (Some(old), Some(id)) => {
@@ -431,6 +473,9 @@ impl Controller {
         if self.signing.added.len() > ADDED_MAX {
             self.signing.added.clear();
         }
+        if self.signing.changed.len() > CHANGED_MAX {
+            self.signing.changed.clear();
+        }
         if !made.is_empty() || !filled.is_empty() {
             self.signing.unsent = true;
         }
@@ -439,6 +484,7 @@ impl Controller {
             || self.signing.doubtful != doubtful
             || self.signing.added != added
             || self.signing.before != kept_before
+            || self.signing.changed != changed
         {
             self.records_changed();
         }
@@ -585,7 +631,7 @@ impl Controller {
         peer: SiteId,
         network: &Network,
         received: &Records,
-        takeback: bool,
+        takeback: signed::Takeback,
         relayed: bool,
     ) -> Result<Incoming, String> {
         let Some(cfg) = &self.confirmed else {
@@ -600,6 +646,7 @@ impl Controller {
             takeback,
             relayed,
             added: &self.signing.added,
+            changed: &self.signing.changed,
             before: &self.signing.before,
         });
         // A client's additions this site passes on to its uplink.
@@ -670,6 +717,8 @@ impl Controller {
             signed::may_sign(network, me, r)
         });
         if taken {
+            // The history stays bounded.
+            self.signing.records.settle(network);
             debug!(
                 "Took over signatures of the network from \"{}\"",
                 self.peer_label(peer)

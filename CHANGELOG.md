@@ -10,6 +10,31 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The signatures keep the history they need and nothing made up
+
+- A client gets the tombstone of the VLAN limit of the tunnel to its
+  server with its view. Without it a client in stage 2 refused for good
+  every network of its server after the server removed that limit.
+- A tombstone without a change of the network is taken only from a server
+  (a client's come with the change that removed the sites below it), and
+  only for a site or for the limit of a tunnel between two sites of the
+  network. A client could fill the history with tombstones of sites that
+  never were and push the real ones out. The parts of a network text are
+  sorted out before their signatures are checked, and no more signatures
+  are checked than the network has parts plus the history; the signatures
+  taken without a change are settled at once (before, only at the next
+  change).
+- The newer network of another server that replaces a change of this
+  site sets back only the parts that change (and the changes of clients
+  taken over with it) changed, to no older state than before it. Before,
+  any server could set back everything this site and its clients had
+  signed by sending a network that does not say what it was made from.
+  The parts and their numbers are kept in `signatures` (`changed` lines)
+  until a server or the uplink gives this site a network.
+- An XEdDSA signature counts only with its scalar below the group order:
+  the same signature with the order added checked too, and could go
+  around in two forms.
+
 ### The path MTU is measured again from its last value
 
 - Every `mtu_probe_interval` (5 min) each end searched the path MTU to
