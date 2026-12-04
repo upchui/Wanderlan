@@ -704,16 +704,29 @@ fn nft_body(specs: &[BreakoutSpec]) -> String {
             spec.router, spec.id
         );
     }
-    // Only out of its uplink (not into other networks of the box).
+    // Only out of its uplink (not into other networks of the box); a family
+    // that does not break out not at all (a device that sends it to the
+    // router anyway would reach the main table of the box).
     for spec in specs {
         for (family, egress) in [("ipv4", &spec.v4), ("ipv6", &spec.v6)] {
-            if let Ok(egress) = egress {
-                let _ = writeln!(
-                    out,
-                    "    iifname \"{}\" meta nfproto {family} oifname != \"{}\" drop",
-                    spec.router,
-                    egress.dev()
-                );
+            match egress {
+                Ok(egress) => {
+                    let _ = writeln!(
+                        out,
+                        "    iifname \"{}\" meta nfproto {family} oifname != \"{}\" drop",
+                        spec.router,
+                        egress.dev()
+                    );
+                }
+                // (One only for port forwards drops everything below.)
+                Err(_) if spec.public => {
+                    let _ = writeln!(
+                        out,
+                        "    iifname \"{}\" meta nfproto {family} drop",
+                        spec.router
+                    );
+                }
+                Err(_) => {}
             }
         }
     }
@@ -2252,6 +2265,10 @@ mod tests {
         assert!(script.contains("iifname \"wlbo10\" ip6 daddr @keep6_10 drop"));
         assert!(script.contains("iifname \"wlbo10\" meta nfproto ipv4 oifname != \"ens18\" drop"));
         assert!(script.contains("type route hook output priority mangle"));
+        assert!(!script.contains("meta nfproto ipv6 drop"), "{script}");
+        // IPv6 that does not break out leaves by no router.
+        let script = nft_script(&[spec(10)], false);
+        assert!(script.contains("iifname \"wlbo10\" meta nfproto ipv6 drop"));
     }
 
     #[test]

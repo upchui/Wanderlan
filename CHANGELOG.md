@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A family that does not break out never leaves by a router
+
+- Where IPv4 or IPv6 of a breakout goes through the tunnel (no IPv6
+  uplink, say), a device that sent that family to the router of the VLAN
+  anyway reached the main routing table of the box and could leave by its
+  default route (Docker's `FORWARD` policy hid that so far). The table of
+  the breakouts now drops such packets.
+
 ### A server shows what the breakouts of its clients do
 
 - Only a client knows what its breakouts do; its server, where they are
