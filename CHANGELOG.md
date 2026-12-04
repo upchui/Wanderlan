@@ -457,11 +457,10 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   search. A later measurement now starts at the last result: where the
   path is as it was, two probes tell (that size arrives, one byte more,
   sent once, does not), else the search goes on above or below it. The
-  probe of fragments goes out after a measurement that found another path
-  MTU, else once an hour. On a path of 1500 some 23 KB per pair of
-  neighbours every 5 minutes become about 3 KB.
-- `wanderlan probe` (`p` in the terminal UI) searches anew, with the
-  probe of fragments.
+  probe of fragments still follows each measurement: a path may begin or
+  stop losing fragments with its MTU the same. On a path of 1500 some
+  23 KB per pair of neighbours every 5 minutes become about 5 KB.
+- `wanderlan probe` (`p` in the terminal UI) searches anew.
 
 ### The control probes are smaller and speak one version
 

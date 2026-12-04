@@ -481,9 +481,9 @@ the devices such as IPsec/ESP or WireGuard, QUIC, video calls) and ping have
 no MSS, and TCP inside a VPN is encrypted: their packets depend on the
 fragments. Some paths lose them (a NAT, a firewall, a provider), and then
 every packet whose tunnel packet is larger than the path is lost, without
-a word to the sender. The box finds such a path: after a measurement of a
-path smaller than a full frame that found another path MTU (else once an
-hour, and with `wanderlan probe`) it sends one more probe of a full frame
+a word to the sender. The box finds such a path: after each measurement of a
+path smaller than a full frame (also one that found the path as it was) it
+sends one more probe of a full frame
 without DF. If it gets no answer, it logs `Fragmented packets to "<peer>"
 are lost on the way` and from then on splits the IPv4 packets towards that
 peer itself: a packet larger than the path MTU − 54 (1446 bytes on a path
