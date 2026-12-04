@@ -68,8 +68,8 @@ const MAX_LINE: u64 = 4096;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest one authenticated exchange may take from this side, whatever
 /// it does: as long as its steps may take together (the connection, the
-/// server's `OK`, its decision on a push and the answer), also for a server
-/// that stops reading a push.
+/// server's `OK`, its decision on a push or a report and the answer), also
+/// for a server that stops reading a push.
 pub(crate) const EXCHANGE_TIMEOUT: Duration =
     Duration::from_secs(4 * TIMEOUT.as_secs() + JOIN_TIMEOUT.as_secs());
 /// Connections served at the same time at most; more are closed at once.
