@@ -732,7 +732,7 @@ impl BreakoutOps for LinuxSystem {
             )
             .await?;
         }
-        cut_closed(specs);
+        cut_closed(specs).await;
         // The routing rules last: with them the rest of a breakout is in
         // place ([`BreakoutState::holds`]).
         for rule in &want.rules {
@@ -769,7 +769,7 @@ impl BreakoutOps for LinuxSystem {
         {
             errors.push(e.to_string());
         }
-        cut_closed(&[]);
+        cut_closed(&[]).await;
         let ours = match self.net.link_flags().await {
             Ok(names) => self.net.ours(&names).await,
             Err(e) => Err(e),
@@ -806,18 +806,21 @@ impl BreakoutOps for LinuxSystem {
 /// Cuts the connections of port forwards and mappings that none of `specs`
 /// lets in any more ([`still_open`]), once their tables are written. A
 /// failure is logged (a kernel without `nf_conntrack_netlink`): the tables
-/// are in place either way.
-fn cut_closed(specs: &[BreakoutSpec]) {
-    let cut = ct::opened().and_then(|found| {
+/// are in place either way. Off the runtime's threads: each answer may take
+/// up to [`ct::TIMEOUT_SECS`].
+async fn cut_closed(specs: &[BreakoutSpec]) {
+    let specs = specs.to_vec();
+    let cut = tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
+        let found = ct::opened()?;
         let closed: Vec<&ct::Found> = found
             .iter()
-            .filter(|f| !still_open(specs, &f.conn))
+            .filter(|f| !still_open(&specs, &f.conn))
             .collect();
-        for f in &closed {
-            ct::delete(f)?;
-        }
+        ct::delete(&closed)?;
         Ok(closed.len())
-    });
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
     match cut {
         Ok(0) => {}
         Ok(n) => tracing::info!(
@@ -899,18 +902,25 @@ mod ct {
         Ok(out)
     }
 
-    /// Deletes the connection `found` (one gone meanwhile is no error).
-    pub(super) fn delete(found: &Found) -> io::Result<()> {
-        let fd = socket()?;
-        let attrs = attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &found.orig);
-        send(
-            &fd,
-            &message(CT_DELETE, NLM_F_REQUEST | NLM_F_ACK, found.family, &attrs),
-        )?;
-        match receive(&fd, |_, _| {}) {
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
-            other => other,
+    /// Deletes the connections `found`, one after the other over one socket
+    /// (one gone meanwhile is no error).
+    pub(super) fn delete(found: &[&Found]) -> io::Result<()> {
+        if found.is_empty() {
+            return Ok(());
         }
+        let fd = socket()?;
+        for f in found {
+            let attrs = attr(CTA_TUPLE_ORIG | NLA_F_NESTED, &f.orig);
+            send(
+                &fd,
+                &message(CT_DELETE, NLM_F_REQUEST | NLM_F_ACK, f.family, &attrs),
+            )?;
+            match receive(&fd, |_, _| {}) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                other => other?,
+            }
+        }
+        Ok(())
     }
 
     /// A message of ctnetlink: the netlink header, that of nfnetlink
