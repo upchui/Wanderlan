@@ -208,6 +208,5 @@ pub(crate) async fn set_trunk(
         network: running.network,
         local: config::render_local(&local, Some(&network)),
     };
-    let hold = (!risky.is_empty()).then_some("the tunnels run over it");
-    finish(&client, config, running.revision, change, &done, hold).await
+    finish(&client, config, running.revision, change, &done, risky).await
 }

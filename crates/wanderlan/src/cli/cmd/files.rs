@@ -1,5 +1,6 @@
 //! The configuration files: checking, writing examples, applying.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -137,7 +138,7 @@ pub(crate) async fn apply(
                 running.revision,
                 change,
                 "apply them",
-                None,
+                BTreeMap::new(),
             )
             .await;
         }

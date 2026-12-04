@@ -228,22 +228,22 @@ pub(super) async fn send_edit(
         local,
     };
     let base_revision = running.map_or(0, |r| r.revision);
-    finish(client, config, base_revision, change, done, None).await
+    finish(client, config, base_revision, change, done, BTreeMap::new()).await
 }
 
 /// Applies a configuration as `change` says: with `--dry-run` only checked
 /// (its diff and diagnostics printed, exit code 1 if it has errors), else
 /// applied, with `--timeout` to confirm, or confirmed right away with
-/// `--confirm` unless `hold` says why not, or a trunk port the daemon warns
-/// of (see [`carrying_box`]; then the countdown). Prints what changed on
-/// the system.
+/// `--confirm` unless a trunk port holds it (then the countdown): one of
+/// `held` (the caller's, each with it in words) or one the daemon warns of
+/// (see [`carrying_box`]). Prints what changed on the system.
 pub(super) async fn finish(
     client: &Client,
     config: ConfigInput,
     base_revision: u64,
     change: ChangeArgs,
     done: &str,
-    hold: Option<&str>,
+    held: BTreeMap<String, String>,
 ) -> Result<ExitCode> {
     if change.dry_run {
         let checked: Validation = client
@@ -274,12 +274,11 @@ pub(super) async fn finish(
         },
     )
     .await?;
-    // A trunk port that carries the box itself holds it too.
-    let warned = carrying_box(&applied.warnings);
-    let why: Vec<&str> = hold
-        .into_iter()
-        .chain(warned.values().map(String::as_str))
-        .collect();
+    // A trunk port that carries the box itself holds it too, each named
+    // once (in the caller's words where it holds it).
+    let mut held_ports = carrying_box(&applied.warnings);
+    held_ports.extend(held);
+    let why: Vec<String> = held_ports.into_values().collect();
     let hold = (!why.is_empty()).then(|| why.join("; "));
     match hold {
         None if change.confirm => {
