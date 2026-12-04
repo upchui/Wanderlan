@@ -36,7 +36,9 @@ const REPORT_AWAITED: Duration = Duration::from_secs(300 + 60);
 pub(super) struct Reporting {
     /// When it looked at its breakouts last.
     checked: Option<Instant>,
-    /// What its server took last: the server, the report and when.
+    /// What its server took last: the server, the report and when. None
+    /// after one that failed: the server may have taken that one (it
+    /// answered too late, or busy), and the one before is to go again.
     taken: Option<(SiteId, Vec<ReportedBreakout>, Instant)>,
     /// What its server did not take last: the server, the report and when.
     failed: Option<(SiteId, Vec<ReportedBreakout>, Instant)>,
@@ -140,23 +142,20 @@ impl Controller {
             Ok(sync_net::PushAnswer::Ok) => {
                 self.reporting.taken = Some((server, report, now));
                 self.reporting.failed = None;
+                return;
             }
-            Ok(answer) => {
-                debug!(
-                    "\"{}\" did not take the state of the breakouts of this site: {answer:?}",
-                    self.peer_label(server)
-                );
-                self.reporting.failed = Some((server, report, now));
-            }
+            Ok(answer) => debug!(
+                "\"{}\" did not take the state of the breakouts of this site: {answer:?}",
+                self.peer_label(server)
+            ),
             // (An older server does not know the report: debug only.)
-            Err(e) => {
-                debug!(
-                    "Cannot report the state of the breakouts of this site to \"{}\": {e}",
-                    self.peer_label(server)
-                );
-                self.reporting.failed = Some((server, report, now));
-            }
+            Err(e) => debug!(
+                "Cannot report the state of the breakouts of this site to \"{}\": {e}",
+                self.peer_label(server)
+            ),
         }
+        self.reporting.taken = None;
+        self.reporting.failed = Some((server, report, now));
     }
 
     /// A server: a client (`peer`, its identity) reported its breakouts.
