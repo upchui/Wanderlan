@@ -60,6 +60,14 @@ dev3=$(jqs site3 '.breakout[0].ipv4.dev')
 wait_eq 40 "site2 shows the breakout of its client site3 as site3 reports it" "true $dev3" \
   jqs site2 '.client_breakouts[] | select(.site == "site3") | .breakouts[] | select(.vid == 44) | "\(.ready) \(.ipv4.dev)"'
 expect_ping c-site3 203.0.113.1 "VLAN 44: IPv4 to the internet through site3's uplink"
+# An admin's rule inserted later, as Docker's documentation shows, comes
+# before those of wanderlan (and drops the answers from the uplink): they
+# go back on top, the admin's stays. (dev3: the uplink, read above.)
+x site3 "iptables -I DOCKER-USER -i $dev3 -j DROP"
+wait_for 30 "site3 puts its rules in DOCKER-USER back on top, before the admin's DROP from $dev3" \
+  x site3 "rules=\$(iptables -S DOCKER-USER) && [ \"\$(sed -n 2,3p <<<\"\$rules\" | grep -c 'wanderlan breakout')\" = 2 ] && [ \"\$(grep -c wanderlan <<<\"\$rules\")\" = 2 ] && grep -q -- '-i $dev3 -j DROP' <<<\"\$rules\""
+expect_ping c-site3 203.0.113.1 "with the admin's rule in DOCKER-USER: IPv4 to the internet still"
+x site3 "iptables -D DOCKER-USER -i $dev3 -j DROP"
 check "the program of trunk0 sends VLAN 44 to its router, no table of the bridge does" \
   x site3 "wl-hooks trunk0 ingress | grep -q ' bo=44' && ! nft list table bridge wanderlan-breakout 2>/dev/null"
 check "the internet sees site3's uplink address, nothing unmasked" \

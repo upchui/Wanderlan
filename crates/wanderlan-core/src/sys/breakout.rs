@@ -1198,16 +1198,17 @@ impl ForwardChains {
 
     /// [`Self::drops`] but the chain `FORWARD` of the families in
     /// `accepted`, whose chain [`DOCKER_USER`] (where Docker's `FORWARD`
-    /// goes first) accepts the packets of the breakouts.
-    pub fn drops_but(&self, accepted: &[Xtables]) -> Vec<String> {
+    /// goes first) accepts the packets of the breakouts; that of a family
+    /// in `failed` with why its rules are not there.
+    pub fn drops_but(&self, accepted: &[Xtables], failed: &[(Xtables, String)]) -> Vec<String> {
+        let forward = |x: &Xtables| chain_text(x.family(), "filter", "FORWARD");
         self.drops
             .iter()
-            .filter(|d| {
-                !accepted
-                    .iter()
-                    .any(|x| **d == chain_text(x.family(), "filter", "FORWARD"))
+            .filter(|d| !accepted.iter().any(|x| **d == forward(x)))
+            .map(|d| match failed.iter().find(|(x, _)| *d == forward(x)) {
+                Some((_, why)) => format!("{d} (wanderlan's rules in {DOCKER_USER} failed: {why})"),
+                None => d.clone(),
             })
-            .cloned()
             .collect()
     }
 }
@@ -1260,8 +1261,8 @@ pub async fn read_forward_chains() -> ForwardChains {
 pub const DOCKER_USER: &str = "DOCKER-USER";
 /// The comment of the rules of the breakouts in [`DOCKER_USER`].
 const DOCKER_COMMENT: &str = "wanderlan breakout";
-/// How long one call of iptables may take.
-const IPTABLES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the rules of one family in [`DOCKER_USER`] may take all told.
+const IPTABLES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A family of iptables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1273,11 +1274,19 @@ pub enum Xtables {
 }
 
 impl Xtables {
-    /// The command.
+    /// The command (whichever tables it writes: the old ones, legacy, too).
     pub fn tool(self) -> &'static str {
         match self {
             Self::V4 => "iptables",
             Self::V6 => "ip6tables",
+        }
+    }
+
+    /// The command that writes the tables in nftables.
+    fn nft_tool(self) -> &'static str {
+        match self {
+            Self::V4 => "iptables-nft",
+            Self::V6 => "ip6tables-nft",
         }
     }
 
@@ -1290,11 +1299,11 @@ impl Xtables {
     }
 }
 
-/// The rules of the breakouts in [`DOCKER_USER`]: out of the routers
-/// everything (the table of the breakouts lets only what goes to public
-/// destinations out of the uplink), into them what answers them and what a
-/// port forward or mapping sends there (DNAT); no new connection from
-/// elsewhere.
+/// The rules of the breakouts in [`DOCKER_USER`], in their order: out of
+/// the routers everything (the table of the breakouts lets only what goes
+/// to public destinations out of the uplink), into them what answers them
+/// and what a port forward or mapping sends there (DNAT); no new connection
+/// from elsewhere.
 fn docker_rules() -> [Vec<String>; 2] {
     let routers = format!("{ROUTER_PREFIX}+");
     let rule = |head: &[&str]| -> Vec<String> {
@@ -1316,68 +1325,180 @@ fn docker_rules() -> [Vec<String>; 2] {
     ]
 }
 
-/// `<iptables> -w 5 <op> DOCKER-USER <rule>`: its exit code (0 done or
-/// there, 1 not there), or an error with what it said.
-async fn iptables(family: Xtables, op: &str, rule: &[String]) -> SysResult<i32> {
-    let what = format!("{} {op} {DOCKER_USER}", family.tool());
-    let run = tokio::process::Command::new(family.tool())
-        .args(["-w", "5", op, DOCKER_USER])
+/// The rules of [`DOCKER_USER`] in the output of `iptables -S
+/// DOCKER-USER`, in their order, each as the words after `-A DOCKER-USER`
+/// (as `-D DOCKER-USER` takes them).
+fn listed_rules(listing: &str) -> Vec<Vec<String>> {
+    listing
+        .lines()
+        .map(words)
+        .filter(|w| w.len() > 2 && w[0] == "-A" && w[1] == DOCKER_USER)
+        .map(|w| w[2..].to_vec())
+        .collect()
+}
+
+/// The words of a line of `iptables -S`: in double quotes one with spaces
+/// (a comment), a backslash before a quote or itself.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let (mut quoted, mut started) = (false, false);
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => (quoted, started) = (!quoted, true),
+            '\\' if quoted => word.extend(chars.next()),
+            c if c.is_whitespace() && !quoted => {
+                if started || !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+                started = false;
+            }
+            c => word.push(c),
+        }
+    }
+    if started || !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+/// Whether a rule (its words) is one of the breakouts (by its comment).
+fn is_docker_rule(rule: &[String]) -> bool {
+    rule.windows(2)
+        .any(|w| w[0] == "--comment" && w[1] == DOCKER_COMMENT)
+}
+
+/// Whether the rules of the breakouts are the first two of the chain, in
+/// their order, and nowhere else. Known by their comment and how they start
+/// (`-i wlbo+`, `-o wlbo+`), not word by word: what iptables prints is not
+/// always what it was given.
+fn docker_rules_first(rules: &[Vec<String>]) -> bool {
+    let starts =
+        |rule: &[String], like: &[String]| is_docker_rule(rule) && rule.get(..2) == like.get(..2);
+    let [into, back] = docker_rules();
+    rules.len() >= 2
+        && starts(&rules[0], &into)
+        && starts(&rules[1], &back)
+        && !rules[2..].iter().any(|r| is_docker_rule(r))
+}
+
+/// `<tool> <op> <rule>`: what it printed, or an error with what it said.
+async fn xtables(tool: &str, op: &[&str], rule: &[String]) -> SysResult<String> {
+    let what = format!("{tool} {}", op.join(" "));
+    let out = tokio::process::Command::new(tool)
+        .args(op)
         .args(rule)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(IPTABLES_TIMEOUT, run)
+        .output()
         .await
-        .map_err(|_| SysError::new(&what, "no answer"))?
         .map_err(|e| SysError::new(&what, e))?;
-    match out.status.code() {
-        Some(code @ (0 | 1)) => Ok(code),
-        _ => Err(SysError::new(
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(SysError::new(
             &what,
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        )),
+            if said.is_empty() {
+                out.status.to_string()
+            } else {
+                said
+            },
+        ))
     }
 }
 
-/// Puts the rules of the breakouts first into Docker's chain
-/// [`DOCKER_USER`] of `family` where they are not yet: else its chain
-/// `FORWARD` drops them. True if it put one there.
-pub async fn ensure_docker_accept(family: Xtables) -> SysResult<bool> {
-    let mut added = false;
-    // Each goes first: the last one first, so they keep their order.
-    for rule in docker_rules().iter().rev() {
-        if iptables(family, "-C", rule).await? == 0 {
-            continue;
-        }
-        if iptables(family, "-I", rule).await? != 0 {
-            return Err(SysError::new(
-                format!("{} -I {DOCKER_USER}", family.tool()),
-                "refused",
-            ));
-        }
-        added = true;
+/// The command that writes the tables of `family` in nftables, where
+/// [`forward_chains`] found Docker's chain: `iptables-nft`, else `iptables`
+/// where it says it is that one (`-V`). None where there is only the one of
+/// the old tables (legacy): its rules would not be in that chain.
+async fn xtables_on_nft(family: Xtables) -> SysResult<&'static str> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if std::env::split_paths(&path).any(|dir| dir.join(family.nft_tool()).is_file()) {
+        return Ok(family.nft_tool());
     }
-    Ok(added)
+    let version = xtables(family.tool(), &["-V"], &[]).await?;
+    if version.contains("nf_tables") {
+        Ok(family.tool())
+    } else {
+        Err(SysError::new(
+            family.nft_tool(),
+            format!(
+                "not found, and {} is not on nftables ({})",
+                family.tool(),
+                version.trim()
+            ),
+        ))
+    }
+}
+
+/// `work` on [`DOCKER_USER`] of `family`, at most [`IPTABLES_TIMEOUT`] all
+/// told.
+async fn within<T>(family: Xtables, work: impl Future<Output = SysResult<T>>) -> SysResult<T> {
+    tokio::time::timeout(IPTABLES_TIMEOUT, work)
+        .await
+        .unwrap_or_else(|_| {
+            Err(SysError::new(
+                format!("{} {DOCKER_USER}", family.tool()),
+                format!("no answer within {} s", IPTABLES_TIMEOUT.as_secs()),
+            ))
+        })
+}
+
+/// The rules of [`DOCKER_USER`], by `tool`.
+async fn list_docker_user(tool: &str) -> SysResult<Vec<Vec<String>>> {
+    Ok(listed_rules(
+        &xtables(tool, &["-w", "5", "-S", DOCKER_USER], &[]).await?,
+    ))
+}
+
+/// Deletes the rules of the breakouts among `rules` (those listed of the
+/// chain), each by its own words: also a copy iptables prints otherwise.
+async fn delete_docker_rules(tool: &str, rules: &[Vec<String>]) -> SysResult<()> {
+    for rule in rules.iter().filter(|r| is_docker_rule(r)) {
+        xtables(tool, &["-w", "5", "-D", DOCKER_USER], rule).await?;
+    }
+    Ok(())
+}
+
+/// Puts the rules of the breakouts into Docker's chain [`DOCKER_USER`] of
+/// `family`, first and in their order: else its chain `FORWARD` drops
+/// them. Where they are not the first two (also where a rule of the admin
+/// came before them since, inserted as Docker's documentation shows), every
+/// copy goes and they go in again on top. One listing where they are in
+/// place. True if it put them there.
+pub async fn ensure_docker_accept(family: Xtables) -> SysResult<bool> {
+    within(family, async {
+        let tool = xtables_on_nft(family).await?;
+        let rules = list_docker_user(tool).await?;
+        if docker_rules_first(&rules) {
+            return Ok(false);
+        }
+        delete_docker_rules(tool, &rules).await?;
+        for (at, rule) in (1..).zip(&docker_rules()) {
+            let at = at.to_string();
+            xtables(tool, &["-w", "5", "-I", DOCKER_USER, &at], rule).await?;
+        }
+        Ok(true)
+    })
+    .await
 }
 
 /// Takes the rules of [`ensure_docker_accept`] out of Docker's chain again,
-/// where it has one (nothing else of it is touched).
+/// every copy, where it has one (nothing else of it is touched).
 pub async fn remove_docker_accept() {
     for family in read_forward_chains().await.docker {
-        for rule in &docker_rules() {
-            // Once each, a few more times in case one got in twice.
-            for _ in 0..4 {
-                match iptables(family, "-D", rule).await {
-                    Ok(0) => {}
-                    Ok(_) => break,
-                    Err(e) => {
-                        tracing::warn!("{e}");
-                        break;
-                    }
-                }
-            }
+        let removed = within(family, async {
+            // Without iptables on nftables none were put there.
+            let Ok(tool) = xtables_on_nft(family).await else {
+                return Ok(());
+            };
+            delete_docker_rules(tool, &list_docker_user(tool).await?).await
+        })
+        .await;
+        if let Err(e) = removed {
+            tracing::warn!("{e}");
         }
     }
 }
@@ -2244,13 +2365,38 @@ mod tests {
         // there (but those that are there go at the end).
         assert_eq!(chains.docker, [Xtables::V4, Xtables::V6]);
         assert_eq!(chains.docker_dropping(), [Xtables::V4]);
-        assert!(chains.drops_but(&chains.docker_dropping()).is_empty());
+        assert!(chains.drops_but(&chains.docker_dropping(), &[]).is_empty());
+        // Where its rules could not go there, the warning says why.
         assert_eq!(
-            docker_rules()[1].join(" "),
-            "-o wlbo+ -m conntrack --ctstate RELATED,ESTABLISHED,DNAT -m comment --comment wanderlan breakout -j ACCEPT"
+            chains.drops_but(&[], &[(Xtables::V4, "no answer".into())]),
+            ["table ip filter chain FORWARD (wanderlan's rules in DOCKER-USER failed: no answer)"]
         );
         // Output that cannot be read is no "none".
         assert!(forward_chains("").is_err());
+    }
+
+    #[test]
+    fn the_rules_in_docker_user_go_back_on_top_where_another_came_first() {
+        // As iptables-nft 1.8.11 lists them, with an admin's rule inserted
+        // later (as Docker's documentation shows) and Docker's RETURN.
+        let ours = "-A DOCKER-USER -i wlbo+ -m comment --comment \"wanderlan breakout\" -j ACCEPT\n\
+            -A DOCKER-USER -o wlbo+ -m conntrack --ctstate RELATED,ESTABLISHED,DNAT -m comment --comment \"wanderlan breakout\" -j ACCEPT\n";
+        let listing = format!(
+            "-N DOCKER-USER\n-A DOCKER-USER -i eth0 ! -s 192.0.2.0/24 -j DROP\n{ours}-A DOCKER-USER -j RETURN\n"
+        );
+        let rules = listed_rules(&listing);
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[1], docker_rules()[0], "as -D takes them");
+        assert_eq!(rules[2], docker_rules()[1]);
+        assert!(!docker_rules_first(&rules));
+        // First and once each: in place. A copy further down is not.
+        let first = listed_rules(&format!("-N DOCKER-USER\n{ours}-A DOCKER-USER -j RETURN\n"));
+        assert!(docker_rules_first(&first));
+        assert!(!docker_rules_first(&listed_rules(&format!("{ours}{ours}"))));
+        assert_eq!(
+            words(r#"-m comment --comment "a \"b\" c" -j ACCEPT"#),
+            ["-m", "comment", "--comment", "a \"b\" c", "-j", "ACCEPT"]
+        );
     }
 
     #[test]

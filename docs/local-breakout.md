@@ -73,7 +73,12 @@ drops, wanderlan puts two rules there, first, for as long as the box has a
 breakout: out of the
 routers (`wlbo+`) everything (its own table lets only what goes to public
 destinations out of the uplink), into them the answers and what a port
-forward or UPnP port sends there. On a box with ufw as well they come before
+forward or UPnP port sends there. It writes them with `iptables-nft` (or
+`iptables` where that is the one on nftables) and checks every 30 s that
+they are still the first two: a rule inserted later (`iptables -I
+DOCKER-USER …`, as Docker's documentation shows) would come before them, so
+they go back on top. Where that fails, the status names Docker's chain and
+says why. On a box with ufw as well they come before
 ufw's rules. Other firewalls (ufw, firewalld) are the admin's: the status
 names their chain, which must let the traffic of `wlbo*` through.
 

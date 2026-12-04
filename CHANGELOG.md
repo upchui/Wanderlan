@@ -10,6 +10,20 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The rules of the breakouts stay first in Docker's chain
+
+- A rule the admin inserted into `DOCKER-USER` after wanderlan's (as
+  Docker's documentation shows: `iptables -I DOCKER-USER -i eth0 … -j
+  DROP`) came before them and silently dropped the answers and port
+  forwards of the breakouts, while the warning stayed hidden. wanderlan
+  now checks in every round that its two rules are the first ones (one
+  `iptables -S` instead of two `-C`) and puts them back on top otherwise.
+- They are written with `iptables-nft` (or `iptables` where that is the
+  one on nftables), never with an `iptables` of the old tables (legacy)
+  that happens to come first in the PATH: there they did not reach
+  Docker's chain. Where they cannot go in, the warning about Docker's
+  `FORWARD` stays and now says why.
+
 ### UPnP ports that waited for their uplink come back only as their gateway takes them
 
 - The ports of a gateway whose uplink was missing for a moment went
