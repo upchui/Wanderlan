@@ -65,8 +65,9 @@ goes through the tunnel as before, and the status says why.
 
 Another firewall of the box that drops forwarded packets stops a breakout
 too. **Docker** does so (the policy of its chain `FORWARD`): where its chain
-`DOCKER-USER` exists (iptables on nftables, its default), wanderlan puts two
-rules there, first, for as long as the box has a breakout: out of the
+`DOCKER-USER` exists (iptables on nftables, its default) and its `FORWARD`
+drops, wanderlan puts two rules there, first, for as long as the box has a
+breakout: out of the
 routers (`wlbo+`) everything (its own table lets only what goes to public
 destinations out of the uplink), into them the answers and what a port
 forward or UPnP port sends there. On a box with ufw as well they come before

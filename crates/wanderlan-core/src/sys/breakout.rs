@@ -1164,11 +1164,25 @@ pub struct ForwardChains {
     /// the breakout's forwarding does not work through them.
     pub drops: Vec<String>,
     /// The families whose table `filter` has Docker's chain
-    /// [`DOCKER_USER`] (iptables on nftables, as Docker uses it).
+    /// [`DOCKER_USER`] (iptables on nftables, as Docker uses it), whether
+    /// its `FORWARD` drops or not.
     pub docker: Vec<Xtables>,
 }
 
 impl ForwardChains {
+    /// The families of [`Self::docker`] whose chain `FORWARD` drops: only
+    /// there the breakouts need rules in [`DOCKER_USER`].
+    pub fn docker_dropping(&self) -> Vec<Xtables> {
+        self.docker
+            .iter()
+            .copied()
+            .filter(|x| {
+                self.drops
+                    .contains(&chain_text(x.family(), "filter", "FORWARD"))
+            })
+            .collect()
+    }
+
     /// [`Self::drops`] but the chain `FORWARD` of the families in
     /// `accepted`, whose chain [`DOCKER_USER`] (where Docker's `FORWARD`
     /// goes first) accepts the packets of the breakouts.
@@ -2206,24 +2220,18 @@ mod tests {
         let json = r#"{"nftables": [{"metainfo": {}},
             {"chain": {"family": "ip", "table": "filter", "name": "FORWARD", "hook": "forward", "policy": "drop"}},
             {"chain": {"family": "ip", "table": "filter", "name": "DOCKER-USER"}},
-            {"chain": {"family": "ip6", "table": "filter", "name": "FORWARD", "hook": "forward", "policy": "drop"}},
+            {"chain": {"family": "ip6", "table": "filter", "name": "FORWARD", "hook": "forward", "policy": "accept"}},
+            {"chain": {"family": "ip6", "table": "filter", "name": "DOCKER-USER"}},
             {"chain": {"family": "inet", "table": "wanderlan-breakout", "name": "forward", "hook": "forward", "policy": "drop"}},
             {"chain": {"family": "inet", "table": "x", "name": "fw", "hook": "forward", "policy": "accept"}}]}"#;
         let chains = forward_chains(json).unwrap();
-        assert_eq!(
-            chains.drops,
-            [
-                "table ip filter chain FORWARD",
-                "table ip6 filter chain FORWARD"
-            ]
-        );
+        assert_eq!(chains.drops, ["table ip filter chain FORWARD"]);
         // Docker's chain of IPv4 accepts the packets of the breakouts: its
-        // FORWARD drops them no more; that of IPv6 still does (no chain).
-        assert_eq!(chains.docker, [Xtables::V4]);
-        assert_eq!(
-            chains.drops_but(&chains.docker),
-            ["table ip6 filter chain FORWARD"]
-        );
+        // FORWARD drops them no more. That of IPv6 drops nothing: no rules
+        // there (but those that are there go at the end).
+        assert_eq!(chains.docker, [Xtables::V4, Xtables::V6]);
+        assert_eq!(chains.docker_dropping(), [Xtables::V4]);
+        assert!(chains.drops_but(&chains.docker_dropping()).is_empty());
         assert_eq!(
             docker_rules()[1].join(" "),
             "-o wlbo+ -m conntrack --ctstate RELATED,ESTABLISHED,DNAT -m comment --comment wanderlan breakout -j ACCEPT"

@@ -3724,12 +3724,12 @@ impl Controller {
             self.forward_drops.clear();
             return;
         }
-        // Docker's chain FORWARD drops what it does not accept: its chain
-        // DOCKER-USER, where it goes first, accepts the packets of the
-        // breakouts (taken out again with them, see `delete_breakout`).
+        // Where Docker's chain FORWARD drops what it does not accept, its
+        // chain DOCKER-USER, where it goes first, accepts the packets of
+        // the breakouts (taken out again with them, see `delete_breakout`).
         let chains = wanderlan_core::sys::breakout::read_forward_chains().await;
         let mut accepted = Vec::new();
-        for family in chains.docker.iter().copied() {
+        for family in chains.docker_dropping() {
             match wanderlan_core::sys::breakout::ensure_docker_accept(family).await {
                 Ok(added) => {
                     if added {
