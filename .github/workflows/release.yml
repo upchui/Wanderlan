@@ -47,6 +47,7 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
       commit: ${{ needs.version.outputs.commit }}
+      binaries: true
 
   release:
     name: GitHub release

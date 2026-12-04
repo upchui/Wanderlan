@@ -10,6 +10,29 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### CI compiles each version once and keeps the compiled dependencies
+
+- The integration and systemd jobs install the .deb of the build job
+  (the build context `artifacts` of the Dockerfile) instead of compiling
+  the release binaries again; the .deb of the commit before, for the
+  update and downgrade, is built in a job of its own at the same time as
+  the build. A run compiled the amd64 binaries four times, two of them
+  one after the other in the systemd job.
+- The dependencies are compiled in stages of their own (`check-deps`,
+  `build-deps`), whose layers the cache of CI keeps; a new cache mount of
+  `target/` starts from them, so CI compiles only the workspace while
+  `Cargo.lock` stays the same. On a build box the cache mounts stay as
+  they are.
+- The checks no longer see `scripts/`, `tests/`, `.github/`, `docker/`
+  and `CHANGELOG.md`: a commit that changes only those finds them in the
+  cache.
+- testnode and systemdnode mount the .deb instead of copying it into a
+  layer, and fetch no package lists for it again.
+- CI runs on pushes to main and on pull requests (and by hand), no longer
+  twice for each push to a branch with an open pull request. A cache that
+  cannot be written no longer fails a build. The artifacts are kept a
+  week and hold only the .deb, unless a release needs the binaries.
+
 ### The acceptance test waits for the tunnel by the status, bench.sh numbers like version.sh
 
 - `tests/repotest/run.sh` waited 30 rounds for an interface `vx-buero`,

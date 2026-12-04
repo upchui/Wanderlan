@@ -2,9 +2,12 @@
 #
 # All builds and tests of wanderlan run in this file's stages:
 #   base      Rust toolchain, musl targets for amd64 and arm64, cargo-deb
+#   deps      the dependencies fetched; check-deps and build-deps compile them
 #   check     cargo fmt --check, cargo clippy -D warnings, cargo test
 #   build     release build for TARGET plus .deb package (output in /out)
-#   artifacts the contents of /out only, for `docker build --output`
+#   artifacts the contents of /out only, for `docker build --output`; a
+#             build context "artifacts" (a directory with the .deb) takes
+#             its place for testnode and systemdnode
 #   testnode  slim Debian with the built .deb installed, simulates a site
 #   pikernel  QEMU for the kernel tests on arm64 kernels (Pi OS, Debian, Ubuntu)
 #   modloader loads the kernel modules for the integration tests
@@ -25,7 +28,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 ENV CARGO_TERM_COLOR=always
 WORKDIR /src
 
-# Pre-build dependencies so that source changes only rebuild the workspace.
+# The dependencies, fetched here and compiled in check-deps and build-deps
+# (the crates of the workspace empty). The builds below keep target/ in a
+# cache mount, which a builder of CI starts without (its cache, type=gha,
+# keeps layers, not cache mounts): a new cache mount starts as the target/
+# of those stages (from=), so CI compiles only the workspace while
+# Cargo.lock stays the same. A cache mount that is there stays as it is.
 FROM base AS deps
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo .cargo
@@ -38,14 +46,21 @@ RUN mkdir -p crates/wanderlan-core/src crates/wanderland/src crates/wanderlan/sr
  && echo 'fn main() {}' > crates/wanderlan/src/main.rs \
  && cargo fetch --locked
 
+FROM deps AS check-deps
+RUN cargo clippy --workspace --all-targets --locked --offline \
+ && cargo test --workspace --no-run --locked --offline
+
 FROM deps AS check
-COPY . .
+# Everything but what the checks neither compile nor read (.github, docker,
+# scripts, tests, CHANGELOG.md): a commit that changes only those finds the
+# checks in the cache.
+COPY --exclude=.github --exclude=docker --exclude=scripts --exclude=tests --exclude=CHANGELOG.md . .
 # The cache of target/ is shared by every build on the box (also of other
 # worktrees, whose outputs may be newer than these sources): the sources of
 # the workspace are made newer than anything in it, so cargo compiles them
 # anew (the dependencies stay cached). One build at a time takes it
 # (sharing=locked): two at once could test each other's binaries.
-RUN --mount=type=cache,target=/src/target,id=wanderlan-target-check,sharing=locked \
+RUN --mount=type=cache,target=/src/target,id=wanderlan-target-check,sharing=locked,from=check-deps,source=/src/target \
     find crates -name '*.rs' -exec touch {} + \
  && cargo fmt --all --check \
  && cargo clippy --workspace --all-targets --locked --offline -- -D warnings \
@@ -56,17 +71,13 @@ RUN --mount=type=cache,target=/src/target,id=wanderlan-target-check,sharing=lock
 # WANDERLAN_VERSION overrides the version from Cargo.toml (binaries, package
 # version and file names: the package is named exactly like the version);
 # WANDERLAN_COMMIT is the commit `--version` names. Both come from
-# scripts/version.sh, in CI and in the local scripts.
-FROM deps AS build
+# scripts/version.sh, in CI and in the local scripts. build-deps compiles
+# the dependencies for the target (see deps) and keeps the target in
+# /rust-target for build.
+FROM deps AS build-deps
 ARG TARGETARCH
 ARG RUST_TARGET=""
-ARG WANDERLAN_VERSION=""
-ARG WANDERLAN_COMMIT=""
-COPY . .
-# (The sources made newer than the shared cache, as for `check`.)
-RUN --mount=type=cache,target=/src/target,id=wanderlan-target-build,sharing=locked \
-    set -eu; \
-    find crates -name '*.rs' -exec touch {} +; \
+RUN set -eu; \
     target="${RUST_TARGET}"; \
     if [ -z "$target" ]; then \
       case "${TARGETARCH:-amd64}" in \
@@ -75,6 +86,18 @@ RUN --mount=type=cache,target=/src/target,id=wanderlan-target-build,sharing=lock
         *) echo "unsupported architecture ${TARGETARCH}" >&2; exit 1 ;; \
       esac; \
     fi; \
+    echo "$target" > /rust-target; \
+    cargo build --release --locked --offline --target "$target" -p wanderland -p wanderlan
+
+FROM build-deps AS build
+ARG WANDERLAN_VERSION=""
+ARG WANDERLAN_COMMIT=""
+COPY . .
+# (The sources made newer than the shared cache, as for `check`.)
+RUN --mount=type=cache,target=/src/target,id=wanderlan-target-build,sharing=locked,from=build-deps,source=/src/target \
+    set -eu; \
+    find crates -name '*.rs' -exec touch {} +; \
+    target=$(cat /rust-target); \
     version="${WANDERLAN_VERSION}"; \
     if [ -z "$version" ]; then \
       version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1); \
@@ -100,11 +123,10 @@ RUN apt-get update \
       iproute2 nftables iputils-ping tcpdump netcat-openbsd jq procps conntrack \
       ethtool iperf3 miniupnpc natpmpc bpftool \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=build /out/ /tmp/out/
-RUN cd /tmp/out \
- && apt-get update \
- && apt-get install -y ./wanderlan_*.deb \
- && rm -rf /var/lib/apt/lists/* /tmp/out
+# The .deb mounted, not copied (no layer keeps it); its only dependency,
+# nftables, is there, so no index is fetched again.
+RUN --mount=type=bind,from=artifacts,target=/tmp/out \
+    apt-get install -y /tmp/out/wanderlan_*.deb
 COPY tests/integration/node/ /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/node-entrypoint"]
 
@@ -116,13 +138,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       systemd systemd-sysv dbus iproute2 nftables iputils-ping jq procps kmod bpftool \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=build /out/ /tmp/out/
-RUN cd /tmp/out \
- && apt-get update \
- && apt-get install -y ./wanderlan_*.deb \
+# (The .deb mounted, as for testnode.)
+RUN --mount=type=bind,from=artifacts,target=/tmp/out \
+    apt-get install -y /tmp/out/wanderlan_*.deb \
  && mkdir -p /var/cache/wanderlan-test \
- && cp ./wanderlan_*.deb /var/cache/wanderlan-test/wanderlan.deb \
- && rm -rf /var/lib/apt/lists/* /tmp/out \
+ && cp /tmp/out/wanderlan_*.deb /var/cache/wanderlan-test/wanderlan.deb \
  # Like a real host: package scripts may start and stop services (the
  # Docker image forbids it, for builds).
  && rm -f /usr/sbin/policy-rc.d

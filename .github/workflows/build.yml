@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ""
+      binaries:
+        description: Also upload the bare binaries (a release); else only the .deb
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -53,7 +58,8 @@ jobs:
           outputs: type=local,dest=dist
           provenance: false
           cache-from: type=gha,scope=build-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}
+          # (A cache that cannot be written fails nothing.)
+          cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }},ignore-error=true
       - name: Install the .deb on Debian 13 (testnode image, reuses the build)
         uses: docker/build-push-action@v7
         with:
@@ -72,8 +78,12 @@ jobs:
           VERSION: ${{ inputs.version }}
           WANDERLAN_COMMIT: ${{ inputs.commit }}
         run: scripts/smoke-test.sh dist "${VERSION}" wanderlan-testnode
+      # The tests and publish.yml take the .deb minutes after the build, a
+      # release its binaries in the same run: kept a week (a publication
+      # can be run again), not the default 90 days.
       - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.arch }}
-          path: dist/
+          path: ${{ inputs.binaries && 'dist/' || 'dist/*.deb' }}
           if-no-files-found: error
+          retention-days: 7

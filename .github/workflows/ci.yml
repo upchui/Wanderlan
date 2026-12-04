@@ -1,13 +1,16 @@
 name: CI
 
-# Every push to a branch and every pull request: fmt, clippy, tests, the
-# packages for amd64 and arm64 with a smoke test, the integration tests and
-# wanderland under systemd with the hardened unit.
+# Every push to main and every pull request (on the merge with its base;
+# by hand on any branch): fmt, clippy, tests, the packages for amd64 and
+# arm64 with a smoke test, the integration tests and wanderland under
+# systemd with the hardened unit. Pushes to other branches start nothing:
+# with a pull request open they started a second, equal run.
 # A green run on main is published to the APT repository by publish.yml.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -57,7 +60,8 @@ jobs:
           push: false
           provenance: false
           cache-from: type=gha,scope=check
-          cache-to: type=gha,mode=max,scope=check
+          # (A cache that cannot be written fails nothing.)
+          cache-to: type=gha,mode=max,scope=check,ignore-error=true
       - name: APT repository script (retention, indices, signatures)
         run: scripts/test-apt-repo.sh
       - name: Version numbering
@@ -71,14 +75,22 @@ jobs:
       version: ${{ needs.version.outputs.version }}
       commit: ${{ needs.version.outputs.commit }}
 
+  # The integration and systemd tests install the .deb that build made
+  # (dist-amd64, as the build context "artifacts"): the binaries of a run
+  # are compiled once per architecture.
   integration:
     name: integration tests ${{ needs.version.outputs.version }} (${{ needs.version.outputs.commit }})
-    needs: version
+    needs: [version, build]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - name: Load kernel modules
         run: scripts/load-modules.sh
+      - name: The .deb of this run
+        uses: actions/download-artifact@v8
+        with:
+          name: dist-amd64
+          path: dist
       - uses: docker/setup-buildx-action@v4
       - name: Build testnode image (installs the .deb)
         uses: docker/build-push-action@v7
@@ -86,37 +98,73 @@ jobs:
           context: .
           file: docker/Dockerfile
           target: testnode
-          build-args: |
-            WANDERLAN_VERSION=${{ needs.version.outputs.version }}
-            WANDERLAN_COMMIT=${{ needs.version.outputs.commit }}
+          build-contexts: artifacts=dist
           load: true
           tags: wanderlan-testnode
           provenance: false
-          cache-from: type=gha,scope=build-amd64
       - name: Run integration tests
         run: tests/integration/run.sh
 
-  systemd:
-    name: systemd ${{ needs.version.outputs.version }} (${{ needs.version.outputs.commit }})
-    needs: version
+  # The .deb of the previous version for the update and the downgrade of the
+  # systemd test: the commit before this one, as scripts/systemd-test.sh
+  # builds it; at the same time as build.
+  previous:
+    name: previous version (update and downgrade)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0   # the previous version is built from its commit
-      - name: Load kernel modules
-        run: scripts/load-modules.sh
-      - name: Build the .deb of the previous version (update and downgrade)
-        # The commit before this one, as scripts/systemd-test.sh builds it.
+          fetch-depth: 0   # its version is counted from the history
+      - id: v
+        name: Sources and version of the commit before
         run: |
           ref=HEAD~1
-          dir=target/systemd-test/prev
-          mkdir -p "$dir"
-          git archive "$ref" | docker build -f docker/Dockerfile --target artifacts \
-            --build-arg WANDERLAN_VERSION="$(scripts/version.sh --ref "$ref")" \
-            --build-arg WANDERLAN_COMMIT="$(scripts/version.sh --ref "$ref" --commit)" \
-            --output "type=local,dest=$dir" -
-          echo "PREV_DEB=$(ls "$PWD/$dir"/wanderlan_*.deb)" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/previous"
+          git archive "$ref" | tar -x -C "$RUNNER_TEMP/previous"
+          echo "version=$(scripts/version.sh --ref "$ref")" >> "$GITHUB_OUTPUT"
+          echo "commit=$(scripts/version.sh --ref "$ref" --commit)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - name: Build its .deb
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ runner.temp }}/previous
+          file: ${{ runner.temp }}/previous/docker/Dockerfile
+          target: artifacts
+          build-args: |
+            WANDERLAN_VERSION=${{ steps.v.outputs.version }}
+            WANDERLAN_COMMIT=${{ steps.v.outputs.commit }}
+          outputs: type=local,dest=previous
+          provenance: false
+          # (Often there: the build of that commit, at least its
+          # dependencies.)
+          cache-from: type=gha,scope=build-amd64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: previous-amd64
+          path: previous/*.deb
+          if-no-files-found: error
+          retention-days: 1
+
+  systemd:
+    name: systemd ${{ needs.version.outputs.version }} (${{ needs.version.outputs.commit }})
+    needs: [version, build, previous]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Load kernel modules
+        run: scripts/load-modules.sh
+      - name: The .deb of this run
+        uses: actions/download-artifact@v8
+        with:
+          name: dist-amd64
+          path: dist
+      - name: The .deb of the previous version
+        uses: actions/download-artifact@v8
+        with:
+          name: previous-amd64
+          path: previous
+      - name: PREV_DEB for the test
+        run: echo "PREV_DEB=$(ls "$PWD"/previous/wanderlan_*.deb)" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v4
       - name: Build systemdnode image (systemd as PID 1, installs the .deb)
         uses: docker/build-push-action@v7
@@ -124,12 +172,9 @@ jobs:
           context: .
           file: docker/Dockerfile
           target: systemdnode
-          build-args: |
-            WANDERLAN_VERSION=${{ needs.version.outputs.version }}
-            WANDERLAN_COMMIT=${{ needs.version.outputs.commit }}
+          build-contexts: artifacts=dist
           load: true
           tags: wanderlan-systemdnode
           provenance: false
-          cache-from: type=gha,scope=build-amd64
       - name: Run wanderland under systemd
         run: tests/systemd/run.sh
