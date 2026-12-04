@@ -117,12 +117,13 @@ hq
   ens20 ── wl-ens20 ───── tunnel ══ dc
 ```
 
-**Send a tunnel through NAT.** Over an IPsec VPN or through a router that
-takes only answered connections the fast way, a direct tunnel can be slow:
-Settings (`8`), "Mode per tunnel", `Enter` on the tunnel (or `n` in the
-details of the neighbour), then `c`; `wanderlan settings tunnel-mode <site>
-nat --confirm`. A speed test (`S`) before and after shows whether it helps;
-`auto` sets it back. See [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows).
+**Send a tunnel through NAT.** `auto` runs a tunnel direct where the other
+end is reached (a flow per inner connection, each one way), else through
+NAT; `nat` always runs it through NAT (one flow from tunnel port to tunnel
+port). Settings (`8`), "Mode per tunnel", `Enter` on the tunnel (or `n` in
+the details of the neighbour), then `c`; `wanderlan settings tunnel-mode
+<site> nat --confirm`. A speed test (`S`) before and after shows whether it
+helps; `auto` sets it back. See [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows).
 
 **Change the ports.** Settings (`8`), "Control port" or "Tunnel port", or
 `wanderlan settings control-port 52821`; the other sites follow at once.

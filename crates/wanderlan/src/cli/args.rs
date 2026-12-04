@@ -775,11 +775,11 @@ pub enum SettingName {
     /// box has a br0 of its own; at most 15 characters). A new name makes a
     /// new bridge: the trunk and the tunnels are off a bridge for a moment.
     Bridge,
-    /// How the tunnel to a site runs: `<site> nat` always through NAT (one
-    /// answered flow from tunnel port to tunnel port; better over IPsec
-    /// and through routers that take only answered connections the fast
-    /// way), `<site> auto` as the daemons find out (direct where the server
-    /// reaches the client, between servers direct).
+    /// How this box's tunnel to a site runs: `<site> nat` always through
+    /// NAT (one answered flow from tunnel port to tunnel port), `<site>
+    /// auto` direct where the other end is reached, else through NAT (a
+    /// client tunnel direct where its server reaches the client, between
+    /// servers direct).
     TunnelMode,
 }
 

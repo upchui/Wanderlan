@@ -69,17 +69,16 @@ box itself:
   decisions](design-decisions.md#rps-tunnel-on-top)).
 * **`skip_conntrack`** (`clients`, `all`, `off`; default `clients`): see
   [Clients behind NAT](concepts.md#clients-behind-nat).
-* **`tunnel-mode <site>`** (`auto`, `nat`; per tunnel, default `auto`): a
-  direct tunnel sends a flow per inner connection, each one way and never
-  answered. Over IPsec, and through routers that take only answered
-  connections the fast way (MikroTik FastTrack, OpenWrt flow offloading,
-  many home routers), those flows take the slow path: a tunnel that is
-  slow or uneven only when it runs direct (`wanderlan status`: `VXLAN
-  direct`) is often faster with `wanderlan settings tunnel-mode <site>
-  nat`, one answered flow from tunnel port to tunnel port (between two
-  servers, set it on both). Compare with `wanderlan speedtest <site>`
-  before and after; `auto` sets it back. `wanderlan perf` suggests it for
-  a direct tunnel that leaves by a VPN interface. See [Tunnel modes and
+* **`tunnel-mode <site>`** (`auto`, `nat`; per tunnel, default `auto`):
+  `auto` runs the tunnel direct where the other end is reached, else
+  through NAT; direct sends a flow per inner connection, each one way and
+  never answered (`wanderlan status`: `VXLAN direct`). `nat` always runs it
+  through NAT: one answered flow from tunnel port to tunnel port (between
+  two servers, set it on both). Which is faster depends on the network
+  between the sites: compare with `wanderlan speedtest <site>` before and
+  after; `auto` sets it back. `wanderlan perf` suggests the comparison for
+  a direct tunnel that leaves by an interface without Ethernet and names
+  that interface. See [Tunnel modes and
   flows](how-it-works.md#tunnel-modes-and-flows).
 * **`shape`** (`off`, `auto` or a rate like `500mbit`, `1.5gbit`; default
   `off`): a shaper on every tunnel of this site, slightly below what the

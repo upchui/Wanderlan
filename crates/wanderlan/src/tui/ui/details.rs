@@ -303,16 +303,12 @@ fn mode_line(peer: &PeerStatus) -> Line<'static> {
         TunnelPin::Nat => Line::from(vec![
             label("Mode"),
             Span::styled("nat (set here)", theme::bold()),
-            Span::raw(": always through NAT, one flow"),
-            Span::styled("   (n: auto)", theme::dim()),
+            Span::styled("   (n: back to auto)", theme::dim()),
         ]),
         TunnelPin::Auto => Line::from(vec![
             label("Mode"),
             Span::raw("auto"),
-            Span::styled(
-                "   (n: always through NAT, one flow; e.g. over IPsec)",
-                theme::dim(),
-            ),
+            Span::styled("   (direct where reached; n pins it to NAT)", theme::dim()),
         ]),
     }
 }

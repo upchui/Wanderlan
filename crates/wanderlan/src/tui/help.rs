@@ -60,10 +60,10 @@ pub const SECTIONS: &[Section] = &[
                30 s with the peer whether spreading the receive work over the cores (RPS) helps, with full \
                load on the transport meanwhile: a line above the peers, \"tuning…\" in its \
                row and the status line show it; its details (Enter) what was kept. \
-               In the details, n sets the tunnel to always run through NAT (one flow from \
-               tunnel port to tunnel port, better over IPsec and through routers that take \
-               only answered connections the fast way) or back to auto; applied at once, \
-               c keeps it.",
+               In the details, n pins the tunnel to NAT: nat (always through NAT, one flow \
+               from tunnel port to tunnel port) instead of auto (direct where the other end \
+               is reached, else through NAT), or back to auto; only on this box, applied at \
+               once, c keeps it.",
     },
     Section {
         title: "2 Sites",

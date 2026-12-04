@@ -344,7 +344,7 @@ fn help_text(draft: &Draft, setting: Option<Setting>) -> String {
                 String::new()
             };
             format!(
-                "How the tunnel to {name} runs. auto: as the daemons find out (direct: a flow per connection, spread over the cores). nat: one answered flow from tunnel port to tunnel port, often faster over IPsec and through routers that take only answered connections the fast way. Enter switches at once (c keeps it); compare with a speed test (S in 1) before and after.{both}"
+                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in 1) before and after.{both}"
             )
         }
         None => String::new(),

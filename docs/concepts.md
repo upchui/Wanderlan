@@ -97,9 +97,10 @@ tests: its tunnels stay `nat`. The mode and why show in `wanderlan status`
 terminal UI and in the log.
 
 **Set to `nat`:** `direct` is not always faster. Its flows go one way each
-and are never answered, which IPsec and routers that take only answered
-connections the fast way carry much slower than the one answered flow of
-`nat` (see [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows)).
+and are never answered; `nat` is one flow from tunnel port to tunnel port,
+answered both ways (see [Tunnel modes and
+flows](how-it-works.md#tunnel-modes-and-flows)). A speed test before and
+after shows which of the two the network carries faster.
 `wanderlan settings tunnel-mode <site> nat` (or `n` in the peer details of
 the terminal UI) keeps the tunnel to that site in `nat` for good:
 `[tunnels."<identity>"] mode = "nat"` in `local.toml` of this box. It takes

@@ -173,7 +173,7 @@ fn percent(part: u64, whole: u64) -> u64 {
 /// What a speed test means, one finding per direction (and both together),
 /// in the form of `wanderlan perf`: the CPU of the receiver as the limit, a
 /// sender that could not send faster, a tunnel far below TCP with losses
-/// (a slow path for its flows), or the transport as the limit.
+/// (direct, a try with `nat`), or the transport as the limit.
 pub fn speedtest_verdict(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
     let peer = &test.peer;
     let mut out = Vec::new();
@@ -223,11 +223,9 @@ pub fn speedtest_verdict(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
         } else if share <= 50 && lost.is_some_and(|l| l >= 1) && core.is_none_or(|(_, b)| b < 60) {
             say(
                 "PROBLEM",
-                format!(
-                    "{way}: the tunnel carries {share} % of TCP and loses frames: its flows probably take a slow path (IPsec, FastTrack, flow offloading)"
-                ),
+                format!("{way}: the tunnel carries {share} % of TCP and loses frames"),
                 Some(format!(
-                    "if it runs direct: `wanderlan settings tunnel-mode {peer} nat`, then test again (auto sets it back)"
+                    "if it runs direct (a flow per inner connection, each one way): compare with `wanderlan settings tunnel-mode {peer} nat` (always through NAT, one flow from tunnel port to tunnel port), then test again (auto sets it back)"
                 )),
             );
         } else if share >= 85 {
@@ -434,8 +432,8 @@ mod tests {
 
     #[test]
     fn the_verdict_names_what_limits() {
-        // Here → office: the tunnel far below TCP with losses (a slow path
-        // for its flows); back: a core of this box at its limit.
+        // Here → office: the tunnel far below TCP with losses (a try with
+        // nat); back: a core of this box at its limit.
         let lines = speedtest_verdict(&test(vec![
             run(None, true, 900, 0, None),
             run(None, false, 880, 0, None),

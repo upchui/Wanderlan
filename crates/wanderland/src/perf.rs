@@ -312,10 +312,10 @@ fn nat_fix(rps_tunnel: RpsMode) -> String {
     }
 }
 
-/// Direct tunnels (`direct`: their peers) that leave by a VPN (`underlay`):
-/// a flow per inner connection and direction, each one way, which an IPsec
-/// gateway or a router with a fast path only for answered connections
-/// takes the slow way. One hint per VPN interface.
+/// Direct tunnels (`direct`: their peers) that leave by an interface
+/// without Ethernet or a card of its own (`underlay`: WireGuard, tun, PPP,
+/// an xfrm interface): a flow per inner connection and direction, each one
+/// way. One hint per such interface, which it names: compare with `nat`.
 fn direct_over_vpn(underlay: &[offload::Underlay], direct: &BTreeSet<String>) -> Vec<Finding> {
     underlay
         .iter()
@@ -326,21 +326,25 @@ fn direct_over_vpn(underlay: &[offload::Underlay], direct: &BTreeSet<String>) ->
             let peers: Vec<&String> = u.peers.iter().filter(|p| direct.contains(*p)).collect();
             let first = peers.first()?;
             let names: Vec<String> = peers.iter().map(|p| format!("\"{p}\"")).collect();
-            let vpn = if driver.is_empty() {
+            let interface = if driver.is_empty() {
                 u.interface.clone()
             } else {
                 format!("{} ({driver})", u.interface)
             };
+            let (tunnel, s) = if peers.len() == 1 {
+                ("tunnel", "s")
+            } else {
+                ("tunnels", "")
+            };
             Some(Finding {
                 level: FindingLevel::Hint,
                 text: format!(
-                    "The {} to {} run{} direct over the VPN {vpn}: a source port per inner connection, each flow one way and never answered; IPsec, and routers that take only answered connections the fast way (offloading, FastTrack), can carry that much slower than one flow",
-                    if peers.len() == 1 { "tunnel" } else { "tunnels" },
+                    "The {tunnel} to {} run{s} direct and leave{s} by {interface}: a source port per inner connection, each flow one way and never answered; {} may carry one flow from tunnel port to tunnel port faster",
                     names.join(", "),
-                    if peers.len() == 1 { "s" } else { "" },
+                    u.interface,
                 ),
                 fix: Some(format!(
-                    "compare with `wanderlan settings tunnel-mode {first} nat` (one answered flow from tunnel port to tunnel port; between two servers on both) and `wanderlan speedtest {first}`; `auto` sets it back"
+                    "compare with `wanderlan settings tunnel-mode {first} nat` (always through NAT, one answered flow from tunnel port to tunnel port; between two servers on both) and `wanderlan speedtest {first}`; `auto` sets it back"
                 )),
             })
         })
@@ -1112,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_tunnel_over_a_vpn_is_told_about_nat() {
+    fn a_direct_tunnel_by_an_interface_without_ethernet_is_told_about_nat() {
         let underlay = |interface: &str, kind, peers: &[&str]| offload::Underlay {
             interface: interface.into(),
             peers: peers.iter().map(|p| (*p).to_string()).collect(),
@@ -1135,7 +1139,7 @@ mod tests {
         assert!(
             found[0]
                 .text
-                .starts_with("The tunnel to \"dc\" runs direct over the VPN ipsec0:"),
+                .starts_with("The tunnel to \"dc\" runs direct and leaves by ipsec0:"),
             "{}",
             found[0].text
         );
@@ -1147,7 +1151,12 @@ mod tests {
             "{:?}",
             found[0].fix
         );
-        assert!(found[1].text.contains("over the VPN wg0 (wireguard)"));
+        assert!(found[1].text.contains("leaves by wg0 (wireguard):"));
+        // It names the interface, not a kind of transport.
+        for f in &found {
+            let all = format!("{} {}", f.text, f.fix.as_deref().unwrap_or_default());
+            assert!(!all.contains("VPN") && !all.contains("IPsec"), "{all}");
+        }
         assert!(direct_over_vpn(&all, &BTreeSet::new()).is_empty());
     }
 

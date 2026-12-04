@@ -236,16 +236,9 @@ UDP flows the transport sees:
   (`rps_tunnel` spreads what comes after the unpacking, see
   [Performance](performance.md)).
 
-Many boxes on the way treat the two very differently. An IPsec gateway, a
-router that takes only answered connections the fast way (MikroTik
-FastTrack, OpenWrt flow offloading, the hardware offload of many home
-routers) and connection tracking on the boxes themselves (a server tracks
-what it sends to a direct client and never sees it answered, a client both
-ways) carry the flows of `direct` on their slow path, and a flow that is
-never answered may be dropped after its timeout and made anew. Over such
-a transport, `direct` can be far slower and less even than `nat` (a
-client tunnel over a site-to-site IPsec: 15–60 Mbit/s with losses and
-pauses direct, an even 140 Mbit/s through NAT).
+Which of the two a network carries faster depends on the boxes between the
+sites, not on wanderlan: `wanderlan speedtest <site>` before and after a
+change shows it.
 
 `wanderlan settings tunnel-mode <site> nat` (`[tunnels."<identity>"] mode =
 "nat"` in `local.toml`) keeps a tunnel in `nat`:
@@ -264,11 +257,9 @@ pauses direct, an even 140 Mbit/s through NAT).
 
 One end of a client tunnel is enough, so it also works against an older
 version on the other end. `wanderlan perf` names a direct tunnel that
-leaves by a VPN interface (WireGuard, tun, an IPsec xfrm interface): try
-`nat` there and compare with `wanderlan speedtest <site>`. An IPsec of
-policies (no interface of its own, the default of strongSwan and of many
-routers) it cannot see: if the transport is one, compare the two the same
-way.
+leaves by an interface without Ethernet (a tun, PPP, WireGuard or xfrm
+interface), with the interface: compare `nat` there with `wanderlan
+speedtest <site>`.
 
 ## Control probes
 

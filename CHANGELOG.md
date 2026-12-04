@@ -10,6 +10,21 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The NAT pin of a tunnel is explained by what it does
+
+- The peer window says `Mode  auto   (direct where reached; n pins it to
+  NAT)`, pinned `Mode  nat (set here)   (n: back to auto)`. The help, the
+  explanation of "Mode per tunnel" in the settings, `wanderlan settings
+  --help`, the docs and the example `local.toml` say what `auto` (direct
+  where the other end is reached, else through NAT) and `nat` (always
+  through NAT, one flow from tunnel port to tunnel port) do, and no longer
+  name IPsec, VPNs or kinds of routers as a reason; a speed test before
+  and after shows which of the two is faster.
+- The hint of `wanderlan perf` for a direct tunnel that leaves by an
+  interface without Ethernet names that interface ("leaves by wg0
+  (wireguard)") instead of speaking of VPNs, and the verdict of a speed
+  test with a tunnel far below TCP no longer names IPsec.
+
 ### The views of the terminal UI follow the tasks
 
 - The tabs are in a new order: 1 Overview, 2 Sites, 3 VLANs, 4 Breakout,
