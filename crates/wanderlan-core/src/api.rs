@@ -671,6 +671,14 @@ pub struct Applied {
     pub warnings: Vec<Diagnostic>,
 }
 
+/// How the daemon's warning of a trunk port that carries the box itself
+/// (its addresses, its default route or the tunnel packets) begins:
+/// `{TRUNK_PORT}<port>{TRUNK_CARRIES}<what>: …`. The CLI finds the port
+/// by it and holds `--confirm`.
+pub const TRUNK_PORT: &str = "trunk port ";
+/// What follows the port in that warning (see [`TRUNK_PORT`]).
+pub const TRUNK_CARRIES: &str = " carries ";
+
 /// Result of [`Request::Confirm`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Confirmed {

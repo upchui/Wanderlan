@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 
+use wanderlan_core::api::{TRUNK_CARRIES, TRUNK_PORT};
 use wanderlan_core::sys::breakout::Uplinks;
 
 /// What makes each of `trunks` carry the box itself, one text per port:
@@ -57,8 +58,9 @@ pub fn trunk_problems(
                 [one] => one.clone(),
                 [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
             };
+            // The CLI finds the port by the words around it.
             Some(format!(
-                "trunk port {port} carries {what}: a port of the bridge does not (the bridge takes its frames), and the box may be cut off (a change not confirmed rolls back after commit_timeout)"
+                "{TRUNK_PORT}{port}{TRUNK_CARRIES}{what}: a port of the bridge does not (the bridge takes its frames), and the box may be cut off (a change not confirmed rolls back after commit_timeout)"
             ))
         })
         .collect()
@@ -110,5 +112,9 @@ mod tests {
                 "trunk port wg0 carries the default route: a port of the bridge does not (the bridge takes its frames), and the box may be cut off (a change not confirmed rolls back after commit_timeout)",
             ]
         );
+        // The words the CLI finds the port by.
+        for (problem, port) in problems.iter().zip(["eth0", "wg0"]) {
+            assert!(problem.starts_with(&format!("{TRUNK_PORT}{port}{TRUNK_CARRIES}")));
+        }
     }
 }

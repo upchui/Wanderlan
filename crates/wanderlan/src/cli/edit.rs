@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use wanderlan_core::api::{
     Applied, ApplyParams, ChangeSource, ConfigInput, ConfigTexts, Confirmed, Interface, Request,
-    Status, ValidateParams, Validation,
+    Status, TRUNK_CARRIES, TRUNK_PORT, ValidateParams, Validation,
 };
 use wanderlan_core::config::{self, ConfigFile, Diagnostic};
 use wanderlan_core::identity::SiteId;
@@ -303,19 +303,21 @@ pub(super) async fn finish(
     Ok(ExitCode::SUCCESS)
 }
 
-/// The trunk ports the daemon warned of in `warnings` (its trunk check):
-/// they carry the addresses of the box, its default route or its tunnel
-/// packets (those of the other networks of the box too, over the same
-/// port), each with it in words.
+/// The trunk ports the daemon warned of in `warnings` (its trunk check, by
+/// [`TRUNK_PORT`]): they carry the addresses of the box, its default route
+/// or its tunnel packets (those of the other networks of the box too, over
+/// the same port), each with it in words.
 pub(super) fn carrying_box(warnings: &[Diagnostic]) -> BTreeMap<String, String> {
     warnings
         .iter()
         .filter(|w| !w.is_error() && w.file == ConfigFile::Local)
         .filter_map(|w| {
-            let (port, _) = w.message.strip_prefix("trunk port ")?.split_once(' ')?;
+            let (port, _) = w
+                .message
+                .strip_prefix(TRUNK_PORT)?
+                .split_once(TRUNK_CARRIES)?;
             let (what, _) = w.message.split_once(": ")?;
-            what.contains(" carries ")
-                .then(|| (port.to_string(), what.to_string()))
+            (!port.contains(' ')).then(|| (port.to_string(), what.to_string()))
         })
         .collect()
 }
