@@ -31,6 +31,9 @@ pub(super) struct SyncFailed {
 const REJECT_TTL: Duration = Duration::from_secs(600);
 /// How long a client waits after a push that failed (no answer).
 const PUSH_RETRY: Duration = Duration::from_secs(5);
+/// How long the uplink may answer busy to the same change before this site
+/// warns (it sends it on).
+const BUSY_WARN_AFTER: Duration = Duration::from_secs(60);
 /// How long a client waits for its uplink to take over a change before it
 /// asks whether the uplink refused it.
 const RESYNC_AFTER: Duration = Duration::from_secs(15);
@@ -157,6 +160,8 @@ pub(super) struct SyncState {
     /// The uplink refused that push: the fingerprint and why (its view may
     /// not say so, e.g. after a restart there).
     pub(super) push_refused: Option<(String, String)>,
+    /// How long the uplink has answered busy to that push.
+    pub(super) push_busy: BusyPush,
     /// The fetch from a server or the uplink running now: the version that
     /// peer announced.
     fetch_announced: Option<(SiteId, Version)>,
@@ -194,6 +199,7 @@ impl SyncState {
             push_retry_at: now,
             pushed: None,
             push_refused: None,
+            push_busy: BusyPush::default(),
             fetch_announced: None,
             same_content: BTreeMap::new(),
         }
@@ -675,10 +681,16 @@ impl Controller {
         match kind {
             Some(TunnelKind::Client) if self.peer_keys.contains_key(&peer) => {}
             // Still a server here (or the uplink): a client of this site in
-            // a network this site does not have yet (it fetches it). Again
-            // shortly; refused, it would take its change back.
-            Some(_) if self.peer_keys.contains_key(&peer) => {
-                return sync_net::PushAnswer::Busy;
+            // a network this site does not have yet. Again shortly if this
+            // site fetches that network (refused, it would take its change
+            // back); else refused, or it would send it forever.
+            Some(kind) if self.peer_keys.contains_key(&peer) => {
+                return match self.fetches_from(peer, kind) {
+                    Ok(()) => sync_net::PushAnswer::Busy,
+                    Err(why) => {
+                        sync_net::PushAnswer::Refused(format!("not a client here, and {why}"))
+                    }
+                };
             }
             _ => return sync_net::PushAnswer::Refused("not a client with a key".into()),
         }
@@ -704,6 +716,39 @@ impl Controller {
                 .insert(peer, (hash, len, reason.clone(), now));
         }
         answer
+    }
+
+    /// Whether this site fetches the network that `peer`, a server or the
+    /// uplink here (`kind`), announces, as [`Self::maybe_sync`] decides it
+    /// (see [`fetches`]); else why not. One that announced nothing yet may
+    /// still be fetched from.
+    fn fetches_from(&self, peer: SiteId, kind: TunnelKind) -> Result<(), String> {
+        let Some(confirmed) = &self.confirmed else {
+            return Ok(());
+        };
+        let announce = self
+            .probes
+            .read()
+            .ok()
+            .and_then(|t| t.get(&peer).and_then(|p| p.announce));
+        let Some(announce) = announce else {
+            return Ok(());
+        };
+        let ours = self
+            .derived()
+            .confirmed
+            .unwrap_or_else(|| Version::of(&confirmed.network));
+        let theirs = Version {
+            revision: announce.revision,
+            fingerprint: fingerprint_hex(&announce.fingerprint),
+        };
+        fetches(
+            kind,
+            &ours,
+            &theirs,
+            &self.sync.rejected.active(Instant::now()),
+            self.sync.sync_failed.get(&peer),
+        )
     }
 
     /// The rest of [`Self::pushed_to_us`]: the text is read.
@@ -808,17 +853,29 @@ impl Controller {
                     Some(fingerprint_hex(&a.fingerprint))
                 });
                 self.sync.push_taken = announced.map(|fp| (fp, Instant::now()));
+                self.sync.push_busy = BusyPush::default();
             }
-            // Pushed again soon.
             // Pushed again in a moment (not every second while it is busy).
+            // Busy for long, it is said once (e.g. an uplink that takes this
+            // site for its server and does not fetch its network yet).
             Ok(sync_net::PushAnswer::Busy) => {
-                self.sync.pushed = None;
+                let pushed = self.sync.pushed.take();
                 self.sync.push_retry_at = Instant::now() + PUSH_RETRY;
+                if self.sync.push_busy.busy(pushed, Instant::now()) {
+                    self.events.emit(
+                        Level::Warn,
+                        Some(&peer),
+                        format!(
+                            "\"{peer}\" has answered busy to the change of this site for over a minute and not taken it over yet; it is sent again every few seconds"
+                        ),
+                    );
+                }
             }
             // The uplink's view says why (`refused`): fetched at once, its
             // configuration applies again.
             Ok(sync_net::PushAnswer::Refused(reason)) => {
                 debug!("\"{peer}\" refused the change of this site: {reason}");
+                self.sync.push_busy = BusyPush::default();
                 self.signing.unsent = false;
                 self.sync.push_refused = self.sync.pushed.clone().map(|fp| (fp, reason.clone()));
                 self.sync.diverged_since = Instant::now().checked_sub(RESYNC_AFTER);
@@ -1329,6 +1386,69 @@ impl Controller {
     }
 }
 
+/// Whether a site with `ours` fetches `theirs`, announced by a server or
+/// its uplink (`kind`), by the rules of `maybe_sync`: newer (from the
+/// uplink a higher revision: this site sends it its own changes), within
+/// the revisions it takes, not rejected here and not one that could not be
+/// applied here. Else why not.
+fn fetches(
+    kind: TunnelKind,
+    ours: &Version,
+    theirs: &Version,
+    rejected: &BTreeSet<String>,
+    failed: Option<&SyncFailed>,
+) -> Result<(), String> {
+    let revision = theirs.revision;
+    if let Some(failed) =
+        failed.filter(|f| f.revision == revision && theirs.fingerprint != ours.fingerprint)
+    {
+        return Err(format!(
+            "its network (revision {revision}) cannot be applied here: {}",
+            failed.why
+        ));
+    }
+    if rejected.contains(&theirs.fingerprint) {
+        return Err(format!(
+            "its network (revision {revision}) was rolled back or refused here"
+        ));
+    }
+    let newer = match kind {
+        TunnelKind::Uplink => revision > ours.revision,
+        TunnelKind::Server | TunnelKind::Client => theirs.is_newer_than(ours),
+    };
+    if !newer
+        || revision > config::MAX_REVISION
+        || revision > ours.revision.saturating_add(config::MAX_REVISION_STEP)
+    {
+        return Err(format!(
+            "its network (revision {revision}) does not replace the one here (revision {})",
+            ours.revision
+        ));
+    }
+    Ok(())
+}
+
+/// How long the uplink has answered busy to the push of the same network
+/// (its fingerprint, since when, and whether this site warned).
+#[derive(Debug, Default)]
+pub(super) struct BusyPush(Option<(String, Instant, bool)>);
+
+impl BusyPush {
+    /// Another busy answer to the push of `pushed` at `now`: true once
+    /// (a warning) when they have lasted [`BUSY_WARN_AFTER`].
+    fn busy(&mut self, pushed: Option<String>, now: Instant) -> bool {
+        if let (Some((fingerprint, since, warned)), Some(pushed)) = (&mut self.0, &pushed)
+            && fingerprint == pushed
+        {
+            let warn = !*warned && now.duration_since(*since) >= BUSY_WARN_AFTER;
+            *warned |= warn;
+            return warn;
+        }
+        self.0 = pushed.map(|fp| (fp, now, false));
+        false
+    }
+}
+
 /// Gives the sites of `network` that it names by a provisional identity
 /// the identity they claimed in `old` (the same name and address): the
 /// peer has not seen the claim yet, and nobody takes an identity away. Not
@@ -1438,6 +1558,74 @@ mod tests {
         }
         let err = trusted(&ours, a, proved, &render_network(&gone)).unwrap_err();
         assert!(err.to_string().contains("no entry"), "{err:#}");
+    }
+
+    /// A server here that pushes is a client of this site in its network:
+    /// busy (it sends it again) only while this site fetches that network,
+    /// else refused (it would send it forever).
+    #[test]
+    fn a_server_that_pushes_waits_only_for_a_network_fetched_here() {
+        let version = |revision, fingerprint: &str| Version {
+            revision,
+            fingerprint: fingerprint.into(),
+        };
+        let ours = version(5, "bb");
+        let none = BTreeSet::new();
+        // Newer: fetched.
+        fetches(TunnelKind::Server, &ours, &version(6, "aa"), &none, None).unwrap();
+        fetches(TunnelKind::Server, &ours, &version(5, "cc"), &none, None).unwrap();
+        fetches(TunnelKind::Uplink, &ours, &version(6, "aa"), &none, None).unwrap();
+        // Rejected here: refused, with the reason.
+        let rejected: BTreeSet<String> = ["cc".to_string()].into();
+        let err = fetches(
+            TunnelKind::Server,
+            &ours,
+            &version(5, "cc"),
+            &rejected,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("rolled back or refused here"), "{err}");
+        // One that could not be applied here.
+        let failed = SyncFailed {
+            revision: 6,
+            why: "no such trunk".into(),
+            failures: 1,
+        };
+        let err = fetches(
+            TunnelKind::Server,
+            &ours,
+            &version(6, "aa"),
+            &none,
+            Some(&failed),
+        )
+        .unwrap_err();
+        assert!(err.contains("no such trunk"), "{err}");
+        // Not newer: the same revision with the smaller fingerprint, or
+        // the same revision from the uplink (this site sends its own).
+        for (kind, theirs) in [
+            (TunnelKind::Server, version(5, "aa")),
+            (TunnelKind::Server, version(4, "cc")),
+            (TunnelKind::Uplink, version(5, "cc")),
+        ] {
+            let err = fetches(kind, &ours, &theirs, &none, None).unwrap_err();
+            assert!(err.contains("does not replace"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_push_answered_busy_for_long_is_warned_about_once() {
+        let start = Instant::now();
+        let mut busy = BusyPush::default();
+        let fp = || Some("aa".to_string());
+        assert!(!busy.busy(fp(), start));
+        assert!(!busy.busy(fp(), start + BUSY_WARN_AFTER / 2));
+        assert!(busy.busy(fp(), start + BUSY_WARN_AFTER));
+        assert!(!busy.busy(fp(), start + BUSY_WARN_AFTER * 2));
+        // Another change: counted anew.
+        assert!(!busy.busy(Some("bb".into()), start + BUSY_WARN_AFTER * 2));
+        assert!(!busy.busy(Some("bb".into()), start + BUSY_WARN_AFTER * 5 / 2));
+        assert!(busy.busy(Some("bb".into()), start + BUSY_WARN_AFTER * 3));
     }
 
     #[test]

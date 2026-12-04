@@ -502,14 +502,11 @@ where
             client.fingerprint()
         );
     }
+    // A server or the uplink has the network fetched from it. One that
+    // pushes may be a client of this site in a network this site does not
+    // have yet: the controller knows whether it fetches that one.
     let reply: String = if body.is_empty() {
         keyed.view.to_string()
-    } else if !keyed.client {
-        // A server or the uplink has the network fetched from it. One that
-        // pushes is a client of this site in a network this site does not
-        // have yet (it fetches it): again shortly, as a refusal would make
-        // it take its change back.
-        PushAnswer::Busy.text()
     } else {
         let text = String::from_utf8(body).context("the pushed network is not text")?;
         push_to_controller(client, text, inputs).await.text()
@@ -800,7 +797,18 @@ mod tests {
             ),
             unnamed: Arc::default(),
         };
-        let (inputs, _rx) = mpsc::channel(1);
+        // The controller: a push of a server is its decision (here: busy,
+        // as when it fetches the network of that server).
+        let (inputs, mut rx) = mpsc::channel(1);
+        let (pushed_tx, mut pushed) = mpsc::unbounded_channel();
+        let controller = tokio::spawn(async move {
+            while let Some(input) = rx.recv().await {
+                if let Input::SyncPush { peer, reply, .. } = input {
+                    let _ = pushed_tx.send(peer);
+                    let _ = reply.send(PushAnswer::Busy);
+                }
+            }
+        });
         let server = tokio::spawn(async move {
             loop {
                 let (stream, from) = listener.accept().await.unwrap();
@@ -836,9 +844,10 @@ mod tests {
         );
         let err = fetch_trusting(addr, None, &c).await.unwrap_err();
         assert!(err.to_string().contains("unknown identity"), "{err:#}");
-        // No plain request any more, and a server does not push: one that
-        // does is a client of b in a network b does not have yet, it tries
-        // again (refused, it would take its change back).
+        // No plain request any more. A server that pushes may be a client
+        // of b in a network b does not have yet: b's controller decides
+        // whether it tries again (b fetches that network) or takes its
+        // change back.
         let mut plain = TcpStream::connect(addr).await.unwrap();
         plain.write_all(b"NETWORK\n").await.unwrap();
         let mut text = String::new();
@@ -850,7 +859,9 @@ mod tests {
                 .unwrap(),
             PushAnswer::Busy
         );
+        assert_eq!(pushed.try_recv().ok(), Some(a.id()));
         server.abort();
+        controller.abort();
     }
 
     #[tokio::test]
