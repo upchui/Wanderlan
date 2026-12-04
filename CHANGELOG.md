@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A reload reads the files without converting them first
+
+- `systemctl reload wanderland` (SIGHUP) no longer runs the conversion of
+  the files of older versions (`mesh.toml`, the formats with names) before
+  it reads them; that runs at the start of the daemon. A file edited by
+  hand with names is read as before and written back with the identities,
+  only without a copy `network.toml.v1`/`.v2`.
+
 ### The terminal UI names an unconfirmed change, follows a join, and a speed test says what it means
 
 - After an apply the banner names what was applied where it fits ("the

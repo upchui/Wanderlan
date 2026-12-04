@@ -88,8 +88,8 @@ daemon replaces them with the identities when it applies or loads the file
 (also after `systemctl reload wanderland`) and writes it back in this form.
 The forms of older versions are read the same way: `[site.<name>]` tables
 (1.0.21 and later) and `[[site]]` with `name`, `[[map]]`, `[[tunnel]]`
-(1.0.20 and older); the file as it was is kept as `network.toml.v1` or
-`.v2`. Versions before this one read only those forms: update all sites,
+(1.0.20 and older); where the daemon starts with such a file, the file as
+it was is kept as `network.toml.v1` or `.v2`. Versions before this one read only those forms: update all sites,
 until then the older ones get no changes.
 
 ## Settings

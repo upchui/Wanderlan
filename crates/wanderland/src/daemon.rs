@@ -1797,11 +1797,6 @@ impl Controller {
             );
             return;
         }
-        // Written with names (by hand): with the identities at once.
-        match self.paths.migrate() {
-            Ok(moved) => moved.into_iter().for_each(|m| self.events.info(m)),
-            Err(e) => self.events.error(format!("{e:#}")),
-        }
         // The identities come from the configuration in effect, or (none
         // is: the files were invalid at the start) from the confirmed copy.
         let known: Option<Network> = self
