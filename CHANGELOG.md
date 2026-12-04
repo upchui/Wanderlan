@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A speed test over IPv6 says when full frames are split
+
+- The note of `wanderlan speedtest` (and of the terminal UI) that full
+  frames are split outside compared the path MTU with that of IPv4
+  (1554): over IPv6 a full frame takes 1574 bytes, and a path between the
+  two got no note. `perf` takes at most `PERF_MAX_SECONDS` (30 s) in the
+  daemon as on the command line.
+
 ### A reload reads the files without converting them first
 
 - `systemctl reload wanderland` (SIGHUP) no longer runs the conversion of

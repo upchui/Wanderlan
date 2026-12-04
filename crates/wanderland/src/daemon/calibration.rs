@@ -593,7 +593,10 @@ impl Controller {
         params: &api::PerfParams,
         reply: oneshot::Sender<Result<serde_json::Value, ApiError>>,
     ) {
-        let seconds = params.seconds.unwrap_or(api::PERF_SECONDS).clamp(1, 30);
+        let seconds = params
+            .seconds
+            .unwrap_or(api::PERF_SECONDS)
+            .clamp(1, api::PERF_MAX_SECONDS);
         let mut input = crate::perf::Input {
             underlay: self.underlay_nics.iter().cloned().collect(),
             conntrack: self.runtime.conntrack,

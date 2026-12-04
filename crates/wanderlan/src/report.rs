@@ -381,8 +381,13 @@ fn table_lines(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
             cell(find(false))
         ));
     }
+    // The largest probe of the tunnel's family (IPv6 takes 20 bytes more).
+    let family = test.address.parse().map_or(
+        wanderlan_core::mtu::Family::V4,
+        wanderlan_core::mtu::Family::of,
+    );
     if let Some(pmtu) = test.pmtu
-        && pmtu < wanderlan_core::mtu::PROBE_MAX
+        && pmtu < family.probe_max()
     {
         out.push(format!(
             "Path MTU {pmtu}: full frames are split in two outside; the smaller frames fit."
@@ -460,5 +465,20 @@ mod tests {
                 .any(|l| l.contains("office → here is 67 % slower already over TCP")),
             "{lines:#?}"
         );
+    }
+
+    #[test]
+    fn the_path_mtu_counts_by_the_family_of_the_tunnel() {
+        let split = |address: &str, pmtu: u16| {
+            let mut t = test(vec![run(None, true, 900, 0, None)]);
+            t.address = address.into();
+            t.pmtu = Some(pmtu);
+            table_lines(&t).iter().any(|l| l.starts_with("Path MTU"))
+        };
+        // A full frame takes 1554 bytes over IPv4, 1574 over IPv6.
+        assert!(!split("10.8.0.2", 1554));
+        assert!(split("10.8.0.2", 1553));
+        assert!(split("2001:db8::2", 1560));
+        assert!(!split("2001:db8::2", 1574));
     }
 }
