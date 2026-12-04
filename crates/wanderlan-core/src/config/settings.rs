@@ -183,7 +183,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::MtuCheck => Value::MtuCheck(duration()?),
         Setting::Mss => Value::Mss(number("a number", MSS_MIN, MSS_MAX)?),
         Setting::ControlPort => Value::ControlPort(number("a port number", 1, u16::MAX)?),
-        // A tunnel through NAT also sends from the port above it.
+        // At most 65534 ([`super::model::tunnel_port_for`]).
         Setting::TunnelPort => Value::TunnelPort(number("a port number", 1, u16::MAX - 1)?),
         Setting::RpsTransport => Value::RpsTransport(rps()?),
         Setting::RpsTrunk => Value::RpsTrunk(rps()?),

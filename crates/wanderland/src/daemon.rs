@@ -4264,7 +4264,7 @@ mod tests {
         // As this version sends it: a refusal first, the signatures, the
         // ancestry, the network.
         let wire = with_records(
-            with_base(config::render_network_wire(&network), &Ancestry::parse(&fp)),
+            with_base(config::render_network(&network), &Ancestry::parse(&fp)),
             &records,
         );
         let text = format!("{REFUSED_MARKER}no\n{REFUSED_FP_MARKER}{fp}\n{wire}");

@@ -2,7 +2,7 @@
 //! this box joins a network with an invitation of another site.
 
 use wanderlan_core::api::Joined;
-use wanderlan_core::config::render_network_wire;
+use wanderlan_core::config::render_network;
 use wanderlan_core::join;
 use wanderlan_core::signed::{self, Records, Unit};
 use wanderlan_core::sync;
@@ -236,7 +236,7 @@ impl Controller {
             );
             let view = view::view_for(&confirmed.network, admission.site);
             let network = with_records(
-                render_network_wire(&view),
+                render_network(&view),
                 &self.records_for(&view, Some(admission.site)),
             );
             return JoinReply::Ok {
@@ -262,7 +262,7 @@ impl Controller {
             records.insert(record.clone());
         }
         let network = with_records(
-            render_network_wire(&view),
+            render_network(&view),
             &records.for_view(&view, admission.site),
         );
         let joined = admission.site;
@@ -400,10 +400,7 @@ impl Controller {
                 records.insert(record.clone());
             }
         }
-        let text = with_records(
-            with_base(render_network_wire(&cfg.network), &ancestry),
-            &records,
-        );
+        let text = with_records(with_base(render_network(&cfg.network), &ancestry), &records);
         // Answered well within the time the joining site waits (and this
         // network waits meanwhile).
         let push = sync_net::push_sync(target, self.own_address(), me, k.id, &k.keys, &text);

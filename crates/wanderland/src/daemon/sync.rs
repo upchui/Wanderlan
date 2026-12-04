@@ -3,7 +3,7 @@
 //! client), a client sends its changes to its uplink, and [`SyncState`]
 //! keeps what the sync knows between its rounds.
 
-use wanderlan_core::config::{Diagnostic, render_network_wire};
+use wanderlan_core::config::{Diagnostic, render_network};
 use wanderlan_core::merge3;
 use wanderlan_core::policy;
 use wanderlan_core::signed::Records;
@@ -516,7 +516,7 @@ impl Controller {
             return;
         };
         let text = with_records(
-            with_base(render_network_wire(&cfg.network), &self.sync.ancestry),
+            with_base(render_network(&cfg.network), &self.sync.ancestry),
             &self.signing.records,
         );
         self.pushing = true;

@@ -150,20 +150,18 @@ impl Validator {
             );
         }
         let tunnel_port = network.tunnel_port();
-        if tunnel_port == network.control_port
-            || tunnel_port.checked_add(1) == Some(network.control_port)
-        {
+        if tunnel_port == network.control_port {
             self.error(
                 FieldPath::network("tunnel_port"),
                 format!(
-                    "network.tunnel_port and the port above it must differ from the control port ({}): a tunnel through NAT sends from both",
+                    "network.tunnel_port must differ from the control port ({})",
                     network.control_port
                 ),
             );
         } else if tunnel_port == u16::MAX {
             self.error(
                 FieldPath::network("tunnel_port"),
-                "network.tunnel_port must be at most 65534: a tunnel through NAT also sends from the port above it",
+                "network.tunnel_port must be at most 65534: a tunnel through NAT sends from it with a range of source ports that ends one above",
             );
         }
         if let Some(mss) = network.mss.filter(|m| !(MSS_MIN..=MSS_MAX).contains(m)) {
@@ -250,16 +248,15 @@ impl Validator {
                 );
             }
 
-            // Its own ports: the tunnel port and the one above it (NAT)
-            // apart from the control port.
+            // Its own ports: the tunnel port apart from the control port.
             if site.ports != super::model::SitePorts::default() {
                 let control = network.control_port_of(site.id);
                 let tunnel = network.tunnel_port_of(site.id);
-                if tunnel == control || tunnel.checked_add(1) == Some(control) {
+                if tunnel == control {
                     self.error(
                         FieldPath::site_field(i, "tunnel_port"),
                         format!(
-                            "site \"{name}\": its tunnel port {tunnel} and the port above it must differ from its control port {control}"
+                            "site \"{name}\": its tunnel port {tunnel} must differ from its control port {control}"
                         ),
                     );
                 } else if tunnel == u16::MAX {
@@ -355,13 +352,10 @@ impl Validator {
             .collect();
         let control = network.control_port_of(site.id);
         let tunnel = network.tunnel_port_of(site.id);
+        // The control port takes TCP and UDP, the tunnel port UDP only.
         let taken = [
-            (control, "its control port"),
-            (tunnel, "its tunnel port"),
-            (
-                tunnel.saturating_add(1),
-                "the source port of its tunnels through NAT",
-            ),
+            (control, "its control port", true),
+            (tunnel, "its tunnel port", false),
         ];
         // Where each comes in: its own uplink, else that of the breakout of
         // its VLAN (`None`: the interface of the default route).
@@ -455,7 +449,9 @@ impl Validator {
                     vlan_uplinks.insert(f.vlan, uplink.clone());
                 }
             }
-            if let Some((port, whose)) = taken.iter().find(|(p, _)| f.ports.contains(*p)) {
+            if let Some((port, whose, _)) = taken.iter().find(|(p, _, tcp)| {
+                f.ports.contains(*p) && (*tcp || f.proto != crate::forward::Proto::Tcp)
+            }) {
                 self.error(path(j, "port"), format!("{what}: port {port} is {whose}"));
             }
             if !f.enabled {

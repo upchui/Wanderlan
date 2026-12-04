@@ -49,8 +49,8 @@ pub struct Network {
     pub revision: u64,
     /// Daemon control port (UDP probes, TCP config sync) on the site addresses.
     pub control_port: u16,
-    /// UDP port of the tunnels between a client and its server (GRE in UDP,
-    /// through NAT); `None`: the port after the control port.
+    /// UDP port of all VXLAN tunnels of the sites (each may have its own,
+    /// [`Site::ports`]); `None`: the port after the control port.
     pub tunnel_port: Option<u16>,
     /// VLANs of every site that does not list its own (`[[site]] vlans`).
     pub vlans: VlanSet,
@@ -118,8 +118,7 @@ impl Network {
     }
 
     /// The UDP port of the tunnels: the configured one, or the port after
-    /// the control port. A tunnel through NAT also sends from the port above
-    /// it, so for the last control ports the tunnel port goes below.
+    /// the control port ([`tunnel_port_for`]).
     pub fn tunnel_port(&self) -> u16 {
         self.tunnel_port
             .unwrap_or_else(|| tunnel_port_for(self.control_port))
@@ -790,14 +789,15 @@ pub struct SitePorts {
     pub tunnel: Option<u16>,
 }
 
-/// The tunnel port that goes with a control port: the one after it (a
-/// tunnel through NAT also sends from the port above the tunnel port), for
-/// the last control ports two below.
+/// The tunnel port that goes with a control port: the one after it, for
+/// the last control ports the one before. A tunnel port is at most 65534:
+/// a tunnel through NAT sends from it, and the kernel takes the range of
+/// its source ports with an end one above (which it never sends from).
 pub const fn tunnel_port_for(control: u16) -> u16 {
-    if control <= u16::MAX - 2 {
+    if control < u16::MAX - 1 {
         control + 1
     } else {
-        control - 2
+        control - 1
     }
 }
 

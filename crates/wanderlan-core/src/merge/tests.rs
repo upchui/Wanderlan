@@ -265,3 +265,58 @@ fn the_tunnels_of_every_network_keep_their_split() {
     assert!(merged.desired.tunnels.iter().all(|t| t.name != "vxla"));
     assert_eq!(merged.desired.frag, [("vxa".to_string(), 1446)].into());
 }
+
+#[test]
+fn port_forwards_leave_the_ports_of_other_networks_alone() {
+    use crate::forward::{Forward, PortRange, Proto};
+    let forward = |proto, first, last| {
+        Forward::new(
+            20,
+            proto,
+            PortRange { first, last },
+            "10.20.0.5".parse().unwrap(),
+        )
+    };
+    // home forwards 50000-60000 (TCP and UDP): iso, with its ports in
+    // there, gets nothing.
+    let mut home = network(51822, "trunk0", "br0", &[10, 20], &["a"]);
+    let mut b = breakout("br0", 20);
+    b.forwards = vec![forward(Proto::Both, 50000, 60000)];
+    home.breakout = vec![b];
+    let iso = network(51832, "trunk1", "wl-trunk1", &[20], &["xa"]);
+    let merged = merge(&[("default", &home), ("iso", &iso)]).unwrap();
+    assert_eq!(merged.desired, home);
+    assert!(
+        merged.conflicts["iso"][0].contains("port 51831"),
+        "{:?}",
+        merged.conflicts
+    );
+    // A TCP forward leaves its tunnel port (UDP) alone, not its control
+    // port.
+    home.breakout[0].forwards = vec![forward(Proto::Tcp, 51832, 51832)];
+    let merged = merge(&[("default", &home), ("iso", &iso)]).unwrap();
+    assert!(!merged.conflicts.contains_key("iso"));
+    home.breakout[0].forwards = vec![forward(Proto::Tcp, 51831, 51831)];
+    let merged = merge(&[("default", &home), ("iso", &iso)]).unwrap();
+    assert!(merged.conflicts.contains_key("iso"));
+
+    // The other way round: the later network keeps its breakout, without
+    // the forward that takes a port of the earlier one.
+    let mut lab = network(51842, "trunk2", "wl-trunk2", &[20], &["la"]);
+    let mut b = breakout("wl-trunk2", 20);
+    b.forwards = vec![
+        forward(Proto::Udp, 51822, 51822),
+        forward(Proto::Tcp, 443, 443),
+    ];
+    lab.breakout = vec![b];
+    let plain = network(51822, "trunk0", "br0", &[10, 20], &["a"]);
+    let merged = merge(&[("default", &plain), ("lab", &lab)]).unwrap();
+    let kept = &merged.desired.breakout[0].forwards;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].ports.first, 443);
+    let lost = &merged.conflicts["lab"];
+    assert!(
+        lost[0].contains("port 51822 is a port of network \"default\""),
+        "{lost:?}"
+    );
+}

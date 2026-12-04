@@ -13,7 +13,10 @@
 //! - **The ports** are the network's own: a network with the tunnel or
 //!   control port of an earlier one gets nothing (the kernel takes one VNI
 //!   per tunnel port, a socket takes a control port once).
-//! - **A local breakout** is made by one network on the box at most.
+//! - **A local breakout** is made by one network on the box at most. Its
+//!   port forwards leave the ports of the other networks alone: a later
+//!   network with a port one of them takes gets nothing, a forward of a
+//!   later network that takes a port of an earlier one is left out.
 //! - **The trunk ports of a later network** are not required: one that is
 //!   missing (an unplugged adapter) leaves its segment out, it does not stop
 //!   the box.
@@ -72,6 +75,16 @@ pub enum Lost {
         /// The network that does.
         owner: String,
     },
+    /// A port forward (`forward`, its title): `port` is a port of network
+    /// `owner`.
+    Forward {
+        /// What it is.
+        forward: String,
+        /// The port.
+        port: u16,
+        /// The network that has it.
+        owner: String,
+    },
 }
 
 impl Lost {
@@ -84,6 +97,7 @@ impl Lost {
             Self::Tunnel { name } => (3, name.clone(), 0),
             Self::Vlan { bridge, vid, .. } => (4, bridge.clone(), *vid),
             Self::Breakout { .. } => (5, String::new(), 0),
+            Self::Forward { forward, port, .. } => (6, forward.clone(), *port),
         }
     }
 }
@@ -117,6 +131,13 @@ pub fn describe(lost: &[Lost]) -> Vec<String> {
             }
             Lost::Breakout { owner } => out.push(format!(
                 "the local breakout: network \"{owner}\" breaks out on this box (one network does at most)"
+            )),
+            Lost::Forward {
+                forward,
+                port,
+                owner,
+            } => out.push(format!(
+                "port forward {forward}: port {port} is a port of network \"{owner}\""
             )),
         }
     }
@@ -171,8 +192,10 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         first.0.to_string(),
         first.1.bridges().map(str::to_string).collect(),
     );
-    // Who has what, for the messages.
-    let mut port_of: BTreeMap<u16, &str> = ports(first.1).map(|p| (p, first.0)).collect();
+    // Who has what, for the messages (and whether it is a control port).
+    let mut port_of: BTreeMap<u16, (&str, bool)> = ports(first.1)
+        .map(|p| (p, (first.0, p == first.1.control_port)))
+        .collect();
     let mut trunk_of: BTreeMap<String, &str> = first
         .1
         .trunks
@@ -182,15 +205,29 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
     let mut breakout_of: Option<&str> = (!first.1.breakout.is_empty()).then_some(first.0);
     for (network, part) in rest {
         let mut lost = Vec::new();
-        if let Some((port, other)) = ports(part).find_map(|p| Some((p, port_of.get(&p)?))) {
+        // A port of an earlier network, or one a forward of the breakout of
+        // an earlier network takes (from the uplink it would go to the
+        // device).
+        let taken = ports(part).find_map(|p| {
+            let forwarded = || {
+                breakout_of.filter(|_| {
+                    out.breakout
+                        .iter()
+                        .flat_map(|b| &b.forwards)
+                        .any(|f| takes(f, p, p == part.control_port))
+                })
+            };
+            Some((p, port_of.get(&p).map(|(n, _)| *n).or_else(forwarded)?))
+        });
+        if let Some((port, other)) = taken {
             lost.push(Lost::Ports {
                 port,
-                owner: (*other).to_string(),
+                owner: other.to_string(),
             });
             all_lost.insert(network.to_string(), lost);
             continue;
         }
-        port_of.extend(ports(part).map(|p| (p, *network)));
+        port_of.extend(ports(part).map(|p| (p, (*network, p == part.control_port))));
         let mut part = (*part).clone();
         // Only the main port of the first network must be there: a missing
         // port of a later one leaves its segment out (not the box).
@@ -321,6 +358,24 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
                 part.breakout.clear();
             } else {
                 breakout_of = Some(network);
+                // Its forwards leave the ports of the earlier networks alone.
+                for spec in &mut part.breakout {
+                    spec.forwards.retain(|f| {
+                        let Some((port, (owner, _))) = port_of
+                            .iter()
+                            .filter(|(_, (n, _))| n != network)
+                            .find(|(p, (_, control))| takes(f, **p, *control))
+                        else {
+                            return true;
+                        };
+                        lost.push(Lost::Forward {
+                            forward: f.title(),
+                            port: *port,
+                            owner: (*owner).to_string(),
+                        });
+                        false
+                    });
+                }
             }
         }
         // Tunnel names differ between the networks; if not, the first wins.
@@ -381,15 +436,16 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
     })
 }
 
-/// The ports a network takes on the box: its control port, its tunnel port
-/// and the one above (the source ports through NAT).
+/// The ports a network takes on the box: its control port and its tunnel
+/// port (a tunnel through NAT sends from the tunnel port too).
 pub fn ports(desired: &Desired) -> impl Iterator<Item = u16> + use<> {
-    [
-        desired.control_port,
-        desired.tunnel_port,
-        desired.tunnel_port.saturating_add(1),
-    ]
-    .into_iter()
+    [desired.control_port, desired.tunnel_port].into_iter()
+}
+
+/// True if the port forward `f` takes `port` of a network: a control port
+/// (TCP and UDP) with either protocol, a tunnel port (UDP) only with UDP.
+fn takes(f: &crate::forward::Forward, port: u16, control: bool) -> bool {
+    f.enabled && f.ports.contains(port) && (control || f.proto != crate::forward::Proto::Tcp)
 }
 
 /// Leaves out the tunnels `names` and what belongs to them.

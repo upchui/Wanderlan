@@ -105,9 +105,13 @@ each forward; `wanderlan forward` and `wanderlan status` too.
 
 ## What else to know
 
-* The ports of wanderlan (the control port and the tunnel ports of the site)
-  are no forward. A port the box uses itself (e.g. 22 for SSH) can be one:
-  from the uplink the forward takes it then, and the status says so.
+* The ports of wanderlan (the control port of the site with TCP or UDP, its
+  tunnel port with UDP) are no forward, nor are those of another network of
+  the box: a network whose port a forward of an earlier network takes gets
+  nothing, a forward of a later network that takes a port of an earlier one
+  is left out (the status says so). A port the box uses itself (e.g. 22
+  for SSH) can be one: from the uplink the forward takes it then, and the
+  status says so.
 * The ports of forwards are never given to UPnP or NAT-PMP; a port a device
   opened that a new forward takes closes.
 * Established connections of a forward take the [fast

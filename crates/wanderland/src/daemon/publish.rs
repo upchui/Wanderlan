@@ -2,7 +2,7 @@
 //! the peers, the views of the network and the addresses to answer at (also
 //! the former control ports), the keepalives their tunnels.
 
-use wanderlan_core::config::render_network_wire;
+use wanderlan_core::config::render_network;
 use wanderlan_core::mtu::wire::Announce;
 use wanderlan_core::signed::Records;
 
@@ -53,7 +53,7 @@ impl ViewCache {
         let version = Version::of(network);
         *self = Self {
             base: ancestry.child(&version.fingerprint),
-            own: with_records(with_base(render_network_wire(network), ancestry), records),
+            own: with_records(with_base(render_network(network), ancestry), records),
             key: Some((
                 network.clone(),
                 ancestry.clone(),
@@ -73,7 +73,7 @@ impl ViewCache {
         let (base, records) = (&self.base, &self.records);
         self.views.entry(site).or_insert_with(|| {
             let v = view::view_for(network, site);
-            let text = with_base(render_network_wire(&v), base);
+            let text = with_base(render_network(&v), base);
             (
                 Version::of(&v),
                 with_records(text, &records.for_view(&v, site)),
@@ -474,12 +474,12 @@ mod tests {
                 cache.keep(network, ancestry, &records, 0),
                 Version::of(network)
             );
-            assert_eq!(cache.own, with_base(render_network_wire(network), ancestry));
+            assert_eq!(cache.own, with_base(render_network(network), ancestry));
             let base = ancestry.child(&config::fingerprint(network));
             let gone = SiteId::provisional("gone");
             for site in network.sites.iter().map(|s| s.id).chain([gone]) {
                 let v = view::view_for(network, site);
-                let fresh = (Version::of(&v), with_base(render_network_wire(&v), &base));
+                let fresh = (Version::of(&v), with_base(render_network(&v), &base));
                 assert_eq!(*cache.view(network, site), fresh);
                 assert_eq!(*cache.view(network, site), fresh, "kept");
             }

@@ -559,7 +559,9 @@ pub fn parse_target(text: &str, default_port: u16) -> Result<SocketAddr, String>
     let text = text.trim();
     let port_of = |p: &str| {
         p.parse::<u16>()
-            .map_err(|_| format!("\"{p}\" is not a port number"))
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| format!("\"{p}\" is not a port number (1-65535)"))
     };
     let (host, port) = if let Some(rest) = text.strip_prefix('[') {
         let Some((host, after)) = rest.split_once(']') else {
@@ -1012,6 +1014,7 @@ mod tests {
         );
         assert!(parse_target("host", 1).is_err());
         assert!(parse_target("10.0.0.1:x", 1).is_err());
+        assert!(parse_target("10.0.0.1:0", 1).is_err());
         // IPv6: in brackets with a port, without them only without one.
         let v6 = |port| SocketAddr::new("2001:db8::1".parse().unwrap(), port);
         assert_eq!(parse_target("2001:db8::1", 51821), Ok(v6(51821)));

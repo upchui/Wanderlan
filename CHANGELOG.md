@@ -10,6 +10,32 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Port forwards leave the ports of the other networks alone
+
+- A port forward of a breakout could take the control or tunnel port of
+  another network of the box (its DNAT took that network's sync, probes
+  and tracked tunnel packets to the device). The networks of a box now
+  keep their order for forwards too: a network whose port a forward of an
+  earlier network takes gets nothing (as for any port of an earlier
+  network), a forward of a later network that takes a port of an earlier
+  one is left out, and the status of that network says which.
+- A forward is checked against the ports of its own site by protocol: the
+  control port with TCP and UDP, the tunnel port with UDP only (a TCP
+  forward on the tunnel port is fine now).
+- The port above the tunnel port is no longer reserved: a tunnel through
+  NAT sends from its tunnel port only (the kernel takes the range of its
+  source ports with an end one above, which it never sends from). A
+  tunnel port right below the control port and a forward on the port
+  above the tunnel port are fine now. Update every site of a network
+  together: older versions refuse a network with such a tunnel port. For
+  a control port of 65534 or 65535 the tunnel port that goes with it is
+  now the one below (65533 or 65534, was 65532 or 65533): there too
+  update every site together.
+- `wanderlan join <address>:0` is refused at once (it failed in the
+  connect).
+- `network.toml` is written with the mappings and tunnel limits of each
+  site in one order, also before the fingerprint sorts them.
+
 ### A new interface gets its label even when the daemon stops meanwhile
 
 - The kernel takes no alias with a new interface, so wanderlan labels a

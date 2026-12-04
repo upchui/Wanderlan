@@ -691,7 +691,7 @@ fn uplinks_make_clients_and_old_configurations_are_migrated() {
         "{text}"
     );
     assert_eq!(parse_network(&text).unwrap().network.unwrap(), server);
-    assert_eq!(crate::config::render_network_wire(&server), text);
+    assert_eq!(crate::config::render_network(&server), text);
 }
 
 #[test]
@@ -1128,7 +1128,7 @@ fn names_by_hand_are_written_back_with_identities() {
 #[test]
 fn the_sites_exchange_the_form_of_the_file() {
     let network = parse_network(EXAMPLE_NETWORK_2).unwrap().network.unwrap();
-    let wire = crate::config::render_network_wire(&network);
+    let wire = crate::config::render_network(&network);
     assert_eq!(wire, render_network(&network));
     assert_eq!(parse_network(&wire).unwrap().format, 3);
     let newer = Network {
@@ -1526,21 +1526,21 @@ fn the_tunnel_port_follows_the_control_port_unless_set() {
         parse_network(&text).unwrap().network.unwrap().tunnel_port(),
         4000
     );
-    // Neither the tunnel port nor the one above it (NAT) may be the
-    // control port.
-    for port in [network.control_port, network.control_port - 1] {
-        network.tunnel_port = Some(port);
-        let errs = errors(&render_network(&network), LOCAL);
-        assert!(
-            errs.iter()
-                .any(|e| e.message.contains("must differ from the control port")),
-            "{port}: {errs:?}"
-        );
-    }
+    // The tunnel port may not be the control port; the one below it may (a
+    // tunnel through NAT sends from its tunnel port only).
+    network.tunnel_port = Some(network.control_port);
+    let errs = errors(&render_network(&network), LOCAL);
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("must differ from the control port")),
+        "{errs:?}"
+    );
+    network.tunnel_port = Some(network.control_port - 1);
+    assert!(load(&render_network(&network), LOCAL).is_ok());
     // At the end of the port range the tunnel port goes below.
     network.tunnel_port = None;
     network.control_port = 65534;
-    assert_eq!(network.tunnel_port(), 65532);
+    assert_eq!(network.tunnel_port(), 65533);
     network.tunnel_port = Some(65535);
     assert!(!errors(&render_network(&network), LOCAL).is_empty());
 }
@@ -1575,7 +1575,7 @@ breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = "ens20", exce
     let line = "breakout = { 10 = { upnp = true, natpmp = false }, 20 = { uplink = \"ens20\", except = [\"203.0.113.0/24\", \"2001:db8::1/128\"] } }";
     for form in [
         render_network(&network),
-        crate::config::render_network_wire(&network),
+        crate::config::render_network(&network),
     ] {
         assert!(form.contains(line), "{form}");
         assert_eq!(
@@ -1686,7 +1686,7 @@ forward = [
     let lines = "forward = [\n  { name = \"web\", vlan = 20, proto = \"tcp\", port = 443, to = \"10.20.0.5:8443\", from = [\"198.51.100.0/24\"] },\n  { vlan = 10, proto = \"both\", port = \"27015-27030\", to = \"10.10.0.7\", reflection = false, enabled = false },\n]\n";
     for form in [
         render_network(&network),
-        crate::config::render_network_wire(&network),
+        crate::config::render_network(&network),
     ] {
         assert!(form.contains(lines), "{form}");
         assert_eq!(
@@ -1806,7 +1806,7 @@ fn a_site_has_its_own_ports_and_settings() {
     let clash = edit(
         &text,
         "control_port = 52821\n",
-        "control_port = 52821\ntunnel_port = 52820\n",
+        "control_port = 52821\ntunnel_port = 52821\n",
     );
     assert!(
         errors(&clash, LOCAL)

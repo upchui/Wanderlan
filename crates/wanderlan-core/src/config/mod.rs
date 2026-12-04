@@ -18,9 +18,7 @@ pub use model::*;
 pub use raw::{
     ParsedLocal, ParsedNetwork, local_uses_names, parse_local, parse_network, parse_network_in,
 };
-pub use render::{
-    fingerprint, local_fingerprint, render_local, render_network, render_network_wire, unified_diff,
-};
+pub use render::{fingerprint, local_fingerprint, render_local, render_network, unified_diff};
 pub use validate::{
     COMMIT_TIMEOUT_RANGE, IFNAME_MAX, MSS_MAX, MSS_MIN, PROBE_INTERVAL_MIN, address_error,
     bridge_name_error, family_name, ifname_error, site_name_error, validate,

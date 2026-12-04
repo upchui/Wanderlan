@@ -71,14 +71,9 @@ fn holder(network: &Network, tunnel: &TunnelVlans) -> SiteId {
     }
 }
 
-/// Renders `network.toml` as the daemon writes it to disk, as the TUI and
-/// the CLI show and send it.
+/// Renders `network.toml` as the daemon writes it to disk, as the sites
+/// exchange it, as the TUI and the CLI show and send it.
 pub fn render_network(network: &Network) -> String {
-    render_form(network, true)
-}
-
-/// Renders `network.toml` as the sites exchange it (the same form).
-pub fn render_network_wire(network: &Network) -> String {
     render_form(network, true)
 }
 
@@ -127,15 +122,30 @@ fn render_form(network: &Network, with_revision: bool) -> String {
             if site.uplink.is_some() {
                 let _ = writeln!(out, "changes = {}", quote(site.changes.as_str()));
             }
-            site_rules(&mut out, network, site);
+            site_rules(&mut out, site);
         }
         site_maps(&mut out, network, id);
-        let limits: Vec<(String, String)> = network
+        // In the order of `canonicalize` (as are the mappings).
+        let position = |id: SiteId| network.sites.iter().position(|s| s.id == id);
+        let mut held: Vec<&TunnelVlans> = network
             .tunnels
             .iter()
             .zip(&holders)
             .filter(|(_, h)| **h == id)
-            .map(|(t, _)| {
+            .map(|(t, _)| t)
+            .collect();
+        held.sort_by_cached_key(|t| {
+            let (a, b) = (position(t.sites[0]), position(t.sites[1]));
+            let unknown = |p: Option<usize>| p.unwrap_or(usize::MAX);
+            (
+                unknown(a).min(unknown(b)),
+                unknown(a).max(unknown(b)),
+                t.sites,
+            )
+        });
+        let limits: Vec<(String, String)> = held
+            .into_iter()
+            .map(|t| {
                 let other = t.other(id);
                 (
                     format!("{} = {}", quote(&other.to_string()), quote(&limit_text(t))),
@@ -186,8 +196,7 @@ fn network_section(out: &mut String, network: &Network, with_revision: bool) {
 }
 
 /// The rules of a site, after its references.
-fn site_rules(out: &mut String, network: &Network, site: &super::model::Site) {
-    let _ = network;
+fn site_rules(out: &mut String, site: &super::model::Site) {
     if !site.online {
         out.push_str("online = false\n");
     }
@@ -206,8 +215,10 @@ fn site_rules(out: &mut String, network: &Network, site: &super::model::Site) {
 
 /// `map = { .. }` of a site.
 fn site_maps(out: &mut String, network: &Network, id: SiteId) {
-    let maps: Vec<String> = network
-        .maps_of(id)
+    let mut maps: Vec<&super::model::VlanMap> = network.maps_of(id).collect();
+    maps.sort_by_key(|m| (m.shared, m.local));
+    let maps: Vec<String> = maps
+        .into_iter()
         .map(|m| match m.local {
             LocalVid::Native => format!("{} = \"native\"", m.shared),
             LocalVid::Vid(v) => format!("{} = {v}", m.shared),
