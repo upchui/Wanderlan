@@ -11,6 +11,19 @@ pub fn set_pmtudisc_probe(socket: &impl AsRawFd) -> io::Result<()> {
     set_pmtudisc(socket, libc::IP_PMTUDISC_PROBE)
 }
 
+/// Sets `TCP_MAXSEG`: the largest segment the socket sends, and, set before
+/// it connects, the MSS its SYN announces (the other end sends no larger
+/// ones).
+pub fn set_tcp_mss(socket: &impl AsRawFd, mss: u16) -> io::Result<()> {
+    let mss = libc::c_int::from(mss);
+    set(
+        socket.as_raw_fd(),
+        libc::IPPROTO_TCP,
+        libc::TCP_MAXSEG,
+        &mss,
+    )
+}
+
 /// Sets `IP_MTU_DISCOVER` (`IP_PMTUDISC_DONT`: without DF, fragmented by
 /// the kernel where too large), or on a socket of IPv6
 /// `IPV6_MTU_DISCOVER` to the same mode (`IPV6_PMTUDISC_*`).

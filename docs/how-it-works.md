@@ -469,6 +469,16 @@ kernel`) clamps nothing. Larger packets still arrive, also with DF set: the
 tunnel packets are fragmented on the way (no DF outside) and put together
 at the other end.
 
+The TCP connections of the join and the sync (to the control port) use the
+least MSS every path carries, as the MTU between the two boxes is not
+known when they connect: 536 bytes over IPv4 (packets of 576 bytes, what
+every host takes), 1220 over IPv6 (1280, its least MTU). Set at the
+connecting end, its SYN announces it and both ways keep to it. Their
+answers (the network) are several packets, and a path with less MTU than
+its interfaces whose ICMP "fragmentation needed" is lost would carry the
+handshake and the request but not full ones. The speed test keeps the
+full MSS: it measures the path.
+
 Besides clamping the SYNs to the box and the packets it routes into the
 bridge, the program differs from the MSS rules of nftables in 1.1.x in
 two more places, and that is how it stays ([Project decisions](design-decisions.md#bpf-instead-of-nftables)):

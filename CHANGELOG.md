@@ -10,6 +10,20 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A join and the sync also pass a path that loses large packets
+
+- `wanderlan join` waited 40 s and failed with "timeout while waiting for
+  …:51821" where the path between the two boxes has less MTU than their
+  interfaces (a VPN or tunnel on the way without MSS clamping) and the
+  ICMP that says so does not come back: the request and the handshake
+  passed, the answer of several full packets (the network) did not. The
+  MTU between the two boxes is not known when they connect, so the
+  connections of the join and the sync now use the least MSS that every
+  path carries, both ways: 536 bytes over IPv4 (packets of 576 bytes),
+  1220 over IPv6 (1280, the least MTU of IPv6). The tunnels measure
+  their path MTU themselves as before, and the speed test keeps the full
+  MSS. The error now says that the request arrived but no answer did.
+
 ### `--dry-run` refuses what the change itself would be refused for
 
 - A dry run (`wanderlan apply --dry-run` and the `--dry-run` of the other

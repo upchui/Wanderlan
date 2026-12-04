@@ -51,28 +51,80 @@ pub fn public_source_toward(peer: Ipv6Addr) -> Option<Ipv6Addr> {
 /// address (privacy extensions) that the peer does not know as this site's.
 /// Over IPv4, and where the box lacks `local`, as the kernel routes it.
 pub async fn connect(peer: SocketAddr, local: Option<IpAddr>) -> io::Result<TcpStream> {
+    connect_with(peer, local, None).await
+}
+
+/// The MSS of the connections that carry the network (the sync and the
+/// join) over IPv4: segments in packets of 576 bytes, what every host
+/// takes. The MTU between the two boxes is not known when they connect (a
+/// join comes before any measurement), and a path with less MTU than its
+/// interfaces (a VPN or another tunnel on the way, no MSS clamping there)
+/// whose ICMP that says so is lost carries the handshake and a short
+/// request, but not an answer in full packets: the join waited for it in
+/// vain. Set at this end, both ways keep to it (the SYN announces it).
+/// What goes over these connections is small; the speed test keeps the
+/// full MSS (it measures the path).
+pub const CONTROL_MSS_V4: u16 = 536;
+/// The same over IPv6: packets of 1280 bytes, the least MTU IPv6 has.
+pub const CONTROL_MSS_V6: u16 = 1220;
+
+/// The MSS of the connections that carry the network to `peer`
+/// ([`CONTROL_MSS_V4`], [`CONTROL_MSS_V6`]; an IPv4-mapped address goes
+/// over IPv4).
+pub fn control_mss(peer: SocketAddr) -> u16 {
+    if peer.ip().to_canonical().is_ipv4() {
+        CONTROL_MSS_V4
+    } else {
+        CONTROL_MSS_V6
+    }
+}
+
+/// [`connect`] for the sync: with the [`control_mss`].
+pub async fn connect_control(peer: SocketAddr, local: Option<IpAddr>) -> io::Result<TcpStream> {
+    connect_with(peer, local, Some(control_mss(peer))).await
+}
+
+async fn connect_with(
+    peer: SocketAddr,
+    local: Option<IpAddr>,
+    mss: Option<u16>,
+) -> io::Result<TcpStream> {
     if let (SocketAddr::V6(_), Some(local @ IpAddr::V6(_))) = (peer, local) {
-        let socket = TcpSocket::new_v6()?;
+        let socket = tcp_socket(peer, mss)?;
         if socket.bind(SocketAddr::new(local, 0)).is_ok() {
             return socket.connect(peer).await;
         }
     }
-    TcpStream::connect(peer).await
+    tcp_socket(peer, mss)?.connect(peer).await
+}
+
+/// A TCP socket of the family of `peer`, with `mss` where given.
+fn tcp_socket(peer: SocketAddr, mss: Option<u16>) -> io::Result<TcpSocket> {
+    let socket = if peer.is_ipv6() {
+        TcpSocket::new_v6()?
+    } else {
+        TcpSocket::new_v4()?
+    };
+    if let Some(mss) = mss
+        && let Err(e) = crate::sockopt::set_tcp_mss(&socket, mss)
+    {
+        tracing::debug!("cannot set the MSS of a connection to {peer}: {e}");
+    }
+    Ok(socket)
 }
 
 /// A TCP connection to `peer` from a box without a site address yet (a
-/// join): over IPv6 from a public address of the box, not a temporary one
-/// (the inviting site takes the source of the connection as the address of
-/// the new site, which must stay).
+/// join), with the [`control_mss`]: over IPv6 from a public address of the
+/// box, not a temporary one (the inviting site takes the source of the
+/// connection as the address of the new site, which must stay).
 pub async fn connect_public(peer: SocketAddr) -> io::Result<TcpStream> {
-    if peer.is_ipv6() {
-        let socket = TcpSocket::new_v6()?;
-        if let Err(e) = crate::sockopt::prefer_public_source(&socket) {
-            tracing::debug!("cannot prefer a public source address: {e}");
-        }
-        return socket.connect(peer).await;
+    let socket = tcp_socket(peer, Some(control_mss(peer)))?;
+    if peer.is_ipv6()
+        && let Err(e) = crate::sockopt::prefer_public_source(&socket)
+    {
+        tracing::debug!("cannot prefer a public source address: {e}");
     }
-    TcpStream::connect(peer).await
+    socket.connect(peer).await
 }
 
 #[cfg(test)]
@@ -114,5 +166,49 @@ mod tests {
         let other: IpAddr = "2001:db8::77".parse().unwrap();
         let (stream, _) = tokio::join!(connect(at, Some(other)), listener.accept());
         assert!(stream.is_ok());
+    }
+
+    /// `TCP_MAXSEG` of a connected socket: the MSS it sends with.
+    #[allow(unsafe_code)]
+    fn mss(socket: &impl std::os::fd::AsRawFd) -> u32 {
+        let mut value: libc::c_int = 0;
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap();
+        // SAFETY: the socket is open; `value` and `len` live for the call
+        // and `len` is the size of `value`.
+        let rc = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_MAXSEG,
+                std::ptr::from_mut(&mut value).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        u32::try_from(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_connections_of_join_and_sync_keep_to_the_least_mss_both_ways() {
+        let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v6 = tokio::net::TcpListener::bind("[::1]:0").await.ok();
+        for listener in std::iter::once(&v4).chain(v6.as_ref()) {
+            let at = listener.local_addr().unwrap();
+            let limit = u32::from(control_mss(at));
+            // This end by its setting, the other by what its SYN announced.
+            let (stream, accepted) = tokio::join!(connect_control(at, None), listener.accept());
+            assert!(mss(&stream.unwrap()) <= limit, "{at}");
+            assert!(mss(&accepted.unwrap().0) <= limit, "{at}");
+            let (stream, accepted) = tokio::join!(connect_public(at), listener.accept());
+            assert!(mss(&stream.unwrap()) <= limit, "{at}");
+            assert!(mss(&accepted.unwrap().0) <= limit, "{at}");
+            // The speed test's: the full MSS of the loopback.
+            let (stream, accepted) = tokio::join!(connect(at, None), listener.accept());
+            assert!(mss(&stream.unwrap()) > limit, "{at}");
+            assert!(mss(&accepted.unwrap().0) > limit, "{at}");
+        }
+        assert_eq!(control_mss("10.0.0.1:51821".parse().unwrap()), 536);
+        assert_eq!(control_mss("[::ffff:10.0.0.1]:51821".parse().unwrap()), 536);
+        assert_eq!(control_mss("[2001:db8::1]:51821".parse().unwrap()), 1220);
     }
 }

@@ -608,7 +608,12 @@ pub async fn join(target: SocketAddr, request: &JoinRequest) -> Result<JoinReply
         BufReader::new((&mut stream).take(MAX_SIZE)).read_line(&mut text),
     )
     .await
-    .with_context(|| format!("timeout while waiting for {target}"))??;
+    .with_context(|| {
+        format!(
+            "{target} took the request but no answer arrived within {} s",
+            (JOIN_TIMEOUT + TIMEOUT).as_secs()
+        )
+    })??;
     if text.trim().is_empty() {
         bail!(
             "{target} closed the connection without an answer (is it an older wanderland without invitations?)"
@@ -701,7 +706,7 @@ async fn exchange_steps(
     server_is: Server<'_>,
     body: &str,
 ) -> Result<(SiteId, String)> {
-    let stream = tokio::time::timeout(TIMEOUT, crate::net::connect(peer, local))
+    let stream = tokio::time::timeout(TIMEOUT, crate::net::connect_control(peer, local))
         .await
         .context("timeout while connecting")?
         .with_context(|| format!("cannot connect to {peer}"))?;
