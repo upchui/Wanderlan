@@ -13,7 +13,7 @@ expression: render(&app)
 "│    10          auto      out ens18    out ens18        -    12.4M/98.0M      │"
 "│    20          ens20     out ens20    tunnel       1   -    0/0              │"
 "│  hq → shop     1 VLAN                                                        │"
-"│    30          auto      -            -                -                     │"
+"│    30          auto      out ens18    tunnel           -    in place         │"
 "│                                                                              │"
 "│                                                                              │"
 "│                                                                              │"

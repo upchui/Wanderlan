@@ -9,6 +9,7 @@ mod calibration;
 mod change;
 mod join;
 mod publish;
+mod report;
 mod signing;
 mod status;
 mod sync;
@@ -203,6 +204,23 @@ pub enum Input {
         peer: SiteId,
         /// Where it goes.
         reply: oneshot::Sender<Option<u16>>,
+    },
+    /// A client of this site reported the state of its breakouts
+    /// (`STATE`).
+    BreakoutReport {
+        /// The client (its identity).
+        peer: SiteId,
+        /// Its breakouts; none: it has none (any more).
+        breakouts: Vec<api::ReportedBreakout>,
+    },
+    /// The server answered a report of this site's breakouts.
+    Reported {
+        /// The server.
+        server: SiteId,
+        /// What went.
+        report: Vec<api::ReportedBreakout>,
+        /// The answer, or why there is none.
+        result: Result<sync_net::PushAnswer, String>,
     },
     /// The uplink answered a push of this site's network.
     Pushed {
@@ -452,6 +470,11 @@ struct Controller {
     /// Base chains of other firewalls that drop forwarded packets (only
     /// read while this site has a breakout).
     forward_drops: Vec<String>,
+    /// What this site (a client) reported of its breakouts to its server.
+    reporting: report::Reporting,
+    /// The breakouts the clients of this site (a server) reported, with
+    /// when (see `report`).
+    client_reports: BTreeMap<SiteId, (Instant, Vec<api::ReportedBreakout>)>,
     /// The addresses the loop guard warned about (most likely the same MAC
     /// address at two sites), by address and VLAN, with when and the hint
     /// for the status.
@@ -854,6 +877,8 @@ impl Controller {
             history: shared.history.clone(),
             started_ms: history::now_ms(),
             forward_drops: Vec::new(),
+            reporting: report::Reporting::default(),
+            client_reports: BTreeMap::new(),
             suspects: BTreeMap::new(),
             inputs: inputs_tx.clone(),
             sync: SyncState::new(Instant::now()),
@@ -2398,6 +2423,12 @@ impl Controller {
                 let _ = reply.send(answer);
             }
             Input::Pushed { peer, result } => self.push_answered(peer, result),
+            Input::BreakoutReport { peer, breakouts } => self.breakout_report(peer, breakouts),
+            Input::Reported {
+                server,
+                report,
+                result,
+            } => self.reported(server, report, result),
             Input::SharedSwitch {
                 trunk,
                 vid,
@@ -2799,6 +2830,8 @@ impl Controller {
 
     /// Housekeeping: automatic confirmation of synced changes, sync retries.
     async fn every_second(&mut self) {
+        // A client tells its server what its breakouts do.
+        self.report_breakouts().await;
         // Settings of RPS for a measurement that ran out.
         crate::tuning::expire_leases();
         // The shapers lifted for a measurement come back.

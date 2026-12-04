@@ -54,6 +54,11 @@ wait_eq 30 "site3: the breakout of VLAN 44 is in place" "true wlbo44" \
   jqs site3 '.breakout[0] | "\(.ready) \(.router)"'
 check "site3 accepts the packets of the breakout in Docker's DOCKER-USER, no warning" \
   x site3 "iptables -S DOCKER-USER | grep -q -- '-i wlbo+' && ip6tables -S DOCKER-USER | grep -q -- '-o wlbo+' && wanderlan status --json | jq -e '.breakout[0].blocked == null'"
+# Only site3 knows what its breakout does: it reports it to its server.
+# (Read before: `jqs` in a pipe would eat the lines of the next command.)
+dev3=$(jqs site3 '.breakout[0].ipv4.dev')
+wait_eq 40 "site2 shows the breakout of its client site3 as site3 reports it" "true $dev3" \
+  jqs site2 '.client_breakouts[] | select(.site == "site3") | .breakouts[] | select(.vid == 44) | "\(.ready) \(.ipv4.dev)"'
 expect_ping c-site3 203.0.113.1 "VLAN 44: IPv4 to the internet through site3's uplink"
 check "the program of trunk0 sends VLAN 44 to its router, no table of the bridge does" \
   x site3 "wl-hooks trunk0 ingress | grep -q ' bo=44' && ! nft list table bridge wanderlan-breakout 2>/dev/null"

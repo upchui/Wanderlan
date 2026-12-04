@@ -257,15 +257,53 @@ pub(crate) fn print_breakouts(st: &Status) {
     }
 }
 
+/// The breakouts of the clients of this site (a server), as they report
+/// them.
+fn print_client_breakouts(st: &Status) {
+    println!("Local breakout of the clients of this site, as they report it:");
+    for c in &st.client_breakouts {
+        let age = crate::tui::format::age(c.age_secs);
+        if c.stale {
+            println!("  {} (no report for {age}: it may be old):", c.site);
+        } else {
+            println!("  {} ({age} ago):", c.site);
+        }
+        for b in &c.breakouts {
+            let segment = b
+                .segment
+                .as_ref()
+                .map_or_else(String::new, |s| format!(" ({s})"));
+            println!(
+                "    VLAN {}{segment}: IPv4 {}, IPv6 {}",
+                b.vid,
+                breakout_family(&b.ipv4),
+                breakout_family(&b.ipv6)
+            );
+            if b.ready {
+                println!("      in place");
+            } else if b.ipv4.dev.is_some() || b.ipv6.dev.is_some() {
+                println!("      being set up");
+            }
+            if let Some(why) = &b.blocked {
+                println!("      WARNING: {why}");
+            }
+        }
+    }
+}
+
 /// `wanderlan breakout` without arguments.
 async fn show_breakout(socket: &Path) -> Result<ExitCode> {
     let client = connect(socket).await?;
     let st: Status = client.call(Request::Status).await?;
     if st.breakout.is_empty() {
-        println!(
-            "This site has no local breakout. Example: wanderlan breakout {} 10 on",
-            st.site.as_deref().unwrap_or("<site>")
-        );
+        if st.client_breakouts.is_empty() {
+            println!(
+                "This site has no local breakout. Example: wanderlan breakout {} 10 on",
+                st.site.as_deref().unwrap_or("<site>")
+            );
+        } else {
+            print_client_breakouts(&st);
+        }
         return Ok(ExitCode::SUCCESS);
     }
     println!(
@@ -273,6 +311,10 @@ async fn show_breakout(socket: &Path) -> Result<ExitCode> {
         st.site.as_deref().unwrap_or("this site")
     );
     print_breakouts(&st);
+    if !st.client_breakouts.is_empty() {
+        println!();
+        print_client_breakouts(&st);
+    }
     if !st.uplinks.is_empty() {
         println!("\nUplinks of this box:");
         for u in st

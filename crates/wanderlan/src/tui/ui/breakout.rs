@@ -6,8 +6,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
-use wanderlan_core::api::{BreakoutFamily, BreakoutStatus};
+use wanderlan_core::api::{BreakoutFamily, BreakoutStatus, ClientBreakouts, ReportedBreakout};
 use wanderlan_core::config::FieldPath;
+use wanderlan_core::identity::SiteId;
 
 use super::{diagnostic_line, list, not_configured, severity_style, titled};
 use crate::tui::app::{App, Grouped};
@@ -57,6 +58,28 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         None => Span::styled("tunnel", theme::warn()),
     };
     let network = &draft.network;
+    // What the clients of this site (a server) report of their breakouts:
+    // only a client knows what its breakouts do.
+    let clients: &[ClientBreakouts] = app
+        .status
+        .as_ref()
+        .map_or(&[], |s| s.client_breakouts.as_slice());
+    let report = |site: SiteId| {
+        let id = site.to_string();
+        clients.iter().find(|c| c.site_id == id)
+    };
+    let reported = |site: SiteId, vid: u16| -> Vec<BreakoutStatus> {
+        report(site).map_or_else(Vec::new, |c| {
+            c.breakouts
+                .iter()
+                .filter(|b| b.vid == vid)
+                .map(as_status)
+                .collect()
+        })
+    };
+    let client_here = |site: SiteId| {
+        me.is_some_and(|me| network.site(site).is_some_and(|s| s.uplink == Some(me)))
+    };
     let vlan = |vid: u16| format!("  {}", format::vlan_id(vid));
     let head = |site| format::tunnel(network, site);
     let first_width = grouped
@@ -122,17 +145,24 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     .filter(|u| !u.mappings.is_empty())
                     .map_or_else(|| "on".to_string(), |u| u.mappings.len().to_string()),
             };
-            // One per segment (bridge) of this site with the VLAN.
-            let states: Vec<&BreakoutStatus> = if Some(site) == me {
+            // One per segment (bridge) of this site with the VLAN; of a
+            // client of this site as it reports them.
+            let own = Some(site) == me;
+            let reported = reported(site, vid);
+            let states: Vec<&BreakoutStatus> = if own {
                 live.iter().filter(|b| b.vid == vid).collect()
             } else {
-                Vec::new()
+                reported.iter().collect()
             };
             let (v4, v6, traffic) = match states.first() {
                 Some(b) => (
                     family(&b.ipv4),
                     family(&b.ipv6),
-                    if states.iter().all(|s| s.ready) {
+                    if let Some(c) = report(site).filter(|c| !own && c.stale) {
+                        format!("old: {}", format::age(c.age_secs))
+                    } else if !own && states.iter().all(|s| s.ready) {
+                        "in place".into()
+                    } else if states.iter().all(|s| s.ready) {
                         let rx: u64 = states.iter().map(|s| s.rx_bps).sum();
                         let tx: u64 = states.iter().map(|s| s.tx_bps).sum();
                         let segments = if states.len() > 1 {
@@ -151,11 +181,16 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                         "-".into()
                     },
                 ),
-                // Another site: only it knows what it does.
+                // Another site: only it knows what it does (a client of
+                // this site reports it).
                 None => (
                     Span::styled("-", theme::dim()),
                     Span::styled("-", theme::dim()),
-                    String::new(),
+                    match report(site) {
+                        Some(_) => "not set up".into(),
+                        None if client_here(site) => "no report".into(),
+                        None => String::new(),
+                    },
                 ),
             };
             Row::new(vec![
@@ -246,12 +281,35 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             let path = FieldPath::site_field(i, &format!("breakout.{vid}"));
             lines.extend(draft.within(&path).map(diagnostic_line));
         }
-        let states: Vec<&BreakoutStatus> = if Some(*site) == me {
+        let own = Some(*site) == me;
+        let reported = reported(*site, *vid);
+        let states: Vec<&BreakoutStatus> = if own {
             live.iter().filter(|b| b.vid == *vid).collect()
         } else {
-            Vec::new()
+            reported.iter().collect()
         };
         let several = states.len() > 1;
+        // A client of this site: as it reported it, and when.
+        let name = format::tunnel(network, *site);
+        match report(*site) {
+            _ if own => {}
+            Some(c) if c.stale => lines.push(Line::styled(
+                format!(
+                    " No report from {name} for {}: what it said may be old",
+                    format::age(c.age_secs)
+                ),
+                theme::warn(),
+            )),
+            Some(_) if states.is_empty() => lines.push(Line::styled(
+                format!(" {name} reports no breakout of this VLAN (not taken over, or skipped)"),
+                theme::warn(),
+            )),
+            None if client_here(*site) => lines.push(Line::styled(
+                format!(" No report from {name} (an older version reports nothing)"),
+                theme::dim(),
+            )),
+            _ => {}
+        }
         // Another firewall drops what is forwarded: first, it stops it all.
         if let Some(why) = states.iter().find_map(|b| b.blocked.clone()) {
             lines.push(Line::styled(format!(" {why}"), theme::bad()));
@@ -279,8 +337,9 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                             ),
                             theme::dim(),
                         ));
-                        // IPv6 only to the routers learned in the VLAN.
-                        if name == "IPv6" && b.ready {
+                        // IPv6 only to the routers learned in the VLAN
+                        // (known here of this site only).
+                        if name == "IPv6" && b.ready && own {
                             info.push(Line::styled(
                                 format!("{at} {}", format::routers6(&b.routers6)),
                                 theme::dim(),
@@ -320,6 +379,27 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     }
     lines.truncate(3);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), detail);
+}
+
+/// A breakout a client reported, shown as one of this site.
+fn as_status(b: &ReportedBreakout) -> BreakoutStatus {
+    BreakoutStatus {
+        vid: b.vid,
+        bridge: b.segment.clone().unwrap_or_else(|| "default".into()),
+        router: String::new(),
+        uplink: None,
+        except: Vec::new(),
+        ipv4: b.ipv4.clone(),
+        ipv6: b.ipv6.clone(),
+        ready: b.ready,
+        blocked: b.blocked.clone(),
+        rx_bps: 0,
+        tx_bps: 0,
+        traffic: wanderlan_core::api::Traffic::default(),
+        upnp: None,
+        routers6: Vec::new(),
+        fastpath: None,
+    }
 }
 
 /// The uplinks of this box: the interfaces with a gateway. A server breaks

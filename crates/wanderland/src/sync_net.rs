@@ -32,6 +32,12 @@
 //!   (it may be behind NAT). Only a client of the server pushes.
 //! * `SPEED <id> <nonce> <measurement>`: one measurement of a speed test,
 //!   authenticated like `SYNC` (see [`crate::speedtest`]).
+//! * `STATE <id> <nonce>`: a client reports the state of its local
+//!   breakouts to its server ([`report_state`]), the exchange of `SYNC`
+//!   with labels of its own: the body is the report (JSON, at most
+//!   [`MAX_REPORT`] bytes), the answer `ok` or `refused: <reason>`. Only
+//!   the client knows what its breakouts do; its server shows it. An older
+//!   server closes the connection: the client tries again later.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -78,6 +84,12 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const NONCE_LEN: usize = 16;
 const LABEL_REQUEST: &[u8] = b"wanderlan sync request";
 const LABEL_REPLY: &[u8] = b"wanderlan sync reply";
+const LABEL_STATE_REQUEST: &[u8] = b"wanderlan state request";
+const LABEL_STATE_REPLY: &[u8] = b"wanderlan state reply";
+/// Largest accepted report of a client (`STATE`).
+pub(crate) const MAX_REPORT: usize = 64 * 1024;
+/// Most breakouts in one report.
+pub(crate) const MAX_REPORTED: usize = 64;
 
 /// What the server offers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -387,6 +399,9 @@ async fn serve(
     if let Some(args) = line.strip_prefix("SPEED ") {
         return crate::speedtest::serve(args, from, offer, inputs, &mut reader, &mut write).await;
     }
+    if let Some(args) = line.strip_prefix("STATE ") {
+        return serve_state(args, from, offer, inputs, &mut reader, &mut write).await;
+    }
     if let Some(json) = line.strip_prefix("JOIN ") {
         let reply = match serde_json::from_str::<JoinRequest>(json) {
             Ok(request) => ask_controller(from.ip(), request, inputs).await,
@@ -421,6 +436,15 @@ pub(crate) async fn read_tagged<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     timeout: Duration,
 ) -> Result<([u8; TAG_LEN], Vec<u8>)> {
+    read_tagged_max(reader, timeout, MAX_SIZE).await
+}
+
+/// [`read_tagged`] with a body of at most `max` bytes.
+async fn read_tagged_max<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    timeout: Duration,
+    max: u64,
+) -> Result<([u8; TAG_LEN], Vec<u8>)> {
     let line = read_line(reader, timeout).await?;
     let mut parts = line.split_whitespace();
     let tag = parts
@@ -430,7 +454,7 @@ pub(crate) async fn read_tagged<R: tokio::io::AsyncBufRead + Unpin>(
     let len: u64 = parts
         .next()
         .and_then(|l| l.parse().ok())
-        .filter(|l| *l <= MAX_SIZE)
+        .filter(|l| *l <= max)
         .context("no valid length")?;
     let mut body = Vec::new();
     tokio::time::timeout(TIMEOUT, reader.take(len).read_to_end(&mut body))
@@ -520,6 +544,94 @@ where
     write.write_all(reply.as_bytes()).await?;
     write.shutdown().await?;
     Ok(())
+}
+
+/// Serves `STATE <client id> <client nonce>`: a client of this site reports
+/// its breakouts (see [`report_state`]); the controller keeps them for the
+/// status.
+async fn serve_state<R, W>(
+    args: &str,
+    from: SocketAddr,
+    offer: &Offer,
+    inputs: &mpsc::Sender<Input>,
+    reader: &mut R,
+    write: &mut W,
+) -> Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut parts = args.split_whitespace();
+    let client = parts.next().and_then(|t| t.parse::<SiteId>().ok());
+    let client_nonce = parts.next().and_then(hex_decode::<NONCE_LEN>);
+    let keyed = client.and_then(|id| offer.keyed.get(&id));
+    let (Some(me), Some(client), Some(client_nonce), Some(keyed)) =
+        (offer.me, client, client_nonce, keyed)
+    else {
+        write.write_all(b"NO unknown identity\n").await?;
+        bail!("{from} reported its state with an unknown identity");
+    };
+    // Only a client: the breakouts of the others are none of this site's.
+    if !keyed.client {
+        write.write_all(b"NO not a client of this site\n").await?;
+        bail!(
+            "{from} reported its state as \"{}\", no client of this site",
+            keyed.name
+        );
+    }
+    let server_nonce = crate::random::bytes::<NONCE_LEN>()?;
+    write
+        .write_all(format!("OK {me} {}\n", hex_encode(&server_nonce)).as_bytes())
+        .await?;
+    let (tag, body) = read_tagged_max(reader, LINE_TIMEOUT, MAX_REPORT as u64).await?;
+    if !keyed.keys.sync_verify(
+        &[LABEL_STATE_REQUEST, &client_nonce, &server_nonce, &body],
+        &tag,
+    ) {
+        bail!("{from} sent a wrong tag with its state");
+    }
+    let answer = match parse_report(&body) {
+        Ok(breakouts) => {
+            let report = Input::BreakoutReport {
+                peer: client,
+                breakouts,
+            };
+            if inputs.send(report).await.is_err() {
+                PushAnswer::Refused("this site is shutting down".into())
+            } else {
+                PushAnswer::Ok
+            }
+        }
+        Err(why) => PushAnswer::Refused(why),
+    };
+    let reply = answer.text();
+    let tag = keyed.keys.sync_tag(&[
+        LABEL_STATE_REPLY,
+        &client_nonce,
+        &server_nonce,
+        reply.as_bytes(),
+    ]);
+    write
+        .write_all(format!("{} {}\n", hex_encode(&tag), reply.len()).as_bytes())
+        .await?;
+    write.write_all(reply.as_bytes()).await?;
+    write.shutdown().await?;
+    Ok(())
+}
+
+/// The breakouts of a report (`STATE`), within its limits.
+pub(crate) fn parse_report(
+    body: &[u8],
+) -> std::result::Result<Vec<wanderlan_core::api::ReportedBreakout>, String> {
+    if body.len() > MAX_REPORT {
+        return Err(format!("a report of more than {MAX_REPORT} bytes"));
+    }
+    let breakouts: Vec<wanderlan_core::api::ReportedBreakout> =
+        serde_json::from_slice(body).map_err(|e| format!("not a report: {e}"))?;
+    if breakouts.len() > MAX_REPORTED {
+        return Err(format!("more than {MAX_REPORTED} breakouts in a report"));
+    }
+    Ok(breakouts)
 }
 
 /// Hands a pushed network to the controller and waits for its decision.
@@ -629,7 +741,7 @@ pub async fn fetch_sync(
     expect: SiteId,
     keys: &PairKeys,
 ) -> Result<String> {
-    let (_, text) = exchange(peer, local, me, Server::Known(expect, keys), "").await?;
+    let (_, text) = exchange(peer, local, me, Server::Known(expect, keys), Kind::Sync, "").await?;
     if text.trim().is_empty() {
         bail!("{peer} sent an empty configuration");
     }
@@ -648,7 +760,8 @@ pub async fn fetch_trusting(
     local: Option<IpAddr>,
     me: &Identity,
 ) -> Result<(SiteId, String)> {
-    let (server, text) = exchange(peer, local, me.id(), Server::Unknown(me), "").await?;
+    let (server, text) =
+        exchange(peer, local, me.id(), Server::Unknown(me), Kind::Sync, "").await?;
     if text.trim().is_empty() {
         bail!("{peer} sent an empty configuration");
     }
@@ -672,9 +785,63 @@ pub async fn push_sync(
     keys: &PairKeys,
     network: &str,
 ) -> Result<PushAnswer> {
-    exchange(peer, local, me, Server::Known(expect, keys), network)
-        .await
-        .map(|(_, text)| PushAnswer::parse(&text))
+    exchange(
+        peer,
+        local,
+        me,
+        Server::Known(expect, keys),
+        Kind::Sync,
+        network,
+    )
+    .await
+    .map(|(_, text)| PushAnswer::parse(&text))
+}
+
+/// Reports the state of this site's breakouts to its server (`STATE`):
+/// `report` is the JSON of its [`wanderlan_core::api::ReportedBreakout`]s.
+pub async fn report_state(
+    peer: SocketAddr,
+    local: Option<IpAddr>,
+    me: SiteId,
+    expect: SiteId,
+    keys: &PairKeys,
+    report: &str,
+) -> Result<PushAnswer> {
+    exchange(
+        peer,
+        local,
+        me,
+        Server::Known(expect, keys),
+        Kind::State,
+        report,
+    )
+    .await
+    .map(|(_, text)| PushAnswer::parse(&text))
+}
+
+/// The requests of an authenticated exchange: the network (`SYNC`), or the
+/// state of a client (`STATE`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Sync,
+    State,
+}
+
+impl Kind {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Sync => "SYNC",
+            Self::State => "STATE",
+        }
+    }
+
+    /// The labels of the tags of the request and the reply.
+    fn labels(self) -> (&'static [u8], &'static [u8]) {
+        match self {
+            Self::Sync => (LABEL_REQUEST, LABEL_REPLY),
+            Self::State => (LABEL_STATE_REQUEST, LABEL_STATE_REPLY),
+        }
+    }
 }
 
 /// One authenticated exchange: `body` there, the answer back, within
@@ -685,11 +852,12 @@ async fn exchange(
     local: Option<IpAddr>,
     me: SiteId,
     server: Server<'_>,
+    kind: Kind,
     body: &str,
 ) -> Result<(SiteId, String)> {
     tokio::time::timeout(
         EXCHANGE_TIMEOUT,
-        exchange_steps(peer, local, me, server, body),
+        exchange_steps(peer, local, me, server, kind, body),
     )
     .await
     .with_context(|| format!("timeout while exchanging with {peer}"))?
@@ -701,6 +869,7 @@ async fn exchange_steps(
     local: Option<IpAddr>,
     me: SiteId,
     server_is: Server<'_>,
+    kind: Kind,
     body: &str,
 ) -> Result<(SiteId, String)> {
     let stream = tokio::time::timeout(TIMEOUT, crate::net::connect_control(peer, local))
@@ -711,7 +880,7 @@ async fn exchange_steps(
     let mut reader = BufReader::new(read);
     let client_nonce = crate::random::bytes::<NONCE_LEN>()?;
     write
-        .write_all(format!("SYNC {me} {}\n", hex_encode(&client_nonce)).as_bytes())
+        .write_all(format!("{} {me} {}\n", kind.word(), hex_encode(&client_nonce)).as_bytes())
         .await?;
     let line = read_line(&mut reader, TIMEOUT).await?;
     let line = line.trim();
@@ -746,19 +915,20 @@ async fn exchange_steps(
             &derived
         }
     };
-    let tag = keys.sync_tag(&[LABEL_REQUEST, &client_nonce, &server_nonce, body.as_bytes()]);
+    let (label_request, label_reply) = kind.labels();
+    let tag = keys.sync_tag(&[label_request, &client_nonce, &server_nonce, body.as_bytes()]);
     write
         .write_all(format!("{} {}\n", hex_encode(&tag), body.len()).as_bytes())
         .await?;
     write.write_all(body.as_bytes()).await?;
     // A push waits for the decision of the server (up to JOIN_TIMEOUT).
-    let wait = if body.is_empty() {
+    let wait = if body.is_empty() || kind == Kind::State {
         TIMEOUT
     } else {
         JOIN_TIMEOUT + TIMEOUT
     };
     let (tag, answer) = read_tagged(&mut reader, wait).await?;
-    if !keys.sync_verify(&[LABEL_REPLY, &client_nonce, &server_nonce, &answer], &tag) {
+    if !keys.sync_verify(&[label_reply, &client_nonce, &server_nonce, &answer], &tag) {
         bail!("{peer} answered with a wrong tag; not used");
     }
     let answer = String::from_utf8(answer).context("the answer is not text")?;
@@ -953,5 +1123,102 @@ mod tests {
         assert_eq!(hex_decode::<4>("0001abff"), Some(bytes));
         assert_eq!(hex_decode::<4>("0001abf"), None);
         assert_eq!(hex_decode::<4>("0001abfg"), None);
+    }
+
+    #[tokio::test]
+    async fn only_a_client_reports_its_breakouts_within_the_limits() {
+        let a = Identity::from_secret([1; 32]);
+        let b = Identity::from_secret([2; 32]);
+        let c = Identity::from_secret([3; 32]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // a is a client of b, c a server peer of b.
+        let keyed = |id: &Identity, name: &str, client: bool| Keyed {
+            name: name.into(),
+            address: IpAddr::from([127, 0, 0, 1]),
+            client,
+            view: Arc::from("the network\n"),
+            keys: Arc::new(b.pair(&id.id()).unwrap()),
+            tunnel: None,
+            underlay: None,
+        };
+        let offer = Offer {
+            me: Some(b.id()),
+            keyed: Arc::new(
+                [
+                    (a.id(), keyed(&a, "a", true)),
+                    (c.id(), keyed(&c, "c", false)),
+                ]
+                .into(),
+            ),
+            ..Offer::default()
+        };
+        let (inputs, mut rx) = mpsc::channel(8);
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, from) = listener.accept().await.unwrap();
+                let _ = serve(stream, from, &offer, &inputs).await;
+            }
+        });
+        let ab = a.pair(&b.id()).unwrap();
+        let one = wanderlan_core::api::ReportedBreakout {
+            vid: 13,
+            ready: true,
+            blocked: Some("table ip filter chain FORWARD drops forwarded packets".into()),
+            ..Default::default()
+        };
+        let report = |n: usize| serde_json::to_string(&vec![one.clone(); n]).unwrap();
+        assert_eq!(
+            report_state(addr, None, a.id(), b.id(), &ab, &report(1))
+                .await
+                .unwrap(),
+            PushAnswer::Ok
+        );
+        match rx.recv().await {
+            Some(Input::BreakoutReport { peer, breakouts }) => {
+                assert_eq!((peer, breakouts), (a.id(), vec![one.clone()]));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Too many breakouts, or no report: refused, nothing kept.
+        let refused = |answer: PushAnswer, what: &str| {
+            assert!(
+                matches!(&answer, PushAnswer::Refused(why) if why.contains(what)),
+                "{answer:?}"
+            );
+        };
+        refused(
+            report_state(addr, None, a.id(), b.id(), &ab, &report(MAX_REPORTED + 1))
+                .await
+                .unwrap(),
+            "more than 64",
+        );
+        refused(
+            report_state(addr, None, a.id(), b.id(), &ab, "[network]")
+                .await
+                .unwrap(),
+            "not a report",
+        );
+        // Larger than a report may be: the server closes.
+        let large = report(1000);
+        assert!(large.len() > MAX_REPORT);
+        assert!(
+            report_state(addr, None, a.id(), b.id(), &ab, &large)
+                .await
+                .is_err()
+        );
+        // A server peer is no client; c without a's key is not a.
+        let cb = c.pair(&b.id()).unwrap();
+        let err = report_state(addr, None, c.id(), b.id(), &cb, &report(1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a client"), "{err:#}");
+        assert!(
+            report_state(addr, None, a.id(), b.id(), &cb, &report(1))
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        server.abort();
     }
 }

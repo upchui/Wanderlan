@@ -1059,6 +1059,26 @@ pub(super) fn with_breakouts() -> App {
             fastpath: Some("on".into()),
         },
     ];
+    // shop, a client of hq, reports its breakout.
+    status.client_breakouts = vec![wanderlan_core::api::ClientBreakouts {
+        site: "shop".into(),
+        site_id: id("shop").to_string(),
+        age_secs: 12,
+        stale: false,
+        breakouts: vec![wanderlan_core::api::ReportedBreakout {
+            vid: 30,
+            segment: None,
+            ipv4: out("ens18"),
+            ipv6: BreakoutFamily {
+                reason: Some("this box has no IPv6 default route".into()),
+                ..BreakoutFamily::default()
+            },
+            ready: true,
+            blocked: Some(
+                "table ip filter chain FORWARD drops forwarded packets (its policy): it must accept those of wlbo30".into(),
+            ),
+        }],
+    }];
     status.uplinks = vec![
         UplinkStatus {
             name: "ens18".into(),

@@ -1193,6 +1193,10 @@ pub struct Status {
     /// The local breakouts of this site, by segment and VLAN.
     #[serde(default)]
     pub breakout: Vec<BreakoutStatus>,
+    /// The local breakouts of the clients of this site (a server), as they
+    /// report them ([`ClientBreakouts`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_breakouts: Vec<ClientBreakouts>,
     /// The interfaces of this box that can be an uplink (only looked at
     /// while this site has a breakout or a port forward).
     #[serde(default)]
@@ -1554,6 +1558,60 @@ pub struct BreakoutStatus {
     /// (the setting, the kernel); `None` from an older daemon.
     #[serde(default)]
     pub fastpath: Option<String>,
+}
+
+/// One local breakout of a client as the client reports it to its server
+/// (with the control port, see `wanderland`'s `sync_net`): only the client
+/// knows what it does, its server shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedBreakout {
+    /// The VLAN (in the network).
+    pub vid: u16,
+    /// The bridge of its segment, where that is not the default one of the
+    /// client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<String>,
+    /// How IPv4 leaves.
+    pub ipv4: BreakoutFamily,
+    /// How IPv6 leaves.
+    pub ipv6: BreakoutFamily,
+    /// Frames go to its router ([`BreakoutStatus::ready`]).
+    pub ready: bool,
+    /// Another firewall on the client drops forwarded packets
+    /// ([`BreakoutStatus::blocked`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+impl ReportedBreakout {
+    /// What a client reports of one of its breakouts; `bridge` is the
+    /// client's default one.
+    pub fn of(b: &BreakoutStatus, bridge: &str) -> Self {
+        Self {
+            vid: b.vid,
+            segment: (b.bridge != bridge).then(|| b.bridge.clone()),
+            ipv4: b.ipv4.clone(),
+            ipv6: b.ipv6.clone(),
+            ready: b.ready,
+            blocked: b.blocked.clone(),
+        }
+    }
+}
+
+/// The local breakouts of a client of this site, as it reported them last.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientBreakouts {
+    /// The client (its name).
+    pub site: String,
+    /// Its identity.
+    pub site_id: String,
+    /// Seconds since its report.
+    pub age_secs: u64,
+    /// No report came for a long time (the client is gone, or stopped):
+    /// what it says may be old.
+    pub stale: bool,
+    /// Its breakouts, by segment and VLAN.
+    pub breakouts: Vec<ReportedBreakout>,
 }
 
 /// A port forward of this site as it is on this box.

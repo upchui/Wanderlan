@@ -10,6 +10,19 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A server shows what the breakouts of its clients do
+
+- Only a client knows what its breakouts do; its server, where they are
+  often set (as from its terminal UI), showed "-" for them. A client now
+  reports the state of its breakouts to its server over the control port
+  (authenticated like the sync; when it changes, else every 5 minutes):
+  where IPv4 and IPv6 leave or why they go through the tunnel, whether
+  the frames reach its router, and the warning about another firewall
+  that drops what it forwards (Docker's `FORWARD` policy, say). The
+  Breakout view (`4`) and `wanderlan breakout` of the server show it,
+  `wanderlan status --json` has it as `client_breakouts`; a client of an
+  older version reports nothing ("no report").
+
 ### A breakout passes Docker's firewall by itself
 
 - Docker sets the policy of the chain `FORWARD` to drop: on a client that

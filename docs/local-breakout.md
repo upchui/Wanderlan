@@ -61,7 +61,10 @@ Only frames from the trunk of the site break out, never what comes from a
 tunnel, and nothing of a breakout ever reaches a tunnel: the central site
 does not see it at all. If a family cannot break out (no IPv6 uplink, no
 default route on the chosen interface, forwarding cannot be switched on), it
-goes through the tunnel as before, and the status says why.
+goes through the tunnel as before, and the status says why. The client
+reports that to its server too (when it changes, else every 5 minutes):
+the Breakout view (`4`) and `wanderlan breakout` of the server show what
+the breakouts of its clients do, also a firewall there that drops them.
 
 Another firewall of the box that drops forwarded packets stops a breakout
 too. **Docker** does so (the policy of its chain `FORWARD`): where its chain
