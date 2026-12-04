@@ -59,7 +59,7 @@ use sha2::{Digest, Sha256};
 use super::{SysError, SysResult};
 use crate::breakout::{
     BACK_TABLE_BASE, FWD_MARK_BASE, MARK_BASE, MARK_MASK, OUT_TABLE_BASE, REFLECT_MARK_BASE,
-    ROUTER_ADDRESS, RULE_PRIORITY, not_public_v4, not_public_v6,
+    ROUTER_ADDRESS, ROUTER_PREFIX, RULE_PRIORITY, not_public_v4, not_public_v6,
 };
 
 /// Priority of the routing rule of the way back of NAT reflection: before
@@ -1155,41 +1155,204 @@ fn listed(value: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value>
         .flatten()
 }
 
-/// The base chains of other tables on the forward hook that drop what they
-/// do not accept (Docker, ufw): a packet must pass all of them, so the
-/// breakout's forwarding does not work through them. From `nft -j list
-/// chains`; output that cannot be read is an error.
-pub fn forward_drops(json: &str) -> SysResult<Vec<String>> {
-    let value = super::nft::read_json("list nftables chains", json)?;
-    Ok(listed(&value)
-        .filter_map(|item| item.get("chain"))
-        .filter(|c| {
-            c.get("hook").and_then(serde_json::Value::as_str) == Some("forward")
-                && c.get("policy").and_then(serde_json::Value::as_str) == Some("drop")
-                && c.get("table").and_then(serde_json::Value::as_str) != Some(TABLE)
-        })
-        .map(|c| {
-            let text = |k: &str| c.get(k).and_then(serde_json::Value::as_str).unwrap_or("?");
-            format!(
-                "table {} {} chain {}",
-                text("family"),
-                text("table"),
-                text("name")
-            )
-        })
-        .collect())
+/// The forward chains of the other firewalls of the box, as far as the
+/// breakouts care.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForwardChains {
+    /// The base chains of other tables on the forward hook that drop what
+    /// they do not accept (Docker, ufw): a packet must pass all of them, so
+    /// the breakout's forwarding does not work through them.
+    pub drops: Vec<String>,
+    /// The families whose table `filter` has Docker's chain
+    /// [`DOCKER_USER`] (iptables on nftables, as Docker uses it).
+    pub docker: Vec<Xtables>,
 }
 
-/// Reads [`forward_drops`] from the system (none where that fails: only
+impl ForwardChains {
+    /// [`Self::drops`] but the chain `FORWARD` of the families in
+    /// `accepted`, whose chain [`DOCKER_USER`] (where Docker's `FORWARD`
+    /// goes first) accepts the packets of the breakouts.
+    pub fn drops_but(&self, accepted: &[Xtables]) -> Vec<String> {
+        self.drops
+            .iter()
+            .filter(|d| {
+                !accepted
+                    .iter()
+                    .any(|x| **d == chain_text(x.family(), "filter", "FORWARD"))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+fn chain_text(family: &str, table: &str, name: &str) -> String {
+    format!("table {family} {table} chain {name}")
+}
+
+/// The [`ForwardChains`] from `nft -j list chains`; output that cannot be
+/// read is an error.
+pub fn forward_chains(json: &str) -> SysResult<ForwardChains> {
+    let value = super::nft::read_json("list nftables chains", json)?;
+    let text = |c: &serde_json::Value, k: &str| {
+        c.get(k)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?")
+            .to_string()
+    };
+    let mut chains = ForwardChains::default();
+    for c in listed(&value).filter_map(|item| item.get("chain")) {
+        let (family, table, name) = (text(c, "family"), text(c, "table"), text(c, "name"));
+        if text(c, "hook") == "forward" && text(c, "policy") == "drop" && table != TABLE {
+            chains.drops.push(chain_text(&family, &table, &name));
+        }
+        if table == "filter" && name == DOCKER_USER {
+            chains.docker.extend(
+                [Xtables::V4, Xtables::V6]
+                    .into_iter()
+                    .filter(|x| x.family() == family),
+            );
+        }
+    }
+    Ok(chains)
+}
+
+/// Reads [`forward_chains`] from the system (none where that fails: only
 /// the status hints at them).
-pub async fn read_forward_drops() -> Vec<String> {
+pub async fn read_forward_chains() -> ForwardChains {
     super::nft_ip::nft_json("list nftables chains", &["list", "chains"])
         .await
-        .and_then(|json| forward_drops(&json))
+        .and_then(|json| forward_chains(&json))
         .unwrap_or_else(|e| {
             tracing::debug!("{e}");
-            Vec::new()
+            ForwardChains::default()
         })
+}
+
+/// The chain Docker leaves to the admin for forwarded packets: its chain
+/// `FORWARD`, whose policy drops what nothing accepts, jumps there first.
+pub const DOCKER_USER: &str = "DOCKER-USER";
+/// The comment of the rules of the breakouts in [`DOCKER_USER`].
+const DOCKER_COMMENT: &str = "wanderlan breakout";
+/// How long one call of iptables may take.
+const IPTABLES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A family of iptables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Xtables {
+    /// `iptables`, the table `ip filter` in nftables.
+    V4,
+    /// `ip6tables`, the table `ip6 filter` in nftables.
+    V6,
+}
+
+impl Xtables {
+    /// The command.
+    pub fn tool(self) -> &'static str {
+        match self {
+            Self::V4 => "iptables",
+            Self::V6 => "ip6tables",
+        }
+    }
+
+    /// The family of its tables in nftables.
+    pub fn family(self) -> &'static str {
+        match self {
+            Self::V4 => "ip",
+            Self::V6 => "ip6",
+        }
+    }
+}
+
+/// The rules of the breakouts in [`DOCKER_USER`]: out of the routers
+/// everything (the table of the breakouts lets only what goes to public
+/// destinations out of the uplink), into them what answers them and what a
+/// port forward or mapping sends there (DNAT); no new connection from
+/// elsewhere.
+fn docker_rules() -> [Vec<String>; 2] {
+    let routers = format!("{ROUTER_PREFIX}+");
+    let rule = |head: &[&str]| -> Vec<String> {
+        head.iter()
+            .chain(&["-m", "comment", "--comment", DOCKER_COMMENT, "-j", "ACCEPT"])
+            .map(ToString::to_string)
+            .collect()
+    };
+    [
+        rule(&["-i", &routers]),
+        rule(&[
+            "-o",
+            &routers,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "RELATED,ESTABLISHED,DNAT",
+        ]),
+    ]
+}
+
+/// `<iptables> -w 5 <op> DOCKER-USER <rule>`: its exit code (0 done or
+/// there, 1 not there), or an error with what it said.
+async fn iptables(family: Xtables, op: &str, rule: &[String]) -> SysResult<i32> {
+    let what = format!("{} {op} {DOCKER_USER}", family.tool());
+    let run = tokio::process::Command::new(family.tool())
+        .args(["-w", "5", op, DOCKER_USER])
+        .args(rule)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(IPTABLES_TIMEOUT, run)
+        .await
+        .map_err(|_| SysError::new(&what, "no answer"))?
+        .map_err(|e| SysError::new(&what, e))?;
+    match out.status.code() {
+        Some(code @ (0 | 1)) => Ok(code),
+        _ => Err(SysError::new(
+            &what,
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        )),
+    }
+}
+
+/// Puts the rules of the breakouts first into Docker's chain
+/// [`DOCKER_USER`] of `family` where they are not yet: else its chain
+/// `FORWARD` drops them. True if it put one there.
+pub async fn ensure_docker_accept(family: Xtables) -> SysResult<bool> {
+    let mut added = false;
+    // Each goes first: the last one first, so they keep their order.
+    for rule in docker_rules().iter().rev() {
+        if iptables(family, "-C", rule).await? == 0 {
+            continue;
+        }
+        if iptables(family, "-I", rule).await? != 0 {
+            return Err(SysError::new(
+                format!("{} -I {DOCKER_USER}", family.tool()),
+                "refused",
+            ));
+        }
+        added = true;
+    }
+    Ok(added)
+}
+
+/// Takes the rules of [`ensure_docker_accept`] out of Docker's chain again,
+/// where it has one (nothing else of it is touched).
+pub async fn remove_docker_accept() {
+    for family in read_forward_chains().await.docker {
+        for rule in &docker_rules() {
+            // Once each, a few more times in case one got in twice.
+            for _ in 0..4 {
+                match iptables(family, "-D", rule).await {
+                    Ok(0) => {}
+                    Ok(_) => break,
+                    Err(e) => {
+                        tracing::warn!("{e}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Whether this kernel (and nft) can have the fast path, or why not (what
@@ -2042,14 +2205,31 @@ mod tests {
     fn other_firewalls_that_drop_forwarded_packets_are_found() {
         let json = r#"{"nftables": [{"metainfo": {}},
             {"chain": {"family": "ip", "table": "filter", "name": "FORWARD", "hook": "forward", "policy": "drop"}},
+            {"chain": {"family": "ip", "table": "filter", "name": "DOCKER-USER"}},
+            {"chain": {"family": "ip6", "table": "filter", "name": "FORWARD", "hook": "forward", "policy": "drop"}},
             {"chain": {"family": "inet", "table": "wanderlan-breakout", "name": "forward", "hook": "forward", "policy": "drop"}},
             {"chain": {"family": "inet", "table": "x", "name": "fw", "hook": "forward", "policy": "accept"}}]}"#;
+        let chains = forward_chains(json).unwrap();
         assert_eq!(
-            forward_drops(json).unwrap(),
-            ["table ip filter chain FORWARD"]
+            chains.drops,
+            [
+                "table ip filter chain FORWARD",
+                "table ip6 filter chain FORWARD"
+            ]
+        );
+        // Docker's chain of IPv4 accepts the packets of the breakouts: its
+        // FORWARD drops them no more; that of IPv6 still does (no chain).
+        assert_eq!(chains.docker, [Xtables::V4]);
+        assert_eq!(
+            chains.drops_but(&chains.docker),
+            ["table ip6 filter chain FORWARD"]
+        );
+        assert_eq!(
+            docker_rules()[1].join(" "),
+            "-o wlbo+ -m conntrack --ctstate RELATED,ESTABLISHED,DNAT -m comment --comment wanderlan breakout -j ACCEPT"
         );
         // Output that cannot be read is no "none".
-        assert!(forward_drops("").is_err());
+        assert!(forward_chains("").is_err());
     }
 
     #[test]

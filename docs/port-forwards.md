@@ -122,7 +122,8 @@ each forward; `wanderlan forward` and `wanderlan status` too.
   is removed or switched off never stays open, not even for a connection
   that was open.
 * Another firewall of the box with a drop policy on forwarded packets
-  (Docker, ufw) stops the forwards as it stops the breakouts; the status
-  says so.
+  (ufw) stops the forwards as it stops the breakouts; the status says so.
+  Docker's chain `DOCKER-USER` lets them in (see [Local
+  breakout](local-breakout.md)).
 * Older sites do not read a network with port forwards: update all sites
   first.

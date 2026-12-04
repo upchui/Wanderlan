@@ -63,6 +63,16 @@ does not see it at all. If a family cannot break out (no IPv6 uplink, no
 default route on the chosen interface, forwarding cannot be switched on), it
 goes through the tunnel as before, and the status says why.
 
+Another firewall of the box that drops forwarded packets stops a breakout
+too. **Docker** does so (the policy of its chain `FORWARD`): where its chain
+`DOCKER-USER` exists (iptables on nftables, its default), wanderlan puts two
+rules there, first, for as long as the box has a breakout: out of the
+routers (`wlbo+`) everything (its own table lets only what goes to public
+destinations out of the uplink), into them the answers and what a port
+forward or UPnP port sends there. On a box with ufw as well they come before
+ufw's rules. Other firewalls (ufw, firewalld) are the admin's: the status
+names their chain, which must let the traffic of `wlbo*` through.
+
 The connections of the devices take a **fast path**: once one is
 established (TCP, UDP after the first answer) and the forward chains of the
 box let it through (its own firewall, Docker, ufw, firewalld), a flowtable

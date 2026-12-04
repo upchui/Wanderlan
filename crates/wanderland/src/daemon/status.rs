@@ -498,7 +498,7 @@ impl Controller {
                     ready: ready(b),
                     blocked: (!self.forward_drops.is_empty()).then(|| {
                         format!(
-                            "{} drops forwarded packets (its policy): it must accept those of {} (e.g. Docker: DOCKER-USER, ufw: route allow)",
+                            "{} drops forwarded packets (its policy): it must accept those of {} (e.g. ufw: route allow; Docker's chain DOCKER-USER wanderlan fills itself where iptables runs on nftables)",
                             self.forward_drops.join(", "),
                             b.router
                         )

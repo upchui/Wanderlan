@@ -40,6 +40,11 @@ seen() { # seen <comment>: packets the router counted for it
     jq "[.nftables[].rule? | select(.comment == \"$1\") | .expr[] | .counter? | select(.) | .packets] | add // 0"
 }
 
+# Docker on site3 (iptables on nftables): its chain FORWARD drops what it
+# does not accept and goes to DOCKER-USER first, until the end of the case.
+for t in iptables ip6tables; do
+  x site3 "$t -N DOCKER-USER && $t -I FORWARD -j DOCKER-USER && $t -P FORWARD DROP"
+done
 # Set at the server, as from its terminal UI: the client takes it with its
 # view (the changes below are made at site3 and go the other way).
 check "site2: wanderlan breakout site3 44 on" x site2 "wanderlan breakout site3 44 on --confirm"
@@ -47,6 +52,8 @@ wait_for 30 "site3 took its breakout over from site2 by sync" \
   x site3 "grep -q '^breakout = { 44 = {} }' /etc/wanderlan/network.toml"
 wait_eq 30 "site3: the breakout of VLAN 44 is in place" "true wlbo44" \
   jqs site3 '.breakout[0] | "\(.ready) \(.router)"'
+check "site3 accepts the packets of the breakout in Docker's DOCKER-USER, no warning" \
+  x site3 "iptables -S DOCKER-USER | grep -q -- '-i wlbo+' && ip6tables -S DOCKER-USER | grep -q -- '-o wlbo+' && wanderlan status --json | jq -e '.breakout[0].blocked == null'"
 expect_ping c-site3 203.0.113.1 "VLAN 44: IPv4 to the internet through site3's uplink"
 check "the program of trunk0 sends VLAN 44 to its router, no table of the bridge does" \
   x site3 "wl-hooks trunk0 ingress | grep -q ' bo=44' && ! nft list table bridge wanderlan-breakout 2>/dev/null"
@@ -225,6 +232,8 @@ wait_for 30 "site3 is no gateway of VLAN 44 any more" \
 check "nothing of it is kept for the next start" \
   x site3 "! grep -qs wlbo44 /var/lib/wanderlan/upnp.json"
 x site3 "ip addr del 5.11.0.10/32 dev $updev" || true
+check "Docker's DOCKER-USER still has the two rules of wanderlan, once each" \
+  x site3 "[ \"\$(iptables -S DOCKER-USER | grep -c wanderlan)\" = 2 ]"
 x router "ip route del 5.11.0.10/32" || true
 
 begin "Local breakout: exceptions and a second uplink"
@@ -291,6 +300,9 @@ check "site3: no breakout tables, rules or routes" \
 check "site3: no program does anything of a breakout any more" \
   x site3 "! for d in trunk0 \$(tun site2); do wl-hooks \$d ingress; wl-hooks \$d egress; done 2>/dev/null | grep -Eq ' (bo=|gw6=|bodrop)'"
 expect_no_ping c-site3 203.0.113.1 "VLAN 44 goes through the tunnel again"
+check "site3: nothing of wanderlan left in Docker's DOCKER-USER" \
+  x site3 "! iptables -S DOCKER-USER | grep -q wanderlan && ! ip6tables -S DOCKER-USER | grep -q wanderlan"
+x site3 "nft delete table ip filter; nft delete table ip6 filter" || true
 x router "nft delete table inet bo" || true
 client_vlan_del c-site2 44
 client_vlan_del c-site3 44

@@ -3724,7 +3724,28 @@ impl Controller {
             self.forward_drops.clear();
             return;
         }
-        self.forward_drops = wanderlan_core::sys::breakout::read_forward_drops().await;
+        // Docker's chain FORWARD drops what it does not accept: its chain
+        // DOCKER-USER, where it goes first, accepts the packets of the
+        // breakouts (taken out again with them, see `delete_breakout`).
+        let chains = wanderlan_core::sys::breakout::read_forward_chains().await;
+        let mut accepted = Vec::new();
+        for family in chains.docker.iter().copied() {
+            match wanderlan_core::sys::breakout::ensure_docker_accept(family).await {
+                Ok(added) => {
+                    if added {
+                        self.events.info(format!(
+                            "Docker's chain FORWARD drops what it does not accept: the packets of the breakouts are accepted in its chain {} ({})",
+                            wanderlan_core::sys::breakout::DOCKER_USER,
+                            family.tool()
+                        ));
+                    }
+                    accepted.push(family);
+                }
+                // The warning about its chain FORWARD stays.
+                Err(e) => debug!("{e}"),
+            }
+        }
+        self.forward_drops = chains.drops_but(&accepted);
         let uplinks = &self.runtime.uplinks;
         let mut devs: BTreeSet<String> = BTreeSet::new();
         devs.extend(uplinks.auto4.clone());

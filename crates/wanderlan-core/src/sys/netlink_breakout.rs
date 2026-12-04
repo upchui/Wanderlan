@@ -780,6 +780,7 @@ impl BreakoutOps for LinuxSystem {
             errors.push(e.to_string());
         }
         cut_closed(&[], &Uplinks::default()).await;
+        super::breakout::remove_docker_accept().await;
         let ours = match self.net.link_flags().await {
             Ok(names) => self.net.ours(&names).await,
             Err(e) => Err(e),

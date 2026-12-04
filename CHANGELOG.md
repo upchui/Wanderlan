@@ -10,6 +10,17 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A breakout passes Docker's firewall by itself
+
+- Docker sets the policy of the chain `FORWARD` to drop: on a client that
+  runs Docker, the devices of a breakout reached its router but never the
+  internet, and only `wanderlan breakout` on that box said why. Where
+  Docker's chain `DOCKER-USER` exists (iptables on nftables, Docker's
+  default), wanderlan now puts two rules of its own there, first: the
+  packets out of the routers (`wlbo+`), and into them the answers and
+  what a port forward or UPnP port sends there. They go with the last
+  breakout and at the stop. ufw and firewalld still only get the warning.
+
 ### A port forward moved to another uplink cuts its connections over the old one
 
 - The open connections of a port forward or UPnP port are cut when the
