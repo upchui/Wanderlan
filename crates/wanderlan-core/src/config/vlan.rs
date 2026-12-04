@@ -76,8 +76,12 @@ impl VlanSet {
         self.contains(NATIVE_VID)
     }
 
-    /// Adds a VLAN ID (one beyond 4095 has no place and is left out).
+    /// Adds a VLAN ID (0 and 4095 are no VLANs, one beyond has no place:
+    /// left out).
     fn insert(&mut self, vid: u16) {
+        if !(VID_MIN..=VID_MAX).contains(&vid) {
+            return;
+        }
         if let Some(word) = self.0.get_mut(usize::from(vid / 64)) {
             *word |= 1 << (vid % 64);
         }
@@ -311,6 +315,17 @@ mod tests {
         assert_eq!(both.to_string(), "63,65,127-128,4094");
         assert_eq!(VlanSet::all().len(), 4094);
         assert!(VlanSet::new().is_empty() && !both.is_empty());
+    }
+
+    /// 0 and 4095 are no VLANs: a set made of numbers leaves them out, so
+    /// that it compares, counts and prints as one of VLANs.
+    #[test]
+    fn zero_and_4095_are_left_out() {
+        let set: VlanSet = [0, 1, 4095, 4096, u16::MAX].into_iter().collect();
+        assert_eq!(set.iter().collect::<Vec<_>>(), [1]);
+        assert_eq!(VlanSet::from_range(0, 4095), VlanSet::all());
+        assert!(VlanSet::from_range(0, 0).is_empty());
+        assert_eq!(VlanSet::from_range(4090, 4095).to_string(), "4090-4094");
     }
 
     #[test]
