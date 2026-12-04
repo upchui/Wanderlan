@@ -5,8 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 use wanderlan_core::api::{
-    Applied, ApplyFilesParams, ApplyParams, ConfigInput, ConfigTexts, Confirmed, Interface,
-    Request,
+    Applied, ApplyFilesParams, ApplyParams, ConfigInput, ConfigTexts, Confirmed, Interface, Request,
 };
 use wanderlan_core::config::{self, ConfigFile, Severity};
 
@@ -156,7 +155,10 @@ pub(crate) async fn apply(
             let hold = if change.confirm && !carrying.is_empty() {
                 // What is applied now (also the files of /etc/wanderlan).
                 let now = client.call::<ConfigTexts>(Request::GetConfig).await;
-                match now.map_err(anyhow::Error::from).and_then(|t| running_config(&t)) {
+                match now
+                    .map_err(anyhow::Error::from)
+                    .and_then(|t| running_config(&t))
+                {
                     Ok((_, local)) => {
                         let risky = carrying_trunks(&local, &carrying);
                         (!risky.is_empty()).then(|| {
