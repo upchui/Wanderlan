@@ -165,6 +165,33 @@ configure() {
   printf 'self = "%s"\ntrunk = "trunk0"\n' "$site" | put "$site" /etc/wanderlan/local.toml
 }
 
+# reconfigure <network-file> <site>...: the sites take the network of the
+# file, with a new revision, by a reload. A daemon that writes its files
+# between the two (a new revision for the signatures, a few seconds after a
+# change) keeps the edit aside (network.toml.edited) and goes on with its
+# own: then once more, with a newer revision.
+reconfigure() {
+  local network="$1" s try again
+  shift
+  for try in 1 2 3; do
+    renew "$network"
+    for s in "$@"; do
+      x "$s" "rm -f /etc/wanderlan/network.toml.edited /etc/wanderlan/local.toml.edited"
+      configure "$s" "$network"
+      x "$s" "wl-daemon reload"
+    done
+    sleep 1
+    again=
+    for s in "$@"; do
+      if x "$s" "test -e /etc/wanderlan/network.toml.edited"; then
+        echo "    ($s kept the edit aside: once more)"
+        again=1
+      fi
+    done
+    [ -z "$again" ] && return 0
+  done
+}
+
 # ---- clients -------------------------------------------------------------
 
 # client_vlan <client> <vid> <cidr>: adds a VLAN subinterface with an address.

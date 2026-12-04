@@ -119,9 +119,5 @@ client_native_del c-site1
 client_native_del c-site2
 
 # Back to VLANs 10-50 for the following cases.
-renew "$RUN_DIR/network-2.toml"
-for s in site1 site2; do
-  configure "$s" "$RUN_DIR/network-2.toml"
-  x "$s" "wl-daemon reload"
-done
+reconfigure "$RUN_DIR/network-2.toml" site1 site2
 wait_eq 20 "site1: trunk0 carries VLANs 10-50 again" "10-50" vlan_summary site1 trunk0

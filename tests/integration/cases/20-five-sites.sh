@@ -97,9 +97,5 @@ check "wanderlan validate rejects a mapping onto a VLAN the site does not have" 
   x site1 "! wanderlan validate /tmp/network-bad.toml && wanderlan validate /tmp/network-bad.toml 2>&1 | grep -q 'not one of the VLANs of site \"site5\"'"
 
 # Back to all VLANs everywhere for the following cases.
-renew "$RUN_DIR/network-5.toml"
-for s in site1 site2 site3 site4 site5; do
-  configure "$s" "$RUN_DIR/network-5.toml"
-  x "$s" "wl-daemon reload"
-done
+reconfigure "$RUN_DIR/network-5.toml" site1 site2 site3 site4 site5
 wait_for 30 "site5's trunk carries VLANs 10-50 again" eval '[ "$(vlan_summary site5 trunk0)" = "10-50" ]'

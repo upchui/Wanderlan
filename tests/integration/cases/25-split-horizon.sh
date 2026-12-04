@@ -53,11 +53,7 @@ done
 # Back to all VLANs on every tunnel for the following cases.
 client_vlan_del c-site3 40
 client_vlan_del c-site4 40
-renew "$RUN_DIR/network-5.toml"
-for s in site1 site2 site3 site4 site5; do
-  configure "$s" "$RUN_DIR/network-5.toml"
-  x "$s" "wl-daemon reload"
-done
+reconfigure "$RUN_DIR/network-5.toml" site1 site2 site3 site4 site5
 wait_for 30 "site2 isolates its tunnels again, without split= in their programs" \
   eval 'tunnels_isolated site2 on && tunnels_split site2 off'
 wait_for 30 "site3's tunnel to site4 carries VLANs 10-50 again" \
