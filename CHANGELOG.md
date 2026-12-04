@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The stop stays within systemd's 30 seconds with several networks
+
+- At a stop the daemon waited up to 5 s for each network of the box in
+  turn, and the removal of what it made could wait without limit for a
+  network that did not end. With several networks systemd could kill it
+  before it had removed anything (the cleanup after the service did it
+  then). All networks now share one wait of 5 s, and the whole stop,
+  including the removal, ends within 28 s.
+
 ### UPnP ports with short leases come back after a restart
 
 - `upnp.json` keeps the UPnP and NAT-PMP ports of a breakout for the next

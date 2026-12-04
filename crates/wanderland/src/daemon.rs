@@ -710,18 +710,22 @@ pub async fn run(args: Args) -> Result<()> {
         }
     };
 
+    // The whole stop stays below systemd's TimeoutStopSec: the teardown
+    // gets what is left (see `STOP_LIMIT`).
+    let stop_by = Instant::now() + STOP_LIMIT;
     // The UPnP gateways close their ports at the router in front while the
     // networks still run; each network then keeps them in upnp.json for the
     // next start, with the ends of their last renewals (written at most
     // every UPNP_RENEWALS while it runs: a short lease would have ended in
-    // the file).
+    // the file). One deadline for all networks, to keep their files and to
+    // end.
     crate::upnp::stop_all(Duration::from_secs(5)).await;
-    let kept_by = Instant::now() + STOP_WAIT;
+    let networks_by = Instant::now() + STOP_WAIT;
     for network in &networks {
         let (done, written) = oneshot::channel();
         let asked = network.inputs.send(Input::Stopping { done });
-        if let Ok(Ok(())) = tokio::time::timeout_at(kept_by, asked).await {
-            let _ = tokio::time::timeout_at(kept_by, written).await;
+        if let Ok(Ok(())) = tokio::time::timeout_at(networks_by, asked).await {
+            let _ = tokio::time::timeout_at(networks_by, written).await;
         }
     }
     // The netlink connection stays until everything is removed; the
@@ -730,8 +734,9 @@ pub async fn run(args: Args) -> Result<()> {
         network.task.abort();
     }
     for network in networks {
-        stopped(&network.name, network.task).await;
+        stopped(&network.name, network.task, networks_by).await;
     }
+    let limit = STOP_TEARDOWN.min(stop_by.saturating_duration_since(Instant::now()));
     let mut connection = None;
     for (name, task) in tasks {
         if name == NETLINK_TASK {
@@ -744,7 +749,7 @@ pub async fn run(args: Args) -> Result<()> {
         // Clean up as far as possible (systemd's ExecStopPost does the
         // rest), then exit: systemd starts the daemon again, which builds
         // everything anew.
-        if let Err(e) = host.teardown(STOP_TEARDOWN).await {
+        if let Err(e) = teardown(&host, limit).await {
             warn!("{e:#}");
         }
         crate::tuning::restore_all();
@@ -754,7 +759,7 @@ pub async fn run(args: Args) -> Result<()> {
         anyhow::bail!("internal error: {why}; exiting so that systemd restarts wanderland");
     }
     info!("Stopping; removing everything wanderlan created");
-    let removed = host.teardown(STOP_TEARDOWN).await;
+    let removed = teardown(&host, limit).await;
     // (What is left of TCX: nothing, but the names of the programs; the
     // directory of the pins goes with the cleanup after the service.)
     if let Err(e) = wanderlan_core::sys::tcx::clear(&wanderlan_core::sys::tcx::dir(), true) {
@@ -1053,7 +1058,7 @@ async fn remove_network(
     // Its services end with it (see `Services`); it is gone before its
     // files are.
     handle.task.abort();
-    stopped(name, handle.task).await;
+    stopped(name, handle.task, Instant::now() + STOP_WAIT).await;
     registry.remove(name);
     shared.host.remove_network(name).await;
     if let Err(e) = layout.remove(name) {
@@ -1102,18 +1107,19 @@ impl Controller {
 /// How long a reset of a network may take before its removal gives up
 /// (longer than a reconcile may, see `host`).
 const RESET_WAIT: Duration = Duration::from_secs(150);
-/// How long an aborted controller may take to stop.
+/// How long an aborted controller may take to stop; at the stop of the
+/// daemon, all of them together (also to keep their files before).
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// The warning about bridge netfilter was given (by one of the networks).
 static NETFILTER_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Waits until the aborted controller `task` of network `name` stopped (at
-/// its next await): it must not change the box or write files after what
-/// follows. One that ended already is not waited for (its end may have been
-/// taken by [`first_stopped`]).
-async fn stopped(name: &str, task: JoinHandle<anyhow::Error>) {
-    if !task.is_finished() && tokio::time::timeout(STOP_WAIT, task).await.is_err() {
+/// its next await), until `by` at most: it must not change the box or
+/// write files after what follows. One that ended already is not waited
+/// for (its end may have been taken by [`first_stopped`]).
+async fn stopped(name: &str, task: JoinHandle<anyhow::Error>, by: Instant) {
+    if !task.is_finished() && tokio::time::timeout_at(by, task).await.is_err() {
         warn!(
             "Network \"{name}\" did not stop within {} s",
             STOP_WAIT.as_secs()
@@ -1170,6 +1176,19 @@ const UPNP_RENEWALS: Duration = Duration::from_secs(600);
 
 /// How long the teardown at a stop may take (below systemd's 30 s).
 const STOP_TEARDOWN: Duration = Duration::from_secs(25);
+/// How long the whole stop may take: below `TimeoutStopSec=30s` of the
+/// unit, also where the UPnP gateways, the networks and the teardown all
+/// take their longest.
+const STOP_LIMIT: Duration = Duration::from_secs(28);
+
+/// Removes everything wanderlan made on the box within `limit` all told:
+/// also the wait for the host's lock, which a controller that did not
+/// stop in time may hold.
+async fn teardown(host: &Host, limit: Duration) -> anyhow::Result<Vec<Change>> {
+    tokio::time::timeout(limit, host.teardown(limit))
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("did not finish within {} s", limit.as_secs())))
+}
 /// How long `wanderland --cleanup` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -4301,6 +4320,22 @@ fn check_kernel() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Networks that do not end are waited for until one deadline for all,
+    /// not one each: the stop stays below systemd's limit.
+    #[tokio::test]
+    async fn the_networks_that_do_not_stop_share_one_deadline() {
+        let start = Instant::now();
+        let by = start + Duration::from_millis(200);
+        for name in ["a", "b", "c", "d"] {
+            let task = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                anyhow::anyhow!("never")
+            });
+            stopped(name, task, by).await;
+        }
+        assert!(start.elapsed() < Duration::from_millis(600));
+    }
 
     #[test]
     fn wrong_invitation_codes_count_per_ipv6_network() {
