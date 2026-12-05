@@ -23,6 +23,10 @@
 #                         decides, direct where the kernel takes it). The
 #                         same ref with another way on each side is an A/B:
 #                           scripts/bench.sh --ref . --ref . --access-a helper
+#   --encrypt-a           the tunnel of side A (B) encrypted (WireGuard,
+#   --encrypt-b           `wanderlan encrypt site1 site2 on`); default in the
+#                         clear. The same ref with it on one side is an A/B:
+#                           scripts/bench.sh --ref . --ref . --encrypt-b
 #   --rounds N            rounds (default 7)
 #   --duration S          seconds per iperf3 run (default 6; TCP 1 s more,
 #                         omitted)
@@ -107,6 +111,7 @@ log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
 
 refs=("" "")
 ACCESS=(auto auto)
+ENCRYPT=(0 0)
 name=""
 build_args=()
 set_ref() { # set_ref <slot|next> <ref>
@@ -128,6 +133,8 @@ while [ $# -gt 0 ]; do
       [[ ${2:-} =~ ^(helper|auto)$ ]] || die "$1: helper or auto"
       if [ "$1" = --access-a ]; then ACCESS[0]=$2; else ACCESS[1]=$2; fi
       shift 2 ;;
+    --encrypt-a) ENCRYPT[0]=1; shift ;;
+    --encrypt-b) ENCRYPT[1]=1; shift ;;
     --rounds) ROUNDS=${2:?}; shift 2 ;;
     --duration) DURATION=${2:?}; shift 2 ;;
     --flows) FLOWS=${2:?}; shift 2 ;;
@@ -175,6 +182,8 @@ if [ ${#SIDES[@]} = 2 ]; then
     IMAGE[1]=${IMAGE[0]}
     # (The same build with the BPF programs another way on each side.)
     [ "${ACCESS[0]}" = "${ACCESS[1]}" ] || MODE=ab
+    # (Or with the tunnel encrypted on one side only.)
+    [ "${ENCRYPT[0]}" = "${ENCRYPT[1]}" ] || MODE=ab
   else
     MODE=ab
     [ "${NAME[0]}" != "${NAME[1]}" ] || NAME[1]="${NAME[1]}-b"
@@ -189,6 +198,7 @@ if [ -z "$name" ]; then
   esac
   for i in "${SIDES[@]}"; do
     [ "${ACCESS[i]}" = auto ] || name="$name-${SID[i],,}-${ACCESS[i]}"
+    [ "${ENCRYPT[i]}" = 0 ] || name="$name-${SID[i],,}-encrypted"
   done
 fi
 export BENCH_TOOLS_IMAGE=wanderlan-bench-tools
@@ -360,6 +370,16 @@ ready() {
     | length > 0 and all' <<<"$st")" = true ]
 }
 
+# encrypted <site>: its tunnel runs inside WireGuard, with a handshake, and
+# is up (as `ready`).
+encrypted() {
+  local st
+  st=$(x "$1" "wanderlan status --json") || return 1
+  [ "$(jq -r '[.peers[] | .encrypted == true and .wireguard.handshake_secs != null
+    and .identity_state == "confirmed" and .port_state == "up" and .mss != null]
+    | length > 0 and all' <<<"$st")" = true ]
+}
+
 # Lines of the daemon log that describe system changes (as
 # tests/integration/lib.sh; also the programs on TCX, "On <dev> (TCX): …",
 # and the shaper).
@@ -423,6 +443,12 @@ for S in "${SIDES[@]}"; do
   for s in site1 site2; do
     wait_until 180 "${SID[S]}: $s: peer confirmed, tunnel up, MSS clamped" ready "$s" || give_up
   done
+  if [ "${ENCRYPT[S]}" = 1 ]; then
+    x site1 "wanderlan encrypt site1 site2 on --confirm" >&2 || give_up
+    for s in site1 site2; do
+      wait_until 120 "${SID[S]}: $s: tunnel encrypted, WireGuard handshake, up" encrypted "$s" || give_up
+    done
+  fi
   for c in 1 2; do
     x "c-site$c" "ip link add link trunk0 name trunk0.20 type vlan id 20 &&
       ip addr add 10.20.0.$c/24 dev trunk0.20 && ip -6 addr add fd20::$c/64 dev trunk0.20 nodad &&
