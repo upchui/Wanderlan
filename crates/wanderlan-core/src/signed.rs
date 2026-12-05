@@ -288,6 +288,7 @@ fn site_parts(network: &Network, site: &Site) -> SiteParts {
         vlans,
         own_vlans,
         online,
+        encrypted,
         changes,
         uplink,
         breakout,
@@ -310,13 +311,16 @@ fn site_parts(network: &Network, site: &Site) -> SiteParts {
             opt(ports.tunnel.as_ref())
         ),
         tunnel: format!(
-            "vlans={} online={online} changes={} breakout={} forward={} maps={}",
+            "vlans={} online={online} changes={} breakout={} forward={} maps={}{}",
             opt(vlans.as_ref()),
             // Only a client has the option.
             uplink.map_or("-", |_| changes.as_str()),
             breakouts(breakout),
             forwards(forward),
-            maps.join(",")
+            maps.join(","),
+            // Only where it is set: the signatures of a plain tunnel stay
+            // those of the versions before.
+            if *encrypted { " encrypted=1" } else { "" }
         ),
         own_vlans: opt(own_vlans.as_ref()),
     }
@@ -332,6 +336,7 @@ fn copy_site_unit(from: &Site, to: &mut Site, unit: &Unit) {
         vlans,
         own_vlans,
         online,
+        encrypted,
         changes,
         uplink,
         breakout,
@@ -348,6 +353,7 @@ fn copy_site_unit(from: &Site, to: &mut Site, unit: &Unit) {
         Unit::Tunnel(_) => {
             to.vlans = vlans;
             to.online = online;
+            to.encrypted = encrypted;
             to.changes = changes;
             to.breakout = breakout;
             to.forward = forward;
@@ -378,6 +384,8 @@ fn network_part(network: &Network) -> String {
         sites: _,
         maps: _,
         tunnels: _,
+        // The encrypted pairs of servers: not in the files yet.
+        encrypted: _,
     } = network;
     format!(
         "vlans={vlans} control-port={control_port} tunnel-port={} mtu-probe-interval={} mss={} commit-timeout={}",

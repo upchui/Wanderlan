@@ -66,6 +66,11 @@ pub struct Network {
     pub maps: Vec<VlanMap>,
     /// VLAN limits of single tunnels (`[[tunnel]]`).
     pub tunnels: Vec<TunnelVlans>,
+    /// The tunnels between two servers that run through WireGuard, each
+    /// pair the smaller identity first ([`site_pair`]); the tunnel of a
+    /// client says it at the client ([`Site::encrypted`]). See
+    /// [`Self::tunnel_encrypted`].
+    pub encrypted: Vec<[SiteId; 2]>,
 }
 
 impl Network {
@@ -97,6 +102,7 @@ impl Network {
             sites: Vec::new(),
             maps: Vec::new(),
             tunnels: Vec::new(),
+            encrypted: Vec::new(),
         }
     }
 
@@ -114,6 +120,54 @@ impl Network {
                 Some(entry) => entry.vlans = vlans,
                 None => self.tunnels.push(TunnelVlans::new(a, b, vlans)),
             },
+        }
+    }
+
+    /// The client of the tunnel between `a` and `b` where one is a client
+    /// of the other; `None` between two servers (or sites without a
+    /// tunnel).
+    fn client_end(&self, a: SiteId, b: SiteId) -> Option<SiteId> {
+        let plugged = |client: SiteId, server: SiteId| {
+            self.site(client)
+                .is_some_and(|s| s.uplink == Some(server))
+                .then_some(client)
+        };
+        plugged(a, b).or_else(|| plugged(b, a))
+    }
+
+    /// True if the tunnel between `a` and `b` runs through WireGuard: where
+    /// one is a client of the other, the flag of the client
+    /// ([`Site::encrypted`]), else whether the pair is in
+    /// [`Self::encrypted`].
+    pub fn tunnel_encrypted(&self, a: SiteId, b: SiteId) -> bool {
+        if a == b {
+            return false;
+        }
+        match self.client_end(a, b) {
+            Some(client) => self.site(client).is_some_and(|s| s.encrypted),
+            None => self.encrypted.contains(&site_pair(a, b)),
+        }
+    }
+
+    /// Lets the tunnel between `a` and `b` run through WireGuard (`on`) or
+    /// in the clear: the flag of the client where one is a client of the
+    /// other, else the pair in [`Self::encrypted`] (an existing entry keeps
+    /// its place).
+    pub fn set_tunnel_encrypted(&mut self, a: SiteId, b: SiteId, on: bool) {
+        if a == b {
+            return;
+        }
+        if let Some(client) = self.client_end(a, b) {
+            if let Some(site) = self.site_mut(client) {
+                site.encrypted = on;
+            }
+            return;
+        }
+        let pair = site_pair(a, b);
+        if !on {
+            self.encrypted.retain(|p| *p != pair);
+        } else if !self.encrypted.contains(&pair) {
+            self.encrypted.push(pair);
         }
     }
 
@@ -337,6 +391,12 @@ pub struct Site {
     /// control channel still works). New sites joining with an invitation
     /// start offline until a user takes them online.
     pub online: bool,
+    /// For a client: its tunnel to its server runs through WireGuard (the
+    /// VXLAN tunnel inside it); false (and without the key in the file):
+    /// in the clear. A server has no such flag: the tunnels between servers
+    /// are in [`Network::encrypted`]. Part of the tunnel, changed by whoever
+    /// may change it ([`Self::changes`]).
+    pub encrypted: bool,
     /// For a client: who changes its tunnel to its server (its VLANs,
     /// mappings, the VLANs of that tunnel, breakouts, online state). A
     /// server has no such option: every server may change it.
@@ -367,6 +427,7 @@ impl Site {
             vlans: None,
             own_vlans: None,
             online: true,
+            encrypted: false,
             changes: Changes::default(),
             uplink: None,
             breakout: Breakouts::new(),
@@ -899,6 +960,23 @@ pub const fn tunnel_port_for(control: u16) -> u16 {
     } else {
         control - 1
     }
+}
+
+/// The UDP port of the WireGuard device that goes with a tunnel port: the
+/// one after it (the encrypted tunnels of the site arrive there). Every
+/// site keeps it free, with or without encrypted tunnels. At the top of
+/// the range it stays at 65535.
+pub const fn wireguard_port_for(tunnel: u16) -> u16 {
+    tunnel.saturating_add(1)
+}
+
+/// The UDP port of the VXLAN tunnels inside WireGuard that goes with a
+/// tunnel port: the second one after it. A VXLAN socket tells its tunnels
+/// apart by the VNI alone, so the encrypted ones get a port of their own,
+/// which takes only what came out of the WireGuard device. Every site
+/// keeps it free. At the top of the range it stays at 65535.
+pub const fn inner_port_for(tunnel: u16) -> u16 {
+    tunnel.saturating_add(2)
 }
 
 /// The VLANs of a site with a local breakout, by VLAN ID in the network.
@@ -1504,6 +1582,32 @@ mod tests {
         assert_eq!(network.vlans_of(a).len(), 11);
         assert_eq!(network.vlans_of(b).iter().collect::<Vec<_>>(), [14]);
         assert!(!a.has_identity(), "provisional");
+    }
+
+    #[test]
+    fn a_client_tunnel_is_encrypted_at_the_client_a_server_pair_in_the_list() {
+        let mut network = Network::new(VlanSet::from_range(10, 20));
+        for name in ["hq", "dc"] {
+            network
+                .sites
+                .push(Site::new(name, Ipv4Addr::new(10, 0, 0, 1)));
+        }
+        network.sites.push(Site {
+            uplink: Some(id("hq")),
+            ..Site::new("c1", Ipv4Addr::new(10, 0, 0, 3))
+        });
+        assert!(!network.tunnel_encrypted(id("hq"), id("c1")));
+        network.set_tunnel_encrypted(id("hq"), id("c1"), true);
+        assert!(network.site(id("c1")).unwrap().encrypted);
+        assert!(network.tunnel_encrypted(id("c1"), id("hq")));
+        assert!(network.encrypted.is_empty(), "the client has the flag");
+        network.set_tunnel_encrypted(id("dc"), id("hq"), true);
+        network.set_tunnel_encrypted(id("hq"), id("dc"), true);
+        assert_eq!(network.encrypted, [site_pair(id("hq"), id("dc"))]);
+        assert!(network.tunnel_encrypted(id("hq"), id("dc")));
+        network.set_tunnel_encrypted(id("hq"), id("dc"), false);
+        assert!(network.encrypted.is_empty());
+        assert!(!network.tunnel_encrypted(id("dc"), id("hq")));
     }
 
     #[test]

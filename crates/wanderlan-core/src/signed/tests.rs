@@ -154,6 +154,31 @@ fn records_read_back_and_sign_their_unit_only() {
 }
 
 #[test]
+fn a_plain_tunnel_keeps_its_content_and_its_signatures() {
+    let network = network();
+    let tunnel = Unit::Tunnel(id(3));
+    // As versions without encryption sign it.
+    assert_eq!(
+        content(&network, &tunnel).unwrap(),
+        "vlans=- online=true changes=server breakout= forward= maps="
+    );
+    let record = sign(&network, tunnel, 10, 1);
+    let mut encrypted = network.clone();
+    encrypted.set_tunnel_encrypted(id(1), id(3), true);
+    assert!(
+        content(&encrypted, &tunnel)
+            .unwrap()
+            .ends_with(" maps= encrypted=1")
+    );
+    assert!(!record.verifies(&encrypted), "part of the tunnel");
+    let mut copied = network.clone();
+    copy_unit(&encrypted, &mut copied, &tunnel);
+    assert!(copied.site(id(3)).unwrap().encrypted);
+    copied.set_tunnel_encrypted(id(3), id(1), false);
+    assert!(record.verifies(&copied));
+}
+
+#[test]
 fn the_units_a_change_touches() {
     let old = network();
     let mut new = old.clone();

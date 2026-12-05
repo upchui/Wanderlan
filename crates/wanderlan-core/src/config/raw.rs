@@ -1248,6 +1248,7 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
             vlans,
             own_vlans,
             online,
+            encrypted: false,
             changes: Changes::default(),
             uplink: None,
             breakout,
