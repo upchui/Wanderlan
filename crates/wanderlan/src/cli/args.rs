@@ -33,6 +33,14 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Show the state of this site and its peers.
+    ///
+    /// This site, all known sites with role and link, the tunnel
+    /// neighbours, what the BPF programs counted (frames split, Packet Too
+    /// Big sent, frames dropped for the mappings), how they get at the
+    /// frames (directly or through helpers, why, and those that fell back),
+    /// where they hang (TCX links or filters of cls_bpf, and why) and each
+    /// program per interface and direction with what it does (in `--json`:
+    /// `bpf_access`, `bpf_attach` and `bpf_programs`).
     Status {
         /// Print JSON.
         #[arg(long)]
@@ -43,6 +51,10 @@ pub enum Command {
     /// problem. Exit code 0 (OK), 1 (WARNING), 2 (CRITICAL: also a daemon
     /// that does not run or answer), 3 (UNKNOWN: no permission, no such
     /// network, wrong arguments).
+    ///
+    /// The words are those of the status line of the terminal UI. It needs
+    /// the group `wanderlan` (or root) and checks the network chosen with
+    /// `--net`.
     Check {
         /// Print JSON.
         #[arg(long)]
@@ -62,6 +74,8 @@ pub enum Command {
     /// Apply a configuration; it is rolled back unless confirmed in time.
     ///
     /// Without --network/--local the files in /etc/wanderlan are applied.
+    /// `--dry-run` needs the files (`--network`, `--local`); `wanderlan
+    /// validate` checks files without the daemon.
     Apply {
         /// network.toml to apply.
         #[arg(long)]
@@ -77,6 +91,8 @@ pub enum Command {
     /// Revert the pending change now.
     Rollback,
     /// Write an example network.toml and local.toml.
+    ///
+    /// The same examples are in /usr/share/doc/wanderlan/examples.
     Init {
         /// Directory to write the files to; prints them if omitted.
         #[arg(long)]
@@ -105,6 +121,9 @@ pub enum Command {
         port: String,
     },
     /// Show the event log.
+    ///
+    /// The last 1000 events of the network, kept while the daemon runs; the
+    /// journal has them too (`journalctl -u wanderland`).
     Log {
         /// Keep printing new events.
         #[arg(short, long)]
@@ -115,6 +134,9 @@ pub enum Command {
     /// Look at what limits the throughput of this box: the load of the
     /// cores, the receive queues, the path MTU, connection tracking. Best
     /// during a transfer (e.g. a speed test from another shell).
+    ///
+    /// It shows the receive queues with the RPS settings, split packets and
+    /// connection tracking, and what helps.
     Perf {
         /// How long to watch (at most 30 s).
         #[arg(
@@ -131,6 +153,12 @@ pub enum Command {
     /// in, loadable or missing) and which function works here, and what it
     /// lacks where it does not. Runs without the daemon, also before setting
     /// up; exit code 1 if wanderlan cannot run on this kernel.
+    ///
+    /// As root also whether the BPF programs can read the frames directly
+    /// (without `CAP_PERFMON`; else they go through helpers), whether they
+    /// can hang on TCX links (and why not), and the programs of wanderlan on
+    /// the interfaces now (TCX or cls_bpf), with what of other software runs
+    /// before them.
     Kernel {
         /// Print JSON.
         #[arg(long)]
@@ -139,6 +167,10 @@ pub enum Command {
     /// Measure with a peer whether spreading the receive work over the cores
     /// (RPS) helps, on both boxes, and keep the better setting (about 30 s
     /// of full load; done by itself whenever a tunnel comes up).
+    ///
+    /// For `rps_transport = "auto"` (or `rps_tunnel`) here or there: both
+    /// cards keep what all their tunnels speak for (the tunnel interfaces
+    /// take 30 s more).
     Tune {
         /// The peer.
         site: String,
@@ -149,6 +181,11 @@ pub enum Command {
     /// Measure the throughput to a peer: TCP between the boxes over the
     /// transport network, and frames through the tunnel, both ways. Towards
     /// a client behind NAT, start it on the client.
+    ///
+    /// It says what the result means (the CPU of a box as the limit, a
+    /// sender that could not send faster, a tunnel far below TCP with
+    /// losses, an asymmetric uplink, split frames) and shows the test before
+    /// with that peer for comparison (`previous` in `--json`).
     Speedtest {
         /// The peer.
         site: String,
@@ -167,6 +204,8 @@ pub enum Command {
     ///
     /// Works on every site of the network. The code can be used once and is
     /// valid for a day (see --valid), or until it is deleted.
+    /// Without `list` or `delete` it creates one with the rules of the
+    /// options.
     Invite {
         #[command(subcommand)]
         action: Option<InviteAction>,
@@ -366,6 +405,9 @@ pub enum Command {
     /// setup in `wanderlan`; other sites join with `wanderlan invite`.
     ///
     /// Example: `wanderlan new --trunk ens19 --confirm`.
+    ///
+    /// Only on an unconfigured site. With an IPv6 `--address` the network
+    /// runs over IPv6.
     New {
         /// Name of this site (default: the host name).
         #[arg(long)]
@@ -390,6 +432,9 @@ pub enum Command {
     ///
     /// Run on a new site: `wanderlan join <address> <code>` as printed by
     /// `wanderlan invite` on any site of the network.
+    ///
+    /// Only on an unconfigured site. An IPv6 address with a port goes in
+    /// brackets: `[2001:db8::1]:51821`.
     Join {
         /// Address of the site that created the invitation (`ip`,
         /// `ip:port`, or over IPv6 `[ip]:port`).
@@ -438,10 +483,20 @@ pub enum Command {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::Args)]
 pub struct ChangeArgs {
     /// Confirm the change right away.
+    ///
+    /// Except where the change attaches a trunk port that carries the
+    /// addresses of the box, its default route or the tunnel packets (one
+    /// is attached already where it is in a trunk of the confirmed
+    /// configuration and a port of a bridge): then the change is applied
+    /// and its countdown runs, with the reason, and the command still ends
+    /// with exit code 0. Without `--confirm`, run `wanderlan confirm` within
+    /// the commit timeout (or `--timeout`), else the change is rolled back.
     #[arg(long, conflicts_with = "dry_run")]
     pub confirm: bool,
     /// Only show what would change (the diff and what the check finds);
     /// nothing is applied.
+    ///
+    /// Exit code 1 if the daemon would refuse the change.
     #[arg(long, conflicts_with = "timeout")]
     pub dry_run: bool,
     /// Time to confirm, e.g. 60s (default: the commit timeout).
