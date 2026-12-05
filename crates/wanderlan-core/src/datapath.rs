@@ -335,12 +335,17 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
     out
 }
 
+/// The tunnels whose VXLAN packets come in through the uplinks: those in
+/// the clear (the encrypted ones come out of their WireGuard device, which
+/// takes the hash and the ECN of its packets as it unpacks them).
+fn plain(desired: &Desired) -> impl Iterator<Item = &TunnelSpec> {
+    desired.tunnels.iter().filter(|t| !t.encap.wireguard)
+}
+
 /// The tunnel ports whose packets lose their flow hash on the uplinks: those
 /// of the tunnels RPS may be on for ([`TunnelSpec::rps`]).
 fn rehash_ports(desired: &Desired) -> BTreeSet<u16> {
-    desired
-        .tunnels
-        .iter()
+    plain(desired)
         .filter(|t| t.rps)
         .map(|t| t.params.port)
         .collect()
@@ -350,12 +355,12 @@ fn rehash_ports(desired: &Desired) -> BTreeSet<u16> {
 /// over IPv6. The blocks of the uplinks look at IPv6 packets then too
 /// ([`TunnelPackets::v6`]); without, their code for them is left out.
 fn transport_v6(desired: &Desired) -> bool {
-    desired.tunnels.iter().any(|t| t.params.family().is_v6())
+    plain(desired).any(|t| t.params.family().is_v6())
 }
 
 /// The tunnel ports of the box (those of its tunnels).
 fn tunnel_ports(desired: &Desired) -> BTreeSet<u16> {
-    desired.tunnels.iter().map(|t| t.params.port).collect()
+    plain(desired).map(|t| t.params.port).collect()
 }
 
 /// True if the programs of the uplinks are wanted ([`uplinks`]): on a box
@@ -647,8 +652,8 @@ pub fn uplinks<'a>(desired: &Desired, actual: &'a Actual) -> Vec<&'a LinkState> 
             .any(|l| l.index == master && l.kind == LinkKind::Other("vrf".into()))
     };
     // Without tunnels (none to learn for) as if over IPv4.
-    let v6 = desired.tunnels.iter().any(|t| t.params.family().is_v6());
-    let v4 = !v6 || desired.tunnels.iter().any(|t| !t.params.family().is_v6());
+    let v6 = transport_v6(desired);
+    let v4 = !v6 || plain(desired).any(|t| !t.params.family().is_v6());
     actual
         .links
         .values()

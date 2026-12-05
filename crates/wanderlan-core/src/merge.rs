@@ -12,7 +12,8 @@
 //!   VLAN mappings (tc) is not shared: the later network loses it.
 //! - **The ports** are the network's own: a network with the tunnel or
 //!   control port of an earlier one gets nothing (the kernel takes one VNI
-//!   per tunnel port, a socket takes a control port once).
+//!   per tunnel port, a socket takes a control port once). So with the
+//!   WireGuard port and the inner port of a network with encrypted tunnels.
 //! - **A local breakout** is made by one network on the box at most. Its
 //!   port forwards leave the ports of the other networks alone: a later
 //!   network with a port one of them takes gets nothing, a forward of a
@@ -22,8 +23,9 @@
 //!   the box.
 //!
 //! The rest (tunnels, MSS clamping, split horizon, broadcast DHCP replies,
-//! the learn table, the tunnels whose packets the box splits) only adds up:
-//! the names of the tunnels differ between the networks.
+//! the learn table, the tunnels whose packets the box splits, the WireGuard
+//! devices) only adds up: the names of the tunnels and devices differ
+//! between the networks.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -420,6 +422,7 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
         out.dhcp.extend(part.dhcp);
         out.learn.extend(&part.learn);
         out.breakout.extend(part.breakout);
+        out.wireguard.extend(part.wireguard);
         if !lost.is_empty() {
             all_lost.insert(network.to_string(), lost);
         }
@@ -437,9 +440,17 @@ pub fn merge(parts: &[(&str, &Desired)]) -> Option<Merged> {
 }
 
 /// The ports a network takes on the box: its control port and its tunnel
-/// port (a tunnel through NAT sends from the tunnel port too).
+/// port (a tunnel through NAT sends from the tunnel port too), and with
+/// encrypted tunnels the port of its WireGuard device and the inner port.
 pub fn ports(desired: &Desired) -> impl Iterator<Item = u16> + use<> {
-    [desired.control_port, desired.tunnel_port].into_iter()
+    let wireguard: Vec<u16> = desired
+        .wireguard
+        .iter()
+        .flat_map(|w| [w.listen_port, w.inner_port])
+        .collect();
+    [desired.control_port, desired.tunnel_port]
+        .into_iter()
+        .chain(wireguard)
 }
 
 /// True if the port forward `f` takes `port` of a network: a control port
@@ -464,6 +475,9 @@ fn drop_tunnels(part: &mut Desired, names: &BTreeSet<String>) {
     part.learn.fixed.retain(|f| !vnis.contains(&f.vni));
     part.mss.retain(|m| !names.contains(&m.port));
     part.frag.retain(|name, _| !names.contains(name));
+    for device in &mut part.wireguard {
+        device.peers.retain(|p| !names.contains(&p.tunnel));
+    }
     part.split = std::mem::take(&mut part.split)
         .into_iter()
         .filter_map(|mut rule| {

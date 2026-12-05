@@ -1,6 +1,7 @@
 //! The shapers of the tunnels in the plan ([`crate::sys::shape`]):
 //! wanderlan's cake on every tunnel with a rate, at that rate, with the
-//! overhead of its family and four tins where the program of the tunnel
+//! overhead of its encapsulation ([`crate::mtu::Encap`]: its family,
+//! inside WireGuard or not) and four tins where the program of the tunnel
 //! gives VLANs a class (`diffserv4`; changed in place), and removed from
 //! those without one; a tunnel that goes takes its own along. Not where the
 //! program cannot give the classes (the kernel refused it, and only its
@@ -15,7 +16,7 @@ use std::collections::BTreeSet;
 
 use super::{Actual, Change, is_owned};
 use crate::desired::Desired;
-use crate::sys::shape::{RootQdisc, cake_overhead, cake_rate, diffserv_mode};
+use crate::sys::shape::{RootQdisc, cake_rate, diffserv_mode};
 use crate::sys::tc::Direction;
 use crate::topology::is_tunnel_name;
 
@@ -52,12 +53,12 @@ pub(super) fn shape_changes(
         // Four tins where VLANs have a class (in the program).
         let diffserv4 = classes.contains(&link.name);
         let dev = || link.name.clone();
-        // An overhead missing or wrong (the links could not be read when
-        // it was put in place) is put right, where both are known.
-        let overhead = cake_overhead(&link.kind).map(i32::from);
+        // An overhead missing or wrong (put in place by a version that
+        // could not read the links then) is put right.
+        let overhead = tunnel.map_or(0, |t| t.encap.overhead());
         let as_wanted = |bps, root: &RootQdisc| {
             root.rate == Some(cake_rate(bps))
-                && (overhead.is_none() || root.overhead.is_none() || root.overhead == overhead)
+                && (root.overhead.is_none() || root.overhead == Some(i32::from(overhead)))
                 && root
                     .diffserv
                     .is_none_or(|mode| mode == diffserv_mode(diffserv4))
@@ -72,6 +73,7 @@ pub(super) fn shape_changes(
                 dev: dev(),
                 rate,
                 diffserv4,
+                overhead,
             }),
             (None, Some(_)) => out.push(Change::DelShaper { dev: dev() }),
             (None, None) => {}

@@ -3085,6 +3085,7 @@ async fn the_tunnels_get_a_shaper_and_lose_it_again() {
             dev: "vx-buero".into(),
             rate: 200_000_000,
             diffserv4: false,
+            overhead: 54,
         }]
     );
     assert_eq!(cake(&net, "vx-buero"), Some(25_000_000));
@@ -3099,6 +3100,7 @@ async fn the_tunnels_get_a_shaper_and_lose_it_again() {
             dev: "vx-buero".into(),
             rate: 200_000_000,
             diffserv4: false,
+            overhead: 54,
         }]
     );
     assert_eq!(net.root("vx-buero").unwrap().overhead, Some(54));
@@ -3114,6 +3116,7 @@ async fn the_tunnels_get_a_shaper_and_lose_it_again() {
             dev: "vx-buero".into(),
             rate: 200_000_000,
             diffserv4: true,
+            overhead: 54,
         }),
         "{changes:?}"
     );
@@ -3166,6 +3169,7 @@ async fn a_root_qdisc_of_someone_else_is_left_alone() {
             dev: "vx-haus3".into(),
             rate: 100_000_000,
             diffserv4: false,
+            overhead: 54,
         }]
     );
     assert_eq!(net.root("vx-buero").unwrap().kind, "fq_codel");
@@ -3210,6 +3214,7 @@ async fn without_cake_the_tunnels_run_unshaped() {
             dev: "vx-buero".into(),
             rate: 1_500_000_000,
             diffserv4: false,
+            overhead: 54,
         }
         .to_string()
         .contains("Shaping vx-buero to 1.5gbit")

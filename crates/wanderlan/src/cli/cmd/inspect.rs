@@ -279,6 +279,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             _ => "its network is not known yet".to_string(),
         };
         println!("  interface {}; {sync}", p.port);
+        if let Some(text) = p.encryption_text() {
+            println!("  {text}");
+        }
         match p.version.as_deref() {
             Some("") => println!("  runs an older version of wanderlan (its probes do not say)"),
             Some(v) => println!("  runs wanderlan {v}"),

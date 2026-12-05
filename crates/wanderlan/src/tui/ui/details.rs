@@ -275,10 +275,7 @@ fn vxlan_line(peer: &PeerStatus) -> Line<'static> {
         .split_once(": ")
         .map_or("", |(_, why)| why)
         .to_string();
-    let mut spans = vec![
-        label("VXLAN"),
-        Span::styled(peer.tunnel.to_string(), theme::ok()),
-    ];
+    let mut spans = vec![label("VXLAN"), Span::styled(peer.mode_label(), theme::ok())];
     // "through NAT (set here)" reads as it is.
     if !reason.is_empty() {
         let pinned = peer.tunnel_setting == wanderlan_core::config::TunnelPin::Nat;
@@ -451,6 +448,13 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
         lines.push(Line::from(vec![
             label("Shaper"),
             Span::styled(shaper.text(), style),
+        ]));
+    }
+    if let Some(text) = peer.encryption_text() {
+        let stuck = peer.wireguard.as_ref().is_some_and(|wg| wg.stuck());
+        lines.push(Line::from(vec![
+            label("Encryption"),
+            Span::styled(text, if stuck { theme::warn() } else { theme::dim() }),
         ]));
     }
     if let Some(note) = peer.storm_note() {

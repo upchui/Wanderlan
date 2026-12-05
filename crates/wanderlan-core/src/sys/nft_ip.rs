@@ -19,6 +19,14 @@
 //! of a network over IPv6 are the same, in the table `ip6 wanderlan`; each
 //! table is there only while it has rules.
 //!
+//! The VXLAN tunnels inside WireGuard (the encrypted ones) have a port of
+//! their own (the inner port, [`crate::config::inner_port_for`]); a VXLAN
+//! socket takes every packet to its port, whatever interface it came in
+//! by. In the table `ip6 wanderlan` a guard per inner port drops what did
+//! not come out of the WireGuard device of its network ([`Guard`]): else a
+//! packet from outside with the inner address of a peer would reach the
+//! bridge unencrypted.
+//!
 //! Older versions learned the endpoints here too (a rule per client that put
 //! the keepalives into a set `ep-<tunnel>`, behind a gate per tunnel port),
 //! and put the tunnel port back into the packets of the tunnels through NAT
@@ -61,6 +69,8 @@ const NOTRACK_OUT: &str = "wl notrack out ";
 /// Comment prefix of the rules of older versions that set the source port:
 /// port and VNI.
 const FIXED_PREFIX: &str = "wl fixed ";
+/// Comment prefix of the guards of the inner ports: port and device.
+const GUARD_PREFIX: &str = "wl guard ";
 /// Prefix of the sets of older versions, one per client.
 const SET_PREFIX: &str = "ep-";
 /// How long a learned endpoint stays without a new keepalive.
@@ -102,6 +112,26 @@ impl LearnRule {
     }
 }
 
+/// The guard of an inner port (table `ip6 wanderlan`): UDP packets to it
+/// that did not come in by the WireGuard device `dev` are dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Guard {
+    /// The inner port of a network.
+    pub port: u16,
+    /// Its WireGuard device.
+    pub dev: String,
+}
+
+impl Guard {
+    /// The guard by the comment of its rule (`wl guard <port> <dev>`).
+    fn from_comment(comment: &str) -> Option<Self> {
+        let mut parts = comment.strip_prefix(GUARD_PREFIX)?.split_whitespace();
+        let port = parts.next()?.parse().ok()?;
+        let dev = parts.next()?.to_string();
+        parts.next().is_none().then_some(Self { port, dev })
+    }
+}
+
 /// A tunnel through NAT whose packets leave from the tunnel port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FixedRule {
@@ -132,6 +162,9 @@ pub struct LearnTable {
     pub notrack_out6: BTreeSet<u16>,
     /// The tunnels through NAT (they send from the tunnel port).
     pub fixed: BTreeSet<FixedRule>,
+    /// The guards of the inner ports (table `ip6 wanderlan`, whether
+    /// connection tracking is loaded or not).
+    pub guards6: BTreeSet<Guard>,
 }
 
 impl LearnTable {
@@ -147,7 +180,7 @@ impl LearnTable {
 
     /// It has rules for the table `ip6 wanderlan`.
     pub fn has_v6(&self) -> bool {
-        !self.notrack6.is_empty() || !self.notrack_out6.is_empty()
+        !self.notrack6.is_empty() || !self.notrack_out6.is_empty() || !self.guards6.is_empty()
     }
 
     /// The VNIs of the learned clients by tunnel port: what the uplinks
@@ -160,13 +193,15 @@ impl LearnTable {
         out
     }
 
-    /// What goes into the table: the exceptions of connection tracking.
+    /// What goes into the table: the exceptions of connection tracking,
+    /// and the guards of the inner ports.
     pub fn exceptions(&self) -> LearnTable {
         LearnTable {
             notrack: self.notrack.clone(),
             notrack_out: self.notrack_out.clone(),
             notrack6: self.notrack6.clone(),
             notrack_out6: self.notrack_out6.clone(),
+            guards6: self.guards6.clone(),
             ..LearnTable::default()
         }
     }
@@ -179,6 +214,7 @@ impl LearnTable {
         self.notrack6.extend(other.notrack6.iter().copied());
         self.notrack_out6.extend(other.notrack_out6.iter().copied());
         self.fixed.extend(other.fixed.iter().copied());
+        self.guards6.extend(other.guards6.iter().cloned());
     }
 }
 
@@ -321,6 +357,15 @@ pub fn learn_script(table: &LearnTable, left: &LearnState) -> String {
     if table.has_v6() {
         let none = LearnState::default();
         family_script(&mut out, "ip6", &table.notrack6, &table.notrack_out6, &none);
+        // Before the exceptions would not matter (a drop ends it); first
+        // all the same.
+        for guard in &table.guards6 {
+            let Guard { port, dev } = guard;
+            let _ = writeln!(
+                out,
+                "insert rule ip6 {TABLE} {CHAIN} udp dport {port} iifname != \"{dev}\" drop comment \"{GUARD_PREFIX}{port} {dev}\""
+            );
+        }
     } else if left.ip6 {
         let _ = writeln!(out, "delete table ip6 {TABLE}");
     }
@@ -498,6 +543,8 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
             let v6 = family(rule) == "ip6";
             if let Some(port) = comment.strip_prefix("wl learn gate ") {
                 state.gates.extend(port.trim().parse::<u16>().ok());
+            } else if let Some(guard) = Guard::from_comment(comment) {
+                state.table.guards6.insert(guard);
             } else if let Some(port) = comment.strip_prefix(NOTRACK_OUT) {
                 let ports = if v6 {
                     &mut state.table.notrack_out6
@@ -692,6 +739,7 @@ mod tests {
                 vni: 0x12_3456,
             }]
             .into(),
+            guards6: BTreeSet::new(),
         }
     }
 
@@ -773,6 +821,11 @@ mod tests {
         let six = LearnTable {
             notrack6: [52822].into(),
             notrack_out6: [52900].into(),
+            guards6: [Guard {
+                port: 51824,
+                dev: "wlgx".into(),
+            }]
+            .into(),
             ..LearnTable::default()
         };
         // Only the table ip6: an empty table ip goes.
@@ -788,6 +841,9 @@ mod tests {
             "add rule ip6 wanderlan pre udp dport 52822 fib daddr type local notrack comment \"wl notrack local 52822\"",
             "add rule ip6 wanderlan out udp sport 52822 notrack",
             "add rule ip6 wanderlan out udp dport 52900 notrack comment \"wl notrack out 52900\"",
+            // Only what came out of the WireGuard device reaches the
+            // inner port.
+            "insert rule ip6 wanderlan pre udp dport 51824 iifname != \"wlgx\" drop comment \"wl guard 51824 wlgx\"",
         ] {
             assert!(script.contains(needle), "{needle} not in\n{script}");
         }
@@ -813,7 +869,8 @@ mod tests {
             {"table": {"family": "ip6", "name": "wanderlan", "handle": 4}},
             {"table": {"family": "bridge", "name": "wanderlan", "handle": 5}},
             {"rule": {"family": "ip6", "table": "wanderlan", "chain": "pre", "handle": 7, "comment": "wl notrack local 52822", "expr": []}},
-            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "out", "handle": 9, "comment": "wl notrack out 52900", "expr": []}}
+            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "out", "handle": 9, "comment": "wl notrack out 52900", "expr": []}},
+            {"rule": {"family": "ip6", "table": "wanderlan", "chain": "pre", "handle": 10, "comment": "wl guard 51824 wlgx", "expr": []}}
         ]}"#;
         let read = parse_state(json).unwrap();
         assert_eq!((read.ip, read.ip6), (false, true));

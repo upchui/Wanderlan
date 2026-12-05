@@ -28,6 +28,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
                 local6: None,
             },
             udp_csum: false,
+            encap: crate::mtu::Encap::default(),
             remote: Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), port).into()),
             isolated: true,
             enabled: true,
@@ -71,6 +72,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
         breakout: Vec::new(),
         frag: BTreeMap::new(),
         learn_devices: false,
+        wireguard: Vec::new(),
     }
 }
 

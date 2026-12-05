@@ -181,6 +181,36 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             ),
         ));
     }
+    // Encrypted tunnels whose peer answers the probes but not WireGuard:
+    // its port is closed somewhere (a session is renewed every few
+    // minutes, so a quiet one is stuck).
+    let silent: Vec<String> = status
+        .peers
+        .iter()
+        .filter(|p| p.reachable && p.port_state == PortState::Up)
+        .filter_map(|p| {
+            let wg = p.wireguard.as_ref().filter(|wg| wg.stuck())?;
+            let secs = wg.silent_secs().unwrap_or_default();
+            Some(if wg.waits {
+                format!(
+                    "\"{}\" has not reached this site over WireGuard for {secs} s: is UDP {} open here?",
+                    p.name, wg.port
+                )
+            } else {
+                format!(
+                    "no WireGuard handshake with \"{}\" for {secs} s: is UDP {} open at \"{}\"?",
+                    p.name, wg.port, p.name
+                )
+            })
+        })
+        .collect();
+    if !silent.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!("{} no WireGuard", silent.len()),
+            silent.join("; "),
+        ));
+    }
     let down = down(status);
     // Every tunnel that should run is down: the site is cut off.
     let expected = status

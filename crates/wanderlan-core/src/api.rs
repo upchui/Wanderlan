@@ -1113,10 +1113,84 @@ pub struct PeerStatus {
     /// The shaper of the tunnel (`shape`), where the setting is not `off`.
     #[serde(default)]
     pub shaper: Option<ShaperStatus>,
+    /// The tunnel runs inside WireGuard (encrypted).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encrypted: bool,
+    /// Its peer in the WireGuard device, as the kernel has it (an
+    /// encrypted tunnel whose peer is there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<WgPeerStatus>,
     /// The broadcasts and multicasts into the tunnel its program dropped
     /// beyond the limits (`storm`), per VLAN with any; sorted by VLAN.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storm_drops: Vec<StormDrops>,
+}
+
+/// The peer of an encrypted tunnel in the WireGuard device of its network.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgPeerStatus {
+    /// Seconds since its last handshake; `None`: none yet.
+    #[serde(default)]
+    pub handshake_secs: Option<u64>,
+    /// Seconds since this daemon put the peer into the device (or since
+    /// it started), where it knows.
+    #[serde(default)]
+    pub set_secs: Option<u64>,
+    /// Where it is: set (the servers), or learned from its handshakes.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Bytes received from it through WireGuard.
+    #[serde(default)]
+    pub rx_bytes: u64,
+    /// Bytes sent to it.
+    #[serde(default)]
+    pub tx_bytes: u64,
+    /// This site waits for the peer to reach it (a client of this site:
+    /// where it is is learned from its handshakes).
+    #[serde(default)]
+    pub waits: bool,
+    /// The UDP port of WireGuard the handshakes go to: the peer's, or this
+    /// site's own where it waits.
+    #[serde(default)]
+    pub port: u16,
+}
+
+impl WgPeerStatus {
+    /// Without a handshake this long (seconds) the tunnel counts as stuck:
+    /// a session lives three minutes at most, and every peer with a
+    /// keepalive renews it before (the clients and servers here all have
+    /// one, or their peer has).
+    pub const SILENT_SECS: u64 = 300;
+
+    /// Seconds without a handshake: since the last one, or since the peer
+    /// was put into the device where that is later; `None` where neither
+    /// is known.
+    pub fn silent_secs(&self) -> Option<u64> {
+        match (self.handshake_secs, self.set_secs) {
+            (Some(h), Some(s)) => Some(h.min(s)),
+            (h, s) => h.or(s),
+        }
+    }
+
+    /// No handshake for [`Self::SILENT_SECS`] or longer.
+    pub fn stuck(&self) -> bool {
+        self.silent_secs()
+            .is_some_and(|secs| secs >= Self::SILENT_SECS)
+    }
+
+    /// In words: "handshake 12 s ago, endpoint 192.0.2.1:51823".
+    pub fn text(&self) -> String {
+        let mut out = match self.handshake_secs {
+            Some(secs) => format!("handshake {secs} s ago"),
+            None => "no handshake yet".to_string(),
+        };
+        match &self.endpoint {
+            Some(at) => out.push_str(&format!(", endpoint {at}")),
+            None if self.waits => out.push_str(", waiting for it to reach this site"),
+            None => {}
+        }
+        out
+    }
 }
 
 /// The broadcasts and multicasts of one VLAN that the program of a tunnel
@@ -1187,6 +1261,28 @@ impl ShaperStatus {
 }
 
 impl PeerStatus {
+    /// How the tunnel runs, in a word: `wg` inside WireGuard, else as its
+    /// VXLAN runs (`nat`, `direct`).
+    pub fn mode_label(&self) -> String {
+        if self.encrypted {
+            "wg".to_string()
+        } else {
+            self.tunnel.to_string()
+        }
+    }
+
+    /// For an encrypted tunnel: "encrypted (WireGuard), handshake 12 s
+    /// ago, endpoint 192.0.2.1:51823".
+    pub fn encryption_text(&self) -> Option<String> {
+        if !self.encrypted {
+            return None;
+        }
+        Some(match &self.wireguard {
+            Some(wg) => format!("encrypted (WireGuard), {}", wg.text()),
+            None => "encrypted (WireGuard), its peer is not in the device yet".to_string(),
+        })
+    }
+
     /// The release of wanderlan the peer runs, for a column (the details
     /// have the commit): `older` where its probes say none, `-` while it is
     /// not known.

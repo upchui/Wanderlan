@@ -116,14 +116,16 @@ pub trait ShapeOps: Send + Sync {
     fn shape_state(&self) -> impl Future<Output = ShapeState> + Send;
 
     /// Puts wanderlan's cake on interface `index` with `bps` (bit/s of the
-    /// tunnel packets, with the encapsulation of its family as overhead),
-    /// with four tins (`diffserv4`) or one, or changes the one there. The
-    /// interface has no root qdisc of someone else.
+    /// tunnel packets, with the encapsulation of the tunnel as `overhead`,
+    /// [`crate::mtu::Encap::overhead`]; `None`: as it is), with four tins
+    /// (`diffserv4`) or one, or changes the one there. The interface has no
+    /// root qdisc of someone else.
     fn set_shaper(
         &self,
         index: u32,
         bps: u64,
         diffserv4: bool,
+        overhead: Option<u16>,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Removes wanderlan's cake from interface `index` (the kernel's
@@ -135,15 +137,6 @@ pub trait ShapeOps: Send + Sync {
 /// The rate cake takes (bytes per second) for `bps` bit/s.
 pub fn cake_rate(bps: u64) -> u64 {
     bps / 8
-}
-
-/// The overhead of wanderlan's cake on a tunnel of `kind`: the
-/// encapsulation of its family (`None` for anything but a tunnel).
-pub fn cake_overhead(kind: &super::LinkKind) -> Option<u16> {
-    match kind {
-        super::LinkKind::Vxlan(p) => Some(p.family().encap()),
-        _ => None,
-    }
 }
 
 /// The diffserv mode of wanderlan's cake: four tins or one.

@@ -91,11 +91,13 @@ pub const OVERHEAD: u16 = mtu::Family::V4.encap();
 const MIN_LIMIT: u16 = mtu::PROBE_MIN - OVERHEAD;
 
 /// The largest inner IP packet that fits a path of `pmtu` bytes of a
-/// tunnel of `family` without fragmenting outside; `None` where every frame
-/// fits. Over IPv6 at least what fits a path of the IPv6 minimum MTU.
-pub fn limit_for_pmtu(family: mtu::Family, pmtu: u16) -> Option<u16> {
-    let min = family.probe_min() - family.encap();
-    (pmtu < family.probe_max()).then(|| pmtu.saturating_sub(family.encap()).max(min))
+/// tunnel wrapped as `encap` (its family; inside WireGuard or not) without
+/// fragmenting outside; `None` where every frame fits. Over IPv6 at least
+/// what fits a path of the IPv6 minimum MTU.
+pub fn limit_for_pmtu(encap: mtu::Encap, pmtu: u16) -> Option<u16> {
+    let overhead = encap.overhead();
+    let min = encap.family.probe_min().saturating_sub(overhead);
+    (pmtu < encap.probe_max()).then(|| pmtu.saturating_sub(overhead).max(min))
 }
 
 /// The name of the filter of an older version for `limit`.
@@ -609,7 +611,8 @@ mod tests {
 
     #[test]
     fn the_limit_follows_the_path() {
-        use mtu::Family::{V4, V6};
+        const V4: mtu::Encap = mtu::Encap::plain(mtu::Family::V4);
+        const V6: mtu::Encap = mtu::Encap::plain(mtu::Family::V6);
         assert_eq!(OVERHEAD, 54);
         assert_eq!(limit_for_pmtu(V4, 1500), Some(1446));
         assert_eq!(limit_for_pmtu(V4, 1400), Some(1346));
@@ -621,6 +624,13 @@ mod tests {
         assert_eq!(limit_for_pmtu(V6, 1554), Some(1480));
         assert_eq!(limit_for_pmtu(V6, 1574), None, "a full frame fits");
         assert_eq!(limit_for_pmtu(V6, 1000), Some(1206), "the IPv6 minimum");
+        // Inside WireGuard: its headers, padding and the VXLAN over IPv6.
+        let wg = mtu::Encap {
+            family: mtu::Family::V4,
+            wireguard: true,
+        };
+        assert_eq!(limit_for_pmtu(wg, 1500), Some(1351));
+        assert_eq!(limit_for_pmtu(wg, 1649), None, "a full frame fits");
         assert_eq!(filter_name(1446), "wl-frag-1446");
         assert_eq!(limit_of("wl-frag-1446\0"), Some(1446));
         assert_eq!(limit_of("other"), None);

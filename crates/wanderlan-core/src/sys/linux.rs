@@ -126,6 +126,58 @@ impl NetOps for LinuxSystem {
     async fn del_vlans(&self, index: u32, bridge_self: bool, vids: &[u16]) -> SysResult<()> {
         self.net.del_vlans(index, bridge_self, vids).await
     }
+    async fn create_wireguard(&self, name: &str, mtu: u32) -> SysResult<()> {
+        self.net.create_wireguard(name, mtu).await
+    }
+    async fn wireguard(&self, index: u32) -> SysResult<Option<super::WgDevice>> {
+        self.net.wireguard(index).await
+    }
+    async fn set_wireguard(
+        &self,
+        index: u32,
+        name: &str,
+        private_key: &crate::identity::WgSecret,
+        port: u16,
+    ) -> SysResult<()> {
+        self.net.set_wireguard(index, name, private_key, port).await
+    }
+    async fn set_wg_peers(
+        &self,
+        index: u32,
+        name: &str,
+        upsert: &[super::WgPeerSet],
+        remove: &[super::WgKey],
+    ) -> SysResult<()> {
+        self.net.set_wg_peers(index, name, upsert, remove).await
+    }
+    async fn add_inner_address(
+        &self,
+        index: u32,
+        name: &str,
+        address: std::net::Ipv6Addr,
+    ) -> SysResult<()> {
+        self.net.add_inner_address(index, name, address).await
+    }
+    async fn del_inner_address(
+        &self,
+        index: u32,
+        name: &str,
+        address: std::net::Ipv6Addr,
+    ) -> SysResult<()> {
+        self.net.del_inner_address(index, name, address).await
+    }
+    async fn set_inner_route(
+        &self,
+        index: u32,
+        name: &str,
+        address: std::net::Ipv6Addr,
+        add: bool,
+    ) -> SysResult<()> {
+        self.net.set_inner_route(index, name, address, add).await
+    }
+    fn wireguard_unavailable(&self) -> Option<String> {
+        self.net.wireguard_unavailable()
+    }
 }
 
 impl TcOps for LinuxSystem {
@@ -201,8 +253,14 @@ impl ShapeOps for LinuxSystem {
     async fn shape_state(&self) -> ShapeState {
         self.net.shape_state().await
     }
-    async fn set_shaper(&self, index: u32, bps: u64, diffserv4: bool) -> SysResult<()> {
-        self.net.set_shaper(index, bps, diffserv4).await
+    async fn set_shaper(
+        &self,
+        index: u32,
+        bps: u64,
+        diffserv4: bool,
+        overhead: Option<u16>,
+    ) -> SysResult<()> {
+        self.net.set_shaper(index, bps, diffserv4, overhead).await
     }
     async fn del_shaper(&self, index: u32) -> SysResult<()> {
         self.net.del_shaper(index).await

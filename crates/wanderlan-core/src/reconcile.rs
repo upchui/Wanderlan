@@ -9,12 +9,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use crate::api::BpfWay;
 use crate::breakout::{PORT_PREFIX, ROUTER_PREFIX, is_breakout_name, is_port_name};
 use crate::config::VlanSet;
-use crate::desired::{Desired, OWNER_ALIAS, SEGMENT_PREFIX, TUNNEL_MTU};
+use crate::desired::{Desired, OWNER_ALIAS, SEGMENT_PREFIX, TUNNEL_MTU, WgPeerSpec, WgSpec};
+use crate::identity::WgSecret;
 use crate::sys::bpf::Access;
 use crate::sys::breakout::{BreakoutSpec, BreakoutState};
 use crate::sys::hook::{BreakoutHook, HookName, HookSpec};
@@ -24,9 +25,9 @@ use crate::sys::shape::ShapeState;
 use crate::sys::tc::{Direction, IfTc, SwitchFilter, TcRule};
 use crate::sys::{
     BridgeOptions, LinkKind, LinkState, LinkUpdate, PortVlans, SysError, System, VlanFlags,
-    VxlanParams,
+    VxlanParams, WgDevice, WgKey, WgPeerSet, WgPeerState,
 };
-use crate::topology::is_tunnel_name;
+use crate::topology::{is_inner_address, is_tunnel_name, is_wireguard_name};
 
 mod hooks;
 mod shape;
@@ -89,6 +90,12 @@ pub struct Actual {
     /// The programs go on TCX links ([`crate::sys::tcx`]); else on filters
     /// of `cls_bpf`.
     pub tcx: bool,
+    /// The WireGuard devices of wanderlan (its links with such a name), by
+    /// name: key, port and peers, the inner addresses on them and the
+    /// routes through them. A link missing here is no WireGuard device.
+    pub wireguard: BTreeMap<String, WgDevice>,
+    /// Why they could not be read: nothing of them changes.
+    pub wireguard_error: Option<String>,
 }
 
 impl Actual {
@@ -127,6 +134,20 @@ impl Actual {
                     l.name.clone(),
                     SocketAddr::new(address, port.unwrap_or(params.port)),
                 );
+            }
+        }
+        let mut wireguard = BTreeMap::new();
+        let mut wireguard_error = None;
+        for l in links
+            .values()
+            .filter(|l| is_owned(l) && is_wireguard_name(&l.name))
+        {
+            match net.wireguard(l.index).await {
+                Ok(Some(device)) => {
+                    wireguard.insert(l.name.clone(), device);
+                }
+                Ok(None) => {}
+                Err(e) => wireguard_error = Some(e.to_string()),
             }
         }
         let vlans = net.port_vlans().await?;
@@ -188,6 +209,8 @@ impl Actual {
             hooks_refused: net.hooks_refused(),
             shape: net.shape_state().await,
             tcx: net.tcx(),
+            wireguard,
+            wireguard_error,
         })
     }
 
@@ -270,6 +293,39 @@ pub enum Change {
         name: String,
         remote: Option<SocketAddr>,
     },
+    /// Create the WireGuard device of a network (its key, port, peers,
+    /// address and routes follow, see [`WgSpec`]).
+    CreateWireguard {
+        name: String,
+        alias: String,
+        mtu: u32,
+    },
+    /// Set the private key and the port of a WireGuard device.
+    SetWireguard {
+        name: String,
+        private_key: WgSecret,
+        port: u16,
+    },
+    /// Add or change the peers `upsert` of a WireGuard device, and remove
+    /// those with the keys `remove` (with their sessions).
+    SetWgPeers {
+        name: String,
+        upsert: Vec<WgPeerSpec>,
+        remove: Vec<WgKey>,
+    },
+    /// Put the inner address of the site on its WireGuard device.
+    AddAddress6 { name: String, address: Ipv6Addr },
+    /// Take an inner address that is not the site's off its WireGuard
+    /// device.
+    DelAddress6 { name: String, address: Ipv6Addr },
+    /// Route the inner address of a peer through the WireGuard device.
+    AddInnerRoute {
+        name: String,
+        address: Ipv6Addr,
+        peer: String,
+    },
+    /// Remove a route to an inner address through the WireGuard device.
+    DelInnerRoute { name: String, address: Ipv6Addr },
     /// Write the exceptions of connection tracking of the tunnels (table
     /// `ip wanderlan`), and remove what older versions had there.
     SetLearn { table: LearnTable },
@@ -354,6 +410,8 @@ pub enum Change {
         dev: String,
         rate: u64,
         diffserv4: bool,
+        /// The encapsulation of the tunnel ([`crate::mtu::Encap::overhead`]).
+        overhead: u16,
     },
     /// Remove wanderlan's cake from a tunnel.
     DelShaper { dev: String },
@@ -399,11 +457,13 @@ impl fmt::Display for Change {
                 "Creating VXLAN tunnel {name} to site \"{peer}\" (VNI {}, UDP {}, {}{}{})",
                 params.vni,
                 params.port,
-                match params.source_port {
-                    Some(_) => "through NAT",
-                    None => "direct",
+                match (params.source_port, params.local6) {
+                    (_, Some(local)) if is_inner_address(&local) => "inside WireGuard",
+                    (Some(_), _) => "through NAT",
+                    (None, _) => "direct",
                 },
                 match params.local6 {
+                    Some(local) if is_inner_address(&local) => format!(", from {local}"),
                     Some(local) => format!(", over IPv6 from {local}"),
                     None => String::new(),
                 },
@@ -419,6 +479,51 @@ impl fmt::Display for Change {
             } => write!(f, "Tunnel {name} sends to {remote}"),
             Self::SetRemote { name, remote: None } => {
                 write!(f, "Tunnel {name} sends nowhere until its client is seen")
+            }
+            Self::CreateWireguard { name, mtu, .. } => write!(
+                f,
+                "Creating WireGuard device {name} for the encrypted tunnels (MTU {mtu})"
+            ),
+            Self::SetWireguard { name, port, .. } => {
+                write!(
+                    f,
+                    "Setting the key and UDP port {port} of WireGuard device {name}"
+                )
+            }
+            Self::SetWgPeers {
+                name,
+                upsert,
+                remove,
+            } => {
+                let mut parts: Vec<String> = upsert
+                    .iter()
+                    .map(|p| match p.set.endpoint {
+                        Some(at) => format!("peer \"{}\" at {at}", p.peer_name),
+                        None => {
+                            format!("peer \"{}\" (where its handshakes come from)", p.peer_name)
+                        }
+                    })
+                    .collect();
+                if !remove.is_empty() {
+                    parts.push(format!(
+                        "{} peer{} removed",
+                        remove.len(),
+                        if remove.len() == 1 { "" } else { "s" }
+                    ));
+                }
+                write!(f, "WireGuard device {name}: {}", parts.join(", "))
+            }
+            Self::AddAddress6 { name, address } => write!(f, "Adding {address}/128 to {name}"),
+            Self::DelAddress6 { name, address } => {
+                write!(f, "Removing {address}/128 from {name}")
+            }
+            Self::AddInnerRoute {
+                name,
+                address,
+                peer,
+            } => write!(f, "Routing {address} (site \"{peer}\") through {name}"),
+            Self::DelInnerRoute { name, address } => {
+                write!(f, "No route to {address} through {name} any more")
             }
             Self::DeleteLink { name, reason } => write!(f, "Deleting interface {name} ({reason})"),
             Self::SetMtu { name, mtu } => write!(f, "Setting MTU of {name} to {mtu}"),
@@ -539,7 +644,28 @@ impl fmt::Display for Change {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                if table.has_v6() {
+                if !table.guards6.is_empty() {
+                    let guards: Vec<String> = table
+                        .guards6
+                        .iter()
+                        .map(|g| format!("UDP {} only from {}", g.port, g.dev))
+                        .collect();
+                    let notrack: BTreeSet<u16> =
+                        table.notrack.union(&table.notrack6).copied().collect();
+                    write!(
+                        f,
+                        "Guarding the tunnels inside WireGuard ({}){} (tables ip and ip6 wanderlan)",
+                        guards.join(", "),
+                        if notrack.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                ", letting the tunnels on UDP {} skip connection tracking",
+                                list(&notrack)
+                            )
+                        }
+                    )
+                } else if table.has_v6() {
                     write!(
                         f,
                         "Letting the client tunnels on UDP {} skip connection tracking (tables ip and ip6 wanderlan)",
@@ -574,6 +700,7 @@ impl fmt::Display for Change {
                 dev,
                 rate,
                 diffserv4,
+                ..
             } => write!(
                 f,
                 "Shaping {dev} to {} (cake, {})",
@@ -829,7 +956,10 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
             // latest at the next start (every stop removes the tunnels). It
             // works either way; only the cost differs.
             (Some(spec), LinkKind::Vxlan(params)) if *params != spec.params => {
-                let reason = if params.vni != spec.params.vni {
+                let encrypted = params.local6.is_some_and(|a| is_inner_address(&a));
+                let reason = if encrypted != spec.encap.wireguard {
+                    "its encryption changes"
+                } else if params.vni != spec.params.vni {
                     "its VNI changes (from the identities of the two sites)"
                 } else if params.port != spec.params.port {
                     "the tunnel port changes"
@@ -856,6 +986,49 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
                 name: link.name.clone(),
                 reason: "it is not a VXLAN interface".into(),
             }),
+        }
+    }
+    // The WireGuard devices of the encrypted tunnels, one per network with
+    // such a tunnel; others of ours go (after their tunnels, above). Not
+    // read: nothing of them changes.
+    let mut wg_changes = Vec::new();
+    if actual.wireguard_error.is_none() {
+        for link in actual.links.values() {
+            if is_owned(link)
+                && is_wireguard_name(&link.name)
+                && !desired.wireguard.iter().any(|w| w.name == link.name)
+            {
+                deletes.push(Change::DeleteLink {
+                    name: link.name.clone(),
+                    reason: "no tunnel of its network is encrypted any more".into(),
+                });
+            }
+        }
+        for spec in &desired.wireguard {
+            let create = Change::CreateWireguard {
+                name: spec.name.clone(),
+                alias: spec.alias.clone(),
+                mtu: spec.mtu,
+            };
+            match (
+                actual.links.get(&spec.name),
+                actual.wireguard.get(&spec.name),
+            ) {
+                (Some(link), _) if !is_owned(link) => {
+                    return Err(PlanError::Foreign(link.name.clone()));
+                }
+                (Some(link), Some(device)) => {
+                    wg_changes.extend(wireguard_changes(spec, link, device));
+                }
+                (Some(link), None) => {
+                    deletes.push(Change::DeleteLink {
+                        name: link.name.clone(),
+                        reason: "it is not a WireGuard device".into(),
+                    });
+                    wg_changes.push(create);
+                }
+                (None, _) => wg_changes.push(create),
+            }
         }
     }
     // The veth pairs of the breakouts: a router end per breakout, and its
@@ -1141,6 +1314,23 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     };
     vlan_adds.retain(|c| !held(c));
     unisolate.retain(|c| !held(c));
+    // An encrypted tunnel comes up only once its WireGuard device is there
+    // and the guard of its port is in place: without, its VXLAN socket
+    // would take unencrypted packets from outside.
+    let guarded = |port: u16| {
+        actual.learn.as_ref().is_some_and(|l| {
+            l.table
+                .guards6
+                .iter()
+                .any(|g| g.port == port && actual.wireguard.contains_key(&g.dev))
+        })
+    };
+    ups.retain(|c| match c {
+        Change::SetUp { name, up: true, .. } => wanted
+            .get(name.as_str())
+            .is_none_or(|t| !t.encap.wireguard || guarded(t.params.port)),
+        _ => true,
+    });
 
     // The table `ip wanderlan` holds the exceptions of connection tracking
     // of the client tunnels; what older versions had there (learning where
@@ -1155,6 +1345,9 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     };
 
     let mut out = deletes;
+    // The WireGuard devices, their peers and routes before the tunnels in
+    // them (the tunnels of peers that go went above).
+    out.extend(wg_changes);
     out.extend(tunnel_changes);
     out.extend(bridge_changes);
     out.extend(creates);
@@ -1194,6 +1387,111 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     out.extend(shape_changes);
     out.extend(ups);
     Ok(out)
+}
+
+/// The changes of the WireGuard device `link` (read as `device`) towards
+/// `spec`: alias and MTU, key and port, the peers (those it has as
+/// wanted stay as they are, with their sessions), up, the inner address,
+/// the routes to the peers (after it is up: IPv6 takes no route through a
+/// device that is down, and drops its addresses there).
+fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<Change> {
+    let name = || spec.name.clone();
+    let mut out = Vec::new();
+    if link.alias.as_deref() != Some(spec.alias.as_str()) {
+        out.push(Change::SetAlias {
+            name: name(),
+            alias: spec.alias.clone(),
+        });
+    }
+    if link.mtu != spec.mtu {
+        out.push(Change::SetMtu {
+            name: name(),
+            mtu: spec.mtu,
+        });
+    }
+    if device.public_key != Some(spec.public_key) || device.listen_port != spec.listen_port {
+        out.push(Change::SetWireguard {
+            name: name(),
+            private_key: spec.private_key.clone(),
+            port: spec.listen_port,
+        });
+    }
+    let upsert: Vec<WgPeerSpec> = spec
+        .peers
+        .iter()
+        .filter(|p| {
+            !device
+                .peer(&p.set.public_key)
+                .is_some_and(|have| peer_holds(have, &p.set))
+        })
+        .cloned()
+        .collect();
+    let remove: Vec<WgKey> = device
+        .peers
+        .iter()
+        .map(|p| p.public_key)
+        .filter(|key| !spec.peers.iter().any(|p| p.set.public_key == *key))
+        .collect();
+    if !upsert.is_empty() || !remove.is_empty() {
+        out.push(Change::SetWgPeers {
+            name: name(),
+            upsert,
+            remove,
+        });
+    }
+    if !link.admin_up {
+        out.push(Change::SetUp {
+            name: name(),
+            up: true,
+            reason: None,
+        });
+    }
+    if !device.addresses.contains(&spec.address) {
+        out.push(Change::AddAddress6 {
+            name: name(),
+            address: spec.address,
+        });
+    }
+    for address in device
+        .addresses
+        .iter()
+        .filter(|a| is_inner_address(a) && **a != spec.address)
+    {
+        out.push(Change::DelAddress6 {
+            name: name(),
+            address: *address,
+        });
+    }
+    let routes: BTreeMap<Ipv6Addr, &str> = spec
+        .peers
+        .iter()
+        .map(|p| (p.set.inner, p.peer_name.as_str()))
+        .collect();
+    for (address, peer) in &routes {
+        if !device.routes.contains(address) {
+            out.push(Change::AddInnerRoute {
+                name: name(),
+                address: *address,
+                peer: (*peer).to_string(),
+            });
+        }
+    }
+    for address in device.routes.iter().filter(|a| !routes.contains_key(a)) {
+        out.push(Change::DelInnerRoute {
+            name: name(),
+            address: *address,
+        });
+    }
+    out
+}
+
+/// The peer `have` of a device is as `want` sets it: its preshared key,
+/// keepalive and inner address, and where it is, where that is set.
+fn peer_holds(have: &WgPeerState, want: &WgPeerSet) -> bool {
+    have.psk == want.psk
+        && have.keepalive == want.keepalive
+        && have.allowed == [(IpAddr::V6(want.inner), 128)]
+        && want.endpoint.is_none_or(|e| have.endpoint == Some(e))
 }
 
 struct PortWanted<'a> {
@@ -1374,6 +1672,10 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
     let (tunnels, bridges): (Vec<Change>, Vec<Change>) = links
         .into_iter()
         .partition(|c| matches!(c, Change::DeleteLink { name, .. } if is_tunnel_name(name)));
+    // The WireGuard devices right after the tunnels in them.
+    let (wireguard, bridges): (Vec<Change>, Vec<Change>) = bridges
+        .into_iter()
+        .partition(|c| matches!(c, Change::DeleteLink { name, .. } if is_wireguard_name(name)));
     // A trunk port the loop guard shut comes up again, as when it leaves
     // the bridge in a reconcile: after wanderlan nothing would.
     let detach = actual
@@ -1401,6 +1703,7 @@ pub fn plan_teardown(actual: &Actual) -> Vec<Change> {
         out.push(Change::DeleteBreakout);
     }
     out.extend(tunnels);
+    out.extend(wireguard);
     if actual.nft.is_some() {
         out.push(Change::DeleteNftTable);
     }
@@ -1467,6 +1770,43 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
                 return Err(SysError::new(format!("{change}"), "not a VXLAN interface"));
             };
             net.set_tunnel_remote(link.index, name, params.port, *remote)
+                .await?;
+        }
+        Change::CreateWireguard { name, alias, mtu } => {
+            net.create_wireguard(name, *mtu).await?;
+            net.label_new(name, alias).await?;
+        }
+        Change::SetWireguard {
+            name,
+            private_key,
+            port,
+        } => {
+            net.set_wireguard(index_of(name)?, name, private_key, *port)
+                .await?;
+        }
+        Change::SetWgPeers {
+            name,
+            upsert,
+            remove,
+        } => {
+            let sets: Vec<WgPeerSet> = upsert.iter().map(|p| p.set.clone()).collect();
+            net.set_wg_peers(index_of(name)?, name, &sets, remove)
+                .await?;
+        }
+        Change::AddAddress6 { name, address } => {
+            net.add_inner_address(index_of(name)?, name, *address)
+                .await?;
+        }
+        Change::DelAddress6 { name, address } => {
+            net.del_inner_address(index_of(name)?, name, *address)
+                .await?;
+        }
+        Change::AddInnerRoute { name, address, .. } => {
+            net.set_inner_route(index_of(name)?, name, *address, true)
+                .await?;
+        }
+        Change::DelInnerRoute { name, address } => {
+            net.set_inner_route(index_of(name)?, name, *address, false)
                 .await?;
         }
         Change::DeleteLink { name, .. } => net.delete_link(index_of(name)?).await?,
@@ -1580,7 +1920,11 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
             dev,
             rate,
             diffserv4,
-        } => net.set_shaper(index_of(dev)?, *rate, *diffserv4).await?,
+            overhead,
+        } => {
+            net.set_shaper(index_of(dev)?, *rate, *diffserv4, Some(*overhead))
+                .await?;
+        }
         Change::DelShaper { dev } => net.del_shaper(index_of(dev)?).await?,
     }
     Ok(())
@@ -1607,7 +1951,10 @@ fn changes_links(change: &Change) -> bool {
 fn creates_link(change: &Change) -> bool {
     matches!(
         change,
-        Change::CreateBridge { .. } | Change::CreateTunnel { .. } | Change::CreateVeth { .. }
+        Change::CreateBridge { .. }
+            | Change::CreateTunnel { .. }
+            | Change::CreateVeth { .. }
+            | Change::CreateWireguard { .. }
     )
 }
 
@@ -1688,6 +2035,29 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
     // round leaves the shapers out and says why).
     let is_shaper = |c: &Change| matches!(c, Change::SetShaper { .. } | Change::DelShaper { .. });
     let mut shaper_failed: Option<SysError> = None;
+    // The WireGuard devices only concern the encrypted tunnels: the rest
+    // goes on without them, and the encrypted tunnels do not come up.
+    let encrypted: BTreeSet<&str> = desired
+        .tunnels
+        .iter()
+        .filter(|t| t.encap.wireguard)
+        .map(|t| t.name.as_str())
+        .collect();
+    let is_wireguard = |c: &Change| match c {
+        Change::CreateWireguard { .. }
+        | Change::SetWireguard { .. }
+        | Change::SetWgPeers { .. }
+        | Change::AddAddress6 { .. }
+        | Change::DelAddress6 { .. }
+        | Change::AddInnerRoute { .. }
+        | Change::DelInnerRoute { .. } => true,
+        Change::SetUp { name, up: true, .. } => {
+            is_wireguard_name(name) || encrypted.contains(name.as_str())
+        }
+        Change::SetAlias { name, .. } | Change::SetMtu { name, .. } => is_wireguard_name(name),
+        _ => false,
+    };
+    let mut wg_failed: Option<SysError> = None;
     let sysctls = desired.breakout_sysctls();
     let breakout = (!desired.breakout.is_empty()).then_some(sysctls.as_slice());
     let wanted_pairs: BTreeSet<&str> = desired
@@ -1715,6 +2085,9 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
         }
         if shaper_failed.is_some() {
             changes.retain(|c| !is_shaper(c));
+        }
+        if wg_failed.is_some() {
+            changes.retain(|c| !is_wireguard(c));
         }
         if breakout_failed.is_some() {
             changes.retain(|c| !is_breakout(c));
@@ -1750,7 +2123,14 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
             });
             note_unread_table(actual.nft_error.as_deref());
             let shaper_failed = shaper_failed.filter(|_| actual.shape.unavailable.is_none());
-            return match (nat_failed, breakout_error) {
+            // Not read: a problem while there is an encrypted tunnel.
+            let wg_error = wg_failed.or_else(|| {
+                (!desired.wireguard.is_empty())
+                    .then_some(())
+                    .and(actual.wireguard_error.clone())
+                    .map(|e| SysError::new("read the WireGuard devices", e))
+            });
+            return match (nat_failed.or(wg_error), breakout_error) {
                 (Some(e), _) | (None, Some(e)) => Err(e.into()),
                 (None, None) => match hook_failed.or(table_failed).or(shaper_failed) {
                     Some(e) => Err(e.into()),
@@ -1764,7 +2144,10 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
             // holds the rest back at once: a router keeps its routes while a
             // program may still send it frames.)
             let frozen = going(&change) || is_breakout(&change);
-            if (frozen && breakout_failed.is_some()) || refused.holds(&change) {
+            if (frozen && breakout_failed.is_some())
+                || refused.holds(&change)
+                || (wg_failed.is_some() && is_wireguard(&change))
+            {
                 continue;
             }
             // The new program of a move that takes the old one away first,
@@ -1812,6 +2195,10 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
                 }
                 Err(e) if is_shaper(failing) => {
                     shaper_failed = Some(e);
+                    continue;
+                }
+                Err(e) if is_wireguard(failing) => {
+                    wg_failed = Some(e);
                     continue;
                 }
                 // Not a trunk port or tunnel of wanderlan (an uplink, a
@@ -1874,6 +2261,7 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
         !refused.holds(c)
             && !(table_failed.is_some() && matches!(c, Change::DeleteNftTable))
             && !(shaper_failed.is_some() && is_shaper(c))
+            && !(wg_failed.is_some() && is_wireguard(c))
     });
     if pending.is_empty() {
         Ok((applied, actual))
@@ -2153,6 +2541,8 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         // (The tunnels take their shapers along.)
         shape: ShapeState::default(),
         tcx: false,
+        wireguard: BTreeMap::new(),
+        wireguard_error: None,
     };
     Ok((actual, problems))
 }

@@ -2743,6 +2743,7 @@ dependencies = [
  "ipnet",
  "libc",
  "netlink-packet-core",
+ "netlink-packet-generic",
  "netlink-packet-wireguard",
  "rtnetlink",
  "serde",

@@ -203,7 +203,10 @@ impl Controller {
             .and_then(|c| c.mss().is_none().then_some(c.mtu_probe_interval()));
         // The test whether a client tunnel can run direct: the VNIs of the
         // clients (for the test frames), the tunnel to the uplink. Not of
-        // a tunnel set to run through NAT here.
+        // a tunnel set to run through NAT here, nor of an encrypted one
+        // (WireGuard finds its way through NAT itself).
+        let encrypted =
+            |cfg: &config::Config, peer: SiteId| cfg.network.tunnel_encrypted(cfg.self_id(), peer);
         let nat: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             cfg.local
                 .tunnel_modes
@@ -216,7 +219,9 @@ impl Controller {
             self.runtime
                 .vnis
                 .iter()
-                .filter(|(peer, _)| passive.contains(*peer) && !nat.contains(*peer))
+                .filter(|(peer, _)| {
+                    passive.contains(*peer) && !nat.contains(*peer) && !encrypted(cfg, **peer)
+                })
                 .map(|(peer, vni)| {
                     (
                         *peer,
@@ -227,7 +232,7 @@ impl Controller {
         });
         let uplink = self.config.as_ref().and_then(|cfg| {
             let peer = cfg.self_site()?.uplink?;
-            if !self.peer_keys.contains_key(&peer) {
+            if !self.peer_keys.contains_key(&peer) || encrypted(cfg, peer) {
                 return None;
             }
             Some(probe::UplinkTunnel {
@@ -354,13 +359,15 @@ impl Controller {
             keyed: Arc::new(keyed),
             unnamed: Arc::new(unnamed),
         });
-        // Keepalives through the tunnel to the uplink through NAT.
+        // Keepalives through the tunnel to the uplink through NAT (not
+        // inside WireGuard: its keepalives keep the NAT open).
         let interfaces: Vec<String> = self.config.as_ref().map_or_else(Vec::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())
                 .into_iter()
                 .filter(|t| {
                     t.kind == TunnelKind::Uplink
                         && self.runtime.mode(t, &cfg.local) == config::TunnelMode::Nat
+                        && !encrypted(cfg, t.peer.id)
                 })
                 .map(|t| t.ifname(self.tag))
                 .collect()

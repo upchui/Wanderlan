@@ -11,9 +11,9 @@ use super::netlink::Netlink;
 use super::netlink_tc::errno;
 use super::shape::{
     CAKE_HANDLE, CAKE_KIND, QdiscCounts, RootQdisc, ShapeOps, ShapeState, cake_options,
-    cake_overhead, diffserv_of, ecn_marks_of, overhead_of, rate_of,
+    diffserv_of, ecn_marks_of, overhead_of, rate_of,
 };
-use super::{NetOps as _, SysError, SysResult};
+use super::{SysError, SysResult};
 use crate::config::format_rate;
 
 /// `TC_H_ROOT`: the parent of a root qdisc.
@@ -159,22 +159,18 @@ impl ShapeOps for Netlink {
         }
     }
 
-    async fn set_shaper(&self, index: u32, bps: u64, diffserv4: bool) -> SysResult<()> {
+    async fn set_shaper(
+        &self,
+        index: u32,
+        bps: u64,
+        diffserv4: bool,
+        overhead: Option<u16>,
+    ) -> SysResult<()> {
         let op = format!(
             "put the shaper (cake, {}{}) in place",
             format_rate(bps),
             if diffserv4 { ", diffserv4" } else { "" }
         );
-        // The encapsulation of the tunnel, by its family (a change of the
-        // rate is rare: the links are read for it). Where they cannot be
-        // read, the plan sees the overhead missing and puts it in place
-        // the next time.
-        let overhead = self.links().await.ok().and_then(|links| {
-            links
-                .iter()
-                .find(|l| l.index == index)
-                .and_then(|l| cake_overhead(&l.kind))
-        });
         let result = match self
             .put_cake(&op, index, bps, overhead, true, diffserv4)
             .await
@@ -227,8 +223,8 @@ mod tests {
         use rtnetlink::packet_core::NLM_F_EXCL;
 
         use super::super::*;
-        use crate::sys::LinkUpdate;
         use crate::sys::tc::TcOps as _;
+        use crate::sys::{LinkUpdate, NetOps as _};
 
         async fn index(net: &Netlink, name: &str) -> u32 {
             net.links()
@@ -270,7 +266,7 @@ mod tests {
                         .is_some_and(|t| t.clsact)
                 };
                 assert_eq!(root().await, None, "the kernel's default");
-                if let Err(e) = net.set_shaper(a, 100_000_000, false).await {
+                if let Err(e) = net.set_shaper(a, 100_000_000, false, None).await {
                     // A kernel without cake: it says so.
                     let state = net.shape_state().await;
                     assert_eq!(state.unavailable.as_deref(), Some(NO_CAKE), "{e}");
@@ -293,11 +289,11 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(root().await.unwrap().overhead, Some(74));
-                net.set_shaper(a, 1_500_000_000, false).await.unwrap();
+                net.set_shaper(a, 1_500_000_000, false, None).await.unwrap();
                 assert_eq!(root().await.unwrap().overhead, Some(74));
                 assert_eq!(root().await.unwrap().rate, Some(187_500_000));
                 // Four tins, changed in place, and back to one.
-                net.set_shaper(a, 1_500_000_000, true).await.unwrap();
+                net.set_shaper(a, 1_500_000_000, true, None).await.unwrap();
                 let four = root().await.unwrap();
                 assert_eq!(
                     four.diffserv,
@@ -305,7 +301,7 @@ mod tests {
                 );
                 assert_eq!(four.counts.ecn_marks, Some(0), "four tins, nothing marked");
                 assert_eq!((four.rate, four.overhead), (Some(187_500_000), Some(74)));
-                net.set_shaper(a, 1_500_000_000, false).await.unwrap();
+                net.set_shaper(a, 1_500_000_000, false, None).await.unwrap();
                 assert_eq!(
                     root().await.unwrap().diffserv,
                     Some(crate::sys::shape::CAKE_DIFFSERV_BESTEFFORT)

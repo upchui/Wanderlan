@@ -26,6 +26,7 @@ mod netlink_breakout;
 mod netlink_observe;
 mod netlink_shape;
 mod netlink_tc;
+mod netlink_wg;
 pub mod nft;
 pub mod nft_ip;
 pub mod observe;
@@ -136,6 +137,73 @@ impl VxlanParams {
 /// port, `None` where it is the interface's own (the kernel leaves it out
 /// then).
 pub type TunnelRemotes = BTreeMap<u32, Vec<(IpAddr, Option<u16>)>>;
+
+/// A public key of WireGuard (X25519).
+pub type WgKey = [u8; crate::identity::KEY_LEN];
+
+/// A peer of a WireGuard device as the kernel has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgPeerState {
+    /// Its public key.
+    pub public_key: WgKey,
+    /// Its preshared key (all zeros: none); never in the debug output.
+    pub psk: crate::identity::WgSecret,
+    /// Where it sends to: set, or learned from the authenticated packets
+    /// of the peer.
+    pub endpoint: Option<SocketAddr>,
+    /// The interval of its persistent keepalive in seconds (0: none).
+    pub keepalive: u16,
+    /// The inner addresses it takes and sends to (address, prefix length).
+    pub allowed: Vec<(IpAddr, u8)>,
+    /// The time of its last handshake (`None`: none yet).
+    pub handshake: Option<std::time::SystemTime>,
+    /// Bytes received from it.
+    pub rx_bytes: u64,
+    /// Bytes sent to it.
+    pub tx_bytes: u64,
+}
+
+/// A WireGuard device as the kernel has it (with what wanderlan puts on
+/// it besides: the inner address and the routes to the peers).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WgDevice {
+    /// The public key of its private key (`None`: it has none). The
+    /// private key itself is not read.
+    pub public_key: Option<WgKey>,
+    /// Its UDP port (0: none yet).
+    pub listen_port: u16,
+    /// Its peers.
+    pub peers: Vec<WgPeerState>,
+    /// The IPv6 addresses on it (the inner address of the site).
+    pub addresses: BTreeSet<Ipv6Addr>,
+    /// The /128 routes through it in the main table that wanderlan put
+    /// there (to the inner addresses of the peers).
+    pub routes: BTreeSet<Ipv6Addr>,
+}
+
+impl WgDevice {
+    /// Its peer with `key`.
+    pub fn peer(&self, key: &WgKey) -> Option<&WgPeerState> {
+        self.peers.iter().find(|p| p.public_key == *key)
+    }
+}
+
+/// A peer of a WireGuard device as wanderlan sets it: one inner address
+/// (/128), its preshared key, where it is (`None`: the endpoint stays as
+/// the kernel has it, learned from the peer) and the persistent keepalive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgPeerSet {
+    /// Its public key.
+    pub public_key: WgKey,
+    /// The preshared key of the pair.
+    pub psk: crate::identity::WgSecret,
+    /// Where it sends to; `None`: left as it is.
+    pub endpoint: Option<SocketAddr>,
+    /// The interval of the persistent keepalive in seconds (0: none).
+    pub keepalive: u16,
+    /// The inner address of the peer: the only one it takes (/128).
+    pub inner: Ipv6Addr,
+}
 
 /// The type of the hardware address of an Ethernet interface (`ARPHRD_ETHER`,
 /// `link/ether` in `ip link`).
@@ -377,6 +445,74 @@ pub trait NetOps: Send + Sync {
         bridge_self: bool,
         vids: &[u16],
     ) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Creates a WireGuard device (down, without key, port or peers) with
+    /// MTU `mtu`.
+    fn create_wireguard(&self, name: &str, mtu: u32) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// What the WireGuard device `index` holds: its key, port and peers
+    /// (all of them, as many messages as the kernel needs), its IPv6
+    /// addresses and the /128 routes of wanderlan through it. `None` where
+    /// it is no WireGuard device (or gone).
+    fn wireguard(&self, index: u32) -> impl Future<Output = SysResult<Option<WgDevice>>> + Send;
+
+    /// Sets the private key and the UDP port of the WireGuard device
+    /// `index` (`name` for messages); its peers stay.
+    fn set_wireguard(
+        &self,
+        index: u32,
+        name: &str,
+        private_key: &crate::identity::WgSecret,
+        port: u16,
+    ) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Adds or updates the peers `upsert` of the WireGuard device `index`
+    /// (each takes exactly its inner address; one without an endpoint
+    /// keeps the one the kernel has), and removes those with the keys
+    /// `remove`. The other peers stay, and so do the sessions of those
+    /// updated.
+    fn set_wg_peers(
+        &self,
+        index: u32,
+        name: &str,
+        upsert: &[WgPeerSet],
+        remove: &[WgKey],
+    ) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Puts the inner address `address` (/128, without duplicate address
+    /// detection and prefix route) on the WireGuard device `index`, and
+    /// IPv6 on it first where it is off (`disable_ipv6`, as new interfaces
+    /// get it where the box has IPv6 off by default).
+    fn add_inner_address(
+        &self,
+        index: u32,
+        name: &str,
+        address: Ipv6Addr,
+    ) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Removes the address `address` (/128) from the device `index`.
+    fn del_inner_address(
+        &self,
+        index: u32,
+        name: &str,
+        address: Ipv6Addr,
+    ) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Adds (`add`) or removes the route to `address` (/128) through the
+    /// device `index`, in the main table.
+    fn set_inner_route(
+        &self,
+        index: u32,
+        name: &str,
+        address: Ipv6Addr,
+        add: bool,
+    ) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Why this kernel runs no WireGuard device, once that turned out (the
+    /// kernel does not know the kind).
+    fn wireguard_unavailable(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Everything the daemon needs from the system.

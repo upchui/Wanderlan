@@ -35,7 +35,7 @@ use wanderlan_core::config::{
     self, Config, ConfigFile, Loaded, Network, render_local, render_network,
 };
 use wanderlan_core::desired::{self, Runtime};
-use wanderlan_core::identity::{Identity, Keyring, PeerIdentity, SiteId};
+use wanderlan_core::identity::{Identity, Keyring, PeerIdentity, SiteId, WgSecret};
 use wanderlan_core::join::{JoinReply, JoinRequest};
 use wanderlan_core::loopguard::format_mac;
 use wanderlan_core::merge3::Ancestry;
@@ -585,6 +585,10 @@ struct Controller {
     /// When the last keepalive came from the endpoint each client uses
     /// (as last read).
     endpoint_seen: BTreeMap<SiteId, Instant>,
+    /// When this daemon last put each peer into the WireGuard device of
+    /// the network (the status counts the time without a handshake from
+    /// there at most).
+    wg_set: BTreeMap<SiteId, Instant>,
     /// A push to the uplink is running.
     pushing: bool,
     /// The tunnels this site sends keepalives through.
@@ -959,6 +963,7 @@ impl Controller {
             control_endpoints: BTreeMap::new(),
             learn_next: Instant::now(),
             endpoint_seen: BTreeMap::new(),
+            wg_set: BTreeMap::new(),
             pushing: false,
             keepalive: keepalive_tx,
             switch_check: switch_tx,
@@ -1817,10 +1822,13 @@ impl Controller {
             if let Some(peer) = topology::peer_of(&cfg.network, self.tag, port)
                 && peers.contains_key(&peer.id)
             {
-                let family = wanderlan_core::mtu::Family::of(peer.address);
+                let encap = wanderlan_core::mtu::Encap {
+                    family: wanderlan_core::mtu::Family::of(peer.address),
+                    wireguard: cfg.network.tunnel_encrypted(cfg.self_id(), peer.id),
+                };
                 self.runtime
                     .pmtu
-                    .insert(peer.id, mss.saturating_add(family.mss_overhead()));
+                    .insert(peer.id, mss.saturating_add(encap.mss_overhead()));
             }
         }
     }
@@ -2173,12 +2181,18 @@ impl Controller {
     /// A peer with another identity than before starts unconfirmed.
     fn update_keys(&mut self) {
         let mut keys = BTreeMap::new();
+        let mut wg_private = None;
         if let (Some(identity), Some(cfg)) = (self.identity.clone(), self.config.as_ref()) {
             let ring = match &mut self.keyring {
                 Some(ring) if ring.me().id() == identity.id() => ring,
                 slot => slot.insert(Keyring::new(identity.clone())),
             };
             let own = cfg.self_id() == identity.id();
+            // The WireGuard device of this network: with the key of the
+            // identity of this site.
+            if own {
+                wg_private = Some(WgSecret::from_bytes(identity.wireguard_secret()));
+            }
             let peers: Vec<SiteId> = if own {
                 topology::tunnels_for(&cfg.network, cfg.self_id())
                     .into_iter()
@@ -2202,7 +2216,56 @@ impl Controller {
                 && keys.contains_key(peer)
         });
         self.runtime.vnis = keys.iter().map(|(id, k)| (*id, k.keys.vni())).collect();
+        self.runtime.wg_psks = keys
+            .iter()
+            .map(|(id, k)| (*id, WgSecret::from_bytes(*k.keys.wireguard_psk())))
+            .collect();
+        self.runtime.wg_private = wg_private;
         self.peer_keys = keys;
+    }
+
+    /// `peer` started again, with a new WireGuard device: its peer in the
+    /// device of this site is set anew, so that the old session goes and a
+    /// handshake follows at once (else the session of this site would wait
+    /// for its next rekey). Only where this site knows where the peer is:
+    /// else the peer starts the handshake itself.
+    async fn reset_wireguard_peer(&mut self, peer: SiteId) {
+        let Some(desired) = self.derived().desired else {
+            return;
+        };
+        let Some((device, spec)) = desired
+            .wireguard
+            .iter()
+            .find_map(|w| Some((w, w.peer(peer)?)))
+            .filter(|(_, p)| p.set.endpoint.is_some())
+        else {
+            return;
+        };
+        let link = match self.sys.links().await {
+            Ok(links) => links
+                .into_iter()
+                .find(|l| l.name == device.name && desired::is_owner_alias(l.alias.as_deref())),
+            Err(e) => {
+                debug!("{e}");
+                return;
+            }
+        };
+        let Some(link) = link else { return };
+        let set = std::slice::from_ref(&spec.set);
+        match self
+            .sys
+            .set_wg_peers(link.index, &device.name, set, &[spec.set.public_key])
+            .await
+        {
+            Ok(()) => {
+                debug!(
+                    "\"{}\" started again: its WireGuard peer is set anew",
+                    spec.peer_name
+                );
+                self.wg_set.insert(peer, Instant::now());
+            }
+            Err(e) => warn!("{e}"),
+        }
     }
 
     /// Direct peers of the configuration in effect.
@@ -2502,6 +2565,7 @@ impl Controller {
                     debug!("\"{}\" started again: keepalive now", self.peer_label(peer));
                     self.keepalive.send_modify(|k| k.kick += 1);
                 }
+                self.reset_wireguard_peer(peer).await;
             }
             Input::Probe(ProbeEvent::Endpoint { peer, addr }) => {
                 self.control_endpoints.insert(peer, addr);
@@ -3425,6 +3489,16 @@ impl Controller {
             return Ok(Vec::new());
         }
         let changes = applied.changes;
+        // The peers this put into the WireGuard device of the network.
+        let device = topology::wireguard_name(self.tag);
+        for change in &changes {
+            if let Change::SetWgPeers { name, upsert, .. } = change
+                && *name == device
+            {
+                let now = Instant::now();
+                self.wg_set.extend(upsert.iter().map(|p| (p.peer, now)));
+            }
+        }
         for conflict in &applied.conflicts {
             self.error_once(format!(
                 "Left out because another network on this box has it: {conflict}"
@@ -3961,6 +4035,13 @@ impl Controller {
                 && !wanderlan_core::topology::is_server(s)
         });
         self.host.note_breakout(&self.network, breaks);
+        // (Also what the encrypted tunnels need.)
+        self.runtime.bpf_unavailable = self.sys.bpf_unavailable();
+        self.runtime.ipv6_disabled =
+            !std::path::Path::new(wanderlan_core::sys::breakout::SYSCTL_ROOT)
+                .join("ipv6")
+                .exists();
+        self.runtime.wg_unavailable = self.sys.wireguard_unavailable();
         if !breaks {
             self.runtime.sysctls.clear();
             self.forward_drops.clear();
@@ -4033,11 +4114,6 @@ impl Controller {
         }
         self.runtime.sysctls = values;
         self.runtime.sysctl_writable = sysctls.writable();
-        self.runtime.bpf_unavailable = self.sys.bpf_unavailable();
-        self.runtime.ipv6_disabled =
-            !std::path::Path::new(wanderlan_core::sys::breakout::SYSCTL_ROOT)
-                .join("ipv6")
-                .exists();
         // The fast path where the setting allows it and the kernel has it.
         self.runtime.breakout_fastpath =
             cfg.local.breakout_fastpath == config::Fastpath::On && fastpath_probe().await.is_ok();

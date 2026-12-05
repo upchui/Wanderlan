@@ -118,6 +118,11 @@ pub struct FakeState {
     pub no_cake: bool,
     /// That turned out (a cake was asked for).
     pub cake_missing: bool,
+    /// The WireGuard devices by index (with their private keys, which the
+    /// kernel would not show).
+    pub wireguard: BTreeMap<u32, (super::WgDevice, Option<crate::identity::WgSecret>)>,
+    /// The kernel has no WireGuard.
+    pub no_wireguard: bool,
     /// A bridge asked for counters came without them.
     vlan_stats_missed: bool,
     next_index: u32,
@@ -858,6 +863,7 @@ impl NetOps for FakeNet {
         s.remotes.remove(&index);
         s.ipv4.remove(&index);
         s.ipv6.remove(&index);
+        s.wireguard.remove(&index);
         let ports: Vec<u32> = s
             .links
             .values()
@@ -988,6 +994,166 @@ impl NetOps for FakeNet {
             }
         }
         Ok(())
+    }
+
+    async fn create_wireguard(&self, name: &str, mtu: u32) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("create_wireguard {name}"));
+        if s.no_wireguard {
+            return Err(err("create wireguard", "Operation not supported"));
+        }
+        if s.name_taken(name) {
+            return Err(err("create wireguard", "File exists"));
+        }
+        let index = s.alloc();
+        s.links.insert(
+            index,
+            LinkState {
+                index,
+                name: name.to_string(),
+                kind: LinkKind::Other("wireguard".into()),
+                link_type: 65534,
+                alias: None,
+                master: None,
+                admin_up: false,
+                oper_up: false,
+                mtu,
+                isolated: None,
+                traffic: crate::api::Traffic::default(),
+            },
+        );
+        s.wireguard
+            .insert(index, (super::WgDevice::default(), None));
+        Ok(())
+    }
+
+    async fn wireguard(&self, index: u32) -> SysResult<Option<super::WgDevice>> {
+        Ok(self.lock().wireguard.get(&index).map(|(d, _)| d.clone()))
+    }
+
+    async fn set_wireguard(
+        &self,
+        index: u32,
+        name: &str,
+        private_key: &crate::identity::WgSecret,
+        port: u16,
+    ) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("set_wireguard {name} port {port}"));
+        let Some((device, key)) = s.wireguard.get_mut(&index) else {
+            return Err(err("set wireguard", "Operation not supported"));
+        };
+        device.listen_port = port;
+        device.public_key = Some(private_key.public_key());
+        *key = Some(private_key.clone());
+        Ok(())
+    }
+
+    async fn set_wg_peers(
+        &self,
+        index: u32,
+        name: &str,
+        upsert: &[super::WgPeerSet],
+        remove: &[super::WgKey],
+    ) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!(
+            "set_wg_peers {name} +{} -{}",
+            upsert.len(),
+            remove.len()
+        ));
+        let Some((device, _)) = s.wireguard.get_mut(&index) else {
+            return Err(err("set wireguard peers", "Operation not supported"));
+        };
+        device.peers.retain(|p| !remove.contains(&p.public_key));
+        for set in upsert {
+            let at = match device
+                .peers
+                .iter()
+                .position(|p| p.public_key == set.public_key)
+            {
+                Some(at) => at,
+                None => {
+                    device.peers.push(super::WgPeerState {
+                        public_key: set.public_key,
+                        psk: crate::identity::WgSecret::from_bytes([0; 32]),
+                        endpoint: None,
+                        keepalive: 0,
+                        allowed: Vec::new(),
+                        handshake: None,
+                        rx_bytes: 0,
+                        tx_bytes: 0,
+                    });
+                    device.peers.len() - 1
+                }
+            };
+            let peer = &mut device.peers[at];
+            peer.psk = set.psk.clone();
+            if set.endpoint.is_some() {
+                peer.endpoint = set.endpoint;
+            }
+            peer.keepalive = set.keepalive;
+            peer.allowed = vec![(std::net::IpAddr::V6(set.inner), 128)];
+        }
+        Ok(())
+    }
+
+    async fn add_inner_address(
+        &self,
+        index: u32,
+        name: &str,
+        address: std::net::Ipv6Addr,
+    ) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("add_inner_address {name} {address}"));
+        let Some((device, _)) = s.wireguard.get_mut(&index) else {
+            return Err(err("add address", "No such device"));
+        };
+        device.addresses.insert(address);
+        Ok(())
+    }
+
+    async fn del_inner_address(
+        &self,
+        index: u32,
+        name: &str,
+        address: std::net::Ipv6Addr,
+    ) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("del_inner_address {name} {address}"));
+        if let Some((device, _)) = s.wireguard.get_mut(&index) {
+            device.addresses.remove(&address);
+        }
+        Ok(())
+    }
+
+    async fn set_inner_route(
+        &self,
+        index: u32,
+        name: &str,
+        address: std::net::Ipv6Addr,
+        add: bool,
+    ) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!(
+            "{} route {address} dev {name}",
+            if add { "add" } else { "del" }
+        ));
+        let Some((device, _)) = s.wireguard.get_mut(&index) else {
+            return Err(err("set route", "No such device"));
+        };
+        if add {
+            device.routes.insert(address);
+        } else {
+            device.routes.remove(&address);
+        }
+        Ok(())
+    }
+
+    fn wireguard_unavailable(&self) -> Option<String> {
+        self.lock()
+            .no_wireguard
+            .then(|| "this kernel has no WireGuard (module wireguard)".to_string())
     }
 }
 
@@ -1373,7 +1539,13 @@ impl super::shape::ShapeOps for FakeNet {
         }
     }
 
-    async fn set_shaper(&self, index: u32, bps: u64, diffserv4: bool) -> SysResult<()> {
+    async fn set_shaper(
+        &self,
+        index: u32,
+        bps: u64,
+        diffserv4: bool,
+        overhead: Option<u16>,
+    ) -> SysResult<()> {
         let mut s = self.lock();
         s.calls
             .push(format!("set_shaper #{index} {bps} {diffserv4}"));
@@ -1388,11 +1560,11 @@ impl super::shape::ShapeOps for FakeNet {
             return Err(err("set shaper", "a root qdisc of someone else replaced"));
         }
         let counts = s.roots.get(&index).map(|r| r.counts).unwrap_or_default();
-        let overhead = s
-            .links
-            .get(&index)
-            .and_then(|l| super::shape::cake_overhead(&l.kind))
-            .map_or(0, i32::from);
+        // (Without one, as it was.)
+        let overhead = overhead.map_or_else(
+            || s.roots.get(&index).and_then(|r| r.overhead).unwrap_or(0),
+            i32::from,
+        );
         let root = super::shape::RootQdisc {
             kind: super::shape::CAKE_KIND.into(),
             handle: super::shape::CAKE_HANDLE,

@@ -48,9 +48,24 @@ pub fn wireguard_name(tag: char) -> String {
     format!("{WIREGUARD_PREFIX}{tag}")
 }
 
+/// True for the name of the WireGuard device of a network
+/// ([`wireguard_name`]): `wlg` and a tag.
+pub fn is_wireguard_name(name: &str) -> bool {
+    name.strip_prefix(WIREGUARD_PREFIX).is_some_and(|rest| {
+        let mut chars = rest.chars();
+        chars.next().is_some_and(is_tag) && chars.next().is_none()
+    })
+}
+
 /// Start of the inner addresses ([`inner_address`]): a ULA (`fd`), then
 /// `wl` in ASCII.
 const INNER_PREFIX: [u8; 3] = [0xfd, 0x77, 0x6c];
+
+/// True for an inner address of some site ([`inner_address`]): one of
+/// `fd77:6c00::/24`.
+pub fn is_inner_address(address: &Ipv6Addr) -> bool {
+    address.octets().starts_with(&INNER_PREFIX)
+}
 
 /// The address of the site `id` on the WireGuard device of its network
 /// (`fd77:6c…`, an IPv6 ULA, one /128 per site): the VXLAN tunnels inside

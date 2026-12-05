@@ -56,6 +56,11 @@ pub struct Netlink {
     pub(super) programs: std::sync::Arc<std::sync::Mutex<super::netlink_tc::Programs>>,
     /// Why there is no cake for the shapers, once that turned out.
     pub(super) cake_missing: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The generic netlink connection to the WireGuard devices, opened
+    /// when it is first needed (see [`super::netlink_wg`]).
+    pub(super) genl: std::sync::Arc<tokio::sync::Mutex<Option<genetlink::GenetlinkHandle>>>,
+    /// Why this kernel runs no WireGuard device, once that turned out.
+    pub(super) wg_missing: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Netlink {
@@ -72,6 +77,8 @@ impl Netlink {
             connection: std::sync::Arc::new(std::sync::Mutex::new(Some(task))),
             programs: std::sync::Arc::default(),
             cake_missing: std::sync::Arc::default(),
+            genl: std::sync::Arc::default(),
+            wg_missing: std::sync::Arc::default(),
         })
     }
 
@@ -1006,6 +1013,59 @@ impl NetOps for Netlink {
             .execute()
             .await
             .map_err(|e| SysError::new(format!("remove VLANs from interface #{index}"), e))
+    }
+
+    async fn create_wireguard(&self, name: &str, mtu: u32) -> SysResult<()> {
+        self.wg_create(name, mtu).await
+    }
+
+    async fn wireguard(&self, index: u32) -> SysResult<Option<super::WgDevice>> {
+        self.wg_device(index).await
+    }
+
+    async fn set_wireguard(
+        &self,
+        index: u32,
+        name: &str,
+        private_key: &crate::identity::WgSecret,
+        port: u16,
+    ) -> SysResult<()> {
+        self.wg_set_device(index, name, private_key, port).await
+    }
+
+    async fn set_wg_peers(
+        &self,
+        index: u32,
+        name: &str,
+        upsert: &[super::WgPeerSet],
+        remove: &[super::WgKey],
+    ) -> SysResult<()> {
+        self.wg_set_peers(index, name, upsert, remove).await
+    }
+
+    async fn add_inner_address(&self, index: u32, name: &str, address: Ipv6Addr) -> SysResult<()> {
+        self.wg_add_address(index, name, address).await
+    }
+
+    async fn del_inner_address(&self, index: u32, name: &str, address: Ipv6Addr) -> SysResult<()> {
+        self.wg_del_address(index, name, address).await
+    }
+
+    async fn set_inner_route(
+        &self,
+        index: u32,
+        name: &str,
+        address: Ipv6Addr,
+        add: bool,
+    ) -> SysResult<()> {
+        self.wg_route(index, name, address, add).await
+    }
+
+    fn wireguard_unavailable(&self) -> Option<String> {
+        self.wg_missing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 

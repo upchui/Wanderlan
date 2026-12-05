@@ -356,6 +356,12 @@ impl WgSecret {
     pub const fn as_bytes(&self) -> &[u8; KEY_LEN] {
         &self.0
     }
+
+    /// The public key of this private key (X25519 with the base point, as
+    /// WireGuard computes it).
+    pub fn public_key(&self) -> [u8; KEY_LEN] {
+        x25519_dalek::x25519(self.0, x25519_dalek::X25519_BASEPOINT_BYTES)
+    }
 }
 
 impl Drop for WgSecret {

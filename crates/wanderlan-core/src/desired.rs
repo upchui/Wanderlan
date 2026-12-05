@@ -1,7 +1,7 @@
 //! Desired system state derived from the configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::config::{
     Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT,
@@ -12,9 +12,10 @@ use crate::identity::{KEY_LEN, PeerIdentity, SiteId, WgSecret};
 use crate::mtu;
 use crate::sys::breakout::{BreakoutSpec, Egress, Uplinks, conf};
 use crate::sys::nft::{DhcpRule, MssRule, PortDir, SplitRule};
+use crate::sys::nft_ip::Guard;
 use crate::sys::nft_ip::{FixedRule, LearnRule, LearnTable};
 use crate::sys::tc::{Direction, TcAction, TcRule};
-use crate::sys::{BridgeOptions, PortVlans, VlanFlags, VxlanParams};
+use crate::sys::{BridgeOptions, PortVlans, VlanFlags, VxlanParams, WgKey, WgPeerSet};
 use crate::topology::{self, TunnelKind};
 
 /// Alias that marks interfaces created by wanderlan.
@@ -46,6 +47,14 @@ pub fn is_owner_alias(alias: Option<&str>) -> bool {
 /// where fragments are lost the IPv4 packets inside (see
 /// [`crate::sys::frag`]).
 pub const TUNNEL_MTU: u32 = 1500;
+
+/// The persistent keepalive through WireGuard (seconds) of every peer
+/// whose endpoint is set (a client's server, the servers among each
+/// other): the mapping of a NAT in front of a client stays, so its server
+/// can always send to it, and every session is renewed before it expires
+/// (a handshake older than a few minutes tells of a closed port, see
+/// [`crate::api::WgPeerStatus::stuck`]).
+pub const WG_KEEPALIVE: u16 = 25;
 
 /// Prefix of the bridges of additional trunks (`wl-<trunk>`). The default
 /// trunk is in the bridge `bridge` of `local.toml` ([`crate::BRIDGE_NAME`]
@@ -108,7 +117,14 @@ pub struct TunnelSpec {
     /// packets with and without one (IPv4). Set only when the tunnel is
     /// made (see [`crate::reconcile`]). Over IPv6 a tunnel without one
     /// sends a zero checksum, and every tunnel over IPv6 takes such packets.
+    /// Never inside WireGuard (it checks its packets by their tag).
     pub udp_csum: bool,
+    /// How its packets are wrapped on the path: the family of the network,
+    /// and whether the tunnel runs inside the WireGuard device of the
+    /// network ([`WgSpec`]; its VXLAN then runs between the inner addresses
+    /// over IPv6, on the inner port, see [`crate::config::inner_port_for`]).
+    /// The overhead of MSS clamping, splitting and shaping follows it.
+    pub encap: mtu::Encap,
     /// Where the tunnel sends to; `None` until a client behind NAT has
     /// shown where its packets come from.
     pub remote: Option<SocketAddr>,
@@ -135,6 +151,59 @@ pub struct TunnelSpec {
     /// not off; [`crate::sys::prio`]), sorted by VLAN; empty: none (its
     /// cake has one tin then, else four).
     pub priority: Vec<(u16, crate::config::Priority)>,
+}
+
+/// The WireGuard device of a network with encrypted tunnels: their VXLAN
+/// tunnels run inside it, between the inner addresses of the sites
+/// ([`topology::inner_address`]), one peer per encrypted tunnel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgSpec {
+    /// Interface name ([`topology::wireguard_name`]).
+    pub name: String,
+    /// Its alias: the owner mark, and the name of the network but the
+    /// default one.
+    pub alias: String,
+    /// The UDP port it listens on and sends from
+    /// ([`crate::config::wireguard_port_for`]).
+    pub listen_port: u16,
+    /// The port of the VXLAN tunnels inside it
+    /// ([`crate::config::inner_port_for`]): only what comes out of the
+    /// device reaches it ([`Guard`]).
+    pub inner_port: u16,
+    /// Its private key (derived from the identity); never in the debug
+    /// output.
+    pub private_key: WgSecret,
+    /// The public key of that (what the device shows).
+    pub public_key: WgKey,
+    /// The inner address of this site on it (/128).
+    pub address: Ipv6Addr,
+    /// Its MTU ([`mtu::WIREGUARD_MTU`]: a full frame in its VXLAN packet).
+    pub mtu: u32,
+    /// The peers whose keys are known, by the name of their tunnel.
+    pub peers: Vec<WgPeerSpec>,
+}
+
+impl WgSpec {
+    /// Its peer for `site`.
+    pub fn peer(&self, site: SiteId) -> Option<&WgPeerSpec> {
+        self.peers.iter().find(|p| p.peer == site)
+    }
+}
+
+/// A peer of a WireGuard device: the site at the other end of an encrypted
+/// tunnel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgPeerSpec {
+    /// The tunnel (VXLAN) it carries.
+    pub tunnel: String,
+    /// The remote site.
+    pub peer: SiteId,
+    /// How it is called (for messages).
+    pub peer_name: String,
+    /// What the device gets for it: servers know where each other are, a
+    /// client knows its server, both with a keepalive ([`WG_KEEPALIVE`]);
+    /// a server learns where its clients are from their handshakes.
+    pub set: WgPeerSet,
 }
 
 /// Everything wanderlan manages on one site.
@@ -181,6 +250,9 @@ pub struct Desired {
     /// The programs of the trunk ports and tunnels learn the devices
     /// ([`Runtime::learn_devices`]).
     pub learn_devices: bool,
+    /// The WireGuard devices of the encrypted tunnels: one per network
+    /// with such a tunnel (the box puts the networks together).
+    pub wireguard: Vec<WgSpec>,
 }
 
 impl Desired {
@@ -261,6 +333,13 @@ pub struct Runtime {
     /// The public WireGuard keys of the peers, as their encrypted probes
     /// tell them. An encrypted tunnel waits for the key of its peer.
     pub wg_keys: BTreeMap<SiteId, [u8; KEY_LEN]>,
+    /// The preshared keys of the WireGuard peers
+    /// ([`crate::identity::PairKeys::wireguard_psk`]), by peer: with the
+    /// VNIs, from the two identities.
+    pub wg_psks: BTreeMap<SiteId, WgSecret>,
+    /// Why this kernel has no WireGuard, once that turned out: no
+    /// encrypted tunnel is built.
+    pub wg_unavailable: Option<String>,
     /// Where the tunnel packets of the clients of this site come from (the
     /// NAT in front of them chooses the port; over IPv6 a stateful firewall
     /// lets the server's packets in only from there), learned from their
@@ -445,6 +524,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let mut learn = BTreeSet::new();
     let mut vni_of: BTreeMap<u32, String> = BTreeMap::new();
     let mut tunnels: Vec<TunnelSpec> = Vec::new();
+    let mut wg_peers: Vec<WgPeerSpec> = Vec::new();
     for t in topology::tunnels_for(network, me) {
         let name = t.ifname(tag);
         let peer = t.peer.id;
@@ -493,6 +573,25 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             );
             continue;
         }
+        // An encrypted tunnel runs inside WireGuard, over IPv6 between the
+        // inner addresses: the kernel needs both.
+        let encap = mtu::Encap {
+            family,
+            wireguard: network.tunnel_encrypted(me, peer),
+        };
+        if encap.wireguard {
+            let missing = match &runtime.wg_unavailable {
+                Some(why) => Some(why.clone()),
+                None => runtime.ipv6_disabled.then(|| {
+                    "this kernel has no IPv6 (ipv6.disable=1), over which it runs inside WireGuard"
+                        .to_string()
+                }),
+            };
+            if let Some(why) = missing {
+                unbuilt.insert(peer, format!("it is encrypted, but {why}"));
+                continue;
+            }
+        }
         // Down while blocked by the loop guard, or while this site or the
         // peer is offline (set up but not taken online yet).
         let identity = runtime.identity.get(&peer).copied();
@@ -505,12 +604,93 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         } else {
             identity_reason(&label, t.peer.address, identity.unwrap_or_default())
         };
+        // An encrypted tunnel waits for the WireGuard key of its peer (its
+        // encrypted control probes tell it).
+        let wg_key = runtime
+            .wg_keys
+            .get(&peer)
+            .zip(runtime.wg_psks.get(&peer))
+            .filter(|_| runtime.wg_private.is_some());
+        let down_reason = down_reason.or_else(|| {
+            (encap.wireguard && wg_key.is_none()).then(|| {
+                format!(
+                    "waiting for the WireGuard key of site \"{label}\" (its encrypted control probes)"
+                )
+            })
+        });
         // Servers send directly to each other. Through NAT the client sends
         // from the tunnel port and its server answers where the client's
         // packets come from; a client its server reached directly gets its
         // packets there.
         let mode = runtime.mode(&t, &cfg.local);
         has_clients |= t.kind == TunnelKind::Client;
+        let alias = match &scope.name {
+            Some(network) => tunnel_alias(&format!("{network}/{label}")),
+            None => tunnel_alias(&label),
+        };
+        if encap.wireguard {
+            let peer_port = runtime.tunnel_port_of(network, peer);
+            if let Some((key, psk)) = wg_key {
+                // Servers know where each other are, a client knows its
+                // server (and keeps its NAT open); a server learns where
+                // its clients are from their handshakes.
+                let at = SocketAddr::new(
+                    t.peer.address.to_canonical(),
+                    crate::config::wireguard_port_for(peer_port),
+                );
+                let (endpoint, keepalive) = match t.kind {
+                    TunnelKind::Server | TunnelKind::Uplink => (Some(at), WG_KEEPALIVE),
+                    TunnelKind::Client => (None, 0),
+                };
+                wg_peers.push(WgPeerSpec {
+                    tunnel: name.clone(),
+                    peer,
+                    peer_name: label.clone(),
+                    set: WgPeerSet {
+                        public_key: *key,
+                        psk: psk.clone(),
+                        endpoint,
+                        keepalive,
+                        inner: topology::inner_address(&peer),
+                    },
+                });
+            }
+            // Inside WireGuard: from the inner address and port of this
+            // site to those of the peer, from a port per flow, without a
+            // checksum, never through NAT.
+            tunnels.push(TunnelSpec {
+                enabled: down_reason.is_none(),
+                down_reason,
+                name,
+                peer,
+                alias,
+                peer_name: label,
+                bridge: bridge_for(cfg.trunk_for(peer), default_trunk, bridge),
+                params: VxlanParams {
+                    vni,
+                    port: crate::config::inner_port_for(tunnel_port),
+                    source_port: None,
+                    local6: Some(topology::inner_address(&me)),
+                },
+                udp_csum: false,
+                encap,
+                remote: Some(SocketAddr::new(
+                    IpAddr::V6(topology::inner_address(&peer)),
+                    crate::config::inner_port_for(peer_port),
+                )),
+                isolated: passing.isolated.contains(&peer),
+                vlans: carried.iter().map(|v| (v, VlanFlags::TAGGED)).collect(),
+                shape: shape_of(cfg, runtime, peer),
+                rps: cfg.local.rps_tunnel != crate::config::RpsMode::Off,
+                storm: crate::sys::storm::StormLimits::of(cfg.local.storm, &cfg.local.storm_vlans),
+                priority: if cfg.local.shape == crate::config::Shape::Off {
+                    Vec::new()
+                } else {
+                    cfg.local.priority.iter().map(|(v, p)| (*v, *p)).collect()
+                },
+            });
+            continue;
+        }
         let remote = match (t.kind, mode) {
             (TunnelKind::Client, TunnelMode::Nat) => {
                 // The set of a client is named by its tunnel: the name of
@@ -543,10 +723,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             down_reason,
             name,
             peer,
-            alias: match &scope.name {
-                Some(network) => tunnel_alias(&format!("{network}/{label}")),
-                None => tunnel_alias(&label),
-            },
+            alias,
             peer_name: label,
             bridge: bridge_for(cfg.trunk_for(peer), default_trunk, bridge),
             params: VxlanParams {
@@ -556,6 +733,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 local6,
             },
             udp_csum: runtime.underlay_ether.contains(&peer),
+            encap: mtu::Encap::plain(family),
             remote,
             isolated: passing.isolated.contains(&peer),
             vlans: carried.iter().map(|v| (v, VlanFlags::TAGGED)).collect(),
@@ -619,26 +797,73 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         ConntrackSkip::All => has_clients || server,
         ConntrackSkip::Off => false,
     };
-    let notrack: BTreeSet<u16> = (runtime.conntrack && skips)
+    // The WireGuard packets of the encrypted tunnels skip it the same way
+    // (WireGuard sends from its port).
+    let encrypted = tunnels.iter().any(|t| t.encap.wireguard);
+    let wg_port = crate::config::wireguard_port_for(tunnel_port);
+    let inner_port = crate::config::inner_port_for(tunnel_port);
+    let mut notrack: BTreeSet<u16> = (runtime.conntrack && skips)
         .then_some(tunnel_port)
         .into_iter()
         .collect();
+    if runtime.conntrack && skips && encrypted {
+        notrack.insert(wg_port);
+    }
     // A server sends to the tunnel port of each direct peer from a port per
     // flow (through NAT from its own: the rule above).
     let notrack_out: BTreeSet<u16> = if runtime.conntrack && server && skip == ConntrackSkip::All {
         tunnels
             .iter()
-            .filter(|t| t.params.source_port.is_none())
+            .filter(|t| t.params.source_port.is_none() && !t.encap.wireguard)
             .filter_map(|t| t.remote.map(|r| r.port()))
             .collect()
     } else {
         BTreeSet::new()
     };
     // The rules of a network over IPv6 go into the table `ip6 wanderlan`.
-    let (notrack, notrack_out, notrack6, notrack_out6) = if family.is_v6() {
+    let (notrack, notrack_out, mut notrack6, mut notrack_out6) = if family.is_v6() {
         (BTreeSet::new(), BTreeSet::new(), notrack, notrack_out)
     } else {
         (notrack, notrack_out, BTreeSet::new(), BTreeSet::new())
+    };
+    // The tunnels inside WireGuard (always IPv6): to the inner port of this
+    // site, and from a port per flow to those of the peers.
+    if runtime.conntrack && skips && encrypted {
+        notrack6.insert(inner_port);
+        notrack_out6.extend(
+            tunnels
+                .iter()
+                .filter(|t| t.encap.wireguard)
+                .filter_map(|t| t.remote.map(|r| r.port())),
+        );
+    }
+    // The inner port takes only what came out of the WireGuard device: a
+    // VXLAN socket takes every packet to its port, also one from outside
+    // with the address of a peer.
+    let wg_name = topology::wireguard_name(tag);
+    let guards6: BTreeSet<Guard> = encrypted
+        .then(|| Guard {
+            port: inner_port,
+            dev: wg_name.clone(),
+        })
+        .into_iter()
+        .collect();
+    let wireguard: Vec<WgSpec> = match &runtime.wg_private {
+        Some(private_key) if encrypted => vec![WgSpec {
+            name: wg_name,
+            alias: match &scope.name {
+                Some(network) => tunnel_alias(network),
+                None => OWNER_ALIAS.to_string(),
+            },
+            listen_port: wg_port,
+            inner_port,
+            private_key: private_key.clone(),
+            public_key: private_key.public_key(),
+            address: topology::inner_address(&me),
+            mtu: u32::from(mtu::WIREGUARD_MTU),
+            peers: wg_peers,
+        }],
+        _ => Vec::new(),
     };
     let breakout = breakouts(cfg, runtime, &trunks, &tunnels);
     let fixed = tunnels
@@ -672,6 +897,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             notrack6,
             notrack_out6,
             fixed,
+            guards6,
         },
         bridge_options: BRIDGE_OPTIONS,
         trunks,
@@ -693,6 +919,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         tunnels,
         local_address,
         breakout,
+        wireguard,
     }
 }
 
@@ -858,6 +1085,7 @@ fn is_own_interface(name: &str, bridge: &str) -> bool {
 pub fn is_own_name(name: &str) -> bool {
     name.starts_with(SEGMENT_PREFIX)
         || topology::is_tunnel_name(name)
+        || topology::is_wireguard_name(name)
         || crate::breakout::is_breakout_name(name)
 }
 
@@ -1168,12 +1396,12 @@ fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSe
     let smallest = measured.values().copied().min();
     let mut out = BTreeSet::new();
     for t in tunnels {
-        let family = t.params.family();
-        let fallback = smallest.map(|p| family.mss_for_pmtu(p));
+        let encap = t.encap;
+        let fallback = smallest.map(|p| encap.mss_for_pmtu(p));
         let underlay = runtime
             .underlay_mtu
             .get(&t.peer)
-            .map(|m| family.mss_for_pmtu(*m));
+            .map(|m| encap.mss_for_pmtu(*m));
         let preliminary = match (fallback, underlay) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1183,7 +1411,7 @@ fn mss_rules(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTreeSe
             .or_else(|| {
                 measured
                     .get(t.name.as_str())
-                    .map(|p| family.mss_for_pmtu(*p))
+                    .map(|p| encap.mss_for_pmtu(*p))
             })
             .or(preliminary);
         let Some(mss) = mss else { continue };
@@ -1216,9 +1444,7 @@ fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTree
     tunnels
         .iter()
         .filter(|t| match cfg.local.fragments {
-            Fragments::Auto => {
-                t.params.family().is_v6() || runtime.fragments_lost.contains(&t.peer)
-            }
+            Fragments::Auto => t.encap.family.is_v6() || runtime.fragments_lost.contains(&t.peer),
             Fragments::Inside => true,
             Fragments::Outside => false,
         })
@@ -1229,8 +1455,7 @@ fn frag_limits(cfg: &Config, tunnels: &[TunnelSpec], runtime: &Runtime) -> BTree
                 .or_else(|| runtime.underlay_mtu.get(&t.peer))
                 .copied()
                 .unwrap_or(1500);
-            crate::sys::frag::limit_for_pmtu(t.params.family(), pmtu)
-                .map(|limit| (t.name.clone(), limit))
+            crate::sys::frag::limit_for_pmtu(t.encap, pmtu).map(|limit| (t.name.clone(), limit))
         })
         .collect()
 }
@@ -1702,6 +1927,125 @@ mod tests {
                 .iter()
                 .any(|r| r.vni == lan_tunnel.params.vni)
         );
+    }
+
+    /// An encrypted client tunnel runs inside WireGuard: a peer without an
+    /// endpoint at the server (it learns it from the handshakes), with the
+    /// server's and a keepalive at the client, the VXLAN inside on the
+    /// inner port between the inner addresses, nothing learned, the
+    /// overhead of WireGuard; the reconcile puts the device, its peer and
+    /// the /128 route to the peer in place, and brings the tunnel up once
+    /// the guard of the inner port is there.
+    #[tokio::test]
+    async fn an_encrypted_tunnel_runs_inside_wireguard() {
+        let cfg = |me: &str| {
+            let local = format!("self = \"{me}\"\ntrunk = \"ens19\"\n");
+            let Loaded::Configured(mut cfg) = load(NETWORK_CLIENTS, &local).unwrap().loaded else {
+                panic!("configured")
+            };
+            cfg.network
+                .set_tunnel_encrypted("heim".into(), "nat1".into(), true);
+            cfg
+        };
+        let runtime = |cfg: &Config, peer: &str| {
+            let peer = SiteId::from(peer);
+            let mut runtime = keyed(
+                cfg,
+                &Runtime {
+                    pmtu: [(peer, 1500)].into(),
+                    conntrack: true,
+                    ..Runtime::default()
+                },
+            );
+            runtime.wg_private = Some(WgSecret::from_bytes([1; 32]));
+            runtime.wg_keys.insert(peer, [2; 32]);
+            runtime.wg_psks.insert(peer, WgSecret::from_bytes([3; 32]));
+            runtime
+        };
+        let inner = |site: &str| topology::inner_address(&SiteId::from(site));
+        let server = super::derive(&cfg("heim"), &runtime(&cfg("heim"), "nat1"));
+        let [wg] = server.wireguard.as_slice() else {
+            panic!("{:?}", server.wireguard)
+        };
+        assert_eq!(
+            (wg.name.as_str(), wg.listen_port, wg.inner_port, wg.mtu),
+            ("wlgx", 51823, 51824, 1574)
+        );
+        assert_eq!(wg.address, inner("heim"));
+        let peer = &wg.peer("nat1".into()).unwrap().set;
+        assert_eq!((peer.endpoint, peer.keepalive), (None, 0));
+        assert_eq!((peer.public_key, peer.inner), ([2; 32], inner("nat1")));
+        assert!(!format!("{wg:?}").contains("1, 1, 1"), "no private key");
+        let nat = &server.tunnels[0];
+        assert!(nat.enabled, "{:?}", nat.down_reason);
+        assert_eq!(nat.params.port, 51824);
+        assert_eq!(nat.params.source_port, None);
+        assert_eq!(nat.params.local6, Some(inner("heim")));
+        assert_eq!(
+            nat.remote,
+            Some(SocketAddr::new(IpAddr::V6(inner("nat1")), 51824))
+        );
+        assert!(!nat.udp_csum);
+        assert_eq!(nat.encap.overhead(), 149);
+        assert!(server.learn.rules.is_empty() && server.learn.fixed.is_empty());
+        assert_eq!(
+            server.learn.guards6,
+            [Guard {
+                port: 51824,
+                dev: "wlgx".into()
+            }]
+            .into()
+        );
+        // The WireGuard port skips connection tracking with the tunnel
+        // port, the inner port in the table ip6.
+        assert_eq!(server.learn.notrack, [51822, 51823].into());
+        assert_eq!(server.learn.notrack6, [51824].into());
+        assert!(server.mss.iter().any(|m| m.mss == 1500 - 189));
+        // The client knows where its server is and keeps its NAT open.
+        let client = super::derive(&cfg("nat1"), &runtime(&cfg("nat1"), "heim"));
+        let up = &client.wireguard[0].peer("heim".into()).unwrap().set;
+        assert_eq!(
+            up.endpoint,
+            Some(SocketAddr::from(SocketAddrV4::new(
+                Ipv4Addr::new(10, 8, 0, 1),
+                51823
+            )))
+        );
+        assert_eq!(up.keepalive, WG_KEEPALIVE);
+        // Without the key of the peer: down, no peer.
+        let mut keyless = runtime(&cfg("nat1"), "heim");
+        keyless.wg_keys.clear();
+        let waiting = super::derive(&cfg("nat1"), &keyless);
+        assert!(waiting.wireguard[0].peers.is_empty());
+        assert!(
+            waiting.tunnels[0]
+                .down_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("WireGuard key")),
+            "{:?}",
+            waiting.tunnels[0].down_reason
+        );
+        // In the kernel (a fake): the device with its key, port, peer,
+        // address and route, the tunnel inside it up.
+        let net = crate::sys::fake::FakeNet::new();
+        net.add_physical("ens19");
+        crate::reconcile::reconcile(&net, &server, |_| {})
+            .await
+            .unwrap();
+        let link = net.link("wlgx").unwrap();
+        assert!(link.admin_up && crate::reconcile::is_owned(&link));
+        let device = net.state().wireguard[&link.index].0.clone();
+        assert_eq!(device.listen_port, 51823);
+        assert_eq!(device.public_key, Some(wg.public_key));
+        assert_eq!(device.peers.len(), 1);
+        assert_eq!(device.addresses, [inner("heim")].into());
+        assert_eq!(device.routes, [inner("nat1")].into());
+        assert!(net.link(&nat.name).unwrap().admin_up);
+        // Applied again: nothing to do.
+        let again = crate::reconcile::reconcile(&net, &server, |_| {})
+            .await
+            .unwrap();
+        assert!(again.is_empty(), "{again:?}");
     }
 
     #[test]

@@ -270,6 +270,15 @@ impl Controller {
         let counted = self.counted(&desired, &links, &view);
         // The shapers of the tunnels, read where the setting is on.
         let shapes = view.shapes.as_ref().filter(|_| self.shaping());
+        // The WireGuard device of the encrypted tunnels, read once.
+        let wg_spec = desired.wireguard.first();
+        let wg_device = match wg_spec.and_then(|w| links.iter().find(|l| l.name == w.name)) {
+            Some(link) => self.sys.wireguard(link.index).await.unwrap_or_else(|e| {
+                debug!("{e}");
+                None
+            }),
+            None => None,
+        };
         let peers = tunnels
             .iter()
             .map(|t| {
@@ -358,9 +367,32 @@ impl Controller {
                     })
                     .map(|l| self.storm_drops(l.index, &view))
                     .unwrap_or_default();
+                let encrypted = cfg.network.tunnel_encrypted(cfg.self_id(), id);
+                // Its peer in the WireGuard device: the handshakes, and the
+                // port they go to (the peer's, or this site's own where it
+                // waits for the peer).
+                let wireguard = wg_spec.zip(wg_device.as_ref()).and_then(|(spec, device)| {
+                    let peer = spec.peer(id)?;
+                    let state = device.peer(&peer.set.public_key)?;
+                    let set_at = self.wg_set.get(&id).copied().unwrap_or(self.started);
+                    Some(api::WgPeerStatus {
+                        handshake_secs: state
+                            .handshake
+                            .and_then(|t| t.elapsed().ok())
+                            .map(|d| d.as_secs()),
+                        set_secs: Some(set_at.elapsed().as_secs()),
+                        endpoint: state.endpoint.map(|e| e.to_string()),
+                        rx_bytes: state.rx_bytes,
+                        tx_bytes: state.tx_bytes,
+                        waits: peer.set.endpoint.is_none(),
+                        port: peer.set.endpoint.map_or(spec.listen_port, |e| e.port()),
+                    })
+                });
                 PeerStatus {
                     shaper,
                     storm_drops,
+                    encrypted,
+                    wireguard,
                     name: cfg.network.label(id),
                     address: t.peer.address.to_string(),
                     port,
@@ -417,18 +449,22 @@ impl Controller {
                     }),
                     down_reason,
                     tunnel: self.runtime.mode(t, &cfg.local),
-                    tunnel_reason: tunnel_reason(
-                        t,
-                        &self.runtime,
-                        probe.and_then(|p| p.direct_test),
-                        // A client is tested at its port, this site at its own.
-                        if t.kind == TunnelKind::Client {
-                            self.runtime.tunnel_port_of(&cfg.network, id)
-                        } else {
-                            desired.tunnel_port
-                        },
-                        cfg.local.pinned_nat(id),
-                    ),
+                    tunnel_reason: if encrypted {
+                        "wg: inside WireGuard, encrypted".to_string()
+                    } else {
+                        tunnel_reason(
+                            t,
+                            &self.runtime,
+                            probe.and_then(|p| p.direct_test),
+                            // A client is tested at its port, this site at its own.
+                            if t.kind == TunnelKind::Client {
+                                self.runtime.tunnel_port_of(&cfg.network, id)
+                            } else {
+                                desired.tunnel_port
+                            },
+                            cfg.local.pinned_nat(id),
+                        )
+                    },
                     tunnel_setting: cfg.local.tunnel_pin(id),
                     vni,
                     endpoint: self.runtime.endpoints.get(&id).map(ToString::to_string),
