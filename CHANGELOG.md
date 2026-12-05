@@ -10,6 +10,14 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `man wanderlan` names the files of the history and of the device names
+
+- FILES of the manual lists the state files that came with this release:
+  `history/` (a file per kept revision and `history.json`) and
+  `names.json` (the DHCP names of the devices). The test of the manual
+  now finds each option in the part of its own command, not just
+  anywhere in the page.
+
 ### Sites of the same release run the same version, whatever their commit
 
 - A neighbour counted as another version where its version line differed

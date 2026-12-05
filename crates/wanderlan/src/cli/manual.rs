@@ -607,27 +607,51 @@ fn the_manual_and_the_completions_are_generated() {
 }
 
 /// Every command, subcommand and option of both programs is in the page,
-/// every section too, and the page is plain roff that man reads.
+/// each option in the part of its command, every section too, and the page
+/// is plain roff that man reads.
 #[test]
 fn the_manual_names_every_command_and_option() {
-    fn walk(cmd: &Command, path: &str, page: &str, missing: &mut Vec<String>) {
-        for long in cmd.get_arguments().filter_map(Arg::get_long) {
-            if !page.contains(&format!("\\fB{}", arg(&format!("--{long}")))) {
+    /// The part of the page after the line `heading`, up to the next
+    /// heading.
+    fn part<'a>(page: &'a str, heading: &str) -> Option<&'a str> {
+        let start = page.find(&format!("\n{heading}\n"))? + heading.len() + 2;
+        let rest = &page[start..];
+        let end = [rest.find("\n.SS "), rest.find("\n.SH ")]
+            .into_iter()
+            .flatten()
+            .min();
+        Some(&rest[..end.unwrap_or(rest.len())])
+    }
+    /// The options of `cmd` in `text` (the part of its command), its
+    /// subcommands in parts of their own.
+    fn walk(cmd: &Command, path: &str, text: &str, page: &str, missing: &mut Vec<String>) {
+        for a in cmd.get_arguments().filter(|a| !a.is_hide_set()) {
+            if let Some(long) = a.get_long()
+                && !text.contains(&format!("\\fB{}", arg(&format!("--{long}"))))
+            {
                 missing.push(format!("{path} --{long}"));
             }
         }
         for sub in visible(cmd) {
             let path = format!("{path} {}", sub.get_name());
-            if !page.contains(&format!(".SS \"{}\"\n", arg(&path))) {
-                missing.push(path.clone());
+            match part(page, &format!(".SS \"{}\"", arg(&path))) {
+                Some(own) => walk(sub, &path, own, page, missing),
+                None => missing.push(path),
             }
-            walk(sub, &path, page, missing);
         }
     }
     let page = page();
     let mut missing = Vec::new();
-    walk(&Args::command(), "wanderlan", &page, &mut missing);
-    walk(&daemon::Args::command(), "wanderland", &page, &mut missing);
+    let options = part(&page, ".SH OPTIONS").expect("OPTIONS");
+    walk(&Args::command(), "wanderlan", options, &page, &mut missing);
+    let options = part(&page, ".SS \"Options of wanderland\"").expect("options of wanderland");
+    walk(
+        &daemon::Args::command(),
+        "wanderland",
+        options,
+        &page,
+        &mut missing,
+    );
     for section in ["NAME", "SYNOPSIS", "DESCRIPTION", "OPTIONS", "COMMANDS"]
         .into_iter()
         .chain(SECTIONS.map(|(section, _)| section))

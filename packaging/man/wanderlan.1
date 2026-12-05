@@ -1475,8 +1475,12 @@ The files of a further network of the box.
 The state of the default network (0750, group \fBwanderlan\fR): the private
 key of the box (\fBidentity\fR, root only), a copy of the last confirmed
 files (\fBconfirmed/\fR), the \fBsignatures\fR, the open invitations
-(\fBinvites.json\fR, root only), and what is kept for the next start
-(\fBmeasured.json\fR, \fBdirect.json\fR, \fBupnp.json\fR).
+(\fBinvites.json\fR, root only), the last confirmed revisions for
+\fBwanderlan history\fR and \fBrevert\fR (\fBhistory/\fR: a
+\fIrevision\fR\fB.toml\fR each and \fBhistory.json\fR, when, how and by
+whom each came), and what is kept for the next start
+(\fBmeasured.json\fR, \fBdirect.json\fR, \fBupnp.json\fR, and
+\fBnames.json\fR, the names of the devices from their DHCP requests).
 A reset removes them.
 .TP
 .BI /var/lib/wanderlan/networks/ name /
