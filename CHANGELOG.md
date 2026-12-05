@@ -116,6 +116,12 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   place when the classes come or go. Without `shape` the classes have no
   effect, and the configuration check warns. Older versions refuse a
   `local.toml` with it.
+- A tunnel whose program cannot give the classes keeps one tin in its
+  cake: where the kernel refused the program of a tunnel with the split
+  horizon (only that runs then) or runs no BPF programs, four tins chose
+  by the DSCP inside the tunnel, which the classes are to override. The
+  note of the status on such a tunnel also names the classes and the
+  limit of the broadcasts it goes without.
 
 ### Broadcasts and multicasts into the tunnels can be limited per VLAN
 

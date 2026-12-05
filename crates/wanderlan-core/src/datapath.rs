@@ -107,8 +107,9 @@ fn without_neigh(spec: &HookSpec, actual: &Actual) -> bool {
 /// The program of a tunnel with the split horizon (`spec`, the helper
 /// variant) whose program the kernel refused ([`Actual::hooks_refused`]),
 /// reduced to the split horizon and the drops of the breakouts: no MSS
-/// clamping, splitting of packets or DHCP rewrite there. `None` for any
-/// other, and where there is nothing to leave out.
+/// clamping, splitting of packets, DHCP rewrite, classes of the VLANs
+/// (its cake has one tin then) or limit of the broadcasts there. `None`
+/// for any other, and where there is nothing to leave out.
 fn reduced(spec: &HookSpec, actual: &Actual) -> Option<HookSpec> {
     if spec.split.is_empty() || !actual.hooks_refused.contains(&spec.hash()) {
         return None;
@@ -145,14 +146,21 @@ pub fn reduced_notes(desired: &Desired, actual: &Actual) -> Vec<String> {
     });
     out.extend(all
         .filter(|(_, spec)| reduced(spec, actual).is_some())
-        .map(|((name, _), _)| {
+        .map(|((name, _), spec)| {
             let peer = desired
                 .tunnels
                 .iter()
                 .find(|t| t.name == name)
                 .map_or(String::new(), |t| format!(" to {}", t.peer_name));
+            let mut without = "no MSS clamping, splitting or DHCP rewrite on it".to_string();
+            if !spec.prio.is_empty() {
+                without.push_str("; no classes of the VLANs, its shaper has one tin");
+            }
+            if spec.storm.is_some() {
+                without.push_str("; no limit of the broadcasts");
+            }
             format!(
-                "The program of the tunnel{peer} ({name}) was refused by the kernel; only its split horizon is loaded (no MSS clamping, splitting or DHCP rewrite on it)"
+                "The program of the tunnel{peer} ({name}) was refused by the kernel; only its split horizon is loaded ({without})"
             )
         }));
     out

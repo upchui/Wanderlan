@@ -2106,16 +2106,35 @@ async fn a_refused_program_of_the_split_horizon_stops_the_round() {
 
 #[tokio::test]
 async fn a_refused_program_of_a_tunnel_leaves_its_split_horizon() {
-    // Its program also splits packets: refused, it goes in place with the
-    // split horizon alone, and only then the ports lose `isolated`.
+    // Its program also splits packets, limits the broadcasts and gives
+    // VLAN 20 its class: refused, it goes in place with the split horizon
+    // alone, and only then the ports lose `isolated`. Its shaper has one
+    // tin (with four, the DSCP inside would choose).
     let net = fresh();
     run(&net, &desired("buero")).await;
     net.refuse_frag_programs();
     let mut d = passing_on();
     d.frag.insert("vx-heim".into(), 1446);
+    let heim = d.tunnels.iter_mut().find(|t| t.name == "vx-heim").unwrap();
+    heim.shape = Some(100_000_000);
+    heim.priority = vec![(20, crate::config::Priority::Voice)];
+    heim.storm = crate::sys::storm::StormLimits::of(
+        crate::config::Storm::Limit(50),
+        &std::collections::BTreeMap::new(),
+    );
     let changes = run(&net, &d).await;
     let hook = net.hook("vx-heim", Direction::Egress).expect("a program");
-    assert!(!hook.split.is_empty() && hook.frag.is_none(), "{hook:?}");
+    assert!(
+        !hook.split.is_empty()
+            && hook.frag.is_none()
+            && hook.prio.is_empty()
+            && hook.storm.is_none(),
+        "{hook:?}"
+    );
+    assert_eq!(
+        net.root("vx-heim").unwrap().diffserv,
+        Some(crate::sys::shape::CAKE_DIFFSERV_BESTEFFORT)
+    );
     assert_eq!(split_of(&net, &d).len(), d.tunnels.len());
     let at = |f: &dyn Fn(&Change) -> bool| changes.iter().position(f).expect("applied");
     let program = at(
@@ -2128,7 +2147,7 @@ async fn a_refused_program_of_a_tunnel_leaves_its_split_horizon() {
     assert_eq!(
         crate::datapath::reduced_notes(&d, &actual),
         [
-            "The program of the tunnel to heim (vx-heim) was refused by the kernel; only its split horizon is loaded (no MSS clamping, splitting or DHCP rewrite on it)"
+            "The program of the tunnel to heim (vx-heim) was refused by the kernel; only its split horizon is loaded (no MSS clamping, splitting or DHCP rewrite on it; no classes of the VLANs, its shaper has one tin; no limit of the broadcasts)"
         ]
     );
     assert!(run(&net, &d).await.is_empty(), "stable");

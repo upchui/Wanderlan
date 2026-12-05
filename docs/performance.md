@@ -145,7 +145,11 @@ box itself:
   a sixteenth; every other VLAN, and the frames of the box itself, is best
   effort. A tin that is not full lends the rest to the others. The DSCP of
   the packets inside the tunnel does not count: a device cannot put
-  itself first by marking its packets. `tc -s qdisc show dev <tunnel>`
+  itself first by marking its packets. Where the program of a tunnel
+  cannot give the classes (the kernel refused it and only its split
+  horizon runs, which the status says, or the kernel runs no BPF
+  programs), its cake keeps one tin: there neither the classes nor the
+  DSCP inside count. `tc -s qdisc show dev <tunnel>`
   lists the tins in the order Bulk, Best Effort, Video, Voice, with their
   packets and drops. The packets of the tunnel keep this priority on the
   uplink: an `fq` or `pfifo_fast` qdisc there puts all but voice into its
