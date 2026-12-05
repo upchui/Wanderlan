@@ -8,11 +8,12 @@
 //! ranges (the commit timeout, the interval of the MTU check) and a bridge
 //! named like a trunk port only the validation checks.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{
     ConntrackSkip, Fastpath, Fragments, Local, MSS_MAX, MSS_MIN, Network, RpsMode, Shape,
-    SitePorts, TunnelPin,
+    SitePorts, Storm, TunnelPin, VID_MAX, VID_MIN,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -46,11 +47,15 @@ pub enum Setting {
     BreakoutFastpath,
     /// The name of the bridge of the default trunk.
     Bridge,
+    /// The limit of broadcast and multicast into the tunnels.
+    Storm,
+    /// The limits of single VLANs.
+    StormVlans,
 }
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -64,6 +69,8 @@ impl Setting {
         Self::Shape,
         Self::BreakoutFastpath,
         Self::Bridge,
+        Self::Storm,
+        Self::StormVlans,
     ];
 
     /// Its key in `local.toml` or in the entry of the site.
@@ -82,6 +89,8 @@ impl Setting {
             Self::Shape => "shape",
             Self::BreakoutFastpath => "breakout_fastpath",
             Self::Bridge => "bridge",
+            Self::Storm => "storm",
+            Self::StormVlans => "storm_vlans",
         }
     }
 
@@ -145,6 +154,10 @@ pub enum Value {
     BreakoutFastpath(Fastpath),
     /// [`Setting::Bridge`].
     Bridge(Option<String>),
+    /// [`Setting::Storm`].
+    Storm(Storm),
+    /// [`Setting::StormVlans`]: all of them.
+    StormVlans(BTreeMap<u16, Storm>),
 }
 
 /// Reads the value of `setting` from `text`. Empty or `default`: the
@@ -197,7 +210,53 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
             Some(msg) => return Err(msg),
             None => Value::Bridge(Some(text.to_string())),
         },
+        Setting::Storm => Value::Storm(choice(text, default)?),
+        Setting::StormVlans if default || text == "none" => Value::StormVlans(BTreeMap::new()),
+        Setting::StormVlans => Value::StormVlans(per_vlan(text, |t| t.parse::<Storm>())?),
     })
+}
+
+/// Reads a VLAN ID.
+fn vlan_id(text: &str) -> Result<u16, String> {
+    let text = text.trim();
+    text.parse::<u16>()
+        .ok()
+        .filter(|v| (VID_MIN..=VID_MAX).contains(v))
+        .ok_or_else(|| format!("\"{text}\" is not a VLAN ID ({VID_MIN}-{VID_MAX})"))
+}
+
+/// Reads a value per VLAN, `20=5000, 40=off` (also `20 5000` or
+/// `20:5000`), each by `value`.
+fn per_vlan<T>(
+    text: &str,
+    value: impl Fn(&str) -> Result<T, String>,
+) -> Result<BTreeMap<u16, T>, String> {
+    let mut out = BTreeMap::new();
+    for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let (vlan, v) = entry
+            .split_once(['=', ':', ' '])
+            .ok_or_else(|| format!("\"{entry}\" is not <VLAN>=<value>, e.g. 20=5000"))?;
+        let vid = vlan_id(vlan)?;
+        if out
+            .insert(
+                vid,
+                value(v.trim()).map_err(|e| format!("VLAN {vid}: {e}"))?,
+            )
+            .is_some()
+        {
+            return Err(format!("VLAN {vid} is given twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// Values per VLAN as shown and read back (`20=5000, 40=off`); `none`.
+pub fn show_per_vlan<T: std::fmt::Display>(map: &BTreeMap<u16, T>) -> String {
+    if map.is_empty() {
+        return "none".into();
+    }
+    let entries: Vec<String> = map.iter().map(|(vid, v)| format!("{vid}={v}")).collect();
+    entries.join(", ")
 }
 
 /// One of the values of a type, or its default.
@@ -306,7 +365,61 @@ pub fn apply(
                 )
             }
         }
+        Value::Storm(limit) => {
+            local.storm = limit;
+            storm_sentence("every VLAN", limit, &local.storm_vlans)
+        }
+        Value::StormVlans(vlans) => {
+            local.storm_vlans = vlans;
+            format!(
+                "The VLANs with a storm limit of their own: {}",
+                show_per_vlan(&local.storm_vlans)
+            )
+        }
     })
+}
+
+/// What a storm limit of `what` does, in a sentence (`others` the VLANs
+/// with one of their own).
+fn storm_sentence(what: &str, limit: Storm, others: &BTreeMap<u16, Storm>) -> String {
+    let except = if others.is_empty() {
+        String::new()
+    } else {
+        format!(" (VLANs of their own: {})", show_per_vlan(others))
+    };
+    match limit {
+        Storm::Off => {
+            format!("Broadcast and multicast into the tunnels: no limit for {what}{except}")
+        }
+        Storm::Limit(n) => format!(
+            "Broadcast and multicast into the tunnels: at most {n} frames/s for {what}, per tunnel{except}"
+        ),
+    }
+}
+
+/// Sets the storm limit of VLAN `vlan` alone: `value` frames per second,
+/// `off`, or `default` (that of every VLAN, `storm`). Returns what changed,
+/// in a sentence.
+pub fn apply_storm_vlan(local: &mut Local, vlan: &str, value: &str) -> Result<String, String> {
+    let vid = vlan_id(vlan)?;
+    match value.trim() {
+        "default" | "" => {
+            local.storm_vlans.remove(&vid);
+            Ok(
+                storm_sentence(&format!("VLAN {vid}"), local.storm, &BTreeMap::new())
+                    + " (that of every VLAN)",
+            )
+        }
+        other => {
+            let limit = other.parse::<Storm>()?;
+            local.storm_vlans.insert(vid, limit);
+            Ok(storm_sentence(
+                &format!("VLAN {vid}"),
+                limit,
+                &BTreeMap::new(),
+            ))
+        }
+    }
 }
 
 /// Sets how the tunnel of this site `me` to `site` (a name or an identity)
@@ -449,6 +562,14 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
             local.breakout_fastpath == Fastpath::default(),
         ),
         Setting::Bridge => marked(local.bridge(), local.bridge.is_none()),
+        Setting::Storm => match local.storm {
+            Storm::Off => marked("off", true),
+            Storm::Limit(n) => format!("{n} frames/s per VLAN and tunnel"),
+        },
+        Setting::StormVlans => marked(
+            &show_per_vlan(&local.storm_vlans),
+            local.storm_vlans.is_empty(),
+        ),
     }
 }
 
@@ -535,6 +656,63 @@ mod tests {
             show(&network, &local, me, Setting::MtuCheck),
             "every 5m  (network default)"
         );
+    }
+
+    #[test]
+    fn storm_limits_are_set_for_every_vlan_and_single_ones() {
+        let (mut network, mut local, me) = config();
+        let mut set = |setting: Setting, text: &str| -> Result<String, String> {
+            let value = parse(setting, text)?;
+            apply(&mut network, &mut local, me, value)
+        };
+        assert!(
+            set(Setting::Storm, "0")
+                .unwrap_err()
+                .contains("is not off or frames per second")
+        );
+        assert_eq!(
+            set(Setting::Storm, "50").unwrap(),
+            "Broadcast and multicast into the tunnels: at most 50 frames/s for every VLAN, per tunnel"
+        );
+        set(Setting::StormVlans, "40=off, 20 5000").unwrap();
+        for (wrong, says) in [
+            ("20=5000, 20:off", "VLAN 20 is given twice"),
+            ("5000=1", "\"5000\" is not a VLAN ID"),
+            ("20=lots", "VLAN 20: \"lots\" is not off"),
+            ("20", "\"20\" is not <VLAN>=<value>"),
+        ] {
+            let e = set(Setting::StormVlans, wrong).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
+        assert_eq!(local.storm, Storm::Limit(50));
+        let vlans = BTreeMap::from([(20, Storm::Limit(5000)), (40, Storm::Off)]);
+        assert_eq!(local.storm_vlans, vlans);
+        let shown = |local: &Local, setting| show(&network, local, me, setting);
+        assert_eq!(
+            shown(&local, Setting::Storm),
+            "50 frames/s per VLAN and tunnel"
+        );
+        // As the form of the terminal UI reads it back.
+        let text = shown(&local, Setting::StormVlans);
+        assert_eq!(text, "20=5000, 40=off");
+        assert_eq!(
+            parse(Setting::StormVlans, &text),
+            Ok(Value::StormVlans(vlans))
+        );
+        // One VLAN at a time (the command line).
+        apply_storm_vlan(&mut local, "30", "100").unwrap();
+        assert!(apply_storm_vlan(&mut local, "30", "lots").is_err());
+        assert!(apply_storm_vlan(&mut local, "4095", "100").is_err());
+        let done = apply_storm_vlan(&mut local, "40", "default").unwrap();
+        assert!(done.ends_with("(that of every VLAN)"), "{done}");
+        assert_eq!(
+            local.storm_vlans,
+            BTreeMap::from([(20, Storm::Limit(5000)), (30, Storm::Limit(100))])
+        );
+        local.storm_vlans.clear();
+        local.storm = Storm::Off;
+        assert_eq!(shown(&local, Setting::StormVlans), "none  (default)");
+        assert_eq!(shown(&local, Setting::Storm), "off  (default)");
     }
 
     #[test]

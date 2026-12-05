@@ -33,8 +33,8 @@ use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::model::{
     Breakout, Breakouts, Changes, ConntrackSkip, DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT,
     DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward, ForwardProto, Fragments, Local, LocalVid,
-    Network, PortRange, RpsMode, Shape, Site, SitePorts, TunnelPin, TunnelVlans, VlanMap,
-    site_pair,
+    Network, PortRange, RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm, TunnelPin, TunnelVlans,
+    VlanMap, site_pair,
 };
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
@@ -246,6 +246,17 @@ struct RawLocal {
     fragments: Option<Spanned<String>>,
     shape: Option<Spanned<String>>,
     breakout_fastpath: Option<Spanned<String>>,
+    storm: Option<Spanned<RawLimit>>,
+    /// VLAN ID (key) = its limit.
+    storm_vlans: Option<Spanned<Ordered<Spanned<RawLimit>>>>,
+}
+
+/// A limit: a number, or a word (`off`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawLimit {
+    Num(i64),
+    Text(String),
 }
 
 /// `[tunnels.<site>]` in `local.toml`.
@@ -889,6 +900,28 @@ fn parse_network_2(
             format,
             rekeyed,
         })
+    }
+}
+
+/// A storm limit (`storm`, an entry of `[storm_vlans]`, named `what`):
+/// frames per second or `"off"`.
+fn limit(lw: &mut Lowering, path: FieldPath, what: &str, value: RawLimit) -> Option<Storm> {
+    let text = match value {
+        RawLimit::Num(n) => {
+            return lw
+                .int_in_range(&path, n, 1, i64::from(STORM_MAX))
+                .and_then(|n| u32::try_from(n).ok())
+                .map(Storm::Limit);
+        }
+        RawLimit::Text(text) => text,
+    };
+    // (A number in quotes is one all the same.)
+    match text.parse::<Storm>() {
+        Ok(limit) => Some(limit),
+        Err(e) => {
+            lw.error(path, format!("{what}: {e}"));
+            None
+        }
     }
 }
 
@@ -1673,6 +1706,41 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let fragments: Fragments = choice(&mut lw, "fragments", raw.fragments);
     let shape: Shape = choice(&mut lw, "shape", raw.shape);
     let breakout_fastpath: Fastpath = choice(&mut lw, "breakout_fastpath", raw.breakout_fastpath);
+    // The storm limits: one for every VLAN, and those of single VLANs.
+    let path = FieldPath::local("storm");
+    let storm = lw
+        .take(&path, raw.storm)
+        .and_then(|v| limit(&mut lw, path, "storm", v))
+        .unwrap_or_default();
+    let mut storm_vlans = std::collections::BTreeMap::new();
+    if let Some(table) = raw.storm_vlans {
+        lw.span(&FieldPath::local("storm_vlans"), table.span());
+        for (vlan, value) in table.into_inner().0 {
+            let path = FieldPath::local(&format!("storm_vlans.{}", vlan.get_ref().trim()));
+            lw.span(&path, vlan.span());
+            let vlan = vlan.into_inner();
+            let Some(vid) = vlan
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|v| (VID_MIN..=VID_MAX).contains(v))
+            else {
+                lw.error(
+                    path,
+                    format!(
+                        "storm_vlans: \"{vlan}\" is not a VLAN ID ({VID_MIN}-{VID_MAX}); write e.g. 20 = 5000 or 40 = \"off\""
+                    ),
+                );
+                continue;
+            };
+            let value = lw.take(&path, Some(value));
+            if let Some(v) =
+                value.and_then(|v| limit(&mut lw, path, &format!("storm_vlans {vid}"), v))
+            {
+                storm_vlans.insert(vid, v);
+            }
+        }
+    }
     let local = Local {
         self_id,
         trunk,
@@ -1689,6 +1757,8 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         fragments,
         shape,
         breakout_fastpath,
+        storm,
+        storm_vlans,
     };
     if lw.diags.is_empty() {
         Ok(ParsedLocal {

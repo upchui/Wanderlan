@@ -23,7 +23,10 @@
 //! ([`hook::COUNT_MAP`]), by interface: the counters of an interface go with
 //! the last program of this daemon there. A program a daemon before left
 //! counts into the map of that one, which nobody reads; it is not replaced
-//! for that (its counts are not known until it changes).
+//! for that (its counts are not known until it changes). The programs of
+//! the tunnels with broadcast limits keep their windows in a fourth map
+//! ([`super::storm::STORM_MAP`]) that the daemon never reads: one a daemon
+//! before left goes on with that of the daemon before.
 //!
 //! The same programs go on TCX links instead where the daemon decided so
 //! ([`super::tcx`]): [`TcOps::tc_state`] reads their pins too
@@ -136,6 +139,8 @@ struct Uses {
     routers6: bool,
     /// The counters ([`COUNT_MAP`]).
     count: bool,
+    /// The windows of the broadcast limits ([`super::storm::STORM_MAP`]).
+    storm: bool,
 }
 
 impl Uses {
@@ -144,6 +149,7 @@ impl Uses {
             learn: spec.learn.is_some(),
             routers6: super::breakout_hook::uses_routers6(&spec.breakout),
             count: hookgen::counts(spec),
+            storm: spec.storm.is_some(),
         }
     }
 
@@ -178,6 +184,8 @@ pub(super) struct Programs {
     routers6: Option<Map>,
     /// The map of the counters of the programs, the same way.
     count: Option<Map>,
+    /// The map of the windows of the broadcast limits, the same way.
+    storm: Option<Map>,
     /// Whether this kernel runs programs of wanderlan at all was found out
     /// (once, with the smallest program: [`super::bpf::probe`]; again after
     /// a failure of the moment).
@@ -309,6 +317,11 @@ impl Programs {
             let map = Map::percpu_hash(COUNT_MAP, COUNT_SIZE, COUNT_SIZE, COUNT_MAP_SIZE)?;
             self.count = Some(map);
         }
+        if uses.storm && self.storm.is_none() {
+            use super::storm::{STORM_KEY_SIZE, STORM_MAP, STORM_MAP_SIZE, STORM_VALUE_SIZE};
+            let map = Map::lru_hash(STORM_MAP, STORM_KEY_SIZE, STORM_VALUE_SIZE, STORM_MAP_SIZE)?;
+            self.storm = Some(map);
+        }
         let fd = load(hookgen::Maps {
             learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
             routers6: self
@@ -317,6 +330,7 @@ impl Programs {
                 .filter(|_| uses.routers6)
                 .map(Map::fd),
             count: self.count.as_ref().filter(|_| uses.count).map(Map::fd),
+            storm: self.storm.as_ref().filter(|_| uses.storm).map(Map::fd),
         })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -1511,6 +1525,7 @@ mod tests {
             learn: true,
             routers6: true,
             count: true,
+            storm: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")),

@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 15] = [
+pub const ROWS: [SettingRow; 17] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -119,6 +119,18 @@ pub const ROWS: [SettingRow; 15] = [
         label: "Breakout fast path",
         scope: Scope::Local,
         help: "A fast path for the local breakouts (a flowtable of nftables, in software): once a connection of a device is established and the firewall of the box let it through, its packets skip connection tracking, routing and the firewall rules (several times faster per core) until it ends or has been idle for 30 s. on: where the kernel has flowtables (the breakout's status says whether). off: every packet the full way.",
+    },
+    SettingRow {
+        key: "storm",
+        label: "Storm limit",
+        scope: Scope::Local,
+        help: "The most broadcast and multicast frames per second of a VLAN that go into each tunnel; the rest is dropped (in the kernel, as they leave), so a loop or a device gone wrong at one site does not flood the others. off (the default), or e.g. 1000. While frames are dropped, the log warns once a minute and the tunnel's details count them. Unicast to an unknown address, which the bridge floods too, is not limited.",
+    },
+    SettingRow {
+        key: "storm_vlans",
+        label: "Storm VLANs",
+        scope: Scope::Local,
+        help: "VLANs with a limit of their own instead of the one above, e.g. 20=5000, 40=off (off: none for that VLAN). Empty: every VLAN has the limit above.",
     },
     SettingRow {
         key: "control_port",

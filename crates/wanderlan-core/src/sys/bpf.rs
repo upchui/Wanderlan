@@ -102,6 +102,9 @@ pub(super) const MAP_COUNT: i32 = 2;
 pub(super) const MAP_COUNTERS: i32 = 3;
 pub(super) const MAP_SEEN: i32 = 4;
 pub(super) const MAP_DHCP: i32 = 5;
+/// The windows of the broadcast limits of the tunnels
+/// ([`super::storm::STORM_MAP`]).
+pub(super) const MAP_STORM: i32 = 8;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]

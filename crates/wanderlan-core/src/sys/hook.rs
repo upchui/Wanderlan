@@ -89,6 +89,9 @@ pub struct HookSpec {
     /// Split IPv4 packets larger than this many bytes (outgoing frames of a
     /// tunnel, [`super::frag`]).
     pub frag: Option<u16>,
+    /// Limit the broadcast and multicast frames per VLAN (outgoing frames
+    /// of a tunnel, [`super::storm`]).
+    pub storm: Option<super::storm::StormLimits>,
     /// Count what the rare ways of the program do (frames split, Packet Too
     /// Big sent, frames the VLAN rules drop) into the map of the daemon
     /// ([`COUNT_MAP`]); the programs of the daemon do. Not in the name: the
@@ -262,30 +265,48 @@ const _: () = assert!(std::mem::size_of::<LearnKey>() == LEARN_KEY_SIZE as usize
 /// read). Only the programs of the daemon that made it count into it.
 pub const COUNT_MAP: &str = "wl_count";
 /// Entries of the map (one or two per interface where something was
-/// counted; those of interfaces without a program of the daemon go).
-pub const COUNT_MAP_SIZE: u32 = 512;
+/// counted, one per VLAN with broadcasts dropped; those of interfaces
+/// without a program of the daemon go).
+pub const COUNT_MAP_SIZE: u32 = 2048;
 
 /// What the map [`COUNT_MAP`] counts per interface: the rare ways of the
 /// programs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u32)]
 pub enum Count {
     /// A frame split into parts (once, not per part; outgoing frames of a
     /// tunnel, [`super::frag`]).
-    Split = 1,
+    Split,
     /// An IPv6 packet too large answered with a Packet Too Big (outgoing
     /// frames of a tunnel).
-    PacketTooBig = 2,
+    PacketTooBig,
     /// A frame a VLAN rule dropped as it came in (a trunk port: tagged with
     /// a VLAN it reaches through a mapping, [`super::vlan`]).
-    MappedDropIn = 3,
+    MappedDropIn,
     /// A frame a VLAN rule dropped as it went out.
-    MappedDropOut = 4,
+    MappedDropOut,
+    /// A broadcast or multicast frame of this VLAN beyond its limit
+    /// (outgoing frames of a tunnel, [`super::storm`]).
+    StormDrop(u16),
 }
 
 impl Count {
+    /// The kind as the key of the map has it: that of the counts of a VLAN
+    /// with the VLAN in its high 16 bits.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Split => 1,
+            Self::PacketTooBig => 2,
+            Self::MappedDropIn => 3,
+            Self::MappedDropOut => 4,
+            Self::StormDrop(vid) => 5 | u32::from(vid) << 16,
+        }
+    }
+
     /// The kind of a key of the map.
     pub fn from_u32(kind: u32) -> Option<Self> {
+        if kind & 0xffff == 5 {
+            return u16::try_from(kind >> 16).ok().map(Self::StormDrop);
+        }
         [
             Self::Split,
             Self::PacketTooBig,
@@ -293,7 +314,7 @@ impl Count {
             Self::MappedDropOut,
         ]
         .into_iter()
-        .find(|c| *c as u32 == kind)
+        .find(|c| c.code() == kind)
     }
 }
 
@@ -421,6 +442,7 @@ impl HookSpec {
             ecn: None,
             breakout: BreakoutHook::default(),
             frag: None,
+            storm: None,
             count: false,
             access: Access::Helper,
         }
@@ -439,6 +461,7 @@ impl HookSpec {
             && self.ecn.is_none()
             && self.breakout == BreakoutHook::default()
             && self.frag.is_none()
+            && self.storm.is_none()
     }
 
     /// The hash identifying the program: FNV-1a over the direction, what
@@ -551,6 +574,9 @@ impl HookSpec {
         }
         if let Some(limit) = self.frag {
             rest.push(format!("frag={limit}"));
+        }
+        if let Some(storm) = &self.storm {
+            rest.push(storm.token());
         }
         let mut tokens = Vec::new();
         if !self.vlan.is_empty() {
@@ -715,6 +741,9 @@ impl HookSpec {
             parts.push(format!(
                 "IPv4 packets larger than {limit} bytes are split by this box"
             ));
+        }
+        if let Some(storm) = &self.storm {
+            parts.push(storm.describe());
         }
         if parts.is_empty() {
             return "nothing".into();

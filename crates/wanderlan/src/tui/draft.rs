@@ -222,6 +222,8 @@ impl Draft {
             local_setting!(fragments);
             local_setting!(shape);
             local_setting!(breakout_fastpath);
+            local_setting!(storm);
+            local_setting!(storm_vlans);
             self.local = local;
         }
         self.rebase(running);
@@ -385,6 +387,8 @@ impl Draft {
                 + usize::from(l.fragments != self.local.fragments)
                 + usize::from(l.shape != self.local.shape)
                 + usize::from(l.breakout_fastpath != self.local.breakout_fastpath)
+                + usize::from(l.storm != self.local.storm)
+                + usize::from(l.storm_vlans != self.local.storm_vlans)
                 + l.tunnel_trunks
                     .keys()
                     .chain(self.local.tunnel_trunks.keys())

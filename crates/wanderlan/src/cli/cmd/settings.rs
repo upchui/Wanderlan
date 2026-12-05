@@ -52,6 +52,7 @@ pub(crate) async fn settings(
     let client = connect(socket).await?;
     // Only a change waits for a pending one; showing does not.
     let changing = setting.is_some_and(|name| match setting_of(name) {
+        Some(_) if name == SettingName::StormVlan => mode.is_some(),
         Some(_) => value.is_some(),
         None => mode.is_some(),
     });
@@ -106,6 +107,28 @@ pub(crate) async fn settings(
         let local = config::render_local(&local, Some(&network));
         return send_edit(&client, Some(&running), &network, local, change, &done).await;
     };
+    if name == SettingName::StormVlan {
+        // storm-vlan <vlan> <limit>: the limit of one VLAN.
+        let vlan = value.context("give the VLAN")?;
+        let Some(limit) = mode else {
+            let vid: u16 = vlan
+                .parse()
+                .map_err(|_| anyhow!("\"{vlan}\" is not a VLAN ID (1-4094)"))?;
+            match local.storm_vlans.get(&vid) {
+                Some(limit) => println!("{limit}"),
+                None => println!("{}  (that of every VLAN)", local.storm),
+            }
+            return Ok(ExitCode::SUCCESS);
+        };
+        let before = local.clone();
+        let done = settings::apply_storm_vlan(&mut local, vlan, limit).map_err(|e| anyhow!(e))?;
+        if local == before {
+            println!("Unchanged: {done}.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let local = config::render_local(&local, Some(&network));
+        return send_edit(&client, Some(&running), &network, local, change, &done).await;
+    }
     if mode.is_some() {
         bail!("give one value");
     }
@@ -138,6 +161,8 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::Shape => Setting::Shape,
         SettingName::BreakoutFastpath => Setting::BreakoutFastpath,
         SettingName::Bridge => Setting::Bridge,
+        SettingName::Storm => Setting::Storm,
+        SettingName::StormVlan => Setting::StormVlans,
         SettingName::TunnelMode => return None,
     })
 }

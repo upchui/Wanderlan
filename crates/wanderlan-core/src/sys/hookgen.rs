@@ -26,6 +26,9 @@
 //!   bridge (the forward hook of nftables saw it), before anything is split
 //!   or written; the copies of the split pass them as their frame did (the
 //!   same interface, tag and MAC, no transport header);
+//! * the limits of the broadcasts and multicasts per VLAN on a tunnel
+//!   ([`super::storm`]): only drops, after those above (a frame they drop
+//!   is no part of a flood), before anything is split;
 //! * splitting packets on a tunnel ([`super::frag`]): the copies it sends
 //!   go through the whole program again and are trimmed to their part there
 //!   (after the split horizon, which lets them pass as their frame), so
@@ -100,7 +103,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 use super::bpf::*;
 use super::hook::{Count, HookSpec};
 use super::tc::{Direction, TcAction};
-use super::{breakout_hook, dhcp, ecn, frag, learn, mss, nat, rehash, split, vlan};
+use super::{breakout_hook, dhcp, ecn, frag, learn, mss, nat, rehash, split, storm, vlan};
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
 /// see [`load`]), for the tests: one too large for the jumps of BPF fails
@@ -143,6 +146,11 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let next = a.label();
     breakout_hook::emit_egress(&mut a, spec.access, &spec.breakout, next, drop);
     a.bind(next);
+    if let Some(limits) = &spec.storm {
+        let next = a.label();
+        storm::emit(&mut a, limits, spec.count, next, drop);
+        a.bind(next);
+    }
     if let Some(limit) = spec.frag {
         let next = a.label();
         frag::emit(&mut a, limit, spec.count, next, drop);
@@ -194,10 +202,13 @@ const S_COUNT_KEY: i16 = -136;
 const S_COUNT_VAL: i16 = -144;
 
 /// True if the program for `spec` counts something into the map of the
-/// counters ([`super::hook::COUNT_MAP`]): it counts, and splits packets or
-/// has VLAN rules that drop.
+/// counters ([`super::hook::COUNT_MAP`]): it counts, and splits packets,
+/// limits broadcasts or has VLAN rules that drop.
 pub fn counts(spec: &HookSpec) -> bool {
-    spec.count && (spec.frag.is_some() || spec.vlan.iter().any(|(_, a)| *a == TcAction::Drop))
+    spec.count
+        && (spec.frag.is_some()
+            || spec.storm.is_some()
+            || spec.vlan.iter().any(|(_, a)| *a == TcAction::Drop))
 }
 
 /// One more in the counter `what` of the interface the program runs on
@@ -208,11 +219,18 @@ pub fn counts(spec: &HookSpec) -> bool {
 /// r6 the skb; r0 to r5 and the stack at [`S_COUNT_KEY`] and
 /// [`S_COUNT_VAL`] are used.
 pub(super) fn count(a: &mut Asm, what: Count) {
+    let code = i32::try_from(what.code()).unwrap_or(0);
+    count_by(a, |a| a.movi(R3, code));
+}
+
+/// [`count`] of the kind `kind` puts into r3 (its code, [`Count::code`]),
+/// with the registers r6 to r9 and r3 alone.
+pub(super) fn count_by(a: &mut Asm, kind: impl FnOnce(&mut Asm)) {
     let new = a.label();
     let done = a.label();
     // The key: the interface in the low half, what in the high.
     a.ldx(Size::W, R2, R6, SKB_IFINDEX);
-    a.movi(R3, what as i32);
+    kind(a);
     a.alui(LSH, R3, 32);
     a.alu(OR, R2, R3);
     a.stx(Size::DW, R10, S_COUNT_KEY, R2);
@@ -249,6 +267,8 @@ pub struct Maps<'a> {
     pub routers6: Option<BorrowedFd<'a>>,
     /// The counters of the programs ([`super::hook::COUNT_MAP`]).
     pub count: Option<BorrowedFd<'a>>,
+    /// The windows of the broadcast limits ([`storm::STORM_MAP`]).
+    pub storm: Option<BorrowedFd<'a>>,
 }
 
 /// Loads the program for `spec` into the kernel, named
@@ -290,6 +310,14 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         };
         fds.push((MAP_COUNTERS, map.as_raw_fd()));
     }
+    if spec.storm.is_some() {
+        let Some(map) = maps.storm else {
+            return Err(LoadError::other(
+                "load the BPF program: it limits broadcasts, but has no map for that".into(),
+            ));
+        };
+        fds.push((MAP_STORM, map.as_raw_fd()));
+    }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
 }
@@ -330,6 +358,7 @@ mod tests {
         BreakoutHook, BreakoutVlan, DhcpFrom, Divert, LEARN_KEY_SIZE, Learn, Mss, SplitFrom,
         ToPort, TunnelPackets,
     };
+    use crate::sys::storm::StormLimits;
     use crate::sys::tc::{Direction, TcAction};
 
     const MSS: Mss = Mss { v4: 1406, v6: 1386 };
@@ -525,6 +554,24 @@ mod tests {
             .collect()
     }
 
+    /// Broadcast limits: of every VLAN and two of their own (one none), or
+    /// none of every VLAN and many of their own.
+    fn storm(many: bool) -> StormLimits {
+        if many {
+            StormLimits {
+                limit: None,
+                vlans: (100..400)
+                    .map(|v| (v, Some(u32::from(v % 3) * 100 + 50)))
+                    .collect(),
+            }
+        } else {
+            StormLimits {
+                limit: Some(50),
+                vlans: vec![(20, Some(5000)), (40, None)],
+            }
+        }
+    }
+
     fn specs() -> Vec<HookSpec> {
         let many: Vec<(u16, TcAction)> = (1..=300)
             .map(|v| {
@@ -595,6 +642,13 @@ mod tests {
                 ..HookSpec::new(Direction::Egress)
             });
         }
+        // Broadcast limits alone: few, many.
+        for many in [false, true] {
+            out.push(HookSpec {
+                storm: Some(storm(many)),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
         // The outgoing frames of a trunk port in such a switch.
         for vlan in [vec![(30, TcAction::Translate(130))], many] {
             out.push(HookSpec {
@@ -615,6 +669,7 @@ mod tests {
             mss: Some(MSS),
             nat: Some(51822),
             frag: Some(1446),
+            storm: Some(storm(true)),
             ..HookSpec::new(Direction::Egress)
         });
         // An uplink: with and without Ethernet, one or several tunnel
@@ -688,6 +743,7 @@ mod tests {
             mss: Some(MSS),
             nat: Some(51822),
             frag: Some(1446),
+            storm: Some(storm(false)),
             breakout: tunnel_out(),
             ..HookSpec::new(Direction::Egress)
         });
@@ -732,6 +788,7 @@ mod tests {
                 ..rehash(false, true)
             }),
             frag: Some(1446),
+            storm: Some(storm(false)),
             breakout: every,
             ..HookSpec::new(Direction::Egress)
         });
@@ -1474,7 +1531,10 @@ mod tests {
                 w += 1;
             }
             assert_eq!(p, plain.len(), "{}", spec.name());
-            let kinds: Vec<i32> = kinds.into_iter().map(|k| k as i32).collect();
+            let kinds: Vec<i32> = kinds
+                .into_iter()
+                .map(|k| i32::try_from(k.code()).unwrap())
+                .collect();
             assert_eq!(found, kinds, "{}", spec.name());
         }
         // Without anything to count: the same program, the same hash.
@@ -1689,6 +1749,7 @@ mod tests {
                         Some(Reg::Map(MAP_LEARN)) => (i64::from(LEARN_KEY_SIZE), 8),
                         Some(Reg::Map(MAP_COUNT | MAP_SEEN)) => (4, 8),
                         Some(Reg::Map(MAP_DHCP)) => (12, 32),
+                        Some(Reg::Map(MAP_STORM)) => (8, 16),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
@@ -1768,12 +1829,14 @@ mod tests {
         use crate::sys::hook::{
             COUNT_MAP, COUNT_MAP_SIZE, LEARN_MAP, LEARN_MAP_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE,
         };
+        use crate::sys::storm::{STORM_KEY_SIZE, STORM_MAP, STORM_MAP_SIZE, STORM_VALUE_SIZE};
 
         /// The maps of a daemon, twice (a program takes any of them).
         struct DaemonMaps {
             learn: [Map; 2],
             routers: [Map; 2],
             count: [Map; 2],
+            storm: [Map; 2],
         }
 
         impl DaemonMaps {
@@ -1785,6 +1848,10 @@ mod tests {
                     }),
                     routers: two(&|| Map::lru_hash(ROUTERS6_MAP, 8, 8, ROUTERS6_MAP_SIZE).unwrap()),
                     count: two(&|| Map::percpu_hash(COUNT_MAP, 8, 8, COUNT_MAP_SIZE).unwrap()),
+                    storm: two(&|| {
+                        Map::lru_hash(STORM_MAP, STORM_KEY_SIZE, STORM_VALUE_SIZE, STORM_MAP_SIZE)
+                            .unwrap()
+                    }),
                 }
             }
 
@@ -1795,6 +1862,7 @@ mod tests {
                     routers6: breakout_hook::uses_routers6(&spec.breakout)
                         .then(|| self.routers[k].fd()),
                     count: counts(spec).then(|| self.count[k].fd()),
+                    storm: spec.storm.is_some().then(|| self.storm[k].fd()),
                 }
             }
         }
@@ -1811,6 +1879,7 @@ mod tests {
                     learn: Some(maps.learn[0].fd()),
                     routers6: Some(maps.routers[0].fd()),
                     count: Some(maps.count[0].fd()),
+                    storm: Some(maps.storm[0].fd()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -1820,6 +1889,7 @@ mod tests {
                         ..all
                     }),
                     needs.count.map(|_| Maps { count: None, ..all }),
+                    needs.storm.map(|_| Maps { storm: None, ..all }),
                 ]
                 .into_iter()
                 .flatten()
@@ -2618,6 +2688,7 @@ mod tests {
                 learn: Some(learn.fd()),
                 routers6: Some(routers.fd()),
                 count: None,
+                storm: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -2642,6 +2713,7 @@ mod tests {
                 learn: Some(learn.fd()),
                 routers6: Some(routers.fd()),
                 count: None,
+                storm: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

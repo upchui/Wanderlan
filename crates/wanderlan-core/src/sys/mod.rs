@@ -32,6 +32,7 @@ pub mod rehash;
 pub mod shape;
 pub mod speed;
 pub mod split;
+pub mod storm;
 pub mod switch_check;
 pub mod tc;
 pub mod tcx;

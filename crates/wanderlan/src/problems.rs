@@ -160,6 +160,27 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             ),
         ));
     }
+    // Broadcasts dropped beyond the limits within the last minute.
+    let storms: Vec<String> = status
+        .peers
+        .iter()
+        .flat_map(|p| {
+            p.storm_drops
+                .iter()
+                .filter(|d| d.recent())
+                .map(|d| format!("VLAN {} toward {} ({} dropped)", d.vlan, p.name, d.dropped))
+        })
+        .collect();
+    if !storms.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            "broadcast storm",
+            format!(
+                "broadcasts beyond the limit (storm) dropped within the last minute: {}",
+                storms.join(", ")
+            ),
+        ));
+    }
     let down = down(status);
     // Every tunnel that should run is down: the site is cut off.
     let expected = status
@@ -258,6 +279,30 @@ mod tests {
             Some(Severity::Warning),
             "one tunnel of several down"
         );
+        // Broadcasts dropped within the last minute, not those before.
+        let drops = |last_secs| wanderlan_core::api::StormDrops {
+            vlan: 20,
+            dropped: 1520,
+            last_secs: Some(last_secs),
+        };
+        status.peers[0].storm_drops = vec![drops(300)];
+        assert!(
+            !problems(&status)
+                .iter()
+                .any(|p| p.short == "broadcast storm")
+        );
+        status.peers[0].storm_drops = vec![drops(20)];
+        let storm = problems(&status)
+            .into_iter()
+            .find(|p| p.short == "broadcast storm")
+            .expect("a storm");
+        assert_eq!(storm.severity, Severity::Warning);
+        assert!(
+            storm.text.ends_with("VLAN 20 toward office (1520 dropped)"),
+            "{}",
+            storm.text
+        );
+        status.peers[0].storm_drops.clear();
         for p in &mut status.peers {
             p.reachable = false;
         }

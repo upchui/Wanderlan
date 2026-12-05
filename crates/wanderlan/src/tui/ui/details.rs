@@ -453,6 +453,17 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             Span::styled(shaper.text(), style),
         ]));
     }
+    if let Some(note) = peer.storm_note() {
+        let style = if peer.storm_drops.iter().any(|d| d.recent()) {
+            theme::warn()
+        } else {
+            theme::dim()
+        };
+        lines.push(Line::from(vec![
+            label("Storm"),
+            Span::styled(format!("broadcasts dropped: {note}"), style),
+        ]));
+    }
     if let Some(reason) = &peer.refused {
         lines.push(Line::from(vec![
             label("Refused"),

@@ -128,6 +128,9 @@ pub struct TunnelSpec {
     /// so that its frames are spread by their own flows once unpacked
     /// ([`crate::sys::rehash`]).
     pub rps: bool,
+    /// The limits of the broadcast and multicast frames into it per VLAN
+    /// (`storm`, `[storm_vlans]`, [`crate::sys::storm`]), if there are any.
+    pub storm: Option<crate::sys::storm::StormLimits>,
 }
 
 /// Everything wanderlan manages on one site.
@@ -540,6 +543,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             vlans: carried.iter().map(|v| (v, VlanFlags::TAGGED)).collect(),
             shape: shape_of(cfg, runtime, peer),
             rps: cfg.local.rps_tunnel != crate::config::RpsMode::Off,
+            storm: crate::sys::storm::StormLimits::of(cfg.local.storm, &cfg.local.storm_vlans),
         });
     }
 

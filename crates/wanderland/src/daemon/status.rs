@@ -343,8 +343,24 @@ impl Controller {
                 let shaper = shapes
                     .as_ref()
                     .map(|state| self.shaper_of(cfg, t).status(state, link.map(|l| l.index)));
+                // The broadcasts dropped beyond the limits, where this daemon
+                // put the program of the tunnel in place.
+                let limited = desired
+                    .tunnels
+                    .iter()
+                    .any(|d| d.name == port && d.storm.is_some());
+                let storm_drops = link
+                    .filter(|l| {
+                        limited
+                            && view
+                                .hook(l.index, Direction::Egress)
+                                .is_some_and(|state| state.own)
+                    })
+                    .map(|l| self.storm_drops(l.index, &view))
+                    .unwrap_or_default();
                 PeerStatus {
                     shaper,
+                    storm_drops,
                     name: cfg.network.label(id),
                     address: t.peer.address.to_string(),
                     port,
@@ -895,6 +911,29 @@ impl Controller {
             own.contains(&(index, direction))
                 .then(|| counts.get(&(index, what)).copied().unwrap_or(0))
         }
+    }
+
+    /// The broadcasts the program of the tunnel `index` dropped beyond the
+    /// limits, per VLAN with any (as `view` holds them), with when the last
+    /// ones were ([`crate::storm::StormWatch::last`]).
+    fn storm_drops(&self, index: u32, view: &KernelView) -> Vec<api::StormDrops> {
+        let now = std::time::Instant::now();
+        view.counts
+            .iter()
+            .filter_map(|(&(i, what), &dropped)| match what {
+                hook::Count::StormDrop(vlan) if i == index && dropped > 0 => {
+                    Some(api::StormDrops {
+                        vlan,
+                        dropped,
+                        last_secs: self
+                            .storm
+                            .last(index, vlan, dropped, now)
+                            .map(|d| d.as_secs()),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// What the kernel lacks and the way wanderlan takes instead: what the

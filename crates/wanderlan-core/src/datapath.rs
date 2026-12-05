@@ -13,6 +13,8 @@
 //!   the rules of [`Desired::mss`] ([`crate::sys::mss`]).
 //! * A tunnel towards a peer whose path loses fragments: splitting packets
 //!   on its egress ([`crate::sys::frag`]).
+//! * Every tunnel where a VLAN has a limit of its broadcasts (`storm`,
+//!   [`TunnelSpec::storm`]): on its egress ([`crate::sys::storm`]).
 //! * The tunnels of a group of the split horizon ([`Desired::split`]): on
 //!   its egress, each drops the VLANs of the group that came in through
 //!   another tunnel of it ([`crate::sys::split`]).
@@ -159,6 +161,11 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
             out.entry((tunnel.name.clone(), Direction::Egress))
                 .or_insert_with(|| HookSpec::new(Direction::Egress))
                 .frag = Some(*limit);
+        }
+        if let Some(storm) = &tunnel.storm {
+            out.entry((tunnel.name.clone(), Direction::Egress))
+                .or_insert_with(|| HookSpec::new(Direction::Egress))
+                .storm = Some(storm.clone());
         }
         let through_nat = FixedRule {
             port: tunnel.params.port,

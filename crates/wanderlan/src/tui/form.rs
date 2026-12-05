@@ -884,6 +884,22 @@ impl Form {
                 l.breakout_fastpath.as_str(),
             ),
             Field::text(
+                Setting::Storm.key(),
+                "Storm limit",
+                "broadcast and multicast frames/s of a VLAN into each tunnel: off, or e.g. 1000",
+                l.storm.to_string(),
+            ),
+            Field::text(
+                Setting::StormVlans.key(),
+                "Storm VLANs",
+                "VLANs with a limit of their own, e.g. 20=5000, 40=off; empty: none",
+                if l.storm_vlans.is_empty() {
+                    String::new()
+                } else {
+                    settings::show_per_vlan(&l.storm_vlans)
+                },
+            ),
+            Field::text(
                 Setting::Bridge.key(),
                 "Bridge",
                 "the bridge of the trunk and the tunnels; empty: br0",
@@ -2369,6 +2385,8 @@ mod tests {
                 "fragments",
                 "shape",
                 "breakout_fastpath",
+                "storm",
+                "storm_vlans",
                 "bridge"
             ]
         );

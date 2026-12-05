@@ -728,6 +728,61 @@ impl std::str::FromStr for Shape {
     }
 }
 
+/// A limit of the broadcast and multicast frames that go into the tunnels
+/// of this box, per VLAN and tunnel (`storm`, `[storm_vlans]`): a storm in
+/// one VLAN (a loop behind a trunk port, a device gone wrong) reaches the
+/// other sites only up to it (see [`crate::sys::storm`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Storm {
+    /// No limit.
+    #[default]
+    Off,
+    /// At most this many frames per second.
+    Limit(u32),
+}
+
+/// The highest limit of [`Storm`] (frames per second).
+pub const STORM_MAX: u32 = 100_000_000;
+
+impl Storm {
+    /// For displays.
+    pub fn label(self) -> String {
+        match self {
+            Self::Off => "off".into(),
+            Self::Limit(n) => format!("{n} frames/s"),
+        }
+    }
+}
+
+impl fmt::Display for Storm {
+    /// Its value as written: `off` or the number.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Limit(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Storm {
+    type Err = String;
+
+    /// `off` or frames per second (also the label, `500 frames/s`).
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        let word = text.split(' ').next().unwrap_or(text);
+        if word == "off" {
+            return Ok(Self::Off);
+        }
+        match word.parse::<u32>() {
+            Ok(n) if (1..=STORM_MAX).contains(&n) => Ok(Self::Limit(n)),
+            _ => Err(format!(
+                "\"{text}\" is not off or frames per second (1 to {STORM_MAX})"
+            )),
+        }
+    }
+}
+
 /// The units of a rate, in bit/s, the largest first.
 const RATE_UNITS: [(&str, u64); 5] = [
     ("tbit", 1_000_000_000_000),
@@ -1049,6 +1104,12 @@ pub struct Local {
     /// The fast path of the local breakouts (only in `local.toml`: older
     /// sites refuse a key they do not know in the network).
     pub breakout_fastpath: Fastpath,
+    /// The limit of the broadcast and multicast frames into the tunnels,
+    /// per VLAN and tunnel.
+    pub storm: Storm,
+    /// VLANs with a limit of their own (`[storm_vlans]`); the others have
+    /// `storm`.
+    pub storm_vlans: BTreeMap<u16, Storm>,
 }
 
 impl Local {

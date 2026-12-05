@@ -32,6 +32,7 @@ mod shared_switch;
 mod sockopt;
 mod speedtest;
 mod stats;
+mod storm;
 mod sync_net;
 mod trunk_check;
 mod tuning;

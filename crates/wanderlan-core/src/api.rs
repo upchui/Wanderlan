@@ -1103,6 +1103,34 @@ pub struct PeerStatus {
     /// The shaper of the tunnel (`shape`), where the setting is not `off`.
     #[serde(default)]
     pub shaper: Option<ShaperStatus>,
+    /// The broadcasts and multicasts into the tunnel its program dropped
+    /// beyond the limits (`storm`), per VLAN with any; sorted by VLAN.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storm_drops: Vec<StormDrops>,
+}
+
+/// The broadcasts and multicasts of one VLAN that the program of a tunnel
+/// dropped beyond its limit (`storm`, see [`crate::sys::storm`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StormDrops {
+    /// The VLAN.
+    pub vlan: u16,
+    /// Frames dropped since the program of this daemon was put in place.
+    pub dropped: u64,
+    /// Seconds since the daemon last saw the count grow (it reads the
+    /// counters every round, 30 s at most), where it saw that.
+    #[serde(default)]
+    pub last_secs: Option<u64>,
+}
+
+impl StormDrops {
+    /// Drops seen within this many seconds count as a storm now.
+    pub const RECENT_SECS: u64 = 60;
+
+    /// The VLAN had drops within the last minute.
+    pub fn recent(&self) -> bool {
+        self.last_secs.is_some_and(|s| s <= Self::RECENT_SECS)
+    }
 }
 
 /// The shaper of a tunnel (`shape`, see [`crate::sys::shape`]).
@@ -1210,6 +1238,20 @@ impl PeerStatus {
             out.push_str(&format!(", Packet Too Big sent {}", n(self.ptb_sent)));
         }
         Some(out)
+    }
+
+    /// The broadcasts dropped beyond the limits, for the status and the
+    /// details: "VLAN 20: 1520 (now), VLAN 30: 12".
+    pub fn storm_note(&self) -> Option<String> {
+        let parts: Vec<String> = self
+            .storm_drops
+            .iter()
+            .map(|d| {
+                let now = if d.recent() { " (now)" } else { "" };
+                format!("VLAN {}: {}{now}", d.vlan, d.dropped)
+            })
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
     }
 }
 
@@ -2383,6 +2425,14 @@ mod tests {
                 .split_counts()
                 .as_deref(),
             Some("frames split 0")
+        );
+        assert_eq!(peer("").storm_note(), None);
+        let storm = peer(
+            r#","storm_drops":[{"vlan":20,"dropped":1520,"last_secs":5},{"vlan":30,"dropped":12,"last_secs":300}]"#,
+        );
+        assert_eq!(
+            storm.storm_note().as_deref(),
+            Some("VLAN 20: 1520 (now), VLAN 30: 12")
         );
         let trunk = |mapped_drops| PortTraffic {
             name: "ens19".into(),

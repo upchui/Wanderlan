@@ -154,6 +154,8 @@ was not restarted in between.
 | `fragments` (local) | `"auto"` | Where IPv4 packets too large for the path are split: `"auto"` (by this box towards the peers whose path loses fragments, else the tunnel packets outside; in a network over IPv6 always by this box, as no router fragments IPv6), `"inside"` (by this box towards every peer whose path is smaller than a full frame), `"outside"`. See [MTU and MSS](how-it-works.md#mtu-and-mss). |
 | `shape` (local) | `"off"` | A shaper (`cake`) on every tunnel of this site: `"off"`, `"auto"` (90 % of what was measured through each tunnel towards its peer) or a rate such as `"500mbit"`, `"1.5gbit"`. See [Performance](performance.md). |
 | `breakout_fastpath` (local) | `"on"` | The fast path of the [local breakouts](local-breakout.md) of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s. `"on"` (where the kernel has flowtables), `"off"`. |
+| `storm` (local) | `"off"` | The most broadcast and multicast frames per second of a VLAN that go into each tunnel of this box, e.g. `1000`; the rest is dropped. `"off"`: no limit. See [Broadcast storms](#broadcast-storms). |
+| `[storm_vlans]` (local) | none | VLANs with a limit of their own instead of `storm`: `<VLAN> = <frames/s>` or `"off"` (none for that VLAN), e.g. `20 = 5000`, `40 = "off"`. `wanderlan settings storm-vlan <vlan> <frames/s\|off\|default>`. |
 
 Every file is checked when it is loaded or applied; problems are reported
 with file and line:
@@ -174,3 +176,40 @@ old form (`[[site]]`) a site with `managed_by` but without `uplink` is a
 client of its manager. `managed_by` and `self_managed` (before `changes`)
 become `changes`: a manager alone `server`, with `self_managed` `both`, the
 site itself `client`, none `both`.
+
+## Broadcast storms
+
+A loop behind a trunk port, or a device gone wrong, can flood a VLAN with
+broadcasts. The bridge sends every one of them into every tunnel, and so
+to every other site, where they fill the uplink and the CPUs. `storm`
+limits the broadcast and multicast frames of each VLAN that go into each
+tunnel of this box, per second; `[storm_vlans]` gives single VLANs a limit
+of their own, or none:
+
+```toml
+storm = 1000          # every VLAN: at most 1000 frames/s into each tunnel
+
+[storm_vlans]
+20 = 5000             # VLAN 20 carries much multicast (video)
+40 = "off"            # VLAN 40: no limit
+```
+
+The BPF program on each tunnel counts the frames of each VLAN in windows
+of one second and drops those beyond the limit as they leave (the program
+shows `storm=1000,20:5000,40:off` in `wanderlan status`). Each tunnel has
+its own count: a storm toward one site leaves the others their share.
+Frames the box sends itself are not counted. While frames are dropped,
+the log warns at most once a minute per tunnel and VLAN (`VLAN 30:
+broadcast storm toward office, 1520 frames dropped (limit 1000
+frames/s)`), the details of the tunnel (`wanderlan status`, the terminal
+UI) show what was dropped per VLAN, and `wanderlan check` warns while
+there were drops in the last minute.
+
+Unicast to an address the bridge has not learned yet is flooded too, but
+it leaves a tunnel like any other unicast frame and cannot be told apart
+there: it is not limited. A limit set too low drops ARP, DHCP and the
+neighbour discovery of IPv6 too: set it well above what the VLAN carries
+normally (a few hundred frames per second are a lot for most VLANs). The
+CPUs of the box count without locks, so the limit is a rate, not an exact
+number. A program the kernel refuses for a tunnel with the split horizon
+is loaded without the limit (see `wanderlan status`).

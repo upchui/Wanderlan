@@ -491,6 +491,9 @@ struct Controller {
     /// address at two sites), by address and VLAN, with when and the hint
     /// for the status.
     suspects: BTreeMap<([u8; 6], Option<u16>), (Instant, String)>,
+    /// The broadcasts the tunnels dropped beyond the limits (`storm`), as
+    /// the rounds read them.
+    storm: crate::storm::StormWatch,
     inputs: mpsc::Sender<Input>,
     /// What the configuration sync knows (see [`SyncState`]).
     sync: SyncState,
@@ -901,6 +904,7 @@ impl Controller {
             reporting: report::Reporting::default(),
             client_reports: BTreeMap::new(),
             suspects: BTreeMap::new(),
+            storm: crate::storm::StormWatch::default(),
             inputs: inputs_tx.clone(),
             sync: SyncState::new(Instant::now()),
             signing: Signing::default(),
@@ -3227,6 +3231,7 @@ impl Controller {
         if result.is_err() {
             self.update_port_map().await;
         }
+        self.watch_storms().await;
         if let Err(e) = result {
             let msg = e.to_string();
             if self.last_error.as_deref() != Some(msg.as_str()) {
@@ -4047,6 +4052,46 @@ impl Controller {
         let links = Arc::new(links);
         self.seed_links(Some(links.clone()));
         Ok(links)
+    }
+
+    /// The broadcasts the tunnels dropped beyond the limits (`storm`): a
+    /// warning per tunnel and VLAN while the drops go on, at most once a
+    /// minute ([`crate::storm::StormWatch`]).
+    async fn watch_storms(&mut self) {
+        let limits = self.config.as_ref().and_then(|cfg| {
+            wanderlan_core::sys::storm::StormLimits::of(cfg.local.storm, &cfg.local.storm_vlans)
+        });
+        let Some(limits) = limits else {
+            self.storm = crate::storm::StormWatch::default();
+            return;
+        };
+        let counts = match self.sys.hook_counts().await {
+            Ok(counts) => counts,
+            Err(e) => {
+                debug!("{e}");
+                return;
+            }
+        };
+        let storms = self.storm.feed(&counts, std::time::Instant::now());
+        if storms.is_empty() {
+            return;
+        }
+        let links = self.links(Duration::from_secs(5)).await.unwrap_or_default();
+        for storm in storms {
+            let peer = links
+                .iter()
+                .find(|l| l.index == storm.index)
+                .zip(self.config.as_ref())
+                .and_then(|(link, cfg)| {
+                    topology::peer_of(&cfg.network, self.tag, &link.name)
+                        .map(|s| cfg.network.label(s.id))
+                });
+            // (The tunnels of this network only.)
+            if let Some(peer) = peer {
+                let text = crate::storm::warning(&storm, &peer, limits.of_vlan(storm.vlan));
+                self.events.emit(Level::Warn, Some(&peer), text);
+            }
+        }
     }
 
     /// Keeps `links` as read now (`None`: forgets those kept).

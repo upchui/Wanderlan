@@ -35,6 +35,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
             vlans: vlans.clone(),
             shape: None,
             rps: false,
+            storm: None,
         })
         .collect();
     Desired {

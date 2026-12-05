@@ -97,7 +97,7 @@ fn render_roundtrip_is_identical() {
 
 #[test]
 fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
-    use crate::config::{ConntrackSkip, RpsMode, Shape};
+    use crate::config::{ConntrackSkip, RpsMode, Shape, Storm};
     let network = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
     let mut local = crate::config::parse_local(EXAMPLE_LOCAL, Some(&network))
         .unwrap()
@@ -113,6 +113,8 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.rps_tunnel = RpsMode::Auto;
     local.skip_conntrack = ConntrackSkip::All;
     local.shape = Shape::Rate(1_500_000_000);
+    local.storm = Storm::Limit(1000);
+    local.storm_vlans = [(20, Storm::Limit(5000)), (40, Storm::Off)].into();
     let text = render_local(&local, Some(&network));
     for line in [
         "rps_transport = \"auto\"",
@@ -120,6 +122,8 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "rps_tunnel = \"auto\"",
         "skip_conntrack = \"all\"",
         "shape = \"1.5gbit\"",
+        "storm = 1000\n",
+        "[storm_vlans]\n20 = 5000\n40 = \"off\"\n",
     ] {
         assert!(text.contains(line), "{line} in {text}");
     }
@@ -149,6 +153,32 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
             .contains("shape: \"fast\" is not off, auto or a rate")),
         "{diags:?}"
     );
+    // A limit is frames per second (also in quotes) or "off", of a VLAN.
+    let quoted = format!("{EXAMPLE_LOCAL}storm = \"50\"\n");
+    let parsed = crate::config::parse_local(&quoted, Some(&network)).unwrap();
+    assert_eq!(parsed.local.storm, Storm::Limit(50));
+    for (wrong, says) in [
+        ("storm = 0", "storm must be between 1 and 100000000, got 0"),
+        (
+            "storm = \"often\"",
+            "storm: \"often\" is not off or frames per second",
+        ),
+        (
+            "[storm_vlans]\n5000 = 10",
+            "storm_vlans: \"5000\" is not a VLAN ID",
+        ),
+        (
+            "[storm_vlans]\n20 = \"on\"",
+            "storm_vlans 20: \"on\" is not off",
+        ),
+    ] {
+        let Err(diags) =
+            crate::config::parse_local(&format!("{EXAMPLE_LOCAL}{wrong}\n"), Some(&network))
+        else {
+            panic!("{wrong} is an error");
+        };
+        assert!(diags.iter().any(|d| d.message.contains(says)), "{diags:?}");
+    }
 }
 
 #[test]

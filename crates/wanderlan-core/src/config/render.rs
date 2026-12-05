@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, Network, RpsMode,
-    Shape, SitePorts, TunnelPin, TunnelVlans,
+    Shape, SitePorts, Storm, TunnelPin, TunnelVlans,
 };
 use crate::identity::SiteId;
 
@@ -386,6 +386,17 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
             local.breakout_fastpath.as_str()
         );
     }
+    if local.storm != Storm::default() {
+        let _ = writeln!(out, "storm = {}", storm(local.storm));
+    }
+    if !local.storm_vlans.is_empty() {
+        out.push_str(
+            "\n# Broadcast and multicast limits of single VLANs (frames/s, or \"off\").\n[storm_vlans]\n",
+        );
+        for (vid, limit) in &local.storm_vlans {
+            let _ = writeln!(out, "{vid} = {}", storm(*limit));
+        }
+    }
     // One table per tunnel with a setting of its own (`auto` is none).
     let sites: BTreeSet<SiteId> = local
         .tunnel_trunks
@@ -438,6 +449,14 @@ fn ports_lines(ports: SitePorts) -> String {
         let _ = writeln!(out, "tunnel_port = {port}");
     }
     out
+}
+
+/// A storm limit as written: the number, or `"off"`.
+fn storm(limit: Storm) -> String {
+    match limit {
+        Storm::Off => "\"off\"".into(),
+        Storm::Limit(n) => n.to_string(),
+    }
 }
 
 /// One port as a string, several as a list.

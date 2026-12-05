@@ -10,6 +10,23 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Broadcasts and multicasts into the tunnels can be limited per VLAN
+
+- A loop behind a trunk port flooded every other site with its broadcasts.
+  `storm = <frames/s>` in `local.toml` (`wanderlan settings storm 1000`,
+  Settings `8` in the terminal UI) limits the broadcast and multicast
+  frames of each VLAN that go into each tunnel of the box; `[storm_vlans]`
+  (`wanderlan settings storm-vlan 20 5000`, `… 40 off`) gives single VLANs
+  a limit of their own or none. The BPF program of each tunnel counts
+  them per VLAN in windows of a second and drops the rest as they leave
+  (`storm=…` in its name). While frames are dropped, the log warns at
+  most once a minute per tunnel and VLAN, the status and the details of
+  the tunnel in the terminal UI show the drops per VLAN, and `wanderlan
+  check` warns while there were drops in the last minute. Unicast to an
+  unknown address, which the bridge floods too, cannot be told apart in
+  the tunnel and is not limited. Off by default; older versions refuse a
+  `local.toml` with it.
+
 ### A box is backed up and restored with its identity
 
 - `wanderlan backup` writes what makes this box a site, for every network
