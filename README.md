@@ -253,6 +253,7 @@ towards the VPN (VPN addresses `10.8.0.1` at `hq` and `10.8.0.2` at
 | [Performance](docs/performance.md) | What limits the throughput, RPS, the shaper, VMs and what network cards take over. |
 | [Terminal UI](docs/terminal-ui.md) | The views, their keys, and how a change is applied and confirmed. |
 | [Command line](docs/cli.md) | Every command of `wanderlan`. |
+| [API](docs/api.md) | The socket of the daemon for scripts: requests and answers in JSON, events, every method. |
 | [Troubleshooting](docs/troubleshooting.md) | Messages and symptoms, and what to do about them. |
 | [Project decisions](docs/design-decisions.md) | Why wanderlan is built the way it is. |
 | [Development](docs/development.md) | Building and testing in Docker, benchmarks, the crates. |

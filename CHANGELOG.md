@@ -220,9 +220,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   `whatis` find it.
 - bash, zsh and fish complete the commands, subcommands and options of
   `wanderlan` (the files of the package; site names are not completed).
-- `--help` of `status`, `kernel`, `speedtest`, `tune`, `log`, `apply`,
-  `new`, `join` and of `--confirm` and `--dry-run` says more, as the
-  command reference does.
+- `--help` of `status`, `check`, `apply`, `init`, `log`, `perf`,
+  `kernel`, `tune`, `speedtest`, `invite`, `new`, `join` and of
+  `--confirm` and `--dry-run` says more, as the command reference does.
 - The page and the completions are generated from the command lines, a
   list of the keys and parts of the text in `packaging/man/`, and checked
   in: a test compares them, and another one checks that the list has every
