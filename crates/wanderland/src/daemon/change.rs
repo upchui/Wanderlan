@@ -330,9 +330,16 @@ impl Controller {
         self.links(max_age).await.map_or_else(
             |_| BTreeSet::new(),
             |links| {
+                // A bridge, not a VRF or a bond: a port of a VRF keeps
+                // carrying the box.
+                let bridges: BTreeSet<u32> = links
+                    .iter()
+                    .filter(|l| matches!(l.kind, LinkKind::Bridge(_)))
+                    .map(|l| l.index)
+                    .collect();
                 links
                     .iter()
-                    .filter(|l| l.master.is_some())
+                    .filter(|l| l.master.is_some_and(|m| bridges.contains(&m)))
                     .map(|l| l.name.clone())
                     .collect()
             },
