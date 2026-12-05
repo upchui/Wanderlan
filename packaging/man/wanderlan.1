@@ -201,6 +201,18 @@ The VLAN of the network (the source VLAN), e.g. 20, or \fBnative\fR (the untagge
 .TP
 \fB\-\-json\fR
 Print JSON.
+.SS "wanderlan macs"
+.SY "wanderlan macs"
+[\fIFILTER\fR]... [\fB\-\-json\fR]
+.YS
+.PP
+Show the learned MAC addresses with the IP addresses, names and vendors of the devices, grouped by VLAN.
+.TP
+\fIFILTER\fR
+Only the devices that match every word: a MAC (also without separators), a part of an IP address, a name, vendor, port or site; \fBvlan:20\fR takes VLAN 20 only.
+.TP
+\fB\-\-json\fR
+Print JSON.
 .SS "wanderlan unblock"
 .SY "wanderlan unblock"
 \fIPORT\fR

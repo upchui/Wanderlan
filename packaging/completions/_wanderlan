@@ -118,6 +118,16 @@ _arguments "${_arguments_options[@]}" : \
 ':vid -- The VLAN of the network (the source VLAN), e.g. 20, or `native` (the untagged traffic):_default' \
 && ret=0
 ;;
+(macs)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--json[Print JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::filter -- Only the devices that match every word\: a MAC (also without separators), a part of an IP address, a name, vendor, port or site; `vlan\:20` takes VLAN 20 only:_default' \
+&& ret=0
+;;
 (unblock)
 _arguments "${_arguments_options[@]}" : \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
@@ -1027,6 +1037,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(macs)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (unblock)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -1324,6 +1338,7 @@ _wanderlan_commands() {
 'init:Write an example network.toml and local.toml' \
 'export:Print the running network.toml (on a client\: its part of the network)' \
 'vlan:Show the live traffic of one VLAN on every port of this site and the MAC addresses in it' \
+'macs:Show the learned MAC addresses with the IP addresses, names and vendors of the devices, grouped by VLAN' \
 'unblock:Re-enable a port shut down by the loop guard (a confirmed change does that too)' \
 'log:Show the event log' \
 'probe:Measure the path MTU to all peers now' \
@@ -1481,6 +1496,7 @@ _wanderlan__subcmd__help_commands() {
 'init:Write an example network.toml and local.toml' \
 'export:Print the running network.toml (on a client\: its part of the network)' \
 'vlan:Show the live traffic of one VLAN on every port of this site and the MAC addresses in it' \
+'macs:Show the learned MAC addresses with the IP addresses, names and vendors of the devices, grouped by VLAN' \
 'unblock:Re-enable a port shut down by the loop guard (a confirmed change does that too)' \
 'log:Show the event log' \
 'probe:Measure the path MTU to all peers now' \
@@ -1630,6 +1646,11 @@ _wanderlan__subcmd__help__subcmd__kernel_commands() {
 _wanderlan__subcmd__help__subcmd__log_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan help log commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__macs_commands] )) ||
+_wanderlan__subcmd__help__subcmd__macs_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help macs commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__help__subcmd__manage_commands] )) ||
 _wanderlan__subcmd__help__subcmd__manage_commands() {
@@ -1908,6 +1929,11 @@ _wanderlan__subcmd__kernel_commands() {
 _wanderlan__subcmd__log_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan log commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__macs_commands] )) ||
+_wanderlan__subcmd__macs_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan macs commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__manage_commands] )) ||
 _wanderlan__subcmd__manage_commands() {

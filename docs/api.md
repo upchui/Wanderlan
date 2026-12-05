@@ -99,7 +99,7 @@ Parameters marked `?` are optional. The results are the types of
 | `confirm` | | `Confirmed`: the revision now in effect |
 | `rollback` | | `Done`: the change waiting for confirmation is undone |
 | `interfaces` | | `[Interface]`: the network interfaces of the host |
-| `mac_table` | | `[MacEntry]`: the MAC addresses learned, with VLAN, port, age and the site behind it |
+| `mac_table` | | `[MacEntry]`: the MAC addresses learned, with VLAN, port, age and the site behind it, and of each device the IP addresses it sent from (`ips`), the name of its DHCP request (`name`) and the vendor of its card (`vendor`, with the package ieee-data) |
 | `vlan_traffic` | `vid?`, `peer?` | `VlanTraffic`: the traffic per VLAN and port (with neither, every VLAN on every port) |
 | `history` | `since_ms?` | `History`: the traffic of the tunnels and trunk ports and the round trips of the last hour |
 | `unblock` | `port` (a trunk port or tunnel interface, or the site of the tunnel) | `Done`: the port shut down by the loop guard is enabled again |
