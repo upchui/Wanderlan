@@ -192,6 +192,9 @@ impl Controller {
         // (The rates belong to every network of the box; the statistics
         // replace them every few seconds.)
         self.publish();
+        // No switch check from here on (one under way still ends).
+        self.switch_check
+            .send_replace(shared_switch::Targets::default());
         let mut problems = Vec::new();
         let removed = match self.host.reset(&self.network, |c| info!("{c}")).await {
             Ok(changes) => changes.len(),
@@ -210,7 +213,19 @@ impl Controller {
         self.forget_tunnels();
         match reconcile::Actual::observe(&self.sys).await {
             Ok(_) if !alone => {}
-            Ok(actual) => {
+            Ok(mut actual) => {
+                // A switch check under way during the teardown keeps its
+                // marker on the trunk until it ends: once it has, the
+                // teardown again.
+                if !reconcile::plan_teardown(&actual).is_empty() {
+                    tokio::time::sleep(shared_switch::WAIT + Duration::from_millis(500)).await;
+                    if let Err(e) = self.host.reset(&self.network, |c| info!("{c}")).await {
+                        debug!("{e}");
+                    }
+                    if let Ok(again) = reconcile::Actual::observe(&self.sys).await {
+                        actual = again;
+                    }
+                }
                 let left: Vec<String> = reconcile::plan_teardown(&actual)
                     .iter()
                     .map(ToString::to_string)

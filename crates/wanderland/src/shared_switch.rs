@@ -48,8 +48,9 @@ use crate::rawframe::{self, Tap};
 
 /// How often a trunk is checked.
 pub const INTERVAL: Duration = Duration::from_secs(30);
-/// How long a check waits for the marker.
-const WAIT: Duration = Duration::from_secs(2);
+/// How long a check waits for the marker (a check under way ends within it,
+/// also once the network has no targets any more).
+pub const WAIT: Duration = Duration::from_secs(2);
 /// How often it looks whether the program saw the marker meanwhile.
 const LOOK: Duration = Duration::from_millis(50);
 /// Checks in a row without the marker until a trunk counts as alone again.
