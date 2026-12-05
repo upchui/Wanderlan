@@ -21,6 +21,13 @@ fn load_texts(network: &str, local: &str) -> Result<(Loaded, Vec<Diagnostic>), V
     config::load(network, local).map(|o| (o.loaded, o.warnings))
 }
 
+/// The ports a site with these takes that no other network of the box may
+/// have: its control port, its tunnel port and the one above it (the end
+/// of the range of source ports a tunnel through NAT sends from).
+fn own_ports(control: u16, tunnel: u16) -> [u16; 3] {
+    [control, tunnel, tunnel.saturating_add(1)]
+}
+
 fn invalid(diagnostics: Vec<Diagnostic>) -> ApiError {
     let errors = diagnostics.iter().filter(|d| d.is_error()).count();
     ApiError {
@@ -45,9 +52,7 @@ impl Controller {
     fn free_ports(&self, cfg: &mut Config) -> Option<String> {
         let taken = self.host.ports_of_others(&self.network);
         let uses = |control: u16, tunnel: u16| {
-            [control, tunnel, tunnel.saturating_add(1)]
-                .iter()
-                .any(|p| taken.contains(p))
+            own_ports(control, tunnel).iter().any(|p| taken.contains(p))
         };
         let me = cfg.self_id();
         let control = cfg.network.control_port_of(me);
@@ -67,6 +72,19 @@ impl Controller {
             config::tunnel_port_for(port),
             self.network
         ))
+    }
+
+    /// A port of this site in `cfg` that another network of the box takes
+    /// (see [`own_ports`]), with that network.
+    pub(super) fn port_of_other(&self, cfg: &Config) -> Option<(u16, String)> {
+        let taken = self.host.port_owners(&self.network);
+        let me = cfg.self_id();
+        own_ports(
+            cfg.network.control_port_of(me),
+            cfg.network.tunnel_port_of(me),
+        )
+        .into_iter()
+        .find_map(|p| Some((p, taken.get(&p)?.clone())))
     }
 
     /// What refuses `cfg` as a change made here (its identities kept, see

@@ -989,7 +989,7 @@ The file to write (default: wanderlan\-<site>\-<date>.backup here).
 Read the passphrase from the first line of this file.
 .SS "wanderlan restore"
 .SY "wanderlan restore"
-\fIFILE\fR [\fB\-\-trunk\fR\ \fITRUNK\fR] [\fB\-\-passphrase\-file\fR\ \fIFILE\fR]
+\fIFILE\fR [\fB\-\-trunk\fR\ \fI[NETWORK=]INTERFACE\fR]... [\fB\-\-passphrase\-file\fR\ \fIFILE\fR]
 .YS
 .PP
 Put a backup back (as root): on a new box, or on this one after \fBwanderlan reset\fR. Its networks must not be configured here; they come back with the same identity and configuration, as after a restart.
@@ -997,8 +997,8 @@ Put a backup back (as root): on a new box, or on this one after \fBwanderlan res
 \fIFILE\fR
 The file of \fBwanderlan backup\fR.
 .TP
-\fB\-\-trunk\fR\ \fITRUNK\fR
-The trunk of this box instead of the one in the backup (other hardware); trunks of single tunnels with ports this box does not have are dropped.
+\fB\-\-trunk\fR\ \fI[NETWORK=]INTERFACE\fR
+The trunk of this box instead of the one in the backup (other hardware): INTERFACE where the backup holds one network, else NETWORK=INTERFACE for each network that takes another one (repeatable); trunks of single tunnels with ports this box does not have are dropped.
 .TP
 \fB\-\-passphrase\-file\fR\ \fIFILE\fR
 Read the passphrase from the first line of this file.

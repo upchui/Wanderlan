@@ -287,10 +287,16 @@ impl Host {
 
     /// The ports the other networks of the box take.
     pub fn ports_of_others(&self, network: &str) -> BTreeSet<u16> {
+        self.port_owners(network).into_keys().collect()
+    }
+
+    /// The ports the other networks of the box take, each with the network
+    /// that takes it.
+    pub fn port_owners(&self, network: &str) -> BTreeMap<u16, String> {
         self.ports_lock()
             .iter()
             .filter(|(n, _)| *n != network)
-            .flat_map(|(_, p)| p.iter().copied())
+            .flat_map(|(n, p)| p.iter().map(move |port| (*port, n.clone())))
             .collect()
     }
 

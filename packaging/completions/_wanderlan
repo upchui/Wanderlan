@@ -970,7 +970,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (restore)
 _arguments "${_arguments_options[@]}" : \
-'--trunk=[The trunk of this box instead of the one in the backup (other hardware); trunks of single tunnels with ports this box does not have are dropped]:TRUNK:_default' \
+'*--trunk=[The trunk of this box instead of the one in the backup (other hardware)\: INTERFACE where the backup holds one network, else NETWORK=INTERFACE for each network that takes another one (repeatable); trunks of single tunnels with ports this box does not have are dropped]:[NETWORK=]INTERFACE:_default' \
 '--passphrase-file=[Read the passphrase from the first line of this file]:FILE:_files' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \

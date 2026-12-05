@@ -4,6 +4,7 @@
 //! The daemon hands out and takes the files in clear; the passphrase stays
 //! here.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -92,7 +93,7 @@ pub(crate) async fn backup(
 pub(crate) async fn restore(
     socket: &Path,
     file: &Path,
-    trunk: Option<String>,
+    trunk: &[String],
     passphrase_file: Option<&Path>,
 ) -> Result<ExitCode> {
     if !is_root() {
@@ -124,6 +125,7 @@ pub(crate) async fn restore(
             );
         }
     }
+    let trunks = trunks(trunk, &header.networks)?;
     let passphrase = passphrase(passphrase_file, false)?;
     let (header, contents) = backup::open(&bytes, &passphrase)?;
     let now = SystemTime::now()
@@ -132,21 +134,36 @@ pub(crate) async fn restore(
     let age = api::duration_words(now.saturating_sub(header.created_secs));
     let made = date(UNIX_EPOCH + std::time::Duration::from_secs(header.created_secs));
     let mut sites = Vec::new();
-    for saved in contents.networks {
+    let names: Vec<String> = contents.networks.iter().map(|n| n.name.clone()).collect();
+    // Which networks came back and which not, where one fails after
+    // others came back (they are not taken back: they run).
+    let halfway = |done: usize| {
+        if done > 0 {
+            eprintln!(
+                "Restored: network {}. Not restored: network {}. Before this backup goes in again, the restored networks need `wanderlan reset` (`--net <network>` for one besides the default network).",
+                names[..done].join(", network "),
+                names[done..].join(", network ")
+            );
+        }
+    };
+    for (done, saved) in contents.networks.into_iter().enumerate() {
         let name = saved.name;
         let added = !list.iter().any(|have| have.name == name);
         if added {
-            let _: NetworkInfo = client
+            let asked: Result<NetworkInfo, _> = client
                 .call(Request::AddNetwork(api::NetworkParams {
                     name: name.clone(),
                 }))
-                .await
-                .with_context(|| format!("cannot add network {name}"))?;
+                .await;
+            if let Err(e) = asked {
+                halfway(done);
+                return Err(anyhow!(e).context(format!("cannot add network {name}")));
+            }
         }
         let asked = for_network(&client, &name)
             .call::<Restored>(Request::Restore(RestoreParams {
                 files: saved.files,
-                trunk: trunk.clone(),
+                trunk: trunks.get(&name).cloned(),
             }))
             .await;
         let restored = match asked {
@@ -160,6 +177,7 @@ pub(crate) async fn restore(
                         }))
                         .await;
                 }
+                halfway(done);
                 return Err(anyhow!(e).context(format!("network {name}")));
             }
         };
@@ -183,6 +201,37 @@ pub(crate) async fn restore(
         "- What changed in the network after the backup comes back from another server. Was this the only server, the backup counts: its clients take it over."
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// The trunk of each network of a backup (`networks`) that takes another
+/// one, from `--trunk`: `INTERFACE` where it holds one network, else
+/// `NETWORK=INTERFACE` for each (repeatable).
+fn trunks(given: &[String], networks: &[Summary]) -> Result<BTreeMap<String, String>> {
+    let names = || {
+        let list: Vec<&str> = networks.iter().map(|n| n.name.as_str()).collect();
+        list.join(", ")
+    };
+    let mut out = BTreeMap::new();
+    for item in given {
+        let (name, interface) = match (item.split_once('='), networks) {
+            (Some((name, interface)), _) => (name.to_string(), interface),
+            (None, [only]) => (only.name.clone(), item.as_str()),
+            (None, _) => bail!(
+                "the backup holds the networks {}: give the trunk of each that takes another one with --trunk <network>=<interface>",
+                names()
+            ),
+        };
+        if !networks.iter().any(|n| n.name == name) {
+            bail!(
+                "--trunk {item}: the backup holds no network {name} (it holds {})",
+                names()
+            );
+        }
+        if out.insert(name.clone(), interface.to_string()).is_some() {
+            bail!("--trunk gives network {name} two trunks");
+        }
+    }
+    Ok(out)
 }
 
 /// The client for network `name` of the box.
@@ -278,4 +327,34 @@ fn ask_hidden(prompt: &str) -> Result<String> {
     let _ = crossterm::terminal::disable_raw_mode();
     eprintln!();
     typed?.ok_or_else(|| anyhow!("no passphrase given"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--trunk INTERFACE` for the only network of a backup, else
+    /// `NETWORK=INTERFACE` for each that takes another one.
+    #[test]
+    fn the_trunks_of_a_restore_name_their_network_where_it_holds_more() {
+        let summary = |name: &str| Summary {
+            name: name.into(),
+            site: "hq".into(),
+            revision: 1,
+        };
+        let one = [summary("default")];
+        let two = [summary("default"), summary("lab")];
+        let given = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            trunks(&given(&["ens19"]), &one).unwrap()["default"],
+            "ens19"
+        );
+        let e = trunks(&given(&["ens19"]), &two).unwrap_err().to_string();
+        assert!(e.contains("--trunk <network>=<interface>"), "{e}");
+        let both = trunks(&given(&["lab=ens20"]), &two).unwrap();
+        assert_eq!(both.len(), 1);
+        assert_eq!(both["lab"], "ens20");
+        assert!(trunks(&given(&["office=ens19"]), &two).is_err());
+        assert!(trunks(&given(&["lab=ens19", "lab=ens20"]), &two).is_err());
+    }
 }

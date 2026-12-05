@@ -121,6 +121,9 @@ impl Controller {
                 list.join(", ")
             ));
         }
+        if let Some(why) = self.clash_with_others(&cfg).await {
+            return Err(ApiError::new(why));
+        }
         self.paths
             .restore(&files)
             .map_err(|e| ApiError::new(format!("{e:#}")))?;
@@ -146,6 +149,34 @@ impl Controller {
             revision: cfg.network.revision,
             sites: cfg.network.sites.len(),
             notes,
+        })
+    }
+
+    /// What another network of the box has that the network of a backup
+    /// (`cfg`) would take, in words; checked before anything is written.
+    /// A join takes other ports where its own are taken, a restore does
+    /// not: the peers know the ports of the site. A trunk port, a VLAN of
+    /// a shared bridge or the breakout of another network would leave the
+    /// later of the two without them (see [`crate::host::Host::check`]).
+    async fn clash_with_others(&self, cfg: &Config) -> Option<String> {
+        if let Some((port, owner)) = self.port_of_other(cfg) {
+            let net = if owner == api::DEFAULT_NETWORK {
+                String::new()
+            } else {
+                format!("--net {owner} ")
+            };
+            return Some(format!(
+                "site \"{}\" of the backup has port {port}, which network \"{owner}\" of this box takes; its peers know its ports, so a restore keeps them: give this box other ports in network \"{owner}\" first (`wanderlan {net}settings control-port <port>`)",
+                cfg.self_name()
+            ));
+        }
+        let wanted = desired::derive_in(&self.scope(), cfg, &self.runtime);
+        let lost = self.host.check(&self.network, &wanted).await;
+        (!lost.is_empty()).then(|| {
+            format!(
+                "the backup clashes with another network of this box: {}",
+                lost.join("; ")
+            )
         })
     }
 }

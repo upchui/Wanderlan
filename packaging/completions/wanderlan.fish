@@ -427,7 +427,7 @@ complete -c wanderlan -n "__fish_wanderlan_using_subcommand backup" -l passphras
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand backup" -l socket -d 'Socket of the daemon' -r -F
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand backup" -l net -d 'The network of this box to work on (`wanderlan networks` lists them); without it the default network' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand backup" -s h -l help -d 'Print help'
-complete -c wanderlan -n "__fish_wanderlan_using_subcommand restore" -l trunk -d 'The trunk of this box instead of the one in the backup (other hardware); trunks of single tunnels with ports this box does not have are dropped' -r
+complete -c wanderlan -n "__fish_wanderlan_using_subcommand restore" -l trunk -d 'The trunk of this box instead of the one in the backup (other hardware): INTERFACE where the backup holds one network, else NETWORK=INTERFACE for each network that takes another one (repeatable); trunks of single tunnels with ports this box does not have are dropped' -r
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand restore" -l passphrase-file -d 'Read the passphrase from the first line of this file' -r -F
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand restore" -l socket -d 'Socket of the daemon' -r -F
 complete -c wanderlan -n "__fish_wanderlan_using_subcommand restore" -l net -d 'The network of this box to work on (`wanderlan networks` lists them); without it the default network' -r

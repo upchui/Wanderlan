@@ -181,8 +181,13 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   configured (a new box, or this one after `wanderlan reset`; a network
   the box does not have is added): the same identity and configuration,
   the tunnels come up again as after a restart. `--trunk` takes another
-  trunk on other hardware and drops the trunks of single tunnels whose
-  ports the box lacks. The output says how old the backup is, that the
+  trunk on other hardware (`--trunk <network>=<interface>` for each
+  network of a backup of several) and drops the trunks of single tunnels
+  whose ports the box lacks. A backup that clashes with another network
+  of the box (a port of the site, which its peers know; a trunk port, the
+  breakout) is refused before anything is written, naming the conflict
+  and the network; where one network fails after others came back, the
+  output says which. The output says how old the backup is, that the
   old box must not run any more, and how a new address and the changes
   since the backup come back. The installation guide describes moving a
   box and the loss of a server.

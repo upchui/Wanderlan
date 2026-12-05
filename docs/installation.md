@@ -110,7 +110,11 @@ sudo wanderlan restore wanderlan-office-2026-12-05.backup
 
 `wanderlan restore` takes a backup only where its networks are not
 configured: on a new box, or on this one after `wanderlan reset` (a
-network the box does not have is added). They come back as after a
+network the box does not have is added). Nothing of them may clash with
+another network of the box: a port of the site (its peers know it, so
+the restore does not change it), a trunk port, the breakout; the restore
+names the conflict and the other network, and writes nothing. They come
+back as after a
 restart, with the same identity and configuration, and the tunnels come
 up again; the output says how old the backup is. What changed in the
 network after the backup comes back from the other sites: a client gets
@@ -124,9 +128,11 @@ the current network from its server, a server from the other servers.
    or switch it off): the two would be one site with one identity.
 3. `sudo wanderlan restore <file>` on the new box. With `--trunk <interface>`
    it takes that interface as its trunk where the new box names it
-   otherwise; the trunks of single tunnels with ports the new box does
-   not have are dropped (those tunnels use the default trunk). Without
-   it, the output names the trunk ports the box lacks.
+   otherwise (a backup of several networks: `--trunk <network>=<interface>`
+   for each that takes another one); the trunks of single tunnels with
+   ports the new box does not have are dropped (those tunnels use the
+   default trunk). Without it, the output names the trunk ports the box
+   lacks.
 4. Has the new box another address in the transport network:
    `wanderlan site address <site> <address>` on its server (for a server:
    on another server, or on the box itself).

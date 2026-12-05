@@ -563,10 +563,12 @@ pub enum Command {
         /// The file of `wanderlan backup`.
         file: PathBuf,
         /// The trunk of this box instead of the one in the backup (other
-        /// hardware); trunks of single tunnels with ports this box does not
-        /// have are dropped.
-        #[arg(long)]
-        trunk: Option<String>,
+        /// hardware): INTERFACE where the backup holds one network, else
+        /// NETWORK=INTERFACE for each network that takes another one
+        /// (repeatable); trunks of single tunnels with ports this box does
+        /// not have are dropped.
+        #[arg(long, value_name = "[NETWORK=]INTERFACE")]
+        trunk: Vec<String>,
         /// Read the passphrase from the first line of this file.
         #[arg(long, value_name = "FILE")]
         passphrase_file: Option<PathBuf>,

@@ -305,7 +305,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             file,
             trunk,
             passphrase_file,
-        }) => restore(&socket, &file, trunk, passphrase_file.as_deref()).await,
+        }) => restore(&socket, &file, &trunk, passphrase_file.as_deref()).await,
         Some(Command::Support { output }) => support(&socket, output.as_deref()).await,
     }
 }
