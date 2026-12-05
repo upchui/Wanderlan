@@ -46,10 +46,11 @@ case "${1:-}" in
     ;;
 esac
 
-# Bridges (br0, wl-<trunk>), tunnels (v<tag><13 of base32>, vx-<name>,
-# gt-<name>), breakout (wlbo, wlbp), VLAN interfaces of older versions
-# (wlm<hash>.<vid>), and whatever carries the alias "wanderlan …".
-ours='^(br0|wl-.+|vx-.+|gt-.+|v[a-z0-9][a-z2-7]{13}|wlb[op][0-9].*|wlm[0-9a-f]+\..+)$'
+# Bridges (br0, wl-<trunk>), WireGuard devices (wlg<tag>), tunnels
+# (v<tag><13 of base32>, vx-<name>, gt-<name>), breakout (wlbo, wlbp), VLAN
+# interfaces of older versions (wlm<hash>.<vid>), and whatever carries the
+# alias "wanderlan …".
+ours='^(br0|wl-.+|wlg[a-z0-9]|vx-.+|gt-.+|v[a-z0-9][a-z2-7]{13}|wlb[op][0-9].*|wlm[0-9a-f]+\..+)$'
 ip -j link show | jq -r --arg re "$ours" \
   '.[] | select((.ifname | test($re)) or ((.ifalias // "") | startswith("wanderlan"))) | "link \(.ifname)"' | sort
 tc qdisc show | awk '$2 == "clsact" || $2 == "ingress" {print "qdisc", $5, $2}' | sort

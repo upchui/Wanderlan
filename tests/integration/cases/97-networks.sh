@@ -91,6 +91,10 @@ check "site1 takes site2 online in iso" x site1 "wanderlan --net iso online site
 wait_for 60 "site1: the tunnel of iso to site2 is up" tun_up site1 iso/site2
 check "it is in the bridge of trunk1" \
   test "$(x site1 "ip -j link show \$(tun iso/site2) | jq -r '.[0].master'")" = wl-trunk1
+# Both joined with an invitation: encrypted, each network with a WireGuard
+# device and keys of its own (the default network's tunnel stays plain).
+check "lab and iso each run their tunnel to site2 through a WireGuard device of their own" \
+  x site1 "[ \"\$(ip -o link show type wireguard | grep -c ' wlg')\" = 2 ]"
 wait_for 60 "VLAN 20 (iso): site1 reaches site2 through trunk1" \
   x site1 "ping -c 2 -i 0.2 -W 1 10.21.0.2"
 check "VLAN 20 of the default network is another one" ping_once c-site1 10.20.0.2

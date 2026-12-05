@@ -47,7 +47,7 @@ x v6c "wl-daemon start"
 wait_for 30 "v6c: the daemon runs (unconfigured)" \
   x v6c "wanderlan status --json | jq -e '.state == \"unconfigured\"'"
 check "v6c cannot be reached from outside (fw6)" x v6s1 "! ping -c 1 -W 1 2001:db8:66::11 >/dev/null"
-invite=$(x v6s1 "wanderlan invite")
+invite=$(x v6s1 "wanderlan invite --plain")
 check "the invitation names the address of IPv6 (without a port: no brackets)" \
   grep -q 'wanderlan join 2001:db8:60::10 ' <<<"$invite"
 code=$(v6_code <<<"$invite")

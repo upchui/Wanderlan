@@ -9,7 +9,7 @@ code_of() { awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}'; }
 
 begin "Reset: everything wanderlan set up is removed"
 
-code1=$(x site2 "wanderlan invite --native 20 --map 30:130" | code_of)
+code1=$(x site2 "wanderlan invite --native 20 --map 30:130 --plain" | code_of)
 check "site2 created an invitation with rules (code $code1)" grep -qE '^[0-9A-Z]{5}-[0-9A-Z]{5}$' <<<"$code1"
 client_native_del c-site5
 old_id=$(jqs site5 .site_id)

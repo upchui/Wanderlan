@@ -113,12 +113,16 @@ join() { # join <host> <code>
   expect_output "$1 joined alpha's network" 'is part of the network' "$out"
 }
 ping_ok() { x c-alpha "ping -c 2 -i 0.2 -W 1 10.20.0.2"; }
-# mode_of <box> <peer>: how its tunnel to the peer runs (nat, direct).
+# mode_of <box> <peer>: how its tunnel to the peer runs (nat, direct, wg).
 mode_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .tunnel'; }
-# The tunnel of a client that just joined runs through NAT until alpha has
-# reached beta in its test, then direct; the change makes the interface
-# anew at both ends, so the checks after a join wait for it.
-settled() { [ "$(mode_of alpha beta) $(mode_of beta alpha)" = "direct direct" ]; }
+# The tunnel of a client that just joined is encrypted (the default of an
+# invitation): it runs through WireGuard once both ends have the key of the
+# other and had a handshake; the checks after a join wait for it.
+settled() { [ "$(mode_of alpha beta) $(mode_of beta alpha)" = "wg wg" ]; }
+# handshake_of <box> <peer>: the seconds since its last WireGuard handshake.
+handshake_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .wireguard.handshake_secs // 999'; }
+# encrypted_of <box> <peer>: whether its tunnel to the peer is encrypted.
+encrypted_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .encrypted'; }
 # The BPF programs and maps of wanderlan in the kernel (all containers share
 # it) that none of the given hosts uses: attached to its interfaces or held
 # by its daemon (wl-state --bpf).
@@ -248,7 +252,9 @@ join beta "$code"
 out=$(x alpha "wanderlan online beta --confirm" 2>&1)
 expect_output "alpha takes beta online right after the join" 'beta is online' "$out"
 wait_for 30 "VLAN 20: the clients reach each other" ping_ok
-wait_for 60 "the tunnel runs direct at both ends" settled
+wait_for 60 "the tunnel runs through WireGuard at both ends (encrypted by default)" settled
+check "WireGuard under the hardened unit: the device of the network, a handshake both ways" \
+  eval 'x alpha "ip -d link show wlgx | grep -q wireguard" && [ "$(handshake_of alpha beta)" -lt 180 ] && [ "$(handshake_of beta alpha)" -lt 180 ]'
 healthy
 
 begin "A support bundle"
@@ -314,7 +320,7 @@ join beta "$code"
 out=$(x alpha "wanderlan online beta --confirm" 2>&1)
 expect_output "alpha takes beta online right after the join" 'beta is online' "$out"
 wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
-wait_for 60 "the tunnel runs direct at both ends" settled
+wait_for 60 "the tunnel runs through WireGuard at both ends" settled
 healthy
 
 begin "RPS as set under the hardened unit: on and off, auto measured with the peer"
@@ -368,8 +374,9 @@ begin "Splitting packets under the hardened unit (CAP_BPF, the call bpf), and ta
 split_ids() { x beta "wl-state --ids \$(tun alpha) egress"; }
 released() { [ -n "$1" ] && ! x beta "bpftool prog show id $1" >/dev/null 2>&1; }
 check "beta: fragments inside" x beta "wanderlan settings fragments inside --confirm"
-wait_for 30 "beta splits IPv4 packets larger than 1446 bytes on its tunnel to alpha (BPF loaded)" \
-  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1446( |$)'"
+# 1351: a path of 1500 less what an encrypted tunnel carries (149 bytes).
+wait_for 30 "beta splits IPv4 packets larger than 1351 bytes on its tunnel to alpha (BPF loaded)" \
+  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1351( |$)'"
 check "beta: on a TCX link, no filter of tc" \
   x beta "wl-hooks --attach \$(tun alpha) egress | grep -q '^tcx wl e' && [ -z \"\$(tc filter show dev \$(tun alpha) egress)\" ]"
 ids=$(split_ids)
@@ -382,7 +389,7 @@ check "beta stopped: no tunnel left, its program released" \
 nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta started again: it splits again (fragments inside)" \
-  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1446( |$)'"
+  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1351( |$)'"
 ids=$(split_ids)
 check "the kernel has the program of the filter (id ${ids:-none})" \
   eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
@@ -448,10 +455,11 @@ apt_get() {
   fi
 }
 # What beta gets configured below, in place: the mapping (BPF both ways on
-# trunk0), the split on its tunnel to alpha and the breakout.
+# trunk0), the split on its tunnel to alpha (1446 plain, 1351 encrypted)
+# and the breakout.
 features() {
   x beta "wl-hooks trunk0 ingress | grep -q '130>30' && wl-hooks trunk0 egress | grep -q '30>130' \
-    && { wl-hooks \$(tun alpha) egress | grep -q 'frag=1446' || tc filter show dev \$(tun alpha) egress | grep -q 'wl-frag-1446'; } \
+    && { wl-hooks \$(tun alpha) egress | grep -qE 'frag=(1446|1351)' || tc filter show dev \$(tun alpha) egress | grep -q 'wl-frag-1446'; } \
     && wanderlan status --json | jq -e '.breakout[0].ready' >/dev/null"
 }
 # synced: beta has alpha's network in effect, confirmed.
@@ -552,6 +560,12 @@ begin "Update from the previous version ($prev_ver) and downgrade back"
 # $prev_ver (as one from anyone). A version and the one before may speak
 # different protocols (every site of a network is updated together): both
 # boxes change their version, beta is the one whose leftovers are checked.
+# $prev_ver reads no network with an encrypted tunnel: as the CHANGELOG
+# says, every tunnel is made plain before the downgrade, and encrypted
+# again after the last update.
+check "alpha makes every tunnel plain before the downgrade" x alpha "wanderlan encrypt --all off --confirm"
+wait_for 60 "beta's tunnel to alpha is plain (VXLAN, no WireGuard)" \
+  eval '[ "$(encrypted_of beta alpha)" = false ] && [ "$(mode_of beta alpha)" != wg ]'
 x c-alpha "ip link add link trunk0 name trunk0.30 type vlan id 30 && ip addr add 10.30.0.1/24 dev trunk0.30 && ip link set trunk0.30 up"
 x c-beta "ip link add link trunk0 name trunk0.130 type vlan id 130 && ip addr add 10.30.0.2/24 dev trunk0.130 && ip link set trunk0.130 up"
 check "alpha maps VLAN 30 to 130 at beta" x alpha "wanderlan map add beta 30 130 --confirm"
@@ -584,6 +598,8 @@ apt_get "alpha: apt-get updates to $new_ver" alpha install "$DEBS/wanderlan.deb"
 wait_for 30 "beta runs $new_ver" runs beta "$new_ver"
 wait_for 30 "alpha runs $new_ver" runs alpha "$new_ver"
 after_change update
+check "beta: its tunnel to alpha stayed plain over the update (tunnels of before stay plain)" \
+  test "$(encrypted_of beta alpha)" = false
 # $prev_ver clamped the MSS in nftables (table bridge wanderlan); now the
 # program of the tunnel does, and that table is gone. Its breakout sent the
 # frames to the router by the table bridge wanderlan-breakout; now the
@@ -620,6 +636,10 @@ apt_get "alpha: apt-get updates to $new_ver again" alpha install "$DEBS/wanderla
 wait_for 30 "beta runs $new_ver again" runs beta "$new_ver"
 wait_for 30 "alpha runs $new_ver again" runs alpha "$new_ver"
 after_change update
+check "alpha encrypts every tunnel again" x alpha "wanderlan encrypt --all on --confirm"
+wait_for 60 "the tunnel runs through WireGuard at both ends again" \
+  eval '[ "$(mode_of alpha beta) $(mode_of beta alpha)" = "wg wg" ]'
+works "encrypted again"
 healthy
 
 begin "kill -9 without a restart, and a stop: the cleanup alone leaves nothing"

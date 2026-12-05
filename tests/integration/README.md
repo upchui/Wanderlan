@@ -24,13 +24,21 @@ Topology:
 | v6c       | 2001:db8:66::11, behind fw6 | veth pair trunk0/trunk0p  |
 | c-<site>  | –                       | client on the trunk of <site> |
 
-The underlay networks stand in for the transport network (usually a VPN)
-that wanderlan expects to exist; the router connects them. On every site the
+The underlay networks stand in for the transport network (the internet, a
+VPN or a LAN); the router connects them. On every site the
 trunk interface is renamed to `trunk0`. Clients add VLAN subinterfaces
 (`trunk0.<vid>`) with addresses `10.<vid>.0.<n>`.
 
 natc1 and natc2 reach the others through the NAT, nobody reaches them; they
-join site1 in case 92 (clients behind NAT, VXLAN in `nat` mode).
+join site1 in case 92 (clients behind NAT, plain VXLAN in `nat` mode) and
+site3 in case 94 (encrypted tunnels: WireGuard through the NAT; the case
+watches the NAT and the control port with tcpdump).
+
+The sites have IPv6 on (`net.ipv6.conf.{all,default}.disable_ipv6 = 0`):
+the VXLAN tunnels inside WireGuard run over IPv6, also in a network over
+IPv4, and the daemons cannot write `/proc/sys` in a container. Invitations
+make encrypted tunnels; the cases that check the mechanics of plain
+tunnels (92, 93, the tunnel modes of 85) invite with `--plain`.
 
 v6s1, v6s2 and v6c form a network of their own over IPv6 (case 93): the
 tunnels run over IPv6; v6c sits behind fw6, which lets in only the answers

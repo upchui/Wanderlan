@@ -17,7 +17,7 @@ for c in natc1 natc2; do
     x "$c" "wanderlan status --json | jq -e '.state == \"unconfigured\"'"
 done
 for c in natc1 natc2; do
-  code=$(x site1 "wanderlan invite" | nat_code)
+  code=$(x site1 "wanderlan invite --plain" | nat_code)
   out=$(x "$c" "wanderlan join 10.100.1.10 $code" 2>&1)
   if grep -q "Done: \"$c\" is part of the network" <<<"$out"; then
     pass "$c joined through the NAT"
