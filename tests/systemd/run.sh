@@ -114,7 +114,7 @@ join() { # join <host> <code>
 }
 ping_ok() { x c-alpha "ping -c 2 -i 0.2 -W 1 10.20.0.2"; }
 # mode_of <box> <peer>: how its tunnel to the peer runs (nat, direct, wg).
-mode_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .tunnel'; }
+mode_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | if .encrypted then "wg" else .tunnel end'; }
 # The tunnel of a client that just joined is encrypted (the default of an
 # invitation): it runs through WireGuard once both ends have the key of the
 # other and had a handshake; the checks after a join wait for it.
@@ -122,7 +122,7 @@ settled() { [ "$(mode_of alpha beta) $(mode_of beta alpha)" = "wg wg" ]; }
 # handshake_of <box> <peer>: the seconds since its last WireGuard handshake.
 handshake_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .wireguard.handshake_secs // 999'; }
 # encrypted_of <box> <peer>: whether its tunnel to the peer is encrypted.
-encrypted_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .encrypted'; }
+encrypted_of() { x "$1" "wanderlan status --json" | jq -r --arg p "$2" '.peers[] | select(.name == $p) | .encrypted // false'; }
 # The BPF programs and maps of wanderlan in the kernel (all containers share
 # it) that none of the given hosts uses: attached to its interfaces or held
 # by its daemon (wl-state --bpf).

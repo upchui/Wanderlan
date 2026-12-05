@@ -12,8 +12,11 @@ enc_code() { awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}'; }
 enc_peer() { # enc_peer <site> <peer> <jq expression on the peer>
   jqs "$1" ".peers[] | select(.name == \"$2\") | $3"
 }
-# enc_state <site> <peer>: "<identity> <mode> <port> <encrypted>"
-enc_state() { enc_peer "$1" "$2" '"\(.identity_state) \(.tunnel) \(.port_state) \(.encrypted)"'; }
+# enc_state <site> <peer>: "<identity> <mode> <port> <encrypted>"; the mode
+# as the status shows it (wg inside WireGuard, else nat or direct).
+enc_state() {
+  enc_peer "$1" "$2" '"\(.identity_state) \(if .encrypted then "wg" else .tunnel end) \(.port_state) \(.encrypted // false)"'
+}
 # Seconds since the last WireGuard handshake with a peer (999: none).
 enc_handshake() { enc_peer "$1" "$2" '.wireguard.handshake_secs // 999'; }
 fresh_handshakes() { # fresh_handshakes <client>: both ends within 3 minutes
@@ -100,7 +103,7 @@ client_vlan c-natc2 20 10.20.0.32/24
 expect_ping c-natc1 10.20.0.11 "VLAN 20: natc1 reaches site3's client through WireGuard"
 expect_ping c-natc2 10.20.0.11 "VLAN 20: natc2 too"
 expect_ping c-natc1 10.20.0.32 "VLAN 20: the two reach each other through site3"
-check "site3: its tunnel to site1 is plain" test "$(enc_peer site3 site1 .encrypted)" = false
+check "site3: its tunnel to site1 is plain" test "$(enc_peer site3 site1 '.encrypted // false')" = false
 
 # At the NAT (its LAN): what the boxes send. At site3: its plain tunnel to site1.
 x nat "rm -f /tmp/enc.txt; (timeout 60 tcpdump -nqli $lan 'udp and (port 51822 or port 51823)' > /tmp/enc.txt 2>/dev/null) & sleep 1"
@@ -149,7 +152,7 @@ fi
 begin "Encryption: a tunnel switched to plain runs through NAT, and back"
 
 out=$(x site3 "wanderlan encrypt natc1 off --confirm" 2>&1)
-if grep -q 'plain' <<<"$out"; then
+if grep -q '^The tunnel between natc1 and site3 runs in the clear' <<<"$out"; then
   pass "site3 makes the tunnel to natc1 plain"
 else
   fail "unexpected output of wanderlan encrypt natc1 off: $out"
@@ -161,9 +164,10 @@ wait_for 30 "site3 learned where the plain tunnel packets of natc1 come from (th
 check "natc1 sends its tunnel packets from 51822 (nat=51822)" \
   x natc1 "wl-hooks \$(tun site3) egress | grep -qE '^wl e[0-9a-f]{8} .*nat=51822'"
 wait_for 30 "VLAN 20: natc1 reaches site3's client through the plain tunnel" ping_once c-natc1 10.20.0.11
-check "natc2 stays encrypted" test "$(enc_peer site3 natc2 .encrypted)" = true
+check "natc2 stays encrypted" test "$(enc_peer site3 natc2 '.encrypted // false')" = true
 out=$(x site3 "wanderlan encrypt natc1 on --confirm" 2>&1)
-if grep -q 'UDP 51823 must be open at "*site3' <<<"$out"; then
+if grep -q '^The tunnel between natc1 and site3 is encrypted' <<<"$out" &&
+  grep -qF 'WireGuard needs UDP open at site3 (port 51823).' <<<"$out"; then
   pass "site3 encrypts it again (and names the port to open)"
 else
   fail "unexpected output of wanderlan encrypt natc1 on: $out"
@@ -183,8 +187,12 @@ x router "ip link del fake94 2>/dev/null; ip link add fake94 address 02:00:00:00
             local 2001:db8:11::254 remote 2001:db8:11::10 dstport 51824 nolearning &&
           ip link add link fake94 name fake94.20 type vlan id 20 && ip link set fake94 up && ip link set fake94.20 up &&
           ip addr add 10.20.0.94/24 dev fake94.20"
+x site3 "rm -f /tmp/forged.txt; (timeout 30 tcpdump -nqli any 'udp port 51824 and src host 2001:db8:11::254' > /tmp/forged.txt 2>/dev/null) & sleep 1"
 xq router "ping -c 5 -i 0.2 -W 1 10.20.0.11"
-check "the forged frames did not get in (site3 never learned their MAC)" \
+x site3 "pkill -INT -x tcpdump; sleep 1"
+check "the forged frames reached site3 (UDP to 51824 from the router)" \
+  x site3 "[ \$(grep -c . /tmp/forged.txt) -gt 0 ]"
+check "they did not get in (site3 never learned their MAC)" \
   x site3 "! bridge fdb show | grep -qi '02:00:00:00:94:01'"
 check "c-site3 heard nothing of them" \
   x c-site3 "! ip neigh show | grep -qi '02:00:00:00:94:01'"
