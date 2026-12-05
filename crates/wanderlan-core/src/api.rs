@@ -102,6 +102,103 @@ pub enum Request {
     /// Closes ports a device opened at a breakout of this site (UPnP,
     /// NAT-PMP) → [`UpnpClosed`].
     UpnpClose(UpnpCloseParams),
+    /// The confirmed revisions of the network this site keeps, the newest
+    /// first → [`Vec<ChangeEntry>`].
+    Changes,
+    /// What a kept revision changed against the one kept before it →
+    /// [`RevisionDiff`].
+    ChangeDiff(RevisionParams),
+    /// The network of a kept revision as text, with the signatures it had
+    /// (header lines) → [`KeptRevision`].
+    RevisionText(RevisionParams),
+}
+
+/// Parameters of [`Request::ChangeDiff`] and [`Request::RevisionText`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionParams {
+    /// The revision of the network.
+    pub revision: u64,
+}
+
+/// How a revision of the network came to this site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    /// Made here: by a user (TUI/CLI), or by the daemon itself (its
+    /// identity claimed, signatures counted on).
+    Local,
+    /// Taken over from a peer.
+    Sync,
+    /// A new site joined with an invitation of this site.
+    Join,
+    /// The files in the configuration directory, edited by hand.
+    Files,
+}
+
+/// A confirmed revision of the network, as this site keeps it (see
+/// [`Request::Changes`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeEntry {
+    /// The revision.
+    pub revision: u64,
+    /// When this site confirmed it (ms since the Unix epoch).
+    pub time_ms: u64,
+    /// How it came.
+    pub source: ChangeKind,
+    /// The peer it came through (a sync), or the site that joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The sites that signed its changes (the signatures numbered with
+    /// the revision).
+    #[serde(default)]
+    pub signers: Vec<String>,
+    /// The Unix user who made it (a change made here over the API; kept on
+    /// this box only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Lines of `network.toml` added against the revision kept before it.
+    pub added: usize,
+    /// Lines removed.
+    pub removed: usize,
+    /// The fingerprint of the network.
+    pub fingerprint: String,
+}
+
+impl ChangeEntry {
+    /// How it came, in words: `here by alex`, `via hq`, `lab joined`,
+    /// `files edited`.
+    pub fn how(&self) -> String {
+        match (self.source, &self.via, &self.user) {
+            (ChangeKind::Local, _, Some(user)) => format!("here by {user}"),
+            (ChangeKind::Local, _, None) => "here".into(),
+            (ChangeKind::Sync, Some(peer), _) => format!("via {peer}"),
+            (ChangeKind::Sync, None, _) => "from a peer".into(),
+            (ChangeKind::Join, Some(site), _) => format!("{site} joined"),
+            (ChangeKind::Join, None, _) => "a site joined".into(),
+            (ChangeKind::Files, ..) => "files edited".into(),
+        }
+    }
+}
+
+/// Result of [`Request::ChangeDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionDiff {
+    /// The revision.
+    pub revision: u64,
+    /// The revision kept before it (none: it is the oldest kept, the diff
+    /// shows all of it).
+    pub previous: Option<u64>,
+    /// Unified diff of `network.toml` (without the signatures).
+    pub diff: String,
+}
+
+/// Result of [`Request::RevisionText`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptRevision {
+    /// The revision.
+    pub revision: u64,
+    /// `network.toml` of that revision, its signatures as header lines.
+    pub network: String,
 }
 
 impl Request {

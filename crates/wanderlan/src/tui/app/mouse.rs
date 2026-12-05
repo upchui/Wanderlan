@@ -118,6 +118,7 @@ impl App {
                             Modal::Help { .. }
                                 | Modal::Messages { .. }
                                 | Modal::Measurement { .. }
+                                | Modal::Change { .. }
                                 | Modal::Review(_)
                                 | Modal::Peer { .. }
                                 | Modal::Vlan { .. }

@@ -42,6 +42,8 @@ every option, and every key of the configuration files; `wanderlan
 | `wanderlan forward remove\|on\|off <site> <number\|name>` | Remove a port forward, or switch it on or off (it stays in the list) |
 | `wanderlan apply [--network F] [--local F]` | Apply files (default: those in `/etc/wanderlan`); `--dry-run` needs the files |
 | `wanderlan confirm` / `wanderlan rollback` | Confirm or revert the pending change |
+| `wanderlan history [<revision>] [-n\|--count N] [--json]` | The [changes of the network](everyday-tasks.md) this site kept (the last 100 revisions): when each was confirmed here, how it came (made here and by which Unix user, via a peer, a site that joined, the files edited by hand), which sites signed it and how many lines it changed; the newest 20 by default. With a revision: what it changed, a diff against the revision kept before it |
+| `wanderlan revert <revision>` / `wanderlan revert --to <revision>` | Take back the change of a revision; the changes after it stay. Refused where a later change changed the same part again (it names it): then `--to` puts the whole network back as it was at a revision, later changes and the sites added since included |
 | `wanderlan validate <network.toml> [--local <local.toml>] [--json]` | Check files without applying them; exit code 1 with errors |
 | `wanderlan kernel [--json]` | What this kernel has for wanderlan: each module (loaded, built in, loadable, missing) and which function works here, and what it lacks where it does not; without the daemon, also before setting up; as root also whether the BPF programs can read the frames directly (without `CAP_PERFMON`; else they go through helpers), whether they can hang on TCX links (and why not), and the programs of wanderlan on the interfaces now (TCX or cls_bpf), with what of other software runs before them. Exit code 1 if wanderlan cannot run on it |
 | `wanderlan init [--dir D] [--force]` / `wanderlan export` | Print or write the example configuration / print the running `network.toml` |
@@ -54,7 +56,7 @@ every option, and every key of the configuration files; `wanderlan
 
 Commands that change the configuration (`apply`, `new`, `online`,
 `offline`, `manage`, `role`, `rename`, `site`, `vlans`, `map`, `trunk`,
-`own-vlans`, `tunnel-vlans`, `breakout`, `forward`, `settings`) take the
+`own-vlans`, `tunnel-vlans`, `breakout`, `forward`, `settings`, `revert`) take the
 same three flags: `--confirm` confirms right away, except where the change
 attaches a trunk port that carries the box's addresses, its default route
 or the tunnel packets (one is attached already where it is in a trunk of

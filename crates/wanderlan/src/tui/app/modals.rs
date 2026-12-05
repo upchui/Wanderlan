@@ -137,6 +137,31 @@ impl App {
                 };
                 Some(Modal::Measurement { scroll })
             }
+            Modal::Change {
+                revision,
+                lines,
+                scroll,
+            } => {
+                let max = lines.as_ref().map_or(0, |l| {
+                    u16::try_from(l.len().saturating_sub(1)).unwrap_or(u16::MAX)
+                });
+                let scroll = match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return None,
+                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1),
+                    KeyCode::PageUp => scroll.saturating_sub(10),
+                    KeyCode::PageDown => scroll.saturating_add(10),
+                    KeyCode::Home => 0,
+                    KeyCode::End => max,
+                    _ => scroll,
+                }
+                .min(max);
+                Some(Modal::Change {
+                    revision,
+                    lines,
+                    scroll,
+                })
+            }
             Modal::Messages { scroll } => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'M') => None,
                 KeyCode::Up | KeyCode::Char('k') => Some(Modal::Messages {

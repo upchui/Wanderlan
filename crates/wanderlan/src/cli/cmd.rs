@@ -1,6 +1,7 @@
 //! The subcommands, by what they work on.
 
 pub(super) mod breakout;
+pub(super) mod changes;
 pub(super) mod files;
 pub(super) mod forward;
 pub(super) mod inspect;

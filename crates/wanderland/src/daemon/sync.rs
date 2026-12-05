@@ -638,6 +638,10 @@ impl Controller {
         );
         self.follow_lineage(&cfg.network, None);
         self.confirmed = Some(cfg.clone());
+        self.note_revision(Some(Origin {
+            via: Some(self.peer_label(peer)),
+            ..Origin::new(api::ChangeKind::Sync)
+        }));
         self.set_config(Some(cfg));
     }
 

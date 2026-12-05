@@ -488,6 +488,40 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<ForwardAction>,
     },
+    /// The changes of the network this site kept (its last 100 revisions):
+    /// when each was confirmed here, how it came (made here and by whom,
+    /// via a peer, a join, the files), which sites signed it and how many
+    /// lines it changed. With a revision: what it changed.
+    ///
+    /// Example: `wanderlan history`, `wanderlan history 42`.
+    History {
+        /// Show what this revision changed against the one kept before it.
+        revision: Option<u64>,
+        /// Show the newest so many.
+        #[arg(short = 'n', long, default_value_t = 20)]
+        count: usize,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take back the change that made a revision; the changes after it stay
+    /// (refused where one of them changed the same part again). With --to:
+    /// the whole network as it was at a revision (later changes and the
+    /// sites added since go). Applied like every change: who may change
+    /// what and the signatures count.
+    ///
+    /// Example: `wanderlan revert 42 --dry-run`, `wanderlan revert --to 41`.
+    Revert {
+        /// The revision whose change is taken back (`wanderlan history`
+        /// lists them).
+        #[arg(required_unless_present = "to", conflicts_with = "to")]
+        revision: Option<u64>,
+        /// Put the whole network back as it was at this revision.
+        #[arg(long, value_name = "REVISION")]
+        to: Option<u64>,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
 }
 
 /// How a change is applied: the flags every command that changes the

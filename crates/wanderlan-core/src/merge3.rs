@@ -79,6 +79,37 @@ pub fn merge3_with(
     }
 }
 
+/// The network `now` without the change that made revision `at` from
+/// `before` (the revision before it), unit by unit: what later changes
+/// changed stays, sites added since too. `Err`: what later changes changed
+/// again of what that change changed, in words; it cannot be taken back
+/// alone. The result has the revision of `now`.
+pub fn revert(at: &Network, before: &Network, now: &Network) -> Result<Network, Vec<String>> {
+    let m = merge3(at, now, before);
+    if !m.conflicts.is_empty() {
+        return Err(m.conflicts);
+    }
+    let mut network = m.network;
+    network.revision = now.revision;
+    Ok(network)
+}
+
+/// The whole network as it was at `at`, with the identities its sites took
+/// since (as `now` has them) and the revision of `now`; and the sites of
+/// `now` it lacks (added later, they go), by name.
+pub fn revert_to(at: &Network, now: &Network) -> (Network, Vec<String>) {
+    let (mut network, _) = rekeyed(at, now);
+    network.revision = now.revision;
+    network.canonicalize();
+    let gone = now
+        .sites
+        .iter()
+        .filter(|s| network.site(s.id).is_none())
+        .map(|s| now.label(s.id))
+        .collect();
+    (network, gone)
+}
+
 /// True if the site `id` is the same in `a` and `b`, all its units.
 fn same_site(a: &Network, b: &Network, id: SiteId) -> bool {
     Unit::of_site(id)

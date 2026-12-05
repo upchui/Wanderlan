@@ -10,6 +10,36 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `wanderlan revert` takes a change back
+
+- `wanderlan revert <revision>` takes back the change that made a
+  revision and keeps the changes after it; where one of them changed the
+  same part again (a site, its tunnel, the settings of the network), it
+  is refused and names the part. `wanderlan revert --to <revision>` puts
+  the whole network back as it was at a revision; the sites that joined
+  since go, and it names them. Both are a change like any other
+  (`--dry-run`, `--confirm`, `--timeout`): who may change what counts,
+  and so do the signatures. `wanderlan rollback` still takes back the
+  change that waits for confirmation.
+- In the Log view of the terminal UI, `h` switches to the changes of the
+  network and back; `Enter` shows what one changed, coloured as in the
+  review.
+
+### `wanderlan history` shows the changes of the network
+
+- No site kept what changed in the network: the diff of a change went to
+  the user who applied it, and the log named only the peer a change came
+  through. Every site now keeps each confirmed revision (the last 100, at
+  most 10 MiB of texts) in its state directory: the network with its
+  signatures, when it was confirmed here, how it came (made here, via a
+  peer, a site that joined, the files edited by hand), which sites signed
+  it, the Unix user who made it here (kept on this box only) and how many
+  lines it changed. `wanderlan history [--json] [-n N]` lists them, the
+  newest first; `wanderlan history <revision>` shows what one changed. A
+  reset removes them.
+- The log names who signed a change from a peer:
+  `Revision 42 from "office" (via "hq") was applied (3 system changes)`.
+
 ### `--json` for every command that lists, and the API of the daemon described
 
 - `wanderlan log`, `breakout` (without arguments), `upnp list`,

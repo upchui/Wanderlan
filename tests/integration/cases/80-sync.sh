@@ -26,6 +26,26 @@ check "site5 kept its own local.toml" x site5 "grep -q '^self = \".*\"  # site5\
 wait_for 30 "site1 reports all peers in sync" \
   x site1 "wanderlan status --json | jq -e '[.peers[].in_sync] | all'"
 
+begin "History: every site keeps the change and who signed it; a revert is a change"
+
+history_of() { x "$1" "wanderlan history --json" | jq -r "$2"; }
+wait_eq 30 "site3 keeps revision $want, from a peer, signed by site2" "$want sync site2" \
+  history_of site3 '.[0] | "\(.revision) \(.source) \(.signers | join(","))"'
+check "site2 keeps it as made there by its user" \
+  test "$(history_of site2 '.[0] | "\(.revision) \(.source) \(.user)"')" = "$want local root"
+check "the log of site3 names the signer" \
+  x site3 "wanderlan log | grep -q 'Revision $want from \"site2\"'"
+check "wanderlan history <revision> shows what it changed" \
+  x site3 "wanderlan history $want | grep -q '^+vlans = \"10-60\"'"
+out=$(x site3 "wanderlan revert $want --dry-run" 2>&1)
+if grep -q '^-vlans = "10-60"' <<<"$out" && grep -q '^+vlans = "10-50"' <<<"$out" &&
+  grep -q 'Nothing applied (dry run)' <<<"$out"; then
+  pass "wanderlan revert --dry-run shows the change taken back"
+else
+  fail "unexpected revert --dry-run output: $out"
+fi
+check "the dry run leaves nothing pending" test "$(jqs site3 .pending)" = null
+
 begin "Sync: changes based on an outdated revision are refused"
 
 network_old=$(x site3 "wanderlan export" | sed 's/^vlans = .*/vlans = "10-55"/')

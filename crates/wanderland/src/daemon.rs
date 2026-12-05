@@ -63,6 +63,7 @@ use crate::host::Host;
 use crate::invites::{Invite, Invites};
 use crate::keepalive;
 use crate::probe::{self, PeerKeys, ProbeConfig, ProbeEvent, ProbeTable};
+use crate::revisions::{Origin, Revisions};
 use crate::shared_switch;
 use crate::stats::{self, Rates, VlanRates};
 use crate::sync_net::{self, Offer};
@@ -163,6 +164,8 @@ pub enum Input {
         request: Request,
         /// Where to send the result.
         reply: oneshot::Sender<Result<serde_json::Value, ApiError>>,
+        /// The Unix user who sent it (for a change: its history).
+        user: Option<String>,
     },
     /// A result of the probe service.
     Probe(ProbeEvent),
@@ -368,6 +371,8 @@ struct Pending {
     graced: Vec<SiteId>,
     /// The signatures that come with it (received, or signed here).
     records: Option<Incoming>,
+    /// The Unix user who made it (a change made here over the API).
+    user: Option<String>,
 }
 
 /// Learned MAC addresses per bridge port index.
@@ -491,6 +496,10 @@ struct Controller {
     /// The signatures of the network in effect and its stage (see
     /// [`signing`]).
     signing: Signing,
+    /// The confirmed revisions kept (see [`crate::revisions`]).
+    revisions: Revisions,
+    /// The Unix user of the API request being handled.
+    api_user: Option<String>,
     /// The FDB as read last, for the status.
     /// The MAC addresses per port as counted last, for the status.
     fdb_cache: std::sync::Mutex<Option<(Instant, MacCounts)>>,
@@ -848,6 +857,7 @@ impl Controller {
             ),
         ]);
         let invites = Invites::load(paths.invites());
+        let revisions = Revisions::load(&paths.state_dir);
         let upnp_saved = crate::upnp::load(&paths.upnp());
         // What was measured before the restart: `shape = "auto"` has its
         // rate at once.
@@ -893,6 +903,8 @@ impl Controller {
             inputs: inputs_tx.clone(),
             sync: SyncState::new(Instant::now()),
             signing: Signing::default(),
+            revisions,
+            api_user: None,
             fdb_cache: std::sync::Mutex::new(None),
             config_id: 0,
             derived: std::sync::Mutex::new(None),
@@ -1081,6 +1093,7 @@ async fn remove_network(
     let asked = networks[at].inputs.send(Input::Api {
         request: Request::Reset,
         reply,
+        user: None,
     });
     if asked.await.is_err() {
         return Err(ApiError::new(format!("network \"{name}\" does not answer")));
@@ -1520,6 +1533,8 @@ impl Controller {
             self.files_lineage(saved.as_ref(), &cfg.network, edit);
         }
         self.confirmed = cfg.clone();
+        // (The same revision as kept last: nothing new.)
+        self.note_revision(Some(Origin::new(api::ChangeKind::Files)));
         // An edit by hand is a change of this site: signed as such. The
         // same file may be at other sites already: they get the signatures
         // with the next revision.
@@ -1722,6 +1737,7 @@ impl Controller {
         ));
         self.follow_lineage(&cfg.network, None);
         self.confirmed = Some(cfg.clone());
+        self.note_revision(Some(Origin::new(api::ChangeKind::Local)));
         // (A peer that knows this site only by its name fetches the claim
         // at once, with the answer to its hello.)
         self.switch_signed(Some(cfg), |c| {
@@ -1954,6 +1970,7 @@ impl Controller {
             }
             self.files_lineage(known.as_ref(), &cfg.network, edit);
             self.confirmed = Some(cfg.clone());
+            self.note_revision(Some(Origin::new(api::ChangeKind::Files)));
             self.switch_signed(Some(cfg), |c| {
                 c.settle_signing(known.as_ref().filter(|_| edit), edit, false, None);
             });
@@ -2294,18 +2311,22 @@ impl Controller {
             Input::Api {
                 request: Request::Join(params),
                 reply,
+                ..
             } => self.start_join(params, reply),
             Input::Api {
                 request: Request::Speedtest(params),
                 reply,
+                ..
             } => self.start_speedtest(&params, reply),
             Input::Api {
                 request: Request::Perf(params),
                 reply,
+                ..
             } => self.start_perf(&params, reply),
             Input::Api {
                 request: Request::Tune(params),
                 reply,
+                ..
             } => self.start_tune(&params, reply),
             Input::TuningStarted { peer } => {
                 self.tuning_running(peer, false);
@@ -2346,8 +2367,14 @@ impl Controller {
             Input::PmtuOf { peer, reply } => {
                 let _ = reply.send(self.runtime.pmtu.get(&peer).copied());
             }
-            Input::Api { request, reply } => {
+            Input::Api {
+                request,
+                reply,
+                user,
+            } => {
+                self.api_user = user;
                 let result = self.api(request).await;
+                self.api_user = None;
                 let _ = reply.send(result);
             }
             Input::JoinRequest {
@@ -3142,6 +3169,13 @@ impl Controller {
             Request::Networks | Request::AddNetwork(_) | Request::RemoveNetwork(_) => Err(
                 ApiError::new("the networks of the box are handled by the daemon itself"),
             ),
+            Request::Changes => to_value(&self.revisions.list()),
+            Request::ChangeDiff(p) => {
+                to_value(&self.revisions.diff(p.revision).map_err(ApiError::new)?)
+            }
+            Request::RevisionText(p) => {
+                to_value(&self.revisions.text(p.revision).map_err(ApiError::new)?)
+            }
         }
     }
 

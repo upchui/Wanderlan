@@ -148,6 +148,23 @@ bytes and packets, the MAC addresses behind each port, a graph, where the
 VLAN is on the trunk (mapped or not), which tunnels carry it and where this
 site passes it on. `m` shows its MAC table. CLI: `wanderlan vlan 20`.
 
+**Undo a change.** A change that waits for confirmation goes back with `r`
+or `wanderlan rollback`. Every confirmed revision of the network is kept on
+each site (the last 100): Log (`7`), `h` lists them, the newest first, with
+when each was confirmed here, how it came (made here and by which Unix
+user, via a neighbour, a site that joined, the files edited by hand), which
+sites signed it and how many lines it changed; `Enter` shows what one
+changed. CLI: `wanderlan history`, `wanderlan history 42` (what revision 42
+changed). `wanderlan revert 42` takes that change back and keeps the later
+ones; where a later change changed the same part again (the same site, its
+tunnel, the settings of the network), it is refused and names the part.
+`wanderlan revert --to 41` puts the whole network back as it was at
+revision 41: the later changes go too, and so do the sites that joined
+since (it names them). Both are a new change like any other (`--dry-run`
+shows it first): who may change what counts, and a part of another site
+that this site may not sign is refused (see
+[Signed changes](concepts.md#signed-changes)). A reset removes the history.
+
 **Start over on a site.** Setup (`9`), `R`, or `sudo wanderlan reset`: the
 bridges, tunnels, all rules, the configuration and the invitations are
 removed and the site is unconfigured again, like after the installation.

@@ -58,8 +58,19 @@ pub fn file_diff(
         &format!("{name} ({new_label})"),
         new,
     );
-    let mut lines: Vec<DiffLine> = text
-        .lines()
+    let mut lines = unified_lines(&text);
+    name_hunks(
+        &mut lines,
+        &sections(old, top, names),
+        &sections(new, top, names),
+    );
+    lines
+}
+
+/// The lines of a unified diff (two header lines first), each with its
+/// kind.
+pub fn unified_lines(text: &str) -> Vec<DiffLine> {
+    text.lines()
         .enumerate()
         .map(|(i, line)| {
             let kind = if i < 2 {
@@ -77,13 +88,7 @@ pub fn file_diff(
             };
             DiffLine::new(kind, line)
         })
-        .collect();
-    name_hunks(
-        &mut lines,
-        &sections(old, top, names),
-        &sections(new, top, names),
-    );
-    lines
+        .collect()
 }
 
 /// The section each line of a configuration text is in: named by the

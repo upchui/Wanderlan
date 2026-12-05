@@ -391,6 +391,15 @@ pub enum Modal {
         /// Selected row.
         selected: usize,
     },
+    /// What a kept revision of the network changed (from the log, `h`).
+    Change {
+        /// The revision.
+        revision: u64,
+        /// The diff; `None` until it came.
+        lines: Option<Vec<crate::tui::diff::DiffLine>>,
+        /// First visible line.
+        scroll: u16,
+    },
 }
 
 /// A measurement (`P`: perf of this box, `S`: speed test to a peer): one at
@@ -463,6 +472,10 @@ pub enum Reply {
     Speedtest(Box<wanderlan_core::api::SpeedtestResult>),
     /// Answer to `upnp_close`.
     UpnpClosed(wanderlan_core::api::UpnpClosed),
+    /// Answer to `changes`.
+    Changes(Vec<wanderlan_core::api::ChangeEntry>),
+    /// Answer to `change_diff`.
+    ChangeDiff(wanderlan_core::api::RevisionDiff),
     /// An empty answer.
     Done,
 }
@@ -563,6 +576,8 @@ pub struct Scrolls {
     pub forwards: list::Scroll,
     /// The ports of a breakout (UPnP).
     pub upnp_ports: list::Scroll,
+    /// The changes of the network (in the log).
+    pub changes: list::Scroll,
     /// Largest scroll offset of the help screen at its last size.
     pub help_max: std::cell::Cell<u16>,
     /// Largest scroll offset of the measurement window at its last size.

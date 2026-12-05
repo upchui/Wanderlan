@@ -9,7 +9,7 @@ use ratatui::widgets::{Clear, Paragraph};
 
 use super::{diagnostic_line, diagnostic_text, titled};
 use crate::tui::app::{App, Origin, Review, ReviewState};
-use crate::tui::diff::DiffKind;
+use crate::tui::diff::{DiffKind, DiffLine};
 use crate::tui::{format, theme};
 
 /// Rows of the footer at most.
@@ -66,21 +66,7 @@ pub fn draw(frame: &mut Frame, app: &App, review: &Review, area: Rect) {
             }
             lines
         }
-        _ => review
-            .lines
-            .iter()
-            .map(|l| {
-                let style = match l.kind {
-                    DiffKind::Header => theme::bold(),
-                    DiffKind::Hunk => Style::new().fg(Color::Cyan),
-                    DiffKind::Added => theme::ok(),
-                    DiffKind::Removed => theme::bad(),
-                    DiffKind::Context => Style::new(),
-                    DiffKind::Note => theme::dim(),
-                };
-                Line::styled(l.text.clone(), style)
-            })
-            .collect(),
+        _ => review.lines.iter().map(diff_line).collect(),
     };
     let total = lines.len();
     frame.render_widget(Paragraph::new(lines).scroll((review.scroll, 0)), main);
@@ -92,6 +78,53 @@ pub fn draw(frame: &mut Frame, app: &App, review: &Review, area: Rect) {
         total,
         usize::from(review.scroll),
         usize::from(main.height),
+    );
+}
+
+/// A line of a diff, coloured by its kind.
+fn diff_line(line: &DiffLine) -> Line<'static> {
+    let style = match line.kind {
+        DiffKind::Header => theme::bold(),
+        DiffKind::Hunk => Style::new().fg(Color::Cyan),
+        DiffKind::Added => theme::ok(),
+        DiffKind::Removed => theme::bad(),
+        DiffKind::Context => Style::new(),
+        DiffKind::Note => theme::dim(),
+    };
+    Line::styled(line.text.clone(), style)
+}
+
+/// What a kept revision of the network changed (from the log), coloured
+/// as the review shows a diff.
+pub fn change(
+    frame: &mut Frame,
+    revision: u64,
+    lines: Option<&[DiffLine]>,
+    scroll: u16,
+    area: Rect,
+) {
+    frame.render_widget(Clear, area);
+    let block = titled(format!(" Revision {revision}: what it changed "));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines: Vec<Line> = match lines {
+        None => vec![Line::styled("Asking the daemon ...", theme::dim())],
+        Some([]) => vec![Line::styled(
+            "It changed nothing in network.toml but its number.",
+            theme::dim(),
+        )],
+        Some(lines) => lines.iter().map(diff_line).collect(),
+    };
+    let total = lines.len();
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
+    super::list::scrollbar(
+        frame,
+        inner,
+        0,
+        0,
+        total,
+        usize::from(scroll),
+        usize::from(inner.height),
     );
 }
 

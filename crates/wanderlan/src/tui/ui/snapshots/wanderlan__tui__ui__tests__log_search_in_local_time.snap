@@ -25,4 +25,4 @@ expression: render(&app)
 "│                                                                              │"
 "└──────────────────────────────────────────────────────────────────────────────┘"
 "                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
-" l level  p peer  t UTC/local  End follow  / search  1-9 views  ? more  q quit  "
+" h changes  l level  p peer  t UTC/local  End follow  / search  ? more  q quit  "

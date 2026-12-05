@@ -189,8 +189,16 @@ pub const SECTIONS: &[Section] = &[
             ("t", "local time / UTC"),
             ("Up/Down, PgUp/PgDn", "scroll"),
             ("End / Home", "follow new events / oldest event"),
+            ("h", "the changes of the network instead (and back)"),
+            (
+                "Changes: Enter",
+                "what the chosen revision changed (a diff)",
+            ),
         ],
-        text: "",
+        text: "The changes are the revisions of the network this site kept (the last \
+               100): when each was confirmed here, how it came (made here and by which \
+               user, via a peer, a join, the files), which sites signed it and how many \
+               lines it changed. `wanderlan revert` takes one back.",
     },
     Section {
         title: "8 Settings",
@@ -395,7 +403,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 vec![("y/Enter", "yes"), ("n/Esc", "no")]
             }
             Modal::Ask(_) => vec![("y", "yes"), ("n/Enter/Esc", "no")],
-            Modal::Messages { .. } | Modal::Measurement { .. } => {
+            Modal::Messages { .. } | Modal::Measurement { .. } | Modal::Change { .. } => {
                 vec![("Up/Down", "scroll"), ("Esc", "close")]
             }
             Modal::Uplinks(_) => vec![("Up/Down", "choose"), ("Enter", "take it"), ("Esc", "back")],
@@ -574,7 +582,14 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("o", "order"),
                 ("PgUp/PgDn", "page"),
             ],
+            View::Log if app.log.show_changes => vec![
+                ("Enter", "diff"),
+                ("h", "events"),
+                ("t", "UTC/local"),
+                ("Up/Down", "choose"),
+            ],
             View::Log => vec![
+                ("h", "changes"),
                 ("l", "level"),
                 ("p", "peer"),
                 ("t", "UTC/local"),

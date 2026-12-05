@@ -245,3 +245,50 @@ fn a_view_changed_from_an_older_one_keeps_the_newer_changes() {
     assert!(rebase_view(&history, &now, real(3), &pushed, &current).is_none());
     assert!(rebase_view(&Known::default(), &now, real(3), &pushed, &anc).is_none());
 }
+
+/// `wanderlan revert`: one change taken back, a later one kept; a unit a
+/// later change changed again refuses it (`--to` takes the whole network
+/// back, the sites added since go).
+#[test]
+fn a_revision_is_reverted_alone_unless_changed_again() {
+    // Revision 8 takes b offline and maps VLAN 10 at a; revision 9 sets
+    // the MSS and adds a site.
+    let before = base();
+    let mut at = before.clone();
+    at.revision = 8;
+    at.site_mut(real(3)).unwrap().online = false;
+    at.maps.push(map(2, 110, 10));
+    let mut now = at.clone();
+    now.revision = 9;
+    now.mss = Some(1300);
+    now.sites.push(site("new", 9));
+    let reverted = revert(&at, &before, &now).unwrap();
+    assert_eq!(reverted.revision, 9, "the revision of now");
+    assert!(reverted.site(real(3)).unwrap().online);
+    assert!(reverted.maps.is_empty());
+    assert_eq!(reverted.mss, Some(1300), "the later change stays");
+    assert!(
+        reverted.site(real(9)).is_some(),
+        "so does the site added since"
+    );
+    // Reverting the later one keeps revision 8.
+    let without_9 = revert(&now, &at, &now).unwrap();
+    assert_eq!(without_9.mss, None);
+    assert!(without_9.site(real(9)).is_none());
+    assert!(!without_9.site(real(3)).unwrap().online);
+    // b changed again since (its VLANs, the same unit as its online
+    // state): refused, naming it.
+    let mut again = now.clone();
+    again.site_mut(real(3)).unwrap().vlans = Some(vlans("10"));
+    let refused = revert(&at, &before, &again).unwrap_err();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("site \"b\""), "{refused:?}");
+    // The whole network as at revision 7: the new site goes.
+    let (to, gone) = revert_to(&before, &again);
+    assert_eq!(gone, ["new"]);
+    assert_eq!(to.revision, 9);
+    assert!(to.site(real(9)).is_none());
+    assert!(to.site(real(3)).unwrap().online);
+    assert_eq!(to.site(real(3)).unwrap().vlans, None);
+    assert_eq!((to.mss, to.maps.len()), (None, 0));
+}

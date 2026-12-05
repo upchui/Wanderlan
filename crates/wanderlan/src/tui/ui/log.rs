@@ -1,13 +1,14 @@
-//! View 7: the event log, newest at the bottom.
+//! View 7: the event log, newest at the bottom; or the changes of the
+//! network (`h`), the newest at the top.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Cell, Paragraph, Row, Table};
 use wanderlan_core::api::{Event, Level};
 
-use super::titled;
+use super::{list, titled};
 use crate::tui::log::{LogState, level_name};
 use crate::tui::{format, theme};
 
@@ -16,7 +17,11 @@ const PEER_WIDTH: usize = 12;
 /// Columns before the message: time, level, peer.
 const PREFIX_WIDTH: usize = 9 + 6 + PEER_WIDTH + 1;
 
-pub fn draw(frame: &mut Frame, log: &LogState, area: Rect) {
+pub fn draw(frame: &mut Frame, log: &LogState, changes: &list::Scroll, area: Rect) {
+    if log.show_changes {
+        draw_changes(frame, log, changes, area);
+        return;
+    }
     let search = u16::from(log.text.is_shown());
     let [filters, text, list] = Layout::vertical([
         Constraint::Length(1),
@@ -96,6 +101,89 @@ pub fn draw(frame: &mut Frame, log: &LogState, area: Rect) {
     // By events: how many lie above the window and how many it shows.
     let shown = end - start;
     super::list::scrollbar(frame, list, 1, 1, events.len(), start, shown);
+}
+
+/// The changes of the network this site kept, the newest first.
+fn draw_changes(frame: &mut Frame, log: &LogState, scroll: &list::Scroll, area: Rect) {
+    let [head, table] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
+    let list = log.changes.as_deref().unwrap_or_default();
+    let line = Line::from(vec![
+        Span::styled(" Changes of the network", theme::bold()),
+        Span::styled(
+            format!(
+                "  {} revisions kept  Enter: what one changed  h: the events",
+                list.len()
+            ),
+            theme::dim(),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), head);
+    let now = list.first().map_or(0, |e| e.time_ms);
+    let zone = log.offset_at(now).1;
+    let block = titled(if zone == "UTC" {
+        " Changes (times in UTC) ".to_string()
+    } else {
+        format!(" Changes (local time, {zone}; t: UTC) ")
+    });
+    let text = match &log.changes {
+        None => Some(" Asking the daemon ..."),
+        Some(l) if l.is_empty() => {
+            Some(" No changes kept yet: every confirmed revision is kept from now on.")
+        }
+        Some(_) => None,
+    };
+    if let Some(text) = text {
+        frame.render_widget(
+            Paragraph::new(Line::styled(text, theme::dim())).block(block),
+            table,
+        );
+        return;
+    }
+    let headers = ["REVISION", "CONFIRMED", "HOW", "SIGNED BY", "LINES"];
+    let cells: Vec<Vec<String>> = list
+        .iter()
+        .map(|e| {
+            let (date, time) = format::clock_at(e.time_ms, log.offset_at(e.time_ms).0);
+            vec![
+                e.revision.to_string(),
+                format!("{date} {time}"),
+                e.how(),
+                if e.signers.is_empty() {
+                    "-".to_string()
+                } else {
+                    e.signers.join(", ")
+                },
+                format!("+{} -{}", e.added, e.removed),
+            ]
+        })
+        .collect();
+    let widths = list::fit_widths(
+        table.width.saturating_sub(2),
+        &headers,
+        &cells,
+        &[8, 19, 24, usize::MAX, 12],
+        3,
+    );
+    let rows: Vec<Row> = cells
+        .into_iter()
+        .map(|c| Row::new(c.into_iter().map(Cell::from).collect::<Vec<_>>()))
+        .collect();
+    let total = rows.len();
+    // PgUp/PgDn move by what fits.
+    log.window
+        .set(usize::from(table.height.saturating_sub(3)).max(1));
+    list::show(
+        frame,
+        Table::new(rows, widths.into_iter().map(Constraint::Length))
+            .header(Row::new(headers.to_vec()).style(theme::header()))
+            .block(block)
+            .row_highlight_style(theme::selected()),
+        table,
+        scroll,
+        Some(log.change_selected.min(total.saturating_sub(1))),
+        total,
+        list::BOXED,
+    );
 }
 
 fn event_lines(event: &Event, time: &str, width: usize) -> Vec<Line<'static>> {

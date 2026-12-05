@@ -96,6 +96,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
             }
             Modal::Networks { selected } => details::networks(frame, app, *selected, body),
             Modal::Measurement { scroll } => popup::measurement(frame, app, *scroll, body),
+            Modal::Change {
+                revision,
+                lines,
+                scroll,
+            } => review::change(frame, *revision, lines.as_deref(), *scroll, body),
         }
     }
 }
@@ -147,7 +152,7 @@ fn draw_body(frame: &mut Frame, app: &App, area: Rect) {
         View::Sites => sites::draw(frame, app, area),
         View::Vlans => vlans::draw(frame, app, area),
         View::Macs => macs::draw(frame, &app.macs, &app.scrolls.macs, area),
-        View::Log => log::draw(frame, &app.log, area),
+        View::Log => log::draw(frame, &app.log, &app.scrolls.changes, area),
         View::Setup => wizard::draw(frame, app, area),
         View::Settings => settings::draw(frame, app, area),
         View::Breakout => breakout::draw(frame, app, area),

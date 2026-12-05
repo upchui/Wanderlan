@@ -334,6 +334,12 @@ async fn perform(client: &Client, request: Request) -> Result<Reply, ClientError
         r @ Request::Perf(_) => Reply::Perf(Box::new(client.call(r).await?)),
         r @ Request::Speedtest(_) => Reply::Speedtest(Box::new(client.call(r).await?)),
         r @ Request::UpnpClose(_) => Reply::UpnpClosed(client.call(r).await?),
+        r @ Request::Changes => Reply::Changes(client.call(r).await?),
+        r @ Request::ChangeDiff(_) => Reply::ChangeDiff(client.call(r).await?),
+        r @ Request::RevisionText(_) => {
+            let _: api::KeptRevision = client.call(r).await?;
+            Reply::Done
+        }
         r @ (Request::Rollback
         | Request::Unblock(_)
         | Request::ProbeNow

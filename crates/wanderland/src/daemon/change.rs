@@ -1,7 +1,7 @@
 //! Changes of the configuration: checked, applied, confirmed or rolled back;
 //! and the reset of a network.
 
-use wanderlan_core::api::{Applied, ConfigTexts, Confirmed, Validation};
+use wanderlan_core::api::{Applied, ChangeKind, ConfigTexts, Confirmed, Validation};
 use wanderlan_core::config::{Diagnostic, unified_diff};
 use wanderlan_core::merge3;
 use wanderlan_core::policy;
@@ -134,6 +134,8 @@ impl Controller {
         // (`set_config(None)` put every peer in grace: none after a reset.)
         self.sync = SyncState::new(Instant::now());
         self.signing = Signing::default();
+        // (Their files go with the state directory.)
+        self.revisions.clear();
         self.flushes.clear();
         self.invites.clear();
         self.join_failures.clear();
@@ -544,6 +546,14 @@ impl Controller {
             .unwrap_or(cfg.commit_timeout())
             .clamp(MIN_TIMEOUT, config::COMMIT_TIMEOUT_RANGE.1);
         let fingerprint = config::fingerprint(&cfg.network);
+        // Who signed a change that came from a peer (the log names them).
+        let revision = cfg.network.revision;
+        let signers = match (&source, &records) {
+            (ChangeSource::Sync { .. }, Some(incoming)) => {
+                crate::revisions::signers(&cfg.network, &incoming.records)
+            }
+            _ => Vec::new(),
+        };
         let previous = self.config.clone();
         // Before it is applied: a restart while it is (even one it causes)
         // starts from the confirmed copy, not from the edit. Without the
@@ -569,12 +579,27 @@ impl Controller {
         };
         let (who, label) = match &source {
             ChangeSource::Local => ("A local change".to_string(), None),
-            ChangeSource::Sync { peer } => (
-                format!("The configuration from \"{peer}\""),
-                Some(peer.clone()),
-            ),
+            ChangeSource::Sync { peer } => {
+                let who = match signers.as_slice() {
+                    [] => format!("The configuration from \"{peer}\" (revision {revision})"),
+                    [one] if one == peer => format!("Revision {revision} from \"{peer}\""),
+                    _ => {
+                        let names: Vec<String> =
+                            signers.iter().map(|s| format!("\"{s}\"")).collect();
+                        format!(
+                            "Revision {revision} from {} (via \"{peer}\")",
+                            names.join(", ")
+                        )
+                    }
+                };
+                (who, Some(peer.clone()))
+            }
             ChangeSource::Join { site } => (format!("The new site \"{site}\""), Some(site.clone())),
         };
+        // Who made it, for the history of the changes.
+        let user = (source == ChangeSource::Local)
+            .then(|| self.api_user.clone())
+            .flatten();
         self.pending = Some(Pending {
             previous,
             deadline: Instant::now() + timeout,
@@ -587,6 +612,7 @@ impl Controller {
             announced: None,
             graced: std::mem::take(&mut self.sync.grace_added),
             records,
+            user,
         });
         self.events.emit(
             Level::Info,
@@ -603,6 +629,27 @@ impl Controller {
             changes: changes.iter().map(ToString::to_string).collect(),
             warnings,
         })
+    }
+
+    /// Keeps the confirmed network in the history of the revisions (see
+    /// [`crate::revisions`]): a new revision with `origin`; without one
+    /// only the signatures of the newest.
+    pub(super) fn note_revision(&mut self, origin: Option<Origin>) {
+        let Some(cfg) = &self.confirmed else {
+            return;
+        };
+        let noted = self.revisions.note(
+            &cfg.network,
+            &self.signing.records,
+            origin,
+            history::now_ms(),
+        );
+        if let Err(e) = noted {
+            warn!(
+                "cannot keep revision {} in the history of the changes: {e:#}",
+                cfg.network.revision
+            );
+        }
     }
 
     /// Refuses a local change that is based on an outdated revision.
@@ -759,6 +806,22 @@ impl Controller {
             }
         }
         self.confirmed = Some(cfg.clone());
+        // In the history before its signatures settle (they follow it).
+        let origin = match &pending.source {
+            ChangeSource::Local => Origin {
+                user: pending.user.clone(),
+                ..Origin::new(ChangeKind::Local)
+            },
+            ChangeSource::Sync { peer } => Origin {
+                via: Some(peer.clone()),
+                ..Origin::new(ChangeKind::Sync)
+            },
+            ChangeSource::Join { site } => Origin {
+                via: Some(site.clone()),
+                ..Origin::new(ChangeKind::Join)
+            },
+        };
+        self.note_revision(Some(origin));
         // Signed: what this site changed itself (or let join), and what
         // came with it.
         let own = matches!(

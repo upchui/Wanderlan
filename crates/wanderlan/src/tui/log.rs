@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use wanderlan_core::api::{Event, Level};
+use wanderlan_core::api::{ChangeEntry, Event, Level};
 
 use super::filter::Filter;
 use super::localtime::Zone;
@@ -35,6 +35,13 @@ pub struct LogState {
     pub zone: Option<Zone>,
     /// Show UTC even with a local zone (`t`).
     pub utc: bool,
+    /// Show the changes of the network instead of the events (`h`).
+    pub show_changes: bool,
+    /// The kept revisions of the network, the newest first, as listed
+    /// last; `None` until the list came.
+    pub changes: Option<Vec<ChangeEntry>>,
+    /// The chosen one.
+    pub change_selected: usize,
 }
 
 impl LogState {
@@ -146,8 +153,31 @@ impl LogState {
         self.scroll = 0;
     }
 
+    /// Takes the list of the changes; the chosen revision stays chosen.
+    pub fn set_changes(&mut self, list: Vec<ChangeEntry>) {
+        let chosen = self.selected_change().map(|e| e.revision);
+        self.change_selected = chosen
+            .and_then(|r| list.iter().position(|e| e.revision == r))
+            .unwrap_or(0);
+        self.changes = Some(list);
+    }
+
+    /// The chosen change.
+    pub fn selected_change(&self) -> Option<&ChangeEntry> {
+        self.changes.as_ref()?.get(self.change_selected)
+    }
+
     /// Scrolling keys. Returns false if the key is not for the log.
     pub fn handle_key(&mut self, key: &KeyEvent) -> bool {
+        if self.show_changes {
+            let count = self.changes.as_ref().map_or(0, Vec::len);
+            let page = self.window.get().max(1);
+            let Some(at) = super::app::nav(key.code, self.change_selected, count, page) else {
+                return false;
+            };
+            self.change_selected = at;
+            return true;
+        }
         let max = self
             .filtered()
             .len()

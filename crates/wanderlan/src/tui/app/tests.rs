@@ -668,6 +668,64 @@ fn live_events_reach_the_log() {
     assert_eq!(app.log.events.len(), before + 1);
 }
 
+/// `h` in the log lists the changes of the network; Enter shows what the
+/// chosen one changed.
+#[test]
+fn the_log_shows_the_changes_and_what_one_changed() {
+    use wanderlan_core::api::{ChangeEntry, ChangeKind, RevisionDiff, RevisionParams};
+    let mut app = connected();
+    app.update(ch('7'));
+    assert_eq!(app.view, View::Log);
+    let fx = app.update(ch('h'));
+    assert_eq!(requests(&fx), [&Request::Changes]);
+    let entry = |revision| ChangeEntry {
+        revision,
+        time_ms: fixtures::T0,
+        source: ChangeKind::Sync,
+        via: Some("hq".into()),
+        signers: vec!["office".into()],
+        user: None,
+        added: 1,
+        removed: 1,
+        fingerprint: String::new(),
+    };
+    app.update(reply(
+        Request::Changes,
+        Reply::Changes(vec![entry(42), entry(41)]),
+    ));
+    app.update(key(KeyCode::Down));
+    let fx = app.update(key(KeyCode::Enter));
+    let asked = Request::ChangeDiff(RevisionParams { revision: 41 });
+    assert_eq!(requests(&fx), [&asked]);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Change {
+            revision: 41,
+            lines: None,
+            ..
+        })
+    ));
+    app.update(reply(
+        asked,
+        Reply::ChangeDiff(RevisionDiff {
+            revision: 41,
+            previous: Some(40),
+            diff: "--- a\n+++ b\n@@ -1 +1 @@\n-mss = 1300\n+mss = 1200\n".into(),
+        }),
+    ));
+    let Some(Modal::Change {
+        lines: Some(lines), ..
+    }) = &app.modal
+    else {
+        panic!("no diff: {:?}", app.modal);
+    };
+    assert_eq!(lines[4].kind, crate::tui::diff::DiffKind::Added);
+    // Esc closes it, h goes back to the events.
+    app.update(key(KeyCode::Esc));
+    app.update(ch('h'));
+    assert!(app.modal.is_none() && !app.log.show_changes);
+}
+
 #[test]
 fn lost_connection_while_applying_marks_the_review_failed() {
     let mut app = connected();

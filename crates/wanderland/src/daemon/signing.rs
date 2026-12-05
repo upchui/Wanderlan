@@ -559,10 +559,12 @@ impl Controller {
             .collect();
     }
 
-    /// The records changed: written, and in the texts for the peers.
+    /// The records changed: written, and in the texts for the peers (and
+    /// in the history of the revisions, with the newest).
     fn records_changed(&mut self) {
         self.signing.generation = self.signing.generation.wrapping_add(1);
         self.save_signing();
+        self.note_revision(None);
         self.publish();
     }
 
@@ -585,6 +587,7 @@ impl Controller {
         self.signing.bumped = Some(revision);
         self.follow_lineage(&cfg.network, None);
         self.confirmed = Some(cfg.clone());
+        self.note_revision(Some(Origin::new(api::ChangeKind::Local)));
         self.set_config(Some(cfg));
     }
 

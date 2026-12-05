@@ -235,6 +235,10 @@ fn group_id(name: &str) -> Option<u32> {
 }
 
 async fn serve(stream: UnixStream, registry: Arc<Registry>) {
+    // Who is at the other end: a change made here names its user in the
+    // history of the changes (looked up once it sends one).
+    let uid = stream.peer_cred().ok().map(|c| c.uid());
+    let mut user: Option<String> = None;
     let (read, mut write) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(OUT_QUEUE);
     let writer = tokio::spawn(async move {
@@ -338,10 +342,19 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
                 serde_json::to_value(history).map_err(|e| ApiError::new(e.to_string()))
             }
             (request, Ok(route)) => {
+                if user.is_none()
+                    && matches!(request, Request::Apply(_) | Request::ApplyFiles(_))
+                    && let Some(uid) = uid
+                {
+                    user = tokio::task::spawn_blocking(move || user_name(uid))
+                        .await
+                        .ok();
+                }
                 let (reply_tx, reply_rx) = oneshot::channel();
                 let input = Input::Api {
                     request,
                     reply: reply_tx,
+                    user: user.clone(),
                 };
                 if route.inputs.send(input).await.is_err() {
                     Err(ApiError::new("the daemon is shutting down"))
@@ -387,6 +400,39 @@ async fn control_answer<T: serde::Serialize>(
         Ok(Ok(value)) => serde_json::to_value(value).map_err(|e| ApiError::new(e.to_string())),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(ApiError::new("the daemon is shutting down")),
+    }
+}
+
+/// The name of the Unix user `uid` (`uid <n>` where it has none).
+#[allow(unsafe_code)]
+fn user_name(uid: u32) -> String {
+    let mut buf: Vec<libc::c_char> = vec![0; 1024];
+    loop {
+        // SAFETY: passwd is plain old data; all-zero is a valid value.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call, `buf` with its
+        // length; the strings of `entry` point into `buf`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &raw mut entry,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &raw mut found,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        if rc != 0 || found.is_null() || entry.pw_name.is_null() {
+            return format!("uid {uid}");
+        }
+        // SAFETY: getpwuid_r found the user: `pw_name` is a NUL-terminated
+        // string in `buf`, which lives until the end of this function.
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) };
+        return name.to_string_lossy().into_owned();
     }
 }
 

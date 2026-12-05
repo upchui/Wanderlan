@@ -508,7 +508,7 @@ impl App {
             View::Macs => {
                 self.macs.handle_key(key);
             }
-            View::Log => self.on_log_key(key),
+            View::Log => self.on_log_key(key, fx),
             View::Setup => self.on_setup_key(key, fx),
             View::Settings => self.on_settings_key(key, fx),
             View::Breakout => self.on_breakout_key(key),

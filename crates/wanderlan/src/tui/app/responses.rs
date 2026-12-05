@@ -30,6 +30,16 @@ impl App {
             (_, Ok(Reply::Status(status))) => self.on_status(*status, fx),
             (_, Ok(Reply::Config(texts))) => self.on_config(&texts, fx),
             (_, Ok(Reply::History(events))) => self.log.set_history(events),
+            (_, Ok(Reply::Changes(list))) => self.log.set_changes(list),
+            (_, Ok(Reply::ChangeDiff(answer))) => {
+                if let Some(Modal::Change {
+                    revision, lines, ..
+                }) = &mut self.modal
+                    && *revision == answer.revision
+                {
+                    *lines = Some(crate::tui::diff::unified_lines(&answer.diff));
+                }
+            }
             (_, Ok(Reply::Interfaces(list))) => self.on_interfaces(list),
             (_, Ok(Reply::Macs(entries))) => {
                 self.in_flight.macs = None;
@@ -269,6 +279,21 @@ impl App {
                 self.busy = None;
                 "reset"
             }
+            Request::ChangeDiff(p) => {
+                if let Some(Modal::Change {
+                    revision, lines, ..
+                }) = &mut self.modal
+                    && *revision == p.revision
+                {
+                    *lines = Some(vec![crate::tui::diff::DiffLine {
+                        kind: crate::tui::diff::DiffKind::Note,
+                        text: error.to_string(),
+                    }]);
+                    return;
+                }
+                "the changes of the network"
+            }
+            Request::Changes | Request::RevisionText(_) => "the changes of the network",
         };
         self.say(MessageKind::Error, format!("{what} failed: {error}"));
     }
@@ -285,6 +310,10 @@ impl App {
         if self.seen.as_ref() != Some(&seen) {
             if self.seen.is_some() {
                 self.request_config(fx);
+                // A new revision is in the list of the changes.
+                if self.log.show_changes {
+                    self.request_changes(fx);
+                }
             }
             self.seen = Some(seen);
         }
