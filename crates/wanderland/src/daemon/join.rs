@@ -579,7 +579,17 @@ impl Controller {
                 via,
                 network,
                 version,
-            } => (site, via, network, version),
+            } => {
+                // Shown in the log and by `wanderlan join`: as short as a
+                // probe carries it, nothing that moves or hides text.
+                let version = version.map(|v| {
+                    v.chars()
+                        .take(wanderlan_core::mtu::wire::VERSION_MAX)
+                        .map(wanderlan_core::text::shown)
+                        .collect::<String>()
+                });
+                (site, via, network, version)
+            }
             JoinReply::Busy => {
                 return Err(ApiError::new(
                     "the inviting site is busy with another change; try again in a minute",

@@ -56,6 +56,10 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   it is (an escape sequence, a bidi control) made the neighbour look like
   an older version. Such characters become `?` now; only a neighbour
   whose probes say no version at all is an older one.
+- The version the inviting site names in its answer to a join went to
+  the log and to `wanderlan join` as it came. It is cut to 48
+  characters, as long as a probe carries one, and its hidden characters
+  become `?` as well.
 
 ### The name of a device no longer reorders or hides what the terminal shows
 
