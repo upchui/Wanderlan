@@ -16,6 +16,11 @@
 # A BPF file system is mounted at /sys/fs/bpf (the TCX links of 6.6 on are
 # pinned there; the line `BPF attach on …` says which way the daemon takes
 # on each kernel).
+# PI_KERNEL_CMDLINE: more parameters for the kernel command line, those of
+# a module (<module>.<parameter>=…) also for insmod as modprobe does it
+# (e.g. ipv6.disable=1; the line IN-KERNEL says "no IPv6" then).
+# PI_KERNEL_FILTER: the tests to run instead (a filter of the test binary,
+# e.g. netlink_wg::tests::in_kernel::).
 #
 # A kernel is <series>:<variant>:
 #   6.18:v8, 6.18:2712   Raspberry Pi OS 12+ (v8: Pi 3/4/400/Zero 2/CM4,
@@ -37,6 +42,8 @@ DEBIAN_SECURITY=https://deb.debian.org/debian-security
 UBUNTU=https://ports.ubuntu.com/ubuntu-ports
 MODULES=(veth sch_ingress cls_bpf 8021q bridge vxlan tun wireguard)
 TIMEOUT=${PI_KERNEL_TIMEOUT:-600}
+CMDLINE=${PI_KERNEL_CMDLINE:-}
+FILTER=${PI_KERNEL_FILTER:-::in_kernel::}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -213,6 +220,7 @@ initramfs() {
   mkdir -p "$root"/{bin,proc,sys,dev,modules}
   cp /opt/busybox-arm64/usr/bin/busybox "$root/bin/busybox"
   cp /kernel-tests "$root/kernel-tests"
+  printf '%s\n' "$FILTER" >"$root/filter"
   : >"$root/modules/order"
   load_order "$mods" "$root/modules" "${MODULES[@]}"
   echo "  modules: $(tr '\n' ' ' <"$root/modules/order")" >&2
@@ -224,9 +232,14 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 # (For the pins of the TCX links; older kernels refuse TCX anyway.)
 mount -t bpf bpf /sys/fs/bpf 2>/dev/null || echo "no BPF file system"
-for m in $(cat /modules/order); do insmod "/modules/$m" || echo "insmod $m failed"; done
-echo "IN-KERNEL $(uname -r) $(uname -m)"
-/kernel-tests --include-ignored --test-threads=1 ::in_kernel::
+# Each with its parameters of the command line (<module>.<parameter>=…, as
+# modprobe passes them: ipv6.disable=1 where IPv6 is a module).
+for m in $(cat /modules/order); do
+  insmod "/modules/$m" $(tr ' ' '\n' </proc/cmdline | sed -n "s/^${m%.ko}\.//p") ||
+    echo "insmod $m failed"
+done
+echo "IN-KERNEL $(uname -r) $(uname -m)$([ -d /proc/sys/net/ipv6 ] || echo ' (no IPv6)')"
+/kernel-tests --include-ignored --test-threads=1 "$(cat /filter)"
 echo "IN-KERNEL-RESULT $?"
 poweroff -f
 EOF
@@ -246,7 +259,7 @@ boot() {
   log="$dir/console.log"
   timeout "$TIMEOUT" qemu-system-aarch64 -M virt -cpu max -smp 2 -m 2048 \
     -nographic -nic none -no-reboot -kernel "$dir/kernel" -initrd "$dir/initrd.gz" \
-    -append "console=ttyAMA0 panic=-1 loglevel=4 rdinit=/init" >"$log" 2>&1 || true
+    -append "console=ttyAMA0 panic=-1 loglevel=4 rdinit=/init${CMDLINE:+ $CMDLINE}" >"$log" 2>&1 || true
   tr -d '\r' <"$log" | grep -E '^IN-KERNEL|^test |test result|panicked|assertion|BPF|insmod' | sed 's/^/    /' >&2
   if tr -d '\r' <"$log" | grep -q '^IN-KERNEL-RESULT 0$' &&
     tr -d '\r' <"$log" | grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed;'; then

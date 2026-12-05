@@ -13,6 +13,10 @@
 # Usage: scripts/pi-kernels.sh [<series>:<variant>...]
 #   default: 6.18:v8 6.18:2712 6.12:v8 6.6:v8 bullseye:20230405
 #            bullseye:20221104 debian:12 debian:13 ubuntu:24.04
+# PI_KERNEL_CMDLINE adds to the kernel command line, PI_KERNEL_FILTER runs
+# other tests than ::in_kernel:: (see tests/pi/boot-kernels), e.g.
+#   PI_KERNEL_CMDLINE=ipv6.disable=1 PI_KERNEL_FILTER=netlink_wg::tests::in_kernel:: \
+#     scripts/pi-kernels.sh 6.18:v8
 set -euo pipefail
 cd "$(dirname "$0")/.."
 target=aarch64-unknown-linux-musl
@@ -29,4 +33,4 @@ bin=$(printf '%s\n' "$out" | tr -d '\r' |
 docker build -q -f docker/Dockerfile --target pikernel -t wanderlan-pikernel . >/dev/null
 docker volume create wanderlan-pi-kernels >/dev/null
 docker run --rm -v wanderlan-pi-kernels:/cache -v "$PWD/$bin":/kernel-tests:ro \
-  -e PI_KERNEL_TIMEOUT wanderlan-pikernel "$@"
+  -e PI_KERNEL_TIMEOUT -e PI_KERNEL_CMDLINE -e PI_KERNEL_FILTER wanderlan-pikernel "$@"
