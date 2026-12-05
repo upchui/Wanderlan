@@ -165,7 +165,6 @@ impl Controller {
         self.flushes.clear();
         self.invites.clear();
         self.join_failures.clear();
-        self.join_nonces.clear();
         self.reload_wanted = false;
         self.last_repeated = None;
         self.forward_drops.clear();

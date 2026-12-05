@@ -1,21 +1,28 @@
 //! Speed test between two sites (`wanderlan speedtest <site>`): TCP between
 //! the boxes over the transport network, and frames through the tunnel.
 //!
-//! Every measurement is a connection of its own to the control port of the
-//! peer, authenticated like `SYNC` (see [`crate::sync_net`]) with the sync
-//! key of the tunnel:
+//! Every measurement is a channel of its own to the control port of the
+//! peer (encrypted, see [`crate::sync_net`]), inside it authenticated like
+//! `SYNC` with the sync key of the tunnel:
 //!
 //! ```text
 //! C: SPEED <client id> <client nonce> <what> <seconds> <frame size> <magic>
 //! S: OK <server id> <server nonce>              (or: NO <reason>)
 //! C: <tag> 0                                     (over both nonces and the request)
+//! S: GO                                          (or: NO <reason>; tcp-up, tcp-down: GO <token>)
 //! ```
 //!
 //! then, by `<what>` (S answers tagged, like `SYNC`):
 //!
-//! * `tcp-up`: C sends for `<seconds>`, then closes its side; S answers
-//!   `<bytes> <micros> <core> <share>`.
-//! * `tcp-down`: S sends for `<seconds>`, then closes.
+//! * `tcp-up`: C opens a connection of its own to the control port for the
+//!   bytes of the measurement (they would only load the cores with the
+//!   encryption, and are nothing but zeros), `WLB1 <token> up` in its first
+//!   line, sends on it for `<seconds>`, then closes it; S answers in the
+//!   channel `<bytes> <micros> <core> <share>`. The token of the `GO` opens
+//!   that connection once, for a short time ([`TOKEN_TIME`]), from the
+//!   address of the channel, in its direction ([`bulk`]).
+//! * `tcp-down`: the same with `WLB1 <token> down`: S sends on it for
+//!   `<seconds>`, then closes it.
 //! * `tunnel-up`: S starts counting on its tunnel interface to C and
 //!   answers `READY`; C sends frames through its tunnel interface for
 //!   `<seconds>`, then `DONE`; S answers `<arrived> <bit/s> <core> <share>`
@@ -98,21 +105,23 @@
 //! interface, after its RPS handed them on.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use tokio::io::{
     AsyncBufRead, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+    DuplexStream, ReadHalf, WriteHalf,
 };
-
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use wanderlan_core::api::{SpeedRun, Speedtest};
-use wanderlan_core::identity::{PairKeys, SiteId};
+use wanderlan_core::channel::same_bytes;
+use wanderlan_core::identity::{Identity, PairKeys, SiteId};
 use wanderlan_core::mtu;
 use wanderlan_core::sys::speed;
 
@@ -125,6 +134,15 @@ use crate::tuning::{Rates, Rps};
 
 const LABEL_REQUEST: &[u8] = b"wanderlan speed request";
 const LABEL_REPLY: &[u8] = b"wanderlan speed reply";
+/// The start of the first line of a connection for the bytes of a TCP
+/// measurement (`WLB1 <token> up|down`, see the module doc).
+pub const BULK: &str = "WLB1 ";
+/// Bytes of a token for such a connection.
+const TOKEN_LEN: usize = 16;
+/// How long a token opens its connection.
+const TOKEN_TIME: Duration = Duration::from_secs(10);
+/// Tokens open at the same time at most (one measurement runs at a time).
+const MAX_TOKENS: usize = 4;
 /// The flows of the test frames.
 const FLOWS: u16 = 64;
 /// How long a setting for a measurement holds on the peer at most.
@@ -750,6 +768,111 @@ impl Budget {
 
 static SENT: Mutex<Budget> = Mutex::new(Budget(BTreeMap::new()));
 
+/// A token for the connection of a TCP measurement: for whom, from where,
+/// which way, until when, and where the connection goes.
+struct Token {
+    token: [u8; TOKEN_LEN],
+    peer: SiteId,
+    ip: IpAddr,
+    up: bool,
+    until: std::time::Instant,
+    stream: oneshot::Sender<BufReader<TcpStream>>,
+}
+
+static TOKENS: Mutex<Vec<Token>> = Mutex::new(Vec::new());
+
+/// A measurement that waits for its connection ([`bulk`]); its token is
+/// gone when it is dropped.
+struct Waiting {
+    token: [u8; TOKEN_LEN],
+    stream: oneshot::Receiver<BufReader<TcpStream>>,
+}
+
+impl Waiting {
+    /// A new token for `peer` at `ip`, for bytes `up` to this box or down.
+    fn open(peer: SiteId, ip: IpAddr, up: bool) -> Result<Self> {
+        let token = crate::random::bytes::<TOKEN_LEN>()?;
+        let (tx, stream) = oneshot::channel();
+        let mut tokens = TOKENS
+            .lock()
+            .map_err(|_| anyhow!("the tokens of the measurements are unusable"))?;
+        let now = std::time::Instant::now();
+        tokens.retain(|t| t.until > now && !t.stream.is_closed());
+        if tokens.len() >= MAX_TOKENS {
+            bail!("too many measurements wait for their connection");
+        }
+        tokens.push(Token {
+            token,
+            peer,
+            ip,
+            up,
+            until: now + TOKEN_TIME,
+            stream: tx,
+        });
+        Ok(Self { token, stream })
+    }
+
+    /// The connection, once the peer opened it with the token.
+    async fn arrived(&mut self) -> Result<BufReader<TcpStream>> {
+        tokio::time::timeout(TOKEN_TIME, &mut self.stream)
+            .await
+            .context("the connection for the measurement did not come")?
+            .context("the connection for the measurement did not come")
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Ok(mut tokens) = TOKENS.lock() {
+            tokens.retain(|t| !same_bytes(&t.token, &self.token));
+        }
+    }
+}
+
+/// Hands a connection for the bytes of a TCP measurement (its first line
+/// [`BULK`] `args`) to the measurement whose token it names: once, while
+/// the token holds, from the address that got it, in its direction.
+pub fn bulk(args: &str, from: SocketAddr, stream: BufReader<TcpStream>) -> Result<()> {
+    let mut parts = args.split_whitespace();
+    let token = parts.next().and_then(hex_decode::<TOKEN_LEN>);
+    let up = match parts.next() {
+        Some("up") => Some(true),
+        Some("down") => Some(false),
+        _ => None,
+    };
+    let (Some(token), Some(up), None) = (token, up, parts.next()) else {
+        bail!("{from} opened a connection for a measurement without a token");
+    };
+    let found = {
+        let mut tokens = TOKENS
+            .lock()
+            .map_err(|_| anyhow!("the tokens of the measurements are unusable"))?;
+        // Every one compared in constant time; the one it names is used up.
+        let at = tokens
+            .iter()
+            .map(|t| same_bytes(&t.token, &token))
+            .fold((0, None), |(i, at), same| {
+                (i + 1, if same { Some(i) } else { at })
+            })
+            .1;
+        at.map(|at| tokens.swap_remove(at))
+    };
+    let Some(found) = found else {
+        bail!("{from} opened a connection for a measurement with an unknown token");
+    };
+    if found.ip != from.ip() || found.up != up || found.until <= std::time::Instant::now() {
+        bail!(
+            "{from} opened a connection for a measurement with the token of {} from {}, another direction or too late",
+            found.peer.fingerprint(),
+            found.ip
+        );
+    }
+    if found.stream.send(stream).is_err() {
+        bail!("{from} opened a connection for a measurement that is over");
+    }
+    Ok(())
+}
+
 /// The interface of `stage` the tunnel to a peer comes in by.
 fn stage_nic(keyed: &crate::sync_net::Keyed, stage: Stage) -> Result<String, String> {
     match stage {
@@ -787,8 +910,9 @@ where
     let client_nonce = parts.next().and_then(hex_decode::<NONCE_LEN>);
     let ask = Ask::parse(&mut parts);
     let keyed = client.and_then(|id| offer.keyed.get(&id));
+    let me = offer.me.as_ref().map(|m| m.0.id());
     let (Some(me), Some(client), Some(client_nonce), Some(ask), Some(keyed)) =
-        (offer.me, client, client_nonce, ask, keyed)
+        (me, client, client_nonce, ask, keyed)
     else {
         write
             .write_all(b"NO unknown identity or measurement\n")
@@ -870,21 +994,34 @@ where
         write.shutdown().await?;
         return Ok(());
     }
-    write.write_all(reply("GO".into()).as_bytes()).await?;
+    // The bytes of a TCP measurement on a connection of their own.
+    let mut waiting = match ask.what {
+        What::TcpUp | What::TcpDown => {
+            Some(Waiting::open(client, from.ip(), ask.what == What::TcpUp)?)
+        }
+        _ => None,
+    };
+    let go = waiting
+        .as_ref()
+        .map_or_else(|| "GO".into(), |w| format!("GO {}", hex_encode(&w.token)));
+    write.write_all(reply(go).as_bytes()).await?;
     // The last answer, given after this box is free again: the client asks
     // for the next measurement as soon as it has it.
-    let last = match ask.what {
-        What::TcpUp => {
+    let last = match (ask.what, waiting.as_mut()) {
+        (What::TcpUp, Some(waiting)) => {
+            let mut bulk = waiting.arrived().await?;
             let before = CpuTimes::now();
-            let (bytes, took) = receive(reader, ask.duration() + TIMEOUT).await?;
+            let (bytes, took) = receive(&mut bulk, ask.duration() + TIMEOUT).await?;
             let core = CpuTimes::now().busiest_since(&before);
             Some(format!("{bytes} {} {}", took.as_micros(), core_text(core)))
         }
-        What::TcpDown => {
-            send_for(write, ask.duration()).await?;
+        (What::TcpDown, Some(waiting)) => {
+            let mut bulk = waiting.arrived().await?;
+            send_for(&mut bulk, ask.duration()).await?;
             None
         }
-        What::TunnelUp => {
+        (What::TcpUp | What::TcpDown, None) => None,
+        (What::TunnelUp, _) => {
             let tunnel = keyed.tunnel.clone().context("no tunnel to that site")?;
             let mut counter = Counter::start(&tunnel, ask.magic).await?;
             let mut seen = Arrivals::new(ask.seconds);
@@ -909,7 +1046,7 @@ where
                 core_text(core)
             ))
         }
-        What::TunnelDown => {
+        (What::TunnelDown, _) => {
             let tunnel = keyed.tunnel.clone().context("no tunnel to that site")?;
             let (frames, seconds, pace) = (frames(ask.size, ask.magic), ask.seconds, ask.pace());
             let lifted = crate::shaping::Lifted::take(inputs, client).await;
@@ -925,8 +1062,8 @@ where
             }
         }
         // (Answered above.)
-        What::Measured => None,
-        What::Rps(rps) | What::RpsTunnel(rps) => {
+        (What::Measured, _) => None,
+        (What::Rps(rps) | What::RpsTunnel(rps), _) => {
             let stage = match ask.what {
                 What::Rps(_) => Stage::Transport,
                 _ => Stage::Tunnel,
@@ -956,7 +1093,7 @@ where
         // What this tunnel received here, with the others of the NIC: the
         // NIC keeps what all of them speak for. Only right after the peer
         // measured with it (its lease), and only rates that can be.
-        What::KeepRps | What::KeepRpsTunnel => {
+        (What::KeepRps | What::KeepRpsTunnel, _) => {
             let stage = match ask.what {
                 What::KeepRps => Stage::Transport,
                 _ => Stage::Tunnel,
@@ -993,7 +1130,7 @@ where
             })
         }
     };
-    drop(busy);
+    drop((busy, waiting));
     if let Some(text) = last {
         write.write_all(reply(text).as_bytes()).await?;
     }
@@ -1027,7 +1164,7 @@ pub struct Peer {
     /// see [`crate::net::connect`]).
     pub local: Option<std::net::IpAddr>,
     /// This box.
-    pub me: SiteId,
+    pub me: Arc<Identity>,
     /// Its identity.
     pub id: SiteId,
     /// The keys of the tunnel to it.
@@ -1038,12 +1175,14 @@ pub struct Peer {
     pub pmtu: Option<u16>,
 }
 
-/// An authenticated connection for one measurement.
+/// An authenticated channel for one measurement, with the token for the
+/// connection of its bytes (TCP).
 struct Conn {
-    reader: BufReader<OwnedReadHalf>,
-    write: OwnedWriteHalf,
+    reader: BufReader<ReadHalf<DuplexStream>>,
+    write: WriteHalf<DuplexStream>,
     client_nonce: [u8; NONCE_LEN],
     server_nonce: [u8; NONCE_LEN],
+    token: Option<[u8; TOKEN_LEN]>,
 }
 
 impl Peer {
@@ -1067,14 +1206,22 @@ impl Peer {
             .await
             .context("timeout while connecting")?
             .with_context(|| format!("cannot connect to {}", self.control))?;
-        let (read, mut write) = stream.into_split();
+        let (plain, _) = crate::sync_net::connect_channel(
+            self.control,
+            self.local,
+            &self.me,
+            Some(self.id),
+            stream,
+        )
+        .await?;
+        let (read, mut write) = tokio::io::split(plain);
         let mut reader = BufReader::new(read);
         let client_nonce = crate::random::bytes::<NONCE_LEN>()?;
         write
             .write_all(
                 format!(
                     "SPEED {} {} {}\n",
-                    self.me,
+                    self.me.id(),
                     hex_encode(&client_nonce),
                     ask.line()
                 )
@@ -1106,7 +1253,7 @@ impl Peer {
         }
         let tag = self.keys.sync_tag(&[
             LABEL_REQUEST,
-            ids(self.me, self.id).as_bytes(),
+            ids(self.me.id(), self.id).as_bytes(),
             &client_nonce,
             &server_nonce,
             ask.line().as_bytes(),
@@ -1119,6 +1266,7 @@ impl Peer {
             write,
             client_nonce,
             server_nonce,
+            token: None,
         };
         // The peer says whether it is free only after it checked the tag.
         let text = self.reply(&mut conn, TIMEOUT).await.with_context(|| {
@@ -1127,11 +1275,31 @@ impl Peer {
                 self.name
             )
         })?;
-        match (text.as_str(), text.strip_prefix("NO ")) {
-            ("GO", _) => Ok(conn),
-            (_, Some(reason)) => bail!("\"{}\" refused: {reason}", self.name),
+        let token = text.strip_prefix("GO ").map(hex_decode::<TOKEN_LEN>);
+        match (text.as_str(), text.strip_prefix("NO "), token) {
+            ("GO", _, _) => Ok(conn),
+            (_, _, Some(Some(token))) => {
+                conn.token = Some(token);
+                Ok(conn)
+            }
+            (_, Some(reason), _) => bail!("\"{}\" refused: {reason}", self.name),
             _ => bail!("\"{}\" answered something else: {text}", self.name),
         }
+    }
+
+    /// Opens the connection for the bytes of a TCP measurement with the
+    /// `token` its channel gave.
+    async fn bulk(&self, token: &[u8; TOKEN_LEN], up: bool) -> Result<TcpStream> {
+        let mut stream =
+            tokio::time::timeout(TIMEOUT, crate::net::connect(self.control, self.local))
+                .await
+                .context("timeout while connecting")?
+                .with_context(|| format!("cannot connect to {}", self.control))?;
+        let way = if up { "up" } else { "down" };
+        stream
+            .write_all(format!("{BULK}{} {way}\n", hex_encode(token)).as_bytes())
+            .await?;
+        Ok(stream)
     }
 
     async fn reply(&self, conn: &mut Conn, wait: Duration) -> Result<String> {
@@ -1139,7 +1307,7 @@ impl Peer {
         if !self.keys.sync_verify(
             &[
                 LABEL_REPLY,
-                ids(self.me, self.id).as_bytes(),
+                ids(self.me.id(), self.id).as_bytes(),
                 &conn.client_nonce,
                 &conn.server_nonce,
                 &text,
@@ -1215,8 +1383,12 @@ impl Peer {
             note: Vec::new(),
         };
         let mut conn = self.connect(&ask).await?;
+        let token = conn
+            .token
+            .with_context(|| format!("\"{}\" gave no token for the measurement", self.name))?;
+        let mut bulk = self.bulk(&token, up).await?;
         let (bytes, took, core) = if up {
-            send_for(&mut conn.write, ask.duration()).await?;
+            send_for(&mut bulk, ask.duration()).await?;
             let text = self.reply(&mut conn, TIMEOUT).await?;
             let mut parts = text.split_whitespace();
             let bytes: u64 = parts
@@ -1230,7 +1402,7 @@ impl Peer {
             (bytes, Duration::from_micros(micros), parse_core(parts))
         } else {
             let before = CpuTimes::now();
-            let (bytes, took) = receive(&mut conn.reader, ask.duration() + TIMEOUT).await?;
+            let (bytes, took) = receive(&mut bulk, ask.duration() + TIMEOUT).await?;
             let core = CpuTimes::now()
                 .busiest_since(&before)
                 .map(|(c, s, _)| (c, s));

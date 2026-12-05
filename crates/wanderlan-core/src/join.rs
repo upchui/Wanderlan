@@ -18,9 +18,9 @@ use crate::config::{
 };
 use crate::identity::SiteId;
 
-/// Version of the join protocol: 4 (2 and 3 were those of older versions,
-/// which another network text and fingerprint would not read).
-pub const PROTOCOL: u32 = 4;
+/// Version of the join protocol: 5, encrypted (see [`crate::channel`]; 2, 3
+/// and 4 were those of older versions, which talk in the clear).
+pub const PROTOCOL: u32 = 5;
 
 /// Why an inviting site refuses a join with `protocol`, if it does: a
 /// version it does not speak.

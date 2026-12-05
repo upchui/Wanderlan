@@ -191,6 +191,25 @@ pub enum Input {
         /// Where to send the answer.
         reply: oneshot::Sender<JoinReply>,
     },
+    /// A box that joins with an invitation of this site begins: the
+    /// invitation its first characters choose, before any curve math
+    /// (none, or no more attempts from that address: why not, which goes
+    /// back in the clear).
+    JoinCode {
+        /// Source address of the connection.
+        from: IpAddr,
+        /// The first characters of the code
+        /// (`wanderlan_core::channel::selector`).
+        selector: [u8; wanderlan_core::channel::SELECTOR_LEN],
+        /// Where the code of the invitation goes, or why there is none.
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    /// The exchange over an invitation code failed after this site
+    /// answered: a wrong code (or a box that gave up), counted as one.
+    JoinFailed {
+        /// Source address of the connection.
+        from: IpAddr,
+    },
     /// A client pushed its network (it is never fetched from: it may be
     /// behind NAT).
     SyncPush {
@@ -545,9 +564,6 @@ struct Controller {
     /// The last warning about a wrong invitation code, and how many came
     /// since ([`Controller::wrong_invitation`]).
     join_refused: (Option<Instant>, u32),
-    /// The nonces sent to boxes that join with an identity already in the
-    /// network (they prove it holds the key), with when.
-    join_nonces: BTreeMap<(IpAddr, SiteId), (Vec<u8>, Instant)>,
     joining: bool,
     /// The last error of a step retried every second, logged once.
     last_repeated: Option<String>,
@@ -934,7 +950,6 @@ impl Controller {
             invites,
             join_failures: BTreeMap::new(),
             join_refused: (None, 0),
-            join_nonces: BTreeMap::new(),
             joining: false,
             last_repeated: None,
             last_trunk_warning: None,
@@ -2415,6 +2430,14 @@ impl Controller {
                 let answer = self.admit(from, request).await;
                 let _ = reply.send(answer);
             }
+            Input::JoinCode {
+                from,
+                selector,
+                reply,
+            } => {
+                let _ = reply.send(self.join_code(from, selector));
+            }
+            Input::JoinFailed { from } => self.join_wrong(from),
             Input::JoinAnswer {
                 params,
                 result,

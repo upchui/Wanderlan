@@ -5,13 +5,33 @@
 //! or deleted); it survives restarts. While a site joins with it (the change
 //! waits for the new site to come up), it is reserved; if the join is rolled
 //! back it becomes usable again. Expired ones are removed.
+//!
+//! The first characters of a code choose the invitation when a site joins
+//! (they travel in the clear, see `wanderlan_core::channel::selector`): no
+//! two open invitations begin alike.
 
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use wanderlan_core::api::{INVITE_VALID_SECS, SiteRules};
+use wanderlan_core::channel::{SELECTOR_LEN, selector};
 use wanderlan_core::join::{CODE_LEN, code_from_bytes, normalize_code};
+
+/// New codes drawn at most for one that begins unlike the open ones.
+const DRAWS: usize = 64;
+
+/// The open invitation the first characters of a code choose.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Chosen<'a> {
+    /// None (not one of this site's, expired or used).
+    None,
+    /// This one (perhaps reserved by a site that is joining with it).
+    One(&'a Invite),
+    /// Several: invitations of a version before, which did not keep them
+    /// apart.
+    Several,
+}
 
 /// One stored invitation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,10 +103,26 @@ impl Invites {
     /// Creates and stores a new invitation, valid for `valid_secs` (0: until
     /// it is used or deleted).
     pub fn create(&mut self, now_secs: u64, rules: SiteRules, valid_secs: u64) -> Result<Invite> {
-        let bytes =
-            crate::random::bytes::<CODE_LEN>().context("cannot create the invitation code")?;
+        let taken: Vec<Option<[u8; SELECTOR_LEN]>> =
+            self.list.iter().map(|i| selector(&i.code)).collect();
+        let mut code = None;
+        for _ in 0..DRAWS {
+            let bytes =
+                crate::random::bytes::<CODE_LEN>().context("cannot create the invitation code")?;
+            let drawn = code_from_bytes(&bytes);
+            if !taken.contains(&selector(&drawn)) {
+                code = Some(drawn);
+                break;
+            }
+        }
+        let Some(code) = code else {
+            bail!(
+                "too many open invitations ({}): delete some first",
+                self.list.len()
+            );
+        };
         let invite = Invite {
-            code: code_from_bytes(&bytes),
+            code,
             created_secs: now_secs,
             rules,
             valid_secs: Some(valid_secs),
@@ -104,6 +140,20 @@ impl Invites {
             .iter()
             .find(|i| normalize_code(&i.code) == wanted)
             .filter(|i| !self.is_reserved(&i.code) && !i.expired(now_secs))
+    }
+
+    /// The open invitation that has not expired at `now_secs` whose code
+    /// begins with `chars` (also one that is reserved: the join tells).
+    pub fn chosen(&self, chars: [u8; SELECTOR_LEN], now_secs: u64) -> Chosen<'_> {
+        let mut found = self
+            .list
+            .iter()
+            .filter(|i| selector(&i.code) == Some(chars) && !i.expired(now_secs));
+        match (found.next(), found.next()) {
+            (None, _) => Chosen::None,
+            (Some(invite), None) => Chosen::One(invite),
+            (Some(_), Some(_)) => Chosen::Several,
+        }
     }
 
     /// Removes the invitations expired at `now_secs` (not one a site is
@@ -258,6 +308,26 @@ mod tests {
         assert_eq!(inv.remove(&b.code).unwrap(), Some(b.code));
         assert!(Invites::load(path.clone()).list().is_empty());
         assert_eq!(inv.remove("nope").unwrap(), None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_first_characters_choose_one_invitation() {
+        let path = temp("chosen");
+        let mut inv = Invites::load(path.clone());
+        let codes: Vec<String> = (0..40)
+            .map(|_| inv.create(1, SiteRules::default(), 0).unwrap().code)
+            .collect();
+        for code in &codes {
+            let chars = selector(code).unwrap();
+            assert!(matches!(inv.chosen(chars, 2), Chosen::One(i) if i.code == *code));
+        }
+        // Two of a version before that begin alike: neither is chosen.
+        let text = r#"[{"code": "AB123-45678", "created_secs": 1}, {"code": "AB999-99999", "created_secs": 1}]"#;
+        std::fs::write(&path, text).unwrap();
+        let old = Invites::load(path.clone());
+        assert_eq!(old.chosen(*b"AB", 2), Chosen::Several);
+        assert_eq!(old.chosen(*b"ZZ", 2), Chosen::None);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

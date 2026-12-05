@@ -1,5 +1,11 @@
 //! Joining: this site admits a new one with an invitation of its own, and
 //! this box joins a network with an invitation of another site.
+//!
+//! The connection runs encrypted from the code on (see
+//! [`crate::sync_net`]): the inviting site knows the identity of the
+//! joining box from the handshake (a box that joins with the identity of a
+//! site proves its key so), and the joining box that of the inviting site,
+//! which must be the site it names itself in the network it sends.
 
 use wanderlan_core::api::Joined;
 use wanderlan_core::config::render_network;
@@ -22,19 +28,12 @@ const JOIN_BUSY_RETRY: Duration = Duration::from_secs(60);
 const JOIN_MAX_FAILURES: usize = 5;
 /// Window for counting wrong invitation codes.
 const JOIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
-/// How long a joining box has to answer with its proof.
-const JOIN_PROOF_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl Controller {
-    /// A site asks to join with an invitation of this site: check the code,
-    /// add the site (its address is the source of the connection) and answer
-    /// with the new network. The change is confirmed as soon as the new site
-    /// answers probes, or rolled back after `commit_timeout`.
-    pub(super) async fn admit(&mut self, from: IpAddr, request: JoinRequest) -> JoinReply {
-        let from = from.to_canonical();
-        let error = |message: String| JoinReply::Error { message };
+    /// True if `from` sent too many wrong invitation codes lately (the
+    /// addresses without recent ones are forgotten).
+    fn join_blocked(&mut self, from: IpAddr) -> bool {
         let now = Instant::now();
-        // Addresses without recent failures are forgotten.
         self.join_failures.retain(|_, f| {
             f.back()
                 .is_some_and(|t| now.duration_since(*t) <= JOIN_FAILURE_WINDOW)
@@ -46,7 +45,59 @@ impl Controller {
         {
             failures.pop_front();
         }
-        if failures.len() >= JOIN_MAX_FAILURES {
+        failures.len() >= JOIN_MAX_FAILURES
+    }
+
+    /// A wrong invitation code from `from`: counted, and told.
+    pub(super) fn join_wrong(&mut self, from: IpAddr) {
+        let from = from.to_canonical();
+        self.join_failures
+            .entry(join_source(from))
+            .or_default()
+            .push_back(Instant::now());
+        self.wrong_invitation(from);
+    }
+
+    /// A box at `from` begins to join with a code that begins with
+    /// `chars`: the code of the invitation they choose, to run the exchange
+    /// over, or why there is none (said in the clear). Checked before any
+    /// curve math: an address with too many wrong codes gets nothing, and
+    /// characters no open invitation begins with count as a wrong code.
+    pub(super) fn join_code(
+        &mut self,
+        from: IpAddr,
+        chars: [u8; wanderlan_core::channel::SELECTOR_LEN],
+    ) -> Result<String, String> {
+        let from = from.to_canonical();
+        if self.join_blocked(from) {
+            return Err("too many wrong invitation codes from this address; wait a minute".into());
+        }
+        if self.confirmed.is_none() {
+            return Err("this site is not part of a network".into());
+        }
+        match self.invites.chosen(chars, now_secs()) {
+            crate::invites::Chosen::One(invite) => Ok(invite.code.clone()),
+            crate::invites::Chosen::None => {
+                self.join_wrong(from);
+                Err("unknown, expired or already used invitation code".into())
+            }
+            crate::invites::Chosen::Several => {
+                Err("several invitations of this site begin like this one (made by an older version): create a new invitation".into())
+            }
+        }
+    }
+
+    /// A site asks to join with an invitation of this site: check the code,
+    /// add the site (its address is the source of the connection) and answer
+    /// with the new network. The change is confirmed as soon as the new site
+    /// answers probes, or rolled back after `commit_timeout`.
+    ///
+    /// The connection proved that the joining box holds the code and the
+    /// key of `request.id` (see [`crate::sync_net`]).
+    pub(super) async fn admit(&mut self, from: IpAddr, request: JoinRequest) -> JoinReply {
+        let from = from.to_canonical();
+        let error = |message: String| JoinReply::Error { message };
+        if self.join_blocked(from) {
             return error(
                 "too many wrong invitation codes from this address; wait a minute".into(),
             );
@@ -69,8 +120,7 @@ impl Controller {
             };
         }
         let Some(invite) = self.invites.find_free(&request.code, now_secs()).cloned() else {
-            failures.push_back(now);
-            self.wrong_invitation(from);
+            self.join_wrong(from);
             return error("unknown, expired or already used invitation code".into());
         };
         if self.pending.is_some() {
@@ -89,14 +139,9 @@ impl Controller {
                 request.version
             ));
         };
-        // An identity that is already a site: the box proves it holds its
-        // key (else anyone with an invitation could pose as a site that is
-        // down and get its traffic).
-        if confirmed.network.site(id).is_some()
-            && let Err(reply) = self.check_join_proof(from, id, &request)
-        {
-            return reply;
-        }
+        // (An identity that is already a site: the box proved that it holds
+        // its key in the handshake, else anyone with an invitation could
+        // pose as a site that is down and get its traffic.)
         let joiner = join::Joiner {
             name: &request.name,
             name_is_default: request.name_is_default,
@@ -167,8 +212,6 @@ impl Controller {
                         Ok(n) => n,
                         Err(e) => return error(format!("{e:#}")),
                     };
-                    self.join_nonces
-                        .insert((from, id), (nonce.to_vec(), Instant::now()));
                     return JoinReply::Prove {
                         id: me.to_string(),
                         nonce: join::to_hex(&nonce),
@@ -314,63 +357,6 @@ impl Controller {
         }
     }
 
-    /// Asks a box that joins with an identity of the network for its proof,
-    /// or checks the proof it sent.
-    fn check_join_proof(
-        &mut self,
-        from: IpAddr,
-        id: SiteId,
-        request: &JoinRequest,
-    ) -> Result<(), JoinReply> {
-        let now = Instant::now();
-        self.join_nonces
-            .retain(|_, (_, at)| now.duration_since(*at) < JOIN_PROOF_TIMEOUT);
-        // Without an identity (it could not be loaded) no proof can be
-        // checked: refused, else anyone with an invitation could pose as a
-        // site. (Not counted as a wrong code: the fault is here.)
-        let Some(me) = self.identity.clone() else {
-            self.events.warn(format!(
-                "The box at {from} joins with the identity {} of a site, but this site has no identity to check its proof with",
-                id.fingerprint()
-            ));
-            return Err(JoinReply::Error {
-                message: "this site has no identity yet (see its log); it cannot check the identity of the joining box".into(),
-            });
-        };
-        let Some(proof) = &request.proof else {
-            let nonce = crate::random::bytes::<16>().map_err(|e| JoinReply::Error {
-                message: format!("{e:#}"),
-            })?;
-            self.join_nonces.insert((from, id), (nonce.to_vec(), now));
-            return Err(JoinReply::Prove {
-                id: me.id().to_string(),
-                nonce: join::to_hex(&nonce),
-                takeover: None,
-            });
-        };
-        // The nonce stays until it expires: the box asks again with the same
-        // proof after "busy" or "not yet".
-        let valid = self.join_nonces.get(&(from, id)).is_some_and(|(nonce, _)| {
-            join::from_hex(&proof.nonce).as_deref() == Some(nonce.as_slice())
-                && me.pair(&id).is_some_and(|keys| {
-                    join::from_hex(&proof.tag).is_some_and(|tag| {
-                        keys.sync_verify(&join::proof_parts(nonce, &request.code), &tag)
-                    })
-                })
-        });
-        if valid {
-            Ok(())
-        } else {
-            self.events.warn(format!(
-                "The box at {from} claims the identity {} of a site but cannot prove it holds its key",
-                id.fingerprint()
-            ));
-            Err(JoinReply::Error {
-                message: "this box could not prove that it holds the key of its identity".into(),
-            })
-        }
-    }
-
     /// A client that admits a site: its own server takes the change over
     /// at once (it knows the whole network: names, addresses and identities
     /// outside this site's part). The answer for the joining box if not.
@@ -388,7 +374,8 @@ impl Controller {
         let Some(target) = self.control_target(up_id) else {
             return Err(unreachable("its address is unknown".into()));
         };
-        let (Some(me), Some(k)) = (self.own_id(), self.peer_keys.get(&up_id).cloned()) else {
+        let (Some(me), Some(k)) = (self.identity.clone(), self.peer_keys.get(&up_id).cloned())
+        else {
             return Err(unreachable("its identity is not known yet".into()));
         };
         let ancestry = self.confirmed.as_ref().map_or_else(Ancestry::default, |c| {
@@ -404,7 +391,7 @@ impl Controller {
         let text = with_records(with_base(render_network(&cfg.network), &ancestry), &records);
         // Answered well within the time the joining site waits (and this
         // network waits meanwhile).
-        let push = sync_net::push_sync(target, self.own_address(), me, k.id, &k.keys, &text);
+        let push = sync_net::push_sync(target, self.own_address(), &me, k.id, &k.keys, &text);
         let answer = tokio::time::timeout(JOIN_UPLINK_TIMEOUT, push)
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("it did not answer in time")));
@@ -422,7 +409,7 @@ impl Controller {
             Ok(sync_net::PushAnswer::Refused(reason)) => Err(JoinReply::Error {
                 message: format!("the server of this site (\"{up}\") refused it: {reason}"),
             }),
-            Err(e) => Err(unreachable(format!("{e:#}"))),
+            Err(e) => Err(unreachable(self.with_version(up_id, format!("{e:#}")))),
         }
     }
 
@@ -507,47 +494,41 @@ impl Controller {
             let start = Instant::now();
             let mut proved = false;
             let result = loop {
-                match sync_net::join(target, &request).await {
-                    // The identity is already a site: prove it (once).
-                    Ok(JoinReply::Prove {
-                        id,
-                        nonce,
-                        takeover,
-                    }) if !proved => {
+                match sync_net::join(target, &identity, &request).await {
+                    // The box would take over the entry of another identity:
+                    // its consent, with its key (once).
+                    Ok((
+                        JoinReply::Prove {
+                            takeover: Some(old),
+                            ..
+                        },
+                        _,
+                    )) if !proved => {
                         proved = true;
-                        // The entry it takes over: its consent, with its key.
-                        if let Some(old) = takeover.and_then(|t| t.parse::<SiteId>().ok()) {
-                            let message = signed::takeover_message(old, identity.id());
-                            match crate::random::bytes::<{ wanderlan_core::xeddsa::RANDOM_LEN }>() {
-                                Ok(random) => {
-                                    request.takeover = Some(signed::encode_signature(
-                                        &identity.sign(&[&message], &random),
-                                    ));
-                                }
-                                Err(e) => break Err(format!("{e:#}")),
+                        let Ok(old) = old.parse::<SiteId>() else {
+                            break Err(
+                                "the inviting site sent an invalid request for consent".into()
+                            );
+                        };
+                        let message = signed::takeover_message(old, identity.id());
+                        match crate::random::bytes::<{ wanderlan_core::xeddsa::RANDOM_LEN }>() {
+                            Ok(random) => {
+                                request.takeover = Some(signed::encode_signature(
+                                    &identity.sign(&[&message], &random),
+                                ));
                             }
-                        }
-                        let keys = id.parse::<SiteId>().ok().and_then(|id| identity.pair(&id));
-                        match (keys, join::from_hex(&nonce)) {
-                            (Some(keys), Some(bytes)) => {
-                                let tag = keys.sync_tag(&join::proof_parts(&bytes, &request.code));
-                                request.proof = Some(join::JoinProof {
-                                    nonce,
-                                    tag: join::to_hex(&tag),
-                                });
-                            }
-                            _ => {
-                                break Err("the inviting site sent an invalid proof request".into());
-                            }
+                            Err(e) => break Err(format!("{e:#}")),
                         }
                     }
-                    Ok(JoinReply::Busy) if start.elapsed() < JOIN_BUSY_RETRY => {
+                    Ok((JoinReply::Busy, _)) if start.elapsed() < JOIN_BUSY_RETRY => {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                     }
-                    Ok(JoinReply::Retry { .. }) if start.elapsed() < JOIN_TAKEOVER_RETRY => {
+                    Ok((JoinReply::Retry { .. }, _)) if start.elapsed() < JOIN_TAKEOVER_RETRY => {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                     }
-                    Ok(answer) => break Ok(answer),
+                    Ok((answer, inviter)) => {
+                        break inviter_named(&answer, inviter, identity.id()).map(|()| answer);
+                    }
                     Err(e) => break Err(format!("{e:#}")),
                 }
             };
@@ -681,4 +662,43 @@ impl Controller {
             version,
         })
     }
+}
+
+/// Checks that the network an inviting site sent (`answer`) names the
+/// identity that site proved in the exchange over the code (`inviter`) as
+/// the site it says it is (`via`), and that the signatures it carries of
+/// that site's parts which this box (`me`) checks match them. Nothing to
+/// check in another answer.
+fn inviter_named(answer: &JoinReply, inviter: SiteId, me: SiteId) -> Result<(), String> {
+    let JoinReply::Ok { via, network, .. } = answer else {
+        return Ok(());
+    };
+    let text = network;
+    let network = match config::parse_network(text) {
+        Ok(parsed) => parsed.network,
+        Err(diags) => {
+            let msg = diags.first().map_or_else(String::new, ToString::to_string);
+            return Err(format!(
+                "the configuration from \"{via}\" cannot be read: {msg}"
+            ));
+        }
+    }
+    .ok_or_else(|| format!("\"{via}\" sent an empty configuration"))?;
+    if !network.site(inviter).is_some_and(|s| s.name == *via) {
+        return Err(format!(
+            "the inviting site proved identity {}, but the network it sent has no site \"{via}\" with it",
+            inviter.fingerprint()
+        ));
+    }
+    let records = Records::parse(text);
+    let wrong = Unit::of_site(inviter)
+        .iter()
+        .filter(|unit| signed::checked(&network, me, unit))
+        .any(|unit| records.get(unit).is_some_and(|r| !r.verifies(&network)));
+    if wrong {
+        return Err(format!(
+            "the network from \"{via}\" carries signatures of \"{via}\" that do not match it"
+        ));
+    }
+    Ok(())
 }

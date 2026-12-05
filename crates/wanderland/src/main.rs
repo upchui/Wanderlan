@@ -28,6 +28,7 @@ mod probe;
 mod random;
 mod rawframe;
 mod revisions;
+mod secure;
 mod shaping;
 mod shared_switch;
 mod sockopt;

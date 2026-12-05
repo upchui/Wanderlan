@@ -120,7 +120,8 @@ impl Controller {
         let Some(target) = self.control_target(server) else {
             return;
         };
-        let (Some(me), Some(k)) = (self.own_id(), self.peer_keys.get(&server).cloned()) else {
+        let (Some(me), Some(k)) = (self.identity.clone(), self.peer_keys.get(&server).cloned())
+        else {
             return;
         };
         let Ok(text) = serde_json::to_string(&report) else {
@@ -130,7 +131,7 @@ impl Controller {
         let inputs = self.inputs.clone();
         let local = self.own_address();
         tokio::spawn(async move {
-            let result = sync_net::report_state(target, local, me, k.id, &k.keys, &text)
+            let result = sync_net::report_state(target, local, &me, k.id, &k.keys, &text)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = inputs

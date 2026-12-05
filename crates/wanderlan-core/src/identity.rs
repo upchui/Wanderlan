@@ -250,6 +250,12 @@ impl Identity {
         self.id
     }
 
+    /// The private key, for the static key of the encrypted control
+    /// channel ([`crate::channel`]): never outside this crate.
+    pub(crate) fn secret_bytes(&self) -> &[u8; KEY_LEN] {
+        self.secret.as_bytes()
+    }
+
     /// Signs the concatenation of `message` (XEdDSA); `random` are 64 fresh
     /// random bytes.
     pub fn sign(

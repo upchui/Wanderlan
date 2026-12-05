@@ -156,7 +156,8 @@ impl Controller {
             )));
         }
         let me = self
-            .own_id()
+            .identity
+            .clone()
             .ok_or_else(|| ApiError::new("this box has no identity yet"))?;
         let keys = self.peer_keys.get(&target.id).ok_or_else(|| {
             ApiError::new(format!(

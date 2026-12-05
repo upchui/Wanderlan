@@ -534,7 +534,7 @@ impl Controller {
         let local = self.own_address();
         tokio::spawn(async move {
             let result = match keys {
-                Some(k) => sync_net::fetch_sync(target, local, me.id(), k.id, &k.keys).await,
+                Some(k) => sync_net::fetch_sync(target, local, &me, k.id, &k.keys).await,
                 None => fetch_trusting(target, local, &me, peer, &ours).await,
             }
             .map_err(|e| format!("{e:#}"));
@@ -567,7 +567,8 @@ impl Controller {
             return;
         };
         let Some(cfg) = &self.confirmed else { return };
-        let (Some(me), Some(k)) = (self.own_id(), self.peer_keys.get(&peer).cloned()) else {
+        let (Some(me), Some(k)) = (self.identity.clone(), self.peer_keys.get(&peer).cloned())
+        else {
             return;
         };
         let text = with_records(
@@ -583,7 +584,7 @@ impl Controller {
         let inputs = self.inputs.clone();
         let local = self.own_address();
         tokio::spawn(async move {
-            let result = sync_net::push_sync(target, local, me, k.id, &k.keys, &text)
+            let result = sync_net::push_sync(target, local, &me, k.id, &k.keys, &text)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = inputs.send(Input::Pushed { peer, result }).await;
@@ -666,6 +667,7 @@ impl Controller {
                     .fetch_backoff
                     .insert(peer, Instant::now() + FETCH_BACKOFF);
                 let label = self.peer_label(peer);
+                let e = self.with_version(peer, e);
                 self.events.emit(
                     Level::Warn,
                     Some(&label),
@@ -857,6 +859,18 @@ impl Controller {
         TakeOver::Refused(reason)
     }
 
+    /// `error` of an exchange with `peer`, with the version its probes say
+    /// it runs where it closed the connection at the start of the
+    /// encrypted exchange (an older version, see [`sync_net::OLDER`]).
+    pub(super) fn with_version(&self, peer: SiteId, error: String) -> String {
+        match self.runtime.peer_versions.get(&peer) {
+            Some(version) if !version.is_empty() && error.ends_with(sync_net::OLDER) => {
+                format!("{error} ({version})")
+            }
+            _ => error,
+        }
+    }
+
     /// The uplink answered the push of this site's network.
     pub(super) fn push_answered(
         &mut self,
@@ -865,6 +879,7 @@ impl Controller {
     ) {
         self.pushing = false;
         let id = peer;
+        let result = result.map_err(|e| self.with_version(id, e));
         let peer = self.peer_label(peer);
         match result {
             Ok(sync_net::PushAnswer::Ok) => {

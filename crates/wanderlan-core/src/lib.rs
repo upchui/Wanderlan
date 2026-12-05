@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod breakout;
+pub mod channel;
 pub mod config;
 pub mod datapath;
 pub mod desired;

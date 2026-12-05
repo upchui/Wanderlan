@@ -1,8 +1,24 @@
-//! Configuration sync and joining over TCP on `<address>:<control_port>`.
+//! Configuration sync and joining over TCP on `<address>:<control_port>`,
+//! always encrypted (`wanderlan_core::channel`, [`crate::secure`]). The
+//! first line of a connection says what follows:
 //!
-//! * `JOIN <json>` ([`JoinRequest`]): a new site asks to join with an
-//!   invitation code; open to every address, the controller checks the code.
-//!   The answer is one JSON line ([`JoinReply`]).
+//! * `WLC1`: the channel between two sites (Noise XX with their
+//!   identities). The requests below run inside it as they ever did; the
+//!   identity a request names must be the one the handshake proved.
+//! * `WLJ5`: a box joins with an invitation code (join protocol 5, see
+//!   below).
+//! * `WLB1 <token> up|down`: the filler of a TCP measurement of a speed
+//!   test, random bytes in the clear, opened with a token that came through
+//!   the channel (see [`crate::speedtest`]).
+//!
+//! A site of an older version asks in the clear: a request of the sync gets
+//! `NO <why>`, a join an error (JSON), both saying that this site talks to
+//! other sites only encrypted. A site of this version that meets one of an
+//! older version finds the connection closed at the first line: it says
+//! that the peer runs an older wanderlan ([`OLDER`]).
+//!
+//! Inside the channel:
+//!
 //! * `SYNC <id> <nonce>`: the server answers with the confirmed
 //!   `network.toml` as the asking peer may see it (canonical form; a client
 //!   gets only its view, see `wanderlan_core::view`), authenticated with the
@@ -10,10 +26,11 @@
 //!   peers whose identity the server knows are served (direct peers, and
 //!   peers removed within the last minutes). Both send a nonce; each side
 //!   proves its key with a tag over both nonces and its body, so neither a
-//!   replay nor a box at a peer's address gets or gives a network. A site
-//!   that does not know the identity of the server yet (a site written by
-//!   hand with its name) takes the one the server gives and fetches with
-//!   it ([`fetch_trusting`]), and takes the network only if it gives that
+//!   replay nor a box at a peer's address gets or gives a network (the
+//!   handshake proves the same; the tags stay, a second lock). A site that
+//!   does not know the identity of the server yet (a site written by hand
+//!   with its name) takes the one the server proves and fetches with it
+//!   ([`fetch_trusting`]), and takes the network only if it gives that
 //!   site exactly this identity; the server still checks the asking site's
 //!   key. A direct peer the server knows only by its name in turn fetches
 //!   from its address with the identity it claims (a key no site of the
@@ -36,25 +53,51 @@
 //!   breakouts to its server ([`report_state`]), the exchange of `SYNC`
 //!   with labels of its own: the body is the report (JSON, at most
 //!   [`MAX_REPORT`] bytes), the answer `ok` or `refused: <reason>`. Only
-//!   the client knows what its breakouts do; its server shows it. An older
-//!   server closes the connection: the client tries again later.
+//!   the client knows what its breakouts do; its server shows it.
+//!
+//! Joining (`WLJ5`; `[...]`: a frame, two bytes of length and its bytes):
+//!
+//! ```text
+//! J: WLJ5
+//! J: [<the first 2 characters of the code> <SPAKE2 message A>]
+//! I: [0 <SPAKE2 message B>]               (or: [1 <why not>], in the clear)
+//! J, I: Noise_XXpsk0 handshake, its preshared key from the SPAKE2 key
+//! J: JOIN <json>                          (inside: a JoinRequest)
+//! I: <json>                               (inside: a JoinReply)
+//! ```
+//!
+//! The first characters of the code choose the invitation (a site may have
+//! several open); the exchange runs over the whole code, so only a box with
+//! the code gets through the handshake. The inviting site checks the
+//! address's wrong codes before any curve math ([`Input::JoinCode`]); an
+//! unknown code, and an exchange that fails once it answered, count as
+//! wrong codes. Inside, the identity the request names must be the one the
+//! handshake proved, and its code the one of the exchange; the joining box
+//! checks that the network names the identity the inviting site proved as
+//! the site it says it is (see [`crate::daemon`]). Why not, in the clear,
+//! is shown as what the site says.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
+use wanderlan_core::channel::{
+    Handshake, JoinPake, PAKE_MESSAGE_LEN, SELECTOR_LEN, same_bytes, selector,
+};
 use wanderlan_core::identity::{Identity, PairKeys, SiteId, TAG_LEN};
-use wanderlan_core::join::{JoinReply, JoinRequest};
+use wanderlan_core::join::{JoinReply, JoinRequest, normalize_code};
 
 use crate::daemon::Input;
 use crate::former::Formers;
+use crate::probe::Me;
+use crate::secure::{self, Closed, read_frame, write_frame};
 
 /// Largest accepted network.toml.
 const MAX_SIZE: u64 = 1024 * 1024;
@@ -80,6 +123,15 @@ const MAX_PER_ADDRESS: usize = 8;
 /// The longest one connection may take, whatever it does.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The end of what a site of this version says of a peer that closed the
+/// connection at the start of the encrypted exchange.
+pub const OLDER: &str = "runs an older wanderlan";
+/// The first line of a join ([`join`]).
+const JOIN: &str = "WLJ5";
+/// The longest reason in the clear why an inviting site refuses (more is
+/// cut).
+const MAX_REASON: usize = 512;
+
 /// Bytes of a sync nonce.
 pub(crate) const NONCE_LEN: usize = 16;
 const LABEL_REQUEST: &[u8] = b"wanderlan sync request";
@@ -101,8 +153,9 @@ pub struct Offer {
     /// Former addresses (another control port before): served on until
     /// every peer uses the new one.
     pub former: Vec<SocketAddr>,
-    /// This box's identity, for `SYNC`.
-    pub me: Option<SiteId>,
+    /// This box's identity, for the channel and `SYNC`; without it nothing
+    /// is served.
+    pub me: Option<Me>,
     /// The peers whose identity is known, by identity: where they are, the
     /// keys towards them and the confirmed network.toml as they may see it
     /// (`SYNC`).
@@ -391,34 +444,204 @@ async fn serve(
     offer: &Offer,
     inputs: &mpsc::Sender<Input>,
 ) -> Result<()> {
-    let (read, mut write) = stream.into_split();
+    // (What the peer sent behind its first line stays in the buffer.)
+    let mut stream = BufReader::new(stream);
+    let line = read_line(&mut stream, LINE_TIMEOUT).await?;
+    let line = line.trim();
+    if line == secure::CONTROL {
+        let Some(me) = &offer.me else {
+            bail!("{from} asked for the channel, but this site has no identity yet");
+        };
+        let (plain, remote) = secure::accept(stream, &me.0, LINE_TIMEOUT).await?;
+        return serve_channel(plain, remote, from, offer, inputs).await;
+    }
+    if line == JOIN {
+        return serve_join(stream, from, offer, inputs).await;
+    }
+    if let Some(args) = line.strip_prefix(crate::speedtest::BULK) {
+        return crate::speedtest::bulk(args, from, stream);
+    }
+    // A site of an older version, in the clear: told why not, where it
+    // shows it.
+    let word = line.split_whitespace().next().unwrap_or_default();
+    let own = wanderlan_core::version_line();
+    let text = match word {
+        "SYNC" | "STATE" | "SPEED" => format!(
+            "NO this site runs wanderlan {own}, which talks to other sites only encrypted: update wanderlan on this site\n"
+        ),
+        "JOIN" => {
+            let reply = JoinReply::Error {
+                message: format!(
+                    "this site runs wanderlan {own}, which lets sites join only encrypted (join protocol {}): update wanderlan on this site",
+                    wanderlan_core::join::PROTOCOL
+                ),
+            };
+            let mut text = serde_json::to_string(&reply).context("cannot encode the answer")?;
+            text.push('\n');
+            text
+        }
+        _ => bail!("unknown request {line:?}"),
+    };
+    stream.write_all(text.as_bytes()).await?;
+    stream.shutdown().await?;
+    bail!("{from} asked in the clear ({word}): a site of an older version");
+}
+
+/// Serves the requests inside the channel of a site whose identity the
+/// handshake proved (`remote`): the identity a request names must be
+/// that one.
+async fn serve_channel(
+    plain: tokio::io::DuplexStream,
+    remote: SiteId,
+    from: SocketAddr,
+    offer: &Offer,
+    inputs: &mpsc::Sender<Input>,
+) -> Result<()> {
+    let (read, mut write) = tokio::io::split(plain);
     let mut reader = BufReader::new(read);
     let line = read_line(&mut reader, LINE_TIMEOUT).await?;
     let line = line.trim();
-    if let Some(args) = line.strip_prefix("SYNC ") {
-        return serve_sync(args, from, offer, inputs, &mut reader, &mut write).await;
+    let (word, args) = line.split_once(' ').unwrap_or((line, ""));
+    let named = args
+        .split_whitespace()
+        .next()
+        .and_then(|t| t.parse::<SiteId>().ok());
+    if named != Some(remote) {
+        write
+            .write_all(b"NO not the identity of this connection\n")
+            .await?;
+        bail!(
+            "{from} proved identity {} but asks as another one",
+            remote.fingerprint()
+        );
     }
-    if let Some(args) = line.strip_prefix("SPEED ") {
-        return crate::speedtest::serve(args, from, offer, inputs, &mut reader, &mut write).await;
+    match word {
+        "SYNC" => serve_sync(args, from, offer, inputs, &mut reader, &mut write).await,
+        "SPEED" => {
+            crate::speedtest::serve(args, from, offer, inputs, &mut reader, &mut write).await
+        }
+        "STATE" => serve_state(args, from, offer, inputs, &mut reader, &mut write).await,
+        _ => bail!("unknown request {word:?} in the channel"),
     }
-    if let Some(args) = line.strip_prefix("STATE ") {
-        return serve_state(args, from, offer, inputs, &mut reader, &mut write).await;
-    }
-    if let Some(json) = line.strip_prefix("JOIN ") {
-        let reply = match serde_json::from_str::<JoinRequest>(json) {
-            Ok(request) => ask_controller(from.ip(), request, inputs).await,
-            Err(e) => JoinReply::Error {
-                message: format!("invalid join request: {e}"),
-            },
-        };
-        let mut text = serde_json::to_string(&reply).context("cannot encode the answer")?;
-        text.push('\n');
-        write.write_all(text.as_bytes()).await?;
-    } else {
-        bail!("unknown request {line:?}");
-    }
+}
+
+/// Serves a join (`WLJ5`, see the module doc): the exchange over the code
+/// of the invitation the first characters choose, then the request inside
+/// the channel it gives.
+async fn serve_join(
+    mut stream: BufReader<TcpStream>,
+    from: SocketAddr,
+    offer: &Offer,
+    inputs: &mpsc::Sender<Input>,
+) -> Result<()> {
+    let first = tokio::time::timeout(
+        LINE_TIMEOUT,
+        read_frame(&mut stream, SELECTOR_LEN + PAKE_MESSAGE_LEN),
+    )
+    .await
+    .context("timeout")??
+    .context("no join request")?;
+    let (Some(chars), Some(message)) = (
+        first
+            .get(..SELECTOR_LEN)
+            .and_then(|c| <[u8; SELECTOR_LEN]>::try_from(c).ok()),
+        first
+            .get(SELECTOR_LEN..)
+            .filter(|m| m.len() == PAKE_MESSAGE_LEN),
+    ) else {
+        bail!("{from} sent a malformed join request");
+    };
+    let refuse = |why: &str| {
+        let mut frame = vec![1u8];
+        frame.extend(why.bytes().take(MAX_REASON));
+        frame
+    };
+    // No curve math before the controller has seen the address.
+    let Some(me) = offer.me.clone() else {
+        write_frame(&mut stream, &refuse("this site has no identity yet")).await?;
+        bail!("{from} asked to join, but this site has no identity yet");
+    };
+    let code = match code_from_controller(from.ip(), chars, inputs).await {
+        Ok(code) => code,
+        Err(why) => {
+            write_frame(&mut stream, &refuse(&why)).await?;
+            stream.shutdown().await?;
+            bail!("{from} cannot join: {why}");
+        }
+    };
+    let (pake, answer) = JoinPake::inviter(&code);
+    let mut frame = vec![0u8];
+    frame.extend_from_slice(&answer);
+    // From here on a failure counts as a wrong code: whoever does not have
+    // it learns only that it was not the one guessed.
+    let handshake = async {
+        write_frame(&mut stream, &frame).await?;
+        let key = pake.finish(message)?;
+        let start = Handshake::join_responder(&me.0, &key)?;
+        secure::handshake(&mut stream, start, LINE_TIMEOUT, |_| Ok(())).await
+    };
+    let (sealer, opener, remote) = match handshake.await {
+        Ok(done) => done,
+        Err(e) => {
+            let _ = inputs.send(Input::JoinFailed { from: from.ip() }).await;
+            bail!("{from} did not complete the exchange over the invitation code: {e:#}");
+        }
+    };
+    let plain = secure::spawn_pump(stream, sealer, opener);
+    let (read, mut write) = tokio::io::split(plain);
+    let mut reader = BufReader::new(read);
+    let line = read_line(&mut reader, LINE_TIMEOUT).await?;
+    let Some(json) = line.trim().strip_prefix("JOIN ") else {
+        bail!("{from} sent no join request in the channel");
+    };
+    let reply = match serde_json::from_str::<JoinRequest>(json) {
+        // It asks with the identity it proved, with the code of the
+        // exchange.
+        Ok(request) if request.id.parse::<SiteId>().ok() != Some(remote) => JoinReply::Error {
+            message: "the joining box asks with another identity than the one it proved".into(),
+        },
+        Ok(request)
+            if !same_bytes(
+                normalize_code(&request.code).as_bytes(),
+                normalize_code(&code).as_bytes(),
+            ) =>
+        {
+            JoinReply::Error {
+                message: "the joining box asks with another code than the one it proved".into(),
+            }
+        }
+        Ok(request) => ask_controller(from.ip(), request, inputs).await,
+        Err(e) => JoinReply::Error {
+            message: format!("invalid join request: {e}"),
+        },
+    };
+    let mut text = serde_json::to_string(&reply).context("cannot encode the answer")?;
+    text.push('\n');
+    write.write_all(text.as_bytes()).await?;
     write.shutdown().await?;
     Ok(())
+}
+
+/// The code of the open invitation that `chars` choose, from the
+/// controller, or why not.
+async fn code_from_controller(
+    from: IpAddr,
+    chars: [u8; SELECTOR_LEN],
+    inputs: &mpsc::Sender<Input>,
+) -> std::result::Result<String, String> {
+    let (reply, answer) = oneshot::channel();
+    let input = Input::JoinCode {
+        from,
+        selector: chars,
+        reply,
+    };
+    if inputs.send(input).await.is_err() {
+        return Err("the inviting site is shutting down".into());
+    }
+    match tokio::time::timeout(TIMEOUT, answer).await {
+        Ok(Ok(answer)) => answer,
+        _ => Err("the inviting site is busy; try again".into()),
+    }
 }
 
 /// One line of at most [`MAX_LINE`] bytes, within `timeout`.
@@ -495,7 +718,7 @@ where
         None => unnamed.as_ref().map(|k| (id, k, false)),
     });
     let (Some(me), Some(client_nonce), Some((client, keyed, named))) =
-        (offer.me, client_nonce, found)
+        (offer.me.as_ref().map(|m| m.0.id()), client_nonce, found)
     else {
         write.write_all(b"NO unknown identity\n").await?;
         bail!("{from} asked with an unknown identity");
@@ -567,9 +790,12 @@ where
     let client = parts.next().and_then(|t| t.parse::<SiteId>().ok());
     let client_nonce = parts.next().and_then(hex_decode::<NONCE_LEN>);
     let keyed = client.and_then(|id| offer.keyed.get(&id));
-    let (Some(me), Some(client), Some(client_nonce), Some(keyed)) =
-        (offer.me, client, client_nonce, keyed)
-    else {
+    let (Some(me), Some(client), Some(client_nonce), Some(keyed)) = (
+        offer.me.as_ref().map(|m| m.0.id()),
+        client,
+        client_nonce,
+        keyed,
+    ) else {
         write.write_all(b"NO unknown identity\n").await?;
         bail!("{from} reported its state with an unknown identity");
     };
@@ -729,22 +955,77 @@ async fn ask_controller(
     }
 }
 
-/// Asks the inviting site to let this site join.
-pub async fn join(target: SocketAddr, request: &JoinRequest) -> Result<JoinReply> {
+/// Asks the inviting site at `target` to let this box (`me`) join with
+/// the code in `request` (see the module doc). Its answer, and the identity
+/// of the inviting site, which the exchange over the code proved.
+pub async fn join(
+    target: SocketAddr,
+    me: &Identity,
+    request: &JoinRequest,
+) -> Result<(JoinReply, SiteId)> {
+    let chars = selector(&request.code).context("not an invitation code")?;
     let mut stream = tokio::time::timeout(TIMEOUT, crate::net::connect_public(target))
         .await
         .with_context(|| format!("timeout while connecting to {target}"))?
         .with_context(|| {
             format!("cannot connect to {target} (is wanderland running there, and is the control port reachable?)")
         })?;
+    let older = || {
+        anyhow!(
+            "the site at {target} closed the connection: it runs an older wanderlan that does not join encrypted (join protocol {}); update it first",
+            wanderlan_core::join::PROTOCOL
+        )
+    };
+    let (pake, message) = JoinPake::joiner(&request.code);
+    let mut first = format!("{JOIN}\n").into_bytes();
+    let mut frame = chars.to_vec();
+    frame.extend_from_slice(&message);
+    first.extend_from_slice(&u16::try_from(frame.len()).unwrap_or_default().to_be_bytes());
+    first.extend_from_slice(&frame);
+    if stream.write_all(&first).await.is_err() {
+        return Err(older());
+    }
+    let answer = tokio::time::timeout(TIMEOUT, read_frame(&mut stream, 1 + MAX_REASON))
+        .await
+        .with_context(|| format!("the site at {target} did not answer in time"))?;
+    let answer = match answer {
+        Ok(Some(answer)) => answer,
+        Ok(None) | Err(_) => return Err(older()),
+    };
+    let theirs = match answer.split_first() {
+        Some((0, theirs)) => theirs,
+        Some((1, why)) => {
+            // In the clear, unauthenticated: shown as it is said, no more.
+            let why: String = String::from_utf8_lossy(why)
+                .chars()
+                .map(wanderlan_core::text::shown)
+                .collect();
+            bail!("the site at {target} refused; the site says: {why}");
+        }
+        _ => bail!("the site at {target} answered something else"),
+    };
+    let wrong = || {
+        anyhow!(
+            "the site at {target} did not accept the invitation code: wrong, expired or already used"
+        )
+    };
+    let key = pake.finish(theirs).map_err(|_| wrong())?;
+    let start = Handshake::join_initiator(me, &key)?;
+    // The inviting site closes where the code was not its: it cannot read
+    // the first message.
+    let (sealer, opener, inviter) = secure::handshake(&mut stream, start, TIMEOUT, |_| Ok(()))
+        .await
+        .map_err(|e| if e.is::<Closed>() { wrong() } else { e })?;
+    let plain = secure::spawn_pump(stream, sealer, opener);
+    let (read, mut write) = tokio::io::split(plain);
     let mut line = serde_json::to_string(request).context("cannot encode the request")?;
     line.insert_str(0, "JOIN ");
     line.push('\n');
-    stream.write_all(line.as_bytes()).await?;
+    write.write_all(line.as_bytes()).await?;
     let mut text = String::new();
     tokio::time::timeout(
         JOIN_TIMEOUT + TIMEOUT,
-        BufReader::new((&mut stream).take(MAX_SIZE)).read_line(&mut text),
+        BufReader::new(read.take(MAX_SIZE)).read_line(&mut text),
     )
     .await
     .with_context(|| {
@@ -754,11 +1035,11 @@ pub async fn join(target: SocketAddr, request: &JoinRequest) -> Result<JoinReply
         )
     })??;
     if text.trim().is_empty() {
-        bail!(
-            "{target} closed the connection without an answer (is it an older wanderland without invitations?)"
-        );
+        bail!("{target} closed the connection without an answer");
     }
-    serde_json::from_str(text.trim()).with_context(|| format!("{target} sent an invalid answer"))
+    let reply = serde_json::from_str(text.trim())
+        .with_context(|| format!("{target} sent an invalid answer"))?;
+    Ok((reply, inviter))
 }
 
 /// Fetches the network configuration from a peer whose identity is known
@@ -767,7 +1048,7 @@ pub async fn join(target: SocketAddr, request: &JoinRequest) -> Result<JoinReply
 pub async fn fetch_sync(
     peer: SocketAddr,
     local: Option<IpAddr>,
-    me: SiteId,
+    me: &Identity,
     expect: SiteId,
     keys: &PairKeys,
 ) -> Result<String> {
@@ -780,7 +1061,7 @@ pub async fn fetch_sync(
 
 /// Fetches the network configuration from a peer whose identity this site
 /// does not know yet (a site written by hand with its name): it takes the
-/// identity the peer answers with (and the peer checks this site's key, it
+/// identity the peer proves (and the peer checks this site's key, it
 /// serves only sites it knows). Returns that identity with the network: the
 /// network counts only if its entry of that site carries exactly this
 /// identity (the caller checks), else the box that answers there could
@@ -790,8 +1071,7 @@ pub async fn fetch_trusting(
     local: Option<IpAddr>,
     me: &Identity,
 ) -> Result<(SiteId, String)> {
-    let (server, text) =
-        exchange(peer, local, me.id(), Server::Unknown(me), Kind::Sync, "").await?;
+    let (server, text) = exchange(peer, local, me, Server::Unknown, Kind::Sync, "").await?;
     if text.trim().is_empty() {
         bail!("{peer} sent an empty configuration");
     }
@@ -799,18 +1079,18 @@ pub async fn fetch_trusting(
 }
 
 /// The server of an exchange: its identity and the keys towards it, or
-/// (not known yet) the identity of this box to derive them with.
+/// not known yet (the channel tells it; the keys follow from it).
 #[derive(Clone, Copy)]
 enum Server<'a> {
     Known(SiteId, &'a PairKeys),
-    Unknown(&'a Identity),
+    Unknown,
 }
 
 /// Pushes this site's network to its server (`SYNC` with a body).
 pub async fn push_sync(
     peer: SocketAddr,
     local: Option<IpAddr>,
-    me: SiteId,
+    me: &Identity,
     expect: SiteId,
     keys: &PairKeys,
     network: &str,
@@ -832,7 +1112,7 @@ pub async fn push_sync(
 pub async fn report_state(
     peer: SocketAddr,
     local: Option<IpAddr>,
-    me: SiteId,
+    me: &Identity,
     expect: SiteId,
     keys: &PairKeys,
     report: &str,
@@ -880,7 +1160,7 @@ impl Kind {
 async fn exchange(
     peer: SocketAddr,
     local: Option<IpAddr>,
-    me: SiteId,
+    me: &Identity,
     server: Server<'_>,
     kind: Kind,
     body: &str,
@@ -893,11 +1173,38 @@ async fn exchange(
     .with_context(|| format!("timeout while exchanging with {peer}"))?
 }
 
+/// Connects the channel to the site at `peer` (over IPv6 from `local`),
+/// which must prove `expect` if given: its plain end and the identity the
+/// site proved. A site that closes at once runs an older version
+/// ([`OLDER`]).
+pub(crate) async fn connect_channel(
+    peer: SocketAddr,
+    local: Option<IpAddr>,
+    me: &Identity,
+    expect: Option<SiteId>,
+    stream: TcpStream,
+) -> Result<(tokio::io::DuplexStream, SiteId)> {
+    secure::connect(stream, me, expect, TIMEOUT)
+        .await
+        .map_err(|e| {
+            if e.is::<Closed>() {
+                anyhow!(
+                    "{peer} closed the connection at the start of the encrypted exchange: it {OLDER}"
+                )
+            } else {
+                e.context(format!(
+                    "no encrypted channel to {peer}{}",
+                    local.map(|l| format!(" (from {l})")).unwrap_or_default()
+                ))
+            }
+        })
+}
+
 /// The steps of [`exchange`].
 async fn exchange_steps(
     peer: SocketAddr,
     local: Option<IpAddr>,
-    me: SiteId,
+    me: &Identity,
     server_is: Server<'_>,
     kind: Kind,
     body: &str,
@@ -906,11 +1213,24 @@ async fn exchange_steps(
         .await
         .context("timeout while connecting")?
         .with_context(|| format!("cannot connect to {peer}"))?;
-    let (read, mut write) = stream.into_split();
+    let expect = match server_is {
+        Server::Known(id, _) => Some(id),
+        Server::Unknown => None,
+    };
+    let (plain, proved) = connect_channel(peer, local, me, expect, stream).await?;
+    let (read, mut write) = tokio::io::split(plain);
     let mut reader = BufReader::new(read);
     let client_nonce = crate::random::bytes::<NONCE_LEN>()?;
     write
-        .write_all(format!("{} {me} {}\n", kind.word(), hex_encode(&client_nonce)).as_bytes())
+        .write_all(
+            format!(
+                "{} {} {}\n",
+                kind.word(),
+                me.id(),
+                hex_encode(&client_nonce)
+            )
+            .as_bytes(),
+        )
         .await?;
     let line = read_line(&mut reader, TIMEOUT).await?;
     let line = line.trim();
@@ -924,22 +1244,21 @@ async fn exchange_steps(
     let server = parts.next().and_then(|t| t.parse::<SiteId>().ok());
     let server_nonce = parts.next().and_then(hex_decode::<NONCE_LEN>);
     let (Some(server), Some(server_nonce)) = (server, server_nonce) else {
-        bail!("{peer} does not speak the authenticated sync (an older wanderland?)");
+        bail!("{peer} answered something else in the channel");
     };
+    // The identity it names is the one it proved.
+    if server != proved {
+        bail!(
+            "{peer} proved identity {} but names {}",
+            proved.fingerprint(),
+            server.fingerprint()
+        );
+    }
     let derived;
     let keys = match server_is {
-        Server::Known(expect, keys) => {
-            if server != expect {
-                bail!(
-                    "{peer} answers with identity {}, not {}: another box at that address?",
-                    server.fingerprint(),
-                    expect.fingerprint()
-                );
-            }
-            keys
-        }
-        Server::Unknown(identity) => {
-            derived = identity
+        Server::Known(_, keys) => keys,
+        Server::Unknown => {
+            derived = me
                 .pair(&server)
                 .with_context(|| format!("{peer} answers with an identity that is no key"))?;
             &derived
@@ -977,10 +1296,11 @@ mod tests {
         let c = Identity::from_secret([3; 32]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let b = Arc::new(b);
         let offer = Offer {
             bind: None,
             former: Vec::new(),
-            me: Some(b.id()),
+            me: Some(crate::probe::Me(b.clone())),
             keyed: Arc::new(
                 [(
                     a.id(),
@@ -1018,22 +1338,33 @@ mod tests {
         });
         let ab = a.pair(&b.id()).unwrap();
         assert_eq!(
-            fetch_sync(addr, None, a.id(), b.id(), &ab).await.unwrap(),
+            fetch_sync(addr, None, &a, b.id(), &ab).await.unwrap(),
             "the network\n"
         );
         // Another box answers at b's address.
-        let err = fetch_sync(addr, None, a.id(), c.id(), &a.pair(&c.id()).unwrap())
+        let err = fetch_sync(addr, None, &a, c.id(), &a.pair(&c.id()).unwrap())
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("another box"), "{err:#}");
-        // c claims to be a, without a's key.
+        assert!(format!("{err:#}").contains("another box"), "{err:#}");
+        // The tags inside stay: a with the keys of another pair gets nothing.
         assert!(
-            fetch_sync(addr, None, a.id(), b.id(), &c.pair(&b.id()).unwrap())
+            fetch_sync(addr, None, &a, b.id(), &c.pair(&b.id()).unwrap())
                 .await
                 .is_err()
         );
+        // c in the channel asks as a.
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (plain, _) = secure::connect(stream, &c, Some(b.id()), TIMEOUT)
+            .await
+            .unwrap();
+        let (read, mut write) = tokio::io::split(plain);
+        let line = format!("SYNC {} {}\n", a.id(), hex_encode(&[0; NONCE_LEN]));
+        write.write_all(line.as_bytes()).await.unwrap();
+        let mut text = String::new();
+        let _ = BufReader::new(read).read_to_string(&mut text).await;
+        assert_eq!(text, "NO not the identity of this connection\n");
         // An identity the server does not know.
-        let err = fetch_sync(addr, None, c.id(), b.id(), &c.pair(&b.id()).unwrap())
+        let err = fetch_sync(addr, None, &c, b.id(), &c.pair(&b.id()).unwrap())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown identity"), "{err:#}");
@@ -1045,17 +1376,29 @@ mod tests {
         );
         let err = fetch_trusting(addr, None, &c).await.unwrap_err();
         assert!(err.to_string().contains("unknown identity"), "{err:#}");
-        // No plain request any more. A server that pushes may be a client
-        // of b in a network b does not have yet: b's controller decides
-        // whether it tries again (b fetches that network) or takes its
-        // change back.
+        // Nothing in the clear: a site of an older version is told why. A
+        // server that pushes may be a client of b in a network b does not
+        // have yet: b's controller decides whether it tries again (b
+        // fetches that network) or takes its change back.
         let mut plain = TcpStream::connect(addr).await.unwrap();
         plain.write_all(b"NETWORK\n").await.unwrap();
         let mut text = String::new();
         let _ = plain.read_to_string(&mut text).await;
         assert_eq!(text, "");
+        let mut plain = TcpStream::connect(addr).await.unwrap();
+        let line = format!("SYNC {} {}\n", a.id(), hex_encode(&[0; NONCE_LEN]));
+        plain.write_all(line.as_bytes()).await.unwrap();
+        let mut text = String::new();
+        let _ = plain.read_to_string(&mut text).await;
+        assert!(
+            text.starts_with("NO this site runs wanderlan ")
+                && text.ends_with(
+                    "talks to other sites only encrypted: update wanderlan on this site\n"
+                ),
+            "{text}"
+        );
         assert_eq!(
-            push_sync(addr, None, a.id(), b.id(), &ab, "[network]\n")
+            push_sync(addr, None, &a, b.id(), &ab, "[network]\n")
                 .await
                 .unwrap(),
             PushAnswer::Busy
@@ -1084,7 +1427,7 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 let offer = Offer {
-                    me: Some(b.id()),
+                    me: Some(crate::probe::Me(b.clone())),
                     unnamed: Arc::new(Unnamed {
                         me: Some(crate::probe::Me(b)),
                         sites,
@@ -1116,35 +1459,119 @@ mod tests {
         );
         let ab = a.pair(&b.id()).unwrap();
         assert_eq!(
-            fetch_sync(addr, None, a.id(), b.id(), &ab).await.unwrap(),
+            fetch_sync(addr, None, &a, b.id(), &ab).await.unwrap(),
             "for a\n"
         );
         // It proves the key it claims: with another one it gets nothing.
         let cb = c.pair(&b.id()).unwrap();
-        assert!(fetch_sync(addr, None, a.id(), b.id(), &cb).await.is_err());
+        assert!(fetch_sync(addr, None, &a, b.id(), &cb).await.is_err());
         // It sends nothing: a site known only by its name only fetches.
         assert!(
-            push_sync(addr, None, a.id(), b.id(), &ab, "[network]\n")
+            push_sync(addr, None, &a, b.id(), &ab, "[network]\n")
                 .await
                 .is_err()
         );
         // The identity of a site of the network is no claim of another
-        // one, nor is a placeholder.
+        // one (and a placeholder proves no key in the channel).
         let err = fetch_trusting(addr, None, &d).await.unwrap_err();
         assert!(err.to_string().contains("unknown identity"), "{err:#}");
-        let placeholder = SiteId::provisional("a");
-        let line = format!("SYNC {placeholder} {}\n", hex_encode(&[0; NONCE_LEN]));
-        let mut plain = TcpStream::connect(addr).await.unwrap();
-        plain.write_all(line.as_bytes()).await.unwrap();
-        let mut text = String::new();
-        let _ = plain.read_to_string(&mut text).await;
-        assert_eq!(text, "NO unknown identity\n");
         server.abort();
         // Only from its address: a box elsewhere gets nothing.
         let (addr, server) = serve_at(vec![(IpAddr::from([127, 0, 0, 2]), "c")]).await;
         let err = fetch_trusting(addr, None, &a).await.unwrap_err();
         assert!(err.to_string().contains("unknown identity"), "{err:#}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn only_the_code_opens_the_join_and_a_wrong_one_counts() {
+        let inviter = Arc::new(Identity::from_secret([1; 32]));
+        let joiner = Identity::from_secret([2; 32]);
+        let code = "AB7K-MN3P-QR8T";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let offer = Offer {
+            me: Some(crate::probe::Me(inviter.clone())),
+            ..Offer::default()
+        };
+        // The controller: one invitation; a joiner that asks with it gets in.
+        let (inputs, mut rx) = mpsc::channel(8);
+        let (failed_tx, mut failed) = mpsc::unbounded_channel();
+        let controller = tokio::spawn(async move {
+            while let Some(input) = rx.recv().await {
+                match input {
+                    Input::JoinCode {
+                        selector: chars,
+                        reply,
+                        ..
+                    } => {
+                        let _ = reply.send(if Some(chars) == selector(code) {
+                            Ok(code.to_string())
+                        } else {
+                            Err("unknown, expired or already used invitation code".into())
+                        });
+                    }
+                    Input::JoinRequest { request, reply, .. } => {
+                        let _ = reply.send(JoinReply::Ok {
+                            site: request.name,
+                            via: "hq".into(),
+                            network: String::new(),
+                            version: None,
+                        });
+                    }
+                    Input::JoinFailed { from } => {
+                        let _ = failed_tx.send(from);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, from) = listener.accept().await.unwrap();
+                let _ = serve(stream, from, &offer, &inputs).await;
+            }
+        });
+        let request = |code: &str| JoinRequest {
+            protocol: wanderlan_core::join::PROTOCOL,
+            code: code.into(),
+            name: "lab".into(),
+            name_is_default: false,
+            version: "test".into(),
+            id: joiner.id().to_string(),
+            proof: None,
+            takeover: None,
+        };
+        // Written another way, the same code.
+        let (reply, proved) = join(addr, &joiner, &request("ab7k mn3p qr8t"))
+            .await
+            .unwrap();
+        assert!(matches!(reply, JoinReply::Ok { site, .. } if site == "lab"));
+        assert_eq!(proved, inviter.id());
+        assert!(failed.try_recv().is_err());
+        // The same first characters, another code: the exchange fails, and
+        // it counts as a wrong code.
+        let err = join(addr, &joiner, &request("AB7K-MN3P-QR8X"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .ends_with("did not accept the invitation code: wrong, expired or already used"),
+            "{err:#}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(failed.try_recv().ok(), Some(IpAddr::from([127, 0, 0, 1])));
+        // Other first characters: the site says why not, in the clear.
+        let err = join(addr, &joiner, &request("ZZ7K-MN3P-QR8T"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .ends_with("the site says: unknown, expired or already used invitation code"),
+            "{err:#}"
+        );
+        server.abort();
+        controller.abort();
     }
 
     #[test]
@@ -1174,7 +1601,7 @@ mod tests {
             underlay: None,
         };
         let offer = Offer {
-            me: Some(b.id()),
+            me: Some(crate::probe::Me(Arc::new(Identity::from_secret([2; 32])))),
             keyed: Arc::new(
                 [
                     (a.id(), keyed(&a, "a", true)),
@@ -1215,7 +1642,7 @@ mod tests {
         };
         let report = |n: usize| serde_json::to_string(&vec![one.clone(); n]).unwrap();
         assert_eq!(
-            report_state(addr, None, a.id(), b.id(), &ab, &report(1))
+            report_state(addr, None, &a, b.id(), &ab, &report(1))
                 .await
                 .unwrap(),
             PushAnswer::Ok
@@ -1242,13 +1669,13 @@ mod tests {
             );
         };
         refused(
-            report_state(addr, None, a.id(), b.id(), &ab, &report(MAX_REPORTED + 1))
+            report_state(addr, None, &a, b.id(), &ab, &report(MAX_REPORTED + 1))
                 .await
                 .unwrap(),
             "more than 64",
         );
         refused(
-            report_state(addr, None, a.id(), b.id(), &ab, "[network]")
+            report_state(addr, None, &a, b.id(), &ab, "[network]")
                 .await
                 .unwrap(),
             "not a report",
@@ -1257,18 +1684,18 @@ mod tests {
         let large = report(1000);
         assert!(large.len() > MAX_REPORT);
         assert!(
-            report_state(addr, None, a.id(), b.id(), &ab, &large)
+            report_state(addr, None, &a, b.id(), &ab, &large)
                 .await
                 .is_err()
         );
         // A server peer is no client; c without a's key is not a.
         let cb = c.pair(&b.id()).unwrap();
-        let err = report_state(addr, None, c.id(), b.id(), &cb, &report(1))
+        let err = report_state(addr, None, &c, b.id(), &cb, &report(1))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not a client"), "{err:#}");
         assert!(
-            report_state(addr, None, a.id(), b.id(), &cb, &report(1))
+            report_state(addr, None, &a, b.id(), &cb, &report(1))
                 .await
                 .is_err()
         );

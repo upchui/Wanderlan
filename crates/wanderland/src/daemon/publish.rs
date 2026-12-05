@@ -350,7 +350,7 @@ impl Controller {
         self.offer.send_replace(Offer {
             bind,
             former,
-            me: self.own_id(),
+            me: self.identity.clone().map(crate::probe::Me),
             keyed: Arc::new(keyed),
             unnamed: Arc::new(unnamed),
         });
