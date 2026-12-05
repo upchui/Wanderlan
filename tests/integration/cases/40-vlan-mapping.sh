@@ -28,7 +28,8 @@ check "site5: outgoing VLAN 30 is translated back to 130 (BPF)" \
   x site5 "wl-hooks trunk0 egress | grep -qE '^wl e[0-9a-f]{8} vlan=30>130( |$)'"
 check "site5: one program per direction, nothing else in tc" \
   x site5 "[ \"\$(wl-hooks trunk0 ingress | grep -c '^wl i')\" = 1 ] && ! tc filter show dev trunk0 ingress | grep -q 'flower\|wl-vlan'"
-check "site2 (no mappings) has no tc rules" x site2 "[ -z \"\$(tc filter show dev trunk0 ingress 2>/dev/null)\" ] && [ -z \"\$(wl-hooks trunk0 ingress)\" ]"
+check "site2 (no mappings) has no VLAN rules, only the program that learns the devices" \
+  x site2 "wl-hooks trunk0 ingress | grep -qE '^wl i[0-9a-f]{8} neigh\$' && [ \"\$(wl-hooks trunk0 ingress | grep -c '^wl i')\" = 1 ] && ! tc filter show dev trunk0 ingress | grep -q 'flower\|wl-vlan'"
 
 # Native mapping: an untagged client at site5 is in VLAN 20 everywhere.
 client_vlan_del c-site5 20
