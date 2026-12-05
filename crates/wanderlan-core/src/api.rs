@@ -114,11 +114,13 @@ pub enum Request {
     /// The files of this network for a backup (a configured network only):
     /// the identity of this box in it, the confirmed configuration, the
     /// signatures, the invitations and what was measured → [`NetworkBackup`].
-    /// In clear: the members of the group `wanderlan` get the key of this
-    /// box (the command line encrypts it).
+    /// In clear (the command line encrypts it), so for root only: the key
+    /// of this box is a file only root reads; a member of the group
+    /// `wanderlan` is refused.
     Backup,
     /// Writes the files of a backup into this network (an unconfigured one
     /// only) and starts it with them, as after a restart → [`Restored`].
+    /// For root only, like [`Self::Backup`].
     Restore(RestoreParams),
 }
 

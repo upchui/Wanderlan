@@ -12,6 +12,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use wanderlan_core::api::{self, NetworkBackup, NetworkInfo, Request, RestoreParams, Restored};
 
 use crate::backup::{self, Contents, Header, Kdf, Saved, Summary};
+use crate::cli::cmd::support::is_root;
 use crate::client::Client;
 
 /// The shortest passphrase a backup takes.
@@ -23,6 +24,11 @@ pub(crate) async fn backup(
     output: Option<&Path>,
     passphrase_file: Option<&Path>,
 ) -> Result<ExitCode> {
+    // The daemon hands the private key out to root only (it is a file only
+    // root reads): said before anything is asked.
+    if !is_root() {
+        bail!("a backup holds the private key of this box: run it as root (sudo wanderlan backup)");
+    }
     let client = Client::connect(socket).await?.0;
     let list: Vec<NetworkInfo> = client.call(Request::Networks).await?;
     let mut taken: Vec<(String, NetworkBackup)> = Vec::new();
@@ -89,6 +95,12 @@ pub(crate) async fn restore(
     trunk: Option<String>,
     passphrase_file: Option<&Path>,
 ) -> Result<ExitCode> {
+    if !is_root() {
+        bail!(
+            "a backup puts the private key of a box onto this one: restore it as root (sudo wanderlan restore {})",
+            file.display()
+        );
+    }
     let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
     let (header, _) = backup::header(&bytes)?;
     let client = Client::connect(socket).await?.0;

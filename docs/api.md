@@ -17,8 +17,11 @@ The socket is `/run/wanderlan/wanderlan.sock`; `WANDERLAN_SOCKET` (or
 belongs to root and the group `wanderlan`, mode 0660, in a directory of
 mode 0750 of the same group: root and the members of the group may use
 it, and they may do everything the terminal UI does, also change the
-configuration, create invitations and reset the box. There is no other
-check. The daemon makes the socket again within 5 s when it is removed
+configuration, create invitations and reset the box. The only other
+check: `backup` and `restore` hand out and take the private key of the
+box in clear, which on disk only root reads, so they answer only a
+client that runs as root (the daemon asks the socket for its user); a
+member of the group gets an error. The daemon makes the socket again within 5 s when it is removed
 or replaced.
 
 ## Requests and answers
@@ -119,8 +122,8 @@ Parameters marked `?` are optional. The results are the types of
 | `changes` | | `[ChangeEntry]`: the confirmed revisions of the network this site keeps (the last 100), the newest first: when, how it came (`source`, `via`, `user`), the sites that signed it, the lines changed |
 | `change_diff` | `revision` | `RevisionDiff`: what a kept revision changed against the one kept before it (unified diff of `network.toml`) |
 | `revision_text` | `revision` | `KeptRevision`: `network.toml` of a kept revision, its signatures as header lines |
-| `backup` | | `NetworkBackup`: the site, the revision and the files of the network for a backup, the identity (the private key of this box) in clear; a configured network only. `wanderlan backup` encrypts it |
-| `restore` | `identity`, `network`, `local`, `signatures?`, `invites?`, `measured?` (the files of `backup`), `trunk?` | `Restored`: the site, the revision, the number of sites and notes; an unconfigured network only, which then starts with these files |
+| `backup` | | `NetworkBackup`: the site, the revision and the files of the network for a backup, the identity (the private key of this box) in clear; a configured network only, for root only. `wanderlan backup` encrypts it |
+| `restore` | `identity`, `network`, `local`, `signatures?`, `invites?`, `measured?` (the files of `backup`), `trunk?` | `Restored`: the site, the revision, the number of sites and notes; an unconfigured network only, for root only, which then starts with these files |
 
 An example request of each:
 

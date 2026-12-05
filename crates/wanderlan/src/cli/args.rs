@@ -542,10 +542,11 @@ pub enum Command {
         #[command(flatten)]
         change: ChangeArgs,
     },
-    /// Back up this box: the identity, the confirmed configuration, the
-    /// signatures and the invitations of every network it is part of, in a
-    /// file encrypted with a passphrase (asked twice, or the first line of
-    /// --passphrase-file). `wanderlan restore` puts it back.
+    /// Back up this box (as root): the identity, the confirmed
+    /// configuration, the signatures and the invitations of every network
+    /// it is part of, in a file encrypted with a passphrase (asked twice, or
+    /// the first line of --passphrase-file). `wanderlan restore` puts it
+    /// back.
     Backup {
         /// The file to write (default: wanderlan-<site>-<date>.backup here).
         #[arg(short, long)]
@@ -554,9 +555,10 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         passphrase_file: Option<PathBuf>,
     },
-    /// Put a backup back: on a new box, or on this one after `wanderlan
-    /// reset`. Its networks must not be configured here; they come back with
-    /// the same identity and configuration, as after a restart.
+    /// Put a backup back (as root): on a new box, or on this one after
+    /// `wanderlan reset`. Its networks must not be configured here; they
+    /// come back with the same identity and configuration, as after a
+    /// restart.
     Restore {
         /// The file of `wanderlan backup`.
         file: PathBuf,

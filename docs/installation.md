@@ -74,7 +74,9 @@ two drop-ins that keep the network managers off wanderlan's interfaces
 (`/usr/lib/NetworkManager/conf.d/90-wanderlan.conf`,
 `/usr/lib/systemd/network/10-wanderlan.network`, see
 [NetworkManager, systemd-networkd and dhcpcd](#networkmanager-systemd-networkd-and-dhcpcd))
-and the group `wanderlan`. Its members can use `wanderlan` without root:
+and the group `wanderlan`. Its members can use `wanderlan` without root
+(except `wanderlan backup` and `restore`, which hand out and take the
+private key of the box):
 
 ```
 sudo usermod -aG wanderlan $USER    # then log in again
@@ -96,14 +98,14 @@ confirmed configuration (`network.toml`, `local.toml`), the signatures,
 the open invitations and what was measured towards the peers. The file is
 encrypted with a passphrase (Argon2id and XChaCha20-Poly1305; asked twice,
 or the first line of `--passphrase-file`) and readable by its owner only;
-keep the passphrase apart from it. The daemon hands the files out over its
-socket in clear: every member of the group `wanderlan` can make a backup,
-and so read the keys of the box, as they can change everything else; only
-the command line knows the passphrase.
+keep the passphrase apart from it. Backup and restore run as root: the
+daemon hands the files out over its socket in clear, the private key
+included, which on disk only root reads; it refuses a member of the group
+`wanderlan` who is not root. Only the command line knows the passphrase.
 
 ```
-wanderlan backup                      # writes wanderlan-<site>-<date>.backup here
-wanderlan restore wanderlan-office-2026-12-05.backup
+sudo wanderlan backup                 # writes wanderlan-<site>-<date>.backup here
+sudo wanderlan restore wanderlan-office-2026-12-05.backup
 ```
 
 `wanderlan restore` takes a backup only where its networks are not
@@ -116,11 +118,11 @@ the current network from its server, a server from the other servers.
 
 **Moving a box** to other hardware:
 
-1. Install the package on the new box; run `wanderlan backup` on the old
+1. Install the package on the new box; run `sudo wanderlan backup` on the old
    one and copy the file over.
 2. Stop the old box for good (`sudo systemctl disable --now wanderland`,
    or switch it off): the two would be one site with one identity.
-3. `wanderlan restore <file>` on the new box. With `--trunk <interface>`
+3. `sudo wanderlan restore <file>` on the new box. With `--trunk <interface>`
    it takes that interface as its trunk where the new box names it
    otherwise; the trunks of single tunnels with ports the new box does
    not have are dropped (those tunnels use the default trunk). Without

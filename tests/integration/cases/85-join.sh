@@ -203,6 +203,8 @@ file=$(x site5 "ls /root/wanderlan-site5-*.backup")
 check "the backup is readable by its owner only" x site5 "[ \"\$(stat -c %a $file)\" = 600 ]"
 check "it holds the key of site5 only encrypted" \
   x site5 "! grep -qF \"\$(cat /var/lib/wanderlan/identity)\" $file"
+check "a member of the group wanderlan who is not root gets no backup from the daemon" \
+  x site5 "g=\$(getent group wanderlan | cut -d: -f3) && echo '{\"id\":1,\"method\":\"backup\"}' | setpriv --reuid=65534 --regid=\$g --clear-groups timeout 3 nc -U -q 1 /run/wanderlan/wanderlan.sock | grep -q 'run it as root'"
 check "reset site5" x site5 "wanderlan reset --yes"
 printf 'another passphrase\n' | put site5 /root/wrong
 out=$(x site5 "wanderlan restore $file --passphrase-file /root/wrong" 2>&1)

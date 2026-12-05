@@ -980,7 +980,7 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 [\fB\-o\fR|\fB\-\-output\fR\ \fIOUTPUT\fR] [\fB\-\-passphrase\-file\fR\ \fIFILE\fR]
 .YS
 .PP
-Back up this box: the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of \-\-passphrase\-file). \fBwanderlan restore\fR puts it back.
+Back up this box (as root): the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of \-\-passphrase\-file). \fBwanderlan restore\fR puts it back.
 .TP
 \fB\-o\fR, \fB\-\-output\fR\ \fIOUTPUT\fR
 The file to write (default: wanderlan\-<site>\-<date>.backup here).
@@ -992,7 +992,7 @@ Read the passphrase from the first line of this file.
 \fIFILE\fR [\fB\-\-trunk\fR\ \fITRUNK\fR] [\fB\-\-passphrase\-file\fR\ \fIFILE\fR]
 .YS
 .PP
-Put a backup back: on a new box, or on this one after \fBwanderlan reset\fR. Its networks must not be configured here; they come back with the same identity and configuration, as after a restart.
+Put a backup back (as root): on a new box, or on this one after \fBwanderlan reset\fR. Its networks must not be configured here; they come back with the same identity and configuration, as after a restart.
 .TP
 \fIFILE\fR
 The file of \fBwanderlan backup\fR.

@@ -236,7 +236,8 @@ fn group_id(name: &str) -> Option<u32> {
 
 async fn serve(stream: UnixStream, registry: Arc<Registry>) {
     // Who is at the other end: a change made here names its user in the
-    // history of the changes (looked up once it sends one).
+    // history of the changes (looked up once it sends one); a backup and a
+    // restore are for root only.
     let uid = stream.peer_cred().ok().map(|c| c.uid());
     let mut user: Option<String> = None;
     let (read, mut write) = stream.into_split();
@@ -315,6 +316,9 @@ async fn serve(stream: UnixStream, registry: Arc<Registry>) {
                     reply,
                 });
                 control_answer(asked.await.is_ok(), answer).await
+            }
+            (request @ (Request::Backup | Request::Restore(_)), _) if uid != Some(0) => {
+                Err(root_only(&request))
             }
             (_, Err(e)) => Err(e),
             (Request::Subscribe, Ok(route)) => {
@@ -401,6 +405,19 @@ async fn control_answer<T: serde::Serialize>(
         Ok(Err(e)) => Err(e),
         Err(_) => Err(ApiError::new("the daemon is shutting down")),
     }
+}
+
+/// Why `request`, a backup or a restore, is refused to a user who is not
+/// root (or not known): they hand out or take the private key of the box
+/// in clear, which on disk only root reads (the group `wanderlan` reads the
+/// rest of the state).
+fn root_only(request: &Request) -> ApiError {
+    ApiError::new(match request {
+        Request::Restore(_) => {
+            "a backup puts the private key of a box onto this one: restore it as root (sudo wanderlan restore <file>)"
+        }
+        _ => "a backup holds the private key of this box: run it as root (sudo wanderlan backup)",
+    })
 }
 
 /// The name of the Unix user `uid` (`uid <n>` where it has none).
