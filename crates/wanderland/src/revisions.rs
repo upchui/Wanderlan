@@ -91,10 +91,13 @@ impl Revisions {
     }
 
     /// Notes the confirmed `network` with the signatures this site has
-    /// (`records`). A new revision (or another content) is kept with
-    /// `origin` (`None`: only the signatures of the newest revision are
-    /// brought up to date, nothing new is kept); the newest again with
-    /// its signatures where they changed.
+    /// (`records`). A newer revision is kept with `origin` (`None`: only
+    /// the signatures of the newest revision are brought up to date,
+    /// nothing new is kept); the newest again with its signatures where
+    /// they changed, with another content in its place. An older revision
+    /// than the newest kept is not kept and the later ones stay: an old
+    /// `network.toml` read at a start (the sync replaces it), a change the
+    /// uplink refused taken back.
     pub fn note(
         &mut self,
         network: &Network,
@@ -124,16 +127,16 @@ impl Revisions {
         let Some(origin) = origin else {
             return Ok(());
         };
-        // A revision number again (another content): the later ones go.
-        let later: Vec<u64> = self
-            .entries
-            .iter()
-            .filter(|e| e.revision > network.revision)
-            .map(|e| e.revision)
-            .collect();
-        self.entries.retain(|e| e.revision < network.revision);
-        for revision in later {
-            let _ = std::fs::remove_file(self.dir.join(file_name(revision)));
+        match self.entries.last() {
+            // Older than the newest: the history that came after it is
+            // what `wanderlan revert --to` needs now.
+            Some(last) if last.revision > network.revision => return Ok(()),
+            // The newest revision number again (another content): it
+            // takes the place of that one only.
+            Some(last) if last.revision == network.revision => {
+                self.entries.pop();
+            }
+            _ => {}
         }
         let before = match self.entries.last() {
             Some(e) => self.network_text(e.revision)?,
@@ -349,6 +352,39 @@ mod tests {
         kept.note(&network(106, 1300), &none, local(), 106).unwrap();
         assert_eq!(kept.list().len(), 1);
         assert_eq!(std::fs::read_dir(dir.join(DIR)).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An old `network.toml` read at a start is not kept and takes nothing
+    /// away; the newest revision number with another content replaces only
+    /// that one.
+    #[test]
+    fn an_older_revision_leaves_the_later_ones() {
+        let dir = temp_dir("older-revision");
+        let mut kept = Revisions::load(&dir);
+        let none = Records::default();
+        let files = || Some(Origin::new(ChangeKind::Files));
+        for (revision, mss) in [(1, 1301), (2, 1302), (3, 1303)] {
+            kept.note(&network(revision, mss), &none, files(), revision)
+                .unwrap();
+        }
+        kept.note(&network(0, 1200), &none, files(), 4).unwrap();
+        let revisions =
+            |kept: &Revisions| -> Vec<u64> { kept.list().iter().map(|e| e.revision).collect() };
+        assert_eq!(revisions(&kept), [3, 2, 1]);
+        assert!(dir.join(DIR).join("3.toml").exists());
+        assert!(!dir.join(DIR).join("0.toml").exists());
+        let again = network(3, 1250);
+        kept.note(&again, &none, files(), 5).unwrap();
+        assert_eq!(revisions(&kept), [3, 2, 1]);
+        assert_eq!(kept.list()[0].fingerprint, fingerprint(&again));
+        let diff = kept.diff(3).unwrap();
+        assert_eq!(diff.previous, Some(2));
+        assert!(
+            diff.diff.contains("-mss = 1302\n+mss = 1250"),
+            "{}",
+            diff.diff
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

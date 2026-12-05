@@ -211,6 +211,10 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   lines it changed. `wanderlan history [--json] [-n N]` lists them, the
   newest first; `wanderlan history <revision>` shows what one changed. A
   reset removes them.
+- An older `network.toml` read at a start or a reload (a backup put back,
+  say) is not kept, and the revisions after it stay: they went, just when
+  `wanderlan revert --to` needed them. The newest revision number with
+  another content replaces only that one.
 - The log names who signed a change from a peer:
   `Revision 42 from "office" (via "hq") was applied (3 system changes)`.
 
