@@ -123,7 +123,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         Step::Trunk => trunk(&mut page, app),
         Step::Address => {
             page.text(
-                "The address of this host in the existing transport network, e.g. its VPN address (IPv4, or IPv6: the network then runs over IPv6). Every other site builds its tunnel to this address.",
+                "The address at which the other sites reach this host: on the internet, in a LAN or in a VPN (IPv4, or IPv6: the network then runs over IPv6). Every other site builds its tunnel to this address.",
                 Style::new(),
             );
             page.blank();
@@ -215,7 +215,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
 
 fn welcome(page: &mut Page, app: &App) {
     page.text(
-        "wanderlan connects sites on layer 2 like one big switch: VLANs pass between all sites, and per site you choose which VLANs take part, map VLAN IDs and put untagged traffic into a VLAN. It does not build a VPN: the sites must already reach each other through an existing transport network (usually a VPN).",
+        "wanderlan connects sites on layer 2 like one big switch: VLANs pass between all sites, and per site you choose which VLANs take part, map VLAN IDs and put untagged traffic into a VLAN. The sites only need to reach each other over IP, over the internet as well: new tunnels run encrypted through WireGuard (plain where a LAN carries them, for full speed); what the sites tell each other is always encrypted.",
         Style::new(),
     );
     page.blank();

@@ -4,11 +4,11 @@
 //! and checked by [`super::validate`]. It is also what the TUI edits; the
 //! canonical TOML form is produced by [`super::render`].
 //!
-//! wanderlan does not build a VPN. Every site is reachable at its `address`
-//! through a transport network that already exists (usually a VPN set up
-//! beforehand); wanderlan only builds the layer-2 part on top of it. All
-//! sites together act as one virtual switch: every site has a tunnel to
-//! every other site.
+//! Every site is reachable at its `address`: on the internet, in a LAN or
+//! in a VPN. A tunnel runs through WireGuard where it is encrypted (new
+//! ones are), else in the clear; the control traffic is always encrypted.
+//! All sites together act as one virtual switch: the servers have a tunnel
+//! to each other, a client one to its server.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -437,8 +437,8 @@ pub struct Site {
     /// Its name, shown everywhere. Several sites may have the same name;
     /// they are told apart by their identity.
     pub name: String,
-    /// Address of the site in the existing transport network (e.g. its VPN
-    /// address), IPv4 or IPv6. The tunnels (VXLAN) run between these
+    /// Address at which the other sites reach the site (on the internet, in
+    /// a LAN or a VPN), IPv4 or IPv6. The tunnels (VXLAN) run between these
     /// addresses; both ends of a tunnel have the same family (see
     /// [`super::validate`]), so a network runs over IPv4 or over IPv6.
     pub address: IpAddr,

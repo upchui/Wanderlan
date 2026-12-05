@@ -262,7 +262,7 @@ impl Form {
             Field::text(
                 "address",
                 "Address",
-                "IPv4 or IPv6 address in the transport network (the VPN)",
+                "IPv4 or IPv6 address the other sites reach it at",
                 address,
             ),
             Field::text(
