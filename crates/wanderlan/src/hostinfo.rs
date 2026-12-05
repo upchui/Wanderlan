@@ -303,13 +303,13 @@ pub fn address_warning(address: IpAddr, known: &[HostAddress]) -> Option<String>
     };
     if public {
         return Some(format!(
-            "{address} is a public address: the tunnels would carry the VLANs unencrypted across the internet; use the address of a VPN"
+            "{address} is a public address: the other sites reach it over the internet, so TCP and UDP on the control port and UDP on the two ports above it (51821 to 51823 by default) must be open there; a plain tunnel (--plain) would carry the VLANs unencrypted"
         ));
     }
     let host = known.iter().find(|h| h.address == address)?;
     (host.default_route && !host.vpn).then(|| {
         format!(
-            "{address} is the address of the default route ({}), not of a VPN: the tunnels are not encrypted, fine only where the network between the sites is trusted",
+            "{address} is the address of the default route ({}), not of a VPN: the other sites must reach it there (behind NAT: forward TCP and UDP on the control port and UDP on the two ports above it to this box)",
             host.interface
         )
     })
