@@ -415,10 +415,11 @@ In `network.toml` it is `encrypted = true` in the table of a client and
 device, `wlg` and the tag of the network (`wlgx` for the default network;
 alias `wanderlan`), with a key pair derived from the identity of the box in that network. The
 peers learn the public keys from the encrypted probes, and every pair adds
-its preshared key. Inside, every site has an IPv6 address of its own
-(`fd77:6c…`, derived from its identity), and the VXLAN tunnel of an
-encrypted tunnel runs between the two inner addresses on a port of its
-own; to the peer only WireGuard packets go. A client behind NAT opens the
+its preshared key. Inside, every site has an IPv4 address of its own
+(one of 240.0.0.0/5, a reserved range no LAN or provider uses, derived from
+its identity), and the VXLAN tunnel of an encrypted tunnel runs between
+the two inner addresses on a port of its own, over IPv4 also in a network
+over IPv6; to the peer only WireGuard packets go. A client behind NAT opens the
 connection, its server answers where its packets come from (see [Clients
 behind NAT](#clients-behind-nat)). WireGuard makes new session keys every
 2 minutes; a restarted peer is set anew at once.
@@ -430,12 +431,13 @@ behind NAT](#clients-behind-nat)). WireGuard makes new session keys every
 | tunnel port + 1, UDP (51823) | the encrypted tunnels (WireGuard) |
 | tunnel port + 2, UDP (51824) | the VXLAN tunnels inside WireGuard: on the box only, nftables drops what comes there other than out of a WireGuard device of wanderlan |
 
-An encrypted tunnel needs the module `wireguard`, IPv6 in the kernel (the
-inner addresses; also in a network over IPv4) and nftables (the guard of
-the inner port). A box without one of them keeps its encrypted tunnels
-down and says why (`wanderlan status`, `wanderlan kernel`); its plain
-tunnels run. A firewall must let UDP to the tunnel port + 1 in at every
-site a peer has to reach (a server; see
+An encrypted tunnel needs the module `wireguard` and nftables (the guard
+of the inner port), not IPv6: a box with IPv6 off (`ipv6.disable=1`, or
+the sysctls and a read-only /proc/sys) runs it. A box without one of them
+keeps its encrypted tunnels down and says why (`wanderlan status`,
+`wanderlan kernel`); its plain tunnels run. A firewall must let UDP to the
+tunnel port + 1 in at every site a peer has to reach (a server), and on
+every box what comes in at `wlg*` (see
 [Installation](installation.md#firewall-and-port-forwarding)).
 
 **The control traffic is always encrypted**, whatever the tunnels are:

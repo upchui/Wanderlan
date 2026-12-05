@@ -1345,8 +1345,10 @@ pair, the sync in a Noise channel between the identities, a join in a
 connection built from the invitation code (SPAKE2).
 A site talks to no site of a version before 1.2: update every site of a
 network together.
-Encrypted tunnels need the module \fBwireguard\fR, IPv6 in the kernel and
-UDP on the tunnel port + 1 open at every server.
+Encrypted tunnels need the module \fBwireguard\fR (not IPv6: the VXLAN
+tunnels inside WireGuard run over IPv4), UDP on the tunnel port + 1 open at
+every server, and a firewall on the box that accepts what comes in at
+\fBwlg*\fR.
 .TP
 .B Trunk and bridge
 The \fItrunk\fR is the interface of the box that carries the VLANs (tagged,

@@ -36,28 +36,32 @@ once more before every start in case that could not run):
   connection. The ports between servers are `isolated` (split horizon: a
   frame from one server is never forwarded to another server); the ports of
   clients and uplinks are ordinary ports, a tree that is loop-free by itself.
-  The VXLAN tunnel of an encrypted peer runs inside WireGuard: from the
-  inner address of this site to that of the peer, on the tunnel port + 2,
+  The VXLAN tunnel of an encrypted peer runs inside WireGuard, over IPv4
+  (also in a network over IPv6): from the inner address of this site to
+  that of the peer (`local 24x.…` in `ip -d link`), on the tunnel port + 2,
   without a UDP checksum (WireGuard authenticates every packet), a fixed
   source port or learning; `wanderlan status` shows its mode as `wg`;
 * `wlg<tag>` (`wlgx` in the default network; alias `wanderlan`, in a
   further network `wanderlan lab`): the WireGuard device of the network,
   there while one of its tunnels is encrypted, on the tunnel port + 1 (UDP
-  51823), MTU
-  1574, with the inner address of the site (`fd77:6c…/128`, no duplicate
-  address detection) and a route to the inner address of every encrypted
+  51823), MTU 1554, with the inner address of the site (a /32 out of
+  240.0.0.0/5, derived from its identity: a reserved range no LAN,
+  provider or CGNAT uses, which never leaves the box but encrypted) and a
+  route (/32, `proto static`) to the inner address of every encrypted
   peer. Its private key is derived from the identity; each peer has the
   public key from its probes, the preshared key of the pair and its inner
-  address as allowed IP. A server or a client has the address and WireGuard
+  address as allowed IP (/32). A server or a client has the address and WireGuard
   port of its server as endpoint (a client with a keepalive every 25 s),
   as do servers among each other; a server has none for its clients and
   takes the address their packets come from. A peer whose probes say it
   restarted is set anew at once (no wait for the next handshake). A device
   of the run before is taken over as it is, its sessions kept. A rule in
-  the chain `pre` of the nftables table `ip6 wanderlan` drops UDP to the
+  the chain `pre` of the nftables table `ip wanderlan` drops UDP to the
   tunnel port + 2 that did not come in at the device (comment `wl guard
-  51824 wlgx`); IPv6 is switched on for the device (sysctl
-  `disable_ipv6`) where the box may write it;
+  51824 wlgx`). Nothing of it needs IPv6, nor a sysctl: a box with IPv6
+  off (`ipv6.disable=1`, or `disable_ipv6` and a read-only /proc/sys)
+  runs it. Two peers with one inner address (by chance): the tunnel to
+  the second stays down and says so;
 * the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
   on every tunnel the VLANs both ends take part in;
 * on the trunk ports, the tunnels and the uplinks, at most one BPF program
@@ -219,7 +223,8 @@ What it does is constants in
 * where connection tracking is loaded and tunnel packets skip it
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
-  (each table only while it has rules). What 1.1.x had there besides (the rules `wl learn` with their sets
+  (those of the tunnels inside WireGuard, which run over IPv4, and their
+  guard in `ip wanderlan`; each table only while it has rules). What 1.1.x had there besides (the rules `wl learn` with their sets
   `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
   next reconcile, after the programs that do it now are in place;
 * with `shape` (see [Performance](performance.md)): a `cake` root qdisc on
@@ -491,10 +496,10 @@ entering or leaving a tunnel port are clamped to
 measured path). Over IPv6 the outer header takes 40 bytes instead of 20:
 the probes search from 1280 (the IPv6 minimum) to 1574 bytes instead of
 from 576 to 1554, and a path of 1500 gives an MSS of 1386 instead of
-1406. Through WireGuard the overhead is 149 bytes instead of 54 (169
+1406. Through WireGuard the overhead is 129 bytes instead of 54 (149
 instead of 74 over IPv6: WireGuard's 32 bytes, up to 15 of its padding and
-the VXLAN tunnel inside over IPv6, 74), so a path of 1500 gives an MSS of
-1311, and a full frame needs a path of 1649 bytes; the probes search up to
+the VXLAN tunnel inside over IPv4, 54), so a path of 1500 gives an MSS of
+1331, and a full frame needs a path of 1629 bytes; the probes search up to
 it, and the splitting below counts it the same way. The BPF program of the tunnel does it, both ways (`wanderlan
 status` shows `mss=1406/1386` at the tunnel, IPv4/IPv6). SYNs that
 arrive through a tunnel for the box itself and the packets the box routes

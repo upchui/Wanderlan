@@ -38,7 +38,11 @@
   server's), and the switch port or VM must carry it tagged. UDP to the
   tunnel port (51822; an encrypted tunnel: the tunnel port + 1, 51823)
   must pass between the site addresses: `tcpdump -ni any udp port 51822
-  or udp port 51823`.
+  or udp port 51823`. An encrypted tunnel with handshakes that carries
+  nothing: the firewall of a box drops what comes in at `wlg*` (the VXLAN
+  packets inside, IPv4 to the tunnel port + 2; `tcpdump -ni wlgx` shows
+  them arrive); it must accept them (see [Firewall and port
+  forwarding](installation.md#firewall-and-port-forwarding)).
 * <a id="no-handshake"></a>**"no WireGuard handshake with "hq" for 300 s:
   is UDP 51823 open at "hq"?"** (on a server: ""office" has not reached
   this site over WireGuard for 300 s: is UDP 51823 open here?"): the
@@ -54,16 +58,17 @@
   (wireguard-tools) the device itself. A firewall on the box must also
   accept what comes in at `wlg*`.
 * **An encrypted tunnel stays down** with "it is encrypted, but this
-  kernel has no WireGuard (module wireguard)" or "… has no IPv6
-  (ipv6.disable=1), over which it runs inside WireGuard": the box lacks
-  what encrypted tunnels need (see [Kernel modules and
+  kernel has no WireGuard (module wireguard)": the box lacks what
+  encrypted tunnels need (see [Kernel modules and
   BPF](installation.md#kernel-modules-and-bpf); `wanderlan kernel` names
   it, nftables too: without the guard of the inner port the tunnel does
-  not come up). A kernel booted with `ipv6.disable=1` needs it removed
-  from its command line. Or make the tunnel plain (`wanderlan encrypt
-  <site> off`), where the transport is private. "waiting for the
+  not come up). IPv6 is not needed. Or make the tunnel plain (`wanderlan
+  encrypt <site> off`), where the transport is private. "waiting for the
   WireGuard key of site "hq" (its encrypted control probes)": its probes
-  have not arrived yet (see [below](#control-probes)).
+  have not arrived yet (see [below](#control-probes)). "its inner address
+  24x.… is that of site "hq" too (re-join one of them)": two sites got
+  the same inner address by chance; `wanderlan reset` and a new join of
+  one of them gives it another identity and address.
 * **Untagged clients get nothing (e.g. no DHCP)**: the site must take part in
   `native` (the default "all" does), or put its untagged traffic into a VLAN
   with a mapping. On Proxmox, switch off the firewall (or its MAC filter) on

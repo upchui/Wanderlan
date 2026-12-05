@@ -13,7 +13,7 @@ details.
 The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf` and
 `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor kernels
 have them; the service loads them when it starts); for encrypted tunnels
-`wireguard` (part of the kernel since 5.6) and IPv6; for a local breakout
+`wireguard` (part of the kernel since 5.6); for a local breakout
 also the NAT modules of nftables, and for the setting `shape` the module
 `sch_cake`, which the kernel loads by itself. The
 MSS clamping, the VLAN mappings, the split horizon of a site that passes
@@ -34,15 +34,12 @@ network of servers runs without it); nftables for bridges is not needed
 all others). `wanderlan kernel` checks a box (also before it is set up,
 e.g. a small board with the kernel of its vendor) and says what it lacks.
 
-**IPv6 for encrypted tunnels.** The VXLAN tunnels inside WireGuard run
-over IPv6 between inner addresses, also in a network over IPv4, so a box
-with encrypted tunnels needs IPv6 in its kernel: not switched off with
-`ipv6.disable=1` on the kernel command line (the daemon sets IPv6 on for
-its WireGuard device itself; `net.ipv6.conf.all.disable_ipv6 = 1` is fine
-where it may write the sysctls, in a container
-`net.ipv6.conf.default.disable_ipv6 = 0` must be set already). Without it
-the encrypted tunnels stay down and `wanderlan status` says why; plain
-tunnels run.
+**No IPv6 needed for encrypted tunnels.** The VXLAN tunnels inside
+WireGuard run over IPv4 between inner addresses (240.0.0.0/5), also in a
+network over IPv6: a box with IPv6 off (`ipv6.disable=1` on the kernel
+command line, or `net.ipv6.conf.all.disable_ipv6 = 1` with a read-only
+/proc/sys in a container) runs them as any other, and the daemon writes
+no sysctl for them.
 
 **Raspberry Pi OS 11** (bullseye) is not supported: its kernels (5.15,
 6.1) are built without the VLAN filtering of the bridge
@@ -82,9 +79,14 @@ unless it has one of its own) and the two ports after the tunnel port
   the ports open there.
 * **A firewall on the box** (nftables, iptables, ufw) must also accept what
   comes out of the WireGuard devices (`wlg*`): the VXLAN packets to the
-  tunnel port + 2 come in there, as the decrypted packets of WireGuard.
-  The tunnels themselves (`vx*`) are ports of the bridge and see no input
-  chain.
+  tunnel port + 2 come in there, as the decrypted packets of WireGuard,
+  IPv4 (from the inner address of the peer), without connection tracking
+  where the tunnels skip it, so a rule for established connections does
+  not let them in. A firewall of IPv4 alone that drops by default in
+  INPUT drops them too: the handshakes work, but the tunnel carries
+  nothing. For example `iifname "wlg*" accept` in nftables, `iptables -A
+  INPUT -i wlg+ -j ACCEPT`, `ufw allow in on wlgx`. The tunnels
+  themselves (`vx*`) are ports of the bridge and see no input chain.
 * No WireGuard handshake with a peer for a while: `wanderlan status`
   names the port (`no WireGuard handshake with "hq" for 300 s: is UDP
   51823 open at "hq"?`), see [Troubleshooting](troubleshooting.md).

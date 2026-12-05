@@ -42,9 +42,17 @@
   with the VNI of an encrypted tunnel would go into it past WireGuard. So
   the tunnels inside WireGuard listen on the tunnel port + 2, and one
   nftables rule drops what comes to that port other than out of a
-  WireGuard device of wanderlan. They run between inner IPv6 addresses (a
-  /128 per site in a ULA, 13 bytes of a hash of its identity): no plan of
-  addresses, no collision, one route and one allowed IP per peer.
+  WireGuard device of wanderlan. They run over IPv4 between inner
+  addresses (a /32 per site out of 240.0.0.0/5, 27 bits of a hash of its
+  identity): no plan of addresses, one route and one allowed IP per peer.
+  IPv4 because no kernel lacks it: IPv6 inside failed where it is off
+  (`ipv6.disable=1`, or the sysctls with a read-only /proc/sys in a
+  container), which many boxes do. The range is reserved (class E): no
+  LAN, provider or CGNAT uses it, so its routes clash with none, yet Linux
+  takes it as unicast, and it never leaves the box but encrypted. Two
+  sites of a network meet in it by chance (about 1 in 27 000 among 100
+  peers): the tunnel to the second stays down and says to join one of
+  them anew (a new identity, another address).
 * <a id="encrypted-control"></a>**The control traffic always encrypted,
   and strict.** The probes carried the revision, the ports and the version
   in the clear, the sync the whole network (addresses, VLANs, the rules of
@@ -315,11 +323,10 @@
   BPF loses GRO and GSO (measured 10–19 % less TCP). What was cut instead
   is the waste around the packets: the control probes (one version, one
   tag), the path MTU measured again from its last value, and a shaper that
-  counts the tunnel headers. An encrypted tunnel carries 149 bytes (169
+  counts the tunnel headers. An encrypted tunnel carries 129 bytes (149
   over IPv6): the outer IP and UDP headers, 32 of WireGuard, up to 15 of
-  its padding and the VXLAN tunnel inside over IPv6 (74). VXLAN over IPv4
-  inside would save 20 bytes, but needs an address plan of IPv4 inside;
-  WireGuard's padding hides the length of the packets a little.
+  its padding and the VXLAN tunnel inside over IPv4 (54); WireGuard's
+  padding hides the length of the packets a little.
 * <a id="ecn-tagged"></a>**ECN of the tagged frames in wanderlan's own program.** The kernel
   combines the ECN of the outer and the inner header when it unpacks a
   VXLAN packet (`vxlan_rcv`) only for an untagged inner frame, and every

@@ -88,7 +88,7 @@ box itself:
   retransmit storms that more cores or queues do not cure. With a shaper
   the queue is in this box instead: a `cake` qdisc on the tunnel interface
   (`bandwidth <rate> besteffort overhead 54 nonat`, `overhead 74` over
-  IPv6, 149 and 169 for an encrypted tunnel) queues per flow and, with COBALT
+  IPv6, 129 and 149 for an encrypted tunnel) queues per flow and, with COBALT
   (CoDel's way), drops early and few; where both endpoints of a connection
   negotiated ECN it marks the packets instead of dropping them (wanderlan
   cannot switch ECN on: that is up to the end devices). It costs a little
@@ -119,7 +119,7 @@ box itself:
   packets: what a slow uplink carries, without its own framing): cake
   takes the Ethernet header off each frame and adds the encapsulation, 54
   bytes over IPv4 (IP, UDP, VXLAN, the inner Ethernet header and the VLAN
-  tag), 74 over IPv6, 149 and 169 through WireGuard (see [Encrypted and
+  tag), 74 over IPv6, 129 and 149 through WireGuard (see [Encrypted and
   plain tunnels](#encrypted-and-plain-tunnels)). A small packet costs the way much more than its
   frame: a TCP ACK of 66 bytes is a tunnel packet of 106, so a download's
   ACKs and a call on a slow uplink would overrun a rate that counts the
@@ -206,7 +206,7 @@ IRQ cores).
 `RPS on without IRQ cores`; `wanderlan perf` names the cores it leaves out.
 
 Packets are also split outside: a full Ethernet frame needs a path MTU of
-1554 bytes (1500 + 18 Ethernet and VLAN + 8 VXLAN + 8 UDP + 20 IP; 1649
+1554 bytes (1500 + 18 Ethernet and VLAN + 8 VXLAN + 8 UDP + 20 IP; 1629
 through WireGuard); on a smaller path every such frame becomes two
 packets. TCP is clamped below that, UDP (streaming, games) is not. Where
 the transport can take it (a LAN: jumbo frames on the switch, the Proxmox
@@ -303,13 +303,13 @@ anyway: WireGuard inside WireGuard encrypts twice), a plain tunnel is the
 faster choice. `wanderlan invite --plain` makes one, `wanderlan encrypt
 <site> off` switches one (see [Encryption](concepts.md#encryption)).
 
-**Overhead.** An encrypted tunnel carries 149 bytes more than its frame
-over IPv4, 169 over IPv6 (a plain one 54 and 74): the outer IP and UDP
+**Overhead.** An encrypted tunnel carries 129 bytes more than its frame
+over IPv4, 149 over IPv6 (a plain one 54 and 74): the outer IP and UDP
 headers, 32 bytes of WireGuard, up to 15 of its padding and the VXLAN
-tunnel inside, over IPv6 between the inner addresses (74). The MSS on a
-path of 1500 bytes is 1311 instead of 1406; a full frame needs a path MTU
-of 1649 (1669 over IPv6) not to be split. The WireGuard device has an MTU
-of 1574 (a full frame in VXLAN over IPv6), the VXLAN tunnel inside 1500 as
+tunnel inside, over IPv4 between the inner addresses (54). The MSS on a
+path of 1500 bytes is 1331 instead of 1406; a full frame needs a path MTU
+of 1629 (1649 over IPv6) not to be split. The WireGuard device has an MTU
+of 1554 (a full frame in VXLAN over IPv4), the VXLAN tunnel inside 1500 as
 every tunnel. The MSS clamping, the splitting of packets, the shaper and
 the speed test count the overhead of each tunnel as it is.
 

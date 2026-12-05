@@ -133,10 +133,10 @@ works](docs/how-it-works.md).
     NAT](docs/concepts.md#clients-behind-nat)).
 * The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf`,
   `nf_tables` and `wireguard`, BPF (kernel 5.15 or later; standard,
-  Raspberry Pi and vendor kernels have them) and, for encrypted tunnels,
-  IPv6 in the kernel (not switched off with `ipv6.disable=1`), also in a
-  network over IPv4. `wanderlan kernel` checks a box, also before it is
-  set up: [Kernel modules and BPF](docs/installation.md#kernel-modules-and-bpf).
+  Raspberry Pi and vendor kernels have them); IPv6 is not needed, also
+  not for encrypted tunnels. `wanderlan kernel` checks a box, also before
+  it is set up: [Kernel modules and
+  BPF](docs/installation.md#kernel-modules-and-bpf).
 
 ## Installation
 

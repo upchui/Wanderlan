@@ -59,20 +59,28 @@ is 1.2.x.
   `direct`: `wanderlan status` and the overview show the mode `wg`, the
   details of a peer its last handshake, where its packets come from and
   what went through.
-- The VXLAN tunnels inside WireGuard run between inner IPv6 addresses
-  (`fd77:6c…/128`, derived from the identities) on a port of their own,
-  the tunnel port + 2 (51824). A VXLAN socket tells its tunnels apart by
-  the VNI alone; nftables drops what comes to that port other than out of
-  a WireGuard device of wanderlan, so a forged plain packet never reaches
-  an encrypted tunnel.
-- An encrypted tunnel carries 149 bytes more than its frame over IPv4, 169
+- The VXLAN tunnels inside WireGuard run over IPv4, in a network over
+  IPv6 too, between inner addresses (a /32 per site out of 240.0.0.0/5,
+  derived from the identities: reserved, so no LAN, provider or CGNAT
+  uses it, and it never leaves the box but encrypted) on a port of their
+  own, the tunnel port + 2 (51824). They need no IPv6: a box booted with
+  `ipv6.disable=1`, or with IPv6 off and a read-only /proc/sys (a
+  container, a hardened unit), runs encrypted tunnels; the daemon sets no
+  sysctl for them. A VXLAN socket tells its tunnels apart by the VNI
+  alone; nftables (table `ip wanderlan`) drops what comes to that port
+  other than out of a WireGuard device of wanderlan, so a forged plain
+  packet never reaches an encrypted tunnel.
+- An encrypted tunnel carries 129 bytes more than its frame over IPv4, 149
   over IPv6 (54 and 74 plain): the MSS, the splitting of packets, the
   shaper, the speed test and `wanderlan perf` count them. The device has
-  an MTU of 1574, the VXLAN tunnel inside keeps 1500.
+  an MTU of 1554, the VXLAN tunnel inside keeps 1500.
 - A tunnel that cannot be encrypted stays down and says why: the
-  WireGuard key of the peer has not come yet, the kernel has no module
-  `wireguard`, or no IPv6; without nftables (the guard of the inner port)
-  it does not come up either. A peer that answers the probes but has had
+  WireGuard key of the peer has not come yet, or the kernel has no module
+  `wireguard`; without nftables (the guard of the inner port) it does not
+  come up either. Two sites whose inner addresses meet by chance (about
+  1 in 27 000 among 100 peers): the tunnel to the second stays down with
+  `its inner address 24x.… is that of site "Y" too (re-join one of
+  them)`. A peer that answers the probes but has had
   no handshake for 5 minutes: `no WireGuard handshake with "X" for N s:
   is UDP 51823 open at "X"?` (on a server: `"X" has not reached this
   site over WireGuard for N s: is UDP 51823 open here?`).
@@ -128,7 +136,7 @@ is 1.2.x.
   version `… runs an older wanderlan that does not join encrypted (join
   protocol 5); update it first`. Both ends need this version.
 
-### Ports, kernel modules and IPv6 for the encrypted tunnels
+### Ports, firewall and kernel modules for the encrypted tunnels
 
 - **UDP on the tunnel port + 1 (51823) must be open** where a peer must be
   reached: at every server, from its clients and the other servers, and
@@ -137,16 +145,15 @@ is 1.2.x.
   used on the wire. Every site keeps both free of other networks of the
   box, with or without encrypted tunnels.
 - A firewall on the box must accept what comes in at the WireGuard
-  devices (`wlg*`): the VXLAN packets of the encrypted tunnels, to the
-  tunnel port + 2. docs/installation.md has a table of the ports.
+  devices (`wlg*`): the VXLAN packets of the encrypted tunnels, IPv4 to
+  the tunnel port + 2 (without connection tracking where the tunnels skip
+  it). A firewall of IPv4 alone that drops by default in INPUT drops them
+  too: the handshakes work, the tunnel carries nothing.
+  docs/installation.md has a table of the ports.
 - The module `wireguard` (part of the kernel since 5.6; the standard and
   Raspberry Pi kernels have it); the service loads it with the others,
   and `wanderlan kernel` names it. The drop-ins for NetworkManager and
   systemd-networkd keep the managers off `wlg*` too.
-- Encrypted tunnels need IPv6 in the kernel, also in a network over IPv4:
-  the VXLAN tunnels inside WireGuard run over IPv6. A box booted with
-  `ipv6.disable=1` keeps its encrypted tunnels down and says so; its plain
-  tunnels run.
 
 ## [1.1.0] - 2026-11-30
 
