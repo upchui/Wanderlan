@@ -9,8 +9,8 @@
 <g transform="translate(14 44)">
 <path fill="#56b6c2" d="M630 0h100.8v17h-100.8zM0 493h58.8v17h-58.8zM117.6 493h75.6v17h-75.6zM252 493h42v17h-42zM344.4 493h25.2v17h-25.2zM411.6 493h25.2v17h-25.2z"/>
 <path fill="#d4d7dd" d="M8.4 51h991.2v17h-991.2z"/>
-<path fill="#d4d7dd" d="M999.6 34h8.4v17h-8.4zM999.6 51h8.4v17h-8.4zM999.6 68h8.4v17h-8.4zM999.6 85h8.4v17h-8.4zM999.6 102h8.4v17h-8.4zM999.6 119h8.4v17h-8.4zM999.6 136h8.4v17h-8.4zM999.6 153h8.4v17h-8.4zM999.6 170h8.4v17h-8.4zM999.6 187h8.4v17h-8.4zM999.6 204h8.4v17h-8.4zM999.6 221h8.4v17h-8.4z"/>
-<path fill="none" stroke="#d4d7dd" stroke-width="1" stroke-linecap="square" d="M4.2 25.5H8.4M352.8 25.5H1003.8M4.2 382.5H1003.8M4.2 25.5V382.5M1002.3 238V374M1003.8 25.5V34M1003.8 374V382.5M1005.3 238V374"/>
+<path fill="#d4d7dd" d="M999.6 34h8.4v17h-8.4zM999.6 51h8.4v17h-8.4zM999.6 68h8.4v17h-8.4zM999.6 85h8.4v17h-8.4zM999.6 102h8.4v17h-8.4zM999.6 119h8.4v17h-8.4zM999.6 136h8.4v17h-8.4zM999.6 153h8.4v17h-8.4zM999.6 170h8.4v17h-8.4zM999.6 187h8.4v17h-8.4zM999.6 204h8.4v17h-8.4z"/>
+<path fill="none" stroke="#d4d7dd" stroke-width="1" stroke-linecap="square" d="M4.2 25.5H8.4M352.8 25.5H1003.8M4.2 382.5H1003.8M4.2 25.5V382.5M1002.3 221V374M1003.8 25.5V34M1003.8 374V382.5M1005.3 221V374"/>
 <g font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="14" fill="#d4d7dd" xml:space="preserve">
 <text x="8.4" y="12.8" font-weight="bold" textLength="75.6">wanderlan</text>
 <text x="100.8" y="12.8" textLength="84">1 Overview</text>
@@ -61,20 +61,23 @@
 <text x="25.2" y="267.8" textLength="151.2">Breakout fast path</text>
 <text x="201.6" y="267.8" textLength="16.8">on</text>
 <text x="235.2" y="267.8" textLength="75.6">(default)</text>
-<text x="25.2" y="284.8" textLength="100.8">Control port</text>
-<text x="201.6" y="284.8" textLength="134.4">51821 (UDP, TCP)</text>
-<text x="352.8" y="284.8" textLength="142.8">(network default)</text>
-<text x="25.2" y="301.8" textLength="92.4">Tunnel port</text>
-<text x="201.6" y="301.8" textLength="92.4">51822 (UDP)</text>
-<text x="310.8" y="301.8" textLength="218.4">(follows the control port)</text>
-<text x="8.4" y="318.8" fill="#56b6c2" font-weight="bold" textLength="126">Role and rights</text>
-<text x="201.6" y="318.8" fill="#81848a" textLength="428.4">read only here; Sites (2), e on a site changes them</text>
-<text x="25.2" y="335.8" fill="#81848a" textLength="33.6">Role</text>
-<text x="201.6" y="335.8" fill="#81848a" textLength="344.4">server (connected with the other servers)</text>
-<text x="25.2" y="352.8" fill="#81848a" textLength="58.8">Clients</text>
-<text x="201.6" y="352.8" fill="#81848a" textLength="33.6">shop</text>
-<text x="25.2" y="369.8" fill="#81848a" textLength="84">Changed by</text>
-<text x="201.6" y="369.8" fill="#81848a" textLength="100.8">every server</text>
+<text x="25.2" y="284.8" textLength="92.4">Storm limit</text>
+<text x="201.6" y="284.8" textLength="25.2">off</text>
+<text x="243.6" y="284.8" textLength="75.6">(default)</text>
+<text x="25.2" y="301.8" textLength="92.4">Storm VLANs</text>
+<text x="201.6" y="301.8" textLength="33.6">none</text>
+<text x="252" y="301.8" textLength="75.6">(default)</text>
+<text x="25.2" y="318.8" textLength="67.2">Priority</text>
+<text x="201.6" y="318.8" textLength="33.6">none</text>
+<text x="252" y="318.8" textLength="75.6">(default)</text>
+<text x="25.2" y="335.8" textLength="100.8">Control port</text>
+<text x="201.6" y="335.8" textLength="134.4">51821 (UDP, TCP)</text>
+<text x="352.8" y="335.8" textLength="142.8">(network default)</text>
+<text x="25.2" y="352.8" textLength="92.4">Tunnel port</text>
+<text x="201.6" y="352.8" textLength="92.4">51822 (UDP)</text>
+<text x="310.8" y="352.8" textLength="218.4">(follows the control port)</text>
+<text x="8.4" y="369.8" fill="#56b6c2" font-weight="bold" textLength="126">Role and rights</text>
+<text x="201.6" y="369.8" fill="#81848a" textLength="428.4">read only here; Sites (2), e on a site changes them</text>
 <text x="8.4" y="403.8" textLength="604.8">Which site of the network this host is (local.toml, never synchronised).</text>
 <text x="8.4" y="420.8" fill="#81848a" textLength="646.8">Saved, a setting is applied at once; c keeps it, otherwise it is rolled back.</text>
 <text x="571.2" y="488.8" fill="#e06c75" textLength="210">1 blocked, 1 down (see 1)</text>

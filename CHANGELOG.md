@@ -10,6 +10,12 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The screenshots show the views as they are now
+
+- The screenshots of Breakout (`4`; the breakout of a VLAN with its
+  uplink), Log (`7`; `h` for the changes) and Settings (`8`; the storm
+  limits and the priority of the VLANs) are drawn anew.
+
 ### `--json` of `wanderlan breakout` and `wanderlan settings` refuses the options of a change
 
 - `wanderlan breakout --json --upnp on` (or with `--uplink`, `--except`,

@@ -53,9 +53,10 @@
 <text x="142.8" y="182.8" fill="#81848a" textLength="50.4">1 VLAN</text>
 <text x="42" y="199.8" textLength="16.8">30</text>
 <text x="142.8" y="199.8" textLength="33.6">auto</text>
-<text x="226.8" y="199.8" fill="#81848a">-</text>
-<text x="336" y="199.8" fill="#81848a">-</text>
+<text x="226.8" y="199.8" fill="#98c379" textLength="75.6">out ens18</text>
+<text x="336" y="199.8" fill="#e5c07b" textLength="50.4">tunnel</text>
 <text x="478.8" y="199.8">-</text>
+<text x="520.8" y="199.8" textLength="67.2">in place</text>
 <text x="8.4" y="335.8" fill="#e5c07b" textLength="520.8">IPv6 goes through the tunnel: ens20 has no global IPv6 address</text>
 <text x="8.4" y="352.8" fill="#81848a" textLength="596.4">IPv4: public destinations leave out of ens20 via 192.0.2.1, masqueraded</text>
 <text x="8.4" y="369.8" fill="#81848a" textLength="327.6">Through the tunnel also: 203.0.113.0/24</text>
