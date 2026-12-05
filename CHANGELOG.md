@@ -74,6 +74,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   come in, the IP addresses the devices send from (ARP; neighbour
   solicitations and advertisements to a multicast address) and the name
   of their DHCP request (option 12, else 81; requests sent as broadcast).
+  Unicast neighbour discovery is not read (for its cost), so of IPv6 the
+  table mostly sees the link-local address: a global one only where the
+  device resolves a neighbour from it or announces it to a group.
   The table shows each device with its IP address (IPv4, else one that is
   not link-local, `+2` for two more), its name and the vendor of its card
   (from the IEEE list of the package ieee-data, now recommended; none for

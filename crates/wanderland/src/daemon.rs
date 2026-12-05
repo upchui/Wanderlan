@@ -1441,7 +1441,6 @@ async fn sleep_until_opt(at: Option<Instant>) {
     }
 }
 
-/// Seconds since the Unix epoch.
 /// The runtime information before anything is known: the programs learn
 /// the devices for the MAC table.
 fn runtime() -> Runtime {
@@ -1451,6 +1450,7 @@ fn runtime() -> Runtime {
     }
 }
 
+/// Seconds since the Unix epoch.
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3656,9 +3656,6 @@ impl Controller {
         }
     }
 
-    /// Writes `measured.json`: what was measured through the tunnels to the
-    /// peers still in the network (the others are dropped), for the next
-    /// start; removed where nothing is left.
     /// The names of the devices go, with `names.json` (a reset).
     fn forget_names(&mut self) {
         self.names = crate::devices::Names::default();
@@ -3668,6 +3665,9 @@ impl Controller {
         }
     }
 
+    /// Writes `measured.json`: what was measured through the tunnels to the
+    /// peers still in the network (the others are dropped), for the next
+    /// start; removed where nothing is left.
     fn save_measured(&mut self) {
         let network = self.config.as_ref().map(|c| &c.network);
         self.runtime

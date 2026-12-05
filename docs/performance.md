@@ -152,10 +152,11 @@ box itself:
   DSCP inside count. `tc -s qdisc show dev <tunnel>`
   lists the tins in the order Bulk, Best Effort, Video, Voice, with their
   packets and drops. The packets of the tunnel keep this priority on the
-  uplink: an `fq` or `pfifo_fast` qdisc there puts all but voice into its
-  last band (`pfifo_fast` sends it after the other traffic of the box,
-  `fq` gives it the smallest share); `fq_codel`, the usual default, does
-  not look at it. `wanderlan settings priority 20 voice`,
+  uplink: a `pfifo_fast` qdisc there, or an `fq` from kernel 6.7 on (its
+  bands), puts all but voice into its last band (`pfifo_fast` sends it
+  after the other traffic of the box, `fq` gives it the smallest share);
+  `fq` before 6.7 (5.15, 6.1) and `fq_codel`, the usual default, do not
+  look at it. `wanderlan settings priority 20 voice`,
   `… 20 default`; in the terminal UI the field Priority of Settings `8`
   (`20=voice, 40=bulk`).
 
