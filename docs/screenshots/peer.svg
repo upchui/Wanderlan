@@ -564,6 +564,8 @@
 <text x="16.8" y="97.8" fill="#81848a" textLength="67.2">Identity</text>
 <text x="126" y="97.8" textLength="67.2">offAb3dE</text>
 <text x="218.4" y="97.8" fill="#98c379" textLength="75.6">confirmed</text>
+<text x="319.2" y="97.8" fill="#81848a" textLength="58.8">version</text>
+<text x="386.4" y="97.8" textLength="42">0.1.0</text>
 <text x="16.8" y="114.8" fill="#81848a" textLength="42">VXLAN</text>
 <text x="126" y="114.8" fill="#98c379" textLength="50.4">direct</text>
 <text x="184.8" y="114.8" textLength="252">(the servers reach each other)</text>

@@ -15,6 +15,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - The screenshots of Breakout (`4`; the breakout of a VLAN with its
   uplink), Log (`7`; `h` for the changes) and Settings (`8`; the storm
   limits and the priority of the VLANs) are drawn anew.
+- The details of a neighbour (`peer.svg`) and `wanderlan status`
+  (`cli-status.svg`) show the version it runs, the status the version of
+  the daemon too.
 - `scripts/screenshots.sh cli` renamed the second site right after the
   first and failed where the sync had not brought it that change yet
   (the rename was refused as outdated); it tries again for 30 s now.
