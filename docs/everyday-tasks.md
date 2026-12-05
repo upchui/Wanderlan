@@ -8,11 +8,13 @@ commands that change something take `--confirm` (confirm right away),
 `--timeout 5m` (longer to confirm) and `--dry-run` (only show the
 difference and what the check finds; see [Command line](cli.md)).
 
-**Invite a site.** Sites, `i`: name, VLANs, untagged VLAN, translations and
+**Invite a site.** Sites, `i`: name, VLANs, untagged VLAN, translations,
 "Changes" (who changes its tunnel later, its VLANs, mappings, breakouts,
 port forwards and online state: only this site, only the new site, or both;
-a client allowed to can open ports of its uplink to its VLANs). CLI:
-`wanderlan invite --name lab --native 30 --map 40:140`. A code works once and
+a client allowed to can open ports of its uplink to its VLANs) and
+"Encryption" (encrypted with WireGuard, the default, or plain for a LAN).
+CLI: `wanderlan invite --name lab --native 30 --map 40:140` (`--plain`: a
+plain tunnel). A code works once and
 is valid for a day (`--valid 2h`, `--valid 7d` or `--valid never`); expired
 codes are removed. Open codes with the time they are still valid: Sites, `I`
 (`d` deletes), or `wanderlan invite list` / `wanderlan invite delete <code>`.
@@ -126,9 +128,21 @@ the details of the neighbour), then `c`; or Sites (`2`), `e` on the site,
 settings tunnel-mode <site> nat --confirm`. A speed test (`S`) before and after shows whether it
 helps; `auto` sets it back. See [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows).
 
+**Encrypt a tunnel, or make one plain.** VLANs (`3`), `t`: the column
+`DATA` says whether a tunnel is `encrypted` or `plain`; `w` switches the
+selected one, `W` every tunnel this site may change (or `Enter` on the
+tunnel, "Encryption"), then `a` and `c`. CLI: `wanderlan encrypt office on
+--confirm`, `wanderlan encrypt dc lab off --confirm` (between two other
+sites), `wanderlan encrypt --all on --confirm` (after the update to 1.2:
+the tunnels of before stay plain until then). The tunnel is built anew, a
+short interruption. An encrypted tunnel needs UDP on the tunnel port + 1
+(51823) open at the server (see [Firewall and port
+forwarding](installation.md#firewall-and-port-forwarding)).
+
 **Change the ports.** Settings (`8`), "Control port" or "Tunnel port", or
 `wanderlan settings control-port 52821`; the other sites follow at once.
-Open the new ports towards them before confirming.
+Open the new ports towards them before confirming (the tunnel port + 1
+too, for the encrypted tunnels).
 
 **Traffic graphs.** The daemon records the traffic of its tunnels and trunk
 ports (every 2 s) and every round trip of the last hour, so the graphs are

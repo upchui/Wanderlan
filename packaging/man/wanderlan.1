@@ -29,9 +29,10 @@ DHCP, gateway and VLANs.
 A small Linux box at each site runs the daemon \fBwanderland\fR: a
 VLAN\-aware Linux bridge on a trunk to the local switch, and a VXLAN tunnel
 to each neighbour over an existing transport network.
-wanderlan builds no VPN: the boxes must already reach each other, usually
-through a VPN such as WireGuard, which also encrypts the traffic; the
-tunnels of wanderlan authenticate, they do not encrypt.
+The boxes reach each other over the internet, a VPN or a LAN: the data of
+a tunnel goes through WireGuard in the kernel (new tunnels by default), and
+the control traffic between the sites is always encrypted; a tunnel within
+a LAN can run plain, at full speed.
 .PP
 \fBwanderlan\fR is the user interface.
 Without a command it starts the interactive terminal UI (on a box that is
@@ -1310,8 +1311,8 @@ switches at every site are one network, with its DHCP servers, gateways and
 VLANs.
 wanderlan does not route or hand out addresses (only a local breakout
 routes, and only the public destinations of its VLANs).
-Every site is a box with an address in an existing \fItransport network\fR
-(usually a VPN), IPv4 or IPv6; a network runs over one family.
+Every site is a box with an address in a \fItransport network\fR (the
+internet, a VPN or a LAN), IPv4 or IPv6; a network runs over one family.
 .TP
 .B Servers and clients
 The first site of a network is a \fIserver\fR.
@@ -1324,13 +1325,28 @@ Servers know the whole network; a client knows only itself, its server and
 the sites below it.
 .TP
 .B Tunnels
-One VXLAN tunnel per neighbour, on the tunnel port (UDP 51822); the daemons
-talk on the control port (UDP and TCP 51821: probes, sync, joining).
-The tunnel of a client runs \fBnat\fR (the client sends from its tunnel
-port and keeps its NAT open with keepalives, so it may sit behind NAT) or
-\fBdirect\fR (its server reaches it at its address); the daemons find out
-which, and \fBwanderlan settings tunnel\-mode\fR keeps a tunnel in
-\fBnat\fR.
+One VXLAN tunnel per neighbour; the daemons talk on the control port (UDP
+and TCP 51821: probes, sync, joining).
+An \fIencrypted\fR tunnel (the default for new ones) runs inside WireGuard,
+on the tunnel port + 1 (UDP 51823): a client sends to its server, which
+answers where its packets come from, so it may sit behind NAT.
+A \fIplain\fR tunnel runs on the tunnel port (UDP 51822); the tunnel of a
+client runs \fBnat\fR (the client sends from its tunnel port and keeps its
+NAT open with keepalives) or \fBdirect\fR (its server reaches it at its
+address); the daemons find out which, and \fBwanderlan settings
+tunnel\-mode\fR keeps a tunnel in \fBnat\fR.
+.TP
+.B Encryption
+Every tunnel is encrypted (WireGuard in the kernel) or plain, on its own.
+New tunnels are encrypted unless \fB\-\-plain\fR says otherwise; tunnels of
+older versions stay plain until \fBwanderlan encrypt\fR switches them.
+The control traffic is always encrypted: the probes with a key of the
+pair, the sync in a Noise channel between the identities, a join in a
+connection built from the invitation code (SPAKE2).
+A site talks to no site of a version before 1.2: update every site of a
+network together.
+Encrypted tunnels need the module \fBwireguard\fR, IPv6 in the kernel and
+UDP on the tunnel port + 1 open at every server.
 .TP
 .B Trunk and bridge
 The \fItrunk\fR is the interface of the box that carries the VLANs (tagged,
@@ -1370,10 +1386,10 @@ a router at home does it, also without a local breakout.
 Every box has an \fIidentity\fR, a key pair it makes the first time it is
 configured or joins; its public half names the site.
 The two sites of a tunnel derive its keys from their identities (the VNI,
-the key of the probes and the key of the sync); no key travels over the
-network.
-The keys authenticate, they do not encrypt: without a VPN the traffic
-crosses the transport network unencrypted.
+the keys of the probes, the key of the sync and the preshared key of
+WireGuard); no key travels over the network.
+The WireGuard device of a network has a key pair derived from the
+identity: the key that signs never goes into the kernel.
 .TP
 .B Who may change what
 The option \fBchanges\fR of a client says who changes its tunnel to its

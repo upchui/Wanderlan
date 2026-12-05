@@ -56,10 +56,22 @@ router or on a mobile connection with a changing public address; several
 clients behind the same NAT share its address and are told apart by their
 identity.
 
-Every tunnel is **VXLAN** on the tunnel port (UDP 51822), one interface per
-neighbour. The tunnel between a client and its server runs in one of two
-modes; the two daemons find out which one fits (a tunnel can be set to stay
-`nat`, see below):
+An **encrypted** tunnel (the default for new tunnels, see
+[Encryption](#encryption)) runs through WireGuard on the tunnel port + 1
+(UDP 51823). The client sends to that port of its server, with a keepalive
+every 25 s that keeps the NAT's mapping open; the server has no address
+for the client and answers where the client's authenticated packets come
+from. WireGuard follows them in the kernel, also when the NAT gives the
+client another port or address; several clients behind one NAT each have
+their NAT port and their key. Nothing else is needed for it: no modes, no
+test frames, no learning in BPF. `wanderlan status` and the peer details
+show the mode `wg`, the last handshake and where the client's packets
+come from.
+
+A **plain** tunnel is **VXLAN** on the tunnel port (UDP 51822), one
+interface per neighbour. The tunnel between a client and its server runs in
+one of two modes; the two daemons find out which one fits (a tunnel can be
+set to stay `nat`, see below):
 
 * **`nat`** (where every client tunnel starts): the client may sit behind
   NAT. It sends from the tunnel port, and every 15 s a small keepalive frame
@@ -110,8 +122,10 @@ never tells it that the tunnel runs direct. `auto` sets it back; the next
 test (at once at the client) finds out again. The status says `nat: through
 NAT (set here)`.
 
-Between servers the tunnels run `direct` (an end set to `nat` sends from
-the tunnel port to the address of the other one; set it on both). Where
+Between servers the plain tunnels run `direct` (an end set to `nat` sends
+from the tunnel port to the address of the other one; set it on both); the
+encrypted ones send to the WireGuard port at the address of the other one.
+Where
 connection tracking
 is loaded (a firewall), a server with clients exempts the tunnel packets
 from it (`notrack`, table `ip wanderlan`): tracking them would cost every
@@ -121,8 +135,9 @@ setting `skip_conntrack` changes it per site: `all` exempts on a server
 every tunnel packet, both ways (also to other servers), `off` none.
 
 A client with an IPv6 address behind a stateful firewall (no NAT, but
-nothing comes in that it did not ask for) is reached the same way: its
-tunnel runs `nat`, its keepalives keep the firewall's connection open and
+nothing comes in that it did not ask for) is reached the same way: an
+encrypted tunnel as above; a plain one runs `nat`, its keepalives keep
+the firewall's connection open and
 show the server where they come from, and the test finds out whether the
 firewall lets the server in without them (then `direct`). UPnP and NAT-PMP
 of the [local breakout](local-breakout.md) open ports of a NAT of IPv4 only;
@@ -131,8 +146,8 @@ they play no part in it.
 A site with clients of its own must be reachable for them, so it cannot sit
 behind NAT itself. A carrier-grade NAT that gives the control traffic and the
 tunnel packets of one box different public addresses is not supported (the
-status says so). **Without a VPN the traffic crosses the internet
-unencrypted:** the keys of the tunnels authenticate, they do not encrypt.
+status says so). **A plain tunnel crosses the transport network
+unencrypted:** use one only where that network is private (a LAN, a VPN).
 
 ## IPv4 or IPv6
 
@@ -269,9 +284,9 @@ what goes through that tunnel, and the option itself:
 
 | Change | Who |
 |--------|-----|
-| VLANs, mappings, the VLANs of its tunnel, local breakout, port forwards and online state of a client; its option "Changes" | as its option says: its server, the client itself, or both |
+| VLANs, mappings, the VLANs of its tunnel, local breakout, port forwards, online state and encryption of a client; its option "Changes" | as its option says: its server, the client itself, or both |
 | Address of a client, its server (moving it, making it a server), removing it | its server |
-| The same for a server, the tunnels between servers | every server |
+| The same for a server, the tunnels between servers (also their encryption) | every server |
 | The VLANs of the network | every site that is not *restricted* |
 | Timeouts, MTU check, MSS, ports, invitations | every site, each for itself |
 | The name of a site | the site itself, always; its server too |
@@ -320,12 +335,17 @@ their identities; no key travels over the network or is written to a file:
 * the **VNI** of the tunnel (24 bits): the kernel drops tunnel packets
   with another one, so a second box at the same address (behind the same
   NAT) or a cloned machine does not get into the network;
-* the **probe key**: every control probe carries a tag, and a tunnel comes
-  up only once the other site has answered with its key ("identity
-  confirmed"). A box at its address that answers with another key keeps the
-  tunnel down ("wrong key");
+* the **probe keys**: every control probe is encrypted and authenticated
+  with a key of the pair (XChaCha20-Poly1305), and a tunnel comes up only
+  once the other site has answered with its key ("identity confirmed"). A
+  box at its address that answers with another key keeps the tunnel down
+  ("wrong key");
 * the **sync key**: a site takes a network only from the neighbour that
-  holds the key, and gives its own only to it.
+  holds the key, and gives its own only to it; the exchange itself runs in
+  a channel encrypted between the two identities (Noise);
+* the **WireGuard key** of the pair: a preshared key on top of the
+  handshake of WireGuard, whose own key pair each box derives from its
+  identity (the key that signs never goes into the kernel).
 
 Joins tell boxes apart the same way. The same box joins again (also from a
 new address). A box that was reset (`wanderlan reset` deletes the identity:
@@ -338,10 +358,11 @@ site that runs elsewhere (a cloned machine) is refused too: run `wanderlan
 reset` on it first. Identities are never edited by hand: a site written
 by hand with its name keeps the identity it has.
 
-The keys **authenticate, they do not encrypt**: the traffic between the
-sites is only as private as the transport network (the VPN). The VNI is
-visible in every packet; it tells boxes apart but does not stop someone who
-can see the traffic.
+The control traffic between the sites is always encrypted, the data of a
+tunnel where the tunnel is (see [Encryption](#encryption)). A plain tunnel
+is only as private as the transport network: its frames are readable on
+the way, and its VNI tells boxes apart but does not stop someone who can
+see the traffic.
 
 A tunnel needs the identities of both sites: until a site knows that of a
 neighbour (a site no box has joined as yet, or right after the start of a
@@ -357,6 +378,74 @@ has that key). So the claims of two sites written by hand reach each
 other. Sites of older versions without identities get no tunnel until
 they are updated (update all sites).
 
+## Encryption
+
+The data of a tunnel can go through **WireGuard** in the kernel: the VXLAN
+tunnel to the peer runs inside it, so its frames are encrypted and
+authenticated on the way, and nothing per packet runs in user space. Every
+tunnel is encrypted or plain on its own:
+
+* **New tunnels are encrypted**: that of a site that joins with an
+  invitation, of a site added by hand and of a site made a server or a
+  client. `--plain` (`wanderlan invite --plain`, `wanderlan site add …
+  --plain`, `wanderlan role … --plain`) or "Encryption: plain" in the
+  invitation or site form of the terminal UI makes it plain. A site that
+  joins again keeps what its tunnel was.
+* **Tunnels of older versions stay plain** until they are switched:
+  `wanderlan encrypt <site> on` (the tunnel between this site and that
+  one; `wanderlan encrypt <site> <other site> on` between two others,
+  `wanderlan encrypt --all on` every tunnel this site may change, which
+  names the rest), or VLANs (`3`), `t`, `w` on the tunnel (`W` for all of
+  them, "Encryption" in its form). Like every change it is applied at once
+  and rolled back unless confirmed; the tunnel is built anew, a short
+  interruption.
+* **Plain tunnels** stay for a transport that is private already, a LAN or
+  a VPN: VXLAN at the full speed of the box, with every offload of the
+  cards (see [Performance](performance.md#encrypted-and-plain-tunnels)).
+
+The encryption of a client's tunnel belongs to that tunnel, like its online
+state: its option "Changes" says who switches it. The tunnels between
+servers belong to every server (see [Who may change what](#who-may-change-what)).
+In `network.toml` it is `encrypted = true` in the table of a client and
+`encrypted_tunnels` in the table of one of two servers (see
+[Configuration](configuration.md)).
+
+**How.** Every network of a box has one WireGuard device, `wlg` and the
+tag of the network (`wlgx` for the default network; alias `wanderlan`),
+with a key pair derived from the identity of the box in that network. The
+peers learn the public keys from the encrypted probes, and every pair adds
+its preshared key. Inside, every site has an IPv6 address of its own
+(`fd77:6c…`, derived from its identity), and the VXLAN tunnel of an
+encrypted tunnel runs between the two inner addresses on a port of its
+own; to the peer only WireGuard packets go. A client behind NAT opens the
+connection, its server answers where its packets come from (see [Clients
+behind NAT](#clients-behind-nat)). WireGuard makes new session keys every
+2 minutes; a restarted peer is set anew at once.
+
+| Port (default) | What arrives there |
+|----------------|--------------------|
+| control port, UDP and TCP (51821) | the probes, the sync and joining, always encrypted |
+| tunnel port, UDP (51822) | the plain tunnels (VXLAN) |
+| tunnel port + 1, UDP (51823) | the encrypted tunnels (WireGuard) |
+| tunnel port + 2, UDP (51824) | the VXLAN tunnels inside WireGuard: on the box only, nftables drops what comes there other than out of a WireGuard device of wanderlan |
+
+An encrypted tunnel needs the module `wireguard`, IPv6 in the kernel (the
+inner addresses; also in a network over IPv4) and nftables (the guard of
+the inner port). A box without one of them keeps its encrypted tunnels
+down and says why (`wanderlan status`, `wanderlan kernel`); its plain
+tunnels run. A firewall must let UDP to the tunnel port + 1 in at every
+site a peer has to reach (a server; see
+[Installation](installation.md#firewall-and-port-forwarding)).
+
+**The control traffic is always encrypted**, whatever the tunnels are:
+the probes with the probe keys of the pair, the sync, the state of a
+client and the speed test in a channel between the two identities
+(Noise), a join in a connection built from the invitation code first
+(SPAKE2; see [How it works](how-it-works.md#control-probes)). There is
+no plaintext fallback: a site of this version talks to no site of an
+older version (before 1.2), so every site of a network is updated
+together (see [Installation](installation.md#versions-and-updates)).
+
 ## Signed changes
 
 Every site signs what it changes with the key of its identity (XEdDSA: the
@@ -364,8 +453,10 @@ X25519 key signs too, no second key goes around). The network is cut into
 **parts** along the rules above, each changed by the same sites: the VLANs
 and settings of the network; where a site is (its address and server, and
 its removal); its name; its ports; its tunnel (its VLANs, mappings,
-breakouts, port forwards, online state and the option "Changes"); its own
-VLANs; the VLANs of each single tunnel; and a site's identity. A signature covers a part as
+breakouts, port forwards, online state, encryption and the option
+"Changes"); its own VLANs; the VLANs of each single tunnel; the encryption
+of each tunnel between servers; and a site's identity. A signature covers
+a part as
 it is, with a number (the revision the change made) and the site that
 signed it; the signatures travel with the network.
 
@@ -442,7 +533,8 @@ One box can take part in several independent networks, all run by the one
 daemon. The network in `/etc/wanderlan` is the **default network**; every
 further one has a name and its files in `/etc/wanderlan/networks/<name>` and
 `/var/lib/wanderlan/networks/<name>`: its own sites, its own identity of this
-box (so its own keys and VNIs), its own invitations and its own ports.
+box (so its own keys and VNIs, and a WireGuard device of its own), its own
+invitations and its own ports.
 
 ```sh
 wanderlan networks add lab                 # unconfigured: then
@@ -466,6 +558,8 @@ A trunk port with VLAN mappings is not shared, and only one network of a box
 breaks out locally.
 
 The tunnels of a further network carry its tag in their names (`v` and one
-character instead of `vx`) and its name in their alias (`wanderlan
-lab/hq`). The site names of the networks are their own: a box may be `hq`
+character instead of `vx`; its WireGuard device `wlg` and that character)
+and its name in their alias (`wanderlan lab/hq`). Its ports are the next
+free control port and the three after it (51831 to 51834). The site names
+of the networks are their own: a box may be `hq`
 in one network and `lab` in another.

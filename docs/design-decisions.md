@@ -6,9 +6,73 @@
   the box: every network derives what it wants, and one reconcile applies
   all of it together, so two networks never undo each other's bridges and
   rules. The earlier network wins a conflict (the default network first).
-* **No VPN inside wanderlan.** Transport and encryption belong to the existing
-  VPN; wanderlan only does layer 2 and VLANs, and VXLAN runs unencrypted on
-  top of that trusted network.
+* <a id="wireguard"></a>**Encryption inside wanderlan: WireGuard in the
+  kernel, per tunnel.** wanderlan left transport and encryption to an
+  existing VPN; to run over the internet without one, it encrypts by
+  itself now. The data of a tunnel goes through WireGuard in the kernel:
+  its handshake (Noise IK) gives forward secrecy and new session keys every
+  2 minutes, it follows a peer to a new address (a client behind NAT is
+  answered where its authenticated packets come from), and it spreads its
+  crypto over the cores without a byte in user space. IPsec (ESP in the
+  kernel) would have needed a key exchange of its own (IKE, or one of
+  wanderlan's) and was 2–4 times slower on a Raspberry Pi 4, which has no
+  AES instructions (ChaCha20 is fast without them); MACsec is missing in the
+  kernels of Raspberry Pi OS; crypto in BPF needs the kfuncs of kernel 6.10
+  and BTF (the programs of wanderlan run from 5.15 on without), and a
+  kernel module of wanderlan's own would have to be built for every kernel
+  and would never be as well reviewed. The VXLAN tunnel stays, inside
+  WireGuard: the bridge, the split horizon, the BPF programs and the shaper
+  work as before. Per tunnel, not per network: WireGuard costs CPU (a Pi 4
+  carries 0.7–0.9 Gbit/s through it), and a tunnel within a LAN or an
+  existing VPN keeps the full speed of VXLAN with the offloads of the
+  cards. New tunnels are encrypted; the tunnels of before stay plain until
+  they are switched, so an update changes nothing in the data path by
+  itself.
+* **The WireGuard key derived from the identity.** A WireGuard device gets
+  a private key of its own, derived from the identity of the box
+  (HKDF-SHA256), not the key of the identity: the key that signs the
+  changes of a site never goes into the kernel, where root reads it with
+  `wg show` and where WireGuard needs nothing but its own. The peers learn
+  the public key from the encrypted probes, which only the holder of the
+  identity sends; a preshared key per pair, derived from both identities,
+  adds a secret no third site knows.
+* **The VXLAN inside WireGuard on a port of its own, guarded.** A VXLAN
+  socket tells its tunnels apart by the VNI alone, and the VNI of a tunnel
+  is no secret: on the port of the plain tunnels, a forged plain packet
+  with the VNI of an encrypted tunnel would go into it past WireGuard. So
+  the tunnels inside WireGuard listen on the tunnel port + 2, and one
+  nftables rule drops what comes to that port other than out of a
+  WireGuard device of wanderlan. They run between inner IPv6 addresses (a
+  /128 per site in a ULA, 13 bytes of a hash of its identity): no plan of
+  addresses, no collision, one route and one allowed IP per peer.
+* <a id="encrypted-control"></a>**The control traffic always encrypted,
+  and strict.** The probes carried the revision, the ports and the version
+  in the clear, the sync the whole network (addresses, VLANs, the rules of
+  every site). The probes are encrypted now with a key of the pair
+  (XChaCha20-Poly1305 with a random nonce per probe, so that nothing has
+  to be counted across restarts; only the kind and the identity of the
+  sender stay readable, to find the key), and the TCP exchanges run in a
+  Noise channel (`Noise_XX_25519_ChaChaPoly_SHA256`, with the identities as
+  the static keys: each end learns the key of the other in the handshake
+  and checks it against the identity it names). No fallback to the clear
+  for older versions: anyone in between could force it. So a site of 1.2
+  talks to no older one, and every site of a network is updated together;
+  the message names the version of the older site. The data of a speed
+  test (random bytes, no information) goes on a connection of its own
+  beside the channel, opened with a token from it: in user space the
+  encryption would be what the test measures on a small box.
+* <a id="spake2-join"></a>**Joining with SPAKE2.** The invitation code went
+  in the clear, with the request and the network, and the joining box did
+  not check who answered. Now the code first builds a key with SPAKE2, a
+  password-authenticated key exchange: who reads along cannot try codes
+  against what they saw, who sits in between gets one guess per attempt.
+  Only inside a Noise channel keyed with it (`XXpsk0`) go the request and
+  the network, and the joining box checks that the inviting site is in that
+  network with its key and its signatures. The first two characters of the
+  code go in the clear and choose the invitation (a site may have several
+  open ones); the exchange runs over the whole code, and the 40 bits beyond
+  those two are plenty with one guess per attempt and 5 wrong codes per
+  minute and address.
 * <a id="one-family-per-network"></a>**One address family per network.** A site has one
   address in the transport network, IPv4 or IPv6, and both ends of every
   tunnel must have the same family: the servers share one, and the
@@ -32,7 +96,11 @@
   NAT's port from the client's keepalives in the kernel (the BPF programs of
   its uplinks), so nothing per packet runs in user space. A client that its server reaches
   directly runs `direct`, like the servers among each other; the daemons
-  find that out by themselves with a test frame (no setting).
+  find that out by themselves with a test frame (no setting). An encrypted
+  tunnel needs none of that: the WireGuard peer of a client has no address
+  at its server, which answers where the client's authenticated packets
+  come from (the client sends a keepalive every 25 s), and WireGuard
+  spreads the packets of one flow over the cores itself.
 * <a id="signed-changes"></a>**Signed changes, with the key of the
   identity, in two stages.** Before, a site took the rights of the hop a
   network came through for granted, and a server took what another server
@@ -64,8 +132,9 @@
 * **A site is a box with a key, not an address.** Every box has an X25519
   identity; the keys of a tunnel are derived from the two identities
   (Diffie-Hellman, HKDF-SHA256), so they never travel and no third site knows
-  them. They authenticate the probes, the sync and (as VNI) the tunnel
-  packets; they cost nothing per packet.
+  them. They encrypt and authenticate the probes, authenticate the sync,
+  add a preshared key to WireGuard and (as VNI) tell the tunnel packets
+  apart; they cost nothing per packet.
 * **Servers and clients, like plugging switches together.** Roles are not
   configured up front: a site that joins is a client of the site that invited
   it and only has to reach it; servers are all connected with each other,
@@ -86,14 +155,14 @@
 * **Joining with invitation codes**: the inviting site adds the new site with
   the address the request came from, so no address has to be typed. Codes
   work once and are valid for a day unless the invitation says otherwise
-  (`--valid`); they travel in clear text through the trusted transport
-  network.
+  (`--valid`); they never travel: the two boxes prove to each other that
+  they know the same code (see [Joining with SPAKE2](#spake2-join)).
 * **Changes must be confirmed**, so nobody locks themselves out through the
   tunnel they are changing.
 * **UDP probes instead of ICMP** for reachability and path MTU (DF set via
   `IP_PMTUDISC_PROBE`): no raw sockets for them, and the same probes carry
   the sync announcements (`CAP_NET_RAW` is only for the keepalive frames of
-  the client tunnels).
+  the plain client tunnels).
 * **MSS clamping on entering and leaving SYNs** per tunnel port, so both
   directions get the smaller value. Only what goes through a tunnel is
   clamped: the local breakout keeps the MSS of the devices and lowers it only
@@ -246,7 +315,11 @@
   BPF loses GRO and GSO (measured 10–19 % less TCP). What was cut instead
   is the waste around the packets: the control probes (one version, one
   tag), the path MTU measured again from its last value, and a shaper that
-  counts the tunnel headers.
+  counts the tunnel headers. An encrypted tunnel carries 149 bytes (169
+  over IPv6): the outer IP and UDP headers, 32 of WireGuard, up to 15 of
+  its padding and the VXLAN tunnel inside over IPv6 (74). VXLAN over IPv4
+  inside would save 20 bytes, but needs an address plan of IPv4 inside;
+  WireGuard's padding hides the length of the packets a little.
 * <a id="ecn-tagged"></a>**ECN of the tagged frames in wanderlan's own program.** The kernel
   combines the ECN of the outer and the inner header when it unpacks a
   VXLAN packet (`vxlan_rcv`) only for an untagged inner frame, and every
@@ -281,7 +354,8 @@
 * **The history for the graphs lives in the daemon**: an hour of samples
   per tunnel and trunk port in memory (a few tens of KB each), fetched by
   the terminal UI once and then only what is new (`history` request).
-* **Fixed interface names** `wl-<interface>`, `vx<identity>` and
+* **Fixed interface names** `wl-<interface>`, `vx<identity>`,
+  `wlg<tag>` (the WireGuard device of a network) and
   `wlbo<vid>`/`wlbp<vid>`; `br0` by default, another name where `bridge`
   in `local.toml` gives one (a box with a `br0` of its own). A tunnel is
   named by the identity of its peer, not by its name: names may repeat

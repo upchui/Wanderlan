@@ -36,21 +36,47 @@
 * **Tunnel up but no traffic in a VLAN**: the VLAN must be one of the VLANs of
   both ends (`status` shows the VLANs per tunnel; for two clients also their
   server's), and the switch port or VM must carry it tagged. UDP to the
-  tunnel port (51822) must pass between the site addresses:
-  `tcpdump -ni any udp port 51822`.
+  tunnel port (51822; an encrypted tunnel: the tunnel port + 1, 51823)
+  must pass between the site addresses: `tcpdump -ni any udp port 51822
+  or udp port 51823`.
+* <a id="no-handshake"></a>**"no WireGuard handshake with "hq" for 120 s:
+  is UDP 51823 open at "hq"?"** (on a server: "… open here?"): the tunnel
+  is encrypted, and the WireGuard packets do not get through. UDP to the
+  tunnel port + 1 (51823 by default) must reach the server: a firewall in
+  front of it or on it, a router without the port forwarding (see
+  [Firewall and port forwarding](installation.md#firewall-and-port-forwarding)).
+  The probes may get through all the same (they use the control port), so
+  the peer is reachable and the tunnel still down. `wanderlan status
+  --json` shows the last handshake of each peer (`wireguard`), `wg show`
+  (wireguard-tools) the device itself. A firewall on the box must also
+  accept what comes in at `wlg*`.
+* **An encrypted tunnel stays down** with "the kernel has no WireGuard",
+  "IPv6 is off in the kernel" or "nftables is missing": the box lacks
+  what encrypted tunnels need (see [Kernel modules and
+  BPF](installation.md#kernel-modules-and-bpf); `wanderlan kernel`). A
+  kernel booted with `ipv6.disable=1` needs it removed from its command
+  line. Or make the tunnel plain (`wanderlan encrypt <site> off`), where
+  the transport is private. "the key of the peer has not come yet": its
+  probes have not arrived yet (see [below](#control-probes)).
+  <!-- TODO-check (phase 2): the exact reasons as the daemon words them. -->
 * **Untagged clients get nothing (e.g. no DHCP)**: the site must take part in
   `native` (the default "all" does), or put its untagged traffic into a VLAN
   with a mapping. On Proxmox, switch off the firewall (or its MAC filter) on
   the trunk NIC of the wanderlan VM: it drops frames with foreign source MAC
   addresses, which is all bridged traffic.
-* **`wanderlan join` fails** (or the setup of the terminal UI): the code is
-  used up, expired (after a day unless created with `--valid`) or wrong, or
-  TCP on the control port of the inviting site is not reachable. A site the
+* **`wanderlan join` fails** (or the setup of the terminal UI): "the site
+  at … did not accept the invitation code: wrong, expired or already used"
+  (after a day unless created with `--valid`; typed wrong: try again, at
+  most 5 wrong codes per minute and address), or TCP on the control port
+  of the inviting site is not reachable. "… runs an older wanderlan that
+  does not join encrypted (join protocol 5); update it first": both boxes
+  need 1.2 or later. "create a new invitation": the code dates from before
+  the update and starts like another open one. A site the
   inviting site took in but that does not answer its probes within the
   commit timeout is removed again, and the join is rolled back; allow UDP on
-  the control port and the tunnel port (control port + 1) between the two
-  boxes, in both firewalls. Its code works again; the setup goes back to its
-  summary with the same fields.
+  the control port, the tunnel port (control port + 1) and the tunnel port
+  + 1 (WireGuard) between the two boxes, in both firewalls. Its code works
+  again; the setup goes back to its summary with the same fields.
   "took the request but no answer arrived": the connection stood, but the
   answer (the network, several full packets) was lost on the way. The join
   and the sync send in the least packets every path carries (576 bytes
@@ -63,15 +89,23 @@
   control port between the site addresses. "sends control probes of an
   older version of wanderlan" in the log: the two run versions whose
   probes do not understand each other; update every site of the network.
+* **""office" runs wanderlan 1.1.40, which sends its control traffic in
+  the clear; this site (1.2.0) talks to other sites only encrypted:
+  update "office""**: 1.2 talks to older versions no more, so sync and
+  tunnels with that site stand still until it runs 1.2 too (see [Versions
+  and updates](installation.md#versions-and-updates)); the site of the
+  older version refuses in turn. Update it; the tunnels come back by
+  themselves.
 * **"office runs 1.1.40; this site runs 1.1.42"** (`wanderlan status`, the
   status line of the terminal UI, `wanderlan check`, the log): a neighbour
   runs another version of wanderlan, as its probes say ("an older
   version": its probes say none). The release counts, not the commit:
-  `1.1.42 (c463aa1)` and `1.1.42 (0f3e5d1)` are the same version. The
-  sites work together all the same;
-  update every site to the same version. `wanderlan join` says the same of
-  the site that let it join.
-* **"waiting for client … to connect"** on a server: no keepalive of the
+  `1.1.42 (c463aa1)` and `1.1.42 (0f3e5d1)` are the same version. Sites of
+  one release line (1.2.x) work together all the same, 1.1 and 1.2 do not
+  (see above); update every site to the same version. `wanderlan join`
+  says the same of the site that let it join.
+* **"waiting for client … to connect"** on a server (a plain tunnel; an
+  encrypted one waits for its [handshake](#no-handshake)): no keepalive of the
   client arrived yet; UDP to the tunnel port (51822) must pass from the
   client to the server (a firewall in front of the server?). The client
   sends one every 15 s once its own tunnel is up. A server whose kernel runs

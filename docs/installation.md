@@ -12,7 +12,8 @@ details.
 
 The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf` and
 `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor kernels
-have them; the service loads them when it starts); for a local breakout
+have them; the service loads them when it starts); for encrypted tunnels
+`wireguard` (part of the kernel since 5.6) and IPv6; for a local breakout
 also the NAT modules of nftables, and for the setting `shape` the module
 `sch_cake`, which the kernel loads by itself. The
 MSS clamping, the VLAN mappings, the split horizon of a site that passes
@@ -32,6 +33,45 @@ network of servers runs without it); nftables for bridges is not needed
 (Raspberry Pi kernels, which lack parts of it, get the same breakout as
 all others). `wanderlan kernel` checks a box (also before it is set up,
 e.g. a small board with the kernel of its vendor) and says what it lacks.
+
+**IPv6 for encrypted tunnels.** The VXLAN tunnels inside WireGuard run
+over IPv6 between inner addresses, also in a network over IPv4, so a box
+with encrypted tunnels needs IPv6 in its kernel: not switched off with
+`ipv6.disable=1` on the kernel command line (the daemon sets IPv6 on for
+its WireGuard device itself; `net.ipv6.conf.all.disable_ipv6 = 1` is fine
+where it may write the sysctls, in a container
+`net.ipv6.conf.default.disable_ipv6 = 0` must be set already). Without it
+the encrypted tunnels stay down and `wanderlan status` says why; plain
+tunnels run.
+
+## Firewall and port forwarding
+
+Every site uses its control port, its tunnel port (the control port + 1
+unless it has one of its own) and the two ports after the tunnel port
+(the defaults below, see [Encryption](concepts.md#encryption)):
+
+| Port | Protocol | For | Open where |
+|------|----------|-----|------------|
+| 51821 (control port) | UDP and TCP | probes, sync, joining; always encrypted | at every server, and at the inviting site of a join |
+| 51822 (tunnel port) | UDP | plain tunnels (VXLAN) | at every server with plain tunnels |
+| 51823 (tunnel port + 1) | UDP | encrypted tunnels (WireGuard) | at every server |
+| 51824 (tunnel port + 2) | UDP | the VXLAN tunnels inside WireGuard | nowhere: it never crosses the network, and nftables drops what comes to it from outside WireGuard |
+
+* **A server** must be reached by its clients and the other servers: let
+  these ports in (from anywhere for clients behind NAT with changing
+  addresses). Behind a router, forward them to the box: TCP 51821 and UDP
+  51821 to 51823.
+* **A client** only sends: its NAT or firewall lets the answers in by
+  itself. A client of a site that sits behind a firewall of its own needs
+  the ports open there.
+* **A firewall on the box** (nftables, iptables, ufw) must also accept what
+  comes out of the WireGuard devices (`wlg*`): the VXLAN packets to the
+  tunnel port + 2 come in there, as the decrypted packets of WireGuard.
+  The tunnels themselves (`vx*`) are ports of the bridge and see no input
+  chain.
+* No WireGuard handshake with a peer for a while: `wanderlan status`
+  names the port (`no WireGuard handshake with "hq" for 120 s: is UDP
+  51823 open at "hq"?`), see [Troubleshooting](troubleshooting.md).
 
 **Raspberry Pi OS 11** (bullseye) is not supported: its kernels (5.15,
 6.1) are built without the VLAN filtering of the bridge
@@ -60,6 +100,19 @@ every tagged release stay in the repository: `apt-cache madison wanderlan`
 lists them, `sudo apt install wanderlan=<version>` goes back. Update all
 sites to the same version. Older builds kept the shared configuration under another file
 name; the first start of a new build moves it to `network.toml`.
+
+**From 1.1 to 1.2, update every site of a network together.** 1.2
+encrypts all traffic between the sites and talks to older versions no
+more: until a site runs 1.2 too, its sync and its tunnels with the sites
+already updated stand still (`wanderlan status` names its version), and
+they come back once it is updated. Update a server and its clients in one
+go, the clients first where the server is the way to them. The tunnels of
+the network stay plain after the update; `wanderlan encrypt --all on
+--confirm` on a server encrypts them (those of a client as its option
+"Changes" says, see [Encryption](concepts.md#encryption)).
+**Back to 1.1** only once every tunnel is plain again: `wanderlan encrypt
+--all off --confirm` first (1.1 does not read a network with encrypted
+tunnels), then downgrade every site together.
 
 ## What the package installs
 
@@ -161,7 +214,8 @@ later installation; `sudo apt purge wanderlan` removes that too.
 
 NetworkManager and systemd-networkd leave the interfaces wanderlan makes
 alone: the drop-ins mark the bridges of further trunks (`wl-*`), the
-tunnels and both ends of the breakouts (`wlbo*`, `wlbp*`) unmanaged, from
+tunnels, the WireGuard devices (`wlg*`) and both ends of the breakouts
+(`wlbo*`, `wlbp*`) unmanaged, from
 the next start of the manager on (no reload at installation).
 NetworkManager's patterns cannot tell the tunnels named after identities
 from other names of 15 characters, so its drop-in names only `vx-*` of

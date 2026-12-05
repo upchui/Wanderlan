@@ -88,7 +88,7 @@ box itself:
   retransmit storms that more cores or queues do not cure. With a shaper
   the queue is in this box instead: a `cake` qdisc on the tunnel interface
   (`bandwidth <rate> besteffort overhead 54 nonat`, `overhead 74` over
-  IPv6) queues per flow and, with COBALT
+  IPv6, 149 and 169 for an encrypted tunnel) queues per flow and, with COBALT
   (CoDel's way), drops early and few; where both endpoints of a connection
   negotiated ECN it marks the packets instead of dropping them (wanderlan
   cannot switch ECN on: that is up to the end devices). It costs a little
@@ -119,7 +119,8 @@ box itself:
   packets: what a slow uplink carries, without its own framing): cake
   takes the Ethernet header off each frame and adds the encapsulation, 54
   bytes over IPv4 (IP, UDP, VXLAN, the inner Ethernet header and the VLAN
-  tag), 74 over IPv6. A small packet costs the way much more than its
+  tag), 74 over IPv6, 149 and 169 through WireGuard (see [Encrypted and
+  plain tunnels](#encrypted-and-plain-tunnels)). A small packet costs the way much more than its
   frame: a TCP ACK of 66 bytes is a tunnel packet of 106, so a download's
   ACKs and a call on a slow uplink would overrun a rate that counts the
   frames only. A fixed rate means the same; what the speed test measured
@@ -205,11 +206,11 @@ IRQ cores).
 `RPS on without IRQ cores`; `wanderlan perf` names the cores it leaves out.
 
 Packets are also split outside: a full Ethernet frame needs a path MTU of
-1554 bytes (1500 + 18 Ethernet and VLAN + 8 VXLAN + 8 UDP + 20 IP); on a
-smaller path every such frame becomes two packets. TCP is clamped below
-that, UDP (streaming, games) is not. Where the transport can take it (a
-LAN: jumbo frames on the switch, the Proxmox bridge and the VM network
-device), an MTU of at least 1554 avoids it.
+1554 bytes (1500 + 18 Ethernet and VLAN + 8 VXLAN + 8 UDP + 20 IP; 1649
+through WireGuard); on a smaller path every such frame becomes two
+packets. TCP is clamped below that, UDP (streaming, games) is not. Where
+the transport can take it (a LAN: jumbo frames on the switch, the Proxmox
+bridge and the VM network device), an MTU of at least 1554 avoids it.
 
 `wanderlan perf` watches the box for a few seconds (best during a transfer)
 and names what limits it, with what helps: the network work, hard
@@ -276,6 +277,51 @@ host` say otherwise; with `--endpoint-on-box` the receiver is the box
 itself) and shows where packets are dropped: in the backlog of a guest, at
 its interfaces, or at the tap of the host when a guest does not keep up.
 
+## Encrypted and plain tunnels
+
+An encrypted tunnel costs CPU on both boxes: WireGuard encrypts and
+authenticates every packet (ChaCha20-Poly1305, in the kernel), on every
+core, and decrypts the packets of one peer on every core too, so even a
+single flow is not held to one core. Measured through one tunnel, TCP
+with full frames:
+
+| Box | Through one encrypted tunnel |
+|-----|------------------------------|
+| x86 (a current desktop or server CPU) | about 5.7 Gbit/s per flow, up to about 25 Gbit/s per peer with several flows |
+| Raspberry Pi 5 | 2.6–3 Gbit/s |
+| Raspberry Pi 4 | 0.7–0.9 Gbit/s |
+| NanoPi R2S (RK3328) | 0.25–0.3 Gbit/s |
+
+<!-- TODO-check (phase 2): the numbers come from the measurements of the
+plan; compare with scripts/bench.sh once the data path is in. -->
+
+A plain tunnel carries what VXLAN carries on the box, with the offloads
+of the cards (see [below](#hardware-acceleration)): in a LAN that is
+private already, or through an existing VPN (which encrypts the packets
+anyway: WireGuard inside WireGuard encrypts twice), a plain tunnel is the
+faster choice. `wanderlan invite --plain` makes one, `wanderlan encrypt
+<site> off` switches one (see [Encryption](concepts.md#encryption)).
+
+**Overhead.** An encrypted tunnel carries 149 bytes more than its frame
+over IPv4, 169 over IPv6 (a plain one 54 and 74): the outer IP and UDP
+headers, 32 bytes of WireGuard, up to 15 of its padding and the VXLAN
+tunnel inside, over IPv6 between the inner addresses (74). The MSS on a
+path of 1500 bytes is 1311 instead of 1406; a full frame needs a path MTU
+of 1649 (1669 over IPv6) not to be split. The WireGuard device has an MTU
+of 1574 (a full frame in VXLAN over IPv6), the VXLAN tunnel inside 1500 as
+every tunnel. The MSS clamping, the splitting of packets, the shaper and
+the speed test count the overhead of each tunnel as it is.
+
+**The speed test** measures both: TCP between the boxes over the
+transport network (the line; its data are random bytes on a connection of
+their own beside the encrypted control channel, so a small box measures
+its line and not encryption in user space), and the frames through the
+tunnel, which go through WireGuard where the tunnel is encrypted. Where
+the tunnel carries much less than TCP, with the busiest core of a box near
+100 %, the encryption is the limit: a plain tunnel, or a faster box.
+`shape = "auto"` takes the rate of the tunnel, so its shaper fits what
+WireGuard carries.
+
 ## Measuring and setting up a VM
 
 Measure between devices behind the trunks, not on the boxes: an iperf3 on a
@@ -314,10 +360,13 @@ interface they leave by and on the card below it. wanderlan sets nothing
 for it; `wanderlan perf` shows what applies (see [What `wanderlan perf`
 shows](#what-wanderlan-perf-shows)).
 
-* **A VPN as the transport** (WireGuard, a tun or tap device, PPP): no
-  offload of a network card applies to the tunnel packets inside it.
-  WireGuard segments and checksums them in software and spreads its crypto
-  over the cores; a VPN in user space does all of it there.
+* **An encrypted tunnel**, and **a VPN as the transport** (WireGuard, a
+  tun or tap device, PPP): no offload of a network card applies to the
+  tunnel packets inside it; the cards see WireGuard packets (UDP to the
+  tunnel port + 1). WireGuard segments and checksums them in software and
+  spreads its crypto over the cores; a VPN in user space does all of it
+  there. The VXLAN tunnel inside an encrypted tunnel carries no UDP
+  checksum: WireGuard authenticates every packet.
 * **Small boards** (Raspberry Pi 4 and 5: `bcmgenet`, `macb`; RK3328 like
   the NanoPi R2S: `stmmac`; USB adapters with `r8152`) have no tunnel
   offloads: the CPU segments and checksums every tunnel packet.

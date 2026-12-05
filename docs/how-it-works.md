@@ -35,7 +35,28 @@ once more before every start in case that could not run):
   both ends send from the tunnel port, otherwise from a port per
   connection. The ports between servers are `isolated` (split horizon: a
   frame from one server is never forwarded to another server); the ports of
-  clients and uplinks are ordinary ports, a tree that is loop-free by itself;
+  clients and uplinks are ordinary ports, a tree that is loop-free by itself.
+  The VXLAN tunnel of an encrypted peer runs inside WireGuard: from the
+  inner address of this site to that of the peer, on the tunnel port + 2,
+  without a UDP checksum (WireGuard authenticates every packet), a fixed
+  source port or learning; `wanderlan status` shows its mode as `wg`;
+* `wlg<tag>` (`wlgx` in the default network; alias `wanderlan`): the
+  WireGuard device of the network, on the tunnel port + 1 (UDP 51823), MTU
+  1574, with the inner address of the site (`fd77:6c…/128`, no duplicate
+  address detection) and a route to the inner address of every encrypted
+  peer. Its private key is derived from the identity; each peer has the
+  public key from its probes, the preshared key of the pair and its inner
+  address as allowed IP. A server or a client has the address and WireGuard
+  port of its server as endpoint (a client with a keepalive every 25 s),
+  as do servers among each other; a server has none for its clients and
+  takes the address their packets come from. A peer whose probes say it
+  restarted is set anew at once (no wait for the next handshake). A device
+  of the run before is taken over as it is, its sessions kept. An nftables
+  rule drops UDP to the tunnel port + 2 that did not come in at a WireGuard
+  device of wanderlan; IPv6 is switched on for the device (sysctl
+  `disable_ipv6`) where the box may write it;
+  <!-- TODO-check (phase 2): device only where a tunnel is encrypted? the
+  nftables table of the guard; the alias of a further network. -->
 * the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
   on every tunnel the VLANs both ends take part in;
 * on the trunk ports, the tunnels and the uplinks, at most one BPF program
@@ -227,6 +248,11 @@ what it changes itself, and not for its own interfaces.
 
 ## Tunnel modes and flows
 
+An encrypted tunnel has no modes: its packets are one WireGuard flow
+between the WireGuard ports of the two boxes (from a client to its server
+through NAT as well), which WireGuard spreads over the cores itself. What
+follows is about the plain tunnels.
+
 Both modes are VXLAN to the same address and tunnel port of the peer (see
 [Clients behind NAT](concepts.md#clients-behind-nat)); they differ in the
 UDP flows the transport sees:
@@ -303,56 +329,32 @@ answered with the keys of the identity it claims, and of it too only what
 it announces counts (anyone may send one from the neighbour's address,
 with a key of its own).
 
-The probes are version 3 (`WLP3`); older versions (`WLP1`, `WLP2`) do
-not read them, nor they theirs, and the log says so once per neighbour:
-every site of a network runs the same version. All numbers big-endian;
-the tag is HMAC-SHA256 with the probe key of the tunnel (see
-[Identities and keys](concepts.md#identities-and-keys)), cut to
-16 bytes.
+The probes are version 4 (`WLP4`) and encrypted: XChaCha20-Poly1305 with
+the probe key of the pair (see [Identities and
+keys](concepts.md#identities-and-keys)) and a random nonce of 24 bytes
+per probe, so that no counter has to be kept across restarts. Readable on
+the way are only the magic `WLP4`, the kind, the identity of the sender
+(the receiver finds the key by it) and the length; they are authenticated
+with the rest. Everything else is inside: the flags, the sequence number,
+the revision and fingerprint of the sender's configuration, the nonce of
+its run, its control and tunnel port, the public key of its WireGuard
+device and its version of wanderlan. The zeros up to the size measured
+(path MTU probes) follow outside the encryption. A hello and its answer
+stay as they were, in the clear: a neighbour whose identity is not known
+has no key yet, so they carry nothing of the network but the identity
+claimed and the revision and fingerprint of the configuration.
 
-| Request: field | Bytes |
-|---|---|
-| `WLP3`, kind 1 | 5 |
-| flags: 1 send me a test frame, 2 your last test frame reached me (a client to its server) | 1 |
-| sequence number | 4 |
-| revision and fingerprint of the sender's configuration | 8 + 32 |
-| identity of the sender | 32 |
-| nonce of the sender's run | 16 |
-| control port and tunnel port of the sender | 2 + 2 |
-| tag over all of the above | 16 |
-| `WLPV`, the length of the version, the version of wanderlan of the sender (`1.1.3 (c463aa1)`, at most 48 bytes) | 4 + 1 + n |
-| tag over the request up to here | 16 |
-| zeros up to the size measured (path MTU probes), not under the tags | |
+Older versions (`WLP1` to `WLP3`) do not read them, and a site of this
+version answers none of theirs: it reads only the version a `WLP3` probe
+names, for the status and the log ("… runs wanderlan 1.1.N, which sends
+its control traffic in the clear …"). A request counts only if it is
+newer than every one of the same run of the peer before it (nonce and
+sequence number), so a copy sent again changes nothing; after a change of
+the control port the old socket answers on and sends the peer a request
+with the new ports.
 
-| Reply: field | Bytes |
-|---|---|
-| `WLP3`, kind 2 | 5 |
-| flags: 1 the request's tag was wrong here, 2 the server runs the tunnel direct | 1 |
-| sequence number of the request | 4 |
-| payload length of the request as it arrived | 2 |
-| revision and fingerprint of the responder's configuration | 8 + 32 |
-| tag over the nonce of the request, the identity of the responder and all of the above | 16 |
-
-| Hello, and its answer: field | Bytes |
-|---|---|
-| `WLP3`, kind 3 (a hello) or 4 (its answer) | 5 |
-| flags (none yet) | 1 |
-| sequence number (of the hello it answers) | 4 |
-| revision and fingerprint of the sender's configuration | 8 + 32 |
-| identity the sender claims | 32 |
-
-A request without the version and padding is 118 bytes (146 as an IPv4
-packet, 166 over IPv6), a reply 68 (96 and 116), a hello and its answer 82
-each (110 and 130). The version came after the first versions of `WLP3`:
-they take it for padding, and a request without it comes from one of them
-(an older version, the status says). The reachability probes are 215
-bytes as IPv4 packets, room for the longest version. The reply does not carry the identity of the responder: the
-requester knows whom it asked, and a request sent back to its own sender
-gets no valid answer there (the keys of a tunnel are the same at both
-ends). A request counts only if it is newer than every one
-of the same run of the peer before it (nonce and sequence number), so a
-copy sent again changes nothing; after a change of the control port the
-old socket answers on and sends the peer a request with the new ports.
+<!-- TODO-check (phase 2): the field layout and sizes of WLP4 as agent B
+built them (a table as the one of WLP3 had, if it helps). -->
 
 ## Synchronisation
 
@@ -363,9 +365,11 @@ trip, path MTU and the revision and fingerprint of their configuration
 comments, so that a new wording of the help in `network.toml` changes no
 fingerprint; a peer that announces another fingerprint for the content a
 site has, another version that computes it otherwise, is not fetched from
-again and again). Every probe carries a tag of the probe key and every
-answer one over the nonce of its request, so an answer proves that the
-neighbour holds its key now. The configuration is fetched with an
+again and again). Every probe is encrypted with the probe key and every
+answer refers to the nonce of its request, so an answer proves that the
+neighbour holds its key now. The configuration is fetched over TCP, in a
+channel encrypted between the two identities (Noise XX: `WLC1`, then the
+handshake; the identity a peer names must be the key it holds), with an
 authenticated exchange (`SYNC`): a site gives it to a neighbour whose
 identity it knows, which proves it holds its key. A site that does not
 know the identity of the neighbour yet (one written by hand with its name)
@@ -395,8 +399,11 @@ on the box any more (a new prefix) takes the public address the box has
 towards its server instead, for its probes, its tunnel and its connections
 alike: its server learns it from them as it learns a client behind NAT. A
 server keeps its address (the others send there); the status says when it
-is gone. A join speaks version 4 of the join protocol, over IPv4 and IPv6
-alike; an inviting site refuses another version ("update both sites"),
+is gone. A join speaks version 5 of the join protocol (SPAKE2 with the
+invitation code first, then the request and the network in a Noise
+channel keyed with it; see [Project decisions](design-decisions.md#spake2-join)),
+over IPv4 and IPv6 alike; an inviting site of an older version is named
+("… does not join encrypted (join protocol 5); update it first"),
 and an identity of the joining box that is no key (the placeholder of a
 site named by hand, a point of small order).
 
@@ -474,7 +481,11 @@ entering or leaving a tunnel port are clamped to
 measured path). Over IPv6 the outer header takes 40 bytes instead of 20:
 the probes search from 1280 (the IPv6 minimum) to 1574 bytes instead of
 from 576 to 1554, and a path of 1500 gives an MSS of 1386 instead of
-1406. The BPF program of the tunnel does it, both ways (`wanderlan
+1406. Through WireGuard the overhead is 149 bytes instead of 54 (169
+instead of 74 over IPv6: WireGuard's 32 bytes, up to 15 of its padding and
+the VXLAN tunnel inside over IPv6, 74), so a path of 1500 gives an MSS of
+1311, and a full frame needs a path of 1649 bytes; the probes search up to
+it, and the splitting below counts it the same way. The BPF program of the tunnel does it, both ways (`wanderlan
 status` shows `mss=1406/1386` at the tunnel, IPv4/IPv6). SYNs that
 arrive through a tunnel for the box itself and the packets the box routes
 into the bridge are clamped too (harmless: the value fits the tunnel); the

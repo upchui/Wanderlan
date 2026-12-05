@@ -58,7 +58,8 @@ What that means:
 | [Local breakout](docs/local-breakout.md) | A VLAN of a client reaches public addresses through the internet of its own site, with UPnP/NAT-PMP for its devices and a fast path for its connections. |
 | [Port forwards](docs/port-forwards.md) | As a router at home: a port of the uplink of a client leads to a device of one of its VLANs, with or without a breakout, with NAT reflection. |
 | [Clients behind NAT](docs/concepts.md#clients-behind-nat) | A client opens every connection to its server itself; several clients behind one NAT are told apart by their identity. |
-| [Per-tunnel keys](docs/concepts.md#identities-and-keys) | Derived from the identities of the two boxes, never sent. They authenticate, they do not encrypt: the VPN encrypts. |
+| [Encrypted tunnels](docs/concepts.md#encryption) | Every tunnel through WireGuard in the kernel (new tunnels by default), the control traffic always encrypted: over the internet without a VPN. A plain tunnel for a LAN at full speed. |
+| [Per-tunnel keys](docs/concepts.md#identities-and-keys) | Derived from the identities of the two boxes, never sent: they authenticate and encrypt the control traffic and add a key of the pair to WireGuard. |
 | [Signed changes](docs/concepts.md#signed-changes) | Every site signs what it changes with the key of its identity, and checks what it takes over: one server cannot rewrite another's clients, nor any site's key, ports or name. |
 | [Confirm or roll back](docs/concepts.md#online-offline-and-confirmed-changes) | Every change must be confirmed within 60 s, otherwise the previous state comes back: a change that cuts you off undoes itself. |
 | [Path MTU and MSS](docs/how-it-works.md#mtu-and-mss) | Measured to every peer; the TCP MSS is clamped to fit, and packets are split where a path loses fragments. |
@@ -77,7 +78,7 @@ flowchart LR
     hqdev["firewall 10.0.0.1<br/>DHCP, NAS 10.0.0.20"] --- hqsw["switch"]
     hqsw ---|"trunk ens19"| hqbox["wanderlan box<br/>bridge br0 · VXLAN"]
   end
-  VPN{{"existing VPN /<br/>transport network<br/>10.8.0.0/24"}}
+  VPN{{"transport network:<br/>internet, VPN or LAN<br/>10.8.0.0/24"}}
   subgraph OFFICE["office · client of hq"]
     ofbox["wanderlan box<br/>bridge br0 · VXLAN"] ---|"trunk ens19"| ofsw["switch"]
     ofsw --- ofdev["laptop 10.0.0.57<br/>printer 10.0.0.58"]
@@ -86,16 +87,17 @@ flowchart LR
     lbbox["wanderlan box<br/>bridge br0 · VXLAN"] ---|"trunk ens19"| lbsw["switch"]
     lbsw --- lbdev["devices<br/>10.0.0.x"]
   end
-  hqbox <==>|"VXLAN tunnel"| VPN
-  VPN <==>|"VXLAN tunnel"| ofbox
-  VPN <==>|"VXLAN tunnel"| lbbox
+  hqbox <==>|"VXLAN in WireGuard"| VPN
+  VPN <==>|"VXLAN in WireGuard"| ofbox
+  VPN <==>|"VXLAN in WireGuard"| lbbox
 ```
 
 Each site runs a small daemon (`wanderland`) with a VLAN-aware Linux bridge
 and VXLAN tunnels to the other sites, and a terminal UI (`wanderlan`) to set
 it up and watch it. The bridge takes the VLANs from the trunk, the tunnels
-carry them over the existing VPN, and the switches at every site are one
-network. The first site is a server; every further site joins it with an
+carry them over the transport network (the internet, a VPN or a LAN),
+encrypted with WireGuard in the kernel, and the switches at every site are
+one network. The first site is a server; every further site joins it with an
 invitation code as a client and only needs to reach its server, also from
 behind NAT. More in [Concepts](docs/concepts.md) and [How it
 works](docs/how-it-works.md).
@@ -110,25 +112,31 @@ works](docs/how-it-works.md).
   ports, a Raspberry Pi with a USB network adapter or a VM on Proxmox with
   two network interfaces: one reaches the other site, the other one is the
   trunk to the local switch.
-* An **existing transport network** in which every site has an address: IPv4,
-  or IPv6 for every site of a network that runs over IPv6 (see
-  [IPv4 or IPv6](docs/concepts.md#ipv4-or-ipv6)).
-  wanderlan does **not** build a VPN: the boxes must already reach each
-  other, usually through a VPN such as WireGuard, Tailscale or the
-  site-to-site VPN of the firewall. The VPN also encrypts the traffic;
-  wanderlan's tunnels (VXLAN) are not encrypted.
+* A **transport network** in which every site has an address: the
+  internet, a VPN or a LAN; IPv4, or IPv6 for every site of a network that
+  runs over IPv6 (see [IPv4 or IPv6](docs/concepts.md#ipv4-or-ipv6)).
+  wanderlan needs **no VPN**: the data of a tunnel goes through WireGuard
+  in the kernel (new tunnels by default), and the control traffic between
+  the sites is always encrypted. A tunnel within a LAN or an existing VPN
+  can run plain, at the full speed of VXLAN (see
+  [Encryption](docs/concepts.md#encryption)).
   * **Servers** must reach each other and be reachable by their clients:
     UDP and TCP on the control port (default 51821: probes, configuration
-    sync, joining) and UDP on the tunnel port (default 51822: the tunnels,
-    VXLAN).
+    sync, joining), UDP on the tunnel port + 1 (default 51823: the
+    encrypted tunnels, WireGuard) and UDP on the tunnel port (default
+    51822: the plain tunnels, VXLAN). Behind a router: forward these
+    ports to the box.
   * **Clients** only need to reach their server, outgoing: TCP and UDP to
-    its control port, UDP to its tunnel port. A client may sit behind NAT,
-    several behind the same one, or over IPv6 behind a stateful firewall
-    (see [Clients behind NAT](docs/concepts.md#clients-behind-nat)).
-* The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf` and
-  `nf_tables`, and BPF (kernel 5.15 or later; standard, Raspberry Pi and
-  vendor kernels have them). `wanderlan kernel` checks a box, also before it
-  is set up: [Kernel modules and BPF](docs/installation.md#kernel-modules-and-bpf).
+    its control port, UDP to its tunnel port + 1 and its tunnel port. A
+    client may sit behind NAT, several behind the same one, or over IPv6
+    behind a stateful firewall (see [Clients behind
+    NAT](docs/concepts.md#clients-behind-nat)).
+* The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf`,
+  `nf_tables` and `wireguard`, BPF (kernel 5.15 or later; standard,
+  Raspberry Pi and vendor kernels have them) and, for encrypted tunnels,
+  IPv6 in the kernel (not switched off with `ipv6.disable=1`), also in a
+  network over IPv4. `wanderlan kernel` checks a box, also before it is
+  set up: [Kernel modules and BPF](docs/installation.md#kernel-modules-and-bpf).
 
 ## Installation
 
@@ -207,6 +215,11 @@ towards the VPN (VPN addresses `10.8.0.1` at `hq` and `10.8.0.2` at
 * Do not connect the two networks a second way as well (another VPN bridge,
   a cable): that is a loop. The loop guard then shuts the tunnel down until
   it is fixed.
+* The tunnel is encrypted (WireGuard), so `hq` could as well be reached at
+  a public address instead of the VPN: then forward TCP 51821 and UDP
+  51821–51823 to its box. Between two boxes in one LAN, `wanderlan invite
+  --plain` makes a plain tunnel for full speed; `wanderlan encrypt
+  office off` (or `on`) switches one later.
 * Speed and latency are those of the connection between the sites. Path MTU
   and TCP MSS are measured and set automatically.
 
@@ -243,8 +256,8 @@ towards the VPN (VPN addresses `10.8.0.1` at `hq` and `10.8.0.2` at
 
 | Page | What it covers |
 |------|----------------|
-| [Installation](docs/installation.md) | The kernel modules and BPF a box needs, versions and updates, what the package installs. |
-| [Concepts](docs/concepts.md) | Servers and clients, clients behind NAT, VLANs, mappings, rights, identities and keys, several networks on one box. |
+| [Installation](docs/installation.md) | The kernel modules and BPF a box needs, the ports to open, versions and updates, what the package installs. |
+| [Concepts](docs/concepts.md) | Servers and clients, clients behind NAT, VLANs, mappings, rights, identities and keys, encryption, several networks on one box. |
 | [Local breakout](docs/local-breakout.md) | A VLAN of a client on the internet of its own site, with UPnP and NAT-PMP. |
 | [Port forwards](docs/port-forwards.md) | A port of the uplink of a client to a device of one of its VLANs. |
 | [Everyday tasks](docs/everyday-tasks.md) | Inviting sites, VLANs, mappings, breakouts, trunk ports and starting over, step by step. |

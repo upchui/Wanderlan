@@ -6,9 +6,11 @@
 # network, `wanderlan join <address> <code>` on the new one. The daemons keep
 # this file in sync: the servers hold the whole network, a client its part.
 #
-# wanderlan does not build a VPN. Every site must already be reachable at its
-# `address` through an existing transport network, usually a VPN set up
-# beforehand (WireGuard, IPsec, a provider network, ...). Sites without
+# Every site must be reachable at its `address` through a transport network:
+# the internet, a VPN or a LAN. wanderlan needs no VPN: the control traffic
+# between the sites is always encrypted, and a tunnel with `encrypted = true`
+# (what invitations write) runs through WireGuard; a tunnel without it is
+# plain VXLAN, for a LAN or a VPN at full speed. Sites without
 # `server` are servers: they are connected with each other and must reach
 # each other there. A site with `server` is a client of that site: its only
 # tunnel leads there (sites that join with an invitation become

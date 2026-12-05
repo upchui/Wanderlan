@@ -7,9 +7,10 @@ DHCP, gateway and VLANs.
 A small Linux box at each site runs the daemon \fBwanderland\fR: a
 VLAN\-aware Linux bridge on a trunk to the local switch, and a VXLAN tunnel
 to each neighbour over an existing transport network.
-wanderlan builds no VPN: the boxes must already reach each other, usually
-through a VPN such as WireGuard, which also encrypts the traffic; the
-tunnels of wanderlan authenticate, they do not encrypt.
+The boxes reach each other over the internet, a VPN or a LAN: the data of
+a tunnel goes through WireGuard in the kernel (new tunnels by default), and
+the control traffic between the sites is always encrypted; a tunnel within
+a LAN can run plain, at full speed.
 .PP
 \fBwanderlan\fR is the user interface.
 Without a command it starts the interactive terminal UI (on a box that is

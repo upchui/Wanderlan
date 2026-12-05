@@ -93,7 +93,7 @@ Parameters marked `?` are optional. The results are the types of
 
 | Method | Parameters | Result |
 |--------|------------|--------|
-| `status` | | `Status`: this site, its peers (each with its `version`), sites, breakouts, forwards, problems; `wanderlan status --json` |
+| `status` | | `Status`: this site, its peers (each with its `version`, whether its tunnel is `encrypted`, and for an encrypted one `wireguard`: the seconds since its last handshake, where its packets come from, the bytes in and out), sites, breakouts, forwards, problems; `wanderlan status --json` |
 | `subscribe` | | `[Event]`, then the events as they come (see [Events](#events)) |
 | `get_config` | | `ConfigTexts`: the running `network.toml` and `local.toml`, revision and fingerprint |
 | `validate` | `network`, `local` (the texts), `base_revision?` | `Validation`: `valid`, `diagnostics`, `diff` against what runs; nothing is applied |
@@ -110,7 +110,7 @@ Parameters marked `?` are optional. The results are the types of
 | `perf` | `seconds?` | `Perf`: what limits the throughput of this box, watched for that long (default 3 s, at most 30) |
 | `speedtest` | `site`, `seconds?` | `SpeedtestResult`: the throughput to a peer, both ways |
 | `tune` | `site`, `detach?` | `Tune`: whether RPS helps with that peer, and what was kept; with `detach`, `Done` as soon as it measures |
-| `invite` | `name?`, `vlans?`, `native?`, `translations?` (`[{"local":130,"shared":30}]`), `changes?` (`server`, `client`, `both`), `valid_secs?` | `Invitation`: the code and the command to run on the new site |
+| `invite` | `name?`, `vlans?`, `native?`, `translations?` (`[{"local":130,"shared":30}]`), `changes?` (`server`, `client`, `both`), `valid_secs?`, `plain?` (`true`: the tunnel of the new site is plain; without it encrypted) | `Invitation`: the code and the command to run on the new site |
 | `invites` | | `[Invitation]`: the open invitations of this site |
 | `delete_invite` | `code` | `Done` |
 | `join` | `target`, `code`, `name`, `name_is_default?`, `trunk` | `Joined`: the name of this site, the site that let it join (and its `version`), the number of sites and the revision. Only on an unconfigured site |

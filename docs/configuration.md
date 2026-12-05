@@ -49,12 +49,14 @@ address = "10.8.0.1"          # address in the transport network
 [site."Hq7pR2mT…="]           # a second server (no `server`)
 name = "dc"
 address = "10.8.0.2"
+encrypted_tunnels = ["Ab3dK9xQ…="]  # hq: the tunnel dc – hq goes through WireGuard
 
 [site."Zp7mW2rT…="]
 name = "office"
 address = "10.8.0.11"
 server = "Ab3dK9xQ…="  # hq     a client of hq
 changes = "server"            # only hq changes its tunnel ("client", "both")
+encrypted = true              # its tunnel to hq goes through WireGuard
 vlans = "10,20"               # office only takes part in VLANs 10 and 20
 map = { 20 = 120 }            # source VLAN 20 = VLAN 120 at office
 
@@ -123,14 +125,16 @@ was not restarted in between.
 | `network.mtu_probe_interval` | `5m` | Default interval of the path MTU measurement (at least 10 s). |
 | `network.mss` | unset | Default fixed TCP MSS (536 to 1460) instead of the measured value. |
 | `network.control_port` | `51821` | Default UDP and TCP port of the daemons. |
-| `network.tunnel_port` | control port + 1 (`51822`) | Default UDP port of the tunnels (VXLAN). |
+| `network.tunnel_port` | control port + 1 (`51822`) | Default UDP port of the plain tunnels (VXLAN); the encrypted ones use the port after it (WireGuard, `51823`), the VXLAN tunnels inside them the second one after it (`51824`). |
 | `network.revision` | `0` | Revision counter of the sync; raised by the daemon. |
 | `[site."<identity>"]` | | One table per site, by the identity of its box. |
 | `site.<id>.name` | | What it is called: `a-z`, `0-9` and `-`, at most 12 characters. Two sites with identities may have the same one. |
 | `site.<id>.address` | | Unique address of the site in the transport network, IPv4 or IPv6 (clients behind one NAT share it). Both ends of every tunnel have the same family: a network runs over IPv4 or over IPv6. Not a link-local, IPv4-mapped, multicast, loopback or unspecified address; IPv6 is written in the form of RFC 5952 (`2001:db8::1`). |
 | `site.<id>.server` | none | The site this one is a client of (its identity); none: a server. |
-| `site.<id>.changes` | `both` | Of a client: who changes its tunnel to its server (its VLANs, mappings, the VLANs of that tunnel, breakouts, port forwards, online state): `"server"`, `"client"` or `"both"`. Invitations write `"server"` unless chosen otherwise. A server has none (every server). |
+| `site.<id>.changes` | `both` | Of a client: who changes its tunnel to its server (its VLANs, mappings, the VLANs of that tunnel, breakouts, port forwards, online state, encryption): `"server"`, `"client"` or `"both"`. Invitations write `"server"` unless chosen otherwise. A server has none (every server). |
 | `site.<id>.online` | `true` | `false`: the tunnels of the site stay down. Sites that join start with `false`. |
+| `site.<id>.encrypted` | `false` | Of a client: `true` runs its tunnel to its server through WireGuard (see [Encryption](concepts.md#encryption)); missing: plain. Invitations, `wanderlan site add` and `wanderlan role` write `true` unless `--plain`; `wanderlan encrypt` switches it. At a server: a warning (its tunnels to other servers are in `encrypted_tunnels`). Older versions do not read a network with it. |
+| `site.<id>.encrypted_tunnels` | none | The tunnels between this server and other servers (their identities) that run through WireGuard, e.g. `["Ab3dK9xQ…="]`. At one of the two sites. `wanderlan encrypt <server> <server> on\|off` switches one. Older versions do not read a network with it. |
 | `site.<id>.vlans` | `network.vlans` | VLANs this site takes part in. |
 | `site.<id>.own_vlans` | none | The site's own VLANs: on its trunk and towards its own clients, never towards its server. The site itself may always change them. |
 | `site.<id>.map` | none | VLAN mappings of a client: `{ <source VLAN> = <mapped VLAN> }`. The source VLAN is the VLAN in the network (one of the VLANs of the site, not 1), the mapped VLAN its ID on the site's trunk or `"native"` (untagged), e.g. `{ 30 = "native", 40 = 140 }`. At a server: a warning (new ones are refused). |

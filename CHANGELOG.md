@@ -2,6 +2,144 @@
 
 All notable changes to wanderlan are documented in this file.
 
+## [1.2.0] - 2026-12-05
+
+Over the internet without a VPN: the data of a tunnel goes through
+WireGuard in the kernel (new tunnels by default), the control traffic
+between the sites is always encrypted, and a join builds an encrypted
+connection from the invitation code first. Update every site of a network
+together: 1.2 talks to older versions no more. Every commit from here on
+is 1.2.x.
+
+### Tunnels can be encrypted with WireGuard, each on its own
+
+- The VXLAN tunnel to a peer can run inside WireGuard: one WireGuard
+  device per network (`wlg` and the tag of the network, alias
+  `wanderlan`), on the tunnel port + 1 (UDP 51823 by default). The frames
+  stay in the kernel all the way (VXLAN, then WireGuard with its own
+  handshake, Noise IK, new keys every 2 minutes); nothing per packet runs
+  in user space. Measured through one tunnel: about 5.7 Gbit/s per flow on
+  x86 (up to about 25 per peer with several flows), 2.6–3 on a Raspberry
+  Pi 5, 0.7–0.9 on a Pi 4.
+- **New tunnels are encrypted**: the tunnel of a site that joins with an
+  invitation, of a site added by hand (`wanderlan site add`) and of a site
+  made a server or a client (`wanderlan role`), unless `--plain` says
+  otherwise; the invitation form and the site form of the terminal UI
+  have the field "Encryption" (encrypted (WireGuard) or plain). A site that
+  joins again keeps what its tunnel was.
+- **Existing tunnels stay plain** until they are switched: `wanderlan
+  encrypt <site> [<other site>] on|off` (the tunnel between this site and
+  that one, or between the two), `wanderlan encrypt --all on|off` (every
+  tunnel this site may change; it names the others), with `--confirm`,
+  `--dry-run` and `--timeout` like every change: applied at once and rolled
+  back unless confirmed. In the terminal UI the tunnels of VLANs (`3`,
+  `t`) have the column `DATA` (`encrypted` or `plain`, `*` where the draft
+  differs), `w` switches the selected tunnel, `W` all of them (it asks
+  first), and the form of a tunnel (`Enter`, `e`) has "Encryption" too. A
+  tunnel that changes is built anew, a short interruption.
+- Plain tunnels stay, for a LAN or a VPN where the transport is private
+  already: the full speed of VXLAN with every offload of the cards.
+- The encryption of a client's tunnel belongs to the tunnel, like its
+  online state (its option "Changes" says who switches it); the tunnels
+  between servers to every server. In `network.toml` it is `encrypted =
+  true` in the table of the client, `encrypted_tunnels = ["<identity>",
+  …]` in that of one of two servers; no key: plain. A plain tunnel signs
+  as before, so the signatures of a network stay valid.
+- The private key of the WireGuard device is derived from the identity of
+  the box (the key that signs never goes into the kernel), the peers learn
+  the public keys from the encrypted probes, and every pair adds a
+  preshared key derived from both identities.
+- Clients behind NAT open the connection: a client sends to its server's
+  WireGuard port, with a keepalive every 25 s; the server has no address
+  for it and answers where its authenticated packets come from, so
+  several clients behind one NAT work (each has its NAT port and its key),
+  as does a NAT address that changes. Encrypted tunnels need no keepalive
+  frames, no learning in BPF, no fixed source port and no test for
+  `direct`: `wanderlan status` and the overview show the mode `wg`, the
+  details of a peer its last handshake, where its packets come from and
+  what went through.
+- The VXLAN tunnels inside WireGuard run between inner IPv6 addresses
+  (`fd77:6c…/128`, derived from the identities) on a port of their own,
+  the tunnel port + 2 (51824). A VXLAN socket tells its tunnels apart by
+  the VNI alone; nftables drops what comes to that port other than out of
+  a WireGuard device of wanderlan, so a forged plain packet never reaches
+  an encrypted tunnel.
+- An encrypted tunnel carries 149 bytes more than its frame over IPv4, 169
+  over IPv6 (54 and 74 plain): the MSS, the splitting of packets, the
+  shaper, the speed test and `wanderlan perf` count them. The device has
+  an MTU of 1574, the VXLAN tunnel inside keeps 1500.
+- A tunnel that cannot be encrypted stays down and says why: the key of
+  the peer has not come yet, the kernel has no module `wireguard`, IPv6 is
+  off in the kernel, there is no nftables. A peer that sends no handshake
+  for a while: `no WireGuard handshake with "X" for N s: is UDP 51823
+  open at "X"?` (on a server: open here).
+
+### The control traffic between the sites is always encrypted
+
+- The probes are version 4 (`WLP4`): XChaCha20-Poly1305 with a key of the
+  pair; only the kind and the identity of the sender (to find the key)
+  stay readable. What they announce (the revision, the fingerprint, the
+  ports, the version, the public WireGuard key) no longer crosses the
+  transport network in the clear.
+- The sync, the state of a client and the speed test talk over TCP inside
+  a Noise channel (`Noise_XX_25519_ChaChaPoly_SHA256`) between the two
+  identities: the network, which went in the clear, is encrypted now, and
+  the identity a peer names must be the key it holds. The data of a speed
+  test (random bytes) goes on a connection of its own beside it, so the
+  test measures the line, not the encryption in user space.
+- **Strict: no plaintext with older versions.** A site of this version
+  answers no probe of 1.1.x and refuses its sync: `"X" runs wanderlan
+  1.1.N, which sends its control traffic in the clear; this site (1.2.0)
+  talks to other sites only encrypted: update "X" (sync and tunnels with
+  it stay stopped until then)`. An older site gets a readable refusal of
+  its connections (update wanderlan on this site).
+- **Update every site of a network.** Until a site runs 1.2 too, its sync
+  and its tunnels with the sites already updated stand still; they come
+  back once it is updated. Update the servers and their clients in one
+  go. **A downgrade** to 1.1.x needs every tunnel plain first (`wanderlan
+  encrypt --all off --confirm` on a server, for the tunnels of each
+  client as its option "Changes" says): older versions do not read a
+  network with encrypted tunnels.
+
+### A join builds an encrypted connection from the invitation code first
+
+- The joining box and the inviting site run SPAKE2 with the code first
+  (join protocol 5); only inside the connection that comes of it (Noise
+  with a key from the code) the request and the network go, which went in
+  the clear. Who reads along learns nothing to try the code against later;
+  who sits in between has one guess. Both ends are authenticated: the
+  joining box checks that the inviting site is in the network it gets
+  with its key and signatures, the inviting site that the code and the
+  identity of the box match. Still at most 5 wrong codes per minute and
+  address.
+- The first two characters of a code choose the invitation (a site may
+  have several open ones); two codes of before the update that start
+  alike are refused with "create a new invitation".
+- The messages: `the site at <address> did not accept the invitation code:
+  wrong, expired or already used`, and for an inviting site of an older
+  version `… runs an older wanderlan that does not join encrypted (join
+  protocol 5); update it first`. Both ends need this version.
+
+### Ports, kernel modules and IPv6 for the encrypted tunnels
+
+- **UDP on the tunnel port + 1 (51823) must be open** where a peer must be
+  reached: at every server, from its clients and the other servers, and
+  in front of it where it sits behind a port forwarding; a client needs it
+  outgoing only. The tunnel port + 2 (51824) is kept free; it is never
+  used on the wire. Every site keeps both free of other networks of the
+  box, with or without encrypted tunnels.
+- A firewall on the box must accept what comes in at the WireGuard
+  devices (`wlg*`): the VXLAN packets of the encrypted tunnels, to the
+  tunnel port + 2. docs/installation.md has a table of the ports.
+- The module `wireguard` (part of the kernel since 5.6; the standard and
+  Raspberry Pi kernels have it); the service loads it with the others,
+  and `wanderlan kernel` names it. The drop-ins for NetworkManager and
+  systemd-networkd keep the managers off `wlg*` too.
+- Encrypted tunnels need IPv6 in the kernel, also in a network over IPv4:
+  the VXLAN tunnels inside WireGuard run over IPv6. A box booted with
+  `ipv6.disable=1` keeps its encrypted tunnels down and says so; its plain
+  tunnels run.
+
 ## [1.1.0] - 2026-11-30
 
 VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry
