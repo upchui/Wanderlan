@@ -176,8 +176,9 @@
 ## Support bundle
 
 `wanderlan support` writes `wanderlan-support-<site>-<date>.tar.gz` (`-o`
-names another file), readable by its owner only: what helps someone else
-to find a problem, in one archive to attach to a report.
+names another file; one that exists is not overwritten), readable by its
+owner only: what helps someone else to find a problem, in one archive to
+attach to a report.
 
 * `version.txt`, `uname.txt`, `os-release`: the versions of wanderlan, of
   the kernel and of the system;
@@ -185,7 +186,8 @@ to find a problem, in one archive to attach to a report.
   `history.json` of every network (those besides the default network in
   `networks/<name>/`): `wanderlan status --json`, `wanderlan check
   --json`, the event log, the configuration as `wanderlan export` prints
-  it and the changes this site kept (`wanderlan history --json`);
+  it and the changes this site kept (`wanderlan history --json`, without
+  the Unix users who made them);
 * `kernel.json`: `wanderlan kernel --json`;
 * `ip-link.json`, `ip-addr.json`, `ip-route.json`, `ip-route6.json`,
   `bridge-vlan.json`, `bridge-fdb.json`, `tc-qdisc.txt` and

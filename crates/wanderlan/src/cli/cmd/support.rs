@@ -2,9 +2,10 @@
 //! status, the check, the log and the configuration of every network of
 //! this box, the kernel and the network state of the box, the service and
 //! its journal. Never a key: no identity, no invitation codes, no backups
-//! (the daemon hands out none of them for it). Every part is collected on
-//! its own; what fails goes to `errors.txt`, so most of it comes also
-//! without the daemon, and more as root (the journal, the nftables rules).
+//! (the daemon hands out none of them for it); nor the Unix users who made
+//! the changes. Every part is collected on its own; what fails goes to
+//! `errors.txt`, so most of it comes also without the daemon, and more as
+//! root (the journal, the nftables rules).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context as _, Result, bail};
 use wanderlan_core::api::{self, ConfigTexts, Event, NetworkInfo, Request, Status};
 
-use crate::cli::cmd::backup::{create_private, date};
+use crate::cli::cmd::backup::{create_private, date, refuse_existing};
 use crate::cli::cmd::inspect::check_json;
 use crate::cli::cmd::system::kernel_report;
 use crate::client::Client;
@@ -124,6 +125,11 @@ impl Bundle {
 
 /// `wanderlan support`.
 pub(crate) async fn support(socket: &Path, output: Option<&Path>) -> Result<ExitCode> {
+    // A file that exists is not overwritten: said before anything is
+    // collected (the commands of the system take up to 30 s each).
+    if let Some(path) = output {
+        refuse_existing(path)?;
+    }
     let root = is_root();
     let mut bundle = Bundle::default();
     bundle.add(
@@ -131,6 +137,17 @@ pub(crate) async fn support(socket: &Path, output: Option<&Path>) -> Result<Exit
         format!("wanderlan {}\n", wanderlan_core::version_line()),
     );
     let (site, ports) = from_daemon(socket, &mut bundle).await;
+    // The default name has the site the daemon named.
+    let label = site.unwrap_or_else(|| {
+        let host = crate::hostinfo::hostname();
+        if host.is_empty() { "box".into() } else { host }
+    });
+    let stem = format!("wanderlan-support-{label}-{}", date(SystemTime::now()));
+    let path = output.map_or_else(
+        || PathBuf::from(format!("{stem}.tar.gz")),
+        Path::to_path_buf,
+    );
+    refuse_existing(&path)?;
     bundle.json(KERNEL, &kernel_report().await);
     for (name, program, args) in COMMANDS {
         bundle.run(name, program, args, root);
@@ -161,19 +178,10 @@ pub(crate) async fn support(socket: &Path, output: Option<&Path>) -> Result<Exit
         let text = bundle.errors.join("\n") + "\n";
         bundle.add(ERRORS, text);
     }
-    let label = site.unwrap_or_else(|| {
-        let host = crate::hostinfo::hostname();
-        if host.is_empty() { "box".into() } else { host }
-    });
-    let stem = format!("wanderlan-support-{label}-{}", date(SystemTime::now()));
-    let path = output.map_or_else(
-        || PathBuf::from(format!("{stem}.tar.gz")),
-        Path::to_path_buf,
-    );
     write_archive(&path, &stem, &bundle.parts)?;
     println!("Wrote {} ({} files).", path.display(), bundle.parts.len());
     println!(
-        "It holds the status, the log and the configuration of this box: the addresses and names of the network and its sites, but no keys (no identity, no invitation codes, no backups)."
+        "It holds the status, the log and the configuration of this box: the addresses and names of the network and its sites, but no keys (no identity, no invitation codes, no backups) and not the users who made the changes."
     );
     if errors > 0 {
         let more = if root { "" } else { "; as root it holds more" };
@@ -238,7 +246,9 @@ async fn from_daemon(socket: &Path, bundle: &mut Bundle) -> (Option<String>, BTr
                     Err(e) => bundle.error(&part(NETWORK), e),
                 },
                 Request::Changes => match client.call::<Vec<api::ChangeEntry>>(request).await {
-                    Ok(changes) => bundle.json(&part(HISTORY), &changes),
+                    // Without the Unix users who made them: they stay on
+                    // this box.
+                    Ok(changes) => bundle.json(&part(HISTORY), &without_users(changes)),
                     Err(e) => bundle.error(&part(HISTORY), e),
                 },
                 _ => {}
@@ -246,6 +256,14 @@ async fn from_daemon(socket: &Path, bundle: &mut Bundle) -> (Option<String>, BTr
         }
     }
     (site, ports)
+}
+
+/// The changes kept without the Unix users who made them.
+fn without_users(changes: Vec<api::ChangeEntry>) -> Vec<api::ChangeEntry> {
+    changes
+        .into_iter()
+        .map(|e| api::ChangeEntry { user: None, ..e })
+        .collect()
 }
 
 /// Writes the parts into a directory `stem` and that into the archive
@@ -429,5 +447,19 @@ mod tests {
                 "{request:?}"
             );
         }
+        // The changes without the users who made them.
+        let change = api::ChangeEntry {
+            revision: 7,
+            time_ms: 0,
+            source: api::ChangeKind::Local,
+            via: None,
+            signers: vec!["hq".into()],
+            user: Some("operator".into()),
+            added: 1,
+            removed: 1,
+            fingerprint: "ab".into(),
+        };
+        let kept = serde_json::to_string(&without_users(vec![change])).unwrap();
+        assert!(!kept.contains("operator") && kept.contains("hq"), "{kept}");
     }
 }

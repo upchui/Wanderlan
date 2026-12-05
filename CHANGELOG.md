@@ -204,7 +204,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   the journal of the service and the nftables rules. Every part is
   collected on its own, also without the daemon; what fails is named in
   `errors.txt` (as root it holds more). It holds no keys: no identity, no
-  invitation codes, no backups.
+  invitation codes, no backups; nor the Unix users who made the changes
+  (kept on this box only). An output file that exists is named before
+  anything is collected.
 
 ### `wanderlan revert` takes a change back
 

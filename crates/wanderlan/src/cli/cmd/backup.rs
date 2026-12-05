@@ -261,14 +261,26 @@ pub(super) fn create_private(path: &Path) -> Result<std::fs::File> {
         .mode(0o600)
         .open(path)
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => {
-                anyhow!(
-                    "{} exists already; give another file with -o",
-                    path.display()
-                )
-            }
+            std::io::ErrorKind::AlreadyExists => exists_already(path),
             _ => anyhow!(e).context(format!("cannot write {}", path.display())),
         })
+}
+
+/// An error where `path` exists (also as a link to nothing): it is not
+/// overwritten (see [`create_private`]), said before what goes into it
+/// is made.
+pub(super) fn refuse_existing(path: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(exists_already(path));
+    }
+    Ok(())
+}
+
+fn exists_already(path: &Path) -> anyhow::Error {
+    anyhow!(
+        "{} exists already; give another file with -o",
+        path.display()
+    )
 }
 
 /// The passphrase: the first line of `file`, else asked on the terminal
