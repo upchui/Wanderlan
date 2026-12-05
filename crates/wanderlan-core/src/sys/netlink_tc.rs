@@ -28,6 +28,11 @@
 //! ([`super::storm::STORM_MAP`]) that the daemon never reads: one a daemon
 //! before left goes on with that of the daemon before.
 //!
+//! The programs of the trunk ports and tunnels learn the devices into maps
+//! of their own ([`hook::NEIGH_MAP`], [`hook::DHCP_MAP`], and
+//! [`hook::DHCP_SCRATCH_MAP`] where a request is put together): those a
+//! daemon before left are replaced, as those of the endpoints are.
+//!
 //! The same programs go on TCX links instead where the daemon decided so
 //! ([`super::tcx`]): [`TcOps::tc_state`] reads their pins too
 //! ([`IfTc::tcx`]), [`TcOps::set_tcx_hook`] and [`TcOps::del_tcx_hook`] put
@@ -58,9 +63,12 @@ use super::bpf::{Access, Map};
 use super::breakout::Router6;
 use super::frag::{self, FRAG_HANDLE, FRAG_PRIO};
 use super::hook::{
-    self, COUNT_MAP, COUNT_MAP_SIZE, Count, HOOK_HANDLE, HOOK_PRIO, HookSpec, LEARN_KEY_SIZE,
-    LEARN_MAP, LEARN_MAP_SIZE, LearnKey, ROUTERS6_MAP, ROUTERS6_MAP_SIZE, ROUTERS6_TIMEOUT_SECS,
+    self, COUNT_MAP, COUNT_MAP_SIZE, Count, DHCP_KEY_SIZE, DHCP_MAP, DHCP_MAP_SIZE,
+    DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, HOOK_HANDLE, HOOK_PRIO, HookSpec, LEARN_KEY_SIZE, LEARN_MAP,
+    LEARN_MAP_SIZE, LearnKey, NEIGH_KEY_SIZE, NEIGH_MAP, NEIGH_MAP_SIZE, NEIGH_TIMEOUT_SECS,
+    NEIGH_VALUE_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE, ROUTERS6_TIMEOUT_SECS,
 };
+use super::neigh::{Devices, DhcpRequest, Neighbour};
 use super::netlink::Netlink;
 use super::nft_ip::{ENDPOINT_TIMEOUT_SECS, Seen};
 use super::speed::{self, SPEED_HANDLE, SPEED_PRIO};
@@ -141,6 +149,8 @@ struct Uses {
     count: bool,
     /// The windows of the broadcast limits ([`super::storm::STORM_MAP`]).
     storm: bool,
+    /// Those of the devices ([`NEIGH_MAP`] and the others).
+    neigh: bool,
 }
 
 impl Uses {
@@ -150,13 +160,14 @@ impl Uses {
             routers6: super::breakout_hook::uses_routers6(&spec.breakout),
             count: hookgen::counts(spec),
             storm: spec.storm.is_some(),
+            neigh: spec.neigh.is_some(),
         }
     }
 
     /// It uses a map whose programs a new daemon loads anew (not that of
     /// the counters: see the module doc).
     fn any(self) -> bool {
-        self.learn || self.routers6
+        self.learn || self.routers6 || self.neigh
     }
 }
 
@@ -186,6 +197,9 @@ pub(super) struct Programs {
     count: Option<Map>,
     /// The map of the windows of the broadcast limits, the same way.
     storm: Option<Map>,
+    /// The maps of the devices (their addresses, their DHCP requests, where
+    /// one is put together), the same way.
+    neigh: Option<[Map; 3]>,
     /// Whether this kernel runs programs of wanderlan at all was found out
     /// (once, with the smallest program: [`super::bpf::probe`]; again after
     /// a failure of the moment).
@@ -322,16 +336,31 @@ impl Programs {
             let map = Map::lru_hash(STORM_MAP, STORM_KEY_SIZE, STORM_VALUE_SIZE, STORM_MAP_SIZE)?;
             self.storm = Some(map);
         }
-        let fd = load(hookgen::Maps {
-            learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
-            routers6: self
-                .routers6
-                .as_ref()
-                .filter(|_| uses.routers6)
-                .map(Map::fd),
-            count: self.count.as_ref().filter(|_| uses.count).map(Map::fd),
-            storm: self.storm.as_ref().filter(|_| uses.storm).map(Map::fd),
-        })?;
+        if uses.neigh && self.neigh.is_none() {
+            self.neigh = Some([
+                Map::lru_hash(NEIGH_MAP, NEIGH_KEY_SIZE, NEIGH_VALUE_SIZE, NEIGH_MAP_SIZE)?,
+                Map::lru_hash(DHCP_MAP, DHCP_KEY_SIZE, DHCP_VALUE_SIZE, DHCP_MAP_SIZE)?,
+                Map::percpu_array(DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, 1)?,
+            ]);
+        }
+        let fd =
+            load(hookgen::Maps {
+                learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
+                routers6: self
+                    .routers6
+                    .as_ref()
+                    .filter(|_| uses.routers6)
+                    .map(Map::fd),
+                count: self.count.as_ref().filter(|_| uses.count).map(Map::fd),
+                storm: self.storm.as_ref().filter(|_| uses.storm).map(Map::fd),
+                neigh: self.neigh.as_ref().filter(|_| uses.neigh).map(|[a, r, s]| {
+                    hookgen::NeighMaps {
+                        addresses: a.fd(),
+                        requests: r.fd(),
+                        scratch: s.fd(),
+                    }
+                }),
+            })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
             Err(e) if uses.any() => return Err(e),
@@ -436,6 +465,33 @@ impl Programs {
                 out.push(Router6 { id, mac, age });
             }
         }
+        Ok(out)
+    }
+
+    /// The addresses of the devices in the map younger than `timeout`, and
+    /// their DHCP requests, `now` the time of `CLOCK_MONOTONIC` in
+    /// nanoseconds; the older addresses are deleted (if that fails, the next
+    /// read tries again). None without the maps.
+    fn devices(&self, now: u64, timeout: Duration) -> Result<Devices, String> {
+        let Some([addresses, requests, _]) = &self.neigh else {
+            return Ok(Devices::default());
+        };
+        let mut out = Devices::default();
+        for (key, value) in addresses.entries()? {
+            let Some(n) = Neighbour::from_entry(&key, &value, now) else {
+                continue;
+            };
+            if n.age < timeout {
+                out.neighbours.push(n);
+            } else {
+                let _ = addresses.delete(&key);
+            }
+        }
+        out.requests = requests
+            .entries()?
+            .iter()
+            .filter_map(|(key, value)| DhcpRequest::from_entry(key, value, now))
+            .collect();
         Ok(out)
     }
 
@@ -1382,6 +1438,13 @@ impl TcOps for Netlink {
             .counts()
             .map_err(|e| SysError::new(format!("read the BPF map {COUNT_MAP}"), e))
     }
+
+    fn devices(&self) -> SysResult<Devices> {
+        let timeout = Duration::from_secs(NEIGH_TIMEOUT_SECS);
+        self.programs()
+            .devices(monotonic_ns(), timeout)
+            .map_err(|e| SysError::new(format!("read the BPF maps {NEIGH_MAP} and {DHCP_MAP}"), e))
+    }
 }
 
 #[cfg(test)]
@@ -1526,6 +1589,7 @@ mod tests {
             routers6: true,
             count: true,
             storm: true,
+            neigh: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")),
@@ -1536,7 +1600,10 @@ mod tests {
             Err("no BPF".into())
         );
         assert!(
-            without.learn.is_none() && without.routers6.is_none() && without.count.is_none(),
+            without.learn.is_none()
+                && without.routers6.is_none()
+                && without.count.is_none()
+                && without.neigh.is_none(),
             "no map without BPF"
         );
         assert_eq!(without.unavailable.as_deref(), Some("no BPF"));

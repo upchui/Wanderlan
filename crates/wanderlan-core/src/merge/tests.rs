@@ -70,6 +70,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
         unbuilt: BTreeMap::new(),
         breakout: Vec::new(),
         frag: BTreeMap::new(),
+        learn_devices: false,
     }
 }
 

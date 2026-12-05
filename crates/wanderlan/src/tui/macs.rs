@@ -1,20 +1,26 @@
-//! State of the MAC table view: entries, text filter and sort order.
+//! State of the MAC table view: entries, search, grouping and sort order.
+//! The search and the grouping serve `wanderlan macs` too.
 
 use std::cmp::Ordering;
+use std::net::IpAddr;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::MacEntry;
 
 use super::input::TextInput;
 
-/// Column the table is sorted by.
+/// Column the entries of a group are sorted by.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SortKey {
     /// MAC address.
     #[default]
     Mac,
-    /// VLAN.
-    Vlan,
+    /// The IP address shown ([`main_ip`]).
+    Ip,
+    /// DHCP name.
+    Name,
+    /// Vendor of the card.
+    Vendor,
     /// Bridge port.
     Port,
     /// Age of the entry.
@@ -26,7 +32,9 @@ impl SortKey {
     pub fn name(self) -> &'static str {
         match self {
             Self::Mac => "MAC",
-            Self::Vlan => "VLAN",
+            Self::Ip => "IP",
+            Self::Name => "name",
+            Self::Vendor => "vendor",
             Self::Port => "port",
             Self::Age => "age",
         }
@@ -34,12 +42,68 @@ impl SortKey {
 
     fn next(self) -> Self {
         match self {
-            Self::Mac => Self::Vlan,
-            Self::Vlan => Self::Port,
+            Self::Mac => Self::Ip,
+            Self::Ip => Self::Name,
+            Self::Name => Self::Vendor,
+            Self::Vendor => Self::Port,
             Self::Port => Self::Age,
             Self::Age => Self::Mac,
         }
     }
+}
+
+/// What the entries are grouped by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Group {
+    /// By VLAN (no VLAN last).
+    #[default]
+    Vlan,
+    /// By site (this site first).
+    Site,
+}
+
+impl Group {
+    /// As the view says it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vlan => "VLAN",
+            Self::Site => "site",
+        }
+    }
+
+    /// The order of the groups.
+    fn key(self, entry: &MacEntry) -> (bool, u16, String) {
+        match self {
+            Self::Vlan => (
+                entry.vlan.is_none(),
+                entry.vlan.unwrap_or_default(),
+                String::new(),
+            ),
+            Self::Site => (
+                entry.peer.is_some(),
+                0,
+                entry_site(entry).unwrap_or_default().to_lowercase(),
+            ),
+        }
+    }
+
+    /// The head of the group of `entry`: `VLAN 20`, `office`.
+    pub fn head(self, entry: &MacEntry) -> String {
+        match (self, entry.vlan) {
+            (Self::Vlan, Some(vid)) => format!("VLAN {vid}"),
+            (Self::Vlan, None) => "no VLAN".into(),
+            (Self::Site, _) => entry_site(entry).unwrap_or("this site").to_string(),
+        }
+    }
+}
+
+/// A row of the table: the head of a group or an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacRow<'a> {
+    /// The head of a group (not selectable) and how many entries it has.
+    Head(String, usize),
+    /// An entry.
+    Entry(&'a MacEntry),
 }
 
 /// The MAC table view.
@@ -55,11 +119,13 @@ pub struct MacState {
     pub filter: TextInput,
     /// Keys go into the filter.
     pub editing: bool,
-    /// Sort column.
+    /// Grouped by.
+    pub group: Group,
+    /// Sort column within a group.
     pub sort: SortKey,
     /// Reverse order.
     pub descending: bool,
-    /// Selected row of the visible entries.
+    /// Selected entry of the visible ones (heads not counted).
     pub selected: usize,
 }
 
@@ -67,6 +133,122 @@ pub struct MacState {
 /// the daemon names it), `None` for a port of this site.
 pub fn entry_site(entry: &MacEntry) -> Option<&str> {
     entry.peer.as_deref()
+}
+
+/// The IP address the table shows for an entry: its latest IPv4 address,
+/// else its latest IPv6 address that is not link-local (else that one),
+/// with `+2` where it has two more.
+pub fn main_ip(entry: &MacEntry) -> Option<String> {
+    let parsed: Vec<(&str, Option<IpAddr>)> = entry
+        .ips
+        .iter()
+        .map(|ip| (ip.as_str(), ip.parse().ok()))
+        .collect();
+    let link_local = |ip: &Option<IpAddr>| match ip {
+        Some(IpAddr::V6(v6)) => v6.is_unicast_link_local(),
+        _ => false,
+    };
+    let main = parsed
+        .iter()
+        .find(|(_, ip)| matches!(ip, Some(IpAddr::V4(_))))
+        .or_else(|| parsed.iter().find(|(_, ip)| !link_local(ip)))
+        .or_else(|| parsed.first())?;
+    Some(match entry.ips.len() - 1 {
+        0 => main.0.to_string(),
+        more => format!("{} +{more}", main.0),
+    })
+}
+
+/// True if `entry` passes every word of a search (lowercase): its MAC
+/// (also without separators, or with `-` or `.`), an IP address or a part
+/// of one, its name, vendor, VLAN, port or site; `vlan:20` takes VLAN 20
+/// only.
+pub fn matches(entry: &MacEntry, words: &[String]) -> bool {
+    let vlan = entry.vlan.map(|v| v.to_string()).unwrap_or_default();
+    let hex: String = entry.mac.chars().filter(char::is_ascii_hexdigit).collect();
+    let texts = [
+        entry.port.to_lowercase(),
+        entry_site(entry).unwrap_or("this site").to_lowercase(),
+        entry.name.as_deref().unwrap_or_default().to_lowercase(),
+        entry.vendor.as_deref().unwrap_or_default().to_lowercase(),
+    ];
+    words.iter().all(|w| {
+        if let Some(only) = w.strip_prefix("vlan:") {
+            return vlan == only;
+        }
+        let bare: String = w
+            .chars()
+            .filter(|c| !matches!(c, ':' | '-' | '.'))
+            .collect();
+        let mac = !bare.is_empty()
+            && bare.chars().all(|c| c.is_ascii_hexdigit())
+            && hex.contains(bare.as_str());
+        mac || vlan == *w
+            || entry.ips.iter().any(|ip| ip.contains(w.as_str()))
+            || texts.iter().any(|t| t.contains(w.as_str()))
+    })
+}
+
+/// The search `filter` in words (lowercase).
+pub fn words(filter: &str) -> Vec<String> {
+    filter.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// `entries` that pass the search `words`, in groups, each sorted by
+/// `sort` (`descending`: the other way round; the groups stay in their
+/// order).
+pub fn arrange<'a>(
+    entries: &'a [MacEntry],
+    words: &[String],
+    group: Group,
+    sort: SortKey,
+    descending: bool,
+) -> Vec<&'a MacEntry> {
+    let mut list: Vec<&MacEntry> = entries.iter().filter(|e| matches(e, words)).collect();
+    list.sort_by(|a, b| {
+        let primary = match sort {
+            SortKey::Mac => Ordering::Equal,
+            SortKey::Ip => none_last(ip_of(a), ip_of(b)),
+            SortKey::Name => none_last(lower(a.name.as_deref()), lower(b.name.as_deref())),
+            SortKey::Vendor => none_last(lower(a.vendor.as_deref()), lower(b.vendor.as_deref())),
+            SortKey::Port => a.port.cmp(&b.port),
+            SortKey::Age => none_last(a.age_secs, b.age_secs),
+        };
+        let order = primary.then_with(|| a.mac.cmp(&b.mac));
+        let order = if descending { order.reverse() } else { order };
+        group.key(a).cmp(&group.key(b)).then(order)
+    });
+    list
+}
+
+/// `list` (as [`arrange`] gives it) with the head of each group above it.
+pub fn with_heads<'a>(list: &[&'a MacEntry], group: Group) -> Vec<MacRow<'a>> {
+    let mut rows = Vec::new();
+    let mut at = 0;
+    while let Some(first) = list.get(at) {
+        let key = group.key(first);
+        let count = list[at..]
+            .iter()
+            .take_while(|e| group.key(e) == key)
+            .count();
+        rows.push(MacRow::Head(group.head(first), count));
+        rows.extend(list[at..at + count].iter().map(|e| MacRow::Entry(e)));
+        at += count;
+    }
+    rows
+}
+
+/// "1 device", "3 devices".
+pub fn devices(count: usize) -> String {
+    format!("{count} device{}", if count == 1 { "" } else { "s" })
+}
+
+fn ip_of(entry: &MacEntry) -> Option<IpAddr> {
+    main_ip(entry)?.split(' ').next()?.parse().ok()
+}
+
+fn lower(text: Option<&str>) -> Option<String> {
+    text.map(str::to_lowercase)
 }
 
 impl MacState {
@@ -82,49 +264,44 @@ impl MacState {
         self.selected = self.selected.min(self.visible().len().saturating_sub(1));
     }
 
-    /// Entries passing the filter, in display order. All whitespace
-    /// separated filter words must match (MAC, VLAN, port or site);
-    /// `vlan:20` matches VLAN 20 only.
+    /// Entries passing the search, in display order ([`arrange`]).
     pub fn visible(&self) -> Vec<&MacEntry> {
-        let words: Vec<String> = self
-            .filter
-            .value()
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-        let mut list: Vec<&MacEntry> = self
-            .entries
-            .iter()
-            .filter(|e| {
-                let vlan = e.vlan.map(|v| v.to_string()).unwrap_or_default();
-                let port = e.port.to_lowercase();
-                let site = entry_site(e).unwrap_or("this site").to_lowercase();
-                words.iter().all(|w| match w.strip_prefix("vlan:") {
-                    Some(only) => vlan == only,
-                    None => {
-                        e.mac.contains(w.as_str())
-                            || vlan == *w
-                            || port.contains(w.as_str())
-                            || site.contains(w.as_str())
-                    }
-                })
-            })
-            .collect();
-        list.sort_by(|a, b| {
-            let primary = match self.sort {
-                SortKey::Mac => Ordering::Equal,
-                SortKey::Vlan => none_last(a.vlan, b.vlan),
-                SortKey::Port => a.port.cmp(&b.port).then(none_last(a.vlan, b.vlan)),
-                SortKey::Age => none_last(a.age_secs, b.age_secs),
-            };
-            let order = primary.then_with(|| a.mac.cmp(&b.mac));
-            if self.descending {
-                order.reverse()
-            } else {
-                order
-            }
-        });
-        list
+        arrange(
+            &self.entries,
+            &words(self.filter.value()),
+            self.group,
+            self.sort,
+            self.descending,
+        )
+    }
+
+    /// The rows of the table: the visible entries with the heads of their
+    /// groups.
+    pub fn rows(&self) -> Vec<MacRow<'_>> {
+        with_heads(&self.visible(), self.group)
+    }
+
+    /// The row of the table the selected entry is in.
+    pub fn selected_row(&self) -> Option<usize> {
+        let mut entries = 0;
+        self.rows().iter().position(|r| {
+            let MacRow::Entry(_) = r else { return false };
+            entries += 1;
+            entries == self.selected + 1
+        })
+    }
+
+    /// Selects the entry in row `row` of the table (a click; a head
+    /// selects nothing).
+    pub fn select_row(&mut self, row: usize) {
+        let rows = self.rows();
+        if let Some(MacRow::Entry(_)) = rows.get(row) {
+            let heads = rows[..row]
+                .iter()
+                .filter(|r| matches!(r, MacRow::Head(..)))
+                .count();
+            self.selected = row - heads;
+        }
     }
 
     /// Handles a key. Returns false if it is not for the MAC table.
@@ -147,6 +324,12 @@ impl MacState {
         match key.code {
             KeyCode::Char('/') => self.editing = true,
             KeyCode::Esc if !self.filter.value().is_empty() => self.filter.set(""),
+            KeyCode::Char('g') => {
+                self.group = match self.group {
+                    Group::Vlan => Group::Site,
+                    Group::Site => Group::Vlan,
+                };
+            }
             KeyCode::Char('s') => self.sort = self.sort.next(),
             KeyCode::Char('o') => self.descending = !self.descending,
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
@@ -186,8 +369,13 @@ mod tests {
         state.visible().iter().map(|e| e.mac.as_str()).collect()
     }
 
+    fn search(state: &mut MacState, text: &str) -> Vec<String> {
+        state.filter.set(text);
+        macs(state).into_iter().map(str::to_string).collect()
+    }
+
     #[test]
-    fn filter_matches_all_words() {
+    fn the_search_finds_macs_ips_names_vendors_and_sites() {
         let mut state = MacState::default();
         state.set_entries(fixtures::macs());
         state.handle_key(&key(KeyCode::Char('/')));
@@ -199,24 +387,70 @@ mod tests {
         assert_eq!(macs(&state), ["52:54:00:12:34:56"]);
         state.handle_key(&key(KeyCode::Esc));
         assert_eq!(state.visible().len(), fixtures::macs().len());
+        // The MAC as written elsewhere, a part of an IP address, the name,
+        // the vendor, the VLAN only.
+        for text in ["5254.0012.3456", "52-54-00-12-34-56", "525400123456"] {
+            assert_eq!(search(&mut state, text), ["52:54:00:12:34:56"], "{text}");
+        }
+        assert_eq!(search(&mut state, "10.20.0."), ["52:54:00:12:34:56"]);
+        assert_eq!(search(&mut state, "fd00:20::7"), ["52:54:00:ab:cd:ef"]);
+        assert_eq!(search(&mut state, "PRINTER"), ["52:54:00:12:34:56"]);
+        assert_eq!(search(&mut state, "raspberry"), ["b8:27:eb:3a:00:01"]);
+        assert_eq!(search(&mut state, "vlan:30"), ["52:54:00:aa:00:01"]);
     }
 
     #[test]
-    fn sorts_by_each_column() {
+    fn groups_by_vlan_or_site_each_sorted() {
         let mut state = MacState::default();
         state.set_entries(fixtures::macs());
-        assert_eq!(macs(&state)[0], "02:00:00:00:00:01");
-        state.handle_key(&key(KeyCode::Char('s')));
-        assert_eq!(state.sort, SortKey::Vlan);
-        assert_eq!(state.visible()[0].vlan, Some(10));
-        assert_eq!(state.visible().last().unwrap().vlan, None);
-        state.handle_key(&key(KeyCode::Char('s')));
-        assert_eq!(state.visible()[0].port, "ens19");
-        state.handle_key(&key(KeyCode::Char('s')));
-        assert_eq!(state.sort, SortKey::Age);
-        assert_eq!(state.visible()[0].age_secs, Some(0));
+        let heads = |state: &MacState| -> Vec<String> {
+            state
+                .rows()
+                .iter()
+                .filter_map(|r| match r {
+                    MacRow::Head(head, count) => Some(format!("{head} {count}")),
+                    MacRow::Entry(_) => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            heads(&state),
+            ["VLAN 10 2", "VLAN 20 2", "VLAN 30 1", "no VLAN 1"]
+        );
+        assert_eq!(state.rows()[1], MacRow::Entry(&state.entries[1]));
+        // The selection skips the heads; a click on one selects nothing.
+        state.handle_key(&key(KeyCode::Down));
+        state.handle_key(&key(KeyCode::Down));
+        assert_eq!(state.selected_row(), Some(4));
+        state.select_row(3);
+        assert_eq!(state.selected, 2);
+        state.select_row(5);
+        assert_eq!(state.selected_row(), Some(5));
+        state.select_row(6);
+        assert_eq!(state.selected_row(), Some(5));
+        // By site: this site first.
+        state.handle_key(&key(KeyCode::Char('g')));
+        assert_eq!(
+            heads(&state),
+            ["this site 2", "cabin 1", "lab 1", "office 2"]
+        );
+        // Sorted within the groups, by name: those without last.
+        state.sort = SortKey::Name;
+        assert_eq!(
+            macs(&state)[..2],
+            ["3c:ec:ef:00:11:22", "02:00:00:00:00:01"]
+        );
         state.handle_key(&key(KeyCode::Char('o')));
-        assert_eq!(state.visible()[0].age_secs, None);
+        assert_eq!(
+            macs(&state)[..2],
+            ["02:00:00:00:00:01", "3c:ec:ef:00:11:22"]
+        );
+        assert_eq!(heads(&state)[0], "this site 2");
+        // The address shown: IPv4 first, else one not link-local.
+        let shown: Vec<Option<String>> = fixtures::macs().iter().map(main_ip).collect();
+        assert_eq!(shown[0].as_deref(), Some("10.20.0.5 +1"));
+        assert_eq!(shown[2].as_deref(), Some("fd00:20::7 +1"));
+        assert_eq!(shown[4], None);
     }
 
     #[test]
@@ -227,6 +461,9 @@ mod tests {
             port: port.into(),
             age_secs: None,
             peer: peer.map(str::to_string),
+            ips: Vec::new(),
+            name: None,
+            vendor: None,
         };
         // As the daemon names it: a tunnel is named by the identity.
         assert_eq!(

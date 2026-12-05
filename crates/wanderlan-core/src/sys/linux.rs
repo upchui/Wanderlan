@@ -192,6 +192,9 @@ impl TcOps for LinuxSystem {
     async fn hook_counts(&self) -> SysResult<BTreeMap<(u32, Count), u64>> {
         self.net.hook_counts().await
     }
+    fn devices(&self) -> SysResult<super::neigh::Devices> {
+        self.net.devices()
+    }
 }
 
 impl ShapeOps for LinuxSystem {

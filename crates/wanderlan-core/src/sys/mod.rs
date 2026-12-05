@@ -20,6 +20,7 @@ pub mod learn;
 pub mod linux;
 pub mod mss;
 pub mod nat;
+pub mod neigh;
 pub mod netlink;
 mod netlink_breakout;
 mod netlink_observe;

@@ -45,6 +45,16 @@ pinging=$!
 check "wanderlan vlan 20 shows the traffic of the ping" \
   x site1 "wanderlan vlan 20 --json | jq -e '[.ports[].rx_bps] | add > 0'"
 wait "$pinging" || true
+# The MAC table names the devices: the IP address of their ARP, the name of
+# their DHCP request (busybox udhcpc as the device; no server answers).
+x c-site1 "ip neigh flush dev trunk0.20; ping -c 1 -W 1 10.20.0.2" >/dev/null 2>&1 || true
+x c-site1 "busybox udhcpc -i trunk0.20 -x hostname:printer-3 -n -q -t 2 -T 1 -s /bin/true" \
+  >/dev/null 2>&1 || true
+mac1=$(x c-site1 "cat /sys/class/net/trunk0.20/address")
+wait_for 20 "site2 shows the IP address and DHCP name of site1's client ($mac1)" \
+  x site2 "wanderlan macs --json $mac1 | jq -e '.[] | select(.vlan == 20 and .name == \"printer-3\" and (.ips | index(\"10.20.0.1\")))' >/dev/null"
+check "wanderlan macs groups it under VLAN 20" \
+  x site2 "wanderlan macs printer-3 | grep -A1 '^VLAN 20 · 1 device' | grep -q '10.20.0.1 .*printer-3'"
 
 # Identities: every site claimed one at its first start; the tunnel has the
 # VNI of the two and came up once each side answered with its key.

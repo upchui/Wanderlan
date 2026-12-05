@@ -116,6 +116,17 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show the learned MAC addresses with the IP addresses, names and
+    /// vendors of the devices, grouped by VLAN.
+    Macs {
+        /// Only the devices that match every word: a MAC (also without
+        /// separators), a part of an IP address, a name, vendor, port or
+        /// site; `vlan:20` takes VLAN 20 only.
+        filter: Vec<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Re-enable a port shut down by the loop guard (a confirmed change
     /// does that too).
     Unblock {

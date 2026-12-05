@@ -20,7 +20,7 @@ use cmd::breakout::{breakout, upnp};
 use cmd::changes::{history, revert};
 use cmd::files::{apply, init, validate};
 use cmd::forward::forward;
-use cmd::inspect::{check, check_unknown, status, vlan};
+use cmd::inspect::{check, check_unknown, macs, status, vlan};
 use cmd::invite::invite;
 use cmd::join::{join_network, new_network};
 use cmd::log::log;
@@ -159,6 +159,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
         }
         Some(Command::Log { follow, json }) => log(&socket, follow, json).await,
         Some(Command::Vlan { vid, json }) => vlan(&socket, &vid, json).await,
+        Some(Command::Macs { filter, json }) => macs(&socket, &filter, json).await,
         Some(Command::Probe) => {
             let client = connect(&socket).await?;
             let _: Done = client.call(Request::ProbeNow).await?;

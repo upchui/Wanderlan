@@ -375,18 +375,61 @@ fn mac(mac: &str, vlan: Option<u16>, port: &str, age: Option<u64>) -> MacEntry {
         port: port.into(),
         age_secs: age,
         peer: port.strip_prefix("vx-").map(str::to_string),
+        ips: Vec::new(),
+        name: None,
+        vendor: None,
+    }
+}
+
+/// `entry` with these IP addresses (the latest first), name and vendor.
+fn device(entry: MacEntry, ips: &[&str], name: Option<&str>, vendor: Option<&str>) -> MacEntry {
+    MacEntry {
+        ips: ips.iter().map(|ip| (*ip).to_string()).collect(),
+        name: name.map(str::to_string),
+        vendor: vendor.map(str::to_string),
+        ..entry
     }
 }
 
 /// A small MAC table.
 pub fn macs() -> Vec<MacEntry> {
     vec![
-        mac("52:54:00:12:34:56", Some(20), "vx-office", Some(12)),
-        mac("02:00:00:00:00:01", Some(10), "ens19", Some(0)),
-        mac("52:54:00:ab:cd:ef", Some(20), "vx-lab", Some(45)),
-        mac("52:54:00:aa:00:01", Some(30), "vx-office", Some(130)),
-        mac("3c:ec:ef:00:11:22", None, "ens19", None),
-        mac("de:ad:be:ef:00:01", Some(10), "vx-cabin", Some(5)),
+        device(
+            mac("52:54:00:12:34:56", Some(20), "vx-office", Some(12)),
+            &["10.20.0.5", "fe80::5054:ff:fe12:3456"],
+            Some("printer-3"),
+            None,
+        ),
+        device(
+            mac("02:00:00:00:00:01", Some(10), "ens19", Some(0)),
+            &["10.10.0.1"],
+            None,
+            None,
+        ),
+        device(
+            mac("52:54:00:ab:cd:ef", Some(20), "vx-lab", Some(45)),
+            &["fe80::5054:ff:feab:cdef", "fd00:20::7"],
+            Some("lab-pc"),
+            None,
+        ),
+        device(
+            mac("52:54:00:aa:00:01", Some(30), "vx-office", Some(130)),
+            &["10.30.0.9"],
+            None,
+            None,
+        ),
+        device(
+            mac("3c:ec:ef:00:11:22", None, "ens19", None),
+            &[],
+            Some("nas"),
+            Some("Super Micro Computer, Inc."),
+        ),
+        device(
+            mac("b8:27:eb:3a:00:01", Some(10), "vx-cabin", Some(5)),
+            &["10.10.0.23"],
+            Some("cabin-pi"),
+            Some("Raspberry Pi Foundation"),
+        ),
     ]
 }
 

@@ -80,8 +80,9 @@ pub struct Actual {
     /// that variant): they get the helper variant.
     pub direct_refused: BTreeSet<u32>,
     /// The specs whose helper variant the kernel refused too (by the hash
-    /// of that variant): the program of a tunnel with the split horizon
-    /// gets only that ([`crate::datapath::hooks`]).
+    /// of that variant): one that learns the devices is loaded without
+    /// that, the program of a tunnel with the split horizon gets only that
+    /// ([`crate::datapath::hooks`]).
     pub hooks_refused: BTreeSet<u32>,
     /// The root qdiscs (the shapers of the tunnels, [`crate::sys::shape`]).
     pub shape: ShapeState,

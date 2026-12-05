@@ -10,6 +10,29 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The MAC table shows the IP addresses, names and vendors of the devices
+
+- The MAC table (view `6`) showed a MAC with its VLAN, port, site and
+  age. The programs of the trunk ports and tunnels now learn, as frames
+  come in, the IP addresses the devices send from (ARP; neighbour
+  solicitations and advertisements to a multicast address) and the name
+  of their DHCP request (option 12, else 81; requests sent as broadcast).
+  The table shows each device with its IP address (IPv4, else one that is
+  not link-local, `+2` for two more), its name and the vendor of its card
+  (from the IEEE list of the package ieee-data, now recommended; none for
+  a random MAC), grouped by VLAN or by site (`g`) and sorted within the
+  groups (`s`, `o`); below it the selected device with all its addresses,
+  its port and site. The search (`/`) finds a MAC also as
+  `5254.0012.3456` or without separators, a part of an IP address, a
+  name, vendor, port or site. An address goes an hour after the device
+  last sent from it; a name is kept while the device is in the table and
+  a day after, also over a restart (`names.json` in the state directory).
+- `wanderlan macs [FILTER] [--json]` prints the same, grouped by VLAN;
+  `wanderlan vlan <vid>` names the IP address, name and vendor of each
+  MAC.
+- A kernel that refuses a program with this learning gets it without (the
+  status says so); the rest of the program stays.
+
 ### VLANs get a class in the shaper of the tunnels
 
 - `[priority]` in `local.toml` (`wanderlan settings priority 20 voice`,

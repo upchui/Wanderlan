@@ -11,7 +11,8 @@
 //! says the hash of the wanted one stays as it is (also one a daemon before
 //! put there: nothing to do after a restart), but one that uses a map of
 //! the daemon that loaded it (learning where the clients behind NAT are,
-//! learning the IPv6 routers of a breakout or sending IPv6 to them): a new
+//! learning the IPv6 routers of a breakout or sending IPv6 to them, learning
+//! the devices): a new
 //! daemon loads each of them anew (with its own maps) and puts it in place
 //! of the old one, all that share a map, so that they see the same. Not for
 //! the map of the counters: a program of a daemon before counts into its
@@ -162,7 +163,9 @@ pub(super) fn hook_changes(
                     }
                     let same = have.and_then(|h| h.hash) == Some(spec.hash());
                     // (With the map of a daemon before.)
-                    let maps = spec.learn.is_some() || uses_routers6(&spec.breakout);
+                    let maps = spec.learn.is_some()
+                        || uses_routers6(&spec.breakout)
+                        || spec.neigh.is_some();
                     let rebind = maps && !have.is_some_and(|h| h.own);
                     let set = (!same || rebind).then(|| Change::SetHook {
                         dev: dev(),

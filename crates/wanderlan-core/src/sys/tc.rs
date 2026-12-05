@@ -418,6 +418,13 @@ pub trait TcOps: Send + Sync {
     /// over the CPUs (an interface without an entry: nothing yet). Those a
     /// daemon before put there count into its own map, not read.
     fn hook_counts(&self) -> impl Future<Output = SysResult<BTreeMap<(u32, Count), u64>>> + Send;
+
+    /// What the programs of this daemon learned of the devices
+    /// ([`super::neigh`]): their IP addresses that still count
+    /// ([`super::hook::NEIGH_TIMEOUT_SECS`]) and their DHCP requests.
+    fn devices(&self) -> SysResult<super::neigh::Devices> {
+        Ok(super::neigh::Devices::default())
+    }
 }
 
 #[cfg(test)]

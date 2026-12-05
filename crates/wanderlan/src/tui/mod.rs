@@ -19,7 +19,7 @@ mod history;
 mod input;
 mod localtime;
 mod log;
-mod macs;
+pub(crate) mod macs;
 mod ports;
 mod theme;
 mod traffic;

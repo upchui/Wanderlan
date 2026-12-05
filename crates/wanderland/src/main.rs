@@ -9,6 +9,7 @@
 mod api_server;
 mod args;
 mod daemon;
+mod devices;
 mod direct;
 mod events;
 mod fdb_guard;

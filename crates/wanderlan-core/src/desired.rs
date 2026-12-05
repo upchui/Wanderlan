@@ -178,6 +178,9 @@ pub struct Desired {
     /// The tunnels whose IPv4 packets this box splits itself, by name, with
     /// the largest IP packet that fits (see [`crate::sys::frag`]).
     pub frag: BTreeMap<String, u16>,
+    /// The programs of the trunk ports and tunnels learn the devices
+    /// ([`Runtime::learn_devices`]).
+    pub learn_devices: bool,
 }
 
 impl Desired {
@@ -309,6 +312,10 @@ pub struct Runtime {
     /// calibration, by either side): no shaper on it meanwhile, else the
     /// measurement would see the shaper's rate, not the tunnel's.
     pub unshaped: BTreeSet<SiteId>,
+    /// The programs of the trunk ports and tunnels learn the IP addresses
+    /// and DHCP names of the devices for the MAC table
+    /// ([`crate::sys::neigh`]). The daemon turns it on.
+    pub learn_devices: bool,
 }
 
 impl Runtime {
@@ -663,6 +670,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         trunks,
         mss: mss_rules(cfg, &tunnels, runtime),
         frag: frag_limits(cfg, &tunnels, runtime),
+        learn_devices: runtime.learn_devices,
         dhcp,
         split: passing
             .split

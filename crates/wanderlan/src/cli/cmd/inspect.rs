@@ -13,6 +13,7 @@ use super::breakout::print_breakouts;
 use crate::cli::{connect, role_text, wl};
 use crate::report::{program_lines, rate};
 use crate::tui::format::bytes;
+use crate::tui::macs::{self as tui_macs, Group, MacRow, SortKey, main_ip};
 
 pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     let client = connect(socket).await?;
@@ -415,7 +416,80 @@ pub(crate) async fn vlan(socket: &Path, vid: &str, json: bool) -> Result<ExitCod
     if !macs.is_empty() {
         println!("MAC addresses in VLAN {vid}:");
         for m in &macs {
-            println!("  {} on {}", m.mac, shown(&m.port));
+            let device = [main_ip(m), m.name.clone(), m.vendor.clone()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let device = if device.is_empty() {
+                device
+            } else {
+                format!(": {device}")
+            };
+            println!("  {} on {}{device}", m.mac, shown(&m.port));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `wanderlan macs [FILTER]`: the learned MAC addresses with the IP
+/// addresses, names and vendors of the devices, grouped by VLAN, those
+/// that match the search of the MAC table of the terminal UI.
+pub(crate) async fn macs(socket: &Path, filter: &[String], json: bool) -> Result<ExitCode> {
+    let client = connect(socket).await?;
+    let entries: Vec<MacEntry> = client.call(Request::MacTable).await?;
+    let words = tui_macs::words(&filter.join(" "));
+    let list = tui_macs::arrange(&entries, &words, Group::Vlan, SortKey::Mac, false);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if list.is_empty() {
+        if entries.is_empty() {
+            println!("No MAC addresses learned.");
+        } else {
+            println!("No MAC address matches {}.", filter.join(" "));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let cells = |e: &MacEntry| {
+        [
+            e.mac.clone(),
+            main_ip(e).unwrap_or_default(),
+            e.name.clone().unwrap_or_default(),
+            e.vendor.clone().unwrap_or_default(),
+            tui_macs::entry_site(e).unwrap_or("this site").to_string(),
+            e.port.clone(),
+            e.age_secs
+                .map_or_else(|| "-".into(), crate::tui::format::age),
+        ]
+    };
+    let header = ["MAC", "IP", "NAME", "VENDOR", "SITE", "PORT", "AGE"].map(str::to_string);
+    let rows: Vec<[String; 7]> = list.iter().map(|e| cells(e)).collect();
+    let mut widths = header.clone().map(|h| h.chars().count());
+    for row in &rows {
+        for (w, text) in widths.iter_mut().zip(row) {
+            *w = (*w).max(text.chars().count());
+        }
+    }
+    let line = |row: &[String; 7]| {
+        let texts: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(text, w)| format!("{text:<w$}"))
+            .collect();
+        format!("  {}", texts.join("  ").trim_end())
+    };
+    println!("{}", line(&header));
+    let mut rows = rows.iter();
+    for row in tui_macs::with_heads(&list, Group::Vlan) {
+        match row {
+            MacRow::Head(head, count) => println!("{head} · {}", tui_macs::devices(count)),
+            MacRow::Entry(_) => {
+                if let Some(row) = rows.next() {
+                    println!("{}", line(row));
+                }
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

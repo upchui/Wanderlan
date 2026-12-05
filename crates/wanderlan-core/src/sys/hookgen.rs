@@ -46,9 +46,12 @@
 //! * the VLAN rules of a trunk port ([`super::vlan`]);
 //! * learning the IPv6 routers and diverting frames to the routers of the
 //!   local breakouts, incoming on a trunk port and a tunnel
-//!   ([`super::breakout_hook`]): last, as the prerouting hook of the bridge
+//!   ([`super::breakout_hook`]): as the prerouting hook of the bridge
 //!   saw a frame after tc ingress, with the VLAN the rules translated it to
-//!   (a frame they drop never gets there).
+//!   (a frame they drop never gets there);
+//! * learning the IP addresses and DHCP names of the devices, incoming on a
+//!   trunk port and a tunnel ([`super::neigh`]): last, with the VLAN of the
+//!   network; it never changes or drops a frame.
 //!
 //! The programs of an uplink and of the ports of a breakout refer to the
 //! maps of the learned endpoints and of the IPv6 routers: in the code
@@ -105,7 +108,9 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 use super::bpf::*;
 use super::hook::{Count, HookSpec};
 use super::tc::{Direction, TcAction};
-use super::{breakout_hook, dhcp, ecn, frag, learn, mss, nat, prio, rehash, split, storm, vlan};
+use super::{
+    breakout_hook, dhcp, ecn, frag, learn, mss, nat, neigh, prio, rehash, split, storm, vlan,
+};
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
 /// see [`load`]), for the tests: one too large for the jumps of BPF fails
@@ -186,6 +191,11 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     let next = a.label();
     breakout_hook::emit_ingress(&mut a, spec.access, &spec.breakout, next);
     a.bind(next);
+    if let Some(n) = &spec.neigh {
+        let next = a.label();
+        neigh::emit(&mut a, spec.access, n, next);
+        a.bind(next);
+    }
     // Nothing (more) to do: on to the filters after ours.
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
@@ -274,6 +284,19 @@ pub struct Maps<'a> {
     pub count: Option<BorrowedFd<'a>>,
     /// The windows of the broadcast limits ([`storm::STORM_MAP`]).
     pub storm: Option<BorrowedFd<'a>>,
+    /// The maps of the devices ([`super::neigh`]).
+    pub neigh: Option<NeighMaps<'a>>,
+}
+
+/// The maps of the devices ([`super::neigh`]).
+#[derive(Debug, Clone, Copy)]
+pub struct NeighMaps<'a> {
+    /// Their IP addresses ([`super::hook::NEIGH_MAP`]).
+    pub addresses: BorrowedFd<'a>,
+    /// Their DHCP requests ([`super::hook::DHCP_MAP`]).
+    pub requests: BorrowedFd<'a>,
+    /// Where a request is put together ([`super::hook::DHCP_SCRATCH_MAP`]).
+    pub scratch: BorrowedFd<'a>,
 }
 
 /// Loads the program for `spec` into the kernel, named
@@ -281,7 +304,8 @@ pub struct Maps<'a> {
 /// learned endpoints where the spec learns where clients are, that of the
 /// IPv6 routers where it learns them or diverts IPv6 to them
 /// ([`breakout_hook::uses_routers6`]), that of the counters where it counts
-/// ([`counts`]). The error says why not, also where the program is too
+/// ([`counts`]), those of the devices where it learns them. The error says
+/// why not, also where the program is too
 /// large for the jumps of BPF: refused then, as one the verifier finds too
 /// complex ([`LoadError::too_large`]), so that its helper variant (smaller)
 /// is tried, and the reduced spec of a tunnel after that.
@@ -323,6 +347,16 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         };
         fds.push((MAP_STORM, map.as_raw_fd()));
     }
+    if spec.neigh.is_some() {
+        let Some(m) = maps.neigh else {
+            return Err(LoadError::other(
+                "load the BPF program: it learns the devices, but has no maps for that".into(),
+            ));
+        };
+        fds.push((MAP_NEIGH, m.addresses.as_raw_fd()));
+        fds.push((MAP_DHCP_SEEN, m.requests.as_raw_fd()));
+        fds.push((MAP_DHCP_SCRATCH, m.scratch.as_raw_fd()));
+    }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
 }
@@ -361,7 +395,7 @@ mod tests {
     use super::*;
     use crate::config::Priority;
     use crate::sys::hook::{
-        BreakoutHook, BreakoutVlan, DhcpFrom, Divert, LEARN_KEY_SIZE, Learn, Mss, SplitFrom,
+        BreakoutHook, BreakoutVlan, DhcpFrom, Divert, LEARN_KEY_SIZE, Learn, Mss, Neigh, SplitFrom,
         ToPort, TunnelPackets,
     };
     use crate::sys::storm::StormLimits;
@@ -822,6 +856,30 @@ mod tests {
             prio: prio(false),
             breakout: every,
             ..HookSpec::new(Direction::Egress)
+        });
+        // Learning the devices: alone (a trunk port without a PVID, a
+        // tunnel), after the VLAN rules and the breakouts of a trunk port
+        // (its PVID 30), after the MSS and the routers of a tunnel.
+        out.push(HookSpec {
+            neigh: Some(Neigh { untagged_vid: None }),
+            ..HookSpec::new(Direction::Ingress)
+        });
+        out.push(HookSpec {
+            vlan: vec![(130, TcAction::Translate(30)), (30, TcAction::Drop)],
+            breakout: trunk_in(2),
+            neigh: Some(Neigh {
+                untagged_vid: Some(30),
+            }),
+            ..HookSpec::new(Direction::Ingress)
+        });
+        out.push(HookSpec {
+            mss: Some(MSS),
+            breakout: BreakoutHook {
+                learn6: trunk_in(0).learn6,
+                ..BreakoutHook::default()
+            },
+            neigh: Some(Neigh { untagged_vid: None }),
+            ..HookSpec::new(Direction::Ingress)
         });
         // Those that split or drop for the VLAN rules, counting as the
         // programs of the daemon do.
@@ -1408,6 +1466,8 @@ mod tests {
                                     }
                                 }
                             }
+                            // (Into a value of a map: not the stack.)
+                            (Val::Unknown, _) => {}
                             other => out.push(format!("a helper at {at} writes {other:?}")),
                         }
                     } else {
@@ -1784,11 +1844,17 @@ mod tests {
                         Some(Reg::Map(MAP_COUNT | MAP_SEEN)) => (4, 8),
                         Some(Reg::Map(MAP_DHCP)) => (12, 32),
                         Some(Reg::Map(MAP_STORM)) => (8, 16),
+                        Some(Reg::Map(MAP_NEIGH)) => (24, 16),
+                        // (Its value is one of the scratch map, not on the
+                        // stack.)
+                        Some(Reg::Map(MAP_DHCP_SEEN)) => (16, 0),
+                        Some(Reg::Map(MAP_DHCP_SCRATCH)) => (4, 0),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
                         SKB_STORE_BYTES | CSUM_DIFF => vec![(3, len(4))],
                         MAP_LOOKUP_ELEM => vec![(2, key)],
+                        MAP_UPDATE_ELEM if value == 0 => vec![(2, key)],
                         MAP_UPDATE_ELEM => vec![(2, key), (3, value)],
                         _ => Vec::new(),
                     };
@@ -1861,7 +1927,9 @@ mod tests {
 
         use crate::sys::bpf::{Map, restricted, restricted_perfmon, test_run_from};
         use crate::sys::hook::{
-            COUNT_MAP, COUNT_MAP_SIZE, LEARN_MAP, LEARN_MAP_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE,
+            COUNT_MAP, COUNT_MAP_SIZE, DHCP_KEY_SIZE, DHCP_MAP, DHCP_MAP_SIZE, DHCP_SCRATCH_MAP,
+            DHCP_VALUE_SIZE, LEARN_MAP, LEARN_MAP_SIZE, NEIGH_KEY_SIZE, NEIGH_MAP, NEIGH_MAP_SIZE,
+            NEIGH_VALUE_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE,
         };
         use crate::sys::storm::{STORM_KEY_SIZE, STORM_MAP, STORM_MAP_SIZE, STORM_VALUE_SIZE};
 
@@ -1871,6 +1939,7 @@ mod tests {
             routers: [Map; 2],
             count: [Map; 2],
             storm: [Map; 2],
+            neigh: [[Map; 3]; 2],
         }
 
         impl DaemonMaps {
@@ -1886,6 +1955,30 @@ mod tests {
                         Map::lru_hash(STORM_MAP, STORM_KEY_SIZE, STORM_VALUE_SIZE, STORM_MAP_SIZE)
                             .unwrap()
                     }),
+                    neigh: [(), ()].map(|()| {
+                        [
+                            Map::lru_hash(
+                                NEIGH_MAP,
+                                NEIGH_KEY_SIZE,
+                                NEIGH_VALUE_SIZE,
+                                NEIGH_MAP_SIZE,
+                            )
+                            .unwrap(),
+                            Map::lru_hash(DHCP_MAP, DHCP_KEY_SIZE, DHCP_VALUE_SIZE, DHCP_MAP_SIZE)
+                                .unwrap(),
+                            Map::percpu_array(DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, 1).unwrap(),
+                        ]
+                    }),
+                }
+            }
+
+            /// The maps of the devices, the `k`-th.
+            fn neigh(&self, k: usize) -> NeighMaps<'_> {
+                let [addresses, requests, scratch] = &self.neigh[k];
+                NeighMaps {
+                    addresses: addresses.fd(),
+                    requests: requests.fd(),
+                    scratch: scratch.fd(),
                 }
             }
 
@@ -1897,6 +1990,7 @@ mod tests {
                         .then(|| self.routers[k].fd()),
                     count: counts(spec).then(|| self.count[k].fd()),
                     storm: spec.storm.is_some().then(|| self.storm[k].fd()),
+                    neigh: spec.neigh.is_some().then(|| self.neigh(k)),
                 }
             }
         }
@@ -1914,6 +2008,7 @@ mod tests {
                     routers6: Some(maps.routers[0].fd()),
                     count: Some(maps.count[0].fd()),
                     storm: Some(maps.storm[0].fd()),
+                    neigh: Some(maps.neigh(0)),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -1924,6 +2019,7 @@ mod tests {
                     }),
                     needs.count.map(|_| Maps { count: None, ..all }),
                     needs.storm.map(|_| Maps { storm: None, ..all }),
+                    needs.neigh.map(|_| Maps { neigh: None, ..all }),
                 ]
                 .into_iter()
                 .flatten()
@@ -2723,6 +2819,7 @@ mod tests {
                 routers6: Some(routers.fd()),
                 count: None,
                 storm: None,
+                neigh: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -2748,6 +2845,7 @@ mod tests {
                 routers6: Some(routers.fd()),
                 count: None,
                 storm: None,
+                neigh: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

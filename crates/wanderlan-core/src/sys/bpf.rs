@@ -105,6 +105,13 @@ pub(super) const MAP_DHCP: i32 = 5;
 /// The windows of the broadcast limits of the tunnels
 /// ([`super::storm::STORM_MAP`]).
 pub(super) const MAP_STORM: i32 = 8;
+/// The maps of the devices ([`super::neigh`]): their IP addresses
+/// ([`super::hook::NEIGH_MAP`]), their DHCP requests
+/// ([`super::hook::DHCP_MAP`]) and where one is put together
+/// ([`super::hook::DHCP_SCRATCH_MAP`]).
+pub(super) const MAP_NEIGH: i32 = 10;
+pub(super) const MAP_DHCP_SEEN: i32 = 11;
+pub(super) const MAP_DHCP_SCRATCH: i32 = 12;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]

@@ -90,7 +90,14 @@ once more before every start in case that could not run):
   [Loops](#loops)); on the way out of
   the other ports of the bridge of a trunk in one switch network with a
   peer, the broadcast flag in its DHCP requests (`dhcp=ens19.30`, see
-  [Troubleshooting, "DHCP replies get lost"](troubleshooting.md#dhcp-replies-get-lost)). What it does is constants in
+  [Troubleshooting, "DHCP replies get lost"](troubleshooting.md#dhcp-replies-get-lost)); on the way in
+of every trunk port and tunnel, the devices for the MAC table (`neigh`:
+the sender of an ARP packet or of a neighbour solicitation or
+advertisement to a multicast address, and the DHCP requests sent as
+broadcast, go into maps of the daemon, `wl_neigh` and `wl_dhcp_seen`, by
+port, VLAN and MAC; any other frame costs it a comparison or two; a kernel
+that refuses the program with it gets it without, which the status says).
+What it does is constants in
   its code, so a frame it has nothing to do with leaves after a comparison
   or two, and goes on to the programs and filters after it (of other
   software); a change loads a new program that replaces the old one in

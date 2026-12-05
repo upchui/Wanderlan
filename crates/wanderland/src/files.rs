@@ -356,6 +356,12 @@ impl Paths {
         self.state_dir.join("direct.json")
     }
 
+    /// The names the devices gave in their DHCP requests (see
+    /// `crate::devices`), for the next start.
+    pub fn names(&self) -> PathBuf {
+        self.state_dir.join("names.json")
+    }
+
     fn confirmed_dir(&self) -> PathBuf {
         self.state_dir.join("confirmed")
     }

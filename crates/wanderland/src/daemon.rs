@@ -507,6 +507,10 @@ struct Controller {
     /// The FDB as read last, for the status.
     /// The MAC addresses per port as counted last, for the status.
     fdb_cache: std::sync::Mutex<Option<(Instant, MacCounts)>>,
+    /// The names of the devices (`names.json`), and when the MAC table
+    /// was read for them last ([`Self::mac_table`]).
+    names: crate::devices::Names,
+    names_at: Instant,
     /// Counts the changes of the configuration in effect (cache key).
     config_id: u64,
     /// What the status needs from the configuration, until it changes.
@@ -863,11 +867,12 @@ impl Controller {
         let invites = Invites::load(paths.invites());
         let revisions = Revisions::load(&paths.state_dir);
         let upnp_saved = crate::upnp::load(&paths.upnp());
+        let names = crate::devices::load(&paths.names());
         // What was measured before the restart: `shape = "auto"` has its
         // rate at once.
         let runtime = Runtime {
             measured_up: crate::shaping::load(&paths.measured()),
-            ..Runtime::default()
+            ..runtime()
         };
         let ctl = Controller {
             sys: shared.sys.clone(),
@@ -911,6 +916,8 @@ impl Controller {
             revisions,
             api_user: None,
             fdb_cache: std::sync::Mutex::new(None),
+            names,
+            names_at: Instant::now(),
             config_id: 0,
             derived: std::sync::Mutex::new(None),
             links_cache: std::sync::Mutex::new(None),
@@ -1292,6 +1299,10 @@ async fn teardown(host: &Host, limit: Duration) -> anyhow::Result<Vec<Change>> {
 /// How long `wanderland --cleanup` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How often the MAC table is read for the names of the devices
+/// (`names.json`) where nobody asks for it.
+const NAMES_EVERY: Duration = Duration::from_secs(300);
+
 /// Removes everything a daemon of this host created (also RPS it set). Run
 /// by systemd after every end of the service (also a crash or a kill),
 /// before every start (in case that could not run) and when the package is
@@ -1431,6 +1442,15 @@ async fn sleep_until_opt(at: Option<Instant>) {
 }
 
 /// Seconds since the Unix epoch.
+/// The runtime information before anything is known: the programs learn
+/// the devices for the MAC table.
+fn runtime() -> Runtime {
+    Runtime {
+        learn_devices: true,
+        ..Runtime::default()
+    }
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2962,6 +2982,10 @@ impl Controller {
             Err(e) => self.error_once(format!("{e:#}")),
         }
         self.learn_endpoints().await;
+        // The names of the devices, for the next start.
+        if self.names_at.elapsed() >= NAMES_EVERY {
+            let _ = self.mac_table().await;
+        }
         self.retire_former_binds();
         self.maybe_enforce();
         if let Some(p) = &self.pending
@@ -3067,7 +3091,10 @@ impl Controller {
                 to_value(&Done {})
             }
             Request::Interfaces => to_value(&self.interfaces().await?),
-            Request::MacTable => to_value(&self.mac_table().await?),
+            Request::MacTable => {
+                let table = self.mac_table().await?;
+                to_value(&table)
+            }
             Request::VlanTraffic(params) => to_value(&self.vlan_traffic(&params).await?),
             Request::History(params) => to_value(&self.history(params.since_ms)),
             Request::Unblock(params) => {
@@ -3627,6 +3654,15 @@ impl Controller {
     /// Writes `measured.json`: what was measured through the tunnels to the
     /// peers still in the network (the others are dropped), for the next
     /// start; removed where nothing is left.
+    /// The names of the devices go, with `names.json` (a reset).
+    fn forget_names(&mut self) {
+        self.names = crate::devices::Names::default();
+        let path = self.paths.names();
+        if let Err(e) = crate::devices::save(&path, &self.names) {
+            self.error_once(format!("Cannot remove {}: {e:#}", path.display()));
+        }
+    }
+
     fn save_measured(&mut self) {
         let network = self.config.as_ref().map(|c| &c.network);
         self.runtime
@@ -4439,7 +4475,10 @@ impl Controller {
         counts
     }
 
-    async fn mac_table(&self) -> Result<Vec<MacEntry>, ApiError> {
+    /// The MAC table, with the IP addresses, names and vendors of the
+    /// devices ([`crate::devices`]); a new name goes to `names.json`.
+    async fn mac_table(&mut self) -> Result<Vec<MacEntry>, ApiError> {
+        self.names_at = Instant::now();
         let links = self.links(KERNEL_TTL).await.map_err(api_err)?;
         let fdb = self.sys.fdb().await.map_err(api_err)?;
         // Fresh anyway: the status gets the counts from it too.
@@ -4456,19 +4495,76 @@ impl Controller {
                 .get(&i)
                 .map_or_else(|| format!("#{i}"), |n| (*n).to_string())
         };
-        let mut out: Vec<MacEntry> = fdb
+        let fdb: Vec<(String, wanderlan_core::sys::observe::FdbEntry)> = fdb
             .into_iter()
             .filter(|e| !e.permanent && e.bridge.is_some_and(|b| bridges.contains(&b)))
             .map(|e| (name_of(e.port), e))
             .filter(|(port, _)| !self.is_foreign_tunnel(port))
-            .map(|(port, e)| MacEntry {
-                peer: self.config.as_ref().and_then(|c| {
-                    topology::peer_of(&c.network, self.tag, &port).map(|s| c.network.label(s.id))
-                }),
-                mac: format_mac(&e.mac),
-                vlan: e.vlan,
-                port,
-                age_secs: e.updated_secs,
+            .collect();
+        // What the programs learned, by port, VLAN and MAC.
+        let devices = self.sys.devices().unwrap_or_else(|e| {
+            debug!("{e}");
+            Default::default()
+        });
+        // (A device by port, VLAN and MAC.)
+        type At = (u32, u16, [u8; 6]);
+        let mut ips: BTreeMap<At, Vec<(Duration, IpAddr)>> = BTreeMap::new();
+        for n in devices.neighbours {
+            ips.entry((n.ifindex, n.vid, n.mac))
+                .or_default()
+                .push((n.age, n.ip));
+        }
+        let mut asked: BTreeMap<At, (Duration, Option<String>)> = BTreeMap::new();
+        for r in devices.requests {
+            let key = (r.ifindex, r.vid, r.mac);
+            if asked.get(&key).is_none_or(|(age, _)| r.age < *age) {
+                asked.insert(key, (r.age, r.name));
+            }
+        }
+        let present: BTreeMap<crate::devices::Device, Option<String>> = fdb
+            .iter()
+            .filter_map(|(_, e)| {
+                let vid = e.vlan?;
+                let name = asked
+                    .get(&(e.port, vid, e.mac))
+                    .and_then(|(_, n)| n.clone());
+                Some(((vid, e.mac), name))
+            })
+            .collect();
+        if self.names.update(&present, now_secs()) {
+            let path = self.paths.names();
+            if let Err(e) = crate::devices::save(&path, &self.names) {
+                self.error_once(format!(
+                    "Cannot keep the names of the devices for the next start in {}: {e:#}",
+                    path.display()
+                ));
+            }
+        }
+        let vendors = crate::devices::vendors(fdb.iter().map(|(_, e)| &e.mac));
+        let mut out: Vec<MacEntry> = fdb
+            .into_iter()
+            .map(|(port, e)| {
+                let mut seen = e
+                    .vlan
+                    .and_then(|vid| ips.remove(&(e.port, vid, e.mac)))
+                    .unwrap_or_default();
+                seen.sort();
+                MacEntry {
+                    peer: self.config.as_ref().and_then(|c| {
+                        topology::peer_of(&c.network, self.tag, &port)
+                            .map(|s| c.network.label(s.id))
+                    }),
+                    mac: format_mac(&e.mac),
+                    vlan: e.vlan,
+                    port,
+                    age_secs: e.updated_secs,
+                    ips: seen.into_iter().map(|(_, ip)| ip.to_string()).collect(),
+                    name: e
+                        .vlan
+                        .and_then(|vid| self.names.get(&(vid, e.mac)))
+                        .map(str::to_string),
+                    vendor: vendors.get(&[e.mac[0], e.mac[1], e.mac[2]]).cloned(),
+                }
             })
             .collect();
         out.sort_by(|a, b| a.port.cmp(&b.port).then(a.mac.cmp(&b.mac)));

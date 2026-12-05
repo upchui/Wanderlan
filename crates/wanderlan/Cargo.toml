@@ -48,6 +48,8 @@ each other through an existing transport network such as a VPN."""
 section = "net"
 priority = "optional"
 depends = "nftables"
+# The vendors of the network cards in the MAC table (oui.txt).
+recommends = "ieee-data"
 # Nothing in /etc/wanderlan: dpkg would treat the files there as conffiles,
 # but the daemon rewrites them all the time. It writes them at its first
 # start (the templates in packaging/etc are built into it); postinst only

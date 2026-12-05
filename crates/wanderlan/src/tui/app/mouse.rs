@@ -239,7 +239,7 @@ impl App {
                 again
             }
             ListId::Macs => {
-                self.macs.selected = index;
+                self.macs.select_row(index);
                 false
             }
             ListId::Invites => {

@@ -2248,6 +2248,17 @@ pub struct MacEntry {
     /// The site behind a tunnel port; `None` for a port of this site.
     #[serde(default)]
     pub peer: Option<String>,
+    /// The IP addresses the device sent from (ARP, neighbour discovery),
+    /// the latest first.
+    #[serde(default)]
+    pub ips: Vec<String>,
+    /// The name the device gave in its DHCP request.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The vendor of its network card (from the IEEE list of the package
+    /// ieee-data); none for a random (locally administered) MAC.
+    #[serde(default)]
+    pub vendor: Option<String>,
 }
 
 #[cfg(test)]

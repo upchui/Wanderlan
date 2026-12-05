@@ -172,13 +172,18 @@ pub const SECTIONS: &[Section] = &[
         keys: &[
             (
                 "/",
-                "filter (all words must match; Enter keeps, Esc clears)",
+                "search (all words must match; Enter keeps, Esc clears)",
             ),
-            ("s", "sort by the next column (MAC, VLAN, port, age)"),
+            ("g", "group by VLAN or by site"),
+            ("s", "sort the groups by MAC, IP, name, vendor, port, age"),
             ("o", "reverse the order"),
             ("Up/Down, PgUp/PgDn", "scroll"),
         ],
-        text: "A filter word vlan:20 shows VLAN 20 only.",
+        text: "Each device with the IP addresses it sent from (ARP, neighbour discovery), \
+               the name of its DHCP request and the vendor of its card (with the package \
+               ieee-data); below, the details of the selected one. The search finds a MAC \
+               (also as 5254.0012.3456 or 52-54-00-12-34-56), a part of an IP address, a \
+               name, vendor, port or site; a word vlan:20 shows VLAN 20 only.",
     },
     Section {
         title: "7 Log",
@@ -577,7 +582,8 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("/", "search"),
             ],
             View::Macs => vec![
-                ("/", "filter"),
+                ("/", "search"),
+                ("g", "group"),
                 ("s", "sort"),
                 ("o", "order"),
                 ("PgUp/PgDn", "page"),

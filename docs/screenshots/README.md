@@ -22,6 +22,7 @@ browser.
 | `log.svg` | Log (`7`): the events of the network, in local time |
 | `breakout.svg` | Breakout (`4`): the uplinks of the box and the local breakout per VLAN |
 | `nat.svg` | NAT (`5`): the uplinks of the box and the port forwards of the clients |
+| `macs.svg` | MAC table (`6`): the devices grouped by VLAN with IP address, DHCP name and vendor, the details of the selected one |
 | `settings.svg` | Settings (`8`) of this site |
 | `help.svg` | Help (`?`) of the overview |
 | `demo.gif` | A tour of about 30 s at 120×40: the overview with its graph moving on, the details of `office`, then `lab` (blocked by the loop guard) and `home`, the sites as a tree and searched for "ho", VLANs, Breakout, Settings, Help, and back to the overview |

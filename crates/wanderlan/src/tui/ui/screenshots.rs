@@ -1008,6 +1008,14 @@ fn tui() {
     save("log", &live, 120, 24);
     live.key(KeyCode::Char(View::Settings.key()));
     save("settings", &live, 120, 30);
+    live.key(KeyCode::Char(View::Macs.key()));
+    reply(
+        &mut live.app,
+        Request::MacTable,
+        Reply::Macs(crate::tui::fixtures::macs()),
+    );
+    live.key(KeyCode::Down);
+    save("macs", &live, 120, 24);
     live.key(KeyCode::Char('1'));
     live.key(KeyCode::Char('?'));
     save("help", &live, 120, 40);

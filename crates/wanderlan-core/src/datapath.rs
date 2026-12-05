@@ -39,13 +39,18 @@
 //!   the router of its VLAN ([`routable`]); the trunk ports, tunnels and
 //!   breakout ports drop what must not reach a router or come from one as
 //!   frames leave.
+//! * Every trunk port and tunnel, where the daemon asks for it
+//!   ([`Desired::learn_devices`]): on its ingress, the IP addresses and DHCP
+//!   names of the devices are learned for the MAC table
+//!   ([`crate::sys::neigh`]); untagged frames of a trunk port in its PVID.
 //!
 //! An interface and direction with nothing to do gets no program. Where the
 //! kernel runs no BPF programs of wanderlan, nothing gets one. Every program
 //! counts its rare ways ([`crate::sys::hook::HookSpec::count`]). The program
 //! of a tunnel with the split horizon that the kernel refused gets only
 //! that, and the drops of the breakouts ([`reduced`]): without the split
-//! horizon a loop could form, the rest it can do without.
+//! horizon a loop could form, the rest it can do without. A program the
+//! kernel refused with the learning of the devices loses that first.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,7 +60,7 @@ use crate::reconcile::{Actual, is_owned};
 use crate::sys::bpf::Access;
 use crate::sys::breakout::{BreakoutSpec, keep_ranges};
 use crate::sys::hook::{
-    BreakoutHook, BreakoutVlan, DhcpFrom, Divert, HookSpec, Learn, Mss, SplitFrom, ToPort,
+    BreakoutHook, BreakoutVlan, DhcpFrom, Divert, HookSpec, Learn, Mss, Neigh, SplitFrom, ToPort,
     TunnelPackets,
 };
 use crate::sys::nft::{MssRule, PortDir};
@@ -69,6 +74,9 @@ use crate::topology::is_tunnel_name;
 pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out = hooks_of(desired, actual);
     for spec in out.values_mut() {
+        if without_neigh(spec, actual) {
+            spec.neigh = None;
+        }
         if let Some(less) = reduced(spec, actual) {
             *spec = less;
         }
@@ -85,7 +93,15 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
             }
         }
     }
+    out.retain(|_, spec| !spec.is_empty());
     out
+}
+
+/// True if the kernel refused the program of `spec` (the helper variant)
+/// that learns the devices ([`Actual::hooks_refused`]): it is loaded
+/// without that.
+fn without_neigh(spec: &HookSpec, actual: &Actual) -> bool {
+    spec.neigh.is_some() && actual.hooks_refused.contains(&spec.hash())
 }
 
 /// The program of a tunnel with the split horizon (`spec`, the helper
@@ -107,10 +123,27 @@ fn reduced(spec: &HookSpec, actual: &Actual) -> Option<HookSpec> {
 }
 
 /// What the status and the log say of the programs of the tunnels that are
-/// reduced to their split horizon ([`reduced`]), one line each.
+/// reduced to their split horizon ([`reduced`]), and of those that run
+/// without the learning of the devices ([`without_neigh`]), one line each.
 pub fn reduced_notes(desired: &Desired, actual: &Actual) -> Vec<String> {
-    hooks_of(desired, actual)
-        .into_iter()
+    let all = hooks_of(desired, actual);
+    let mut out: Vec<String> = all
+        .iter()
+        .filter(|(_, spec)| without_neigh(spec, actual))
+        .map(|((name, direction), _)| {
+            format!(
+                "The program for the {} frames of {name} was refused by the kernel with the learning of the devices; it runs without it (no IP addresses or names from there in the MAC table)",
+                direction.frames()
+            )
+        })
+        .collect();
+    let all = all.into_iter().map(|(key, mut spec)| {
+        if without_neigh(&spec, actual) {
+            spec.neigh = None;
+        }
+        (key, spec)
+    });
+    out.extend(all
         .filter(|(_, spec)| reduced(spec, actual).is_some())
         .map(|((name, _), _)| {
             let peer = desired
@@ -121,8 +154,8 @@ pub fn reduced_notes(desired: &Desired, actual: &Actual) -> Vec<String> {
             format!(
                 "The program of the tunnel{peer} ({name}) was refused by the kernel; only its split horizon is loaded (no MSS clamping, splitting or DHCP rewrite on it)"
             )
-        })
-        .collect()
+        }));
+    out
 }
 
 /// [`hooks`] in the helper variant.
@@ -270,6 +303,20 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
         out.entry((name, direction))
             .or_insert_with(|| HookSpec::new(direction))
             .breakout = part;
+    }
+    // The devices are learned as their frames come in, through a trunk port
+    // (untagged ones in its PVID) or a tunnel (every frame tagged).
+    let trunks = desired.trunks.iter().map(|t| {
+        let pvid = t.vlans.iter().find(|(_, f)| f.pvid).map(|(vid, _)| *vid);
+        (t.name.as_str(), pvid)
+    });
+    let tunnels = desired.tunnels.iter().map(|t| (t.name.as_str(), None));
+    for (name, untagged_vid) in trunks.chain(tunnels) {
+        if desired.learn_devices && actual.links.contains_key(name) {
+            out.entry((name.to_string(), Direction::Ingress))
+                .or_insert_with(|| HookSpec::new(Direction::Ingress))
+                .neigh = Some(Neigh { untagged_vid });
+        }
     }
     out.retain(|_, spec| !spec.is_empty());
     // Every program counts what it splits and what its VLAN rules drop
@@ -1431,5 +1478,39 @@ mod tests {
         assert!(!hooks(&d, &there).is_empty());
         there.bpf_unavailable = Some("no BPF".into());
         assert!(hooks(&d, &there).is_empty());
+    }
+
+    #[test]
+    fn trunks_and_tunnels_learn_the_devices_unless_the_kernel_refuses() {
+        let mut d = desired("haus3");
+        d.learn_devices = true;
+        let there = actual(&d, &[]);
+        let all = hooks(&d, &there);
+        let trunk = ("ens19".to_string(), Direction::Ingress);
+        let tunnel = (d.tunnels[0].name.clone(), Direction::Ingress);
+        // Untagged frames of the trunk are in VLAN 20 (mapped native).
+        let untagged_vid = Some(20);
+        assert_eq!(all[&trunk].neigh, Some(Neigh { untagged_vid }));
+        assert_eq!(all[&tunnel].neigh, Some(Neigh { untagged_vid: None }));
+        assert!(reduced_notes(&d, &there).is_empty());
+        // The kernel refused the program of the trunk: it goes without.
+        let mut refused = there.clone();
+        refused.hooks_refused = [all[&trunk].hash()].into();
+        let less = hooks(&d, &refused);
+        assert_eq!(less[&trunk].neigh, None);
+        assert_eq!(less[&trunk].vlan, all[&trunk].vlan);
+        assert_eq!(less[&tunnel], all[&tunnel]);
+        let notes = reduced_notes(&d, &refused);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("incoming frames of ens19"), "{notes:?}");
+        // heim maps nothing: its trunk has a program for this alone, and
+        // none where that was refused.
+        let mut d = desired("heim");
+        d.learn_devices = true;
+        let mut there = actual(&d, &[]);
+        let trunk = &hooks(&d, &there)[&("ens19".to_string(), Direction::Ingress)];
+        assert_eq!(trunk.neigh, Some(Neigh { untagged_vid: None }));
+        there.hooks_refused = [trunk.hash()].into();
+        assert!(!hooks(&d, &there).contains_key(&("ens19".to_string(), Direction::Ingress)));
     }
 }

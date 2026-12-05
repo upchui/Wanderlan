@@ -107,6 +107,18 @@ pub struct HookSpec {
     /// whose direct variant the kernel refused. Not in the name: the code,
     /// and with it the hash, differs where a block reads or writes.
     pub access: Access,
+    /// Learning the IP addresses and the DHCP names of the devices
+    /// (incoming frames of a trunk port or a tunnel, [`super::neigh`]).
+    pub neigh: Option<Neigh>,
+}
+
+/// What the block that learns the devices needs to know of its interface
+/// ([`super::neigh`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Neigh {
+    /// The VLAN of the untagged frames (the PVID of a trunk port); `None`:
+    /// they are not looked at (a tunnel, a trunk port without one).
+    pub untagged_vid: Option<u16>,
 }
 
 /// The keepalives of the clients behind NAT that an uplink watches for, as
@@ -272,6 +284,43 @@ pub const COUNT_MAP: &str = "wl_count";
 /// counted, one per VLAN with broadcasts dropped; those of interfaces
 /// without a program of the daemon go).
 pub const COUNT_MAP_SIZE: u32 = 2048;
+
+/// Name of the map of the IP addresses of the devices (LRU hash, owned by
+/// the daemon, not pinned; [`super::neigh`]): key the address (16 bytes as
+/// on the wire, IPv4 as `::ffff:a.b.c.d`), the VLAN (u16) and the interface
+/// it came in on (u32 at byte 20), in the byte order of the host; value the
+/// MAC address (6 bytes, 2 zero) and the time it was seen (u64, nanoseconds
+/// of `CLOCK_MONOTONIC`; renewed once it is older than
+/// [`NEIGH_REFRESH_SECS`], or at once for another MAC).
+pub const NEIGH_MAP: &str = "wl_neigh";
+/// Entries of the map (the oldest go first when it is full).
+pub const NEIGH_MAP_SIZE: u32 = 8192;
+/// The size of a key and of a value of the map.
+pub const NEIGH_KEY_SIZE: u32 = 24;
+pub const NEIGH_VALUE_SIZE: u32 = 16;
+/// How long an entry counts.
+pub const NEIGH_TIMEOUT_SECS: u64 = 3600;
+/// An entry is written again once it is this old.
+pub const NEIGH_REFRESH_SECS: u64 = 60;
+/// Name of the map of the DHCP requests of the devices (LRU hash, owned by
+/// the daemon, not pinned): key the client's MAC address (6 bytes), the
+/// VLAN (u16, host order) and the interface (u32, then 4 zero); value the
+/// time (u64), how many bytes of the options follow (u32, then 4 zero) and
+/// the options from the magic cookie on, at most [`DHCP_OPTIONS_MAX`]
+/// bytes (the daemon reads the name of the device there).
+pub const DHCP_MAP: &str = "wl_dhcp_seen";
+/// Entries of the map.
+pub const DHCP_MAP_SIZE: u32 = 1024;
+/// The size of a key of the map.
+pub const DHCP_KEY_SIZE: u32 = 16;
+/// The most bytes of the options a value holds (the 312 of RFC 2131).
+pub const DHCP_OPTIONS_MAX: u32 = 312;
+/// The size of a value of the map.
+pub const DHCP_VALUE_SIZE: u32 = 16 + DHCP_OPTIONS_MAX;
+/// Name of the map the block puts a request together in before it goes
+/// into [`DHCP_MAP`] (an array with a value per CPU, one entry of
+/// [`DHCP_VALUE_SIZE`] bytes: too large for the stack).
+pub const DHCP_SCRATCH_MAP: &str = "wl_dhcp_tmp";
 
 /// What the map [`COUNT_MAP`] counts per interface: the rare ways of the
 /// programs.
@@ -450,6 +499,7 @@ impl HookSpec {
             prio: Vec::new(),
             count: false,
             access: Access::Helper,
+            neigh: None,
         }
     }
 
@@ -468,6 +518,7 @@ impl HookSpec {
             && self.frag.is_none()
             && self.storm.is_none()
             && self.prio.is_empty()
+            && self.neigh.is_none()
     }
 
     /// The hash identifying the program: FNV-1a over the direction, what
@@ -586,6 +637,9 @@ impl HookSpec {
         }
         if !self.prio.is_empty() {
             rest.push(super::prio::token(&self.prio));
+        }
+        if self.neigh.is_some() {
+            rest.push("neigh".into());
         }
         let mut tokens = Vec::new();
         if !self.vlan.is_empty() {
@@ -756,6 +810,9 @@ impl HookSpec {
         }
         if !self.prio.is_empty() {
             parts.push(super::prio::describe(&self.prio));
+        }
+        if self.neigh.is_some() {
+            parts.push("the IP addresses and DHCP names of the devices are learned".into());
         }
         if parts.is_empty() {
             return "nothing".into();

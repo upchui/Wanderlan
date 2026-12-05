@@ -123,9 +123,10 @@ impl Controller {
         // Nothing of the box is this network's any more.
         self.bridges.clear();
         self.conflicts.clear();
-        self.runtime = Runtime::default();
+        self.runtime = super::runtime();
         self.last_trunk_warning = None;
         self.save_measured();
+        self.forget_names();
         self.keep_direct();
         self.clear_upnp(true);
         self.applied_key = None;
