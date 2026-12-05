@@ -179,11 +179,11 @@ to find a problem, in one archive to attach to a report.
 
 * `version.txt`, `uname.txt`, `os-release`: the versions of wanderlan, of
   the kernel and of the system;
-* `status.json`, `check.json`, `log.json`, `network.toml`, `local.toml` of
-  every network (those besides the default network in
+* `status.json`, `check.json`, `log.json`, `network.toml`, `local.toml`,
+  `history.json` of every network (those besides the default network in
   `networks/<name>/`): `wanderlan status --json`, `wanderlan check
-  --json`, the event log and the configuration as `wanderlan export`
-  prints it;
+  --json`, the event log, the configuration as `wanderlan export` prints
+  it and the changes this site kept (`wanderlan history --json`);
 * `kernel.json`: `wanderlan kernel --json`;
 * `ip-link.json`, `ip-addr.json`, `ip-route.json`, `ip-route6.json`,
   `bridge-vlan.json`, `bridge-fdb.json`, `tc-qdisc.txt` and

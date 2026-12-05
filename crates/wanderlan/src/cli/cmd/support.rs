@@ -58,18 +58,23 @@ const COMMANDS: &[(&str, &str, &[&str])] = &[
 const FILES: &[(&str, &str)] = &[("os-release", "/etc/os-release")];
 
 /// What the daemon is asked for each network: its status (with the check
-/// made from it), its log and its configuration as `wanderlan export` has
-/// it (without the signatures).
-const NETWORK_REQUESTS: [Request; 3] = [Request::Status, Request::Subscribe, Request::GetConfig];
+/// made from it), its log, its configuration as `wanderlan export` has it
+/// (without the signatures) and the changes it kept (`wanderlan history`).
+const NETWORK_REQUESTS: [Request; 4] = [
+    Request::Status,
+    Request::Subscribe,
+    Request::GetConfig,
+    Request::Changes,
+];
 
 /// The files of each network (in `networks/<name>/` for one besides the
 /// default network).
-// (history.json joins them with the change history.)
 const STATUS: &str = "status.json";
 const CHECK: &str = "check.json";
 const LOG: &str = "log.json";
 const NETWORK: &str = "network.toml";
 const LOCAL: &str = "local.toml";
+const HISTORY: &str = "history.json";
 /// The other files of the bundle.
 const VERSION: &str = "version.txt";
 const KERNEL: &str = "kernel.json";
@@ -78,7 +83,7 @@ const ERRORS: &str = "errors.txt";
 /// The files of the bundle besides those of [`COMMANDS`] and [`FILES`].
 #[cfg(test)]
 const PARTS: &[&str] = &[
-    STATUS, CHECK, LOG, NETWORK, LOCAL, VERSION, KERNEL, FILTERS, ERRORS,
+    STATUS, CHECK, LOG, NETWORK, LOCAL, HISTORY, VERSION, KERNEL, FILTERS, ERRORS,
 ];
 
 /// The parts collected so far, and what failed.
@@ -231,6 +236,10 @@ async fn from_daemon(socket: &Path, bundle: &mut Bundle) -> (Option<String>, BTr
                         bundle.add(&part(LOCAL), cfg.local);
                     }
                     Err(e) => bundle.error(&part(NETWORK), e),
+                },
+                Request::Changes => match client.call::<Vec<api::ChangeEntry>>(request).await {
+                    Ok(changes) => bundle.json(&part(HISTORY), &changes),
+                    Err(e) => bundle.error(&part(HISTORY), e),
                 },
                 _ => {}
             }
@@ -415,7 +424,7 @@ mod tests {
             assert!(
                 matches!(
                     request,
-                    Request::Status | Request::Subscribe | Request::GetConfig
+                    Request::Status | Request::Subscribe | Request::GetConfig | Request::Changes
                 ),
                 "{request:?}"
             );

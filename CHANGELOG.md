@@ -63,7 +63,7 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 ### A support bundle collects what helps to find a problem
 
 - `wanderlan support` writes an archive with the status, the check, the
-  log and the configuration of every network, the kernel, the
+  log, the configuration and the kept changes of every network, the kernel, the
   interfaces, routes, VLANs, qdiscs and filters of the box, the state and
   the journal of the service and the nftables rules. Every part is
   collected on its own, also without the daemon; what fails is named in
