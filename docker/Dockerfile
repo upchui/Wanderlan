@@ -137,10 +137,14 @@ FROM ${DEBIAN_IMAGE} AS systemdnode
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       systemd systemd-sysv dbus iproute2 nftables iputils-ping jq procps kmod bpftool \
+      man-db groff-base \
  && rm -rf /var/lib/apt/lists/*
-# (The .deb mounted, as for testnode.)
+# (The .deb mounted, as for testnode.) The slim image leaves the manual
+# pages out; like a real host, this one keeps them from here on, so that
+# man-db indexes `man wanderlan` when the package comes.
 RUN --mount=type=bind,from=artifacts,target=/tmp/out \
-    apt-get install -y /tmp/out/wanderlan_*.deb \
+    sed -i '\|^path-exclude /usr/share/man/|d' /etc/dpkg/dpkg.cfg.d/docker \
+ && apt-get install -y /tmp/out/wanderlan_*.deb \
  && mkdir -p /var/cache/wanderlan-test \
  && cp /tmp/out/wanderlan_*.deb /var/cache/wanderlan-test/wanderlan.deb \
  # Like a real host: package scripts may start and stop services (the

@@ -12,7 +12,7 @@ docker run --rm -v wanderlan-cargo-registry:/cargo wanderlan-base \
 docker run --rm -t \
   --user "$(id -u):$(id -g)" \
   -e CARGO_HOME=/cargo -e CARGO_TERM_COLOR=always \
-  -e INSTA_UPDATE -e INSTA_FORCE_PASS \
+  -e INSTA_UPDATE -e INSTA_FORCE_PASS -e WANDERLAN_REGENERATE \
   -v wanderlan-cargo-registry:/cargo \
   -v "$PWD":/src -w /src \
   wanderlan-base cargo "$@"

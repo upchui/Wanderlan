@@ -66,8 +66,11 @@ name; the first start of a new build moves it to `network.toml`.
 The package installs the daemon `wanderland` (systemd service, enabled and
 started), the terminal UI and command line `wanderlan`, the directory
 `/etc/wanderlan/` (the daemon writes empty configuration files there at its
-first start), examples in `/usr/share/doc/wanderlan/examples/`, two
-drop-ins that keep the network managers off wanderlan's interfaces
+first start), examples in `/usr/share/doc/wanderlan/examples/`, the
+manual (`man wanderlan`: every command and option, every key of the
+configuration files, the daemon and its files in one page; `man wanderland`
+shows the same), the completions of the commands for bash, zsh and fish,
+two drop-ins that keep the network managers off wanderlan's interfaces
 (`/usr/lib/NetworkManager/conf.d/90-wanderlan.conf`,
 `/usr/lib/systemd/network/10-wanderlan.network`, see
 [NetworkManager, systemd-networkd and dhcpcd](#networkmanager-systemd-networkd-and-dhcpcd))

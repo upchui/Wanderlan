@@ -1,0 +1,44 @@
+.\" FILES of man wanderlan.
+.TP
+.B /etc/wanderlan/network.toml
+The network as this site knows it (see CONFIGURATION).
+The daemon writes it at its first start and keeps it.
+Next to it, it puts the files it sets aside: \fB*.rejected\fR and
+\fB*.edited\fR (an edit by hand it could not take),
+\fBnetwork.toml.lost\-\fR\fIrevision\fR (a change made here that a newer
+network replaced), \fBnetwork.toml.v1\fR and \fB.v2\fR (the file as an
+older version wrote it).
+.TP
+.B /etc/wanderlan/local.toml
+This box only (see CONFIGURATION).
+.TP
+.BI /etc/wanderlan/networks/ name /
+The files of a further network of the box.
+.TP
+.B /var/lib/wanderlan
+The state of the default network (0750, group \fBwanderlan\fR): the private
+key of the box (\fBidentity\fR, root only), a copy of the last confirmed
+files (\fBconfirmed/\fR), the \fBsignatures\fR, the open invitations
+(\fBinvites.json\fR, root only), and what is kept for the next start
+(\fBmeasured.json\fR, \fBdirect.json\fR, \fBupnp.json\fR).
+A reset removes them.
+.TP
+.BI /var/lib/wanderlan/networks/ name /
+The same for a further network.
+.TP
+.B /run/wanderlan/wanderlan.sock
+The socket of the daemon (0660, group \fBwanderlan\fR); \fB\-\-socket\fR or
+\fBWANDERLAN_SOCKET\fR chooses another.
+/run/wanderlan also holds \fBwanderland.lock\fR (one daemon at a time) and
+\fBkernel.json\fR (what \fBwanderlan kernel\fR found, written by the unit
+before every start).
+.TP
+.B /sys/fs/bpf/wanderlan
+The pins of the BPF programs and their TCX links (kernel 6.6 and later),
+so that they stay while the daemon restarts; the cleanup removes them.
+.TP
+.B /usr/lib/systemd/system/wanderland.service
+The systemd unit of the daemon.
+.TP
+.B /usr/share/doc/wanderlan/examples/
+Examples of network.toml and local.toml (\fBwanderlan init\fR prints them).

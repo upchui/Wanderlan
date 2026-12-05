@@ -3,6 +3,8 @@
 mod args;
 mod cmd;
 mod edit;
+#[cfg(test)]
+mod manual;
 
 use std::path::Path;
 use std::process::ExitCode;

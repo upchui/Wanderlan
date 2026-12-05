@@ -1,0 +1,28 @@
+.\" DESCRIPTION of man wanderlan (crates/wanderlan/src/cli/manual.rs puts
+.\" the page together).
+\fBwanderlan\fR puts other sites into your network, as if a long network
+cable ran there: the devices at a second office, a second apartment or a
+holiday house are in the LAN of the main office or of your home, with its
+DHCP, gateway and VLANs.
+A small Linux box at each site runs the daemon \fBwanderland\fR: a
+VLAN\-aware Linux bridge on a trunk to the local switch, and a VXLAN tunnel
+to each neighbour over an existing transport network.
+wanderlan builds no VPN: the boxes must already reach each other, usually
+through a VPN such as WireGuard, which also encrypts the traffic; the
+tunnels of wanderlan authenticate, they do not encrypt.
+.PP
+\fBwanderlan\fR is the user interface.
+Without a command it starts the interactive terminal UI (on a box that is
+not set up, its setup wizard); with a command it does the same from the
+command line, for scripts and over SSH.
+It talks to the daemon through its socket; the members of the group
+\fBwanderlan\fR use it without root.
+.PP
+Every change of the configuration is applied at once and rolled back unless
+it is confirmed within the commit timeout (60 s by default): a change that
+cuts you off undoes itself.
+.PP
+This page has every command and option, every key of the configuration
+files, the concepts, the daemon and its files.
+The documentation in /usr/share/doc/wanderlan/docs/ explains more, with
+examples.

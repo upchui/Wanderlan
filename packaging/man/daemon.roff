@@ -1,0 +1,39 @@
+.\" DAEMON of man wanderlan; the options of wanderland follow, generated
+.\" from its command line.
+\fBwanderland\fR is the daemon of wanderlan.
+It reads the configuration files of every network of the box, builds the
+bridge, the tunnels, the BPF programs and the rules of this site, keeps them
+as configured (it looks again every 30 s), measures the path MTU to its
+neighbours and keeps the network in sync with them.
+.PP
+It runs as the systemd service \fBwanderland\fR, which the package
+installs, enables and starts: as root, but with CAP_NET_ADMIN, CAP_NET_RAW
+and CAP_BPF as its only capabilities, the group \fBwanderlan\fR and a
+hardened sandbox.
+Before every start and after every end of the service,
+\fBwanderland \-\-cleanup\fR removes whatever a daemon left behind: when the
+service stops, for whatever reason (a stop, an update, a crash), nothing of
+wanderlan stays, and a start builds it anew.
+systemd restarts it after a crash; an update restarts it too.
+Only one daemon runs at a time: started from a shell, \fBwanderland\fR only
+explains that it is the daemon, and a second one next to a running one
+stops at once.
+.PP
+\fBsystemctl reload wanderland\fR (SIGHUP) reads the configuration files of
+every network again after they were edited by hand, and takes them as
+confirmed, without a countdown and rollback.
+A file edited with the revision it had gets the next one, so that it
+reaches the other sites; a file with a lower revision (an old copy put
+back) takes the network of the peers instead.
+Invalid files change nothing; the log says why.
+While a change waits for confirmation, the reload waits too.
+.PP
+The members of the group \fBwanderlan\fR use the daemon without root,
+through its socket /run/wanderlan/wanderlan.sock (0660):
+\fBsudo usermod \-aG wanderlan\fR \fIuser\fR, then log in again.
+The group reads what the daemon writes but does not write it; the identity
+of the box and the invitations are root's alone.
+.PP
+The daemon logs to the journal (\fBjournalctl \-u wanderland\fR,
+\fBsystemctl status wanderland\fR); \fBwanderlan log\fR shows the last 1000
+events of a network while the daemon runs.

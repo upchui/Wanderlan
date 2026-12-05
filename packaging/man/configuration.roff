@@ -1,0 +1,33 @@
+.\" The start of CONFIGURATION in man wanderlan; every key follows,
+.\" generated from packaging/man/config-keys.toml.
+Two files in /etc/wanderlan, both maintained by the daemon:
+.TP
+.B network.toml
+The network.
+A server holds the whole network, a client only its part of it (itself,
+its server, the sites below it).
+The daemons keep the files in sync.
+.TP
+.B local.toml
+This box only, never synchronised.
+.PP
+A further network of the box has its files in
+/etc/wanderlan/networks/\fIname\fR.
+Every reference to a site is its \fIidentity\fR, the public key of its box:
+the name of a site is only what it is called, it may change, and two sites
+may have the same one.
+The daemon writes the names as comments next to the identities.
+.PP
+The commands and the terminal UI change the files.
+Edited by hand, \fBwanderlan apply\fR applies them with a countdown, or
+\fBsystemctl reload wanderland\fR takes them as they are (see DAEMON).
+Every file is checked when it is loaded or applied, and
+\fBwanderlan validate\fR checks one without the daemon: problems are
+reported with file and line, and unknown keys are errors.
+\fBwanderlan init\fR prints an example of both files.
+.PP
+A \fIduration\fR is written like \fB"60s"\fR, \fB"5m"\fR or \fB"1h"\fR;
+\fIVLANs\fR like \fB"native,10\-50"\fR, \fB"10,20,30\-40"\fR or
+\fB[10, "20\-30"]\fR.
+An \fIidentity\fR is the public key of a box, 44 characters; written by
+hand, a name only one site has stands for it.

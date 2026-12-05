@@ -143,7 +143,9 @@ sudo apt update && sudo apt install wanderlan
 Members of the group `wanderlan` use `wanderlan` without root (`sudo usermod
 -aG wanderlan $USER`, then log in again). Versions and updates, what the
 package installs and how it leaves the system clean:
-[Installation](docs/installation.md).
+[Installation](docs/installation.md). On the box, `man wanderlan` has every
+command, option and setting in one page, and bash, zsh and fish complete
+the commands and options.
 
 ## Quick start: a second site in your network
 

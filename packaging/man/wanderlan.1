@@ -1,0 +1,1476 @@
+.\" The manual of wanderlan, generated from the command lines of wanderlan
+.\" and wanderland, packaging/man/config-keys.toml and the fragments in
+.\" packaging/man/ (crates/wanderlan/src/cli/manual.rs). Do not edit; run
+.\" WANDERLAN_REGENERATE=1 scripts/cargo.sh test -p wanderlan manual
+.\" Left-adjusted and not hyphenated: the page is full of commands,
+.\" options and keys (groff's man macros read both at .TH).
+.nr HY 0
+.ds AD l
+.TH WANDERLAN 1 "" wanderlan "wanderlan manual"
+.SH NAME
+wanderlan \- your LAN at other sites, as if a long network cable ran there
+.SH SYNOPSIS
+.SY wanderlan
+[\fB\-\-socket\fR\ \fISOCKET\fR] [\fB\-\-net\fR\ \fINAME\fR] [\fB\-\-mouse\fR]
+.YS
+.SY wanderlan
+[\fB\-\-socket\fR\ \fISOCKET\fR] [\fB\-\-net\fR\ \fINAME\fR] \fICOMMAND\fR [\fIARGUMENTS\fR]
+.YS
+.SY wanderland
+[\fB\-\-config\-dir\fR\ \fICONFIG_DIR\fR] [\fB\-\-state\-dir\fR\ \fISTATE_DIR\fR] [\fB\-\-socket\fR\ \fISOCKET\fR] [\fB\-\-reconcile\-interval\fR\ \fIRECONCILE_INTERVAL\fR] [\fB\-\-foreground\fR] [\fB\-\-cleanup\fR]
+.YS
+.SH DESCRIPTION
+.\" DESCRIPTION of man wanderlan (crates/wanderlan/src/cli/manual.rs puts
+.\" the page together).
+\fBwanderlan\fR puts other sites into your network, as if a long network
+cable ran there: the devices at a second office, a second apartment or a
+holiday house are in the LAN of the main office or of your home, with its
+DHCP, gateway and VLANs.
+A small Linux box at each site runs the daemon \fBwanderland\fR: a
+VLAN\-aware Linux bridge on a trunk to the local switch, and a VXLAN tunnel
+to each neighbour over an existing transport network.
+wanderlan builds no VPN: the boxes must already reach each other, usually
+through a VPN such as WireGuard, which also encrypts the traffic; the
+tunnels of wanderlan authenticate, they do not encrypt.
+.PP
+\fBwanderlan\fR is the user interface.
+Without a command it starts the interactive terminal UI (on a box that is
+not set up, its setup wizard); with a command it does the same from the
+command line, for scripts and over SSH.
+It talks to the daemon through its socket; the members of the group
+\fBwanderlan\fR use it without root.
+.PP
+Every change of the configuration is applied at once and rolled back unless
+it is confirmed within the commit timeout (60 s by default): a change that
+cuts you off undoes itself.
+.PP
+This page has every command and option, every key of the configuration
+files, the concepts, the daemon and its files.
+The documentation in /usr/share/doc/wanderlan/docs/ explains more, with
+examples.
+.SH OPTIONS
+.TP
+\fB\-\-socket\fR\ \fISOCKET\fR
+Socket of the daemon.
+Default: \fB/run/wanderlan/wanderlan.sock\fR. Also set by the environment variable \fBWANDERLAN_SOCKET\fR.
+.TP
+\fB\-\-net\fR\ \fINAME\fR
+The network of this box to work on (\fBwanderlan networks\fR lists them); without it the default network.
+Also set by the environment variable \fBWANDERLAN_NET\fR.
+.TP
+\fB\-\-mouse\fR
+Enable mouse support in the terminal UI.
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help.
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version.
+.SH COMMANDS
+.\" The start of COMMANDS in man wanderlan; the commands follow, generated
+.\" from the command line.
+Without a command, \fBwanderlan\fR starts the terminal UI.
+Every command takes the global options \fB\-\-socket\fR and \fB\-\-net\fR
+(see OPTIONS) and \fB\-h\fR or \fB\-\-help\fR, which prints its help
+(\fBwanderlan help\fR \fIcommand\fR too).
+Where a command names a site, it takes its name, its identity, or where two
+sites have the same name the name with the start of the identity
+(\fBc1#Ab3dK9xQ\fR).
+VLANs are written like \fB10,20\fR, \fB10\-20\fR or \fBnative,30\-40\fR
+(\fBnative\fR: the untagged traffic).
+.SS "Applying a change"
+The commands that change the configuration (\fBapply\fR, \fBonline\fR, \fBoffline\fR, \fBmanage\fR, \fBrename\fR, \fBrole\fR, \fBown\-vlans\fR, \fBbreakout\fR, \fBtunnel\-vlans\fR, \fBsite\fR, \fBvlans\fR, \fBmap\fR, \fBsettings\fR, \fBtrunk\fR, \fBnew\fR, \fBforward\fR) take these flags:
+.TP
+\fB\-\-confirm\fR
+Confirm the change right away.
+.IP
+Except where the change attaches a trunk port that carries the addresses of the box, its default route or the tunnel packets (one is attached already where it is in a trunk of the confirmed configuration and a port of a bridge): then the change is applied and its countdown runs, with the reason, and the command still ends with exit code 0. Without \fB\-\-confirm\fR, run \fBwanderlan confirm\fR within the commit timeout (or \fB\-\-timeout\fR), else the change is rolled back.
+.TP
+\fB\-\-dry\-run\fR
+Only show what would change (the diff and what the check finds); nothing is applied.
+.IP
+Exit code 1 if the daemon would refuse the change.
+.TP
+\fB\-\-timeout\fR\ \fITIMEOUT\fR
+Time to confirm, e.g. 60s (default: the commit timeout).
+.PP
+.\" After the flags of the changes in COMMANDS of man wanderlan.
+After an apply they print what changed on the system.
+They wait for a change that is still being synchronised; a dry run and the
+commands that only show do not.
+\fBwanderlan confirm\fR makes the pending change permanent,
+\fBwanderlan rollback\fR takes it back at once.
+The commit timeout is 60 s unless \fBwanderlan settings commit\-timeout\fR
+set another.
+.SS "wanderlan status"
+.SY "wanderlan status"
+[\fB\-\-json\fR]
+.YS
+.PP
+Show the state of this site and its peers.
+.PP
+This site, all known sites with role and link, the tunnel neighbours, what the BPF programs counted (frames split, Packet Too Big sent, frames dropped for the mappings), how they get at the frames (directly or through helpers, why, and those that fell back), where they hang (TCX links or filters of cls_bpf, and why) and each program per interface and direction with what it does (in \fB\-\-json\fR: \fBbpf_access\fR, \fBbpf_attach\fR and \fBbpf_programs\fR).
+.TP
+\fB\-\-json\fR
+Print JSON.
+.SS "wanderlan check"
+.SY "wanderlan check"
+[\fB\-\-json\fR] [\fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Check this site for monitoring (Nagios, Icinga, a systemd timer): a line OK, WARNING or CRITICAL with what is wrong, then a line per problem. Exit code 0 (OK), 1 (WARNING), 2 (CRITICAL: also a daemon that does not run or answer), 3 (UNKNOWN: no permission, no such network, wrong arguments).
+.PP
+The words are those of the status line of the terminal UI. It needs the group \fBwanderlan\fR (or root) and checks the network chosen with \fB\-\-net\fR.
+.TP
+\fB\-\-json\fR
+Print JSON.
+.TP
+\fB\-\-timeout\fR\ \fITIMEOUT\fR
+How long to wait for the daemon's answer.
+Default: \fB10s\fR.
+.SS "wanderlan validate"
+.SY "wanderlan validate"
+\fIFILE\fR [\fB\-\-local\fR\ \fILOCAL\fR]
+.YS
+.PP
+Check a network.toml (and optionally a local.toml) for errors.
+.TP
+\fIFILE\fR
+The network.toml to check.
+.TP
+\fB\-\-local\fR\ \fILOCAL\fR
+A local.toml to check together with the network.
+.SS "wanderlan apply"
+.SY "wanderlan apply"
+[\fB\-\-network\fR\ \fINETWORK\fR] [\fB\-\-local\fR\ \fILOCAL\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Apply a configuration; it is rolled back unless confirmed in time.
+.PP
+Without \-\-network/\-\-local the files in /etc/wanderlan are applied. \fB\-\-dry\-run\fR needs the files (\fB\-\-network\fR, \fB\-\-local\fR); \fBwanderlan validate\fR checks files without the daemon.
+.TP
+\fB\-\-network\fR\ \fINETWORK\fR
+network.toml to apply.
+.TP
+\fB\-\-local\fR\ \fILOCAL\fR
+local.toml to apply (default: the running one).
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan confirm"
+.SY "wanderlan confirm"
+.YS
+.PP
+Make the pending change permanent.
+.SS "wanderlan rollback"
+.SY "wanderlan rollback"
+.YS
+.PP
+Revert the pending change now.
+.SS "wanderlan init"
+.SY "wanderlan init"
+[\fB\-\-dir\fR\ \fIDIR\fR] [\fB\-\-force\fR]
+.YS
+.PP
+Write an example network.toml and local.toml.
+.PP
+The same examples are in /usr/share/doc/wanderlan/examples.
+.TP
+\fB\-\-dir\fR\ \fIDIR\fR
+Directory to write the files to; prints them if omitted.
+.TP
+\fB\-\-force\fR
+Overwrite existing files.
+.SS "wanderlan export"
+.SY "wanderlan export"
+.YS
+.PP
+Print the running network.toml (on a client: its part of the network).
+.SS "wanderlan vlan"
+.SY "wanderlan vlan"
+\fIVID\fR [\fB\-\-json\fR]
+.YS
+.PP
+Show the live traffic of one VLAN on every port of this site and the MAC addresses in it.
+.TP
+\fIVID\fR
+The VLAN of the network (the source VLAN), e.g. 20, or \fBnative\fR (the untagged traffic).
+.TP
+\fB\-\-json\fR
+Print JSON.
+.SS "wanderlan unblock"
+.SY "wanderlan unblock"
+\fIPORT\fR
+.YS
+.PP
+Re\-enable a port shut down by the loop guard (a confirmed change does that too).
+.TP
+\fIPORT\fR
+The site whose tunnel it is, or the port (a tunnel interface or a trunk port).
+.SS "wanderlan log"
+.SY "wanderlan log"
+[\fB\-f\fR|\fB\-\-follow\fR]
+.YS
+.PP
+Show the event log.
+.PP
+The last 1000 events of the network, kept while the daemon runs; the journal has them too (\fBjournalctl \-u wanderland\fR).
+.TP
+\fB\-f\fR, \fB\-\-follow\fR
+Keep printing new events.
+.SS "wanderlan probe"
+.SY "wanderlan probe"
+.YS
+.PP
+Measure the path MTU to all peers now.
+.SS "wanderlan perf"
+.SY "wanderlan perf"
+[\fB\-\-seconds\fR\ \fISECONDS\fR] [\fB\-\-json\fR]
+.YS
+.PP
+Look at what limits the throughput of this box: the load of the cores, the receive queues, the path MTU, connection tracking. Best during a transfer (e.g. a speed test from another shell).
+.PP
+It shows the receive queues with the RPS settings, split packets and connection tracking, and what helps.
+.TP
+\fB\-\-seconds\fR\ \fISECONDS\fR
+How long to watch (at most 30 s).
+Default: \fB3\fR.
+.TP
+\fB\-\-json\fR
+Print JSON.
+.SS "wanderlan kernel"
+.SY "wanderlan kernel"
+[\fB\-\-json\fR]
+.YS
+.PP
+Check what this kernel has for wanderlan: the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel.
+.PP
+As root also whether the BPF programs can read the frames directly (without \fBCAP_PERFMON\fR; else they go through helpers), whether they can hang on TCX links (and why not), and the programs of wanderlan on the interfaces now (TCX or cls_bpf), with what of other software runs before them.
+.TP
+\fB\-\-json\fR
+Print JSON.
+.SS "wanderlan tune"
+.SY "wanderlan tune"
+\fISITE\fR [\fB\-\-json\fR]
+.YS
+.PP
+Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load; done by itself whenever a tunnel comes up).
+.PP
+For \fBrps_transport = "auto"\fR (or \fBrps_tunnel\fR) here or there: both cards keep what all their tunnels speak for (the tunnel interfaces take 30 s more).
+.TP
+\fISITE\fR
+The peer.
+.TP
+\fB\-\-json\fR
+Print JSON.
+.SS "wanderlan speedtest"
+.SY "wanderlan speedtest"
+\fISITE\fR [\fB\-\-seconds\fR\ \fISECONDS\fR] [\fB\-\-json\fR]
+.YS
+.PP
+Measure the throughput to a peer: TCP between the boxes over the transport network, and frames through the tunnel, both ways. Towards a client behind NAT, start it on the client.
+.PP
+It says what the result means (the CPU of a box as the limit, a sender that could not send faster, a tunnel far below TCP with losses, an asymmetric uplink, split frames) and shows the test before with that peer for comparison (\fBprevious\fR in \fB\-\-json\fR).
+.TP
+\fISITE\fR
+The peer.
+.TP
+\fB\-\-seconds\fR\ \fISECONDS\fR
+Seconds per measurement (at most 10).
+Default: \fB5\fR.
+.TP
+\fB\-\-json\fR
+Print JSON.
+.SS "wanderlan invite"
+.SY "wanderlan invite"
+[\fBlist\fR|\fBdelete\fR] [\fB\-\-name\fR\ \fINAME\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-native\fR\ \fINATIVE\fR] [\fB\-\-map\fR\ \fISOURCE:MAPPED\fR]... [\fB\-\-changes\fR\ \fBserver\fR|\fBclient\fR|\fBboth\fR] [\fB\-\-valid\fR\ \fIDURATION\fR]
+.YS
+.PP
+Invite a new site: prints the command to run there.
+.PP
+Works on every site of the network. The code can be used once and is valid for a day (see \-\-valid), or until it is deleted. Without \fBlist\fR or \fBdelete\fR it creates one with the rules of the options.
+.TP
+\fB\-\-name\fR\ \fINAME\fR
+Name of the new site (default: its host name).
+.TP
+\fB\-\-vlans\fR\ \fIVLANS\fR
+VLANs of the new site, e.g. native,10\-50 (default: the network's).
+.TP
+\fB\-\-native\fR\ \fINATIVE\fR
+Source VLAN for the untagged traffic of the new site.
+.TP
+\fB\-\-map\fR\ \fISOURCE:MAPPED\fR
+Mapping SOURCE:MAPPED, e.g. 30:130: source VLAN 30 is VLAN 130 on the new site's trunk (repeatable).
+.TP
+\fB\-\-changes\fR\ \fBserver\fR|\fBclient\fR|\fBboth\fR
+Who changes the tunnel of the new site later (its VLANs, mappings, breakouts, port forwards, online state): "server" (only this site, the default), "client" (only the new site) or "both".
+.TP
+\fB\-\-valid\fR\ \fIDURATION\fR
+How long the invitation is valid, e.g. 2h or 7d, or "never" (until it is used or deleted). Default: 24h.
+.SS "wanderlan invite list"
+.SY "wanderlan invite list"
+.YS
+.PP
+List the open invitations of this site.
+.SS "wanderlan invite delete"
+.SY "wanderlan invite delete"
+\fICODE\fR
+.YS
+.PP
+Delete an open invitation.
+.TP
+\fICODE\fR
+The code.
+.SS "wanderlan online"
+.SY "wanderlan online"
+\fISITE\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Take a site online: its tunnels come up (sites that joined with an invitation start offline).
+.TP
+\fISITE\fR
+The site.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan offline"
+.SY "wanderlan offline"
+\fISITE\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Take a site offline: its tunnels go down until it is online again.
+.TP
+\fISITE\fR
+The site.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan manage"
+.SY "wanderlan manage"
+\fISITE\fR [\fBserver\fR|\fBclient\fR|\fBboth\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Set who changes the tunnel of a client to its server: its VLANs, mappings, the VLANs of that tunnel, breakouts, port forwards and online state. "server": only its server, "client": only the client, "both". Its address, its server and removing it stay with its server.
+.PP
+Example: \fBwanderlan manage office both\fR lets "office" change its tunnel too.
+.TP
+\fISITE\fR
+The site (a client).
+.TP
+\fBserver\fR|\fBclient\fR|\fBboth\fR
+"server", "client" or "both"; without it: who does now.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan rename"
+.SY "wanderlan rename"
+\fISITE\fR \fINEW_NAME\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Rename a site: this site always, a client of this site too. Everything that names it follows, on every site.
+.PP
+Example: \fBwanderlan rename site5 lab\fR.
+.TP
+\fISITE\fR
+The site.
+.TP
+\fINEW_NAME\fR
+Its new name (a\-z, 0\-9 and \-, at most 12 characters).
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan role"
+.SY "wanderlan role"
+\fISITE\fR \fBserver\fR|\fBclient\fR [\fISERVER\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Make a site a server (connected with the other servers) or a client of another site (its only tunnel leads there).
+.PP
+Examples: \fBwanderlan role marcel client alex\fR, \fBwanderlan role dc server\fR.
+.TP
+\fISITE\fR
+The site.
+.TP
+\fBserver\fR|\fBclient\fR
+"server" or "client".
+.TP
+\fISERVER\fR
+For "client": its server, the site it is plugged into.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan own\-vlans"
+.SY "wanderlan own\-vlans"
+\fISITE\fR \fIVLANS\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Set the own VLANs of a site: on its trunk and towards its own clients only, never towards its server. A site may always set its own.
+.PP
+Example: \fBwanderlan own\-vlans site2 50,60\-70\fR, \fBwanderlan own\-vlans site2 none\fR.
+.TP
+\fISITE\fR
+The site.
+.TP
+\fIVLANS\fR
+VLANs, e.g. 50,60\-70, or "none".
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan breakout"
+.SY "wanderlan breakout"
+[\fISITE\fR] [\fIVLANS\fR] [\fBon\fR|\fBoff\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-except\fR\ \fIEXCEPT\fR] [\fB\-\-upnp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+The local internet breakout of VLANs of a client: their public IPv4 and IPv6 destinations leave through that site's own uplink (masqueraded) instead of the tunnel to its server; private destinations and the exceptions still go through the tunnel. "off": all through the tunnel again. A server breaks out nothing (the gateways are there). Without arguments: the breakouts of this site.
+.PP
+Examples: \fBwanderlan breakout office 10,20 on\fR, \fBwanderlan breakout office 20 on \-\-uplink ens20 \-\-except 203.0.113.0/24\fR, \fBwanderlan breakout office 20 off\fR.
+.TP
+\fISITE\fR
+The site (none: show the breakouts of this site).
+.TP
+\fIVLANS\fR
+VLANs (in the network), e.g. 10,20 or 10\-20.
+.TP
+\fBon\fR|\fBoff\fR
+"on" or "off".
+.TP
+\fB\-\-uplink\fR\ \fIUPLINK\fR
+The interface of that site the VLANs leave by; "auto": the one of its default route.
+.TP
+\fB\-\-except\fR\ \fIEXCEPT\fR
+Destinations that still go through the tunnel, e.g. 203.0.113.0/24,2001:db8::/32; "none": no exceptions.
+.TP
+\fB\-\-upnp\fR\ \fBon\fR|\fBoff\fR
+Whether the devices of the VLANs may open ports on the uplink themselves, so the internet reaches them there (UPnP and NAT\-PMP, answered by the box; IPv4): "on" or "off".
+.TP
+\fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR
+With UPnP: NAT\-PMP too ("on", the default) or UPnP alone ("off"; NAT\-PMP takes the sender address on trust, UDP: one device can open a port to another).
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan tunnel\-vlans"
+.SY "wanderlan tunnel\-vlans"
+\fISITE\fR \fIOTHER\fR \fIVLANS\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Limit the VLANs of the tunnel between two sites (on top of the VLANs both take part in), or lift the limit ("all"). "none": the tunnel carries no VLAN.
+.PP
+Example: \fBwanderlan tunnel\-vlans server2 server3 30\-40\fR.
+.TP
+\fISITE\fR
+One end of the tunnel.
+.TP
+\fIOTHER\fR
+The other end.
+.TP
+\fIVLANS\fR
+VLANs, e.g. 30\-40; "all" (no limit) or "none".
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan site"
+.SY "wanderlan site"
+\fBadd\fR|\fBremove\fR|\fBvlans\fR|\fBaddress\fR
+.YS
+.PP
+Sites by hand: add one, remove one, or set its VLANs. A new site usually joins with an invitation instead (\fBwanderlan invite\fR).
+.PP
+Examples: \fBwanderlan site add lab 10.8.0.5 \-\-server hq \-\-vlans 10,20\fR, \fBwanderlan site vlans lab default\fR, \fBwanderlan site remove lab\fR.
+.SS "wanderlan site add"
+.SY "wanderlan site add"
+\fINAME\fR \fIADDRESS\fR [\fB\-\-server\fR\ \fISERVER\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Add a site by hand: online right away and managed by this site.
+.TP
+\fINAME\fR
+Its name (a\-z, 0\-9 and \-, at most 12 characters).
+.TP
+\fIADDRESS\fR
+The address the other sites reach it at (IPv4 or IPv6, the family of the network).
+.TP
+\fB\-\-server\fR\ \fISERVER\fR
+The site it is a client of (its only tunnel leads there); "none": a server. Default: this site.
+.TP
+\fB\-\-vlans\fR\ \fIVLANS\fR
+Its VLANs, e.g. 10,20; default: those of the network.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan site remove"
+.SY "wanderlan site remove"
+\fINAME\fR [\fB\-\-with\-clients\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Remove a site with its VLAN mappings and tunnel limits (with its clients only with \-\-with\-clients).
+.PP
+Also called \fBrm\fR or \fBdelete\fR.
+.TP
+\fINAME\fR
+The site.
+.TP
+\fB\-\-with\-clients\fR
+Remove its clients (and theirs) with it: a server that is gone for good; they join again as new sites.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan site vlans"
+.SY "wanderlan site vlans"
+\fINAME\fR \fIVLANS\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Set the VLANs of a site; "default": those of the network.
+.TP
+\fINAME\fR
+The site.
+.TP
+\fIVLANS\fR
+VLANs, e.g. 10,20 or native,30\-40, or "default".
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan site address"
+.SY "wanderlan site address"
+\fINAME\fR \fIADDRESS\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Set the address a site is reached at in the transport network (its server decides; a server: every server).
+.TP
+\fINAME\fR
+The site.
+.TP
+\fIADDRESS\fR
+Its address in the transport network (e.g. the VPN), IPv4 or IPv6.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan vlans"
+.SY "wanderlan vlans"
+\fIVLANS\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Set the VLANs of the network: every site takes part in them unless it has VLANs of its own (\fBwanderlan site vlans\fR).
+.PP
+Example: \fBwanderlan vlans native,10\-50\fR, \fBwanderlan vlans all\fR.
+.TP
+\fIVLANS\fR
+VLANs, e.g. native,10\-50, or "all" (every VLAN and the untagged traffic).
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan map"
+.SY "wanderlan map"
+\fBadd\fR|\fBdel\fR
+.YS
+.PP
+VLAN mappings: a VLAN of the network (the source VLAN) has another ID on the trunk of one site (the mapped VLAN), or is untagged there ("native").
+.PP
+Examples: \fBwanderlan map add lab 30 native\fR, \fBwanderlan map add office 20 120\fR, \fBwanderlan map del lab 30\fR.
+.SS "wanderlan map add"
+.SY "wanderlan map add"
+\fISITE\fR \fISOURCE\fR \fIMAPPED\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Add a mapping, or change the mapped VLAN of a source VLAN.
+.TP
+\fISITE\fR
+The client whose trunk uses another VLAN ID (the end of its tunnel; a server has the VLANs of the network).
+.TP
+\fISOURCE\fR
+The VLAN in the network (one of the VLANs of the site).
+.TP
+\fIMAPPED\fR
+Its ID on the trunk of the site, or "native" (untagged there).
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan map del"
+.SY "wanderlan map del"
+\fISITE\fR \fISOURCE\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Delete the mapping of a source VLAN at a site.
+.PP
+Also called \fBdelete\fR, \fBremove\fR or \fBrm\fR.
+.TP
+\fISITE\fR
+The site.
+.TP
+\fISOURCE\fR
+The source VLAN of the mapping.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan settings"
+.SY "wanderlan settings"
+[\fISETTING\fR] [\fIVALUE\fR] [\fIMODE\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+The settings of this site: shown, or one of them changed. They change this site only; every site sets its own.
+.PP
+Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR.
+.TP
+\fISETTING\fR
+The setting to change; without it all are shown.
+.RS
+.TP
+\fBcommit\-timeout\fR
+Time to confirm a change on this site (10s to 1h).
+.TP
+\fBmtu\-check\fR
+How often this site measures the path MTU (at least 10s).
+.TP
+\fBmss\fR
+A fixed TCP MSS on this site's tunnels (536\-1460).
+.TP
+\fBcontrol\-port\fR
+UDP and TCP port of this site's daemon.
+.TP
+\fBtunnel\-port\fR
+UDP port of this site's tunnels.
+.TP
+\fBrps\-transport\fR
+Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS): off, on, or auto (measured with each peer).
+.TP
+\fBrps\-trunk\fR
+Spread the receive work of the trunk ports over the cores (RPS): off or on.
+.TP
+\fBrps\-tunnel\fR
+Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS; the flows inside a tunnel through NAT): off, on, or auto (measured with each peer).
+.TP
+\fBskip\-conntrack\fR
+Which tunnel packets skip connection tracking: clients (the client tunnels of a site with clients), all (on a server every tunnel), off.
+.TP
+\fBfragments\fR
+Where IPv4 packets too large for the path are split: auto (by this box towards the peers whose path loses fragments, else the tunnel packets outside; over IPv6 always by this box), inside (by this box towards every peer), outside.
+.TP
+\fBshape\fR
+A shaper (cake) on every tunnel: off, auto (90 % of what a speed test or calibration measured towards the peer), or a rate such as 500mbit.
+.TP
+\fBbreakout\-fastpath\fR
+The fast path of the local breakouts of this box (a flowtable): on (established connections skip connection tracking, routing and the firewall of the box) or off.
+.TP
+\fBbridge\fR
+The name of the bridge of the default trunk (br0; another where this box has a br0 of its own; at most 15 characters). A new name makes a new bridge: the trunk and the tunnels are off a bridge for a moment.
+.TP
+\fBtunnel\-mode\fR
+How this box's tunnel to a site runs: \fB<site> nat\fR always through NAT (one answered flow from tunnel port to tunnel port), \fB<site> auto\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client, between servers direct).
+.RE
+.TP
+\fIVALUE\fR
+Its value, or "default" (the network's). For tunnel\-mode: the site at the other end of the tunnel.
+.TP
+\fIMODE\fR
+For tunnel\-mode: nat or auto (without it: shown).
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan trunk"
+.SY "wanderlan trunk"
+\fISITE\fR \fIINTERFACE\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+The trunk ports: of the tunnel to a site (a segment of its own on this site; "default": the default trunk again), or with this site's own name the ports of the default trunk. Several ports separated by commas are bridged like the ports of a switch.
+.PP
+Example: \fBwanderlan trunk lab ens21,ens22\fR, \fBwanderlan trunk hq ens19,ens20\fR.
+.TP
+\fISITE\fR
+The site at the other end of the tunnel, or this site.
+.TP
+\fIINTERFACE\fR
+Local interfaces (e.g. ens20 or ens20,ens21), or "default".
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan new"
+.SY "wanderlan new"
+[\fB\-\-name\fR\ \fINAME\fR] [\fB\-\-address\fR\ \fIADDRESS\fR] [\fB\-\-trunk\fR\ \fITRUNK\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Start a new network with this site as its first site, like the setup in \fBwanderlan\fR; other sites join with \fBwanderlan invite\fR.
+.PP
+Example: \fBwanderlan new \-\-trunk ens19 \-\-confirm\fR.
+.PP
+Only on an unconfigured site. With an IPv6 \fB\-\-address\fR the network runs over IPv6.
+.TP
+\fB\-\-name\fR\ \fINAME\fR
+Name of this site (default: the host name).
+.TP
+\fB\-\-address\fR\ \fIADDRESS\fR
+Its address in the transport network, IPv4 or IPv6 (default: that of a VPN interface, else another one, the one of the default route last).
+.TP
+\fB\-\-trunk\fR\ \fITRUNK\fR
+Interface carrying the VLANs (default: the only interface that carries neither the transport network nor the default route).
+.TP
+\fB\-\-vlans\fR\ \fIVLANS\fR
+VLANs of the network, e.g. native,10\-50 (default: all of them and the untagged traffic).
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan join"
+.SY "wanderlan join"
+\fITARGET\fR \fICODE\fR [\fB\-\-name\fR\ \fINAME\fR] [\fB\-\-trunk\fR\ \fITRUNK\fR]
+.YS
+.PP
+Join an existing network with an invitation.
+.PP
+Run on a new site: \fBwanderlan join <address> <code>\fR as printed by \fBwanderlan invite\fR on any site of the network.
+.PP
+Only on an unconfigured site. An IPv6 address with a port goes in brackets: \fB[2001:db8::1]:51821\fR.
+.TP
+\fITARGET\fR
+Address of the site that created the invitation (\fBip\fR, \fBip:port\fR, or over IPv6 \fB[ip]:port\fR).
+.TP
+\fICODE\fR
+The invitation code.
+.TP
+\fB\-\-name\fR\ \fINAME\fR
+Name of this site (default: the host name).
+.TP
+\fB\-\-trunk\fR\ \fITRUNK\fR
+Interface carrying the VLANs (default: the only interface that leads neither to the inviting site nor to the default route).
+.SS "wanderlan reset"
+.SY "wanderlan reset"
+[\fB\-\-yes\fR]
+.YS
+.PP
+Remove everything wanderlan set up on this site: bridge, tunnels, rules, configuration and invitations. The site is unconfigured again.
+.TP
+\fB\-\-yes\fR
+Do not ask for confirmation.
+.SS "wanderlan networks"
+.SY "wanderlan networks"
+[\fBlist\fR|\fBadd\fR|\fBremove\fR]
+.YS
+.PP
+The networks of this box: one box can take part in several networks, each with its own sites, identity and ports.
+.SS "wanderlan networks list"
+.SY "wanderlan networks list"
+.YS
+.PP
+List the networks (the default).
+.SS "wanderlan networks add"
+.SY "wanderlan networks add"
+\fINAME\fR
+.YS
+.PP
+Add a network, unconfigured: then \fBwanderlan \-\-net <name>\fR (the setup wizard starts it) or \fBwanderlan \-\-net <name> join ...\fR.
+.TP
+\fINAME\fR
+Its name: lowercase letters, digits and \-.
+.SS "wanderlan networks remove"
+.SY "wanderlan networks remove"
+\fINAME\fR [\fB\-\-yes\fR]
+.YS
+.PP
+Reset a network on this box and remove it.
+.TP
+\fINAME\fR
+Its name.
+.TP
+\fB\-\-yes\fR
+Do not ask for confirmation.
+.SS "wanderlan upnp"
+.SY "wanderlan upnp"
+[\fBlist\fR|\fBclose\fR]
+.YS
+.PP
+The ports the devices opened at the breakouts of this site (UPnP, NAT\-PMP), and closing them.
+.SS "wanderlan upnp list"
+.SY "wanderlan upnp list"
+.YS
+.PP
+List the ports, their devices and whether those are there (the default).
+.SS "wanderlan upnp close"
+.SY "wanderlan upnp close"
+\fIVLAN\fR \fIWHAT\fR [\fIPORT\fR]
+.YS
+.PP
+Close a port (\fBwanderlan upnp close 44 tcp 18080\fR) or every port of a device (\fBwanderlan upnp close 44 10.44.0.3\fR). A device that still wants one asks for it again; for good: \fB\-\-upnp off\fR.
+.TP
+\fIVLAN\fR
+The VLAN of the breakout.
+.TP
+\fIWHAT\fR
+\fBtcp\fR or \fBudp\fR, or the address of a device.
+.TP
+\fIPORT\fR
+The port outside (with \fBtcp\fR or \fBudp\fR).
+.SS "wanderlan forward"
+.SY "wanderlan forward"
+[\fBlist\fR|\fBadd\fR|\fBremove\fR|\fBon\fR|\fBoff\fR]
+.YS
+.PP
+Port forwards of clients: a port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it (also without a local breakout). Only clients forward ports; a server has the gateways. Without arguments: the forwards of the network.
+.SS "wanderlan forward list"
+.SY "wanderlan forward list"
+.YS
+.PP
+List the forwards of the network, with how those of this site are (the default).
+.SS "wanderlan forward add"
+.SY "wanderlan forward add"
+\fISITE\fR \fIVLAN\fR \fIPROTO\fR \fIPORT\fR \fIDEVICE\fR [\fB\-\-name\fR\ \fINAME\fR] [\fB\-\-from\fR\ \fIFROM\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-reflection\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-off\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Forward a port (or a range) of the uplink of a client to a device of one of its VLANs, e.g. \fBwanderlan forward add office 20 tcp 443 10.20.0.5\fR, \fBwanderlan forward add office 20 both 27015\-27030 10.20.0.7 \-\-name games\fR, \fBwanderlan forward add office 20 tcp 2222 10.20.0.9:22 \-\-from 198.51.100.0/24\fR.
+.TP
+\fISITE\fR
+The client.
+.TP
+\fIVLAN\fR
+The VLAN of the device (in the network), or "native".
+.TP
+\fIPROTO\fR
+"tcp", "udp" or "both".
+.TP
+\fIPORT\fR
+The port at the uplink, or a range (8000\-8010: the device gets the same ports).
+.TP
+\fIDEVICE\fR
+The device: 10.20.0.5, with another port 10.20.0.5:8443, IPv6 [2001:db8::5]:8443 (IPv6 only with a breakout of the VLAN).
+.TP
+\fB\-\-name\fR\ \fINAME\fR
+What it is called (to switch or remove it by name).
+.TP
+\fB\-\-from\fR\ \fIFROM\fR
+Only from these senders, e.g. 198.51.100.0/24,203.0.113.7; "any" (the default): from anyone.
+.TP
+\fB\-\-uplink\fR\ \fIUPLINK\fR
+The interface of the client it comes in at; "auto" (the default): the uplink of the VLAN (that of its breakout, else the one of the default route).
+.TP
+\fB\-\-reflection\fR\ \fBon\fR|\fBoff\fR
+NAT reflection: the devices of the VLAN reach it by the public address too ("on", the default) or not ("off").
+.TP
+\fB\-\-off\fR
+Add it switched off.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan forward remove"
+.SY "wanderlan forward remove"
+\fISITE\fR \fIWHICH\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Remove a forward: its number in the list, or its name.
+.TP
+\fISITE\fR
+The client.
+.TP
+\fIWHICH\fR
+Its number (as listed) or its name.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan forward on"
+.SY "wanderlan forward on"
+\fISITE\fR \fIWHICH\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Switch a forward on again.
+.TP
+\fISITE\fR
+The client.
+.TP
+\fIWHICH\fR
+Its number (as listed) or its name.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan forward off"
+.SY "wanderlan forward off"
+\fISITE\fR \fIWHICH\fR [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Switch a forward off (it stays in the list).
+.TP
+\fISITE\fR
+The client.
+.TP
+\fIWHICH\fR
+Its number (as listed) or its name.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SH CONFIGURATION
+.\" The start of CONFIGURATION in man wanderlan; every key follows,
+.\" generated from packaging/man/config-keys.toml.
+Two files in /etc/wanderlan, both maintained by the daemon:
+.TP
+.B network.toml
+The network.
+A server holds the whole network, a client only its part of it (itself,
+its server, the sites below it).
+The daemons keep the files in sync.
+.TP
+.B local.toml
+This box only, never synchronised.
+.PP
+A further network of the box has its files in
+/etc/wanderlan/networks/\fIname\fR.
+Every reference to a site is its \fIidentity\fR, the public key of its box:
+the name of a site is only what it is called, it may change, and two sites
+may have the same one.
+The daemon writes the names as comments next to the identities.
+.PP
+The commands and the terminal UI change the files.
+Edited by hand, \fBwanderlan apply\fR applies them with a countdown, or
+\fBsystemctl reload wanderland\fR takes them as they are (see DAEMON).
+Every file is checked when it is loaded or applied, and
+\fBwanderlan validate\fR checks one without the daemon: problems are
+reported with file and line, and unknown keys are errors.
+\fBwanderlan init\fR prints an example of both files.
+.PP
+A \fIduration\fR is written like \fB"60s"\fR, \fB"5m"\fR or \fB"1h"\fR;
+\fIVLANs\fR like \fB"native,10\-50"\fR, \fB"10,20,30\-40"\fR or
+\fB[10, "20\-30"]\fR.
+An \fIidentity\fR is the public key of a box, 44 characters; written by
+hand, a name only one site has stands for it.
+.SS "network.toml: [network]"
+The network as a whole. Its values besides \fBvlans\fR and \fBrevision\fR are only the defaults of the sites that have none of their own: every site sets its own settings (\fBwanderlan settings\fR), so these cannot be changed any more.
+.TP
+\fBvlans\fR = \fIVLANs\fR
+The VLANs of every site without a list of its own. Missing, empty or \fB"all"\fR: every VLAN and the untagged traffic. Otherwise e.g. \fB"native,10\-50"\fR, \fB"10,20,30\-40"\fR or \fB[10, "20\-30"]\fR; \fBnative\fR is the untagged traffic. Default: \fBall\fR.
+.TP
+\fBcommit_timeout\fR = \fIduration\fR
+The default time to confirm a change (10 s to 1 h). Default: \fB60s\fR.
+.TP
+\fBmtu_probe_interval\fR = \fIduration\fR
+The default interval of the path MTU measurement (at least 10 s). Default: \fB5m\fR.
+.TP
+\fBmss\fR = \fIinteger\fR
+The default fixed TCP MSS (536 to 1460) instead of the measured value; unset: measured.
+.TP
+\fBcontrol_port\fR = \fIport\fR
+The default UDP and TCP port of the daemons (probes, sync, joining). Default: \fB51821\fR.
+.TP
+\fBtunnel_port\fR = \fIport\fR
+The default UDP port of the tunnels (VXLAN). Default: \fBthe control port + 1 (51822)\fR.
+.TP
+\fBrevision\fR = \fIinteger\fR
+The revision counter of the sync; raised by the daemon. Default: \fB0\fR.
+.SS "network.toml: [site.\(dq<identity>\(dq]"
+One table per site, named by the identity of its box (its public key, 44 characters; the daemon writes the name as a comment next to it). A server holds every site, a client only itself, its server and the sites below it. Edited by hand, a file may name a site by its name: as the table of a new site (\fB[site.lab]\fR with its address), or in \fBserver\fR and \fBtunnel_vlans\fR (a name only one site has); the daemon writes the identities back.
+.TP
+\fBname\fR = \fIstring\fR
+What the site is called: \fBa\-z\fR, \fB0\-9\fR and \fB\-\fR, at most 12 characters. Two sites with identities may have the same one.
+.TP
+\fBaddress\fR = \fIIP address\fR
+The unique address of the site in the transport network, IPv4 or IPv6 (clients behind one NAT share it). Both ends of every tunnel have the same family: a network runs over IPv4 or over IPv6. Not a link\-local, IPv4\-mapped, multicast, loopback or unspecified address; IPv6 in the form of RFC 5952 (\fB2001:db8::1\fR).
+.TP
+\fBserver\fR = \fIidentity\fR
+The site this one is a client of (its only tunnel leads there); without it the site is a server.
+.TP
+\fBchanges\fR = \fI"server", "client" or "both"\fR
+Of a client: who changes its tunnel to its server (its VLANs, mappings, the VLANs of that tunnel, breakouts, port forwards, online state): only its server, only the client, or both. Invitations write \fB"server"\fR unless chosen otherwise. A server has none (every server changes it). Default: \fBboth\fR.
+.TP
+\fBonline\fR = \fIboolean\fR
+\fBfalse\fR: the tunnels of the site stay down. A site that joins starts with \fBfalse\fR. Default: \fBtrue\fR.
+.TP
+\fBvlans\fR = \fIVLANs\fR
+The VLANs this site takes part in. Default: \fBnetwork.vlans\fR.
+.TP
+\fBown_vlans\fR = \fIVLANs\fR
+The own VLANs of the site: on its trunk and towards its own clients, never towards its server. The site itself may always change them.
+.TP
+\fBmap\fR = \fItable\fR
+The VLAN mappings of a client: \fB{ <source VLAN> = <mapped VLAN> }\fR. The source VLAN is the VLAN in the network (one of the VLANs of the site, not 1), the mapped VLAN its ID on the trunk of the site or \fB"native"\fR (untagged), e.g. \fB{ 30 = "native", 40 = 140 }\fR. At a server: a warning (new ones are refused).
+.TP
+\fBtunnel_vlans\fR = \fItable\fR
+The most the tunnel to another site carries (on top of the VLANs of both sites), by the identity of that site, e.g. \fB{ "Hq7pR2mT\[u2026]=" = "30\-40" }\fR; \fB"none"\fR: no VLAN at all. At one of the two sites.
+.TP
+\fBbreakout\fR = \fItable\fR
+The local breakout of VLANs of a client (not of a server): \fB{ <VLAN> = { \[u2026] } }\fR, the VLAN by its ID in the network (untagged: 1), e.g. \fB{ 10 = {}, 20 = { uplink = "ens20", except = ["203.0.113.0/24"] } }\fR; the keys of each VLAN are below. Older sites do not read a network with it: update all sites first.
+.TP
+\fBforward\fR = \fIarray of tables\fR
+The port forwards of a client (not of a server), one table each; the keys are below. Older sites do not read a network with it: update all sites first.
+.TP
+\fBcontrol_port\fR = \fIport\fR
+The UDP and TCP port of the daemon of this site. Only the site itself changes it (\fBwanderlan settings control\-port\fR). Default: \fBnetwork.control_port\fR.
+.TP
+\fBtunnel_port\fR = \fIport\fR
+The UDP port of the tunnels of this site (at most 65534; a tunnel through NAT sends from it too). Only the site itself changes it (\fBwanderlan settings tunnel\-port\fR). Default: \fBits own control port + 1; without one, network.tunnel_port\fR.
+.SS "network.toml: breakout = { <VLAN> = { \[u2026] } }"
+The local breakout of one VLAN of a client: its public IPv4 and IPv6 destinations leave through the uplink of that site (masqueraded) instead of the tunnel to its server. All keys are optional.
+.TP
+\fBuplink\fR = \fIinterface\fR
+The interface of the site the VLAN leaves by. Default: \fBthe interface of the default route\fR.
+.TP
+\fBexcept\fR = \fIarray of networks\fR
+Destinations that still go through the tunnel, e.g. \fB["203.0.113.0/24", "2001:db8::/32"]\fR.
+.TP
+\fBupnp\fR = \fIboolean\fR
+The devices of the VLAN may open ports on the uplink themselves (UPnP and NAT\-PMP, answered by the box; IPv4). Default: \fBfalse\fR.
+.TP
+\fBnatpmp\fR = \fIboolean\fR
+With \fBupnp\fR: NAT\-PMP too, or UPnP alone (\fBfalse\fR; NAT\-PMP takes the sender address on trust, so one device can open a port to another). Default: \fBtrue\fR.
+.SS "network.toml: forward = [ { \[u2026] } ]"
+A port forward of a client: a port of its uplink leads to a device of one of its VLANs, as a router at home does it (also without a local breakout), e.g. \fB{ name = "camera", vlan = 30, proto = "tcp", port = 443, to = "10.30.0.5:8443" }\fR.
+.TP
+\fBvlan\fR = \fIVLAN\fR
+The VLAN of the device, by its ID in the network, or \fB"native"\fR.
+.TP
+\fBproto\fR = \fI"tcp", "udp" or "both"\fR
+The protocol. Default: \fBtcp\fR.
+.TP
+\fBport\fR = \fIport or range\fR
+The port at the uplink, or a range (\fB"8000\-8010"\fR: the device gets the same ports).
+.TP
+\fBto\fR = \fIstring\fR
+The device: \fB"10.30.0.5"\fR, with another port \fB"10.30.0.5:8443"\fR, IPv6 \fB"[2001:db8::5]:8443"\fR (IPv6 only with a breakout of the VLAN).
+.TP
+\fBname\fR = \fIstring\fR
+What it is called (to switch or remove it by name).
+.TP
+\fBfrom\fR = \fIarray of networks\fR
+Only from these senders, e.g. \fB["198.51.100.0/24", "203.0.113.7"]\fR. Default: \fBfrom anyone\fR.
+.TP
+\fBuplink\fR = \fIinterface\fR
+The interface of the client the forward comes in at. Default: \fBthat of the breakout of the VLAN, else the one of the default route\fR.
+.TP
+\fBreflection\fR = \fIboolean\fR
+NAT reflection: the devices of the VLAN reach the forward by the public address too. Default: \fBtrue\fR.
+.TP
+\fBenabled\fR = \fIboolean\fR
+\fBfalse\fR: kept in the list, but closed. Default: \fBtrue\fR.
+.SS local.toml
+This box only, never synchronised. \fBcommit_timeout\fR to \fBbridge\fR are the settings of this site (\fBwanderlan settings\fR); without them the defaults of the network apply, or those named here.
+.TP
+\fBself\fR = \fIidentity\fR
+Which site of network.toml this box is.
+.TP
+\fBtrunk\fR = \fIinterface or array of interfaces\fR
+The interface carrying the VLANs, or several (\fB["ens19", "ens22"]\fR, bridged like the ports of a switch; the first is the main port).
+.TP
+\fBbridge\fR = \fIstring\fR
+The name of the bridge of the trunk and the tunnels, for a box that has a \fBbr0\fR of its own: at most 15 characters, not \fBwl\-\[u2026]\fR, not the name of a tunnel, a breakout or a trunk port, not the uplink of a breakout. Set it before the setup on such a box, or later with \fBwanderlan settings bridge <name>\fR: a new name makes a new bridge, and the trunk and the tunnels are off a bridge for a moment. Only the default network of a box has this bridge; further networks bridge their trunks in \fBwl\-<trunk>\fR. Default: \fBbr0\fR.
+.TP
+\fBtunnels\fR = \fItable\fR
+The tunnels of this box with a trunk or mode of their own; below.
+.TP
+\fBcommit_timeout\fR = \fIduration\fR
+The time to confirm a change on this site (10 s to 1 h). Default: \fBnetwork.commit_timeout\fR.
+.TP
+\fBmtu_probe_interval\fR = \fIduration\fR
+How often this site measures the path MTU (at least 10 s). Default: \fBnetwork.mtu_probe_interval\fR.
+.TP
+\fBmss\fR = \fIinteger\fR
+A fixed TCP MSS (536 to 1460) on the tunnels of this site instead of the measured value. Default: \fBnetwork.mss\fR.
+.TP
+\fBrps_transport\fR = \fI"off", "on" or "auto"\fR
+Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS); \fB"auto"\fR: measured with the peers (\fBwanderlan tune\fR). Default: \fBoff\fR.
+.TP
+\fBrps_trunk\fR = \fI"off" or "on"\fR
+The same for the trunk ports. Default: \fBoff\fR.
+.TP
+\fBrps_tunnel\fR = \fI"off", "on" or "auto"\fR
+The same for the tunnel interfaces, after the packets are unpacked (spreads the flows inside a tunnel through NAT). Default: \fBoff\fR.
+.TP
+\fBskip_conntrack\fR = \fI"clients", "all" or "off"\fR
+Which tunnel packets skip connection tracking where it is loaded: \fB"clients"\fR (on a site with clients those that come in at its tunnel port, from clients and servers alike), \fB"all"\fR (on a server every tunnel packet, both ways), \fB"off"\fR. Default: \fBclients\fR.
+.TP
+\fBfragments\fR = \fI"auto", "inside" or "outside"\fR
+Where IPv4 packets too large for the path are split: \fB"auto"\fR (by this box towards the peers whose path loses fragments, else the tunnel packets outside; in a network over IPv6 always by this box), \fB"inside"\fR (by this box towards every peer whose path is smaller than a full frame), \fB"outside"\fR. Default: \fBauto\fR.
+.TP
+\fBshape\fR = \fI"off", "auto" or a rate\fR
+A shaper (cake) on every tunnel of this site: \fB"off"\fR, \fB"auto"\fR (90 % of what was measured through each tunnel towards its peer) or a rate such as \fB"500mbit"\fR or \fB"1.5gbit"\fR. Default: \fBoff\fR.
+.TP
+\fBbreakout_fastpath\fR = \fI"on" or "off"\fR
+The fast path of the local breakouts of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s (where the kernel has flowtables). Default: \fBon\fR.
+.SS "local.toml: [tunnels.\(dq<identity>\(dq]"
+The tunnel from this box to one site, by the identity of that site.
+.TP
+\fBtrunk\fR = \fIinterface or array of interfaces\fR
+A trunk of its own for the tunnel to that site (a segment of its own). A port belongs to one segment. Default: \fBtrunk\fR.
+.TP
+\fBmode\fR = \fI"auto" or "nat"\fR
+How the tunnel from this box to that site runs: \fB"auto"\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client; between servers direct); \fB"nat"\fR always through NAT, one answered flow from tunnel port to tunnel port. On a client tunnel one end is enough; between two servers it sets how this end sends, so set it on both. \fBwanderlan settings tunnel\-mode <site> nat|auto\fR; \fB"auto"\fR is never written. Default: \fBauto\fR.
+.SS "network.toml: older forms"
+The forms of older versions are read too, and written back in the form above: \fB[site.<name>]\fR tables (1.0.21 and later) and \fB[[site]]\fR with \fBname\fR, \fB[[map]]\fR and \fB[[tunnel]]\fR (1.0.20 and older), with the sites named by their names. Where the daemon starts with such a file, the file as it was is kept as \fBnetwork.toml.v1\fR or \fB.v2\fR.
+.TP
+\fBmesh\fR = \fItable\fR
+The old name of \fB[network]\fR.
+.SS "network.toml: older keys of a site"
+Keys of \fB[site.<name>]\fR and \fB[[site]]\fR that the current form no longer has.
+.TP
+\fBid\fR = \fIidentity\fR
+The identity of a site in a table named by its name (\fB[site.<name>]\fR, \fB[[site]]\fR); an error in a table named by the identity.
+.TP
+\fBuplink\fR = \fIstring\fR
+In \fB[[site]]\fR: the server of the site; \fB""\fR marks a server.
+.TP
+\fBmanaged_by\fR = \fIstring\fR
+Before \fBchanges\fR: becomes \fBchanges\fR, a manager alone \fB"server"\fR, with \fBself_managed\fR \fB"both"\fR, the site itself \fB"client"\fR, none \fB"both"\fR. In \fB[[site]]\fR a site with \fBmanaged_by\fR but without \fBuplink\fR is a client of its manager.
+.TP
+\fBself_managed\fR = \fIboolean\fR
+Before \fBchanges\fR: see \fBmanaged_by\fR.
+.TP
+\fBrename_by_manager\fR = \fIboolean\fR
+Written by 1.0.22; ignored with a warning (its server may rename a site now).
+.TP
+\fBtunnel_mode\fR = \fIstring\fR
+Written by 1.0.23 and 1.0.24; ignored with a warning (the tunnel finds out by itself whether its server reaches it directly).
+.TP
+\fBrole\fR = \fIstring\fR
+wanderlan 0.1; ignored with a warning (\fBserver\fR makes a site a client).
+.TP
+\fBhub\fR = \fIstring\fR
+wanderlan 0.1; ignored with a warning.
+.SS "network.toml: [[map]] (1.0.20 and older)"
+A VLAN mapping, now \fBmap\fR in the table of its site.
+.TP
+\fBsite\fR = \fIstring\fR
+The site whose trunk uses another VLAN ID.
+.TP
+\fBshared\fR = \fIVLAN\fR
+The source VLAN (the VLAN in the network).
+.TP
+\fBlocal\fR = \fIVLAN or "native"\fR
+Its ID on the trunk of the site.
+.SS "network.toml: [[tunnel]] (1.0.20 and older)"
+The VLANs of one tunnel, now \fBtunnel_vlans\fR in the table of a site.
+.TP
+\fBbetween\fR = \fIarray of two names\fR
+The two sites of the tunnel.
+.TP
+\fBvlans\fR = \fIVLANs\fR
+The most the tunnel carries.
+.SH CONCEPTS
+.\" CONCEPTS of man wanderlan, in short (docs/concepts.md has them in full).
+.TP
+.B Network, sites and the transport network
+A network connects the LANs of several \fIsites\fR at layer 2: the
+switches at every site are one network, with its DHCP servers, gateways and
+VLANs.
+wanderlan does not route or hand out addresses (only a local breakout
+routes, and only the public destinations of its VLANs).
+Every site is a box with an address in an existing \fItransport network\fR
+(usually a VPN), IPv4 or IPv6; a network runs over one family.
+.TP
+.B Servers and clients
+The first site of a network is a \fIserver\fR.
+A site that joins with an invitation becomes a \fIclient\fR of the site
+that invited it, like a cable plugged into a switch: its only tunnel leads
+to its server, so it only has to reach its server, also from behind NAT.
+Servers are connected with each other and must reach each other.
+A client that invites sites is their server (\fIclient + server\fR).
+Servers know the whole network; a client knows only itself, its server and
+the sites below it.
+.TP
+.B Tunnels
+One VXLAN tunnel per neighbour, on the tunnel port (UDP 51822); the daemons
+talk on the control port (UDP and TCP 51821: probes, sync, joining).
+The tunnel of a client runs \fBnat\fR (the client sends from its tunnel
+port and keeps its NAT open with keepalives, so it may sit behind NAT) or
+\fBdirect\fR (its server reaches it at its address); the daemons find out
+which, and \fBwanderlan settings tunnel\-mode\fR keeps a tunnel in
+\fBnat\fR.
+.TP
+.B Trunk and bridge
+The \fItrunk\fR is the interface of the box that carries the VLANs (tagged,
+and the untagged traffic) to the local switch; several ports are bridged
+like those of a switch.
+The trunk and the tunnels are ports of a VLAN\-aware bridge (\fBbr0\fR).
+A tunnel can have a trunk of its own: a segment of its own.
+.TP
+.B VLANs
+Every site takes part in a set of VLANs, like the allowed VLANs of a switch
+port; without a list in all of them and in the untagged traffic
+(\fBnative\fR, carried as VLAN 1 between the sites).
+A tunnel carries the VLANs that both of its ends take part in, and a single
+tunnel can be limited further (\fBwanderlan tunnel\-vlans\fR).
+The \fIown VLANs\fR of a site are on its trunk and go to its own clients,
+never to its server.
+.TP
+.B VLAN mappings
+A mapping gives a VLAN of the network, the \fIsource VLAN\fR, another ID on
+the trunk of a client, the \fImapped VLAN\fR, or makes it untagged there
+(\fBnative\fR).
+It belongs to the tunnel of the client: a server has the VLANs of the
+network.
+.TP
+.B Local breakout
+The public IPv4 and IPv6 destinations of a VLAN of a client leave through
+the uplink of that site (masqueraded) instead of the tunnel to its server;
+private destinations and the exceptions still go through the tunnel.
+Its devices may open ports there with UPnP and NAT\-PMP.
+A server breaks out nothing: the gateways are there.
+.TP
+.B Port forwards
+A port of the uplink of a client leads to a device of one of its VLANs, as
+a router at home does it, also without a local breakout.
+.TP
+.B Identities and keys
+Every box has an \fIidentity\fR, a key pair it makes the first time it is
+configured or joins; its public half names the site.
+The two sites of a tunnel derive its keys from their identities (the VNI,
+the key of the probes and the key of the sync); no key travels over the
+network.
+The keys authenticate, they do not encrypt: without a VPN the traffic
+crosses the transport network unencrypted.
+.TP
+.B Who may change what
+The option \fBchanges\fR of a client says who changes its tunnel to its
+server (its VLANs, mappings, breakouts, port forwards, online state): only
+its server (the default of an invitation), only the client, or both.
+The address of a client, its server and removing it stay with its server;
+the servers and the tunnels between them belong to every server; the
+settings and the name of a site to the site itself.
+Every site signs what it changes with the key of its identity and checks
+the signatures of a network it takes over (\fBwanderlan status\fR shows the
+stage of the signed changes).
+.TP
+.B Online, offline and confirmed changes
+A site that joins starts offline: its tunnel stays down until its server,
+or the site itself as \fBchanges\fR says, takes it online.
+Every change is applied at once and must be confirmed within the commit
+timeout, otherwise the previous state comes back.
+.TP
+.B Several networks on one box
+One daemon runs several independent networks.
+The one in /etc/wanderlan is the \fIdefault network\fR; every further one
+has a name, its files in /etc/wanderlan/networks/\fIname\fR and
+/var/lib/wanderlan/networks/\fIname\fR, its own identity of the box, its
+own invitations and ports, and is chosen with \fB\-\-net\fR or
+\fBWANDERLAN_NET\fR.
+.SH DAEMON
+.\" DAEMON of man wanderlan; the options of wanderland follow, generated
+.\" from its command line.
+\fBwanderland\fR is the daemon of wanderlan.
+It reads the configuration files of every network of the box, builds the
+bridge, the tunnels, the BPF programs and the rules of this site, keeps them
+as configured (it looks again every 30 s), measures the path MTU to its
+neighbours and keeps the network in sync with them.
+.PP
+It runs as the systemd service \fBwanderland\fR, which the package
+installs, enables and starts: as root, but with CAP_NET_ADMIN, CAP_NET_RAW
+and CAP_BPF as its only capabilities, the group \fBwanderlan\fR and a
+hardened sandbox.
+Before every start and after every end of the service,
+\fBwanderland \-\-cleanup\fR removes whatever a daemon left behind: when the
+service stops, for whatever reason (a stop, an update, a crash), nothing of
+wanderlan stays, and a start builds it anew.
+systemd restarts it after a crash; an update restarts it too.
+Only one daemon runs at a time: started from a shell, \fBwanderland\fR only
+explains that it is the daemon, and a second one next to a running one
+stops at once.
+.PP
+\fBsystemctl reload wanderland\fR (SIGHUP) reads the configuration files of
+every network again after they were edited by hand, and takes them as
+confirmed, without a countdown and rollback.
+A file edited with the revision it had gets the next one, so that it
+reaches the other sites; a file with a lower revision (an old copy put
+back) takes the network of the peers instead.
+Invalid files change nothing; the log says why.
+While a change waits for confirmation, the reload waits too.
+.PP
+The members of the group \fBwanderlan\fR use the daemon without root,
+through its socket /run/wanderlan/wanderlan.sock (0660):
+\fBsudo usermod \-aG wanderlan\fR \fIuser\fR, then log in again.
+The group reads what the daemon writes but does not write it; the identity
+of the box and the invitations are root's alone.
+.PP
+The daemon logs to the journal (\fBjournalctl \-u wanderland\fR,
+\fBsystemctl status wanderland\fR); \fBwanderlan log\fR shows the last 1000
+events of a network while the daemon runs.
+.SS "Options of wanderland"
+.SY wanderland
+[\fB\-\-config\-dir\fR\ \fICONFIG_DIR\fR] [\fB\-\-state\-dir\fR\ \fISTATE_DIR\fR] [\fB\-\-socket\fR\ \fISOCKET\fR] [\fB\-\-reconcile\-interval\fR\ \fIRECONCILE_INTERVAL\fR] [\fB\-\-foreground\fR] [\fB\-\-cleanup\fR]
+.YS
+.TP
+\fB\-\-config\-dir\fR\ \fICONFIG_DIR\fR
+Directory containing network.toml and local.toml.
+Default: \fB/etc/wanderlan\fR.
+.TP
+\fB\-\-state\-dir\fR\ \fISTATE_DIR\fR
+Directory for state (confirmed copies of the configuration).
+Default: \fB/var/lib/wanderlan\fR.
+.TP
+\fB\-\-socket\fR\ \fISOCKET\fR
+Socket of the API.
+Default: \fB/run/wanderlan/wanderlan.sock\fR. Also set by the environment variable \fBWANDERLAN_SOCKET\fR.
+.TP
+\fB\-\-reconcile\-interval\fR\ \fIRECONCILE_INTERVAL\fR
+Seconds between periodic reconciliations.
+Default: \fB30\fR.
+.TP
+\fB\-\-foreground\fR
+Run in this terminal. Without it, a start from an interactive shell only prints a hint: the daemon normally runs as a systemd service.
+.TP
+\fB\-\-cleanup\fR
+Remove everything a daemon left behind (bridges, tunnels, BPF programs, rules) and exit. systemd runs it after every end of the service; refused while a daemon runs.
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help.
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version.
+.SH ENVIRONMENT
+.\" ENVIRONMENT of man wanderlan.
+.TP
+.B WANDERLAN_SOCKET
+The socket of the daemon, for \fBwanderlan\fR and \fBwanderland\fR, as
+\fB\-\-socket\fR; default /run/wanderlan/wanderlan.sock.
+.TP
+.B WANDERLAN_NET
+The network of the box that \fBwanderlan\fR works on, as \fB\-\-net\fR;
+without it the default network.
+.TP
+.B WANDERLAN_BPF_ACCESS
+\fBhelper\fR in the environment of the service (\fBsystemctl edit
+wanderland\fR: \fBEnvironment=WANDERLAN_BPF_ACCESS=helper\fR): every BPF
+program reads the frames through helpers, also where the kernel would let
+it read them directly.
+.TP
+.B WANDERLAN_BPF_ATTACH
+\fBcls_bpf\fR in the environment of the service: the BPF programs hang on
+filters of cls_bpf, also where the kernel has TCX links.
+.SH FILES
+.\" FILES of man wanderlan.
+.TP
+.B /etc/wanderlan/network.toml
+The network as this site knows it (see CONFIGURATION).
+The daemon writes it at its first start and keeps it.
+Next to it, it puts the files it sets aside: \fB*.rejected\fR and
+\fB*.edited\fR (an edit by hand it could not take),
+\fBnetwork.toml.lost\-\fR\fIrevision\fR (a change made here that a newer
+network replaced), \fBnetwork.toml.v1\fR and \fB.v2\fR (the file as an
+older version wrote it).
+.TP
+.B /etc/wanderlan/local.toml
+This box only (see CONFIGURATION).
+.TP
+.BI /etc/wanderlan/networks/ name /
+The files of a further network of the box.
+.TP
+.B /var/lib/wanderlan
+The state of the default network (0750, group \fBwanderlan\fR): the private
+key of the box (\fBidentity\fR, root only), a copy of the last confirmed
+files (\fBconfirmed/\fR), the \fBsignatures\fR, the open invitations
+(\fBinvites.json\fR, root only), and what is kept for the next start
+(\fBmeasured.json\fR, \fBdirect.json\fR, \fBupnp.json\fR).
+A reset removes them.
+.TP
+.BI /var/lib/wanderlan/networks/ name /
+The same for a further network.
+.TP
+.B /run/wanderlan/wanderlan.sock
+The socket of the daemon (0660, group \fBwanderlan\fR); \fB\-\-socket\fR or
+\fBWANDERLAN_SOCKET\fR chooses another.
+/run/wanderlan also holds \fBwanderland.lock\fR (one daemon at a time) and
+\fBkernel.json\fR (what \fBwanderlan kernel\fR found, written by the unit
+before every start).
+.TP
+.B /sys/fs/bpf/wanderlan
+The pins of the BPF programs and their TCX links (kernel 6.6 and later),
+so that they stay while the daemon restarts; the cleanup removes them.
+.TP
+.B /usr/lib/systemd/system/wanderland.service
+The systemd unit of the daemon.
+.TP
+.B /usr/share/doc/wanderlan/examples/
+Examples of network.toml and local.toml (\fBwanderlan init\fR prints them).
+.SH EXIT STATUS
+.\" EXIT STATUS of man wanderlan.
+.TP
+.B 0
+Done.
+A change held for its countdown although \fB\-\-confirm\fR was given (it
+attaches a trunk port that carries the box) ends with 0 too.
+.TP
+.B 1
+An error: the daemon is not reachable, refused the change or could not do
+it; a file with errors (\fBvalidate\fR); a reset not confirmed or
+incomplete.
+With \fB\-\-dry\-run\fR: the daemon would refuse the change.
+\fBwanderlan kernel\fR: wanderlan cannot run on this kernel.
+.TP
+.B 2
+Wrong arguments.
+.PP
+\fBwanderlan check\fR ends as a Nagios plugin does: 0 OK, 1 WARNING,
+2 CRITICAL (also when the daemon does not run or does not answer within
+\fB\-\-timeout\fR), 3 UNKNOWN (no permission on the socket, a network the
+box does not have, wrong arguments).
+.PP
+\fBwanderland\fR ends with 0 after a stop (SIGTERM, SIGINT), with 1 after an
+error (also when another daemon runs), and with 2 when it is started from a
+terminal without \fB\-\-foreground\fR.
+.SH EXAMPLES
+.\" EXAMPLES of man wanderlan.
+Before a box is set up: does its kernel have what wanderlan needs?
+.PP
+.EX
+wanderlan kernel
+.EE
+.PP
+A new network on the first site, \fBhq\fR, with its trunk and its address
+in the VPN; then an invitation for the next site, which prints the command
+to run there:
+.PP
+.EX
+sudo wanderlan new \-\-name hq \-\-address 10.8.0.1 \-\-trunk ens19 \-\-confirm
+wanderlan invite \-\-name office \-\-vlans 10,20
+.EE
+.PP
+On the new site; then on \fBhq\fR, taking it online:
+.PP
+.EX
+sudo wanderlan join 10.8.0.1 K7F3Q\-9QX2M
+wanderlan online office \-\-confirm
+.EE
+.PP
+VLAN 20 of the client \fBoffice\fR reaches the internet through its own
+uplink \fBens20\fR, except 203.0.113.0/24, confirmed after a look; then the
+breakouts of this site:
+.PP
+.EX
+wanderlan breakout office 20 on \-\-uplink ens20 \-\-except 203.0.113.0/24
+wanderlan confirm
+wanderlan breakout
+.EE
+.PP
+What a change would do, then the change with 5 minutes to confirm it:
+.PP
+.EX
+wanderlan vlans native,10\-50 \-\-dry\-run
+wanderlan vlans native,10\-50 \-\-timeout 5m
+wanderlan confirm
+.EE
+.PP
+Source VLAN 30 untagged on the trunk of \fBlab\fR, and a port of the uplink
+of \fBoffice\fR to a camera in VLAN 30:
+.PP
+.EX
+wanderlan map add lab 30 native \-\-confirm
+wanderlan forward add office 30 tcp 443 10.30.0.5:8443 \-\-name camera \-\-confirm
+.EE
+.PP
+Monitoring with Nagios or Icinga (NRPE); a timer can run the same and
+alert on an exit status other than 0:
+.PP
+.EX
+command[wanderlan]=/usr/bin/wanderlan check
+.EE
+.PP
+A further network on the same box, joined with an invitation of that
+network:
+.PP
+.EX
+wanderlan networks add lab
+wanderlan \-\-net lab join 10.0.0.1:51831 ABCDE\-FGHIJ \-\-trunk eth1
+wanderlan \-\-net lab status
+.EE
+.SH SEE ALSO
+.\" SEE ALSO of man wanderlan.
+The documentation of the package, with more examples:
+/usr/share/doc/wanderlan/docs/ (its README.md lists the pages: installation,
+concepts, local breakout, port forwards, everyday tasks, configuration, how
+it works, performance, terminal UI, command line, troubleshooting), also at
+https://github.com/upchui/Wanderlan.
+.PP
+.BR systemctl (1),
+.BR journalctl (1),
+.BR ip (8),
+.BR bridge (8),
+.BR tc (8),
+.BR nft (8)

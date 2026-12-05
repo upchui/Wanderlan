@@ -1,0 +1,64 @@
+.\" EXAMPLES of man wanderlan.
+Before a box is set up: does its kernel have what wanderlan needs?
+.PP
+.EX
+wanderlan kernel
+.EE
+.PP
+A new network on the first site, \fBhq\fR, with its trunk and its address
+in the VPN; then an invitation for the next site, which prints the command
+to run there:
+.PP
+.EX
+sudo wanderlan new \-\-name hq \-\-address 10.8.0.1 \-\-trunk ens19 \-\-confirm
+wanderlan invite \-\-name office \-\-vlans 10,20
+.EE
+.PP
+On the new site; then on \fBhq\fR, taking it online:
+.PP
+.EX
+sudo wanderlan join 10.8.0.1 K7F3Q\-9QX2M
+wanderlan online office \-\-confirm
+.EE
+.PP
+VLAN 20 of the client \fBoffice\fR reaches the internet through its own
+uplink \fBens20\fR, except 203.0.113.0/24, confirmed after a look; then the
+breakouts of this site:
+.PP
+.EX
+wanderlan breakout office 20 on \-\-uplink ens20 \-\-except 203.0.113.0/24
+wanderlan confirm
+wanderlan breakout
+.EE
+.PP
+What a change would do, then the change with 5 minutes to confirm it:
+.PP
+.EX
+wanderlan vlans native,10\-50 \-\-dry\-run
+wanderlan vlans native,10\-50 \-\-timeout 5m
+wanderlan confirm
+.EE
+.PP
+Source VLAN 30 untagged on the trunk of \fBlab\fR, and a port of the uplink
+of \fBoffice\fR to a camera in VLAN 30:
+.PP
+.EX
+wanderlan map add lab 30 native \-\-confirm
+wanderlan forward add office 30 tcp 443 10.30.0.5:8443 \-\-name camera \-\-confirm
+.EE
+.PP
+Monitoring with Nagios or Icinga (NRPE); a timer can run the same and
+alert on an exit status other than 0:
+.PP
+.EX
+command[wanderlan]=/usr/bin/wanderlan check
+.EE
+.PP
+A further network on the same box, joined with an invitation of that
+network:
+.PP
+.EX
+wanderlan networks add lab
+wanderlan \-\-net lab join 10.0.0.1:51831 ABCDE\-FGHIJ \-\-trunk eth1
+wanderlan \-\-net lab status
+.EE

@@ -1699,3 +1699,6 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         Err(lw.diags)
     }
 }
+
+#[cfg(test)]
+mod manual;

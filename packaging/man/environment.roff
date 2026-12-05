@@ -1,0 +1,19 @@
+.\" ENVIRONMENT of man wanderlan.
+.TP
+.B WANDERLAN_SOCKET
+The socket of the daemon, for \fBwanderlan\fR and \fBwanderland\fR, as
+\fB\-\-socket\fR; default /run/wanderlan/wanderlan.sock.
+.TP
+.B WANDERLAN_NET
+The network of the box that \fBwanderlan\fR works on, as \fB\-\-net\fR;
+without it the default network.
+.TP
+.B WANDERLAN_BPF_ACCESS
+\fBhelper\fR in the environment of the service (\fBsystemctl edit
+wanderland\fR: \fBEnvironment=WANDERLAN_BPF_ACCESS=helper\fR): every BPF
+program reads the frames through helpers, also where the kernel would let
+it read them directly.
+.TP
+.B WANDERLAN_BPF_ATTACH
+\fBcls_bpf\fR in the environment of the service: the BPF programs hang on
+filters of cls_bpf, also where the kernel has TCX links.

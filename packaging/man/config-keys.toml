@@ -1,0 +1,558 @@
+# The keys of network.toml and local.toml for the section CONFIGURATION of
+# `man wanderlan`. packaging/man/wanderlan.1 is generated from this file
+# (with the command line and the other files here):
+#
+#   WANDERLAN_REGENERATE=1 scripts/cargo.sh test -p wanderlan manual
+#
+# Every key the parser takes must be here, and nothing else (a test of
+# wanderlan-core checks it). In the texts, `code` is set in bold.
+#
+# [[table]]   a heading of the section, in this order
+#   file      network.toml or local.toml
+#   path      the table as the parser sees it, without the identities and
+#             VLANs that name its entries ("" for the top level)
+#   name      the heading
+#   about     what the table is
+#   [[table.key]]
+#     key     the key
+#     type    what its value is
+#     default its default (left out: none)
+#     meaning what it does
+
+[[table]]
+file = "network.toml"
+path = "network"
+name = "network.toml: [network]"
+about = """
+The network as a whole. Its values besides `vlans` and `revision` are only \
+the defaults of the sites that have none of their own: every site sets its \
+own settings (`wanderlan settings`), so these cannot be changed any more."""
+
+[[table.key]]
+key = "vlans"
+type = "VLANs"
+default = "all"
+meaning = """
+The VLANs of every site without a list of its own. Missing, empty or \
+`"all"`: every VLAN and the untagged traffic. Otherwise e.g. \
+`"native,10-50"`, `"10,20,30-40"` or `[10, "20-30"]`; `native` is the \
+untagged traffic."""
+
+[[table.key]]
+key = "commit_timeout"
+type = "duration"
+default = "60s"
+meaning = "The default time to confirm a change (10 s to 1 h)."
+
+[[table.key]]
+key = "mtu_probe_interval"
+type = "duration"
+default = "5m"
+meaning = "The default interval of the path MTU measurement (at least 10 s)."
+
+[[table.key]]
+key = "mss"
+type = "integer"
+meaning = """
+The default fixed TCP MSS (536 to 1460) instead of the measured value; \
+unset: measured."""
+
+[[table.key]]
+key = "control_port"
+type = "port"
+default = "51821"
+meaning = "The default UDP and TCP port of the daemons (probes, sync, joining)."
+
+[[table.key]]
+key = "tunnel_port"
+type = "port"
+default = "the control port + 1 (51822)"
+meaning = "The default UDP port of the tunnels (VXLAN)."
+
+[[table.key]]
+key = "revision"
+type = "integer"
+default = "0"
+meaning = "The revision counter of the sync; raised by the daemon."
+
+[[table]]
+file = "network.toml"
+path = "site"
+name = "network.toml: [site.\"<identity>\"]"
+about = """
+One table per site, named by the identity of its box (its public key, 44 \
+characters; the daemon writes the name as a comment next to it). A server \
+holds every site, a client only itself, its server and the sites below it. \
+Edited by hand, a file may name a site by its name: as the table of a new \
+site (`[site.lab]` with its address), or in `server` and `tunnel_vlans` \
+(a name only one site has); the daemon writes the identities back."""
+
+[[table.key]]
+key = "name"
+type = "string"
+meaning = """
+What the site is called: `a-z`, `0-9` and `-`, at most 12 characters. Two \
+sites with identities may have the same one."""
+
+[[table.key]]
+key = "address"
+type = "IP address"
+meaning = """
+The unique address of the site in the transport network, IPv4 or IPv6 \
+(clients behind one NAT share it). Both ends of every tunnel have the same \
+family: a network runs over IPv4 or over IPv6. Not a link-local, \
+IPv4-mapped, multicast, loopback or unspecified address; IPv6 in the form \
+of RFC 5952 (`2001:db8::1`)."""
+
+[[table.key]]
+key = "server"
+type = "identity"
+meaning = """
+The site this one is a client of (its only tunnel leads there); without \
+it the site is a server."""
+
+[[table.key]]
+key = "changes"
+type = "\"server\", \"client\" or \"both\""
+default = "both"
+meaning = """
+Of a client: who changes its tunnel to its server (its VLANs, mappings, \
+the VLANs of that tunnel, breakouts, port forwards, online state): only \
+its server, only the client, or both. Invitations write `"server"` unless \
+chosen otherwise. A server has none (every server changes it)."""
+
+[[table.key]]
+key = "online"
+type = "boolean"
+default = "true"
+meaning = """
+`false`: the tunnels of the site stay down. A site that joins starts with \
+`false`."""
+
+[[table.key]]
+key = "vlans"
+type = "VLANs"
+default = "network.vlans"
+meaning = "The VLANs this site takes part in."
+
+[[table.key]]
+key = "own_vlans"
+type = "VLANs"
+meaning = """
+The own VLANs of the site: on its trunk and towards its own clients, never \
+towards its server. The site itself may always change them."""
+
+[[table.key]]
+key = "map"
+type = "table"
+meaning = """
+The VLAN mappings of a client: `{ <source VLAN> = <mapped VLAN> }`. The \
+source VLAN is the VLAN in the network (one of the VLANs of the site, not \
+1), the mapped VLAN its ID on the trunk of the site or `"native"` \
+(untagged), e.g. `{ 30 = "native", 40 = 140 }`. At a server: a warning \
+(new ones are refused)."""
+
+[[table.key]]
+key = "tunnel_vlans"
+type = "table"
+meaning = """
+The most the tunnel to another site carries (on top of the VLANs of both \
+sites), by the identity of that site, e.g. `{ "Hq7pR2mT…=" = "30-40" }`; \
+`"none"`: no VLAN at all. At one of the two sites."""
+
+[[table.key]]
+key = "breakout"
+type = "table"
+meaning = """
+The local breakout of VLANs of a client (not of a server): \
+`{ <VLAN> = { … } }`, the VLAN by its ID in the network (untagged: 1), \
+e.g. `{ 10 = {}, 20 = { uplink = "ens20", except = ["203.0.113.0/24"] } }`; \
+the keys of each VLAN are below. Older sites do not read a network with \
+it: update all sites first."""
+
+[[table.key]]
+key = "forward"
+type = "array of tables"
+meaning = """
+The port forwards of a client (not of a server), one table each; the keys \
+are below. Older sites do not read a network with it: update all sites \
+first."""
+
+[[table.key]]
+key = "control_port"
+type = "port"
+default = "network.control_port"
+meaning = """
+The UDP and TCP port of the daemon of this site. Only the site itself \
+changes it (`wanderlan settings control-port`)."""
+
+[[table.key]]
+key = "tunnel_port"
+type = "port"
+default = "its own control port + 1; without one, network.tunnel_port"
+meaning = """
+The UDP port of the tunnels of this site (at most 65534; a tunnel through \
+NAT sends from it too). Only the site itself changes it \
+(`wanderlan settings tunnel-port`)."""
+
+[[table]]
+file = "network.toml"
+path = "site.breakout"
+name = "network.toml: breakout = { <VLAN> = { … } }"
+about = """
+The local breakout of one VLAN of a client: its public IPv4 and IPv6 \
+destinations leave through the uplink of that site (masqueraded) instead \
+of the tunnel to its server. All keys are optional."""
+
+[[table.key]]
+key = "uplink"
+type = "interface"
+default = "the interface of the default route"
+meaning = "The interface of the site the VLAN leaves by."
+
+[[table.key]]
+key = "except"
+type = "array of networks"
+meaning = """
+Destinations that still go through the tunnel, e.g. \
+`["203.0.113.0/24", "2001:db8::/32"]`."""
+
+[[table.key]]
+key = "upnp"
+type = "boolean"
+default = "false"
+meaning = """
+The devices of the VLAN may open ports on the uplink themselves (UPnP and \
+NAT-PMP, answered by the box; IPv4)."""
+
+[[table.key]]
+key = "natpmp"
+type = "boolean"
+default = "true"
+meaning = """
+With `upnp`: NAT-PMP too, or UPnP alone (`false`; NAT-PMP takes the sender \
+address on trust, so one device can open a port to another)."""
+
+[[table]]
+file = "network.toml"
+path = "site.forward"
+name = "network.toml: forward = [ { … } ]"
+about = """
+A port forward of a client: a port of its uplink leads to a device of one \
+of its VLANs, as a router at home does it (also without a local breakout), \
+e.g. `{ name = "camera", vlan = 30, proto = "tcp", port = 443, to = \
+"10.30.0.5:8443" }`."""
+
+[[table.key]]
+key = "vlan"
+type = "VLAN"
+meaning = "The VLAN of the device, by its ID in the network, or `\"native\"`."
+
+[[table.key]]
+key = "proto"
+type = "\"tcp\", \"udp\" or \"both\""
+default = "tcp"
+meaning = "The protocol."
+
+[[table.key]]
+key = "port"
+type = "port or range"
+meaning = """
+The port at the uplink, or a range (`"8000-8010"`: the device gets the \
+same ports)."""
+
+[[table.key]]
+key = "to"
+type = "string"
+meaning = """
+The device: `"10.30.0.5"`, with another port `"10.30.0.5:8443"`, IPv6 \
+`"[2001:db8::5]:8443"` (IPv6 only with a breakout of the VLAN)."""
+
+[[table.key]]
+key = "name"
+type = "string"
+meaning = "What it is called (to switch or remove it by name)."
+
+[[table.key]]
+key = "from"
+type = "array of networks"
+default = "from anyone"
+meaning = "Only from these senders, e.g. `[\"198.51.100.0/24\", \"203.0.113.7\"]`."
+
+[[table.key]]
+key = "uplink"
+type = "interface"
+default = "that of the breakout of the VLAN, else the one of the default route"
+meaning = "The interface of the client the forward comes in at."
+
+[[table.key]]
+key = "reflection"
+type = "boolean"
+default = "true"
+meaning = """
+NAT reflection: the devices of the VLAN reach the forward by the public \
+address too."""
+
+[[table.key]]
+key = "enabled"
+type = "boolean"
+default = "true"
+meaning = "`false`: kept in the list, but closed."
+
+[[table]]
+file = "local.toml"
+path = ""
+name = "local.toml"
+about = """
+This box only, never synchronised. `commit_timeout` to `bridge` are the \
+settings of this site (`wanderlan settings`); without them the defaults of \
+the network apply, or those named here."""
+
+[[table.key]]
+key = "self"
+type = "identity"
+meaning = "Which site of network.toml this box is."
+
+[[table.key]]
+key = "trunk"
+type = "interface or array of interfaces"
+meaning = """
+The interface carrying the VLANs, or several (`["ens19", "ens22"]`, \
+bridged like the ports of a switch; the first is the main port)."""
+
+[[table.key]]
+key = "bridge"
+type = "string"
+default = "br0"
+meaning = """
+The name of the bridge of the trunk and the tunnels, for a box that has a \
+`br0` of its own: at most 15 characters, not `wl-…`, not the name of a \
+tunnel, a breakout or a trunk port, not the uplink of a breakout. Set it \
+before the setup on such a box, or later with \
+`wanderlan settings bridge <name>`: a new name makes a new bridge, and the \
+trunk and the tunnels are off a bridge for a moment. Only the default \
+network of a box has this bridge; further networks bridge their trunks in \
+`wl-<trunk>`."""
+
+[[table.key]]
+key = "tunnels"
+type = "table"
+meaning = "The tunnels of this box with a trunk or mode of their own; below."
+
+[[table.key]]
+key = "commit_timeout"
+type = "duration"
+default = "network.commit_timeout"
+meaning = "The time to confirm a change on this site (10 s to 1 h)."
+
+[[table.key]]
+key = "mtu_probe_interval"
+type = "duration"
+default = "network.mtu_probe_interval"
+meaning = "How often this site measures the path MTU (at least 10 s)."
+
+[[table.key]]
+key = "mss"
+type = "integer"
+default = "network.mss"
+meaning = """
+A fixed TCP MSS (536 to 1460) on the tunnels of this site instead of the \
+measured value."""
+
+[[table.key]]
+key = "rps_transport"
+type = "\"off\", \"on\" or \"auto\""
+default = "off"
+meaning = """
+Spread the receive work of the interfaces the tunnel packets come in by \
+over the cores (RPS); `"auto"`: measured with the peers \
+(`wanderlan tune`)."""
+
+[[table.key]]
+key = "rps_trunk"
+type = "\"off\" or \"on\""
+default = "off"
+meaning = "The same for the trunk ports."
+
+[[table.key]]
+key = "rps_tunnel"
+type = "\"off\", \"on\" or \"auto\""
+default = "off"
+meaning = """
+The same for the tunnel interfaces, after the packets are unpacked \
+(spreads the flows inside a tunnel through NAT)."""
+
+[[table.key]]
+key = "skip_conntrack"
+type = "\"clients\", \"all\" or \"off\""
+default = "clients"
+meaning = """
+Which tunnel packets skip connection tracking where it is loaded: \
+`"clients"` (on a site with clients those that come in at its tunnel port, \
+from clients and servers alike), `"all"` (on a server every tunnel packet, \
+both ways), `"off"`."""
+
+[[table.key]]
+key = "fragments"
+type = "\"auto\", \"inside\" or \"outside\""
+default = "auto"
+meaning = """
+Where IPv4 packets too large for the path are split: `"auto"` (by this box \
+towards the peers whose path loses fragments, else the tunnel packets \
+outside; in a network over IPv6 always by this box), `"inside"` (by this \
+box towards every peer whose path is smaller than a full frame), \
+`"outside"`."""
+
+[[table.key]]
+key = "shape"
+type = "\"off\", \"auto\" or a rate"
+default = "off"
+meaning = """
+A shaper (cake) on every tunnel of this site: `"off"`, `"auto"` (90 % of \
+what was measured through each tunnel towards its peer) or a rate such as \
+`"500mbit"` or `"1.5gbit"`."""
+
+[[table.key]]
+key = "breakout_fastpath"
+type = "\"on\" or \"off\""
+default = "on"
+meaning = """
+The fast path of the local breakouts of this box: their established \
+connections skip connection tracking, routing and the firewall rules of \
+the box until they end or have been idle for 30 s (where the kernel has \
+flowtables)."""
+
+[[table]]
+file = "local.toml"
+path = "tunnels"
+name = "local.toml: [tunnels.\"<identity>\"]"
+about = "The tunnel from this box to one site, by the identity of that site."
+
+[[table.key]]
+key = "trunk"
+type = "interface or array of interfaces"
+default = "trunk"
+meaning = """
+A trunk of its own for the tunnel to that site (a segment of its own). A \
+port belongs to one segment."""
+
+[[table.key]]
+key = "mode"
+type = "\"auto\" or \"nat\""
+default = "auto"
+meaning = """
+How the tunnel from this box to that site runs: `"auto"` direct where the \
+other end is reached, else through NAT (a client tunnel direct where its \
+server reaches the client; between servers direct); `"nat"` always through \
+NAT, one answered flow from tunnel port to tunnel port. On a client tunnel \
+one end is enough; between two servers it sets how this end sends, so set \
+it on both. `wanderlan settings tunnel-mode <site> nat|auto`; `"auto"` is \
+never written."""
+
+[[table]]
+file = "network.toml"
+path = ""
+name = "network.toml: older forms"
+about = """
+The forms of older versions are read too, and written back in the form \
+above: `[site.<name>]` tables (1.0.21 and later) and `[[site]]` with \
+`name`, `[[map]]` and `[[tunnel]]` (1.0.20 and older), with the sites \
+named by their names. Where the daemon starts with such a file, the file \
+as it was is kept as `network.toml.v1` or `.v2`."""
+
+[[table.key]]
+key = "mesh"
+type = "table"
+meaning = "The old name of `[network]`."
+
+[[table]]
+file = "network.toml"
+path = "site"
+name = "network.toml: older keys of a site"
+about = "Keys of `[site.<name>]` and `[[site]]` that the current form no longer has."
+
+[[table.key]]
+key = "id"
+type = "identity"
+meaning = """
+The identity of a site in a table named by its name (`[site.<name>]`, \
+`[[site]]`); an error in a table named by the identity."""
+
+[[table.key]]
+key = "uplink"
+type = "string"
+meaning = """
+In `[[site]]`: the server of the site; `""` marks a server."""
+
+[[table.key]]
+key = "managed_by"
+type = "string"
+meaning = """
+Before `changes`: becomes `changes`, a manager alone `"server"`, with \
+`self_managed` `"both"`, the site itself `"client"`, none `"both"`. In \
+`[[site]]` a site with `managed_by` but without `uplink` is a client of \
+its manager."""
+
+[[table.key]]
+key = "self_managed"
+type = "boolean"
+meaning = "Before `changes`: see `managed_by`."
+
+[[table.key]]
+key = "rename_by_manager"
+type = "boolean"
+meaning = "Written by 1.0.22; ignored with a warning (its server may rename a site now)."
+
+[[table.key]]
+key = "tunnel_mode"
+type = "string"
+meaning = """
+Written by 1.0.23 and 1.0.24; ignored with a warning (the tunnel finds out \
+by itself whether its server reaches it directly)."""
+
+[[table.key]]
+key = "role"
+type = "string"
+meaning = "wanderlan 0.1; ignored with a warning (`server` makes a site a client)."
+
+[[table.key]]
+key = "hub"
+type = "string"
+meaning = "wanderlan 0.1; ignored with a warning."
+
+[[table]]
+file = "network.toml"
+path = "map"
+name = "network.toml: [[map]] (1.0.20 and older)"
+about = "A VLAN mapping, now `map` in the table of its site."
+
+[[table.key]]
+key = "site"
+type = "string"
+meaning = "The site whose trunk uses another VLAN ID."
+
+[[table.key]]
+key = "shared"
+type = "VLAN"
+meaning = "The source VLAN (the VLAN in the network)."
+
+[[table.key]]
+key = "local"
+type = "VLAN or \"native\""
+meaning = "Its ID on the trunk of the site."
+
+[[table]]
+file = "network.toml"
+path = "tunnel"
+name = "network.toml: [[tunnel]] (1.0.20 and older)"
+about = "The VLANs of one tunnel, now `tunnel_vlans` in the table of a site."
+
+[[table.key]]
+key = "between"
+type = "array of two names"
+meaning = "The two sites of the tunnel."
+
+[[table.key]]
+key = "vlans"
+type = "VLANs"
+meaning = "The most the tunnel carries."

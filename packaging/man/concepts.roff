@@ -1,0 +1,97 @@
+.\" CONCEPTS of man wanderlan, in short (docs/concepts.md has them in full).
+.TP
+.B Network, sites and the transport network
+A network connects the LANs of several \fIsites\fR at layer 2: the
+switches at every site are one network, with its DHCP servers, gateways and
+VLANs.
+wanderlan does not route or hand out addresses (only a local breakout
+routes, and only the public destinations of its VLANs).
+Every site is a box with an address in an existing \fItransport network\fR
+(usually a VPN), IPv4 or IPv6; a network runs over one family.
+.TP
+.B Servers and clients
+The first site of a network is a \fIserver\fR.
+A site that joins with an invitation becomes a \fIclient\fR of the site
+that invited it, like a cable plugged into a switch: its only tunnel leads
+to its server, so it only has to reach its server, also from behind NAT.
+Servers are connected with each other and must reach each other.
+A client that invites sites is their server (\fIclient + server\fR).
+Servers know the whole network; a client knows only itself, its server and
+the sites below it.
+.TP
+.B Tunnels
+One VXLAN tunnel per neighbour, on the tunnel port (UDP 51822); the daemons
+talk on the control port (UDP and TCP 51821: probes, sync, joining).
+The tunnel of a client runs \fBnat\fR (the client sends from its tunnel
+port and keeps its NAT open with keepalives, so it may sit behind NAT) or
+\fBdirect\fR (its server reaches it at its address); the daemons find out
+which, and \fBwanderlan settings tunnel\-mode\fR keeps a tunnel in
+\fBnat\fR.
+.TP
+.B Trunk and bridge
+The \fItrunk\fR is the interface of the box that carries the VLANs (tagged,
+and the untagged traffic) to the local switch; several ports are bridged
+like those of a switch.
+The trunk and the tunnels are ports of a VLAN\-aware bridge (\fBbr0\fR).
+A tunnel can have a trunk of its own: a segment of its own.
+.TP
+.B VLANs
+Every site takes part in a set of VLANs, like the allowed VLANs of a switch
+port; without a list in all of them and in the untagged traffic
+(\fBnative\fR, carried as VLAN 1 between the sites).
+A tunnel carries the VLANs that both of its ends take part in, and a single
+tunnel can be limited further (\fBwanderlan tunnel\-vlans\fR).
+The \fIown VLANs\fR of a site are on its trunk and go to its own clients,
+never to its server.
+.TP
+.B VLAN mappings
+A mapping gives a VLAN of the network, the \fIsource VLAN\fR, another ID on
+the trunk of a client, the \fImapped VLAN\fR, or makes it untagged there
+(\fBnative\fR).
+It belongs to the tunnel of the client: a server has the VLANs of the
+network.
+.TP
+.B Local breakout
+The public IPv4 and IPv6 destinations of a VLAN of a client leave through
+the uplink of that site (masqueraded) instead of the tunnel to its server;
+private destinations and the exceptions still go through the tunnel.
+Its devices may open ports there with UPnP and NAT\-PMP.
+A server breaks out nothing: the gateways are there.
+.TP
+.B Port forwards
+A port of the uplink of a client leads to a device of one of its VLANs, as
+a router at home does it, also without a local breakout.
+.TP
+.B Identities and keys
+Every box has an \fIidentity\fR, a key pair it makes the first time it is
+configured or joins; its public half names the site.
+The two sites of a tunnel derive its keys from their identities (the VNI,
+the key of the probes and the key of the sync); no key travels over the
+network.
+The keys authenticate, they do not encrypt: without a VPN the traffic
+crosses the transport network unencrypted.
+.TP
+.B Who may change what
+The option \fBchanges\fR of a client says who changes its tunnel to its
+server (its VLANs, mappings, breakouts, port forwards, online state): only
+its server (the default of an invitation), only the client, or both.
+The address of a client, its server and removing it stay with its server;
+the servers and the tunnels between them belong to every server; the
+settings and the name of a site to the site itself.
+Every site signs what it changes with the key of its identity and checks
+the signatures of a network it takes over (\fBwanderlan status\fR shows the
+stage of the signed changes).
+.TP
+.B Online, offline and confirmed changes
+A site that joins starts offline: its tunnel stays down until its server,
+or the site itself as \fBchanges\fR says, takes it online.
+Every change is applied at once and must be confirmed within the commit
+timeout, otherwise the previous state comes back.
+.TP
+.B Several networks on one box
+One daemon runs several independent networks.
+The one in /etc/wanderlan is the \fIdefault network\fR; every further one
+has a name, its files in /etc/wanderlan/networks/\fIname\fR and
+/var/lib/wanderlan/networks/\fIname\fR, its own identity of the box, its
+own invitations and ports, and is chosen with \fB\-\-net\fR or
+\fBWANDERLAN_NET\fR.

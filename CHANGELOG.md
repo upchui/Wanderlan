@@ -10,6 +10,27 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `man wanderlan`: one page with everything, and completions for the shells
+
+- The package brings a manual: `man wanderlan` is one page with every
+  command and subcommand of `wanderlan` (its synopsis, each argument and
+  option, what it does), the global options and the flags of the changes,
+  every key of `network.toml` and `local.toml` with its type, default and
+  meaning (the forms of older versions too), the concepts in short, the
+  daemon (its options, the service, `systemctl reload`, the group
+  `wanderlan`, the journal), the environment, the files, the exit status
+  and examples. `man wanderland` shows the same page; `apropos` and
+  `whatis` find it.
+- bash, zsh and fish complete the commands, subcommands and options of
+  `wanderlan` (the files of the package; site names are not completed).
+- `--help` of `status`, `kernel`, `speedtest`, `tune`, `log`, `apply`,
+  `new`, `join` and of `--confirm` and `--dry-run` says more, as the
+  command reference does.
+- The page and the completions are generated from the command lines, a
+  list of the keys and parts of the text in `packaging/man/`, and checked
+  in: a test compares them, and another one checks that the list has every
+  key the parser of the files takes.
+
 ### `--confirm` waits only for a trunk port the change attaches
 
 - The daemon warned of every trunk port with an address of the box, also

@@ -3,7 +3,9 @@
 # Command line
 
 `wanderlan` without arguments starts the [terminal UI](terminal-ui.md);
-these are its commands.
+these are its commands. On a box, `man wanderlan` has all of them with
+every option, and every key of the configuration files; `wanderlan
+<command> --help` shows the help of one.
 
 ![Output of wanderlan status: this site, the known sites, the tunnel neighbours and the BPF programs](screenshots/cli-status.svg)
 

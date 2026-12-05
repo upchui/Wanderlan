@@ -1,0 +1,25 @@
+.\" EXIT STATUS of man wanderlan.
+.TP
+.B 0
+Done.
+A change held for its countdown although \fB\-\-confirm\fR was given (it
+attaches a trunk port that carries the box) ends with 0 too.
+.TP
+.B 1
+An error: the daemon is not reachable, refused the change or could not do
+it; a file with errors (\fBvalidate\fR); a reset not confirmed or
+incomplete.
+With \fB\-\-dry\-run\fR: the daemon would refuse the change.
+\fBwanderlan kernel\fR: wanderlan cannot run on this kernel.
+.TP
+.B 2
+Wrong arguments.
+.PP
+\fBwanderlan check\fR ends as a Nagios plugin does: 0 OK, 1 WARNING,
+2 CRITICAL (also when the daemon does not run or does not answer within
+\fB\-\-timeout\fR), 3 UNKNOWN (no permission on the socket, a network the
+box does not have, wrong arguments).
+.PP
+\fBwanderland\fR ends with 0 after a stop (SIGTERM, SIGINT), with 1 after an
+error (also when another daemon runs), and with 2 when it is started from a
+terminal without \fB\-\-foreground\fR.

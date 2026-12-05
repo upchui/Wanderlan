@@ -1,0 +1,8 @@
+.\" After the flags of the changes in COMMANDS of man wanderlan.
+After an apply they print what changed on the system.
+They wait for a change that is still being synchronised; a dry run and the
+commands that only show do not.
+\fBwanderlan confirm\fR makes the pending change permanent,
+\fBwanderlan rollback\fR takes it back at once.
+The commit timeout is 60 s unless \fBwanderlan settings commit\-timeout\fR
+set another.

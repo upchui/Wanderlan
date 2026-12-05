@@ -8,6 +8,7 @@ development machine.
 ```sh
 scripts/check.sh              # cargo fmt --check, clippy -D warnings, unit and snapshot tests
 scripts/cargo.sh test         # any cargo command in the build container
+WANDERLAN_REGENERATE=1 scripts/cargo.sh test -p wanderlan manual   # man wanderlan and the completions anew
 scripts/build.sh amd64        # static binaries and .deb into dist/ (also arm64)
 scripts/integration.sh        # the .deb in Debian 13 containers: five sites, a router, clients
 scripts/systemd-test.sh       # the daemon under systemd with the hardened unit
@@ -35,7 +36,8 @@ which (`bpf_access`, `bpf_attach`).
 through a privileged helper container and runs the scenarios in
 `tests/integration/cases` (see [`tests/integration/README.md`](../tests/integration/README.md)).
 `scripts/systemd-test.sh` boots two Debian 13 containers with systemd as
-PID 1 and goes through what users do: a new network, an invitation, a join, a
+PID 1 and goes through what users do: the manual (`man wanderlan`, without
+warnings of groff) and the completions, a new network, an invitation, a join, a
 mistyped `wanderland`, a deleted socket, a reset, a new network while the old
 one still lists the site, a crash, restart and stop, an update from the
 previous version (`PREV_REF`, built from its commit) and a downgrade back,
@@ -49,3 +51,12 @@ The workspace has three crates: `wanderlan-core` (configuration, topology,
 views, rights, desired state, reconciliation, system access behind traits
 with a netlink and an in-memory implementation), `wanderland` (the daemon)
 and `wanderlan` (TUI and CLI).
+
+`man wanderlan` (`packaging/man/wanderlan.1`) and the shell completions
+(`packaging/completions/`) are checked in, so that the build runs no
+binary (arm64 is cross-compiled): a test of `wanderlan` makes them from
+the command lines of both programs, `packaging/man/config-keys.toml` (the
+keys of the configuration files; a test of `wanderlan-core` checks that it
+has every key the parser takes) and the fragments in `packaging/man/`, and
+compares. After a change of a command, an option or a key, write them
+anew with `WANDERLAN_REGENERATE=1 scripts/cargo.sh test -p wanderlan manual`.

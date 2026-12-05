@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # wanderland under systemd with the hardened unit of the package, driven
-# through what users do: start a network, invite, join, type `wanderland` by
+# through what users do: read `man wanderlan`, start a network, invite,
+# join, type `wanderland` by
 # mistake, delete the socket, reset, start a new network while the old one
 # still lists the site, join again, update from the previous version and
 # downgrade back, kill, crash, restart, stop, update, remove and install
@@ -211,6 +212,33 @@ done
 x c-alpha "ip link add link trunk0 name trunk0.20 type vlan id 20 && ip addr add 10.20.0.1/24 dev trunk0.20 && ip link set trunk0.20 up"
 x c-beta "ip link add link trunk0 name trunk0.20 type vlan id 20 && ip addr add 10.20.0.2/24 dev trunk0.20 && ip link set trunk0.20 up"
 healthy
+
+begin "The manual and the shell completions of the package"
+check "man -w finds wanderlan(1)" \
+  x alpha "man -w wanderlan | grep -qx /usr/share/man/man1/wanderlan.1.gz"
+# (man-db follows the link of wanderland to the page it names.)
+check "man -w finds wanderland, a link to the same page" \
+  x alpha "man -w wanderland | grep -qE '/man(1/wanderlan[.]1|8/wanderland[.]8)[.]gz\$' \
+    && zcat /usr/share/man/man8/wanderland.8.gz | grep -qx '.so man1/wanderlan.1'"
+# Rendered as a user reads it (man formats for a pipe without bold).
+page=$(x alpha "MANWIDTH=80 man wanderlan 2>/dev/null")
+for word in 'wanderlan breakout' --uplink --natpmp 'wanderland --cleanup' commit_timeout \
+  skip_conntrack 'EXIT STATUS' WANDERLAN_NET /var/lib/wanderlan/networks /sys/fs/bpf/wanderlan; do
+  check "man wanderlan has $word" grep -qF -- "$word" <<<"$page"
+done
+check "man wanderland shows it too" \
+  x alpha "MANWIDTH=80 man wanderland 2>/dev/null | grep -q '^WANDERLAN(1)'"
+warnings=$(x alpha "MANWIDTH=80 man --warnings wanderlan 2>&1 >/dev/null")
+check "groff gives no warnings for it (man --warnings)" test -z "$warnings"
+[ -z "$warnings" ] || head -n 5 <<<"$warnings" | sed 's/^/          /'
+check "whatis finds both (man-db indexed them)" \
+  x alpha "whatis wanderlan | grep -q '^wanderlan (1)' && whatis wanderland | grep -q '^wanderland (8)'"
+check "the completions for bash, zsh and fish are installed" \
+  x alpha "test -s /usr/share/bash-completion/completions/wanderlan \
+    && test -s /usr/share/zsh/vendor-completions/_wanderlan \
+    && test -s /usr/share/fish/vendor_completions.d/wanderlan.fish"
+check "bash takes its completion" \
+  x alpha "bash -c '. /usr/share/bash-completion/completions/wanderlan && complete -p wanderlan'"
 
 begin "A new network, an invitation, a join"
 check "alpha starts a new network" new_network alpha alpha 10.8.0.1
