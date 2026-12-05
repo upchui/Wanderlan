@@ -43,13 +43,15 @@ pub(crate) async fn backup(
     if taken.is_empty() {
         bail!("no network of this box is configured: there is nothing to back up");
     }
-    let passphrase = passphrase(passphrase_file, true)?;
     let now = SystemTime::now();
     let site = taken[0].1.site.clone();
     let path = output.map_or_else(
         || PathBuf::from(format!("wanderlan-{site}-{}.backup", date(now))),
         Path::to_path_buf,
     );
+    // Not after the passphrase was typed twice.
+    refuse_existing(&path)?;
+    let passphrase = passphrase(passphrase_file, true)?;
     let summaries = taken
         .iter()
         .map(|(name, b)| Summary {
