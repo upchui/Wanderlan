@@ -417,15 +417,17 @@ pub fn dhcp_name(options: &[u8]) -> Option<String> {
     })
 }
 
-/// `bytes` as a name: without the control characters and the zeros and dots
-/// at its end, at most 63 characters; `None` where nothing is left.
+/// `bytes` as a name: without the characters a terminal does not show as
+/// they are ([`crate::text::shown_as_is`]: control characters, bidi
+/// controls, invisible ones) and the zeros and dots at its end, at most 63
+/// characters; `None` where nothing is left.
 fn printable(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     let name: String = text
         .trim_end_matches(['\0', '.'])
         .trim()
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| crate::text::shown_as_is(c))
         .take(63)
         .collect();
     (!name.is_empty()).then_some(name)
@@ -465,6 +467,14 @@ mod tests {
             Some("ab")
         );
         assert_eq!(dhcp_name(&options(&[&[12, 2, 0, 0]])), None);
+        // Nor what reorders the line or hides (U+202E, U+200B).
+        let name = "pc\u{202e}gpj.\u{200b}exe".as_bytes();
+        let mut option = vec![12, u8::try_from(name.len()).unwrap()];
+        option.extend_from_slice(name);
+        assert_eq!(
+            dhcp_name(&options(&[&option])).as_deref(),
+            Some("pcgpj.exe")
+        );
         assert_eq!(dhcp_name(&options(&[])), None);
         // What the program cut off: the options up to there.
         let mut cut = options(&[host, &[60, 40, b'x']]);

@@ -10,6 +10,16 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The name of a device no longer reorders or hides what the terminal shows
+
+- The MAC table took the name of a DHCP request without its control
+  characters only: a bidi control (U+202E shows the rest of the line
+  backwards), a line separator or an invisible character (`et`, U+200B,
+  `h0` looks like `eth0`) reached the terminal UI and `wanderlan macs`.
+  Such characters are now left out of a name, as they were already
+  replaced in what a client reports of its breakouts; both share one
+  check in `wanderlan-core` (`text`).
+
 ### The MAC table shows the IP addresses, names and vendors of the devices
 
 - The MAC table (view `6`) showed a MAC with its VLAN, port, site and

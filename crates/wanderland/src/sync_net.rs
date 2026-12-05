@@ -619,10 +619,10 @@ where
 }
 
 /// The breakouts of a report (`STATE`), within its limits. Its texts go to
-/// the terminal of the server (`wanderlan breakout`): no control characters
-/// (no escape sequences), no bidi controls or line breaks (nothing that
-/// reorders or moves what is shown), nothing invisible, at most
-/// [`MAX_REPORT_TEXT`] characters each.
+/// the terminal of the server (`wanderlan breakout`): `?` for every
+/// character that is not shown as it is ([`wanderlan_core::text::shown_as_is`]:
+/// no escape sequences, nothing that reorders or moves what is shown,
+/// nothing invisible), at most [`MAX_REPORT_TEXT`] characters each.
 pub(crate) fn parse_report(
     body: &[u8],
 ) -> std::result::Result<Vec<wanderlan_core::api::ReportedBreakout>, String> {
@@ -649,30 +649,11 @@ pub(crate) fn parse_report(
             *text = text
                 .chars()
                 .take(MAX_REPORT_TEXT)
-                .map(|c| if shown_as_is(c) { c } else { '?' })
+                .map(wanderlan_core::text::shown)
                 .collect();
         }
     }
     Ok(breakouts)
-}
-
-/// Whether a character of a report goes to a terminal as it is: no control
-/// character (Cc), bidi control (`Bidi_Control`: they reorder the rest of
-/// the line), line or paragraph separator, or invisible format character
-/// (`et\u{200b}h0` looks like `eth0`): zero width space and (non-)joiner,
-/// all of U+2060–206F (word joiner, invisible operators, deprecated format
-/// characters), byte order mark, tag characters.
-fn shown_as_is(c: char) -> bool {
-    !c.is_control()
-        && !matches!(
-            c,
-            '\u{061c}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-                | '\u{e0000}'..='\u{e007f}'
-        )
 }
 
 /// Hands a pushed network to the controller and waits for its decision.
@@ -1241,16 +1222,11 @@ mod tests {
         );
         assert_eq!(taken.try_recv().ok(), Some((a.id(), vec![one.clone()])));
         // Its texts go to the terminal of the server: no escape sequences,
-        // nothing that reorders the line or breaks it, none too long.
+        // nothing that reorders the line or breaks it, nothing invisible
+        // (`wanderlan_core::text` has them all), none too long.
         let mut rogue = one.clone();
         rogue.ipv4.reason = Some(format!("\x1b[2J{}", "x".repeat(600)));
-        rogue.ipv6.dev = Some("e\u{202e}t\u{2067}h\u{200f}0\u{2028}ü".into());
-        // Nothing invisible either (`et\u{200b}h0` looks like `eth0`), to
-        // the edges of what is replaced; the characters next to it stay.
-        let hidden = "\u{061c}\u{200b}\u{200d}\u{200e}\u{2029}\u{2060}\u{2064}\u{2065}\u{206a}\u{206f}\u{feff}\u{e0000}\u{e007f}";
-        let next = "\u{200a}\u{2010}\u{2027}\u{202f}\u{205f}\u{2070}\u{e0080}";
-        rogue.ipv4.dev = Some(hidden.into());
-        rogue.ipv4.gateway = Some(next.into());
+        rogue.ipv6.dev = Some("e\u{202e}t\u{2067}h\u{200b}0\u{2028}ü".into());
         let kept = parse_report(serde_json::to_string(&[rogue]).unwrap().as_bytes()).unwrap();
         let reason = kept[0].ipv4.reason.clone().unwrap_or_default();
         assert!(
@@ -1258,8 +1234,6 @@ mod tests {
             "{reason}"
         );
         assert_eq!(kept[0].ipv6.dev.as_deref(), Some("e?t?h?0?ü"));
-        assert_eq!(kept[0].ipv4.dev, Some("?".repeat(hidden.chars().count())));
-        assert_eq!(kept[0].ipv4.gateway.as_deref(), Some(next));
         // Too many breakouts, or no report: refused, nothing kept.
         let refused = |answer: PushAnswer, what: &str| {
             assert!(

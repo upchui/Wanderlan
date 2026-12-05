@@ -26,6 +26,7 @@ pub mod rename;
 pub mod signed;
 pub mod sync;
 pub mod sys;
+pub mod text;
 pub mod topology;
 pub mod upnp;
 pub mod view;
