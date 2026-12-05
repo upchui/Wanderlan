@@ -322,7 +322,7 @@ impl App {
             }
             KeyCode::Char('m') => {
                 self.macs.filter.set(format!("vlan:{vid}"));
-                self.macs.selected = 0;
+                self.macs.select(0);
                 self.set_view(View::Macs, fx);
                 return None;
             }

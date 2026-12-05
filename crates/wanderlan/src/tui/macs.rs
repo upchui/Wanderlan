@@ -127,6 +127,14 @@ pub struct MacState {
     pub descending: bool,
     /// Selected entry of the visible ones (heads not counted).
     pub selected: usize,
+    /// The device selected ([`device_of`]): found again where the rows
+    /// change (a new table, the search, the grouping or the order).
+    pub selected_device: Option<(String, Option<u16>)>,
+}
+
+/// What a row of the table is: the device, by MAC and VLAN.
+fn device_of(entry: &MacEntry) -> (String, Option<u16>) {
+    (entry.mac.clone(), entry.vlan)
 }
 
 /// The site behind the port of an entry: the peer of a tunnel port (as
@@ -159,10 +167,10 @@ pub fn main_ip(entry: &MacEntry) -> Option<String> {
     })
 }
 
-/// True if `entry` passes every word of a search (lowercase): its MAC
-/// (also without separators, or with `-` or `.`), an IP address or a part
-/// of one, its name, vendor, VLAN, port or site; `vlan:20` takes VLAN 20
-/// only.
+/// True if `entry` passes every word of a search (lowercase): its MAC or a
+/// part of it (also without separators, with `-`, or as Cisco writes it,
+/// `5254.0012.3456`), an IP address or a part of one, its name, vendor,
+/// VLAN, port or site; `vlan:20` takes VLAN 20 only.
 pub fn matches(entry: &MacEntry, words: &[String]) -> bool {
     let vlan = entry.vlan.map(|v| v.to_string()).unwrap_or_default();
     let hex: String = entry.mac.chars().filter(char::is_ascii_hexdigit).collect();
@@ -180,7 +188,13 @@ pub fn matches(entry: &MacEntry, words: &[String]) -> bool {
             .chars()
             .filter(|c| !matches!(c, ':' | '-' | '.'))
             .collect();
-        let mac = !bare.is_empty()
+        // With a dot only in groups of four (`10.20` is a part of an IP
+        // address, not 10:20 of a MAC).
+        let cisco = !w.contains('.')
+            || w.split('.')
+                .all(|g| g.len() == 4 && g.chars().all(|c| c.is_ascii_hexdigit()));
+        let mac = cisco
+            && !bare.is_empty()
             && bare.chars().all(|c| c.is_ascii_hexdigit())
             && hex.contains(bare.as_str());
         mac || vlan == *w
@@ -257,11 +271,30 @@ impl MacState {
         self.entries = entries;
         self.loaded = true;
         self.error = None;
-        self.clamp();
+        self.follow();
     }
 
-    fn clamp(&mut self) {
-        self.selected = self.selected.min(self.visible().len().saturating_sub(1));
+    /// Selects the visible entry at `at` (the last one beyond the end).
+    pub fn select(&mut self, at: usize) {
+        self.selected = at;
+        self.selected_device = None;
+        self.follow();
+    }
+
+    /// After the rows changed: the selected device where it still is,
+    /// else the entry at the same place (or the last one).
+    fn follow(&mut self) {
+        let visible = self.visible();
+        let found = self
+            .selected_device
+            .as_ref()
+            .and_then(|device| visible.iter().position(|e| device_of(e) == *device));
+        let selected = found
+            .unwrap_or(self.selected)
+            .min(visible.len().saturating_sub(1));
+        let device = visible.get(selected).map(|e| device_of(e));
+        self.selected = selected;
+        self.selected_device = device;
     }
 
     /// Entries passing the search, in display order ([`arrange`]).
@@ -300,7 +333,7 @@ impl MacState {
                 .iter()
                 .filter(|r| matches!(r, MacRow::Head(..)))
                 .count();
-            self.selected = row - heads;
+            self.select(row - heads);
         }
     }
 
@@ -317,10 +350,11 @@ impl MacState {
                     self.filter.handle(key);
                 }
             }
-            self.clamp();
+            self.follow();
             return true;
         }
         let rows = self.visible().len();
+        let at = self.selected;
         match key.code {
             KeyCode::Char('/') => self.editing = true,
             KeyCode::Esc if !self.filter.value().is_empty() => self.filter.set(""),
@@ -332,15 +366,15 @@ impl MacState {
             }
             KeyCode::Char('s') => self.sort = self.sort.next(),
             KeyCode::Char('o') => self.descending = !self.descending,
-            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.selected += 1,
-            KeyCode::PageUp => self.selected = self.selected.saturating_sub(10),
-            KeyCode::PageDown => self.selected += 10,
-            KeyCode::Home => self.selected = 0,
-            KeyCode::End => self.selected = rows,
+            KeyCode::Up | KeyCode::Char('k') => self.select(at.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => self.select(at + 1),
+            KeyCode::PageUp => self.select(at.saturating_sub(10)),
+            KeyCode::PageDown => self.select(at + 10),
+            KeyCode::Home => self.select(0),
+            KeyCode::End => self.select(rows),
             _ => return false,
         }
-        self.clamp();
+        self.follow();
         true
     }
 }
@@ -389,10 +423,19 @@ mod tests {
         assert_eq!(state.visible().len(), fixtures::macs().len());
         // The MAC as written elsewhere, a part of an IP address, the name,
         // the vendor, the VLAN only.
-        for text in ["5254.0012.3456", "52-54-00-12-34-56", "525400123456"] {
+        for text in [
+            "5254.0012.3456",
+            "0012.3456",
+            "52-54-00-12-34-56",
+            "525400123456",
+            "00:12",
+            "0012",
+        ] {
             assert_eq!(search(&mut state, text), ["52:54:00:12:34:56"], "{text}");
         }
         assert_eq!(search(&mut state, "10.20.0."), ["52:54:00:12:34:56"]);
+        // A part of an IP address, not 00:12 of a MAC.
+        assert!(search(&mut state, "0.12").is_empty());
         assert_eq!(search(&mut state, "fd00:20::7"), ["52:54:00:ab:cd:ef"]);
         assert_eq!(search(&mut state, "PRINTER"), ["52:54:00:12:34:56"]);
         assert_eq!(search(&mut state, "raspberry"), ["b8:27:eb:3a:00:01"]);
@@ -446,6 +489,18 @@ mod tests {
             ["02:00:00:00:00:01", "3c:ec:ef:00:11:22"]
         );
         assert_eq!(heads(&state)[0], "this site 2");
+        // The selection stays with its device: grouped anew, and in a new
+        // table without the one before it.
+        let selected = |state: &MacState| state.visible()[state.selected].mac.clone();
+        state.handle_key(&key(KeyCode::Char('g')));
+        state.select_row(2);
+        assert_eq!(selected(&state), "b8:27:eb:3a:00:01");
+        state.handle_key(&key(KeyCode::Char('g')));
+        assert_eq!(selected(&state), "b8:27:eb:3a:00:01");
+        let mut fewer = fixtures::macs();
+        fewer.retain(|e| e.mac != "02:00:00:00:00:01");
+        state.set_entries(fewer);
+        assert_eq!(selected(&state), "b8:27:eb:3a:00:01");
         // The address shown: IPv4 first, else one not link-local.
         let shown: Vec<Option<String>> = fixtures::macs().iter().map(main_ip).collect();
         assert_eq!(shown[0].as_deref(), Some("10.20.0.5 +1"));

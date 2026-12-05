@@ -98,6 +98,11 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - The columns of the MAC table and of `wanderlan macs` stay in line with
   names of wide characters (CJK, emoji): they are measured by the columns
   they take on the terminal, not by their characters.
+- A word of the search with a dot finds a MAC only as Cisco writes it, in
+  groups of four (`5254.0012`): `10.20` finds the IP addresses, no longer
+  also the MACs with `10:20`. The selection stays on its device when the
+  table is grouped (`g`), sorted or searched anew and when it is
+  refreshed (every 2 s, which moved it while sorted by age).
 
 ### VLANs get a class in the shaper of the tunnels
 
