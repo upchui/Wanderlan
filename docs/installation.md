@@ -44,35 +44,6 @@ where it may write the sysctls, in a container
 the encrypted tunnels stay down and `wanderlan status` says why; plain
 tunnels run.
 
-## Firewall and port forwarding
-
-Every site uses its control port, its tunnel port (the control port + 1
-unless it has one of its own) and the two ports after the tunnel port
-(the defaults below, see [Encryption](concepts.md#encryption)):
-
-| Port | Protocol | For | Open where |
-|------|----------|-----|------------|
-| 51821 (control port) | UDP and TCP | probes, sync, joining; always encrypted | at every server, and at the inviting site of a join |
-| 51822 (tunnel port) | UDP | plain tunnels (VXLAN) | at every server with plain tunnels |
-| 51823 (tunnel port + 1) | UDP | encrypted tunnels (WireGuard) | at every server |
-| 51824 (tunnel port + 2) | UDP | the VXLAN tunnels inside WireGuard | nowhere: it never crosses the network, and nftables drops what comes to it from outside WireGuard |
-
-* **A server** must be reached by its clients and the other servers: let
-  these ports in (from anywhere for clients behind NAT with changing
-  addresses). Behind a router, forward them to the box: TCP 51821 and UDP
-  51821 to 51823.
-* **A client** only sends: its NAT or firewall lets the answers in by
-  itself. A client of a site that sits behind a firewall of its own needs
-  the ports open there.
-* **A firewall on the box** (nftables, iptables, ufw) must also accept what
-  comes out of the WireGuard devices (`wlg*`): the VXLAN packets to the
-  tunnel port + 2 come in there, as the decrypted packets of WireGuard.
-  The tunnels themselves (`vx*`) are ports of the bridge and see no input
-  chain.
-* No WireGuard handshake with a peer for a while: `wanderlan status`
-  names the port (`no WireGuard handshake with "hq" for 120 s: is UDP
-  51823 open at "hq"?`), see [Troubleshooting](troubleshooting.md).
-
 **Raspberry Pi OS 11** (bullseye) is not supported: its kernels (5.15,
 6.1) are built without the VLAN filtering of the bridge
 (`CONFIG_BRIDGE_VLAN_FILTERING`), which wanderlan needs. `wanderlan
@@ -88,6 +59,35 @@ such kernels.
 ![Output of wanderlan kernel: each kernel module and which function of wanderlan works on this kernel](screenshots/cli-kernel.svg)
 
 *`wanderlan kernel`: what this kernel has for wanderlan, and what it lacks.*
+
+## Firewall and port forwarding
+
+Every site uses its control port, its tunnel port (the control port + 1
+unless it has one of its own) and the two ports after the tunnel port
+(the defaults below, see [Encryption](concepts.md#encryption)):
+
+| Port | Protocol | For | Open where |
+|------|----------|-----|------------|
+| 51821 (control port) | UDP and TCP | probes, sync, joining; always encrypted | at every server, and at the inviting site of a join |
+| 51822 (tunnel port) | UDP | plain tunnels (VXLAN) | at every server with plain tunnels |
+| 51823 (tunnel port + 1) | UDP | encrypted tunnels (WireGuard) | at every server with encrypted tunnels (between servers at both) |
+| 51824 (tunnel port + 2) | UDP | the VXLAN tunnels inside WireGuard | nowhere: it never crosses the network, and nftables drops what comes to it from outside WireGuard |
+
+* **A server** must be reached by its clients and the other servers: let
+  these ports in (from anywhere for clients behind NAT with changing
+  addresses). Behind a router, forward them to the box: TCP 51821 and UDP
+  51821 to 51823.
+* **A client** only sends: its NAT or firewall lets the answers in by
+  itself. A client of a site that sits behind a firewall of its own needs
+  the ports open there.
+* **A firewall on the box** (nftables, iptables, ufw) must also accept what
+  comes out of the WireGuard devices (`wlg*`): the VXLAN packets to the
+  tunnel port + 2 come in there, as the decrypted packets of WireGuard.
+  The tunnels themselves (`vx*`) are ports of the bridge and see no input
+  chain.
+* No WireGuard handshake with a peer for a while: `wanderlan status`
+  names the port (`no WireGuard handshake with "hq" for 300 s: is UDP
+  51823 open at "hq"?`), see [Troubleshooting](troubleshooting.md).
 
 ## Versions and updates
 

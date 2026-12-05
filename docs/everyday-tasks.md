@@ -132,12 +132,14 @@ helps; `auto` sets it back. See [Tunnel modes and flows](how-it-works.md#tunnel-
 `DATA` says whether a tunnel is `encrypted` or `plain`; `w` switches the
 selected one, `W` every tunnel this site may change (or `Enter` on the
 tunnel, "Encryption"), then `a` and `c`. CLI: `wanderlan encrypt office on
---confirm`, `wanderlan encrypt dc lab off --confirm` (between two other
-sites), `wanderlan encrypt --all on --confirm` (after the update to 1.2:
-the tunnels of before stay plain until then). The tunnel is built anew, a
+--confirm` (the client office and its server), `wanderlan encrypt dc lab
+off --confirm` (the tunnel between two sites, e.g. two servers),
+`wanderlan encrypt --all on --confirm` (after the update to 1.2: the
+tunnels of before stay plain until then). The tunnel is built anew, a
 short interruption. An encrypted tunnel needs UDP on the tunnel port + 1
-(51823) open at the server (see [Firewall and port
-forwarding](installation.md#firewall-and-port-forwarding)).
+(51823) open at the server, between servers at both; the command names
+where ("WireGuard needs UDP open at hq (port 51823).", see [Firewall and
+port forwarding](installation.md#firewall-and-port-forwarding)).
 
 **Change the ports.** Settings (`8`), "Control port" or "Tunnel port", or
 `wanderlan settings control-port 52821`; the other sites follow at once.

@@ -40,8 +40,10 @@ once more before every start in case that could not run):
   inner address of this site to that of the peer, on the tunnel port + 2,
   without a UDP checksum (WireGuard authenticates every packet), a fixed
   source port or learning; `wanderlan status` shows its mode as `wg`;
-* `wlg<tag>` (`wlgx` in the default network; alias `wanderlan`): the
-  WireGuard device of the network, on the tunnel port + 1 (UDP 51823), MTU
+* `wlg<tag>` (`wlgx` in the default network; alias `wanderlan`, in a
+  further network `wanderlan lab`): the WireGuard device of the network,
+  there while one of its tunnels is encrypted, on the tunnel port + 1 (UDP
+  51823), MTU
   1574, with the inner address of the site (`fd77:6c…/128`, no duplicate
   address detection) and a route to the inner address of every encrypted
   peer. Its private key is derived from the identity; each peer has the
@@ -51,12 +53,11 @@ once more before every start in case that could not run):
   as do servers among each other; a server has none for its clients and
   takes the address their packets come from. A peer whose probes say it
   restarted is set anew at once (no wait for the next handshake). A device
-  of the run before is taken over as it is, its sessions kept. An nftables
-  rule drops UDP to the tunnel port + 2 that did not come in at a WireGuard
-  device of wanderlan; IPv6 is switched on for the device (sysctl
+  of the run before is taken over as it is, its sessions kept. A rule in
+  the chain `pre` of the nftables table `ip6 wanderlan` drops UDP to the
+  tunnel port + 2 that did not come in at the device (comment `wl guard
+  51824 wlgx`); IPv6 is switched on for the device (sysctl
   `disable_ipv6`) where the box may write it;
-  <!-- TODO-check (phase 2): device only where a tunnel is encrypted? the
-  nftables table of the guard; the alias of a further network. -->
 * the VLANs of the site on the trunk (VLAN 1 untagged as the native VLAN) and
   on every tunnel the VLANs both ends take part in;
 * on the trunk ports, the tunnels and the uplinks, at most one BPF program
@@ -332,17 +333,23 @@ with a key of its own).
 The probes are version 4 (`WLP4`) and encrypted: XChaCha20-Poly1305 with
 the probe key of the pair (see [Identities and
 keys](concepts.md#identities-and-keys)) and a random nonce of 24 bytes
-per probe, so that no counter has to be kept across restarts. Readable on
-the way are only the magic `WLP4`, the kind, the identity of the sender
-(the receiver finds the key by it) and the length; they are authenticated
-with the rest. Everything else is inside: the flags, the sequence number,
-the revision and fingerprint of the sender's configuration, the nonce of
-its run, its control and tunnel port, the public key of its WireGuard
-device and its version of wanderlan. The zeros up to the size measured
-(path MTU probes) follow outside the encryption. A hello and its answer
-stay as they were, in the clear: a neighbour whose identity is not known
-has no key yet, so they carry nothing of the network but the identity
-claimed and the revision and fingerprint of the configuration.
+per probe, so that no counter has to be kept across restarts:
+
+| Probe | In the clear (authenticated with the rest) | Then | Encrypted |
+|-------|--------------------------------------------|------|-----------|
+| request | `WLP4`, kind (1), sequence number (4 bytes), identity of the sender (32; the receiver finds the key by it), length (2) | nonce (24) | flags, revision (8), fingerprint (32), nonce of its run (16), control and tunnel port, public key of its WireGuard device (32), its version of wanderlan (at most 48) |
+| reply | `WLP4`, kind (2), sequence number, length | nonce (24) | flags, how large the request arrived, revision, fingerprint |
+
+The tag (16 bytes) follows the encrypted part, and the zeros up to the
+size measured (path MTU probes) follow outside the encryption, so a large
+probe costs as much to open as a small one. A reply is bound to the run
+nonce and sequence number of its request and to the identity of the
+responder (associated data, not sent): it proves that the peer holds its
+key now, and a request sent back to its own sender gets no valid answer.
+A hello and its answer (kinds 3 and 4) stay as they were, in the clear: a
+neighbour whose identity is not known has no key yet, so they carry
+nothing of the network but the identity claimed and the revision and
+fingerprint of the configuration.
 
 Older versions (`WLP1` to `WLP3`) do not read them, and a site of this
 version answers none of theirs: it reads only the version a `WLP3` probe
@@ -352,9 +359,6 @@ newer than every one of the same run of the peer before it (nonce and
 sequence number), so a copy sent again changes nothing; after a change of
 the control port the old socket answers on and sends the peer a request
 with the new ports.
-
-<!-- TODO-check (phase 2): the field layout and sizes of WLP4 as agent B
-built them (a table as the one of WLP3 had, if it helps). -->
 
 ## Synchronisation
 
@@ -402,10 +406,16 @@ server keeps its address (the others send there); the status says when it
 is gone. A join speaks version 5 of the join protocol (SPAKE2 with the
 invitation code first, then the request and the network in a Noise
 channel keyed with it; see [Project decisions](design-decisions.md#spake2-join)),
-over IPv4 and IPv6 alike; an inviting site of an older version is named
-("… does not join encrypted (join protocol 5); update it first"),
-and an identity of the joining box that is no key (the placeholder of a
-site named by hand, a point of small order).
+over IPv4 and IPv6 alike. Only the first two characters of the code go
+in the clear (they choose the invitation); the exchange runs over the
+whole code, so only a box with the code gets through the handshake, and
+a wrong code counts like one typed wrong ("… did not accept the
+invitation code: wrong, expired or already used"). An inviting site of
+an older version closes the connection ("… runs an older wanderlan that
+does not join encrypted (join protocol 5); update it first"); an
+inviting site refuses a joining box of an older version (it asks in the
+clear) and an identity of the joining box that is no key (the
+placeholder of a site named by hand, a point of small order).
 
 Every network text carries the signatures of its parts as header lines
 (`# wanderlan: sig <number> <signer> <signature> <part>`), which older

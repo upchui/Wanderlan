@@ -392,10 +392,11 @@ tunnel is encrypted or plain on its own:
   invitation or site form of the terminal UI makes it plain. A site that
   joins again keeps what its tunnel was.
 * **Tunnels of older versions stay plain** until they are switched:
-  `wanderlan encrypt <site> on` (the tunnel between this site and that
-  one; `wanderlan encrypt <site> <other site> on` between two others,
-  `wanderlan encrypt --all on` every tunnel this site may change, which
-  names the rest), or VLANs (`3`), `t`, `w` on the tunnel (`W` for all of
+  `wanderlan encrypt <client> on` (the tunnel of a client to its server;
+  `wanderlan encrypt <site> <other site> on` the tunnel between the two,
+  also between servers; `wanderlan encrypt --all on` every tunnel this
+  site may change, which names the rest), or VLANs (`3`), `t`, `w` on the
+  tunnel (`W` for all of
   them, "Encryption" in its form). Like every change it is applied at once
   and rolled back unless confirmed; the tunnel is built anew, a short
   interruption.
@@ -410,9 +411,9 @@ In `network.toml` it is `encrypted = true` in the table of a client and
 `encrypted_tunnels` in the table of one of two servers (see
 [Configuration](configuration.md)).
 
-**How.** Every network of a box has one WireGuard device, `wlg` and the
-tag of the network (`wlgx` for the default network; alias `wanderlan`),
-with a key pair derived from the identity of the box in that network. The
+**How.** Every network of a box with an encrypted tunnel has one WireGuard
+device, `wlg` and the tag of the network (`wlgx` for the default network;
+alias `wanderlan`), with a key pair derived from the identity of the box in that network. The
 peers learn the public keys from the encrypted probes, and every pair adds
 its preshared key. Inside, every site has an IPv6 address of its own
 (`fd77:6c…`, derived from its identity), and the VXLAN tunnel of an

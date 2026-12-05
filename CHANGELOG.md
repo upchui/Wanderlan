@@ -18,9 +18,9 @@ is 1.2.x.
   `wanderlan`), on the tunnel port + 1 (UDP 51823 by default). The frames
   stay in the kernel all the way (VXLAN, then WireGuard with its own
   handshake, Noise IK, new keys every 2 minutes); nothing per packet runs
-  in user space. Measured through one tunnel: about 5.7 Gbit/s per flow on
-  x86 (up to about 25 per peer with several flows), 2.6–3 on a Raspberry
-  Pi 5, 0.7–0.9 on a Pi 4.
+  in user space. Published measurements of WireGuard in the kernel (not
+  ours): about 5.7 Gbit/s per flow on x86 (up to about 25 per peer with
+  several flows), 2.6–3 on a Raspberry Pi 5, 0.7–0.9 on a Pi 4.
 - **New tunnels are encrypted**: the tunnel of a site that joins with an
   invitation, of a site added by hand (`wanderlan site add`) and of a site
   made a server or a client (`wanderlan role`), unless `--plain` says
@@ -28,9 +28,10 @@ is 1.2.x.
   have the field "Encryption" (encrypted (WireGuard) or plain). A site that
   joins again keeps what its tunnel was.
 - **Existing tunnels stay plain** until they are switched: `wanderlan
-  encrypt <site> [<other site>] on|off` (the tunnel between this site and
-  that one, or between the two), `wanderlan encrypt --all on|off` (every
-  tunnel this site may change; it names the others), with `--confirm`,
+  encrypt <site> [<other site>] on|off` (one site: the tunnel of a client
+  to its server; two: the tunnel between them), `wanderlan encrypt --all
+  on|off` (every tunnel this site may change; it names the others), with
+  `--confirm`,
   `--dry-run` and `--timeout` like every change: applied at once and rolled
   back unless confirmed. In the terminal UI the tunnels of VLANs (`3`,
   `t`) have the column `DATA` (`encrypted` or `plain`, `*` where the draft
@@ -68,25 +69,31 @@ is 1.2.x.
   over IPv6 (54 and 74 plain): the MSS, the splitting of packets, the
   shaper, the speed test and `wanderlan perf` count them. The device has
   an MTU of 1574, the VXLAN tunnel inside keeps 1500.
-- A tunnel that cannot be encrypted stays down and says why: the key of
-  the peer has not come yet, the kernel has no module `wireguard`, IPv6 is
-  off in the kernel, there is no nftables. A peer that sends no handshake
-  for a while: `no WireGuard handshake with "X" for N s: is UDP 51823
-  open at "X"?` (on a server: open here).
+- A tunnel that cannot be encrypted stays down and says why: the
+  WireGuard key of the peer has not come yet, the kernel has no module
+  `wireguard`, or no IPv6; without nftables (the guard of the inner port)
+  it does not come up either. A peer that answers the probes but has had
+  no handshake for 5 minutes: `no WireGuard handshake with "X" for N s:
+  is UDP 51823 open at "X"?` (on a server: `"X" has not reached this
+  site over WireGuard for N s: is UDP 51823 open here?`).
 
 ### The control traffic between the sites is always encrypted
 
 - The probes are version 4 (`WLP4`): XChaCha20-Poly1305 with a key of the
-  pair; only the kind and the identity of the sender (to find the key)
-  stay readable. What they announce (the revision, the fingerprint, the
-  ports, the version, the public WireGuard key) no longer crosses the
-  transport network in the clear.
+  pair and a random nonce; only the kind, the sequence number, the length
+  and the identity of the sender (to find the key) stay readable. What
+  they announce (the revision, the fingerprint, the ports, the version,
+  the public WireGuard key) no longer crosses the transport network in
+  the clear. A hello to a site whose identity is not known yet stays in
+  the clear, as it was: it carries the identity claimed and the revision
+  and fingerprint of the network.
 - The sync, the state of a client and the speed test talk over TCP inside
   a Noise channel (`Noise_XX_25519_ChaChaPoly_SHA256`) between the two
   identities: the network, which went in the clear, is encrypted now, and
-  the identity a peer names must be the key it holds. The data of a speed
-  test (random bytes) goes on a connection of its own beside it, so the
-  test measures the line, not the encryption in user space.
+  the identity a peer names must be the key it holds. The bytes of a TCP
+  speed test (zeros) go on a connection of their own beside it, opened
+  once with a token from the channel, so the test measures the line, not
+  the encryption in user space.
 - **Strict: no plaintext with older versions.** A site of this version
   answers no probe of 1.1.x and refuses its sync: `"X" runs wanderlan
   1.1.N, which sends its control traffic in the clear; this site (1.2.0)

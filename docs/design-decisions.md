@@ -58,7 +58,7 @@
   for older versions: anyone in between could force it. So a site of 1.2
   talks to no older one, and every site of a network is updated together;
   the message names the version of the older site. The data of a speed
-  test (random bytes, no information) goes on a connection of its own
+  test (zeros, no information) goes on a connection of its own
   beside the channel, opened with a token from it: in user space the
   encryption would be what the test measures on a small box.
 * <a id="spake2-join"></a>**Joining with SPAKE2.** The invitation code went

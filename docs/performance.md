@@ -282,18 +282,19 @@ its interfaces, or at the tap of the host when a guest does not keep up.
 An encrypted tunnel costs CPU on both boxes: WireGuard encrypts and
 authenticates every packet (ChaCha20-Poly1305, in the kernel), on every
 core, and decrypts the packets of one peer on every core too, so even a
-single flow is not held to one core. Measured through one tunnel, TCP
-with full frames:
+single flow is not held to one core. What WireGuard in the kernel carries
+by published measurements (not ours; TCP with full frames, a path of
+1500 bytes), as a guide to what an encrypted tunnel can carry at most:
 
-| Box | Through one encrypted tunnel |
+| Box | WireGuard in the kernel |
 |-----|------------------------------|
 | x86 (a current desktop or server CPU) | about 5.7 Gbit/s per flow, up to about 25 Gbit/s per peer with several flows |
 | Raspberry Pi 5 | 2.6–3 Gbit/s |
 | Raspberry Pi 4 | 0.7–0.9 Gbit/s |
 | NanoPi R2S (RK3328) | 0.25–0.3 Gbit/s |
 
-<!-- TODO-check (phase 2): the numbers come from the measurements of the
-plan; compare with scripts/bench.sh once the data path is in. -->
+The VXLAN inside costs a little more; `wanderlan speedtest <site>`
+measures what a tunnel carries between two boxes.
 
 A plain tunnel carries what VXLAN carries on the box, with the offloads
 of the cards (see [below](#hardware-acceleration)): in a LAN that is
@@ -313,8 +314,8 @@ every tunnel. The MSS clamping, the splitting of packets, the shaper and
 the speed test count the overhead of each tunnel as it is.
 
 **The speed test** measures both: TCP between the boxes over the
-transport network (the line; its data are random bytes on a connection of
-their own beside the encrypted control channel, so a small box measures
+transport network (the line; its bytes go on a connection of their own
+beside the encrypted control channel, so a small box measures
 its line and not encryption in user space), and the frames through the
 tunnel, which go through WireGuard where the tunnel is encrypted. Where
 the tunnel carries much less than TCP, with the busiest core of a box near

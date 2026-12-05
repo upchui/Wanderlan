@@ -93,7 +93,7 @@ Parameters marked `?` are optional. The results are the types of
 
 | Method | Parameters | Result |
 |--------|------------|--------|
-| `status` | | `Status`: this site, its peers (each with its `version`, whether its tunnel is `encrypted`, and for an encrypted one `wireguard`: the seconds since its last handshake, where its packets come from, the bytes in and out), sites, breakouts, forwards, problems; `wanderlan status --json` |
+| `status` | | `Status`: this site, its peers (each with its `version`, whether its tunnel is `encrypted` (missing: plain), and for an encrypted one `wireguard`: `handshake_secs` since its last handshake, `endpoint` where it is, `rx_bytes` and `tx_bytes`, `waits` where this site waits for it to reach it, `port` the WireGuard port the handshakes go to), sites, breakouts, forwards, problems; `wanderlan status --json` |
 | `subscribe` | | `[Event]`, then the events as they come (see [Events](#events)) |
 | `get_config` | | `ConfigTexts`: the running `network.toml` and `local.toml`, revision and fingerprint |
 | `validate` | `network`, `local` (the texts), `base_revision?` | `Validation`: `valid`, `diagnostics`, `diff` against what runs; nothing is applied |
