@@ -176,6 +176,10 @@ impl Controller {
             keys: keys.keys.clone(),
             tunnel: tunnel.ifname(self.tag),
             pmtu: self.runtime.pmtu.get(&target.id).copied(),
+            encap: wanderlan_core::mtu::Encap {
+                family: wanderlan_core::mtu::Family::of(target.address),
+                wireguard: cfg.network.tunnel_encrypted(cfg.self_id(), target.id),
+            },
         })
     }
 
@@ -625,10 +629,17 @@ impl Controller {
                 .filter(|t| t.params.source_port.is_some())
                 .map(|t| (t.name.clone(), t.peer_name.clone()))
                 .collect();
+            // Inside WireGuard a tunnel is one flow from port to port.
             input.direct_peers = desired
                 .tunnels
                 .iter()
-                .filter(|t| t.params.source_port.is_none())
+                .filter(|t| t.params.source_port.is_none() && !t.encap.wireguard)
+                .map(|t| t.peer_name.clone())
+                .collect();
+            input.encrypted = desired
+                .tunnels
+                .iter()
+                .filter(|t| t.encap.wireguard)
                 .map(|t| t.peer_name.clone())
                 .collect();
             input.notrack = !desired.learn.notrack.is_empty();

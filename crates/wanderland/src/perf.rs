@@ -466,6 +466,8 @@ pub struct Input {
     pub pmtu: BTreeMap<String, u16>,
     /// The peers whose tunnels run over IPv6.
     pub over_ipv6: BTreeSet<String>,
+    /// The peers whose tunnels run inside WireGuard.
+    pub encrypted: BTreeSet<String>,
     /// Connection tracking is loaded.
     pub conntrack: bool,
     /// The tunnel packets skip it.
@@ -905,20 +907,23 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let made = delta("Ip.FragCreates") + delta("Ip6FragCreates");
     let joined = delta("Ip.ReasmReqds") + delta("Ip6ReasmReqds");
     for (peer, pmtu) in &input.pmtu {
-        let family = if input.over_ipv6.contains(peer) {
-            mtu::Family::V6
-        } else {
-            mtu::Family::V4
+        let encap = mtu::Encap {
+            family: if input.over_ipv6.contains(peer) {
+                mtu::Family::V6
+            } else {
+                mtu::Family::V4
+            },
+            wireguard: input.encrypted.contains(peer),
         };
-        if *pmtu >= family.probe_max() {
+        if *pmtu >= encap.probe_max() {
             continue;
         }
-        let fits = pmtu.saturating_sub(family.encap());
+        let fits = pmtu.saturating_sub(encap.overhead());
         findings.push(Finding {
             level: FindingLevel::Hint,
             text: format!(
                 "Path MTU to \"{peer}\" is {pmtu}: packets over {fits} bytes are split in two {} (TCP is clamped below that, UDP such as streaming or games is split)",
-                if family.is_v6() {
+                if encap.family.is_v6() {
                     "by this box (no router splits IPv6)"
                 } else {
                     "outside"
@@ -926,7 +931,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             ),
             fix: Some(format!(
                 "a transport MTU of at least {} where it can be had (on a LAN: jumbo frames on the switch, the Proxmox bridge and the VM network device)",
-                family.probe_max()
+                encap.probe_max()
             )),
         });
     }

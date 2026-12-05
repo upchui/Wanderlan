@@ -226,6 +226,9 @@ pub struct ProbeConfig {
     pub names: BTreeMap<SiteId, String>,
     /// The ports the other networks of the box take.
     pub other_ports: BTreeSet<u16>,
+    /// The peers whose tunnels run inside WireGuard: their path MTU is
+    /// searched up to where a full frame passes through it.
+    pub encrypted: BTreeSet<SiteId>,
 }
 
 /// The tunnel of a client to its uplink, for the test.
@@ -2113,13 +2116,17 @@ async fn probe_peer(
             // A loaded uplink answers late: wait at least twice the round trip.
             let timeout = (rtt * 2).clamp(MTU_TIMEOUT, MTU_TIMEOUT_MAX);
             let family = mtu::Family::of(target.ip());
+            let encap = mtu::Encap {
+                family,
+                wireguard: shared.config.borrow().encrypted.contains(&name),
+            };
             // From the last result: where the path is as it was, that one
             // and the one a byte larger, sent once (a loss keeps the last
             // value).
             let last = last_pmtu.filter(|_| !from_scratch);
             from_scratch = false;
             let above = last.map(|l| l.saturating_add(1));
-            let (lo, hi) = (family.probe_min(), family.probe_max());
+            let (lo, hi) = (family.probe_min(), encap.probe_max());
             let measured = mtu::search_from(lo, hi, last, |size| {
                 let shared = shared.clone();
                 let attempts = if Some(size) == above { 1 } else { MTU_ATTEMPTS };
@@ -2163,7 +2170,7 @@ async fn probe_peer(
                     Some(p) => info!(
                         "Path MTU to \"{}\" is {p} bytes (TCP MSS {})",
                         label(&shared, name),
-                        family.mss_for_pmtu(p)
+                        encap.mss_for_pmtu(p)
                     ),
                     None => warn!(
                         "Path MTU to \"{}\" could not be measured",

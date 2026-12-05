@@ -190,6 +190,13 @@ impl Encap {
     }
 }
 
+impl From<Family> for Encap {
+    /// A tunnel of `family` in the clear.
+    fn from(family: Family) -> Self {
+        Self::plain(family)
+    }
+}
+
 /// IPv4 MSS for a path MTU through a tunnel over IPv4.
 pub fn mss_for_pmtu(pmtu: u16) -> u16 {
     Family::V4.mss_for_pmtu(pmtu)

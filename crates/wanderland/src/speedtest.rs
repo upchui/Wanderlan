@@ -1173,6 +1173,9 @@ pub struct Peer {
     pub tunnel: String,
     /// The measured path MTU to it.
     pub pmtu: Option<u16>,
+    /// How the tunnel to it is wrapped on the path (inside WireGuard or
+    /// not): what its frames grow by.
+    pub encap: mtu::Encap,
 }
 
 /// An authenticated channel for one measurement, with the token for the
@@ -1658,9 +1661,8 @@ pub async fn run(
         crate::shaping::tcp_of(&runs, true),
         crate::shaping::tcp_of(&runs, false),
     );
-    let family = mtu::Family::of(peer.control.ip());
     let mut sizes = vec![FRAME_MAX];
-    let fits = fitting_frame(family, peer.pmtu);
+    let fits = fitting_frame(peer.encap, peer.pmtu);
     if fits != FRAME_MAX {
         sizes.push(fits);
     }
@@ -1688,7 +1690,7 @@ pub async fn run(
             peer.name
         );
     };
-    let up = match crate::shaping::measured(&test, true, family) {
+    let up = match crate::shaping::measured(&test, true, peer.encap) {
         Ok(up) => up,
         Err(why) => {
             collapsed("to", &why);
@@ -1708,7 +1710,7 @@ pub async fn run(
         }
     }
     // (The peer lifted its own shaper for what it sent, or refused.)
-    match crate::shaping::measured(&test, false, family) {
+    match crate::shaping::measured(&test, false, peer.encap) {
         Ok(Some(down)) => peer.report(down, up.unwrap_or(0)).await,
         Ok(None) => {}
         Err(why) => collapsed("from", &why),
@@ -1717,12 +1719,13 @@ pub async fn run(
 }
 
 /// The largest test frame that crosses the path to a peer whole: a full
-/// one, or where the path MTU is below the largest probe of the family
-/// ([`mtu::Family::probe_max`]) the path minus the outer IP, UDP and VXLAN
-/// headers (full frames are split there).
-fn fitting_frame(family: mtu::Family, pmtu: Option<u16>) -> u16 {
-    pmtu.filter(|pmtu| *pmtu < family.probe_max())
-        .map(|pmtu| pmtu.saturating_sub(family.outer_ip() + mtu::UDP + mtu::VXLAN))
+/// one, or where the path MTU is below the largest probe of the tunnel
+/// ([`mtu::Encap::probe_max`]) the path minus what the tunnel wraps around
+/// a frame (outer IP, UDP and VXLAN headers, and WireGuard's where it runs
+/// inside; full frames are split there).
+fn fitting_frame(encap: mtu::Encap, pmtu: Option<u16>) -> u16 {
+    pmtu.filter(|pmtu| *pmtu < encap.probe_max())
+        .map(|pmtu| pmtu.saturating_sub(encap.overhead() - mtu::ETHERNET_VLAN))
         .filter(|fits| (FRAME_MIN..FRAME_MAX).contains(fits))
         .unwrap_or(FRAME_MAX)
 }
@@ -1733,7 +1736,7 @@ fn fitting_frame(family: mtu::Family, pmtu: Option<u16>) -> u16 {
 /// and whether frames were lost on the way ([`frames_lost`]). Tried twice;
 /// a measurement that fails does not count as nothing arriving.
 async fn measure(peer: &Peer, up: bool, pace: &mut Pace) -> Result<(u64, bool), String> {
-    let size = fitting_frame(mtu::Family::of(peer.control.ip()), peer.pmtu);
+    let size = fitting_frame(peer.encap, peer.pmtu);
     let run = match peer.flood(up, RUN_SECONDS, size, pace).await {
         Ok(run) => run,
         Err(_) => peer
@@ -2183,10 +2186,9 @@ pub async fn calibrate(
         _ if measured_transport => Some((kept(&here), kept(&there))),
         _ => None,
     };
-    let family = mtu::Family::of(peer.control.ip());
-    let size = fitting_frame(family, peer.pmtu);
+    let size = fitting_frame(peer.encap, peer.pmtu);
     let auto = |(bps, lost): (u64, bool), tcp: Option<u64>, way: &str| {
-        crate::shaping::for_auto(bps, lost, size, family, tcp)
+        crate::shaping::for_auto(bps, lost, size, peer.encap, tcp)
             .inspect_err(|why| {
                 warn!(
                     "The tunnel {way} \"{}\" collapsed under the calibration ({why}): what it carried is not taken for shape = auto",
@@ -2332,12 +2334,21 @@ mod tests {
         assert_eq!(rate(1_000_000, Duration::from_secs(1)), 8_000_000);
         // Frames that fit the path: 1400 - 20 IP - 8 UDP - 8 VXLAN.
         use mtu::Family::{V4, V6};
-        assert_eq!(fitting_frame(V4, Some(1400)), 1364);
-        assert_eq!(fitting_frame(V4, Some(V4.probe_max())), FRAME_MAX);
-        assert_eq!(fitting_frame(V4, None), FRAME_MAX);
-        assert_eq!(fitting_frame(V6, Some(1400)), 1344);
-        assert_eq!(fitting_frame(V6, Some(V4.probe_max())), 1498);
-        assert_eq!(fitting_frame(V6, Some(V6.probe_max())), FRAME_MAX);
+        let (v4, v6) = (mtu::Encap::plain(V4), mtu::Encap::plain(V6));
+        assert_eq!(fitting_frame(v4, Some(1400)), 1364);
+        assert_eq!(fitting_frame(v4, Some(v4.probe_max())), FRAME_MAX);
+        assert_eq!(fitting_frame(v4, None), FRAME_MAX);
+        assert_eq!(fitting_frame(v6, Some(1400)), 1344);
+        assert_eq!(fitting_frame(v6, Some(v4.probe_max())), 1498);
+        assert_eq!(fitting_frame(v6, Some(v6.probe_max())), FRAME_MAX);
+        // Through WireGuard over IPv4 also 32 WireGuard, up to 15 padding
+        // and the inner IPv6: 1400 - 28 - 47 - 56.
+        let wg = mtu::Encap {
+            family: V4,
+            wireguard: true,
+        };
+        assert_eq!(fitting_frame(wg, Some(1400)), 1269);
+        assert_eq!(fitting_frame(wg, Some(1500)), 1369);
     }
 
     #[test]

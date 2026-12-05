@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use wanderlan_core::api::{ShaperStatus, SpeedRun, Speedtest};
 use wanderlan_core::config::{SHAPE_AUTO_PERCENT, Shape, format_rate};
 use wanderlan_core::identity::SiteId;
-use wanderlan_core::mtu::Family;
+use wanderlan_core::mtu::Encap;
 use wanderlan_core::sys::shape::ShapeState;
 
 use crate::daemon::Input;
@@ -128,12 +128,13 @@ pub fn tcp_of(runs: &[SpeedRun], up: bool) -> Option<u64> {
 /// VLAN tag).
 const ETHERNET: u64 = 14;
 
-/// `bps` of frames of `frame` bytes through a tunnel of `family`, in bit/s
-/// of its tunnel packets on the transport: the outer IP packets, as the
-/// shapers count them (see `wanderlan_core::sys::shape`).
-pub fn on_the_wire(bps: u64, frame: u16, family: Family) -> u64 {
+/// `bps` of frames of `frame` bytes through a tunnel wrapped as `encap`
+/// (its family, inside WireGuard or not), in bit/s of its tunnel packets
+/// on the transport: the outer IP packets, as the shapers count them (see
+/// `wanderlan_core::sys::shape`).
+pub fn on_the_wire(bps: u64, frame: u16, encap: Encap) -> u64 {
     let frame = u64::from(frame).max(ETHERNET + 1);
-    let packet = frame - ETHERNET + u64::from(family.encap());
+    let packet = frame - ETHERNET + u64::from(encap.overhead());
     u64::try_from(u128::from(bps) * u128::from(packet) / u128::from(frame)).unwrap_or(u64::MAX)
 }
 
@@ -150,7 +151,7 @@ pub fn for_auto(
     bps: u64,
     lost: bool,
     frame: u16,
-    family: Family,
+    encap: Encap,
     tcp: Option<u64>,
 ) -> Result<Option<u64>, String> {
     match tcp {
@@ -160,14 +161,14 @@ pub fn for_auto(
             format_rate(bps),
             format_rate(tcp)
         )),
-        _ => Ok(Some(on_the_wire(bps, frame, family))),
+        _ => Ok(Some(on_the_wire(bps, frame, encap))),
     }
 }
 
 /// What a speed test measured through the tunnel (`up`: towards the peer)
 /// for `shape = "auto"` ([`for_auto`]): with the frames that fit the path
 /// where those were measured (TCP is clamped to them), else with full ones.
-pub fn measured(test: &Speedtest, up: bool, family: Family) -> Result<Option<u64>, String> {
+pub fn measured(test: &Speedtest, up: bool, encap: Encap) -> Result<Option<u64>, String> {
     let tunnel = test
         .runs
         .iter()
@@ -177,7 +178,7 @@ pub fn measured(test: &Speedtest, up: bool, family: Family) -> Result<Option<u64
     let tcp = tcp_of(&test.runs, up);
     tunnel.map_or(Ok(None), |(frame, run)| {
         let lost = crate::speedtest::frames_lost(run);
-        for_auto(run.bits_per_second, lost, frame, family, tcp)
+        for_auto(run.bits_per_second, lost, frame, encap, tcp)
     })
 }
 
@@ -262,6 +263,7 @@ impl Tunnel {
 #[cfg(test)]
 mod tests {
     use wanderlan_core::api::SpeedRun;
+    use wanderlan_core::mtu::Family;
     use wanderlan_core::sys::shape::{CAKE_HANDLE, QdiscCounts, RootQdisc};
 
     use super::*;
@@ -295,16 +297,16 @@ mod tests {
         };
         // In bit/s of the tunnel packets: 1364 - 14 + 54 = 1404 bytes per
         // frame of 1364.
-        assert_eq!(measured(&test, true, Family::V4), Ok(Some(463)));
+        assert_eq!(measured(&test, true, Family::V4.into()), Ok(Some(463)));
         assert_eq!(
-            measured(&test, false, Family::V4),
+            measured(&test, false, Family::V4.into()),
             Ok(Some(615)),
             "where the fitting failed"
         );
-        assert_eq!(on_the_wire(1514, 1514, Family::V4), 1554);
-        assert_eq!(on_the_wire(1514, 1514, Family::V6), 1574);
+        assert_eq!(on_the_wire(1514, 1514, Family::V4.into()), 1554);
+        assert_eq!(on_the_wire(1514, 1514, Family::V6.into()), 1574);
         // A TCP ACK of 66 bytes: a tunnel packet of 106.
-        assert_eq!(on_the_wire(66, 66, Family::V4), 106);
+        assert_eq!(on_the_wire(66, 66, Family::V4.into()), 106);
     }
 
     #[test]
@@ -321,7 +323,7 @@ mod tests {
                 run(Some(1514), false, 100_000),
             ],
         };
-        let v6 = Family::V6;
+        let v6: Encap = Family::V6.into();
         // Less through the tunnel than TCP: its encapsulation, a slower way.
         assert_eq!(measured(&runs(65_000_000), true, v6), Ok(Some(67_575_957)));
         // Less than half: it gave way under the frames.
@@ -350,7 +352,7 @@ mod tests {
             pmtu: Some(1400),
             runs: vec![run(None, true, 38_000_000_000), frames],
         };
-        let v4 = Family::V4;
+        let v4: Encap = Family::V4.into();
         assert_eq!(
             measured(&test(counted(3_000_000, 3_000_000)), true, v4),
             Ok(Some(on_the_wire(18_000_000_000, 1364, v4)))

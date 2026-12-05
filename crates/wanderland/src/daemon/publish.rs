@@ -298,6 +298,13 @@ impl Controller {
                 .collect(),
             uplink,
             nat,
+            encrypted: self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
+                peers
+                    .keys()
+                    .filter(|peer| encrypted(cfg, **peer))
+                    .copied()
+                    .collect()
+            }),
         });
         let addresses = self.direct_peers();
         let clients: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
