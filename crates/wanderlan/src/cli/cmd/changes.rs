@@ -6,7 +6,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use wanderlan_core::api::{ChangeEntry, KeptRevision, Request, RevisionDiff, RevisionParams};
+use wanderlan_core::api::{
+    ChangeEntry, ChangeKind, KeptRevision, Request, RevisionDiff, RevisionParams,
+};
 use wanderlan_core::config::{self, Network};
 use wanderlan_core::merge3;
 
@@ -151,8 +153,10 @@ pub(crate) async fn revert(
         )
     })?;
     // Revisions this site missed (it was away, or fetched a later one at
-    // once): what came before it here is more than its change.
-    if before.saturating_add(1) < revision {
+    // once): what came before it here is more than its change. (One made
+    // here is made from the one before it here, also with a revision far
+    // ahead: files edited by hand.)
+    if list[at].source == ChangeKind::Sync && before.saturating_add(1) < revision {
         let missed = if before + 2 == revision {
             format!("revision {} was", before + 1)
         } else {
