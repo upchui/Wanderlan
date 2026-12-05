@@ -34,11 +34,13 @@ join site1 in case 92 (clients behind NAT, plain VXLAN in `nat` mode) and
 site3 in case 94 (encrypted tunnels: WireGuard through the NAT; the case
 watches the NAT and the control port with tcpdump).
 
-The sites have IPv6 on (`net.ipv6.conf.{all,default}.disable_ipv6 = 0`):
-the VXLAN tunnels inside WireGuard run over IPv6, also in a network over
-IPv4, and the daemons cannot write `/proc/sys` in a container. Invitations
-make encrypted tunnels; the cases that check the mechanics of plain
-tunnels (92, 93, the tunnel modes of 85) invite with `--plain`.
+The sites of the networks over IPv4 but site3 (IPv6 for its breakout)
+have IPv6 off (Docker's default, `net.ipv6.conf.{all,default}.disable_ipv6
+= 1`) and cannot write `/proc/sys`, as many boxes: the VXLAN tunnels
+inside WireGuard run over IPv4 and need neither (case 94 checks it at
+natc1). Invitations make encrypted tunnels; the cases that check the
+mechanics of plain tunnels (92, 93, the tunnel modes of 85) invite with
+`--plain`.
 
 v6s1, v6s2 and v6c form a network of their own over IPv6 (case 93): the
 tunnels run over IPv6; v6c sits behind fw6, which lets in only the answers

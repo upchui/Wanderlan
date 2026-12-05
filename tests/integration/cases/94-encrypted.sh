@@ -87,8 +87,10 @@ check "the NAT gave the two boxes different ports" \
   test "$(enc_peer site3 natc1 .wireguard.endpoint)" != "$(enc_peer site3 natc2 .wireguard.endpoint)"
 check "site3 has the WireGuard device of its network (wlgx)" \
   x site3 "ip -d link show wlgx | grep -q wireguard"
-check "natc1: its tunnel to site3 is VXLAN between the inner addresses, on port 51824" \
-  x natc1 "ip -d link show \$(tun site3) | grep -q 'vxlan id [0-9]* .*local fd77:6c.* dstport 51824'"
+check "natc1: its tunnel to site3 is VXLAN between the inner addresses (240.0.0.0/5), on port 51824" \
+  x natc1 "ip -d link show \$(tun site3) | grep -qE 'vxlan id [0-9]+ .*local 24[0-7]\.[0-9.]+ .*dstport 51824'"
+check "natc1 has IPv6 off, its WireGuard device too (/proc/sys is read-only): nothing inside needs it" \
+  x natc1 "[ \$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6) = 1 ] && [ \$(cat /proc/sys/net/ipv6/conf/wlgx/disable_ipv6) = 1 ]"
 check "natc1 sends it from no fixed port (no nat= in the program of its tunnel)" \
   x natc1 "! wl-hooks \$(tun site3) egress | grep -q 'nat='"
 check "site3 neither (WireGuard answers where the packets come from)" \
@@ -178,25 +180,35 @@ wait_for 30 "VLAN 20: natc1 reaches site3's client again" ping_once c-natc1 10.2
 
 begin "Encryption: plain VXLAN from outside does not get to the inner port"
 
-# The router sends VXLAN over IPv6 to site3 at the inner port, with the VNI
-# of site3's tunnel to natc1 and a source MAC of its own: a VXLAN socket
-# tells its tunnels apart by the VNI alone, the nftables guard of site3
-# takes only what came out of WireGuard.
+# The router sends VXLAN to site3 as natc1 would inside WireGuard, but in
+# the clear: from natc1's inner address to site3's at the inner port, with
+# the VNI of site3's tunnel to natc1 and a source MAC of its own. A VXLAN
+# socket tells its tunnels apart by the VNI alone (site3's source check is
+# loose, and natc1's inner address is routed there); the nftables guard of
+# site3 takes only what came out of WireGuard.
 vni=$(x site3 "ip -d -j link show \$(tun natc1) | jq -r '.[0].linkinfo.info_data.id'")
-x router "ip link del fake94 2>/dev/null; ip link add fake94 address 02:00:00:00:94:01 type vxlan id $vni \
-            local 2001:db8:11::254 remote 2001:db8:11::10 dstport 51824 nolearning &&
+peer_inner=$(x natc1 "ip -4 -o addr show dev wlgx | awk '{print \$4; exit}'")
+peer_inner=${peer_inner%/*}
+own_inner=$(x site3 "ip -4 -o addr show dev wlgx | awk '{print \$4; exit}'")
+own_inner=${own_inner%/*}
+x router "ip link del fake94 2>/dev/null; ip addr add $peer_inner/32 dev lo &&
+          ip route replace $own_inner/32 via 10.100.11.10 &&
+          ip link add fake94 address 02:00:00:00:94:01 type vxlan id $vni \
+            local $peer_inner remote $own_inner dstport 51824 nolearning &&
           ip link add link fake94 name fake94.20 type vlan id 20 && ip link set fake94 up && ip link set fake94.20 up &&
           ip addr add 10.20.0.94/24 dev fake94.20"
-x site3 "rm -f /tmp/forged.txt; (timeout 30 tcpdump -nqli any 'udp port 51824 and src host 2001:db8:11::254' > /tmp/forged.txt 2>/dev/null) & sleep 1"
+# Captured on site3's uplink: what came out of wlgx has the same addresses.
+ul3=$(x site3 "ip -o -4 addr show | awk '/ 10\\.100\\.11\\.10\\// {print \$2; exit}'")
+x site3 "rm -f /tmp/forged.txt; (timeout 30 tcpdump -nqli $ul3 'udp port 51824 and src host $peer_inner' > /tmp/forged.txt 2>/dev/null) & sleep 1"
 xq router "ping -c 5 -i 0.2 -W 1 10.20.0.11"
 x site3 "pkill -INT -x tcpdump; sleep 1"
-check "the forged frames reached site3 (UDP to 51824 from the router)" \
+check "the forged frames reached site3 (UDP from natc1's inner address $peer_inner to $own_inner:51824, from the router)" \
   x site3 "[ \$(grep -c . /tmp/forged.txt) -gt 0 ]"
 check "they did not get in (site3 never learned their MAC)" \
   x site3 "! bridge fdb show | grep -qi '02:00:00:00:94:01'"
 check "c-site3 heard nothing of them" \
   x c-site3 "! ip neigh show | grep -qi '02:00:00:00:94:01'"
-x router "ip link del fake94"
+x router "ip link del fake94; ip route del $own_inner/32; ip addr del $peer_inner/32 dev lo"
 
 # They leave site3 again: 95 makes site3 a client of site2.
 for c in natc1 natc2; do
