@@ -339,7 +339,10 @@ pub enum Command {
         #[arg(long, value_parser = ["on", "off"])]
         natpmp: Option<String>,
         /// Print the breakouts of this site as JSON (without arguments).
-        #[arg(long, conflicts_with = "site")]
+        #[arg(
+            long,
+            conflicts_with_all = ["site", "uplink", "except", "upnp", "natpmp", "confirm", "dry_run", "timeout"]
+        )]
         json: bool,
         #[command(flatten)]
         change: ChangeArgs,
@@ -410,7 +413,7 @@ pub enum Command {
         /// it: shown).
         mode: Option<String>,
         /// Print all settings as JSON.
-        #[arg(long, conflicts_with = "setting")]
+        #[arg(long, conflicts_with_all = ["setting", "confirm", "dry_run", "timeout"])]
         json: bool,
         #[command(flatten)]
         change: ChangeArgs,
@@ -1070,6 +1073,10 @@ mod tests {
             parse(&["vlans", "all"]),
             Some(Command::Vlans { .. })
         ));
+        assert!(matches!(
+            parse(&["breakout", "--json"]),
+            Some(Command::Breakout { json: true, .. })
+        ));
         for wrong in [
             &["site", "add", "lab", "lab.example"][..],
             &["map", "del", "lab", "5000"],
@@ -1081,6 +1088,10 @@ mod tests {
             &["vlans", "all", "--dry-run", "--confirm"],
             &["online", "lab", "--dry-run", "--timeout", "2m"],
             &["online", "lab", "--confirm", "--timeout", "2m"],
+            // --json only shows; it changes nothing.
+            &["breakout", "--json", "--upnp", "on"],
+            &["breakout", "--json", "--confirm"],
+            &["settings", "--json", "--dry-run"],
         ] {
             assert!(
                 Args::try_parse_from(std::iter::once("wanderlan").chain(wrong.iter().copied()))

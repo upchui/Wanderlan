@@ -10,6 +10,15 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `--json` of `wanderlan breakout` and `wanderlan settings` refuses the options of a change
+
+- `wanderlan breakout --json --upnp on` (or with `--uplink`, `--except`,
+  `--natpmp`, `--confirm`, `--dry-run`, `--timeout`) went the way of a
+  change and failed for want of a site; `wanderlan settings --json
+  --confirm` printed the settings and ignored the flag. `--json` only
+  shows, so the command line now refuses it together with these options
+  (exit code 2), and zsh no longer offers them after `--json`.
+
 ### `man wanderlan` names the files of the history and of the device names
 
 - FILES of the manual lists the state files that came with this release:

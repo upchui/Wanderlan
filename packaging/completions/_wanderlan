@@ -354,7 +354,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
-'()--json[Print the breakouts of this site as JSON (without arguments)]' \
+'(--uplink --except --upnp --natpmp --confirm --dry-run --timeout)--json[Print the breakouts of this site as JSON (without arguments)]' \
 '(--dry-run)--confirm[Confirm the change right away]' \
 '(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
 '-h[Print help (see more with '\''--help'\'')]' \
@@ -580,7 +580,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
-'()--json[Print all settings as JSON]' \
+'(--confirm --dry-run --timeout)--json[Print all settings as JSON]' \
 '(--dry-run)--confirm[Confirm the change right away]' \
 '(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
 '-h[Print help (see more with '\''--help'\'')]' \
