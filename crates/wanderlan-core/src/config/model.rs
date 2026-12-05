@@ -74,7 +74,8 @@ pub struct Network {
 }
 
 impl Network {
-    /// Puts the mappings and the tunnel limits in a fixed order: by site (in
+    /// Puts the mappings, the tunnel limits and the encrypted pairs of
+    /// servers in a fixed order: by site (in
     /// the order of the sites, unknown ones last), then by VLAN. Their order
     /// has no meaning, but the text has one: the fingerprint is taken over
     /// this form, so that two sites holding the same entries agree.
@@ -86,6 +87,10 @@ impl Network {
         self.tunnels.sort_by_cached_key(|t| {
             let (a, b) = (position(&t.sites[0]), position(&t.sites[1]));
             (a.min(b), a.max(b), t.sites)
+        });
+        self.encrypted.sort_by_cached_key(|pair| {
+            let (a, b) = (position(&pair[0]), position(&pair[1]));
+            (a.min(b), a.max(b), *pair)
         });
     }
 
@@ -169,6 +174,50 @@ impl Network {
         } else if !self.encrypted.contains(&pair) {
             self.encrypted.push(pair);
         }
+    }
+
+    /// The ends of the tunnel between `a` and `b` where WireGuard listens
+    /// (UDP on their tunnel port + 1, [`wireguard_port_for`]): the server
+    /// where one is a client of the other (the client connects, also from
+    /// behind NAT), else both.
+    pub fn wireguard_listeners(&self, a: SiteId, b: SiteId) -> Vec<SiteId> {
+        match self.client_end(a, b) {
+            Some(client) if client == a => vec![b],
+            Some(_) => vec![a],
+            None => vec![a, b],
+        }
+    }
+
+    /// Makes `site` a server, connected with every other server: its new
+    /// tunnels to them run through WireGuard where `encrypt`, else in the
+    /// clear. It keeps no flag of a client ([`Site::encrypted`]).
+    pub fn make_server(&mut self, site: SiteId, encrypt: bool) {
+        let Some(entry) = self.site_mut(site) else {
+            return;
+        };
+        entry.uplink = None;
+        entry.encrypted = false;
+        let servers: Vec<SiteId> = self
+            .sites
+            .iter()
+            .filter(|s| s.uplink.is_none() && s.id != site)
+            .map(|s| s.id)
+            .collect();
+        for server in servers {
+            self.set_tunnel_encrypted(site, server, encrypt);
+        }
+    }
+
+    /// Makes `site` a client of `up`: its tunnel there runs through
+    /// WireGuard where `encrypt`, else in the clear. The pairs of servers it
+    /// was in go (it has no such tunnels any more).
+    pub fn make_client(&mut self, site: SiteId, up: SiteId, encrypt: bool) {
+        let Some(entry) = self.site_mut(site) else {
+            return;
+        };
+        entry.uplink = Some(up);
+        entry.encrypted = encrypt;
+        self.encrypted.retain(|p| !p.contains(&site));
     }
 
     /// The UDP port of the tunnels: the configured one, or the port after
@@ -341,13 +390,31 @@ impl Network {
         for map in &mut self.maps {
             follow(&mut map.site);
         }
+        let id = |n: SiteId| if n == old { new } else { n };
         for tunnel in &mut self.tunnels {
             if tunnel.touches(old) {
                 let [a, b] = tunnel.sites;
-                let id = |n: SiteId| if n == old { new } else { n };
                 tunnel.sites = site_pair(id(a), id(b));
             }
         }
+        for pair in &mut self.encrypted {
+            if pair.contains(&old) {
+                *pair = site_pair(id(pair[0]), id(pair[1]));
+            }
+        }
+    }
+
+    /// Removes the sites `gone` with everything that names them: their VLAN
+    /// mappings, the limits and the encryption of their tunnels. Returns
+    /// how many mappings went.
+    pub fn remove_sites(&mut self, gone: &[SiteId]) -> usize {
+        self.sites.retain(|s| !gone.contains(&s.id));
+        let maps = self.maps.len();
+        self.maps.retain(|m| !gone.contains(&m.site));
+        self.tunnels.retain(|t| !gone.iter().any(|g| t.touches(*g)));
+        self.encrypted
+            .retain(|p| !gone.iter().any(|g| p.contains(g)));
+        maps - self.maps.len()
     }
 
     /// Renames the site `id` to `name`. A site without an identity of its

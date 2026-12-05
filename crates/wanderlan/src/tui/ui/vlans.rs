@@ -134,7 +134,8 @@ fn draw_tunnels(frame: &mut Frame, app: &App, draft: &Draft, area: Rect, detail:
     } else {
         area
     };
-    let header = Row::new(vec!["", "TUNNEL", "KIND", "CARRIES", "LIMIT"]).style(theme::header());
+    let header =
+        Row::new(vec!["", "TUNNEL", "KIND", "DATA", "CARRIES", "LIMIT"]).style(theme::header());
     let running = app.running.as_ref().and_then(|r| r.network.as_ref());
     let table_rows: Vec<Row> = rows
         .iter()
@@ -162,10 +163,24 @@ fn draw_tunnels(frame: &mut Frame, app: &App, draft: &Draft, area: Rect, detail:
                 (Some(_), None) => Span::styled("*", theme::warn()),
                 _ => Span::raw(" "),
             };
+            // How its packets go, with `*` where the draft switches it.
+            let data = match r.servers {
+                None => Line::raw("-"),
+                Some(_) => {
+                    let word = if r.encrypted { "encrypted" } else { "plain" };
+                    let switched =
+                        running.is_some_and(|n| n.tunnel_encrypted(a_id, b_id) != r.encrypted);
+                    Line::from(vec![
+                        Span::raw(word),
+                        Span::styled(if switched { " *" } else { "" }, theme::warn()),
+                    ])
+                }
+            };
             Row::new(vec![
                 Cell::from(marker),
                 Cell::from(format!("{a} – {b}")),
                 Cell::from(kind),
+                Cell::from(data),
                 Cell::from(carries),
                 Cell::from(limit),
             ])
@@ -173,7 +188,11 @@ fn draw_tunnels(frame: &mut Frame, app: &App, draft: &Draft, area: Rect, detail:
         })
         .collect();
     let limited = rows.iter().filter(|r| r.limit.is_some()).count();
-    let title = format!(" Tunnels: {} ({limited} limited; t: mappings) ", rows.len());
+    let encrypted = rows.iter().filter(|r| r.encrypted).count();
+    let title = format!(
+        " Tunnels: {} ({limited} limited, {encrypted} encrypted; t: mappings) ",
+        rows.len()
+    );
     if table_rows.is_empty() {
         frame.render_widget(
             Paragraph::new(if app.tunnels_filter.is_shown() {
@@ -190,6 +209,7 @@ fn draw_tunnels(frame: &mut Frame, app: &App, draft: &Draft, area: Rect, detail:
             Constraint::Length(1),
             Constraint::Length(27),
             Constraint::Length(8),
+            Constraint::Length(11),
             Constraint::Min(10),
             Constraint::Length(14),
         ];
@@ -248,7 +268,7 @@ fn draw_tunnels(frame: &mut Frame, app: &App, draft: &Draft, area: Rect, detail:
     }
     if lines.is_empty() {
         lines.push(Line::styled(
-            " A tunnel carries the VLANs of both sites; Enter limits it, d lifts the limit.",
+            " A tunnel carries the VLANs of both sites; Enter limits it, d lifts the limit, w encrypts it (W: all).",
             theme::dim(),
         ));
     }

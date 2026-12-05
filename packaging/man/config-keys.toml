@@ -84,8 +84,9 @@ One table per site, named by the identity of its box (its public key, 44 \
 characters; the daemon writes the name as a comment next to it). A server \
 holds every site, a client only itself, its server and the sites below it. \
 Edited by hand, a file may name a site by its name: as the table of a new \
-site (`[site.lab]` with its address), or in `server` and `tunnel_vlans` \
-(a name only one site has); the daemon writes the identities back."""
+site (`[site.lab]` with its address), or in `server`, `tunnel_vlans` and \
+`encrypted_tunnels` (a name only one site has); the daemon writes the \
+identities back."""
 
 [[table.key]]
 key = "name"
@@ -130,6 +131,17 @@ meaning = """
 `false`."""
 
 [[table.key]]
+key = "encrypted"
+type = "boolean"
+default = "false"
+meaning = """
+Of a client: `true`, its tunnel to its server runs through WireGuard (UDP \
+on the tunnel port + 1 of the server, the VXLAN inside it on the tunnel \
+port + 2); missing or `false`: in the clear. Changed like the rest of its \
+tunnel (`changes`). New tunnels are encrypted unless made with `--plain`; \
+`wanderlan encrypt` switches it. At a server: a warning (no effect)."""
+
+[[table.key]]
 key = "vlans"
 type = "VLANs"
 default = "network.vlans"
@@ -159,6 +171,15 @@ meaning = """
 The most the tunnel to another site carries (on top of the VLANs of both \
 sites), by the identity of that site, e.g. `{ "Hq7pR2mT…=" = "30-40" }`; \
 `"none"`: no VLAN at all. At one of the two sites."""
+
+[[table.key]]
+key = "encrypted_tunnels"
+type = "array of identities"
+meaning = """
+Of a server: the other servers whose tunnel with it runs through \
+WireGuard, e.g. `["Hq7pR2mT…="]`; the others run in the clear. At one of \
+the two servers. Every server may change it (`wanderlan encrypt`). Of a \
+server and its client: a warning (`encrypted` at the client counts)."""
 
 [[table.key]]
 key = "breakout"

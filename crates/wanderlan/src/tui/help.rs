@@ -76,6 +76,10 @@ pub const SECTIONS: &[Section] = &[
             ("n", "new site by hand"),
             ("Enter", "details: role, VLANs, tunnels, mappings, rights"),
             ("e", "edit the site; \"Changes\": who changes its tunnel"),
+            (
+                "i/n/e: Encryption",
+                "its tunnel through WireGuard, or plain (in a LAN)",
+            ),
             ("N", "new name: this site always, and its clients"),
             ("d, Del", "delete the site and its VLAN mappings"),
             ("m", "the VLANs of the network"),
@@ -102,12 +106,24 @@ pub const SECTIONS: &[Section] = &[
             ("d, Del", "delete the mapping"),
             ("f", "one tunnel after the other, then all again"),
             ("t", "tunnels: what each carries (Enter: limit it)"),
+            (
+                "w (tunnels)",
+                "the tunnel through WireGuard or in the clear",
+            ),
+            (
+                "W (tunnels)",
+                "all tunnels this site may change (asks first)",
+            ),
             ("/", "search in the mappings or the tunnels"),
         ],
         text: "The mappings are grouped by tunnel (server → client): a mapping \
                gives a VLAN of the network another ID on the trunk of the client. \
                In the tunnel list (t): Enter limits what a tunnel carries, d lifts \
-               the limit; below it says which VLANs this site passes on.",
+               the limit; below it says which VLANs this site passes on. DATA says \
+               whether a tunnel runs through WireGuard (encrypted) or in the clear, \
+               * where the draft differs; w switches it, W all this site may change. \
+               WireGuard listens on the tunnel port + 1 (UDP, open it there): at the \
+               server of a client, at both servers between servers.",
     },
     Section {
         title: "4 Breakout",
@@ -567,6 +583,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("t", "mappings"),
                 ("Enter", "limit"),
                 ("d", "no limit"),
+                ("w", "encrypt"),
                 ("v", "VLANs"),
                 ("o", "own VLANs"),
                 ("/", "search"),

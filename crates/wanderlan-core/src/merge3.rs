@@ -6,8 +6,9 @@
 //! over, unit by unit: the units of [`crate::signed`] (each is signed as a
 //! whole, so it is taken whole): the VLANs and settings of the network,
 //! where a site is, its name, its ports, its tunnel (VLANs, mappings,
-//! breakouts, port forwards, online state), its own VLANs, each tunnel
-//! limit. Where both
+//! breakouts, port forwards, online state, encryption), its own VLANs,
+//! each tunnel limit, the encryption of each tunnel between servers. Where
+//! both
 //! changed the same unit differently, `theirs` wins and the unit is named
 //! in [`Merge3::conflicts`] (unless the caller keeps ours: a newer
 //! signature). Sites that got another identity on one side (a claim, a box
@@ -147,7 +148,8 @@ struct Merger {
 
 impl Merger {
     /// The sites added and removed here; returns the units to merge one by
-    /// one (those of the sites all three have, the network, the limits).
+    /// one (those of the sites all three have, the network, the limits, the
+    /// encrypted pairs).
     fn sites(&mut self, base: &Network, ours: &Network, out: &mut Network) -> Vec<Unit> {
         // Removed here: gone, unless changed there.
         for b in &base.sites {
@@ -197,6 +199,13 @@ impl Merger {
             .map(|t| t.sites)
             .collect();
         units.extend(limits.into_iter().map(Unit::Limit));
+        let pairs: BTreeSet<[SiteId; 2]> = base
+            .encrypted
+            .iter()
+            .chain(ours.encrypted.iter())
+            .copied()
+            .collect();
+        units.extend(pairs.into_iter().map(Unit::Encrypted));
         units
     }
 

@@ -7,8 +7,8 @@
 //! `network.toml` comes in three formats with the same model:
 //! * format 3, the one the daemon writes and the sites exchange:
 //!   `[site."<identity>"]` tables with the site's `name` inside; every
-//!   reference to a site (`server`, `tunnel_vlans`) is its
-//!   identity, so several sites may have the same name. A site without a
+//!   reference to a site (`server`, `tunnel_vlans`, `encrypted_tunnels`) is
+//!   its identity, so several sites may have the same name. A site without a
 //!   box yet has a placeholder ([`SiteId::provisional`]) that follows its
 //!   name.
 //! * format 2 (written by 1.0.21 and later): `[site.<name>]` tables with
@@ -88,6 +88,8 @@ struct RawSite {
     vlans: Option<Spanned<RawVlans>>,
     own_vlans: Option<Spanned<RawVlans>>,
     online: Option<Spanned<bool>>,
+    /// Of a client: its tunnel to its server runs through WireGuard.
+    encrypted: Option<Spanned<bool>>,
     changes: Option<Spanned<String>>,
     /// Before `changes`: read to take its meaning over, never written.
     managed_by: Option<Spanned<String>>,
@@ -213,6 +215,8 @@ struct RawSite2 {
     self_managed: Option<Spanned<bool>>,
     rename_by_manager: Option<Spanned<bool>>,
     online: Option<Spanned<bool>>,
+    /// Of a client: its tunnel to its server runs through WireGuard.
+    encrypted: Option<Spanned<bool>>,
     tunnel_mode: Option<Spanned<String>>,
     vlans: Option<Spanned<RawVlans>>,
     own_vlans: Option<Spanned<RawVlans>>,
@@ -220,6 +224,9 @@ struct RawSite2 {
     map: Option<Spanned<Ordered<Spanned<RawLocalVid>>>>,
     /// Other site (key) = the most the tunnel to it carries.
     tunnel_vlans: Option<Spanned<Ordered<Spanned<RawVlans>>>>,
+    /// The other servers whose tunnel with this one runs through
+    /// WireGuard (format 3: by identity).
+    encrypted_tunnels: Option<Spanned<Vec<Spanned<String>>>>,
     /// VLAN ID (key) = its local breakout.
     breakout: Option<Spanned<Ordered<Spanned<RawBreakout>>>>,
     /// Its port forwards.
@@ -352,6 +359,14 @@ struct PendingTunnel {
     index: usize,
     sites: [Target; 2],
     vlans: VlanSet,
+}
+
+/// An encrypted tunnel between two servers before the other site is known:
+/// in the table of `site`.
+struct PendingPair {
+    index: usize,
+    site: SiteId,
+    other: Ref,
 }
 
 /// Result of parsing `local.toml`.
@@ -499,12 +514,14 @@ fn resolve(
 }
 
 /// Fills in the references once all sites are read.
+#[allow(clippy::too_many_arguments)]
 fn link(
     lw: &mut Lowering,
     network: &mut Network,
     refs: Vec<SiteRefs>,
     maps: Vec<PendingMap>,
     tunnels: Vec<PendingTunnel>,
+    pairs: Vec<PendingPair>,
     context: Option<&Network>,
     format_1: bool,
 ) -> Vec<(SiteId, SiteId)> {
@@ -607,6 +624,36 @@ fn link(
             vlans: t.vlans,
         });
     }
+    for p in pairs {
+        let Some(other) = resolve(lw, &network.sites, context, &p.other) else {
+            continue;
+        };
+        let path = FieldPath::encrypted(p.index);
+        if other == p.site {
+            let name = network.label(other);
+            lw.error(
+                path,
+                format!(
+                    "{}: a tunnel connects two sites, not \"{name}\" with itself",
+                    p.other.what
+                ),
+            );
+            continue;
+        }
+        let pair = site_pair(p.site, other);
+        // Written twice, or at both of its sites.
+        if network.encrypted.contains(&pair) {
+            let (a, b) = (network.label(p.site), network.label(other));
+            lw.error(
+                path,
+                format!(
+                    "the tunnel between \"{a}\" and \"{b}\" is listed as encrypted twice; keep one entry in `encrypted_tunnels`"
+                ),
+            );
+            continue;
+        }
+        network.encrypted.push(pair);
+    }
     // A site without a box that was renamed by hand: its placeholder
     // follows its name, with every reference to it (two such sites with
     // one name are reported above).
@@ -699,7 +746,16 @@ fn parse_network_1(
             tunnels.push(tunnel);
         }
     }
-    let rekeyed = link(&mut lw, &mut network, refs, maps, tunnels, context, true);
+    let rekeyed = link(
+        &mut lw,
+        &mut network,
+        refs,
+        maps,
+        tunnels,
+        Vec::new(),
+        context,
+        true,
+    );
 
     if lw.diags.iter().any(Diagnostic::is_error) {
         Err(lw.diags)
@@ -764,6 +820,7 @@ fn parse_network_2(
     let mut refs = Vec::new();
     let mut maps = Vec::new();
     let mut tunnels = Vec::new();
+    let mut pairs = Vec::new();
     let (mut map_index, mut tunnel_index) = (0, 0);
     for (i, (key, raw_site)) in sites.into_iter().enumerate() {
         lw.span(&FieldPath::site(i), raw_site.span());
@@ -820,6 +877,7 @@ fn parse_network_2(
             vlans: raw_site.vlans,
             own_vlans: raw_site.own_vlans,
             online: raw_site.online,
+            encrypted: raw_site.encrypted,
             changes: raw_site.changes,
             managed_by: raw_site.managed_by,
             self_managed: raw_site.self_managed,
@@ -884,8 +942,35 @@ fn parse_network_2(
                 tunnel_index += 1;
             }
         }
+        if let Some(others) = raw_site.encrypted_tunnels {
+            for other in others.into_inner() {
+                let index = pairs.len();
+                let path = FieldPath::encrypted(index);
+                lw.span(&path, other.span());
+                if let Some(owner) = owner {
+                    pairs.push(PendingPair {
+                        index,
+                        site: owner,
+                        other: Ref {
+                            text: other.into_inner(),
+                            path,
+                            what: format!("site \"{site_name}\": encrypted_tunnels"),
+                        },
+                    });
+                }
+            }
+        }
     }
-    let rekeyed = link(&mut lw, &mut network, refs, maps, tunnels, context, false);
+    let rekeyed = link(
+        &mut lw,
+        &mut network,
+        refs,
+        maps,
+        tunnels,
+        pairs,
+        context,
+        false,
+    );
 
     let format = match (by_id, by_name) {
         (_, 0) if by_id > 0 => 3,
@@ -1116,6 +1201,9 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
     let online = lw
         .take(&FieldPath::site_field(i, "online"), s.online)
         .unwrap_or(true);
+    let encrypted = lw
+        .take(&FieldPath::site_field(i, "encrypted"), s.encrypted)
+        .unwrap_or(false);
     let changes_path = FieldPath::site_field(i, "changes");
     let changes = lw.take(&changes_path, s.changes);
     let managed_path = FieldPath::site_field(i, "managed_by");
@@ -1248,7 +1336,7 @@ fn lower_site(lw: &mut Lowering, i: usize, s: RawSite) -> Option<(Site, SiteRefs
             vlans,
             own_vlans,
             online,
-            encrypted: false,
+            encrypted,
             changes: Changes::default(),
             uplink: None,
             breakout,

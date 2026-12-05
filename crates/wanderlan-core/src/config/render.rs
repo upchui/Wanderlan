@@ -30,6 +30,8 @@ const NETWORK_HEADER: &str = "\
 # changes the tunnel to it (\"server\", \"client\" or \"both\");
 # map = { <source VLAN> = <VLAN on its trunk, or \"native\"> };
 # tunnel_vlans = { \"<other site>\" = <the most that tunnel carries> };
+# encrypted = true: the tunnel of a client to its server runs through WireGuard;
+# encrypted_tunnels = [\"<other server>\"]: so do these tunnels of a server.
 # breakout = { <VLAN> = { uplink = <interface>, except = [<networks>], upnp = true,
 # natpmp = false } }:
 # at a client, the public destinations of the VLAN leave through its own uplink.
@@ -51,11 +53,12 @@ fn duration(d: Duration) -> String {
     quote(&humantime::format_duration(d).to_string())
 }
 
-/// The site that holds the limit of a tunnel (in its table): the client
-/// of the tunnel, between two servers the one listed first, never a site
-/// that is not in the list.
-fn holder(network: &Network, tunnel: &TunnelVlans) -> SiteId {
-    let [a, b] = tunnel.sites;
+/// The site that holds what is said of the tunnel between the two sites
+/// (its limit, its encryption) in its table: the client of the tunnel,
+/// between two servers the one listed first, never a site that is not in
+/// the list.
+fn holder(network: &Network, sites: [SiteId; 2]) -> SiteId {
+    let [a, b] = sites;
     let position = |id: SiteId| network.sites.iter().position(|s| s.id == id);
     let uplink = |id: SiteId| network.site(id).and_then(|s| s.uplink);
     if uplink(a) == Some(b) {
@@ -92,13 +95,23 @@ fn render_form(network: &Network, annotated: bool) -> String {
             String::new()
         }
     };
-    let holders: Vec<SiteId> = network.tunnels.iter().map(|t| holder(network, t)).collect();
+    let holders: Vec<SiteId> = network
+        .tunnels
+        .iter()
+        .map(|t| holder(network, t.sites))
+        .collect();
+    let pair_holders: Vec<SiteId> = network
+        .encrypted
+        .iter()
+        .map(|p| holder(network, *p))
+        .collect();
     let mut owners: Vec<SiteId> = network.sites.iter().map(|s| s.id).collect();
     for id in network
         .maps
         .iter()
         .map(|m| m.site)
         .chain(holders.iter().copied())
+        .chain(pair_holders.iter().copied())
     {
         if !owners.contains(&id) {
             owners.push(id);
@@ -137,6 +150,15 @@ fn render_form(network: &Network, annotated: bool) -> String {
         site_maps(&mut out, network, id);
         // In the order of `canonicalize` (as are the mappings).
         let position = |id: SiteId| network.sites.iter().position(|s| s.id == id);
+        let order = |sites: [SiteId; 2]| {
+            let (a, b) = (position(sites[0]), position(sites[1]));
+            let unknown = |p: Option<usize>| p.unwrap_or(usize::MAX);
+            (
+                unknown(a).min(unknown(b)),
+                unknown(a).max(unknown(b)),
+                sites,
+            )
+        };
         let mut held: Vec<&TunnelVlans> = network
             .tunnels
             .iter()
@@ -144,15 +166,7 @@ fn render_form(network: &Network, annotated: bool) -> String {
             .filter(|(_, h)| **h == id)
             .map(|(t, _)| t)
             .collect();
-        held.sort_by_cached_key(|t| {
-            let (a, b) = (position(t.sites[0]), position(t.sites[1]));
-            let unknown = |p: Option<usize>| p.unwrap_or(usize::MAX);
-            (
-                unknown(a).min(unknown(b)),
-                unknown(a).max(unknown(b)),
-                t.sites,
-            )
-        });
+        held.sort_by_cached_key(|t| order(t.sites));
         let limits: Vec<(String, String)> = held
             .into_iter()
             .map(|t| {
@@ -168,6 +182,26 @@ fn render_form(network: &Network, annotated: bool) -> String {
             let _ = writeln!(
                 out,
                 "tunnel_vlans = {{ {} }}{}",
+                entries.join(", "),
+                note(names.join(", "))
+            );
+        }
+        let mut pairs: Vec<[SiteId; 2]> = network
+            .encrypted
+            .iter()
+            .zip(&pair_holders)
+            .filter(|(_, h)| **h == id)
+            .map(|(p, _)| *p)
+            .collect();
+        pairs.sort_by_cached_key(|p| order(*p));
+        if !pairs.is_empty() {
+            let others = pairs.iter().map(|p| if p[0] == id { p[1] } else { p[0] });
+            let (entries, names): (Vec<String>, Vec<String>) = others
+                .map(|other| (quote(&other.to_string()), network.label(other)))
+                .unzip();
+            let _ = writeln!(
+                out,
+                "encrypted_tunnels = [{}]{}",
                 entries.join(", "),
                 note(names.join(", "))
             );
@@ -209,6 +243,10 @@ fn network_section(out: &mut String, network: &Network, with_revision: bool) {
 fn site_rules(out: &mut String, site: &super::model::Site) {
     if !site.online {
         out.push_str("online = false\n");
+    }
+    // Only where it is set: a plain tunnel is written as before.
+    if site.encrypted {
+        out.push_str("encrypted = true\n");
     }
     if let Some(vlans) = &site.vlans {
         let _ = writeln!(out, "vlans = {}", quote(&vlans.to_string()));

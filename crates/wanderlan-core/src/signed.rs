@@ -12,6 +12,8 @@
 //!   (its VLANs, mappings, breakouts, port forwards, online state and, for
 //!   a client, the option `changes`);
 //! * `limit <a> <b>`: the VLANs of a single tunnel;
+//! * `encrypted <a> <b>`: the tunnel between two servers runs through
+//!   WireGuard (that of a client is part of its `tunnel`);
 //! * `identity <old> <new>`: a site gets another identity (a claim, a box
 //!   that joined again).
 //!
@@ -82,6 +84,9 @@ pub enum Unit {
     OwnVlans(SiteId),
     /// The VLANs of the tunnel between the two (the smaller identity first).
     Limit([SiteId; 2]),
+    /// The tunnel between the two servers runs through WireGuard (the
+    /// smaller identity first); a record without it: in the clear.
+    Encrypted([SiteId; 2]),
     /// The site with the first identity gets the second.
     Identity(SiteId, SiteId),
 }
@@ -107,14 +112,16 @@ impl Unit {
             | Self::Ports(id)
             | Self::Tunnel(id)
             | Self::OwnVlans(id) => Some(id),
-            Self::Network | Self::Limit(_) | Self::Identity(..) => None,
+            Self::Network | Self::Limit(_) | Self::Encrypted(_) | Self::Identity(..) => None,
         }
     }
 
     /// True if the unit names the site `id`.
     pub fn touches(&self, id: SiteId) -> bool {
         match *self {
-            Self::Limit([a, b]) | Self::Identity(a, b) => a == id || b == id,
+            Self::Limit([a, b]) | Self::Encrypted([a, b]) | Self::Identity(a, b) => {
+                a == id || b == id
+            }
             _ => self.site() == Some(id),
         }
     }
@@ -131,6 +138,7 @@ impl Unit {
             Self::Tunnel(id) => Self::Tunnel(f(id)),
             Self::OwnVlans(id) => Self::OwnVlans(f(id)),
             Self::Limit([a, b]) => Self::Limit(crate::config::site_pair(f(a), f(b))),
+            Self::Encrypted([a, b]) => Self::Encrypted(crate::config::site_pair(f(a), f(b))),
             Self::Identity(a, b) => Self::Identity(a, b),
         }
     }
@@ -147,12 +155,16 @@ impl Unit {
             "ports" => Self::Ports(id()?),
             "tunnel" => Self::Tunnel(id()?),
             "own-vlans" => Self::OwnVlans(id()?),
-            "limit" => {
+            "limit" | "encrypted" => {
                 let (a, b) = (id()?, id()?);
                 if a >= b {
                     return None;
                 }
-                Self::Limit([a, b])
+                if kind == "limit" {
+                    Self::Limit([a, b])
+                } else {
+                    Self::Encrypted([a, b])
+                }
             }
             "identity" => Self::Identity(id()?, id()?),
             _ => return None,
@@ -178,6 +190,11 @@ impl Unit {
                 network.label(a),
                 network.label(b)
             ),
+            Self::Encrypted([a, b]) => format!(
+                "the encryption of the tunnel between \"{}\" and \"{}\"",
+                network.label(a),
+                network.label(b)
+            ),
             Self::Identity(from, _) => format!("the identity of {}", of(from)),
         }
     }
@@ -193,6 +210,7 @@ impl fmt::Display for Unit {
             Self::Tunnel(id) => write!(f, "tunnel {id}"),
             Self::OwnVlans(id) => write!(f, "own-vlans {id}"),
             Self::Limit([a, b]) => write!(f, "limit {a} {b}"),
+            Self::Encrypted([a, b]) => write!(f, "encrypted {a} {b}"),
             Self::Identity(from, to) => write!(f, "identity {from} {to}"),
         }
     }
@@ -205,6 +223,7 @@ pub fn units(network: &Network) -> Vec<Unit> {
         out.extend(Unit::of_site(site.id));
     }
     out.extend(network.tunnels.iter().map(|t| Unit::Limit(t.sites)));
+    out.extend(network.encrypted.iter().map(|p| Unit::Encrypted(*p)));
     out
 }
 
@@ -359,7 +378,7 @@ fn copy_site_unit(from: &Site, to: &mut Site, unit: &Unit) {
             to.forward = forward;
         }
         Unit::OwnVlans(_) => to.own_vlans = own_vlans,
-        Unit::Network | Unit::Limit(_) | Unit::Identity(..) => {}
+        Unit::Network | Unit::Limit(_) | Unit::Encrypted(_) | Unit::Identity(..) => {}
     }
 }
 
@@ -384,7 +403,6 @@ fn network_part(network: &Network) -> String {
         sites: _,
         maps: _,
         tunnels: _,
-        // The encrypted pairs of servers: not in the files yet.
         encrypted: _,
     } = network;
     format!(
@@ -408,6 +426,7 @@ pub fn content(network: &Network, unit: &Unit) -> Option<String> {
         Unit::Tunnel(id) => site(id).map(|p| p.tunnel),
         Unit::OwnVlans(id) => site(id).map(|p| p.own_vlans),
         Unit::Limit([a, b]) => network.tunnel_limit(a, b).map(ToString::to_string),
+        Unit::Encrypted(pair) => network.encrypted.contains(&pair).then(|| "on".to_string()),
         // Complete in itself.
         Unit::Identity(..) => Some(String::new()),
     }
@@ -425,6 +444,14 @@ pub fn copy_unit(from: &Network, to: &mut Network, unit: &Unit) {
             to.commit_timeout = from.commit_timeout;
         }
         Unit::Limit([a, b]) => to.set_tunnel_limit(a, b, from.tunnel_limit(a, b).cloned()),
+        // The entry as it is (also one that has no effect there).
+        Unit::Encrypted(pair) => {
+            match (from.encrypted.contains(&pair), to.encrypted.contains(&pair)) {
+                (true, false) => to.encrypted.push(pair),
+                (false, true) => to.encrypted.retain(|p| *p != pair),
+                _ => {}
+            }
+        }
         Unit::Identity(..) => {}
         Unit::Site(id)
         | Unit::Name(id)
@@ -542,20 +569,24 @@ impl Record {
         self.signer.verify(&[&m], &self.signature)
     }
 
-    /// True for the record of a site or tunnel limit that is gone.
+    /// True for the record of a site, a tunnel limit or the encryption of
+    /// a tunnel that is gone.
     pub fn is_tombstone(&self, network: &Network) -> bool {
-        matches!(self.unit, Unit::Site(_) | Unit::Limit(_))
-            && content(network, &self.unit).is_none()
+        matches!(
+            self.unit,
+            Unit::Site(_) | Unit::Limit(_) | Unit::Encrypted(_)
+        ) && content(network, &self.unit).is_none()
     }
 
     /// True if it is history of `network` that a site keeps: a tombstone of
-    /// a site, of the limit of a tunnel between two of its sites (only
-    /// there does its removal count, see [`check`]), or an identity change
-    /// that led to one of its sites. Without checking the signature.
+    /// a site, of the limit or the encryption of a tunnel between two of
+    /// its sites (only there does its removal count, see [`check`]), or an
+    /// identity change that led to one of its sites. Without checking the
+    /// signature.
     fn is_history(&self, network: &Network) -> bool {
         match self.unit {
             Unit::Site(_) => self.is_tombstone(network),
-            Unit::Limit([a, b]) => {
+            Unit::Limit([a, b]) | Unit::Encrypted([a, b]) => {
                 network.site(a).is_some() && network.site(b).is_some() && self.is_tombstone(network)
             }
             Unit::Identity(_, to) => network.site(to).is_some(),
@@ -762,7 +793,7 @@ impl Records {
             }
             let keep = match unit {
                 Unit::Identity(..) => true,
-                Unit::Site(_) | Unit::Limit(_) => {
+                Unit::Site(_) | Unit::Limit(_) | Unit::Encrypted(_) => {
                     record.is_history(network) && record.verifies(network)
                 }
                 _ => false,
@@ -783,8 +814,8 @@ impl Records {
     /// What the client `client` gets with its view `view`: the records of
     /// the units of its view, the identity changes of its sites, the
     /// tombstones of sites its sites signed (never one of its server's: the
-    /// removals of sites outside its view) and those of the limits of the
-    /// tunnels of its view, the one to its server too.
+    /// removals of sites outside its view) and those of the limits and the
+    /// encryption of the tunnels of its view, the one to its server too.
     pub fn for_view(&self, view: &Network, client: SiteId) -> Self {
         let present: BTreeSet<Unit> = units(view).into_iter().collect();
         let uplink = view.site(client).and_then(|s| s.uplink);
@@ -796,7 +827,9 @@ impl Records {
                     _ if present.contains(unit) => true,
                     Unit::Identity(_, to) => view.site(*to).is_some(),
                     Unit::Site(_) => inside(record.signer),
-                    Unit::Limit([a, b]) => view.site(*a).is_some() && view.site(*b).is_some(),
+                    Unit::Limit([a, b]) | Unit::Encrypted([a, b]) => {
+                        view.site(*a).is_some() && view.site(*b).is_some()
+                    }
                     _ => false,
                 })
                 .map(|(u, r)| (*u, r.clone()))
@@ -823,7 +856,7 @@ pub fn on_trust(network: &Network, me: SiteId, unit: &Unit, signer: SiteId) -> b
     let mine = |id: SiteId| id == me || topology::is_below(network, id, me);
     let own_part = match *unit {
         Unit::Network => false,
-        Unit::Limit([a, b]) | Unit::Identity(a, b) => mine(a) || mine(b),
+        Unit::Limit([a, b]) | Unit::Encrypted([a, b]) | Unit::Identity(a, b) => mine(a) || mine(b),
         _ => unit.site().is_some_and(mine),
     };
     client && network.site(signer).is_none() && !signer.is_provisional() && !own_part
@@ -850,7 +883,7 @@ pub fn changes(old: &Network, new: &Network, rekeys: &[(SiteId, SiteId)]) -> Vec
     for unit in all {
         let gone = match unit {
             Unit::Site(_) => false,
-            Unit::Limit([a, b]) => removed(a) || removed(b),
+            Unit::Limit([a, b]) | Unit::Encrypted([a, b]) => removed(a) || removed(b),
             _ => unit.site().is_some_and(removed),
         };
         if !gone && content(&base, &unit) != content(new, &unit) {
@@ -861,7 +894,8 @@ pub fn changes(old: &Network, new: &Network, rekeys: &[(SiteId, SiteId)]) -> Vec
 }
 
 /// The units of `network` that name the site `id`: its own, where its
-/// clients are, the limits of its tunnels. When the site gets another
+/// clients are, the limits and the encryption of its tunnels. When the site
+/// gets another
 /// identity, the site that signs that change signs them anew as they were
 /// (they read otherwise with the new identity), so that every site has
 /// valid signatures for them at once.
@@ -880,6 +914,13 @@ pub fn carried(network: &Network, id: SiteId) -> Vec<Unit> {
             .iter()
             .filter(|t| t.touches(id))
             .map(|t| Unit::Limit(t.sites)),
+    );
+    out.extend(
+        network
+            .encrypted
+            .iter()
+            .filter(|p| p.contains(&id))
+            .map(|p| Unit::Encrypted(*p)),
     );
     out
 }
@@ -965,8 +1006,9 @@ pub struct Change<'a> {
     /// older signed state, and what their own change added (`added`) to
     /// nothing.
     pub takeback: Takeback,
-    /// The sites and tunnel limits a change of this site or of the sites
-    /// below it added that may not have been taken over yet.
+    /// The sites, tunnel limits and encrypted tunnels a change of this site
+    /// or of the sites below it added that may not have been taken over
+    /// yet.
     pub added: &'a BTreeSet<Unit>,
     /// The parts a change of this site or of the sites below it changed
     /// since a server or its uplink last gave it a network, each with the
@@ -1115,7 +1157,9 @@ pub fn check(c: &Change<'_>) -> Checked {
             continue;
         }
         let skipped = match unit {
-            Unit::Limit([a, b]) => out_of_view(a) || out_of_view(b) || removed(a) || removed(b),
+            Unit::Limit([a, b]) | Unit::Encrypted([a, b]) => {
+                out_of_view(a) || out_of_view(b) || removed(a) || removed(b)
+            }
             Unit::Site(id) => out_of_view(id),
             _ => unit.site().is_some_and(|id| out_of_view(id) || removed(id)),
         };

@@ -148,6 +148,101 @@ impl App {
         }
     }
 
+    /// The tunnels of the draft this site may switch, and the others.
+    fn encryptable(&mut self) -> (Vec<[SiteId; 2]>, Vec<[SiteId; 2]>) {
+        let pairs: Vec<[SiteId; 2]> = self
+            .draft
+            .as_ref()
+            .map(|d| {
+                d.tunnel_rows()
+                    .into_iter()
+                    .filter(|r| r.servers.is_some())
+                    .map(|r| r.sites)
+                    .collect()
+            })
+            .unwrap_or_default();
+        pairs
+            .into_iter()
+            .partition(|[a, b]| self.may_encrypt(*a, *b, true))
+    }
+
+    /// Asks before `W` switches every tunnel this site may change: on if
+    /// one of them is plain, else off.
+    fn ask_encrypt_all(&mut self) {
+        let (mine, _) = self.encryptable();
+        let Some(draft) = &self.draft else {
+            return;
+        };
+        if mine.is_empty() {
+            self.say(
+                MessageKind::Error,
+                "There is no tunnel this site may change (as the option Changes of a client says; between servers every server).",
+            );
+            return;
+        }
+        let plain = mine
+            .iter()
+            .filter(|[a, b]| !draft.network.tunnel_encrypted(*a, *b))
+            .count();
+        let on = plain > 0;
+        let (title, text) = if on {
+            (
+                "Encrypt all tunnels",
+                format!(
+                    "Let every tunnel this site may change run through WireGuard ({plain} of {} are plain now)? UDP on the tunnel port + 1 must be open where they listen: {}.",
+                    mine.len(),
+                    open_at(&draft.network, &mine)
+                ),
+            )
+        } else {
+            (
+                "All tunnels in the clear",
+                format!(
+                    "Let every tunnel this site may change ({}) run in the clear, without WireGuard?",
+                    mine.len()
+                ),
+            )
+        };
+        self.modal = Some(Modal::Ask(Ask {
+            title: title.into(),
+            text,
+            action: AskAction::EncryptAll(on),
+        }));
+    }
+
+    /// Switches every tunnel this site may change in the draft (`W`).
+    pub(in crate::tui::app) fn encrypt_all(&mut self, on: bool) {
+        let (mine, others) = self.encryptable();
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        let mut switched = 0;
+        for [a, b] in mine {
+            if draft.network.tunnel_encrypted(a, b) != on {
+                draft.network.set_tunnel_encrypted(a, b, on);
+                switched += 1;
+            }
+        }
+        draft.revalidate();
+        let state = if on {
+            "run through WireGuard"
+        } else {
+            "run in the clear"
+        };
+        let rest = if others.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} this site may not change stay as they are",
+                others.len()
+            )
+        };
+        self.say(
+            MessageKind::Info,
+            format!("{switched} tunnels {state} when the draft is applied (a){rest}."),
+        );
+    }
+
     /// Keys of the tunnel table in the VLAN view.
     fn on_tunnels_key(&mut self, key: &KeyEvent) {
         let Some(draft) = &self.draft else {
@@ -184,6 +279,32 @@ impl App {
                     self.modal = Some(Modal::Form(Form::tunnel_vlans(draft, a_id, b_id)));
                 }
             }
+            KeyCode::Char('w') => {
+                if row.servers.is_none() {
+                    self.say(
+                        MessageKind::Info,
+                        format!("{a} and {b} have no tunnel with each other."),
+                    );
+                } else if self.may_encrypt(a_id, b_id, false)
+                    && let Some(draft) = &mut self.draft
+                {
+                    let on = !draft.network.tunnel_encrypted(a_id, b_id);
+                    draft.network.set_tunnel_encrypted(a_id, b_id, on);
+                    draft.revalidate();
+                    let text = if on {
+                        format!(
+                            "The tunnel {a} – {b} runs through WireGuard when the draft is applied (a): UDP {} must be open there.",
+                            open_at(&draft.network, &[[a_id, b_id]])
+                        )
+                    } else {
+                        format!(
+                            "The tunnel {a} – {b} runs in the clear when the draft is applied (a)."
+                        )
+                    };
+                    self.say(MessageKind::Info, text);
+                }
+            }
+            KeyCode::Char('W') => self.ask_encrypt_all(),
             KeyCode::Char('d') | KeyCode::Delete => {
                 if row.limit.is_none() {
                     self.say(
@@ -207,4 +328,20 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// Where WireGuard listens for the tunnels `pairs`: `51823 at hq, 51833 at
+/// dc` (each site once).
+fn open_at(network: &wanderlan_core::config::Network, pairs: &[[SiteId; 2]]) -> String {
+    let mut at: Vec<String> = Vec::new();
+    for [a, b] in pairs {
+        for id in network.wireguard_listeners(*a, *b) {
+            let port = wanderlan_core::config::wireguard_port_for(network.tunnel_port_of(id));
+            let text = format!("{port} at {}", network.label(id));
+            if !at.contains(&text) {
+                at.push(text);
+            }
+        }
+    }
+    at.join(", ")
 }

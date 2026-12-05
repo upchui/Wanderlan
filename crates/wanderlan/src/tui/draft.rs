@@ -291,14 +291,11 @@ impl Draft {
         worst(self.at(path))
     }
 
-    /// Removes a site together with its VLAN mappings.
+    /// Removes a site together with its VLAN mappings and the limits and
+    /// encryption of its tunnels.
     pub fn remove_site(&mut self, index: usize) -> Option<Site> {
-        if index >= self.network.sites.len() {
-            return None;
-        }
-        let site = self.network.sites.remove(index);
-        self.network.maps.retain(|m| m.site != site.id);
-        self.network.tunnels.retain(|t| !t.touches(site.id));
+        let site = self.network.sites.get(index)?.clone();
+        self.network.remove_sites(&[site.id]);
         self.revalidate();
         Some(site)
     }
@@ -325,8 +322,8 @@ impl Draft {
     }
 
     /// How many things the draft changes against `running`: settings,
-    /// sites, mappings, tunnel limits and local settings (an edited mapping
-    /// or limit counts once).
+    /// sites, mappings, tunnel limits, encrypted tunnels between servers and
+    /// local settings (an edited mapping or limit counts once).
     pub fn changes(&self, running: Option<&Running>) -> usize {
         let Some(before) = running.and_then(|r| r.network.as_ref()) else {
             return 0;
@@ -374,6 +371,12 @@ impl Draft {
             .into_iter()
             .filter(|[a, b]| old.tunnel_limit(*a, *b) != new.tunnel_limit(*a, *b))
             .count();
+        let pairs = old
+            .encrypted
+            .iter()
+            .filter(|p| !new.encrypted.contains(p))
+            .chain(new.encrypted.iter().filter(|p| !old.encrypted.contains(p)))
+            .count();
         let old_local = running.map(|r| &r.local);
         let local = old_local.map_or(0, |l| {
             usize::from(l.self_id != self.local.self_id)
@@ -406,7 +409,7 @@ impl Draft {
                     .filter(|k| l.tunnel_modes.get(*k) != self.local.tunnel_modes.get(*k))
                     .count()
         });
-        settings + sites + maps + limits + local
+        settings + sites + maps + limits + pairs + local
     }
 
     /// The rows of the tunnel table: every tunnel of the network, then the
@@ -440,6 +443,7 @@ impl Draft {
                 limit: network.tunnel_limit(a, b).cloned(),
                 entry: network.tunnels.iter().position(|t| t.is(a, b)),
                 servers: Some(servers),
+                encrypted: network.tunnel_encrypted(a, b),
                 sites: [a, b],
             })
             .collect();
@@ -451,6 +455,7 @@ impl Draft {
                     carries: None,
                     limit: Some(tunnel.vlans.clone()),
                     entry: Some(i),
+                    encrypted: false,
                 });
             }
         }
@@ -538,6 +543,8 @@ pub struct TunnelRow {
     pub limit: Option<VlanSet>,
     /// Index of the limit in `network.tunnels`.
     pub entry: Option<usize>,
+    /// The tunnel runs through WireGuard.
+    pub encrypted: bool,
 }
 
 /// True if `path` is `parent` or lies below it.

@@ -1,6 +1,7 @@
 //! The sites of the network and their VLANs: online and offline, role,
 //! own VLANs, who manages a client, renaming, adding and removing sites,
-//! the VLANs of the network, VLAN mappings and the VLANs of a tunnel.
+//! the VLANs of the network, VLAN mappings, the VLANs of a tunnel and its
+//! encryption.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -9,6 +10,7 @@ use anyhow::{Result, anyhow, bail};
 use wanderlan_core::api::{ConfigTexts, Request};
 use wanderlan_core::config;
 use wanderlan_core::identity::SiteId;
+use wanderlan_core::policy;
 
 use crate::cli::args::{ChangeArgs, MapAction, SiteAction};
 use crate::cli::edit::{
@@ -34,11 +36,14 @@ pub(crate) async fn set_online(
 }
 
 /// `wanderlan role`: makes a site a server or a client of another site.
+/// Its new tunnels run through WireGuard unless `plain`; a client that
+/// moves keeps how its tunnel runs (unless `plain`).
 pub(crate) async fn set_role(
     socket: &Path,
     site: String,
     role: String,
     uplink: Option<String>,
+    plain: bool,
     change: ChangeArgs,
 ) -> Result<ExitCode> {
     let uplink = match (role.as_str(), uplink) {
@@ -51,16 +56,41 @@ pub(crate) async fn set_role(
             bail!("name its server: wanderlan role {site} client <server>")
         }
     };
-    edit_site(socket, &site, change, |entry, known| {
+    edit_network(socket, change, |network, known| {
+        let id = known.find(&site)?;
         let uplink = uplink.as_deref().map(|up| known.find(up)).transpose()?;
         let role = role_text(uplink.map(|up| known.label(up)).as_deref(), false);
+        let Some(entry) = network.site(id) else {
+            bail!("there is no site \"{site}\"");
+        };
         if entry.uplink == uplink {
             return Ok(Edit::Nothing(format!(
                 "{} is already a {role}.",
                 entry.name
             )));
         }
-        entry.uplink = uplink;
+        let encrypt = match uplink {
+            Some(_) if entry.uplink.is_some() => entry.encrypted && !plain,
+            _ => !plain,
+        };
+        let how = if encrypt {
+            "encrypted (WireGuard)"
+        } else {
+            "in the clear"
+        };
+        let tunnels = match uplink {
+            Some(up) => {
+                network.make_client(id, up, encrypt);
+                format!("; its tunnel to {} runs {how}", known.label(up))
+            }
+            None => {
+                network.make_server(id, encrypt);
+                format!("; its tunnels to the other servers run {how}")
+            }
+        };
+        let Some(entry) = network.site_mut(id) else {
+            bail!("there is no site \"{site}\"");
+        };
         // A server has no option of who changes its tunnel.
         if uplink.is_none() {
             entry.changes = config::Changes::default();
@@ -80,7 +110,10 @@ pub(crate) async fn set_role(
             entry.breakout.clear();
             entry.forward.clear();
         }
-        Ok(Edit::Done(format!("{} is a {role}{gone}", entry.name)))
+        Ok(Edit::Done(format!(
+            "{} is a {role}{gone}{tunnels}",
+            entry.name
+        )))
     })
     .await
 }
@@ -229,6 +262,7 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
             address,
             server,
             vlans,
+            plain,
             change,
         } => {
             if let Some(msg) = config::site_name_error(&name) {
@@ -254,15 +288,22 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
                     None => Some(known.me),
                 };
                 let role = role_text(uplink.map(|up| known.label(up)).as_deref(), false);
-                network.sites.push(config::Site {
+                let site = config::Site {
                     vlans: vlans.clone(),
                     // Like an invitation: its server changes its tunnel.
                     changes: config::Changes::Server,
                     uplink,
+                    encrypted: uplink.is_some() && !plain,
                     ..config::Site::new(&name, address)
-                });
+                };
+                let id = site.id;
+                network.sites.push(site);
+                if uplink.is_none() {
+                    network.make_server(id, !plain);
+                }
+                let how = if plain { "plain" } else { "encrypted" };
                 Ok(Edit::Done(format!(
-                    "Site \"{name}\" ({address}, {role}) is added"
+                    "Site \"{name}\" ({address}, {role}, {how}) is added"
                 )))
             })
             .await
@@ -292,13 +333,7 @@ pub(crate) async fn site_command(socket: &Path, action: SiteAction) -> Result<Ex
                     );
                 }
                 let gone: Vec<SiteId> = std::iter::once(id).chain(below).collect();
-                network.sites.retain(|s| !gone.contains(&s.id));
-                let maps = network.maps.len();
-                network.maps.retain(|m| !gone.contains(&m.site));
-                let maps = maps - network.maps.len();
-                network
-                    .tunnels
-                    .retain(|t| !gone.iter().any(|g| t.touches(*g)));
+                let maps = network.remove_sites(&gone);
                 let mut extra = if maps > 0 {
                     format!(" with its {maps} VLAN mapping(s)")
                 } else {
@@ -514,4 +549,148 @@ pub(crate) async fn set_tunnel_vlans(
     };
     let local = running.local.clone();
     send_edit(&client, Some(&running), &network, local, change, &done).await
+}
+
+/// `wanderlan encrypt`: lets one tunnel, or every tunnel this site may
+/// change (`all`), run through WireGuard or in the clear. `words`: the
+/// site or both ends of the tunnel, then `on` or `off`.
+pub(crate) async fn encrypt(
+    socket: &Path,
+    mut words: Vec<String>,
+    all: bool,
+    change: ChangeArgs,
+) -> Result<ExitCode> {
+    let usage = || {
+        format!(
+            "{} or {}",
+            wl("encrypt <site> [<other>] on|off"),
+            wl("encrypt --all on|off")
+        )
+    };
+    let on = match words.pop().as_deref() {
+        Some("on") => true,
+        Some("off") => false,
+        _ => bail!("say \"on\" or \"off\" last: {}", usage()),
+    };
+    let named: Option<(String, Option<String>)> = match (all, words.as_slice()) {
+        (true, []) => None,
+        (false, [site]) => Some((site.clone(), None)),
+        (false, [a, b]) => Some((a.clone(), Some(b.clone()))),
+        (true, _) => bail!("--all names no site: {}", usage()),
+        (false, _) => bail!("name the tunnel: {}", usage()),
+    };
+    let state = if on {
+        "is encrypted"
+    } else {
+        "runs in the clear"
+    };
+    let dry_run = change.dry_run;
+    // Where WireGuard needs its port open, for the tunnels switched on.
+    let mut open: Vec<(String, u16)> = Vec::new();
+    let done = edit_network(socket, change, |network, known| {
+        let tunnels: Vec<[SiteId; 2]> = match &named {
+            None => wanderlan_core::topology::edges(network)
+                .into_iter()
+                .map(|(a, b, _)| [a, b])
+                .collect(),
+            Some((site, None)) => {
+                let id = known.find(site)?;
+                let Some(up) = network.site(id).and_then(|s| s.uplink) else {
+                    bail!(
+                        "\"{}\" is a server: name the other end of the tunnel ({})",
+                        known.label(id),
+                        wl(&format!(
+                            "encrypt {site} <other> {}",
+                            if on { "on" } else { "off" }
+                        ))
+                    );
+                };
+                vec![config::site_pair(id, up)]
+            }
+            Some((a, Some(b))) => {
+                let (a, b) = (known.find(a)?, known.find(b)?);
+                if wanderlan_core::topology::tunnel_vlans(network, a, b).is_none() {
+                    bail!(
+                        "\"{}\" and \"{}\" have no tunnel with each other",
+                        known.label(a),
+                        known.label(b)
+                    );
+                }
+                vec![config::site_pair(a, b)]
+            }
+        };
+        let between = |[a, b]: [SiteId; 2]| {
+            let (a, b) = (known.label(a), known.label(b));
+            if a <= b { (a, b) } else { (b, a) }
+        };
+        let first = tunnels.first().copied().map(between);
+        let (mut switched, mut others) = (Vec::new(), Vec::new());
+        for pair @ [a, b] in tunnels {
+            if network.tunnel_encrypted(a, b) == on {
+                continue;
+            }
+            // Of all of them only those this site may change; one named
+            // tunnel the daemon refuses with its reason.
+            if named.is_none() && !policy::may_change_tunnel(network, a, b, known.me) {
+                others.push(between(pair));
+                continue;
+            }
+            network.set_tunnel_encrypted(a, b, on);
+            switched.push(between(pair));
+            if on {
+                for id in network.wireguard_listeners(a, b) {
+                    let port = config::wireguard_port_for(network.tunnel_port_of(id));
+                    let at = (known.label(id), port);
+                    if !open.contains(&at) {
+                        open.push(at);
+                    }
+                }
+            }
+        }
+        switched.sort();
+        others.sort();
+        let list = |pairs: &[(String, String)]| {
+            pairs
+                .iter()
+                .map(|(a, b)| format!("{a} – {b}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !others.is_empty() {
+            println!(
+                "Left as they are (this site may not change them): {}.",
+                list(&others)
+            );
+        }
+        Ok(
+            match (switched.as_slice(), first.filter(|_| named.is_some())) {
+                ([], Some((a, b))) => Edit::Nothing(format!(
+                    "Nothing to change: the tunnel between {a} and {b} {state} already."
+                )),
+                ([], None) => Edit::Nothing(format!(
+                    "Nothing to change: every tunnel this site may change {state} already."
+                )),
+                ([(a, b)], _) => Edit::Done(format!("The tunnel between {a} and {b} {state}")),
+                (pairs, _) => Edit::Done(format!(
+                    "{} tunnels {} ({})",
+                    pairs.len(),
+                    if on {
+                        "are encrypted"
+                    } else {
+                        "run in the clear"
+                    },
+                    list(pairs)
+                )),
+            },
+        )
+    })
+    .await?;
+    if !dry_run && !open.is_empty() {
+        let at: Vec<String> = open
+            .iter()
+            .map(|(site, port)| format!("{site} (port {port})"))
+            .collect();
+        println!("WireGuard needs UDP open at {}.", at.join(", "));
+    }
+    Ok(done)
 }

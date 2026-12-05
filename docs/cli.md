@@ -18,15 +18,15 @@ every option, and every key of the configuration files; `wanderlan
 | `wanderlan log [-f\|--follow] [--json]` | Event log; `--json`: each event as a JSON object on a line of its own, also with `-f` |
 | `wanderlan vlan <vid> [--json]` | Traffic of one VLAN on every port of this site now, its counters and MAC addresses (with the IP address, name and vendor of each device) |
 | `wanderlan macs [FILTER] [--json]` | The learned MAC addresses grouped by VLAN, each with the IP addresses the device sent from, the name of its DHCP request and the vendor of its card (with the package ieee-data); FILTER takes those that match every word, as the search of the MAC table in the terminal UI (a MAC also as `5254.0012.3456`, a part of an IP address, a name, vendor, port or site; `vlan:20`) |
-| `wanderlan invite [--name N] [--vlans V] [--native VID] [--map SOURCE:MAPPED]... [--changes server\|client\|both] [--valid DURATION\|never]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>` |
+| `wanderlan invite [--name N] [--vlans V] [--native VID] [--map SOURCE:MAPPED]... [--changes server\|client\|both] [--valid DURATION\|never] [--plain]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>`. The tunnel of the new site runs through WireGuard unless `--plain` |
 | `wanderlan invite list [--json]` / `wanderlan invite delete <code>` | Open invitations of this site |
 | `wanderlan new [--name N] [--address IP] [--trunk IF] [--vlans V] [--confirm]` | Start a new network with this site (on an unconfigured site), like the setup wizard; `--address` IPv4 or IPv6 (the network then runs over that family) |
 | `wanderlan join <address>[:port] <code> [--name N] [--trunk IF]` | Join a network (on an unconfigured site); an IPv6 address with a port in brackets: `[2001:db8::1]:51821` |
 | `wanderlan online <site>` / `wanderlan offline <site>` | Take a site online or offline |
 | `wanderlan manage <site> [server\|client\|both]` | Who changes the tunnel of a client to its server (without a value: who does now) |
 | `wanderlan rename <site> <new-name>` | Rename a site: this site always, a client of this site too |
-| `wanderlan role <site> server\|client <server>` | Make a site a server or a client |
-| `wanderlan site add <name> <address> [--server S\|none] [--vlans V]` | Add a site by hand (default: a client of this site, changed by it) |
+| `wanderlan role <site> server\|client <server> [--plain]` | Make a site a server or a client; its new tunnels run through WireGuard unless `--plain` (a client that moves keeps how its tunnel runs) |
+| `wanderlan site add <name> <address> [--server S\|none] [--vlans V] [--plain]` | Add a site by hand (default: a client of this site, changed by it; its tunnel through WireGuard unless `--plain`) |
 | `wanderlan site address <name> <address>` | The address a site is reached at in the transport network (its server decides) |
 | `wanderlan site remove <name> [--with-clients]` | Remove a site with its mappings (with its clients and theirs only with `--with-clients`: a server gone for good) |
 | `wanderlan site vlans <name> <vlans\|default>` | The VLANs of a site |
@@ -39,6 +39,7 @@ every option, and every key of the configuration files; `wanderlan
 | `wanderlan trunk <site> <interfaces\|default>` | Trunk ports of the tunnel to a site, or (this site's name) of the default trunk; several separated by commas |
 | `wanderlan own-vlans <site> <vlans\|none>` | Own VLANs of a site (trunk and its own clients only) |
 | `wanderlan tunnel-vlans <site> <site> <vlans\|all\|none>` | The most the tunnel between two sites carries |
+| `wanderlan encrypt <site> [<site>] on\|off` / `wanderlan encrypt --all on\|off` | Let a tunnel run through WireGuard or in the clear: one site the tunnel of a client to its server, two sites the tunnel between them, `--all` every tunnel this site may change (it names the others). UDP on the tunnel port + 1 (51823) must be open at the server of a client, at both servers between servers |
 | `wanderlan breakout [<site> <vlans> on\|off [--uplink IF\|auto] [--except NETS\|none] [--upnp on\|off] [--natpmp on\|off]]` / `wanderlan breakout [--json]` | Local breakout of VLANs of a site; without arguments the breakouts of this site, the ports its devices opened (UPnP) and its uplinks (`--json`: `breakout`, `client_breakouts` and `uplinks` of the status). `--natpmp off`: UPnP alone (NAT-PMP takes the sender address on trust) |
 | `wanderlan upnp [list [--json]]` / `wanderlan upnp close <vlan> tcp\|udp <port>` / `wanderlan upnp close <vlan> <device>` | The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing one port or every port of a device (a device that still wants one asks again; for good: `--upnp off`) |
 | `wanderlan forward [list [--json]\|add <site> <vlan> <tcp\|udp\|both> <port[-port]> <device[:port]> [--name N] [--from NETS] [--uplink IF\|auto] [--reflection on\|off] [--off]]` | [Port forwards](port-forwards.md) of a client; without arguments those of the network, for this site whether each is open (`--json`: a list with the site and number of each, and `state` for those of this site) |
@@ -62,7 +63,7 @@ every option, and every key of the configuration files; `wanderlan
 
 Commands that change the configuration (`apply`, `new`, `online`,
 `offline`, `manage`, `role`, `rename`, `site`, `vlans`, `map`, `trunk`,
-`own-vlans`, `tunnel-vlans`, `breakout`, `forward`, `settings`, `revert`) take the
+`own-vlans`, `tunnel-vlans`, `encrypt`, `breakout`, `forward`, `settings`, `revert`) take the
 same three flags: `--confirm` confirms right away, except where the change
 attaches a trunk port that carries the box's addresses, its default route
 or the tunnel packets (one is attached already where it is in a trunk of

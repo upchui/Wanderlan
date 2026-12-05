@@ -376,6 +376,11 @@ pub struct SiteRules {
     /// list over the API) does not drop it; new ones use `changes`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_self: bool,
+    /// The tunnel of the new site to the inviting site runs in the clear;
+    /// without it through WireGuard (invitations of earlier versions too:
+    /// a new tunnel is encrypted).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain: bool,
     /// How long the invitation is valid, in seconds (asked for with the
     /// rules, kept with the invitation); 0: until it is used or deleted;
     /// none: [`INVITE_VALID_SECS`].
@@ -454,6 +459,9 @@ impl SiteRules {
             Changes::Server => {}
             Changes::Client => parts.push("changes its tunnel itself (only the client)".into()),
             Changes::Both => parts.push("may change itself too".into()),
+        }
+        if self.plain {
+            parts.push("its tunnel in the clear (no WireGuard)".into());
         }
         if parts.is_empty() {
             "defaults of the network".into()

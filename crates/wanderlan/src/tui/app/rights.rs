@@ -157,6 +157,26 @@ impl App {
         false
     }
 
+    /// True if this site may switch the encryption of the tunnel between
+    /// `a` and `b` (whoever may change the tunnel); otherwise says why not
+    /// unless `quiet`.
+    pub(super) fn may_encrypt(&mut self, a: SiteId, b: SiteId, quiet: bool) -> bool {
+        let Some(running) = self.running.as_ref() else {
+            return true;
+        };
+        let (Some(network), Some(me)) = (running.network.as_ref(), running.local.self_id) else {
+            return true;
+        };
+        if policy::may_change_tunnel(network, a, b, me) {
+            return true;
+        }
+        if !quiet {
+            let text = policy::why_not_encrypt(network, a, b, me);
+            self.say(MessageKind::Error, text);
+        }
+        false
+    }
+
     /// True if this site may change the VLANs of the network; otherwise
     /// says why not.
     pub(super) fn may_change_network_vlans(&mut self) -> bool {

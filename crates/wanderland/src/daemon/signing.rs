@@ -112,9 +112,10 @@ pub(super) struct Signing {
     /// Sites that got another identity without a valid signature (taken
     /// over in stage 1): what is theirs this site does not sign on its own.
     pub(super) doubtful: BTreeSet<SiteId>,
-    /// The sites and tunnel limits a change of this site (or of a client it
-    /// passed on) added, until its uplink or the other servers have it: an
-    /// uplink that refuses the change sets them back without a tombstone.
+    /// The sites, tunnel limits and encrypted tunnels a change of this site
+    /// (or of a client it passed on) added, until its uplink or the other
+    /// servers have it: an uplink that refuses the change sets them back
+    /// without a tombstone.
     pub(super) added: BTreeSet<Unit>,
     /// The parts a change of this site (or of a client it took over)
     /// changed, with the number of the record each had before, until a
@@ -419,7 +420,7 @@ impl Controller {
         // What this site added itself (its uplink may set it back).
         if own && let Some(old) = previous {
             for unit in signed::units(network) {
-                if matches!(unit, Unit::Site(_) | Unit::Limit(_))
+                if matches!(unit, Unit::Site(_) | Unit::Limit(_) | Unit::Encrypted(_))
                     && signed::content(old, &unit).is_none()
                 {
                     self.signing.added.insert(unit);
@@ -443,7 +444,9 @@ impl Controller {
         let filled = match self.own_id() {
             Some(id) => {
                 let doubted = |u: &Unit| match *u {
-                    Unit::Limit([a, b]) => doubtful.contains(&a) || doubtful.contains(&b),
+                    Unit::Limit([a, b]) | Unit::Encrypted([a, b]) => {
+                        doubtful.contains(&a) || doubtful.contains(&b)
+                    }
                     _ => u.site().is_some_and(|s| doubtful.contains(&s)),
                 };
                 let fill: Vec<Unit> = self
@@ -660,7 +663,7 @@ impl Controller {
                 signed::units(network)
                     .into_iter()
                     .filter(|u| {
-                        matches!(u, Unit::Site(_) | Unit::Limit(_))
+                        matches!(u, Unit::Site(_) | Unit::Limit(_) | Unit::Encrypted(_))
                             && signed::content(&cfg.network, u).is_none()
                     })
                     .collect()

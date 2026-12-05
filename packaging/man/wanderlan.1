@@ -79,7 +79,7 @@ sites have the same name the name with the start of the identity
 VLANs are written like \fB10,20\fR, \fB10\-20\fR or \fBnative,30\-40\fR
 (\fBnative\fR: the untagged traffic).
 .SS "Applying a change"
-The commands that change the configuration (\fBapply\fR, \fBonline\fR, \fBoffline\fR, \fBmanage\fR, \fBrename\fR, \fBrole\fR, \fBown\-vlans\fR, \fBbreakout\fR, \fBtunnel\-vlans\fR, \fBsite\fR, \fBvlans\fR, \fBmap\fR, \fBsettings\fR, \fBtrunk\fR, \fBnew\fR, \fBforward\fR, \fBrevert\fR) take these flags:
+The commands that change the configuration (\fBapply\fR, \fBonline\fR, \fBoffline\fR, \fBmanage\fR, \fBrename\fR, \fBrole\fR, \fBown\-vlans\fR, \fBbreakout\fR, \fBtunnel\-vlans\fR, \fBencrypt\fR, \fBsite\fR, \fBvlans\fR, \fBmap\fR, \fBsettings\fR, \fBtrunk\fR, \fBnew\fR, \fBforward\fR, \fBrevert\fR) take these flags:
 .TP
 \fB\-\-confirm\fR
 Confirm the change right away.
@@ -301,7 +301,7 @@ Default: \fB5\fR.
 Print JSON.
 .SS "wanderlan invite"
 .SY "wanderlan invite"
-[\fBlist\fR|\fBdelete\fR] [\fB\-\-name\fR\ \fINAME\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-native\fR\ \fINATIVE\fR] [\fB\-\-map\fR\ \fISOURCE:MAPPED\fR]... [\fB\-\-changes\fR\ \fBserver\fR|\fBclient\fR|\fBboth\fR] [\fB\-\-valid\fR\ \fIDURATION\fR]
+[\fBlist\fR|\fBdelete\fR] [\fB\-\-name\fR\ \fINAME\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-native\fR\ \fINATIVE\fR] [\fB\-\-map\fR\ \fISOURCE:MAPPED\fR]... [\fB\-\-changes\fR\ \fBserver\fR|\fBclient\fR|\fBboth\fR] [\fB\-\-valid\fR\ \fIDURATION\fR] [\fB\-\-plain\fR]
 .YS
 .PP
 Invite a new site: prints the command to run there.
@@ -325,6 +325,9 @@ Who changes the tunnel of the new site later (its VLANs, mappings, breakouts, po
 .TP
 \fB\-\-valid\fR\ \fIDURATION\fR
 How long the invitation is valid, e.g. 2h or 7d, or "never" (until it is used or deleted). Default: 24h.
+.TP
+\fB\-\-plain\fR
+The tunnel of the new site runs in the clear, not through WireGuard (in a LAN, for full speed); \fBwanderlan encrypt\fR switches it later.
 .SS "wanderlan invite list"
 .SY "wanderlan invite list"
 [\fB\-\-json\fR]
@@ -403,10 +406,12 @@ Its new name (a\-z, 0\-9 and \-, at most 12 characters).
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .SS "wanderlan role"
 .SY "wanderlan role"
-\fISITE\fR \fBserver\fR|\fBclient\fR [\fISERVER\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+\fISITE\fR \fBserver\fR|\fBclient\fR [\fISERVER\fR] [\fB\-\-plain\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
 Make a site a server (connected with the other servers) or a client of another site (its only tunnel leads there).
+.PP
+Its new tunnels run through WireGuard unless \fB\-\-plain\fR: those of a site made a server to the other servers, the one of a site made a client to its server. A client that moves to another server keeps how its tunnel runs (\fB\-\-plain\fR makes it plain).
 .PP
 Examples: \fBwanderlan role marcel client alex\fR, \fBwanderlan role dc server\fR.
 .TP
@@ -418,6 +423,9 @@ The site.
 .TP
 \fISERVER\fR
 For "client": its server, the site it is plugged into.
+.TP
+\fB\-\-plain\fR
+Its new tunnels run in the clear, not through WireGuard.
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
@@ -493,6 +501,27 @@ VLANs, e.g. 30\-40; "all" (no limit) or "none".
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan encrypt"
+.SY "wanderlan encrypt"
+\fISITE\fR... [\fB\-\-all\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Let a tunnel run through WireGuard ("on") or in the clear ("off").
+.PP
+One site: the tunnel of a client to its server; two sites: the tunnel between them (two servers, or a client and its server); \fB\-\-all\fR: every tunnel this site may change (it names the others). Who may is who changes the tunnel otherwise: as the option of the client says (\fBwanderlan manage\fR), between servers every server.
+.PP
+An encrypted tunnel needs UDP on the tunnel port + 1 (51823 by default) open at the end that listens: at the server of a client (the client connects, also from behind NAT), at both servers between servers. New tunnels are encrypted unless made with \fB\-\-plain\fR (\fBwanderlan invite\fR, \fBwanderlan role\fR, \fBwanderlan site add\fR).
+.PP
+Examples: \fBwanderlan encrypt natc1 on\fR, \fBwanderlan encrypt site2 site3 off\fR, \fBwanderlan encrypt \-\-all on \-\-confirm\fR.
+.TP
+\fISITE\fR
+The site (a client: its tunnel to its server), or both ends of the tunnel; then "on" or "off". With \-\-all only "on" or "off".
+.TP
+\fB\-\-all\fR
+Every tunnel this site may change.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .SS "wanderlan site"
 .SY "wanderlan site"
 \fBadd\fR|\fBremove\fR|\fBvlans\fR|\fBaddress\fR
@@ -503,7 +532,7 @@ Sites by hand: add one, remove one, or set its VLANs. A new site usually joins w
 Examples: \fBwanderlan site add lab 10.8.0.5 \-\-server hq \-\-vlans 10,20\fR, \fBwanderlan site vlans lab default\fR, \fBwanderlan site remove lab\fR.
 .SS "wanderlan site add"
 .SY "wanderlan site add"
-\fINAME\fR \fIADDRESS\fR [\fB\-\-server\fR\ \fISERVER\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+\fINAME\fR \fIADDRESS\fR [\fB\-\-server\fR\ \fISERVER\fR] [\fB\-\-vlans\fR\ \fIVLANS\fR] [\fB\-\-plain\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
 Add a site by hand: online right away and managed by this site.
@@ -520,6 +549,9 @@ The site it is a client of (its only tunnel leads there); "none": a server. Defa
 \fB\-\-vlans\fR\ \fIVLANS\fR
 Its VLANs, e.g. 10,20; default: those of the network.
 .TP
+\fB\-\-plain\fR
+Its tunnel runs in the clear, not through WireGuard (a server: its tunnels to the other servers).
+.TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .SS "wanderlan site remove"
@@ -527,7 +559,7 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 \fINAME\fR [\fB\-\-with\-clients\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
-Remove a site with its VLAN mappings and tunnel limits (with its clients only with \-\-with\-clients).
+Remove a site with its VLAN mappings and the limits and encryption of its tunnels (with its clients only with \-\-with\-clients).
 .PP
 Also called \fBrm\fR or \fBdelete\fR.
 .TP
@@ -1069,7 +1101,7 @@ The default UDP port of the tunnels (VXLAN). Default: \fBthe control port + 1 (5
 \fBrevision\fR = \fIinteger\fR
 The revision counter of the sync; raised by the daemon. Default: \fB0\fR.
 .SS "network.toml: [site.\(dq<identity>\(dq]"
-One table per site, named by the identity of its box (its public key, 44 characters; the daemon writes the name as a comment next to it). A server holds every site, a client only itself, its server and the sites below it. Edited by hand, a file may name a site by its name: as the table of a new site (\fB[site.lab]\fR with its address), or in \fBserver\fR and \fBtunnel_vlans\fR (a name only one site has); the daemon writes the identities back.
+One table per site, named by the identity of its box (its public key, 44 characters; the daemon writes the name as a comment next to it). A server holds every site, a client only itself, its server and the sites below it. Edited by hand, a file may name a site by its name: as the table of a new site (\fB[site.lab]\fR with its address), or in \fBserver\fR, \fBtunnel_vlans\fR and \fBencrypted_tunnels\fR (a name only one site has); the daemon writes the identities back.
 .TP
 \fBname\fR = \fIstring\fR
 What the site is called: \fBa\-z\fR, \fB0\-9\fR and \fB\-\fR, at most 12 characters. Two sites with identities may have the same one.
@@ -1086,6 +1118,9 @@ Of a client: who changes its tunnel to its server (its VLANs, mappings, the VLAN
 \fBonline\fR = \fIboolean\fR
 \fBfalse\fR: the tunnels of the site stay down. A site that joins starts with \fBfalse\fR. Default: \fBtrue\fR.
 .TP
+\fBencrypted\fR = \fIboolean\fR
+Of a client: \fBtrue\fR, its tunnel to its server runs through WireGuard (UDP on the tunnel port + 1 of the server, the VXLAN inside it on the tunnel port + 2); missing or \fBfalse\fR: in the clear. Changed like the rest of its tunnel (\fBchanges\fR). New tunnels are encrypted unless made with \fB\-\-plain\fR; \fBwanderlan encrypt\fR switches it. At a server: a warning (no effect). Default: \fBfalse\fR.
+.TP
 \fBvlans\fR = \fIVLANs\fR
 The VLANs this site takes part in. Default: \fBnetwork.vlans\fR.
 .TP
@@ -1097,6 +1132,9 @@ The VLAN mappings of a client: \fB{ <source VLAN> = <mapped VLAN> }\fR. The sour
 .TP
 \fBtunnel_vlans\fR = \fItable\fR
 The most the tunnel to another site carries (on top of the VLANs of both sites), by the identity of that site, e.g. \fB{ "Hq7pR2mT\[u2026]=" = "30\-40" }\fR; \fB"none"\fR: no VLAN at all. At one of the two sites.
+.TP
+\fBencrypted_tunnels\fR = \fIarray of identities\fR
+Of a server: the other servers whose tunnel with it runs through WireGuard, e.g. \fB["Hq7pR2mT\[u2026]="]\fR; the others run in the clear. At one of the two servers. Every server may change it (\fBwanderlan encrypt\fR). Of a server and its client: a warning (\fBencrypted\fR at the client counts).
 .TP
 \fBbreakout\fR = \fItable\fR
 The local breakout of VLANs of a client (not of a server): \fB{ <VLAN> = { \[u2026] } }\fR, the VLAN by its ID in the network (untagged: 1), e.g. \fB{ 10 = {}, 20 = { uplink = "ens20", except = ["203.0.113.0/24"] } }\fR; the keys of each VLAN are below. Older sites do not read a network with it: update all sites first.

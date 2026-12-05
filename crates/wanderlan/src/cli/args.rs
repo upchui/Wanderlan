@@ -276,6 +276,11 @@ pub enum Command {
     /// Make a site a server (connected with the other servers) or a client
     /// of another site (its only tunnel leads there).
     ///
+    /// Its new tunnels run through WireGuard unless `--plain`: those of a
+    /// site made a server to the other servers, the one of a site made a
+    /// client to its server. A client that moves to another server keeps
+    /// how its tunnel runs (`--plain` makes it plain).
+    ///
     /// Examples: `wanderlan role marcel client alex`, `wanderlan role dc server`.
     Role {
         /// The site.
@@ -286,6 +291,9 @@ pub enum Command {
         /// For "client": its server, the site it is plugged into.
         #[arg(value_name = "SERVER")]
         uplink: Option<String>,
+        /// Its new tunnels run in the clear, not through WireGuard.
+        #[arg(long)]
+        plain: bool,
         #[command(flatten)]
         change: ChangeArgs,
     },
@@ -360,6 +368,33 @@ pub enum Command {
         other: String,
         /// VLANs, e.g. 30-40; "all" (no limit) or "none".
         vlans: String,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+    /// Let a tunnel run through WireGuard ("on") or in the clear ("off").
+    ///
+    /// One site: the tunnel of a client to its server; two sites: the tunnel
+    /// between them (two servers, or a client and its server); `--all`:
+    /// every tunnel this site may change (it names the others). Who may is
+    /// who changes the tunnel otherwise: as the option of the client says
+    /// (`wanderlan manage`), between servers every server.
+    ///
+    /// An encrypted tunnel needs UDP on the tunnel port + 1 (51823 by
+    /// default) open at the end that listens: at the server of a client
+    /// (the client connects, also from behind NAT), at both servers between
+    /// servers. New tunnels are encrypted unless made with `--plain`
+    /// (`wanderlan invite`, `wanderlan role`, `wanderlan site add`).
+    ///
+    /// Examples: `wanderlan encrypt natc1 on`, `wanderlan encrypt site2 site3 off`,
+    /// `wanderlan encrypt --all on --confirm`.
+    Encrypt {
+        /// The site (a client: its tunnel to its server), or both ends of
+        /// the tunnel; then "on" or "off". With --all only "on" or "off".
+        #[arg(value_name = "SITE", num_args = 1..=3, required = true)]
+        words: Vec<String>,
+        /// Every tunnel this site may change.
+        #[arg(long)]
+        all: bool,
         #[command(flatten)]
         change: ChangeArgs,
     },
@@ -763,6 +798,10 @@ pub struct RuleArgs {
     /// it is used or deleted). Default: 24h.
     #[arg(long, value_name = "DURATION", value_parser = parse_validity)]
     valid: Option<u64>,
+    /// The tunnel of the new site runs in the clear, not through WireGuard
+    /// (in a LAN, for full speed); `wanderlan encrypt` switches it later.
+    #[arg(long)]
+    plain: bool,
 }
 
 impl RuleArgs {
@@ -774,6 +813,7 @@ impl RuleArgs {
             translations: self.maps,
             changes: self.changes.as_deref().and_then(|c| c.parse().ok()),
             valid_secs: self.valid,
+            plain: self.plain,
             ..SiteRules::default()
         }
     }
@@ -827,11 +867,15 @@ pub enum SiteAction {
         /// Its VLANs, e.g. 10,20; default: those of the network.
         #[arg(long)]
         vlans: Option<String>,
+        /// Its tunnel runs in the clear, not through WireGuard (a server:
+        /// its tunnels to the other servers).
+        #[arg(long)]
+        plain: bool,
         #[command(flatten)]
         change: ChangeArgs,
     },
-    /// Remove a site with its VLAN mappings and tunnel limits (with its
-    /// clients only with --with-clients).
+    /// Remove a site with its VLAN mappings and the limits and encryption
+    /// of its tunnels (with its clients only with --with-clients).
     #[command(alias = "rm", alias = "delete")]
     Remove {
         /// The site.
@@ -1082,6 +1126,15 @@ mod tests {
             parse(&["breakout", "--json"]),
             Some(Command::Breakout { json: true, .. })
         ));
+        assert!(matches!(
+            parse(&["encrypt", "natc1", "site3", "on", "--confirm"]),
+            Some(Command::Encrypt { words, all: false, change: ChangeArgs { confirm: true, .. } })
+                if words == ["natc1", "site3", "on"]
+        ));
+        assert!(matches!(
+            parse(&["encrypt", "--all", "off"]),
+            Some(Command::Encrypt { all: true, .. })
+        ));
         for wrong in [
             &["site", "add", "lab", "lab.example"][..],
             &["map", "del", "lab", "5000"],
@@ -1097,6 +1150,8 @@ mod tests {
             &["breakout", "--json", "--upnp", "on"],
             &["breakout", "--json", "--confirm"],
             &["settings", "--json", "--dry-run"],
+            &["encrypt"],
+            &["encrypt", "a", "b", "c", "on"],
         ] {
             assert!(
                 Args::try_parse_from(std::iter::once("wanderlan").chain(wrong.iter().copied()))

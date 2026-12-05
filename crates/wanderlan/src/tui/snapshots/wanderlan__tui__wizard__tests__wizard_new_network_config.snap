@@ -1,6 +1,5 @@
 ---
 source: crates/wanderlan/src/tui/wizard.rs
-assertion_line: 619
 expression: render_network(&network)
 ---
 # wanderlan network configuration, shared by all sites.
@@ -13,6 +12,8 @@ expression: render_network(&network)
 # changes the tunnel to it ("server", "client" or "both");
 # map = { <source VLAN> = <VLAN on its trunk, or "native"> };
 # tunnel_vlans = { "<other site>" = <the most that tunnel carries> };
+# encrypted = true: the tunnel of a client to its server runs through WireGuard;
+# encrypted_tunnels = ["<other server>"]: so do these tunnels of a server.
 # breakout = { <VLAN> = { uplink = <interface>, except = [<networks>], upnp = true,
 # natpmp = false } }:
 # at a client, the public destinations of the VLAN leave through its own uplink.

@@ -267,6 +267,7 @@ fn invitations() {
                     }],
                     changes: Some(wanderlan_core::config::Changes::Both),
                     allow_self: false,
+                    plain: false,
                     valid_secs: None,
                 },
             ),

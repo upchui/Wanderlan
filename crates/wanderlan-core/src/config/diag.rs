@@ -89,6 +89,12 @@ impl FieldPath {
         Self(format!("tunnel[{index}].{field}"))
     }
 
+    /// A pair of servers whose tunnel is encrypted (an entry of
+    /// `encrypted_tunnels`).
+    pub fn encrypted(index: usize) -> Self {
+        Self(format!("encrypted[{index}]"))
+    }
+
     /// A top-level key of `local.toml`.
     pub fn local(field: &str) -> Self {
         Self(field.to_string())

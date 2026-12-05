@@ -250,6 +250,8 @@ impl Form {
                 _ => (true, true, true),
             };
         let itself = existing.is_some_and(|s| Some(s.id) == me);
+        // A client: its tunnel; a new site or a server: its new tunnels.
+        let encrypted = existing.is_none_or(|s| s.uplink.is_none() || s.encrypted);
         let mut fields = vec![
             Field::text(
                 "name",
@@ -286,6 +288,10 @@ impl Form {
                 choices,
                 current,
             ),
+            encryption_field(
+                encrypted,
+                "of a client: its tunnel; made a server: its tunnels to the other servers (those of a server: w in VLANs, t)",
+            ),
             own_vlans_field(existing),
         ];
         // How this box's tunnel to it runs (local.toml), whatever the
@@ -309,7 +315,9 @@ impl Form {
         for f in &mut fields {
             let (allowed, who) = match f.key {
                 "address" | "server" => (may_manage, "its server decides this"),
-                "vlans" | "changes" => (may_change, "only as its option Changes says"),
+                "vlans" | "changes" | "encrypted" => {
+                    (may_change, "only as its option Changes says")
+                }
                 "name" => (may_rename, "only the site itself or its server renames it"),
                 "own_vlans" => (
                     itself || may_change,
@@ -355,6 +363,10 @@ impl Form {
                 Changes::ALL.iter().map(|c| c.label().to_string()).collect(),
                 Changes::Server.label(),
             ),
+            encryption_field(
+                true,
+                "its tunnel to this site; plain: in a LAN, for full speed",
+            ),
             Field::text(
                 "valid",
                 "Valid",
@@ -385,6 +397,7 @@ impl Form {
             translations: parse_translations(&self.value("translations")).unwrap_or_default(),
             changes: self.value("changes").parse().ok(),
             valid_secs: text("valid").and_then(|v| crate::cli::parse_validity(&v).ok()),
+            plain: self.value("encrypted") == PLAIN,
             ..SiteRules::default()
         }
     }
@@ -770,16 +783,22 @@ impl Form {
                 }
             })
             .unwrap_or_default();
-        let fields = vec![Field::text(
-            "vlans",
-            "VLANs",
-            "empty: all VLANs both sites have; e.g. 30-40 or none",
-            value,
-        )];
+        let fields = vec![
+            Field::text(
+                "vlans",
+                "VLANs",
+                "empty: all VLANs both sites have; e.g. 30-40 or none",
+                value,
+            ),
+            encryption_field(
+                draft.network.tunnel_encrypted(a, b),
+                "WireGuard: UDP on the tunnel port + 1 open where it listens (w in the table switches it)",
+            ),
+        ];
         let (la, lb) = (draft.network.label(a), draft.network.label(b));
         Self::new(
             FormKind::TunnelVlans(a, b),
-            format!("VLANs of the tunnel {la} – {lb}"),
+            format!("Tunnel {la} – {lb}"),
             fields,
             draft,
         )
@@ -1290,6 +1309,7 @@ impl Form {
                     );
                     return None;
                 }
+                let encrypt = self.value("encrypted") != PLAIN;
                 // What was not touched stays as it is now: a sync may have
                 // changed it since the form was opened.
                 let touched = |key: &str| self.field(key).is_some_and(|f| f.touched);
@@ -1322,6 +1342,18 @@ impl Form {
                         if site.uplink.is_none() {
                             site.changes = Changes::default();
                         }
+                        // The tunnel of a client as chosen; one made a
+                        // client or a server gets its new tunnels so below.
+                        site.encrypted = if touched("encrypted") && site.uplink.is_some() {
+                            encrypt
+                        } else {
+                            slot.encrypted
+                        };
+                        let role = match (slot.uplink, site.uplink) {
+                            (None, Some(up)) => Some(Some(up)),
+                            (Some(_), None) => Some(None),
+                            _ => None,
+                        };
                         // Its identity is the box's, its ports are its own,
                         // its breakouts and port forwards have views of
                         // their own: kept; only as a server it has none
@@ -1351,6 +1383,11 @@ impl Form {
                         };
                         site.name.clone_from(&slot.name);
                         let old = std::mem::replace(slot, site);
+                        match role {
+                            Some(Some(up)) => candidate.network.make_client(old.id, up, encrypt),
+                            Some(None) => candidate.network.make_server(old.id, encrypt),
+                            None => {}
+                        }
                         if old.name != name {
                             candidate.rename_site(old.id, &name);
                         }
@@ -1368,6 +1405,7 @@ impl Form {
                             );
                             return None;
                         }
+                        let id = site.id;
                         candidate.network.sites.push(Site {
                             changes: if uplink.is_some() {
                                 changes
@@ -1376,8 +1414,12 @@ impl Form {
                             },
                             uplink,
                             own_vlans,
+                            encrypted: uplink.is_some() && encrypt,
                             ..site
                         });
+                        if uplink.is_none() {
+                            candidate.network.make_server(id, encrypt);
+                        }
                     }
                 }
             }
@@ -1465,6 +1507,11 @@ impl Form {
                     },
                 };
                 candidate.network.set_tunnel_limit(a, b, limit);
+                // As it is now unless chosen (a sync may have switched it).
+                if self.field("encrypted").is_some_and(|f| f.touched) {
+                    let on = self.value("encrypted") != PLAIN;
+                    candidate.network.set_tunnel_encrypted(a, b, on);
+                }
             }
             // Only the fields of the form (see `Form::local`).
             FormKind::Local if self.field("self").is_some() => {
@@ -1755,11 +1802,13 @@ impl Form {
             .map(|n| SiteId::from_bytes([n; 32]))
             .find(|id| candidate.network.site(*id).is_none())
             .unwrap_or(SiteId::from_bytes([0xa5; 32]));
+        let rules = self.invite_rules();
         candidate.network.sites.push(Site {
             id,
             vlans,
             online: false,
-            changes: self.invite_rules().changes(),
+            changes: rules.changes(),
+            encrypted: !rules.plain,
             uplink: candidate.local.self_id,
             ..Site::new(&site_name, address)
         });
@@ -1997,6 +2046,21 @@ fn own_vlans_field(site: Option<&Site>) -> Field {
 /// The "Server" choice of a server.
 const NO_SERVER: &str = "none (a server)";
 
+/// The choices of the field of the encryption of a tunnel.
+const ENCRYPTED: &str = "encrypted (WireGuard)";
+const PLAIN: &str = "plain";
+
+/// The field `encrypted`: encrypted (WireGuard) or plain.
+fn encryption_field(encrypted: bool, hint: &str) -> Field {
+    Field::choice(
+        "encrypted",
+        "Encryption",
+        hint,
+        vec![ENCRYPTED.to_string(), PLAIN.to_string()],
+        if encrypted { ENCRYPTED } else { PLAIN },
+    )
+}
+
 /// What "Tunnel from here" of a site sets.
 const TUNNEL_FROM_HERE_HINT: &str = "this box's tunnel to it: auto (direct where the other end \
     is reached, else through NAT) or nat (always through NAT, one flow); only on this box";
@@ -2068,7 +2132,15 @@ mod tests {
         let form = Form::site(&d, None);
         assert_eq!(
             form.fields.iter().map(|f| f.key).collect::<Vec<_>>(),
-            ["name", "address", "vlans", "server", "changes", "own_vlans"]
+            [
+                "name",
+                "address",
+                "vlans",
+                "server",
+                "changes",
+                "encrypted",
+                "own_vlans"
+            ]
         );
         assert_eq!(
             form.value("changes"),

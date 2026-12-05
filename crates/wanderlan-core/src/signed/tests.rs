@@ -178,6 +178,49 @@ fn a_plain_tunnel_keeps_its_content_and_its_signatures() {
     assert!(record.verifies(&copied));
 }
 
+/// The encryption of a tunnel between servers is a unit of its own: the
+/// records of the network stay, every server signs it.
+#[test]
+fn every_server_signs_the_encryption_of_a_tunnel_between_servers() {
+    let old = network();
+    let stored = signed(&old, 10);
+    let pair = Unit::Encrypted(crate::config::site_pair(id(1), id(4)));
+    assert_eq!(Unit::parse(&pair.to_string()), Some(pair));
+    assert_eq!(content(&old, &pair), None);
+    let mut new = old.clone();
+    new.revision = 11;
+    new.set_tunnel_encrypted(id(4), id(1), true);
+    assert_eq!(content(&new, &pair).as_deref(), Some("on"));
+    assert_eq!(changes(&old, &new, &[]), vec![pair]);
+    assert!(stored.missing(&new, id(2)) == vec![pair], "the rest holds");
+    // b, a server, switches the tunnel of a and d; c, a client, may not.
+    let mut received = stored.clone();
+    received.insert(sign(&new, pair, 11, 3));
+    let found = check(&change(&old, &new, &received, &stored, 2));
+    assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+    received.insert(sign(&new, pair, 11, 4));
+    let found = check(&change(&old, &new, &received, &stored, 2));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // Off again: a tombstone of the pair, kept as history.
+    let mut after = stored.clone();
+    after.insert(sign(&new, pair, 11, 4));
+    let mut off = new.clone();
+    off.revision = 12;
+    off.set_tunnel_encrypted(id(1), id(4), false);
+    let mut received = after.clone();
+    received.insert(sign(&off, pair, 12, 2));
+    assert!(
+        check(&change(&new, &off, &received, &after, 1))
+            .problems
+            .is_empty()
+    );
+    let tombstone = received.get(&pair).unwrap();
+    assert!(tombstone.is_tombstone(&off) && tombstone.verifies(&off));
+    let mut kept = received.clone();
+    kept.settle(&off);
+    assert!(kept.get(&pair).is_some());
+}
+
 #[test]
 fn the_units_a_change_touches() {
     let old = network();

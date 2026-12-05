@@ -199,6 +199,9 @@ pub enum AskAction {
     DeleteForward(SiteId, wanderlan_core::config::Forward),
     /// Re-enable a port blocked by the loop guard.
     Unblock(String),
+    /// Let every tunnel this site may change run through WireGuard
+    /// (`true`) or in the clear, in the draft.
+    EncryptAll(bool),
     /// Remove everything wanderlan set up on this site.
     Reset,
     /// Roll the pending change back now.
@@ -233,7 +236,7 @@ impl AskAction {
     pub fn enter_means_yes(&self) -> bool {
         matches!(
             self,
-            Self::DeleteSite(_) | Self::DeleteMap(_) | Self::Unblock(_)
+            Self::DeleteSite(_) | Self::DeleteMap(_) | Self::Unblock(_) | Self::EncryptAll(_)
         )
     }
 }

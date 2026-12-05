@@ -682,6 +682,7 @@ impl App {
             }
             AskAction::Reset => {}
             AskAction::Rollback => self.rollback(fx),
+            AskAction::EncryptAll(on) => self.encrypt_all(on),
             AskAction::DeleteInvite { code, .. } => {
                 fx.push(Effect::Request(Request::DeleteInvite(InviteParams {
                     code,

@@ -31,6 +31,7 @@ pub fn view_for(network: &Network, site: SiteId) -> Network {
             sites: Vec::new(),
             maps: Vec::new(),
             tunnels: Vec::new(),
+            encrypted: Vec::new(),
             ..network.clone()
         };
     };
@@ -45,11 +46,13 @@ pub fn view_for(network: &Network, site: SiteId) -> Network {
             let mut s = s.clone();
             if s.id == uplink {
                 // Seen from here, the uplink is a server; its breakout (as a
-                // client + server, towards its own server) is its own matter.
+                // client + server, towards its own server) is its own matter,
+                // as is the encryption of that tunnel.
                 s.uplink = None;
                 s.breakout.clear();
                 s.forward.clear();
                 s.changes = crate::config::Changes::default();
+                s.encrypted = false;
             }
             s
         })
@@ -60,16 +63,24 @@ pub fn view_for(network: &Network, site: SiteId) -> Network {
         .filter(|m| sites.iter().any(|s| s.id == m.site))
         .cloned()
         .collect();
+    let seen = |id: &SiteId| sites.iter().any(|s| s.id == *id);
     let tunnels = network
         .tunnels
         .iter()
-        .filter(|t| t.sites.iter().all(|id| sites.iter().any(|s| s.id == *id)))
+        .filter(|t| t.sites.iter().all(seen))
         .cloned()
+        .collect();
+    let encrypted = network
+        .encrypted
+        .iter()
+        .filter(|p| p.iter().all(seen))
+        .copied()
         .collect();
     Network {
         sites,
         maps,
         tunnels,
+        encrypted,
         ..network.clone()
     }
 }
@@ -280,11 +291,43 @@ fn merge_named(full: &Network, view: &Network, from: SiteId) -> Result<Network, 
             merged.tunnels.push(tunnel.clone());
         }
     }
-    // A limit towards a site it removed goes with it.
+    // The encryption of its own tunnels between servers as in the view, as
+    // their VLANs.
+    let own_pair = |p: &[SiteId; 2]| {
+        p.iter().any(|s| ids.contains(s))
+            && p.iter().all(|s| view.site(*s).is_some() || ids.contains(s))
+    };
+    let foreign = |n: &Network| -> Vec<[SiteId; 2]> {
+        let mut list: Vec<[SiteId; 2]> = n
+            .encrypted
+            .iter()
+            .filter(|p| !own_pair(p))
+            .copied()
+            .collect();
+        list.sort();
+        list
+    };
+    if foreign(view) != foreign(&expected) {
+        return Err(format!(
+            "\"{me}\" may only change the encryption of its own tunnels"
+        ));
+    }
+    merged
+        .encrypted
+        .retain(|p| !own_pair(p) || view.encrypted.contains(p));
+    for pair in view.encrypted.iter().filter(|p| own_pair(p)) {
+        if !merged.encrypted.contains(pair) {
+            merged.encrypted.push(*pair);
+        }
+    }
+    // A limit or encryption towards a site it removed goes with it.
     let sites: BTreeSet<SiteId> = merged.sites.iter().map(|s| s.id).collect();
     merged
         .tunnels
         .retain(|t| t.sites.iter().all(|s| sites.contains(s)));
+    merged
+        .encrypted
+        .retain(|p| p.iter().all(|s| sites.contains(s)));
 
     Ok(merged)
 }

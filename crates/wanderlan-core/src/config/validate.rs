@@ -35,6 +35,7 @@ pub fn validate(network: &Network, local: Option<&Local>) -> Vec<Diagnostic> {
     v.families(network);
     v.maps(network);
     v.tunnels(network);
+    v.encrypted(network);
     v.passing_on(network);
     if let Some(local) = local.filter(|l| l.is_configured()) {
         v.local(network, local);
@@ -711,6 +712,93 @@ impl Validator {
                     path,
                     format!(
                         "tunnel limit between \"{a}\" and \"{b}\": they have no tunnel with each other; this limit has no effect"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// The encrypted tunnels: each pair of servers once, of two sites that
+    /// are there; a pair without a tunnel or of a client, and the flag of a
+    /// client at a server, have no effect. Room for the two ports above the
+    /// tunnel port at both ends.
+    fn encrypted(&mut self, network: &Network) {
+        let mut seen: BTreeMap<[SiteId; 2], usize> = BTreeMap::new();
+        for (i, pair) in network.encrypted.iter().enumerate() {
+            let path = FieldPath::encrypted(i);
+            let [a_id, b_id] = *pair;
+            let (a, b) = (network.label(a_id), network.label(b_id));
+            if a_id == b_id {
+                self.error(
+                    path,
+                    format!(
+                        "encrypted tunnel: a tunnel connects two sites, not \"{a}\" with itself"
+                    ),
+                );
+                continue;
+            }
+            if let Some(missing) = pair.iter().find(|s| network.site(**s).is_none()) {
+                let missing = network.label(*missing);
+                self.error(
+                    path,
+                    format!("encrypted tunnel between \"{a}\" and \"{b}\": site \"{missing}\" does not exist"),
+                );
+                continue;
+            }
+            if seen
+                .insert(super::model::site_pair(a_id, b_id), i)
+                .is_some()
+            {
+                self.error(
+                    path,
+                    format!(
+                        "the tunnel between \"{a}\" and \"{b}\" is listed as encrypted twice; keep one entry in `encrypted_tunnels`"
+                    ),
+                );
+                continue;
+            }
+            let client = [(a_id, b_id), (b_id, a_id)]
+                .into_iter()
+                .find(|(c, s)| network.site(*c).is_some_and(|c| c.uplink == Some(*s)));
+            if let Some((client, _)) = client {
+                self.warning(
+                    path,
+                    format!(
+                        "encrypted tunnel between \"{a}\" and \"{b}\": \"{}\" is a client, its tunnel is encrypted with `encrypted = true` in its own table; this entry has no effect",
+                        network.label(client)
+                    ),
+                );
+            } else if crate::topology::tunnel_vlans(network, a_id, b_id).is_none() {
+                self.warning(
+                    path,
+                    format!(
+                        "encrypted tunnel between \"{a}\" and \"{b}\": they have no tunnel with each other; this entry has no effect"
+                    ),
+                );
+            }
+        }
+        for (i, site) in network.sites.iter().enumerate() {
+            let name = network.label(site.id);
+            if site.encrypted && site.uplink.is_none() {
+                self.warning(
+                    FieldPath::site_field(i, "encrypted"),
+                    format!(
+                        "site \"{name}\": `encrypted` is for the tunnel of a client to its server and has no effect at a server (the encrypted tunnels between servers are in `encrypted_tunnels`)"
+                    ),
+                );
+            }
+            let tunnel = network.tunnel_port_of(site.id);
+            let encrypted = || {
+                crate::topology::tunnels_for(network, site.id)
+                    .iter()
+                    .any(|t| network.tunnel_encrypted(site.id, t.peer.id))
+            };
+            if tunnel > u16::MAX - 2 && encrypted() {
+                self.error(
+                    FieldPath::site_field(i, "tunnel_port"),
+                    format!(
+                        "site \"{name}\": its tunnel port {tunnel} leaves no room for its encrypted tunnels, which use the two ports after it (WireGuard and the VXLAN inside it); a tunnel port of at most {} does",
+                        u16::MAX - 2
                     ),
                 );
             }

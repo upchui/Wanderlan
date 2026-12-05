@@ -1270,6 +1270,109 @@ fn sites_keep_the_order_of_the_file() {
 }
 
 #[test]
+fn encrypted_tunnels_are_read_written_and_checked() {
+    // Without the keys every tunnel is plain.
+    let plain = parse_network(EXAMPLE_NETWORK_2).unwrap().network.unwrap();
+    assert!(plain.encrypted.is_empty() && plain.sites.iter().all(|s| !s.encrypted));
+    let text = edit(
+        EXAMPLE_NETWORK_2,
+        "\nserver = \"heim\"",
+        "\nencrypted = true\nserver = \"heim\"",
+    );
+    let text = edit(
+        &text,
+        "[site.haus2]\naddress = \"10.8.0.11\"\n",
+        "[site.haus2]\naddress = \"10.8.0.11\"\nencrypted_tunnels = [\"heim\", \"buero\"]\n",
+    );
+    let network = parse_network(&text).unwrap().network.unwrap();
+    let (heim, buero, haus2, haus3) = (
+        "heim".into(),
+        "buero".into(),
+        "haus2".into(),
+        "haus3".into(),
+    );
+    assert!(network.tunnel_encrypted(heim, haus3));
+    assert!(network.tunnel_encrypted(buero, haus2));
+    assert!(!network.tunnel_encrypted(heim, buero));
+    // Written back with the client, between servers at the first one.
+    let rendered = render_network(&network);
+    assert!(
+        rendered.contains("changes = \"both\"\nencrypted = true\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "name = \"heim\"\naddress = \"10.8.0.1\"\nencrypted_tunnels = [\"{}\"]  # haus2\n",
+            pid("haus2")
+        )),
+        "{rendered}"
+    );
+    let again = parse_network(&rendered).unwrap().network.unwrap();
+    assert_eq!(again, network);
+    assert_ne!(fingerprint(&again), fingerprint(&plain));
+
+    for (from, to, contains) in [
+        (
+            "[site.heim]\n",
+            "[site.heim]\nencrypted_tunnels = [\"heim\"]\n",
+            "not \"heim\" with itself",
+        ),
+        (
+            "[site.heim]\n",
+            "[site.heim]\nencrypted_tunnels = [\"nowhere\"]\n",
+            "site \"nowhere\" does not exist",
+        ),
+        (
+            "[site.heim]\n",
+            "[site.heim]\nencrypted_tunnels = [\"buero\"]\n",
+            "listed as encrypted twice",
+        ),
+    ] {
+        let wrong = text.replacen("encrypted_tunnels = [\"heim\", \"buero\"]\n", "", 1);
+        let wrong = edit(
+            &wrong,
+            "[site.buero]\n",
+            "[site.buero]\nencrypted_tunnels = [\"heim\"]\n",
+        );
+        let err = single_error(&edit(&wrong, from, to), LOCAL);
+        assert!(err.message.contains(contains), "{err}");
+        assert!(err.line.is_some(), "{err}");
+    }
+    // No effect: a pair of a client, the flag of a server.
+    let lost = edit(
+        EXAMPLE_NETWORK_2,
+        "[site.heim]\naddress = \"10.8.0.1\"\n",
+        "[site.heim]\naddress = \"10.8.0.1\"\nencrypted = true\nencrypted_tunnels = [\"haus3\"]\n",
+    );
+    let warnings: Vec<String> = load(&lost, LOCAL)
+        .expect("valid")
+        .warnings
+        .into_iter()
+        .map(|w| w.message)
+        .collect();
+    assert!(
+        warnings.iter().any(|w| w.contains("\"haus3\" is a client")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("no effect at a server")),
+        "{warnings:?}"
+    );
+    // The two ports after the tunnel port.
+    let high = edit(
+        &text,
+        "[site.heim]\naddress = \"10.8.0.1\"\n",
+        "[site.heim]\naddress = \"10.8.0.1\"\ntunnel_port = 65534\n",
+    );
+    let err = single_error(&high, LOCAL);
+    assert!(
+        err.message
+            .contains("\"heim\": its tunnel port 65534 leaves no room"),
+        "{err}"
+    );
+}
+
+#[test]
 fn server_and_tunnel_limits_in_format_2() {
     let text = edit(
         EXAMPLE_NETWORK_2,

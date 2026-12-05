@@ -321,7 +321,9 @@ pub struct Joiner<'a> {
 ///   taken over only by a box of its name. A site of an older version
 ///   without identity is taken over as before.
 /// * A client joining through another site now hangs off that site.
-/// * The new site is a client of the inviting site (`uplink`).
+/// * The new site is a client of the inviting site (`uplink`); its tunnel
+///   there runs through WireGuard unless the rules say `plain`. A site that
+///   joins again keeps how its tunnel runs.
 /// * A default name (the host name) that is taken gets a suffix `-2`, `-3`,
 ///   ...; a chosen name may be one another site has (they are told apart by
 ///   their identities).
@@ -422,6 +424,9 @@ pub fn add_site(
         id,
         vlans,
         online: false,
+        // Its tunnel to the inviting site: through WireGuard unless the
+        // invitation says otherwise.
+        encrypted: !rules.plain,
         // Who changes its tunnel to the inviting site.
         changes: rules.changes(),
         // Plugged into the inviting site: its only tunnel leads there.

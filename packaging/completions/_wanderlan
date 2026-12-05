@@ -206,6 +206,7 @@ _arguments "${_arguments_options[@]}" : \
 '--valid=[How long the invitation is valid, e.g. 2h or 7d, or "never" (until it is used or deleted). Default\: 24h]:DURATION:_default' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--plain[The tunnel of the new site runs in the clear, not through WireGuard (in a LAN, for full speed); \`wanderlan encrypt\` switches it later]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ":: :_wanderlan__subcmd__invite_commands" \
@@ -323,6 +324,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--plain[Its new tunnels run in the clear, not through WireGuard]' \
 '(--dry-run)--confirm[Confirm the change right away]' \
 '(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
 '-h[Print help (see more with '\''--help'\'')]' \
@@ -378,6 +380,19 @@ _arguments "${_arguments_options[@]}" : \
 ':vlans -- VLANs, e.g. 30-40; "all" (no limit) or "none":_default' \
 && ret=0
 ;;
+(encrypt)
+_arguments "${_arguments_options[@]}" : \
+'(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--all[Every tunnel this site may change]' \
+'(--dry-run)--confirm[Confirm the change right away]' \
+'(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'*::words -- The site (a client\: its tunnel to its server), or both ends of the tunnel; then "on" or "off". With --all only "on" or "off":_default' \
+&& ret=0
+;;
 (site)
 _arguments "${_arguments_options[@]}" : \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
@@ -401,6 +416,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--plain[Its tunnel runs in the clear, not through WireGuard (a server\: its tunnels to the other servers)]' \
 '(--dry-run)--confirm[Confirm the change right away]' \
 '(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
 '-h[Print help (see more with '\''--help'\'')]' \
@@ -1125,6 +1141,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(encrypt)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (site)
 _arguments "${_arguments_options[@]}" : \
 ":: :_wanderlan__subcmd__help__subcmd__site_commands" \
@@ -1355,6 +1375,7 @@ _wanderlan_commands() {
 'own-vlans:Set the own VLANs of a site\: on its trunk and towards its own clients only, never towards its server. A site may always set its own' \
 'breakout:The local internet breakout of VLANs of a client\: their public IPv4 and IPv6 destinations leave through that site'\''s own uplink (masqueraded) instead of the tunnel to its server; private destinations and the exceptions still go through the tunnel. "off"\: all through the tunnel again. A server breaks out nothing (the gateways are there). Without arguments\: the breakouts of this site' \
 'tunnel-vlans:Limit the VLANs of the tunnel between two sites (on top of the VLANs both take part in), or lift the limit ("all"). "none"\: the tunnel carries no VLAN' \
+'encrypt:Let a tunnel run through WireGuard ("on") or in the clear ("off")' \
 'site:Sites by hand\: add one, remove one, or set its VLANs. A new site usually joins with an invitation instead (\`wanderlan invite\`)' \
 'vlans:Set the VLANs of the network\: every site takes part in them unless it has VLANs of its own (\`wanderlan site vlans\`)' \
 'map:VLAN mappings\: a VLAN of the network (the source VLAN) has another ID on the trunk of one site (the mapped VLAN), or is untagged there ("native")' \
@@ -1399,6 +1420,11 @@ _wanderlan__subcmd__check_commands() {
 _wanderlan__subcmd__confirm_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan confirm commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__encrypt_commands] )) ||
+_wanderlan__subcmd__encrypt_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan encrypt commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__export_commands] )) ||
 _wanderlan__subcmd__export_commands() {
@@ -1513,6 +1539,7 @@ _wanderlan__subcmd__help_commands() {
 'own-vlans:Set the own VLANs of a site\: on its trunk and towards its own clients only, never towards its server. A site may always set its own' \
 'breakout:The local internet breakout of VLANs of a client\: their public IPv4 and IPv6 destinations leave through that site'\''s own uplink (masqueraded) instead of the tunnel to its server; private destinations and the exceptions still go through the tunnel. "off"\: all through the tunnel again. A server breaks out nothing (the gateways are there). Without arguments\: the breakouts of this site' \
 'tunnel-vlans:Limit the VLANs of the tunnel between two sites (on top of the VLANs both take part in), or lift the limit ("all"). "none"\: the tunnel carries no VLAN' \
+'encrypt:Let a tunnel run through WireGuard ("on") or in the clear ("off")' \
 'site:Sites by hand\: add one, remove one, or set its VLANs. A new site usually joins with an invitation instead (\`wanderlan invite\`)' \
 'vlans:Set the VLANs of the network\: every site takes part in them unless it has VLANs of its own (\`wanderlan site vlans\`)' \
 'map:VLAN mappings\: a VLAN of the network (the source VLAN) has another ID on the trunk of one site (the mapped VLAN), or is untagged there ("native")' \
@@ -1557,6 +1584,11 @@ _wanderlan__subcmd__help__subcmd__check_commands() {
 _wanderlan__subcmd__help__subcmd__confirm_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan help confirm commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__encrypt_commands] )) ||
+_wanderlan__subcmd__help__subcmd__encrypt_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help encrypt commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__help__subcmd__export_commands] )) ||
 _wanderlan__subcmd__help__subcmd__export_commands() {
@@ -1768,7 +1800,7 @@ _wanderlan__subcmd__help__subcmd__settings_commands() {
 _wanderlan__subcmd__help__subcmd__site_commands() {
     local commands; commands=(
 'add:Add a site by hand\: online right away and managed by this site' \
-'remove:Remove a site with its VLAN mappings and tunnel limits (with its clients only with --with-clients)' \
+'remove:Remove a site with its VLAN mappings and the limits and encryption of its tunnels (with its clients only with --with-clients)' \
 'vlans:Set the VLANs of a site; "default"\: those of the network' \
 'address:Set the address a site is reached at in the transport network (its server decides; a server\: every server)' \
     )
@@ -2107,7 +2139,7 @@ _wanderlan__subcmd__settings_commands() {
 _wanderlan__subcmd__site_commands() {
     local commands; commands=(
 'add:Add a site by hand\: online right away and managed by this site' \
-'remove:Remove a site with its VLAN mappings and tunnel limits (with its clients only with --with-clients)' \
+'remove:Remove a site with its VLAN mappings and the limits and encryption of its tunnels (with its clients only with --with-clients)' \
 'vlans:Set the VLANs of a site; "default"\: those of the network' \
 'address:Set the address a site is reached at in the transport network (its server decides; a server\: every server)' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -2128,7 +2160,7 @@ _wanderlan__subcmd__site__subcmd__address_commands() {
 _wanderlan__subcmd__site__subcmd__help_commands() {
     local commands; commands=(
 'add:Add a site by hand\: online right away and managed by this site' \
-'remove:Remove a site with its VLAN mappings and tunnel limits (with its clients only with --with-clients)' \
+'remove:Remove a site with its VLAN mappings and the limits and encryption of its tunnels (with its clients only with --with-clients)' \
 'vlans:Set the VLANs of a site; "default"\: those of the network' \
 'address:Set the address a site is reached at in the transport network (its server decides; a server\: every server)' \
 'help:Print this message or the help of the given subcommand(s)' \

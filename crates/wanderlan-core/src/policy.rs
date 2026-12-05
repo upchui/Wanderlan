@@ -4,7 +4,8 @@
 //! the option `changes` of the client says who changes it, **only its
 //! server**, **only the client** or **both**. That is what goes through the
 //! tunnel: the client's VLANs and VLAN mappings, the VLANs of that tunnel,
-//! its breakouts, its port forwards and whether it is online; and the
+//! its breakouts, its port forwards, whether it is online and whether it
+//! runs through WireGuard; and the
 //! option itself, for whoever may change the tunnel now (with "only the
 //! client" its server has no say until the client gives it back). The
 //! address of the client, its server (moving it, making it a server) and
@@ -15,7 +16,7 @@
 //! A client changes nothing above it.
 //!
 //! A server has no such option: every server changes it, and the tunnels
-//! between servers.
+//! between servers (their VLANs, their encryption).
 //!
 //! A client that may not change its own tunnel ("only the server") is
 //! **restricted**: it does not change the VLANs of the network either.
@@ -45,6 +46,8 @@ use crate::topology;
 struct Rules<'a> {
     vlans: Option<String>,
     online: bool,
+    /// The tunnel runs through WireGuard.
+    encrypted: bool,
     /// Only a client has the option.
     changes: Option<Changes>,
     maps: Vec<&'a VlanMap>,
@@ -60,6 +63,7 @@ fn rules<'a>(network: &'a Network, site: &'a Site) -> Rules<'a> {
     Rules {
         vlans: site.vlans.as_ref().map(ToString::to_string),
         online: site.online,
+        encrypted: site.encrypted,
         changes: site.uplink.map(|_| site.changes),
         maps,
         breakout: &site.breakout,
@@ -146,12 +150,37 @@ pub fn may_change_tunnel(network: &Network, a: SiteId, b: SiteId, editor: SiteId
     })
 }
 
+/// True if `editor` may let the tunnel between `a` and `b` of `new` run
+/// through WireGuard or in the clear: whoever may change it in `old`
+/// ([`may_change_tunnel`]), and the server that makes one of them, its
+/// client, a server: its tunnels to the servers are new.
+pub fn may_encrypt(old: &Network, new: &Network, a: SiteId, b: SiteId, editor: SiteId) -> bool {
+    may_change_tunnel(old, a, b, editor)
+        || [a, b].into_iter().any(|id| {
+            old.site(id)
+                .is_some_and(|s| s.uplink.is_some() && may_manage(old, s, editor))
+                && new.site(id).is_some_and(|s| s.uplink.is_none())
+        })
+}
+
 /// Why `editor` may not change the VLANs of the tunnel between `a` and `b`;
 /// only meaningful if it may not.
 pub fn why_not_tunnel(network: &Network, a: SiteId, b: SiteId, editor: SiteId) -> String {
+    why_not_pair(network, a, b, editor, "the VLANs")
+}
+
+/// Why `editor` may not change the encryption of the tunnel between `a`
+/// and `b`; only meaningful if it may not ([`may_encrypt`]).
+pub fn why_not_encrypt(network: &Network, a: SiteId, b: SiteId, editor: SiteId) -> String {
+    why_not_pair(network, a, b, editor, "the encryption")
+}
+
+/// Why `editor` may not change `part` (`the VLANs`) of the tunnel between
+/// `a` and `b`.
+fn why_not_pair(network: &Network, a: SiteId, b: SiteId, editor: SiteId, part: &str) -> String {
     let me = network.label(editor);
     let what = format!(
-        "the VLANs of the tunnel between \"{}\" and \"{}\"",
+        "{part} of the tunnel between \"{}\" and \"{}\"",
         network.label(a),
         network.label(b)
     );
@@ -404,10 +433,11 @@ fn check_site(old: &Network, new: &Network, site: &Site, editor: SiteId) -> Resu
         ));
     }
     let (before, mut after) = (rules(old, site), rules(new, now));
-    // Made a server by its server: the option `changes`, the breakout and
-    // the port forwards of a client go with that.
+    // Made a server by its server: the option `changes`, the encryption,
+    // the breakout and the port forwards of a client go with that.
     if site.uplink.is_some() && now.uplink.is_none() && may_manage(old, site, editor) {
         after.changes = before.changes;
+        after.encrypted = before.encrypted;
         if now.breakout.is_empty() {
             after.breakout = before.breakout;
         }
@@ -493,6 +523,28 @@ fn check_changes(
             return Err(why_not_tunnel(old, a, b, first));
         }
     }
+    // The encryption of a tunnel between servers: the same, and a server
+    // that makes its client a server sets it for the new tunnels.
+    let pairs: BTreeSet<[SiteId; 2]> = old
+        .encrypted
+        .iter()
+        .chain(new.encrypted.iter())
+        .copied()
+        .collect();
+    for pair @ [a, b] in pairs {
+        let removed = [a, b].into_iter().any(|id| {
+            new.site(id).is_none()
+                && old
+                    .site(id)
+                    .is_some_and(|s| editors.iter().any(|e| may_remove(old, new, s, *e)))
+        });
+        if !removed
+            && old.encrypted.contains(&pair) != new.encrypted.contains(&pair)
+            && !editors.iter().any(|e| may_encrypt(old, new, a, b, *e))
+        {
+            return Err(why_not_encrypt(old, a, b, first));
+        }
+    }
     // A site below a client stays below it: only that client tells it where
     // it went, and it would no longer know it.
     if let Some((site, up)) = topology::stranded(old, new) {
@@ -544,10 +596,11 @@ fn settings(n: &Network) -> (u16, Option<u16>, Duration, Duration, Option<u16>) 
 /// * Its name: itself and its server. Its ports: itself. Its own VLANs:
 ///   itself and whoever changes its tunnel.
 /// * Its tunnel (VLANs, mappings, breakouts, port forwards, online,
-///   `changes`): as the option `changes` says; a server: every server. Its
-///   server makes it a server with the option, the breakout and the port
-///   forwards of before.
-/// * The VLANs of a single tunnel: as [`may_change_tunnel`] says.
+///   encryption, `changes`): as the option `changes` says; a server: every
+///   server. Its server makes it a server with the option, the encryption,
+///   the breakout and the port forwards of before.
+/// * The VLANs of a single tunnel: as [`may_change_tunnel`] says; the
+///   encryption of a tunnel between servers as [`may_encrypt`] says.
 /// * Its identity: see [`may_rekey`].
 pub fn authorized(old: &Network, new: &Network, unit: &Unit, signer: SiteId) -> bool {
     if signer.is_provisional() {
@@ -586,6 +639,7 @@ pub fn authorized(old: &Network, new: &Network, unit: &Unit, signer: SiteId) -> 
                 }
         }
         Unit::Limit([a, b]) => known && may_change_tunnel(old, a, b, signer),
+        Unit::Encrypted([a, b]) => known && may_encrypt(old, new, a, b, signer),
         Unit::Identity(from, to) => may_rekey(old, from, to, signer),
     }
 }
@@ -598,8 +652,8 @@ fn adds(old: &Network, new: &Network, id: SiteId, signer: SiteId) -> bool {
 }
 
 /// The client `site` of `old`, made a server in `new` by its server: the
-/// option `changes`, the breakout and the port forwards of a client go with
-/// that (as in [`check_edit`]).
+/// option `changes`, the encryption, the breakout and the port forwards of a
+/// client go with that (as in [`check_edit`]).
 fn promoted(old: &Network, new: &Network, site: &Site, now: &Site, signer: SiteId) -> bool {
     if site.uplink.is_none() || now.uplink.is_some() || !may_manage(old, site, signer) {
         return false;
@@ -607,6 +661,7 @@ fn promoted(old: &Network, new: &Network, site: &Site, now: &Site, signer: SiteI
     let mut kept = now.clone();
     kept.uplink = site.uplink;
     kept.changes = site.changes;
+    kept.encrypted = site.encrypted;
     if kept.breakout.is_empty() {
         kept.breakout.clone_from(&site.breakout);
     }
@@ -1022,6 +1077,35 @@ mod tests {
         assert!(check_edit(&old, &servers, id("a")).is_ok());
         assert!(check_edit(&old, &servers, id("b")).is_ok());
         assert!(check_edit(&old, &servers, id("d")).is_err());
+        // Its encryption likewise: at the client as its option says,
+        // between servers by every server.
+        let mut client = old.clone();
+        client.set_tunnel_encrypted(id("c"), id("a"), true);
+        assert!(check_edit(&old, &client, id("a")).is_ok());
+        let err = check_edit(&old, &client, id("c")).unwrap_err();
+        assert!(err.contains("only its server \"a\""), "{err}");
+        let mut servers = old.clone();
+        servers.set_tunnel_encrypted(id("b"), id("a"), true);
+        assert!(check_edit(&old, &servers, id("b")).is_ok());
+        let err = check_edit(&old, &servers, id("d")).unwrap_err();
+        assert!(
+            err.contains(
+                "is a client of \"a\": it may only change its own tunnels, not the encryption"
+            ),
+            "{err}"
+        );
+        // Made a server by its server, encrypted with the other servers
+        // (c changes its tunnel only by a: the tunnel to a is new all the
+        // same).
+        let mut own = old.clone();
+        own.sites[2].changes = Changes::Client;
+        own.sites[2].encrypted = true;
+        let mut promoted = own.clone();
+        promoted.make_server(id("c"), true);
+        promoted.sites[2].changes = Changes::default();
+        assert_eq!(promoted.encrypted.len(), 2);
+        assert!(check_edit(&own, &promoted, id("a")).is_ok());
+        assert!(check_edit(&own, &promoted, id("b")).is_err());
     }
 
     #[test]

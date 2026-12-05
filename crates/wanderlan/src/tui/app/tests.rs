@@ -916,8 +916,10 @@ fn an_invitation_carries_the_rules_of_the_form() {
     for c in "30:130".chars() {
         app.update(ch(c));
     }
-    // Past "Changes": valid for a week.
+    // Past "Changes", its tunnel plain: valid for a week.
     app.update(key(KeyCode::Tab));
+    app.update(key(KeyCode::Tab));
+    app.update(ch(' '));
     app.update(key(KeyCode::Tab));
     for c in "7d".chars() {
         app.update(ch(c));
@@ -943,6 +945,7 @@ fn an_invitation_carries_the_rules_of_the_form() {
     );
     assert_eq!(sent[0].changes(), wanderlan_core::config::Changes::Server);
     assert_eq!(sent[0].valid_secs, Some(7 * 86_400));
+    assert!(sent[0].plain);
     assert!(app.modal.is_none());
     assert!(
         !app.draft_dirty(),
@@ -1613,6 +1616,43 @@ fn the_tunnel_search_can_be_changed_when_nothing_matches() {
     assert!(!app.tunnels_filter.editing);
     app.update(ch('/'));
     assert!(app.tunnels_filter.editing, "/ works without a row");
+}
+
+#[test]
+fn w_and_capital_w_switch_the_encryption_of_tunnels_in_the_draft() {
+    let mut app = connected();
+    app.update(ch('3'));
+    app.update(ch('t'));
+    let encrypted = |app: &App, a: &str, b: &str| {
+        app.draft
+            .as_ref()
+            .is_some_and(|d| d.network.tunnel_encrypted(id(a), id(b)))
+    };
+    // The first row: cabin – home, between servers.
+    app.update(ch('w'));
+    assert!(encrypted(&app, "cabin", "home"));
+    assert!(
+        app.message
+            .as_ref()
+            .is_some_and(|m| m.text.contains("WireGuard") && m.text.contains("51823")),
+        "{:?}",
+        app.message
+    );
+    app.update(ch('w'));
+    assert!(!encrypted(&app, "cabin", "home"), "w switches it back");
+    // All of them, after a question.
+    app.update(ch('W'));
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Ask(a)) if a.action == AskAction::EncryptAll(true)
+    ));
+    app.update(key(KeyCode::Enter));
+    assert!(encrypted(&app, "cabin", "home") && encrypted(&app, "hq", "shop"));
+    app.update(ch('W'));
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Ask(a)) if a.action == AskAction::EncryptAll(false)
+    ));
 }
 
 #[test]

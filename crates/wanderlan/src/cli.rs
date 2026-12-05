@@ -28,7 +28,7 @@ use cmd::measure::{perf, speedtest, tune};
 use cmd::networks::{add_chosen_network, networks, remove_added_network};
 use cmd::settings::{set_trunk, settings};
 use cmd::sites::{
-    manage, map_command, rename, set_network_vlans, set_online, set_own_vlans, set_role,
+    encrypt, manage, map_command, rename, set_network_vlans, set_online, set_own_vlans, set_role,
     set_tunnel_vlans, site_command,
 };
 use cmd::support::support;
@@ -180,8 +180,10 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             site,
             role,
             uplink,
+            plain,
             change,
-        }) => set_role(&socket, site, role, uplink, change).await,
+        }) => set_role(&socket, site, role, uplink, plain, change).await,
+        Some(Command::Encrypt { words, all, change }) => encrypt(&socket, words, all, change).await,
         Some(Command::Trunk {
             site,
             interface,

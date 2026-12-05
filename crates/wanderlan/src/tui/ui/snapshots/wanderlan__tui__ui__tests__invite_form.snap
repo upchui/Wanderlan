@@ -2,10 +2,8 @@
 source: crates/wanderlan/src/tui/ui/tests.rs
 expression: render(&app)
 ---
-" 1 Overview 2 Sites 3 VLANs 4 Breakout 5 NAT 6 MACs 7 Log 8 Settings 9 Setup    "
-"┌ Sites (draft): 6 ────────────────────────────────────────────────────────────┐"
-"│                                                                              │"
-"│ ┌ Invite a new site (it becomes a client of hq) ───────────────────────────┐ │"
+"                                                                                "
+"┌ ┌ Invite a new site (it becomes a client of hq) ───────────────────────────┐ ┐"
 "│ │ Name                                                                     │ │"
 "│ │                  empty: the host name of the new site                    │ │"
 "│ │ VLANs                                                                    │ │"
@@ -19,10 +17,12 @@ expression: render(&app)
 "│ │ Changes            only the server                                       │ │"
 "│ │                  who changes its VLANs, mappings, breakouts, port        │ │"
 "│ │                  forwards, online                                        │ │"
-"│ │ Valid                                                                    │ │"
-"└ │                  how long the code works: 2h, 7d, never; empty: a day    │ ┘"
+"│ │ Encryption         encrypted (WireGuard)                                 │ │"
+"│ │                  its tunnel to this site; plain: in a LAN, for full      │ │"
+"│ │                  speed                                                   │ │"
+"└ │ Valid                                                                    │ ┘"
+"  │                  how long the code works: 2h, 7d, never; empty: a day    │  "
 "  │                                                                          │  "
 "  └──────────────────────────────────────────────────────────────────────────┘  "
 "                                                                                "
-"                            1 blocked, 1 down (see 1)  draft: no changes  hq r7 "
 " Tab next field  Left/Right choose  Enter create invitation  Esc cancel         "
