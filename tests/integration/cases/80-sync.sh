@@ -65,6 +65,8 @@ printf '[network]\nrevision = 0\nvlans = "10-50"\n\n[[site]]\nname = "site5"\nad
 x site5 "wl-daemon start"
 wait_eq 90 "site5 fetched the network from site2 (revision $want, 5 sites)" "$want 5" \
   jqs site5 '"\(.revision) \(.sites | length)"'
+check "site5 kept its history: not the old file, and revision $want" \
+  test "$(history_of site5 '[.[] | select(.revision == 0)] | length')/$(history_of site5 '.[0].revision')" = "0/$want"
 check "site5 has its mappings again (VLAN rules from the synced network)" \
   x site5 "wl-hooks trunk0 ingress | grep -q '^wl i[0-9a-f]* vlan=.*130>30'"
 expect_ping c-site5 10.30.0.1 "mapped VLAN 130 at site5 reaches VLAN 30 at site1 again"
