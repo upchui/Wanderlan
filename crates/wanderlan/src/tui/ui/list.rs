@@ -209,7 +209,10 @@ mod tests {
     #[test]
     fn wide_characters_take_two_columns() {
         let rows = vec![vec!["プリンター".to_string(), "x".to_string()]];
-        assert_eq!(fit_widths(40, &["NAME", "VENDOR"], &rows, &[20, 20], 1), [10, 29]);
+        assert_eq!(
+            fit_widths(40, &["NAME", "VENDOR"], &rows, &[20, 20], 1),
+            [10, 29]
+        );
         assert_eq!(fit("プリンター", 10), "プリンター");
         // Cut: what fits, with `…`, filled up to the width.
         assert_eq!(fit("プリンター", 6), "プリ…");

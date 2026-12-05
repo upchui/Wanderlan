@@ -236,7 +236,10 @@ mod tests {
                     B8-27-EB   (hex)\t\tRaspberry Pi Foundation\n";
         let found = Vendors::parse(list.as_bytes());
         assert_eq!(found.prefixes.len(), 2);
-        assert_eq!(found.get([0xb8, 0x27, 0xeb]), Some("Raspberry Pi Foundation"));
+        assert_eq!(
+            found.get([0xb8, 0x27, 0xeb]),
+            Some("Raspberry Pi Foundation")
+        );
         assert_eq!(found.get([0x00, 0x1b, 0x21]), Some("Intel Corporate"));
         assert_eq!(found.get([1, 2, 3]), None);
         // Read again where the file changed, also one installed later.
