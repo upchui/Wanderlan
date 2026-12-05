@@ -1101,6 +1101,32 @@ impl Validator {
                 "the classes of VLANs act in the shaper of the tunnels only, and shape is off; they have no effect (`wanderlan settings shape`)".to_string(),
             ));
         }
+        // A VLAN this site does not have (a typo does nothing).
+        if let Some(site) = me.and_then(|id| network.site(id)) {
+            let has = |vid: u16| {
+                network.vlans_of(site).contains(vid)
+                    || site.own_vlans.as_ref().is_some_and(|own| own.contains(vid))
+            };
+            let entries = [
+                (
+                    "storm_vlans",
+                    "limit",
+                    local.storm_vlans.keys().collect::<Vec<_>>(),
+                ),
+                ("priority", "class", local.priority.keys().collect()),
+            ];
+            for (table, what, vids) in entries {
+                for vid in vids.into_iter().filter(|v| !has(**v)) {
+                    unused.push((
+                        format!("{table}.{vid}"),
+                        format!(
+                            "[{table}] {vid}: site \"{}\" has no VLAN {vid} (network.toml); this {what} has no effect",
+                            site.name
+                        ),
+                    ));
+                }
+            }
+        }
         for (path, msg) in unused {
             self.diags.push(Diagnostic::warning(
                 ConfigFile::Local,

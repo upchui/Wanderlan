@@ -198,6 +198,30 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     assert!(!warned(&local), "with a shaper");
     local.shape = Shape::Off;
     assert!(warned(&local), "without one");
+    // An entry for a VLAN the site does not have (haus2: 20 and 30): a
+    // warning each, at its line.
+    let outcome = load(EXAMPLE_NETWORK, &render_local(&local, Some(&network))).unwrap();
+    let foreign: Vec<_> = outcome
+        .warnings
+        .iter()
+        .filter(|d| d.message.contains("has no VLAN"))
+        .map(|d| (d.path.as_str(), d.message.as_str(), d.line.is_some()))
+        .collect();
+    assert_eq!(
+        foreign,
+        [
+            (
+                "storm_vlans.40",
+                "[storm_vlans] 40: site \"haus2\" has no VLAN 40 (network.toml); this limit has no effect",
+                true
+            ),
+            (
+                "priority.40",
+                "[priority] 40: site \"haus2\" has no VLAN 40 (network.toml); this class has no effect",
+                true
+            ),
+        ]
+    );
 }
 
 #[test]
