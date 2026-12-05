@@ -267,79 +267,103 @@ where
     good
 }
 
-/// Wire format of the control probes (UDP on the site address), version 3
-/// (`WLP3`).
+/// Wire format of the control probes (UDP on the site address), version 4
+/// (`WLP4`): encrypted.
 ///
-/// Between sites that know each other's identity every probe carries an
-/// HMAC tag with the probe key of the tunnel
-/// ([`crate::identity::PairKeys`]). A request carries the sender's identity,
-/// a nonce of its run and the ports it uses now, all under its tag. The tag
-/// of the reply covers that nonce, the sequence number and the identity of
-/// the responder (not sent: the requester knows whom it asked, and a request
-/// sent back to its own sender gets no valid answer there), so a valid reply
-/// proves that the peer holds its private key now (no replayed answer). The
-/// padding of MTU probes is outside the tags, so a large probe costs as much
-/// as a small one.
+/// Between sites that know each other's identity every request and reply
+/// is encrypted and authenticated with XChaCha20-Poly1305 under the probe
+/// key of the tunnel ([`crate::identity::PairKeys::probe_aead_key`]), with
+/// a random nonce of 24 bytes per packet (no counter to keep over
+/// restarts). In the clear are only the magic, the kind, the sequence
+/// number, the sender's identity (a request: the receiver finds the key by
+/// it) and the length of the ciphertext, all of them authenticated with it
+/// (as associated data). The sequence number is in the clear so that a box
+/// that cannot open a request still answers it (see [`FLAG_UNVERIFIED`]):
+/// the requester learns that another box sits at the address. It says
+/// nothing about the network.
 ///
-/// Behind its tag a request carries the version of wanderlan its sender
-/// runs ([`crate::version_line`]), with a tag of its own over the request
-/// and the version (see [`version`]). Versions of `WLP3` before it take
-/// these bytes for padding; a request without them comes from one of
-/// those.
+/// ```text
+/// request: "WLP4" 1 <seq:4> <sender:32> <length:2> <nonce:24> <ciphertext> [zeros]
+///          ciphertext of: <flags:1> <revision:8> <fingerprint:32> <run nonce:16>
+///                         <control port:2> <tunnel port:2> <WireGuard key:32>
+///                         <version length:1> <version>
+/// reply:   "WLP4" 2 <seq:4> <length:2> <nonce:24> <ciphertext>
+///          ciphertext of: <flags:1> <received:2> <revision:8> <fingerprint:32>
+/// ```
+///
+/// A request carries the sender's identity, a nonce of its run, the ports
+/// it uses now, the public key of its WireGuard device and the version of
+/// wanderlan it runs ([`crate::version_line`]). A reply is bound to that
+/// nonce, the sequence number and the identity of the responder (not
+/// sent: the requester knows whom it asked, and a request sent back to its
+/// own sender gets no valid answer there; both are associated data), so a
+/// valid reply proves that the peer holds its private key now (no replayed
+/// answer). The padding of MTU probes is zeros behind the ciphertext,
+/// outside it, so a large probe costs as much as a small one; the reply
+/// says how large the request arrived (`received`, under its encryption).
 ///
 /// A site sends a peer whose identity it does not know yet (a site written
 /// by hand with its name) a hello instead ([`Probe::Hello`]): a kind of its
-/// own without tag, nonce, ports or padding, with the identity its sender
-/// claims and the revision and fingerprint of its network. The answer
-/// ([`Probe::HelloReply`]) carries the same of the responder and is no
-/// larger. Nothing in either is proven: they only start the sync, whose
-/// exchange proves the keys, and no decoding makes a [`Request`] or a
-/// [`Reply`] of them.
+/// own, in the clear, without nonce, ports or padding, with the identity
+/// its sender claims and the revision and fingerprint of its network. The
+/// answer ([`Probe::HelloReply`]) carries the same of the responder and is
+/// no larger. Nothing in either is proven: they only start the sync, whose
+/// exchange proves the keys, and no decoding makes a request or a reply of
+/// them.
 ///
-/// Older versions (`WLP1`, `WLP2`) do not read these probes, nor these
-/// theirs: every site of a network runs the same version.
+/// Older versions (`WLP1` to `WLP3`, in the clear) do not read these
+/// probes, and these do not answer theirs: every site of a network runs
+/// this version. Of a `WLP3` request only the version its sender runs is
+/// read ([`legacy`]), to say which site needs an update.
 pub mod wire {
-    use crate::identity::{KEY_LEN, PairKeys, SiteId, TAG_LEN};
+    use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
+    use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+
+    use crate::identity::{KEY_LEN, PairKeys, SiteId};
 
     /// Magic bytes at the start of every probe.
-    pub const MAGIC: &[u8; 4] = b"WLP3";
+    pub const MAGIC: &[u8; 4] = b"WLP4";
     /// IPv4 + UDP header bytes in front of the probe payload.
     pub const IP_UDP: usize = 28;
-    /// Bytes of the nonce of a request.
+    /// Bytes of the nonce of the run of a request.
     pub const NONCE_LEN: usize = 16;
-    /// The signed part of a request: magic, kind, flags, seq, revision,
-    /// fingerprint, sender, nonce, control port, tunnel port.
-    const REQUEST_SIGNED: usize = 4 + 1 + 1 + 4 + 8 + 32 + KEY_LEN + NONCE_LEN + 2 + 2;
-    /// Header size of a request (the signed part and the tag).
-    pub const REQUEST_HEADER: usize = REQUEST_SIGNED + TAG_LEN;
-    /// The signed part of a reply: magic, kind, flags, seq, received,
-    /// revision, fingerprint.
-    const REPLY_SIGNED: usize = 4 + 1 + 1 + 4 + 2 + 8 + 32;
-    /// Size of a reply.
-    pub const REPLY_LEN: usize = REPLY_SIGNED + TAG_LEN;
+    /// Bytes of the random nonce of the encryption of every request and
+    /// reply.
+    pub const AEAD_NONCE_LEN: usize = 24;
+    /// Bytes of the authentication tag of the encryption.
+    const AEAD_TAG: usize = 16;
+    /// The longest version a request carries (a longer one is cut).
+    pub const VERSION_MAX: usize = 48;
+    /// The clear header of a request: magic, kind, seq, sender, length.
+    const REQUEST_CLEAR: usize = 4 + 1 + 4 + KEY_LEN + 2;
+    /// What a request encrypts, without its version: flags, revision,
+    /// fingerprint, run nonce, control port, tunnel port, WireGuard key,
+    /// length of the version.
+    const REQUEST_FIXED: usize = 1 + 8 + 32 + NONCE_LEN + 2 + 2 + KEY_LEN + 1;
+    /// The smallest request (an empty version, no padding).
+    pub const REQUEST_MIN: usize = REQUEST_CLEAR + AEAD_NONCE_LEN + REQUEST_FIXED + AEAD_TAG;
+    /// The largest request without padding (the longest version).
+    pub const REQUEST_MAX: usize = REQUEST_MIN + VERSION_MAX;
+    /// The clear header of a reply: magic, kind, seq, length.
+    const REPLY_CLEAR: usize = 4 + 1 + 4 + 2;
+    /// What a reply encrypts: flags, received, revision, fingerprint.
+    const REPLY_PLAIN: usize = 1 + 2 + 8 + 32;
+    /// Size of a reply (smaller than every request: no box answers with
+    /// more than it got).
+    pub const REPLY_LEN: usize = REPLY_CLEAR + AEAD_NONCE_LEN + REPLY_PLAIN + AEAD_TAG;
     /// Size of a hello and of its answer: magic, kind, flags, seq,
-    /// revision, fingerprint, identity of the sender (the start of a
-    /// request, at the same places).
+    /// revision, fingerprint, identity of the sender.
     pub const HELLO_LEN: usize = 4 + 1 + 1 + 4 + 8 + 32 + KEY_LEN;
 
     const KIND_REQUEST: u8 = 1;
     const KIND_REPLY: u8 = 2;
     const KIND_HELLO: u8 = 3;
     const KIND_HELLO_REPLY: u8 = 4;
-    const LABEL_REQUEST: &[u8] = b"wlp3 request";
-    const LABEL_REPLY: &[u8] = b"wlp3 reply";
 
-    /// Magic bytes of the version a request carries behind its tag.
-    const VERSION_MAGIC: &[u8; 4] = b"WLPV";
-    /// The longest version a request carries (a longer one is cut).
-    pub const VERSION_MAX: usize = 48;
-    /// The most bytes of the version behind the tag of a request: magic,
-    /// length, the version and its own tag.
-    pub const VERSION_LEN: usize = 4 + 1 + VERSION_MAX + TAG_LEN;
-    const LABEL_VERSION: &[u8] = b"wlp3 version";
-
-    /// The nonce of a request.
+    /// The nonce of the run of a request.
     pub type Nonce = [u8; NONCE_LEN];
+    /// The random nonce of the encryption of one request or reply.
+    pub type AeadNonce = [u8; AEAD_NONCE_LEN];
 
     /// Configuration state announced with every probe (used by the sync).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -360,9 +384,9 @@ pub mod wire {
         pub tunnel: u16,
     }
 
-    /// Flag of a reply: the request's tag was wrong for the responder (it
-    /// answers anyway, so that the requester learns that another box sits
-    /// at the address).
+    /// Flag of a reply: the request did not open with the responder's key
+    /// (it answers anyway, so that the requester learns that another box
+    /// sits at the address; the requester cannot open such a reply).
     pub const FLAG_UNVERIFIED: u8 = 1;
     /// Flag of a reply of a server to its client: the server runs their
     /// tunnel direct (see [`crate::nat`]).
@@ -374,12 +398,24 @@ pub mod wire {
     /// reached me.
     pub const FLAG_REACHED: u8 = 2;
 
-    /// A request, as decoded (its tag not checked yet).
+    /// The clear header of a request, as decoded (nothing of it checked
+    /// yet).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Header {
+        /// Sequence number.
+        pub seq: u32,
+        /// The identity the sender claims: whose key opens it.
+        pub sender: SiteId,
+        /// Received payload length (with the padding).
+        pub len: usize,
+    }
+
+    /// A request, as opened with the key of its sender (or to be sent).
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Request {
         /// Sequence number.
         pub seq: u32,
-        /// Received payload length.
+        /// Received payload length (not sent: the size of the packet).
         pub len: usize,
         /// Flags ([`FLAG_TEST_ME`], [`FLAG_REACHED`]).
         pub flags: u8,
@@ -387,13 +423,26 @@ pub mod wire {
         pub announce: Announce,
         /// The sender's identity.
         pub sender: SiteId,
-        /// The sender's nonce.
+        /// The nonce of the sender's run.
         pub nonce: Nonce,
         /// The ports the sender uses now (`None`: it sent none).
         pub ports: Option<Ports>,
+        /// The public key of the sender's WireGuard device.
+        pub wireguard: [u8; KEY_LEN],
+        /// The version of wanderlan the sender runs. As decoded it goes to
+        /// a terminal: `?` for every character not shown as it is
+        /// ([`crate::text::shown_as_is`]), also for an empty one.
+        pub version: String,
     }
 
-    /// A reply, as decoded (its tag not checked yet).
+    /// The clear header of a reply, as decoded.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ReplyHeader {
+        /// Sequence number of the request.
+        pub seq: u32,
+    }
+
+    /// A reply, as opened.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Reply {
         /// Sequence number of the request.
@@ -420,13 +469,14 @@ pub mod wire {
         pub sender: SiteId,
     }
 
-    /// A decoded probe.
+    /// A decoded probe: of a request and a reply only the clear header
+    /// ([`open_request`], [`open_reply`] open them).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Probe {
         /// An echo request.
-        Request(Request),
+        Request(Header),
         /// An echo reply.
-        Reply(Reply),
+        Reply(ReplyHeader),
         /// A hello: an anonymous request to a peer whose identity the
         /// sender does not know.
         Hello(Hello),
@@ -434,108 +484,192 @@ pub mod wire {
         HelloReply(Hello),
     }
 
-    /// Encodes a request whose IP packet is `ip_size` bytes long (at least
-    /// its header and the version, at most [`VERSION_MAX`] bytes of it).
-    #[allow(clippy::too_many_arguments)]
-    pub fn request(
-        seq: u32,
-        ip_size: u16,
-        flags: u8,
-        announce: &Announce,
-        sender: &SiteId,
-        nonce: &Nonce,
-        ports: Option<Ports>,
-        version: Option<&str>,
+    fn cipher(keys: &PairKeys) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new(&Key::from(*keys.probe_aead_key()))
+    }
+
+    /// Encrypts `plain` behind `clear` (which gets the length first) with
+    /// `extra` as further associated data that is not sent.
+    fn seal(
+        mut clear: Vec<u8>,
+        plain: &[u8],
+        extra: &[&[u8]],
         keys: &PairKeys,
-    ) -> Vec<u8> {
-        let version = version.map(|v| {
+        nonce: &AeadNonce,
+    ) -> Option<Vec<u8>> {
+        let len = u16::try_from(plain.len() + AEAD_TAG).ok()?;
+        clear.extend_from_slice(&len.to_be_bytes());
+        let mut aad = clear.clone();
+        for part in extra {
+            aad.extend_from_slice(part);
+        }
+        let sealed = cipher(keys)
+            .encrypt(
+                &XNonce::from(*nonce),
+                Payload {
+                    msg: plain,
+                    aad: &aad,
+                },
+            )
+            .ok()?;
+        clear.extend_from_slice(nonce);
+        clear.extend_from_slice(&sealed);
+        Some(clear)
+    }
+
+    /// The plaintext of the ciphertext behind the clear header of
+    /// `clear_len` bytes in `buf` (its last two bytes the length), with
+    /// `extra` as further associated data; `None` if it does not open.
+    /// Bytes behind the ciphertext are not looked at (the padding).
+    fn open(buf: &[u8], clear_len: usize, extra: &[&[u8]], keys: &PairKeys) -> Option<Vec<u8>> {
+        let clear = buf.get(..clear_len)?;
+        let len = usize::from(u16::from_be_bytes(array(buf, clear_len - 2)?));
+        let nonce: AeadNonce = array(buf, clear_len)?;
+        let start = clear_len + AEAD_NONCE_LEN;
+        let sealed = buf.get(start..start.checked_add(len)?)?;
+        let mut aad = clear.to_vec();
+        for part in extra {
+            aad.extend_from_slice(part);
+        }
+        cipher(keys)
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: sealed,
+                    aad: &aad,
+                },
+            )
+            .ok()
+    }
+
+    /// Encodes `request` (its `len` is not sent) in a packet whose IP
+    /// packet is `ip_size` bytes long (at least the request without
+    /// padding), encrypted with `nonce` (random, never used twice).
+    pub fn request(request: &Request, ip_size: u16, keys: &PairKeys, nonce: &AeadNonce) -> Vec<u8> {
+        let version = {
+            let v = request.version.as_str();
             let mut end = v.len().min(VERSION_MAX);
             while !v.is_char_boundary(end) {
                 end -= 1;
             }
             &v.as_bytes()[..end]
-        });
-        let header = REQUEST_HEADER + version.map_or(0, |v| 4 + 1 + v.len() + TAG_LEN);
-        let len = usize::from(ip_size).saturating_sub(IP_UDP).max(header);
-        let mut buf = Vec::with_capacity(len);
-        buf.extend_from_slice(MAGIC);
-        buf.push(KIND_REQUEST);
-        buf.push(flags);
-        buf.extend_from_slice(&seq.to_be_bytes());
-        buf.extend_from_slice(&announce.revision.to_be_bytes());
-        buf.extend_from_slice(&announce.fingerprint);
-        buf.extend_from_slice(sender.as_bytes());
-        buf.extend_from_slice(nonce);
-        let (control, tunnel) = ports.map_or((0, 0), |p| (p.control, p.tunnel));
-        buf.extend_from_slice(&control.to_be_bytes());
-        buf.extend_from_slice(&tunnel.to_be_bytes());
-        let tag = keys.probe_tag(&[LABEL_REQUEST, &buf]);
-        buf.extend_from_slice(&tag);
-        if let Some(version) = version {
-            let mut ext = Vec::with_capacity(4 + 1 + version.len());
-            ext.extend_from_slice(VERSION_MAGIC);
-            ext.push(u8::try_from(version.len()).unwrap_or(0));
-            ext.extend_from_slice(version);
-            let tag = keys.probe_tag(&[LABEL_VERSION, &buf, &ext]);
-            buf.extend_from_slice(&ext);
-            buf.extend_from_slice(&tag);
-        }
+        };
+        let mut plain = Vec::with_capacity(REQUEST_FIXED + version.len());
+        plain.push(request.flags);
+        plain.extend_from_slice(&request.announce.revision.to_be_bytes());
+        plain.extend_from_slice(&request.announce.fingerprint);
+        plain.extend_from_slice(&request.nonce);
+        let (control, tunnel) = request.ports.map_or((0, 0), |p| (p.control, p.tunnel));
+        plain.extend_from_slice(&control.to_be_bytes());
+        plain.extend_from_slice(&tunnel.to_be_bytes());
+        plain.extend_from_slice(&request.wireguard);
+        // At most VERSION_MAX.
+        plain.push(u8::try_from(version.len()).unwrap_or(0));
+        plain.extend_from_slice(version);
+        let mut clear = Vec::with_capacity(REQUEST_MAX);
+        clear.extend_from_slice(MAGIC);
+        clear.push(KIND_REQUEST);
+        clear.extend_from_slice(&request.seq.to_be_bytes());
+        clear.extend_from_slice(request.sender.as_bytes());
+        // (Small enough for a length of two bytes: never `None`.)
+        let mut buf = seal(clear, &plain, &[], keys, nonce).unwrap_or_default();
+        let len = usize::from(ip_size).saturating_sub(IP_UDP).max(buf.len());
         buf.resize(len, 0);
         buf
     }
 
-    /// The version of wanderlan the request in `buf` says its sender runs,
-    /// if its tag is valid for `keys` (the request's own tag is checked
-    /// with [`verify_request`]); `None` also for a request without one (of
-    /// a version before it). It goes to a terminal: `?` for every
-    /// character not shown as it is ([`crate::text::shown_as_is`]), also
-    /// for an empty one (a version that says nothing is not an older one).
-    pub fn version(buf: &[u8], keys: &PairKeys) -> Option<String> {
-        let header = buf.get(..REQUEST_HEADER)?;
-        let n = usize::from(*buf.get(REQUEST_HEADER + 4)?);
-        let ext = buf.get(REQUEST_HEADER..REQUEST_HEADER + 4 + 1 + n)?;
-        let tag = buf.get(REQUEST_HEADER + ext.len()..REQUEST_HEADER + ext.len() + TAG_LEN)?;
-        if ext.get(..4)? != VERSION_MAGIC
-            || n > VERSION_MAX
-            || !keys.probe_verify(&[LABEL_VERSION, header, ext], tag)
-        {
+    /// Opens the request in `buf` (as [`decode`] found it) with `keys`:
+    /// `None` if it does not open (another key, changed on the way).
+    pub fn open_request(buf: &[u8], keys: &PairKeys) -> Option<Request> {
+        let Some(Probe::Request(header)) = decode(buf) else {
+            return None;
+        };
+        let plain = open(buf, REQUEST_CLEAR, &[], keys)?;
+        let n = usize::from(*plain.get(REQUEST_FIXED - 1)?);
+        if n > VERSION_MAX || plain.len() != REQUEST_FIXED + n {
             return None;
         }
-        let text: String = String::from_utf8_lossy(ext.get(5..)?)
+        let control = u16::from_be_bytes(array(&plain, 57)?);
+        let tunnel = u16::from_be_bytes(array(&plain, 59)?);
+        let version: String = String::from_utf8_lossy(plain.get(REQUEST_FIXED..)?)
             .chars()
             .map(crate::text::shown)
             .collect();
-        Some(if text.is_empty() { "?".into() } else { text })
+        Some(Request {
+            seq: header.seq,
+            len: header.len,
+            flags: *plain.first()?,
+            announce: announce(&plain, 1)?,
+            sender: header.sender,
+            nonce: array(&plain, 41)?,
+            ports: (control != 0 && tunnel != 0).then_some(Ports { control, tunnel }),
+            wireguard: array(&plain, 61)?,
+            version: if version.is_empty() {
+                "?".into()
+            } else {
+                version
+            },
+        })
     }
 
-    /// Encodes the reply of `responder` (this site) to `request`.
+    /// Encodes the reply of `responder` (this site) to the request with
+    /// sequence number `seq`, `received` bytes long as it arrived, of the
+    /// run with `run` (its nonce), encrypted with `nonce` (random, never
+    /// used twice).
+    #[allow(clippy::too_many_arguments)]
     pub fn reply(
-        request: &Request,
+        seq: u32,
+        received: usize,
+        run: &Nonce,
         flags: u8,
         announce: &Announce,
         responder: &SiteId,
         keys: &PairKeys,
+        nonce: &AeadNonce,
     ) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(REPLY_LEN);
-        buf.extend_from_slice(MAGIC);
-        buf.push(KIND_REPLY);
-        buf.push(flags);
-        buf.extend_from_slice(&request.seq.to_be_bytes());
-        buf.extend_from_slice(&u16::try_from(request.len).unwrap_or(u16::MAX).to_be_bytes());
-        buf.extend_from_slice(&announce.revision.to_be_bytes());
-        buf.extend_from_slice(&announce.fingerprint);
-        let tag = keys.probe_tag(&[LABEL_REPLY, &request.nonce, responder.as_bytes(), &buf]);
-        buf.extend_from_slice(&tag);
-        buf
+        let mut plain = Vec::with_capacity(REPLY_PLAIN);
+        plain.push(flags);
+        plain.extend_from_slice(&u16::try_from(received).unwrap_or(u16::MAX).to_be_bytes());
+        plain.extend_from_slice(&announce.revision.to_be_bytes());
+        plain.extend_from_slice(&announce.fingerprint);
+        let mut clear = Vec::with_capacity(REPLY_LEN);
+        clear.extend_from_slice(MAGIC);
+        clear.push(KIND_REPLY);
+        clear.extend_from_slice(&seq.to_be_bytes());
+        seal(clear, &plain, &[run, responder.as_bytes()], keys, nonce).unwrap_or_default()
     }
 
-    /// Encodes a hello of `sender` (this site), without a tag.
+    /// Opens the reply in `buf` to a request of the run with `run` (its
+    /// nonce) sent to `responder`, with `keys`: `None` if it does not open
+    /// (another key, another run or responder, changed on the way).
+    pub fn open_reply(
+        buf: &[u8],
+        run: &Nonce,
+        responder: &SiteId,
+        keys: &PairKeys,
+    ) -> Option<Reply> {
+        let Some(Probe::Reply(header)) = decode(buf) else {
+            return None;
+        };
+        let plain = open(buf, REPLY_CLEAR, &[run, responder.as_bytes()], keys)?;
+        if plain.len() != REPLY_PLAIN {
+            return None;
+        }
+        Some(Reply {
+            seq: header.seq,
+            flags: *plain.first()?,
+            received: u16::from_be_bytes(array(&plain, 1)?),
+            announce: announce(&plain, 3)?,
+        })
+    }
+
+    /// Encodes a hello of `sender` (this site), in the clear.
     pub fn hello(seq: u32, announce: &Announce, sender: &SiteId) -> Vec<u8> {
         hello_of_kind(KIND_HELLO, seq, announce, sender)
     }
 
-    /// Encodes the answer of `responder` (this site) to `hello`, without a
-    /// tag and as large as the hello.
+    /// Encodes the answer of `responder` (this site) to `hello`, in the
+    /// clear and as large as the hello.
     pub fn hello_reply(hello: &Hello, announce: &Announce, responder: &SiteId) -> Vec<u8> {
         hello_of_kind(KIND_HELLO_REPLY, hello.seq, announce, responder)
     }
@@ -553,7 +687,7 @@ pub mod wire {
     }
 
     fn array<const N: usize>(buf: &[u8], at: usize) -> Option<[u8; N]> {
-        buf.get(at..at + N)?.try_into().ok()
+        buf.get(at..at.checked_add(N)?)?.try_into().ok()
     }
 
     fn announce(buf: &[u8], at: usize) -> Option<Announce> {
@@ -563,41 +697,46 @@ pub mod wire {
         })
     }
 
-    /// Decodes a probe; `None` for anything malformed (and for the probes
-    /// of older versions, see [`older`]). The tag is checked with
-    /// [`verify_request`] or [`verify_reply`]; a hello and its answer have
-    /// none.
+    /// The length of the ciphertext a clear header of `clear_len` bytes
+    /// says, if it fits a plaintext of `min..=max` bytes and `buf`.
+    fn sealed_len(buf: &[u8], clear_len: usize, min: usize, max: usize) -> Option<usize> {
+        let len = usize::from(u16::from_be_bytes(array(buf, clear_len - 2)?));
+        let fits = (min + AEAD_TAG..=max + AEAD_TAG).contains(&len)
+            && clear_len + AEAD_NONCE_LEN + len <= buf.len();
+        fits.then_some(len)
+    }
+
+    /// Decodes a probe: a hello and its answer whole, of a request and a
+    /// reply the clear header. `None` for anything malformed (and for the
+    /// probes of older versions, see [`older`]).
     pub fn decode(buf: &[u8]) -> Option<Probe> {
         if buf.get(..4)? != MAGIC {
             return None;
         }
-        let flags = *buf.get(5)?;
-        let seq = u32::from_be_bytes(array(buf, 6)?);
         match *buf.get(4)? {
-            KIND_REQUEST if buf.len() >= REQUEST_HEADER => {
-                let at = 50 + KEY_LEN + NONCE_LEN;
-                let control = u16::from_be_bytes(array(buf, at)?);
-                let tunnel = u16::from_be_bytes(array(buf, at + 2)?);
-                Some(Probe::Request(Request {
-                    seq,
+            KIND_REQUEST => {
+                sealed_len(
+                    buf,
+                    REQUEST_CLEAR,
+                    REQUEST_FIXED,
+                    REQUEST_FIXED + VERSION_MAX,
+                )?;
+                Some(Probe::Request(Header {
+                    seq: u32::from_be_bytes(array(buf, 5)?),
+                    sender: SiteId::from_bytes(array(buf, 9)?),
                     len: buf.len(),
-                    flags,
-                    announce: announce(buf, 10)?,
-                    sender: SiteId::from_bytes(array(buf, 50)?),
-                    nonce: array(buf, 50 + KEY_LEN)?,
-                    ports: (control != 0 && tunnel != 0).then_some(Ports { control, tunnel }),
                 }))
             }
-            KIND_REPLY if buf.len() == REPLY_LEN => Some(Probe::Reply(Reply {
-                seq,
-                flags,
-                received: u16::from_be_bytes(array(buf, 10)?),
-                announce: announce(buf, 12)?,
-            })),
+            KIND_REPLY if buf.len() == REPLY_LEN => {
+                sealed_len(buf, REPLY_CLEAR, REPLY_PLAIN, REPLY_PLAIN)?;
+                Some(Probe::Reply(ReplyHeader {
+                    seq: u32::from_be_bytes(array(buf, 5)?),
+                }))
+            }
             kind @ (KIND_HELLO | KIND_HELLO_REPLY) if buf.len() == HELLO_LEN => {
                 let hello = Hello {
-                    seq,
-                    flags,
+                    seq: u32::from_be_bytes(array(buf, 6)?),
+                    flags: *buf.get(5)?,
                     announce: announce(buf, 10)?,
                     sender: SiteId::from_bytes(array(buf, 50)?),
                 };
@@ -611,30 +750,66 @@ pub mod wire {
         }
     }
 
-    /// True for a probe of an older version (`WLP1`, `WLP2`).
+    /// True for a probe of an older version (`WLP1` to `WLP3`, in the
+    /// clear): never answered.
     pub fn older(buf: &[u8]) -> bool {
-        matches!(buf.get(..4), Some(b"WLP1" | b"WLP2"))
+        matches!(buf.get(..4), Some(b"WLP1" | b"WLP2" | b"WLP3"))
     }
 
-    /// True if the request in `buf` carries a valid tag of `keys`.
-    pub fn verify_request(buf: &[u8], keys: &PairKeys) -> bool {
-        match (
-            buf.get(..REQUEST_SIGNED),
-            buf.get(REQUEST_SIGNED..REQUEST_HEADER),
-        ) {
-            (Some(signed), Some(tag)) => keys.probe_verify(&[LABEL_REQUEST, signed], tag),
-            _ => false,
-        }
-    }
+    /// The requests of the versions before (`WLP3`, in the clear with an
+    /// HMAC tag): read only for the version of wanderlan their sender
+    /// says it runs, to tell that it needs an update. Nothing else of them
+    /// counts.
+    pub mod legacy {
+        use crate::identity::{KEY_LEN, PairKeys, SiteId, TAG_LEN};
 
-    /// True if the reply in `buf` answers the request with `nonce`, comes
-    /// from `responder` and carries a valid tag of `keys`.
-    pub fn verify_reply(buf: &[u8], nonce: &Nonce, responder: &SiteId, keys: &PairKeys) -> bool {
-        match (buf.get(..REPLY_SIGNED), buf.get(REPLY_SIGNED..REPLY_LEN)) {
-            (Some(signed), Some(tag)) => {
-                keys.probe_verify(&[LABEL_REPLY, nonce, responder.as_bytes(), signed], tag)
+        const MAGIC: &[u8; 4] = b"WLP3";
+        const KIND_REQUEST: u8 = 1;
+        /// The tagged part of a request: magic, kind, flags, seq,
+        /// revision, fingerprint, sender, nonce, control port, tunnel port.
+        const SIGNED: usize = 4 + 1 + 1 + 4 + 8 + 32 + KEY_LEN + 16 + 2 + 2;
+        const HEADER: usize = SIGNED + TAG_LEN;
+        const LABEL_REQUEST: &[u8] = b"wlp3 request";
+        const VERSION_MAGIC: &[u8; 4] = b"WLPV";
+        const LABEL_VERSION: &[u8] = b"wlp3 version";
+
+        /// The identity a `WLP3` request in `buf` claims.
+        pub fn sender(buf: &[u8]) -> Option<SiteId> {
+            if buf.get(..4)? != MAGIC || *buf.get(4)? != KIND_REQUEST || buf.len() < HEADER {
+                return None;
             }
-            _ => false,
+            Some(SiteId::from_bytes(
+                buf.get(50..50 + KEY_LEN)?.try_into().ok()?,
+            ))
+        }
+
+        /// The version of wanderlan the `WLP3` request in `buf` says its
+        /// sender runs, if the request and the version carry valid tags of
+        /// `keys`: as [`super::open_request`] shows it, `None` also for a
+        /// request without one (of a version before it).
+        pub fn version(buf: &[u8], keys: &PairKeys) -> Option<String> {
+            sender(buf)?;
+            let header = buf.get(..HEADER)?;
+            if !keys.probe_verify(
+                &[LABEL_REQUEST, header.get(..SIGNED)?],
+                header.get(SIGNED..)?,
+            ) {
+                return None;
+            }
+            let n = usize::from(*buf.get(HEADER + 4)?);
+            let ext = buf.get(HEADER..HEADER + 4 + 1 + n)?;
+            let tag = buf.get(HEADER + ext.len()..HEADER + ext.len() + TAG_LEN)?;
+            if ext.get(..4)? != VERSION_MAGIC
+                || n > super::VERSION_MAX
+                || !keys.probe_verify(&[LABEL_VERSION, header, ext], tag)
+            {
+                return None;
+            }
+            let text: String = String::from_utf8_lossy(ext.get(5..)?)
+                .chars()
+                .map(crate::text::shown)
+                .collect();
+            Some(if text.is_empty() { "?".into() } else { text })
         }
     }
 }
@@ -704,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn wire_roundtrip_and_tags() {
+    fn probes_are_encrypted_and_only_the_padding_is_not_authenticated() {
         use crate::identity::Identity;
         let a = Identity::from_secret([1; 32]);
         let b = Identity::from_secret([2; 32]);
@@ -714,144 +889,117 @@ mod tests {
             revision: 7,
             fingerprint: [9; 32],
         };
-        let nonce = [5u8; wire::NONCE_LEN];
-        let ports = wire::Ports {
-            control: 52821,
-            tunnel: 52833,
+        let run = [5u8; wire::NONCE_LEN];
+        let sent = wire::Request {
+            seq: 42,
+            len: 0,
+            flags: wire::FLAG_TEST_ME,
+            announce,
+            sender: a.id(),
+            nonce: run,
+            ports: Some(wire::Ports {
+                control: 52821,
+                tunnel: 52833,
+            }),
+            wireguard: a.wireguard_public(),
+            version: "1.2.0 (c463aa1)".into(),
         };
-        let id = a.id();
-        let request = |ip_size, flags, ports| {
-            wire::request(42, ip_size, flags, &announce, &id, &nonce, ports, None, &ab)
-        };
-        let req = request(1400, wire::FLAG_TEST_ME, Some(ports));
+        let req = wire::request(&sent, 1400, &ab, &[7; wire::AEAD_NONCE_LEN]);
         assert_eq!(req.len(), 1400 - 28);
-        let Some(Probe::Request(decoded)) = wire::decode(&req) else {
+        // In the clear: the magic, the kind, the number, the sender and the
+        // length; nothing of the network, no port, no version.
+        let Some(Probe::Request(header)) = wire::decode(&req) else {
             panic!("a request");
         };
-        assert_eq!(decoded.seq, 42);
-        assert_eq!(decoded.flags, wire::FLAG_TEST_ME);
-        assert_eq!(decoded.len, 1372);
-        assert_eq!(decoded.sender, a.id());
-        assert_eq!(decoded.nonce, nonce);
-        assert_eq!(decoded.announce, announce);
-        assert_eq!(decoded.ports, Some(ports));
-        assert!(wire::verify_request(&req, &ba));
-        // The padding is not signed; everything else is, the flags and the
-        // ports too.
+        assert_eq!((header.seq, header.sender, header.len), (42, a.id(), 1372));
+        let clear = |packet: &[u8], what: &[u8]| packet.windows(what.len()).any(|w| w == what);
+        assert!(!clear(&req, &announce.fingerprint));
+        assert!(!clear(&req, &52821u16.to_be_bytes()));
+        assert!(!clear(&req, b"1.2.0"));
+        assert!(!clear(&req, &a.wireguard_public()));
+        let opened = wire::open_request(&req, &ba).unwrap();
+        assert_eq!(
+            opened,
+            wire::Request {
+                len: 1372,
+                ..sent.clone()
+            }
+        );
+        // The padding is outside; every other byte counts, the clear ones
+        // too. Another key opens nothing.
         let mut padded = req.clone();
         padded[1000] = 0xff;
-        assert!(wire::verify_request(&padded, &ba));
-        for at in [5, 12, 60, 90, 99, 101] {
+        assert!(wire::open_request(&padded, &ba).is_some());
+        for at in [4, 6, 20, 42, 50, 70, wire::REQUEST_MIN - 1] {
             let mut forged = req.clone();
             forged[at] ^= 1;
-            assert!(!wire::verify_request(&forged, &ba), "byte {at}");
+            assert_eq!(wire::open_request(&forged, &ba), None, "byte {at}");
         }
-        // A request without padding: its header only.
-        let small = request(10, 0, None);
-        assert_eq!(small.len(), wire::REQUEST_HEADER);
-        assert_eq!(wire::REQUEST_HEADER, 118);
-        let Some(Probe::Request(bare)) = wire::decode(&small) else {
-            panic!("a request");
+        let c = Identity::from_secret([3; 32]);
+        assert_eq!(wire::open_request(&req, &c.pair(&a.id()).unwrap()), None);
+        // Without padding: as small as it gets; a longer version is cut.
+        let small = wire::request(&sent, 10, &ab, &[8; wire::AEAD_NONCE_LEN]);
+        assert_eq!(small.len(), wire::REQUEST_MIN + 15);
+        let long = wire::Request {
+            version: "é".repeat(30),
+            ..sent.clone()
         };
-        assert_eq!(bare.ports, None);
+        let cut = wire::request(&long, 10, &ab, &[8; wire::AEAD_NONCE_LEN]);
+        assert_eq!(
+            wire::open_request(&cut, &ba).unwrap().version,
+            "é".repeat(24)
+        );
 
-        let rep = wire::reply(&decoded, wire::FLAG_DIRECT, &announce, &b.id(), &ba);
-        assert_eq!(rep.len(), wire::REPLY_LEN);
-        assert_eq!(wire::REPLY_LEN, 68);
-        let Some(Probe::Reply(r)) = wire::decode(&rep) else {
-            panic!("a reply");
+        // The answer: bound to the run of the request and to the responder.
+        let reply = |responder: &Identity, keys| {
+            wire::reply(
+                42,
+                1372,
+                &run,
+                wire::FLAG_DIRECT,
+                &announce,
+                &responder.id(),
+                keys,
+                &[9; 24],
+            )
         };
+        let rep = reply(&b, &ba);
+        assert_eq!(rep.len(), wire::REPLY_LEN);
+        const { assert!(wire::REPLY_LEN < wire::REQUEST_MIN) };
+        assert_eq!(
+            wire::decode(&rep),
+            Some(Probe::Reply(wire::ReplyHeader { seq: 42 }))
+        );
+        let r = wire::open_reply(&rep, &run, &b.id(), &ab).unwrap();
         assert_eq!((r.seq, r.received, r.flags), (42, 1372, wire::FLAG_DIRECT));
         assert_eq!(r.announce, announce);
-        assert!(wire::verify_reply(&rep, &nonce, &b.id(), &ab));
-        // An answer to another request (a replay) does not count.
-        let other = [6; wire::NONCE_LEN];
-        assert!(!wire::verify_reply(&rep, &other, &b.id(), &ab));
-        // Nor one of the requester itself (its request sent back to it):
-        // the keys of a pair are the same at both ends.
-        let back = wire::reply(&decoded, 0, &announce, &a.id(), &ab);
-        assert!(!wire::verify_reply(&back, &nonce, &b.id(), &ab));
-        // A box with another key cannot answer.
-        let c = Identity::from_secret([3; 32]);
+        assert_eq!(wire::open_reply(&rep, &[6; 16], &b.id(), &ab), None);
+        // Its own request sent back, a box with another key, a changed byte.
+        assert_eq!(wire::open_reply(&reply(&a, &ab), &run, &b.id(), &ab), None);
         let ca = c.pair(&a.id()).unwrap();
-        let fake = wire::reply(&decoded, 0, &announce, &b.id(), &ca);
-        assert!(!wire::verify_reply(&fake, &nonce, &b.id(), &ab));
-        // Older versions do not read these, nor these theirs.
-        assert!(wire::older(b"WLP1\x01\0\0\0\0"));
-        assert!(wire::older(b"WLP2\x02"));
-        assert!(!wire::older(&req));
-        let mut old = req.clone();
-        old[..4].copy_from_slice(b"WLP2");
-        assert_eq!(wire::decode(&old), None);
-        assert_eq!(wire::decode(&rep[..50]), None);
-        assert_eq!(wire::decode(b"XXXX\x01\0\0\0\0"), None);
-    }
+        assert_eq!(wire::open_reply(&reply(&b, &ca), &run, &b.id(), &ab), None);
+        let mut forged = rep.clone();
+        forged[6] ^= 1;
+        assert_eq!(wire::open_reply(&forged, &run, &b.id(), &ab), None);
 
-    #[test]
-    fn a_request_says_the_version_of_its_sender() {
-        use crate::identity::Identity;
-        let a = Identity::from_secret([1; 32]);
-        let b = Identity::from_secret([2; 32]);
-        let ab = a.pair(&b.id()).unwrap();
-        let ba = b.pair(&a.id()).unwrap();
-        let announce = Announce::default();
-        let nonce = [5u8; wire::NONCE_LEN];
-        let id = a.id();
-        let request = |ip_size, version| {
-            wire::request(7, ip_size, 0, &announce, &id, &nonce, None, version, &ab)
-        };
-        // Behind the tag, under a tag of its own: a peer of a version
-        // before it reads the request as ever (the rest is padding).
-        let small = request(10, Some("1.1.3 (c463aa1)"));
-        assert_eq!(small.len(), wire::REQUEST_HEADER + 4 + 1 + 15 + 16);
-        assert!(matches!(wire::decode(&small), Some(Probe::Request(r)) if r.len == small.len()));
-        assert!(wire::verify_request(&small, &ba));
-        assert_eq!(
-            wire::version(&small, &ba).as_deref(),
-            Some("1.1.3 (c463aa1)")
-        );
-        // In an MTU probe too, the padding after it.
-        let large = request(1400, Some("1.1.3"));
-        assert_eq!(large.len(), 1400 - 28);
-        assert_eq!(wire::version(&large, &ba).as_deref(), Some("1.1.3"));
-        // Not with another key, nor changed, nor moved to another request.
-        let c = Identity::from_secret([3; 32]);
-        assert_eq!(wire::version(&small, &c.pair(&a.id()).unwrap()), None);
-        for at in [wire::REQUEST_HEADER + 6, wire::REQUEST_HEADER + 4, 20] {
-            let mut forged = small.clone();
-            forged[at] ^= 1;
-            assert_eq!(wire::version(&forged, &ba), None, "byte {at}");
-        }
-        let mut moved = wire::request(8, 10, 0, &announce, &a.id(), &nonce, None, None, &ab);
-        moved.extend_from_slice(&small[wire::REQUEST_HEADER..]);
-        assert!(wire::verify_request(&moved, &ba));
-        assert_eq!(wire::version(&moved, &ba), None);
-        // A request of a version before it says none.
-        let old = request(10, None);
-        assert_eq!(old.len(), wire::REQUEST_HEADER);
-        assert_eq!(wire::version(&old, &ba), None);
-        assert_eq!(wire::version(&request(1400, None), &ba), None);
-        // A longer version is cut (on a character); what a terminal does
-        // not show as it is becomes `?`, as does a version that says
-        // nothing (it is no older one).
-        let long = "1.1.3 ".repeat(10);
-        let cut = request(10, Some(&long));
-        assert_eq!(cut.len(), wire::REQUEST_HEADER + wire::VERSION_LEN);
-        assert_eq!(
-            wire::version(&cut, &ba),
-            Some(long[..wire::VERSION_MAX].to_string())
-        );
-        let wide = "é".repeat(30);
-        let cut = wire::version(&request(10, Some(&wide)), &ba).unwrap();
-        assert_eq!(cut, "é".repeat(24));
-        assert_eq!(
-            wire::version(&request(10, Some("1.1\x1b[2J\u{202e}")), &ba).as_deref(),
-            Some("1.1?[2J?")
-        );
-        assert_eq!(
-            wire::version(&request(10, Some("")), &ba).as_deref(),
-            Some("?")
-        );
+        // Older versions are not read, but a request of the last one says
+        // its version under its tags.
+        let mut old = Vec::new();
+        old.extend_from_slice(b"WLP3\x01\0");
+        old.extend_from_slice(&[0; 44]);
+        old.extend_from_slice(a.id().as_bytes());
+        old.extend_from_slice(&[0; 20]);
+        let tag = ab.probe_tag(&[b"wlp3 request", &old]);
+        old.extend_from_slice(&tag);
+        let ext = b"WLPV\x051.1.9";
+        let tag = ab.probe_tag(&[b"wlp3 version", &old, ext]);
+        old.extend_from_slice(ext);
+        old.extend_from_slice(&tag);
+        assert!(wire::older(&old) && wire::older(b"WLP1\x01") && !wire::older(&req));
+        assert_eq!(wire::decode(&old), None);
+        assert_eq!(wire::legacy::sender(&old), Some(a.id()));
+        assert_eq!(wire::legacy::version(&old, &ba).as_deref(), Some("1.1.9"));
+        assert_eq!(wire::legacy::version(&old, &ca), None);
     }
 
     #[test]
@@ -886,30 +1034,20 @@ mod tests {
         };
         assert_eq!((r.seq, r.announce, r.sender), (42, theirs, b.id()));
         // Neither is ever an authenticated request or reply: no decoding
-        // makes one of them, and no key verifies them.
+        // makes one of them, and no key opens them.
         for packet in [&hello, &answer] {
             assert!(!matches!(
                 wire::decode(packet),
                 Some(Probe::Request(_) | Probe::Reply(_))
             ));
             for keys in [&ab, &ba] {
-                assert!(!wire::verify_request(packet, keys));
+                assert_eq!(wire::open_request(packet, keys), None);
                 for id in [a.id(), b.id()] {
-                    let nonce = [0; wire::NONCE_LEN];
-                    assert!(!wire::verify_reply(packet, &nonce, &id, keys));
+                    let run = [0; wire::NONCE_LEN];
+                    assert_eq!(wire::open_reply(packet, &run, &id, keys), None);
                 }
             }
         }
-        // Nor the other way round: a request with the kind of a hello is
-        // nothing, and its start a hello without a tag.
-        let nonce = [5u8; wire::NONCE_LEN];
-        let req = wire::request(42, 10, 0, &announce, &a.id(), &nonce, None, None, &ab);
-        let mut as_hello = req.clone();
-        as_hello[4] = 3;
-        assert_eq!(wire::decode(&as_hello), None);
-        let cut = &as_hello[..wire::HELLO_LEN];
-        assert_eq!(wire::decode(cut), Some(Probe::Hello(decoded)));
-        assert!(!wire::verify_request(cut, &ba));
         // No padding: a hello has the one size.
         let mut padded = hello.clone();
         padded.push(0);

@@ -2460,6 +2460,16 @@ impl Controller {
             Input::Probe(ProbeEvent::Version { peer, version }) => {
                 self.peer_version(peer, version);
             }
+            Input::Probe(ProbeEvent::Older { peer, version }) => self.peer_older(peer, version),
+            Input::Probe(ProbeEvent::WireguardKey { peer, key }) => {
+                if self.runtime.wg_keys.insert(peer, key) != Some(key) {
+                    debug!(
+                        "\"{}\" told the key of its WireGuard device",
+                        self.peer_label(peer)
+                    );
+                    self.reconcile().await;
+                }
+            }
             Input::Probe(ProbeEvent::Restarted { peer }) => {
                 // The uplink started again: it learns at once where this
                 // site's tunnel packets come from (not with the next
@@ -2813,6 +2823,33 @@ impl Controller {
             Some(&label),
             format!(
                 "Site \"{label}\" runs {theirs}; this site runs {own}: update every site of the network to the same version"
+            ),
+        );
+    }
+
+    /// A direct peer sends the probes of an older version, in the clear
+    /// (`version`: the one they say it runs, where this site could read
+    /// it): they are never answered, so the sync and the tunnels with it
+    /// stay stopped. Said once (again only with another version), and kept
+    /// for the status, where the problems name it.
+    fn peer_older(&mut self, peer: SiteId, version: Option<String>) {
+        let version = version.unwrap_or_default();
+        let before = self.runtime.peer_versions.insert(peer, version.clone());
+        if before.as_ref() == Some(&version) {
+            return;
+        }
+        let label = self.peer_label(peer);
+        let theirs = if version.is_empty() {
+            "an older wanderlan".to_string()
+        } else {
+            format!("wanderlan {version}")
+        };
+        self.events.emit(
+            Level::Warn,
+            Some(&label),
+            format!(
+                "\"{label}\" runs {theirs}, which sends its control traffic in the clear; this site ({}) talks to other sites only encrypted: update \"{label}\" (sync and tunnels with it stay stopped until then)",
+                wanderlan_core::release(wanderlan_core::version_line())
             ),
         );
     }
