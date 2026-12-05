@@ -116,6 +116,11 @@ Parameters marked `?` are optional. The results are the types of
 | `add_network` | `name` | `NetworkInfo`: the new network, unconfigured |
 | `remove_network` | `name` | `ResetReport`: the network is reset and removed (not the default network) |
 | `upnp_close` | `router` (the router end of the breakout, `wlbo44`), and `port` (`["tcp",18080]`) or `device` (its address) | `UpnpClosed`: the ports closed |
+| `changes` | | `[ChangeEntry]`: the confirmed revisions of the network this site keeps (the last 100), the newest first: when, how it came (`source`, `via`, `user`), the sites that signed it, the lines changed |
+| `change_diff` | `revision` | `RevisionDiff`: what a kept revision changed against the one kept before it (unified diff of `network.toml`) |
+| `revision_text` | `revision` | `KeptRevision`: `network.toml` of a kept revision, its signatures as header lines |
+| `backup` | | `NetworkBackup`: the site, the revision and the files of the network for a backup, the identity (the private key of this box) in clear; a configured network only. `wanderlan backup` encrypts it |
+| `restore` | `identity`, `network`, `local`, `signatures?`, `invites?`, `measured?` (the files of `backup`), `trunk?` | `Restored`: the site, the revision, the number of sites and notes; an unconfigured network only, which then starts with these files |
 
 An example request of each:
 
@@ -146,6 +151,11 @@ An example request of each:
 {"id":24,"method":"add_network","params":{"name":"lab"}}
 {"id":25,"method":"remove_network","params":{"name":"lab"}}
 {"id":26,"method":"upnp_close","params":{"router":"wlbo44","device":"10.44.0.3"}}
+{"id":27,"method":"changes"}
+{"id":28,"method":"change_diff","params":{"revision":42}}
+{"id":29,"method":"revision_text","params":{"revision":42}}
+{"id":30,"method":"backup"}
+{"id":31,"method":"restore","params":{"identity":"…","network":"[network]\nrevision = 3\n","local":"","trunk":"ens19"}}
 ```
 
 ## Examples with socat
