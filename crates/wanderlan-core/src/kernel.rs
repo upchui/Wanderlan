@@ -189,9 +189,8 @@ pub const FASTPATH: &str = "Fast path of the local breakout";
 /// it missing only then.
 pub const WIREGUARD: &str = "Encrypted tunnels (WireGuard)";
 
-/// Kernel options without a module of their own that wanderlan needs (IPv6
-/// is a module only on few kernels: the encrypted tunnels run over it).
-const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "BPF_SYSCALL", "IPV6"];
+/// Kernel options without a module of their own that wanderlan needs.
+const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "BPF_SYSCALL"];
 
 /// How well a kernel serves one function of wanderlan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,14 +735,10 @@ fn functions(report: &Report) -> Vec<Function> {
         },
     ));
 
-    // The encrypted tunnels: VXLAN inside WireGuard, over IPv6 between the
-    // inner addresses, with a guard in nftables (table `ip6 wanderlan`)
+    // The encrypted tunnels: VXLAN inside WireGuard, over IPv4 between the
+    // inner addresses, with a guard in nftables (table `ip wanderlan`)
     // that takes their VXLAN packets only from the WireGuard device.
-    let (mut verdict, mut gone) = all(report, &["wireguard", "nf_tables"]);
-    if option_off(report, "IPV6") {
-        verdict = Verdict::Missing;
-        gone.push("IPv6 (CONFIG_IPV6)".into());
-    }
+    let (verdict, gone) = all(report, &["wireguard", "nf_tables"]);
     out.push(function(
         WIREGUARD,
         false,
@@ -754,7 +749,7 @@ fn functions(report: &Report) -> Vec<Function> {
             ),
             _ => (
                 verdict,
-                "VXLAN inside WireGuard over IPv6, guarded by nftables".into(),
+                "VXLAN inside WireGuard, guarded by nftables".into(),
             ),
         },
     ));

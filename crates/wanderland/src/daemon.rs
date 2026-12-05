@@ -4044,12 +4044,12 @@ impl Controller {
                 && !wanderlan_core::topology::is_server(s)
         });
         self.host.note_breakout(&self.network, breaks);
-        // (Also what the encrypted tunnels need.)
         self.runtime.bpf_unavailable = self.sys.bpf_unavailable();
         self.runtime.ipv6_disabled =
             !std::path::Path::new(wanderlan_core::sys::breakout::SYSCTL_ROOT)
                 .join("ipv6")
                 .exists();
+        // (Also what the encrypted tunnels need.)
         self.runtime.wg_unavailable = self.sys.wireguard_unavailable();
         if !breaks {
             self.runtime.sysctls.clear();

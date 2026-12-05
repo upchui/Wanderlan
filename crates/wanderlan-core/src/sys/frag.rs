@@ -624,13 +624,13 @@ mod tests {
         assert_eq!(limit_for_pmtu(V6, 1554), Some(1480));
         assert_eq!(limit_for_pmtu(V6, 1574), None, "a full frame fits");
         assert_eq!(limit_for_pmtu(V6, 1000), Some(1206), "the IPv6 minimum");
-        // Inside WireGuard: its headers, padding and the VXLAN over IPv6.
+        // Inside WireGuard: its headers, padding and the VXLAN over IPv4.
         let wg = mtu::Encap {
             family: mtu::Family::V4,
             wireguard: true,
         };
-        assert_eq!(limit_for_pmtu(wg, 1500), Some(1351));
-        assert_eq!(limit_for_pmtu(wg, 1649), None, "a full frame fits");
+        assert_eq!(limit_for_pmtu(wg, 1500), Some(1371));
+        assert_eq!(limit_for_pmtu(wg, 1629), None, "a full frame fits");
         assert_eq!(filter_name(1446), "wl-frag-1446");
         assert_eq!(limit_of("wl-frag-1446\0"), Some(1446));
         assert_eq!(limit_of("other"), None);

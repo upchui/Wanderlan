@@ -379,7 +379,7 @@ mod tests {
                         vni: 4242,
                         port: DPORT,
                         source_port: Some(SPORT),
-                        local6: None,
+                        local: None,
                     };
                     net.create_vxlan("wlnvx", &params, false, 1450)
                         .await
@@ -507,7 +507,7 @@ mod tests {
                         vni: 4243,
                         port: DPORT,
                         source_port: None,
-                        local6: None,
+                        local: None,
                     };
                     net.create_vxlan("wlfvx", &params, false, 1450)
                         .await

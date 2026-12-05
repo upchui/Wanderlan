@@ -910,7 +910,7 @@ mod tests {
                     vni: VNI,
                     port: DPORT,
                     source_port: None,
-                    local6: None,
+                    local: None,
                 };
                 net.create_vxlan("wlevx", &params, false, 1450)
                     .await

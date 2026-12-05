@@ -725,7 +725,7 @@ impl NetOps for FakeNet {
             "create_vxlan {name} vni {} port {}{}{}",
             params.vni,
             params.port,
-            match params.local6 {
+            match params.local {
                 Some(local) => format!(" local {local}"),
                 None => String::new(),
             },
@@ -1093,7 +1093,7 @@ impl NetOps for FakeNet {
                 peer.endpoint = set.endpoint;
             }
             peer.keepalive = set.keepalive;
-            peer.allowed = vec![(std::net::IpAddr::V6(set.inner), 128)];
+            peer.allowed = vec![(std::net::IpAddr::V4(set.inner), 32)];
         }
         Ok(())
     }
@@ -1102,7 +1102,7 @@ impl NetOps for FakeNet {
         &self,
         index: u32,
         name: &str,
-        address: std::net::Ipv6Addr,
+        address: std::net::Ipv4Addr,
     ) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("add_inner_address {name} {address}"));
@@ -1117,7 +1117,7 @@ impl NetOps for FakeNet {
         &self,
         index: u32,
         name: &str,
-        address: std::net::Ipv6Addr,
+        address: std::net::Ipv4Addr,
     ) -> SysResult<()> {
         let mut s = self.lock();
         s.calls.push(format!("del_inner_address {name} {address}"));
@@ -1131,7 +1131,7 @@ impl NetOps for FakeNet {
         &self,
         index: u32,
         name: &str,
-        address: std::net::Ipv6Addr,
+        address: std::net::Ipv4Addr,
         add: bool,
     ) -> SysResult<()> {
         let mut s = self.lock();

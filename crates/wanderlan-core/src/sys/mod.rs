@@ -44,7 +44,7 @@ pub mod vlan;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// Error from a system call, with a description of what was attempted.
 #[derive(Debug, thiserror::Error)]
@@ -114,18 +114,19 @@ pub struct VxlanParams {
     /// A fixed source port, so that a NAT keeps one mapping for the tunnel;
     /// `None`: one per flow (spreads the load over the receive queues).
     pub source_port: Option<u16>,
-    /// A tunnel over IPv6 sends from this address (the site's own: not a
+    /// The tunnel sends from this address: over IPv6 the site's own (not a
     /// temporary address the kernel might pick, which a stateful firewall
-    /// of the peer would not know); `None`: over IPv4. The kernel fixes the
+    /// of the peer would not know), inside WireGuard its inner address
+    /// (IPv4); `None`: over IPv4 from any address. The kernel fixes the
     /// family of a VXLAN interface when it makes it: a change makes the
     /// tunnel anew.
-    pub local6: Option<Ipv6Addr>,
+    pub local: Option<IpAddr>,
 }
 
 impl VxlanParams {
-    /// The family of its outer packets.
+    /// The family of its packets.
     pub fn family(&self) -> crate::mtu::Family {
-        if self.local6.is_some() {
+        if self.local.is_some_and(|a| a.is_ipv6()) {
             crate::mtu::Family::V6
         } else {
             crate::mtu::Family::V4
@@ -174,11 +175,11 @@ pub struct WgDevice {
     pub listen_port: u16,
     /// Its peers.
     pub peers: Vec<WgPeerState>,
-    /// The IPv6 addresses on it (the inner address of the site).
-    pub addresses: BTreeSet<Ipv6Addr>,
-    /// The /128 routes through it in the main table that wanderlan put
+    /// The IPv4 addresses on it (the inner address of the site).
+    pub addresses: BTreeSet<Ipv4Addr>,
+    /// The /32 routes through it in the main table that wanderlan put
     /// there (to the inner addresses of the peers).
-    pub routes: BTreeSet<Ipv6Addr>,
+    pub routes: BTreeSet<Ipv4Addr>,
 }
 
 impl WgDevice {
@@ -189,7 +190,7 @@ impl WgDevice {
 }
 
 /// A peer of a WireGuard device as wanderlan sets it: one inner address
-/// (/128), its preshared key, where it is (`None`: the endpoint stays as
+/// (/32), its preshared key, where it is (`None`: the endpoint stays as
 /// the kernel has it, learned from the peer) and the persistent keepalive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WgPeerSet {
@@ -201,8 +202,8 @@ pub struct WgPeerSet {
     pub endpoint: Option<SocketAddr>,
     /// The interval of the persistent keepalive in seconds (0: none).
     pub keepalive: u16,
-    /// The inner address of the peer: the only one it takes (/128).
-    pub inner: Ipv6Addr,
+    /// The inner address of the peer: the only one it takes (/32).
+    pub inner: Ipv4Addr,
 }
 
 /// The type of the hardware address of an Ethernet interface (`ARPHRD_ETHER`,
@@ -343,7 +344,7 @@ pub trait NetOps: Send + Sync {
     /// Creates a VXLAN interface (without learning or DF on the outer
     /// header), with a UDP checksum outside where `udp_csum` (see
     /// [`crate::desired::TunnelSpec::udp_csum`]). The kernel does not change
-    /// that flag of an interface in place. Over IPv6 (`params.local6`) it
+    /// that flag of an interface in place. Over IPv6 (`params.local` IPv6) it
     /// takes tunnel packets without a UDP checksum too, and sends without
     /// one where not `udp_csum`.
     fn create_vxlan(
@@ -451,8 +452,8 @@ pub trait NetOps: Send + Sync {
     fn create_wireguard(&self, name: &str, mtu: u32) -> impl Future<Output = SysResult<()>> + Send;
 
     /// What the WireGuard device `index` holds: its key, port and peers
-    /// (all of them, as many messages as the kernel needs), its IPv6
-    /// addresses and the /128 routes of wanderlan through it. `None` where
+    /// (all of them, as many messages as the kernel needs), its IPv4
+    /// addresses and the /32 routes of wanderlan through it. `None` where
     /// it is no WireGuard device (or gone).
     fn wireguard(&self, index: u32) -> impl Future<Output = SysResult<Option<WgDevice>>> + Send;
 
@@ -479,32 +480,30 @@ pub trait NetOps: Send + Sync {
         remove: &[WgKey],
     ) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Puts the inner address `address` (/128, without duplicate address
-    /// detection and prefix route) on the WireGuard device `index`, and
-    /// IPv6 on it first where it is off (`disable_ipv6`, as new interfaces
-    /// get it where the box has IPv6 off by default).
+    /// Puts the inner address `address` (/32, without a prefix route) on
+    /// the WireGuard device `index`.
     fn add_inner_address(
         &self,
         index: u32,
         name: &str,
-        address: Ipv6Addr,
+        address: Ipv4Addr,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Removes the address `address` (/128) from the device `index`.
+    /// Removes the address `address` (/32) from the device `index`.
     fn del_inner_address(
         &self,
         index: u32,
         name: &str,
-        address: Ipv6Addr,
+        address: Ipv4Addr,
     ) -> impl Future<Output = SysResult<()>> + Send;
 
-    /// Adds (`add`) or removes the route to `address` (/128) through the
+    /// Adds (`add`) or removes the route to `address` (/32) through the
     /// device `index`, in the main table.
     fn set_inner_route(
         &self,
         index: u32,
         name: &str,
-        address: Ipv6Addr,
+        address: Ipv4Addr,
         add: bool,
     ) -> impl Future<Output = SysResult<()>> + Send;
 

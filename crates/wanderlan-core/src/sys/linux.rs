@@ -154,7 +154,7 @@ impl NetOps for LinuxSystem {
         &self,
         index: u32,
         name: &str,
-        address: std::net::Ipv6Addr,
+        address: std::net::Ipv4Addr,
     ) -> SysResult<()> {
         self.net.add_inner_address(index, name, address).await
     }
@@ -162,7 +162,7 @@ impl NetOps for LinuxSystem {
         &self,
         index: u32,
         name: &str,
-        address: std::net::Ipv6Addr,
+        address: std::net::Ipv4Addr,
     ) -> SysResult<()> {
         self.net.del_inner_address(index, name, address).await
     }
@@ -170,7 +170,7 @@ impl NetOps for LinuxSystem {
         &self,
         index: u32,
         name: &str,
-        address: std::net::Ipv6Addr,
+        address: std::net::Ipv4Addr,
         add: bool,
     ) -> SysResult<()> {
         self.net.set_inner_route(index, name, address, add).await

@@ -2355,13 +2355,13 @@ mod tests {
         assert_eq!(fitting_frame(v6, Some(v4.probe_max())), 1498);
         assert_eq!(fitting_frame(v6, Some(v6.probe_max())), FRAME_MAX);
         // Through WireGuard over IPv4 also 32 WireGuard, up to 15 padding
-        // and the inner IPv6: 1400 - 28 - 47 - 56.
+        // and the inner IPv4: 1400 - 28 - 47 - 36.
         let wg = mtu::Encap {
             family: V4,
             wireguard: true,
         };
-        assert_eq!(fitting_frame(wg, Some(1400)), 1269);
-        assert_eq!(fitting_frame(wg, Some(1500)), 1369);
+        assert_eq!(fitting_frame(wg, Some(1400)), 1289);
+        assert_eq!(fitting_frame(wg, Some(1500)), 1389);
     }
 
     #[test]

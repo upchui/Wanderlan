@@ -25,7 +25,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
                 vni: 100 + i as u32,
                 port,
                 source_port: None,
-                local6: None,
+                local: None,
             },
             udp_csum: false,
             encap: crate::mtu::Encap::default(),

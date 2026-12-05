@@ -12,7 +12,7 @@
 //! the kernel gives back is not kept.
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, SystemTime};
 
 use futures_util::{StreamExt as _, TryStreamExt as _};
@@ -24,11 +24,9 @@ use netlink_packet_wireguard::{
     WireguardCmd, WireguardMessage, WireguardPeer, WireguardPeerAttribute, WireguardPeerFlags,
 };
 use rtnetlink::packet_route::AddressFamily;
-use rtnetlink::packet_route::address::{
-    AddressAttribute, AddressFlags, AddressHeaderFlags, AddressMessage,
-};
+use rtnetlink::packet_route::address::{AddressAttribute, AddressMessage};
 use rtnetlink::packet_route::route::{
-    RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol,
+    RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope,
 };
 use rtnetlink::{LinkWireguard, RouteMessageBuilder};
 use zeroize::Zeroize as _;
@@ -163,9 +161,9 @@ fn peer_message(peer: &WgPeerSet) -> WireguardPeer {
         WireguardPeerAttribute::Flags(WireguardPeerFlags::ReplaceAllowedIps),
         WireguardPeerAttribute::PersistentKeepalive(peer.keepalive),
         WireguardPeerAttribute::AllowedIps(vec![WireguardAllowedIp(vec![
-            WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv6),
-            WireguardAllowedIpAttr::IpAddr(IpAddr::V6(peer.inner)),
-            WireguardAllowedIpAttr::Cidr(128),
+            WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv4),
+            WireguardAllowedIpAttr::IpAddr(IpAddr::V4(peer.inner)),
+            WireguardAllowedIpAttr::Cidr(32),
         ])]),
     ];
     if let Some(endpoint) = peer.endpoint {
@@ -183,8 +181,8 @@ fn remove_message(key: &WgKey) -> WireguardPeer {
 }
 
 /// A route of wanderlan to an inner address through the device `index`:
-/// its address (main table, /128, `proto static`, out of `index`).
-fn inner_route(msg: &RouteMessage, index: u32) -> Option<Ipv6Addr> {
+/// its address (main table, /32, `proto static`, out of `index`).
+fn inner_route(msg: &RouteMessage, index: u32) -> Option<Ipv4Addr> {
     let table = msg
         .attributes
         .iter()
@@ -198,35 +196,16 @@ fn inner_route(msg: &RouteMessage, index: u32) -> Option<Ipv6Addr> {
         _ => None,
     });
     if table != u32::from(RouteHeader::RT_TABLE_MAIN)
-        || msg.header.destination_prefix_length != 128
+        || msg.header.destination_prefix_length != 32
         || msg.header.protocol != ROUTE_PROTOCOL
         || oif != Some(index)
     {
         return None;
     }
     msg.attributes.iter().find_map(|a| match a {
-        RouteAttribute::Destination(RouteAddress::Inet6(d)) => Some(*d),
+        RouteAttribute::Destination(RouteAddress::Inet(d)) => Some(*d),
         _ => None,
     })
-}
-
-/// IPv6 on the device `name`, where it is off: a new interface gets the
-/// default of the box (`net.ipv6.conf.default.disable_ipv6`).
-fn enable_ipv6(name: &str) -> SysResult<()> {
-    let path = std::path::Path::new(super::breakout::SYSCTL_ROOT)
-        .join("ipv6/conf")
-        .join(name)
-        .join("disable_ipv6");
-    let off = std::fs::read_to_string(&path).is_ok_and(|v| v.trim() == "1");
-    if off {
-        std::fs::write(&path, "0").map_err(|e| {
-            SysError::new(
-                format!("set sysctl net.ipv6.conf.{name}.disable_ipv6 = 0"),
-                e,
-            )
-        })?;
-    }
-    Ok(())
 }
 
 impl Netlink {
@@ -336,9 +315,9 @@ impl Netlink {
         Ok(Some(device))
     }
 
-    /// The IPv6 addresses on the device `index`, and the routes of
+    /// The IPv4 addresses on the device `index`, and the routes of
     /// wanderlan through it.
-    async fn inner_state(&self, index: u32) -> SysResult<(BTreeSet<Ipv6Addr>, BTreeSet<Ipv6Addr>)> {
+    async fn inner_state(&self, index: u32) -> SysResult<(BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>)> {
         let _dump = self.dump_guard().await;
         let mut addresses = BTreeSet::new();
         let mut stream = self
@@ -353,7 +332,7 @@ impl Netlink {
             .map_err(|e| SysError::new(format!("list the addresses of #{index}"), e))?
         {
             for attr in &msg.attributes {
-                if let AddressAttribute::Address(IpAddr::V6(a)) = attr {
+                if let AddressAttribute::Address(IpAddr::V4(a)) = attr {
                     addresses.insert(*a);
                 }
             }
@@ -363,12 +342,12 @@ impl Netlink {
         let mut stream = self
             .handle()
             .route()
-            .get(RouteMessageBuilder::<Ipv6Addr>::new().build())
+            .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
             .execute();
         while let Some(msg) = stream
             .try_next()
             .await
-            .map_err(|e| SysError::new("list the IPv6 routes", e))?
+            .map_err(|e| SysError::new("list the IPv4 routes", e))?
         {
             routes.extend(inner_route(&msg, index));
         }
@@ -434,18 +413,13 @@ impl Netlink {
         &self,
         index: u32,
         name: &str,
-        address: Ipv6Addr,
+        address: Ipv4Addr,
     ) -> SysResult<()> {
-        enable_ipv6(name)?;
-        let mut req = self.handle().address().add(index, IpAddr::V6(address), 128);
-        let msg = req.message_mut();
-        msg.header.flags = AddressHeaderFlags::Nodad;
-        msg.attributes.push(AddressAttribute::Flags(
-            AddressFlags::Nodad | AddressFlags::Noprefixroute,
-        ));
+        // A /32: the kernel makes no prefix route for it.
+        let req = self.handle().address().add(index, IpAddr::V4(address), 32);
         match req.execute().await {
             Err(e) if code(&e) == Some(EEXIST) => Ok(()),
-            r => r.map_err(|e| SysError::new(format!("add {address}/128 to {name}"), e)),
+            r => r.map_err(|e| SysError::new(format!("add {address}/32 to {name}"), e)),
         }
     }
 
@@ -453,17 +427,19 @@ impl Netlink {
         &self,
         index: u32,
         name: &str,
-        address: Ipv6Addr,
+        address: Ipv4Addr,
     ) -> SysResult<()> {
         let mut msg = AddressMessage::default();
-        msg.header.family = AddressFamily::Inet6;
-        msg.header.prefix_len = 128;
+        msg.header.family = AddressFamily::Inet;
+        msg.header.prefix_len = 32;
         msg.header.index = index;
-        msg.attributes
-            .push(AddressAttribute::Address(IpAddr::V6(address)));
+        msg.attributes.extend([
+            AddressAttribute::Local(IpAddr::V4(address)),
+            AddressAttribute::Address(IpAddr::V4(address)),
+        ]);
         match self.handle().address().del(msg).execute().await {
             Err(e) if matches!(code(&e), Some(EADDRNOTAVAIL | ENODEV)) => Ok(()),
-            r => r.map_err(|e| SysError::new(format!("remove {address}/128 from {name}"), e)),
+            r => r.map_err(|e| SysError::new(format!("remove {address}/32 from {name}"), e)),
         }
     }
 
@@ -471,13 +447,21 @@ impl Netlink {
         &self,
         index: u32,
         name: &str,
-        address: Ipv6Addr,
+        address: Ipv4Addr,
         add: bool,
     ) -> SysResult<()> {
-        let msg = RouteMessageBuilder::<Ipv6Addr>::new()
-            .destination_prefix(address, 128)
+        // `scope link` as `ip route add … dev` gives it; a removal takes
+        // the route of any scope.
+        let scope = if add {
+            RouteScope::Link
+        } else {
+            RouteScope::NoWhere
+        };
+        let msg = RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(address, 32)
             .output_interface(index)
             .protocol(ROUTE_PROTOCOL)
+            .scope(scope)
             .build();
         if add {
             self.handle()
@@ -486,13 +470,13 @@ impl Netlink {
                 .replace()
                 .execute()
                 .await
-                .map_err(|e| SysError::new(format!("add route {address}/128 dev {name}"), e))
+                .map_err(|e| SysError::new(format!("add route {address}/32 dev {name}"), e))
         } else {
             match self.handle().route().del(msg).execute().await {
                 Err(e) if matches!(code(&e), Some(ENOENT | ESRCH | ENODEV)) => Ok(()),
-                r => r.map_err(|e| {
-                    SysError::new(format!("remove route {address}/128 dev {name}"), e)
-                }),
+                r => {
+                    r.map_err(|e| SysError::new(format!("remove route {address}/32 dev {name}"), e))
+                }
             }
         }
     }
@@ -504,7 +488,7 @@ mod tests {
 
     use super::*;
 
-    fn peer(key: u8, allowed: &[Ipv6Addr]) -> WireguardPeer {
+    fn peer(key: u8, allowed: &[Ipv4Addr]) -> WireguardPeer {
         WireguardPeer(vec![
             WireguardPeerAttribute::PublicKey([key; 32]),
             WireguardPeerAttribute::PresharedKey([7; 32]),
@@ -517,9 +501,9 @@ mod tests {
                     .iter()
                     .map(|a| {
                         WireguardAllowedIp(vec![
-                            WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv6),
-                            WireguardAllowedIpAttr::IpAddr(IpAddr::V6(*a)),
-                            WireguardAllowedIpAttr::Cidr(128),
+                            WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv4),
+                            WireguardAllowedIpAttr::IpAddr(IpAddr::V4(*a)),
+                            WireguardAllowedIpAttr::Cidr(32),
                         ])
                     })
                     .collect(),
@@ -532,9 +516,9 @@ mod tests {
     #[test]
     fn the_messages_of_a_dump_make_one_device() {
         let (a, b, c) = (
-            "fd77:6c::1".parse().unwrap(),
-            "fd77:6c::2".parse().unwrap(),
-            "fd77:6c::3".parse().unwrap(),
+            "240.0.0.1".parse().unwrap(),
+            "240.0.0.2".parse().unwrap(),
+            "240.0.0.3".parse().unwrap(),
         );
         let mut device = WgDevice::default();
         merge(
@@ -557,10 +541,7 @@ mod tests {
         assert_eq!(device.listen_port, 51823);
         assert_eq!(device.peers.len(), 2);
         let two = device.peer(&[2; 32]).unwrap();
-        assert_eq!(
-            two.allowed,
-            vec![(IpAddr::V6(b), 128), (IpAddr::V6(c), 128)]
-        );
+        assert_eq!(two.allowed, vec![(IpAddr::V4(b), 32), (IpAddr::V4(c), 32)]);
         assert_eq!(two.psk, WgSecret::from_bytes([7; 32]));
         assert!(two.handshake.is_some());
         assert!(!format!("{device:?}").contains("7, 7"), "{device:?}");
@@ -574,7 +555,7 @@ mod tests {
             psk: WgSecret::from_bytes([2; 32]),
             endpoint: None,
             keepalive: 0,
-            inner: "fd77:6c::1".parse().unwrap(),
+            inner: "240.0.0.1".parse().unwrap(),
         };
         let has_endpoint = |p: &WireguardPeer| {
             p.0.iter()
@@ -636,9 +617,9 @@ mod tests {
                     ..LinkUpdate::default()
                 };
                 net.update_link(index, &up).await.unwrap();
-                let (me, other): (Ipv6Addr, Ipv6Addr) = (
-                    "fd77:6c00:0:1::1".parse().unwrap(),
-                    "fd77:6c00:0:1::2".parse().unwrap(),
+                let (me, other): (Ipv4Addr, Ipv4Addr) = (
+                    "247.255.0.1".parse().unwrap(),
+                    "247.255.0.2".parse().unwrap(),
                 );
                 let set = WgPeerSet {
                     public_key: WgSecret::from_bytes([0x22; 32]).public_key(),
@@ -661,7 +642,7 @@ mod tests {
                 assert_eq!(peer.psk, set.psk);
                 assert_eq!(peer.endpoint, set.endpoint);
                 assert_eq!(peer.keepalive, 25);
-                assert_eq!(peer.allowed, vec![(IpAddr::V6(other), 128)]);
+                assert_eq!(peer.allowed, vec![(IpAddr::V4(other), 32)]);
                 assert!(device.addresses.contains(&me), "{:?}", device.addresses);
                 assert_eq!(device.routes, BTreeSet::from([other]));
 

@@ -2289,7 +2289,7 @@ async fn a_client_behind_nat_is_reached_where_its_packets_come_from() {
             vni,
             port: 51822,
             source_port: Some(51822),
-            local6: None,
+            local: None,
         }
     );
     let index = net.link("vx-heim").unwrap().index;

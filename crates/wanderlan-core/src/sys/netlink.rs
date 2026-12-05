@@ -481,13 +481,14 @@ fn parse_vxlan(opts: &[InfoVxlan]) -> VxlanParams {
         vni: 0,
         port: 0,
         source_port: None,
-        local6: None,
+        local: None,
     };
     for opt in opts {
         match opt {
             InfoVxlan::Id(v) => out.vni = *v,
             InfoVxlan::Port(p) => out.port = *p,
-            InfoVxlan::Local6(a) => out.local6 = Some(*a),
+            InfoVxlan::Local(a) => out.local = Some(IpAddr::V4(*a)),
+            InfoVxlan::Local6(a) => out.local = Some(IpAddr::V6(*a)),
             // A range of one port: a fixed source port.
             InfoVxlan::PortRange((low, high))
                 if *low != 0 && u32::from(*high) == u32::from(*low) + 1 =>
@@ -801,16 +802,18 @@ impl NetOps for Netlink {
         // data; not through WireGuard, which would compute it in software).
         // Over IPv6 from the site's address: a packet without a UDP checksum
         // is taken (from a peer that sends none), and sent where `udp_csum`
-        // is not set (IPv6 needs both said, see RFC 6935).
+        // is not set (IPv6 needs both said, see RFC 6935). Inside WireGuard
+        // from the inner address (IPv4).
         let mut builder = LinkVxlan::new(name, params.vni)
             .port(params.port)
             .learning(false)
             .df(VxlanDf::Unset);
-        builder = match params.local6 {
-            Some(local) => builder
+        builder = match params.local {
+            Some(IpAddr::V6(local)) => builder
                 .local6(local)
                 .udp_zero_csum6_tx(!udp_csum)
                 .udp_zero_csum6_rx(true),
+            Some(IpAddr::V4(local)) => builder.local(local).udp_csum(udp_csum),
             None => builder.udp_csum(udp_csum),
         };
         if let Some(sport) = params.source_port {
@@ -1043,11 +1046,11 @@ impl NetOps for Netlink {
         self.wg_set_peers(index, name, upsert, remove).await
     }
 
-    async fn add_inner_address(&self, index: u32, name: &str, address: Ipv6Addr) -> SysResult<()> {
+    async fn add_inner_address(&self, index: u32, name: &str, address: Ipv4Addr) -> SysResult<()> {
         self.wg_add_address(index, name, address).await
     }
 
-    async fn del_inner_address(&self, index: u32, name: &str, address: Ipv6Addr) -> SysResult<()> {
+    async fn del_inner_address(&self, index: u32, name: &str, address: Ipv4Addr) -> SysResult<()> {
         self.wg_del_address(index, name, address).await
     }
 
@@ -1055,7 +1058,7 @@ impl NetOps for Netlink {
         &self,
         index: u32,
         name: &str,
-        address: Ipv6Addr,
+        address: Ipv4Addr,
         add: bool,
     ) -> SysResult<()> {
         self.wg_route(index, name, address, add).await
@@ -1108,18 +1111,26 @@ mod tests {
                 vni: 0x00ab_cdef,
                 port: 51822,
                 source_port: Some(51822),
-                local6: None,
+                local: None,
             }
         );
-        // Over IPv6: its own address.
+        // Over IPv6: its own address; inside WireGuard its inner one.
         let six = [
             InfoVxlan::Id(7),
             InfoVxlan::Port(51822),
             InfoVxlan::Local6("2001:db8::1".parse().unwrap()),
         ];
         assert_eq!(
-            parse_vxlan(&six).local6,
+            parse_vxlan(&six).local,
             Some("2001:db8::1".parse().unwrap())
+        );
+        let inner = [
+            InfoVxlan::Id(7),
+            InfoVxlan::Local("240.1.2.3".parse().unwrap()),
+        ];
+        assert_eq!(
+            parse_vxlan(&inner).local,
+            Some("240.1.2.3".parse().unwrap())
         );
         // The kernel dumps (0, 0) without a range: a port per flow.
         let per_flow = [
@@ -1323,7 +1334,7 @@ mod tests {
                     vni: 4711,
                     port: 47911,
                     source_port: None,
-                    local6: Some(local),
+                    local: Some(local.into()),
                 };
                 net.create_vxlan("wl6vt", &params, false, 1450)
                     .await

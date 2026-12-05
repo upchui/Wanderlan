@@ -1,7 +1,7 @@
 //! Desired system state derived from the configuration.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::config::{
     Config, ConntrackSkip, Fragments, Local, LocalVid, NATIVE_VID, Network, SHAPE_AUTO_PERCENT,
@@ -122,7 +122,7 @@ pub struct TunnelSpec {
     /// How its packets are wrapped on the path: the family of the network,
     /// and whether the tunnel runs inside the WireGuard device of the
     /// network ([`WgSpec`]; its VXLAN then runs between the inner addresses
-    /// over IPv6, on the inner port, see [`crate::config::inner_port_for`]).
+    /// over IPv4, on the inner port, see [`crate::config::inner_port_for`]).
     /// The overhead of MSS clamping, splitting and shaping follows it.
     pub encap: mtu::Encap,
     /// Where the tunnel sends to; `None` until a client behind NAT has
@@ -175,8 +175,8 @@ pub struct WgSpec {
     pub private_key: WgSecret,
     /// The public key of that (what the device shows).
     pub public_key: WgKey,
-    /// The inner address of this site on it (/128).
-    pub address: Ipv6Addr,
+    /// The inner address of this site on it (/32).
+    pub address: Ipv4Addr,
     /// Its MTU ([`mtu::WIREGUARD_MTU`]: a full frame in its VXLAN packet).
     pub mtu: u32,
     /// The peers whose keys are known, by the name of their tunnel.
@@ -478,10 +478,11 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     // tunnel over IPv6 sends from the site's address (a client whose
     // address is gone from the box from the one it has now).
     let family = mtu::Family::of(local_address);
-    let local6 = match local_address {
-        IpAddr::V6(a) => Some(runtime.source6.unwrap_or(a)),
+    let local = match local_address {
+        IpAddr::V6(a) => Some(IpAddr::V6(runtime.source6.unwrap_or(a))),
         IpAddr::V4(_) => None,
     };
+    let inner = topology::inner_address(&me);
 
     let own = cfg
         .self_site()
@@ -525,6 +526,9 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     let mut vni_of: BTreeMap<u32, String> = BTreeMap::new();
     let mut tunnels: Vec<TunnelSpec> = Vec::new();
     let mut wg_peers: Vec<WgPeerSpec> = Vec::new();
+    // The inner addresses of the encrypted tunnels so far, with their
+    // sites: WireGuard gives an address to one peer only.
+    let mut inner_of: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
     for t in topology::tunnels_for(network, me) {
         let name = t.ifname(tag);
         let peer = t.peer.id;
@@ -573,24 +577,34 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             );
             continue;
         }
-        // An encrypted tunnel runs inside WireGuard, over IPv6 between the
-        // inner addresses: the kernel needs both.
+        // An encrypted tunnel runs inside WireGuard, over IPv4 between the
+        // inner addresses (one per site, a hash of its identity: two may
+        // meet by chance).
         let encap = mtu::Encap {
             family,
             wireguard: network.tunnel_encrypted(me, peer),
         };
+        let peer_inner = topology::inner_address(&peer);
         if encap.wireguard {
-            let missing = match &runtime.wg_unavailable {
-                Some(why) => Some(why.clone()),
-                None => runtime.ipv6_disabled.then(|| {
-                    "this kernel has no IPv6 (ipv6.disable=1), over which it runs inside WireGuard"
-                        .to_string()
-                }),
-            };
-            if let Some(why) = missing {
+            if let Some(why) = &runtime.wg_unavailable {
                 unbuilt.insert(peer, format!("it is encrypted, but {why}"));
                 continue;
             }
+            let other = if peer_inner == inner {
+                Some("this site".to_string())
+            } else {
+                inner_of.get(&peer_inner).map(|o| format!("site \"{o}\""))
+            };
+            if let Some(other) = other {
+                unbuilt.insert(
+                    peer,
+                    format!(
+                        "its inner address {peer_inner} is that of {other} too (re-join one of them)"
+                    ),
+                );
+                continue;
+            }
+            inner_of.insert(peer_inner, label.clone());
         }
         // Down while blocked by the loop guard, or while this site or the
         // peer is offline (set up but not taken online yet).
@@ -651,7 +665,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                         psk: psk.clone(),
                         endpoint,
                         keepalive,
-                        inner: topology::inner_address(&peer),
+                        inner: peer_inner,
                     },
                 });
             }
@@ -670,12 +684,12 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                     vni,
                     port: crate::config::inner_port_for(tunnel_port),
                     source_port: None,
-                    local6: Some(topology::inner_address(&me)),
+                    local: Some(IpAddr::V4(inner)),
                 },
                 udp_csum: false,
                 encap,
                 remote: Some(SocketAddr::new(
-                    IpAddr::V6(topology::inner_address(&peer)),
+                    IpAddr::V4(peer_inner),
                     crate::config::inner_port_for(peer_port),
                 )),
                 isolated: passing.isolated.contains(&peer),
@@ -730,7 +744,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 vni,
                 port: tunnel_port,
                 source_port: (mode == TunnelMode::Nat).then_some(tunnel_port),
-                local6,
+                local,
             },
             udp_csum: runtime.underlay_ether.contains(&peer),
             encap: mtu::Encap::plain(family),
@@ -821,16 +835,16 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         BTreeSet::new()
     };
     // The rules of a network over IPv6 go into the table `ip6 wanderlan`.
-    let (notrack, notrack_out, mut notrack6, mut notrack_out6) = if family.is_v6() {
+    let (mut notrack, mut notrack_out, notrack6, notrack_out6) = if family.is_v6() {
         (BTreeSet::new(), BTreeSet::new(), notrack, notrack_out)
     } else {
         (notrack, notrack_out, BTreeSet::new(), BTreeSet::new())
     };
-    // The tunnels inside WireGuard (always IPv6): to the inner port of this
+    // The tunnels inside WireGuard (always IPv4): to the inner port of this
     // site, and from a port per flow to those of the peers.
     if runtime.conntrack && skips && encrypted {
-        notrack6.insert(inner_port);
-        notrack_out6.extend(
+        notrack.insert(inner_port);
+        notrack_out.extend(
             tunnels
                 .iter()
                 .filter(|t| t.encap.wireguard)
@@ -841,7 +855,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
     // VXLAN socket takes every packet to its port, also one from outside
     // with the address of a peer.
     let wg_name = topology::wireguard_name(tag);
-    let guards6: BTreeSet<Guard> = encrypted
+    let guards: BTreeSet<Guard> = encrypted
         .then(|| Guard {
             port: inner_port,
             dev: wg_name.clone(),
@@ -859,7 +873,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             inner_port,
             private_key: private_key.clone(),
             public_key: private_key.public_key(),
-            address: topology::inner_address(&me),
+            address: inner,
             mtu: u32::from(mtu::WIREGUARD_MTU),
             peers: wg_peers,
         }],
@@ -897,7 +911,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             notrack6,
             notrack_out6,
             fixed,
-            guards6,
+            guards,
         },
         bridge_options: BRIDGE_OPTIONS,
         trunks,
@@ -1934,8 +1948,9 @@ mod tests {
     /// server's and a keepalive at the client, the VXLAN inside on the
     /// inner port between the inner addresses, nothing learned, the
     /// overhead of WireGuard; the reconcile puts the device, its peer and
-    /// the /128 route to the peer in place, and brings the tunnel up once
-    /// the guard of the inner port is there.
+    /// the /32 route to the peer in place, and brings the tunnel up once
+    /// the guard of the inner port is there. Of two peers with one inner
+    /// address only the first gets a tunnel.
     #[tokio::test]
     async fn an_encrypted_tunnel_runs_inside_wireguard() {
         let cfg = |me: &str| {
@@ -1969,7 +1984,7 @@ mod tests {
         };
         assert_eq!(
             (wg.name.as_str(), wg.listen_port, wg.inner_port, wg.mtu),
-            ("wlgx", 51823, 51824, 1574)
+            ("wlgx", 51823, 51824, 1554)
         );
         assert_eq!(wg.address, inner("heim"));
         let peer = &wg.peer("nat1".into()).unwrap().set;
@@ -1980,27 +1995,27 @@ mod tests {
         assert!(nat.enabled, "{:?}", nat.down_reason);
         assert_eq!(nat.params.port, 51824);
         assert_eq!(nat.params.source_port, None);
-        assert_eq!(nat.params.local6, Some(inner("heim")));
+        assert_eq!(nat.params.local, Some(IpAddr::V4(inner("heim"))));
         assert_eq!(
             nat.remote,
-            Some(SocketAddr::new(IpAddr::V6(inner("nat1")), 51824))
+            Some(SocketAddr::new(IpAddr::V4(inner("nat1")), 51824))
         );
         assert!(!nat.udp_csum);
-        assert_eq!(nat.encap.overhead(), 149);
+        assert_eq!(nat.encap.overhead(), 129);
         assert!(server.learn.rules.is_empty() && server.learn.fixed.is_empty());
         assert_eq!(
-            server.learn.guards6,
+            server.learn.guards,
             [Guard {
                 port: 51824,
                 dev: "wlgx".into()
             }]
             .into()
         );
-        // The WireGuard port skips connection tracking with the tunnel
-        // port, the inner port in the table ip6.
-        assert_eq!(server.learn.notrack, [51822, 51823].into());
-        assert_eq!(server.learn.notrack6, [51824].into());
-        assert!(server.mss.iter().any(|m| m.mss == 1500 - 189));
+        // The WireGuard port and the inner port skip connection tracking
+        // with the tunnel port.
+        assert_eq!(server.learn.notrack, [51822, 51823, 51824].into());
+        assert!(server.learn.notrack6.is_empty());
+        assert!(server.mss.iter().any(|m| m.mss == 1500 - 169));
         // The client knows where its server is and keeps its NAT open.
         let client = super::derive(&cfg("nat1"), &runtime(&cfg("nat1"), "heim"));
         let up = &client.wireguard[0].peer("heim".into()).unwrap().set;
@@ -2046,6 +2061,36 @@ mod tests {
             .await
             .unwrap();
         assert!(again.is_empty(), "{again:?}");
+        // Two clients whose inner addresses meet (found by a search).
+        let both = |name: &str| {
+            format!(
+                "\n[site.{name}]\naddress = \"10.8.0.{}\"\nserver = \"heim\"\nencrypted = true\n",
+                name.len() + 30
+            )
+        };
+        let network = format!("{NETWORK_CLIENTS}{}{}", both("site7099"), both("site11261"));
+        let local = "self = \"heim\"\ntrunk = \"ens19\"\n";
+        let Loaded::Configured(crowded) = load(&network, local).unwrap().loaded else {
+            panic!("configured")
+        };
+        assert_eq!(inner("site7099"), inner("site11261"));
+        let d = super::derive(&crowded, &runtime(&crowded, "nat1"));
+        let [(_, why)] = d
+            .unbuilt
+            .iter()
+            .filter(|(p, _)| [SiteId::from("site7099"), SiteId::from("site11261")].contains(p))
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("{:?}", d.unbuilt)
+        };
+        assert!(
+            why.starts_with(&format!(
+                "its inner address {} is that of site \"site",
+                inner("site7099")
+            )) && why.ends_with("too (re-join one of them)"),
+            "{why}"
+        );
+        assert_eq!(d.tunnels.len(), 2, "nat1 and the first of the two");
     }
 
     #[test]
@@ -2299,7 +2344,7 @@ mod tests {
         let d = derive(&cfg, &runtime);
         let me: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
         let buero = d.tunnels.iter().find(|t| t.peer_name == "buero").unwrap();
-        assert_eq!(buero.params.local6, Some(me));
+        assert_eq!(buero.params.local, Some(me.into()));
         assert_eq!(buero.remote, Some("[2001:db8::2]:51822".parse().unwrap()));
         // The outer header takes 20 bytes more than over IPv4.
         assert!(
@@ -2371,14 +2416,14 @@ mod tests {
                 .tunnels
                 .iter()
                 .find(|t| t.peer == server.id)
-                .map(|t| t.params.local6)
+                .map(|t| t.params.local)
         };
-        assert_eq!(up(&Runtime::default()), Some(Some(own)));
+        assert_eq!(up(&Runtime::default()), Some(Some(own.into())));
         let moved = Runtime {
             source6: Some(now),
             ..Runtime::default()
         };
-        assert_eq!(up(&moved), Some(Some(now)));
+        assert_eq!(up(&moved), Some(Some(now.into())));
     }
 
     #[test]

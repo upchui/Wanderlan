@@ -18,7 +18,7 @@
 //! needs to reach its uplink.
 
 use std::collections::BTreeSet;
-use std::net::Ipv6Addr;
+use std::net::Ipv4Addr;
 
 use sha2::{Digest as _, Sha256};
 
@@ -57,30 +57,26 @@ pub fn is_wireguard_name(name: &str) -> bool {
     })
 }
 
-/// Start of the inner addresses ([`inner_address`]): a ULA (`fd`), then
-/// `wl` in ASCII.
-const INNER_PREFIX: [u8; 3] = [0xfd, 0x77, 0x6c];
-
 /// True for an inner address of some site ([`inner_address`]): one of
-/// `fd77:6c00::/24`.
-pub fn is_inner_address(address: &Ipv6Addr) -> bool {
-    address.octets().starts_with(&INNER_PREFIX)
+/// `240.0.0.0/5`.
+pub fn is_inner_address(address: &Ipv4Addr) -> bool {
+    address.octets()[0] & 0xf8 == 0xf0
 }
 
 /// The address of the site `id` on the WireGuard device of its network
-/// (`fd77:6c…`, an IPv6 ULA, one /128 per site): the VXLAN tunnels inside
-/// WireGuard run between these. The other 13 bytes are the start of a
-/// SHA-256 of the identity: every site computes those of the others, and
-/// a box has another one in each network (another identity).
-pub fn inner_address(id: &SiteId) -> Ipv6Addr {
+/// (one /32 per site out of `240.0.0.0/5`): the VXLAN tunnels inside
+/// WireGuard run between these, over IPv4, which no kernel lacks. The
+/// range is reserved (class E): no LAN, provider or CGNAT uses it, so its
+/// routes clash with none, yet Linux takes it as unicast; and it never
+/// leaves the box but encrypted. The other 27 bits are the start of a
+/// SHA-256 of the identity: every site computes those of the others, and a
+/// box has another one in each network (another identity).
+pub fn inner_address(id: &SiteId) -> Ipv4Addr {
     let mut hash = Sha256::new();
-    hash.update(b"wanderlan inner address v1");
+    hash.update(b"wanderlan inner address v2");
     hash.update(id.as_bytes());
-    let digest: [u8; 32] = hash.finalize().into();
-    let mut bytes = [0u8; 16];
-    bytes[..INNER_PREFIX.len()].copy_from_slice(&INNER_PREFIX);
-    bytes[INNER_PREFIX.len()..].copy_from_slice(&digest[..16 - INNER_PREFIX.len()]);
-    Ipv6Addr::from(bytes)
+    let h: [u8; 32] = hash.finalize().into();
+    Ipv4Addr::new(0xf0 | (h[0] & 0x07), h[1], h[2], h[3])
 }
 
 /// The tag of the network whose tunnel interface `name` is, if it is one:
@@ -661,10 +657,13 @@ mod tests {
         let inner = inner_address(&a);
         assert_eq!(inner, inner_address(&SiteId::from_bytes([1; 32])));
         assert_ne!(inner, inner_address(&SiteId::from_bytes([2; 32])));
-        assert!(inner.to_string().starts_with("fd77:6c"), "{inner}");
-        assert!(inner.is_unique_local());
-        let hashed = [b"wanderlan inner address v1".as_slice(), a.as_bytes()].concat();
+        assert!(is_inner_address(&inner), "{inner}");
+        assert!((240..248).contains(&inner.octets()[0]), "{inner}");
+        assert!(!is_inner_address(&"248.0.0.1".parse().unwrap()));
+        assert!(!is_inner_address(&"10.0.0.1".parse().unwrap()));
+        let hashed = [b"wanderlan inner address v2".as_slice(), a.as_bytes()].concat();
         let digest: [u8; 32] = <Sha256 as sha2::Digest>::digest(hashed).into();
-        assert_eq!(inner.octets()[3..], digest[..13]);
+        assert_eq!(inner.octets()[0], 0xf0 | (digest[0] & 0x07));
+        assert_eq!(inner.octets()[1..], digest[1..4]);
     }
 }

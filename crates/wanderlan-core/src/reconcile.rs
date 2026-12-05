@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::api::BpfWay;
 use crate::breakout::{PORT_PREFIX, ROUTER_PREFIX, is_breakout_name, is_port_name};
@@ -228,6 +228,11 @@ pub fn is_owned(link: &LinkState) -> bool {
     crate::desired::is_owner_alias(link.alias.as_deref())
 }
 
+/// True for a tunnel inside WireGuard: it sends from an inner address.
+fn inside_wireguard(params: &VxlanParams) -> bool {
+    matches!(params.local, Some(IpAddr::V4(a)) if is_inner_address(&a))
+}
+
 /// The interfaces wanderlan may put a program on (see
 /// [`crate::datapath::hooks`]), by index: its own (bridges, tunnels,
 /// breakouts) and those named so, the ports of its bridges, `places` (the
@@ -314,18 +319,18 @@ pub enum Change {
         remove: Vec<WgKey>,
     },
     /// Put the inner address of the site on its WireGuard device.
-    AddAddress6 { name: String, address: Ipv6Addr },
+    AddInnerAddress { name: String, address: Ipv4Addr },
     /// Take an inner address that is not the site's off its WireGuard
     /// device.
-    DelAddress6 { name: String, address: Ipv6Addr },
+    DelInnerAddress { name: String, address: Ipv4Addr },
     /// Route the inner address of a peer through the WireGuard device.
     AddInnerRoute {
         name: String,
-        address: Ipv6Addr,
+        address: Ipv4Addr,
         peer: String,
     },
     /// Remove a route to an inner address through the WireGuard device.
-    DelInnerRoute { name: String, address: Ipv6Addr },
+    DelInnerRoute { name: String, address: Ipv4Addr },
     /// Write the exceptions of connection tracking of the tunnels (table
     /// `ip wanderlan`), and remove what older versions had there.
     SetLearn { table: LearnTable },
@@ -457,14 +462,14 @@ impl fmt::Display for Change {
                 "Creating VXLAN tunnel {name} to site \"{peer}\" (VNI {}, UDP {}, {}{}{})",
                 params.vni,
                 params.port,
-                match (params.source_port, params.local6) {
-                    (_, Some(local)) if is_inner_address(&local) => "inside WireGuard",
-                    (Some(_), _) => "through NAT",
-                    (None, _) => "direct",
+                match params.source_port {
+                    _ if inside_wireguard(params) => "inside WireGuard",
+                    Some(_) => "through NAT",
+                    None => "direct",
                 },
-                match params.local6 {
-                    Some(local) if is_inner_address(&local) => format!(", from {local}"),
-                    Some(local) => format!(", over IPv6 from {local}"),
+                match params.local {
+                    Some(IpAddr::V6(local)) => format!(", over IPv6 from {local}"),
+                    Some(local) => format!(", from {local}"),
                     None => String::new(),
                 },
                 if *udp_csum {
@@ -513,9 +518,9 @@ impl fmt::Display for Change {
                 }
                 write!(f, "WireGuard device {name}: {}", parts.join(", "))
             }
-            Self::AddAddress6 { name, address } => write!(f, "Adding {address}/128 to {name}"),
-            Self::DelAddress6 { name, address } => {
-                write!(f, "Removing {address}/128 from {name}")
+            Self::AddInnerAddress { name, address } => write!(f, "Adding {address}/32 to {name}"),
+            Self::DelInnerAddress { name, address } => {
+                write!(f, "Removing {address}/32 from {name}")
             }
             Self::AddInnerRoute {
                 name,
@@ -644,9 +649,14 @@ impl fmt::Display for Change {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                if !table.guards6.is_empty() {
+                let tables = if table.has_v6() {
+                    "tables ip and ip6 wanderlan"
+                } else {
+                    "table ip wanderlan"
+                };
+                if !table.guards.is_empty() {
                     let guards: Vec<String> = table
-                        .guards6
+                        .guards
                         .iter()
                         .map(|g| format!("UDP {} only from {}", g.port, g.dev))
                         .collect();
@@ -654,7 +664,7 @@ impl fmt::Display for Change {
                         table.notrack.union(&table.notrack6).copied().collect();
                     write!(
                         f,
-                        "Guarding the tunnels inside WireGuard ({}){} (tables ip and ip6 wanderlan)",
+                        "Guarding the tunnels inside WireGuard ({}){} ({tables})",
                         guards.join(", "),
                         if notrack.is_empty() {
                             String::new()
@@ -956,14 +966,13 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
             // latest at the next start (every stop removes the tunnels). It
             // works either way; only the cost differs.
             (Some(spec), LinkKind::Vxlan(params)) if *params != spec.params => {
-                let encrypted = params.local6.is_some_and(|a| is_inner_address(&a));
-                let reason = if encrypted != spec.encap.wireguard {
+                let reason = if inside_wireguard(params) != spec.encap.wireguard {
                     "its encryption changes"
                 } else if params.vni != spec.params.vni {
                     "its VNI changes (from the identities of the two sites)"
                 } else if params.port != spec.params.port {
                     "the tunnel port changes"
-                } else if params.local6 != spec.params.local6 {
+                } else if params.local != spec.params.local {
                     "its address family or its own address changes"
                 } else {
                     "its tunnel mode changes"
@@ -1320,7 +1329,7 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
     let guarded = |port: u16| {
         actual.learn.as_ref().is_some_and(|l| {
             l.table
-                .guards6
+                .guards
                 .iter()
                 .any(|g| g.port == port && actual.wireguard.contains_key(&g.dev))
         })
@@ -1392,8 +1401,8 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
 /// The changes of the WireGuard device `link` (read as `device`) towards
 /// `spec`: alias and MTU, key and port, the peers (those it has as
 /// wanted stay as they are, with their sessions), up, the inner address,
-/// the routes to the peers (after it is up: IPv6 takes no route through a
-/// device that is down, and drops its addresses there).
+/// the routes to the peers (after it is up: the kernel takes no route
+/// through a device that is down, and drops those there).
 fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<Change> {
     let name = || spec.name.clone();
     let mut out = Vec::new();
@@ -1447,7 +1456,7 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
         });
     }
     if !device.addresses.contains(&spec.address) {
-        out.push(Change::AddAddress6 {
+        out.push(Change::AddInnerAddress {
             name: name(),
             address: spec.address,
         });
@@ -1457,12 +1466,12 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
         .iter()
         .filter(|a| is_inner_address(a) && **a != spec.address)
     {
-        out.push(Change::DelAddress6 {
+        out.push(Change::DelInnerAddress {
             name: name(),
             address: *address,
         });
     }
-    let routes: BTreeMap<Ipv6Addr, &str> = spec
+    let routes: BTreeMap<Ipv4Addr, &str> = spec
         .peers
         .iter()
         .map(|p| (p.set.inner, p.peer_name.as_str()))
@@ -1490,7 +1499,7 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
 fn peer_holds(have: &WgPeerState, want: &WgPeerSet) -> bool {
     have.psk == want.psk
         && have.keepalive == want.keepalive
-        && have.allowed == [(IpAddr::V6(want.inner), 128)]
+        && have.allowed == [(IpAddr::V4(want.inner), 32)]
         && want.endpoint.is_none_or(|e| have.endpoint == Some(e))
 }
 
@@ -1793,11 +1802,11 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
             net.set_wg_peers(index_of(name)?, name, &sets, remove)
                 .await?;
         }
-        Change::AddAddress6 { name, address } => {
+        Change::AddInnerAddress { name, address } => {
             net.add_inner_address(index_of(name)?, name, *address)
                 .await?;
         }
-        Change::DelAddress6 { name, address } => {
+        Change::DelInnerAddress { name, address } => {
             net.del_inner_address(index_of(name)?, name, *address)
                 .await?;
         }
@@ -2047,8 +2056,8 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
         Change::CreateWireguard { .. }
         | Change::SetWireguard { .. }
         | Change::SetWgPeers { .. }
-        | Change::AddAddress6 { .. }
-        | Change::DelAddress6 { .. }
+        | Change::AddInnerAddress { .. }
+        | Change::DelInnerAddress { .. }
         | Change::AddInnerRoute { .. }
         | Change::DelInnerRoute { .. } => true,
         Change::SetUp { name, up: true, .. } => {
