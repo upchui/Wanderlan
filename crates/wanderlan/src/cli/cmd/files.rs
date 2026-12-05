@@ -6,7 +6,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 use wanderlan_core::api::{
-    Applied, ApplyFilesParams, ApplyParams, ConfigInput, ConfigTexts, Confirmed, Interface, Request,
+    Applied, ApplyFilesParams, ApplyParams, ConfigInput, ConfigTexts, Confirmed, Interface,
+    Request, Validation,
 };
 use wanderlan_core::config::{self, ConfigFile, Severity};
 
@@ -17,13 +18,29 @@ use crate::cli::{connect, wl};
 const EXAMPLE_NETWORK: &str = include_str!("../../../../../packaging/examples/network.toml");
 const EXAMPLE_LOCAL: &str = include_str!("../../../../../packaging/examples/local.toml");
 
-pub(crate) fn validate(file: &Path, local: Option<&Path>) -> Result<ExitCode> {
+/// `json`: the result as [`Validation`] (without a diff: there is nothing
+/// it is compared with); the exit code is the same.
+pub(crate) fn validate(file: &Path, local: Option<&Path>, json: bool) -> Result<ExitCode> {
     let network_text =
         std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
     let local_text = local
         .map(|p| std::fs::read_to_string(p).with_context(|| format!("cannot read {}", p.display())))
         .transpose()?;
     let diags = config::check(&network_text, local_text.as_deref());
+    if json {
+        let valid = !diags.iter().any(|d| d.severity == Severity::Error);
+        let validation = Validation {
+            valid,
+            diagnostics: diags,
+            diff: String::new(),
+        };
+        println!("{}", serde_json::to_string_pretty(&validation)?);
+        return Ok(if valid {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     for d in &diags {
         let label = match (d.file, local) {
             (ConfigFile::Local, Some(p)) => p.display().to_string(),

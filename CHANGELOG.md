@@ -10,6 +10,27 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### `--json` for every command that lists, and the API of the daemon described
+
+- `wanderlan log`, `breakout` (without arguments), `upnp list`,
+  `forward list`, `networks list`, `invite list`, `settings` and
+  `validate` take `--json`, like `status` before them: they print what
+  the daemon answers (`breakout`: the breakouts, those of the clients and
+  the uplinks of the status; `upnp list`: the breakouts with UPnP), and
+  `log --json` each event as a JSON object on a line of its own, also
+  with `-f`. The forwards and the settings, which the daemon does not
+  send as such, come as small objects of their own (`settings`: each
+  setting with its value and a note such as `network default`);
+  `validate --json` gives the validation with its diagnostics and the
+  same exit code.
+- [docs/api.md](docs/api.md) describes the socket of the daemon for
+  scripts: its rights, the requests and answers (`id`, `network`,
+  `method`, `params`, `result`, `error` with its diagnostics), the events
+  after `subscribe`, every method with its parameters and result, the
+  limits (1 MiB a line, 1024 lines waiting) and examples with `socat`. A
+  test makes sure it names every method, with an example request the
+  daemon reads.
+
 ### The status shows the version of every neighbour
 
 - Each request of the control probes now carries the version of wanderlan

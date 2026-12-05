@@ -184,7 +184,10 @@ answering within `--timeout`), 3 UNKNOWN (no permission on the socket, a
 network the box does not have, a wrong `--net` or another argument it does
 not take). `--json` gives the same as an object. It
 needs the group `wanderlan` (or root), and checks the network chosen with
-`--net`.
+`--net`. For more than that, `wanderlan status --json` and the
+[API](api.md) of the daemon have every value the status shows (the
+round trip of each peer, its version, the traffic), and `wanderlan log
+--json -f` the events as they come, one JSON object per line.
 
 * **Nagios, Icinga (NRPE)**: `command[wanderlan]=/usr/bin/wanderlan check`;
   the tunnels need a moment after a start, so give it a few attempts before

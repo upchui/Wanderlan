@@ -113,7 +113,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             .await?;
             Ok(ExitCode::SUCCESS)
         }
-        Some(Command::Validate { file, local }) => validate(&file, local.as_deref()),
+        Some(Command::Validate { file, local, json }) => validate(&file, local.as_deref(), json),
         Some(Command::Kernel { json }) => kernel(json).await,
         Some(Command::Init { dir, force }) => init(dir.as_deref(), force),
         Some(Command::Status { json }) => status(&socket, json).await,
@@ -154,7 +154,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Some(Command::Log { follow }) => log(&socket, follow).await,
+        Some(Command::Log { follow, json }) => log(&socket, follow, json).await,
         Some(Command::Vlan { vid, json }) => vlan(&socket, &vid, json).await,
         Some(Command::Probe) => {
             let client = connect(&socket).await?;
@@ -187,8 +187,19 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             setting,
             value,
             mode,
+            json,
             change,
-        }) => settings(&socket, setting, value.as_deref(), mode.as_deref(), change).await,
+        }) => {
+            settings(
+                &socket,
+                setting,
+                value.as_deref(),
+                mode.as_deref(),
+                json,
+                change,
+            )
+            .await
+        }
         Some(Command::OwnVlans {
             site,
             vlans,
@@ -211,10 +222,11 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             except,
             upnp,
             natpmp,
+            json,
             change,
         }) => {
             breakout(
-                &socket, site, vlans, state, uplink, except, upnp, natpmp, change,
+                &socket, site, vlans, state, uplink, except, upnp, natpmp, json, change,
             )
             .await
         }

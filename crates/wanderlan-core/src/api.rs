@@ -104,6 +104,41 @@ pub enum Request {
     UpnpClose(UpnpCloseParams),
 }
 
+impl Request {
+    /// The name of the method on the socket (`"method"` of the request), as
+    /// `docs/api.md` describes it.
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Subscribe => "subscribe",
+            Self::GetConfig => "get_config",
+            Self::Validate(_) => "validate",
+            Self::Apply(_) => "apply",
+            Self::ApplyFiles(_) => "apply_files",
+            Self::Confirm => "confirm",
+            Self::Rollback => "rollback",
+            Self::Interfaces => "interfaces",
+            Self::MacTable => "mac_table",
+            Self::VlanTraffic(_) => "vlan_traffic",
+            Self::History(_) => "history",
+            Self::Unblock(_) => "unblock",
+            Self::ProbeNow => "probe_now",
+            Self::Perf(_) => "perf",
+            Self::Speedtest(_) => "speedtest",
+            Self::Tune(_) => "tune",
+            Self::Invite(_) => "invite",
+            Self::Invites => "invites",
+            Self::DeleteInvite(_) => "delete_invite",
+            Self::Join(_) => "join",
+            Self::Reset => "reset",
+            Self::Networks => "networks",
+            Self::AddNetwork(_) => "add_network",
+            Self::RemoveNetwork(_) => "remove_network",
+            Self::UpnpClose(_) => "upnp_close",
+        }
+    }
+}
+
 /// Parameters of [`Request::VlanTraffic`]: what to report (with neither,
 /// every VLAN on every port: thousands of entries with all VLANs).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1990,6 +2025,44 @@ pub struct MacEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/api.md names every method, with an example request the daemon
+    /// reads as that method ([`Request::method`] names it so too).
+    #[test]
+    fn the_api_reference_names_every_method() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/api.md");
+        let doc = std::fs::read_to_string(&path).expect("docs/api.md");
+        // Every method there is: serde lists them for an unknown one.
+        let unknown = serde_json::from_str::<Request>(r#"{"method":"?"}"#)
+            .unwrap_err()
+            .to_string();
+        let (_, listed) = unknown.split_once("expected one of ").expect(&unknown);
+        let methods: Vec<&str> = listed.split('`').skip(1).step_by(2).collect();
+        assert!(methods.len() > 20, "{unknown}");
+        let mut examples = std::collections::BTreeSet::new();
+        for line in doc.lines().map(str::trim) {
+            if !line.starts_with(r#"{"id":"#) || !line.contains(r#""method""#) {
+                continue;
+            }
+            let envelope: RequestEnvelope =
+                serde_json::from_str(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            let raw: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(raw["method"], envelope.request.method(), "{line}");
+            examples.insert(envelope.request.method());
+        }
+        let missing: Vec<&str> = methods
+            .iter()
+            .copied()
+            .filter(|m| !examples.contains(m) || !doc.contains(&format!("| `{m}` |")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "docs/api.md lacks a row and an example request of {missing:?}"
+        );
+        // A method with parameters needs them, also where all are optional.
+        assert!(serde_json::from_str::<Request>(r#"{"method":"perf"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"method":"perf","params":{}}"#).is_ok());
+    }
 
     #[test]
     fn durations_and_codes_in_words() {

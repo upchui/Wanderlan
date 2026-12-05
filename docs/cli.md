@@ -15,10 +15,10 @@ every option, and every key of the configuration files; `wanderlan
 |---------|---------|
 | `wanderlan status [--json]` | This site with the version of its daemon, all known sites with role and link, the tunnel neighbours with the version of wanderlan each runs (a `WARNING` where it is another one; `--json`: `version` of each peer, empty where its probes say none), what the BPF programs counted (frames split, Packet Too Big sent, frames dropped for the mappings), how they get at the frames (directly or through helpers, why, and those that fell back; `--json`: `bpf_access`), where they hang (TCX links or filters of cls_bpf, and why; `bpf_attach`) and each program per interface and direction with what it does (`bpf_programs`) |
 | `wanderlan check [--json] [--timeout 10s]` | A check for monitoring (Nagios, Icinga, a systemd timer): `OK`, `WARNING` or `CRITICAL` with what is wrong, in the words of the status line of the terminal UI, then a line per problem; exit code 0, 1, 2 (also when the daemon does not run or answer), or 3 (`UNKNOWN`: no permission, no such network, wrong arguments). See [Monitoring](troubleshooting.md#monitoring) |
-| `wanderlan log [-f\|--follow]` | Event log |
+| `wanderlan log [-f\|--follow] [--json]` | Event log; `--json`: each event as a JSON object on a line of its own, also with `-f` |
 | `wanderlan vlan <vid> [--json]` | Traffic of one VLAN on every port of this site now, its counters and MAC addresses |
 | `wanderlan invite [--name N] [--vlans V] [--native VID] [--map SOURCE:MAPPED]... [--changes server\|client\|both] [--valid DURATION\|never]` | Create an invitation with rules (valid for a day by default); prints `wanderlan join <address> <code>` |
-| `wanderlan invite list` / `wanderlan invite delete <code>` | Open invitations of this site |
+| `wanderlan invite list [--json]` / `wanderlan invite delete <code>` | Open invitations of this site |
 | `wanderlan new [--name N] [--address IP] [--trunk IF] [--vlans V] [--confirm]` | Start a new network with this site (on an unconfigured site), like the setup wizard; `--address` IPv4 or IPv6 (the network then runs over that family) |
 | `wanderlan join <address>[:port] <code> [--name N] [--trunk IF]` | Join a network (on an unconfigured site); an IPv6 address with a port in brackets: `[2001:db8::1]:51821` |
 | `wanderlan online <site>` / `wanderlan offline <site>` | Take a site online or offline |
@@ -31,18 +31,18 @@ every option, and every key of the configuration files; `wanderlan
 | `wanderlan site vlans <name> <vlans\|default>` | The VLANs of a site |
 | `wanderlan vlans <vlans\|all>` | The VLANs of the network |
 | `wanderlan map add <client> <source> <mapped\|native>` / `wanderlan map del <site> <source>` | VLAN mappings: source VLAN = mapped VLAN on the trunk of a client |
-| `wanderlan settings [<setting> <value\|default>]` | The settings of this site (`commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`, `rps-transport`, `rps-trunk`, `rps-tunnel`, `skip-conntrack`, `fragments`, `shape`, `breakout-fastpath`, `bridge`, `tunnel-mode`): shown, or one changed. Only this site's: every site sets its own |
+| `wanderlan settings [<setting> <value\|default>] [--json]` | The settings of this site (`--json`: all of them, each with its value and a note such as `network default`; `commit-timeout`, `mtu-check`, `mss`, `control-port`, `tunnel-port`, `rps-transport`, `rps-trunk`, `rps-tunnel`, `skip-conntrack`, `fragments`, `shape`, `breakout-fastpath`, `bridge`, `tunnel-mode`): shown, or one changed. Only this site's: every site sets its own |
 | `wanderlan settings tunnel-mode <site> [nat\|auto]` | How this box's tunnel to a site runs: `nat` always through NAT (one answered flow from tunnel port to tunnel port), `auto` direct where the other end is reached, else through NAT. On a client tunnel one end is enough, between servers set it on both. Without `nat`/`auto`: shown. See [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows) |
 | `wanderlan trunk <site> <interfaces\|default>` | Trunk ports of the tunnel to a site, or (this site's name) of the default trunk; several separated by commas |
 | `wanderlan own-vlans <site> <vlans\|none>` | Own VLANs of a site (trunk and its own clients only) |
 | `wanderlan tunnel-vlans <site> <site> <vlans\|all\|none>` | The most the tunnel between two sites carries |
-| `wanderlan breakout [<site> <vlans> on\|off [--uplink IF\|auto] [--except NETS\|none] [--upnp on\|off] [--natpmp on\|off]]` | Local breakout of VLANs of a site; without arguments the breakouts of this site, the ports its devices opened (UPnP) and its uplinks. `--natpmp off`: UPnP alone (NAT-PMP takes the sender address on trust) |
-| `wanderlan upnp [list]` / `wanderlan upnp close <vlan> tcp\|udp <port>` / `wanderlan upnp close <vlan> <device>` | The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing one port or every port of a device (a device that still wants one asks again; for good: `--upnp off`) |
-| `wanderlan forward [list\|add <site> <vlan> <tcp\|udp\|both> <port[-port]> <device[:port]> [--name N] [--from NETS] [--uplink IF\|auto] [--reflection on\|off] [--off]]` | [Port forwards](port-forwards.md) of a client; without arguments those of the network, for this site whether each is open |
+| `wanderlan breakout [<site> <vlans> on\|off [--uplink IF\|auto] [--except NETS\|none] [--upnp on\|off] [--natpmp on\|off]]` / `wanderlan breakout [--json]` | Local breakout of VLANs of a site; without arguments the breakouts of this site, the ports its devices opened (UPnP) and its uplinks (`--json`: `breakout`, `client_breakouts` and `uplinks` of the status). `--natpmp off`: UPnP alone (NAT-PMP takes the sender address on trust) |
+| `wanderlan upnp [list [--json]]` / `wanderlan upnp close <vlan> tcp\|udp <port>` / `wanderlan upnp close <vlan> <device>` | The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing one port or every port of a device (a device that still wants one asks again; for good: `--upnp off`) |
+| `wanderlan forward [list [--json]\|add <site> <vlan> <tcp\|udp\|both> <port[-port]> <device[:port]> [--name N] [--from NETS] [--uplink IF\|auto] [--reflection on\|off] [--off]]` | [Port forwards](port-forwards.md) of a client; without arguments those of the network, for this site whether each is open (`--json`: a list with the site and number of each, and `state` for those of this site) |
 | `wanderlan forward remove\|on\|off <site> <number\|name>` | Remove a port forward, or switch it on or off (it stays in the list) |
 | `wanderlan apply [--network F] [--local F]` | Apply files (default: those in `/etc/wanderlan`); `--dry-run` needs the files |
 | `wanderlan confirm` / `wanderlan rollback` | Confirm or revert the pending change |
-| `wanderlan validate <network.toml> [--local <local.toml>]` | Check files without applying them |
+| `wanderlan validate <network.toml> [--local <local.toml>] [--json]` | Check files without applying them; exit code 1 with errors |
 | `wanderlan kernel [--json]` | What this kernel has for wanderlan: each module (loaded, built in, loadable, missing) and which function works here, and what it lacks where it does not; without the daemon, also before setting up; as root also whether the BPF programs can read the frames directly (without `CAP_PERFMON`; else they go through helpers), whether they can hang on TCX links (and why not), and the programs of wanderlan on the interfaces now (TCX or cls_bpf), with what of other software runs before them. Exit code 1 if wanderlan cannot run on it |
 | `wanderlan init [--dir D] [--force]` / `wanderlan export` | Print or write the example configuration / print the running `network.toml` |
 | `wanderlan perf [--seconds 1-30] [--json]` | What limits the throughput of this box: the load of the cores, receive queues and the RPS settings, split packets, connection tracking, with what helps |
@@ -50,7 +50,7 @@ every option, and every key of the configuration files; `wanderlan
 | `wanderlan tune <site> [--json]` | With `rps_transport = "auto"` (or `rps_tunnel`) here or there: measure with a peer whether RPS helps, both cards keep what all their tunnels speak for (about 30 s; the tunnel interfaces 30 s more) |
 | `wanderlan probe` / `wanderlan unblock <site\|port>` | Measure the path MTU now / re-enable a port the loop guard shut down (the tunnel to a site, or a trunk port) |
 | `wanderlan reset [--yes]` | Remove everything wanderlan set up on this site |
-| `wanderlan networks [list\|add <name>\|remove <name> [--yes]]` | The [networks of this box](concepts.md#several-networks-on-one-box) |
+| `wanderlan networks [list [--json]\|add <name>\|remove <name> [--yes]]` | The [networks of this box](concepts.md#several-networks-on-one-box) |
 
 Commands that change the configuration (`apply`, `new`, `online`,
 `offline`, `manage`, `role`, `rename`, `site`, `vlans`, `map`, `trunk`,
@@ -71,7 +71,10 @@ system. They wait for a change that is still being synchronised; a dry
 run and the commands that only show do not. The daemon's socket can be chosen with
 `--socket` or `WANDERLAN_SOCKET`, the network of the box with `--net` or
 `WANDERLAN_NET` (without it: the default network); `wanderlan --mouse`
-starts the terminal UI with mouse support.
+starts the terminal UI with mouse support. `--json` prints what the
+daemon answers, as the [API](api.md) describes it (`log --json` one
+event per line); scripts can also talk to the daemon's socket
+themselves.
 
 ![Output of wanderlan perf: the load of the cores, the drops and the receive queues of a box, with what helps](screenshots/cli-perf.svg)
 

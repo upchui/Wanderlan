@@ -1,0 +1,183 @@
+[← README](../README.md) · [Documentation](README.md)
+
+# API of the daemon
+
+The terminal UI and the command line talk to the daemon `wanderland` over
+a Unix socket, one JSON object per line; a script or a monitoring system
+can do the same. The `--json` of the commands of `wanderlan` prints the
+same types (see [Command line](cli.md)), so `wanderlan status --json`
+shows what the method `status` answers. The fields of every type are
+documented in
+[`crates/wanderlan-core/src/api.rs`](../crates/wanderlan-core/src/api.rs).
+
+## The socket
+
+The socket is `/run/wanderlan/wanderlan.sock`; `WANDERLAN_SOCKET` (or
+`--socket`, for `wanderland` and `wanderlan`) names another one. It
+belongs to root and the group `wanderlan`, mode 0660, in a directory of
+mode 0750 of the same group: root and the members of the group may use
+it, and they may do everything the terminal UI does, also change the
+configuration, create invitations and reset the box. There is no other
+check. The daemon makes the socket again within 5 s when it is removed
+or replaced.
+
+## Requests and answers
+
+Each line is one JSON object in UTF-8, ending in a newline, in both
+directions. A request names its method and, for the methods that take
+them, its parameters:
+
+```json
+{"id":1,"method":"status"}
+{"id":2,"method":"vlan_traffic","params":{"vid":20}}
+{"id":3,"network":"lab","method":"status"}
+```
+
+* `id`: a number of the client's choice (0 to 2⁶⁴−1), sent back with the
+  answer.
+* `network`: the network of the box the request is for (`wanderlan
+  networks`); without it the default network. `networks`, `add_network`
+  and `remove_network` are for the whole box and ignore it.
+* `method`, `params`: what to do, see [Methods](#methods). A method with
+  parameters needs `params`, also where all of them are optional (`{}`).
+
+The daemon answers each request with its `id` and either `result` or
+`error` (here the result shortened):
+
+```json
+{"id":1,"result":{"version":"1.1.3 (c463aa1)","state":"running","site":"hq"}}
+{"id":13,"error":{"message":"ens20 is not blocked by the loop guard: nothing is"}}
+```
+
+An error has a `message` in plain language and, where a configuration is
+invalid, its `diagnostics`: each with `severity` (`error` or `warning`),
+`file` (`network` or `local`), `path` (where in the file), `line` (or
+`null`) and `message`. A line that is no request (not JSON, an unknown
+method, a missing parameter) gets an error with `id` 0, `invalid request:
+…`; the connection stays open.
+
+* The requests of one connection are answered one after the other, in
+  their order. A method that takes long (`speedtest`, `tune`, `perf`,
+  `join`) holds the connection meanwhile: use another one for the rest.
+* A line may be 1 MiB at most; a longer one is answered with an error and
+  the connection is closed.
+* At most 1024 lines wait for a client. One that does not read gets no
+  more events, and its connection is closed at the next answer that does
+  not fit.
+* Newer versions add fields (with defaults, so older clients still read
+  the answers): a client should ignore fields it does not know.
+
+## Events
+
+`subscribe` answers with the events the daemon remembers of the network
+(the last 1000, oldest first), and from then on it sends every new event
+on that connection as a line of its own, without an `id`:
+
+```json
+{"event":{"time_ms":1764950400123,"level":"warn","peer":"office","message":"Site \"office\" runs wanderlan 1.1.2 (0f3e5d1); this site runs 1.1.3 (c463aa1): update every site of the network to the same version"}}
+```
+
+`level` is `info`, `warn` or `error`; `peer` names the site the event is
+about, or is `null`. An event line may come right before the answer to
+`subscribe`; no event is lost between the two. A second `subscribe` on
+the same connection replaces the first. `wanderlan log --json` prints the
+same objects, one per line.
+
+## Methods
+
+Parameters marked `?` are optional. The results are the types of
+`api.rs`; `Done` is `{}`.
+
+| Method | Parameters | Result |
+|--------|------------|--------|
+| `status` | | `Status`: this site, its peers (each with its `version`), sites, breakouts, forwards, problems; `wanderlan status --json` |
+| `subscribe` | | `[Event]`, then the events as they come (see [Events](#events)) |
+| `get_config` | | `ConfigTexts`: the running `network.toml` and `local.toml`, revision and fingerprint |
+| `validate` | `network`, `local` (the texts), `base_revision?` | `Validation`: `valid`, `diagnostics`, `diff` against what runs; nothing is applied |
+| `apply` | `network`, `local`, `base_revision?`, `timeout_secs?` | `Applied`: the seconds left to confirm, the diff, what changed on the system, the warnings. Refused where the daemon knows a revision newer than `base_revision` |
+| `apply_files` | `timeout_secs?` | `Applied`, for the files in `/etc/wanderlan` |
+| `confirm` | | `Confirmed`: the revision now in effect |
+| `rollback` | | `Done`: the change waiting for confirmation is undone |
+| `interfaces` | | `[Interface]`: the network interfaces of the host |
+| `mac_table` | | `[MacEntry]`: the MAC addresses learned, with VLAN, port, age and the site behind it |
+| `vlan_traffic` | `vid?`, `peer?` | `VlanTraffic`: the traffic per VLAN and port (with neither, every VLAN on every port) |
+| `history` | `since_ms?` | `History`: the traffic of the tunnels and trunk ports and the round trips of the last hour |
+| `unblock` | `port` (a trunk port or tunnel interface, or the site of the tunnel) | `Done`: the port shut down by the loop guard is enabled again |
+| `probe_now` | | `Done`: the path MTU to every peer is measured again |
+| `perf` | `seconds?` | `Perf`: what limits the throughput of this box, watched for that long (default 3 s, at most 30) |
+| `speedtest` | `site`, `seconds?` | `SpeedtestResult`: the throughput to a peer, both ways |
+| `tune` | `site`, `detach?` | `Tune`: whether RPS helps with that peer, and what was kept; with `detach`, `Done` as soon as it measures |
+| `invite` | `name?`, `vlans?`, `native?`, `translations?` (`[{"local":130,"shared":30}]`), `changes?` (`server`, `client`, `both`), `valid_secs?` | `Invitation`: the code and the command to run on the new site |
+| `invites` | | `[Invitation]`: the open invitations of this site |
+| `delete_invite` | `code` | `Done` |
+| `join` | `target`, `code`, `name`, `name_is_default?`, `trunk` | `Joined`: the name of this site, the site that let it join (and its `version`), the number of sites and the revision. Only on an unconfigured site |
+| `reset` | | `ResetReport`: what was removed, and what could not be |
+| `networks` | | `[NetworkInfo]`: the networks of the box, with tag and site |
+| `add_network` | `name` | `NetworkInfo`: the new network, unconfigured |
+| `remove_network` | `name` | `ResetReport`: the network is reset and removed (not the default network) |
+| `upnp_close` | `router` (the router end of the breakout, `wlbo44`), and `port` (`["tcp",18080]`) or `device` (its address) | `UpnpClosed`: the ports closed |
+
+An example request of each:
+
+```json
+{"id":1,"method":"status"}
+{"id":2,"method":"subscribe"}
+{"id":3,"method":"get_config"}
+{"id":4,"method":"validate","params":{"network":"[network]\nrevision = 3\n","local":""}}
+{"id":5,"method":"apply","params":{"network":"[network]\nrevision = 3\n","local":"","base_revision":3,"timeout_secs":120}}
+{"id":6,"method":"apply_files","params":{}}
+{"id":7,"method":"confirm"}
+{"id":8,"method":"rollback"}
+{"id":9,"method":"interfaces"}
+{"id":10,"method":"mac_table"}
+{"id":11,"method":"vlan_traffic","params":{"peer":"office"}}
+{"id":12,"method":"history","params":{"since_ms":1764950400000}}
+{"id":13,"method":"unblock","params":{"port":"ens20"}}
+{"id":14,"method":"probe_now"}
+{"id":15,"method":"perf","params":{"seconds":10}}
+{"id":16,"method":"speedtest","params":{"site":"office","seconds":5}}
+{"id":17,"method":"tune","params":{"site":"office"}}
+{"id":18,"method":"invite","params":{"name":"lab","vlans":"20,30","valid_secs":7200}}
+{"id":19,"method":"invites"}
+{"id":20,"method":"delete_invite","params":{"code":"K7F3Q-9QX2M"}}
+{"id":21,"method":"join","params":{"target":"10.8.0.1","code":"K7F3Q-9QX2M","name":"lab","trunk":"ens19"}}
+{"id":22,"method":"reset"}
+{"id":23,"method":"networks"}
+{"id":24,"method":"add_network","params":{"name":"lab"}}
+{"id":25,"method":"remove_network","params":{"name":"lab"}}
+{"id":26,"method":"upnp_close","params":{"router":"wlbo44","device":"10.44.0.3"}}
+```
+
+## Examples with socat
+
+One request, the answer pretty-printed (as a member of the group
+`wanderlan`, or with `sudo`):
+
+```sh
+echo '{"id":1,"method":"status"}' \
+  | socat - UNIX-CONNECT:/run/wanderlan/wanderlan.sock | jq .result
+```
+
+The peers that do not answer, by name:
+
+```sh
+echo '{"id":1,"method":"status"}' \
+  | socat - UNIX-CONNECT:/run/wanderlan/wanderlan.sock \
+  | jq -r '.result.peers[] | select(.reachable | not) | .name'
+```
+
+socat waits half a second for the answer after its input ends; a method
+that takes longer needs more (`-t`):
+
+```sh
+echo '{"id":1,"method":"speedtest","params":{"site":"office"}}' \
+  | socat -t 60 - UNIX-CONNECT:/run/wanderlan/wanderlan.sock | jq .result
+```
+
+The events of the network `lab` as they come (Ctrl-C ends it):
+
+```sh
+(echo '{"id":1,"network":"lab","method":"subscribe"}'; sleep infinity) \
+  | socat - UNIX-CONNECT:/run/wanderlan/wanderlan.sock \
+  | jq -c 'select(.event) | .event'
+```

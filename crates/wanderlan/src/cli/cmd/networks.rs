@@ -15,9 +15,13 @@ use crate::client::Client;
 /// `wanderlan networks`.
 pub(crate) async fn networks(socket: &Path, action: Option<NetworksAction>) -> Result<ExitCode> {
     let client = Client::connect(socket).await?.0;
-    match action.unwrap_or(NetworksAction::List) {
-        NetworksAction::List => {
+    match action.unwrap_or(NetworksAction::List { json: false }) {
+        NetworksAction::List { json } => {
             let list: Vec<api::NetworkInfo> = client.call(Request::Networks).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(ExitCode::SUCCESS);
+            }
             for n in &list {
                 println!(
                     "{:<12}  tag {}  {}",

@@ -14,6 +14,31 @@ use crate::cli::args::{ChangeArgs, SettingName};
 use crate::cli::connect;
 use crate::cli::edit::{carrying_trunks, finish, running_config, send_edit, settle};
 
+/// A setting as `wanderlan settings --json` prints it: `60s  (network
+/// default)` as the value `60s` and the note `network default`.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct SettingJson {
+    setting: String,
+    value: String,
+    note: Option<String>,
+}
+
+impl SettingJson {
+    fn new(setting: String, shown: &str) -> Self {
+        let (value, note) = shown
+            .strip_suffix(')')
+            .and_then(|s| s.rsplit_once("  ("))
+            .map_or((shown, None), |(value, note)| {
+                (value, Some(note.to_string()))
+            });
+        Self {
+            setting,
+            value: value.to_string(),
+            note,
+        }
+    }
+}
+
 /// `wanderlan settings`: shows the settings of this site or changes one,
 /// always of this site (local.toml, or its own ports in the network).
 pub(crate) async fn settings(
@@ -21,6 +46,7 @@ pub(crate) async fn settings(
     setting: Option<SettingName>,
     value: Option<&str>,
     mode: Option<&str>,
+    json: bool,
     change: ChangeArgs,
 ) -> Result<ExitCode> {
     let client = connect(socket).await?;
@@ -41,6 +67,7 @@ pub(crate) async fn settings(
         .self_id
         .context("this site has no identity in its network")?;
     let Some(name) = setting else {
+        let mut all = Vec::new();
         for name in SettingName::value_variants() {
             let label = name
                 .to_possible_value()
@@ -50,7 +77,14 @@ pub(crate) async fn settings(
                 Some(setting) => settings::show(&network, &local, me, setting),
                 None => settings::show_tunnel_modes(&network, &local),
             };
-            println!("{label:<19}{shown}");
+            if json {
+                all.push(SettingJson::new(label, &shown));
+            } else {
+                println!("{label:<19}{shown}");
+            }
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&all)?);
         }
         return Ok(ExitCode::SUCCESS);
     };
@@ -209,4 +243,29 @@ pub(crate) async fn set_trunk(
         local: config::render_local(&local, Some(&network)),
     };
     finish(&client, config, running.revision, change, &done, risky).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingJson;
+
+    #[test]
+    fn a_setting_in_json_has_its_note_apart() {
+        let json = |shown: &str| {
+            let s = SettingJson::new("x".into(), shown);
+            (s.value, s.note)
+        };
+        assert_eq!(
+            json("60s  (network default)"),
+            ("60s".into(), Some("network default".into()))
+        );
+        assert_eq!(
+            json("52821 (UDP)  (follows the control port)"),
+            (
+                "52821 (UDP)".into(),
+                Some("follows the control port".into())
+            )
+        );
+        assert_eq!(json("off (fixed MSS)"), ("off (fixed MSS)".into(), None));
+    }
 }

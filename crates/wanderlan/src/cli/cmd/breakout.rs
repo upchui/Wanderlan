@@ -25,6 +25,7 @@ pub(crate) async fn breakout(
     except: Option<String>,
     upnp: Option<String>,
     natpmp: Option<String>,
+    json: bool,
     change: ChangeArgs,
 ) -> Result<ExitCode> {
     if site.is_none()
@@ -34,7 +35,7 @@ pub(crate) async fn breakout(
         && natpmp.is_none()
         && change == ChangeArgs::default()
     {
-        return show_breakout(socket).await;
+        return show_breakout(socket, json).await;
     }
     let upnp = upnp.map(|u| u == "on");
     let natpmp = natpmp.map(|u| u == "on");
@@ -107,8 +108,12 @@ pub(crate) async fn upnp(socket: &Path, action: Option<UpnpAction>) -> Result<Ex
     let client = connect(socket).await?;
     let st: Status = client.call(Request::Status).await?;
     let with: Vec<&api::BreakoutStatus> = st.breakout.iter().filter(|b| b.upnp.is_some()).collect();
-    match action.unwrap_or(UpnpAction::List) {
-        UpnpAction::List => {
+    match action.unwrap_or(UpnpAction::List { json: false }) {
+        UpnpAction::List { json: true } => {
+            println!("{}", serde_json::to_string_pretty(&with)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        UpnpAction::List { json: false } => {
             if with.is_empty() {
                 println!(
                     "No breakout of this site has UPnP. Example: wanderlan breakout {} 44 on --upnp on",
@@ -294,10 +299,27 @@ fn print_client_breakouts(st: &Status) {
     }
 }
 
+/// `wanderlan breakout --json`: the parts of the status it shows.
+#[derive(serde::Serialize)]
+struct Breakouts<'a> {
+    breakout: &'a [api::BreakoutStatus],
+    client_breakouts: &'a [api::ClientBreakouts],
+    uplinks: &'a [api::UplinkStatus],
+}
+
 /// `wanderlan breakout` without arguments.
-async fn show_breakout(socket: &Path) -> Result<ExitCode> {
+async fn show_breakout(socket: &Path, json: bool) -> Result<ExitCode> {
     let client = connect(socket).await?;
     let st: Status = client.call(Request::Status).await?;
+    if json {
+        let shown = Breakouts {
+            breakout: &st.breakout,
+            client_breakouts: &st.client_breakouts,
+            uplinks: &st.uplinks,
+        };
+        println!("{}", serde_json::to_string_pretty(&shown)?);
+        return Ok(ExitCode::SUCCESS);
+    }
     if st.breakout.is_empty() {
         if st.client_breakouts.is_empty() {
             println!(

@@ -11,7 +11,8 @@ use wanderlan_core::api::{Event, Level, Request};
 use crate::cli::chosen_network;
 use crate::client::{Client, ClientError};
 
-pub(crate) async fn log(socket: &Path, follow: bool) -> Result<ExitCode> {
+/// `json`: each event as a JSON object on a line of its own ([`Event`]).
+pub(crate) async fn log(socket: &Path, follow: bool, json: bool) -> Result<ExitCode> {
     let network = chosen_network();
     let (client, mut events) = Client::connect(socket).await?;
     let client = client.for_network(network.clone());
@@ -20,7 +21,7 @@ pub(crate) async fn log(socket: &Path, follow: bool) -> Result<ExitCode> {
     let mut _client = client;
     let mut seen = Seen::default();
     for e in &history {
-        print_event(e);
+        print_event(e, json);
         seen.note(e);
     }
     if !follow {
@@ -28,7 +29,7 @@ pub(crate) async fn log(socket: &Path, follow: bool) -> Result<ExitCode> {
     }
     loop {
         while let Some(e) = events.recv().await {
-            print_event(&e);
+            print_event(&e, json);
             seen.note(&e);
         }
         // The daemon restarted or stopped: wait for it, as `journalctl -f`
@@ -46,7 +47,7 @@ pub(crate) async fn log(socket: &Path, follow: bool) -> Result<ExitCode> {
                 Ok((new_client, new_events, history)) => {
                     // What it remembers from before is printed already.
                     for e in history.iter().filter(|e| seen.is_new(e)) {
-                        print_event(e);
+                        print_event(e, json);
                     }
                     (_client, events) = (new_client, new_events);
                     eprintln!("Connected again.");
@@ -100,7 +101,11 @@ impl Seen {
     }
 }
 
-fn print_event(e: &Event) {
+fn print_event(e: &Event, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string(e).unwrap_or_default());
+        return;
+    }
     let level = match e.level {
         Level::Info => "info",
         Level::Warn => "warn",

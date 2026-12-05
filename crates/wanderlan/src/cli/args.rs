@@ -70,6 +70,9 @@ pub enum Command {
         /// A local.toml to check together with the network.
         #[arg(long)]
         local: Option<PathBuf>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Apply a configuration; it is rolled back unless confirmed in time.
     ///
@@ -128,6 +131,9 @@ pub enum Command {
         /// Keep printing new events.
         #[arg(short, long)]
         follow: bool,
+        /// Print each event as a JSON object on a line of its own.
+        #[arg(long)]
+        json: bool,
     },
     /// Measure the path MTU to all peers now.
     Probe,
@@ -321,6 +327,9 @@ pub enum Command {
         /// open a port to another).
         #[arg(long, value_parser = ["on", "off"])]
         natpmp: Option<String>,
+        /// Print the breakouts of this site as JSON (without arguments).
+        #[arg(long, conflicts_with = "site")]
+        json: bool,
         #[command(flatten)]
         change: ChangeArgs,
     },
@@ -384,6 +393,9 @@ pub enum Command {
         value: Option<String>,
         /// For tunnel-mode: nat or auto (without it: shown).
         mode: Option<String>,
+        /// Print all settings as JSON.
+        #[arg(long, conflicts_with = "setting")]
+        json: bool,
         #[command(flatten)]
         change: ChangeArgs,
     },
@@ -509,7 +521,11 @@ pub struct ChangeArgs {
 pub enum ForwardAction {
     /// List the forwards of the network, with how those of this site are
     /// (the default).
-    List,
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Forward a port (or a range) of the uplink of a client to a device
     /// of one of its VLANs, e.g. `wanderlan forward add office 20 tcp 443
     /// 10.20.0.5`, `wanderlan forward add office 20 both 27015-27030
@@ -584,7 +600,11 @@ pub enum ForwardAction {
 pub enum UpnpAction {
     /// List the ports, their devices and whether those are there (the
     /// default).
-    List,
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Close a port (`wanderlan upnp close 44 tcp 18080`) or every port of
     /// a device (`wanderlan upnp close 44 10.44.0.3`). A device that still
     /// wants one asks for it again; for good: `--upnp off`.
@@ -602,7 +622,11 @@ pub enum UpnpAction {
 #[derive(Debug, Subcommand)]
 pub enum NetworksAction {
     /// List the networks (the default).
-    List,
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Add a network, unconfigured: then `wanderlan --net <name>` (the
     /// setup wizard starts it) or `wanderlan --net <name> join ...`.
     Add {
@@ -779,7 +803,11 @@ pub enum MapAction {
 #[derive(Debug, Subcommand)]
 pub enum InviteAction {
     /// List the open invitations of this site.
-    List,
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete an open invitation.
     Delete {
         /// The code.

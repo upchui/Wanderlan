@@ -43,8 +43,12 @@ pub(crate) async fn invite(
                 wl(&format!("invite delete {}", inv.code))
             );
         }
-        Some(InviteAction::List) => {
+        Some(InviteAction::List { json }) => {
             let list: Vec<Invitation> = client.call(Request::Invites).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(ExitCode::SUCCESS);
+            }
             if list.is_empty() {
                 println!("No open invitations.");
             }

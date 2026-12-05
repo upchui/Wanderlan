@@ -59,6 +59,10 @@ wait_eq 30 "site1 shows the version site2 runs ($v2)" "$v2" \
   jqs site1 '.peers[] | select(.name == "site2") | .version'
 check "wanderlan status says it in the lines of the tunnel, without a warning" \
   x site1 "wanderlan status | grep -qxF '  runs wanderlan $v2' && ! wanderlan status | grep -q 'this site runs'"
+check "the lists print JSON: log (an event per line), settings, networks" \
+  x site1 "wanderlan log --json | tail -1 | jq -e .message >/dev/null \
+    && wanderlan settings --json | jq -e 'any(.setting == \"commit-timeout\")' >/dev/null \
+    && wanderlan networks list --json | jq -e '.[0].name == \"default\"' >/dev/null"
 k1=$(x site1 "ip -d link show \$(tun site2) | grep -o 'vxlan id [0-9]*'")
 k2=$(x site2 "ip -d link show \$(tun site1) | grep -o 'vxlan id [0-9]*'")
 check "the tunnel has the VNI of the two identities, the same at both ends ($k1)" test -n "$k1" -a "$k1" = "$k2"

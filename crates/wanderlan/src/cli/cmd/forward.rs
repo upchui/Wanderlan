@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Result, anyhow, bail};
-use wanderlan_core::api::{ConfigTexts, Request, Status};
+use wanderlan_core::api::{self, ConfigTexts, Request, Status};
 use wanderlan_core::config::{self, Forward, ForwardProto, PortRange};
 use wanderlan_core::forward::{from_text, parse_from, parse_target};
 
@@ -15,8 +15,8 @@ use crate::cli::edit::{Edit, edit_network, running_config};
 
 /// `wanderlan forward`.
 pub(crate) async fn forward(socket: &Path, action: Option<ForwardAction>) -> Result<ExitCode> {
-    match action.unwrap_or(ForwardAction::List) {
-        ForwardAction::List => show(socket).await,
+    match action.unwrap_or(ForwardAction::List { json: false }) {
+        ForwardAction::List { json } => show(socket, json).await,
         ForwardAction::Add {
             site,
             vlan,
@@ -159,9 +159,33 @@ fn find(forwards: &[Forward], which: &str) -> Option<usize> {
         .position(|f| f.name.as_deref() == Some(which))
 }
 
+/// A forward as `wanderlan forward list --json` prints it.
+#[derive(serde::Serialize)]
+struct ForwardJson<'a> {
+    /// The client.
+    site: String,
+    /// Its number in the list of the client (from 1).
+    number: usize,
+    name: Option<&'a str>,
+    vlan: u16,
+    /// `tcp`, `udp` or `both`.
+    proto: &'static str,
+    /// `443` or `8000-8010`.
+    ports: String,
+    /// The device, with its port where it is another one.
+    to: String,
+    /// Only from these senders (none: from anyone).
+    from: Vec<String>,
+    uplink: Option<&'a str>,
+    reflection: bool,
+    enabled: bool,
+    /// How it is on this box (only for the forwards of this site).
+    state: Option<&'a api::ForwardStatus>,
+}
+
 /// `wanderlan forward` without arguments: the forwards of every client of
 /// the network this site knows, with how those of this site are.
-async fn show(socket: &Path) -> Result<ExitCode> {
+async fn show(socket: &Path, json: bool) -> Result<ExitCode> {
     // Only shown: no need to wait for a pending change (what runs is
     // shown, also a change still to be confirmed).
     let client = connect(socket).await?;
@@ -176,6 +200,30 @@ async fn show(socket: &Path) -> Result<ExitCode> {
         .iter()
         .filter(|s| !s.forward.is_empty())
         .collect();
+    if json {
+        let mut list = Vec::new();
+        for site in &with {
+            let own = Some(site.id) == local.self_id;
+            for (i, f) in site.forward.iter().enumerate() {
+                list.push(ForwardJson {
+                    site: network.label(site.id),
+                    number: i + 1,
+                    name: f.name.as_deref(),
+                    vlan: f.vlan,
+                    proto: f.proto.as_str(),
+                    ports: f.ports.to_string(),
+                    to: f.target(),
+                    from: f.from.iter().map(ToString::to_string).collect(),
+                    uplink: f.uplink.as_deref(),
+                    reflection: f.reflection,
+                    enabled: f.enabled,
+                    state: st.forwards.iter().find(|s| own && s.index == i),
+                });
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(ExitCode::SUCCESS);
+    }
     if with.is_empty() {
         println!(
             "No site forwards a port. Example: wanderlan forward add {} 20 tcp 443 10.20.0.5",
