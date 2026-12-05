@@ -88,7 +88,12 @@ cli() {
   KEEP=1 CASES=10 tests/integration/run.sh
   # The names of the README: every site renames itself.
   x site1 "wanderlan rename site1 hq --confirm"
-  x site2 "wanderlan rename site2 office --confirm"
+  # site2 refuses a change of its own until the sync brought it that one.
+  for _ in $(seq 30); do
+    x site2 "wanderlan rename site2 office --confirm" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  x site2 "wanderlan status --json | jq -e '.site == \"office\"'" >/dev/null
   for _ in $(seq 60); do
     if x site1 "wanderlan status --json | jq -e '.peers[] | select(.name == \"office\" and .reachable)'" >/dev/null 2>&1 &&
       x site2 "wanderlan status --json | jq -e '.peers[] | select(.name == \"hq\" and .reachable)'" >/dev/null 2>&1; then
