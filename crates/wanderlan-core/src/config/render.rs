@@ -397,6 +397,14 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
             let _ = writeln!(out, "{vid} = {}", storm(*limit));
         }
     }
+    if !local.priority.is_empty() {
+        out.push_str(
+            "\n# The classes of VLANs in the shaper of the tunnels (voice, video, bulk).\n[priority]\n",
+        );
+        for (vid, class) in &local.priority {
+            let _ = writeln!(out, "{vid} = \"{class}\"");
+        }
+    }
     // One table per tunnel with a setting of its own (`auto` is none).
     let sites: BTreeSet<SiteId> = local
         .tunnel_trunks

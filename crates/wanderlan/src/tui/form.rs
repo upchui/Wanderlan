@@ -900,6 +900,16 @@ impl Form {
                 },
             ),
             Field::text(
+                Setting::Priority.key(),
+                "Priority",
+                "classes of VLANs in the shaper (with Shape), e.g. 20=voice, 30=video, 40=bulk; empty: none",
+                if l.priority.is_empty() {
+                    String::new()
+                } else {
+                    settings::show_per_vlan(&l.priority)
+                },
+            ),
+            Field::text(
                 Setting::Bridge.key(),
                 "Bridge",
                 "the bridge of the trunk and the tunnels; empty: br0",
@@ -2387,6 +2397,7 @@ mod tests {
                 "breakout_fastpath",
                 "storm",
                 "storm_vlans",
+                "priority",
                 "bridge"
             ]
         );

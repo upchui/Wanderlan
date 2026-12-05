@@ -97,7 +97,7 @@ fn render_roundtrip_is_identical() {
 
 #[test]
 fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
-    use crate::config::{ConntrackSkip, RpsMode, Shape, Storm};
+    use crate::config::{ConntrackSkip, Priority, RpsMode, Shape, Storm};
     let network = parse_network(EXAMPLE_NETWORK).unwrap().network.unwrap();
     let mut local = crate::config::parse_local(EXAMPLE_LOCAL, Some(&network))
         .unwrap()
@@ -115,6 +115,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
     local.shape = Shape::Rate(1_500_000_000);
     local.storm = Storm::Limit(1000);
     local.storm_vlans = [(20, Storm::Limit(5000)), (40, Storm::Off)].into();
+    local.priority = [(20, Priority::Voice), (40, Priority::Bulk)].into();
     let text = render_local(&local, Some(&network));
     for line in [
         "rps_transport = \"auto\"",
@@ -124,6 +125,7 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         "shape = \"1.5gbit\"",
         "storm = 1000\n",
         "[storm_vlans]\n20 = 5000\n40 = \"off\"\n",
+        "[priority]\n20 = \"voice\"\n40 = \"bulk\"\n",
     ] {
         assert!(text.contains(line), "{line} in {text}");
     }
@@ -171,6 +173,14 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
             "[storm_vlans]\n20 = \"on\"",
             "storm_vlans 20: \"on\" is not off",
         ),
+        (
+            "[priority]\n20 = \"fast\"",
+            "priority 20: \"fast\" is not voice, video or bulk",
+        ),
+        (
+            "[priority]\n0 = \"voice\"",
+            "priority: \"0\" is not a VLAN ID",
+        ),
     ] {
         let Err(diags) =
             crate::config::parse_local(&format!("{EXAMPLE_LOCAL}{wrong}\n"), Some(&network))
@@ -179,6 +189,15 @@ fn the_tuning_of_the_box_reads_back_and_rejects_what_it_does_not_know() {
         };
         assert!(diags.iter().any(|d| d.message.contains(says)), "{diags:?}");
     }
+    // Classes without a shaper: a warning.
+    let warned = |local: &crate::config::Local| {
+        crate::config::validate(&network, Some(local))
+            .iter()
+            .any(|d| !d.is_error() && d.message.contains("shape is off"))
+    };
+    assert!(!warned(&local), "with a shaper");
+    local.shape = Shape::Off;
+    assert!(warned(&local), "without one");
 }
 
 #[test]

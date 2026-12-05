@@ -318,6 +318,7 @@ impl FakeNet {
                 handle,
                 rate: None,
                 overhead: None,
+                diffserv: None,
                 counts: super::shape::QdiscCounts::default(),
             };
             s.roots.insert(index, root);
@@ -1372,9 +1373,10 @@ impl super::shape::ShapeOps for FakeNet {
         }
     }
 
-    async fn set_shaper(&self, index: u32, bps: u64) -> SysResult<()> {
+    async fn set_shaper(&self, index: u32, bps: u64, diffserv4: bool) -> SysResult<()> {
         let mut s = self.lock();
-        s.calls.push(format!("set_shaper #{index} {bps}"));
+        s.calls
+            .push(format!("set_shaper #{index} {bps} {diffserv4}"));
         if s.no_cake {
             s.cake_missing = true;
             return Err(err("set shaper", "No such file or directory"));
@@ -1396,6 +1398,7 @@ impl super::shape::ShapeOps for FakeNet {
             handle: super::shape::CAKE_HANDLE,
             rate: Some(super::shape::cake_rate(bps)),
             overhead: Some(overhead),
+            diffserv: Some(super::shape::diffserv_mode(diffserv4)),
             counts,
         };
         s.roots.insert(index, root);

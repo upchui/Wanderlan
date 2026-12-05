@@ -609,6 +609,10 @@ pub(super) const SKB_PROTOCOL: i16 = 16;
 pub(super) const SKB_VLAN_PRESENT: i16 = 20;
 pub(super) const SKB_VLAN_TCI: i16 = 24;
 pub(super) const SKB_VLAN_PROTO: i16 = 28;
+/// The priority of the frame (`skb->priority`; a program of tc may write
+/// it): with the major number of a qdisc, its class (the tin of cake,
+/// [`super::prio`]).
+pub(super) const SKB_PRIORITY: i16 = 32;
 /// The interface the frame came in on (`skb_iif`); 0 for a frame of the box
 /// itself.
 pub(super) const SKB_INGRESS_IFINDEX: i16 = 36;

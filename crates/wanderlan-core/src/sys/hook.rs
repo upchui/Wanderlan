@@ -92,6 +92,10 @@ pub struct HookSpec {
     /// Limit the broadcast and multicast frames per VLAN (outgoing frames
     /// of a tunnel, [`super::storm`]).
     pub storm: Option<super::storm::StormLimits>,
+    /// The classes of VLANs in the shaper, sorted by VLAN: every frame gets
+    /// the priority of its class, the others best effort (outgoing frames
+    /// of a tunnel with a shaper, [`super::prio`]). Empty: none.
+    pub prio: Vec<(u16, crate::config::Priority)>,
     /// Count what the rare ways of the program do (frames split, Packet Too
     /// Big sent, frames the VLAN rules drop) into the map of the daemon
     /// ([`COUNT_MAP`]); the programs of the daemon do. Not in the name: the
@@ -443,6 +447,7 @@ impl HookSpec {
             breakout: BreakoutHook::default(),
             frag: None,
             storm: None,
+            prio: Vec::new(),
             count: false,
             access: Access::Helper,
         }
@@ -462,6 +467,7 @@ impl HookSpec {
             && self.breakout == BreakoutHook::default()
             && self.frag.is_none()
             && self.storm.is_none()
+            && self.prio.is_empty()
     }
 
     /// The hash identifying the program: FNV-1a over the direction, what
@@ -577,6 +583,9 @@ impl HookSpec {
         }
         if let Some(storm) = &self.storm {
             rest.push(storm.token());
+        }
+        if !self.prio.is_empty() {
+            rest.push(super::prio::token(&self.prio));
         }
         let mut tokens = Vec::new();
         if !self.vlan.is_empty() {
@@ -744,6 +753,9 @@ impl HookSpec {
         }
         if let Some(storm) = &self.storm {
             parts.push(storm.describe());
+        }
+        if !self.prio.is_empty() {
+            parts.push(super::prio::describe(&self.prio));
         }
         if parts.is_empty() {
             return "nothing".into();

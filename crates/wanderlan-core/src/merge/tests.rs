@@ -36,6 +36,7 @@ fn network(port: u16, trunk: &str, bridge: &str, vlans: &[u16], peers: &[&str]) 
             shape: None,
             rps: false,
             storm: None,
+            priority: Vec::new(),
         })
         .collect();
     Desired {

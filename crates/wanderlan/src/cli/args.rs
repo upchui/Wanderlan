@@ -385,15 +385,18 @@ pub enum Command {
     /// Example: `wanderlan settings`, `wanderlan settings commit-timeout 2m`,
     /// `wanderlan settings control-port 52821 --confirm`,
     /// `wanderlan settings tunnel-mode hq nat`,
-    /// `wanderlan settings storm-vlan 20 5000`.
+    /// `wanderlan settings storm-vlan 20 5000`,
+    /// `wanderlan settings priority 20 voice`.
     Settings {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
         /// Its value, or "default" (the network's). For tunnel-mode: the
-        /// site at the other end of the tunnel; for storm-vlan: the VLAN.
+        /// site at the other end of the tunnel; for storm-vlan and
+        /// priority: the VLAN.
         value: Option<String>,
         /// For tunnel-mode: nat or auto; for storm-vlan: frames/s, off or
-        /// default (without it: shown).
+        /// default; for priority: voice, video, bulk or default (without
+        /// it: shown).
         mode: Option<String>,
         /// Print all settings as JSON.
         #[arg(long, conflicts_with = "setting")]
@@ -937,6 +940,9 @@ pub enum SettingName {
     /// The limit of one VLAN instead of that of every VLAN: `<vlan>
     /// <frames/s>`, `<vlan> off` (none), `<vlan> default`.
     StormVlan,
+    /// The class of a VLAN in the shaper of the tunnels (with shape):
+    /// `<vlan> voice`, `video`, `bulk`, or `default` (best effort).
+    Priority,
     /// How this box's tunnel to a site runs: `<site> nat` always through
     /// NAT (one answered flow from tunnel port to tunnel port), `<site>
     /// auto` direct where the other end is reached, else through NAT (a

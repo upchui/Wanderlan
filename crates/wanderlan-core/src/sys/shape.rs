@@ -1,5 +1,8 @@
 //! The shaper of the tunnels (setting `shape`): a `cake` root qdisc on a
-//! tunnel interface, `bandwidth <rate> besteffort overhead <54|74> nonat`.
+//! tunnel interface, `bandwidth <rate> besteffort overhead <54|74> nonat`
+//! (`diffserv4` instead of `besteffort` where VLANs have a class,
+//! `[priority]`: the program of the tunnel gives every frame the priority
+//! of its tin, [`super::prio`]).
 //!
 //! Where a buffer on the way to a peer is the bottleneck (the tap device of
 //! a busy VM host, a slow uplink), TCP fills it until it overflows, and the
@@ -45,6 +48,9 @@ pub const TCA_CAKE_OVERHEAD: u16 = 6;
 pub const TCA_CAKE_NAT: u16 = 11;
 /// `CAKE_DIFFSERV_BESTEFFORT`: one tin for all traffic.
 pub const CAKE_DIFFSERV_BESTEFFORT: u32 = 3;
+/// `CAKE_DIFFSERV_DIFFSERV4`: four tins (Bulk, Best Effort, Video, Voice;
+/// [`super::prio`]).
+pub const CAKE_DIFFSERV_DIFFSERV4: u32 = 1;
 /// `TCA_CAKE_STATS_TIN_STATS` (in cake's statistics, `TCA_STATS_APP`): a
 /// nest of the tins, each a nest of its own (type: its number from 1).
 const TCA_CAKE_STATS_TIN_STATS: u16 = 10;
@@ -72,6 +78,9 @@ pub struct RootQdisc {
     pub rate: Option<u64>,
     /// For cake: its overhead in bytes (0 where none was given).
     pub overhead: Option<i32>,
+    /// For cake: its diffserv mode ([`CAKE_DIFFSERV_BESTEFFORT`],
+    /// [`CAKE_DIFFSERV_DIFFSERV4`], …).
+    pub diffserv: Option<u32>,
     /// What it counted.
     pub counts: QdiscCounts,
 }
@@ -108,9 +117,14 @@ pub trait ShapeOps: Send + Sync {
 
     /// Puts wanderlan's cake on interface `index` with `bps` (bit/s of the
     /// tunnel packets, with the encapsulation of its family as overhead),
-    /// or changes the rate of the one there. The interface has no root
-    /// qdisc of someone else.
-    fn set_shaper(&self, index: u32, bps: u64) -> impl Future<Output = SysResult<()>> + Send;
+    /// with four tins (`diffserv4`) or one, or changes the one there. The
+    /// interface has no root qdisc of someone else.
+    fn set_shaper(
+        &self,
+        index: u32,
+        bps: u64,
+        diffserv4: bool,
+    ) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Removes wanderlan's cake from interface `index` (the kernel's
     /// default comes back); where none of ours is the root, nothing (a
@@ -132,17 +146,31 @@ pub fn cake_overhead(kind: &super::LinkKind) -> Option<u16> {
     }
 }
 
+/// The diffserv mode of wanderlan's cake: four tins or one.
+pub fn diffserv_mode(diffserv4: bool) -> u32 {
+    if diffserv4 {
+        CAKE_DIFFSERV_DIFFSERV4
+    } else {
+        CAKE_DIFFSERV_BESTEFFORT
+    }
+}
+
 /// The options (`TCA_OPTIONS`) of wanderlan's cake at `bps` bit/s:
-/// `bandwidth`, `besteffort`, `overhead` (the encapsulation of the tunnel;
-/// none where it is not known) and, with `nat`, `nonat` (cake's default; a
-/// kernel whose cake cannot reach connection tracking refuses the
-/// attribute, so it is left out there).
-pub fn cake_options(bps: u64, overhead: Option<u16>, nat: bool) -> Vec<DefaultNla> {
+/// `bandwidth`, `besteffort` (`diffserv4` with `diffserv4`), `overhead`
+/// (the encapsulation of the tunnel; none where it is not known) and, with
+/// `nat`, `nonat` (cake's default; a kernel whose cake cannot reach
+/// connection tracking refuses the attribute, so it is left out there).
+pub fn cake_options(
+    bps: u64,
+    overhead: Option<u16>,
+    nat: bool,
+    diffserv4: bool,
+) -> Vec<DefaultNla> {
     let mut out = vec![
         DefaultNla::new(TCA_CAKE_BASE_RATE64, cake_rate(bps).to_ne_bytes().to_vec()),
         DefaultNla::new(
             TCA_CAKE_DIFFSERV_MODE,
-            CAKE_DIFFSERV_BESTEFFORT.to_ne_bytes().to_vec(),
+            diffserv_mode(diffserv4).to_ne_bytes().to_vec(),
         ),
     ];
     if let Some(overhead) = overhead {
@@ -188,6 +216,13 @@ pub fn overhead_of(options: &[u8]) -> Option<i32> {
     Some(i32::from_ne_bytes(value.get(..4)?.try_into().ok()?))
 }
 
+/// The diffserv mode in the options of a cake qdisc as the kernel dumps
+/// them (always there).
+pub fn diffserv_of(options: &[u8]) -> Option<u32> {
+    let value = find(options, TCA_CAKE_DIFFSERV_MODE)?;
+    Some(u32::from_ne_bytes(value.get(..4)?.try_into().ok()?))
+}
+
 /// The packets cake marked with ECN, summed over its tins, from its
 /// statistics (the attributes inside `TCA_STATS_APP`).
 pub fn ecn_marks_of(stats: &[u8]) -> Option<u64> {
@@ -223,7 +258,7 @@ mod tests {
     /// padded to 4 bytes.
     #[test]
     fn the_options_of_cake_are_those_of_tc() {
-        let options = cake_options(100_000_000, Some(54), true);
+        let options = cake_options(100_000_000, Some(54), true, false);
         let mut want = Vec::new();
         want.extend(u16s(12));
         want.extend(u16s(2)); // TCA_CAKE_BASE_RATE64
@@ -241,11 +276,21 @@ mod tests {
         // Without NAT (a cake without connection tracking): the same less
         // the last attribute; without an overhead, less that one.
         assert_eq!(
-            bytes(&cake_options(100_000_000, Some(54), false)),
+            bytes(&cake_options(100_000_000, Some(54), false, false)),
             want[..28]
         );
         let plain = [&want[..20], &want[28..]].concat();
-        assert_eq!(bytes(&cake_options(100_000_000, None, true)), plain);
+        assert_eq!(bytes(&cake_options(100_000_000, None, true, false)), plain);
+        // diffserv4: the mode 1 instead of 3.
+        let mut four = want.clone();
+        four[16..20].copy_from_slice(&1_u32.to_ne_bytes());
+        assert_eq!(
+            bytes(&cake_options(100_000_000, Some(54), true, true)),
+            four
+        );
+        assert_eq!(diffserv_of(&want), Some(CAKE_DIFFSERV_BESTEFFORT));
+        assert_eq!(diffserv_of(&four), Some(CAKE_DIFFSERV_DIFFSERV4));
+        assert_eq!(diffserv_of(&want[20..]), None, "no mode");
         // The rate and the overhead as the kernel dumps them back.
         assert_eq!(rate_of(&want), Some(12_500_000));
         assert_eq!(rate_of(&want[12..]), None, "no rate");
@@ -283,6 +328,7 @@ mod tests {
             handle,
             rate: None,
             overhead: None,
+            diffserv: None,
             counts: QdiscCounts::default(),
         };
         assert!(root("cake", CAKE_HANDLE).ours());

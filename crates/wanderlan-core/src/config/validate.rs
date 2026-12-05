@@ -1095,6 +1095,12 @@ impl Validator {
                 ));
             }
         }
+        if !local.priority.is_empty() && local.shape == super::Shape::Off {
+            unused.push((
+                "priority".to_string(),
+                "the classes of VLANs act in the shaper of the tunnels only, and shape is off; they have no effect (`wanderlan settings shape`)".to_string(),
+            ));
+        }
         for (path, msg) in unused {
             self.diags.push(Diagnostic::warning(
                 ConfigFile::Local,

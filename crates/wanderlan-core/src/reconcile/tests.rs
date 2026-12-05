@@ -3047,7 +3047,8 @@ async fn the_tunnels_get_a_shaper_and_lose_it_again() {
         run(&net, &d).await,
         vec![Change::SetShaper {
             dev: "vx-buero".into(),
-            rate: 200_000_000
+            rate: 200_000_000,
+            diffserv4: false,
         }]
     );
     assert_eq!(cake(&net, "vx-buero"), Some(25_000_000));
@@ -3060,10 +3061,40 @@ async fn the_tunnels_get_a_shaper_and_lose_it_again() {
         run(&net, &d).await,
         vec![Change::SetShaper {
             dev: "vx-buero".into(),
-            rate: 200_000_000
+            rate: 200_000_000,
+            diffserv4: false,
         }]
     );
     assert_eq!(net.root("vx-buero").unwrap().overhead, Some(54));
+    // VLANs with a class: four tins (changed in place) and the priority of
+    // every frame in the program; without, one tin again.
+    fn vx(d: &mut Desired) -> &mut crate::desired::TunnelSpec {
+        d.tunnels.iter_mut().find(|t| t.name == "vx-buero").unwrap()
+    }
+    vx(&mut d).priority = vec![(20, crate::config::Priority::Voice)];
+    let changes = run(&net, &d).await;
+    assert!(
+        changes.contains(&Change::SetShaper {
+            dev: "vx-buero".into(),
+            rate: 200_000_000,
+            diffserv4: true,
+        }),
+        "{changes:?}"
+    );
+    assert_eq!(
+        net.root("vx-buero").unwrap().diffserv,
+        Some(crate::sys::shape::CAKE_DIFFSERV_DIFFSERV4)
+    );
+    let with_classes = net.hook("vx-buero", Direction::Egress).unwrap();
+    assert_eq!(with_classes.prio, [(20, crate::config::Priority::Voice)]);
+    assert!(run(&net, &d).await.is_empty(), "in place: nothing to do");
+    vx(&mut d).priority.clear();
+    run(&net, &d).await;
+    assert_eq!(
+        net.root("vx-buero").unwrap().diffserv,
+        Some(crate::sys::shape::CAKE_DIFFSERV_BESTEFFORT)
+    );
+    assert_eq!(net.hook("vx-buero", Direction::Egress), program);
     // Off: the shapers go, the program and its qdisc stay.
     let changes = run(&net, &shaped(None)).await;
     assert_eq!(
@@ -3097,7 +3128,8 @@ async fn a_root_qdisc_of_someone_else_is_left_alone() {
         changes,
         vec![Change::SetShaper {
             dev: "vx-haus3".into(),
-            rate: 100_000_000
+            rate: 100_000_000,
+            diffserv4: false,
         }]
     );
     assert_eq!(net.root("vx-buero").unwrap().kind, "fq_codel");
@@ -3140,7 +3172,8 @@ async fn without_cake_the_tunnels_run_unshaped() {
     assert!(
         Change::SetShaper {
             dev: "vx-buero".into(),
-            rate: 1_500_000_000
+            rate: 1_500_000_000,
+            diffserv4: false,
         }
         .to_string()
         .contains("Shaping vx-buero to 1.5gbit")

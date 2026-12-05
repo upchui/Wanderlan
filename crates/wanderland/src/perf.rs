@@ -1206,6 +1206,7 @@ mod tests {
             handle: CAKE_HANDLE,
             rate: Some(12_500_000),
             overhead: Some(54),
+            diffserv: None,
             counts: QdiscCounts {
                 drops,
                 ecn_marks: Some(marks),

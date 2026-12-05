@@ -52,7 +52,7 @@ pub(crate) async fn settings(
     let client = connect(socket).await?;
     // Only a change waits for a pending one; showing does not.
     let changing = setting.is_some_and(|name| match setting_of(name) {
-        Some(_) if name == SettingName::StormVlan => mode.is_some(),
+        Some(_) if matches!(name, SettingName::StormVlan | SettingName::Priority) => mode.is_some(),
         Some(_) => value.is_some(),
         None => mode.is_some(),
     });
@@ -129,6 +129,28 @@ pub(crate) async fn settings(
         let local = config::render_local(&local, Some(&network));
         return send_edit(&client, Some(&running), &network, local, change, &done).await;
     }
+    if name == SettingName::Priority {
+        // priority <vlan> <class>: the class of one VLAN.
+        let vlan = value.context("give the VLAN")?;
+        let Some(class) = mode else {
+            let vid: u16 = vlan
+                .parse()
+                .map_err(|_| anyhow!("\"{vlan}\" is not a VLAN ID (1-4094)"))?;
+            match local.priority.get(&vid) {
+                Some(class) => println!("{class}"),
+                None => println!("best effort  (default)"),
+            }
+            return Ok(ExitCode::SUCCESS);
+        };
+        let before = local.clone();
+        let done = settings::apply_priority(&mut local, vlan, class).map_err(|e| anyhow!(e))?;
+        if local == before {
+            println!("Unchanged: {done}.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let local = config::render_local(&local, Some(&network));
+        return send_edit(&client, Some(&running), &network, local, change, &done).await;
+    }
     if mode.is_some() {
         bail!("give one value");
     }
@@ -163,6 +185,7 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::Bridge => Setting::Bridge,
         SettingName::Storm => Setting::Storm,
         SettingName::StormVlan => Setting::StormVlans,
+        SettingName::Priority => Setting::Priority,
         SettingName::TunnelMode => return None,
     })
 }

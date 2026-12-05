@@ -131,6 +131,10 @@ pub struct TunnelSpec {
     /// The limits of the broadcast and multicast frames into it per VLAN
     /// (`storm`, `[storm_vlans]`, [`crate::sys::storm`]), if there are any.
     pub storm: Option<crate::sys::storm::StormLimits>,
+    /// The classes of VLANs in its shaper (`[priority]`, where `shape` is
+    /// not off; [`crate::sys::prio`]), sorted by VLAN; empty: none (its
+    /// cake has one tin then, else four).
+    pub priority: Vec<(u16, crate::config::Priority)>,
 }
 
 /// Everything wanderlan manages on one site.
@@ -544,6 +548,11 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             shape: shape_of(cfg, runtime, peer),
             rps: cfg.local.rps_tunnel != crate::config::RpsMode::Off,
             storm: crate::sys::storm::StormLimits::of(cfg.local.storm, &cfg.local.storm_vlans),
+            priority: if cfg.local.shape == crate::config::Shape::Off {
+                Vec::new()
+            } else {
+                cfg.local.priority.iter().map(|(v, p)| (*v, *p)).collect()
+            },
         });
     }
 

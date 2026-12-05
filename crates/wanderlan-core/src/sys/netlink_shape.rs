@@ -11,7 +11,7 @@ use super::netlink::Netlink;
 use super::netlink_tc::errno;
 use super::shape::{
     CAKE_HANDLE, CAKE_KIND, QdiscCounts, RootQdisc, ShapeOps, ShapeState, cake_options,
-    cake_overhead, ecn_marks_of, overhead_of, rate_of,
+    cake_overhead, diffserv_of, ecn_marks_of, overhead_of, rate_of,
 };
 use super::{NetOps as _, SysError, SysResult};
 use crate::config::format_rate;
@@ -66,6 +66,7 @@ fn root_of(q: &TcMessage) -> Option<(u32, RootQdisc)> {
         handle,
         rate: None,
         overhead: None,
+        diffserv: None,
         counts: QdiscCounts::default(),
     };
     for attribute in &q.attributes {
@@ -78,6 +79,7 @@ fn root_of(q: &TcMessage) -> Option<(u32, RootQdisc)> {
                         let value = value_of(nla);
                         root.rate = root.rate.or(rate_of(&value));
                         root.overhead = root.overhead.or(overhead_of(&value));
+                        root.diffserv = root.diffserv.or(diffserv_of(&value));
                     }
                 }
             }
@@ -100,7 +102,7 @@ fn root_of(q: &TcMessage) -> Option<(u32, RootQdisc)> {
 
 impl Netlink {
     /// Puts wanderlan's cake on interface `index` (or changes it), with
-    /// `nonat` or without.
+    /// `nonat` or without, four tins or one.
     async fn put_cake(
         &self,
         op: &str,
@@ -108,10 +110,11 @@ impl Netlink {
         bps: u64,
         overhead: Option<u16>,
         nat: bool,
+        diffserv4: bool,
     ) -> SysResult<()> {
         let mut msg = cake_message(index)?;
         msg.attributes.push(TcAttribute::Options(
-            cake_options(bps, overhead, nat)
+            cake_options(bps, overhead, nat, diffserv4)
                 .into_iter()
                 .map(TcOption::Other)
                 .collect(),
@@ -156,8 +159,12 @@ impl ShapeOps for Netlink {
         }
     }
 
-    async fn set_shaper(&self, index: u32, bps: u64) -> SysResult<()> {
-        let op = format!("put the shaper (cake, {}) in place", format_rate(bps));
+    async fn set_shaper(&self, index: u32, bps: u64, diffserv4: bool) -> SysResult<()> {
+        let op = format!(
+            "put the shaper (cake, {}{}) in place",
+            format_rate(bps),
+            if diffserv4 { ", diffserv4" } else { "" }
+        );
         // The encapsulation of the tunnel, by its family (a change of the
         // rate is rare: the links are read for it). Where they cannot be
         // read, the plan sees the overhead missing and puts it in place
@@ -168,10 +175,14 @@ impl ShapeOps for Netlink {
                 .find(|l| l.index == index)
                 .and_then(|l| cake_overhead(&l.kind))
         });
-        let result = match self.put_cake(&op, index, bps, overhead, true).await {
+        let result = match self
+            .put_cake(&op, index, bps, overhead, true, diffserv4)
+            .await
+        {
             // `nonat` is cake's default: left out where it is refused.
             Err(e) if errno(&e) == Some(EOPNOTSUPP) => {
-                self.put_cake(&op, index, bps, overhead, false).await
+                self.put_cake(&op, index, bps, overhead, false, diffserv4)
+                    .await
             }
             other => other,
         };
@@ -259,7 +270,7 @@ mod tests {
                         .is_some_and(|t| t.clsact)
                 };
                 assert_eq!(root().await, None, "the kernel's default");
-                if let Err(e) = net.set_shaper(a, 100_000_000).await {
+                if let Err(e) = net.set_shaper(a, 100_000_000, false).await {
                     // A kernel without cake: it says so.
                     let state = net.shape_state().await;
                     assert_eq!(state.unavailable.as_deref(), Some(NO_CAKE), "{e}");
@@ -271,16 +282,34 @@ mod tests {
                 assert_eq!(ours.rate, Some(12_500_000));
                 assert_eq!(ours.overhead, Some(0), "no tunnel: none");
                 assert_eq!(ours.counts.ecn_marks, Some(0), "one tin, nothing marked");
+                assert_eq!(
+                    ours.diffserv,
+                    Some(crate::sys::shape::CAKE_DIFFSERV_BESTEFFORT)
+                );
                 assert!(clsact().await);
                 // The overhead read back (a change without one keeps it:
                 // the plan compares it).
-                net.put_cake("overhead", a, 100_000_000, Some(74), false)
+                net.put_cake("overhead", a, 100_000_000, Some(74), false, false)
                     .await
                     .unwrap();
                 assert_eq!(root().await.unwrap().overhead, Some(74));
-                net.set_shaper(a, 1_500_000_000).await.unwrap();
+                net.set_shaper(a, 1_500_000_000, false).await.unwrap();
                 assert_eq!(root().await.unwrap().overhead, Some(74));
                 assert_eq!(root().await.unwrap().rate, Some(187_500_000));
+                // Four tins, changed in place, and back to one.
+                net.set_shaper(a, 1_500_000_000, true).await.unwrap();
+                let four = root().await.unwrap();
+                assert_eq!(
+                    four.diffserv,
+                    Some(crate::sys::shape::CAKE_DIFFSERV_DIFFSERV4)
+                );
+                assert_eq!(four.counts.ecn_marks, Some(0), "four tins, nothing marked");
+                assert_eq!((four.rate, four.overhead), (Some(187_500_000), Some(74)));
+                net.set_shaper(a, 1_500_000_000, false).await.unwrap();
+                assert_eq!(
+                    root().await.unwrap().diffserv,
+                    Some(crate::sys::shape::CAKE_DIFFSERV_BESTEFFORT)
+                );
                 assert!(clsact().await, "the programs' qdisc stays");
                 net.del_shaper(a).await.unwrap();
                 assert_eq!(root().await, None);

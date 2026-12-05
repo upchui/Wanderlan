@@ -10,6 +10,19 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### VLANs get a class in the shaper of the tunnels
+
+- `[priority]` in `local.toml` (`wanderlan settings priority 20 voice`,
+  Settings `8` in the terminal UI) gives VLANs the class `voice`, `video`
+  or `bulk` in the shaper (`shape`). Where a VLAN has one, cake runs with
+  four tins (`diffserv4`), and the BPF program of each tunnel puts every
+  frame into the tin of its VLAN (`skb->priority`): voice before all
+  others, video before best effort, bulk last; every other VLAN is best
+  effort, whatever DSCP its devices set. The plan puts the tins right in
+  place when the classes come or go. Without `shape` the classes have no
+  effect, and the configuration check warns. Older versions refuse a
+  `local.toml` with it.
+
 ### Broadcasts and multicasts into the tunnels can be limited per VLAN
 
 - A loop behind a trunk port flooded every other site with its broadcasts.

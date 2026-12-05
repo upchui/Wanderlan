@@ -9,7 +9,7 @@ expression: render(&app)
 "│  Trunk                ens19                                                  █"
 "│                                                                              █"
 "│ ┌ Trunk ports of this host ────────────────────────────────────────────────┐ █"
-"│ │    #  INTERFACE       KIND      STATE MTU   NOTE                         │ █"
+"│ │    #  INTERFACE       KIND      STATE MTU   NOTE                         │ ║"
 "│ │[ ]    br-lan          bridge    up    1500  a bridge                     │ ║"
 "│ │[ ]    ens18           physical  up    1500  tunnels to office            │ ║"
 "│ │[x] 2  ens19           physical  up    1500                               │ ║"

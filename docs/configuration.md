@@ -156,6 +156,7 @@ was not restarted in between.
 | `breakout_fastpath` (local) | `"on"` | The fast path of the [local breakouts](local-breakout.md) of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s. `"on"` (where the kernel has flowtables), `"off"`. |
 | `storm` (local) | `"off"` | The most broadcast and multicast frames per second of a VLAN that go into each tunnel of this box, e.g. `1000`; the rest is dropped. `"off"`: no limit. See [Broadcast storms](#broadcast-storms). |
 | `[storm_vlans]` (local) | none | VLANs with a limit of their own instead of `storm`: `<VLAN> = <frames/s>` or `"off"` (none for that VLAN), e.g. `20 = 5000`, `40 = "off"`. `wanderlan settings storm-vlan <vlan> <frames/s\|off\|default>`. |
+| `[priority]` (local) | none | The class of VLANs in the shaper of the tunnels (only with `shape`): `<VLAN> = "voice"`, `"video"` or `"bulk"`, e.g. `20 = "voice"`; every other VLAN is best effort. `wanderlan settings priority <vlan> <voice\|video\|bulk\|default>`. See [Performance](performance.md). |
 
 Every file is checked when it is loaded or applied; problems are reported
 with file and line:

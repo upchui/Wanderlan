@@ -1,6 +1,7 @@
 //! The shapers of the tunnels in the plan ([`crate::sys::shape`]):
-//! wanderlan's cake on every tunnel with a rate, at that rate and with the
-//! overhead of its family (changed in place), and removed from those without one; a tunnel that goes takes
+//! wanderlan's cake on every tunnel with a rate, at that rate, with the
+//! overhead of its family and four tins where VLANs have a class
+//! (`diffserv4`; changed in place), and removed from those without one; a tunnel that goes takes
 //! its own along. A root qdisc of someone else on a tunnel is never
 //! touched: its shaper is left out ([`left_out`]). The programs of the
 //! tunnel (its clsact qdisc) are not part of it: they stay as they are.
@@ -9,7 +10,7 @@ use std::collections::BTreeSet;
 
 use super::{Actual, Change, is_owned};
 use crate::desired::Desired;
-use crate::sys::shape::{RootQdisc, cake_overhead, cake_rate};
+use crate::sys::shape::{RootQdisc, cake_overhead, cake_rate, diffserv_mode};
 use crate::topology::is_tunnel_name;
 
 /// The changes of the shapers. `going`: links this plan deletes.
@@ -28,11 +29,10 @@ pub(super) fn shape_changes(
         if going.contains(&link.name) || !is_owned(link) || !is_tunnel_name(&link.name) {
             continue;
         }
-        let want = desired
-            .tunnels
-            .iter()
-            .find(|t| t.name == link.name)
-            .and_then(|t| t.shape);
+        let tunnel = desired.tunnels.iter().find(|t| t.name == link.name);
+        let want = tunnel.and_then(|t| t.shape);
+        // Four tins where VLANs have a class.
+        let diffserv4 = tunnel.is_some_and(|t| !t.priority.is_empty());
         let dev = || link.name.clone();
         // An overhead missing or wrong (the links could not be read when
         // it was put in place) is put right, where both are known.
@@ -40,6 +40,9 @@ pub(super) fn shape_changes(
         let as_wanted = |bps, root: &RootQdisc| {
             root.rate == Some(cake_rate(bps))
                 && (overhead.is_none() || root.overhead.is_none() || root.overhead == overhead)
+                && root
+                    .diffserv
+                    .is_none_or(|mode| mode == diffserv_mode(diffserv4))
         };
         match (want, state.roots.get(&link.index)) {
             // Someone else's: left alone.
@@ -47,7 +50,11 @@ pub(super) fn shape_changes(
             (Some(bps), Some(root)) if as_wanted(bps, root) => {}
             // A kernel without cake.
             (Some(_), None) if state.unavailable.is_some() => {}
-            (Some(rate), _) => out.push(Change::SetShaper { dev: dev(), rate }),
+            (Some(rate), _) => out.push(Change::SetShaper {
+                dev: dev(),
+                rate,
+                diffserv4,
+            }),
             (None, Some(_)) => out.push(Change::DelShaper { dev: dev() }),
             (None, None) => {}
         }

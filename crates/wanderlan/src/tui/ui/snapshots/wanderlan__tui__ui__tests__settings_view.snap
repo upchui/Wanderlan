@@ -9,7 +9,7 @@ expression: render(&app)
 "│  Trunk                ens19                                                  █"
 "│  Bridge               br0  (default)                                         █"
 "│  Commit timeout       1m  (network default)                                  █"
-"│  Path MTU check       every 5m  (network default)                            █"
+"│  Path MTU check       every 5m  (network default)                            ║"
 "│  TCP MSS              from the path MTU                                      ║"
 "│  RPS transport        off  (default)                                         ║"
 "│  RPS trunk            off  (default)                                         ║"

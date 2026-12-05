@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{
-    ConntrackSkip, Fastpath, Fragments, Local, MSS_MAX, MSS_MIN, Network, RpsMode, Shape,
+    ConntrackSkip, Fastpath, Fragments, Local, MSS_MAX, MSS_MIN, Network, Priority, RpsMode, Shape,
     SitePorts, Storm, TunnelPin, VID_MAX, VID_MIN,
 };
 use crate::identity::SiteId;
@@ -51,11 +51,13 @@ pub enum Setting {
     Storm,
     /// The limits of single VLANs.
     StormVlans,
+    /// The classes of VLANs in the shaper.
+    Priority,
 }
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -71,6 +73,7 @@ impl Setting {
         Self::Bridge,
         Self::Storm,
         Self::StormVlans,
+        Self::Priority,
     ];
 
     /// Its key in `local.toml` or in the entry of the site.
@@ -91,6 +94,7 @@ impl Setting {
             Self::Bridge => "bridge",
             Self::Storm => "storm",
             Self::StormVlans => "storm_vlans",
+            Self::Priority => "priority",
         }
     }
 
@@ -158,6 +162,8 @@ pub enum Value {
     Storm(Storm),
     /// [`Setting::StormVlans`]: all of them.
     StormVlans(BTreeMap<u16, Storm>),
+    /// [`Setting::Priority`]: all of them.
+    Priority(BTreeMap<u16, Priority>),
 }
 
 /// Reads the value of `setting` from `text`. Empty or `default`: the
@@ -213,6 +219,8 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::Storm => Value::Storm(choice(text, default)?),
         Setting::StormVlans if default || text == "none" => Value::StormVlans(BTreeMap::new()),
         Setting::StormVlans => Value::StormVlans(per_vlan(text, |t| t.parse::<Storm>())?),
+        Setting::Priority if default || text == "none" => Value::Priority(BTreeMap::new()),
+        Setting::Priority => Value::Priority(per_vlan(text, |t| t.parse::<Priority>())?),
     })
 }
 
@@ -376,7 +384,42 @@ pub fn apply(
                 show_per_vlan(&local.storm_vlans)
             )
         }
+        Value::Priority(classes) => {
+            local.priority = classes;
+            format!(
+                "The classes of VLANs in the shaper: {}{}",
+                show_per_vlan(&local.priority),
+                shaper_note(local)
+            )
+        }
     })
+}
+
+/// What a class in the shaper needs: " (no effect while shape is off)".
+fn shaper_note(local: &Local) -> &'static str {
+    if local.shape == Shape::Off && !local.priority.is_empty() {
+        " (no effect while shape is off)"
+    } else {
+        ""
+    }
+}
+
+/// Sets the class of VLAN `vlan` in the shaper: `voice`, `video`, `bulk`,
+/// or `default` (best effort). Returns what changed, in a sentence.
+pub fn apply_priority(local: &mut Local, vlan: &str, value: &str) -> Result<String, String> {
+    let vid = vlan_id(vlan)?;
+    let done = match value.trim() {
+        "default" | "" => {
+            local.priority.remove(&vid);
+            format!("VLAN {vid} is best effort in the shaper")
+        }
+        other => {
+            let class = other.parse::<Priority>()?;
+            local.priority.insert(vid, class);
+            format!("VLAN {vid} is {class} in the shaper")
+        }
+    };
+    Ok(done + shaper_note(local))
 }
 
 /// What a storm limit of `what` does, in a sentence (`others` the VLANs
@@ -570,6 +613,11 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
             &show_per_vlan(&local.storm_vlans),
             local.storm_vlans.is_empty(),
         ),
+        Setting::Priority => format!(
+            "{}{}",
+            marked(&show_per_vlan(&local.priority), local.priority.is_empty()),
+            shaper_note(local)
+        ),
     }
 }
 
@@ -713,6 +761,53 @@ mod tests {
         local.storm = Storm::Off;
         assert_eq!(shown(&local, Setting::StormVlans), "none  (default)");
         assert_eq!(shown(&local, Setting::Storm), "off  (default)");
+    }
+
+    #[test]
+    fn vlans_get_a_class_in_the_shaper() {
+        let (mut network, mut local, me) = config();
+        let value = parse(Setting::Priority, "20=voice, 30 video, 40:bulk").unwrap();
+        let done = apply(&mut network, &mut local, me, value).unwrap();
+        assert_eq!(
+            done,
+            "The classes of VLANs in the shaper: 20=voice, 30=video, 40=bulk (no effect while shape is off)"
+        );
+        let e = parse(Setting::Priority, "20=fast").unwrap_err();
+        assert!(
+            e.contains("VLAN 20: \"fast\" is not voice, video or bulk"),
+            "{e}"
+        );
+        local.shape = Shape::Rate(100_000_000);
+        let text = show(&network, &local, me, Setting::Priority);
+        assert_eq!(text, "20=voice, 30=video, 40=bulk");
+        assert_eq!(
+            parse(Setting::Priority, &text),
+            Ok(Value::Priority(local.priority.clone()))
+        );
+        // One VLAN at a time (the command line).
+        assert_eq!(
+            apply_priority(&mut local, "30", "default").unwrap(),
+            "VLAN 30 is best effort in the shaper"
+        );
+        assert_eq!(
+            apply_priority(&mut local, "50", "voice").unwrap(),
+            "VLAN 50 is voice in the shaper"
+        );
+        assert!(apply_priority(&mut local, "50", "fast").is_err());
+        assert_eq!(
+            local.priority,
+            BTreeMap::from([
+                (20, Priority::Voice),
+                (40, Priority::Bulk),
+                (50, Priority::Voice)
+            ])
+        );
+        let value = parse(Setting::Priority, "default").unwrap();
+        apply(&mut network, &mut local, me, value).unwrap();
+        assert_eq!(
+            show(&network, &local, me, Setting::Priority),
+            "none  (default)"
+        );
     }
 
     #[test]

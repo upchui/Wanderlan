@@ -783,6 +783,51 @@ impl std::str::FromStr for Storm {
     }
 }
 
+/// The class of the frames of a VLAN in the shaper of the tunnels
+/// (`[priority]`, only with `shape`): its tin of cake (`diffserv4`, see
+/// [`crate::sys::prio`]). The VLANs without one are best effort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Priority {
+    /// Telephony: before all others, up to a quarter of the rate.
+    Voice,
+    /// Video: before best effort, up to half of the rate.
+    Video,
+    /// Backups, downloads: after best effort, at least a sixteenth.
+    Bulk,
+}
+
+impl Priority {
+    /// The values as written.
+    pub const ALL: [Self; 3] = [Self::Voice, Self::Video, Self::Bulk];
+
+    /// Its value as written.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Voice => "voice",
+            Self::Video => "video",
+            Self::Bulk => "bulk",
+        }
+    }
+}
+
+impl fmt::Display for Priority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Priority {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|p| p.as_str() == text)
+            .ok_or_else(|| format!("\"{text}\" is not voice, video or bulk"))
+    }
+}
+
 /// The units of a rate, in bit/s, the largest first.
 const RATE_UNITS: [(&str, u64); 5] = [
     ("tbit", 1_000_000_000_000),
@@ -1110,6 +1155,9 @@ pub struct Local {
     /// VLANs with a limit of their own (`[storm_vlans]`); the others have
     /// `storm`.
     pub storm_vlans: BTreeMap<u16, Storm>,
+    /// The classes of VLANs in the shaper of the tunnels (`[priority]`;
+    /// only with `shape`); the others are best effort.
+    pub priority: BTreeMap<u16, Priority>,
 }
 
 impl Local {

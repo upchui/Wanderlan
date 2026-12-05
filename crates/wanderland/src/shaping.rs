@@ -404,6 +404,7 @@ mod tests {
             handle: CAKE_HANDLE,
             rate: Some(56_250_000),
             overhead: Some(54),
+            diffserv: Some(wanderlan_core::sys::shape::CAKE_DIFFSERV_BESTEFFORT),
             counts: QdiscCounts {
                 drops: 3,
                 ecn_marks: Some(7),

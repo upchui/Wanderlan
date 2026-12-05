@@ -198,8 +198,8 @@ impl ShapeOps for LinuxSystem {
     async fn shape_state(&self) -> ShapeState {
         self.net.shape_state().await
     }
-    async fn set_shaper(&self, index: u32, bps: u64) -> SysResult<()> {
-        self.net.set_shaper(index, bps).await
+    async fn set_shaper(&self, index: u32, bps: u64, diffserv4: bool) -> SysResult<()> {
+        self.net.set_shaper(index, bps, diffserv4).await
     }
     async fn del_shaper(&self, index: u32) -> SysResult<()> {
         self.net.del_shaper(index).await

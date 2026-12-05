@@ -133,6 +133,27 @@ box itself:
   alone (the log and the status say that too). `wanderlan status` shows
   each tunnel's shaper with what it dropped and marked, `wanderlan perf`
   what it dropped and marked while watching.
+* **`[priority]`** (per VLAN `voice`, `video`, `bulk`; default none): the
+  class of the frames of a VLAN in the shaper, for a VLAN of telephones
+  or cameras next to one of backups. Only with `shape`; without it the
+  configuration check warns that it has no effect. Where a VLAN has a
+  class, cake runs with four tins (`diffserv4` instead of `besteffort`),
+  and the BPF program of each tunnel gives every frame the tin of its
+  VLAN before cake sees it (`skb->priority`, `prio=20:voice,…` in the name
+  of the program): `voice` goes before all others, up to a quarter of the
+  rate; `video` before best effort, up to half; `bulk` last, with at least
+  a sixteenth; every other VLAN, and the frames of the box itself, is best
+  effort. A tin that is not full lends the rest to the others. The DSCP of
+  the packets inside the tunnel does not count: a device cannot put
+  itself first by marking its packets. `tc -s qdisc show dev <tunnel>`
+  lists the tins in the order Bulk, Best Effort, Video, Voice, with their
+  packets and drops. The packets of the tunnel keep this priority on the
+  uplink: an `fq` or `pfifo_fast` qdisc there puts all but voice into its
+  last band (`pfifo_fast` sends it after the other traffic of the box,
+  `fq` gives it the smallest share); `fq_codel`, the usual default, does
+  not look at it. `wanderlan settings priority 20 voice`,
+  `… 20 default`; in the terminal UI the field Priority of Settings `8`
+  (`20=voice, 40=bulk`).
 
 RPS only touches cards with one receive queue, on a box with more than one
 core, where nobody set it before; the old value comes back when the

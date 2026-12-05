@@ -15,6 +15,9 @@
 //!   on its egress ([`crate::sys::frag`]).
 //! * Every tunnel where a VLAN has a limit of its broadcasts (`storm`,
 //!   [`TunnelSpec::storm`]): on its egress ([`crate::sys::storm`]).
+//! * Every tunnel with a shaper where VLANs have a class
+//!   ([`TunnelSpec::priority`]): on its egress, the priority of every frame
+//!   ([`crate::sys::prio`]).
 //! * The tunnels of a group of the split horizon ([`Desired::split`]): on
 //!   its egress, each drops the VLANs of the group that came in through
 //!   another tunnel of it ([`crate::sys::split`]).
@@ -166,6 +169,12 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
             out.entry((tunnel.name.clone(), Direction::Egress))
                 .or_insert_with(|| HookSpec::new(Direction::Egress))
                 .storm = Some(storm.clone());
+        }
+        if !tunnel.priority.is_empty() {
+            out.entry((tunnel.name.clone(), Direction::Egress))
+                .or_insert_with(|| HookSpec::new(Direction::Egress))
+                .prio
+                .clone_from(&tunnel.priority);
         }
         let through_nat = FixedRule {
             port: tunnel.params.port,

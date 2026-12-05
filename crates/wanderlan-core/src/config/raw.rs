@@ -33,8 +33,8 @@ use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::model::{
     Breakout, Breakouts, Changes, ConntrackSkip, DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT,
     DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward, ForwardProto, Fragments, Local, LocalVid,
-    Network, PortRange, RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm, TunnelPin, TunnelVlans,
-    VlanMap, site_pair,
+    Network, PortRange, Priority, RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm, TunnelPin,
+    TunnelVlans, VlanMap, site_pair,
 };
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
@@ -249,6 +249,8 @@ struct RawLocal {
     storm: Option<Spanned<RawLimit>>,
     /// VLAN ID (key) = its limit.
     storm_vlans: Option<Spanned<Ordered<Spanned<RawLimit>>>>,
+    /// VLAN ID (key) = its class in the shaper.
+    priority: Option<Spanned<Ordered<Spanned<String>>>>,
 }
 
 /// A limit: a number, or a word (`off`).
@@ -1741,6 +1743,39 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             }
         }
     }
+    // The classes of VLANs in the shaper.
+    let mut priority = std::collections::BTreeMap::new();
+    if let Some(table) = raw.priority {
+        lw.span(&FieldPath::local("priority"), table.span());
+        for (vlan, value) in table.into_inner().0 {
+            let path = FieldPath::local(&format!("priority.{}", vlan.get_ref().trim()));
+            lw.span(&path, vlan.span());
+            let vlan = vlan.into_inner();
+            let Some(vid) = vlan
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|v| (VID_MIN..=VID_MAX).contains(v))
+            else {
+                lw.error(
+                    path,
+                    format!(
+                        "priority: \"{vlan}\" is not a VLAN ID ({VID_MIN}-{VID_MAX}); write e.g. 20 = \"voice\""
+                    ),
+                );
+                continue;
+            };
+            let Some(value) = lw.take(&path, Some(value)) else {
+                continue;
+            };
+            match value.parse::<Priority>() {
+                Ok(p) => {
+                    priority.insert(vid, p);
+                }
+                Err(e) => lw.error(path, format!("priority {vid}: {e}")),
+            }
+        }
+    }
     let local = Local {
         self_id,
         trunk,
@@ -1759,6 +1794,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         breakout_fastpath,
         storm,
         storm_vlans,
+        priority,
     };
     if lw.diags.is_empty() {
         Ok(ParsedLocal {

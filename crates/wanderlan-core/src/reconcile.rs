@@ -346,9 +346,14 @@ pub enum Change {
     DelSwitch { dev: String, filter: SwitchFilter },
     /// Delete the nftables table `bridge wanderlan` of older versions.
     DeleteNftTable,
-    /// Put wanderlan's cake on a tunnel at `rate` (bit/s), or change the
-    /// rate of the one there ([`crate::sys::shape`]).
-    SetShaper { dev: String, rate: u64 },
+    /// Put wanderlan's cake on a tunnel at `rate` (bit/s), with four tins
+    /// (`diffserv4`: VLANs have a class) or one, or change the one there
+    /// ([`crate::sys::shape`]).
+    SetShaper {
+        dev: String,
+        rate: u64,
+        diffserv4: bool,
+    },
     /// Remove wanderlan's cake from a tunnel.
     DelShaper { dev: String },
 }
@@ -564,10 +569,19 @@ impl fmt::Display for Change {
                 "Removing the local breakout (nftables table inet {}, routing rules, sysctls)",
                 crate::sys::breakout::TABLE
             ),
-            Self::SetShaper { dev, rate } => write!(
+            Self::SetShaper {
+                dev,
+                rate,
+                diffserv4,
+            } => write!(
                 f,
-                "Shaping {dev} to {} (cake, besteffort)",
-                crate::config::format_rate(*rate)
+                "Shaping {dev} to {} (cake, {})",
+                crate::config::format_rate(*rate),
+                if *diffserv4 {
+                    "diffserv4: the classes of the VLANs"
+                } else {
+                    "besteffort"
+                }
             ),
             Self::DelShaper { dev } => write!(f, "Removing the shaper (cake) from {dev}"),
         }
@@ -1561,7 +1575,11 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
         }
         Change::SetBreakout { specs } => net.set_breakout(specs).await?,
         Change::DeleteBreakout => net.delete_breakout().await?,
-        Change::SetShaper { dev, rate } => net.set_shaper(index_of(dev)?, *rate).await?,
+        Change::SetShaper {
+            dev,
+            rate,
+            diffserv4,
+        } => net.set_shaper(index_of(dev)?, *rate, *diffserv4).await?,
         Change::DelShaper { dev } => net.del_shaper(index_of(dev)?).await?,
     }
     Ok(())

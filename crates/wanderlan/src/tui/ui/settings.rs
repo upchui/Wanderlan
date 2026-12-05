@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 17] = [
+pub const ROWS: [SettingRow; 18] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -131,6 +131,12 @@ pub const ROWS: [SettingRow; 17] = [
         label: "Storm VLANs",
         scope: Scope::Local,
         help: "VLANs with a limit of their own instead of the one above, e.g. 20=5000, 40=off (off: none for that VLAN). Empty: every VLAN has the limit above.",
+    },
+    SettingRow {
+        key: "priority",
+        label: "Priority",
+        scope: Scope::Local,
+        help: "The class of VLANs in the shaper of the tunnels (only with Shape), e.g. 20=voice, 30=video, 40=bulk: cake gets four tins, and every frame goes into that of its VLAN. voice: before all others, up to a quarter of the rate. video: before best effort, up to half. bulk: last, at least a sixteenth. Every other VLAN is best effort, whatever DSCP its devices set. Empty: one tin for all.",
     },
     SettingRow {
         key: "control_port",

@@ -29,6 +29,8 @@
 //! * the limits of the broadcasts and multicasts per VLAN on a tunnel
 //!   ([`super::storm`]): only drops, after those above (a frame they drop
 //!   is no part of a flood), before anything is split;
+//! * the priority of every frame of a tunnel with a shaper, by the class of
+//!   its VLAN ([`super::prio`]): before the split, so its parts carry it;
 //! * splitting packets on a tunnel ([`super::frag`]): the copies it sends
 //!   go through the whole program again and are trimmed to their part there
 //!   (after the split horizon, which lets them pass as their frame), so
@@ -103,7 +105,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 use super::bpf::*;
 use super::hook::{Count, HookSpec};
 use super::tc::{Direction, TcAction};
-use super::{breakout_hook, dhcp, ecn, frag, learn, mss, nat, rehash, split, storm, vlan};
+use super::{breakout_hook, dhcp, ecn, frag, learn, mss, nat, prio, rehash, split, storm, vlan};
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
 /// see [`load`]), for the tests: one too large for the jumps of BPF fails
@@ -150,6 +152,9 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         let next = a.label();
         storm::emit(&mut a, limits, spec.count, next, drop);
         a.bind(next);
+    }
+    if !spec.prio.is_empty() {
+        prio::emit(&mut a, &spec.prio);
     }
     if let Some(limit) = spec.frag {
         let next = a.label();
@@ -354,6 +359,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::config::Priority;
     use crate::sys::hook::{
         BreakoutHook, BreakoutVlan, DhcpFrom, Divert, LEARN_KEY_SIZE, Learn, Mss, SplitFrom,
         ToPort, TunnelPackets,
@@ -572,6 +578,21 @@ mod tests {
         }
     }
 
+    /// Classes in the shaper: a few VLANs, or many in ranges.
+    fn prio(many: bool) -> Vec<(u16, Priority)> {
+        if many {
+            (100..400)
+                .map(|v| (v, Priority::ALL[usize::from(v / 7 % 3)]))
+                .collect()
+        } else {
+            vec![
+                (20, Priority::Voice),
+                (30, Priority::Video),
+                (40, Priority::Bulk),
+            ]
+        }
+    }
+
     fn specs() -> Vec<HookSpec> {
         let many: Vec<(u16, TcAction)> = (1..=300)
             .map(|v| {
@@ -649,6 +670,13 @@ mod tests {
                 ..HookSpec::new(Direction::Egress)
             });
         }
+        // Classes in the shaper alone: few, many.
+        for many in [false, true] {
+            out.push(HookSpec {
+                prio: prio(many),
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
         // The outgoing frames of a trunk port in such a switch.
         for vlan in [vec![(30, TcAction::Translate(130))], many] {
             out.push(HookSpec {
@@ -670,6 +698,7 @@ mod tests {
             nat: Some(51822),
             frag: Some(1446),
             storm: Some(storm(true)),
+            prio: prio(true),
             ..HookSpec::new(Direction::Egress)
         });
         // An uplink: with and without Ethernet, one or several tunnel
@@ -744,6 +773,7 @@ mod tests {
             nat: Some(51822),
             frag: Some(1446),
             storm: Some(storm(false)),
+            prio: prio(false),
             breakout: tunnel_out(),
             ..HookSpec::new(Direction::Egress)
         });
@@ -789,6 +819,7 @@ mod tests {
             }),
             frag: Some(1446),
             storm: Some(storm(false)),
+            prio: prio(false),
             breakout: every,
             ..HookSpec::new(Direction::Egress)
         });
@@ -1035,6 +1066,9 @@ mod tests {
             let to = at + 1 + usize::try_from(i.off.max(0)).unwrap();
             // Where to go on, with the registers there.
             let next: Vec<(usize, [Ptr; 11])> = match class {
+                // The priority of the frame, into the skb (r6, from a
+                // register: the classes in the shaper).
+                STX if dst == usize::from(R6) && i.off == SKB_PRIORITY => vec![(at + 1, regs)],
                 ST | STX => {
                     if dst != usize::from(R10) && regs[dst] != Ptr::Value {
                         out.push(format!("a store at {at} through r{dst} ({:?})", regs[dst]));

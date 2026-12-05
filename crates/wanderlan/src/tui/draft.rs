@@ -224,6 +224,7 @@ impl Draft {
             local_setting!(breakout_fastpath);
             local_setting!(storm);
             local_setting!(storm_vlans);
+            local_setting!(priority);
             self.local = local;
         }
         self.rebase(running);
@@ -389,6 +390,7 @@ impl Draft {
                 + usize::from(l.breakout_fastpath != self.local.breakout_fastpath)
                 + usize::from(l.storm != self.local.storm)
                 + usize::from(l.storm_vlans != self.local.storm_vlans)
+                + usize::from(l.priority != self.local.priority)
                 + l.tunnel_trunks
                     .keys()
                     .chain(self.local.tunnel_trunks.keys())
