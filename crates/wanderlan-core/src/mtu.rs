@@ -218,6 +218,12 @@ where
 /// padding of MTU probes is outside the tags, so a large probe costs as much
 /// as a small one.
 ///
+/// Behind its tag a request carries the version of wanderlan its sender
+/// runs ([`crate::version_line`]), with a tag of its own over the request
+/// and the version (see [`version`]). Versions of `WLP3` before it take
+/// these bytes for padding; a request without them comes from one of
+/// those.
+///
 /// A site sends a peer whose identity it does not know yet (a site written
 /// by hand with its name) a hello instead ([`Probe::Hello`]): a kind of its
 /// own without tag, nonce, ports or padding, with the identity its sender
@@ -259,6 +265,15 @@ pub mod wire {
     const KIND_HELLO_REPLY: u8 = 4;
     const LABEL_REQUEST: &[u8] = b"wlp3 request";
     const LABEL_REPLY: &[u8] = b"wlp3 reply";
+
+    /// Magic bytes of the version a request carries behind its tag.
+    const VERSION_MAGIC: &[u8; 4] = b"WLPV";
+    /// The longest version a request carries (a longer one is cut).
+    pub const VERSION_MAX: usize = 48;
+    /// The most bytes of the version behind the tag of a request: magic,
+    /// length, the version and its own tag.
+    pub const VERSION_LEN: usize = 4 + 1 + VERSION_MAX + TAG_LEN;
+    const LABEL_VERSION: &[u8] = b"wlp3 version";
 
     /// The nonce of a request.
     pub type Nonce = [u8; NONCE_LEN];
@@ -357,7 +372,7 @@ pub mod wire {
     }
 
     /// Encodes a request whose IP packet is `ip_size` bytes long (at least
-    /// its header).
+    /// its header and the version, at most [`VERSION_MAX`] bytes of it).
     #[allow(clippy::too_many_arguments)]
     pub fn request(
         seq: u32,
@@ -367,11 +382,18 @@ pub mod wire {
         sender: &SiteId,
         nonce: &Nonce,
         ports: Option<Ports>,
+        version: Option<&str>,
         keys: &PairKeys,
     ) -> Vec<u8> {
-        let len = usize::from(ip_size)
-            .saturating_sub(IP_UDP)
-            .max(REQUEST_HEADER);
+        let version = version.map(|v| {
+            let mut end = v.len().min(VERSION_MAX);
+            while !v.is_char_boundary(end) {
+                end -= 1;
+            }
+            &v.as_bytes()[..end]
+        });
+        let header = REQUEST_HEADER + version.map_or(0, |v| 4 + 1 + v.len() + TAG_LEN);
+        let len = usize::from(ip_size).saturating_sub(IP_UDP).max(header);
         let mut buf = Vec::with_capacity(len);
         buf.extend_from_slice(MAGIC);
         buf.push(KIND_REQUEST);
@@ -386,8 +408,36 @@ pub mod wire {
         buf.extend_from_slice(&tunnel.to_be_bytes());
         let tag = keys.probe_tag(&[LABEL_REQUEST, &buf]);
         buf.extend_from_slice(&tag);
+        if let Some(version) = version {
+            let mut ext = Vec::with_capacity(4 + 1 + version.len());
+            ext.extend_from_slice(VERSION_MAGIC);
+            ext.push(u8::try_from(version.len()).unwrap_or(0));
+            ext.extend_from_slice(version);
+            let tag = keys.probe_tag(&[LABEL_VERSION, &buf, &ext]);
+            buf.extend_from_slice(&ext);
+            buf.extend_from_slice(&tag);
+        }
         buf.resize(len, 0);
         buf
+    }
+
+    /// The version of wanderlan the request in `buf` says its sender runs,
+    /// if its tag is valid for `keys` (the request's own tag is checked
+    /// with [`verify_request`]); `None` also for a request without one (of
+    /// a version before it) and for one with control characters.
+    pub fn version(buf: &[u8], keys: &PairKeys) -> Option<String> {
+        let header = buf.get(..REQUEST_HEADER)?;
+        let n = usize::from(*buf.get(REQUEST_HEADER + 4)?);
+        let ext = buf.get(REQUEST_HEADER..REQUEST_HEADER + 4 + 1 + n)?;
+        let tag = buf.get(REQUEST_HEADER + ext.len()..REQUEST_HEADER + ext.len() + TAG_LEN)?;
+        if ext.get(..4)? != VERSION_MAGIC
+            || n > VERSION_MAX
+            || !keys.probe_verify(&[LABEL_VERSION, header, ext], tag)
+        {
+            return None;
+        }
+        let text = std::str::from_utf8(ext.get(5..)?).ok()?;
+        (!text.chars().any(char::is_control)).then(|| text.to_string())
     }
 
     /// Encodes the reply of `responder` (this site) to `request`.
@@ -578,8 +628,9 @@ mod tests {
             control: 52821,
             tunnel: 52833,
         };
+        let id = a.id();
         let request = |ip_size, flags, ports| {
-            wire::request(42, ip_size, flags, &announce, &a.id(), &nonce, ports, &ab)
+            wire::request(42, ip_size, flags, &announce, &id, &nonce, ports, None, &ab)
         };
         let req = request(1400, wire::FLAG_TEST_ME, Some(ports));
         assert_eq!(req.len(), 1400 - 28);
@@ -646,6 +697,65 @@ mod tests {
     }
 
     #[test]
+    fn a_request_says_the_version_of_its_sender() {
+        use crate::identity::Identity;
+        let a = Identity::from_secret([1; 32]);
+        let b = Identity::from_secret([2; 32]);
+        let ab = a.pair(&b.id()).unwrap();
+        let ba = b.pair(&a.id()).unwrap();
+        let announce = Announce::default();
+        let nonce = [5u8; wire::NONCE_LEN];
+        let id = a.id();
+        let request = |ip_size, version| {
+            wire::request(7, ip_size, 0, &announce, &id, &nonce, None, version, &ab)
+        };
+        // Behind the tag, under a tag of its own: a peer of a version
+        // before it reads the request as ever (the rest is padding).
+        let small = request(10, Some("1.1.3 (c463aa1)"));
+        assert_eq!(small.len(), wire::REQUEST_HEADER + 4 + 1 + 15 + 16);
+        assert!(matches!(wire::decode(&small), Some(Probe::Request(r)) if r.len == small.len()));
+        assert!(wire::verify_request(&small, &ba));
+        assert_eq!(
+            wire::version(&small, &ba).as_deref(),
+            Some("1.1.3 (c463aa1)")
+        );
+        // In an MTU probe too, the padding after it.
+        let large = request(1400, Some("1.1.3"));
+        assert_eq!(large.len(), 1400 - 28);
+        assert_eq!(wire::version(&large, &ba).as_deref(), Some("1.1.3"));
+        // Not with another key, nor changed, nor moved to another request.
+        let c = Identity::from_secret([3; 32]);
+        assert_eq!(wire::version(&small, &c.pair(&a.id()).unwrap()), None);
+        for at in [wire::REQUEST_HEADER + 6, wire::REQUEST_HEADER + 4, 20] {
+            let mut forged = small.clone();
+            forged[at] ^= 1;
+            assert_eq!(wire::version(&forged, &ba), None, "byte {at}");
+        }
+        let mut moved = wire::request(8, 10, 0, &announce, &a.id(), &nonce, None, None, &ab);
+        moved.extend_from_slice(&small[wire::REQUEST_HEADER..]);
+        assert!(wire::verify_request(&moved, &ba));
+        assert_eq!(wire::version(&moved, &ba), None);
+        // A request of a version before it says none.
+        let old = request(10, None);
+        assert_eq!(old.len(), wire::REQUEST_HEADER);
+        assert_eq!(wire::version(&old, &ba), None);
+        assert_eq!(wire::version(&request(1400, None), &ba), None);
+        // A longer version is cut (on a character), one with control
+        // characters is not taken.
+        let long = "1.1.3 ".repeat(10);
+        let cut = request(10, Some(&long));
+        assert_eq!(cut.len(), wire::REQUEST_HEADER + wire::VERSION_LEN);
+        assert_eq!(
+            wire::version(&cut, &ba),
+            Some(long[..wire::VERSION_MAX].to_string())
+        );
+        let wide = "é".repeat(30);
+        let cut = wire::version(&request(10, Some(&wide)), &ba).unwrap();
+        assert_eq!(cut, "é".repeat(24));
+        assert_eq!(wire::version(&request(10, Some("1.1\x1b[2J")), &ba), None);
+    }
+
+    #[test]
     fn a_hello_and_its_answer_prove_nothing() {
         use crate::identity::Identity;
         let a = Identity::from_secret([1; 32]);
@@ -694,7 +804,7 @@ mod tests {
         // Nor the other way round: a request with the kind of a hello is
         // nothing, and its start a hello without a tag.
         let nonce = [5u8; wire::NONCE_LEN];
-        let req = wire::request(42, 10, 0, &announce, &a.id(), &nonce, None, &ab);
+        let req = wire::request(42, 10, 0, &announce, &a.id(), &nonce, None, None, &ab);
         let mut as_hello = req.clone();
         as_hello[4] = 3;
         assert_eq!(wire::decode(&as_hello), None);

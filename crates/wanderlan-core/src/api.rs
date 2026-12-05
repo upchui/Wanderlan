@@ -370,6 +370,25 @@ pub struct Joined {
     pub sites: usize,
     /// Network revision received.
     pub revision: u64,
+    /// The version of wanderlan of the site that let it join (none: a
+    /// version before it said one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// What to say where the site that let this one join (`via`) runs another
+/// version of wanderlan than this one (`theirs`; none: an older version
+/// that does not say).
+pub fn join_version_warning(via: &str, theirs: Option<&str>) -> Option<String> {
+    let own = crate::version_line();
+    let theirs = match theirs {
+        Some(v) if v == own => return None,
+        Some(v) => format!("wanderlan {v}"),
+        None => "an older version of wanderlan".into(),
+    };
+    Some(format!(
+        "\"{via}\" runs {theirs}; this site runs {own}: update both to the same version"
+    ))
 }
 
 /// A response with its id.
@@ -902,6 +921,11 @@ pub struct PeerStatus {
     /// For a tunnel with a key: whether the peer proved its identity.
     #[serde(default)]
     pub identity_state: Option<IdentityState>,
+    /// The version of wanderlan the peer runs, as its probes say
+    /// (`1.1.3 (c463aa1)`); empty where they say none (a version before
+    /// that), `None` until a probe of it counted.
+    #[serde(default)]
+    pub version: Option<String>,
     /// Why the tunnel is down (while it is).
     #[serde(default)]
     pub down_reason: Option<String>,
@@ -979,6 +1003,27 @@ impl ShaperStatus {
 }
 
 impl PeerStatus {
+    /// The version of wanderlan the peer runs, for a column: `older` where
+    /// its probes say none, `-` while it is not known.
+    pub fn version_label(&self) -> &str {
+        match self.version.as_deref() {
+            None => "-",
+            Some("") => "older",
+            Some(v) => v,
+        }
+    }
+
+    /// The peer runs another version of wanderlan than this site (`own`,
+    /// [`Status::version`]): `office runs 1.1.40 (c463aa1)`, or `office
+    /// runs an older version` where its probes say none.
+    pub fn other_version(&self, own: &str) -> Option<String> {
+        match self.version.as_deref()? {
+            v if v == own => None,
+            "" => Some(format!("{} runs an older version", self.name)),
+            v => Some(format!("{} runs {v}", self.name)),
+        }
+    }
+
     /// What happens to packets larger than the path to the peer, where it
     /// is not the usual (the tunnel packets fragmented outside).
     pub fn fragments_note(&self) -> Option<String> {

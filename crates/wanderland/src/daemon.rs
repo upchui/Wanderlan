@@ -2405,6 +2405,9 @@ impl Controller {
             }
             Input::Probe(ProbeEvent::Direct { peer, at }) => self.tunnel_direct(peer, at).await,
             Input::Probe(ProbeEvent::Ports { peer, ports }) => self.peer_ports(peer, ports).await,
+            Input::Probe(ProbeEvent::Version { peer, version }) => {
+                self.peer_version(peer, version);
+            }
             Input::Probe(ProbeEvent::Restarted { peer }) => {
                 // The uplink started again: it learns at once where this
                 // site's tunnel packets come from (not with the next
@@ -2721,6 +2724,40 @@ impl Controller {
         self.retest_moved(&old_tunnel_ports);
         self.publish();
         self.reconcile().await;
+    }
+
+    /// A direct peer says in its probes which version of wanderlan it runs:
+    /// kept for the status, and said in the log where it is another one
+    /// than this site's, or the same again after another one.
+    fn peer_version(&mut self, peer: SiteId, version: String) {
+        let before = self.runtime.peer_versions.insert(peer, version.clone());
+        if before.as_ref() == Some(&version) {
+            return;
+        }
+        let label = self.peer_label(peer);
+        let own = wanderlan_core::version_line();
+        if version == own {
+            if before.is_some() {
+                self.events.emit(
+                    Level::Info,
+                    Some(&label),
+                    format!("Site \"{label}\" runs wanderlan {own} now, as this site"),
+                );
+            }
+            return;
+        }
+        let theirs = if version.is_empty() {
+            "an older version of wanderlan".to_string()
+        } else {
+            format!("wanderlan {version}")
+        };
+        self.events.emit(
+            Level::Warn,
+            Some(&label),
+            format!(
+                "Site \"{label}\" runs {theirs}; this site runs {own}: update every site of the network to the same version"
+            ),
+        );
     }
 
     /// Reads where the tunnel packets of the clients come from (the map the

@@ -239,8 +239,9 @@ fn tuning_line(
     Line::from(spans)
 }
 
-/// The peer's identity.
-fn identity_line(peer: &PeerStatus) -> Line<'static> {
+/// The peer's identity and the version of wanderlan it runs (marked where
+/// it is another than this site's, `own`).
+fn identity_line(peer: &PeerStatus, own: &str) -> Line<'static> {
     use wanderlan_core::api::IdentityState;
     let id = peer.identity.clone().unwrap_or_else(|| "none".into());
     let (state, style) = match peer.identity_state {
@@ -249,11 +250,21 @@ fn identity_line(peer: &PeerStatus) -> Line<'static> {
         Some(IdentityState::WrongKey) => ("WRONG KEY at its address", theme::bad()),
         None => ("no key yet (known by its name)", theme::dim()),
     };
-    Line::from(vec![
+    let mut spans = vec![
         label("Identity"),
         Span::raw(format!("{id}   ")),
         Span::styled(state, style),
-    ])
+    ];
+    if let Some(v) = peer.version.as_deref() {
+        spans.push(Span::styled("   version ", theme::dim()));
+        let version = if v.is_empty() { "older (says none)" } else { v };
+        spans.push(if peer.other_version(own).is_some() {
+            Span::styled(version.to_string(), theme::warn())
+        } else {
+            Span::raw(version.to_string())
+        });
+    }
+    Line::from(spans)
 }
 
 /// How the tunnel runs (found out by the daemons) and why, its VNI and
@@ -366,7 +377,7 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
         ]),
         rtt_line(peer),
         probes_line(app, peer),
-        identity_line(peer),
+        identity_line(peer, app.status.as_ref().map_or("", |s| s.version.as_str())),
         vxlan_line(peer),
         mode_line(peer),
         Line::from(vec![

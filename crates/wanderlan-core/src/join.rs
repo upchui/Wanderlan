@@ -108,6 +108,10 @@ pub enum JoinReply {
         via: String,
         /// `network.toml` including the new site.
         network: String,
+        /// wanderlan version of the inviting site (none: a version before
+        /// it sent one).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
     },
     /// Another change is waiting for confirmation; try again shortly.
     Busy,
@@ -1098,6 +1102,14 @@ mod tests {
             serde_json::to_string(&retry).unwrap(),
             r#"{"retry":{"message":"later"}}"#
         );
+        // The version of the inviting site: none from one before it.
+        let ok = r#"{"ok":{"site":"lab","via":"hq","network":"","version":"1.1.3"}}"#;
+        let reply: JoinReply = serde_json::from_str(ok).unwrap();
+        assert!(matches!(&reply, JoinReply::Ok { version: Some(v), .. } if v == "1.1.3"));
+        assert_eq!(serde_json::to_string(&reply).unwrap(), ok);
+        let older = r#"{"ok":{"site":"lab","via":"hq","network":""}}"#;
+        let reply: JoinReply = serde_json::from_str(older).unwrap();
+        assert!(matches!(reply, JoinReply::Ok { version: None, .. }));
     }
 
     #[test]

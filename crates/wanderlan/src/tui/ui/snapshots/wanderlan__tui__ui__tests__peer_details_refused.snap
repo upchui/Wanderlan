@@ -7,7 +7,7 @@ expression: render(&app)
 "│ Tunnel       up   reachable   config change REFUSED                          │"
 "│ Round trip   12ms  min 11ms avg 13ms max 16ms jitter 0.7ms  lost 0 % of 60   │"
 "│ Probes       to 10.8.0.2 UDP/TCP 51821, tunnel UDP 51822                     │"
-"│ Identity     offAb3dE   confirmed                                            │"
+"│ Identity     offAb3dE   confirmed   version 0.1.0                            │"
 "│ VXLAN        direct (the servers reach each other)   VNI 1193046             │"
 "│ Mode         auto   (direct where reached; n pins it to NAT)                 │"
 "│ Path MTU     1420   TCP MSS 1326   MACs behind it 12                         │"

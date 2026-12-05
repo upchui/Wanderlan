@@ -268,8 +268,10 @@ and sends each tunnel neighbour whose identity it knows a request every
 5 s; the neighbour answers. The probes measure reachability, the round
 trip and the path MTU, announce the revision and fingerprint of the
 sender's configuration (the sync starts from there), carry the test of a
-client tunnel (see [Tunnel modes and flows](#tunnel-modes-and-flows)) and
-the ports their sender uses now (its peers follow a change at once). An
+client tunnel (see [Tunnel modes and flows](#tunnel-modes-and-flows)),
+the ports their sender uses now (its peers follow a change at once) and
+the version of wanderlan it runs (the status shows it per neighbour and
+warns where one runs another version). An
 answer counts for the neighbour that was asked, and only from where the
 request went (with its sequence number): a client at a new public address
 is asked there and answers its server from there.
@@ -311,7 +313,9 @@ the tag is HMAC-SHA256 with the probe key of the tunnel (see
 | nonce of the sender's run | 16 |
 | control port and tunnel port of the sender | 2 + 2 |
 | tag over all of the above | 16 |
-| zeros up to the size measured (path MTU probes), not under the tag | |
+| `WLPV`, the length of the version, the version of wanderlan of the sender (`1.1.3 (c463aa1)`, at most 48 bytes) | 4 + 1 + n |
+| tag over the request up to here | 16 |
+| zeros up to the size measured (path MTU probes), not under the tags | |
 
 | Reply: field | Bytes |
 |---|---|
@@ -330,9 +334,12 @@ the tag is HMAC-SHA256 with the probe key of the tunnel (see
 | revision and fingerprint of the sender's configuration | 8 + 32 |
 | identity the sender claims | 32 |
 
-A request without padding is 118 bytes (146 as an IPv4 packet, 166 over
-IPv6), a reply 68 (96 and 116), a hello and its answer 82 each (110 and
-130). The reply does not carry the identity of the responder: the
+A request without the version and padding is 118 bytes (146 as an IPv4
+packet, 166 over IPv6), a reply 68 (96 and 116), a hello and its answer 82
+each (110 and 130). The version came after the first versions of `WLP3`:
+they take it for padding, and a request without it comes from one of them
+(an older version, the status says). The reachability probes are 215
+bytes as IPv4 packets, room for the longest version. The reply does not carry the identity of the responder: the
 requester knows whom it asked, and a request sent back to its own sender
 gets no valid answer there (the keys of a tunnel are the same at both
 ends). A request counts only if it is newer than every one

@@ -63,6 +63,12 @@
   control port between the site addresses. "sends control probes of an
   older version of wanderlan" in the log: the two run versions whose
   probes do not understand each other; update every site of the network.
+* **"office runs 1.1.40; this site runs 1.1.42"** (`wanderlan status`, the
+  status line of the terminal UI, `wanderlan check`, the log): a neighbour
+  runs another version of wanderlan, as its probes say ("an older
+  version": its probes say none). The sites work together all the same;
+  update every site to the same version. `wanderlan join` says the same of
+  the site that let it join.
 * **"waiting for client … to connect"** on a server: no keepalive of the
   client arrived yet; UDP to the tunnel port (51822) must pass from the
   client to the server (a firewall in front of the server?). The client
@@ -172,7 +178,7 @@
 of the terminal UI (`1 blocked, 1 down`), then a line per problem with what
 to do. The exit code is that of a Nagios plugin: 0 OK, 1 WARNING (a tunnel
 down, a refused change, a trunk port missing, a change waiting for
-confirmation, ...), 2 CRITICAL (an error, a port blocked by the loop guard,
+confirmation, a neighbour on another version of wanderlan, ...), 2 CRITICAL (an error, a port blocked by the loop guard,
 every tunnel down, an unconfigured site, the daemon not running or not
 answering within `--timeout`), 3 UNKNOWN (no permission on the socket, a
 network the box does not have, a wrong `--net` or another argument it does

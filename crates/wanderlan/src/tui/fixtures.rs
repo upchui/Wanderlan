@@ -137,6 +137,7 @@ fn peer(name: &str, address: &str) -> PeerStatus {
         sync_error: None,
         identity: Some(format!("{}Ab3dE", &name[..name.len().min(3)])),
         identity_state: Some(wanderlan_core::api::IdentityState::Confirmed),
+        version: Some("0.1.0".into()),
         down_reason: None,
         tunnel: wanderlan_core::config::TunnelMode::Direct,
         tuning: None,

@@ -67,6 +67,7 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     if let Some(id) = &st.site_id {
         println!("Identity of this box: {id}");
     }
+    println!("Daemon version {}", st.version);
     println!(
         "Network revision {} ({})",
         st.revision,
@@ -99,6 +100,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     }
     for suspect in &st.suspect_macs {
         println!("WARNING: {suspect}");
+    }
+    for other in st.peers.iter().filter_map(|p| p.other_version(&st.version)) {
+        println!("WARNING: {other}; this site runs {}", st.version);
     }
     for warning in st.shared_switch.iter().filter_map(|s| s.warning()) {
         println!("WARNING: {warning}");
@@ -185,8 +189,19 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     println!(
-        "\n{:<12} {:<aw$} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  VLANS",
-        "PEER", "ADDRESS", "PORT", "SYNC", "REPLY", "RTT", "PMTU", "MSS", "MACS", "RX", "TX"
+        "\n{:<12} {:<aw$} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  {:<8} VLANS",
+        "PEER",
+        "ADDRESS",
+        "PORT",
+        "SYNC",
+        "REPLY",
+        "RTT",
+        "PMTU",
+        "MSS",
+        "MACS",
+        "RX",
+        "TX",
+        "VERSION"
     );
     for p in &st.peers {
         let sync = match p.in_sync {
@@ -194,8 +209,10 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             Some(false) => "NO",
             None => "-",
         };
+        // The number only (the commit is in the tunnel's lines below).
+        let version = p.version_label().split(' ').next().unwrap_or_default();
         println!(
-            "{:<12} {:<aw$} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  {}",
+            "{:<12} {:<aw$} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  {version:<8} {}",
             p.name,
             p.address,
             port_state(p.port_state),
@@ -261,6 +278,11 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             _ => "its network is not known yet".to_string(),
         };
         println!("  interface {}; {sync}", p.port);
+        match p.version.as_deref() {
+            Some("") => println!("  runs an older version of wanderlan (its probes do not say)"),
+            Some(v) => println!("  runs wanderlan {v}"),
+            None => {}
+        }
         if let Some(at) = &p.endpoint {
             match p.endpoint_age_secs {
                 Some(age) => println!("  tunnel packets from {at} (keepalive {age} s ago)"),

@@ -103,10 +103,10 @@ const MTU_ATTEMPTS: usize = 3;
 const LOST_LIMIT: u32 = 3;
 /// Probes kept for the round-trip statistics (5 minutes at 5 s).
 const RTT_WINDOW: usize = 60;
-/// Size of reachability probes (IP packet over IPv4): a request without
-/// padding, 146 bytes.
+/// Size of reachability probes (IP packet over IPv4): a request with the
+/// longest version behind it, 215 bytes.
 #[allow(clippy::cast_possible_truncation)]
-const RTT_SIZE: u16 = (wire::IP_UDP + wire::REQUEST_HEADER) as u16;
+const RTT_SIZE: u16 = (wire::IP_UDP + wire::REQUEST_HEADER + wire::VERSION_LEN) as u16;
 /// Identities claimed in requests whose keys are kept (peers this site has
 /// no identity for yet).
 const CLAIMED_MAX: usize = 64;
@@ -332,6 +332,10 @@ pub struct PeerProbe {
     /// The ports the peer says it uses now (in its authenticated requests).
     #[serde(skip)]
     pub ports: Option<wire::Ports>,
+    /// The version of wanderlan the peer says it runs (in its authenticated
+    /// requests; empty: they say none, it runs a version before that).
+    #[serde(skip)]
+    pub version: Option<String>,
     /// When a request of the peer arrived last at the socket of this
     /// daemon's control port (not at a former one).
     #[serde(skip)]
@@ -421,6 +425,10 @@ pub enum ProbeEvent {
     Restarted { peer: SiteId },
     /// A peer uses other ports now (said in its authenticated requests).
     Ports { peer: SiteId, ports: wire::Ports },
+    /// A peer runs another version of wanderlan than it said before, or
+    /// says it for the first time (in its authenticated requests; empty:
+    /// they say none, it runs a version before that).
+    Version { peer: SiteId, version: String },
 }
 
 /// A probe waiting for its reply: from where it was sent to, with that
@@ -894,6 +902,7 @@ fn former_answer(
             &me.0.id(),
             nonce,
             cfg.ports,
+            Some(wanderlan_core::version_line()),
             keys,
         ));
     }
@@ -1134,7 +1143,7 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         // daemon is, not that it started again.
         if counts && !keyed {
             note_hello(&table, &events, peer, request.announce);
-            note_request(&table, &events, peer, None);
+            note_request(&table, &events, peer, None, None);
         }
         let seen = (counts && keyed).then(|| shared.seen(peer, &request));
         let fresh = matches!(seen, Some(Seen::Fresh | Seen::Restarted));
@@ -1159,7 +1168,8 @@ async fn receive(shared: Arc<Shared>, table: ProbeTable, events: mpsc::Sender<Pr
         }
         if fresh {
             note_announce(&table, &events, peer, request.announce);
-            note_request(&table, &events, peer, request.ports);
+            let version = wire::version(packet, &keys).unwrap_or_default();
+            note_request(&table, &events, peer, request.ports, Some(version));
             if seen == Some(Seen::Restarted) {
                 let _ = events.try_send(ProbeEvent::Restarted { peer });
             }
@@ -1213,7 +1223,7 @@ async fn answer_hello(
     };
     if direct && !keyed {
         note_hello(table, events, peer, hello.announce);
-        note_request(table, events, peer, None);
+        note_request(table, events, peer, None, None);
     }
     let reply = wire::hello_reply(hello, &announce, &me.0.id());
     if let Err(e) = shared.socket.send_to(&reply, from).await {
@@ -1244,14 +1254,16 @@ fn answer(shared: &Shared, from: SocketAddr, reply: &wire::Reply, packet: &[u8])
     Some(peer)
 }
 
-/// Notes that a request of `peer` arrived at the control port and the ports
-/// it says it uses (a change is told to the controller, kept as known only
-/// once told, so a full queue gets it with the next request).
+/// Notes that a request of `peer` arrived at the control port, the ports
+/// it says it uses and the version it says it runs (a change is told to the
+/// controller, kept as known only once told, so a full queue gets it with
+/// the next request).
 fn note_request(
     table: &ProbeTable,
     events: &mpsc::Sender<ProbeEvent>,
     peer: SiteId,
     ports: Option<wire::Ports>,
+    version: Option<String>,
 ) {
     let Ok(mut t) = table.write() else { return };
     let entry = t.entry(peer).or_default();
@@ -1261,6 +1273,17 @@ fn note_request(
         && events.try_send(ProbeEvent::Ports { peer, ports }).is_ok()
     {
         entry.ports = Some(ports);
+    }
+    if let Some(version) = version
+        && entry.version.as_ref() != Some(&version)
+        && events
+            .try_send(ProbeEvent::Version {
+                peer,
+                version: version.clone(),
+            })
+            .is_ok()
+    {
+        entry.version = Some(version);
     }
 }
 
@@ -1540,6 +1563,7 @@ async fn probe_seq(
         &me.0.id(),
         &shared.nonce,
         ports,
+        Some(wanderlan_core::version_line()),
         &keys,
     );
     let (tx, rx) = oneshot::channel();
@@ -2615,12 +2639,35 @@ mod tests {
 
         // Both know each other: answered.
         let (sa, _) = service(&a, Some(b.id())).await;
-        let (sb, _) = service(&b, Some(a.id())).await;
+        let (sb, table_b, mut events_b) = service_with(&b, Some(a.id()), "127.0.0.1:0", |_| {})
+            .await
+            .unwrap();
         let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, wait).await;
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
         // A full-size MTU probe too.
         let out = probe_once(&sa, OTHER, port(&sb), mtu::PROBE_MAX, wait).await;
         assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        // b took the version a runs from its requests (noted after the
+        // answer), and told it once.
+        let version = || table_b.read().unwrap().get(&OTHER)?.version.clone();
+        for _ in 0..50 {
+            if version().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(version().as_deref(), Some(wanderlan_core::version_line()));
+        let told: Vec<String> = drain(&mut events_b)
+            .into_iter()
+            .filter_map(|e| match e {
+                ProbeEvent::Version {
+                    peer: OTHER,
+                    version,
+                } => Some(version),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [wanderlan_core::version_line()]);
 
         // b does not know a's identity yet: it answers with the claimed one.
         let (sb2, _) = service(&b, None).await;

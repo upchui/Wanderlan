@@ -238,6 +238,7 @@ impl Controller {
                 site: admission.name,
                 via,
                 network,
+                version: Some(wanderlan_core::version_line().into()),
             };
         }
         // The new site gets its view of the network only, in the form every
@@ -302,7 +303,12 @@ impl Controller {
                         api::code_start(&invite.code)
                     ),
                 );
-                JoinReply::Ok { site, via, network }
+                JoinReply::Ok {
+                    site,
+                    via,
+                    network,
+                    version: Some(wanderlan_core::version_line().into()),
+                }
             }
             Err(e) => error(format!("cannot add the site here: {}", e.message)),
         }
@@ -567,8 +573,13 @@ impl Controller {
             self.events.warn(format!("Joining failed: {e}"));
             ApiError::new(format!("cannot join: {e}"))
         })?;
-        let (site, via, text) = match answer {
-            JoinReply::Ok { site, via, network } => (site, via, network),
+        let (site, via, text, version) = match answer {
+            JoinReply::Ok {
+                site,
+                via,
+                network,
+                version,
+            } => (site, via, network, version),
             JoinReply::Busy => {
                 return Err(ApiError::new(
                     "the inviting site is busy with another change; try again in a minute",
@@ -649,11 +660,15 @@ impl Controller {
         self.events.info(format!(
             "Joining the network via \"{via}\" as \"{site}\" ({sites} sites); confirmed automatically as soon as \"{via}\" answers"
         ));
+        if let Some(other) = api::join_version_warning(&via, version.as_deref()) {
+            self.events.warn(other);
+        }
         to_value(&Joined {
             site,
             via,
             sites,
             revision,
+            version,
         })
     }
 }

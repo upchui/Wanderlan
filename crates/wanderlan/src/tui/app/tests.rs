@@ -1583,6 +1583,7 @@ fn the_setup_says_how_a_join_ended() {
                 via: "hq".into(),
                 sites: 7,
                 revision: 8,
+                version: None,
             }),
         ));
         // A status from before the join changes nothing.

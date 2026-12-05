@@ -53,6 +53,12 @@ for pair in "site1 site2" "site2 site1"; do
   wait_eq 30 "$1 confirmed the identity of $2 (direct between servers)" "confirmed direct" \
     jqs "$1" ".peers[] | select(.name == \"$2\") | \"\\(.identity_state) \\(.tunnel)\""
 done
+# The probes say the version of their sender: the status shows it per peer.
+v2=$(jqs site2 .version)
+wait_eq 30 "site1 shows the version site2 runs ($v2)" "$v2" \
+  jqs site1 '.peers[] | select(.name == "site2") | .version'
+check "wanderlan status says it in the lines of the tunnel, without a warning" \
+  x site1 "wanderlan status | grep -qxF '  runs wanderlan $v2' && ! wanderlan status | grep -q 'this site runs'"
 k1=$(x site1 "ip -d link show \$(tun site2) | grep -o 'vxlan id [0-9]*'")
 k2=$(x site2 "ip -d link show \$(tun site1) | grep -o 'vxlan id [0-9]*'")
 check "the tunnel has the VNI of the two identities, the same at both ends ($k1)" test -n "$k1" -a "$k1" = "$k2"

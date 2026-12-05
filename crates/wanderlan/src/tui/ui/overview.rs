@@ -365,7 +365,13 @@ fn config_cell(peer: &PeerStatus) -> String {
     }
 }
 
-fn peer_row(peer: &PeerStatus, wide: bool, load: Option<String>) -> Row<'static> {
+/// `own`: this site's version, where the table shows the versions.
+fn peer_row(
+    peer: &PeerStatus,
+    wide: bool,
+    own: Option<&str>,
+    load: Option<String>,
+) -> Row<'static> {
     let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
     let reply = if peer.reachable {
         opt(peer.last_reply_secs.map(format::age))
@@ -400,6 +406,17 @@ fn peer_row(peer: &PeerStatus, wide: bool, load: Option<String>) -> Row<'static>
     }
     if wide {
         cells.push(Cell::from(peer.vlans.clone()));
+    }
+    if let Some(own) = own {
+        // The number only (the details have the commit).
+        let version = peer.version_label().split(' ').next().unwrap_or_default();
+        cells.push(Cell::from(if peer.other_version(own).is_some() {
+            Span::styled(version.to_string(), theme::warn())
+        } else {
+            Span::raw(version.to_string())
+        }));
+    }
+    if wide {
         cells.push(Cell::from(peer.trunk.clone()));
     }
     Row::new(cells).style(health_style(peer))
@@ -407,6 +424,8 @@ fn peer_row(peer: &PeerStatus, wide: bool, load: Option<String>) -> Row<'static>
 
 /// From this width on, the peer table also shows VLANs and trunk.
 const WIDE: u16 = 110;
+/// From this width on, it shows the version of each peer too.
+const VERSION_FROM: u16 = 128;
 /// From this width on, it shows the load of each tunnel over time.
 const LOAD_FROM: u16 = 88;
 /// Rows of the graph of all tunnels.
@@ -458,6 +477,7 @@ fn loads(app: &App, status: &Status, width: usize) -> Vec<String> {
 
 fn draw_peers(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
     let wide = area.width >= WIDE;
+    let own = (area.width >= VERSION_FROM).then_some(status.version.as_str());
     let load_width: u16 = if wide {
         16
     } else if area.width >= LOAD_FROM {
@@ -473,7 +493,13 @@ fn draw_peers(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
     }
     names.push("CONFIG");
     if wide {
-        names.extend(["VLANS", "TRUNK"]);
+        names.push("VLANS");
+    }
+    if own.is_some() {
+        names.push("VERSION");
+    }
+    if wide {
+        names.push("TRUNK");
     }
     let header = Row::new(names).style(theme::header());
     let mut loads = if load_width > 0 {
@@ -488,7 +514,7 @@ fn draw_peers(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
         status
             .peers
             .iter()
-            .map(|p| peer_row(p, wide, loads.next()))
+            .map(|p| peer_row(p, wide, own, loads.next()))
             .collect()
     };
     let mut widths = vec![
@@ -511,7 +537,13 @@ fn draw_peers(frame: &mut Frame, app: &App, status: &Status, area: Rect) {
         Constraint::Min(7)
     });
     if wide {
-        widths.extend([Constraint::Length(14), Constraint::Min(8)]);
+        widths.push(Constraint::Length(14));
+    }
+    if own.is_some() {
+        widths.push(Constraint::Length(8));
+    }
+    if wide {
+        widths.push(Constraint::Min(8));
     }
     let table = Table::new(rows, widths)
         .header(header)

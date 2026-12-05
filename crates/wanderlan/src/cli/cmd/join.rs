@@ -7,7 +7,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use wanderlan_core::api::{ConfigTexts, Interface, JoinParams, Joined, Request, SiteState, Status};
+use wanderlan_core::api::{
+    self, ConfigTexts, Interface, JoinParams, Joined, Request, SiteState, Status,
+};
 use wanderlan_core::config;
 use wanderlan_core::{join, policy};
 
@@ -79,6 +81,9 @@ pub(crate) async fn join_network(
         "Received the network configuration from \"{}\": this site is \"{}\", {} sites.",
         joined.via, joined.site, joined.sites
     );
+    if let Some(other) = api::join_version_warning(&joined.via, joined.version.as_deref()) {
+        println!("WARNING: {other}");
+    }
     println!("Waiting until \"{}\" answers ...", joined.via);
     // As long as the daemon waits for the confirmation (the commit timeout
     // of the network), and a little more.

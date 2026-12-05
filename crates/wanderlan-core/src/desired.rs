@@ -278,6 +278,9 @@ pub struct Runtime {
     /// their probes: they win over their entries in the network, which
     /// learn a change only with the sync.
     pub peer_ports: BTreeMap<SiteId, (u16, u16)>,
+    /// The version of wanderlan the direct peers say they run, in their
+    /// probes (empty: they say none, they run a version before that).
+    pub peer_versions: BTreeMap<SiteId, String>,
     /// (trunk, VLAN of the network) whose DHCP requests ask for broadcast
     /// replies: the mapped VLAN also arrives as it is at the trunk (it is
     /// in one switch network with a peer, see [`dropped_mappings`]) and

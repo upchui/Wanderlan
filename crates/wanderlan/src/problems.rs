@@ -140,6 +140,26 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             format!("changes refused by peers: {}", refused.join("; ")),
         ));
     }
+    let versions: Vec<String> = status
+        .peers
+        .iter()
+        .filter_map(|p| p.other_version(&status.version))
+        .collect();
+    if !versions.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!(
+                "{} other version{}",
+                versions.len(),
+                if versions.len() == 1 { "" } else { "s" }
+            ),
+            format!(
+                "{}; this site runs {}: update every site to the same version",
+                versions.join(", "),
+                status.version
+            ),
+        ));
+    }
     let down = down(status);
     // Every tunnel that should run is down: the site is cut off.
     let expected = status
@@ -211,6 +231,21 @@ mod tests {
         assert!(
             all.iter()
                 .any(|p| p.text.contains("shop") && p.short == "1 down")
+        );
+        // Peers on another version: one whose probes say none runs an
+        // older one, one not heard yet does not count.
+        let mut status = status;
+        status.peers[3].version = Some("0.0.9 (c463aa1)".into());
+        status.peers[4].version = Some(String::new());
+        status.peers[1].version = None;
+        let all = problems(&status);
+        let other = all.iter().find(|p| p.short == "2 other versions");
+        assert_eq!(
+            other.map(|p| (p.severity, p.text.as_str())),
+            Some((
+                Severity::Warning,
+                "cabin runs 0.0.9 (c463aa1), shop runs an older version; this site runs 0.1.0: update every site to the same version"
+            ))
         );
     }
 

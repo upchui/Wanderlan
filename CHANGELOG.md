@@ -10,6 +10,28 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### The status shows the version of every neighbour
+
+- Each request of the control probes now carries the version of wanderlan
+  its sender runs, behind its tag and under a tag of its own (`WLPV`, at
+  most 48 bytes); earlier versions of `WLP3` take it for padding. The
+  reachability probes grow from 146 to 215 bytes (IPv4) for it.
+- `wanderlan status` shows the version of the daemon (it was only in
+  `--json` and the terminal UI) and of each neighbour, in the table and
+  in the lines of its tunnel; `--json` has it as `version` of each peer
+  (empty where its probes say none: an older version). The terminal UI
+  shows it in the details of a neighbour and, from 128 columns on, in the
+  table of the overview.
+- A neighbour on another version, or an older one that does not say, is a
+  warning in the status line of the terminal UI (`1 other version`), in
+  `wanderlan check` (`office runs 1.1.40; this site runs 1.1.42: update
+  every site to the same version`) and in `wanderlan status`. The log
+  says when a neighbour runs another version than this site, and when it
+  runs the same again.
+- The inviting site sends its version with the network; `wanderlan join`
+  warns where it is another one (or none: an older version), and so does
+  the log of the joining site.
+
 ### `man wanderlan`: one page with everything, and completions for the shells
 
 - The package brings a manual: `man wanderlan` is one page with every

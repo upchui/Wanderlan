@@ -702,6 +702,13 @@ fn peer_details_while_optimized_and_after() {
 #[test]
 fn overview_on_a_wide_terminal() {
     insta::assert_snapshot!(render_size(&crowded(), 120, 40));
+    // Wider still, the version of each peer.
+    let wider = render_size(&crowded(), 130, 40);
+    assert!(
+        wider.contains("VLANS          VERSION  TRUNK")
+            && wider.contains("10-50          0.1.0    ens19"),
+        "{wider}"
+    );
 }
 
 #[test]
