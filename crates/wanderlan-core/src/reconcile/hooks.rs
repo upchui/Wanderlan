@@ -12,15 +12,18 @@
 //! put there: nothing to do after a restart), but one that uses a map of
 //! the daemon that loaded it (learning where the clients behind NAT are,
 //! learning the IPv6 routers of a breakout or sending IPv6 to them, learning
-//! the devices): a new
-//! daemon loads each of them anew (with its own maps) and puts it in place
-//! of the old one, all that share a map, so that they see the same. Not for
-//! the map of the counters: a program of a daemon before counts into its
-//! map, which nobody reads, until it changes (the status shows its counts
-//! as not known). The counter of a speed test a daemon stopped during the
-//! test left goes ([`crate::sys::speed`]), and so do the filters of the
-//! switch check a daemon before left ([`crate::sys::switch_check`]; those
-//! of this daemon are left alone, as filters of someone else).
+//! the devices, limiting the broadcasts: the drops beyond the limits warn in
+//! the log, the status and `wanderlan check`, as this daemon counts them): a
+//! new daemon loads each of them anew (with its own maps) and puts it in
+//! place of the old one, all that share a map, so that they see the same.
+//! Not for the map of the counters alone (frames split, Packet Too Big
+//! sent, frames the VLAN rules drop): a program of a daemon before counts
+//! into its map, which nobody reads, until it changes (the status shows
+//! these counts as not known). The counter of a speed test a daemon
+//! stopped during the test left goes ([`crate::sys::speed`]), and so do the
+//! filters of the switch check a daemon before left
+//! ([`crate::sys::switch_check`]; those of this daemon are left alone, as
+//! filters of someone else).
 //!
 //! The programs without VLAN rules go in before the table `bridge
 //! wanderlan` of older versions goes (its split horizon, MSS clamping and
@@ -162,10 +165,12 @@ pub(super) fn hook_changes(
                         stay += 1;
                     }
                     let same = have.and_then(|h| h.hash) == Some(spec.hash());
-                    // (With the map of a daemon before.)
+                    // (With the map of a daemon before; the drops of the
+                    // broadcasts count into that of its counters.)
                     let maps = spec.learn.is_some()
                         || uses_routers6(&spec.breakout)
-                        || spec.neigh.is_some();
+                        || spec.neigh.is_some()
+                        || spec.storm.is_some();
                     let rebind = maps && !have.is_some_and(|h| h.own);
                     let set = (!same || rebind).then(|| Change::SetHook {
                         dev: dev(),

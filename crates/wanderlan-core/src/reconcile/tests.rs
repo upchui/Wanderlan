@@ -2451,6 +2451,23 @@ async fn a_restart_loads_the_programs_that_learn_anew() {
         "{changes:#?}"
     );
     assert!(run(&net, &server).await.is_empty());
+    // One that limits the broadcasts too: its drops count into the map of
+    // the daemon, which warns of them.
+    let mut limited = server.clone();
+    limited.tunnels[0].storm = crate::sys::storm::StormLimits::of(
+        crate::config::Storm::Limit(50),
+        &std::collections::BTreeMap::new(),
+    );
+    run(&net, &limited).await;
+    net.restart();
+    let changes = run(&net, &limited).await;
+    let tunnel = &limited.tunnels[0].name;
+    let anew = |c: &Change| matches!(c, Change::SetHook { dev, spec, old: Some(_), .. } if dev == tunnel && spec.storm.is_some());
+    assert!(
+        changes.len() == 2 && changes.iter().any(anew),
+        "the learning on eth0 and the tunnel: {changes:#?}"
+    );
+    assert!(run(&net, &limited).await.is_empty());
     // The cleanup of another process removes the qdisc of the uplink too.
     net.restart();
     teardown(&net, |_| {}).await.unwrap();

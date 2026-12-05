@@ -119,6 +119,10 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   unknown address, which the bridge floods too, cannot be told apart in
   the tunnel and is not limited. Off by default; older versions refuse a
   `local.toml` with it.
+- A restarted daemon loads the program of a tunnel with a limit anew, in
+  place of the one its predecessor left: that one counted its drops into
+  the map of the daemon before, which nobody read, so the status, the log
+  and `wanderlan check` stayed quiet during a storm.
 
 ### A box is backed up and restored with its identity
 
