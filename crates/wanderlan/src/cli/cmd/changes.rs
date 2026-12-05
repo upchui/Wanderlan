@@ -102,19 +102,25 @@ pub(crate) async fn revert(
     if let Some(to) = to {
         let at = kept_network(&client, to).await?;
         return edit_network(socket, change, move |network, _| {
-            let (target, gone) = merge3::revert_to(&at, network);
-            if config::fingerprint(&target) == config::fingerprint(network) {
+            let reverted = merge3::revert_to(&at, network);
+            if config::fingerprint(&reverted.network) == config::fingerprint(network) {
                 return Ok(Edit::Nothing(format!(
                     "The network is as at revision {to} already."
                 )));
             }
-            if !gone.is_empty() {
+            if !reverted.gone.is_empty() {
                 eprintln!(
                     "Sites that came after revision {to} go: {}.",
-                    gone.join(", ")
+                    reverted.gone.join(", ")
                 );
             }
-            *network = target;
+            if !reverted.back.is_empty() {
+                eprintln!(
+                    "Sites removed after revision {to} come back, with their old keys: {}.",
+                    reverted.back.join(", ")
+                );
+            }
+            *network = reverted.network;
             Ok(Edit::Done(format!(
                 "The network is put back as at revision {to}"
             )))
@@ -144,6 +150,19 @@ pub(crate) async fn revert(
             wl("revert --to <revision>")
         )
     })?;
+    // Revisions this site missed (it was away, or fetched a later one at
+    // once): what came before it here is more than its change.
+    if before.saturating_add(1) < revision {
+        let missed = if before + 2 == revision {
+            format!("revision {} was", before + 1)
+        } else {
+            format!("revisions {} to {} were", before + 1, revision - 1)
+        };
+        bail!(
+            "{missed} not kept on this site (the one kept before revision {revision} is {before}), so what revision {revision} changed alone is not known; {} puts the whole network back as at a revision",
+            wl("revert --to <revision>")
+        );
+    }
     let made = kept_network(&client, revision).await?;
     let earlier = kept_network(&client, before).await?;
     edit_network(socket, change, move |network, _| {

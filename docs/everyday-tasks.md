@@ -157,10 +157,12 @@ sites signed it and how many lines it changed; `Enter` shows what one
 changed. CLI: `wanderlan history`, `wanderlan history 42` (what revision 42
 changed). `wanderlan revert 42` takes that change back and keeps the later
 ones; where a later change changed the same part again (the same site, its
-tunnel, the settings of the network), it is refused and names the part.
+tunnel, the settings of the network), it is refused and names the part, and
+so is a revision whose predecessor this site did not keep (it missed
+revisions while it was away).
 `wanderlan revert --to 41` puts the whole network back as it was at
-revision 41: the later changes go too, and so do the sites that joined
-since (it names them). Both are a new change like any other (`--dry-run`
+revision 41: the later changes go too, the sites that joined since go, and
+sites removed since come back with their old keys (it names both). Both are a new change like any other (`--dry-run`
 shows it first): who may change what counts, and a part of another site
 that this site may not sign is refused (see
 [Signed changes](concepts.md#signed-changes)). A reset removes the history.

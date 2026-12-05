@@ -94,10 +94,22 @@ pub fn revert(at: &Network, before: &Network, now: &Network) -> Result<Network, 
     Ok(network)
 }
 
+/// What [`revert_to`] made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevertedTo {
+    /// The network as it was, with the revision of `now`.
+    pub network: Network,
+    /// The sites of `now` it lacks (added later, they go), by name.
+    pub gone: Vec<String>,
+    /// Its sites that `now` lacks (removed later, they come back with the
+    /// identities they had then), by name.
+    pub back: Vec<String>,
+}
+
 /// The whole network as it was at `at`, with the identities its sites took
-/// since (as `now` has them) and the revision of `now`; and the sites of
-/// `now` it lacks (added later, they go), by name.
-pub fn revert_to(at: &Network, now: &Network) -> (Network, Vec<String>) {
+/// since (as `now` has them) and the revision of `now`; with the sites that
+/// go and those that come back.
+pub fn revert_to(at: &Network, now: &Network) -> RevertedTo {
     let (mut network, _) = rekeyed(at, now);
     network.revision = now.revision;
     network.canonicalize();
@@ -107,7 +119,17 @@ pub fn revert_to(at: &Network, now: &Network) -> (Network, Vec<String>) {
         .filter(|s| network.site(s.id).is_none())
         .map(|s| now.label(s.id))
         .collect();
-    (network, gone)
+    let back = network
+        .sites
+        .iter()
+        .filter(|s| now.site(s.id).is_none())
+        .map(|s| network.label(s.id))
+        .collect();
+    RevertedTo {
+        network,
+        gone,
+        back,
+    }
 }
 
 /// True if the site `id` is the same in `a` and `b`, all its units.

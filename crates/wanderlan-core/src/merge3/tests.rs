@@ -248,7 +248,7 @@ fn a_view_changed_from_an_older_one_keeps_the_newer_changes() {
 
 /// `wanderlan revert`: one change taken back, a later one kept; a unit a
 /// later change changed again refuses it (`--to` takes the whole network
-/// back, the sites added since go).
+/// back: the sites added since go, those removed since come back).
 #[test]
 fn a_revision_is_reverted_alone_unless_changed_again() {
     // Revision 8 takes b offline and maps VLAN 10 at a; revision 9 sets
@@ -284,11 +284,21 @@ fn a_revision_is_reverted_alone_unless_changed_again() {
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(refused[0].contains("site \"b\""), "{refused:?}");
     // The whole network as at revision 7: the new site goes.
-    let (to, gone) = revert_to(&before, &again);
-    assert_eq!(gone, ["new"]);
+    let RevertedTo {
+        network: to,
+        gone,
+        back,
+    } = revert_to(&before, &again);
+    assert_eq!((gone, back), (vec!["new".to_string()], vec![]));
     assert_eq!(to.revision, 9);
     assert!(to.site(real(9)).is_none());
     assert!(to.site(real(3)).unwrap().online);
     assert_eq!(to.site(real(3)).unwrap().vlans, None);
     assert_eq!((to.mss, to.maps.len()), (None, 0));
+    // A site removed since comes back.
+    let mut without_b = again.clone();
+    without_b.sites.retain(|s| s.id != real(3));
+    let reverted = revert_to(&before, &without_b);
+    assert_eq!(reverted.back, ["b"]);
+    assert!(reverted.network.site(real(3)).is_some());
 }

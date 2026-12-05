@@ -189,9 +189,11 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - `wanderlan revert <revision>` takes back the change that made a
   revision and keeps the changes after it; where one of them changed the
   same part again (a site, its tunnel, the settings of the network), it
-  is refused and names the part. `wanderlan revert --to <revision>` puts
-  the whole network back as it was at a revision; the sites that joined
-  since go, and it names them. Both are a change like any other
+  is refused and names the part, and so is a revision whose predecessor
+  this site did not keep (it missed revisions; it names them).
+  `wanderlan revert --to <revision>` puts the whole network back as it
+  was at a revision; the sites that joined since go, those removed since
+  come back with their old keys, and it names both. Both are a change like any other
   (`--dry-run`, `--confirm`, `--timeout`): who may change what counts,
   and so do the signatures. `wanderlan rollback` still takes back the
   change that waits for confirmation.

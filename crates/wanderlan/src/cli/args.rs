@@ -524,10 +524,11 @@ pub enum Command {
         json: bool,
     },
     /// Take back the change that made a revision; the changes after it stay
-    /// (refused where one of them changed the same part again). With --to:
-    /// the whole network as it was at a revision (later changes and the
-    /// sites added since go). Applied like every change: who may change
-    /// what and the signatures count.
+    /// (refused where one of them changed the same part again, or where
+    /// this site did not keep the revision before it). With --to: the
+    /// whole network as it was at a revision (later changes and the sites
+    /// added since go, sites removed since come back). Applied like every
+    /// change: who may change what and the signatures count.
     ///
     /// Example: `wanderlan revert 42 --dry-run`, `wanderlan revert --to 41`.
     Revert {
