@@ -984,7 +984,14 @@ impl Controller {
             ));
         }
         if let Some((missing, hints)) = KERNEL_MISSING.get() {
-            out.extend(missing.iter().chain(hints).cloned());
+            let encrypted = self.has_encrypted();
+            out.extend(
+                missing
+                    .iter()
+                    .filter(|m| encrypted || !wireguard_note(m))
+                    .chain(hints)
+                    .cloned(),
+            );
         }
         out.extend(programs.iter().filter_map(api::BpfProgram::before_note));
         // The programs of the tunnels the kernel refused (their split

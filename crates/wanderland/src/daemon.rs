@@ -1033,7 +1033,7 @@ impl Controller {
         {
             self.events.warn(warning);
         }
-        for warning in check_kernel() {
+        for warning in check_kernel(self.has_encrypted()) {
             self.events.warn(warning);
         }
         let mut ticker = tokio::time::interval(Duration::from_secs(reconcile_interval));
@@ -2352,6 +2352,15 @@ impl Controller {
                 .iter()
                 .map(|t| t.ifname(self.tag))
                 .collect()
+        })
+    }
+
+    /// True if this site has tunnels inside WireGuard.
+    fn has_encrypted(&self) -> bool {
+        self.config.as_ref().is_some_and(|cfg| {
+            topology::tunnels_for(&cfg.network, cfg.self_id())
+                .iter()
+                .any(|t| cfg.network.tunnel_encrypted(cfg.self_id(), t.peer.id))
         })
     }
 
@@ -4762,10 +4771,18 @@ fn fastpath_status(on: bool, setting: config::Fastpath) -> String {
 /// daemon.
 static KERNEL_MISSING: std::sync::OnceLock<(Vec<String>, Vec<String>)> = std::sync::OnceLock::new();
 
+/// True for what the kernel check found missing for the encrypted tunnels
+/// (an entry of [`KERNEL_MISSING`]): it matters only where this site has
+/// encrypted tunnels.
+fn wireguard_note(note: &str) -> bool {
+    note.starts_with(wanderlan_core::kernel::WIREGUARD)
+}
+
 /// Checks the kernel once per run of the daemon: what is missing, as a
 /// warning (with the modules), and for the status; each hint of the check
-/// as a warning of its own.
-fn check_kernel() -> Vec<String> {
+/// as a warning of its own. What the encrypted tunnels need only where
+/// this site has some (`encrypted`).
+fn check_kernel(encrypted: bool) -> Vec<String> {
     let mut first = false;
     let (missing, hints) = KERNEL_MISSING.get_or_init(|| {
         first = true;
@@ -4787,6 +4804,11 @@ fn check_kernel() -> Vec<String> {
     if !first {
         return Vec::new();
     }
+    let missing: Vec<&str> = missing
+        .iter()
+        .map(String::as_str)
+        .filter(|m| encrypted || !wireguard_note(m))
+        .collect();
     let lacks = (!missing.is_empty()).then(|| {
         format!(
             "The kernel lacks what wanderlan needs for: {} (see `wanderlan kernel`)",

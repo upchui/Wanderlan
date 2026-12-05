@@ -172,6 +172,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("nf_flow_table_inet", "NF_FLOW_TABLE_INET"),
     ("nft_flow_offload", "NFT_FLOW_OFFLOAD"),
     ("sch_cake", "NET_SCH_CAKE"),
+    ("wireguard", "WIREGUARD"),
 ];
 
 /// The function of the shapers (`shape`): only of use where the setting is
@@ -183,8 +184,14 @@ pub const SHAPER: &str = "Shaper of the tunnels";
 /// not warn of it (its status says it).
 pub const FASTPATH: &str = "Fast path of the local breakout";
 
-/// Kernel options without a module of their own that wanderlan needs.
-const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "BPF_SYSCALL"];
+/// The function of the encrypted tunnels (`encrypted` in the network):
+/// only of use where this site has encrypted tunnels, so the daemon names
+/// it missing only then.
+pub const WIREGUARD: &str = "Encrypted tunnels (WireGuard)";
+
+/// Kernel options without a module of their own that wanderlan needs (IPv6
+/// is a module only on few kernels: the encrypted tunnels run over it).
+const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "BPF_SYSCALL", "IPV6"];
 
 /// How well a kernel serves one function of wanderlan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,7 +413,8 @@ const DHCPCD_PIDS: &[&str] = &["run/dhcpcd/pid", "run/dhcpcd.pid"];
 /// takes them (`denyinterfaces`; the same as `packaging/networkd`): the
 /// bridges of further trunks (`wl-<trunk>`), the tunnels (`v`, the tag of
 /// the network and the start of the peer's identity; `vx-<name>` towards a
-/// peer of an older version) and both ends of the breakouts. Not the bridge
+/// peer of an older version), both ends of the breakouts and the WireGuard
+/// devices of the encrypted tunnels (`wlg` and the tag). Not the bridge
 /// of the default trunk (`br0`, or the name `bridge` in `local.toml` gives
 /// it): the box's own address may live there (its trunk port's, moved to
 /// the bridge), and dhcpcd leaves a bridge alone unless it is named in its
@@ -421,6 +429,7 @@ fn interface_globs() -> Vec<String> {
         format!("{}*", crate::topology::TUNNEL_PREFIX),
         format!("{}[0-9]*", crate::breakout::ROUTER_PREFIX),
         format!("{}[0-9]*", crate::breakout::PORT_PREFIX),
+        format!("{}[a-z0-9]", crate::topology::WIREGUARD_PREFIX),
     ]
 }
 
@@ -437,6 +446,7 @@ fn interface_samples() -> Vec<String> {
         format!("{}lab", crate::topology::TUNNEL_PREFIX),
         router,
         port,
+        crate::topology::wireguard_name(crate::topology::DEFAULT_TAG),
     ]
 }
 
@@ -723,6 +733,29 @@ fn functions(report: &Report) -> Vec<Function> {
                 format!("{}: the setting shape has no effect", missing(&gone)),
             ),
             _ => (verdict, "cake on the tunnels (shape)".into()),
+        },
+    ));
+
+    // The encrypted tunnels: VXLAN inside WireGuard, over IPv6 between the
+    // inner addresses, with a guard in nftables (table `ip6 wanderlan`)
+    // that takes their VXLAN packets only from the WireGuard device.
+    let (mut verdict, mut gone) = all(report, &["wireguard", "nf_tables"]);
+    if option_off(report, "IPV6") {
+        verdict = Verdict::Missing;
+        gone.push("IPv6 (CONFIG_IPV6)".into());
+    }
+    out.push(function(
+        WIREGUARD,
+        false,
+        match verdict {
+            Verdict::Missing => (
+                verdict,
+                format!("{}: encrypted tunnels stay down", missing(&gone)),
+            ),
+            _ => (
+                verdict,
+                "VXLAN inside WireGuard over IPv6, guarded by nftables".into(),
+            ),
         },
     ));
     out

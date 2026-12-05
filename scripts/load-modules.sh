@@ -4,7 +4,7 @@
 # with the host's module tree mounted, so nothing has to be installed locally.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-MODULES=(bridge 8021q vxlan sch_ingress cls_bpf nf_tables veth)
+MODULES=(bridge 8021q vxlan sch_ingress cls_bpf nf_tables veth wireguard)
 # For the NAT router and the local breakout of the integration tests (and
 # nft_meta_bridge for that of 1.1.x, which the systemd test updates from);
 # built in on some kernels.

@@ -35,7 +35,7 @@ OLD_POOL=https://archive.raspberrypi.org/debian/pool/main/r/raspberrypi-firmware
 DEBIAN=https://deb.debian.org/debian
 DEBIAN_SECURITY=https://deb.debian.org/debian-security
 UBUNTU=https://ports.ubuntu.com/ubuntu-ports
-MODULES=(veth sch_ingress cls_bpf 8021q bridge vxlan tun)
+MODULES=(veth sch_ingress cls_bpf 8021q bridge vxlan tun wireguard)
 TIMEOUT=${PI_KERNEL_TIMEOUT:-600}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
