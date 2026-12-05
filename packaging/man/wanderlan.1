@@ -79,7 +79,7 @@ sites have the same name the name with the start of the identity
 VLANs are written like \fB10,20\fR, \fB10\-20\fR or \fBnative,30\-40\fR
 (\fBnative\fR: the untagged traffic).
 .SS "Applying a change"
-The commands that change the configuration (\fBapply\fR, \fBonline\fR, \fBoffline\fR, \fBmanage\fR, \fBrename\fR, \fBrole\fR, \fBown\-vlans\fR, \fBbreakout\fR, \fBtunnel\-vlans\fR, \fBsite\fR, \fBvlans\fR, \fBmap\fR, \fBsettings\fR, \fBtrunk\fR, \fBnew\fR, \fBforward\fR) take these flags:
+The commands that change the configuration (\fBapply\fR, \fBonline\fR, \fBoffline\fR, \fBmanage\fR, \fBrename\fR, \fBrole\fR, \fBown\-vlans\fR, \fBbreakout\fR, \fBtunnel\-vlans\fR, \fBsite\fR, \fBvlans\fR, \fBmap\fR, \fBsettings\fR, \fBtrunk\fR, \fBnew\fR, \fBforward\fR, \fBrevert\fR) take these flags:
 .TP
 \fB\-\-confirm\fR
 Confirm the change right away.
@@ -130,7 +130,7 @@ How long to wait for the daemon's answer.
 Default: \fB10s\fR.
 .SS "wanderlan validate"
 .SY "wanderlan validate"
-\fIFILE\fR [\fB\-\-local\fR\ \fILOCAL\fR]
+\fIFILE\fR [\fB\-\-local\fR\ \fILOCAL\fR] [\fB\-\-json\fR]
 .YS
 .PP
 Check a network.toml (and optionally a local.toml) for errors.
@@ -140,6 +140,9 @@ The network.toml to check.
 .TP
 \fB\-\-local\fR\ \fILOCAL\fR
 A local.toml to check together with the network.
+.TP
+\fB\-\-json\fR
+Print JSON.
 .SS "wanderlan apply"
 .SY "wanderlan apply"
 [\fB\-\-network\fR\ \fINETWORK\fR] [\fB\-\-local\fR\ \fILOCAL\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
@@ -209,7 +212,7 @@ Re\-enable a port shut down by the loop guard (a confirmed change does that too)
 The site whose tunnel it is, or the port (a tunnel interface or a trunk port).
 .SS "wanderlan log"
 .SY "wanderlan log"
-[\fB\-f\fR|\fB\-\-follow\fR]
+[\fB\-f\fR|\fB\-\-follow\fR] [\fB\-\-json\fR]
 .YS
 .PP
 Show the event log.
@@ -218,6 +221,9 @@ The last 1000 events of the network, kept while the daemon runs; the journal has
 .TP
 \fB\-f\fR, \fB\-\-follow\fR
 Keep printing new events.
+.TP
+\fB\-\-json\fR
+Print each event as a JSON object on a line of its own.
 .SS "wanderlan probe"
 .SY "wanderlan probe"
 .YS
@@ -309,9 +315,13 @@ Who changes the tunnel of the new site later (its VLANs, mappings, breakouts, po
 How long the invitation is valid, e.g. 2h or 7d, or "never" (until it is used or deleted). Default: 24h.
 .SS "wanderlan invite list"
 .SY "wanderlan invite list"
+[\fB\-\-json\fR]
 .YS
 .PP
 List the open invitations of this site.
+.TP
+\fB\-\-json\fR
+Print JSON.
 .SS "wanderlan invite delete"
 .SY "wanderlan invite delete"
 \fICODE\fR
@@ -418,7 +428,7 @@ VLANs, e.g. 50,60\-70, or "none".
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .SS "wanderlan breakout"
 .SY "wanderlan breakout"
-[\fISITE\fR] [\fIVLANS\fR] [\fBon\fR|\fBoff\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-except\fR\ \fIEXCEPT\fR] [\fB\-\-upnp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+[\fISITE\fR] [\fIVLANS\fR] [\fBon\fR|\fBoff\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-except\fR\ \fIEXCEPT\fR] [\fB\-\-upnp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-json\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
 The local internet breakout of VLANs of a client: their public IPv4 and IPv6 destinations leave through that site's own uplink (masqueraded) instead of the tunnel to its server; private destinations and the exceptions still go through the tunnel. "off": all through the tunnel again. A server breaks out nothing (the gateways are there). Without arguments: the breakouts of this site.
@@ -445,6 +455,9 @@ Whether the devices of the VLANs may open ports on the uplink themselves, so the
 .TP
 \fB\-\-natpmp\fR\ \fBon\fR|\fBoff\fR
 With UPnP: NAT\-PMP too ("on", the default) or UPnP alone ("off"; NAT\-PMP takes the sender address on trust, UDP: one device can open a port to another).
+.TP
+\fB\-\-json\fR
+Print the breakouts of this site as JSON (without arguments).
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
@@ -603,12 +616,12 @@ The source VLAN of the mapping.
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .SS "wanderlan settings"
 .SY "wanderlan settings"
-[\fISETTING\fR] [\fIVALUE\fR] [\fIMODE\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+[\fISETTING\fR] [\fIVALUE\fR] [\fIMODE\fR] [\fB\-\-json\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
 .YS
 .PP
 The settings of this site: shown, or one of them changed. They change this site only; every site sets its own.
 .PP
-Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR.
+Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
 .TP
 \fISETTING\fR
 The setting to change; without it all are shown.
@@ -653,15 +666,27 @@ The fast path of the local breakouts of this box (a flowtable): on (established 
 \fBbridge\fR
 The name of the bridge of the default trunk (br0; another where this box has a br0 of its own; at most 15 characters). A new name makes a new bridge: the trunk and the tunnels are off a bridge for a moment.
 .TP
+\fBstorm\fR
+The most broadcast and multicast frames per second of a VLAN into each tunnel (the rest is dropped): off, or e.g. 1000.
+.TP
+\fBstorm\-vlan\fR
+The limit of one VLAN instead of that of every VLAN: \fB<vlan> <frames/s>\fR, \fB<vlan> off\fR (none), \fB<vlan> default\fR.
+.TP
+\fBpriority\fR
+The class of a VLAN in the shaper of the tunnels (with shape): \fB<vlan> voice\fR, \fBvideo\fR, \fBbulk\fR, or \fBdefault\fR (best effort).
+.TP
 \fBtunnel\-mode\fR
 How this box's tunnel to a site runs: \fB<site> nat\fR always through NAT (one answered flow from tunnel port to tunnel port), \fB<site> auto\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client, between servers direct).
 .RE
 .TP
 \fIVALUE\fR
-Its value, or "default" (the network's). For tunnel\-mode: the site at the other end of the tunnel.
+Its value, or "default" (the network's). For tunnel\-mode: the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
 .TP
 \fIMODE\fR
-For tunnel\-mode: nat or auto (without it: shown).
+For tunnel\-mode: nat or auto; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
+.TP
+\fB\-\-json\fR
+Print all settings as JSON.
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
@@ -746,9 +771,13 @@ Do not ask for confirmation.
 The networks of this box: one box can take part in several networks, each with its own sites, identity and ports.
 .SS "wanderlan networks list"
 .SY "wanderlan networks list"
+[\fB\-\-json\fR]
 .YS
 .PP
 List the networks (the default).
+.TP
+\fB\-\-json\fR
+Print JSON.
 .SS "wanderlan networks add"
 .SY "wanderlan networks add"
 \fINAME\fR
@@ -778,9 +807,13 @@ Do not ask for confirmation.
 The ports the devices opened at the breakouts of this site (UPnP, NAT\-PMP), and closing them.
 .SS "wanderlan upnp list"
 .SY "wanderlan upnp list"
+[\fB\-\-json\fR]
 .YS
 .PP
 List the ports, their devices and whether those are there (the default).
+.TP
+\fB\-\-json\fR
+Print JSON.
 .SS "wanderlan upnp close"
 .SY "wanderlan upnp close"
 \fIVLAN\fR \fIWHAT\fR [\fIPORT\fR]
@@ -804,9 +837,13 @@ The port outside (with \fBtcp\fR or \fBudp\fR).
 Port forwards of clients: a port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it (also without a local breakout). Only clients forward ports; a server has the gateways. Without arguments: the forwards of the network.
 .SS "wanderlan forward list"
 .SY "wanderlan forward list"
+[\fB\-\-json\fR]
 .YS
 .PP
 List the forwards of the network, with how those of this site are (the default).
+.TP
+\fB\-\-json\fR
+Print JSON.
 .SS "wanderlan forward add"
 .SY "wanderlan forward add"
 \fISITE\fR \fIVLAN\fR \fIPROTO\fR \fIPORT\fR \fIDEVICE\fR [\fB\-\-name\fR\ \fINAME\fR] [\fB\-\-from\fR\ \fIFROM\fR] [\fB\-\-uplink\fR\ \fIUPLINK\fR] [\fB\-\-reflection\fR\ \fBon\fR|\fBoff\fR] [\fB\-\-off\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
@@ -891,6 +928,77 @@ Its number (as listed) or its name.
 .TP
 \fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
 How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan history"
+.SY "wanderlan history"
+[\fIREVISION\fR] [\fB\-n\fR|\fB\-\-count\fR\ \fICOUNT\fR] [\fB\-\-json\fR]
+.YS
+.PP
+The changes of the network this site kept (its last 100 revisions): when each was confirmed here, how it came (made here and by whom, via a peer, a join, the files), which sites signed it and how many lines it changed. With a revision: what it changed.
+.PP
+Example: \fBwanderlan history\fR, \fBwanderlan history 42\fR.
+.TP
+\fIREVISION\fR
+Show what this revision changed against the one kept before it.
+.TP
+\fB\-n\fR, \fB\-\-count\fR\ \fICOUNT\fR
+Show the newest so many.
+Default: \fB20\fR.
+.TP
+\fB\-\-json\fR
+Print JSON.
+.SS "wanderlan revert"
+.SY "wanderlan revert"
+[\fIREVISION\fR] [\fB\-\-to\fR\ \fIREVISION\fR] [\fB\-\-confirm\fR\ |\ \fB\-\-dry\-run\fR\ |\ \fB\-\-timeout\fR\ \fITIMEOUT\fR]
+.YS
+.PP
+Take back the change that made a revision; the changes after it stay (refused where one of them changed the same part again). With \-\-to: the whole network as it was at a revision (later changes and the sites added since go). Applied like every change: who may change what and the signatures count.
+.PP
+Example: \fBwanderlan revert 42 \-\-dry\-run\fR, \fBwanderlan revert \-\-to 41\fR.
+.TP
+\fIREVISION\fR
+The revision whose change is taken back (\fBwanderlan history\fR lists them).
+.TP
+\fB\-\-to\fR\ \fIREVISION\fR
+Put the whole network back as it was at this revision.
+.TP
+\fB\-\-confirm\fR, \fB\-\-dry\-run\fR, \fB\-\-timeout\fR\ \fITIMEOUT\fR
+How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
+.SS "wanderlan backup"
+.SY "wanderlan backup"
+[\fB\-o\fR|\fB\-\-output\fR\ \fIOUTPUT\fR] [\fB\-\-passphrase\-file\fR\ \fIFILE\fR]
+.YS
+.PP
+Back up this box: the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of \-\-passphrase\-file). \fBwanderlan restore\fR puts it back.
+.TP
+\fB\-o\fR, \fB\-\-output\fR\ \fIOUTPUT\fR
+The file to write (default: wanderlan\-<site>\-<date>.backup here).
+.TP
+\fB\-\-passphrase\-file\fR\ \fIFILE\fR
+Read the passphrase from the first line of this file.
+.SS "wanderlan restore"
+.SY "wanderlan restore"
+\fIFILE\fR [\fB\-\-trunk\fR\ \fITRUNK\fR] [\fB\-\-passphrase\-file\fR\ \fIFILE\fR]
+.YS
+.PP
+Put a backup back: on a new box, or on this one after \fBwanderlan reset\fR. Its networks must not be configured here; they come back with the same identity and configuration, as after a restart.
+.TP
+\fIFILE\fR
+The file of \fBwanderlan backup\fR.
+.TP
+\fB\-\-trunk\fR\ \fITRUNK\fR
+The trunk of this box instead of the one in the backup (other hardware); trunks of single tunnels with ports this box does not have are dropped.
+.TP
+\fB\-\-passphrase\-file\fR\ \fIFILE\fR
+Read the passphrase from the first line of this file.
+.SS "wanderlan support"
+.SY "wanderlan support"
+[\fB\-o\fR|\fB\-\-output\fR\ \fIOUTPUT\fR]
+.YS
+.PP
+Write a support bundle: an archive with the status, the check, the log and the configuration of every network, the kernel, the interfaces, routes and rules of this box and the journal of the daemon; no keys. As root it holds more (the journal, nftables).
+.TP
+\fB\-o\fR, \fB\-\-output\fR\ \fIOUTPUT\fR
+The file to write (default: wanderlan\-support\-<site>\-<date>.tar.gz here).
 .SH CONFIGURATION
 .\" The start of CONFIGURATION in man wanderlan; every key follows,
 .\" generated from packaging/man/config-keys.toml.
@@ -1076,6 +1184,15 @@ A shaper (cake) on every tunnel of this site: \fB"off"\fR, \fB"auto"\fR (90 % of
 .TP
 \fBbreakout_fastpath\fR = \fI"on" or "off"\fR
 The fast path of the local breakouts of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s (where the kernel has flowtables). Default: \fBon\fR.
+.TP
+\fBstorm\fR = \fIframes per second, or "off"\fR
+The most broadcast and multicast frames per second of a VLAN that go into each tunnel of this box, e.g. \fB1000\fR; the rest is dropped, counted and reported (\fBwanderlan status\fR, \fBwanderlan check\fR, the log). Each tunnel has its own count. Unknown unicast is not limited. Default: \fBoff\fR.
+.TP
+\fBstorm_vlans\fR = \fItable: VLAN = frames per second, or "off"\fR
+VLANs with a limit of their own instead of \fBstorm\fR, e.g. \fB20 = 5000\fR, \fB40 = "off"\fR (no limit for that VLAN). \fBwanderlan settings storm\-vlan\fR.
+.TP
+\fBpriority\fR = \fItable: VLAN = "voice", "video" or "bulk"\fR
+The class of VLANs in the shaper of the tunnels, e.g. \fB20 = "voice"\fR; every other VLAN is best effort. Only with \fBshape\fR: cake then runs with four classes (diffserv4) and takes the class from the VLAN, not from the DSCP of the packets. \fBwanderlan settings priority\fR.
 .SS "local.toml: [tunnels.\(dq<identity>\(dq]"
 The tunnel from this box to one site, by the identity of that site.
 .TP
@@ -1459,6 +1576,32 @@ network:
 wanderlan networks add lab
 wanderlan \-\-net lab join 10.0.0.1:51831 ABCDE\-FGHIJ \-\-trunk eth1
 wanderlan \-\-net lab status
+.EE
+.PP
+What changed the network lately, what revision 42 changed, and that change
+taken back (the changes after it stay):
+.PP
+.EX
+wanderlan history
+wanderlan history 42
+wanderlan revert 42 \-\-dry\-run
+wanderlan revert 42 \-\-confirm
+.EE
+.PP
+A backup of this box, kept somewhere else; on the new box (or on this one
+after \fBwanderlan reset\fR) it comes back with the same identity, on a
+trunk of other hardware; the old box must not run any more:
+.PP
+.EX
+wanderlan backup \-o hq.backup
+sudo wanderlan restore hq.backup \-\-trunk enp2s0
+.EE
+.PP
+An archive for a report of a problem (as root with the journal and the
+nftables rules; no keys in it):
+.PP
+.EX
+sudo wanderlan support
 .EE
 .SH SEE ALSO
 .\" SEE ALSO of man wanderlan.

@@ -422,6 +422,32 @@ connections skip connection tracking, routing and the firewall rules of \
 the box until they end or have been idle for 30 s (where the kernel has \
 flowtables)."""
 
+[[table.key]]
+key = "storm"
+type = "frames per second, or \"off\""
+default = "off"
+meaning = """
+The most broadcast and multicast frames per second of a VLAN that go into \
+each tunnel of this box, e.g. `1000`; the rest is dropped, counted and \
+reported (`wanderlan status`, `wanderlan check`, the log). Each tunnel has \
+its own count. Unknown unicast is not limited."""
+
+[[table.key]]
+key = "storm_vlans"
+type = "table: VLAN = frames per second, or \"off\""
+meaning = """
+VLANs with a limit of their own instead of `storm`, e.g. `20 = 5000`, \
+`40 = "off"` (no limit for that VLAN). `wanderlan settings storm-vlan`."""
+
+[[table.key]]
+key = "priority"
+type = "table: VLAN = \"voice\", \"video\" or \"bulk\""
+meaning = """
+The class of VLANs in the shaper of the tunnels, e.g. `20 = "voice"`; \
+every other VLAN is best effort. Only with `shape`: cake then runs with \
+four classes (diffserv4) and takes the class from the VLAN, not from the \
+DSCP of the packets. `wanderlan settings priority`."""
+
 [[table]]
 file = "local.toml"
 path = "tunnels"

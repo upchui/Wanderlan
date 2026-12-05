@@ -62,3 +62,29 @@ wanderlan networks add lab
 wanderlan \-\-net lab join 10.0.0.1:51831 ABCDE\-FGHIJ \-\-trunk eth1
 wanderlan \-\-net lab status
 .EE
+.PP
+What changed the network lately, what revision 42 changed, and that change
+taken back (the changes after it stay):
+.PP
+.EX
+wanderlan history
+wanderlan history 42
+wanderlan revert 42 \-\-dry\-run
+wanderlan revert 42 \-\-confirm
+.EE
+.PP
+A backup of this box, kept somewhere else; on the new box (or on this one
+after \fBwanderlan reset\fR) it comes back with the same identity, on a
+trunk of other hardware; the old box must not run any more:
+.PP
+.EX
+wanderlan backup \-o hq.backup
+sudo wanderlan restore hq.backup \-\-trunk enp2s0
+.EE
+.PP
+An archive for a report of a problem (as root with the journal and the
+nftables rules; no keys in it):
+.PP
+.EX
+sudo wanderlan support
+.EE

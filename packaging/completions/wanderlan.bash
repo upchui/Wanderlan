@@ -19,6 +19,9 @@ _wanderlan() {
             wanderlan,apply)
                 cmd="wanderlan__subcmd__apply"
                 ;;
+            wanderlan,backup)
+                cmd="wanderlan__subcmd__backup"
+                ;;
             wanderlan,breakout)
                 cmd="wanderlan__subcmd__breakout"
                 ;;
@@ -36,6 +39,9 @@ _wanderlan() {
                 ;;
             wanderlan,help)
                 cmd="wanderlan__subcmd__help"
+                ;;
+            wanderlan,history)
+                cmd="wanderlan__subcmd__history"
                 ;;
             wanderlan,init)
                 cmd="wanderlan__subcmd__init"
@@ -85,6 +91,12 @@ _wanderlan() {
             wanderlan,reset)
                 cmd="wanderlan__subcmd__reset"
                 ;;
+            wanderlan,restore)
+                cmd="wanderlan__subcmd__restore"
+                ;;
+            wanderlan,revert)
+                cmd="wanderlan__subcmd__revert"
+                ;;
             wanderlan,role)
                 cmd="wanderlan__subcmd__role"
                 ;;
@@ -102,6 +114,9 @@ _wanderlan() {
                 ;;
             wanderlan,status)
                 cmd="wanderlan__subcmd__status"
+                ;;
+            wanderlan,support)
+                cmd="wanderlan__subcmd__support"
                 ;;
             wanderlan,trunk)
                 cmd="wanderlan__subcmd__trunk"
@@ -166,6 +181,9 @@ _wanderlan() {
             wanderlan__subcmd__help,apply)
                 cmd="wanderlan__subcmd__help__subcmd__apply"
                 ;;
+            wanderlan__subcmd__help,backup)
+                cmd="wanderlan__subcmd__help__subcmd__backup"
+                ;;
             wanderlan__subcmd__help,breakout)
                 cmd="wanderlan__subcmd__help__subcmd__breakout"
                 ;;
@@ -183,6 +201,9 @@ _wanderlan() {
                 ;;
             wanderlan__subcmd__help,help)
                 cmd="wanderlan__subcmd__help__subcmd__help"
+                ;;
+            wanderlan__subcmd__help,history)
+                cmd="wanderlan__subcmd__help__subcmd__history"
                 ;;
             wanderlan__subcmd__help,init)
                 cmd="wanderlan__subcmd__help__subcmd__init"
@@ -232,6 +253,12 @@ _wanderlan() {
             wanderlan__subcmd__help,reset)
                 cmd="wanderlan__subcmd__help__subcmd__reset"
                 ;;
+            wanderlan__subcmd__help,restore)
+                cmd="wanderlan__subcmd__help__subcmd__restore"
+                ;;
+            wanderlan__subcmd__help,revert)
+                cmd="wanderlan__subcmd__help__subcmd__revert"
+                ;;
             wanderlan__subcmd__help,role)
                 cmd="wanderlan__subcmd__help__subcmd__role"
                 ;;
@@ -249,6 +276,9 @@ _wanderlan() {
                 ;;
             wanderlan__subcmd__help,status)
                 cmd="wanderlan__subcmd__help__subcmd__status"
+                ;;
+            wanderlan__subcmd__help,support)
+                cmd="wanderlan__subcmd__help__subcmd__support"
                 ;;
             wanderlan__subcmd__help,trunk)
                 cmd="wanderlan__subcmd__help__subcmd__trunk"
@@ -443,7 +473,7 @@ _wanderlan() {
 
     case "${cmd}" in
         wanderlan)
-            opts="-h -V --socket --net --mouse --help --version status check validate apply confirm rollback init export vlan unblock log probe perf kernel tune speedtest invite online offline manage rename role own-vlans breakout tunnel-vlans site vlans map settings trunk new join reset networks upnp forward help"
+            opts="-h -V --socket --net --mouse --help --version status check validate apply confirm rollback init export vlan unblock log probe perf kernel tune speedtest invite online offline manage rename role own-vlans breakout tunnel-vlans site vlans map settings trunk new join reset networks upnp forward history revert backup restore support help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -498,8 +528,42 @@ _wanderlan() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        wanderlan__subcmd__backup)
+            opts="-o -h --output --passphrase-file --socket --net --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --output)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -o)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --passphrase-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --net)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         wanderlan__subcmd__breakout)
-            opts="-h --uplink --except --upnp --natpmp --confirm --dry-run --timeout --socket --net --help on off"
+            opts="-h --uplink --except --upnp --natpmp --json --confirm --dry-run --timeout --socket --net --help on off"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -773,7 +837,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__forward__subcmd__list)
-            opts="-h --socket --net --help"
+            opts="-h --json --socket --net --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -873,7 +937,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__help)
-            opts="status check validate apply confirm rollback init export vlan unblock log probe perf kernel tune speedtest invite online offline manage rename role own-vlans breakout tunnel-vlans site vlans map settings trunk new join reset networks upnp forward help"
+            opts="status check validate apply confirm rollback init export vlan unblock log probe perf kernel tune speedtest invite online offline manage rename role own-vlans breakout tunnel-vlans site vlans map settings trunk new join reset networks upnp forward history revert backup restore support help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -887,6 +951,20 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__help__subcmd__apply)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        wanderlan__subcmd__help__subcmd__backup)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -1041,6 +1119,20 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        wanderlan__subcmd__help__subcmd__history)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -1376,6 +1468,34 @@ _wanderlan() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        wanderlan__subcmd__help__subcmd__restore)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        wanderlan__subcmd__help__subcmd__revert)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         wanderlan__subcmd__help__subcmd__role)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -1503,6 +1623,20 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__help__subcmd__status)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        wanderlan__subcmd__help__subcmd__support)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -1649,6 +1783,36 @@ _wanderlan() {
                 return 0
             fi
             case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        wanderlan__subcmd__history)
+            opts="-n -h --count --json --socket --net --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --count)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -n)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --net)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -1807,7 +1971,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__invite__subcmd__list)
-            opts="-h --socket --net --help"
+            opts="-h --json --socket --net --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1881,7 +2045,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__log)
-            opts="-f -h --follow --socket --net --help"
+            opts="-f -h --follow --json --socket --net --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2173,7 +2337,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__networks__subcmd__list)
-            opts="-h --socket --net --help"
+            opts="-h --json --socket --net --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2432,6 +2596,66 @@ _wanderlan() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        wanderlan__subcmd__restore)
+            opts="-h --trunk --passphrase-file --socket --net --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --trunk)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --passphrase-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --net)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        wanderlan__subcmd__revert)
+            opts="-h --to --confirm --dry-run --timeout --socket --net --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --to)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --timeout)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --net)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         wanderlan__subcmd__role)
             opts="-h --confirm --dry-run --timeout --socket --net --help server client"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -2481,7 +2705,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__settings)
-            opts="-h --confirm --dry-run --timeout --socket --net --help commit-timeout mtu-check mss control-port tunnel-port rps-transport rps-trunk rps-tunnel skip-conntrack fragments shape breakout-fastpath bridge tunnel-mode"
+            opts="-h --json --confirm --dry-run --timeout --socket --net --help commit-timeout mtu-check mss control-port tunnel-port rps-transport rps-trunk rps-tunnel skip-conntrack fragments shape breakout-fastpath bridge storm storm-vlan priority tunnel-mode"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2772,6 +2996,36 @@ _wanderlan() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        wanderlan__subcmd__support)
+            opts="-o -h --output --socket --net --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --output)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -o)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --net)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         wanderlan__subcmd__trunk)
             opts="-h --confirm --dry-run --timeout --socket --net --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -2969,7 +3223,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__upnp__subcmd__list)
-            opts="-h --socket --net --help"
+            opts="-h --json --socket --net --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2991,7 +3245,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__validate)
-            opts="-h --local --socket --net --help"
+            opts="-h --local --json --socket --net --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

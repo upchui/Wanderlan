@@ -55,6 +55,7 @@ _arguments "${_arguments_options[@]}" : \
 '--local=[A local.toml to check together with the network]:LOCAL:_files' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--json[Print JSON]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':file -- The network.toml to check:_files' \
@@ -132,6 +133,7 @@ _arguments "${_arguments_options[@]}" : \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
 '-f[Keep printing new events]' \
 '--follow[Keep printing new events]' \
+'--json[Print each event as a JSON object on a line of its own]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 && ret=0
@@ -210,6 +212,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--json[Print JSON]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -341,6 +344,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'()--json[Print the breakouts of this site as JSON (without arguments)]' \
 '(--dry-run)--confirm[Confirm the change right away]' \
 '(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
 '-h[Print help (see more with '\''--help'\'')]' \
@@ -566,6 +570,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'()--json[Print all settings as JSON]' \
 '(--dry-run)--confirm[Confirm the change right away]' \
 '(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
 '-h[Print help (see more with '\''--help'\'')]' \
@@ -583,9 +588,12 @@ fragments\:"Where IPv4 packets too large for the path are split\: auto (by this 
 shape\:"A shaper (cake) on every tunnel\: off, auto (90 % of what a speed test or calibration measured towards the peer), or a rate such as 500mbit"
 breakout-fastpath\:"The fast path of the local breakouts of this box (a flowtable)\: on (established connections skip connection tracking, routing and the firewall of the box) or off"
 bridge\:"The name of the bridge of the default trunk (br0; another where this box has a br0 of its own; at most 15 characters). A new name makes a new bridge\: the trunk and the tunnels are off a bridge for a moment"
+storm\:"The most broadcast and multicast frames per second of a VLAN into each tunnel (the rest is dropped)\: off, or e.g. 1000"
+storm-vlan\:"The limit of one VLAN instead of that of every VLAN\: \`<vlan> <frames/s>\`, \`<vlan> off\` (none), \`<vlan> default\`"
+priority\:"The class of a VLAN in the shaper of the tunnels (with shape)\: \`<vlan> voice\`, \`video\`, \`bulk\`, or \`default\` (best effort)"
 tunnel-mode\:"How this box'\''s tunnel to a site runs\: \`<site> nat\` always through NAT (one answered flow from tunnel port to tunnel port), \`<site> auto\` direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client, between servers direct)"))' \
-'::value -- Its value, or "default" (the network'\''s). For tunnel-mode\: the site at the other end of the tunnel:_default' \
-'::mode -- For tunnel-mode\: nat or auto (without it\: shown):_default' \
+'::value -- Its value, or "default" (the network'\''s). For tunnel-mode\: the site at the other end of the tunnel; for storm-vlan and priority\: the VLAN:_default' \
+'::mode -- For tunnel-mode\: nat or auto; for storm-vlan\: frames/s, off or default; for priority\: voice, video, bulk or default (without it\: shown):_default' \
 && ret=0
 ;;
 (trunk)
@@ -657,6 +665,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--json[Print JSON]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -736,6 +745,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--json[Print JSON]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -803,6 +813,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--socket=[Socket of the daemon]:SOCKET:_files' \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--json[Print JSON]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -910,6 +921,63 @@ esac
         esac
     ;;
 esac
+;;
+(history)
+_arguments "${_arguments_options[@]}" : \
+'-n+[Show the newest so many]:COUNT:_default' \
+'--count=[Show the newest so many]:COUNT:_default' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'--json[Print JSON]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'::revision -- Show what this revision changed against the one kept before it:_default' \
+&& ret=0
+;;
+(revert)
+_arguments "${_arguments_options[@]}" : \
+'--to=[Put the whole network back as it was at this revision]:REVISION:_default' \
+'(--confirm)--timeout=[Time to confirm, e.g. 60s (default\: the commit timeout)]:TIMEOUT:_default' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'(--dry-run)--confirm[Confirm the change right away]' \
+'(--timeout)--dry-run[Only show what would change (the diff and what the check finds); nothing is applied]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'::revision -- The revision whose change is taken back (`wanderlan history` lists them):_default' \
+&& ret=0
+;;
+(backup)
+_arguments "${_arguments_options[@]}" : \
+'-o+[The file to write (default\: wanderlan-<site>-<date>.backup here)]:OUTPUT:_files' \
+'--output=[The file to write (default\: wanderlan-<site>-<date>.backup here)]:OUTPUT:_files' \
+'--passphrase-file=[Read the passphrase from the first line of this file]:FILE:_files' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(restore)
+_arguments "${_arguments_options[@]}" : \
+'--trunk=[The trunk of this box instead of the one in the backup (other hardware); trunks of single tunnels with ports this box does not have are dropped]:TRUNK:_default' \
+'--passphrase-file=[Read the passphrase from the first line of this file]:FILE:_files' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+':file -- The file of `wanderlan backup`:_files' \
+&& ret=0
+;;
+(support)
+_arguments "${_arguments_options[@]}" : \
+'-o+[The file to write (default\: wanderlan-support-<site>-<date>.tar.gz here)]:OUTPUT:_files' \
+'--output=[The file to write (default\: wanderlan-support-<site>-<date>.tar.gz here)]:OUTPUT:_files' \
+'--socket=[Socket of the daemon]:SOCKET:_files' \
+'--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
 ;;
 (help)
 _arguments "${_arguments_options[@]}" : \
@@ -1211,6 +1279,26 @@ _arguments "${_arguments_options[@]}" : \
     ;;
 esac
 ;;
+(history)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(revert)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(backup)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(restore)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(support)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -1263,6 +1351,11 @@ _wanderlan_commands() {
 'networks:The networks of this box\: one box can take part in several networks, each with its own sites, identity and ports' \
 'upnp:The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing them' \
 'forward:Port forwards of clients\: a port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it (also without a local breakout). Only clients forward ports; a server has the gateways. Without arguments\: the forwards of the network' \
+'history:The changes of the network this site kept (its last 100 revisions)\: when each was confirmed here, how it came (made here and by whom, via a peer, a join, the files), which sites signed it and how many lines it changed. With a revision\: what it changed' \
+'revert:Take back the change that made a revision; the changes after it stay (refused where one of them changed the same part again). With --to\: the whole network as it was at a revision (later changes and the sites added since go). Applied like every change\: who may change what and the signatures count' \
+'backup:Back up this box\: the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of --passphrase-file). \`wanderlan restore\` puts it back' \
+'restore:Put a backup back\: on a new box, or on this one after \`wanderlan reset\`. Its networks must not be configured here; they come back with the same identity and configuration, as after a restart' \
+'support:Write a support bundle\: an archive with the status, the check, the log and the configuration of every network, the kernel, the interfaces, routes and rules of this box and the journal of the daemon; no keys. As root it holds more (the journal, nftables)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'wanderlan commands' commands "$@"
@@ -1271,6 +1364,11 @@ _wanderlan_commands() {
 _wanderlan__subcmd__apply_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan apply commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__backup_commands] )) ||
+_wanderlan__subcmd__backup_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan backup commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__breakout_commands] )) ||
 _wanderlan__subcmd__breakout_commands() {
@@ -1410,6 +1508,11 @@ _wanderlan__subcmd__help_commands() {
 'networks:The networks of this box\: one box can take part in several networks, each with its own sites, identity and ports' \
 'upnp:The ports the devices opened at the breakouts of this site (UPnP, NAT-PMP), and closing them' \
 'forward:Port forwards of clients\: a port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it (also without a local breakout). Only clients forward ports; a server has the gateways. Without arguments\: the forwards of the network' \
+'history:The changes of the network this site kept (its last 100 revisions)\: when each was confirmed here, how it came (made here and by whom, via a peer, a join, the files), which sites signed it and how many lines it changed. With a revision\: what it changed' \
+'revert:Take back the change that made a revision; the changes after it stay (refused where one of them changed the same part again). With --to\: the whole network as it was at a revision (later changes and the sites added since go). Applied like every change\: who may change what and the signatures count' \
+'backup:Back up this box\: the identity, the confirmed configuration, the signatures and the invitations of every network it is part of, in a file encrypted with a passphrase (asked twice, or the first line of --passphrase-file). \`wanderlan restore\` puts it back' \
+'restore:Put a backup back\: on a new box, or on this one after \`wanderlan reset\`. Its networks must not be configured here; they come back with the same identity and configuration, as after a restart' \
+'support:Write a support bundle\: an archive with the status, the check, the log and the configuration of every network, the kernel, the interfaces, routes and rules of this box and the journal of the daemon; no keys. As root it holds more (the journal, nftables)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'wanderlan help commands' commands "$@"
@@ -1418,6 +1521,11 @@ _wanderlan__subcmd__help_commands() {
 _wanderlan__subcmd__help__subcmd__apply_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan help apply commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__backup_commands] )) ||
+_wanderlan__subcmd__help__subcmd__backup_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help backup commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__help__subcmd__breakout_commands] )) ||
 _wanderlan__subcmd__help__subcmd__breakout_commands() {
@@ -1479,6 +1587,11 @@ _wanderlan__subcmd__help__subcmd__forward__subcmd__remove_commands() {
 _wanderlan__subcmd__help__subcmd__help_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan help help commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__history_commands] )) ||
+_wanderlan__subcmd__help__subcmd__history_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help history commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__help__subcmd__init_commands] )) ||
 _wanderlan__subcmd__help__subcmd__init_commands() {
@@ -1605,6 +1718,16 @@ _wanderlan__subcmd__help__subcmd__reset_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan help reset commands' commands "$@"
 }
+(( $+functions[_wanderlan__subcmd__help__subcmd__restore_commands] )) ||
+_wanderlan__subcmd__help__subcmd__restore_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help restore commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__help__subcmd__revert_commands] )) ||
+_wanderlan__subcmd__help__subcmd__revert_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help revert commands' commands "$@"
+}
 (( $+functions[_wanderlan__subcmd__help__subcmd__role_commands] )) ||
 _wanderlan__subcmd__help__subcmd__role_commands() {
     local commands; commands=()
@@ -1660,6 +1783,11 @@ _wanderlan__subcmd__help__subcmd__status_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan help status commands' commands "$@"
 }
+(( $+functions[_wanderlan__subcmd__help__subcmd__support_commands] )) ||
+_wanderlan__subcmd__help__subcmd__support_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan help support commands' commands "$@"
+}
 (( $+functions[_wanderlan__subcmd__help__subcmd__trunk_commands] )) ||
 _wanderlan__subcmd__help__subcmd__trunk_commands() {
     local commands; commands=()
@@ -1712,6 +1840,11 @@ _wanderlan__subcmd__help__subcmd__vlan_commands() {
 _wanderlan__subcmd__help__subcmd__vlans_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan help vlans commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__history_commands] )) ||
+_wanderlan__subcmd__history_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan history commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__init_commands] )) ||
 _wanderlan__subcmd__init_commands() {
@@ -1919,6 +2052,16 @@ _wanderlan__subcmd__reset_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan reset commands' commands "$@"
 }
+(( $+functions[_wanderlan__subcmd__restore_commands] )) ||
+_wanderlan__subcmd__restore_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan restore commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__revert_commands] )) ||
+_wanderlan__subcmd__revert_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan revert commands' commands "$@"
+}
 (( $+functions[_wanderlan__subcmd__role_commands] )) ||
 _wanderlan__subcmd__role_commands() {
     local commands; commands=()
@@ -2010,6 +2153,11 @@ _wanderlan__subcmd__speedtest_commands() {
 _wanderlan__subcmd__status_commands() {
     local commands; commands=()
     _describe -t commands 'wanderlan status commands' commands "$@"
+}
+(( $+functions[_wanderlan__subcmd__support_commands] )) ||
+_wanderlan__subcmd__support_commands() {
+    local commands; commands=()
+    _describe -t commands 'wanderlan support commands' commands "$@"
 }
 (( $+functions[_wanderlan__subcmd__trunk_commands] )) ||
 _wanderlan__subcmd__trunk_commands() {
