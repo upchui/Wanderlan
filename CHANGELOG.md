@@ -93,7 +93,8 @@ is 1.2.x.
   the identity a peer names must be the key it holds. The bytes of a TCP
   speed test (zeros) go on a connection of their own beside it, opened
   once with a token from the channel, so the test measures the line, not
-  the encryption in user space.
+  the encryption in user space. The token counts from any address: a NAT
+  with a pool of public addresses may give that connection another one.
 - **Strict: no plaintext with older versions.** A site of this version
   answers no probe of 1.1.x and refuses its sync: `"X" runs wanderlan
   1.1.N, which sends its control traffic in the clear; this site (1.2.0)

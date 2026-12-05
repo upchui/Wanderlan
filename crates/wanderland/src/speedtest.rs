@@ -19,8 +19,9 @@
 //!   encryption, and are nothing but zeros), `WLB1 <token> up` in its first
 //!   line, sends on it for `<seconds>`, then closes it; S answers in the
 //!   channel `<bytes> <micros> <core> <share>`. The token of the `GO` opens
-//!   that connection once, for a short time ([`TOKEN_TIME`]), from the
-//!   address of the channel, in its direction ([`bulk`]).
+//!   that connection once, for a short time ([`TOKEN_TIME`]), in its
+//!   direction ([`bulk`]); from any address: a NAT may give the two
+//!   connections of a client different public addresses.
 //! * `tcp-down`: the same with `WLB1 <token> down`: S sends on it for
 //!   `<seconds>`, then closes it.
 //! * `tunnel-up`: S starts counting on its tunnel interface to C and
@@ -768,8 +769,9 @@ impl Budget {
 
 static SENT: Mutex<Budget> = Mutex::new(Budget(BTreeMap::new()));
 
-/// A token for the connection of a TCP measurement: for whom, from where,
-/// which way, until when, and where the connection goes.
+/// A token for the connection of a TCP measurement: for whom, from where
+/// its channel came (for the log), which way, until when, and where the
+/// connection goes.
 struct Token {
     token: [u8; TOKEN_LEN],
     peer: SiteId,
@@ -831,7 +833,12 @@ impl Drop for Waiting {
 
 /// Hands a connection for the bytes of a TCP measurement (its first line
 /// [`BULK`] `args`) to the measurement whose token it names: once, while
-/// the token holds, from the address that got it, in its direction.
+/// the token holds, in its direction. From any address: a NAT with a pool
+/// of public addresses may give it another one than the channel that got
+/// the token. The token (random, only ever sent inside the channel) is
+/// what counts; the bytes on the connection are zeros, so whoever could
+/// see it on the path and use it first would spoil no more than that one
+/// measurement (which it could anyway).
 pub fn bulk(args: &str, from: SocketAddr, stream: BufReader<TcpStream>) -> Result<()> {
     let mut parts = args.split_whitespace();
     let token = parts.next().and_then(hex_decode::<TOKEN_LEN>);
@@ -860,9 +867,15 @@ pub fn bulk(args: &str, from: SocketAddr, stream: BufReader<TcpStream>) -> Resul
     let Some(found) = found else {
         bail!("{from} opened a connection for a measurement with an unknown token");
     };
-    if found.ip != from.ip() || found.up != up || found.until <= std::time::Instant::now() {
+    if found.up != up || found.until <= std::time::Instant::now() {
         bail!(
-            "{from} opened a connection for a measurement with the token of {} from {}, another direction or too late",
+            "{from} opened a connection for a measurement with the token of {} in another direction or too late",
+            found.peer.fingerprint(),
+        );
+    }
+    if found.ip != from.ip() {
+        debug!(
+            "the connection for the measurement of {} comes from {from}, its channel from {}",
             found.peer.fingerprint(),
             found.ip
         );
