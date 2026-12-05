@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/wanderlan-core", "crates/wanderland", "crates/wanderlan"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -13,8 +13,8 @@ authors = ["wanderlan contributors"]
 [workspace.dependencies]
 wanderlan-core = { path = "crates/wanderlan-core" }
 anyhow = "1.0.105"
-# The backups of `wanderlan backup`: the key from the passphrase, then
-# XChaCha20-Poly1305 (only the command line has them).
+# The backups of `wanderlan backup`: the key from the passphrase (only the
+# command line has it), then XChaCha20-Poly1305 (also the probes).
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 clap = { version = "4.6.9", features = ["derive"] }
@@ -23,11 +23,14 @@ clap_complete = "4.6.12"
 clap_mangen = "0.3.4"
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = "0.3.34"
+# The WireGuard devices of the encrypted tunnels (generic netlink).
+genetlink = "0.3.1"
 humantime = "2.4.0"
 insta = "1"
 ipnet = { version = "2.12.2", features = ["serde"] }
 libc = "0.2.191"
 netlink-packet-core = "0.9.0"
+netlink-packet-wireguard = "0.5.1"
 ratatui = "0.30"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -36,9 +39,16 @@ sha2 = "0.11.1"
 hkdf = "0.13.0"
 hmac = "0.13.0"
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
-# XEdDSA signatures with the X25519 keys (the version x25519-dalek uses).
-curve25519-dalek = { version = "5.0.0", default-features = false, features = ["zeroize"] }
+# XEdDSA signatures with the X25519 keys (the version x25519-dalek uses;
+# snow needs 5.1).
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["zeroize"] }
 similar = "3"
+# The control channel between the daemons: Noise (XX; XXpsk0 for joining)
+# with X25519, ChaCha20-Poly1305 and SHA-256 in pure Rust.
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+# A join turns the invitation code into a key (SPAKE2); a pre-release that
+# fits curve25519-dalek 5, hkdf 0.13 and sha2 0.11, pinned.
+spake2 = { version = "=0.5.0-pre.0", features = ["getrandom"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util", "fs"] }
 toml = { version = "1.2.2", features = ["preserve_order"] }
@@ -48,6 +58,8 @@ tracing-journald = "0.3.2"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # The width of a text on the terminal (wide CJK characters, emoji).
 unicode-width = "0.2.3"
+# Derived keys wiped when they are dropped (the version the dalek crates use).
+zeroize = "1.9.2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
