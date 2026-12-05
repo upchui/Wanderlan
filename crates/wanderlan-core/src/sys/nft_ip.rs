@@ -27,7 +27,9 @@
 //! of their network) a guard per inner port drops what did not come out of
 //! the WireGuard device of its network ([`Guard`]): else a packet from
 //! outside with the inner address of a peer would reach the bridge
-//! unencrypted.
+//! unencrypted. Only packets to this box: to one of its addresses, or to a
+//! broadcast or multicast address (the socket is bound to 0.0.0.0 and takes
+//! those too). What the box forwards (it may route a LAN) passes.
 //!
 //! Older versions learned the endpoints here too (a rule per client that put
 //! the keepalives into a set `ep-<tunnel>`, behind a gate per tunnel port),
@@ -114,8 +116,10 @@ impl LearnRule {
     }
 }
 
-/// The guard of an inner port (table `ip wanderlan`): UDP packets to it
-/// that did not come in by the WireGuard device `dev` are dropped.
+/// The guard of an inner port (table `ip wanderlan`): UDP packets to it,
+/// addressed to this box (its addresses, broadcast, multicast), that did
+/// not come in by the WireGuard device `dev` are dropped. Forwarded ones
+/// pass.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Guard {
     /// The inner port of a network.
@@ -361,7 +365,7 @@ pub fn learn_script(table: &LearnTable, left: &LearnState) -> String {
             let Guard { port, dev } = guard;
             let _ = writeln!(
                 out,
-                "insert rule ip {TABLE} {CHAIN} udp dport {port} iifname != \"{dev}\" drop comment \"{GUARD_PREFIX}{port} {dev}\""
+                "insert rule ip {TABLE} {CHAIN} udp dport {port} iifname != \"{dev}\" fib daddr type {{ local, broadcast, multicast }} drop comment \"{GUARD_PREFIX}{port} {dev}\""
             );
         }
     } else if left.ip {
@@ -849,7 +853,8 @@ mod tests {
         }
         assert!(!script.contains("add table ip wanderlan"), "{script}");
         // Only what came out of the WireGuard device reaches the inner
-        // port: the tunnels inside run over IPv4, in any network.
+        // port of this box: the tunnels inside run over IPv4, in any
+        // network. What it forwards passes.
         let guarded = LearnTable {
             guards: [Guard {
                 port: 51824,
@@ -861,7 +866,7 @@ mod tests {
         let script = learn_script(&guarded, &LearnState::default());
         assert!(
             script.contains("add table ip wanderlan\n")
-                && script.contains("insert rule ip wanderlan pre udp dport 51824 iifname != \"wlgx\" drop comment \"wl guard 51824 wlgx\""),
+                && script.contains("insert rule ip wanderlan pre udp dport 51824 iifname != \"wlgx\" fib daddr type { local, broadcast, multicast } drop comment \"wl guard 51824 wlgx\""),
             "{script}"
         );
         assert!(

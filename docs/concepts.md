@@ -429,7 +429,7 @@ behind NAT](#clients-behind-nat)). WireGuard makes new session keys every
 | control port, UDP and TCP (51821) | the probes, the sync and joining, always encrypted |
 | tunnel port, UDP (51822) | the plain tunnels (VXLAN) |
 | tunnel port + 1, UDP (51823) | the encrypted tunnels (WireGuard) |
-| tunnel port + 2, UDP (51824) | the VXLAN tunnels inside WireGuard: on the box only, nftables drops what comes there other than out of a WireGuard device of wanderlan |
+| tunnel port + 2, UDP (51824) | the VXLAN tunnels inside WireGuard: on the box only, nftables drops what comes there for the box other than out of a WireGuard device of wanderlan (what the box forwards, say for a LAN it routes, passes) |
 
 An encrypted tunnel needs the module `wireguard` and nftables (the guard
 of the inner port), not IPv6: a box with IPv6 off (`ipv6.disable=1`, or
