@@ -10,6 +10,17 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A newer revision number from two peers comes with its signatures
+
+- Where two servers (or a server and the uplink) announced a newer
+  revision with the content a site had, one that signs and one whose
+  probes do not say so (an older version, or not known yet), the site
+  could take the number over from the latter without a fetch: it had the
+  revision without the signatures numbered with it, and never fetched
+  them, as no peer announced anything newer. Later changes made there
+  were refused for their signatures. The site now fetches the signatures
+  from the peer that signs first; the revision comes with them.
+
 ### The screenshots show the views as they are now
 
 - The screenshots of Breakout (`4`; the breakout of a VLAN with its

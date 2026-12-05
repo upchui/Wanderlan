@@ -430,7 +430,13 @@ impl Controller {
         if republish {
             self.publish();
         }
-        if let Some((peer, revision)) = adopt {
+        // A newer revision number with the same content, from a peer that
+        // does not sign: taken over without a fetch. Not where a peer that
+        // signs has it too: then its signatures are fetched first (the
+        // revision comes with them, see `take_records`); taken over alone,
+        // this site would have the revision without the signatures numbered
+        // with it, and no peer announces anything newer to fetch them for.
+        if let Some((peer, revision)) = adopt.filter(|_| records_from.is_none()) {
             self.adopt_revision(peer, revision);
             return;
         }
