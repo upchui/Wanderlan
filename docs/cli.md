@@ -53,6 +53,8 @@ every option, and every key of the configuration files; `wanderlan
 | `wanderlan probe` / `wanderlan unblock <site\|port>` | Measure the path MTU now / re-enable a port the loop guard shut down (the tunnel to a site, or a trunk port) |
 | `wanderlan reset [--yes]` | Remove everything wanderlan set up on this site |
 | `wanderlan networks [list [--json]\|add <name>\|remove <name> [--yes]]` | The [networks of this box](concepts.md#several-networks-on-one-box) |
+| `wanderlan backup [-o\|--output F] [--passphrase-file F]` | Back up this box: the identity, the confirmed configuration, the signatures and the open invitations of every network it is part of, in one file encrypted with a passphrase (asked twice; at least 8 characters). The file is readable by its owner only; it holds the keys of the box. See [Backup and moving a box](installation.md#backup-and-moving-a-box) |
+| `wanderlan restore <file> [--trunk IF] [--passphrase-file F]` | Put a backup back, on a new box or on this one after `wanderlan reset`: its networks must not be configured here. They come back with the same identity and configuration; a network the box does not have is added. `--trunk`: this box's trunk instead of the one in the backup (other hardware); trunks of single tunnels with ports the box does not have are dropped |
 
 Commands that change the configuration (`apply`, `new`, `online`,
 `offline`, `manage`, `role`, `rename`, `site`, `vlans`, `map`, `trunk`,

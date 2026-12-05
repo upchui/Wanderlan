@@ -8,7 +8,7 @@ details.
 
 | Page | What it covers |
 |------|----------------|
-| [Installation](installation.md) | The kernel modules and BPF a box needs, versions and updates, what the package installs and how the network managers leave wanderlan's interfaces alone. |
+| [Installation](installation.md) | The kernel modules and BPF a box needs, versions and updates, what the package installs, backup and moving a box, and how the network managers leave wanderlan's interfaces alone. |
 | [Concepts](concepts.md) | Servers and clients, clients behind NAT, VLANs like a switch trunk, VLAN mappings, who may change what, identities and keys, confirmed changes and several networks on one box. |
 | [Local breakout](local-breakout.md) | A VLAN of a client reaches public addresses through the internet of its own site, with a fast path, and UPnP and NAT-PMP for its devices. |
 | [Port forwards](port-forwards.md) | A port of the uplink of a client leads to a device of one of its VLANs, as a router at home does it, with or without a local breakout. |

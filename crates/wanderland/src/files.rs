@@ -28,6 +28,7 @@ const TEMPLATE_LOCAL: &str = include_str!("../../../packaging/etc/local.toml");
 const OLD_NAME: &str = "mesh";
 
 use anyhow::{Context as _, Result};
+use wanderlan_core::api::NetworkFiles;
 use wanderlan_core::config::{Config, render_local, render_network};
 use wanderlan_core::identity::Identity;
 
@@ -632,6 +633,44 @@ impl Paths {
         let identity = Identity::from_secret(secret);
         write_private(&self.identity(), &identity.secret_text())?;
         Ok(identity)
+    }
+
+    /// The files of a backup of this network: the identity, the confirmed
+    /// copy of the configuration, the signatures, the invitations and what
+    /// was measured (missing ones are empty).
+    pub fn backup(&self) -> Result<NetworkFiles> {
+        let confirmed = self.confirmed_copy()?;
+        Ok(NetworkFiles {
+            identity: read_optional(&self.identity())?,
+            network: read_optional(&confirmed.join("network.toml"))?,
+            local: read_optional(&confirmed.join("local.toml"))?,
+            signatures: read_optional(&self.signatures())?,
+            invites: read_optional(&self.invites())?,
+            measured: read_optional(&self.measured())?,
+        })
+    }
+
+    /// Writes the files of a backup (see [`Paths::backup`]): the identity
+    /// and the invitations readable by root only, the configuration as the
+    /// confirmed one. The state files first: a crash before the
+    /// configuration leaves the network unconfigured.
+    pub fn restore(&self, files: &NetworkFiles) -> Result<()> {
+        write_private(&self.identity(), &files.identity)?;
+        let state = [
+            (self.signatures(), &files.signatures, false),
+            (self.invites(), &files.invites, true),
+            (self.measured(), &files.measured, false),
+        ];
+        for (path, text, secret) in state {
+            match (text.is_empty(), secret) {
+                (true, _) => remove_optional(&path)?,
+                (false, true) => write_private(&path, text)?,
+                (false, false) => write_atomic(&path, text)?,
+            }
+        }
+        write_config(&self.network(), &files.network)?;
+        write_config(&self.local(), &files.local)?;
+        self.save_copy()
     }
 
     /// Back to the state after installation: the configuration files become

@@ -10,6 +10,26 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### A box is backed up and restored with its identity
+
+- `wanderlan backup` writes what makes this box a site, for every network
+  it is part of: its identity, the confirmed configuration, the
+  signatures, the open invitations and what was measured towards the
+  peers. The file is encrypted with a passphrase (Argon2id and
+  XChaCha20-Poly1305; asked twice on the terminal, or
+  `--passphrase-file`) and readable by its owner only. The daemon hands
+  the files out over its socket to the group `wanderlan`; the passphrase
+  stays with the command line.
+- `wanderlan restore` puts a backup back where its networks are not
+  configured (a new box, or this one after `wanderlan reset`; a network
+  the box does not have is added): the same identity and configuration,
+  the tunnels come up again as after a restart. `--trunk` takes another
+  trunk on other hardware and drops the trunks of single tunnels whose
+  ports the box lacks. The output says how old the backup is, that the
+  old box must not run any more, and how a new address and the changes
+  since the backup come back. The installation guide describes moving a
+  box and the loss of a server.
+
 ### `wanderlan revert` takes a change back
 
 - `wanderlan revert <revision>` takes back the change that made a

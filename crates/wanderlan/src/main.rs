@@ -1,5 +1,6 @@
 //! `wanderlan`, terminal UI and command line of wanderlan.
 
+mod backup;
 mod cli;
 mod client;
 mod hostinfo;

@@ -111,6 +111,15 @@ pub enum Request {
     /// The network of a kept revision as text, with the signatures it had
     /// (header lines) → [`KeptRevision`].
     RevisionText(RevisionParams),
+    /// The files of this network for a backup (a configured network only):
+    /// the identity of this box in it, the confirmed configuration, the
+    /// signatures, the invitations and what was measured → [`NetworkBackup`].
+    /// In clear: the members of the group `wanderlan` get the key of this
+    /// box (the command line encrypts it).
+    Backup,
+    /// Writes the files of a backup into this network (an unconfigured one
+    /// only) and starts it with them, as after a restart → [`Restored`].
+    Restore(RestoreParams),
 }
 
 /// Parameters of [`Request::ChangeDiff`] and [`Request::RevisionText`].
@@ -232,6 +241,11 @@ impl Request {
             Self::AddNetwork(_) => "add_network",
             Self::RemoveNetwork(_) => "remove_network",
             Self::UpnpClose(_) => "upnp_close",
+            Self::Changes => "changes",
+            Self::ChangeDiff(_) => "change_diff",
+            Self::RevisionText(_) => "revision_text",
+            Self::Backup => "backup",
+            Self::Restore(_) => "restore",
         }
     }
 }
@@ -1866,6 +1880,81 @@ pub struct UpnpStatus {
 pub struct UpnpClosed {
     /// The ports closed.
     pub closed: Vec<crate::upnp::PortMapping>,
+}
+
+/// The files of one network in a backup ([`Request::Backup`],
+/// [`Request::Restore`]), as they are in its state directory. Their
+/// `Debug` leaves out the secrets.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkFiles {
+    /// `identity`: the private key of this box in the network.
+    pub identity: String,
+    /// The confirmed `network.toml`.
+    pub network: String,
+    /// The confirmed `local.toml`.
+    pub local: String,
+    /// `signatures`.
+    #[serde(default)]
+    pub signatures: String,
+    /// `invites.json`: the open invitations of this site.
+    #[serde(default)]
+    pub invites: String,
+    /// `measured.json`: the rates measured towards the peers.
+    #[serde(default)]
+    pub measured: String,
+}
+
+impl std::fmt::Debug for NetworkFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkFiles")
+            .field("identity", &"(secret)")
+            .field("network", &self.network)
+            .field("local", &self.local)
+            .field("signatures", &self.signatures)
+            .field("invites", &"(secret)")
+            .field("measured", &self.measured)
+            .finish()
+    }
+}
+
+/// Answer to [`Request::Backup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkBackup {
+    /// The name of this box's site in the network.
+    pub site: String,
+    /// The revision of the confirmed network.
+    pub revision: u64,
+    /// The files.
+    #[serde(flatten)]
+    pub files: NetworkFiles,
+}
+
+/// Parameters of [`Request::Restore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreParams {
+    /// The files of the backup.
+    #[serde(flatten)]
+    pub files: NetworkFiles,
+    /// The trunk of this box instead of the default trunk of the backup
+    /// (other hardware); the trunks of single tunnels with a port this box
+    /// does not have are dropped (those tunnels use the default trunk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trunk: Option<String>,
+}
+
+/// Answer to [`Request::Restore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restored {
+    /// The name of this box's site in the network.
+    pub site: String,
+    /// The revision of the network as restored.
+    pub revision: u64,
+    /// How many sites the network has.
+    pub sites: usize,
+    /// What was changed on the way in (`trunk`) and what this box lacks,
+    /// a sentence each.
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 /// A device with ports at a breakout: whether it is still there (it

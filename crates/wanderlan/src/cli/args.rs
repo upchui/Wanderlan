@@ -522,6 +522,33 @@ pub enum Command {
         #[command(flatten)]
         change: ChangeArgs,
     },
+    /// Back up this box: the identity, the confirmed configuration, the
+    /// signatures and the invitations of every network it is part of, in a
+    /// file encrypted with a passphrase (asked twice, or the first line of
+    /// --passphrase-file). `wanderlan restore` puts it back.
+    Backup {
+        /// The file to write (default: wanderlan-<site>-<date>.backup here).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Read the passphrase from the first line of this file.
+        #[arg(long, value_name = "FILE")]
+        passphrase_file: Option<PathBuf>,
+    },
+    /// Put a backup back: on a new box, or on this one after `wanderlan
+    /// reset`. Its networks must not be configured here; they come back with
+    /// the same identity and configuration, as after a restart.
+    Restore {
+        /// The file of `wanderlan backup`.
+        file: PathBuf,
+        /// The trunk of this box instead of the one in the backup (other
+        /// hardware); trunks of single tunnels with ports this box does not
+        /// have are dropped.
+        #[arg(long)]
+        trunk: Option<String>,
+        /// Read the passphrase from the first line of this file.
+        #[arg(long, value_name = "FILE")]
+        passphrase_file: Option<PathBuf>,
+    },
 }
 
 /// How a change is applied: the flags every command that changes the

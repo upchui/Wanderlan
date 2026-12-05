@@ -88,6 +88,56 @@ group does not get it to copy a file of root's. A symbolic link where a
 directory of a network belongs leaves that network out; `wanderlan status`
 names it.
 
+## Backup and moving a box
+
+`wanderlan backup` writes one file with what makes this box a site, for
+every network it is part of: its identity (the private key), the
+confirmed configuration (`network.toml`, `local.toml`), the signatures,
+the open invitations and what was measured towards the peers. The file is
+encrypted with a passphrase (Argon2id and XChaCha20-Poly1305; asked twice,
+or the first line of `--passphrase-file`) and readable by its owner only;
+keep the passphrase apart from it. The daemon hands the files out over its
+socket in clear: every member of the group `wanderlan` can make a backup,
+and so read the keys of the box, as they can change everything else; only
+the command line knows the passphrase.
+
+```
+wanderlan backup                      # writes wanderlan-<site>-<date>.backup here
+wanderlan restore wanderlan-office-2026-12-05.backup
+```
+
+`wanderlan restore` takes a backup only where its networks are not
+configured: on a new box, or on this one after `wanderlan reset` (a
+network the box does not have is added). They come back as after a
+restart, with the same identity and configuration, and the tunnels come
+up again; the output says how old the backup is. What changed in the
+network after the backup comes back from the other sites: a client gets
+the current network from its server, a server from the other servers.
+
+**Moving a box** to other hardware:
+
+1. Install the package on the new box; run `wanderlan backup` on the old
+   one and copy the file over.
+2. Stop the old box for good (`sudo systemctl disable --now wanderland`,
+   or switch it off): the two would be one site with one identity.
+3. `wanderlan restore <file>` on the new box. With `--trunk <interface>`
+   it takes that interface as its trunk where the new box names it
+   otherwise; the trunks of single tunnels with ports the new box does
+   not have are dropped (those tunnels use the default trunk). Without
+   it, the output names the trunk ports the box lacks.
+4. Has the new box another address in the transport network:
+   `wanderlan site address <site> <address>` on its server (for a server:
+   on another server, or on the box itself).
+
+**Total loss of the server.** Has the network another server, a backup of
+the lost one restored on a new box takes the current network from it.
+Was it the only server, the backup counts: its clients have newer
+revisions, the restored server counts its revision on past theirs, and
+they take over the state of the backup. What was changed after the backup
+is lost and has to be made again. Without a backup the clients join a new
+network: `wanderlan new` on the new box, then `wanderlan reset` and
+`wanderlan join` with an invitation of it on every client.
+
 ## Stopping, updating and removing
 
 The system stays clean: when the service stops, for whatever reason (a

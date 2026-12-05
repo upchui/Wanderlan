@@ -340,6 +340,11 @@ async fn perform(client: &Client, request: Request) -> Result<Reply, ClientError
             let _: api::KeptRevision = client.call(r).await?;
             Reply::Done
         }
+        // (Not asked by the terminal UI: `wanderlan backup`, `restore`.)
+        r @ (Request::Backup | Request::Restore(_)) => {
+            let _: serde_json::Value = client.call(r).await?;
+            Reply::Done
+        }
         r @ (Request::Rollback
         | Request::Unblock(_)
         | Request::ProbeNow

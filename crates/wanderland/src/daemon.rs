@@ -5,6 +5,7 @@
 //! loop guard reports, fetched configurations and timers arrive as [`Input`]s
 //! or timer ticks in one select loop.
 
+mod backup;
 mod calibration;
 mod change;
 mod join;
@@ -3166,6 +3167,8 @@ impl Controller {
             }
             Request::UpnpClose(params) => to_value(&self.upnp_close(params).await?),
             Request::Reset => to_value(&self.reset().await?),
+            Request::Backup => to_value(&self.backup()?),
+            Request::Restore(params) => to_value(&self.restore(params).await?),
             Request::Networks | Request::AddNetwork(_) | Request::RemoveNetwork(_) => Err(
                 ApiError::new("the networks of the box are handled by the daemon itself"),
             ),

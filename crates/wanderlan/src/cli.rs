@@ -15,6 +15,7 @@ use wanderlan_core::api::{self, ConfigTexts, Confirmed, Done, Request, UnblockPa
 use crate::client::Client;
 use crate::tui::{self, TuiOptions};
 use args::Command;
+use cmd::backup::{backup, restore};
 use cmd::breakout::{breakout, upnp};
 use cmd::changes::{history, revert};
 use cmd::files::{apply, init, validate};
@@ -294,6 +295,15 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             to,
             change,
         }) => revert(&socket, revision, to, change).await,
+        Some(Command::Backup {
+            output,
+            passphrase_file,
+        }) => backup(&socket, output.as_deref(), passphrase_file.as_deref()).await,
+        Some(Command::Restore {
+            file,
+            trunk,
+            passphrase_file,
+        }) => restore(&socket, &file, trunk, passphrase_file.as_deref()).await,
     }
 }
 

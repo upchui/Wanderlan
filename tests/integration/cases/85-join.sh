@@ -2,8 +2,8 @@
 # Reset, invitations and joining: site5 leaves (reset), joins again with an
 # invitation that carries its rules, starts offline and is taken online by
 # the inviting site; its server refuses a change it may not make; a reset
-# site joins again through its (new) server; a copy of a running machine is
-# refused.
+# site joins again through its (new) server; a reset client comes back from
+# its backup; a copy of a running machine is refused.
 
 code_of() { awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}'; }
 
@@ -188,6 +188,47 @@ check "site5 is still online (the state is kept)" \
   test "$(jqs site1 '.sites[] | select(.name == "site5") | .online')" = true
 expect_ping c-site5 10.20.0.1 "VLAN 20: site5 reaches site1's client again"
 wait_eq 30 "site5 has its native mapping again" "10-19,20:pu,21-50" vlan_summary site5 trunk0
+
+begin "Backup and restore: a reset client comes back with its identity"
+
+printf 'a long passphrase\n' | put site5 /root/pass
+id5=$(jqs site5 .site_id)
+out=$(x site5 "cd /root && wanderlan backup --passphrase-file /root/pass" 2>&1)
+if grep -q '^Backed up network default (site site5, revision ' <<<"$out"; then
+  pass "site5 is backed up"
+else
+  fail "unexpected backup output: $out"
+fi
+file=$(x site5 "ls /root/wanderlan-site5-*.backup")
+check "the backup is readable by its owner only" x site5 "[ \"\$(stat -c %a $file)\" = 600 ]"
+check "it holds the key of site5 only encrypted" \
+  x site5 "! grep -qF \"\$(cat /var/lib/wanderlan/identity)\" $file"
+check "reset site5" x site5 "wanderlan reset --yes"
+printf 'another passphrase\n' | put site5 /root/wrong
+out=$(x site5 "wanderlan restore $file --passphrase-file /root/wrong" 2>&1)
+if grep -q 'wrong passphrase, or the file was changed' <<<"$out"; then
+  pass "a wrong passphrase is refused"
+else
+  fail "unexpected restore output: $out"
+fi
+out=$(x site5 "wanderlan restore $file --passphrase-file /root/pass" 2>&1)
+if grep -q '^Restored network default: site site5, ' <<<"$out" && grep -q 'must not run any more' <<<"$out"; then
+  pass "site5 is restored"
+else
+  fail "unexpected restore output: $out"
+fi
+check "site5 has its identity again" test "$(jqs site5 .site_id)" = "$id5"
+check "its key is readable by root only" x site5 "[ \"\$(stat -c %a /var/lib/wanderlan/identity)\" = 600 ]"
+wait_for 60 "site5's tunnel to site1 is up again" \
+  x site5 "wanderlan status --json | jq -e '.peers[] | select(.name == \"site1\") | .identity_state == \"confirmed\" and .port_state == \"up\"'"
+expect_ping c-site5 10.20.0.1 "VLAN 20: site5 reaches site1's client again"
+out=$(x site5 "wanderlan restore $file --passphrase-file /root/pass" 2>&1)
+if grep -q 'network default is configured on this box (site site5)' <<<"$out"; then
+  pass "a configured network takes no backup"
+else
+  fail "unexpected restore output: $out"
+fi
+x site5 "rm -f $file /root/pass /root/wrong"
 
 begin "Join: a copy of a running machine is refused"
 
