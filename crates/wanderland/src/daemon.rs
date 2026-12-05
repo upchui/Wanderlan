@@ -4506,8 +4506,17 @@ impl Controller {
             .map(|e| (name_of(e.port), e))
             .filter(|(port, _)| !self.is_foreign_tunnel(port))
             .collect();
-        // What the programs learned, by port, VLAN and MAC.
-        let devices = self.sys.devices().unwrap_or_else(|e| {
+        // What the programs learned, by port, VLAN and MAC, and the vendors:
+        // the maps (thousands of entries, a syscall each) and the IEEE list
+        // are read off the threads of the runtime.
+        let net = self.sys.net.clone();
+        let macs: Vec<[u8; 6]> = fdb.iter().map(|(_, e)| e.mac).collect();
+        let (devices, vendors) = tokio::task::spawn_blocking(move || {
+            (net.devices(), crate::devices::vendors(macs.iter()))
+        })
+        .await
+        .map_err(api_err)?;
+        let devices = devices.unwrap_or_else(|e| {
             debug!("{e}");
             Default::default()
         });
@@ -4545,7 +4554,6 @@ impl Controller {
                 ));
             }
         }
-        let vendors = crate::devices::vendors(fdb.iter().map(|(_, e)| &e.mac));
         let mut out: Vec<MacEntry> = fdb
             .into_iter()
             .map(|(port, e)| {

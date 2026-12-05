@@ -8,13 +8,16 @@
 //! day after it was last seen there.
 //!
 //! The vendors come from the IEEE list of the package ieee-data
-//! ([`OUI_FILE`]), read when a MAC of a new vendor turns up. Without the
-//! list there are none.
+//! ([`OUI_FILE`], some 6 MB of text), read once the MAC table first asks
+//! into a table of the first three bytes of a MAC with each vendor once
+//! (a fraction of the file), and again when the file changes (also when
+//! it is installed later). Without the list there are none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::BufRead;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -118,64 +121,106 @@ fn parse_mac(text: &str) -> Option<[u8; 6]> {
     parts.next().is_none().then_some(out)
 }
 
-/// The vendors found so far by the first three bytes of a MAC (none where
-/// the list has none).
-static VENDORS: Mutex<Option<HashMap<[u8; 3], Option<String>>>> = Mutex::new(None);
+/// The IEEE list as read last ([`OUI_FILE`]).
+static VENDORS: Mutex<Option<Vendors>> = Mutex::new(None);
 
-/// The vendors of the cards with these MACs, by the first three bytes; the
-/// list is read for the ones not looked up before. A random MAC (locally
-/// administered) has none.
+/// The vendors of the cards with these MACs, by the first three bytes,
+/// from the IEEE list (read the first time, and again where the file
+/// changed). A random MAC (locally administered) has none. Reads a file:
+/// not on the threads of the async runtime.
 pub fn vendors<'a>(macs: impl Iterator<Item = &'a [u8; 6]>) -> HashMap<[u8; 3], String> {
     let wanted: BTreeSet<[u8; 3]> = macs
         .filter(|m| m[0] & 0x02 == 0)
         .map(|m| [m[0], m[1], m[2]])
         .collect();
-    let mut cache = VENDORS
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    let mut list = VENDORS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cache = cache.get_or_insert_with(HashMap::new);
-    let new: BTreeSet<[u8; 3]> = wanted
-        .iter()
-        .filter(|p| !cache.contains_key(*p))
-        .copied()
-        .collect();
-    if !new.is_empty() {
-        let found = std::fs::File::open(OUI_FILE)
-            .map(|f| read_vendors(std::io::BufReader::new(f), &new))
-            .unwrap_or_default();
-        for prefix in new {
-            cache.insert(prefix, found.get(&prefix).cloned());
-        }
-    }
+    let list = Vendors::refresh(&mut list, Path::new(OUI_FILE));
     wanted
         .into_iter()
-        .filter_map(|p| Some((p, cache.get(&p)?.clone()?)))
+        .filter_map(|p| Some((p, list.get(p)?.to_string())))
         .collect()
 }
 
-/// The vendors of `wanted` in the IEEE list `oui.txt`, whose lines read
-/// `00-1B-21   (hex)\t\tIntel Corporate`.
-fn read_vendors(list: impl BufRead, wanted: &BTreeSet<[u8; 3]>) -> HashMap<[u8; 3], String> {
-    let mut out = HashMap::new();
-    for line in list.lines().map_while(Result::ok) {
-        let Some((prefix, rest)) = line.split_once("(hex)") else {
-            continue;
-        };
-        let mut bytes = prefix.trim().split('-').map(|b| u8::from_str_radix(b, 16));
-        let (Some(Ok(a)), Some(Ok(b)), Some(Ok(c)), None) =
-            (bytes.next(), bytes.next(), bytes.next(), bytes.next())
-        else {
-            continue;
-        };
-        let vendor = rest.trim();
-        if wanted.contains(&[a, b, c]) && !vendor.is_empty() {
-            out.insert([a, b, c], vendor.to_string());
-            if out.len() == wanted.len() {
-                break;
-            }
+/// The IEEE list `oui.txt` in a compact form.
+#[derive(Debug, Default)]
+struct Vendors {
+    /// When the file was changed as it was read (`None`: there was none).
+    modified: Option<SystemTime>,
+    /// The first three bytes of a MAC (the low 24 bits) and the index of
+    /// its vendor in `names`, sorted.
+    prefixes: Vec<(u32, u32)>,
+    /// Each vendor once.
+    names: Vec<Box<str>>,
+}
+
+impl Vendors {
+    /// `list` as the file at `path` is now: read anew where it changed
+    /// since it was read, came or went (none where it cannot be read).
+    fn refresh<'a>(list: &'a mut Option<Self>, path: &Path) -> &'a Self {
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if list.as_ref().is_some_and(|l| l.modified == modified) {
+            return list.get_or_insert_default();
         }
+        let mut read = std::fs::File::open(path)
+            .map(|f| Self::parse(std::io::BufReader::new(f)))
+            .unwrap_or_default();
+        read.modified = modified;
+        list.insert(read)
     }
-    out
+
+    /// The list `oui.txt`, whose lines read `00-1B-21   (hex)\t\tIntel
+    /// Corporate` (the first line of a prefix counts).
+    fn parse(list: impl BufRead) -> Self {
+        let mut out = Self::default();
+        // (While reading: the index of each vendor in `names`.)
+        let mut known: HashMap<String, u32> = HashMap::new();
+        for line in list.lines().map_while(Result::ok) {
+            let Some((prefix, rest)) = line.split_once("(hex)") else {
+                continue;
+            };
+            let mut bytes = prefix.trim().split('-').map(|b| u8::from_str_radix(b, 16));
+            let (Some(Ok(a)), Some(Ok(b)), Some(Ok(c)), None) =
+                (bytes.next(), bytes.next(), bytes.next(), bytes.next())
+            else {
+                continue;
+            };
+            let vendor = rest.trim();
+            if vendor.is_empty() {
+                continue;
+            }
+            let index = match known.get(vendor) {
+                Some(index) => *index,
+                None => {
+                    let index = u32::try_from(out.names.len()).unwrap_or(u32::MAX);
+                    out.names.push(vendor.into());
+                    known.insert(vendor.to_string(), index);
+                    index
+                }
+            };
+            out.prefixes.push((u32::from_be_bytes([0, a, b, c]), index));
+        }
+        out.prefixes.sort_by_key(|(prefix, _)| *prefix);
+        out.prefixes.dedup_by_key(|(prefix, _)| *prefix);
+        out.prefixes.shrink_to_fit();
+        out.names.shrink_to_fit();
+        out
+    }
+
+    /// The vendor of the MACs that start with `prefix`.
+    fn get(&self, [a, b, c]: [u8; 3]) -> Option<&str> {
+        let key = u32::from_be_bytes([0, a, b, c]);
+        let at = self
+            .prefixes
+            .binary_search_by_key(&key, |(prefix, _)| *prefix)
+            .ok()?;
+        let index = usize::try_from(self.prefixes[at].1).ok()?;
+        self.names.get(index).map(|name| &**name)
+    }
 }
 
 #[cfg(test)]
@@ -189,11 +234,29 @@ mod tests {
                     001B21     (base 16)\t\tIntel Corporate\n\
                     \t\t\t\tLot 8, Jalan Hi-Tech 2/3\n\
                     B8-27-EB   (hex)\t\tRaspberry Pi Foundation\n";
-        let wanted = BTreeSet::from([[0x00, 0x1b, 0x21], [0xb8, 0x27, 0xeb], [1, 2, 3]]);
-        let found = read_vendors(list.as_bytes(), &wanted);
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[&[0xb8, 0x27, 0xeb]], "Raspberry Pi Foundation");
-        assert_eq!(found[&[0x00, 0x1b, 0x21]], "Intel Corporate");
+        let found = Vendors::parse(list.as_bytes());
+        assert_eq!(found.prefixes.len(), 2);
+        assert_eq!(found.get([0xb8, 0x27, 0xeb]), Some("Raspberry Pi Foundation"));
+        assert_eq!(found.get([0x00, 0x1b, 0x21]), Some("Intel Corporate"));
+        assert_eq!(found.get([1, 2, 3]), None);
+        // Read again where the file changed, also one installed later.
+        let dir = std::env::temp_dir().join(format!("wl-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("oui.txt");
+        let mut cached = None;
+        assert!(Vendors::refresh(&mut cached, &file).prefixes.is_empty());
+        std::fs::write(&file, list).unwrap();
+        assert_eq!(Vendors::refresh(&mut cached, &file).prefixes.len(), 2);
+        std::fs::write(&file, "00-1B-21   (hex)\t\tIntel Corporate\n").unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(later))
+            .unwrap();
+        let read = Vendors::refresh(&mut cached, &file);
+        assert_eq!(read.get([0xb8, 0x27, 0xeb]), None);
+        assert_eq!(read.get([0x00, 0x1b, 0x21]), Some("Intel Corporate"));
 
         let printer = (20, [0xb8, 0x27, 0xeb, 1, 2, 3]);
         let laptop = (20, [0x02, 0, 0, 0, 0, 9]);
@@ -206,7 +269,6 @@ mod tests {
         // Still there in the same hour: nothing to write.
         assert!(!names.update(&BTreeMap::from([(printer, None)]), t + 60));
         // Kept for the next start.
-        let dir = std::env::temp_dir().join(format!("wl-names-{}", std::process::id()));
         let path = dir.join("names.json");
         save(&path, &names).unwrap();
         assert_eq!(load(&path), names);

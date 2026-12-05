@@ -89,6 +89,12 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   MAC.
 - A kernel that refuses a program with this learning gets it without (the
   status says so); the rest of the program stays.
+- The daemon reads the maps of the devices and the list of the vendors
+  beside its other work, not in its way (the terminal UI asks every 2 s
+  while the view is open). The list is read once into a compact table and
+  again when it changes, also when ieee-data is installed later; it was
+  searched for every new vendor, and a missing file meant no vendors
+  until the next restart.
 
 ### VLANs get a class in the shaper of the tunnels
 
