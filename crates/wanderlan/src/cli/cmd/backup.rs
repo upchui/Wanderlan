@@ -73,9 +73,12 @@ pub(crate) async fn backup(
     {
         use std::io::Write as _;
         let mut out = create_private(&path)?;
-        out.write_all(&file)
-            .and_then(|()| out.sync_all())
-            .with_context(|| format!("cannot write {}", path.display()))?;
+        // A part of a backup is none: it goes.
+        if let Err(e) = out.write_all(&file).and_then(|()| out.sync_all()) {
+            drop(out);
+            let _ = std::fs::remove_file(&path);
+            return Err(anyhow!(e).context(format!("cannot write {}", path.display())));
+        }
     }
     let what: Vec<String> = taken
         .iter()

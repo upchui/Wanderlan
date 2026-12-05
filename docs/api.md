@@ -62,7 +62,7 @@ method, a missing parameter) gets an error with `id` 0, `invalid request:
 * The requests of one connection are answered one after the other, in
   their order. A method that takes long (`speedtest`, `tune`, `perf`,
   `join`) holds the connection meanwhile: use another one for the rest.
-* A line may be 1 MiB at most; a longer one is answered with an error and
+* A line may be 4 MiB at most; a longer one is answered with an error and
   the connection is closed.
 * At most 1024 lines wait for a client. One that does not read gets no
   more events, and its connection is closed at the next answer that does

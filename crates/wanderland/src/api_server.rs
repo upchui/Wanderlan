@@ -129,8 +129,9 @@ const GROUP: &str = "wanderlan";
 
 /// How often the server checks that its socket file is still there.
 const SOCKET_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
-/// Longest request line.
-const MAX_REQUEST: u64 = 1024 * 1024;
+/// Longest request line: a restore carries a network of up to the 1 MiB
+/// the sync takes, its signatures and the other files, escaped in JSON.
+const MAX_REQUEST: u64 = 4 * 1024 * 1024;
 /// Messages waiting for a client at most; a client that does not read is
 /// dropped instead of filling the memory.
 const OUT_QUEUE: usize = 1024;

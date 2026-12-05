@@ -172,11 +172,11 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   signatures, the open invitations and what was measured towards the
   peers. The file is encrypted with a passphrase (Argon2id and
   XChaCha20-Poly1305; asked twice on the terminal, or
-  `--passphrase-file`) and readable by its owner only. Backup and restore
-  run as root: the daemon hands the files out over its socket in clear,
-  the private key included, which on disk only root reads; a member of
-  the group `wanderlan` is refused. The passphrase stays with the command
-  line.
+  `--passphrase-file`) and readable by its owner only; one that cannot be
+  written completely goes again. Backup and restore run as root: the
+  daemon hands the files out over its socket in clear, the private key
+  included, which on disk only root reads; a member of the group
+  `wanderlan` is refused. The passphrase stays with the command line.
 - `wanderlan restore` puts a backup back where its networks are not
   configured (a new box, or this one after `wanderlan reset`; a network
   the box does not have is added): the same identity and configuration,
@@ -187,7 +187,11 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   of the box (a port of the site, which its peers know; a trunk port, the
   breakout) is refused before anything is written, naming the conflict
   and the network; where one network fails after others came back, the
-  output says which. The output says how old the backup is, that the
+  output says which. A backup whose header asks for a key derivation
+  beyond 1 GiB, 10 passes or 4 lanes is refused before the passphrase is
+  asked. The daemon takes request lines of up to 4 MiB (it was 1 MiB):
+  the restore of a network near the 1 MiB the sync takes, with its
+  signatures, fits. The output says how old the backup is, that the
   old box must not run any more, and how a new address and the changes
   since the backup come back. The installation guide describes moving a
   box and the loss of a server.
@@ -255,7 +259,7 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   scripts: its rights, the requests and answers (`id`, `network`,
   `method`, `params`, `result`, `error` with its diagnostics), the events
   after `subscribe`, every method with its parameters and result, the
-  limits (1 MiB a line, 1024 lines waiting) and examples with `socat`. A
+  limits (4 MiB a line, 1024 lines waiting) and examples with `socat`. A
   test makes sure it names every method, with an example request the
   daemon reads.
 

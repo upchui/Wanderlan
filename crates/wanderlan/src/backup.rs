@@ -24,8 +24,15 @@ const KDF_NAME: &str = "argon2id";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const KEY_LEN: usize = 32;
-/// The most memory a header may ask the key derivation for (1 GiB).
+/// The most memory a header may ask the key derivation for: 1 GiB, 16
+/// times what [`Kdf::standard`] takes. A header comes with the file and
+/// is checked before the passphrase is asked: what its key derivation may
+/// cost is bounded.
 const MAX_MEMORY_KIB: u32 = 1024 * 1024;
+/// The most passes a header may ask for (the standard takes 3).
+const MAX_ITERATIONS: u32 = 10;
+/// The most lanes a header may ask for (the standard takes 1).
+const MAX_PARALLELISM: u32 = 4;
 
 /// How the key is made from the passphrase (Argon2id).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +61,28 @@ impl Kdf {
             iterations,
             parallelism: 1,
         }
+    }
+
+    /// Whether this version makes a key so, within the bounds above.
+    fn check(&self) -> Result<()> {
+        if self.name != KDF_NAME {
+            bail!(
+                "the backup makes its key with {}, which this version of wanderlan does not know",
+                self.name
+            );
+        }
+        if !(8..=MAX_MEMORY_KIB).contains(&self.memory_kib)
+            || !(1..=MAX_ITERATIONS).contains(&self.iterations)
+            || !(1..=MAX_PARALLELISM).contains(&self.parallelism)
+        {
+            bail!(
+                "the header of the backup asks for a key derivation this version does not make (memory {} KiB, {} passes, parallelism {})",
+                self.memory_kib,
+                self.iterations,
+                self.parallelism
+            );
+        }
+        Ok(())
     }
 }
 
@@ -122,22 +151,22 @@ impl Header {
         })
     }
 
-    /// The key from `passphrase` and the nonce, as the header says.
-    fn cipher(&self, passphrase: &str) -> Result<(XChaCha20Poly1305, XNonce)> {
-        let k = &self.kdf;
-        if self.cipher != CIPHER || k.name != KDF_NAME {
+    /// Whether this version opens a backup with this header: its cipher
+    /// and its key derivation (checked before the passphrase is asked).
+    fn check(&self) -> Result<()> {
+        if self.cipher != CIPHER {
             bail!(
-                "the backup is encrypted with {} and {}, which this version of wanderlan does not know",
-                self.cipher,
-                k.name
+                "the backup is encrypted with {}, which this version of wanderlan does not know",
+                self.cipher
             );
         }
-        if !(8..=MAX_MEMORY_KIB).contains(&k.memory_kib)
-            || !(1..=16).contains(&k.iterations)
-            || !(1..=16).contains(&k.parallelism)
-        {
-            bail!("the header of the backup asks for a key derivation this version does not make");
-        }
+        self.kdf.check()
+    }
+
+    /// The key from `passphrase` and the nonce, as the header says.
+    fn cipher(&self, passphrase: &str) -> Result<(XChaCha20Poly1305, XNonce)> {
+        self.check()?;
+        let k = &self.kdf;
         let salt = from_hex(&self.salt)
             .filter(|s| s.len() == SALT_LEN)
             .context("the header of the backup has no valid salt")?;
@@ -175,7 +204,8 @@ pub fn seal(header: &Header, contents: &Contents, passphrase: &str) -> Result<Ve
     Ok(file)
 }
 
-/// The header of a backup file (in clear) and where its contents start.
+/// The header of a backup file (in clear) and where its contents start;
+/// one this version cannot open is an error.
 pub fn header(file: &[u8]) -> Result<(Header, usize)> {
     let rest = file
         .strip_prefix(MAGIC)
@@ -192,6 +222,7 @@ pub fn header(file: &[u8]) -> Result<(Header, usize)> {
             header.format
         );
     }
+    header.check()?;
     Ok((header, MAGIC.len() + end + 1))
 }
 
@@ -285,5 +316,9 @@ mod tests {
         assert!(open(&changed, "correct horse").is_err());
         assert!(header(b"WLBACKUP2\n{}\n").is_err());
         assert!(open(&file[..file.len() / 2], "correct horse").is_err());
+        // A key derivation beyond the bounds, read without the passphrase.
+        let changed = text.replacen("\"iterations\":1", "\"iterations\":11", 1);
+        let e = header(changed.as_bytes()).unwrap_err().to_string();
+        assert!(e.contains("11 passes"), "{e}");
     }
 }
