@@ -172,11 +172,13 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   signatures, the open invitations and what was measured towards the
   peers. The file is encrypted with a passphrase (Argon2id and
   XChaCha20-Poly1305; asked twice on the terminal, or
-  `--passphrase-file`) and readable by its owner only; one that cannot be
-  written completely goes again. Backup and restore run as root: the
-  daemon hands the files out over its socket in clear, the private key
-  included, which on disk only root reads; a member of the group
-  `wanderlan` is refused. The passphrase stays with the command line.
+  `--passphrase-file`) and readable by its owner only; an output file
+  that exists is named before the passphrase is asked, and one that
+  cannot be written completely goes again. Backup and restore run as
+  root: the daemon hands the files out over its socket in clear, the
+  private key included, which on disk only root reads; a member of the
+  group `wanderlan` is refused. The passphrase stays with the command
+  line.
 - `wanderlan restore` puts a backup back where its networks are not
   configured (a new box, or this one after `wanderlan reset`; a network
   the box does not have is added): the same identity and configuration,
