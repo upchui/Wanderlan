@@ -251,6 +251,17 @@ wait_for 30 "VLAN 20: the clients reach each other" ping_ok
 wait_for 60 "the tunnel runs direct at both ends" settled
 healthy
 
+begin "A support bundle"
+out=$(x alpha "cd /root && wanderlan support -o /root/support.tar.gz" 2>&1)
+expect_output "wanderlan support writes the archive" 'Wrote /root/support.tar.gz' "$out"
+check "it holds status.json, the journal and the nftables rules (as root)" \
+  x alpha "tar -tzf /root/support.tar.gz > /root/support.list && grep -q '/status.json\$' /root/support.list && grep -q '/journal.txt\$' /root/support.list && grep -q '/nft-ruleset.txt\$' /root/support.list"
+check "it is readable by its owner only" x alpha "[ \"\$(stat -c %a /root/support.tar.gz)\" = 600 ]"
+check "it holds no key of the box" \
+  x alpha "mkdir /root/support && tar -xzf /root/support.tar.gz -C /root/support && ! grep -rqF \"\$(cat /var/lib/wanderlan/identity)\" /root/support"
+x alpha "rm -rf /root/support /root/support.list /root/support.tar.gz"
+healthy
+
 begin "wanderland typed by mistake"
 out=$(x alpha "timeout 10 wanderland; echo exit=\$?" 2>&1)
 expect_output "a second daemon refuses to start" 'already running' "$out"

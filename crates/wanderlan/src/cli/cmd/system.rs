@@ -81,10 +81,7 @@ pub(crate) async fn reset(socket: &Path, yes: bool) -> Result<ExitCode> {
 /// programs get at the frames and where they hang (checked where this
 /// process may load them), and the programs of wanderlan in place now.
 pub(crate) async fn kernel(json: bool) -> Result<ExitCode> {
-    let mut report = wanderlan_core::kernel::check(Path::new("/"));
-    report.functions.push(wanderlan_core::kernel::access());
-    report.functions.push(wanderlan_core::kernel::tcx());
-    report.programs = programs_in_place().await;
+    let report = kernel_report().await;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -97,6 +94,15 @@ pub(crate) async fn kernel(json: bool) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// What `wanderlan kernel` finds (also for the support bundle).
+pub(crate) async fn kernel_report() -> wanderlan_core::kernel::Report {
+    let mut report = wanderlan_core::kernel::check(Path::new("/"));
+    report.functions.push(wanderlan_core::kernel::access());
+    report.functions.push(wanderlan_core::kernel::tcx());
+    report.programs = programs_in_place().await;
+    report
 }
 
 /// The BPF programs of wanderlan on the interfaces now, by interface and

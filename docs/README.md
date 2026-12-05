@@ -19,7 +19,7 @@ details.
 | [Terminal UI](terminal-ui.md) | The views of `wanderlan`, their keys, and how a change is reviewed, applied and confirmed. |
 | [Command line](cli.md) | Every command of `wanderlan` and its options. |
 | [API](api.md) | The socket of the daemon for scripts: requests and answers in JSON, the events and every method. |
-| [Troubleshooting](troubleshooting.md) | Messages and symptoms, and what to do about them. |
+| [Troubleshooting](troubleshooting.md) | Messages and symptoms, and what to do about them, the support bundle and monitoring. |
 | [Project decisions](design-decisions.md) | Why wanderlan is built the way it is. |
 | [Development](development.md) | Building and testing in Docker, the benchmarks and the crates. |
 | [Releases](releases.md) | How every green commit becomes a version in the APT repository, tagged releases and the signing key. |

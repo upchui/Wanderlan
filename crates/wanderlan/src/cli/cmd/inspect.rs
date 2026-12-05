@@ -452,7 +452,7 @@ impl Level {
 /// what goes wrong is its answer.
 pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duration) -> ExitCode {
     use crate::client::ClientError;
-    use crate::problems::{Problem, Severity, problems};
+    use crate::problems::Problem;
     let reply = tokio::time::timeout(timeout, async {
         let client = connect(socket).await?;
         Ok::<Status, anyhow::Error>(client.call(Request::Status).await?)
@@ -481,30 +481,41 @@ pub(crate) async fn check(socket: &Path, json: bool, timeout: std::time::Duratio
             };
             (level, format!("{e:#}"), Vec::new())
         }
-        Ok(Ok(st)) => {
-            let list = problems(&st);
-            let level = match list.iter().map(|p| p.severity).max() {
-                None => Level::Ok,
-                Some(Severity::Warning) => Level::Warning,
-                Some(Severity::Critical) => Level::Critical,
-            };
-            let summary = if list.is_empty() {
-                let up = st.peers.iter().filter(|p| p.reachable).count();
-                format!(
-                    "site {}, {up} tunnel{} up",
-                    st.site.as_deref().unwrap_or("?"),
-                    if up == 1 { "" } else { "s" }
-                )
-            } else {
-                list.iter()
-                    .map(|p| p.short.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            (level, summary, list)
-        }
+        Ok(Ok(st)) => judge(&st),
     };
     answer(level, &summary, &list, json)
+}
+
+/// What `wanderlan check` says of a site with status `st`.
+fn judge(st: &Status) -> (Level, String, Vec<crate::problems::Problem>) {
+    use crate::problems::{Severity, problems};
+    let list = problems(st);
+    let level = match list.iter().map(|p| p.severity).max() {
+        None => Level::Ok,
+        Some(Severity::Warning) => Level::Warning,
+        Some(Severity::Critical) => Level::Critical,
+    };
+    let summary = if list.is_empty() {
+        let up = st.peers.iter().filter(|p| p.reachable).count();
+        format!(
+            "site {}, {up} tunnel{} up",
+            st.site.as_deref().unwrap_or("?"),
+            if up == 1 { "" } else { "s" }
+        )
+    } else {
+        list.iter()
+            .map(|p| p.short.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    (level, summary, list)
+}
+
+/// `wanderlan check --json` of a site with status `st` (the support
+/// bundle).
+pub(crate) fn check_json(st: &Status) -> serde_json::Value {
+    let (level, summary, list) = judge(st);
+    answer_json(level, &summary, &list)
 }
 
 /// `wanderlan check` that failed before it asked the daemon (its command
@@ -513,30 +524,39 @@ pub(crate) fn check_unknown(why: &str, json: bool) -> ExitCode {
     answer(Level::Unknown, why, &[], json)
 }
 
+/// The answer of `wanderlan check --json`.
+fn answer_json(
+    level: Level,
+    summary: &str,
+    list: &[crate::problems::Problem],
+) -> serde_json::Value {
+    use crate::problems::Severity;
+    let severity = |s: Severity| match s {
+        Severity::Warning => "warning",
+        Severity::Critical => "critical",
+    };
+    let problems: Vec<serde_json::Value> = list
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "level": severity(p.severity),
+                "short": p.short,
+                "text": p.text,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "level": level.word().to_lowercase(),
+        "code": level.code(),
+        "summary": summary,
+        "problems": problems,
+    })
+}
+
 /// Prints the answer of `wanderlan check` and gives its exit code.
 fn answer(level: Level, summary: &str, list: &[crate::problems::Problem], json: bool) -> ExitCode {
-    use crate::problems::Severity;
     if json {
-        let severity = |s: Severity| match s {
-            Severity::Warning => "warning",
-            Severity::Critical => "critical",
-        };
-        let problems: Vec<serde_json::Value> = list
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "level": severity(p.severity),
-                    "short": p.short,
-                    "text": p.text,
-                })
-            })
-            .collect();
-        let out = serde_json::json!({
-            "level": level.word().to_lowercase(),
-            "code": level.code(),
-            "summary": summary,
-            "problems": problems,
-        });
+        let out = answer_json(level, summary, list);
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     } else {
         println!("{}: {summary}", level.word());

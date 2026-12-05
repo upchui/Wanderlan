@@ -31,6 +31,7 @@ use cmd::sites::{
     manage, map_command, rename, set_network_vlans, set_online, set_own_vlans, set_role,
     set_tunnel_vlans, site_command,
 };
+use cmd::support::support;
 use cmd::system::{kernel, reset};
 
 pub use args::Args;
@@ -304,6 +305,7 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             trunk,
             passphrase_file,
         }) => restore(&socket, &file, trunk, passphrase_file.as_deref()).await,
+        Some(Command::Support { output }) => support(&socket, output.as_deref()).await,
     }
 }
 

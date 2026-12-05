@@ -13,4 +13,5 @@ pub(super) mod measure;
 pub(super) mod networks;
 pub(super) mod settings;
 pub(super) mod sites;
+pub(super) mod support;
 pub(super) mod system;

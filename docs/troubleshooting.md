@@ -171,6 +171,36 @@
   it once more. The message goes away with the next change confirmed on the
   client.
 
+## Support bundle
+
+`wanderlan support` writes `wanderlan-support-<site>-<date>.tar.gz` (`-o`
+names another file), readable by its owner only: what helps someone else
+to find a problem, in one archive to attach to a report.
+
+* `version.txt`, `uname.txt`, `os-release`: the versions of wanderlan, of
+  the kernel and of the system;
+* `status.json`, `check.json`, `log.json`, `network.toml`, `local.toml` of
+  every network (those besides the default network in
+  `networks/<name>/`): `wanderlan status --json`, `wanderlan check
+  --json`, the event log and the configuration as `wanderlan export`
+  prints it;
+* `kernel.json`: `wanderlan kernel --json`;
+* `ip-link.json`, `ip-addr.json`, `ip-route.json`, `ip-route6.json`,
+  `bridge-vlan.json`, `bridge-fdb.json`, `tc-qdisc.txt` and
+  `tc-filter.txt` (on the trunks and tunnels of wanderlan): the
+  interfaces, addresses, routes, VLANs, MAC addresses, qdiscs and filters
+  of the box;
+* `systemctl-status.txt`, `journal.txt` (the journal of the daemon of the
+  last two days) and `nft-ruleset.txt`.
+
+Every part is collected on its own: what could not be (the daemon does
+not run, a command is missing or not allowed) is named in `errors.txt`.
+A member of the group `wanderlan` gets most of it; the journal and the
+nftables rules need root (`sudo wanderlan support`). The bundle holds the
+addresses and names of the network, its sites and the devices in its
+VLANs (their MAC addresses), but no keys: no identity, no invitation
+codes, no backups.
+
 ## Monitoring
 
 `wanderlan check` tells a monitoring system how a site is: one line `OK`,

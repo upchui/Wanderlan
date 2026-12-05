@@ -30,6 +30,16 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   since the backup come back. The installation guide describes moving a
   box and the loss of a server.
 
+### A support bundle collects what helps to find a problem
+
+- `wanderlan support` writes an archive with the status, the check, the
+  log and the configuration of every network, the kernel, the
+  interfaces, routes, VLANs, qdiscs and filters of the box, the state and
+  the journal of the service and the nftables rules. Every part is
+  collected on its own, also without the daemon; what fails is named in
+  `errors.txt` (as root it holds more). It holds no keys: no identity, no
+  invitation codes, no backups.
+
 ### `wanderlan revert` takes a change back
 
 - `wanderlan revert <revision>` takes back the change that made a

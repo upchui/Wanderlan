@@ -549,6 +549,16 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         passphrase_file: Option<PathBuf>,
     },
+    /// Write a support bundle: an archive with the status, the check, the
+    /// log and the configuration of every network, the kernel, the
+    /// interfaces, routes and rules of this box and the journal of the
+    /// daemon; no keys. As root it holds more (the journal, nftables).
+    Support {
+        /// The file to write (default:
+        /// wanderlan-support-<site>-<date>.tar.gz here).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 /// How a change is applied: the flags every command that changes the

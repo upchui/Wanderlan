@@ -1,0 +1,424 @@
+//! `wanderlan support`: an archive with what helps to find a problem: the
+//! status, the check, the log and the configuration of every network of
+//! this box, the kernel and the network state of the box, the service and
+//! its journal. Never a key: no identity, no invitation codes, no backups
+//! (the daemon hands out none of them for it). Every part is collected on
+//! its own; what fails goes to `errors.txt`, so most of it comes also
+//! without the daemon, and more as root (the journal, the nftables rules).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context as _, Result, bail};
+use wanderlan_core::api::{self, ConfigTexts, Event, NetworkInfo, Request, Status};
+
+use crate::cli::cmd::backup::{create_private, date};
+use crate::cli::cmd::inspect::check_json;
+use crate::cli::cmd::system::kernel_report;
+use crate::client::Client;
+
+/// The longest a command of the system may take.
+const RUN_LIMIT: Duration = Duration::from_secs(30);
+
+/// The commands of the system whose output goes into the bundle: the file,
+/// the program and its arguments.
+const COMMANDS: &[(&str, &str, &[&str])] = &[
+    ("uname.txt", "uname", &["-a"]),
+    ("ip-link.json", "ip", &["-d", "-j", "link", "show"]),
+    ("ip-addr.json", "ip", &["-d", "-j", "addr", "show"]),
+    (
+        "ip-route.json",
+        "ip",
+        &["-d", "-j", "route", "show", "table", "all"],
+    ),
+    (
+        "ip-route6.json",
+        "ip",
+        &["-d", "-j", "-6", "route", "show", "table", "all"],
+    ),
+    ("bridge-vlan.json", "bridge", &["-d", "-j", "vlan", "show"]),
+    ("bridge-fdb.json", "bridge", &["-j", "fdb", "show"]),
+    ("tc-qdisc.txt", "tc", &["-s", "qdisc", "show"]),
+    (
+        "systemctl-status.txt",
+        "systemctl",
+        &["status", "--no-pager", "--full", "wanderland"],
+    ),
+    (
+        "journal.txt",
+        "journalctl",
+        &["-u", "wanderland", "--since", "2 days ago", "--no-pager"],
+    ),
+    ("nft-ruleset.txt", "nft", &["list", "ruleset"]),
+];
+
+/// The files of the system copied into it.
+const FILES: &[(&str, &str)] = &[("os-release", "/etc/os-release")];
+
+/// What the daemon is asked for each network: its status (with the check
+/// made from it), its log and its configuration as `wanderlan export` has
+/// it (without the signatures).
+const NETWORK_REQUESTS: [Request; 3] = [Request::Status, Request::Subscribe, Request::GetConfig];
+
+/// The files of each network (in `networks/<name>/` for one besides the
+/// default network).
+// (history.json joins them with the change history.)
+const STATUS: &str = "status.json";
+const CHECK: &str = "check.json";
+const LOG: &str = "log.json";
+const NETWORK: &str = "network.toml";
+const LOCAL: &str = "local.toml";
+/// The other files of the bundle.
+const VERSION: &str = "version.txt";
+const KERNEL: &str = "kernel.json";
+const FILTERS: &str = "tc-filter.txt";
+const ERRORS: &str = "errors.txt";
+/// The files of the bundle besides those of [`COMMANDS`] and [`FILES`].
+#[cfg(test)]
+const PARTS: &[&str] = &[
+    STATUS, CHECK, LOG, NETWORK, LOCAL, VERSION, KERNEL, FILTERS, ERRORS,
+];
+
+/// The parts collected so far, and what failed.
+#[derive(Debug, Default)]
+struct Bundle {
+    parts: Vec<(String, Vec<u8>)>,
+    errors: Vec<String>,
+}
+
+impl Bundle {
+    fn add(&mut self, name: &str, content: impl Into<Vec<u8>>) {
+        self.parts.push((name.to_string(), content.into()));
+    }
+
+    fn json(&mut self, name: &str, value: &impl serde::Serialize) {
+        match serde_json::to_string_pretty(value) {
+            Ok(text) => self.add(name, format!("{text}\n")),
+            Err(e) => self.error(name, e),
+        }
+    }
+
+    fn error(&mut self, name: &str, why: impl std::fmt::Display) {
+        self.errors.push(format!("{name}: {why}"));
+    }
+
+    /// The output of a command of the system (as root more of it).
+    fn run(&mut self, name: &str, program: &str, args: &[&str], root: bool) {
+        let ran = run(program, args);
+        if !ran.out.is_empty() {
+            self.add(name, ran.out);
+        }
+        if let Some(why) = ran.problem {
+            let more = if root { "" } else { " (as root for more)" };
+            self.error(name, format!("{program}: {why}{more}"));
+        }
+    }
+}
+
+/// `wanderlan support`.
+pub(crate) async fn support(socket: &Path, output: Option<&Path>) -> Result<ExitCode> {
+    let root = is_root();
+    let mut bundle = Bundle::default();
+    bundle.add(
+        VERSION,
+        format!("wanderlan {}\n", wanderlan_core::version_line()),
+    );
+    let (site, ports) = from_daemon(socket, &mut bundle).await;
+    bundle.json(KERNEL, &kernel_report().await);
+    for (name, program, args) in COMMANDS {
+        bundle.run(name, program, args, root);
+    }
+    for (name, path) in FILES {
+        match std::fs::read(path) {
+            Ok(content) => bundle.add(name, content),
+            Err(e) => bundle.error(name, format!("cannot read {path}: {e}")),
+        }
+    }
+    // The filters of tc on the trunks and tunnels of wanderlan.
+    let mut filters = String::new();
+    for port in &ports {
+        for direction in ["ingress", "egress"] {
+            let ran = run("tc", &["-s", "filter", "show", "dev", port, direction]);
+            filters.push_str(&format!("== {port} {direction}\n"));
+            filters.push_str(&String::from_utf8_lossy(&ran.out));
+            if let Some(why) = ran.problem {
+                bundle.error(FILTERS, format!("{port} {direction}: {why}"));
+            }
+        }
+    }
+    if !filters.is_empty() {
+        bundle.add(FILTERS, filters);
+    }
+    let errors = bundle.errors.len();
+    if errors > 0 {
+        let text = bundle.errors.join("\n") + "\n";
+        bundle.add(ERRORS, text);
+    }
+    let label = site.unwrap_or_else(|| {
+        let host = crate::hostinfo::hostname();
+        if host.is_empty() { "box".into() } else { host }
+    });
+    let stem = format!("wanderlan-support-{label}-{}", date(SystemTime::now()));
+    let path = output.map_or_else(
+        || PathBuf::from(format!("{stem}.tar.gz")),
+        Path::to_path_buf,
+    );
+    write_archive(&path, &stem, &bundle.parts)?;
+    println!("Wrote {} ({} files).", path.display(), bundle.parts.len());
+    println!(
+        "It holds the status, the log and the configuration of this box: the addresses and names of the network and its sites, but no keys (no identity, no invitation codes, no backups)."
+    );
+    if errors > 0 {
+        let more = if root { "" } else { "; as root it holds more" };
+        println!("{errors} parts could not be collected (see errors.txt in it){more}.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The parts of every network from the daemon; the name of this box's site
+/// (in the default network, else the first that has one) and the trunk
+/// ports and tunnels of all networks.
+async fn from_daemon(socket: &Path, bundle: &mut Bundle) -> (Option<String>, BTreeSet<String>) {
+    let mut site = None;
+    let mut ports = BTreeSet::new();
+    let client = match Client::connect(socket).await {
+        Ok((client, _)) => client,
+        Err(e) => {
+            bundle.error("the daemon", e);
+            return (site, ports);
+        }
+    };
+    let networks = match client.call::<Vec<NetworkInfo>>(Request::Networks).await {
+        Ok(list) => list.into_iter().map(|n| n.name).collect(),
+        Err(e) => {
+            bundle.error("the networks", e);
+            vec![api::DEFAULT_NETWORK.to_string()]
+        }
+    };
+    for name in networks {
+        let (dir, net) = if name == api::DEFAULT_NETWORK {
+            (String::new(), None)
+        } else {
+            (format!("networks/{name}/"), Some(name.clone()))
+        };
+        let client = client.clone().for_network(net);
+        let part = |file: &str| format!("{dir}{file}");
+        for request in NETWORK_REQUESTS {
+            match request {
+                Request::Status => match client.call::<Status>(request).await {
+                    Ok(st) => {
+                        if site.is_none() {
+                            site.clone_from(&st.site);
+                        }
+                        ports.extend(st.trunks.iter().map(|t| t.name.clone()));
+                        ports.extend(st.peers.iter().map(|p| p.port.clone()));
+                        bundle.json(&part(STATUS), &st);
+                        bundle.json(&part(CHECK), &check_json(&st));
+                    }
+                    Err(e) => bundle.error(&part(STATUS), e),
+                },
+                Request::Subscribe => match client.call::<Vec<Event>>(request).await {
+                    Ok(log) => bundle.json(&part(LOG), &log),
+                    Err(e) => bundle.error(&part(LOG), e),
+                },
+                Request::GetConfig => match client.call::<ConfigTexts>(request).await {
+                    Ok(cfg) => {
+                        if cfg.configured {
+                            bundle.add(&part(NETWORK), cfg.network);
+                        }
+                        bundle.add(&part(LOCAL), cfg.local);
+                    }
+                    Err(e) => bundle.error(&part(NETWORK), e),
+                },
+                _ => {}
+            }
+        }
+    }
+    (site, ports)
+}
+
+/// Writes the parts into a directory `stem` and that into the archive
+/// `path` (tar of the system; readable by its owner only), by way of a
+/// temporary directory.
+fn write_archive(path: &Path, stem: &str, parts: &[(String, Vec<u8>)]) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let random: u64 = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |d| d.as_nanos() as u64);
+    let tmp = std::env::temp_dir().join(format!(
+        ".wanderlan-support-{}-{random:x}",
+        std::process::id()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&tmp)
+        .with_context(|| format!("cannot create {}", tmp.display()))?;
+    let _gone = RemoveDir(tmp.clone());
+    let top = tmp.join(stem);
+    for (name, content) in parts {
+        let file = top.join(name);
+        if let Some(dir) = file.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .and_then(|mut f| f.write_all(content))
+            .with_context(|| format!("cannot write {}", file.display()))?;
+    }
+    let out = create_private(path)?;
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg("-")
+        .arg("-C")
+        .arg(&tmp)
+        .arg(stem)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        failed => {
+            let _ = std::fs::remove_file(path);
+            match failed {
+                Ok(s) => bail!("tar failed ({s})"),
+                Err(e) => bail!("cannot run tar: {e}"),
+            }
+        }
+    }
+}
+
+/// Removes a directory with what is in it when dropped.
+#[derive(Debug)]
+struct RemoveDir(PathBuf);
+
+impl Drop for RemoveDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What a command of the system gave.
+#[derive(Debug, Default)]
+struct Ran {
+    out: Vec<u8>,
+    /// Why there is not all of it: it could not run, did not end in time,
+    /// failed, or said something on stderr.
+    problem: Option<String>,
+}
+
+/// Runs a command of the system, at most [`RUN_LIMIT`].
+fn run(program: &str, args: &[&str]) -> Ran {
+    let spawned = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            return Ran {
+                out: Vec::new(),
+                problem: Some(format!("cannot run it: {e}")),
+            };
+        }
+    };
+    let out = drain(child.stdout.take());
+    let err = drain(child.stderr.take());
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < RUN_LIMIT => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out = out.join().unwrap_or_default();
+    let err = String::from_utf8_lossy(&err.join().unwrap_or_default())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let problem = match status {
+        None => Some(format!("it did not end within {} s", RUN_LIMIT.as_secs())),
+        // (systemctl status of a service that does not run: 3, and
+        // nothing on stderr.)
+        Some(_) if !err.is_empty() => Some(err),
+        Some(s) if !s.success() && out.is_empty() => Some(format!("it failed ({s})")),
+        Some(_) => None,
+    };
+    Ran { out, problem }
+}
+
+/// Reads a pipe to its end, beside the wait for its command.
+fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+/// True if this process runs as root.
+fn is_root() -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No part is a secret, nor comes from where the secrets are: the state
+    /// directory, the invitations, a backup.
+    #[test]
+    fn the_bundle_holds_nothing_secret() {
+        let names = COMMANDS
+            .iter()
+            .map(|(name, _, _)| *name)
+            .chain(FILES.iter().map(|(name, _)| *name))
+            .chain(PARTS.iter().copied());
+        for name in names {
+            for secret in ["identity", "invit", "backup", "secret", "key", "passphrase"] {
+                assert!(!name.contains(secret), "{name}");
+            }
+        }
+        for (name, program, args) in COMMANDS {
+            for word in std::iter::once(program).chain(args.iter()) {
+                assert!(
+                    !word.contains("/var/lib/wanderlan") && !word.contains("/etc/wanderlan"),
+                    "{name}: {word}"
+                );
+            }
+        }
+        for (name, path) in FILES {
+            assert!(!path.contains("wanderlan"), "{name}: {path}");
+        }
+        for request in NETWORK_REQUESTS {
+            assert!(
+                matches!(
+                    request,
+                    Request::Status | Request::Subscribe | Request::GetConfig
+                ),
+                "{request:?}"
+            );
+        }
+    }
+}
