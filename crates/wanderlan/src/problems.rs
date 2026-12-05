@@ -254,18 +254,21 @@ mod tests {
                 .any(|p| p.text.contains("shop") && p.short == "1 down")
         );
         // Peers on another version: one whose probes say none runs an
-        // older one, one not heard yet does not count.
+        // older one, one not heard yet does not count, nor one of the same
+        // release built from another commit.
         let mut status = status;
+        status.version = "0.1.0 (0f3e5d1)".into();
         status.peers[3].version = Some("0.0.9 (c463aa1)".into());
         status.peers[4].version = Some(String::new());
         status.peers[1].version = None;
+        status.peers[2].version = Some("0.1.0 (c463aa1-modified)".into());
         let all = problems(&status);
         let other = all.iter().find(|p| p.short == "2 other versions");
         assert_eq!(
             other.map(|p| (p.severity, p.text.as_str())),
             Some((
                 Severity::Warning,
-                "cabin runs 0.0.9 (c463aa1), shop runs an older version; this site runs 0.1.0: update every site to the same version"
+                "cabin runs 0.0.9 (c463aa1), shop runs an older version; this site runs 0.1.0 (0f3e5d1): update every site to the same version"
             ))
         );
     }

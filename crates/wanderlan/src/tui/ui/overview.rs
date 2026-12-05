@@ -408,8 +408,7 @@ fn peer_row(
         cells.push(Cell::from(peer.vlans.clone()));
     }
     if let Some(own) = own {
-        // The number only (the details have the commit).
-        let version = peer.version_label().split(' ').next().unwrap_or_default();
+        let version = peer.version_label();
         cells.push(Cell::from(if peer.other_version(own).is_some() {
             Span::styled(version.to_string(), theme::warn())
         } else {

@@ -523,12 +523,12 @@ pub struct Joined {
 }
 
 /// What to say where the site that let this one join (`via`) runs another
-/// version of wanderlan than this one (`theirs`; none: an older version
-/// that does not say).
+/// version of wanderlan than this one (`theirs`, another release: see
+/// [`crate::release`]; none: an older version that does not say).
 pub fn join_version_warning(via: &str, theirs: Option<&str>) -> Option<String> {
     let own = crate::version_line();
     let theirs = match theirs {
-        Some(v) if v == own => return None,
+        Some(v) if crate::release(v) == crate::release(own) => return None,
         Some(v) => format!("wanderlan {v}"),
         None => "an older version of wanderlan".into(),
     };
@@ -1177,22 +1177,24 @@ impl ShaperStatus {
 }
 
 impl PeerStatus {
-    /// The version of wanderlan the peer runs, for a column: `older` where
-    /// its probes say none, `-` while it is not known.
+    /// The release of wanderlan the peer runs, for a column (the details
+    /// have the commit): `older` where its probes say none, `-` while it is
+    /// not known.
     pub fn version_label(&self) -> &str {
         match self.version.as_deref() {
             None => "-",
             Some("") => "older",
-            Some(v) => v,
+            Some(v) => crate::release(v),
         }
     }
 
     /// The peer runs another version of wanderlan than this site (`own`,
-    /// [`Status::version`]): `office runs 1.1.40 (c463aa1)`, or `office
-    /// runs an older version` where its probes say none.
+    /// [`Status::version`]; another release, see [`crate::release`]):
+    /// `office runs 1.1.40 (c463aa1)`, or `office runs an older version`
+    /// where its probes say none.
     pub fn other_version(&self, own: &str) -> Option<String> {
         match self.version.as_deref()? {
-            v if v == own => None,
+            v if crate::release(v) == crate::release(own) => None,
             "" => Some(format!("{} runs an older version", self.name)),
             v => Some(format!("{} runs {v}", self.name)),
         }

@@ -2780,20 +2780,25 @@ impl Controller {
 
     /// A direct peer says in its probes which version of wanderlan it runs:
     /// kept for the status, and said in the log where it is another one
-    /// than this site's, or the same again after another one.
+    /// than this site's, or the same again after another one (another
+    /// release: the commit does not count, see [`wanderlan_core::release`]).
     fn peer_version(&mut self, peer: SiteId, version: String) {
+        use wanderlan_core::release;
         let before = self.runtime.peer_versions.insert(peer, version.clone());
-        if before.as_ref() == Some(&version) {
+        if before.as_deref().map(release) == Some(release(&version)) {
             return;
         }
         let label = self.peer_label(peer);
         let own = wanderlan_core::version_line();
-        if version == own {
+        if release(&version) == release(own) {
             if before.is_some() {
                 self.events.emit(
                     Level::Info,
                     Some(&label),
-                    format!("Site \"{label}\" runs wanderlan {own} now, as this site"),
+                    format!(
+                        "Site \"{label}\" runs wanderlan {} now, as this site",
+                        release(own)
+                    ),
                 );
             }
             return;

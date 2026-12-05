@@ -69,13 +69,25 @@ pub fn version_line() -> &'static str {
     &LINE
 }
 
+/// The release of a version as [`version_line`] gives it, without its
+/// commit: `1.0.2` of `1.0.2 (c463aa1)`. Sites are on the same version
+/// where their releases are the same, whatever commit they were built from
+/// (none known, `-modified`).
+pub fn release(version: &str) -> &str {
+    version
+        .split_once(" (")
+        .map_or(version, |(release, _)| release)
+}
+
 #[cfg(test)]
 mod version_tests {
-    use super::format_version;
+    use super::{format_version, release};
 
     #[test]
     fn the_version_names_its_commit() {
         assert_eq!(format_version("1.0.2", Some("c463aa1")), "1.0.2 (c463aa1)");
         assert_eq!(format_version("1.0.2", None), "1.0.2");
+        assert_eq!(release("1.0.2 (c463aa1-modified)"), "1.0.2");
+        assert_eq!(release("1.0.2"), "1.0.2");
     }
 }

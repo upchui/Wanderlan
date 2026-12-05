@@ -210,8 +210,8 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             Some(false) => "NO",
             None => "-",
         };
-        // The number only (the commit is in the tunnel's lines below).
-        let version = p.version_label().split(' ').next().unwrap_or_default();
+        // The release only (the commit is in the tunnel's lines below).
+        let version = p.version_label();
         println!(
             "{:<12} {:<aw$} {:<8} {:<4} {:>7} {:>8} {:>5} {:>5} {:>5} {:>10} {:>10}  {version:<8} {}",
             p.name,

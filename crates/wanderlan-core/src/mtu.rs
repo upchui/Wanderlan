@@ -424,7 +424,9 @@ pub mod wire {
     /// The version of wanderlan the request in `buf` says its sender runs,
     /// if its tag is valid for `keys` (the request's own tag is checked
     /// with [`verify_request`]); `None` also for a request without one (of
-    /// a version before it) and for one with control characters.
+    /// a version before it). It goes to a terminal: `?` for every
+    /// character not shown as it is ([`crate::text::shown_as_is`]), also
+    /// for an empty one (a version that says nothing is not an older one).
     pub fn version(buf: &[u8], keys: &PairKeys) -> Option<String> {
         let header = buf.get(..REQUEST_HEADER)?;
         let n = usize::from(*buf.get(REQUEST_HEADER + 4)?);
@@ -436,8 +438,11 @@ pub mod wire {
         {
             return None;
         }
-        let text = std::str::from_utf8(ext.get(5..)?).ok()?;
-        (!text.chars().any(char::is_control)).then(|| text.to_string())
+        let text: String = String::from_utf8_lossy(ext.get(5..)?)
+            .chars()
+            .map(crate::text::shown)
+            .collect();
+        Some(if text.is_empty() { "?".into() } else { text })
     }
 
     /// Encodes the reply of `responder` (this site) to `request`.
@@ -740,8 +745,9 @@ mod tests {
         assert_eq!(old.len(), wire::REQUEST_HEADER);
         assert_eq!(wire::version(&old, &ba), None);
         assert_eq!(wire::version(&request(1400, None), &ba), None);
-        // A longer version is cut (on a character), one with control
-        // characters is not taken.
+        // A longer version is cut (on a character); what a terminal does
+        // not show as it is becomes `?`, as does a version that says
+        // nothing (it is no older one).
         let long = "1.1.3 ".repeat(10);
         let cut = request(10, Some(&long));
         assert_eq!(cut.len(), wire::REQUEST_HEADER + wire::VERSION_LEN);
@@ -752,7 +758,14 @@ mod tests {
         let wide = "é".repeat(30);
         let cut = wire::version(&request(10, Some(&wide)), &ba).unwrap();
         assert_eq!(cut, "é".repeat(24));
-        assert_eq!(wire::version(&request(10, Some("1.1\x1b[2J")), &ba), None);
+        assert_eq!(
+            wire::version(&request(10, Some("1.1\x1b[2J\u{202e}")), &ba).as_deref(),
+            Some("1.1?[2J?")
+        );
+        assert_eq!(
+            wire::version(&request(10, Some("")), &ba).as_deref(),
+            Some("?")
+        );
     }
 
     #[test]

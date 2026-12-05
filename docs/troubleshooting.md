@@ -66,7 +66,9 @@
 * **"office runs 1.1.40; this site runs 1.1.42"** (`wanderlan status`, the
   status line of the terminal UI, `wanderlan check`, the log): a neighbour
   runs another version of wanderlan, as its probes say ("an older
-  version": its probes say none). The sites work together all the same;
+  version": its probes say none). The release counts, not the commit:
+  `1.1.42 (c463aa1)` and `1.1.42 (0f3e5d1)` are the same version. The
+  sites work together all the same;
   update every site to the same version. `wanderlan join` says the same of
   the site that let it join.
 * **"waiting for client … to connect"** on a server: no keepalive of the

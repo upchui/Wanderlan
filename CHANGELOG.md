@@ -10,6 +10,20 @@ UPnP and NAT-PMP for a local breakout; measurements in the terminal UI; under
 the PolyForm Noncommercial License from now on. Every commit from here on is
 1.1.x.
 
+### Sites of the same release run the same version, whatever their commit
+
+- A neighbour counted as another version where its version line differed
+  in any way: `1.1.42 (c463aa1)` beside `1.1.42 (0f3e5d1)`, a build of a
+  changed tree (`-modified`) or one without its commit. The status line
+  of the terminal UI, `wanderlan check` (exit code 1), `wanderlan status`
+  and the log warned, while the tables showed `1.1.42` beside `1.1.42`.
+  Only the release counts now, in all of them and in the warning of
+  `wanderlan join`; the details of a neighbour still show its commit.
+- A version in the probes with a character the terminal does not show as
+  it is (an escape sequence, a bidi control) made the neighbour look like
+  an older version. Such characters become `?` now; only a neighbour
+  whose probes say no version at all is an older one.
+
 ### The name of a device no longer reorders or hides what the terminal shows
 
 - The MAC table took the name of a DHCP request without its control
