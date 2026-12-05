@@ -46,6 +46,8 @@ rtnetlink = "0.24.0"
 tracing = "0.1.44"
 tracing-journald = "0.3.2"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# The width of a text on the terminal (wide CJK characters, emoji).
+unicode-width = "0.2.3"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -466,17 +466,19 @@ pub(crate) async fn macs(socket: &Path, filter: &[String], json: bool) -> Result
     };
     let header = ["MAC", "IP", "NAME", "VENDOR", "SITE", "PORT", "AGE"].map(str::to_string);
     let rows: Vec<[String; 7]> = list.iter().map(|e| cells(e)).collect();
-    let mut widths = header.clone().map(|h| h.chars().count());
+    // On the terminal (a wide character, as in a name, takes two columns).
+    let width = |text: &str| unicode_width::UnicodeWidthStr::width(text);
+    let mut widths = header.clone().map(|h| width(&h));
     for row in &rows {
         for (w, text) in widths.iter_mut().zip(row) {
-            *w = (*w).max(text.chars().count());
+            *w = (*w).max(width(text));
         }
     }
     let line = |row: &[String; 7]| {
         let texts: Vec<String> = row
             .iter()
             .zip(widths)
-            .map(|(text, w)| format!("{text:<w$}"))
+            .map(|(text, w)| format!("{text}{}", " ".repeat(w.saturating_sub(width(text)))))
             .collect();
         format!("  {}", texts.join("  ").trim_end())
     };

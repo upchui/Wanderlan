@@ -87,7 +87,7 @@ pub fn draw(frame: &mut Frame, state: &MacState, scroll: &list::Scroll, area: Re
             .zip(&widths)
             .enumerate()
             .map(|(c, (text, w))| {
-                let text = format!("{:<w$} ", list::fit(text, *w), w = usize::from(*w));
+                let text = format!("{} ", list::pad(text, *w));
                 if c == 3 {
                     Span::styled(text, theme::dim())
                 } else {

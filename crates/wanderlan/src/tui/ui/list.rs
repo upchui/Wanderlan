@@ -6,6 +6,7 @@ use std::cell::Cell;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState};
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 /// Scroll position of one list, kept from frame to frame (the frame only
 /// reads the [`App`](crate::tui::app::App), hence `Cell`).
@@ -128,9 +129,9 @@ pub fn scrollbar(
 }
 
 /// Column widths for a table whose rows are `width` columns wide: every
-/// column as wide as its header and its widest cell, at most its `max`;
-/// column `flex` gets what is left (at least its header). Columns are one
-/// apart.
+/// column as wide as its header and its widest cell on the terminal (a
+/// wide character takes two), at most its `max`; column `flex` gets what
+/// is left (at least its header). Columns are one apart.
 pub fn fit_widths(
     width: u16,
     headers: &[&str],
@@ -144,8 +145,8 @@ pub fn fit_widths(
         .map(|(c, h)| {
             rows.iter()
                 .filter_map(|r| r.get(c))
-                .map(|t| t.chars().count())
-                .chain(std::iter::once(h.chars().count()))
+                .map(|t| t.width())
+                .chain(std::iter::once(h.width()))
                 .max()
                 .unwrap_or_default()
                 .min(max.get(c).copied().unwrap_or(usize::MAX))
@@ -164,7 +165,7 @@ pub fn fit_widths(
         .enumerate()
         .map(|(c, w)| {
             let w = if c == flex {
-                rest.max(headers.get(c).map_or(0, |h| h.chars().count()))
+                rest.max(headers.get(c).map_or(0, |h| h.width()))
             } else {
                 *w
             };
@@ -173,13 +174,46 @@ pub fn fit_widths(
         .collect()
 }
 
-/// `text` in at most `width` characters, with `…` where it is cut.
+/// `text` in at most `width` columns of the terminal (a wide character
+/// takes two), with `…` where it is cut.
 pub fn fit(text: &str, width: u16) -> String {
     let width = usize::from(width);
-    if text.chars().count() <= width {
+    if text.width() <= width {
         return text.to_string();
     }
-    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    let room = width.saturating_sub(1);
+    let mut used = 0;
+    let mut out: String = text
+        .chars()
+        .take_while(|c| {
+            used += c.width().unwrap_or_default();
+            used <= room
+        })
+        .collect();
     out.push('…');
     out
+}
+
+/// `text` [`fit`] into `width` columns, filled up to them with spaces.
+pub fn pad(text: &str, width: u16) -> String {
+    let mut out = fit(text, width);
+    let rest = usize::from(width).saturating_sub(out.width());
+    out.extend(std::iter::repeat_n(' ', rest));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_characters_take_two_columns() {
+        let rows = vec![vec!["プリンター".to_string(), "x".to_string()]];
+        assert_eq!(fit_widths(40, &["NAME", "VENDOR"], &rows, &[20, 20], 1), [10, 29]);
+        assert_eq!(fit("プリンター", 10), "プリンター");
+        // Cut: what fits, with `…`, filled up to the width.
+        assert_eq!(fit("プリンター", 6), "プリ…");
+        assert_eq!(pad("プリンター", 6), "プリ… ");
+        assert_eq!(pad("nas", 6), "nas   ");
+    }
 }

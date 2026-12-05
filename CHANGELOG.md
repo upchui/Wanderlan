@@ -95,6 +95,9 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
   again when it changes, also when ieee-data is installed later; it was
   searched for every new vendor, and a missing file meant no vendors
   until the next restart.
+- The columns of the MAC table and of `wanderlan macs` stay in line with
+  names of wide characters (CJK, emoji): they are measured by the columns
+  they take on the terminal, not by their characters.
 
 ### VLANs get a class in the shaper of the tunnels
 
