@@ -11,7 +11,7 @@
 <g font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="14" fill="#d4d7dd" xml:space="preserve">
 <text x="0" y="12.8" fill="#56b6c2" font-weight="bold">$</text>
 <text x="16.8" y="12.8" fill="#56b6c2" textLength="134.4">wanderlan kernel</text>
-<text x="0" y="29.8" textLength="252">Linux 7.3.4-1-cachyos (x86_64)</text>
+<text x="0" y="29.8" textLength="252">Linux 7.3.7-2-cachyos (x86_64)</text>
 <text x="0" y="63.8" textLength="151.2">Bridge and tunnels</text>
 <text x="277.2" y="63.8" fill="#98c379" textLength="16.8">ok</text>
 <text x="294" y="63.8" textLength="344.4">: bridge with VLAN filtering, VXLAN, veth</text>
@@ -27,7 +27,7 @@
 <text x="294" y="131.8" textLength="268.8">: notrack for the tunnel packets</text>
 <text x="0" y="148.8" textLength="117.6">Local breakout</text>
 <text x="277.2" y="148.8" fill="#98c379" textLength="16.8">ok</text>
-<text x="294" y="148.8" textLength="294">: NAT, masquerading, policy routing</text>
+<text x="294" y="148.8" textLength="495.6">: NAT, masquerading, policy routing (the port forwards too)</text>
 <text x="0" y="165.8" textLength="260.4">Fast path of the local breakout</text>
 <text x="277.2" y="165.8" fill="#98c379" textLength="16.8">ok</text>
 <text x="294" y="165.8" textLength="512.4">: a flowtable for the established connections of the breakout</text>
@@ -36,64 +36,67 @@
 <text x="294" y="182.8" textLength="243.6">: cake on the tunnels (shape)</text>
 <text x="0" y="199.8" textLength="168">Direct packet access</text>
 <text x="277.2" y="199.8" fill="#98c379" textLength="16.8">ok</text>
-<text x="294" y="199.8" textLength="705.6">: the BPF programs read and write the frames directly; the service drops CAP_PERFMON</text>
-<text x="0" y="216.8" textLength="67.2">for good</text>
-<text x="0" y="233.8" textLength="75.6">TCX links</text>
-<text x="277.2" y="233.8" fill="#98c379" textLength="16.8">ok</text>
-<text x="294" y="233.8" textLength="714">, another way: the BPF programs hang on filters of cls_bpf: no BPF file system is mou</text>
-<text x="0" y="250.8" textLength="403.2">nted at /sys/fs/bpf (where the links are pinned)</text>
-<text x="0" y="284.8" textLength="67.2">Modules:</text>
-<text x="16.8" y="301.8" textLength="50.4">bridge</text>
+<text x="294" y="199.8" textLength="621.6">: the BPF programs read the frames directly and write them through helpers</text>
+<text x="0" y="216.8" textLength="75.6">TCX links</text>
+<text x="277.2" y="216.8" fill="#98c379" textLength="16.8">ok</text>
+<text x="294" y="216.8" textLength="714">, another way: the BPF programs hang on filters of cls_bpf: no BPF file system is mou</text>
+<text x="0" y="233.8" textLength="403.2">nted at /sys/fs/bpf (where the links are pinned)</text>
+<text x="0" y="267.8" textLength="67.2">Modules:</text>
+<text x="16.8" y="284.8" textLength="50.4">bridge</text>
+<text x="176.4" y="284.8" textLength="50.4">loaded</text>
+<text x="16.8" y="301.8" textLength="42">vxlan</text>
 <text x="176.4" y="301.8" textLength="50.4">loaded</text>
-<text x="16.8" y="318.8" textLength="42">vxlan</text>
+<text x="16.8" y="318.8" textLength="33.6">veth</text>
 <text x="176.4" y="318.8" textLength="50.4">loaded</text>
-<text x="16.8" y="335.8" textLength="33.6">veth</text>
+<text x="16.8" y="335.8" textLength="92.4">sch_ingress</text>
 <text x="176.4" y="335.8" textLength="50.4">loaded</text>
-<text x="16.8" y="352.8" textLength="92.4">sch_ingress</text>
+<text x="16.8" y="352.8" textLength="58.8">cls_bpf</text>
 <text x="176.4" y="352.8" textLength="50.4">loaded</text>
-<text x="16.8" y="369.8" textLength="58.8">cls_bpf</text>
+<text x="16.8" y="369.8" textLength="75.6">nf_tables</text>
 <text x="176.4" y="369.8" textLength="50.4">loaded</text>
-<text x="16.8" y="386.8" textLength="75.6">nf_tables</text>
+<text x="16.8" y="386.8" textLength="50.4">nft_ct</text>
 <text x="176.4" y="386.8" textLength="50.4">loaded</text>
-<text x="16.8" y="403.8" textLength="50.4">nft_ct</text>
+<text x="16.8" y="403.8" textLength="100.8">nf_conntrack</text>
 <text x="176.4" y="403.8" textLength="50.4">loaded</text>
-<text x="16.8" y="420.8" textLength="100.8">nf_conntrack</text>
+<text x="16.8" y="420.8" textLength="50.4">nf_nat</text>
 <text x="176.4" y="420.8" textLength="50.4">loaded</text>
-<text x="16.8" y="437.8" textLength="50.4">nf_nat</text>
+<text x="16.8" y="437.8" textLength="109.2">nft_chain_nat</text>
 <text x="176.4" y="437.8" textLength="50.4">loaded</text>
-<text x="16.8" y="454.8" textLength="109.2">nft_chain_nat</text>
+<text x="16.8" y="454.8" textLength="58.8">nft_nat</text>
 <text x="176.4" y="454.8" textLength="50.4">loaded</text>
-<text x="16.8" y="471.8" textLength="58.8">nft_nat</text>
+<text x="16.8" y="471.8" textLength="67.2">nft_masq</text>
 <text x="176.4" y="471.8" textLength="50.4">loaded</text>
-<text x="16.8" y="488.8" textLength="67.2">nft_masq</text>
+<text x="16.8" y="488.8" textLength="100.8">nft_fib_inet</text>
 <text x="176.4" y="488.8" textLength="50.4">loaded</text>
-<text x="16.8" y="505.8" textLength="100.8">nft_fib_inet</text>
+<text x="16.8" y="505.8" textLength="100.8">nft_fib_ipv4</text>
 <text x="176.4" y="505.8" textLength="50.4">loaded</text>
-<text x="16.8" y="522.8" textLength="100.8">nft_fib_ipv4</text>
+<text x="16.8" y="522.8" textLength="100.8">nft_fib_ipv6</text>
 <text x="176.4" y="522.8" textLength="50.4">loaded</text>
-<text x="16.8" y="539.8" textLength="100.8">nft_fib_ipv6</text>
+<text x="16.8" y="539.8" textLength="109.2">nf_flow_table</text>
 <text x="176.4" y="539.8" textLength="50.4">loaded</text>
-<text x="16.8" y="556.8" textLength="109.2">nf_flow_table</text>
-<text x="176.4" y="556.8" textLength="50.4">loaded</text>
-<text x="16.8" y="573.8" textLength="210">nf_flow_table_inet loaded</text>
-<text x="16.8" y="590.8" textLength="134.4">nft_flow_offload</text>
+<text x="16.8" y="556.8" textLength="210">nf_flow_table_inet loaded</text>
+<text x="16.8" y="573.8" textLength="134.4">nft_flow_offload</text>
+<text x="176.4" y="573.8" textLength="50.4">loaded</text>
+<text x="16.8" y="590.8" textLength="67.2">sch_cake</text>
 <text x="176.4" y="590.8" textLength="50.4">loaded</text>
-<text x="16.8" y="607.8" textLength="67.2">sch_cake</text>
-<text x="176.4" y="607.8" textLength="50.4">loaded</text>
-<text x="0" y="624.8" textLength="310.8">Kernel configuration: /proc/config.gz</text>
-<text x="0" y="658.8" textLength="218.4">BPF programs of wanderlan:</text>
-<text x="16.8" y="675.8" textLength="33.6">eth1</text>
+<text x="0" y="607.8" textLength="310.8">Kernel configuration: /proc/config.gz</text>
+<text x="0" y="641.8" textLength="218.4">BPF programs of wanderlan:</text>
+<text x="16.8" y="658.8" textLength="33.6">eth0</text>
+<text x="159.6" y="658.8" textLength="58.8">ingress</text>
+<text x="235.2" y="658.8" textLength="58.8">cls_bpf</text>
+<text x="310.8" y="658.8" textLength="134.4">wl i824fcbe5 ecn</text>
+<text x="16.8" y="675.8" textLength="50.4">trunk0</text>
 <text x="159.6" y="675.8" textLength="58.8">ingress</text>
 <text x="235.2" y="675.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="675.8" textLength="134.4">wl if9d2d398 ecn</text>
-<text x="16.8" y="692.8" textLength="126">vxjriruaalv2fmg</text>
+<text x="310.8" y="675.8" textLength="151.2">wl i9141dcf7 neigh</text>
+<text x="16.8" y="692.8" textLength="126">vx3bmbhigw27pry</text>
 <text x="159.6" y="692.8" textLength="50.4">egress</text>
 <text x="235.2" y="692.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="692.8" textLength="218.4">wl ed9885662 mss=1406/1386</text>
-<text x="16.8" y="709.8" textLength="126">vxjriruaalv2fmg</text>
+<text x="310.8" y="692.8" textLength="218.4">wl e73b4c092 mss=1406/1386</text>
+<text x="16.8" y="709.8" textLength="126">vx3bmbhigw27pry</text>
 <text x="159.6" y="709.8" textLength="58.8">ingress</text>
 <text x="235.2" y="709.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="709.8" textLength="218.4">wl i0910dfbf mss=1406/1386</text>
+<text x="310.8" y="709.8" textLength="268.8">wl iad02b957 mss=1406/1386 neigh</text>
 <text x="0" y="743.8" textLength="252">wanderlan runs on this kernel.</text>
 <text x="0" y="760.8" fill="#56b6c2" font-weight="bold">$</text>
 </g>

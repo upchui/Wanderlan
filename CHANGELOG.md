@@ -18,6 +18,10 @@ the PolyForm Noncommercial License from now on. Every commit from here on is
 - The details of a neighbour (`peer.svg`) and `wanderlan status`
   (`cli-status.svg`) show the version it runs, the status the version of
   the daemon too.
+- `wanderlan kernel` and `wanderlan perf` (`cli-kernel.svg`,
+  `cli-perf.svg`) are captured anew in the same run: the programs that
+  learn the devices on the trunk ports, the port forwards of the local
+  breakout and the hint on IP fragments.
 - `scripts/screenshots.sh cli` renamed the second site right after the
   first and failed where the sync had not brought it that change yet
   (the rename was refused as outdated); it tries again for 30 s now.
