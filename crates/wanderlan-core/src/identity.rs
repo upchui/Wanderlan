@@ -8,13 +8,16 @@
 //!
 //! * the VNI of its VXLAN tunnel (the kernel drops frames with another one),
 //! * the probe key (an HMAC tag on every probe: the peer proves that it
-//!   holds its private key) and
-//! * the sync key (an HMAC tag on the configuration exchange).
+//!   holds its private key),
+//! * the sync key (an HMAC tag on the configuration exchange),
+//! * the key of the encrypted probes (XChaCha20-Poly1305) and
+//! * the preshared key of the tunnel's WireGuard peer.
 //!
 //! The VNI travels in every tunnel packet; it tells boxes apart (a second
-//! box behind the same NAT, a cloned machine) but is no secret. The HMAC keys
-//! never travel. Nothing here encrypts: confidentiality is the job of the
-//! transport network (a VPN).
+//! box behind the same NAT, a cloned machine) but is no secret. The other
+//! keys never travel. The WireGuard devices of a site have a key pair of
+//! their own, derived from the identity ([`Identity::wireguard_secret`]):
+//! the key that signs never goes into the kernel.
 //!
 //! A site also signs with its key pair ([`Identity::sign`], XEdDSA, see
 //! [`crate::xeddsa`]): every site checks a signature with the identity
@@ -29,6 +32,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize as _;
 
 /// Bytes of a public or private key.
 pub const KEY_LEN: usize = 32;
@@ -44,6 +48,8 @@ pub type Tag = [u8; TAG_LEN];
 
 /// Salt of the key derivation; a new version changes every derived key.
 const SALT: &[u8] = b"wanderlan identity v1";
+/// Salt of the WireGuard key of a site ([`Identity::wireguard_secret`]).
+const WIREGUARD_SALT: &[u8] = b"wanderlan wireguard v1";
 
 /// The identity of a site: its X25519 public key.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -254,6 +260,26 @@ impl Identity {
         crate::xeddsa::sign(self.secret.as_bytes(), message, random)
     }
 
+    /// The private key of this site's WireGuard devices: HKDF-SHA256 of the
+    /// identity's private key, so that the key that signs never goes into
+    /// the kernel. The raw bytes; WireGuard clamps them, as X25519 does
+    /// ([`Self::wireguard_public`]).
+    pub fn wireguard_secret(&self) -> [u8; KEY_LEN] {
+        let hkdf = Hkdf::<Sha256>::new(Some(WIREGUARD_SALT), self.secret.as_bytes());
+        let mut out = [0u8; KEY_LEN];
+        // 32 bytes are far below what HKDF-SHA256 gives (255 * 32): never
+        // an error.
+        let _ = hkdf.expand(b"private key", &mut out);
+        out
+    }
+
+    /// The public key of [`Self::wireguard_secret`] (X25519 with the base
+    /// point): what the peers put into their WireGuard devices for this
+    /// site.
+    pub fn wireguard_public(&self) -> [u8; KEY_LEN] {
+        PublicKey::from(&StaticSecret::from(self.wireguard_secret())).to_bytes()
+    }
+
     /// The keys of the tunnel to `peer`. `None` for this site's own identity
     /// and for keys no real peer has (a low-order point gives a shared
     /// secret everybody knows).
@@ -279,7 +305,13 @@ impl Identity {
         let mut vni = [0u8; 3];
         let mut probe = [0u8; KEY_LEN];
         let mut sync = [0u8; KEY_LEN];
-        if !(expand(b"vni", &mut vni) && expand(b"probe", &mut probe) && expand(b"sync", &mut sync))
+        let mut probe_aead = [0u8; KEY_LEN];
+        let mut wireguard_psk = [0u8; KEY_LEN];
+        if !(expand(b"vni", &mut vni)
+            && expand(b"probe", &mut probe)
+            && expand(b"sync", &mut sync)
+            && expand(b"wlp4", &mut probe_aead)
+            && expand(b"wireguard psk", &mut wireguard_psk))
         {
             return None;
         }
@@ -288,6 +320,8 @@ impl Identity {
             vni: u32::from_be_bytes([0, vni[0], vni[1], vni[2]]).max(1),
             probe: Hmac::<Sha256>::new_from_slice(&probe).ok()?,
             sync: Hmac::<Sha256>::new_from_slice(&sync).ok()?,
+            probe_aead,
+            wireguard_psk,
         })
     }
 }
@@ -297,6 +331,36 @@ impl fmt::Debug for Identity {
         f.debug_struct("Identity")
             .field("id", &self.id)
             .finish_non_exhaustive()
+    }
+}
+
+/// A private key of a WireGuard device ([`Identity::wireguard_secret`]), on
+/// its way into the kernel: wiped when it is dropped, never in the debug
+/// output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WgSecret([u8; KEY_LEN]);
+
+impl WgSecret {
+    /// The key with these bytes.
+    pub const fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// The key bytes.
+    pub const fn as_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+}
+
+impl Drop for WgSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for WgSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WgSecret(..)")
     }
 }
 
@@ -314,12 +378,14 @@ pub enum PeerIdentity {
 }
 
 /// The keys of the tunnel between two sites. The HMAC states are keyed once;
-/// every tag clones them.
+/// every tag clones them. The raw keys are wiped when they are dropped.
 #[derive(Clone)]
 pub struct PairKeys {
     vni: u32,
     probe: Hmac<Sha256>,
     sync: Hmac<Sha256>,
+    probe_aead: [u8; KEY_LEN],
+    wireguard_psk: [u8; KEY_LEN],
 }
 
 impl PairKeys {
@@ -346,6 +412,25 @@ impl PairKeys {
     /// True if `tag` is the sync tag over `parts` (constant time).
     pub fn sync_verify(&self, parts: &[&[u8]], tag: &[u8]) -> bool {
         verify(&self.sync, parts, tag)
+    }
+
+    /// The key of the encrypted probes (XChaCha20-Poly1305, `WLP4`); the
+    /// same at both ends.
+    pub const fn probe_aead_key(&self) -> &[u8; KEY_LEN] {
+        &self.probe_aead
+    }
+
+    /// The preshared key of the WireGuard peer of the tunnel, on top of
+    /// the key pairs of the devices; the same at both ends.
+    pub const fn wireguard_psk(&self) -> &[u8; KEY_LEN] {
+        &self.wireguard_psk
+    }
+}
+
+impl Drop for PairKeys {
+    fn drop(&mut self) {
+        self.probe_aead.zeroize();
+        self.wireguard_psk.zeroize();
     }
 }
 
@@ -588,6 +673,29 @@ mod tests {
         assert!(ba.probe_verify(&parts, &tag));
         assert!(!ba.sync_verify(&parts, &tag), "probe and sync keys differ");
         assert!(ba.sync_verify(&parts, &ab.sync_tag(&parts)));
+    }
+
+    #[test]
+    fn the_wireguard_keys_and_the_new_pair_keys_derive_the_same_everywhere() {
+        let (a, b) = (identity(1), identity(2));
+        let secret = a.wireguard_secret();
+        assert_eq!(secret, identity(1).wireguard_secret(), "deterministic");
+        assert_ne!(&secret, a.secret.as_bytes(), "not the identity's key");
+        assert_ne!(secret, b.wireguard_secret());
+        assert_eq!(
+            a.wireguard_public(),
+            x25519_dalek::x25519(secret, x25519_dalek::X25519_BASEPOINT_BYTES)
+        );
+        assert_ne!(&a.wireguard_public(), a.id().as_bytes());
+        let (ab, ba) = (a.pair(&b.id()).unwrap(), b.pair(&a.id()).unwrap());
+        assert_eq!(ab.probe_aead_key(), ba.probe_aead_key());
+        assert_eq!(ab.wireguard_psk(), ba.wireguard_psk());
+        assert_ne!(ab.probe_aead_key(), ab.wireguard_psk());
+        let ac = a.pair(&identity(3).id()).unwrap();
+        assert_ne!(ab.wireguard_psk(), ac.wireguard_psk());
+        let key = WgSecret::from_bytes(secret);
+        assert_eq!(key.as_bytes(), &secret);
+        assert_eq!(format!("{key:?}"), "WgSecret(..)");
     }
 
     #[test]

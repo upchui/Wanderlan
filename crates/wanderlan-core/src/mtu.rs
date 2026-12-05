@@ -37,6 +37,17 @@ pub const PROBE_MIN: u16 = 576;
 pub const PROBE_MAX: u16 = 1500 + ETHERNET_VLAN + VXLAN + UDP + OUTER_IP;
 /// Largest MSS that makes sense with the 1500-byte inner MTU.
 pub const MSS_LIMIT: u16 = 1500 - INNER_IP_TCP;
+/// What WireGuard adds to a packet besides its outer IP and UDP headers:
+/// the header of a data message (type, receiver index, counter: 16 bytes)
+/// and the Poly1305 tag (16 bytes).
+pub const WIREGUARD: u16 = 32;
+/// The most WireGuard pads a packet with: it fills it up to a multiple of
+/// 16 bytes (never beyond the MTU of its device).
+pub const WIREGUARD_PADDING: u16 = 15;
+/// The MTU of a WireGuard device of wanderlan: a full 1500-byte inner
+/// packet in the VXLAN tunnel inside it (over IPv6, between the inner
+/// addresses).
+pub const WIREGUARD_MTU: u16 = 1500 + Family::V6.encap();
 
 /// The family of the outer packets of a tunnel: that of the addresses of
 /// its two sites (one family per network). It sets the sizes of the outer
@@ -124,6 +135,58 @@ impl Family {
             Self::V4 => "IPv4",
             Self::V6 => "IPv6",
         }
+    }
+}
+
+/// How the packets of a tunnel are wrapped on the path: the family of the
+/// outer packets and whether the VXLAN tunnel runs inside WireGuard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Encap {
+    /// The family of the packets on the path.
+    pub family: Family,
+    /// The VXLAN tunnel runs inside WireGuard: its packets (always IPv6,
+    /// between the inner addresses) are encrypted into WireGuard packets
+    /// of `family`.
+    pub wireguard: bool,
+}
+
+impl Encap {
+    /// A tunnel in the clear.
+    pub const fn plain(family: Family) -> Self {
+        Self {
+            family,
+            wireguard: false,
+        }
+    }
+
+    /// Bytes between the inner IP packet and the packet on the path, at
+    /// most. In the clear [`Family::encap`] (54 or 74). Through WireGuard
+    /// the outer IP and UDP headers (28 or 48), [`WIREGUARD`] (32), up to
+    /// [`WIREGUARD_PADDING`] (15) and the VXLAN tunnel inside over IPv6
+    /// (74): 149 or 169.
+    pub const fn overhead(self) -> u16 {
+        if self.wireguard {
+            self.family.ip_udp() + WIREGUARD + WIREGUARD_PADDING + Family::V6.encap()
+        } else {
+            self.family.encap()
+        }
+    }
+
+    /// Overhead between path MTU and MSS: [`Self::overhead`] and the inner
+    /// IPv4 and TCP headers (94 or 114; 189 or 209 through WireGuard).
+    pub const fn mss_overhead(self) -> u16 {
+        self.overhead() + INNER_IP_TCP
+    }
+
+    /// IPv4 MSS for a path MTU through such a tunnel.
+    pub fn mss_for_pmtu(self, pmtu: u16) -> u16 {
+        pmtu.saturating_sub(self.mss_overhead()).min(MSS_LIMIT)
+    }
+
+    /// The path MTU from which a full 1500-byte inner packet never
+    /// fragments: 1500 and [`Self::overhead`].
+    pub const fn probe_max(self) -> u16 {
+        1500 + self.overhead()
     }
 }
 
@@ -603,6 +666,29 @@ mod tests {
         assert_eq!(Family::of(Ipv6Addr::LOCALHOST.into()), v6);
         let mapped = Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped();
         assert_eq!(Family::of(mapped.into()), v4);
+    }
+
+    #[test]
+    fn sizes_through_wireguard() {
+        let wireguard = |family| Encap {
+            family,
+            wireguard: true,
+        };
+        for family in [Family::V4, Family::V6] {
+            let plain = Encap::plain(family);
+            assert_eq!(plain.overhead(), family.encap());
+            assert_eq!(plain.mss_overhead(), family.mss_overhead());
+            assert_eq!(plain.probe_max(), family.probe_max());
+        }
+        let (v4, v6) = (wireguard(Family::V4), wireguard(Family::V6));
+        assert_eq!((v4.overhead(), v6.overhead()), (149, 169));
+        assert_eq!((v4.mss_overhead(), v6.mss_overhead()), (189, 209));
+        assert_eq!(v4.mss_for_pmtu(1500), 1311);
+        assert_eq!(v6.mss_for_pmtu(v6.probe_max()), MSS_LIMIT);
+        assert_eq!(WIREGUARD_MTU, 1574);
+        // A full packet of the device in its WireGuard packet: no padding
+        // beyond the device's MTU, so at most the overhead.
+        assert!(Family::V4.ip_udp() + WIREGUARD + WIREGUARD_MTU <= v4.probe_max());
     }
 
     #[test]

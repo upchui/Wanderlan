@@ -8,7 +8,7 @@ use crate::config::{
     SHAPE_MIN, Shape, TunnelMode,
 };
 use crate::forwarding;
-use crate::identity::{PeerIdentity, SiteId};
+use crate::identity::{KEY_LEN, PeerIdentity, SiteId, WgSecret};
 use crate::mtu;
 use crate::sys::breakout::{BreakoutSpec, Egress, Uplinks, conf};
 use crate::sys::nft::{DhcpRule, MssRule, PortDir, SplitRule};
@@ -254,6 +254,13 @@ pub struct Runtime {
     /// What the probes found about the identity of the peers with a key. A
     /// tunnel with a key comes up only once its peer is confirmed.
     pub identity: BTreeMap<SiteId, PeerIdentity>,
+    /// The private key of this site's WireGuard device
+    /// ([`crate::identity::Identity::wireguard_secret`]); `None`: no
+    /// encrypted tunnel can come up.
+    pub wg_private: Option<WgSecret>,
+    /// The public WireGuard keys of the peers, as their encrypted probes
+    /// tell them. An encrypted tunnel waits for the key of its peer.
+    pub wg_keys: BTreeMap<SiteId, [u8; KEY_LEN]>,
     /// Where the tunnel packets of the clients of this site come from (the
     /// NAT in front of them chooses the port; over IPv6 a stateful firewall
     /// lets the server's packets in only from there), learned from their

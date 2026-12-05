@@ -22,10 +22,17 @@ fn load_texts(network: &str, local: &str) -> Result<(Loaded, Vec<Diagnostic>), V
 }
 
 /// The ports a site with these takes that no other network of the box may
-/// have: its control port, its tunnel port and the one above it (the end
-/// of the range of source ports a tunnel through NAT sends from).
-fn own_ports(control: u16, tunnel: u16) -> [u16; 3] {
-    [control, tunnel, tunnel.saturating_add(1)]
+/// have: its control port, its tunnel port, the one above it (its
+/// WireGuard device; also the end of the range of source ports a tunnel
+/// through NAT sends from) and the one above that (the VXLAN tunnels inside
+/// WireGuard). The networks of a box are 10 ports apart.
+fn own_ports(control: u16, tunnel: u16) -> [u16; 4] {
+    [
+        control,
+        tunnel,
+        config::wireguard_port_for(tunnel),
+        config::inner_port_for(tunnel),
+    ]
 }
 
 fn invalid(diagnostics: Vec<Diagnostic>) -> ApiError {

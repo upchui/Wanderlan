@@ -18,6 +18,9 @@
 //! needs to reach its uplink.
 
 use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
+
+use sha2::{Digest as _, Sha256};
 
 use crate::config::{Network, Site, VlanSet};
 use crate::identity::{IFNAME_PART_LEN, SiteId};
@@ -32,6 +35,37 @@ pub const DEFAULT_TAG: char = 'x';
 /// True for a tag of a network in interface names.
 pub fn is_tag(c: char) -> bool {
     c.is_ascii_lowercase() || c.is_ascii_digit()
+}
+
+/// Prefix of the WireGuard device of a network (`wlg` and its tag), which
+/// carries the encrypted tunnels of the network.
+pub const WIREGUARD_PREFIX: &str = "wlg";
+
+/// The name of the WireGuard device of the network with `tag`: `wlgx` in
+/// the default network. One per network: the keys of a box differ from
+/// network to network (they derive from its identity there).
+pub fn wireguard_name(tag: char) -> String {
+    format!("{WIREGUARD_PREFIX}{tag}")
+}
+
+/// Start of the inner addresses ([`inner_address`]): a ULA (`fd`), then
+/// `wl` in ASCII.
+const INNER_PREFIX: [u8; 3] = [0xfd, 0x77, 0x6c];
+
+/// The address of the site `id` on the WireGuard device of its network
+/// (`fd77:6c…`, an IPv6 ULA, one /128 per site): the VXLAN tunnels inside
+/// WireGuard run between these. The other 13 bytes are the start of a
+/// SHA-256 of the identity: every site computes those of the others, and
+/// a box has another one in each network (another identity).
+pub fn inner_address(id: &SiteId) -> Ipv6Addr {
+    let mut hash = Sha256::new();
+    hash.update(b"wanderlan inner address v1");
+    hash.update(id.as_bytes());
+    let digest: [u8; 32] = hash.finalize().into();
+    let mut bytes = [0u8; 16];
+    bytes[..INNER_PREFIX.len()].copy_from_slice(&INNER_PREFIX);
+    bytes[INNER_PREFIX.len()..].copy_from_slice(&digest[..16 - INNER_PREFIX.len()]);
+    Ipv6Addr::from(bytes)
 }
 
 /// The tag of the network whose tunnel interface `name` is, if it is one:
@@ -602,5 +636,20 @@ mod tests {
         assert_eq!(tunnel_vlans(&network, id("marcel"), id("site2")), None);
         network.set_tunnel_limit(id("alex"), id("dc"), None);
         assert!(network.tunnels.is_empty());
+    }
+
+    #[test]
+    fn the_wireguard_device_and_the_inner_addresses() {
+        assert_eq!(wireguard_name(DEFAULT_TAG), "wlgx");
+        assert!(!is_tunnel_name(&wireguard_name('a')));
+        let a = SiteId::from_bytes([1; 32]);
+        let inner = inner_address(&a);
+        assert_eq!(inner, inner_address(&SiteId::from_bytes([1; 32])));
+        assert_ne!(inner, inner_address(&SiteId::from_bytes([2; 32])));
+        assert!(inner.to_string().starts_with("fd77:6c"), "{inner}");
+        assert!(inner.is_unique_local());
+        let hashed = [b"wanderlan inner address v1".as_slice(), a.as_bytes()].concat();
+        let digest: [u8; 32] = <Sha256 as sha2::Digest>::digest(hashed).into();
+        assert_eq!(inner.octets()[3..], digest[..13]);
     }
 }

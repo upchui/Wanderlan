@@ -248,7 +248,8 @@ impl ProbeConfig {
         let mut ports: Vec<u16> = self.bind.map(|b| b.port()).into_iter().collect();
         if let Some(own) = self.ports {
             ports.push(own.tunnel);
-            ports.push(own.tunnel.saturating_add(1));
+            ports.push(wanderlan_core::config::wireguard_port_for(own.tunnel));
+            ports.push(wanderlan_core::config::inner_port_for(own.tunnel));
         }
         ports.extend(self.former.iter().map(SocketAddr::port));
         ports.extend(self.other_ports.iter().copied());
