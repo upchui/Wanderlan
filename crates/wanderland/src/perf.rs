@@ -14,9 +14,11 @@
 //! and as WireGuard does, every datagram). Looked at once: the receive
 //! queues of the NICs the traffic comes in at, what the network cards take
 //! over of the tunnel packets (`offload`), the path MTU to the peers,
-//! connection tracking, bridge netfilter and the CPU type of a VM.
+//! connection tracking, bridge netfilter, the packet sockets for all
+//! protocols (`/proc/net/packet`) and the CPU type of a VM.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
 use wanderlan_core::api::{Finding, FindingLevel, Perf};
@@ -63,6 +65,13 @@ const REQUEUES: u64 = 100;
 /// as full: a queue that stands in front of the card, not one that fills
 /// in bursts (below 1 in 1000).
 const REQUEUES_PER_MILLE: u64 = 5;
+/// The protocol of a packet socket for all protocols (`ETH_P_ALL`).
+const ETH_P_ALL: u16 = 3;
+/// Packets per second an interface sends from which a packet socket for
+/// all protocols on it is worth naming: the kernel copies each of them for
+/// it, about 1.2 µs per copy in the VMs of a lab, so 10 000 cost about 1 %
+/// of a core.
+const TAP_TX: u64 = 10_000;
 /// Flags a generic CPU type of a VM lacks that cost per packet: PCID and
 /// INVPCID spare flushing the TLB at every system call and interrupt under
 /// PTI, AES-NI and AVX speed up the crypto.
@@ -426,6 +435,172 @@ fn send_queue_findings(cards: &[SendQueue], seconds: u32, cpus: u32) -> Vec<Find
             })
         })
         .collect()
+}
+
+/// A packet socket of `/proc/net/packet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PacketSocket {
+    /// Its protocol ([`ETH_P_ALL`]: all).
+    proto: u16,
+    /// The interface it is bound to (0: all).
+    ifindex: u32,
+    /// It gets packets (its hook is in place).
+    running: bool,
+    /// Its inode (`socket:[N]` in `/proc/<pid>/fd`).
+    inode: u64,
+}
+
+/// The packet sockets in the text of `/proc/net/packet`: `sk RefCnt Type
+/// Proto Iface R Rmem User Inode`, the protocol in hex.
+fn packet_sockets(text: &str) -> Vec<PacketSocket> {
+    text.lines()
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split_whitespace().collect();
+            let &[_, _, _, proto, ifindex, running, _, _, inode, ..] = columns.as_slice() else {
+                return None;
+            };
+            Some(PacketSocket {
+                proto: u16::from_str_radix(proto, 16).ok()?,
+                ifindex: ifindex.parse().ok()?,
+                running: running == "1",
+                inode: inode.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// A packet socket for all protocols that copies what the box sends where
+/// it sends much (see [`taps`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Tap {
+    /// Its inode.
+    inode: u64,
+    /// The interface it is bound to; `None`: all of them.
+    iface: Option<String>,
+    /// The interface that sent the most of those it copies, and its packets
+    /// per second.
+    busiest: (String, u64),
+}
+
+/// The packet sockets for all protocols for which the kernel copies every
+/// packet an interface sends (`dev_queue_xmit_nit`, before the packet goes
+/// to the card), where that sent at least [`TAP_TX`] per second (`sent`:
+/// interface index → name and packets per second, the transport and the
+/// trunks with their cards). One on all interfaces sees every one of them.
+/// Those of this process (`own`) are left out: its taps ignore what the box
+/// sends.
+fn taps(
+    sockets: &[PacketSocket],
+    own: &BTreeSet<u64>,
+    sent: &BTreeMap<u32, (String, u64)>,
+) -> Vec<Tap> {
+    sockets
+        .iter()
+        .filter(|s| s.proto == ETH_P_ALL && s.running && !own.contains(&s.inode))
+        .filter_map(|s| {
+            let busiest = if s.ifindex == 0 {
+                sent.values().max_by_key(|(_, rate)| *rate)?
+            } else {
+                sent.get(&s.ifindex)?
+            };
+            (busiest.1 >= TAP_TX).then(|| Tap {
+                inode: s.inode,
+                iface: (s.ifindex != 0).then(|| busiest.0.clone()),
+                busiest: busiest.clone(),
+            })
+        })
+        .collect()
+}
+
+/// What `perf` says of `taps`, with the programs that hold them where they
+/// are known (`owners`: inode → program).
+fn tap_findings(taps: &[Tap], owners: &BTreeMap<u64, String>) -> Vec<Finding> {
+    taps.iter()
+        .map(|t| {
+            let owner = owners.get(&t.inode);
+            let who = owner.map_or("A program", String::as_str);
+            let (card, rate) = &t.busiest;
+            let text = match &t.iface {
+                Some(iface) => format!(
+                    "{who} holds a packet socket for all protocols on {iface}: the kernel copies every packet the box sends there for it ({rate} packets/s while watching)"
+                ),
+                None => format!(
+                    "{who} holds a packet socket for all protocols on all interfaces: the kernel copies every packet the box sends, on every interface (a tunnel packet up to three times; {card} sent {rate} packets/s while watching)"
+                ),
+            };
+            let on = t
+                .iface
+                .as_ref()
+                .map_or_else(String::new, |iface| format!(" on {iface}"));
+            let name = if owner.is_some() {
+                ""
+            } else {
+                "; `ss -0 -p` names the program"
+            };
+            Finding {
+                level: FindingLevel::Hint,
+                text,
+                fix: Some(format!(
+                    "if it is a DHCP client: a static address{on}, or a DHCP client that keeps no such socket once it has its address{name}"
+                )),
+            }
+        })
+        .collect()
+}
+
+/// The inodes of the sockets in the directory `fd` of a process
+/// (`socket:[N]`).
+fn socket_inodes(fd: &Path) -> BTreeSet<u64> {
+    std::fs::read_dir(fd)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let link = std::fs::read_link(e.path()).ok()?;
+                    link.to_str()?
+                        .strip_prefix("socket:[")?
+                        .strip_suffix(']')?
+                        .parse()
+                        .ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The programs that hold the sockets `inodes`, as `name (pid N)`, of the
+/// processes this one may look at (in the unit of the daemon only itself:
+/// `ProtectProc=invisible`, no `CAP_SYS_PTRACE`).
+fn socket_owners(inodes: &BTreeSet<u64>) -> BTreeMap<u64, String> {
+    let mut out = BTreeMap::new();
+    if inodes.is_empty() {
+        return out;
+    }
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for p in processes.filter_map(Result::ok) {
+        let Some(pid) = p.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        for inode in socket_inodes(&p.path().join("fd")) {
+            if inodes.contains(&inode) {
+                let comm = std::fs::read_to_string(p.path().join("comm")).unwrap_or_default();
+                out.entry(inode)
+                    .or_insert_with(|| format!("{} (pid {pid})", comm.trim()));
+            }
+        }
+    }
+    out
+}
+
+/// The index of interface `name`, where it is there.
+fn ifindex(name: &str) -> Option<u32> {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// The tunnel packets per second, with WireGuard's where it carried any:
@@ -943,10 +1118,7 @@ async fn read_shapes(
     let state = sys?.shape_state().await;
     let indexes = names
         .iter()
-        .filter_map(|n| {
-            let index = std::fs::read_to_string(format!("/sys/class/net/{n}/ifindex"));
-            Some((n.clone(), index.ok()?.trim().parse().ok()?))
-        })
+        .filter_map(|n| Some((n.clone(), ifindex(n)?)))
         .collect();
     Some((state, indexes))
 }
@@ -1313,6 +1485,27 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             .collect();
         findings.extend(send_queue_findings(&queues, seconds, cpus));
     }
+
+    // Packet sockets for all protocols, which cost a copy of every packet
+    // the box sends: on the transport, a trunk or a card below them, or on
+    // all interfaces. Those of this process before and after reading the
+    // list (a tap may open or close meanwhile).
+    let sent: BTreeMap<u32, (String, u64)> = input
+        .underlay
+        .iter()
+        .chain(&input.trunks)
+        .chain(&cards)
+        .filter_map(|n| {
+            let tx = links.get(n).or_else(|| counted.get(n))?.tx;
+            Some((ifindex(n)?, (n.clone(), tx / u64::from(seconds.max(1)))))
+        })
+        .collect();
+    let mut own = socket_inodes(Path::new("/proc/self/fd"));
+    let sockets = packet_sockets(&std::fs::read_to_string("/proc/net/packet").unwrap_or_default());
+    own.extend(socket_inodes(Path::new("/proc/self/fd")));
+    let costly = taps(&sockets, &own, &sent);
+    let owners = socket_owners(&costly.iter().map(|t| t.inode).collect());
+    findings.extend(tap_findings(&costly, &owners));
 
     // Split outside.
     let made = delta("Ip.FragCreates") + delta("Ip6FragCreates");
@@ -1934,6 +2127,77 @@ mod tests {
                 .is_some_and(|f| f.text.contains("full 12660 times")),
             "{found:?}"
         );
+    }
+
+    /// The packet sockets for all protocols that copy what the box sends
+    /// (dhcpcd's on the uplink of a Proxmox lab); the daemon's own taps
+    /// ignore it.
+    #[test]
+    fn packet_sockets_for_all_protocols_are_found() {
+        let text = "\
+sk               RefCnt Type Proto  Iface R Rmem   User   Inode
+0000000076fc274b 3      3    0003   2     1 0      0      6024
+0000000011111111 3      3    0806   2     1 0      0      6100
+0000000022222222 3      3    0003   2     0 0      0      6200
+0000000033333333 3      3    0003   0     1 0      0      6300
+0000000044444444 3      3    0003   3     1 0      0      6400
+";
+        let sockets = packet_sockets(text);
+        assert_eq!(sockets.len(), 5);
+        assert_eq!(
+            sockets[0],
+            PacketSocket {
+                proto: ETH_P_ALL,
+                ifindex: 2,
+                running: true,
+                inode: 6024
+            }
+        );
+        // The daemon's tap on the trunk (6400), the uplink sending 58 000
+        // packets/s.
+        let own: BTreeSet<u64> = [6400].into();
+        let sent: BTreeMap<u32, (String, u64)> = [
+            (2, ("ens18".to_string(), 58_000)),
+            (3, ("ens19".to_string(), 30_000)),
+        ]
+        .into();
+        let found = taps(&sockets, &own, &sent);
+        let inodes: Vec<u64> = found.iter().map(|t| t.inode).collect();
+        assert_eq!(inodes, [6024, 6300]);
+        assert_eq!(found[1].iface, None);
+        assert_eq!(found[1].busiest, ("ens18".to_string(), 58_000));
+        let owners: BTreeMap<u64, String> = [(6024, "dhcpcd (pid 777)".to_string())].into();
+        let texts = tap_findings(&found, &owners);
+        assert_eq!(
+            texts[0].text,
+            "dhcpcd (pid 777) holds a packet socket for all protocols on ens18: the kernel copies every packet the box sends there for it (58000 packets/s while watching)"
+        );
+        assert!(
+            texts[0]
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("a static address on ens18") && !f.contains("ss -0")),
+            "{:?}",
+            texts[0]
+        );
+        assert!(
+            texts[1]
+                .text
+                .starts_with("A program holds a packet socket for all protocols on all interfaces")
+                && texts[1]
+                    .fix
+                    .as_deref()
+                    .is_some_and(|f| f.contains("`ss -0 -p`")),
+            "{:?}",
+            texts[1]
+        );
+        // Little sent: nothing.
+        let quiet: BTreeMap<u32, (String, u64)> = [
+            (2, ("ens18".to_string(), 9_000)),
+            (3, ("ens19".to_string(), 300)),
+        ]
+        .into();
+        assert!(taps(&sockets, &own, &quiet).is_empty());
     }
 
     #[test]

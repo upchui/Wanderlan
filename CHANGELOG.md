@@ -242,6 +242,12 @@ is 1.2.x.
   Multiqueue and the host's vhost, on a card to a larger ring or more
   queues. In the lab VM the sending site's ens18 requeued 12.6-14.3k times
   per run at four flows.
+- `wanderlan perf` names a packet socket for all protocols on a transport
+  or trunk card, or on all interfaces, while the card sends at least
+  10 000 packets/s: the kernel copies every sent packet for it (dhcpcd on
+  the uplink of a VM cost 7.1 % of a core at one flow). It names the
+  program where it can see it; otherwise `ss -0 -p` does. wanderlan's own
+  taps copy nothing the box sends and are left out.
 
 ## [1.1.0] - 2026-11-30
 

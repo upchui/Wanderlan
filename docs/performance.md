@@ -222,7 +222,9 @@ interrupts and steal time of each core, every drop it can see (the backlogs
 of the cores, the transport, trunk and tunnel interfaces, fragments that
 were never put together), full send queues of the cards of the transport
 and the trunks (the requeues of their root qdisc), lost TCP segments of
-the box, the receive queues,
+the box, the receive queues, a packet socket for all protocols on the
+transport or a trunk (the kernel copies every packet the box sends for it;
+a DHCP client may keep one),
 a tunnel through NAT that carries most of the traffic (its packets all go
 to one queue and one core of the receiver; `rps_tunnel` spreads what comes
 after the unpacking), an endpoint on the box itself
