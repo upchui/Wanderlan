@@ -233,10 +233,13 @@ and the CPU type of a VM. The network work of a core is its softirq; with
 traffic through WireGuard (at least 10 000 of its packets per second) also
 the other kernel time, where WireGuard's workers encrypt, decrypt and send
 (system calls of programs count there too). A core limits where it is at
-least 85 % busy (neither idle nor waiting for I/O), at least half of that
-with network work: one core while the others have room (more queues; for
-an encrypted tunnel, which comes in as one flow, `rps_tunnel`), the CPU
-where the others are as busy on average.
+least 85 % busy (neither idle nor waiting for I/O) and spends at least
+half of its time on network work; from 80 % busy it nearly limits (a
+hint). Of several such cores the busiest counts: one core limits while the
+others have room or programs keep them busy (more queues; for an
+encrypted tunnel, which comes in as one flow, `rps_tunnel`), the CPU
+where the others are as busy, mostly with network work, the host where
+its steal takes their time.
 `wanderlan speedtest <site>`
 measures the throughput to a peer both ways: TCP between the boxes over
 the transport network, and frames through the tunnel (full ones and,

@@ -96,17 +96,21 @@ is 1.2.x.
   network work of the cores where WireGuard carries at least 10 000
   packets/s (on the encrypting site of a VM at four flows: busiest core
   60 % instead of 40 %, all cores 50 % instead of 21 %). A core limits
-  only where it is at least 85 % busy, at least half of that with network
-  work: one core where the other cores have room on average, the CPU where
-  they are as busy (the encryption: a plain tunnel where the way is
-  private, or a faster CPU). For one core it names what spreads the work
-  (more queues; for an encrypted tunnel, which comes in as one flow,
-  `rps_tunnel`), and it tells WireGuard's one send worker per tunnel,
-  which more queues do not spread, from its receiving. In the lab the
-  receiving site's core 3 limited at 85-90 % busy while the others were
-  28-34 % idle; at one flow it was 26 % idle and no limit. Little traffic
-  (below 2000 tunnel packets/s and 10 000 of WireGuard's) is an ok line
-  now, not a hint.
+  only where it is at least 85 % busy and spends at least half of its time
+  on network work, and nearly limits from 80 % busy (a hint); of several
+  such cores the busiest counts. One core limits where the other cores
+  have room on average or programs keep them busy, the CPU where they are
+  as busy, mostly with network work (the encryption: a plain tunnel where
+  the way is private, or a faster CPU), the host where its steal takes
+  their time. For one core it names what spreads the work (more queues;
+  for an encrypted tunnel, which comes in as one flow, `rps_tunnel`), and
+  it tells WireGuard's one send worker per tunnel, which more queues do
+  not spread, from its receiving. In the lab the receiving site's core 3
+  limited at 85-90 % busy while the others were 28-34 % idle; at one flow
+  it was 26 % idle and no limit; with the transfer reversed the decrypting
+  site's core sat at 81-87 % from run to run. Little traffic (below 2000
+  tunnel packets/s and 10 000 of WireGuard's) is an ok line now, not a
+  hint.
 - A tunnel that cannot be encrypted stays down and says why: the
   WireGuard key of the peer has not come yet, or the kernel has no module
   `wireguard`; without nftables (the guard of the inner port) it does not
