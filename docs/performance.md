@@ -48,9 +48,10 @@ box itself:
   packet is unpacked (the bridge, the trunk, tc), spread by the flows
   inside. It is for a tunnel through NAT: all its packets have one outer
   source port, so the receiving box takes them on one receive queue and
-  one core, which neither more queues nor `rps_transport` change. A direct
-  tunnel has a source port per flow and is spread by the transport
-  already. For it, the BPF program on every uplink clears the flow hash of
+  one core, which neither more queues nor `rps_transport` change. An
+  encrypted tunnel is one flow too: WireGuard sends from its port to that
+  of the peer. A direct tunnel has a source port per flow and is spread by
+  the transport already. For it, the BPF program on every uplink clears the flow hash of
   the tunnel packets as they come in (`wanderlan status` shows
   `rehash=<port>` in the program of the uplink, ingress; RPS of the
   transport picked its core before, so that stays): the kernel keeps a
@@ -223,7 +224,13 @@ were never put together), lost TCP segments of the box, the receive queues,
 a tunnel through NAT that carries most of the traffic (its packets all go
 to one queue and one core of the receiver; `rps_tunnel` spreads what comes
 after the unpacking), an endpoint on the box itself
-and the CPU type of a VM. `wanderlan speedtest <site>`
+and the CPU type of a VM. The network work of a core is its softirq; with
+traffic through WireGuard (at least 2000 of its packets per second) also
+the other kernel time, where WireGuard's workers encrypt, decrypt and send
+(system calls of programs count there too). It tells one core that limits
+while the others have room (more queues; for an encrypted tunnel, which
+comes in as one flow, `rps_tunnel`) from a CPU that is busy on every core.
+`wanderlan speedtest <site>`
 measures the throughput to a peer both ways: TCP between the boxes over
 the transport network, and frames through the tunnel (full ones and,
 where they are split, ones that fit), with the busiest core of the
@@ -294,7 +301,9 @@ by load, and on a CPU with performance and efficiency cores that can swing
 the rate of a tunnel. In our bench that made a tunnel from 20 % slower to
 25 % faster, but there both sites ran on one laptop and that core also
 carried the whole way to the other site; between two boxes the worker
-only sends the packets to the card. What WireGuard in the kernel carries
+only sends the packets to the card. `wanderlan perf` counts the time of
+WireGuard's workers in the network work of the cores and says whether one
+core limits or all of them. What WireGuard in the kernel carries
 by published measurements (not ours; TCP with full frames, a path of 1500
 bytes), as a guide to what an encrypted tunnel can carry at most:
 

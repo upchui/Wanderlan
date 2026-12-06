@@ -2,8 +2,10 @@
 //! of its cores during a speed test.
 //!
 //! Watched for a few seconds: the share of each core spent on network work
-//! (softirq), in hard interrupts and waiting for the hypervisor (steal, all
-//! from `/proc/stat`), the backlogs of the cores (`/proc/net/softnet_stat`),
+//! (softirq, and with traffic through WireGuard the other kernel time, where
+//! its workers run), in hard interrupts and waiting for the hypervisor
+//! (steal, all from `/proc/stat`), the backlogs of the cores
+//! (`/proc/net/softnet_stat`),
 //! the drops of the transport, trunk and tunnel interfaces, the tunnel
 //! packets split outside and put together (IP fragments, `/proc/net/snmp`,
 //! `/proc/net/snmp6`), the TCP segments of the box itself and the tunnel
@@ -27,8 +29,15 @@ use crate::tuning;
 
 /// A core spending at least this share on network work limits the box.
 const BUSY_CORE: u32 = 70;
+/// A busy core limits alone where it is at least this many points above
+/// the mean of the others; otherwise the CPU does.
+const ONE_CORE: u32 = 20;
 /// Tunnel packets per second below which the load says little.
 const LITTLE_TRAFFIC: u64 = 2000;
+/// WireGuard packets per second (sent and received, every datagram) from
+/// which the other kernel time of the cores counts as network work: the
+/// floor of [`LITTLE_TRAFFIC`] in WireGuard's own unit.
+const WIREGUARD_TRAFFIC: u64 = 2000;
 /// A core that waits at least this share for the hypervisor (steal) loses
 /// throughput.
 const STEAL: u32 = 5;
@@ -61,15 +70,35 @@ const GENERIC_CPUS: [&str; 7] = [
     "kvm32",
 ];
 
-/// Clock ticks of one core: all, hard interrupts, network work (softirq)
-/// and time the hypervisor gave to others (steal).
+/// Clock ticks of one core: all, hard interrupts, network work (softirq),
+/// the other kernel time (system: system calls, kernel threads such as
+/// WireGuard's workers) and time the hypervisor gave to others (steal).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Ticks {
     total: u64,
     irq: u64,
     softirq: u64,
+    system: u64,
     steal: u64,
 }
+
+impl Ticks {
+    /// What was counted since `before`.
+    fn since(self, before: Self) -> Self {
+        Self {
+            total: self.total.saturating_sub(before.total),
+            irq: self.irq.saturating_sub(before.irq),
+            softirq: self.softirq.saturating_sub(before.softirq),
+            system: self.system.saturating_sub(before.system),
+            steal: self.steal.saturating_sub(before.steal),
+        }
+    }
+}
+
+/// What each core spent while watching, in clock ticks
+/// ([`CpuTimes::since`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Load(BTreeMap<u32, Ticks>);
 
 /// Time per core, in clock ticks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -104,6 +133,7 @@ impl CpuTimes {
                 total: values.iter().sum(),
                 irq: values[5],
                 softirq: values[6],
+                system: values[2],
                 steal: values.get(7).copied().unwrap_or(0),
             };
             out.insert(cpu, ticks);
@@ -115,6 +145,16 @@ impl CpuTimes {
     /// work in percent) and the share of all cores.
     pub fn busiest_since(&self, before: &Self) -> Option<(u32, u32, u32)> {
         self.most_since(before, |t| t.softirq)
+    }
+
+    /// What each core spent since `before`.
+    fn since(&self, before: &Self) -> Load {
+        Load(
+            self.0
+                .iter()
+                .filter_map(|(cpu, now)| Some((*cpu, now.since(*before.0.get(cpu)?))))
+                .collect(),
+        )
     }
 
     /// The core with the largest share of `what` since `before` (its number
@@ -330,6 +370,167 @@ fn link_lost(links: &BTreeMap<String, Link>, backlog: u64) -> u64 {
     let rx: u64 = links.values().map(|l| l.rx_lost()).sum();
     let rest: u64 = links.values().map(|l| l.tx_dropped + l.missed).sum();
     rx.saturating_sub(backlog) + rest
+}
+
+/// A core's share of network work in percent: its softirq, and the other
+/// kernel time where that counts (see [`cores_finding`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Work {
+    softirq: u32,
+    kernel: u32,
+}
+
+impl Work {
+    /// Of `softirq` and `kernel` ticks in `total`.
+    fn of(softirq: u64, kernel: u64, total: u64) -> Self {
+        let percent = |part: u64| u32::try_from(part * 100 / total.max(1)).unwrap_or(100);
+        Self {
+            softirq: percent(softirq),
+            kernel: percent(kernel),
+        }
+    }
+
+    /// Both together.
+    fn share(self) -> u32 {
+        self.softirq + self.kernel
+    }
+}
+
+/// What spreads the work of an encrypted tunnel after the unpacking, with
+/// the setting `rps_tunnel`.
+fn rps_tunnel_fix(rps_tunnel: RpsMode) -> &'static str {
+    match rps_tunnel {
+        RpsMode::Off => {
+            "`wanderlan settings rps-tunnel auto` measures whether RPS on the tunnel interfaces spreads the work after the unpacking, and keeps it only where it helps"
+        }
+        RpsMode::On => "rps-tunnel = on spreads the work after the unpacking already",
+        RpsMode::Auto => {
+            "rps-tunnel = auto keeps RPS on the tunnel interfaces where its measurement found that it helps (`wanderlan tune <site>` measures again)"
+        }
+    }
+}
+
+/// What the cores did while watching (`load`): the network work of the
+/// busiest and of all, and whether one core limits the throughput or the
+/// CPU does. The network work of a core is its softirq; with traffic
+/// through WireGuard (`wg_per_second`, at least [`WIREGUARD_TRAFFIC`]) also
+/// its other kernel time, where WireGuard's workers encrypt, decrypt and
+/// send (system calls of programs count there too, so only then).
+/// `per_second`: the tunnel packets.
+fn cores_finding(
+    load: &Load,
+    per_second: u64,
+    wg_per_second: u64,
+    cpus: u32,
+    rps_tunnel: RpsMode,
+) -> Option<Finding> {
+    let wireguard = wg_per_second >= WIREGUARD_TRAFFIC;
+    let counted = |t: &Ticks| (t.softirq, if wireguard { t.system } else { 0 });
+    // The first of the busiest, and the sums of all.
+    let mut busiest: Option<(u32, Work)> = None;
+    let (mut softirq, mut kernel, mut total) = (0, 0, 0);
+    for (cpu, t) in load.0.iter().filter(|(_, t)| t.total > 0) {
+        let (q, s) = counted(t);
+        let work = Work::of(q, s, t.total);
+        if busiest.is_none_or(|(_, b)| work.share() > b.share()) {
+            busiest = Some((*cpu, work));
+        }
+        (softirq, kernel, total) = (softirq + q, kernel + s, total + t.total);
+    }
+    let (cpu, work) = busiest?;
+    let all = Work::of(softirq, kernel, total);
+    // The mean of the others.
+    let mine = load.0.get(&cpu).copied().unwrap_or_default();
+    let (q, s) = counted(&mine);
+    let others =
+        (total > mine.total).then(|| Work::of(softirq - q, kernel - s, total - mine.total).share());
+    let (share, all_share) = (work.share(), all.share());
+    let parts = |w: Work| {
+        if wireguard {
+            format!(
+                " ({} % softirq, {} % other kernel time: WireGuard's workers; system calls of programs count here too)",
+                w.softirq, w.kernel
+            )
+        } else {
+            String::new()
+        }
+    };
+    let rates = tunnel_rates(per_second, wg_per_second);
+    if per_second < LITTLE_TRAFFIC {
+        return Some(Finding {
+            level: FindingLevel::Ok,
+            text: format!(
+                "Little tunnel traffic while watching ({per_second} packets/s; busiest core {cpu} at {share} % network work): the load says little"
+            ),
+            fix: Some(format!(
+                "watch during a transfer between devices behind the trunks (what the box does as router), or `wanderlan speedtest <site>` in another shell (all cores: {all_share} %)"
+            )),
+        });
+    }
+    if share < BUSY_CORE {
+        return Some(Finding {
+            level: FindingLevel::Ok,
+            text: format!(
+                "Network work: busiest core {cpu} at {share} %{}, all {cpus} cores {all_share} % ({rates})",
+                parts(work)
+            ),
+            fix: None,
+        });
+    }
+    let with_rates = if wg_per_second > 0 {
+        format!(" ({rates})")
+    } else {
+        String::new()
+    };
+    let plain = "a plain tunnel where the way between the sites is private (`wanderlan encrypt <site> off`), or a faster CPU";
+    // One core, where the others have room.
+    if cpus > 1 && others.is_some_and(|o| share >= o + ONE_CORE) {
+        let multiqueue = format!(
+            "in a Proxmox VM \"Multiqueue\" = {cpus} on the network devices (Hardware → Network Device → Advanced)"
+        );
+        let fix = if work.kernel > work.softirq {
+            format!(
+                "WireGuard sends each tunnel's packets from one worker on one core, which more queues do not spread: {plain}"
+            )
+        } else if wireguard {
+            // WireGuard sends a peer's packets from one port to one port:
+            // the card takes them on one queue whatever their number.
+            format!(
+                "an encrypted tunnel comes in as one flow, on one receive queue and one core whatever the queues: {}; more queues spread the flows of the trunks and several tunnels: {multiqueue}",
+                rps_tunnel_fix(rps_tunnel)
+            )
+        } else {
+            format!("more receive queues: {multiqueue}; see the queues below")
+        };
+        return Some(Finding {
+            level: FindingLevel::Problem,
+            text: format!(
+                "Core {cpu} spends {share} % on network work{}, all {cpus} cores on average {all_share} %{with_rates}: one core limits the throughput",
+                parts(work)
+            ),
+            fix: Some(fix),
+        });
+    }
+    // Every core is busy (or there is one).
+    Some(Finding {
+        level: FindingLevel::Problem,
+        text: if cpus > 1 {
+            format!(
+                "All {cpus} cores are busy with network work: on average {all_share} %{}, core {cpu} {share} %{with_rates}: the CPU limits the throughput",
+                parts(all)
+            )
+        } else {
+            format!(
+                "The one core spends {share} % on network work{}{with_rates}: the CPU limits the throughput",
+                parts(work)
+            )
+        },
+        fix: Some(if wireguard {
+            format!("WireGuard's crypto runs on every core: {plain}")
+        } else {
+            "a faster CPU; what the cards take over (below) spares it".to_string()
+        }),
+    })
 }
 
 /// What helps a tunnel through NAT that carries most of the tunnel packets,
@@ -771,7 +972,6 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         .map(|n| counted.get(n).map_or(0, |l| l.rx + l.tx))
         .sum::<u64>()
         / u64::from(seconds.max(1));
-    let rates = tunnel_rates(per_second, wg_per_second);
     // Advice that holds only under load waits for traffic.
     let loaded = per_second >= LITTLE_TRAFFIC;
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
@@ -800,39 +1000,13 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let vm = cpu_flags(&cpuinfo).1.contains("hypervisor") || !virtio.is_empty();
 
     // The cores.
-    match cpu1.busiest_since(&cpu0) {
-        Some((cpu, share, all)) if per_second < LITTLE_TRAFFIC => findings.push(Finding {
-            level: FindingLevel::Hint,
-            text: format!(
-                "Little tunnel traffic while watching ({per_second} packets/s; busiest core {cpu} at {share} % network work): the load says little"
-            ),
-            fix: Some(format!(
-                "watch during a transfer between devices behind the trunks (what the box does as router), or `wanderlan speedtest <site>` in another shell (all cores: {all} %)"
-            )),
-        }),
-        Some((cpu, share, all)) if share >= BUSY_CORE && cpus > 1 => findings.push(Finding {
-            level: FindingLevel::Problem,
-            text: format!(
-                "Core {cpu} spends {share} % on network work, all {cpus} cores on average {all} %{}: one core limits the throughput",
-                if wg_per_second > 0 {
-                    format!(" ({rates})")
-                } else {
-                    String::new()
-                }
-            ),
-            fix: Some(format!(
-                "more receive queues: in a Proxmox VM \"Multiqueue\" = {cpus} on the network devices (Hardware → Network Device → Advanced); see the queues below"
-            )),
-        }),
-        Some((cpu, share, all)) => findings.push(Finding {
-            level: FindingLevel::Ok,
-            text: format!(
-                "Network work: busiest core {cpu} at {share} %, all {cpus} cores {all} % ({rates})"
-            ),
-            fix: None,
-        }),
-        None => {}
-    }
+    findings.extend(cores_finding(
+        &cpu1.since(&cpu0),
+        per_second,
+        wg_per_second,
+        cpus,
+        input.rps_tunnel,
+    ));
     if let Some((cpu, share, all)) = cpu1.most_since(&cpu0, |t| t.steal)
         && share >= STEAL
     {
@@ -1200,11 +1374,14 @@ mod tests {
             "cpu  10 0 10 100 0 0 10 0 0 0\ncpu0 5 0 5 50 0 0 0 0 0 0\ncpu1 5 0 5 50 0 0 10 0 0 0\nintr 1",
         );
         let after = CpuTimes::parse(
-            "cpu  10 0 10 100 0 0 10 0 0 0\ncpu0 5 0 5 130 0 0 10 10 0 0\ncpu1 5 0 5 60 0 0 100 0 0 0\n",
+            "cpu  10 0 10 100 0 0 10 0 0 0\ncpu0 5 0 5 130 0 0 10 10 0 0\ncpu1 5 0 15 50 0 0 100 0 0 0\n",
         );
-        // cpu0: 10 of 100 ticks network work and 10 stolen, cpu1: 90 of 100.
+        // cpu0: 10 of 100 ticks network work and 10 stolen, cpu1: 90 of 100
+        // and 10 of other kernel time (system).
         assert_eq!(after.busiest_since(&before), Some((1, 90, 50)));
         assert_eq!(after.most_since(&before, |t| t.steal), Some((0, 10, 5)));
+        let cpu1 = after.since(&before).0[&1];
+        assert_eq!((cpu1.total, cpu1.softirq, cpu1.system), (100, 90, 10));
         // softnet_stat: the core in the 13th column, the counters wrap.
         let softnet = |dropped: &str, squeezed: &str| {
             Softnet::parse(&format!(
@@ -1219,6 +1396,124 @@ mod tests {
         assert_eq!(
             Softnet::parse("00000001 00000002 00000003\n").0,
             BTreeMap::from([(0, (2, 3))])
+        );
+    }
+
+    /// With traffic through WireGuard its workers count as network work
+    /// (the other kernel time of `/proc/stat`), and one busy core is told
+    /// from a busy CPU. The cores of a Proxmox lab (4 vCPUs) with four flows
+    /// through one encrypted tunnel.
+    #[test]
+    fn the_network_work_counts_wireguards_workers() {
+        // Per core the other kernel time and the softirq, of 100 ticks.
+        let load = |cores: &[(u64, u64)]| {
+            let stat = |busy: bool| -> String {
+                cores
+                    .iter()
+                    .enumerate()
+                    .map(|(cpu, (system, softirq))| {
+                        let (system, softirq) = if busy { (*system, *softirq) } else { (0, 0) };
+                        let idle = if busy { 100 - system - softirq } else { 0 };
+                        format!("cpu{cpu} 0 0 {system} {idle} 0 0 {softirq} 0 0 0\n")
+                    })
+                    .collect()
+            };
+            CpuTimes::parse(&stat(true)).since(&CpuTimes::parse(&stat(false)))
+        };
+        let wg = 100_000;
+        // The sending site: not bound by a core, its busiest core with
+        // WireGuard's workers.
+        let site2 = load(&[(14, 40), (28, 15), (46, 15), (31, 14)]);
+        let found = cores_finding(&site2, 17_516, wg, 4, RpsMode::Off).unwrap();
+        assert_eq!(found.level, FindingLevel::Ok, "{found:?}");
+        assert!(
+            found.text.starts_with(
+                "Network work: busiest core 2 at 61 % (15 % softirq, 46 % other kernel time: WireGuard's workers"
+            ) && found.text.contains("WireGuard 100000 packets/s"),
+            "{}",
+            found.text
+        );
+        // Without traffic through WireGuard only the softirq counts.
+        let found = cores_finding(&site2, 17_516, 0, 4, RpsMode::Off).unwrap();
+        assert_eq!(
+            (found.level, found.text.as_str()),
+            (
+                FindingLevel::Ok,
+                "Network work: busiest core 0 at 40 %, all 4 cores 21 % (17516 tunnel packets/s)"
+            )
+        );
+        // The receiving site, with the iperf3 server on the core of the
+        // receive queue: one core limits, and an encrypted tunnel is one
+        // flow.
+        let site1 = load(&[(40, 24), (42, 18), (35, 37), (12, 76)]);
+        let found = cores_finding(&site1, 50_000, wg, 4, RpsMode::Off).unwrap();
+        assert_eq!(found.level, FindingLevel::Problem);
+        assert!(
+            found.text.starts_with(
+                "Core 3 spends 88 % on network work (76 % softirq, 12 % other kernel time"
+            ) && found.text.ends_with("one core limits the throughput"),
+            "{}",
+            found.text
+        );
+        let fix = found.fix.unwrap_or_default();
+        assert!(
+            fix.contains("`wanderlan settings rps-tunnel auto`")
+                && fix.contains("\"Multiqueue\" = 4"),
+            "{fix}"
+        );
+        let fix = cores_finding(&site1, 50_000, wg, 4, RpsMode::On)
+            .and_then(|f| f.fix)
+            .unwrap_or_default();
+        assert!(
+            fix.contains("rps-tunnel = on") && !fix.contains("wanderlan settings"),
+            "{fix}"
+        );
+        // The same without WireGuard traffic: still one core, more queues.
+        let found = cores_finding(&site1, 50_000, 0, 4, RpsMode::Off).unwrap();
+        assert!(
+            found.text
+                == "Core 3 spends 76 % on network work, all 4 cores on average 38 %: one core limits the throughput"
+                && found.fix.as_deref().is_some_and(
+                    |f| f.starts_with("more receive queues") && !f.contains("rps-tunnel")
+                ),
+            "{found:?}"
+        );
+        // One core busy in WireGuard's worker, which more queues do not
+        // spread.
+        let worker = load(&[(60, 15), (10, 20), (10, 20), (10, 20)]);
+        let fix = cores_finding(&worker, 50_000, wg, 4, RpsMode::Off)
+            .and_then(|f| f.fix)
+            .unwrap_or_default();
+        assert!(
+            fix.starts_with("WireGuard sends each tunnel's packets from one worker on one core")
+                && !fix.contains("Multiqueue"),
+            "{fix}"
+        );
+        // Every core busy with the crypto: the CPU limits.
+        let all = load(&[(40, 40); 4]);
+        let found = cores_finding(&all, 50_000, wg, 4, RpsMode::Off).unwrap();
+        assert!(
+            found
+                .text
+                .starts_with("All 4 cores are busy with network work: on average 80 %")
+                && found.text.ends_with("the CPU limits the throughput"),
+            "{}",
+            found.text
+        );
+        assert!(
+            found
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("`wanderlan encrypt <site> off`")),
+            "{found:?}"
+        );
+        // Little traffic, as on an idle box: an ok line that says so.
+        let found = cores_finding(&site2, 422, wg, 4, RpsMode::Off).unwrap();
+        assert_eq!(found.level, FindingLevel::Ok);
+        assert!(
+            found.text.ends_with("the load says little"),
+            "{}",
+            found.text
         );
     }
 
