@@ -1,14 +1,14 @@
 $ wanderlan perf
 Watching for 3 s …
-hint    eth0: one receive queue for 16 cores; RPS off (rps-transport = off)
-        → more queues: in a Proxmox VM "Multiqueue" = 16 on this network device; or `wanderlan settings rps-transport auto` (measured with the peers, kept only where it helps)
-hint    trunk0: one receive queue for 16 cores; RPS off (rps-trunk = off)
-        → more queues: in a Proxmox VM "Multiqueue" = 16 on this network device; or `wanderlan settings rps-trunk on` (compare with `wanderlan speedtest`)
 hint    Path MTU to "office" is 1500: packets over 1446 bytes are split in two outside (TCP is clamped below that, UDP such as streaming or games is split)
         → a transport MTU of at least 1554 where it can be had (on a LAN: jumbo frames on the switch, the Proxmox bridge and the VM network device)
-hint    2 IP fragments made and 0 put together while watching (tunnel packets: 10805)
+hint    2 IP fragments made and 0 put together while watching (tunnel packets: 10735)
         → a larger transport MTU (see above)
 hint    Connection tracking looks at every tunnel packet (skip-conntrack = clients)
         → on a server `wanderlan settings skip-conntrack all` spares it (its firewall must then accept the tunnel port by port)
-ok      Network work: busiest core 7 at 3 %, all 16 cores 1 % (3601 tunnel packets/s)
-ok      eth0 (no network card of this box below it): offloads apply at the network card of the host, if at all
+ok      Network work: busiest core 1 at 1 %, 89 % idle; all 16 cores 0 % (3578 tunnel packets/s)
+ok      eth1: one receive queue for 16 cores; RPS off (rps-transport = off)
+        → more queues: in a Proxmox VM "Multiqueue" = 16 on this network device; or `wanderlan settings rps-transport auto` (measured with the peers, kept only where it helps)
+ok      trunk0: one receive queue for 16 cores; RPS off (rps-trunk = off)
+        → more queues: in a Proxmox VM "Multiqueue" = 16 on this network device; or `wanderlan settings rps-trunk on` (the cores share the work of the frames from the trunk; a speed test between the boxes does not cross the trunk, a transfer between devices behind the trunks shows it)
+ok      eth1 (no network card of this box below it): offloads apply at the network card of the host, if at all
