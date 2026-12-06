@@ -2266,12 +2266,14 @@ impl Controller {
         }
     }
 
-    /// Direct peers of the configuration in effect.
+    /// Direct peers of the configuration in effect, with the address this
+    /// box reaches each at ([`Config::reach`]: its address in the network,
+    /// or the one `local.toml` names for it).
     fn direct_peers(&self) -> BTreeMap<SiteId, IpAddr> {
         self.config.as_ref().map_or_else(BTreeMap::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())
                 .into_iter()
-                .map(|t| (t.peer.id, t.peer.address))
+                .map(|t| (t.peer.id, cfg.reach(t.peer)))
                 .collect()
         })
     }
@@ -2302,7 +2304,7 @@ impl Controller {
                 let toward =
                     site.uplink
                         .and_then(|up| cfg.network.site(up))
-                        .and_then(|up| match up.address {
+                        .and_then(|up| match cfg.reach(up) {
                             IpAddr::V6(a) => crate::net::public_source_toward(a),
                             IpAddr::V4(_) => None,
                         });
@@ -4403,7 +4405,8 @@ impl Controller {
         // Once per address (the clients behind one NAT share it).
         let mut routes: BTreeMap<IpAddr, Option<u32>> = BTreeMap::new();
         for tunnel in topology::tunnels_for(&cfg.network, cfg.self_id()) {
-            let address = tunnel.peer.address;
+            // (Where this box sends to it: its address, or the one set here.)
+            let address = cfg.reach(tunnel.peer);
             let index = match routes.get(&address) {
                 Some(index) => *index,
                 None => {

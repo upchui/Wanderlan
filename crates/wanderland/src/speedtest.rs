@@ -932,7 +932,7 @@ where
             .await?;
         bail!("{from} asked for a speed test with an unknown identity or measurement");
     };
-    if !keyed.client && keyed.address != from.ip() {
+    if !keyed.may_ask_from(from.ip()) {
         write
             .write_all(b"NO not from the address of that site\n")
             .await?;

@@ -1010,8 +1010,13 @@ impl PortTraffic {
 pub struct PeerStatus {
     /// Site name.
     pub name: String,
-    /// Transport address.
+    /// Transport address: where this box reaches the peer (its address in
+    /// the network, or the one `local.toml` sets for it).
     pub address: String,
+    /// Its address in the network, only where this box reaches it at
+    /// another one (`address`, set in `local.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_address: Option<String>,
     /// Tunnel interface.
     pub port: String,
     /// Tunnel port state.

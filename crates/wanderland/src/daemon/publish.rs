@@ -307,6 +307,15 @@ impl Controller {
             }),
         });
         let addresses = self.direct_peers();
+        // Their addresses in the network (`addresses` has where this box
+        // reaches them, which `local.toml` may set apart).
+        let in_network: BTreeMap<SiteId, IpAddr> =
+            self.config.as_ref().map_or_else(BTreeMap::new, |cfg| {
+                topology::tunnels_for(&cfg.network, cfg.self_id())
+                    .into_iter()
+                    .map(|t| (t.peer.id, t.peer.address))
+                    .collect()
+            });
         let clients: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())
                 .into_iter()
@@ -326,12 +335,14 @@ impl Controller {
             .peer_keys
             .iter()
             .filter_map(|(name, k)| {
-                let address = *addresses.get(name)?;
+                let reached = *addresses.get(name)?;
+                let address = in_network.get(name).copied().unwrap_or(reached);
                 Some((
                     k.id,
                     sync_net::Keyed {
                         name: self.peer_label(*name),
                         address,
+                        reached: (reached != address).then_some(reached),
                         client: clients.contains(name),
                         view: Arc::from(texts.get(name)?.as_str()),
                         keys: k.keys.clone(),
@@ -349,6 +360,7 @@ impl Controller {
                     sync_net::Keyed {
                         name: self.peer_label(*name),
                         address: *address,
+                        reached: None,
                         client: true,
                         view: Arc::from(texts.get(name)?.as_str()),
                         keys: k.keys.clone(),

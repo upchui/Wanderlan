@@ -565,13 +565,16 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
             continue;
         }
         vni_of.insert(vni, label.clone());
+        // Where this box sends to it: its address in the network, or the
+        // one `local.toml` sets for it (a router in front of it).
+        let at = cfg.reach(t.peer);
         // Both ends in one family (the validation sees to it).
-        if mtu::Family::of(t.peer.address) != family {
+        if mtu::Family::of(at) != family {
             unbuilt.insert(
                 peer,
                 format!(
                     "site \"{label}\" has an {} address and this site an {} one: a tunnel needs one family at both ends",
-                    mtu::Family::of(t.peer.address).name(),
+                    mtu::Family::of(at).name(),
                     family.name()
                 ),
             );
@@ -616,7 +619,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         } else if !t.peer.online {
             Some(format!("site \"{label}\" is offline"))
         } else {
-            identity_reason(&label, t.peer.address, identity.unwrap_or_default())
+            identity_reason(&label, at, identity.unwrap_or_default())
         };
         // An encrypted tunnel waits for the WireGuard key of its peer (its
         // encrypted control probes tell it).
@@ -648,12 +651,12 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 // Servers know where each other are, a client knows its
                 // server (and keeps its NAT open); a server learns where
                 // its clients are from their handshakes.
-                let at = SocketAddr::new(
-                    t.peer.address.to_canonical(),
+                let endpoint_at = SocketAddr::new(
+                    at.to_canonical(),
                     crate::config::wireguard_port_for(peer_port),
                 );
                 let (endpoint, keepalive) = match t.kind {
-                    TunnelKind::Server | TunnelKind::Uplink => (Some(at), WG_KEEPALIVE),
+                    TunnelKind::Server | TunnelKind::Uplink => (Some(endpoint_at), WG_KEEPALIVE),
                     TunnelKind::Client => (None, 0),
                 };
                 wg_peers.push(WgPeerSpec {
@@ -720,10 +723,7 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
                 .direct
                 .get(&peer)
                 .map(|ip| SocketAddr::new(*ip, runtime.tunnel_port_of(network, peer))),
-            _ => Some(SocketAddr::new(
-                t.peer.address,
-                runtime.tunnel_port_of(network, peer),
-            )),
+            _ => Some(SocketAddr::new(at, runtime.tunnel_port_of(network, peer))),
         };
         let down_reason = down_reason.or_else(|| {
             remote.is_none().then(|| {
@@ -1905,6 +1905,14 @@ mod tests {
             )))
         );
         assert_eq!(up.params.vni, nat.params.vni, "the same VNI at both ends");
+        // Reached at a router in front of its server (`local.toml`): the
+        // tunnel goes there, to the server's own port.
+        let mut behind = cfg("nat1");
+        behind
+            .local
+            .set_tunnel_address("heim".into(), Some(Ipv4Addr::new(198, 51, 100, 3).into()));
+        let up_there = tunnel(&derive(&behind, &Runtime::default()), "heim");
+        assert_eq!(up_there.remote, Some("198.51.100.3:51822".parse().unwrap()));
         assert!(client.learn.rules.is_empty());
         assert_eq!(
             client.learn.fixed,
@@ -2029,6 +2037,15 @@ mod tests {
             )))
         );
         assert_eq!(up.keepalive, WG_KEEPALIVE);
+        // Reached at a router in front of its server (`local.toml`):
+        // WireGuard goes there, on the server's own port.
+        let mut behind = cfg("nat1");
+        behind
+            .local
+            .set_tunnel_address("heim".into(), Some(Ipv4Addr::new(198, 51, 100, 3).into()));
+        let there = super::derive(&behind, &runtime(&behind, "heim"));
+        let up = &there.wireguard[0].peer("heim".into()).unwrap().set;
+        assert_eq!(up.endpoint, Some("198.51.100.3:51823".parse().unwrap()));
         // Without the key of the peer: down, no peer.
         let mut keyless = runtime(&cfg("nat1"), "heim");
         keyless.wg_keys.clear();

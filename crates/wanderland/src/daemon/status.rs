@@ -394,7 +394,9 @@ impl Controller {
                     encrypted,
                     wireguard,
                     name: cfg.network.label(id),
-                    address: t.peer.address.to_string(),
+                    address: cfg.reach(t.peer).to_string(),
+                    network_address: (cfg.reach(t.peer) != t.peer.address)
+                        .then(|| t.peer.address.to_string()),
                     port,
                     port_state,
                     vlans,

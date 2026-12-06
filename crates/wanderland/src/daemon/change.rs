@@ -713,13 +713,13 @@ impl Controller {
                 config::fingerprint(network)
             }
         };
-        // Only peers that stay peers (same identity and address) and answer
-        // now count; a site of another or an old network must not block a
-        // change.
+        // Only peers that stay peers (same identity, reached at the same
+        // address) and answer now count; a site of another or an old network
+        // must not block a change.
         let current = self.direct_peers();
         let relevant: BTreeSet<SiteId> = topology::tunnels_for(&cfg.network, me)
             .into_iter()
-            .filter(|t| current.get(&t.peer.id) == Some(&t.peer.address))
+            .filter(|t| current.get(&t.peer.id) == Some(&cfg.reach(t.peer)))
             .map(|t| t.peer.id)
             .collect();
         let base_network = self.confirmed.as_ref().map(|c| &c.network);

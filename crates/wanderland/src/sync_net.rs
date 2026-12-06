@@ -200,6 +200,7 @@ impl Unnamed {
         Some(Keyed {
             name: name.clone(),
             address: from,
+            reached: None,
             client: false,
             view: view.clone(),
             keys: Arc::new(keys),
@@ -216,6 +217,10 @@ pub struct Keyed {
     pub name: String,
     /// Its address in the network.
     pub address: IpAddr,
+    /// Where this box reaches it, where that is another address
+    /// (`[tunnels."<id>"] address` in local.toml, e.g. a router in front of
+    /// it that forwards its ports and masquerades what it sends).
+    pub reached: Option<IpAddr>,
     /// A client of this site: it may ask from anywhere (behind NAT, with a
     /// changing address); its key proves who it is.
     pub client: bool,
@@ -235,6 +240,7 @@ impl PartialEq for Keyed {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
             && self.address == other.address
+            && self.reached == other.reached
             && self.client == other.client
             && self.view == other.view
             && self.tunnel == other.tunnel
@@ -243,6 +249,14 @@ impl PartialEq for Keyed {
 }
 
 impl Eq for Keyed {}
+
+impl Keyed {
+    /// Whether it may ask from `ip`: a client from anywhere, another peer
+    /// from its address in the network or from where this box reaches it.
+    pub fn may_ask_from(&self, ip: IpAddr) -> bool {
+        self.client || ip == self.address || Some(ip) == self.reached
+    }
+}
 
 /// The answer to a push.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -723,14 +737,14 @@ where
         write.write_all(b"NO unknown identity\n").await?;
         bail!("{from} asked with an unknown identity");
     };
-    if !keyed.client && keyed.address != from.ip() {
+    if !keyed.may_ask_from(from.ip()) {
         write
             .write_all(b"NO not from the address of that site\n")
             .await?;
         bail!(
             "{from} asked as {}, which is at {}",
             client.fingerprint(),
-            keyed.address
+            keyed.reached.unwrap_or(keyed.address)
         );
     }
     let server_nonce = crate::random::bytes::<NONCE_LEN>()?;
@@ -1307,6 +1321,7 @@ mod tests {
                     Keyed {
                         name: "a".into(),
                         address: IpAddr::from([127, 0, 0, 1]),
+                        reached: None,
                         client: false,
                         view: Arc::from("the network\n"),
                         keys: Arc::new(b.pair(&a.id()).unwrap()),
@@ -1594,6 +1609,7 @@ mod tests {
         let keyed = |id: &Identity, name: &str, client: bool| Keyed {
             name: name.into(),
             address: IpAddr::from([127, 0, 0, 1]),
+            reached: None,
             client,
             view: Arc::from("the network\n"),
             keys: Arc::new(b.pair(&id.id()).unwrap()),

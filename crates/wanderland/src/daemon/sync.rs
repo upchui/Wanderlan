@@ -1559,7 +1559,10 @@ async fn fetch_trusting(
     ours: &Network,
 ) -> anyhow::Result<String> {
     let (server, text) = sync_net::fetch_trusting(target, local, me).await?;
-    trusted(ours, peer, server, target.ip(), &text)?;
+    // Its own network has it at its address in ours, not at the one this
+    // box may reach it at (`local.toml`).
+    let at = ours.site(peer).map_or(target.ip(), |s| s.address);
+    trusted(ours, peer, server, at, &text)?;
     Ok(text)
 }
 

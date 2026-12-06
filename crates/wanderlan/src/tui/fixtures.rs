@@ -99,6 +99,7 @@ fn peer(name: &str, address: &str) -> PeerStatus {
     PeerStatus {
         name: name.into(),
         address: address.into(),
+        network_address: None,
         port: format!("vx-{name}"),
         port_state: PortState::Up,
         vlans: "10-50".into(),

@@ -164,12 +164,11 @@ impl Controller {
                 "the identity of \"{label}\" is not confirmed yet (see `wanderlan status`)"
             ))
         })?;
+        // Where this box reaches it (its address, or the one set here).
+        let at = cfg.reach(target);
         Ok(crate::speedtest::Peer {
             name: label,
-            control: SocketAddr::new(
-                target.address,
-                self.runtime.control_port_of(&cfg.network, target.id),
-            ),
+            control: SocketAddr::new(at, self.runtime.control_port_of(&cfg.network, target.id)),
             local: self.own_address(),
             me,
             id: target.id,
@@ -177,7 +176,7 @@ impl Controller {
             tunnel: tunnel.ifname(self.tag),
             pmtu: self.runtime.pmtu.get(&target.id).copied(),
             encap: wanderlan_core::mtu::Encap {
-                family: wanderlan_core::mtu::Family::of(target.address),
+                family: wanderlan_core::mtu::Family::of(at),
                 wireguard: cfg.network.tunnel_encrypted(cfg.self_id(), target.id),
             },
         })
