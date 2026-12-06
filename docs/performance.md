@@ -224,8 +224,8 @@ of the cores, the transport, trunk and tunnel interfaces, fragments that
 were never put together), full send queues of the cards of the transport
 and the trunks (the requeues of their root qdisc), lost TCP segments of
 the box, the receive queues, a packet socket for all protocols on the
-transport or a trunk (the kernel copies every packet the box sends for it;
-a DHCP client may keep one),
+transport or a trunk (the kernel copies every packet the box sends there
+for it; a DHCP client may keep one),
 a tunnel through NAT that carries most of the traffic (its packets all go
 to one queue and one core of the receiver; `rps_tunnel` spreads what comes
 after the unpacking), an endpoint on the box itself
@@ -429,10 +429,10 @@ In a Proxmox VM most of the limits are the VM's:
   packets, not QEMU.
 * **A DHCP client's packet socket on the uplink**: dhcpcd, Debian 13's
   client, keeps a packet socket for all protocols on the interface it
-  serves, and the kernel copies every packet sent there for it: 7.1 % of a
-  core at one flow in the lab. `ss -0 -p` names the holder; give the
-  uplink of a test VM a static address. `wanderlan perf` names such a
-  socket.
+  serves, and the kernel copies every packet sent there for it: about 3 %
+  of a core at one flow in the lab (7 % of the busy time of the core that
+  sent). `ss -0 -p` names the holder; give the uplink of a test VM a
+  static address. `wanderlan perf` names such a socket.
 
 **What lanes would and would not do.** Each encrypted tunnel is one
 WireGuard peer: one worker on one core sends its packets, from a queue of

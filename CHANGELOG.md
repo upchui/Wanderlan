@@ -256,10 +256,12 @@ is 1.2.x.
   times per run at four flows.
 - `wanderlan perf` names a packet socket for all protocols on a transport
   or trunk card, or on all interfaces, while the card sends at least
-  10 000 packets/s: the kernel copies every sent packet for it (dhcpcd on
-  the uplink of a VM cost 7.1 % of a core at one flow). It names the
-  program where it can see it; otherwise `ss -0 -p` does. wanderlan's own
-  taps copy nothing the box sends and are left out.
+  20 000 packets/s: the kernel copies every packet sent there for it,
+  unless the socket ignores outgoing packets (`/proc/net/packet` does not
+  show that). dhcpcd on the uplink of a VM cost about 3 % of a core at one
+  flow (7 % of the busy time of the core that sent, about 0.5 µs per
+  copy). It names the program where it can see it; otherwise `ss -0 -p`
+  does. wanderlan's own taps copy nothing the box sends and are left out.
 - docs/performance.md has a section for test labs in VMs (Proxmox): the
   endpoint behind the trunk, fq on the test senders, repeated runs with
   several flows, Multiqueue, the host's drops (tap, firewall, dropwatch),

@@ -78,9 +78,11 @@ const REQUEUES_PER_MILLE: u64 = 5;
 const ETH_P_ALL: u16 = 3;
 /// Packets per second an interface sends from which a packet socket for
 /// all protocols on it is worth naming: the kernel copies each of them for
-/// it, about 1.2 µs per copy in the VMs of a lab, so 10 000 cost about 1 %
-/// of a core.
-const TAP_TX: u64 = 10_000;
+/// it, about 0.5 µs per copy in the VMs of a lab (7 % of the busy time of
+/// the core that sent 58 000 per second, 39 % busy), so 20 000 cost about
+/// 1 % of a core. As the interface counts them: a card that segments
+/// counts every segment, while the kernel copies a bundle once.
+const TAP_TX: u64 = 20_000;
 /// Flags a generic CPU type of a VM lacks that cost per packet: PCID and
 /// INVPCID spare flushing the TLB at every system call and interrupt under
 /// PTI, AES-NI and AVX speed up the crypto.
@@ -549,7 +551,9 @@ struct Tap {
 
 /// The packet sockets for all protocols for which the kernel copies every
 /// packet an interface sends (`dev_queue_xmit_nit`, before the packet goes
-/// to the card), where that sent at least [`TAP_TX`] per second (`sent`:
+/// to the card; not for one that ignores outgoing packets, which
+/// `/proc/net/packet` does not show), where that sent at least [`TAP_TX`]
+/// per second (`sent`:
 /// interface index → name and packets per second, the transport and the
 /// trunks with their cards). One on all interfaces sees every one of them.
 /// Those of this process (`own`) are left out: its taps ignore what the box
@@ -585,12 +589,15 @@ fn tap_findings(taps: &[Tap], owners: &BTreeMap<u64, String>) -> Vec<Finding> {
             let owner = owners.get(&t.inode);
             let who = owner.map_or("A program", String::as_str);
             let (card, rate) = &t.busiest;
+            // PACKET_IGNORE_OUTGOING spares the copies.
+            let unless =
+                "unless the socket ignores outgoing packets (/proc/net/packet does not show that)";
             let text = match &t.iface {
                 Some(iface) => format!(
-                    "{who} holds a packet socket for all protocols on {iface}: the kernel copies every packet the box sends there for it ({rate} packets/s while watching)"
+                    "{who} holds a packet socket for all protocols on {iface}, which sent {rate} packets/s while watching: the kernel copies every packet the box sends there for it, {unless}"
                 ),
                 None => format!(
-                    "{who} holds a packet socket for all protocols on all interfaces: the kernel copies every packet the box sends, on every interface (a tunnel packet up to three times; {card} sent {rate} packets/s while watching)"
+                    "{who} holds a packet socket for all protocols on all interfaces ({card} sent {rate} packets/s while watching): the kernel copies every packet the box sends, on every interface (a tunnel packet up to three times), {unless}"
                 ),
             };
             let on = t
@@ -2564,7 +2571,7 @@ sk               RefCnt Type Proto  Iface R Rmem   User   Inode
         let texts = tap_findings(&found, &owners);
         assert_eq!(
             texts[0].text,
-            "dhcpcd (pid 777) holds a packet socket for all protocols on ens18: the kernel copies every packet the box sends there for it (58000 packets/s while watching)"
+            "dhcpcd (pid 777) holds a packet socket for all protocols on ens18, which sent 58000 packets/s while watching: the kernel copies every packet the box sends there for it, unless the socket ignores outgoing packets (/proc/net/packet does not show that)"
         );
         assert!(
             texts[0]
@@ -2585,9 +2592,9 @@ sk               RefCnt Type Proto  Iface R Rmem   User   Inode
             "{:?}",
             texts[1]
         );
-        // Little sent: nothing.
+        // Little sent, below 1 % of a core: nothing.
         let quiet: BTreeMap<u32, (String, u64)> = [
-            (2, ("ens18".to_string(), 9_000)),
+            (2, ("ens18".to_string(), 15_000)),
             (3, ("ens19".to_string(), 300)),
         ]
         .into();
