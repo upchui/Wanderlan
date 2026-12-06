@@ -350,7 +350,7 @@ impl App {
     /// The join of this site that waits for the inviting site (see
     /// `App::follow_join`).
     pub fn joined(&self) -> Option<&Joined> {
-        self.join_wait.as_ref().map(|(j, _)| j)
+        self.join_wait.as_ref().map(|(j, ..)| j)
     }
 
     /// What the change of this site waiting for confirmation did (the

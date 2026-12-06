@@ -57,6 +57,7 @@ fn with_pending(app: &mut App, source: ChangeSource) {
     status.pending = Some(PendingChange {
         remaining_secs: 42,
         source,
+        note: None,
     });
     app.update(reply(Request::Status, Reply::Status(Box::new(status))));
 }
@@ -619,6 +620,7 @@ fn banner_names_the_source_and_the_remaining_time() {
     let local = PendingChange {
         remaining_secs: 9,
         source: ChangeSource::Local,
+        note: None,
     };
     let text = banner_text(&local, false, None, 80);
     assert!(text.contains("UNCONFIRMED CHANGE: rollback in 9 s"));
@@ -628,6 +630,7 @@ fn banner_names_the_source_and_the_remaining_time() {
         source: ChangeSource::Sync {
             peer: "office".into(),
         },
+        note: None,
     };
     assert!(banner_text(&synced, false, None, 80).contains("CHANGE FROM office"));
     assert!(banner_text(&local, true, None, 80).contains("Esc, then c"));
@@ -893,6 +896,7 @@ fn a_change_in_place_of_the_one_applied_here_does_not_get_its_label() {
     status.pending = Some(PendingChange {
         remaining_secs: 60,
         source: ChangeSource::Local,
+        note: None,
     });
     app.update(reply(Request::Status, Reply::Status(Box::new(status))));
     assert!(app.unconfirmed().is_none());
@@ -1692,6 +1696,7 @@ fn the_setup_says_how_a_join_ended() {
         joining.pending = Some(PendingChange {
             remaining_secs: 37,
             source: ChangeSource::Sync { peer: "hq".into() },
+            note: None,
         });
         status(&mut app, joining);
         assert_eq!(app.wizard.step, Step::Joining, "still waiting for hq");
@@ -1703,10 +1708,28 @@ fn the_setup_says_how_a_join_ended() {
     assert_eq!(app.wizard.step, Step::Summary);
     let error = app.wizard.error.clone().unwrap_or_default();
     assert!(
-        error.contains("\"hq\" did not answer") && error.contains("UDP 51822"),
+        error.contains("\"hq\" did not answer")
+            && error.contains("reaches it at 10.8.0.1")
+            && error.contains("UDP 51823 for an encrypted tunnel"),
         "{error}"
     );
     assert_eq!(app.wizard.target.value(), "10.8.0.1", "the fields stay");
+    // What the daemon said meanwhile comes again with the rollback.
+    let mut app = start();
+    let mut silent = fixtures::status();
+    silent.pending = Some(PendingChange {
+        remaining_secs: 27,
+        source: ChangeSource::Sync { peer: "hq".into() },
+        note: Some("\"hq\" does not answer at 10.8.0.1: forward UDP 51821.".into()),
+    });
+    status(&mut app, silent);
+    status(&mut app, fixtures::unconfigured_status());
+    assert_eq!(
+        app.wizard.error.as_deref(),
+        Some(
+            "The join was rolled back: \"hq\" does not answer at 10.8.0.1: forward UDP 51821. Join again once that is fixed (the invitation works again)."
+        )
+    );
     // hq answered: confirmed, to the overview.
     let mut app = start();
     status(&mut app, fixtures::status());

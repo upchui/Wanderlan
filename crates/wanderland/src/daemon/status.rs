@@ -200,6 +200,7 @@ impl Controller {
                 .saturating_duration_since(Instant::now())
                 .as_secs(),
             source: p.source.clone(),
+            note: p.join.as_ref().and_then(|j| j.note.clone()),
         });
         let blocked: Vec<String> = self.runtime.blocked.iter().cloned().collect();
         let suspect_macs: Vec<String> = self

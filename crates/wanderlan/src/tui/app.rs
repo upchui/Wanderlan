@@ -209,8 +209,9 @@ pub struct App {
     /// may take it online.
     joined_hint: Option<(String, String)>,
     /// The join of this site went through: the setup waits until it is
-    /// confirmed or rolled back (the bool: a configured status was seen).
-    join_wait: Option<(Joined, bool)>,
+    /// confirmed or rolled back (the bool: a configured status was seen;
+    /// the text: what the daemon said meanwhile of the inviting site).
+    join_wait: Option<(Joined, bool, Option<String>)>,
     wizard_offered: bool,
     in_flight: InFlight,
     seen: Option<(u64, String, bool, SiteState)>,

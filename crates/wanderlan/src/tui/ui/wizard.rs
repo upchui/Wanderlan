@@ -189,6 +189,10 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                     theme::warn(),
                 );
+                // Why it may not answer, once it did not for a while.
+                if let Some(note) = app.pending().and_then(|p| p.note.as_deref()) {
+                    page.text(note, theme::warn());
+                }
             }
         }
     }

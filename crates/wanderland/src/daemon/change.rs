@@ -653,6 +653,7 @@ impl Controller {
             graced: std::mem::take(&mut self.sync.grace_added),
             records,
             user,
+            join: None,
         });
         self.events.emit(
             Level::Info,
@@ -690,6 +691,51 @@ impl Controller {
                 cfg.network.revision
             );
         }
+    }
+
+    /// Why the new site of a join (`pending`, not rolled back yet) did not
+    /// come up in time: no probe of it arrived here (its probes do not get
+    /// to this site, so what to forward and open), or this site's probes
+    /// got no answer.
+    fn not_up(&self, pending: &Pending) -> String {
+        let Some((cfg, joined)) = self.config.as_ref().zip(pending.peer) else {
+            return "The new site did not come up in time; it was removed again and its invitation can be used again".into();
+        };
+        let label = cfg.network.label(joined);
+        let at = cfg
+            .network
+            .site(joined)
+            .map_or_else(String::new, |s| format!(" ({})", s.address));
+        let since = pending.applied_at;
+        let probed = self.probes.read().ok().is_some_and(|t| {
+            t.get(&joined)
+                .and_then(|p| p.requested_at)
+                .is_some_and(|r| r > since)
+        });
+        let why = if probed {
+            "its probes reached this site, but it never answered this site's probes back"
+                .to_string()
+        } else {
+            let control = cfg.control_port();
+            let tunnel = if cfg.network.tunnel_encrypted(cfg.self_id(), joined) {
+                format!(
+                    "{} (WireGuard)",
+                    config::wireguard_port_for(cfg.tunnel_port())
+                )
+            } else {
+                format!("{} (the tunnel)", cfg.tunnel_port())
+            };
+            let own = cfg
+                .self_site()
+                .map_or_else(String::new, |s| s.address.to_string());
+            format!(
+                "no probe of it reached this site at UDP {control} within {} s. It probes this site where it joined (versions before this one only at {own}, this site's address in the network), so a router in front of this site must forward UDP {control} and {tunnel} to it as well as TCP {control}, and the firewalls must let them in",
+                cfg.commit_timeout().as_secs()
+            )
+        };
+        format!(
+            "The new site \"{label}\"{at} did not come up in time: {why}. It was removed again and its invitation can be used again"
+        )
     }
 
     /// Refuses a local change that is based on an outdated revision.
@@ -1020,9 +1066,7 @@ impl Controller {
                     Some(None) => format!(
                         "Site \"{site}\" did not come up through this site in time; it stays a server and the invitation can be used again"
                     ),
-                    None => format!(
-                        "The new site \"{site}\" did not come up in time; it was removed again and its invitation can be used again"
-                    ),
+                    None => self.not_up(&pending),
                 };
                 self.events.emit(Level::Warn, Some(site), text);
                 Some(site.clone())

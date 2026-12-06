@@ -241,11 +241,16 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             ChangeSource::Sync { peer } => format!("a change from {peer}"),
             ChangeSource::Join { site } => format!("the join of {site}"),
         };
+        // (A join of this box: why its inviting site may not answer.)
+        let note = p
+            .note
+            .as_ref()
+            .map_or_else(String::new, |n| format!(": {n}"));
         out.push(Problem::new(
             Warning,
             "change pending",
             format!(
-                "{what} waits for confirmation ({} s left)",
+                "{what} waits for confirmation ({} s left){note}",
                 p.remaining_secs
             ),
         ));
@@ -350,6 +355,7 @@ mod tests {
         status.pending = Some(PendingChange {
             remaining_secs: 30,
             source: ChangeSource::Local,
+            note: None,
         });
         assert!(
             problems(&status)

@@ -648,6 +648,48 @@ pub fn joined_at(
     Ok(out)
 }
 
+/// What a box that joined says once the inviting site (`label`), which it
+/// reaches at `at`, did not answer its probes for a while: TCP
+/// `joined_port` took the join there, so the address is right, but the
+/// site's control port (`control`, UDP) gets no answer, and its tunnel
+/// needs `tunnel_udp` (the WireGuard port of an `encrypted` tunnel, else
+/// its tunnel port) as well.
+pub fn silent_note(
+    label: &str,
+    at: IpAddr,
+    joined_port: u16,
+    control: u16,
+    tunnel_udp: u16,
+    encrypted: bool,
+) -> String {
+    let tunnel = if encrypted {
+        format!("{tunnel_udp} (WireGuard)")
+    } else {
+        format!("{tunnel_udp} (the tunnel)")
+    };
+    let forward = if joined_port == control {
+        format!("UDP {control} and {tunnel}")
+    } else {
+        format!("TCP and UDP {control} and UDP {tunnel}")
+    };
+    format!(
+        "\"{label}\" does not answer at {at}: TCP {joined_port} took the join there, but this box's probes to UDP {control} get no answer. A router in front of \"{label}\" must forward {forward} to it as well, and the firewalls on the way must let them through."
+    )
+}
+
+/// True for an address that is not reached from the internet: a private
+/// IPv4 one (RFC 1918), one of carrier-grade NAT (100.64.0.0/10), or a
+/// unique local IPv6 one (fc00::/7).
+pub fn is_private(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(a) => {
+            let [first, second, ..] = a.octets();
+            a.is_private() || (first == 100 && (64..128).contains(&second))
+        }
+        IpAddr::V6(a) => a.is_unique_local(),
+    }
+}
+
 /// How a target is written for `wanderlan join`: `<address>` with the
 /// default port, else `<address>:<port>` (an IPv6 address in brackets).
 pub fn target_text(address: IpAddr, port: u16, default_port: u16) -> String {
@@ -1092,6 +1134,35 @@ mod tests {
             e,
             "this box joined \"site1\" over IPv6 (2001:db8::7), but the network runs over IPv4 (\"site1\" is at 10.13.0.103 in it): the tunnels need one family at both ends"
         );
+    }
+
+    /// A box whose inviting site does not answer says where it joined
+    /// and which ports must lead to the site as well.
+    #[test]
+    fn a_silent_inviting_site_is_told_with_its_ports() {
+        let at = IpAddr::from([81, 223, 217, 147]);
+        assert_eq!(
+            silent_note("site1", at, 51821, 51821, 51823, true),
+            "\"site1\" does not answer at 203.0.113.20: TCP 51821 took the join there, but this box's probes to UDP 51821 get no answer. A router in front of \"site1\" must forward UDP 51821 and 51823 (WireGuard) to it as well, and the firewalls on the way must let them through."
+        );
+        let other = silent_note("site1", at, 40001, 51821, 51822, false);
+        assert!(
+            other.contains("TCP 40001 took the join there")
+                && other.contains("forward TCP and UDP 51821 and UDP 51822 (the tunnel)"),
+            "{other}"
+        );
+        for (address, private) in [
+            ("10.13.0.103", true),
+            ("172.16.0.1", true),
+            ("192.168.1.5", true),
+            ("100.64.0.7", true),
+            ("fd00:8::1", true),
+            ("203.0.113.20", false),
+            ("100.128.0.1", false),
+            ("2001:db8::7", false),
+        ] {
+            assert_eq!(is_private(address.parse().unwrap()), private, "{address}");
+        }
     }
 
     #[test]

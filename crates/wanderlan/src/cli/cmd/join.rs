@@ -29,7 +29,7 @@ pub(crate) async fn join_network(
     let client = connect(socket).await?;
     let target_at =
         join::parse_target(target, config::DEFAULT_CONTROL_PORT).map_err(|e| anyhow!(e))?;
-    let (address, port) = (target_at.ip(), target_at.port());
+    let address = target_at.ip();
     let (name, name_is_default) = match name {
         Some(n) => (n, false),
         None => (join::site_name_from_hostname(&hostinfo::hostname()), true),
@@ -102,6 +102,9 @@ pub(crate) async fn join_network(
         Ok(ExitCode::FAILURE)
     };
     let mut deadline = std::time::Instant::now() + Duration::from_secs(120);
+    // What the daemon says once the inviting site did not answer for a
+    // while (said once, and again with the rollback).
+    let mut note: Option<String> = None;
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let st: Status = match client.call(Request::Status).await {
@@ -109,10 +112,20 @@ pub(crate) async fn join_network(
             Err(e) => return lost(&e),
         };
         if st.state == SiteState::Unconfigured {
-            bail!("{}", crate::report::join_rolled_back(&joined.via, port));
+            bail!(
+                "{}",
+                crate::report::join_rolled_back(&joined.via, target_at, note.as_deref())
+            );
         }
         if let Some(p) = &st.pending {
             deadline = std::time::Instant::now() + Duration::from_secs(p.remaining_secs + 10);
+            if let Some(said) = p.note.as_ref().filter(|n| note.as_ref() != Some(*n)) {
+                println!(
+                    "WARNING: {said} Rolled back in {} s unless it answers.",
+                    p.remaining_secs
+                );
+                note = Some(said.clone());
+            }
         }
         if st.pending.is_none() {
             // The inviting site confirms on its own once this site answers;

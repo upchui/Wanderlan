@@ -338,11 +338,16 @@ impl Controller {
                     }
                     return answer;
                 }
+                // (Its probes come to the control port of this site.)
+                let (control, within) = self
+                    .config
+                    .as_ref()
+                    .map_or((0, 0), |c| (c.control_port(), c.commit_timeout().as_secs()));
                 self.events.emit(
                     Level::Info,
                     Some(&site),
                     format!(
-                        "Site \"{site}\" at {from} is joining with invitation {}; waiting for it to come up",
+                        "Site \"{site}\" at {from} is joining with invitation {}; waiting for it to come up (its probes to UDP {control} here, within {within} s)",
                         api::code_start(&invite.code)
                     ),
                 );
@@ -673,7 +678,7 @@ impl Controller {
         }
         let revision = cfg.network.revision;
         let sites = cfg.network.sites.len();
-        let inviter = cfg.self_site().and_then(|s| s.uplink);
+        let uplink = cfg.self_site().and_then(|s| s.uplink);
         let source = ChangeSource::Sync { peer: via.clone() };
         self.sync.next_lineage = Some(Lineage {
             source: received,
@@ -681,7 +686,15 @@ impl Controller {
             own: false,
         });
         self.signing.incoming = Some(Incoming::own(records));
-        self.apply(cfg, source, inviter, None, None, false).await?;
+        self.apply(cfg, source, uplink, None, None, false).await?;
+        // Whom it waits for, to say so if it does not answer.
+        if let Some(p) = &mut self.pending {
+            p.join = Some(JoinWait {
+                inviter,
+                target,
+                note: None,
+            });
+        }
         self.events.info(format!(
             "Joining the network via \"{via}\" as \"{site}\" ({sites} sites); confirmed automatically as soon as \"{via}\" answers"
         ));

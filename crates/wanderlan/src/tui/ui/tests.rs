@@ -80,6 +80,7 @@ fn overview_with_pending_change() {
         source: ChangeSource::Sync {
             peer: "office".into(),
         },
+        note: None,
     });
     reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
     insta::assert_snapshot!(render(&app));

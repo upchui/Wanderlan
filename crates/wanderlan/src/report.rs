@@ -103,11 +103,20 @@ pub(crate) fn format_rate(bps: u64) -> String {
 }
 
 /// Why a join was rolled back and what to check: the inviting site `via`
-/// (at control port `port`) took this site in but did not answer its
-/// probes in time (the command line and the terminal UI say it so).
-pub fn join_rolled_back(via: &str, port: u16) -> String {
+/// (joined at `target`) took this site in but did not answer its probes in
+/// time; `note` what the daemon said meanwhile about it (the command line
+/// and the terminal UI say it so).
+pub fn join_rolled_back(via: &str, target: std::net::SocketAddr, note: Option<&str>) -> String {
+    if let Some(note) = note {
+        return format!(
+            "The join was rolled back: {note} Join again once that is fixed (the invitation works again)."
+        );
+    }
+    let port = target.port();
     format!(
-        "\"{via}\" did not answer in time; the change was rolled back. Check that this site reaches it in the transport network (TCP and UDP {port}, the tunnels UDP {}, in both firewalls) and join again (the invitation works again).",
+        "\"{via}\" did not answer in time; the join was rolled back. Check that this box reaches it at {}: TCP and UDP {port}, and UDP {} for an encrypted tunnel (the default) or {} for a plain one, through the port forward of a router in front of it (if any) and in both firewalls; then join again (the invitation works again).",
+        target.ip(),
+        port.saturating_add(2),
         port.saturating_add(1)
     )
 }

@@ -394,7 +394,27 @@ struct Pending {
     records: Option<Incoming>,
     /// The Unix user who made it (a change made here over the API).
     user: Option<String>,
+    /// A join of this box: whom it waits for.
+    join: Option<JoinWait>,
 }
+
+/// A join of this box that waits for the inviting site to answer.
+#[derive(Debug)]
+struct JoinWait {
+    /// The inviting site.
+    inviter: SiteId,
+    /// Where the join went (TCP).
+    target: SocketAddr,
+    /// What this box said once the site did not answer for a while (said
+    /// once; the status shows it).
+    note: Option<String>,
+}
+
+/// How long a joining box waits for the inviting site to answer its
+/// probes before it says what that tells (at most half the commit
+/// timeout): its first probe goes out at once, the next every 5 s with a
+/// timeout of 1 s, so two are lost by then.
+const JOIN_QUIET: Duration = Duration::from_secs(10);
 
 /// Learned MAC addresses per bridge port index.
 type MacCounts = Arc<BTreeMap<u32, usize>>;
@@ -1062,7 +1082,8 @@ impl Controller {
                 Some(input) = inputs.recv() => self.handle(input).await,
                 Some(event) = probe_events.recv() => self.handle(Input::Probe(event)).await,
                 () = sleep_until_opt(deadline) => {
-                    if let Err(e) = self.rollback("the change was not confirmed in time").await {
+                    let why = self.timeout_reason();
+                    if let Err(e) = self.rollback(&why).await {
                         self.events.error(e.message);
                     }
                 }
@@ -2267,6 +2288,66 @@ impl Controller {
         }
     }
 
+    /// A join of this box whose inviting site did not answer within
+    /// [`JOIN_QUIET`] of `since` (at most half the commit timeout): says
+    /// once what that tells (where the join went, which ports must lead
+    /// there as well). It may still answer: the join waits on.
+    fn join_silent(&mut self, since: std::time::Instant) {
+        let Some(cfg) = &self.config else { return };
+        let quiet = JOIN_QUIET.min(cfg.commit_timeout() / 2);
+        let Some(wait) = self
+            .pending
+            .as_ref()
+            .and_then(|p| p.join.as_ref())
+            .filter(|j| j.note.is_none())
+        else {
+            return;
+        };
+        let Some(inviter) = cfg.network.site(wait.inviter) else {
+            return;
+        };
+        if since.elapsed() < quiet {
+            return;
+        }
+        let me = cfg.self_id();
+        let encrypted = cfg.network.tunnel_encrypted(me, inviter.id);
+        let tunnel = self.runtime.tunnel_port_of(&cfg.network, inviter.id);
+        let udp = if encrypted {
+            config::wireguard_port_for(tunnel)
+        } else {
+            tunnel
+        };
+        let note = wanderlan_core::join::silent_note(
+            &cfg.network.label(inviter.id),
+            cfg.reach(inviter),
+            wait.target.port(),
+            self.runtime.control_port_of(&cfg.network, inviter.id),
+            udp,
+            encrypted,
+        );
+        self.events.warn(note.clone());
+        if let Some(wait) = self.pending.as_mut().and_then(|p| p.join.as_mut()) {
+            wait.note = Some(note);
+        }
+    }
+
+    /// Why a change that was not confirmed in time is rolled back: for a
+    /// join of this box, which site did not answer where.
+    fn timeout_reason(&self) -> String {
+        let join = self.pending.as_ref().and_then(|p| p.join.as_ref());
+        join.zip(self.config.as_ref())
+            .and_then(|(j, cfg)| {
+                let site = cfg.network.site(j.inviter)?;
+                Some(format!(
+                    "\"{}\" did not answer at {} (UDP {}) in time",
+                    cfg.network.label(site.id),
+                    cfg.reach(site),
+                    self.runtime.control_port_of(&cfg.network, site.id)
+                ))
+            })
+            .unwrap_or_else(|| "the change was not confirmed in time".into())
+    }
+
     /// Direct peers of the configuration in effect, with the address this
     /// box reaches each at ([`Config::reach`]: its address in the network,
     /// or the one `local.toml` names for it).
@@ -3152,6 +3233,8 @@ impl Controller {
                     ),
                     Err(e) => self.error_once(e.message),
                 }
+            } else {
+                self.join_silent(since);
             }
         }
         if let Some(p) = &self.pending

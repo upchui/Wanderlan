@@ -403,12 +403,16 @@ impl App {
             self.join_wait = None;
             return false;
         }
-        let Some((joined, configured)) = &mut self.join_wait else {
+        let Some((joined, configured, note)) = &mut self.join_wait else {
             return false;
         };
         if status.state != SiteState::Unconfigured {
             *configured = true;
-            if status.pending.is_some() {
+            if let Some(p) = &status.pending {
+                // Kept for the rollback (its status has none).
+                if p.note.is_some() {
+                    note.clone_from(&p.note);
+                }
                 return false;
             }
             let text = format!(
@@ -425,12 +429,14 @@ impl App {
         if !*configured {
             return false;
         }
-        let port = wanderlan_core::join::parse_target(
+        let target = wanderlan_core::join::parse_target(
             self.wizard.target.value(),
             wanderlan_core::config::DEFAULT_CONTROL_PORT,
         )
-        .map_or(wanderlan_core::config::DEFAULT_CONTROL_PORT, |t| t.port());
-        let text = crate::report::join_rolled_back(&joined.via, port);
+        .unwrap_or_else(|_| {
+            std::net::SocketAddr::from(([0, 0, 0, 0], wanderlan_core::config::DEFAULT_CONTROL_PORT))
+        });
+        let text = crate::report::join_rolled_back(&joined.via, target, note.as_deref());
         self.join_wait = None;
         self.joined_hint = None;
         self.wizard.step = Step::Summary;
@@ -813,7 +819,7 @@ impl App {
     /// confirmed (once that site answers) or rolled back, see
     /// [`App::follow_join`].
     fn on_joined(&mut self, joined: &Joined, fx: &mut Vec<Effect>) {
-        self.join_wait = Some((joined.clone(), false));
+        self.join_wait = Some((joined.clone(), false, None));
         self.say(
             MessageKind::Success,
             format!(

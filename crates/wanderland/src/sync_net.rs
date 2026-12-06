@@ -978,12 +978,28 @@ pub async fn join(
     request: &JoinRequest,
 ) -> Result<(JoinReply, SiteId)> {
     let chars = selector(&request.code).context("not an invitation code")?;
-    let mut stream = tokio::time::timeout(TIMEOUT, crate::net::connect_public(target))
-        .await
-        .with_context(|| format!("timeout while connecting to {target}"))?
-        .with_context(|| {
-            format!("cannot connect to {target} (is wanderland running there, and is the control port reachable?)")
-        })?;
+    // A private address (the one an invitation shows of a server behind a
+    // router) is reached only from its LAN or VPN: what to join at instead.
+    let hint = |e: String| {
+        if !wanderlan_core::join::is_private(target.ip()) {
+            return anyhow!(e);
+        }
+        let port = target.port();
+        anyhow!(
+            "{e}; {} is a private address: from outside its LAN or VPN, join at the public address of the router in front of it, which forwards TCP {port} and UDP {port} to {} to it",
+            target.ip(),
+            port.saturating_add(2)
+        )
+    };
+    let mut stream = match tokio::time::timeout(TIMEOUT, crate::net::connect_public(target)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            return Err(hint(format!(
+                "cannot connect to {target} (is wanderland running there, and is the control port reachable?): {e}"
+            )));
+        }
+        Err(_) => return Err(hint(format!("timeout while connecting to {target}"))),
+    };
     let older = || {
         anyhow!(
             "the site at {target} closed the connection: it runs an older wanderlan that does not join encrypted (join protocol {}); update it first",

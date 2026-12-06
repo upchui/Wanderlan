@@ -923,6 +923,10 @@ pub struct PendingChange {
     pub remaining_secs: u64,
     /// Where the change came from.
     pub source: ChangeSource,
+    /// For a join of this box: why the inviting site may not answer, once
+    /// it did not for a while (what to forward and open).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// State of a tunnel port.
