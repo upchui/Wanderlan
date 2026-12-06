@@ -502,6 +502,11 @@ pub struct Invitation {
     pub code: String,
     /// The command to run on the new site.
     pub command: String,
+    /// Where the address in the command is a private one: that a new site
+    /// outside the LAN or VPN of this site joins at the public address of
+    /// the router in front of it, and which ports that forwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Unix time the invitation was created.
     pub created_secs: u64,
     /// True while a site is joining with it (not used up yet).

@@ -22,6 +22,10 @@ pub(crate) async fn invite(
             let inv: Invitation = client.call(Request::Invite(rules.into_rules())).await?;
             println!("Invitation {} created. On the new site run:\n", inv.code);
             println!("    {}\n", inv.command);
+            // A private address: where a box outside the LAN or VPN joins.
+            if let Some(note) = &inv.note {
+                println!("{note}");
+            }
             println!("Rules for the new site: {}.", inv.rules.summary());
             let name = inv.rules.name.as_deref().unwrap_or("<site>");
             // Who may is what the invitation gives the new site.

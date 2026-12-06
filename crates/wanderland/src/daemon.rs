@@ -3454,9 +3454,15 @@ impl Controller {
                 format!("wanderlan {net}join {target} {}", invite.code)
             })
             .unwrap_or_default();
+        // A private address: where a box outside the LAN or VPN joins.
+        let note = self.confirmed.as_ref().and_then(|c| {
+            let own = c.self_site()?;
+            wanderlan_core::join::invitation_note(own.address, c.control_port(), c.tunnel_port())
+        });
         Invitation {
             code: invite.code.clone(),
             command,
+            note,
             created_secs: invite.created_secs,
             in_use: self.invites.is_reserved(&invite.code),
             rules: invite.rules.clone(),

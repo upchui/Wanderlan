@@ -1553,6 +1553,7 @@ fn deleting_an_invitation_asks() {
         Reply::Invites(vec![wanderlan_core::api::Invitation {
             code: "K7F3Q-9QX2M".into(),
             command: "wanderlan join 10.8.0.1 K7F3Q-9QX2M".into(),
+            note: None,
             created_secs: 0,
             in_use: false,
             rules: wanderlan_core::api::SiteRules::default(),

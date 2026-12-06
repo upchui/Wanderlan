@@ -710,6 +710,25 @@ pub fn is_private(address: IpAddr) -> bool {
     }
 }
 
+/// What an invitation of a site at `address` with the ports `control` and
+/// `tunnel` adds where that address is a private one: a new site outside
+/// its LAN or VPN joins at the public address of the router in front of
+/// it, which forwards its ports with the same numbers.
+pub fn invitation_note(address: IpAddr, control: u16, tunnel: u16) -> Option<String> {
+    if !is_private(address) {
+        return None;
+    }
+    let wireguard = crate::config::wireguard_port_for(tunnel);
+    let ports = if tunnel == control.saturating_add(1) {
+        format!("TCP {control} and UDP {control} to {wireguard}")
+    } else {
+        format!("TCP and UDP {control}, UDP {tunnel} and {wireguard}")
+    };
+    Some(format!(
+        "{address} is a private address: a new site outside the LAN or VPN of this site joins at the public address of the router in front of it instead, which forwards {ports} to this site with the same numbers."
+    ))
+}
+
 /// How a target is written for `wanderlan join`: `<address>` with the
 /// default port, else `<address>:<port>` (an IPv6 address in brackets).
 pub fn target_text(address: IpAddr, port: u16, default_port: u16) -> String {
@@ -1228,6 +1247,15 @@ mod tests {
         ] {
             assert_eq!(is_private(address.parse().unwrap()), private, "{address}");
         }
+        // The invitation of a site at a private address says where a box
+        // outside joins, with the site's ports.
+        assert_eq!(invitation_note(at, 51821, 51822), None);
+        let note = invitation_note(home, 52821, 52833).unwrap();
+        assert!(
+            note.starts_with("10.13.0.103 is a private address: ")
+                && note.contains("forwards TCP and UDP 52821, UDP 52833 and 52834 to this site"),
+            "{note}"
+        );
     }
 
     #[test]

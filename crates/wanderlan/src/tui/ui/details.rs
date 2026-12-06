@@ -794,7 +794,15 @@ pub fn invites(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
         .get(selected)
         .map(|inv| format::wrap(&format!("Rules: {}", inv.rules.summary()), width))
         .unwrap_or_default();
-    let below = rules.len() + 2;
+    // Below the command: where a box outside the LAN or VPN joins, for a
+    // site at a private address.
+    let note = app
+        .invitations
+        .get(selected)
+        .and_then(|inv| inv.note.as_deref())
+        .map(|n| format::wrap(n, width))
+        .unwrap_or_default();
+    let below = rules.len() + 2 + note.len();
     let height = u16::try_from(rows + 4 + below).unwrap_or(u16::MAX);
     // Wider than the other windows: the rules of an invitation can be long.
     let popup = area.centered(Constraint::Max(100), Constraint::Max(height));
@@ -852,6 +860,10 @@ pub fn invites(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
         .collect();
     lines.push(Line::styled(" On the new site run:", theme::dim()));
     lines.push(Line::styled(format!(" {cmd}"), theme::bold()));
+    lines.extend(
+        note.into_iter()
+            .map(|l| Line::styled(format!(" {l}"), theme::dim())),
+    );
     frame.render_widget(Paragraph::new(lines), command);
 }
 

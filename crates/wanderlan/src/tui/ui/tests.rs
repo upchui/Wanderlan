@@ -246,6 +246,8 @@ fn invitations() {
     let invitation = |code: &str, rules: SiteRules| Invitation {
         code: code.into(),
         command: format!("wanderlan join 10.8.0.1 {code}"),
+        // (A private address: where a box outside its LAN or VPN joins.)
+        note: wanderlan_core::join::invitation_note([10, 8, 0, 1].into(), 51821, 51822),
         created_secs: 1_795_514_400,
         in_use: false,
         rules,
