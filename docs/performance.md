@@ -48,16 +48,21 @@ box itself:
   packet is unpacked (the bridge, the trunk, tc), spread by the flows
   inside. It is for a tunnel through NAT: all its packets have one outer
   source port, so the receiving box takes them on one receive queue and
-  one core, which neither more queues nor `rps_transport` change. An
-  encrypted tunnel is one flow too: WireGuard sends from its port to that
-  of the peer. A plain direct tunnel has a source port per flow and is
-  spread by the transport already. For it, the BPF program on every
+  one core, which neither more queues nor `rps_transport` change, and the
+  unpacking stays on that core. An encrypted tunnel is one flow too:
+  WireGuard sends from its port to that of the peer, and the receiving
+  box takes it in on one core. But WireGuard decrypts on every core and
+  goes on with each tunnel's packets where its receiving (NAPI) runs, one
+  core at a time: in softirq on one of the cores that decrypt, from Linux
+  6.16 on in a kernel thread. There RPS on the tunnel interfaces moves
+  only the work after WireGuard. A plain direct tunnel has a source port
+  per flow and is spread by the transport already. So that RPS on the
+  tunnel interfaces spreads by the flows inside, the BPF program on every
   uplink clears the flow hash of the tunnel packets as they come in
   (`wanderlan status` shows `rehash=<port>` in the program of the uplink,
   ingress; RPS of the transport picked its core before, so that stays):
   the kernel keeps a hash of layer 4 when it unpacks a packet, and every
-  frame of the tunnel would keep that of its one outer flow. The
-  unpacking itself stays on the core the packet came in on. `on` sets RPS
+  frame of the tunnel would keep that of its one outer flow. `on` sets RPS
   on every tunnel interface; `auto` measures it with the peers as
   `rps_transport` does (its third setting leaves out the IRQ cores of the
   cards of the transport), in a second round right after that of the
@@ -66,8 +71,8 @@ box itself:
   it per tunnel only where it brings at least 10 % more. Not every
   combination of both is measured, and that is decided: it would take
   twice as long again, and the tunnel interface takes over only the work
-  after the core of the transport unpacked a packet, so its best setting
-  hardly depends on the transport's (where it does, the calibration may
+  after a packet is unpacked, so its best setting hardly depends on the
+  transport's (where it does, the calibration may
   keep a pair that is not the best; see [Project
   decisions](design-decisions.md#rps-tunnel-on-top)).
 * **`skip_conntrack`** (`clients`, `all`, `off`; default `clients`): see
@@ -236,10 +241,17 @@ the other kernel time, where WireGuard's workers encrypt, decrypt and send
 least 85 % busy (neither idle nor waiting for I/O) and spends at least
 half of its time on network work; from 80 % busy it nearly limits (a
 hint). Of several such cores the busiest counts: one core limits while the
-others have room or programs keep them busy (more queues; for an
-encrypted tunnel, which comes in as one flow, `rps_tunnel`), the CPU
-where the others are as busy, mostly with network work, the host where
-its steal takes their time.
+others have room or programs keep them busy, the CPU where the others are
+as busy, mostly with network work, the host where its steal takes their
+time. For one core perf names what moves the work: more queues. Where an
+encrypted tunnel comes in (one flow, on one core, which takes it in and
+decrypts a share like every core): more queues for the other flows of
+that card, the endpoint off the box, RPS of the transport only as
+measured, and `rps_tunnel` only for the work after WireGuard. Where
+WireGuard's one send worker per tunnel holds the core, which more queues
+do not spread: a plain tunnel where the way is private, or a faster CPU.
+Where the system calls of a program fill it (before Linux 6.16 WireGuard
+receives in softirq, not in a kernel thread): the endpoint off the box.
 `wanderlan speedtest <site>`
 measures the throughput to a peer both ways: TCP between the boxes over
 the transport network, and frames through the tunnel (full ones and,

@@ -351,8 +351,8 @@
 * <a id="rps-tunnel-on-top"></a>**RPS of the tunnel interfaces is calibrated on top of the
   transport's**, in a second round with what the transport kept, not over
   every combination of both (twice as long again): the tunnel interface
-  takes only the work after the transport's core unpacked a packet, so its
-  best setting hardly depends on the transport's
+  takes only the work after a packet is unpacked, so its best setting
+  hardly depends on the transport's
   ([Performance](performance.md)).
 * **netlink everywhere except nftables**: links, bridges, VLANs, VXLAN with its FDB entry and tc
   use rtnetlink; nftables is driven by the `nft` program (hence the

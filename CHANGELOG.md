@@ -102,15 +102,20 @@ is 1.2.x.
   have room on average or programs keep them busy, the CPU where they are
   as busy, mostly with network work (the encryption: a plain tunnel where
   the way is private, or a faster CPU), the host where its steal takes
-  their time. For one core it names what spreads the work (more queues;
-  for an encrypted tunnel, which comes in as one flow, `rps_tunnel`), and
-  it tells WireGuard's one send worker per tunnel, which more queues do
-  not spread, from its receiving. In the lab the receiving site's core 3
-  limited at 85-90 % busy while the others were 28-34 % idle; at one flow
-  it was 26 % idle and no limit; with the transfer reversed the decrypting
-  site's core sat at 81-87 % from run to run. Little traffic (below 2000
-  tunnel packets/s and 10 000 of WireGuard's) is an ok line now, not a
-  hint.
+  their time. For one core it names what moves the work: more queues;
+  where an encrypted tunnel comes in, as one flow on one core that takes
+  it in and decrypts a share like every core, more queues for the other
+  flows of that card, the endpoint off the box, RPS of the transport only
+  as measured, and `rps_tunnel` only for the work after WireGuard. It
+  tells WireGuard's one send worker per tunnel, which more queues do not
+  spread, from its receiving, and that, where WireGuard receives in
+  softirq (no threaded NAPI, the default before Linux 6.16), other kernel
+  time that leads on one core is a program on the box. In the lab the
+  receiving site's core 3 limited at 85-90 % busy while the others were
+  28-34 % idle; at one flow it was 26 % idle and no limit; with the
+  transfer reversed the decrypting site's core sat at 81-87 % from run to
+  run. Little traffic (below 2000 tunnel packets/s and 10 000 of
+  WireGuard's) is an ok line now, not a hint.
 - A tunnel that cannot be encrypted stays down and says why: the
   WireGuard key of the peer has not come yet, or the kernel has no module
   `wireguard`; without nftables (the guard of the inner port) it does not

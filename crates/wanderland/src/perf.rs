@@ -707,6 +707,14 @@ fn ifindex(name: &str) -> Option<u32> {
         .ok()
 }
 
+/// True where interface `name` polls in kernel threads (threaded NAPI:
+/// WireGuard by default from Linux 6.16 on, or set by hand), whose time
+/// counts as other kernel time; else in softirq.
+fn threaded(name: &str) -> bool {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/threaded"))
+        .is_ok_and(|v| !matches!(v.trim(), "" | "0"))
+}
+
 /// What the tunnels carried per second while watching: their packets as the
 /// tunnel interfaces count them (a bundle of segments, GRO or GSO, once),
 /// and the datagrams WireGuard received and sent (every one).
@@ -910,6 +918,19 @@ fn rps_tunnel_fix(rps_tunnel: RpsMode) -> &'static str {
     }
 }
 
+/// What [`cores_finding`] goes by besides the load.
+#[derive(Debug, Clone, Copy)]
+struct Setup {
+    /// The cores RPS may use.
+    cpus: u32,
+    /// The setting `rps_tunnel`.
+    rps_tunnel: RpsMode,
+    /// WireGuard takes each tunnel's packets in in a kernel thread
+    /// (threaded NAPI, see [`threaded`]); else in softirq, on one of the
+    /// cores that decrypt.
+    threaded: bool,
+}
+
 /// What the cores did while watching (`network`, as [`Load::network`]
 /// counts it: with the other kernel time where WireGuard carried
 /// [`WIREGUARD_TRAFFIC`]): whether one core limits the throughput, the CPU
@@ -921,7 +942,12 @@ fn rps_tunnel_fix(rps_tunnel: RpsMode) -> &'static str {
 /// whether the others have room or programs keep them busy: network work
 /// that more queues or RPS move there runs in softirq, ahead of programs.
 /// `rates`: what the tunnels carried (with WireGuard's direction).
-fn cores_finding(network: &Network, rates: Rates, cpus: u32, rps_tunnel: RpsMode) -> Finding {
+fn cores_finding(network: &Network, rates: Rates, setup: Setup) -> Finding {
+    let Setup {
+        cpus,
+        rps_tunnel,
+        threaded,
+    } = setup;
     let wireguard = rates.through_wireguard();
     let Network {
         cpu,
@@ -1024,14 +1050,24 @@ fn cores_finding(network: &Network, rates: Rates, cpus: u32, rps_tunnel: RpsMode
         (true, true, false) => format!(
             "WireGuard sends each tunnel's packets from one worker on one core, which more queues do not spread (system calls of a program that sends from this box count there too): {plain}"
         ),
-        (true, true, true) => format!(
-            "WireGuard takes each tunnel's packets in on one core, from Linux 6.16 on in a kernel thread (system calls of a program that receives on this box count there too): {}; or {plain}",
+        // In a kernel thread WireGuard's receiving counts as other kernel
+        // time, and RPS of the tunnel interfaces moves what follows it.
+        (true, true, true) if threaded => format!(
+            "WireGuard takes each tunnel's packets in on one core, in a kernel thread (threaded NAPI, the default from Linux 6.16 on; system calls of a program that receives on this box count there too): {}; or {plain}",
             rps_tunnel_fix(rps_tunnel)
         ),
-        // WireGuard sends a peer's packets from one port to one port:
-        // the card takes them on one queue whatever their number.
+        // In softirq it does not, and it decrypts on every core: what
+        // leads is a program.
+        (true, true, true) => format!(
+            "WireGuard decrypts on every core and receives in softirq here (no threaded NAPI, the default before Linux 6.16), so other kernel time that leads on one core is mostly the system calls of a program that receives on this box: an endpoint costs the box twice, measure from a device behind the trunk; or {plain}"
+        ),
+        // WireGuard sends a peer's packets from one port to one port: the
+        // card takes them on one queue whatever their number, and its core
+        // takes them in. RPS of the tunnel interfaces moves only what
+        // follows WireGuard, which runs where it hands the packets on (one
+        // of the cores that decrypt, or its thread).
         (true, false, true) => format!(
-            "an encrypted tunnel comes in as one flow, on one receive queue and one core whatever the queues: {}; more queues spread the flows of the trunks and several tunnels: {multiqueue}",
+            "an encrypted tunnel comes in as one flow, on one receive queue: the core of that queue takes it in (the driver, GRO, WireGuard) and decrypts a share like every core. More queues move the other flows of that queue (the trunks, the return trip, more tunnels): {multiqueue}; an endpoint belongs on a device behind the trunk; RPS of the transport moves the rest of the intake to one other core, only as measured (`rps-transport = auto`); or {plain}; for what follows WireGuard (the bridge, the trunk), {}",
             rps_tunnel_fix(rps_tunnel)
         ),
         _ => format!("more receive queues: {multiqueue}; see the queues below"),
@@ -1553,7 +1589,12 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
 
     // The cores.
     let network = cpu1.since(&cpu0).network(rates.through_wireguard());
-    findings.extend(network.map(|n| cores_finding(&n, rates, cpus, input.rps_tunnel)));
+    let setup = Setup {
+        cpus,
+        rps_tunnel: input.rps_tunnel,
+        threaded: input.wireguard.iter().any(|n| threaded(n)),
+    };
+    findings.extend(network.map(|n| cores_finding(&n, rates, setup)));
     // Advice that holds only under load waits for traffic and a core busy
     // with it.
     let busy = network.is_some_and(|n| n.work.share() >= BUSY_CORE);
@@ -2045,16 +2086,24 @@ mod tests {
             wg_tx: 109_919,
         };
         let text = |f: &Finding| format!("{} → {}", f.text, f.fix.as_deref().unwrap_or_default());
+        // Linux 6.12, as in the lab: WireGuard receives in softirq.
+        let setup = Setup {
+            cpus: 4,
+            rps_tunnel: RpsMode::Off,
+            threaded: false,
+        };
         // The receiving site at four flows (8 s), the iperf3 server on the
         // box: core 3 takes the one receive queue and limits, while the
-        // others have a third of their time left.
+        // others have a third of their time left. It takes the tunnel in
+        // and decrypts a share: more queues for the other flows of that
+        // queue lead, RPS of the tunnel interfaces comes last.
         let site1 = [
             [6, 0, 303, 268, 0, 0, 184, 1],
             [9, 0, 324, 299, 0, 0, 140, 1],
             [7, 0, 274, 210, 0, 0, 283, 0],
             [6, 0, 97, 98, 0, 0, 631, 0],
         ];
-        let found = cores_finding(&network(&site1, true), receiving, 4, RpsMode::Off);
+        let found = cores_finding(&network(&site1, true), receiving, setup);
         assert_eq!(found.level, FindingLevel::Problem);
         assert_eq!(
             found.text,
@@ -2062,14 +2111,22 @@ mod tests {
         );
         let fix = found.fix.unwrap_or_default();
         assert!(
-            fix.starts_with("an encrypted tunnel comes in as one flow")
-                && fix.contains("`wanderlan settings rps-tunnel auto`")
-                && fix.contains("\"Multiqueue\" = 4"),
+            fix.starts_with("an encrypted tunnel comes in as one flow, on one receive queue: the core of that queue takes it in")
+                && fix.contains("\"Multiqueue\" = 4")
+                && fix.contains("`rps-transport = auto`")
+                && fix.ends_with(rps_tunnel_fix(RpsMode::Off)),
             "{fix}"
         );
-        let fix = cores_finding(&network(&site1, true), receiving, 4, RpsMode::On)
-            .fix
-            .unwrap_or_default();
+        let fix = cores_finding(
+            &network(&site1, true),
+            receiving,
+            Setup {
+                rps_tunnel: RpsMode::On,
+                ..setup
+            },
+        )
+        .fix
+        .unwrap_or_default();
         assert!(
             fix.contains("rps-tunnel = on") && !fix.contains("wanderlan settings"),
             "{fix}"
@@ -2082,8 +2139,7 @@ mod tests {
                 tunnel: 50_779,
                 ..Rates::default()
             },
-            4,
-            RpsMode::Off,
+            setup,
         );
         assert_eq!(
             text(&found),
@@ -2113,7 +2169,7 @@ mod tests {
             ],
         ];
         for cores in &moved {
-            let found = cores_finding(&network(cores, true), receiving, 4, RpsMode::Off);
+            let found = cores_finding(&network(cores, true), receiving, setup);
             assert!(
                 found.level == FindingLevel::Problem
                     && found.text.starts_with("Core 3 spends")
@@ -2134,7 +2190,7 @@ mod tests {
             wg_rx: 58_165,
             wg_tx: 2_141,
         };
-        let found = cores_finding(&network(&one_flow, true), one_flow_rates, 4, RpsMode::Off);
+        let found = cores_finding(&network(&one_flow, true), one_flow_rates, setup);
         assert_eq!(found.level, FindingLevel::Ok);
         assert!(
             found.text.starts_with(
@@ -2151,7 +2207,7 @@ mod tests {
             [1, 0, 360, 307, 0, 0, 118, 1],
             [0, 0, 250, 439, 0, 0, 108, 0],
         ];
-        let found = cores_finding(&network(&site2, true), sending, 4, RpsMode::Off);
+        let found = cores_finding(&network(&site2, true), sending, setup);
         assert_eq!(found.level, FindingLevel::Ok, "{found:?}");
         assert!(
             found.text.starts_with(
@@ -2166,23 +2222,23 @@ mod tests {
                 tunnel: 17_799,
                 ..Rates::default()
             },
-            4,
-            RpsMode::Off,
+            setup,
         );
         assert_eq!(
             found.text,
             "Network work: busiest core 0 at 40 %, 46 % idle; all 4 cores 21 % (17799 tunnel packets/s)"
         );
-        // One core busy in WireGuard's worker: where the box sends, more
-        // queues do not spread it; where it receives, RPS after the
-        // unpacking may.
+        // One core busy with other kernel time: where the box sends,
+        // WireGuard's worker, which more queues do not spread; where it
+        // receives in softirq, a program on the box; where it receives in a
+        // kernel thread, WireGuard, and RPS after it may help.
         let worker = [
             [0, 0, 62, 10, 0, 0, 28, 0],
             [0, 0, 10, 70, 0, 0, 20, 0],
             [0, 0, 10, 70, 0, 0, 20, 0],
             [0, 0, 10, 70, 0, 0, 20, 0],
         ];
-        let fix = cores_finding(&network(&worker, true), sending, 4, RpsMode::Off)
+        let fix = cores_finding(&network(&worker, true), sending, setup)
             .fix
             .unwrap_or_default();
         assert!(
@@ -2190,18 +2246,32 @@ mod tests {
                 && !fix.contains("Multiqueue"),
             "{fix}"
         );
-        let fix = cores_finding(&network(&worker, true), receiving, 4, RpsMode::Off)
+        let fix = cores_finding(&network(&worker, true), receiving, setup)
             .fix
             .unwrap_or_default();
         assert!(
-            fix.starts_with("WireGuard takes each tunnel's packets in on one core")
-                && fix.contains("`wanderlan settings rps-tunnel auto`")
+            fix.starts_with("WireGuard decrypts on every core and receives in softirq here")
+                && fix.contains("measure from a device behind the trunk")
+                && !fix.contains("rps-tunnel")
                 && fix.contains("`wanderlan encrypt <site> off`"),
+            "{fix}"
+        );
+        let threaded = Setup {
+            threaded: true,
+            ..setup
+        };
+        let fix = cores_finding(&network(&worker, true), receiving, threaded)
+            .fix
+            .unwrap_or_default();
+        assert!(
+            fix.starts_with(
+                "WireGuard takes each tunnel's packets in on one core, in a kernel thread"
+            ) && fix.contains("`wanderlan settings rps-tunnel auto`"),
             "{fix}"
         );
         // Every core busy with the crypto: the CPU limits.
         let crypto = [[0, 0, 40, 10, 0, 0, 50, 0]; 4];
-        let found = cores_finding(&network(&crypto, true), sending, 4, RpsMode::Off);
+        let found = cores_finding(&network(&crypto, true), sending, setup);
         assert!(
             found.text.starts_with(
                 "All 4 cores are busy, with 90 % network work on average (50 % softirq, 40 % other kernel time"
@@ -2219,7 +2289,11 @@ mod tests {
             "{found:?}"
         );
         // So the one core of a box with one.
-        let found = cores_finding(&network(&crypto[..1], true), sending, 1, RpsMode::Off);
+        let found = cores_finding(
+            &network(&crypto[..1], true),
+            sending,
+            Setup { cpus: 1, ..setup },
+        );
         assert!(
             found
                 .text
@@ -2235,7 +2309,7 @@ mod tests {
             [0, 0, 21, 49, 0, 0, 30, 0],
             [0, 0, 21, 49, 0, 0, 30, 0],
         ];
-        let found = cores_finding(&network(&half, true), sending, 4, RpsMode::Off);
+        let found = cores_finding(&network(&half, true), sending, setup);
         assert_eq!(found.level, FindingLevel::Ok, "{found:?}");
         // A core shared by the network and a program limits beside one
         // with more network work and time left, and programs on the other
@@ -2253,8 +2327,7 @@ mod tests {
                 tunnel: 50_779,
                 ..Rates::default()
             },
-            4,
-            RpsMode::Off,
+            setup,
         );
         assert_eq!(
             (found.level, found.text.as_str()),
@@ -2276,7 +2349,7 @@ mod tests {
             wg_rx: 122_622,
             wg_tx: 9_570,
         };
-        let found = cores_finding(&network(&reversed, true), decrypting, 4, RpsMode::Off);
+        let found = cores_finding(&network(&reversed, true), decrypting, setup);
         assert!(
             found.level == FindingLevel::Hint
                 && found.text.starts_with("Core 3 spends 83 % on network work")
@@ -2291,12 +2364,7 @@ mod tests {
             wg_rx: 4,
             wg_tx: 4,
         };
-        let found = cores_finding(
-            &network(&site2, idle.through_wireguard()),
-            idle,
-            4,
-            RpsMode::Off,
-        );
+        let found = cores_finding(&network(&site2, idle.through_wireguard()), idle, setup);
         assert_eq!(found.level, FindingLevel::Ok);
         assert!(
             found.text.starts_with(
