@@ -110,7 +110,7 @@ Parameters marked `?` are optional. The results are the types of
 | `perf` | `seconds?` | `Perf`: what limits the throughput of this box, watched for that long (default 3 s, at most 30) |
 | `speedtest` | `site`, `seconds?` | `SpeedtestResult`: the throughput to a peer, both ways |
 | `tune` | `site`, `detach?` | `Tune`: whether RPS helps with that peer, and what was kept; with `detach`, `Done` as soon as it measures |
-| `invite` | `name?`, `vlans?`, `native?`, `translations?` (`[{"local":130,"shared":30}]`), `changes?` (`server`, `client`, `both`), `valid_secs?`, `plain?` (`true`: the tunnel of the new site is plain; without it encrypted) | `Invitation`: the code and the command to run on the new site |
+| `invite` | `name?`, `vlans?`, `native?`, `translations?` (`[{"local":130,"shared":30}]`), `changes?` (`server`, `client`, `both`), `valid_secs?`, `plain?` (`true`: the tunnel of the new site is plain; without it encrypted) | `Invitation`: the code and the command to run on the new site, and for a site at a private address `note`: that a box outside its LAN or VPN joins at the public address of the router in front of it, which forwards its ports |
 | `invites` | | `[Invitation]`: the open invitations of this site |
 | `delete_invite` | `code` | `Done` |
 | `join` | `target`, `code`, `name`, `name_is_default?`, `trunk` | `Joined`: the name of this site, the site that let it join (and its `version`), the number of sites, the revision and `notes` (where this box reaches that site, if it joined at another address than the site's in the network; a join at another port than its control port). Only on an unconfigured site |

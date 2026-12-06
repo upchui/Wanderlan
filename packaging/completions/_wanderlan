@@ -659,7 +659,7 @@ _arguments "${_arguments_options[@]}" : \
 '--net=[The network of this box to work on (\`wanderlan networks\` lists them); without it the default network]:NAME:_default' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
-':target -- Address of the site that created the invitation (`ip`, `ip\:port`, or over IPv6 `\[ip\]\:port`):_default' \
+':target -- Address of the site that created the invitation (`ip`, `ip\:port`, or over IPv6 `\[ip\]\:port`), or of the router in front of it that forwards its ports:_default' \
 ':code -- The invitation code:_default' \
 && ret=0
 ;;

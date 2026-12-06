@@ -94,7 +94,10 @@ pub const SECTIONS: &[Section] = &[
                ports of its uplink to its VLANs). \"Tunnel from here\" (only for a site \
                this box has a tunnel to) sets this box's tunnel to it: auto (direct where \
                the other end is reached, else through NAT) or nat (always through NAT, one \
-               flow); only on this box, into the draft like the rest.",
+               flow); only on this box, into the draft like the rest. \"Address from here\" \
+               (only for its server or another server) sets where this box reaches it, e.g. \
+               the public address of a router in front of it that forwards its ports with \
+               the same numbers; empty: its address in the network; only on this box too.",
     },
     Section {
         title: "3 VLANs",

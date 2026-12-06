@@ -179,25 +179,32 @@ is 1.2.x.
   sync, its tunnel and WireGuard go there, on the server's own ports.
   Before, the box sent everything to the server's address in the network,
   which it could not reach, and the join was rolled back after the commit
-  timeout. Nothing of it is synced: the network and the protocols stay as
-  they are.
+  timeout. Only the joining box needs this version: an inviting site of
+  an older 1.2 answers it where its packets come from (with this version
+  it says more, and the connection ends without a reset). Nothing of it
+  is synced: the network and the protocols stay as they are. A join
+  through a forward on the box itself (127.0.0.1, `ssh -L`) keeps
+  nothing.
 - `wanderlan settings tunnel-address <site> <address>|default` and
   "Address from here" in the form of a site (Sites, `e`) change it, also
   later (a new public address) and between servers (where both sit behind
   routers, each sets the other's). `wanderlan status` shows `reached at
-  …, set here (in the network: …)` under the tunnel; the status JSON has
-  `network_address` beside `address` where the two differ.
+  …, set here (in the network: …)` under the tunnel. In the status JSON,
+  `peers[].address` is where this box reaches the peer, and
+  `network_address` its address in the network where the two differ.
 - The router forwards the ports with the same numbers (TCP 51821, UDP
   51821 to 51823); a join at another port says so at once. A box that
   joins over another family than the network's is refused before
-  anything is applied.
+  anything is applied. An invitation of a site at a private address says
+  that a box outside its LAN or VPN joins at the router's public address.
 - 10 s after a join without an answer, the joining box says what that
   tells (TCP took the join, the probes to UDP 51821 get no answer: what to
-  forward and open); `wanderlan join`, the setup of the terminal UI and
-  the text after a rollback show it, and a failed connection to a private
-  address says to join at the router's public address. The inviting site
-  says which port it waits for probes on and, after a rollback, whether
-  any probe of the new site arrived.
+  forward and open); `wanderlan join`, the setup of the terminal UI,
+  `wanderlan status` (which no longer asks to confirm a change from the
+  sync or a join by hand) and the text after a rollback show it, and a
+  failed connection to a private address says to join at the router's
+  public address. The inviting site says which port it waits for probes
+  on and, after a rollback, whether any probe of the new site arrived.
 - The control connections end without a reset: the side that answers
   reads up to the end of the other (for at most 3 s) before it closes.
   Before, the end of the joining box hit a closed socket, and where a

@@ -100,13 +100,6 @@
   probe of the new site arrived ("no probe of it reached this site at UDP
   51821"). Its code works again; the setup goes back to its summary with
   the same fields.
-* **A box that reached its server before does not any more, and
-  `wanderlan status` says `reached at …, set here`** under the tunnel: it
-  reaches the server at an address it keeps for it (where it joined, the
-  public address of a router in front of the server), and that address
-  changed (a router with a dynamic address). `wanderlan settings
-  tunnel-address <server> <new address>` sets the new one; `… default`
-  goes back to the server's address in the network.
   "took the request but no answer arrived": the connection stood, but the
   answer (the network, several full packets) was lost on the way. The join
   and the sync send in the least packets every path carries (576 bytes
@@ -115,6 +108,13 @@
   that does. Check the path with
   `ping -M do -s 1472 <address>` (lost where the path is smaller) and
   `tcpdump -ni any 'tcp port 51821 or icmp'` on both boxes.
+* **A box that reached its server before does not any more, and
+  `wanderlan status` says `reached at …, set here`** under the tunnel: it
+  reaches the server at an address it keeps for it (where it joined, the
+  public address of a router in front of the server), and that address
+  changed (a router with a dynamic address). `wanderlan settings
+  tunnel-address <server> <new address>` sets the new one; `… default`
+  goes back to the server's address in the network.
 * <a id="control-probes"></a>**A neighbour "does not answer control probes"**: allow UDP and TCP on the
   control port between the site addresses. "sends control probes of an
   older version of wanderlan" in the log: the two run versions whose

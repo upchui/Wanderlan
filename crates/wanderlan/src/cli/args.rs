@@ -498,13 +498,18 @@ pub enum Command {
     /// Join an existing network with an invitation.
     ///
     /// Run on a new site: `wanderlan join <address> <code>` as printed by
-    /// `wanderlan invite` on any site of the network.
+    /// `wanderlan invite` on any site of the network. From outside the LAN
+    /// or VPN of the inviting site, give the public address of the router
+    /// in front of it instead, which forwards its ports to it with the same
+    /// numbers: this box then reaches that site there (`wanderlan settings
+    /// tunnel-address`).
     ///
     /// Only on an unconfigured site. An IPv6 address with a port goes in
     /// brackets: `[2001:db8::1]:51821`.
     Join {
         /// Address of the site that created the invitation (`ip`,
-        /// `ip:port`, or over IPv6 `[ip]:port`).
+        /// `ip:port`, or over IPv6 `[ip]:port`), or of the router in front
+        /// of it that forwards its ports.
         target: String,
         /// The invitation code.
         code: String,

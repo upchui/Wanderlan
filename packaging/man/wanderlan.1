@@ -787,12 +787,12 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .PP
 Join an existing network with an invitation.
 .PP
-Run on a new site: \fBwanderlan join <address> <code>\fR as printed by \fBwanderlan invite\fR on any site of the network.
+Run on a new site: \fBwanderlan join <address> <code>\fR as printed by \fBwanderlan invite\fR on any site of the network. From outside the LAN or VPN of the inviting site, give the public address of the router in front of it instead, which forwards its ports to it with the same numbers: this box then reaches that site there (\fBwanderlan settings tunnel\-address\fR).
 .PP
 Only on an unconfigured site. An IPv6 address with a port goes in brackets: \fB[2001:db8::1]:51821\fR.
 .TP
 \fITARGET\fR
-Address of the site that created the invitation (\fBip\fR, \fBip:port\fR, or over IPv6 \fB[ip]:port\fR).
+Address of the site that created the invitation (\fBip\fR, \fBip:port\fR, or over IPv6 \fB[ip]:port\fR), or of the router in front of it that forwards its ports.
 .TP
 \fICODE\fR
 The invitation code.
