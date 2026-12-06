@@ -78,15 +78,35 @@
   at … did not accept the invitation code: wrong, expired or already used"
   (after a day unless created with `--valid`; typed wrong: try again, at
   most 5 wrong codes per minute and address), or TCP on the control port
-  of the inviting site is not reachable. "… runs an older wanderlan that
-  does not join encrypted (join protocol 5); update it first": both boxes
-  need 1.2 or later. "create a new invitation": the code dates from before
-  the update and starts like another open one. A site the
-  inviting site took in but that does not answer its probes within the
-  commit timeout is removed again, and the join is rolled back; allow UDP on
-  the control port, the tunnel port (control port + 1) and the tunnel port
-  + 1 (WireGuard) between the two boxes, in both firewalls. Its code works
-  again; the setup goes back to its summary with the same fields.
+  of the inviting site is not reachable. "… is a private address: from
+  outside its LAN or VPN, join at the public address of the router in
+  front of it": the invitation shows the server's LAN address; from
+  elsewhere join at the router's public address, which forwards TCP 51821
+  and UDP 51821 to 51823 to it (see [A server behind a
+  router](concepts.md#a-server-behind-a-router)). "… runs an older
+  wanderlan that does not join encrypted (join protocol 5); update it
+  first": both boxes need 1.2 or later. "create a new invitation": the
+  code dates from before the update and starts like another open one. A
+  site the inviting site took in but that does not answer its probes
+  within the commit timeout is removed again, and the join is rolled back.
+  10 s after the join the joining box says so: ""hq" does not answer at
+  203.0.113.20: TCP 51821 took the join there, but this box's probes to
+  UDP 51821 get no answer. A router in front of "hq" must forward UDP
+  51821 and 51823 (WireGuard) to it as well, and the firewalls on the way
+  must let them through." Allow UDP on the control port and on the tunnel
+  port + 1 (WireGuard; the tunnel port, control port + 1, for a plain
+  tunnel) between the two boxes, in both firewalls and in the port forward
+  of a router in front of the inviting site. Its log says whether any
+  probe of the new site arrived ("no probe of it reached this site at UDP
+  51821"). Its code works again; the setup goes back to its summary with
+  the same fields.
+* **A box that reached its server before does not any more, and
+  `wanderlan status` says `reached at …, set here`** under the tunnel: it
+  reaches the server at an address it keeps for it (where it joined, the
+  public address of a router in front of the server), and that address
+  changed (a router with a dynamic address). `wanderlan settings
+  tunnel-address <server> <new address>` sets the new one; `… default`
+  goes back to the server's address in the network.
   "took the request but no answer arrived": the connection stood, but the
   answer (the network, several full packets) was lost on the way. The join
   and the sync send in the least packets every path carries (576 bytes

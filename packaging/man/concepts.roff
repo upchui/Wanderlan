@@ -18,6 +18,11 @@ Servers are connected with each other and must reach each other.
 A client that invites sites is their server (\fIclient + server\fR).
 Servers know the whole network; a client knows only itself, its server and
 the sites below it.
+A server behind a router keeps its LAN address in the network; a box
+elsewhere joins at the router's public address, which forwards the
+server's ports with the same numbers, and keeps it as
+\fB[tunnels."<identity>"] address\fR (\fBwanderlan settings
+tunnel\-address\fR).
 .TP
 .B Tunnels
 One VXLAN tunnel per neighbour; the daemons talk on the control port (UDP

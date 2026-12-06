@@ -93,7 +93,7 @@ Parameters marked `?` are optional. The results are the types of
 
 | Method | Parameters | Result |
 |--------|------------|--------|
-| `status` | | `Status`: this site, its peers (each with its `version`, whether its tunnel is `encrypted` (missing: plain), and for an encrypted one `wireguard`: `handshake_secs` since its last handshake, `endpoint` where it is, `rx_bytes` and `tx_bytes`, `waits` where this site waits for it to reach it, `port` the WireGuard port the handshakes go to), sites, breakouts, forwards, problems; `wanderlan status --json` |
+| `status` | | `Status`: this site, its peers (each with its `address`, where this box reaches it, and `network_address`, its address in the network, only where `local.toml` sets the two apart; its `version`, whether its tunnel is `encrypted` (missing: plain), and for an encrypted one `wireguard`: `handshake_secs` since its last handshake, `endpoint` where it is, `rx_bytes` and `tx_bytes`, `waits` where this site waits for it to reach it, `port` the WireGuard port the handshakes go to), sites, breakouts, forwards, problems, `pending` (the change waiting for confirmation; for a join of this box `note`, once the inviting site did not answer for 10 s: what to forward and open); `wanderlan status --json` |
 | `subscribe` | | `[Event]`, then the events as they come (see [Events](#events)) |
 | `get_config` | | `ConfigTexts`: the running `network.toml` and `local.toml`, revision and fingerprint |
 | `validate` | `network`, `local` (the texts), `base_revision?` | `Validation`: `valid`, `diagnostics`, `diff` against what runs; nothing is applied |
@@ -113,7 +113,7 @@ Parameters marked `?` are optional. The results are the types of
 | `invite` | `name?`, `vlans?`, `native?`, `translations?` (`[{"local":130,"shared":30}]`), `changes?` (`server`, `client`, `both`), `valid_secs?`, `plain?` (`true`: the tunnel of the new site is plain; without it encrypted) | `Invitation`: the code and the command to run on the new site |
 | `invites` | | `[Invitation]`: the open invitations of this site |
 | `delete_invite` | `code` | `Done` |
-| `join` | `target`, `code`, `name`, `name_is_default?`, `trunk` | `Joined`: the name of this site, the site that let it join (and its `version`), the number of sites and the revision. Only on an unconfigured site |
+| `join` | `target`, `code`, `name`, `name_is_default?`, `trunk` | `Joined`: the name of this site, the site that let it join (and its `version`), the number of sites, the revision and `notes` (where this box reaches that site, if it joined at another address than the site's in the network; a join at another port than its control port). Only on an unconfigured site |
 | `reset` | | `ResetReport`: what was removed, and what could not be |
 | `networks` | | `[NetworkInfo]`: the networks of the box, with tag and site |
 | `add_network` | `name` | `NetworkInfo`: the new network, unconfigured |

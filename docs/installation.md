@@ -73,7 +73,14 @@ unless it has one of its own) and the two ports after the tunnel port
 * **A server** must be reached by its clients and the other servers: let
   these ports in (from anywhere for clients behind NAT with changing
   addresses). Behind a router, forward them to the box: TCP 51821 and UDP
-  51821 to 51823.
+  51821 to 51823, **with the same port numbers** (51821 outside to 51821
+  on the box, and so on): the sites reach a server on its own ports, so
+  another port outside does not work. Two servers behind one router get
+  ports of their own (`wanderlan settings control-port 51831` on the
+  second one: it uses 51831 to 51833, forwarded so as well). The server's
+  address in the network stays its LAN address; boxes elsewhere join at
+  the router's public address and keep it for that server (see [A server
+  behind a router](concepts.md#a-server-behind-a-router)).
 * **A client** only sends: its NAT or firewall lets the answers in by
   itself. A client of a site that sits behind a firewall of its own needs
   the ports open there.

@@ -169,6 +169,38 @@ is 1.2.x.
   and `wanderlan kernel` names it. The drop-ins for NetworkManager and
   systemd-networkd keep the managers off `wlg*` too.
 
+### A site behind a router with port forwards is joined at the router's address
+
+- A server with a private address behind a router that forwards its
+  ports keeps that address in the network, where its LAN and VPN
+  neighbours reach it. A box elsewhere joins at the router's public
+  address (`wanderlan join 203.0.113.20 <code>`) and keeps it as
+  `[tunnels."<identity>"] address` in its `local.toml`: its probes, the
+  sync, its tunnel and WireGuard go there, on the server's own ports.
+  Before, the box sent everything to the server's address in the network,
+  which it could not reach, and the join was rolled back after the commit
+  timeout. Nothing of it is synced: the network and the protocols stay as
+  they are.
+- `wanderlan settings tunnel-address <site> <address>|default` and
+  "Address from here" in the form of a site (Sites, `e`) change it, also
+  later (a new public address) and between servers (where both sit behind
+  routers, each sets the other's). `wanderlan status` shows `reached at
+  …, set here (in the network: …)` under the tunnel; the status JSON has
+  `network_address` beside `address` where the two differ.
+- The router forwards the ports with the same numbers (TCP 51821, UDP
+  51821 to 51823); a join at another port says so at once. A box that
+  joins over another family than the network's is refused before
+  anything is applied.
+- 10 s after a join without an answer, the joining box says what that
+  tells (TCP took the join, the probes to UDP 51821 get no answer: what to
+  forward and open); `wanderlan join`, the setup of the terminal UI and
+  the text after a rollback show it, and a failed connection to a private
+  address says to join at the router's public address. The inviting site
+  says which port it waits for probes on and, after a rollback, whether
+  any probe of the new site arrived.
+- Older versions refuse a `local.toml` with `address`: take it back
+  (`wanderlan settings tunnel-address <site> default`) before a downgrade.
+
 ## [1.1.0] - 2026-11-30
 
 VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry

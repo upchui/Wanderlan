@@ -143,11 +143,38 @@ firewall lets the server in without them (then `direct`). UPnP and NAT-PMP
 of the [local breakout](local-breakout.md) open ports of a NAT of IPv4 only;
 they play no part in it.
 
-A site with clients of its own must be reachable for them, so it cannot sit
-behind NAT itself. A carrier-grade NAT that gives the control traffic and the
-tunnel packets of one box different public addresses is not supported (the
-status says so). **A plain tunnel crosses the transport network
-unencrypted:** use one only where that network is private (a LAN, a VPN).
+A site with clients of its own must be reachable for them: behind NAT,
+its ports are forwarded to it (see [A server behind a
+router](#a-server-behind-a-router)). A carrier-grade NAT that gives the
+control traffic and the tunnel packets of one box different public
+addresses is not supported (the status says so). **A plain tunnel crosses
+the transport network unencrypted:** use one only where that network is
+private (a LAN, a VPN).
+
+## A server behind a router
+
+A server with a private address (its LAN address, say 10.13.0.103) behind
+a router whose public address forwards its ports to it keeps that LAN
+address in the network: its LAN and VPN neighbours reach it there. A box
+elsewhere cannot; it joins at the router's public address instead of the
+address the invitation shows (`wanderlan join 203.0.113.20 <code>`) and
+keeps that address as where it reaches the server: `[tunnels."<identity>"]
+address` in its `local.toml`. Its probes, the sync, its tunnel and
+WireGuard go there, on the server's own ports, so the router forwards them
+with the same numbers (TCP 51821, UDP 51821 to 51823 by default); the
+server answers where the box's packets come from. Nothing of it is synced:
+the other sites keep reaching the server at its address in the network.
+
+`wanderlan status` shows `reached at …, set here (in the network: …)` under
+the tunnel. `wanderlan settings tunnel-address <site> <address>|default`
+and "Address from here" in the form of the site change it, also later (a
+new public address of the router), and also between servers: where both
+sit behind routers, each sets the other's public address. A box in the
+server's own LAN joins at the address the invitation shows; one that
+joined at the router's address goes through the router until `wanderlan
+settings tunnel-address <server> default`. Where the server does not
+answer 10 s after a join, the joining box says which ports must lead to
+it.
 
 ## IPv4 or IPv6
 

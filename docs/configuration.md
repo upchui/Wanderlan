@@ -26,6 +26,11 @@ trunk = "ens19"     # the interface carrying the VLANs (several: ["ens19", "ens2
 [tunnels."Hq7pR2mT…="]  # dc
 trunk = "ens20"
 mode = "nat"
+
+# Optional: this box reaches lab at the public address of the router in
+# front of it (which forwards lab's ports), not at lab's address in the network.
+[tunnels."Lb4wN8sV…="]  # lab
+address = "203.0.113.20"
 ```
 
 `network.toml` on `hq` (a server). Every site is a table
@@ -148,6 +153,7 @@ was not restarted in between.
 | `bridge` (local) | `"br0"` | The name of the bridge of the trunk and the tunnels, for a box that has a `br0` of its own: at most 15 characters, not `wl-…`, not the name of a tunnel, a breakout or a trunk port, not the uplink of a breakout (that one may not be called `br0` either: older versions refuse it). Set it before the setup on such a box (the setup keeps it), or later with `wanderlan settings bridge <name>`: a new name makes a new bridge, and the trunk and the tunnels are off a bridge for a moment. Only the default network of a box has this bridge; further networks bridge their trunks in `wl-<trunk>`. |
 | `tunnels."<identity>".trunk` (local) | `trunk` | A trunk of its own for the tunnel to that site: one interface or several. A port belongs to one segment. |
 | `tunnels."<identity>".mode` (local) | `"auto"` | How the tunnel from this box to that site runs: `"auto"` direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client; between servers direct), `"nat"` always through NAT: one answered flow from tunnel port to tunnel port (see [Tunnel modes](how-it-works.md#tunnel-modes-and-flows)). On a client tunnel one end is enough; between two servers it sets how this end sends, so set it on both. Without a trunk the table holds only `mode`. `wanderlan settings tunnel-mode <site> nat\|auto`, `n` in the peer details of the terminal UI, or "Tunnel from here" in the form of the site (Sites, `e`; through the draft). `"auto"` is never written. Older versions refuse a `local.toml` with `mode`: set it back to `auto` (or remove the line) before a downgrade. |
+| `tunnels."<identity>".address` (local) | its address in the network | Where this box reaches that site: its probes, the sync, its tunnel, WireGuard and speed tests go there, on the ports of that site. For a site behind a router that forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to 51823 by default): its address in the network stays the one its LAN and VPN neighbours reach, and a box elsewhere reaches it at the router's public address (see [A server behind a router](concepts.md#a-server-behind-a-router)). `wanderlan join` writes it when the box joined at another address than the site's address in the network. Only for a site this box sends to (its server, or another server), in the family of the network; elsewhere it is not used (a warning). `wanderlan settings tunnel-address <site> <address>\|default`, or "Address from here" in the form of the site (Sites, `e`; through the draft). Never synced. Older versions refuse a `local.toml` with `address`: take it back (`wanderlan settings tunnel-address <site> default`) before a downgrade. |
 | `commit_timeout` (local) | `network.commit_timeout` | Time to confirm a change on this site (10 s to 1 h). |
 | `mtu_probe_interval` (local) | `network.mtu_probe_interval` | How often this site measures the path MTU (at least 10 s). |
 | `mss` (local) | `network.mss` | Fixed TCP MSS (536 to 1460) on this site's tunnels instead of the measured value. |
