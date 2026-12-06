@@ -170,6 +170,17 @@ fn percent(part: u64, whole: u64) -> u64 {
     part.saturating_mul(100).checked_div(whole).unwrap_or(0)
 }
 
+/// How the tunnel of a speed test is wrapped: the family of the peer's
+/// address (IPv6 takes 20 bytes more), inside WireGuard or not. Its largest
+/// probe ([`wanderlan_core::mtu::Encap::probe_max`]) carries a full frame.
+fn encap_of(test: &wanderlan_core::api::Speedtest) -> wanderlan_core::mtu::Encap {
+    use wanderlan_core::mtu::{Encap, Family};
+    Encap {
+        family: test.address.parse().map_or(Family::V4, Family::of),
+        wireguard: test.encrypted,
+    }
+}
+
 /// What a speed test means, one finding per direction (and both together),
 /// in the form of `wanderlan perf`: the CPU of the receiver as the limit, a
 /// sender that could not send faster, a tunnel far below TCP with losses
@@ -256,7 +267,10 @@ pub fn speedtest_verdict(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
                     "{way}: full frames carry {} % less than frames that fit (split outside); TCP is clamped to fit, UDP (streaming, games) is not",
                     100 - percent(full.bits_per_second, fit.bits_per_second)
                 ),
-                Some("a transport MTU of at least 1554 avoids it".into()),
+                Some(format!(
+                    "a transport MTU of at least {} avoids it",
+                    encap_of(test).probe_max()
+                )),
             );
         }
     }
@@ -379,13 +393,8 @@ fn table_lines(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
             cell(find(false))
         ));
     }
-    // The largest probe of the tunnel's family (IPv6 takes 20 bytes more).
-    let family = test.address.parse().map_or(
-        wanderlan_core::mtu::Family::V4,
-        wanderlan_core::mtu::Family::of,
-    );
     if let Some(pmtu) = test.pmtu
-        && pmtu < family.probe_max()
+        && pmtu < encap_of(test).probe_max()
     {
         out.push(format!(
             "Path MTU {pmtu}: full frames are split in two outside; the smaller frames fit."
@@ -426,6 +435,7 @@ mod tests {
             address: "10.8.0.2".into(),
             seconds: 5,
             pmtu: None,
+            encrypted: false,
             runs,
         }
     }
@@ -467,16 +477,21 @@ mod tests {
 
     #[test]
     fn the_path_mtu_counts_by_the_family_of_the_tunnel() {
-        let split = |address: &str, pmtu: u16| {
+        let split = |address: &str, encrypted: bool, pmtu: u16| {
             let mut t = test(vec![run(None, true, 900, 0, None)]);
             t.address = address.into();
+            t.encrypted = encrypted;
             t.pmtu = Some(pmtu);
             table_lines(&t).iter().any(|l| l.starts_with("Path MTU"))
         };
-        // A full frame takes 1554 bytes over IPv4, 1574 over IPv6.
-        assert!(!split("10.8.0.2", 1554));
-        assert!(split("10.8.0.2", 1553));
-        assert!(split("2001:db8::2", 1560));
-        assert!(!split("2001:db8::2", 1574));
+        // A full frame takes 1554 bytes over IPv4, 1574 over IPv6, 1614
+        // and 1634 through WireGuard.
+        assert!(!split("10.8.0.2", false, 1554));
+        assert!(split("10.8.0.2", false, 1553));
+        assert!(split("2001:db8::2", false, 1560));
+        assert!(!split("2001:db8::2", false, 1574));
+        assert!(split("10.8.0.2", true, 1613));
+        assert!(!split("10.8.0.2", true, 1614));
+        assert!(split("2001:db8::2", true, 1633));
     }
 }

@@ -496,11 +496,15 @@ entering or leaving a tunnel port are clamped to
 measured path). Over IPv6 the outer header takes 40 bytes instead of 20:
 the probes search from 1280 (the IPv6 minimum) to 1574 bytes instead of
 from 576 to 1554, and a path of 1500 gives an MSS of 1386 instead of
-1406. Through WireGuard the overhead is 129 bytes instead of 54 (149
-instead of 74 over IPv6: WireGuard's 32 bytes, up to 15 of its padding and
-the VXLAN tunnel inside over IPv4, 54), so a path of 1500 gives an MSS of
-1331, and a full frame needs a path of 1629 bytes; the probes search up to
-it, and the splitting below counts it the same way. The BPF program of the tunnel does it, both ways (`wanderlan
+1406. Through WireGuard come its 32 bytes and the VXLAN tunnel inside over
+IPv4 (54), and WireGuard pads what it encrypts to a multiple of 16 bytes
+(never beyond the MTU of its device, 1554): what it may encrypt is the
+path MTU less the outer headers and its 32 bytes, rounded down to a
+multiple of 16. So the overhead is 114 to 129 bytes instead of 54 (134 to
+149 instead of 74 over IPv6), by the path MTU: a path of 1500 gives an MSS
+of 1346 (1440 − 54 − 40; 1314 over IPv6), and a full frame needs a path of
+1614 bytes (1634 over IPv6); the probes search up to it, and the splitting
+below counts it the same way. The BPF program of the tunnel does it, both ways (`wanderlan
 status` shows `mss=1406/1386` at the tunnel, IPv4/IPv6). SYNs that
 arrive through a tunnel for the box itself and the packets the box routes
 into the bridge are clamped too (harmless: the value fits the tunnel); the

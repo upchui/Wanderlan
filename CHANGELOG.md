@@ -70,10 +70,13 @@ is 1.2.x.
   alone; nftables (table `ip wanderlan`) drops what comes to that port
   other than out of a WireGuard device of wanderlan, so a forged plain
   packet never reaches an encrypted tunnel.
-- An encrypted tunnel carries 129 bytes more than its frame over IPv4, 149
-  over IPv6 (54 and 74 plain): the MSS, the splitting of packets, the
-  shaper, the speed test and `wanderlan perf` count them. The device has
-  an MTU of 1554, the VXLAN tunnel inside keeps 1500.
+- An encrypted tunnel carries up to 129 bytes more than the IP packet in
+  its frame over IPv4, up to 149 over IPv6 (54 and 74 plain): WireGuard
+  pads what it encrypts to a multiple of 16 bytes, never beyond the MTU of
+  its device (1554; the VXLAN tunnel inside keeps 1500). The MSS, the
+  splitting of packets, the speed test and `wanderlan perf` count the
+  padding exactly (a path of 1500: MSS 1346, 1314 over IPv6; a full frame
+  needs 1614, 1634 over IPv6), the shaper the most for every packet.
 - A tunnel that cannot be encrypted stays down and says why: the
   WireGuard key of the peer has not come yet, or the kernel has no module
   `wireguard`; without nftables (the guard of the inner port) it does not

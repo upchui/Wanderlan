@@ -2184,7 +2184,7 @@ async fn probe_peer(
             // one that found the path as it was (a path may begin or stop
             // losing them with its MTU the same).
             if measured.is_some() {
-                let lost = fragments_lost(&shared, name, target, pmtu, timeout, flags).await;
+                let lost = fragments_lost(&shared, name, target, encap, pmtu, timeout, flags).await;
                 if lost != last_lost {
                     let who = label(&shared, name);
                     match lost {
@@ -2212,33 +2212,27 @@ async fn probe_peer(
 }
 
 /// Whether fragmented packets are lost on the way to a peer with path MTU
-/// `pmtu`: a probe of a full frame without DF, as often as the path MTU
-/// probes try a size. `None` where a full frame fits the path, and over
-/// IPv6 (no router fragments it; such a tunnel splits inside).
+/// `pmtu` through a tunnel wrapped as `encap`: a probe of a full frame in
+/// its tunnel packet without DF ([`mtu::Encap::probe_max`]), as often as
+/// the path MTU probes try a size. `None` where a full frame fits the
+/// path, and over IPv6 (no router fragments it; such a tunnel splits
+/// inside).
 async fn fragments_lost(
     shared: &Shared,
     name: SiteId,
     target: SocketAddr,
+    encap: mtu::Encap,
     pmtu: Option<u16>,
     timeout: Duration,
     flags: u8,
 ) -> Option<bool> {
-    if mtu::Family::of(target.ip()).is_v6() || pmtu? >= mtu::PROBE_MAX {
+    let full = encap.probe_max();
+    if encap.family.is_v6() || pmtu? >= full {
         return None;
     }
     for _ in 0..MTU_ATTEMPTS {
         let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
-        let outcome = probe_seq(
-            shared,
-            name,
-            target,
-            mtu::PROBE_MAX,
-            timeout,
-            flags,
-            seq,
-            true,
-        )
-        .await;
+        let outcome = probe_seq(shared, name, target, full, timeout, flags, seq, true).await;
         if outcome.rtt().is_some() {
             return Some(false);
         }

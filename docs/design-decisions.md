@@ -323,10 +323,12 @@
   BPF loses GRO and GSO (measured 10–19 % less TCP). What was cut instead
   is the waste around the packets: the control probes (one version, one
   tag), the path MTU measured again from its last value, and a shaper that
-  counts the tunnel headers. An encrypted tunnel carries 129 bytes (149
-  over IPv6): the outer IP and UDP headers, 32 of WireGuard, up to 15 of
-  its padding and the VXLAN tunnel inside over IPv4 (54); WireGuard's
-  padding hides the length of the packets a little.
+  counts the tunnel headers. An encrypted tunnel carries up to 129 bytes
+  (149 over IPv6): the outer IP and UDP headers, 32 of WireGuard, the VXLAN
+  tunnel inside over IPv4 (54) and up to 15 of padding. WireGuard pads
+  what it encrypts to a multiple of 16 bytes, which hides the length of
+  the packets a little; the MSS counts the padding exactly (1346 on a path
+  of 1500).
 * <a id="ecn-tagged"></a>**ECN of the tagged frames in wanderlan's own program.** The kernel
   combines the ECN of the outer and the inner header when it unpacks a
   VXLAN packet (`vxlan_rcv`) only for an untagged inner frame, and every

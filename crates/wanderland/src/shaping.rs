@@ -287,6 +287,7 @@ mod tests {
             address: "10.0.0.2".into(),
             seconds: 1,
             pmtu: Some(1400),
+            encrypted: false,
             runs: vec![
                 run(None, true, 900),
                 run(Some(1514), true, 500),
@@ -316,6 +317,7 @@ mod tests {
             address: "10.0.0.2".into(),
             seconds: 5,
             pmtu: None,
+            encrypted: false,
             runs: vec![
                 run(None, true, 92_000_000),
                 run(Some(1514), true, tunnel),
@@ -350,6 +352,7 @@ mod tests {
             address: "10.0.0.2".into(),
             seconds: 2,
             pmtu: Some(1400),
+            encrypted: false,
             runs: vec![run(None, true, 38_000_000_000), frames],
         };
         let v4: Encap = Family::V4.into();

@@ -709,6 +709,10 @@ pub struct Speedtest {
     /// The measured path MTU to it.
     #[serde(default)]
     pub pmtu: Option<u16>,
+    /// The tunnel runs inside WireGuard (encrypted): a full frame takes
+    /// more of the path ([`crate::mtu::Encap::probe_max`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encrypted: bool,
     /// The measurements.
     pub runs: Vec<SpeedRun>,
 }

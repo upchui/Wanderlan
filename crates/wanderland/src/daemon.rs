@@ -1793,8 +1793,8 @@ impl Controller {
     /// Takes the MSS a previous run left on the tunnels (`actual`) as
     /// preliminary measurements, so that a restart does not change it back
     /// and forth: the IPv4 MSS in the name of the outgoing program of a
-    /// tunnel (`mss=1406/1386`), that of the path through a tunnel of its
-    /// family.
+    /// tunnel (`mss=1406/1386`), that of the smallest path with that MSS
+    /// through such a tunnel ([`wanderlan_core::mtu::Encap::pmtu_for_mss`]).
     fn seed_measurements(&mut self, actual: &reconcile::Actual) {
         let Some(cfg) = &self.config else { return };
         if cfg.mss().is_some() {
@@ -1826,9 +1826,7 @@ impl Controller {
                     family: wanderlan_core::mtu::Family::of(peer.address),
                     wireguard: cfg.network.tunnel_encrypted(cfg.self_id(), peer.id),
                 };
-                self.runtime
-                    .pmtu
-                    .insert(peer.id, mss.saturating_add(encap.mss_overhead()));
+                self.runtime.pmtu.insert(peer.id, encap.pmtu_for_mss(mss));
             }
         }
     }

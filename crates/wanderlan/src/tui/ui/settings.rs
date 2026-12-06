@@ -76,7 +76,7 @@ pub const ROWS: [SettingRow; 18] = [
         key: "mss",
         label: "TCP MSS",
         scope: Scope::Local,
-        help: "Empty: clamp TCP on this site's tunnels to the MSS that fits the measured path MTU (path MTU - 94). A fixed value (536-1460) replaces the measurement, e.g. if probes are filtered.",
+        help: "Empty: clamp TCP on this site's tunnels to the MSS that fits the measured path MTU (on a path of 1500 bytes 1406 in the clear, 1346 through WireGuard; less over IPv6). A fixed value (536-1460) replaces the measurement, e.g. if probes are filtered.",
     },
     SettingRow {
         key: "rps_transport",

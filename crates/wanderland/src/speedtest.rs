@@ -1695,6 +1695,7 @@ pub async fn run(
         address: peer.control.ip().to_string(),
         seconds,
         pmtu: peer.pmtu,
+        encrypted: peer.encap.wireguard,
         runs,
     };
     let collapsed = |way: &str, why: &str| {
@@ -1733,12 +1734,13 @@ pub async fn run(
 
 /// The largest test frame that crosses the path to a peer whole: a full
 /// one, or where the path MTU is below the largest probe of the tunnel
-/// ([`mtu::Encap::probe_max`]) the path minus what the tunnel wraps around
-/// a frame (outer IP, UDP and VXLAN headers, and WireGuard's where it runs
-/// inside; full frames are split there).
+/// ([`mtu::Encap::probe_max`]) the frame of the largest inner packet that
+/// fits ([`mtu::Encap::inner_limit`]: what the tunnel wraps around a frame,
+/// outer IP, UDP and VXLAN headers, and WireGuard's with its padding where
+/// it runs inside; full frames are split there).
 fn fitting_frame(encap: mtu::Encap, pmtu: Option<u16>) -> u16 {
-    pmtu.filter(|pmtu| *pmtu < encap.probe_max())
-        .map(|pmtu| pmtu.saturating_sub(encap.overhead() - mtu::ETHERNET_VLAN))
+    pmtu.and_then(|pmtu| encap.inner_limit(pmtu))
+        .map(|limit| limit + mtu::ETHERNET_VLAN)
         .filter(|fits| (FRAME_MIN..FRAME_MAX).contains(fits))
         .unwrap_or(FRAME_MAX)
 }
@@ -2354,14 +2356,16 @@ mod tests {
         assert_eq!(fitting_frame(v6, Some(1400)), 1344);
         assert_eq!(fitting_frame(v6, Some(v4.probe_max())), 1498);
         assert_eq!(fitting_frame(v6, Some(v6.probe_max())), FRAME_MAX);
-        // Through WireGuard over IPv4 also 32 WireGuard, up to 15 padding
-        // and the inner IPv4: 1400 - 28 - 47 - 36.
+        // Through WireGuard over IPv4 what it encrypts, the frame in VXLAN
+        // over IPv4 (36 more), takes the path less 28 and 32, rounded down
+        // to a multiple of 16: 1328 of 1340 on a path of 1400.
         let wg = mtu::Encap {
             family: V4,
             wireguard: true,
         };
-        assert_eq!(fitting_frame(wg, Some(1400)), 1289);
-        assert_eq!(fitting_frame(wg, Some(1500)), 1389);
+        assert_eq!(fitting_frame(wg, Some(1400)), 1292);
+        assert_eq!(fitting_frame(wg, Some(1500)), 1404);
+        assert_eq!(fitting_frame(wg, Some(1612)), FRAME_MAX);
     }
 
     #[test]

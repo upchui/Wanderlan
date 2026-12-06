@@ -84,20 +84,26 @@ pub const FRAG_PRIO: u16 = 0xC100;
 pub const FRAG_HANDLE: u32 = 1;
 /// Start of its name (the limit follows).
 const NAME_PREFIX: &str = "wl-frag-";
-/// Bytes between the inner IP packet and the tunnel packet on the path:
-/// outer IPv4, UDP, VXLAN, inner Ethernet with a VLAN tag.
-pub const OVERHEAD: u16 = mtu::Family::V4.encap();
-/// The smallest limit worth splitting for (a path of the minimum IPv4 MTU).
-const MIN_LIMIT: u16 = mtu::PROBE_MIN - OVERHEAD;
+/// A tunnel over IPv4 inside WireGuard.
+const WIREGUARD_V4: mtu::Encap = mtu::Encap {
+    family: mtu::Family::V4,
+    wireguard: true,
+};
+/// The smallest limit worth splitting for, and the smallest of any path
+/// ([`limit_for_pmtu`]): that of a path of the minimum IPv4 MTU through
+/// WireGuard (458; 522 in the clear).
+const MIN_LIMIT: u16 = match WIREGUARD_V4.inner_limit(mtu::PROBE_MIN) {
+    Some(limit) => limit,
+    None => 0,
+};
 
 /// The largest inner IP packet that fits a path of `pmtu` bytes of a
 /// tunnel wrapped as `encap` (its family; inside WireGuard or not) without
-/// fragmenting outside; `None` where every frame fits. Over IPv6 at least
-/// what fits a path of the IPv6 minimum MTU.
+/// fragmenting outside ([`mtu::Encap::inner_limit`], with WireGuard's
+/// padding); `None` where every frame fits. At least what fits a path of
+/// the minimum MTU of the family (every path carries it).
 pub fn limit_for_pmtu(encap: mtu::Encap, pmtu: u16) -> Option<u16> {
-    let overhead = encap.overhead();
-    let min = encap.family.probe_min().saturating_sub(overhead);
-    (pmtu < encap.probe_max()).then(|| pmtu.saturating_sub(overhead).max(min))
+    encap.inner_limit(pmtu.max(encap.family.probe_min()))
 }
 
 /// The name of the filter of an older version for `limit`.
@@ -613,24 +619,26 @@ mod tests {
     fn the_limit_follows_the_path() {
         const V4: mtu::Encap = mtu::Encap::plain(mtu::Family::V4);
         const V6: mtu::Encap = mtu::Encap::plain(mtu::Family::V6);
-        assert_eq!(OVERHEAD, 54);
         assert_eq!(limit_for_pmtu(V4, 1500), Some(1446));
         assert_eq!(limit_for_pmtu(V4, 1400), Some(1346));
         assert_eq!(limit_for_pmtu(V4, 1554), None, "a full frame fits");
         assert_eq!(limit_for_pmtu(V4, 9000), None);
-        assert_eq!(limit_for_pmtu(V4, 300), Some(MIN_LIMIT));
+        assert_eq!(limit_for_pmtu(V4, 300), Some(522), "the IPv4 minimum");
         // Over IPv6 the outer header takes 20 bytes more.
         assert_eq!(limit_for_pmtu(V6, 1500), Some(1426));
         assert_eq!(limit_for_pmtu(V6, 1554), Some(1480));
         assert_eq!(limit_for_pmtu(V6, 1574), None, "a full frame fits");
         assert_eq!(limit_for_pmtu(V6, 1000), Some(1206), "the IPv6 minimum");
-        // Inside WireGuard: its headers, padding and the VXLAN over IPv4.
-        let wg = mtu::Encap {
-            family: mtu::Family::V4,
-            wireguard: true,
-        };
-        assert_eq!(limit_for_pmtu(wg, 1500), Some(1371));
-        assert_eq!(limit_for_pmtu(wg, 1629), None, "a full frame fits");
+        // Inside WireGuard: its headers, the VXLAN over IPv4 and the
+        // padding to a multiple of 16 (none for a full packet of its device).
+        let wg = WIREGUARD_V4;
+        assert_eq!(limit_for_pmtu(wg, 1500), Some(1386));
+        assert_eq!(limit_for_pmtu(wg, 1515), Some(1386));
+        assert_eq!(limit_for_pmtu(wg, 1613), Some(1498));
+        assert_eq!(limit_for_pmtu(wg, 1614), None, "a full frame fits");
+        // The smallest limit there is: the program splits from it on.
+        assert_eq!(limit_for_pmtu(wg, 300), Some(MIN_LIMIT));
+        assert_eq!(MIN_LIMIT, 458);
         assert_eq!(filter_name(1446), "wl-frag-1446");
         assert_eq!(limit_of("wl-frag-1446\0"), Some(1446));
         assert_eq!(limit_of("other"), None);
@@ -1094,8 +1102,10 @@ mod tests {
             assert_eq!(receive6(&rx, false), vec![partial]);
             assert!(receive6(&tx, true).is_empty());
 
-            // A small limit: three parts, a fragment split again.
-            net.set_hook(a, &spec(600)).await.unwrap();
+            // The smallest limit (a path of 576 through WireGuard): four
+            // parts, each within it; a fragment split again.
+            net.set_hook(a, &spec(MIN_LIMIT)).await.unwrap();
+            let fits = 14 + usize::from(MIN_LIMIT);
             let sent = frame(1500, 1, false, None);
             send(&tx, &sent);
             let parts = receive(&rx);
@@ -1112,8 +1122,8 @@ mod tests {
                     )
                 })
                 .collect();
-            assert_eq!(parts.len(), 3, "{shape:?}");
-            assert!(parts.iter().all(|p| p.len() <= 14 + 600), "{shape:?}");
+            assert_eq!(parts.len(), 4, "{shape:?}");
+            assert!(parts.iter().all(|p| p.len() <= fits), "{shape:?}");
             assert_eq!(reassemble(&parts), sent[34..]);
             one_new_id(&parts);
             // A fragment (more of its datagram follow) with a trailer: no
@@ -1127,8 +1137,8 @@ mod tests {
             send(&tx, &with_trailer(&fragment));
             let parts = receive(&rx);
             let lengths: Vec<usize> = parts.iter().map(Vec::len).collect();
-            assert_eq!(parts.len(), 3, "{lengths:?}");
-            assert!(lengths.iter().all(|l| *l <= 14 + 600), "{lengths:?}");
+            assert_eq!(parts.len(), 4, "{lengths:?}");
+            assert!(lengths.iter().all(|l| *l <= fits), "{lengths:?}");
             assert_eq!(reassemble_of(&parts, true), fragment[34..]);
             assert!(
                 parts.iter().all(|p| p[18..20] == [0x12, 0x34]),

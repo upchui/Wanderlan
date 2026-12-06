@@ -9,7 +9,9 @@
 //!
 //! A network whose sites have IPv6 addresses sends its tunnel packets over
 //! IPv6: the outer header takes 40 bytes instead of 20 ([`Family`]), and
-//! the probes start at the IPv6 minimum MTU (1280).
+//! the probes start at the IPv6 minimum MTU (1280). An encrypted tunnel
+//! runs its VXLAN packets through WireGuard, which pads them to a multiple
+//! of 16 bytes: its MSS follows [`Encap::inner_limit`].
 
 use std::future::Future;
 use std::net::IpAddr;
@@ -41,9 +43,11 @@ pub const MSS_LIMIT: u16 = 1500 - INNER_IP_TCP;
 /// the header of a data message (type, receiver index, counter: 16 bytes)
 /// and the Poly1305 tag (16 bytes).
 pub const WIREGUARD: u16 = 32;
-/// The most WireGuard pads a packet with: it fills it up to a multiple of
-/// 16 bytes (never beyond the MTU of its device).
-pub const WIREGUARD_PADDING: u16 = 15;
+/// WireGuard pads what it encrypts (a packet of its device) to a multiple
+/// of 16 bytes, but never beyond the MTU of the device
+/// (`calculate_skb_padding`): up to 15 bytes, none for a packet of the
+/// full MTU.
+pub const WIREGUARD_PADDING_MULTIPLE: u16 = 16;
 /// The MTU of a WireGuard device of wanderlan: a full 1500-byte inner
 /// packet in the VXLAN tunnel inside it (over IPv4, between the inner
 /// addresses): 1554.
@@ -161,32 +165,82 @@ impl Encap {
 
     /// Bytes between the inner IP packet and the packet on the path, at
     /// most. In the clear [`Family::encap`] (54 or 74). Through WireGuard
-    /// the outer IP and UDP headers (28 or 48), [`WIREGUARD`] (32), up to
-    /// [`WIREGUARD_PADDING`] (15) and the VXLAN tunnel inside over IPv4
-    /// (54): 129 or 149.
+    /// the outer IP and UDP headers (28 or 48), [`WIREGUARD`] (32), the
+    /// VXLAN tunnel inside over IPv4 (54) and up to 15 bytes of padding
+    /// ([`WIREGUARD_PADDING_MULTIPLE`]): 129 or 149. How much padding a
+    /// packet gets depends on its size: [`Self::inner_limit`] counts it
+    /// exactly, the shaper the most for every packet (cake takes one
+    /// overhead).
     pub const fn overhead(self) -> u16 {
+        self.unpadded() + self.padding_max()
+    }
+
+    /// [`Self::overhead`] without WireGuard's padding (54 or 74; 114 or 134
+    /// through WireGuard).
+    const fn unpadded(self) -> u16 {
         if self.wireguard {
-            self.family.ip_udp() + WIREGUARD + WIREGUARD_PADDING + Family::V4.encap()
+            self.family.ip_udp() + WIREGUARD + Family::V4.encap()
         } else {
             self.family.encap()
         }
     }
 
-    /// Overhead between path MTU and MSS: [`Self::overhead`] and the inner
-    /// IPv4 and TCP headers (94 or 114; 169 or 189 through WireGuard).
-    pub const fn mss_overhead(self) -> u16 {
-        self.overhead() + INNER_IP_TCP
+    /// The most padding WireGuard adds: 15 bytes (none in the clear).
+    const fn padding_max(self) -> u16 {
+        if self.wireguard {
+            WIREGUARD_PADDING_MULTIPLE - 1
+        } else {
+            0
+        }
     }
 
-    /// IPv4 MSS for a path MTU through such a tunnel.
+    /// The largest inner IP packet (in a frame with a VLAN tag) that
+    /// crosses a path of `pmtu` bytes in one packet; `None` where every
+    /// frame does (from [`Self::probe_max`] on). In the clear the path less
+    /// [`Self::overhead`]. Through WireGuard what it encrypts (the VXLAN
+    /// packet) may take the path less the outer headers and [`WIREGUARD`],
+    /// rounded down to a multiple of 16 (the padding fills it up to one),
+    /// less the VXLAN tunnel inside (54): 1386 on a path of 1500 over IPv4,
+    /// 1354 over IPv6.
+    pub const fn inner_limit(self, pmtu: u16) -> Option<u16> {
+        if pmtu >= self.probe_max() {
+            None
+        } else if self.wireguard {
+            let room = pmtu.saturating_sub(self.family.ip_udp() + WIREGUARD);
+            Some((room - room % WIREGUARD_PADDING_MULTIPLE).saturating_sub(Family::V4.encap()))
+        } else {
+            Some(pmtu.saturating_sub(self.overhead()))
+        }
+    }
+
+    /// IPv4 MSS for a path MTU through such a tunnel: the largest inner
+    /// packet ([`Self::inner_limit`]) less the inner IPv4 and TCP headers,
+    /// [`MSS_LIMIT`] where every frame fits.
     pub fn mss_for_pmtu(self, pmtu: u16) -> u16 {
-        pmtu.saturating_sub(self.mss_overhead()).min(MSS_LIMIT)
+        self.inner_limit(pmtu).map_or(MSS_LIMIT, |limit| {
+            limit.saturating_sub(INNER_IP_TCP).min(MSS_LIMIT)
+        })
     }
 
-    /// The path MTU from which a full 1500-byte inner packet never
-    /// fragments: 1500 and [`Self::overhead`].
+    /// The smallest path MTU whose MSS ([`Self::mss_for_pmtu`]) is `mss`,
+    /// for an MSS that it gives: the MSS, the inner IPv4 and TCP headers
+    /// and [`Self::overhead`] without padding (94 or 114; 154 or 174
+    /// through WireGuard).
+    pub const fn pmtu_for_mss(self, mss: u16) -> u16 {
+        mss.saturating_add(self.unpadded() + INNER_IP_TCP)
+    }
+
+    /// The path MTU from which every frame crosses in one packet, a full
+    /// 1500-byte inner packet too: in the clear 1500 and [`Self::overhead`]
+    /// (1554 or 1574); through WireGuard a full packet of its device in its
+    /// WireGuard packet, padded no further ([`WIREGUARD_MTU`]): 1614 or
+    /// 1634.
     pub const fn probe_max(self) -> u16 {
-        1500 + self.overhead()
+        if self.wireguard {
+            self.family.ip_udp() + WIREGUARD + WIREGUARD_MTU
+        } else {
+            1500 + self.overhead()
+        }
     }
 }
 
@@ -859,18 +913,64 @@ mod tests {
         for family in [Family::V4, Family::V6] {
             let plain = Encap::plain(family);
             assert_eq!(plain.overhead(), family.encap());
-            assert_eq!(plain.mss_overhead(), family.mss_overhead());
+            assert_eq!(plain.pmtu_for_mss(1300), 1300 + family.mss_overhead());
             assert_eq!(plain.probe_max(), family.probe_max());
         }
         let (v4, v6) = (wireguard(Family::V4), wireguard(Family::V6));
         assert_eq!((v4.overhead(), v6.overhead()), (129, 149));
-        assert_eq!((v4.mss_overhead(), v6.mss_overhead()), (169, 189));
-        assert_eq!(v4.mss_for_pmtu(1500), 1331);
+        // On a path of 1500 it may encrypt 1440 bytes over IPv4 (a multiple
+        // of 16: nothing lost to the padding), 1408 of 1420 over IPv6.
+        assert_eq!((v4.mss_for_pmtu(1500), v6.mss_for_pmtu(1500)), (1346, 1314));
+        assert_eq!((v4.pmtu_for_mss(1346), v6.pmtu_for_mss(1314)), (1500, 1488));
         assert_eq!(v6.mss_for_pmtu(v6.probe_max()), MSS_LIMIT);
         assert_eq!(WIREGUARD_MTU, 1554);
         // A full packet of the device in its WireGuard packet: no padding
-        // beyond the device's MTU, so at most the overhead.
-        assert!(Family::V4.ip_udp() + WIREGUARD + WIREGUARD_MTU <= v4.probe_max());
+        // beyond the device's MTU.
+        assert_eq!((v4.probe_max(), v6.probe_max()), (1614, 1634));
+    }
+
+    /// The limits in the clear and through WireGuard against the packets
+    /// as the kernel makes them, on every path: a tagged frame with an
+    /// inner packet of the limit crosses in one packet, one a byte larger
+    /// does not; without a limit every frame crosses.
+    #[test]
+    fn the_limits_fit_the_packets_on_the_path() {
+        for family in [Family::V4, Family::V6] {
+            for wireguard in [false, true] {
+                let encap = Encap { family, wireguard };
+                // The packet on the path of a tagged frame with an inner IP
+                // packet of `inner` bytes: through WireGuard the VXLAN
+                // packet padded to a multiple of 16, never beyond the MTU
+                // of the device (`calculate_skb_padding`).
+                let packet = |inner: u16| {
+                    if wireguard {
+                        let vxlan = inner + Family::V4.encap();
+                        let padded = vxlan.next_multiple_of(16).min(WIREGUARD_MTU);
+                        family.ip_udp() + WIREGUARD + padded
+                    } else {
+                        inner + family.encap()
+                    }
+                };
+                for pmtu in family.probe_min()..=1700 {
+                    let fits = |inner: u16| packet(inner) <= pmtu;
+                    let at = format!("{encap:?}, path MTU {pmtu}");
+                    let limit = encap.inner_limit(pmtu);
+                    let mss = encap.mss_for_pmtu(pmtu);
+                    match limit {
+                        Some(limit) => {
+                            assert!(fits(limit) && !fits(limit + 1), "{at}: {limit}");
+                            assert_eq!(mss, limit - INNER_IP_TCP, "{at}");
+                        }
+                        None => assert!(fits(1500) && mss == MSS_LIMIT, "{at}"),
+                    }
+                    assert_eq!(fits(1500), pmtu >= encap.probe_max(), "{at}");
+                    assert_eq!(crate::sys::frag::limit_for_pmtu(encap, pmtu), limit, "{at}");
+                    // A restart takes the MSS back as a path with that MSS.
+                    let back = encap.pmtu_for_mss(mss);
+                    assert!(back <= pmtu && encap.mss_for_pmtu(back) == mss, "{at}");
+                }
+            }
+        }
     }
 
     #[test]

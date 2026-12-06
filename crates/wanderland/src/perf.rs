@@ -915,10 +915,11 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             },
             wireguard: input.encrypted.contains(peer),
         };
-        if *pmtu >= encap.probe_max() {
+        // The largest packet that fits (through WireGuard with its
+        // padding), where a full one does not.
+        let Some(fits) = encap.inner_limit(*pmtu) else {
             continue;
-        }
-        let fits = pmtu.saturating_sub(encap.overhead());
+        };
         findings.push(Finding {
             level: FindingLevel::Hint,
             text: format!(

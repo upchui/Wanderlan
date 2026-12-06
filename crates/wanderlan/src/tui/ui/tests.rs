@@ -1544,6 +1544,7 @@ fn speed_test_window() {
         address: "10.8.0.2".into(),
         seconds: 5,
         pmtu: None,
+        encrypted: false,
         runs: vec![
             run(None, true, 940_000_000),
             run(None, false, 610_000_000),

@@ -2015,7 +2015,9 @@ mod tests {
         // with the tunnel port.
         assert_eq!(server.learn.notrack, [51822, 51823, 51824].into());
         assert!(server.learn.notrack6.is_empty());
-        assert!(server.mss.iter().any(|m| m.mss == 1500 - 169));
+        // A path of 1500: what WireGuard encrypts takes 1440 bytes, no
+        // padding.
+        assert!(server.mss.iter().any(|m| m.mss == 1440 - 54 - 40));
         // The client knows where its server is and keeps its NAT open.
         let client = super::derive(&cfg("nat1"), &runtime(&cfg("nat1"), "heim"));
         let up = &client.wireguard[0].peer("heim".into()).unwrap().set;
