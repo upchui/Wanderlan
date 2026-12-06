@@ -693,6 +693,16 @@ pub(super) const SKB_CHANGE_TAIL: i32 = 38;
 pub(super) const SET_HASH_INVALID: i32 = 41;
 pub(super) const SET_HASH: i32 = 48;
 pub(super) const SKB_ADJUST_ROOM: i32 = 50;
+/// `bpf_skb_set_tstamp(skb, time, clock)` (5.18 on): the departure time of
+/// the frame with its clock ([`BPF_SKB_CLOCK_MONOTONIC`]); `-EOPNOTSUPP`
+/// for a frame the kernel does not take for IP (`skb->protocol`: one with
+/// its VLAN tag in the frame). Without it a store to [`SKB_TSTAMP`] sets
+/// the time alone ([`super::caps::tstamp`]).
+pub(super) const SKB_SET_TSTAMP: i32 = 192;
+/// The clock of [`SKB_SET_TSTAMP`] that the departure times of TCP and
+/// `bpf_ktime_get_ns` use (`BPF_SKB_CLOCK_MONOTONIC`;
+/// `BPF_SKB_TSTAMP_DELIVERY_MONO` in the headers up to 6.10).
+pub(super) const BPF_SKB_CLOCK_MONOTONIC: i32 = 1;
 // Return values.
 /// The frame passes, and no filter after this one sees it (the programs of
 /// older versions; the tests).
@@ -1123,6 +1133,28 @@ pub fn probe_direct() -> Result<(), String> {
     load(&direct_probe_program(), "wl_probe_direct").map(drop)
 }
 
+/// A program that gives the frame a departure time with its clock
+/// ([`SKB_SET_TSTAMP`]): now.
+pub(super) fn tstamp_probe_program() -> Vec<Insn> {
+    let mut a = Asm::default();
+    a.mov(R6, R1);
+    a.call(KTIME_GET_NS);
+    a.mov(R1, R6);
+    a.mov(R2, R0);
+    a.movi(R3, BPF_SKB_CLOCK_MONOTONIC);
+    a.call(SKB_SET_TSTAMP);
+    a.movi(R0, TC_ACT_UNSPEC);
+    a.exit();
+    a.finish()
+}
+
+/// Whether this kernel takes `bpf_skb_set_tstamp` in the programs of tc
+/// (5.18 on) with the capabilities of the caller: loads a program that
+/// calls it ([`super::caps::Tstamp::of`] tells what follows).
+pub fn probe_tstamp() -> Result<(), LoadError> {
+    load_program(&tstamp_probe_program(), "wl_probe_tstamp").map(drop)
+}
+
 pub(super) fn put32(attr: &mut [u8; ATTR_SIZE], at: usize, v: u32) {
     attr[at..at + 4].copy_from_slice(&v.to_ne_bytes());
 }
@@ -1404,6 +1436,17 @@ mod tests {
         assert_eq!(
             one(&|a| a.ldx(Size::W, R8, R6, SKB_GSO_SEGS)),
             [0x61, 0x68, 164, 0, 0, 0, 0, 0]
+        );
+        // bpf_skb_set_tstamp (`FN(skb_set_tstamp, 192, …)`) with the clock
+        // BPF_SKB_CLOCK_MONOTONIC (1): BPF_JMP | BPF_CALL, imm 192, and
+        // BPF_ALU64 | BPF_MOV | BPF_K, r3 = 1.
+        assert_eq!(
+            one(&|a| a.call(SKB_SET_TSTAMP)),
+            [0x85, 0, 0, 0, 0xc0, 0, 0, 0]
+        );
+        assert_eq!(
+            one(&|a| a.movi(R3, BPF_SKB_CLOCK_MONOTONIC)),
+            [0xb7, 0x03, 0, 0, 1, 0, 0, 0]
         );
         // The comparison of sequence numbers (a before b: (s32)(a - b) < 0)
         // needs no signed jump: BPF_JMP32 | BPF_JGE | BPF_K on a - b against

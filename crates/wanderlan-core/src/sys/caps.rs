@@ -23,9 +23,14 @@
 //! starts (`nft`) are root: under `NoNewPrivileges` they get no capability
 //! the starting thread does not have permitted, so none gets
 //! `CAP_PERFMON`.
+//!
+//! The daemon also decides at its start how its programs will give a frame
+//! its departure time ([`tstamp`]): with `bpf_skb_set_tstamp` where the
+//! kernel has it, else by a store to the frame's metadata.
 
 use std::sync::OnceLock;
 
+use super::bpf::LoadError;
 use crate::api::{BpfAccess, BpfWay};
 
 /// The numbers of the capabilities wanderlan uses.
@@ -197,9 +202,86 @@ fn decide(
     }
 }
 
+/// How the programs of the daemon give a frame its departure time
+/// (`skb->tstamp`, which fq on a tunnel interface keeps), for the
+/// controller per tunnel; decided once ([`tstamp`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tstamp {
+    /// `bpf_skb_set_tstamp` with `CLOCK_MONOTONIC` (5.18 on): the time and
+    /// its clock, as the kernel's TCP sets them.
+    Helper,
+    /// A store to `__sk_buff.tstamp`: the time without its clock, which fq
+    /// takes all the same. Why the helper was refused (5.15 to 5.17 lack
+    /// it).
+    Store(String),
+}
+
+impl Tstamp {
+    /// The way that a probe ([`super::bpf::probe_tstamp`]) tells: the store
+    /// where the verifier refused the helper itself (`EINVAL`, and its
+    /// reason names it: `invalid func unknown#192` on 5.15), which it does
+    /// for good. Any other failure tells none: why (no BPF programs at all,
+    /// no right to load them, a security module that refuses them, a
+    /// failure of the moment; the kernel may well have the helper).
+    pub fn of(probe: Result<(), LoadError>) -> Result<Self, String> {
+        let helper = format!("#{}", super::bpf::SKB_SET_TSTAMP);
+        match probe {
+            Ok(()) => Ok(Self::Helper),
+            Err(e) if e.errno == Some(libc::EINVAL) && e.message.contains(&helper) => {
+                Ok(Self::Store(e.message))
+            }
+            Err(e) => Err(e.message),
+        }
+    }
+}
+
+/// The way of this process, once a probe told it ([`tstamp`]).
+static TSTAMP: OnceLock<Tstamp> = OnceLock::new();
+
+/// How the programs of this process give a frame its departure time:
+/// decided with `probe` ([`super::bpf::probe_tstamp`], with the
+/// capabilities of the calling thread: in the daemon those of the service)
+/// the first time it tells ([`Tstamp::of`]); until then `None`, and the
+/// next call probes again.
+pub fn tstamp(probe: impl FnOnce() -> Result<(), LoadError>) -> Option<&'static Tstamp> {
+    if let Some(decided) = TSTAMP.get() {
+        return Some(decided);
+    }
+    let way = Tstamp::of(probe()).ok()?;
+    Some(TSTAMP.get_or_init(|| way))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kernel whose verifier refuses the helper itself gets the store;
+    /// any other failure decides nothing.
+    #[test]
+    fn the_departure_time_follows_the_kernel() {
+        let failed = |errno, why: &str| {
+            Err(LoadError {
+                errno: Some(errno),
+                message: format!("load the BPF program: errno {errno} ({why})"),
+            })
+        };
+        assert_eq!(Tstamp::of(Ok(())), Ok(Tstamp::Helper));
+        // 5.15.
+        let missing = "invalid func unknown#192";
+        assert_eq!(
+            Tstamp::of(failed(libc::EINVAL, missing)),
+            Ok(Tstamp::Store(format!(
+                "load the BPF program: errno {} ({missing})",
+                libc::EINVAL
+            )))
+        );
+        // Refused for another reason, no BPF programs at all (ENOSYS), a
+        // security module (EACCES), no right to load them, no memory.
+        assert!(Tstamp::of(failed(libc::EINVAL, "R1 type=scalar expected=ctx")).is_err());
+        for errno in [libc::ENOSYS, libc::EACCES, libc::EPERM, libc::ENOMEM] {
+            assert!(Tstamp::of(failed(errno, "")).is_err(), "{errno}");
+        }
+    }
 
     /// The way follows from what the kernel takes without `CAP_PERFMON`;
     /// the helpers where it is forced. (The probes are stand-ins.)

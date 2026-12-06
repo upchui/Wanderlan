@@ -101,6 +101,7 @@ pub(crate) async fn kernel_report() -> wanderlan_core::kernel::Report {
     let mut report = wanderlan_core::kernel::check(Path::new("/"));
     report.functions.push(wanderlan_core::kernel::access());
     report.functions.push(wanderlan_core::kernel::tcx());
+    report.functions.push(wanderlan_core::kernel::tstamp());
     report.programs = programs_in_place().await;
     report
 }

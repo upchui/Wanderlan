@@ -175,9 +175,11 @@ pub enum Command {
     ///
     /// As root also whether the BPF programs can read the frames directly
     /// (without `CAP_PERFMON`; else they go through helpers), whether they
-    /// can hang on TCX links (and why not), and the programs of wanderlan on
-    /// the interfaces now (TCX or cls_bpf), with what of other software runs
-    /// before them.
+    /// can hang on TCX links (and why not), whether they can give a frame
+    /// its departure time with its clock (`bpf_skb_set_tstamp`; for the
+    /// pacing of the tunnels, not used yet), and the programs of wanderlan
+    /// on the interfaces now (TCX or cls_bpf), with what of other software
+    /// runs before them.
     Kernel {
         /// Print JSON.
         #[arg(long)]

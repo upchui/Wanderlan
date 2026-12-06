@@ -57,6 +57,42 @@ pub fn access() -> Function {
     }
 }
 
+/// The name of the function [`tstamp`] tells about.
+pub const TSTAMP: &str = "Departure times of frames";
+
+/// How the BPF programs of the daemon would give a frame its departure time
+/// on this kernel (see [`crate::sys::caps::tstamp`]; for the pacing of the
+/// tunnels, which nothing does yet): the daemon's probe, in a thread with
+/// its capabilities. Unknown where this process may not load BPF programs
+/// (no root).
+pub fn tstamp() -> Function {
+    use crate::sys::{bpf, caps};
+    let told = caps::with_caps(caps::SERVICE, bpf::probe_tstamp).and_then(caps::Tstamp::of);
+    let (verdict, text) = match told {
+        Ok(caps::Tstamp::Helper) => (
+            Verdict::Ok,
+            "with their clock (bpf_skb_set_tstamp), for the pacing of the tunnels (not used yet)"
+                .into(),
+        ),
+        Ok(caps::Tstamp::Store(why)) => (
+            Verdict::Fallback,
+            format!(
+                "without their clock, which fq takes as well: the kernel has no bpf_skb_set_tstamp before 5.18 ({why}); for the pacing of the tunnels (not used yet)"
+            ),
+        ),
+        Err(why) => (
+            Verdict::Unknown,
+            format!("not checked: {why} (the service decides at its start)"),
+        ),
+    };
+    Function {
+        name: TSTAMP.into(),
+        required: false,
+        verdict,
+        text,
+    }
+}
+
 /// The name of the function [`tcx`] tells about.
 pub const TCX: &str = "TCX links";
 
