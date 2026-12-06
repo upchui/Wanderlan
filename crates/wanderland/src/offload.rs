@@ -764,13 +764,15 @@ fn peer_names(peers: &[String]) -> String {
 /// its version), with advice only where it helps: where a plain tunnel
 /// leaves by a card (`encrypted`: the peers whose tunnels run inside
 /// WireGuard, which hands the card UDP datagrams, no VXLAN), as a hint
-/// only while the tunnels carry traffic (`loaded`).
+/// only where the tunnels it concerns carried traffic while watching
+/// (`loaded`, of their peers: the plain ones where encrypted ones leave by
+/// the card too).
 pub fn findings(
     underlays: &[Underlay],
     kernel: Option<(u32, u32)>,
     port: u16,
     encrypted: &BTreeSet<String>,
-    loaded: bool,
+    loaded: impl Fn(&[String]) -> bool,
 ) -> Vec<Finding> {
     let several = underlays.len() > 1;
     underlays
@@ -839,9 +841,9 @@ pub fn findings(
                             u.interface,
                             peer_names(&plain)
                         );
-                        nics_finding(u, nics, &label, kernel, port, loaded)
+                        nics_finding(u, nics, &label, kernel, port, loaded(&plain))
                     } else {
-                        nics_finding(u, nics, &label(&what), kernel, port, loaded)
+                        nics_finding(u, nics, &label(&what), kernel, port, loaded(&u.peers))
                     }
                 }
             }
@@ -1156,7 +1158,9 @@ mod tests {
         ];
         let none = BTreeSet::new();
         for (case, u, kernel, level, text, fix) in cases {
-            let found = findings(std::slice::from_ref(&u), Some(kernel), 51822, &none, true);
+            let found = findings(std::slice::from_ref(&u), Some(kernel), 51822, &none, |_| {
+                true
+            });
             assert_eq!(found.len(), 1, "{case}");
             let f = &found[0];
             assert_eq!(
@@ -1181,7 +1185,7 @@ mod tests {
             ),
         ];
         assert!(
-            findings(&both, None, 51822, &none, true)[1]
+            findings(&both, None, 51822, &none, |_| true)[1]
                 .text
                 .starts_with("eth0 (ice; tunnels to \"a\"): ")
         );
@@ -1192,7 +1196,9 @@ mod tests {
             peers: peers.iter().map(|p| (*p).to_string()).collect(),
             ..underlay("eth0", Kind::Nics(vec![card(VIRTIO, false, None)]))
         };
-        let only = findings(&[virtio(&["b"])], Some((6, 12)), 51822, &encrypted, true);
+        let only = findings(&[virtio(&["b"])], Some((6, 12)), 51822, &encrypted, |_| {
+            true
+        });
         assert_eq!(
             (only[0].level, only[0].text.as_str(), only[0].fix.as_deref()),
             (
@@ -1201,13 +1207,14 @@ mod tests {
                 None
             )
         );
-        // A plain one beside it keeps the advice, which names it.
+        // A plain one beside it keeps the advice, which names it, as a hint
+        // where the plain one carried traffic (not the encrypted one).
         let mixed = findings(
             &[virtio(&["a", "b"])],
             Some((6, 12)),
             51822,
             &encrypted,
-            true,
+            |peers| peers == ["a"],
         );
         assert_eq!(mixed[0].level, FindingLevel::Hint);
         assert!(
@@ -1225,13 +1232,14 @@ mod tests {
             "{:?}",
             mixed[0]
         );
-        // Without traffic the same words in an ok line.
+        // Without traffic of the plain one the same words in an ok line,
+        // however much the encrypted one carried.
         let idle = findings(
             &[virtio(&["a", "b"])],
             Some((6, 12)),
             51822,
             &encrypted,
-            false,
+            |peers| peers.iter().any(|p| p == "b"),
         );
         assert_eq!(idle[0].level, FindingLevel::Ok);
         assert_eq!(

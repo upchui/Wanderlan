@@ -1213,6 +1213,8 @@ pub struct Input {
     pub tunnel_port: u16,
     /// The tunnel interfaces.
     pub tunnels: Vec<String>,
+    /// Peer → its tunnel interface.
+    pub peer_tunnels: BTreeMap<String, String>,
     /// The tunnels through NAT (one outer source port), interface → peer.
     pub nat_tunnels: BTreeMap<String, String>,
     /// The peers whose tunnels run direct (a source port per flow).
@@ -1407,7 +1409,8 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     findings.extend(network.map(|n| cores_finding(&n, rates, cpus, input.rps_tunnel)));
     // Advice that holds only under load waits for traffic and a core busy
     // with it.
-    let loaded = rates.loaded() && network.is_some_and(|n| n.work.share() >= BUSY_CORE);
+    let busy = network.is_some_and(|n| n.work.share() >= BUSY_CORE);
+    let loaded = rates.loaded() && busy;
     if let Some((cpu, share, all)) = cpu1.most_since(&cpu0, |t| t.steal)
         && share >= STEAL
     {
@@ -1543,13 +1546,26 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         findings.push(queue_finding(&case, cpus, loaded));
     }
 
-    // What the network cards take over of the tunnel packets.
+    // What the network cards take over of the tunnel packets: the advice
+    // concerns the tunnels of `peers`, loaded where they carried traffic
+    // themselves (an encrypted tunnel beside plain ones does not count).
+    let tunnels_loaded = |peers: &[String]| {
+        if peers.is_empty() {
+            return loaded;
+        }
+        let packets: u64 = peers
+            .iter()
+            .filter_map(|p| input.peer_tunnels.get(p))
+            .map(carried)
+            .sum();
+        busy && packets / u64::from(seconds.max(1)) >= LITTLE_TRAFFIC
+    };
     findings.extend(offload::findings(
         &offloads,
         offload::kernel(),
         input.tunnel_port,
         &input.encrypted,
-        loaded,
+        tunnels_loaded,
     ));
     findings.extend(direct_over_vpn(&offloads, &input.direct_peers));
 

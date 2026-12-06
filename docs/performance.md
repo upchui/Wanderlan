@@ -515,8 +515,8 @@ tunnel port (it may be full), tunnel offloads offered but switched off
 (`ethtool -K`), a virtio device whose host does not segment for it. An
 interface that carries only encrypted tunnels gets none: WireGuard hands
 its cards single UDP datagrams, no VXLAN; where plain tunnels leave by it
-too, the advice names them, and it is a hint only while the tunnels carry
-traffic.
+too, the advice names them. It is a hint only while the tunnels it
+concerns carry traffic themselves and a core is busy with the network.
 `wanderlan perf --json` has the same in `offloads` (`interface`, `peers`,
 `driver`, `l3`, `tunnel_tso`, `tunnel_csum_tso`, `port_known`,
 `rx_queues`).

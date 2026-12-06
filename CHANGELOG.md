@@ -85,8 +85,9 @@ is 1.2.x.
 - `wanderlan perf` gives the advice on a card's tunnel offloads
   (`host-tunnel` of a VM, `ethtool -K`, the port table) only where a plain
   tunnel leaves by it, and names those tunnels; WireGuard hands the card
-  single UDP datagrams, no VXLAN. The advice is a hint only while tunnels
-  carry traffic.
+  single UDP datagrams, no VXLAN. The advice is a hint only while those
+  plain tunnels carry traffic themselves (an encrypted tunnel beside them
+  does not count) and a core is busy with the network.
 - `wanderlan perf` shows per second the packets WireGuard carries next to
   the tunnel packets. The tunnel interfaces count a bundle of segments
   (GRO, GSO) as one, WireGuard counts every datagram (at one flow in a VM:

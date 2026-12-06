@@ -623,6 +623,11 @@ impl Controller {
                 .map(|t| t.name.clone())
                 .collect();
             input.tunnels = desired.tunnels.iter().map(|t| t.name.clone()).collect();
+            input.peer_tunnels = desired
+                .tunnels
+                .iter()
+                .map(|t| (t.peer_name.clone(), t.name.clone()))
+                .collect();
             input.nat_tunnels = desired
                 .tunnels
                 .iter()
