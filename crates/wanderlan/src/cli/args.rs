@@ -149,11 +149,13 @@ pub enum Command {
     /// Measure the path MTU to all peers now.
     Probe,
     /// Look at what limits the throughput of this box: the load of the
-    /// cores, the receive queues, the path MTU, connection tracking. Best
-    /// during a transfer (e.g. a speed test from another shell).
+    /// cores (with WireGuard's workers), the receive and send queues, packet
+    /// sockets that copy every sent packet, the path MTU, connection
+    /// tracking. Best during a transfer between devices behind the trunks.
     ///
-    /// It shows the receive queues with the RPS settings, split packets and
-    /// connection tracking, and what helps.
+    /// It shows the network work of each core, the receive queues with the
+    /// RPS settings, full send queues, packet sockets for all protocols,
+    /// split packets and connection tracking, and what helps.
     Perf {
         /// How long to watch (at most 30 s).
         #[arg(

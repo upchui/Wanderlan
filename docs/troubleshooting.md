@@ -194,7 +194,10 @@
   of several tunnels over the cores (an encrypted tunnel is one flow and
   stays on one queue); meanwhile `rps_trunk = "on"` spreads the frames
   from the trunk, and `rps_transport = "auto"` and `rps_tunnel = "auto"`
-  measure whether RPS helps the tunnel packets.
+  measure whether RPS helps the tunnel packets. For a lab of VMs see [Test
+  labs in VMs](performance.md#test-labs-in-vms-proxmox): where the
+  endpoint goes, pacing on the test senders, repeated runs and the drops
+  in the host.
 * <a id="dhcp-replies-get-lost"></a>**DHCP replies get lost** (`WARNING: DHCP replies for VLAN 114 … get
   lost`): the trunk of this site and that of a peer hang in one switch
   network (the status notes that much: `Note: Trunk ens19 is in one switch

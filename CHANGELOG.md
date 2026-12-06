@@ -248,6 +248,10 @@ is 1.2.x.
   the uplink of a VM cost 7.1 % of a core at one flow). It names the
   program where it can see it; otherwise `ss -0 -p` does. wanderlan's own
   taps copy nothing the box sends and are left out.
+- docs/performance.md has a section for test labs in VMs (Proxmox): the
+  endpoint behind the trunk, fq on the test senders, repeated runs with
+  several flows, Multiqueue, the host's drops (tap, firewall, dropwatch),
+  a DHCP client's packet socket, and what lanes would and would not do.
 
 ## [1.1.0] - 2026-11-30
 

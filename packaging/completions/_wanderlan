@@ -1363,7 +1363,7 @@ _wanderlan_commands() {
 'unblock:Re-enable a port shut down by the loop guard (a confirmed change does that too)' \
 'log:Show the event log' \
 'probe:Measure the path MTU to all peers now' \
-'perf:Look at what limits the throughput of this box\: the load of the cores, the receive queues, the path MTU, connection tracking. Best during a transfer (e.g. a speed test from another shell)' \
+'perf:Look at what limits the throughput of this box\: the load of the cores (with WireGuard'\''s workers), the receive and send queues, packet sockets that copy every sent packet, the path MTU, connection tracking. Best during a transfer between devices behind the trunks' \
 'kernel:Check what this kernel has for wanderlan\: the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel' \
 'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load; done by itself whenever a tunnel comes up)' \
 'speedtest:Measure the throughput to a peer\: TCP between the boxes over the transport network, and frames through the tunnel, both ways. Towards a client behind NAT, start it on the client' \
@@ -1527,7 +1527,7 @@ _wanderlan__subcmd__help_commands() {
 'unblock:Re-enable a port shut down by the loop guard (a confirmed change does that too)' \
 'log:Show the event log' \
 'probe:Measure the path MTU to all peers now' \
-'perf:Look at what limits the throughput of this box\: the load of the cores, the receive queues, the path MTU, connection tracking. Best during a transfer (e.g. a speed test from another shell)' \
+'perf:Look at what limits the throughput of this box\: the load of the cores (with WireGuard'\''s workers), the receive and send queues, packet sockets that copy every sent packet, the path MTU, connection tracking. Best during a transfer between devices behind the trunks' \
 'kernel:Check what this kernel has for wanderlan\: the modules (loaded, built in, loadable or missing) and which function works here, and what it lacks where it does not. Runs without the daemon, also before setting up; exit code 1 if wanderlan cannot run on this kernel' \
 'tune:Measure with a peer whether spreading the receive work over the cores (RPS) helps, on both boxes, and keep the better setting (about 30 s of full load; done by itself whenever a tunnel comes up)' \
 'speedtest:Measure the throughput to a peer\: TCP between the boxes over the transport network, and frames through the tunnel, both ways. Towards a client behind NAT, start it on the client' \

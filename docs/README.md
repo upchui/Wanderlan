@@ -15,7 +15,7 @@ details.
 | [Everyday tasks](everyday-tasks.md) | Inviting sites, choosing VLANs, mappings, breakouts and trunk ports, the traffic graphs and starting over, in the terminal UI and on the command line. |
 | [Configuration](configuration.md) | `network.toml` and `local.toml`, every setting with its default, and how the files are checked. |
 | [How it works](how-it-works.md) | What the daemon builds on each site, its BPF programs, the synchronisation, path MTU and MSS, loops and the service. |
-| [Performance](performance.md) | What limits the throughput, encrypted and plain tunnels, RPS and the shaper, measuring, setting up a VM and what network cards take over. |
+| [Performance](performance.md) | What limits the throughput, encrypted and plain tunnels, RPS and the shaper, test labs in VMs and what network cards take over. |
 | [Terminal UI](terminal-ui.md) | The views of `wanderlan`, their keys, and how a change is reviewed, applied and confirmed. |
 | [Command line](cli.md) | Every command of `wanderlan` and its options. |
 | [API](api.md) | The socket of the daemon for scripts: requests and answers in JSON, the events and every method. |

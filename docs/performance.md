@@ -216,8 +216,9 @@ the transport can take it (a LAN: jumbo frames on the switch, the Proxmox
 bridge and the VM network device), an MTU of at least 1554 avoids it, 1614
 for an encrypted tunnel (1574 and 1634 over IPv6).
 
-`wanderlan perf` watches the box for a few seconds (best during a transfer)
-and names what limits it, with what helps: the network work, hard
+`wanderlan perf` watches the box for a few seconds (best during a transfer
+between devices behind the trunks) and names what limits it, with what
+helps: the network work, hard
 interrupts and steal time of each core, every drop it can see (the backlogs
 of the cores, the transport, trunk and tunnel interfaces, fragments that
 were never put together), full send queues of the cards of the transport
@@ -359,19 +360,50 @@ the tunnel carries much less than TCP, with the busiest core of a box near
 `shape = "auto"` takes the rate of the tunnel, so its shaper fits what
 WireGuard carries.
 
-## Measuring and setting up a VM
+## Test labs in VMs (Proxmox)
 
-Measure between devices behind the trunks, not on the boxes: an iperf3 on a
-box itself costs it every segment twice (as router and as endpoint), and
-the box shares its cores with it. During such a transfer `wanderlan perf`
-on both boxes names what limits them; `wanderlan speedtest <site>`
-measures the tunnel between the boxes alone; `wanderlan tune <site>`
-measures RPS off and on again.
+Measure between devices behind the trunks, the way the sites will be
+used. During such a transfer `wanderlan perf` on both boxes names what
+limits them; `wanderlan speedtest <site>` measures the tunnel between the
+boxes alone; `wanderlan tune <site>` measures RPS off and on again. The
+numbers below come from our lab: two sites in Proxmox VMs on one host (4
+vCPUs each, one queue per network device) with an encrypted tunnel
+between them.
+
+* **The endpoint behind the trunk, not on a site**: an iperf3 on a box
+  itself costs it every segment twice (as router and as endpoint), and the
+  box shares its cores with it. With the iperf3 server on the receiving
+  site, its one receive queue carried 217k packets/s at four flows, the
+  tunnel and the return trip; moving only the server off the busy vCPU
+  gave 22 % more (1409 instead of 1158 Mbit/s) and 10 % more with one
+  flow (699 instead of 637). `wanderlan perf` names an endpoint on the
+  box.
+* **fq on the test senders**: `tc qdisc replace dev <nic> root fq`, or
+  `net.core.default_qdisc=fq`, on the devices that send (not on the
+  boxes). The bursts of a sender without pacing are lost in the host
+  before they reach wanderlan, and CUBIC slows down hard at every single
+  drop: fq instead of fq_codel on the sender, still with CUBIC, carried
+  1133 instead of 627 Mbit/s with one flow (+81 %) and 1321 instead of
+  1167 with four. BBR (`net.ipv4.tcp_congestion_control=bbr`) does not
+  slow down at every drop.
+* **Repeated runs and several flows**: at least three runs of each,
+  alternated, with one flow and with four (`iperf3 -P 4`); compare the
+  medians with their ranges. In the lab the median of four flows moved
+  between 1032 and 1285 Mbit/s from one session to the next, and two
+  single runs with one flow gave 0.62 and 1.15 Gbit/s.
 
 In a Proxmox VM most of the limits are the VM's:
 
 * **Multiqueue** = number of vCPUs on each network device (Hardware →
   Network Device → Advanced): with one queue, one vCPU takes every packet.
+  An encrypted tunnel is one UDP flow per peer and stays on one queue on
+  each side whatever Multiqueue says; Multiqueue spreads the flows of the
+  trunk, the return trip and several tunnels. For the work after the
+  unpacking `rps_tunnel = "auto"` measures whether RPS on the tunnel
+  interfaces helps. With one queue keep `rps_trunk = "on"`: off, four
+  flows carried 788 instead of 1120 Mbit/s. Threaded NAPI, set by hand on
+  a card, moves its receive work into kernel threads: `wanderlan perf`
+  counts it as network work only with traffic through WireGuard.
 * **CPU type `host`** (Hardware → Processors → Type; at least
   `x86-64-v2-AES` where the VM moves between different hosts): the generic
   types (`kvm64`, `qemu64`, "QEMU Virtual CPU") lack AES-NI, AVX and PCID;
@@ -382,14 +414,34 @@ In a Proxmox VM most of the limits are the VM's:
   -args '-global virtio-net-pci.rx_queue_size=1024'`. The transmit ring
   stays at 256 with the tap backend (QEMU takes no more there); `wanderlan
   perf` names a full one.
-* **The tap device on the host**: `ip -s link show tap<vmid>i<n>` (`net0`
-  is `i0`). TX drops there are packets the guest did not take in time; the
-  VM does not see them, only the retransmits they cause.
+* **Drops in the host**: `ip -s link show tap<vmid>i<n>` on the host
+  (`net0` is `i0`): TX drops there are packets the guest did not take in
+  time; the VM does not see them, only the retransmits they cause. The
+  Firewall checkbox of the network device puts the firewall's bridge
+  (`fwbr<vmid>i<n>`) and a veth pair in the path: switch it off for a
+  test, and set no rate limit on the device. `dropwatch -l kas` (then
+  `start`) on the host and in the guest, or Linux's `perf record -e
+  skb:kfree_skb -ag`, shows where packets are dropped; WireGuard's drops in
+  the guest show at `wg_packet_send_staged_packets` (no counter has them).
 * **vhost** on (the default for virtio): the host's kernel moves the
   packets, not QEMU.
-* **BBR at the endpoints**: on the devices that send (not the boxes),
-  `net.core.default_qdisc=fq` and `net.ipv4.tcp_congestion_control=bbr`.
-  CUBIC slows down hard at every single drop, BBR does not.
+* **A DHCP client's packet socket on the uplink**: dhcpcd, Debian 13's
+  client, keeps a packet socket for all protocols on the interface it
+  serves, and the kernel copies every packet sent there for it: 7.1 % of a
+  core at one flow in the lab. `ss -0 -p` names the holder; give the
+  uplink of a test VM a static address. `wanderlan perf` names such a
+  socket.
+
+**What lanes would and would not do.** Each encrypted tunnel is one
+WireGuard peer: one worker on one core sends its packets, from a queue of
+1024. The VXLAN tunnel inside reaches WireGuard as single segments
+(WireGuard takes no GSO for tunnels), one entry each, so the bursts of
+several flows overflow that queue without a trace: in the lab 281-415
+packets per run of 10 s at four flows, in neither `tx_dropped` nor
+`tx_errors`. Several peers per pair of sites (lanes) would add workers
+and queues: plain WireGuard with two lanes carried 1846 instead of 1640
+Mbit/s at four flows (in another session 2011 instead of 1318). One flow
+stays in one lane and gains nothing. wanderlan builds no lanes.
 
 ## Hardware acceleration
 
