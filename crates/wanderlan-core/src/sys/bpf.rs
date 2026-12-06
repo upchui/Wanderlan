@@ -66,10 +66,25 @@ pub(super) const JMP32: u8 = 0x06;
 pub(super) const ALU64: u8 = 0x07;
 pub(super) const IMM: u8 = 0x00;
 pub(super) const MEM: u8 = 0x60;
+// (The arithmetic, the atomic add and the fields of the departure time
+// below are for the blocks of the controller per tunnel; until then the
+// tests use them.)
+/// The mode of an atomic operation on memory, the operation in the
+/// immediate ([`Asm::atomic_add`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const ATOMIC: u8 = 0xc0;
 pub(super) const K: u8 = 0x00;
 pub(super) const X: u8 = 0x08;
 pub(super) const ADD: u8 = 0x00;
 pub(super) const SUB: u8 = 0x10;
+/// `dst *= src`: the low 64 bits of the product.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const MUL: u8 = 0x20;
+/// `dst /= src`, unsigned. By a register that holds 0 the result is 0 (the
+/// verifier puts that check in front of the division); an immediate 0 it
+/// refuses. An immediate is sign-extended to 64 bits first.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const DIV: u8 = 0x30;
 pub(super) const OR: u8 = 0x40;
 pub(super) const AND: u8 = 0x50;
 pub(super) const LSH: u8 = 0x60;
@@ -220,6 +235,22 @@ impl Asm {
 
     pub(super) fn sti(&mut self, size: Size, dst: u8, off: i16, imm: i32) {
         self.push(ST | MEM | size as u8, dst, 0, off, imm);
+    }
+
+    /// `lock *(size *)(dst + off) += src`, of 32 bits ([`Size::W`]) or 64
+    /// ([`Size::DW`]): an atomic add (`BPF_ATOMIC` with `BPF_ADD`, the
+    /// `BPF_XADD` of older headers), for a sum that programs on several
+    /// CPUs add to. Without `BPF_FETCH`: the JIT of arm64 in 5.15 takes no
+    /// other atomic operation. The verifier wants `dst + off` aligned to the
+    /// size also where the CPU would not: the fields of a map value laid out
+    /// so.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn atomic_add(&mut self, size: Size, dst: u8, off: i16, src: u8) {
+        debug_assert!(
+            matches!(size, Size::W | Size::DW),
+            "an atomic add is of 32 or 64 bits"
+        );
+        self.push(STX | ATOMIC | size as u8, dst, src, off, i32::from(ADD));
     }
 
     pub(super) fn jmpi(&mut self, op: u8, dst: u8, imm: i32, to: Label) {
@@ -626,6 +657,19 @@ pub(super) const SKB_INGRESS_IFINDEX: i16 = 36;
 pub(super) const SKB_IFINDEX: i16 = 40;
 /// The size of the segments of a GSO packet (0: none; Linux 5.7 on).
 pub(super) const SKB_GSO_SIZE: i16 = 176;
+/// The departure time of the frame (`skb->tstamp`, ns; read and written
+/// whole, 64 bits, by a program of tc): fq sends the frame not before it. A
+/// store sets the time alone, [`SKB_SET_TSTAMP`] its clock as well.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const SKB_TSTAMP: i16 = 152;
+/// The bytes of the frame on the wire (`qdisc_skb_cb(skb)->pkt_len`; of a
+/// GSO packet with the headers of every segment), read only.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const SKB_WIRE_LEN: i16 = 160;
+/// The segments of a GSO packet (`skb_shinfo(skb)->gso_segs`; 0 or 1 for a
+/// frame that is none).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const SKB_GSO_SEGS: i16 = 164;
 /// The frame itself: where its linear part starts and ends (`data`,
 /// `data_end`; [`Access::Direct`]).
 pub(super) const SKB_DATA: i16 = 76;
@@ -1303,6 +1347,73 @@ pub(super) fn restricted_async<F: std::future::Future<Output = ()>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The instructions of the controller per tunnel as the kernel defines
+    /// them (`include/uapi/linux/bpf.h`, `bpf_common.h`; the destination
+    /// register in the low nibble of the second byte, the offset and the
+    /// immediate little-endian).
+    #[test]
+    fn the_arithmetic_and_the_atomic_add_are_encoded_as_the_kernel_reads_them() {
+        let one = |emit: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::default();
+            emit(&mut a);
+            let insns = a.finish();
+            assert_eq!(insns.len(), 1);
+            insns[0].bytes()
+        };
+        // BPF_ALU64 | BPF_MUL | BPF_X (0x07 | 0x20 | 0x08), r2 *= r3.
+        assert_eq!(one(&|a| a.alu(MUL, R2, R3)), [0x2f, 0x32, 0, 0, 0, 0, 0, 0]);
+        // BPF_ALU64 | BPF_MUL | BPF_K, r2 *= 1000.
+        assert_eq!(
+            one(&|a| a.alui(MUL, R2, 1000)),
+            [0x27, 0x02, 0, 0, 0xe8, 0x03, 0, 0]
+        );
+        // BPF_ALU64 | BPF_DIV | BPF_X (0x07 | 0x30 | 0x08), r4 /= r5.
+        assert_eq!(one(&|a| a.alu(DIV, R4, R5)), [0x3f, 0x54, 0, 0, 0, 0, 0, 0]);
+        // BPF_ALU64 | BPF_DIV | BPF_K, r4 /= 1024.
+        assert_eq!(
+            one(&|a| a.alui(DIV, R4, 1024)),
+            [0x37, 0x04, 0, 0, 0, 0x04, 0, 0]
+        );
+        // BPF_STX | BPF_ATOMIC | BPF_W (0x03 | 0xc0 | 0x00), imm BPF_ADD:
+        // lock *(u32 *)(r9 + 8) += r8.
+        assert_eq!(
+            one(&|a| a.atomic_add(Size::W, R9, 8, R8)),
+            [0xc3, 0x89, 8, 0, 0, 0, 0, 0]
+        );
+        // BPF_STX | BPF_ATOMIC | BPF_DW (0x03 | 0xc0 | 0x18): lock *(u64 *)(r9 + 16) += r7.
+        assert_eq!(
+            one(&|a| a.atomic_add(Size::DW, R9, 16, R7)),
+            [0xdb, 0x79, 16, 0, 0, 0, 0, 0]
+        );
+        // The fields of `struct __sk_buff` (the same in 5.15 and 6.18):
+        // tstamp read and written whole (BPF_LDX/BPF_STX | BPF_MEM | BPF_DW),
+        // wire_len and gso_segs read (BPF_W).
+        assert_eq!(
+            one(&|a| a.ldx(Size::DW, R3, R6, SKB_TSTAMP)),
+            [0x79, 0x63, 152, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            one(&|a| a.stx(Size::DW, R6, SKB_TSTAMP, R3)),
+            [0x7b, 0x36, 152, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            one(&|a| a.ldx(Size::W, R7, R6, SKB_WIRE_LEN)),
+            [0x61, 0x67, 160, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            one(&|a| a.ldx(Size::W, R8, R6, SKB_GSO_SEGS)),
+            [0x61, 0x68, 164, 0, 0, 0, 0, 0]
+        );
+        // The comparison of sequence numbers (a before b: (s32)(a - b) < 0)
+        // needs no signed jump: BPF_JMP32 | BPF_JGE | BPF_K on a - b against
+        // 0x80000000, an immediate of 32 bits that JMP32 compares as it is.
+        let mut a = Asm::default();
+        let before = a.label();
+        a.jmp32i(JGE, R2, 0x8000_0000, before);
+        a.bind(before);
+        assert_eq!(a.finish()[0].bytes(), [0x36, 0x02, 0, 0, 0, 0, 0, 0x80]);
+    }
 
     /// The buffer for the values of every CPU is never too small (the
     /// kernel writes one value per possible CPU into it).
