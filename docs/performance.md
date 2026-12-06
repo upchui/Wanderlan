@@ -444,7 +444,11 @@ cards are below it with their driver; whether they segment tunnel packets
 (also with an outer UDP checksum) and whether the tunnel port is in their
 port table. Advice comes only where it helps: a port table without the
 tunnel port (it may be full), tunnel offloads offered but switched off
-(`ethtool -K`), a virtio device whose host does not segment for it.
+(`ethtool -K`), a virtio device whose host does not segment for it. An
+interface that carries only encrypted tunnels gets none: WireGuard hands
+its cards single UDP datagrams, no VXLAN; where plain tunnels leave by it
+too, the advice names them, and it is a hint only while the tunnels carry
+traffic.
 `wanderlan perf --json` has the same in `offloads` (`interface`, `peers`,
 `driver`, `l3`, `tunnel_tso`, `tunnel_csum_tso`, `port_known`,
 `rx_queues`).

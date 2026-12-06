@@ -734,6 +734,8 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let mut findings = Vec::new();
     let cpus = u32::try_from(tuning::online_cpus()).unwrap_or(1);
     let per_second = tunnel_packets / u64::from(seconds.max(1));
+    // Advice that holds only under load waits for traffic.
+    let loaded = per_second >= LITTLE_TRAFFIC;
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     // The NICs below a VLAN interface or bond of the transport: their queues
     // and RPS are what counts (see `tuning::real_nics`).
@@ -920,7 +922,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             encrypted: encrypted_nics.contains(nic),
             without_irq,
         };
-        findings.push(queue_finding(&case, cpus, per_second >= LITTLE_TRAFFIC));
+        findings.push(queue_finding(&case, cpus, loaded));
     }
 
     // What the network cards take over of the tunnel packets.
@@ -928,6 +930,8 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         &offloads,
         offload::kernel(),
         input.tunnel_port,
+        &input.encrypted,
+        loaded,
     ));
     findings.extend(direct_over_vpn(&offloads, &input.direct_peers));
 

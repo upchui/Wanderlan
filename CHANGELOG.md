@@ -82,6 +82,11 @@ is 1.2.x.
   splitting of packets, the speed test and `wanderlan perf` count the
   padding exactly (a path of 1500: MSS 1346, 1314 over IPv6; a full frame
   needs 1614, 1634 over IPv6), the shaper the most for every packet.
+- `wanderlan perf` gives the advice on a card's tunnel offloads
+  (`host-tunnel` of a VM, `ethtool -K`, the port table) only where a plain
+  tunnel leaves by it, and names those tunnels; WireGuard hands the card
+  single UDP datagrams, no VXLAN. The advice is a hint only while tunnels
+  carry traffic.
 - A tunnel that cannot be encrypted stays down and says why: the
   WireGuard key of the peer has not come yet, or the kernel has no module
   `wireguard`; without nftables (the guard of the inner port) it does not

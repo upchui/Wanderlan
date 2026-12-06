@@ -761,8 +761,17 @@ fn peer_names(peers: &[String]) -> String {
 
 /// What the network cards take over of the tunnel packets, one finding per
 /// interface they leave by (`port`: the tunnel port of this box, `kernel`:
-/// its version), with advice only where it helps.
-pub fn findings(underlays: &[Underlay], kernel: Option<(u32, u32)>, port: u16) -> Vec<Finding> {
+/// its version), with advice only where it helps: where a plain tunnel
+/// leaves by a card (`encrypted`: the peers whose tunnels run inside
+/// WireGuard, which hands the card UDP datagrams, no VXLAN), as a hint
+/// only while the tunnels carry traffic (`loaded`).
+pub fn findings(
+    underlays: &[Underlay],
+    kernel: Option<(u32, u32)>,
+    port: u16,
+    encrypted: &BTreeSet<String>,
+    loaded: bool,
+) -> Vec<Finding> {
     let several = underlays.len() > 1;
     underlays
         .iter()
@@ -809,20 +818,47 @@ pub fn findings(underlays: &[Underlay], kernel: Option<(u32, u32)>, port: u16) -
                         let names: Vec<&str> = nics.iter().map(|n| n.name.as_str()).collect();
                         format!("{}: {drivers}", names.join(", "))
                     };
-                    nics_finding(u, nics, &label(&what), kernel, port)
+                    // Plain tunnels that are down count too: the advice
+                    // holds whenever they run.
+                    let plain: Vec<String> = u
+                        .peers
+                        .iter()
+                        .filter(|p| !encrypted.contains(*p))
+                        .cloned()
+                        .collect();
+                    if !u.peers.is_empty() && plain.is_empty() {
+                        ok(format!(
+                            "{}: carries only encrypted tunnels: WireGuard segments and checksums the tunnel packets before it encrypts them and hands the card single UDP datagrams (port {}) of at most its MTU; no tunnel offload of the card applies",
+                            label(&what),
+                            port.saturating_add(1)
+                        ))
+                    } else if plain.len() < u.peers.len() {
+                        // The advice concerns the packets of the plain ones.
+                        let label = format!(
+                            "{} ({what}; plain tunnels to {})",
+                            u.interface,
+                            peer_names(&plain)
+                        );
+                        nics_finding(u, nics, &label, kernel, port, loaded)
+                    } else {
+                        nics_finding(u, nics, &label(&what), kernel, port, loaded)
+                    }
                 }
             }
         })
         .collect()
 }
 
-/// The finding of interface `u` with the cards `nics` below it.
+/// The finding of interface `u` with the cards `nics` below it; advice is
+/// a hint only while the tunnels carry traffic (`loaded`), otherwise an ok
+/// line with the same words.
 fn nics_finding(
     u: &Underlay,
     nics: &[Nic],
     label: &str,
     kernel: Option<(u32, u32)>,
     port: u16,
+    loaded: bool,
 ) -> Finding {
     if let Some((nic, error)) = nics.iter().find_map(|n| Some((n, n.error.as_ref()?))) {
         return Finding {
@@ -978,7 +1014,7 @@ fn nics_finding(
         .collect();
     let fixes: Vec<&str> = hints.iter().map(|(_, f)| f.as_str()).collect();
     Finding {
-        level: if hints.is_empty() {
+        level: if hints.is_empty() || !loaded {
             FindingLevel::Ok
         } else {
             FindingLevel::Hint
@@ -1118,8 +1154,9 @@ mod tests {
                 ),
             ),
         ];
+        let none = BTreeSet::new();
         for (case, u, kernel, level, text, fix) in cases {
-            let found = findings(std::slice::from_ref(&u), Some(kernel), 51822);
+            let found = findings(std::slice::from_ref(&u), Some(kernel), 51822, &none, true);
             assert_eq!(found.len(), 1, "{case}");
             let f = &found[0];
             assert_eq!(
@@ -1144,9 +1181,62 @@ mod tests {
             ),
         ];
         assert!(
-            findings(&both, None, 51822)[1]
+            findings(&both, None, 51822, &none, true)[1]
                 .text
                 .starts_with("eth0 (ice; tunnels to \"a\"): ")
+        );
+        // Only encrypted tunnels leave by a card: it gets WireGuard's UDP
+        // datagrams, no VXLAN, and no advice.
+        let encrypted: BTreeSet<String> = ["b".to_string()].into();
+        let virtio = |peers: &[&str]| Underlay {
+            peers: peers.iter().map(|p| (*p).to_string()).collect(),
+            ..underlay("eth0", Kind::Nics(vec![card(VIRTIO, false, None)]))
+        };
+        let only = findings(&[virtio(&["b"])], Some((6, 12)), 51822, &encrypted, true);
+        assert_eq!(
+            (only[0].level, only[0].text.as_str(), only[0].fix.as_deref()),
+            (
+                FindingLevel::Ok,
+                "eth0 (virtio_net): carries only encrypted tunnels: WireGuard segments and checksums the tunnel packets before it encrypts them and hands the card single UDP datagrams (port 51823) of at most its MTU; no tunnel offload of the card applies",
+                None
+            )
+        );
+        // A plain one beside it keeps the advice, which names it.
+        let mixed = findings(
+            &[virtio(&["a", "b"])],
+            Some((6, 12)),
+            51822,
+            &encrypted,
+            true,
+        );
+        assert_eq!(mixed[0].level, FindingLevel::Hint);
+        assert!(
+            mixed[0].text.starts_with(
+                "eth0 (virtio_net; plain tunnels to \"a\"): the host does not segment"
+            ),
+            "{:?}",
+            mixed[0]
+        );
+        assert!(
+            mixed[0]
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("`host-tunnel=1`")),
+            "{:?}",
+            mixed[0]
+        );
+        // Without traffic the same words in an ok line.
+        let idle = findings(
+            &[virtio(&["a", "b"])],
+            Some((6, 12)),
+            51822,
+            &encrypted,
+            false,
+        );
+        assert_eq!(idle[0].level, FindingLevel::Ok);
+        assert_eq!(
+            (&idle[0].text, &idle[0].fix),
+            (&mixed[0].text, &mixed[0].fix)
         );
         let summary = summary(&both, 51822);
         assert!(summary[0].l3 && !summary[0].tunnel_tso);
