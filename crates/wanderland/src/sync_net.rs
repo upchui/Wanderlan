@@ -607,42 +607,46 @@ async fn serve_join(
         }
     };
     let (plain, pump) = secure::spawn_pump(stream, sealer, opener);
-    let (read, mut write) = tokio::io::split(plain);
-    let mut reader = BufReader::new(read);
-    let line = read_line(&mut reader, LINE_TIMEOUT).await?;
-    let Some(json) = line.trim().strip_prefix("JOIN ") else {
-        bail!("{from} sent no join request in the channel");
-    };
-    let reply = match serde_json::from_str::<JoinRequest>(json) {
-        // It asks with the identity it proved, with the code of the
-        // exchange.
-        Ok(request) if request.id.parse::<SiteId>().ok() != Some(remote) => JoinReply::Error {
-            message: "the joining box asks with another identity than the one it proved".into(),
-        },
-        Ok(request)
-            if !same_bytes(
-                normalize_code(&request.code).as_bytes(),
-                normalize_code(&code).as_bytes(),
-            ) =>
-        {
-            JoinReply::Error {
-                message: "the joining box asks with another code than the one it proved".into(),
+    // (The plain end goes with the block, which ends the pump's sending.)
+    let served = async {
+        let (read, mut write) = tokio::io::split(plain);
+        let mut reader = BufReader::new(read);
+        let line = read_line(&mut reader, LINE_TIMEOUT).await?;
+        let Some(json) = line.trim().strip_prefix("JOIN ") else {
+            bail!("{from} sent no join request in the channel");
+        };
+        let reply = match serde_json::from_str::<JoinRequest>(json) {
+            // It asks with the identity it proved, with the code of the
+            // exchange.
+            Ok(request) if request.id.parse::<SiteId>().ok() != Some(remote) => JoinReply::Error {
+                message: "the joining box asks with another identity than the one it proved".into(),
+            },
+            Ok(request)
+                if !same_bytes(
+                    normalize_code(&request.code).as_bytes(),
+                    normalize_code(&code).as_bytes(),
+                ) =>
+            {
+                JoinReply::Error {
+                    message: "the joining box asks with another code than the one it proved".into(),
+                }
             }
-        }
-        Ok(request) => ask_controller(from.ip(), request, inputs).await,
-        Err(e) => JoinReply::Error {
-            message: format!("invalid join request: {e}"),
-        },
-    };
-    let mut text = serde_json::to_string(&reply).context("cannot encode the answer")?;
-    text.push('\n');
-    write.write_all(text.as_bytes()).await?;
-    write.shutdown().await?;
+            Ok(request) => ask_controller(from.ip(), request, inputs).await,
+            Err(e) => JoinReply::Error {
+                message: format!("invalid join request: {e}"),
+            },
+        };
+        let mut text = serde_json::to_string(&reply).context("cannot encode the answer")?;
+        text.push('\n');
+        write.write_all(text.as_bytes()).await?;
+        write.shutdown().await?;
+        anyhow::Ok(())
+    }
+    .await;
     // The connection closes after the end of the joining box (or a
-    // moment), within its slot.
-    drop((reader, write));
+    // moment), within its slot: also where serving failed.
     let _ = pump.await;
-    Ok(())
+    served
 }
 
 /// The code of the open invitation that `chars` choose, from the
