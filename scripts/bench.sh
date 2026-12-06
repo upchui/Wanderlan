@@ -36,6 +36,15 @@
 #                         by their highest frequency)
 #   --server-cores LIST   cores of the servers on c-site2 (default: the next
 #                         fastest after those of the clients)
+#   --split-cores LIST    cores of RPS of the interfaces the underlay packets
+#                         come in by (see below), in the order: the router
+#                         from site1, site2, the router from site2, site1;
+#                         one each, a shorter list goes round again
+#                         (default: the fastest cores after those of
+#                         iperf3, those with iperf3 on an SMT sibling last)
+#   --no-split            no RPS there: the core that sends a packet into
+#                         the underlay carries it up to the receiving site
+#                         (RPS only while the TX workers are found, below)
 #   --bpf-stats           one more round per side with BPF statistics (see
 #                         below; a setting of the whole host, so not by
 #                         default)
@@ -50,6 +59,46 @@
 # skb is one packet; the host's ends of the veth pairs keep theirs); 1000
 # short TCP connections over IPv4 and IPv6 (tests/bench/conn.pl, pinned with
 # taskset). On the sites: `wanderlan speedtest site2` on site1.
+#
+# The underlay is split as the NIC of a real box would end it. A veth hands
+# a packet to the backlog of the core that sends it, so without RPS that
+# core (for an encrypted tunnel the TX worker of WireGuard) also carries it
+# through the host bridge, the router (conntrack, forwarding), the other
+# host bridge and the receiving site up to its socket. RPS of the receiving
+# end of each veth of the underlay ends the chain at every hop: one core
+# each, none of iperf3 (with two the core of a single flow follows its
+# hash, and its results fall into two groups); in both topologies alike,
+# from before the first measurement to the end. The tools containers write
+# rps_cpus to a sysfs of their own namespace (per interface; nothing of the
+# host changes). Such a core carries every flow of the tunnel at its hop
+# (an encrypted tunnel is one flow in the underlay: RSS of a NIC would not
+# spread it either). Where one of the router is at least 90 % busy in a
+# measurement, the report says so: the router belongs to no site, so there
+# it may be the limit, not the sites.
+#
+# Encrypted tunnels: each WireGuard peer sends from one TX worker, on the
+# core the kernel picks by the number of the peer (a counter of the host,
+# one more per peer made anywhere), and the class of that core changes a
+# result by up to a quarter. Before the measurements (and the split) a UDP
+# flow of 1 Gbit/s each way finds the cores of the TX workers. Both ways
+# load the same cores: the sender on one and the receiver on another either
+# way, RPS of both interfaces of the router on a third, of both sites on a
+# fourth (the first two cores of the split). Only the TX workers differ:
+# one way only site1's sends, the other way only site2's. So per core the
+# time of the host's kworkers one way less the other (over 3 s,
+# /proc/<pid>/stat, read only) shows site1's TX worker as the most and
+# site2's as the least, where one stands out. Meanwhile the NAPI of the
+# WireGuard devices runs in threads of its own (set back afterwards): in
+# softirq, on a kernel without IRQ time accounting (Raspberry Pi OS, Debian
+# 13 on arm64), the receive path behind the decryption would count as time
+# of a kworker. A/B with both sides encrypted: where B's TX worker of a
+# site is on a core of another class than A's (another highest frequency,
+# or other iperf3 flows or RPS on it or on its SMT sibling), B's peer of
+# that site is made anew in place (`wg showconf`, the peer removed, `wg
+# addconf`; its daemon frozen meanwhile) until they match, at most 8 times
+# per site. Peers made on a WireGuard device of a container of its own
+# first move the counter on, so the new peer lands on A's core. The
+# daemons never restart: that would make the peers anew.
 #
 # Around each measurement, as deltas: the counters of every namespace
 # (router, sites, clients): drops and errors of the links (`ip -s -s -j
@@ -72,13 +121,16 @@
 # programs alone: scripts/bpf-cost.sh.
 #
 # Output: target/bench/<name>.md (also printed), with the host kernel, CPU,
-# governor and turbo; the raw results in target/bench/<name>/ (data.tsv:
-# side, round, measurement, unit, value; counters.tsv; cpu.tsv; the JSON
+# governor and turbo, the split and the cores of the TX workers; the raw
+# results in target/bench/<name>/ (data.tsv: side, round, measurement,
+# unit, value; counters.tsv; cpu.tsv; split.tsv: rps_cpus as read back;
+# tx.tsv and <side>/tx/: the TX workers and how they were found; the JSON
 # of every run). A/B: per measurement the medians over the rounds and the
 # median of the paired differences B − A (the two runs of a round) with a
 # bootstrap 95 % confidence interval, "not significant" where it contains
-# 0. One ref: each run, the median and the spread. Then the CPU per core,
-# the counters that were not zero, and the runs.
+# 0. One ref: each run, the median and the spread. Then the cores of RPS of
+# the router at least 90 % busy, the CPU per core, the counters that were
+# not zero, and the runs.
 #
 # Needs only Docker, bash, git and awk on amd64 or arm64 (e.g. a Raspberry
 # Pi 5/CM5): every image builds for the platform of the host. Loads the
@@ -103,6 +155,8 @@ CORES=${CORES:-}
 SERVER_CORES=${SERVER_CORES:-}
 CONNS=${CONNS:-1000}
 BPF_STATS=0
+SPLIT=1
+SPLIT_CORES=""
 SPEEDTEST=${SPEEDTEST:-1}
 BOOTSTRAP=${BOOTSTRAP:-10000}
 PROJECT=${PROJECT:-wanderlan-bench}
@@ -142,6 +196,8 @@ while [ $# -gt 0 ]; do
     --flows) FLOWS=${2:?}; shift 2 ;;
     --cores) CORES=${2:?}; shift 2 ;;
     --server-cores) SERVER_CORES=${2:?}; shift 2 ;;
+    --split-cores) SPLIT_CORES=${2:?}; shift 2 ;;
+    --no-split) SPLIT=0; shift ;;
     --bpf-stats) BPF_STATS=1; shift ;;
     --name) name=${2:?}; shift 2 ;;
     --) shift; build_args=("$@"); break ;;
@@ -156,6 +212,7 @@ for n in "$ROUNDS" "$DURATION" "$FLOWS" "$BOOTSTRAP"; do
 done
 ((DURATION >= 3)) || die "--duration: at least 3 s"
 WINDOW=$((DURATION - 2)) # the CPU window: from 1.5 s to 0.5 s before the end
+[ "$SPLIT" = 1 ] || [ -z "$SPLIT_CORES" ] || die "--split-cores with --no-split"
 
 # ---- the sides -------------------------------------------------------------
 
@@ -274,6 +331,93 @@ fi
 client_core() { echo "${CL[$1 % ${#CL[@]}]}"; }
 server_core() { echo "${SV[$1 % ${#SV[@]}]}"; }
 
+# siblings <core>: the other threads of its physical core (SMT), in one line;
+# nothing without.
+siblings() {
+  local c out=() list
+  list=$(expand_cores "$(cat "/sys/devices/system/cpu/cpu$1/topology/thread_siblings_list" 2>/dev/null)" 2>/dev/null) ||
+    return 0
+  for c in $list; do [ "$c" = "$1" ] || out+=("$c"); done
+  echo "${out[*]}"
+}
+# among "<cores>" <core...>: one of the cores is in the list.
+among() {
+  local c list=" $1 "
+  shift
+  for c in "$@"; do [[ $list != *" $c "* ]] || return 0; done
+  return 1
+}
+
+# The cores of RPS of the underlay, one per interface the packets come in by
+# (SPLIT_NAME): none of iperf3, fastest first; those whose SMT sibling runs
+# iperf3 after the others, of flow 1 (also of the runs with one flow) last.
+# A shorter list goes round again (in this order the packets of either way
+# cross two of them where there are two). While the TX workers are found
+# (PROBE_CORE, also with --no-split): both interfaces of the router on the
+# first, both sites on the second, so that either way loads the same cores.
+SPLIT_NAME=("the router from site1" "site2" "the router from site2" "site1")
+SPLIT_CORE=() PROBE_CORE=()
+SPLIT_WHY="--no-split" # why the underlay is not split
+if [ -n "$SPLIT_CORES" ]; then
+  check_cores "$SPLIT_CORES"
+  list=$(expand_cores "$SPLIT_CORES") || exit 2
+  read -ra free <<<"$list"
+else
+  free=() sib_iperf3=() sib_flow1=()
+  for c in "${BY_SPEED[@]}"; do
+    among "${CL[*]} ${SV[*]}" "$c" && continue
+    read -ra sib <<<"$(siblings "$c")"
+    if among "$(client_core 0) $(server_core 0)" "${sib[@]}"; then
+      sib_flow1+=("$c")
+    elif among "${CL[*]} ${SV[*]}" "${sib[@]}"; then
+      sib_iperf3+=("$c")
+    else
+      free+=("$c")
+    fi
+  done
+  free+=("${sib_iperf3[@]}" "${sib_flow1[@]}")
+fi
+if [ ${#free[@]} -gt 0 ]; then
+  PROBE_CORE=("${free[0]}" "${free[1 % ${#free[@]}]}" "${free[0]}" "${free[1 % ${#free[@]}]}")
+fi
+if [ "$SPLIT" = 1 ]; then
+  for ((k = 0; k < 4 && ${#free[@]} > 0; k++)); do SPLIT_CORE+=("${free[k % ${#free[@]}]}"); done
+  if [ ${#SPLIT_CORE[@]} = 0 ]; then
+    SPLIT=0 SPLIT_WHY="no core is left beside those of iperf3; --split-cores names some"
+  fi
+fi
+
+max_mhz() { awk '{ printf "%d", $1 / 1000 }' "/sys/devices/system/cpu/cpu$1/cpufreq/cpuinfo_max_freq" 2>/dev/null || echo "?"; }
+
+# use_of <core>: what the bench puts on the core ("iperf3 client of flow 1,
+# RPS of site2"; nothing for none).
+use_of() {
+  local k out=()
+  for ((k = 0; k < FLOWS; k++)); do
+    [ "$(client_core "$k")" != "$1" ] || out+=("iperf3 client of flow $((k + 1))")
+    [ "$(server_core "$k")" != "$1" ] || out+=("iperf3 server of flow $((k + 1))")
+  done
+  for k in "${!SPLIT_CORE[@]}"; do
+    [ "${SPLIT_CORE[k]}" != "$1" ] || out+=("RPS of ${SPLIT_NAME[k]}")
+  done
+  local IFS=, list
+  list="${out[*]}"
+  echo "${list//,/, }"
+}
+
+# class_of <core>: the class of a core for the TX workers of WireGuard: its
+# highest frequency and what the bench puts on it and on its SMT siblings.
+class_of() {
+  local use s out
+  use=$(use_of "$1")
+  out="$(max_mhz "$1") MHz${use:+; $use}"
+  for s in $(siblings "$1"); do
+    use=$(use_of "$s")
+    [ -z "$use" ] || out+="; its SMT sibling: $use"
+  done
+  echo "$out"
+}
+
 # ---- output ----------------------------------------------------------------
 
 OUT=$ROOT/target/bench/$name.md
@@ -385,8 +529,9 @@ encrypted() {
 
 # Lines of the daemon log that describe system changes (as
 # tests/integration/lib.sh; also the programs on TCX, "On <dev> (TCX): …",
-# and the shaper).
-CHANGE_RE='Creating|Adding VLANs|Removing VLANs|Deleting|Attaching|Bringing|Isolating|Removing isolation|Setting|clsact|On [^ ]+( \(TCX\))?: |Shaping |Removing the shaper'
+# the shaper, and the peers of WireGuard: a peer made anew moves its TX
+# worker).
+CHANGE_RE='Creating|Adding VLANs|Removing VLANs|Deleting|Attaching|Bringing|Isolating|Removing isolation|Setting|clsact|On [^ ]+( \(TCX\))?: |Shaping |Removing the shaper|WireGuard device [^ ]+: '
 changes() {
   local s c n=0
   for s in site1 site2; do
@@ -514,6 +659,295 @@ for S in "${SIDES[@]}"; do
     BPF_WAY[S]="site1: ${ways[0]}; site2: ${ways[1]}"
   fi
 done
+
+# ---- the underlay split ------------------------------------------------------
+
+# Set after the TX workers are found (below), which takes RPS of its own.
+# The interfaces of SPLIT_NAME: the tools container of their namespace and
+# their address (after the prefix of the underlay).
+SPLIT_SVC=(t-router t-site2 t-router t-site1)
+SPLIT_ADDR=(1.254 2.10 2.254 1.10)
+
+# mask <core>: the CPU mask of sysfs with that core alone (hex, in groups of
+# 32 bits).
+mask() {
+  local out w
+  out=$(printf '%x' $((1 << ($1 % 32))))
+  for ((w = $1 / 32; w > 0; w--)); do out+=",00000000"; done
+  echo "$out"
+}
+# same_mask <a> <b>: the two masks have the same cores.
+same_mask() { [ "$(sed 's/,//g; s/^0*//' <<<"$1")" = "$(sed 's/,//g; s/^0*//' <<<"$2")" ]; }
+
+# A sysfs of the namespace of a tools container at /run/sys, writable
+# (Docker mounts /sys read-only where the namespace is shared): settings of
+# its interfaces, nothing of the host.
+SYSFS='mkdir -p /run/sys && { mountpoint -q /run/sys || mount -t sysfs sysfs /run/sys; } && mount -o remount,rw /run/sys'
+
+# rps_set <k> [core]: RPS of the k-th interface of side S to that core alone
+# (none: off); prints the interface and the rps_cpus of its receive queues
+# as read back. Through $SYSFS; only these interfaces change.
+rps_set() {
+  local m=0
+  [ -z "${2:-}" ] || m=$(mask "$2")
+  x "${SPLIT_SVC[$1]}" "set -e
+    dev=\$(ip -j -4 addr show | jq -r --arg a ${UL[S]}.${SPLIT_ADDR[$1]} '.[] | select(any(.addr_info[]?; .local == \$a)) | .ifname')
+    [ -n \"\$dev\" ] || { echo 'no interface has ${UL[S]}.${SPLIT_ADDR[$1]}' >&2; exit 1; }
+    $SYSFS
+    for q in /run/sys/class/net/\$dev/queues/rx-*; do echo $m >\"\$q/rps_cpus\"; done
+    echo \"\$dev\" \$(cat /run/sys/class/net/\$dev/queues/rx-*/rps_cpus)"
+}
+
+# rps_one <k> [core]: rps_set, checked as read back; prints the interface as
+# a line of split.tsv. Fails with the reason on stderr. RPS_ON: the core
+# each interface was set to (S * 4 + k; empty: off or never set).
+RPS_ON=()
+rps_one() {
+  local k=$1 core=${2:-} want=0 out dev values v
+  [ -z "$core" ] || want=$(mask "$core")
+  out=$(rps_set "$k" "$core") || { echo "RPS of ${SPLIT_NAME[k]} cannot be set" >&2; return 1; }
+  RPS_ON[S*4+k]=$core
+  read -r dev values <<<"$out"
+  for v in $values; do
+    same_mask "$v" "$want" || { echo "rps_cpus of $dev (${SPLIT_NAME[k]}) is $v, not $want" >&2; return 1; }
+  done
+  printf '%s\t%s\t%s\t%s\t%s\n' "${SID[S]}" "${SPLIT_NAME[k]}" "$dev" "${core:--}" "$values"
+}
+
+# rps <core> <core> <core> <core>: rps_one for the interfaces of side S in
+# the order of SPLIT_NAME (an empty core: off).
+rps() {
+  local cores=("$@") k
+  for k in 0 1 2 3; do
+    rps_one "$k" "${cores[k]}" || return 1
+  done
+}
+
+# ---- the TX workers of WireGuard ---------------------------------------------
+
+# kworkers: "<pid> <core> <ticks>" of the kworkers of the host bound to a
+# core (kworker/<core>:<n>): utime + stime of /proc/<pid>/stat.
+kworkers() {
+  { cat /proc/[0-9]*/stat 2>/dev/null || true; } | awk '
+    index($0, "(kworker/") {
+      l = index($0, "("); r = 0
+      for (k = length($0); k > l; k--) if (substr($0, k, 1) == ")") { r = k; break }
+      comm = substr($0, l + 1, r - l - 1)
+      if (!r || comm !~ /^kworker\/[0-9]+:/) next
+      split(substr($0, r + 2), f, " ")
+      sub(/^kworker\//, "", comm); sub(/:.*/, "", comm)
+      print substr($0, 1, l - 2), comm, f[12] + f[13] }'
+}
+
+# tx_probe <dir> [-R]: a UDP flow of 1 Gbit/s c-site1 → c-site2 (-R: back;
+# datagrams of 1200 bytes, not split outside) on side S, its sender on the
+# client core of flow 1 and its receiver on the server core either way. In
+# <dir>, over 3 s of it, hottest first: the kworkers of the host ("<ticks>
+# <core> <pid>"), their sum per core ("<ticks> <core>") and the busy time of
+# each core (/proc/stat, "<core> <busy %>"), to check by.
+tx_probe() {
+  local dir=$1 rev=${2:-} cores pid
+  mkdir -p "$dir"
+  cores=$(client_core 0),$(server_core 0)
+  [ -z "$rev" ] || cores=$(server_core 0),$(client_core 0)
+  x t-c2 "pkill -x iperf3; iperf3 -s -1 -D -p 5201" >/dev/null 2>&1 || true
+  sleep 0.5
+  x t-c1 "iperf3 -c 10.20.0.2 -p 5201 -u -l 1200 -b 1G -t 5 $rev -A $cores" >"$dir/iperf3.txt" 2>&1 &
+  pid=$!
+  sleep 1.5
+  kworkers >"$dir/kworkers-0"
+  cat /proc/stat >"$dir/stat-0"
+  sleep 3
+  kworkers >"$dir/kworkers-1"
+  cat /proc/stat >"$dir/stat-1"
+  wait "$pid" || true
+  awk 'FNR == NR { t[$1] = $3; c[$1] = $2; next }
+    { d = $3 - (($1 in t) && c[$1] == $2 ? t[$1] : 0); if (d > 0) print d, $2, $1 }' \
+    "$dir/kworkers-0" "$dir/kworkers-1" | sort -k1,1nr >"$dir/kworkers"
+  awk '{ s[$2] += $1 } END { for (c in s) print s[c], c }' "$dir/kworkers" | sort -k1,1nr >"$dir/cores"
+  awk '$1 ~ /^cpu[0-9]+$/ { b = $2 + $3 + $4 + $7 + $8 + $9; a = b + $5 + $6 }
+    FNR == NR && $1 ~ /^cpu[0-9]+$/ { b0[$1] = b; a0[$1] = a; next }
+    $1 ~ /^cpu[0-9]+$/ && a > a0[$1] { printf "%d %.0f\n", substr($1, 4), (b - b0[$1]) * 100 / (a - a0[$1]) }' \
+    "$dir/stat-0" "$dir/stat-1" | sort -k2,2nr >"$dir/cpu"
+}
+
+# tx_cores <dir>: the cores of the TX workers of side S, "<site1's>
+# <site2's>" ("-" where none stands out). A probe each way (tx_probe, in
+# <dir>/fwd and <dir>/rev) loads the same cores, but for the TX workers:
+# one way only site1's sends, the other way only site2's (UDP: the ACKs of
+# TCP cost a TX worker about as much as the data where it hands that to
+# the router on its own core). Those that encrypt and decrypt take turns
+# over all cores, the TX worker moves between the kworkers of its core: so
+# per core the time of its kworkers one way less the other, less the
+# median of that over the cores (in <dir>/diff, "<ticks> <core>", most
+# first). Site1's is on the core with the most, site2's on that with the
+# least, if it stands out: at least 15 ticks, and twice the next.
+tx_cores() {
+  local dir=$1
+  tx_probe "$dir/fwd"
+  tx_probe "$dir/rev" -R
+  if ! grep -q receiver "$dir/fwd/iperf3.txt" || ! grep -q receiver "$dir/rev/iperf3.txt"; then
+    echo "- -"
+    return
+  fi
+  awk -v online="${ONLINE[*]}" 'FNR == NR { f[$2] = $1; next } { r[$2] = $1 }
+    END { n = split(online, c, " "); for (i = 1; i <= n; i++) print f[c[i]] - r[c[i]], c[i] }' \
+    "$dir/fwd/cores" "$dir/rev/cores" | sort -k1,1nr >"$dir/diff"
+  awk '{ v[NR] = $1; c[NR] = $2 }
+    END {
+      m = NR % 2 ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2
+      up = v[1] - m; up2 = v[2] - m; dn = m - v[NR]; dn2 = m - v[NR - 1]
+      print (NR >= 4 && up >= 15 && up >= 2 * (up2 > 0 ? up2 : 0)) ? c[1] : "-",
+        (NR >= 4 && dn >= 15 && dn >= 2 * (dn2 > 0 ? dn2 : 0)) ? c[NR] : "-"
+    }' "$dir/diff"
+}
+
+# burn <n>: the counter of WireGuard peers of the host n further: n peers
+# made on a WireGuard device in a container of its own, gone with it.
+burn() {
+  (($1 > 0)) || return 0
+  docker run --rm --cap-add NET_ADMIN --network none "$BENCH_TOOLS_IMAGE" bash -c \
+    "ip link add wgb type wireguard && args=() && for _ in \$(seq $1); do args+=(peer \"\$(wg genkey | wg pubkey)\"); done && wg set wgb \"\${args[@]}\""
+}
+
+# recreate <site>: the WireGuard peer of the site of side S made anew in
+# place with the same configuration, its daemon frozen meanwhile (so that it
+# does not make the peer itself; it finds it as it wants it). The new peer
+# takes the next number of the host's counter of peers.
+# shellcheck disable=SC2016 # (in the containers)
+FREEZE='p=$(cat /run/wanderland.pid) && kill -STOP "$p" &&
+  for _ in $(seq 50); do grep -q "^State:[[:space:]]*T" "/proc/$p/status" && exit 0; sleep 0.1; done; exit 1'
+THAW="kill -CONT \"\$(cat /run/wanderland.pid)\""
+# shellcheck disable=SC2016 # (in the containers)
+REPEER='dev=$(wg show interfaces) && peer=$(wg show "$dev" peers) &&
+  [ "$(echo $dev | wc -w)" = 1 ] && [ "$(echo $peer | wc -w)" = 1 ] &&
+  conf=$(wg showconf "$dev") && wg set "$dev" peer "$peer" remove &&
+  wg addconf "$dev" /dev/stdin <<<"$conf" && [ "$(wg show "$dev" peers)" = "$peer" ]'
+recreate() {
+  local rc=0
+  if x "$1" "$FREEZE"; then x "t-$1" "$REPEER" || rc=1; else rc=1; fi
+  x "$1" "$THAW" || rc=1
+  return "$rc"
+}
+
+# napi <site> [value]: prints whether the NAPI of the WireGuard device of
+# the site of side S is threaded (its `threaded` in sysfs), then sets that
+# to the value, if one is given. Through $SYSFS.
+napi() {
+  x "t-$1" "set -e
+    dev=\$(wg show interfaces)
+    [ \"\$(echo \$dev | wc -w)\" = 1 ] || { echo \"WireGuard devices: \${dev:-none}\" >&2; exit 1; }
+    $SYSFS
+    cat /run/sys/class/net/\$dev/threaded
+    [ -z '${2:-}' ] || echo '${2:-}' >/run/sys/class/net/\$dev/threaded"
+}
+
+# The cores of the TX workers, per side and site (S * 2 + site - 1): of
+# site1 for c-site1 → c-site2, of site2 for back; empty where unknown or in
+# the clear. B, both sides encrypted: how often the peer of each site was
+# made anew.
+TX=() TX_MADE=(0 0)
+# The online cores: the n-th takes the TX workers of the peers numbered n
+# modulo their count.
+read -ra ONLINE <<<"$(expand_cores "$(cat /sys/devices/system/cpu/online)")"
+place() { local i; for i in "${!ONLINE[@]}"; do [ "${ONLINE[i]}" != "$1" ] || echo "$i"; done; }
+ANY_ENCRYPTED=0
+for S in "${SIDES[@]}"; do [ "${ENCRYPT[S]}" = 0 ] || ANY_ENCRYPTED=1; done
+# RPS while they are found: PROBE_CORE, in every topology.
+if [ "$ANY_ENCRYPTED" = 1 ] && [ ${#PROBE_CORE[@]} = 4 ]; then
+  log "RPS while the TX workers are found: the router on core ${PROBE_CORE[0]}, the sites on ${PROBE_CORE[1]}"
+  for S in "${SIDES[@]}"; do
+    rps "${PROBE_CORE[@]}" >/dev/null 2>"$RAW/rps.err" ||
+      log "WARNING: ${SID[S]}: $(paste -sd' ' - <"$RAW/rps.err"); the TX workers are found without"
+  done
+fi
+# The NAPI of the WireGuard devices threaded while they are found, set back
+# afterwards (NAPI_WAS, per side and site; empty: not changed). Where it
+# runs in softirq and the kernel has no IRQ time accounting (Raspberry Pi
+# OS, Debian 13 on arm64), the receive path behind the decryption counts as
+# time of the kworker that decrypted (it runs in its softirq): another core
+# each way. In a thread of its own (napi/…) kworkers leaves it out.
+NAPI_WAS=()
+for S in "${SIDES[@]}"; do
+  [ "${ENCRYPT[S]}" = 1 ] || continue
+  for j in 0 1; do
+    if was=$(napi "site$((j + 1))" 1 2>"$RAW/napi.err"); then
+      NAPI_WAS[S*2+j]=$was
+      [ "$was" = 1 ] || log "${SID[S]}: site$((j + 1)): the NAPI of WireGuard in a thread while the TX workers are found (threaded was $was)"
+    else
+      log "WARNING: ${SID[S]}: site$((j + 1)): the NAPI of WireGuard cannot be threaded ($(paste -sd' ' - <"$RAW/napi.err")); the TX workers are found without"
+    fi
+  done
+done
+for S in "${SIDES[@]}"; do
+  [ "${ENCRYPT[S]}" = 1 ] || continue
+  log "${SID[S]}: finding the cores of the TX workers of WireGuard"
+  read -r t1 t2 <<<"$(tx_cores "$RAW/${SID[S]}/tx/first")"
+  TX[S*2]=${t1#-} TX[S*2+1]=${t2#-}
+done
+if [ ${#SIDES[@]} = 2 ] && [ "${ENCRYPT[0]}" = 1 ] && [ "${ENCRYPT[1]}" = 1 ]; then
+  S=1
+  last="" # the core of the TX worker of the peer made last on the host
+  for j in 0 1; do
+    s=site$((j + 1))
+    a=${TX[j]} b=${TX[2 + j]}
+    [ -n "$a" ] && [ -n "$b" ] || continue
+    while [ "$(class_of "$b")" != "$(class_of "$a")" ] && ((TX_MADE[j] < 8)); do
+      # Aimed at A's core once the number of the last peer is known.
+      if [ -n "$last" ]; then
+        burn $(((${#ONLINE[@]} + $(place "$a") - $(place "$last") - 1) % ${#ONLINE[@]})) ||
+          log "WARNING: the counter of WireGuard peers could not be moved on"
+      fi
+      TX_MADE[j]=$((TX_MADE[j] + 1))
+      log "B: the TX worker of $s is on core $b ($(class_of "$b")), A's on $a ($(class_of "$a")): its peer anew (${TX_MADE[j]})"
+      recreate "$s" || log "WARNING: B: the peer of $s could not be made anew"
+      for t in site1 site2; do
+        wait_until 60 "B: $t: WireGuard handshake again" encrypted "$t" || give_up
+      done
+      read -r t1 t2 <<<"$(tx_cores "$RAW/B/tx/$s-${TX_MADE[j]}")"
+      if [ "$j" = 0 ]; then b=${t1#-}; else b=${t2#-}; fi
+      last=$b
+      [ -n "$b" ] || break
+    done
+    TX[2+j]=$b
+  done
+fi
+for S in "${SIDES[@]}"; do
+  [ "${ENCRYPT[S]}" = 1 ] || continue
+  for j in 0 1; do
+    c=${TX[S * 2 + j]}
+    printf '%s\tsite%s\t%s\t%s\t%s\n' "${SID[S]}" $((j + 1)) "${c:-?}" "$([ -z "$c" ] || class_of "$c")" \
+      "$([ "$S" = 0 ] || echo "${TX_MADE[j]}")"
+  done
+done >"$RAW/tx.tsv" # side, site, core, class, made anew
+for S in "${SIDES[@]}"; do
+  for j in 0 1; do
+    was=${NAPI_WAS[S * 2 + j]:-}
+    [ -n "$was" ] && [ "$was" != 1 ] || continue
+    napi "site$((j + 1))" "$was" >/dev/null 2>"$RAW/napi.err" ||
+      die "${SID[S]}: site$((j + 1)): the NAPI of WireGuard cannot be set back to threaded $was: $(paste -sd' ' - <"$RAW/napi.err")"
+  done
+done
+rm -f "$RAW/napi.err"
+
+# The split for the measurements, in every topology (off with --no-split:
+# then RPS goes off again where it was set while the TX workers were found,
+# RPS_ON; where that failed there is nothing to undo).
+if [ "$SPLIT" = 1 ]; then
+  for S in "${SIDES[@]}"; do
+    rps "${SPLIT_CORE[@]}" >>"$RAW/split.tsv" 2>"$RAW/rps.err" ||
+      die "${SID[S]}: $(paste -sd' ' - <"$RAW/rps.err") (--no-split runs without)"
+  done
+  log "The underlay split: RPS of the router from site1, site2, the router from site2 and site1 on cores ${SPLIT_CORE[*]}"
+else
+  for S in "${SIDES[@]}"; do
+    for k in 0 1 2 3; do
+      [ -z "${RPS_ON[S * 4 + k]:-}" ] || rps_one "$k" >/dev/null 2>"$RAW/rps.err" ||
+        die "${SID[S]}: $(paste -sd' ' - <"$RAW/rps.err") (it was set while the TX workers were found)"
+    done
+  done
+fi
+rm -f "$RAW/rps.err"
 
 # ---- counters and CPU --------------------------------------------------------
 
@@ -948,7 +1382,6 @@ else
   turbo=unknown
 fi
 profile=$(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo unknown)
-max_mhz() { awk '{ printf "%d", $1 / 1000 }' "/sys/devices/system/cpu/cpu$1/cpufreq/cpuinfo_max_freq" 2>/dev/null || echo "?"; }
 pinned() {
   local c out=()
   for c in "$@"; do out+=("$c ($(max_mhz "$c") MHz)"); done
@@ -1063,10 +1496,11 @@ table_runs() {
 }
 
 # The CPU per core, per measurement with iperf3: the medians over the
-# rounds of each core the flows are pinned to or that was at least 10 %
-# busy on a side, the rest and all together.
+# rounds of each core the flows are pinned to, of RPS of the underlay, of a
+# TX worker of WireGuard or that was at least 10 % busy on a side, the rest
+# and all together.
 table_cpu() {
-  LC_ALL=C awk -F'\t' -v sides="${#SIDES[@]}" -v pinned="${CL[*]} ${SV[*]}" "$AWK_FMT"'
+  LC_ALL=C awk -F'\t' -v sides="${#SIDES[@]}" -v pinned="${CL[*]} ${SV[*]} ${SPLIT_CORE[*]} ${TX[*]}" "$AWK_FMT"'
     BEGIN { np = split(pinned, pin, " ") }
     FNR == NR { title[$1] = $2; steps[++ns] = $1; next }
     { k = $1 SUBSEP $3 SUBSEP $4
@@ -1110,6 +1544,51 @@ table_cpu() {
         }
       }
     }' "$STEP_TITLES" "$CPUDATA"
+}
+
+# busy_router: the cores of RPS of the router at least 90 % busy on a side
+# in a measurement (median over the rounds), a line each: "<title> <core>
+# <A's %> <B's %>", tab-separated ("-": no window on that side). (Those of
+# the sites take what a site receives, as its NIC would.)
+busy_router() {
+  [ "$SPLIT" = 1 ] || return 0
+  LC_ALL=C awk -F'\t' -v cores="${SPLIT_CORE[0]} ${SPLIT_CORE[2]}" "$AWK_FMT"'
+    BEGIN { n = split(cores, c, " "); for (i = 1; i <= n; i++) if (!(c[i] in rps)) { rps[c[i]] = 1; rc[++nr] = c[i] + 0 } }
+    FNR == NR { title[$1] = $2; steps[++ns] = $1; next }
+    ($4 in rps) { k = $1 SUBSEP $3 SUBSEP $4; busy[k, ++nb[k]] = $5 }
+    END {
+      sort(rc, nr)
+      for (i = 1; i <= ns; i++)
+        for (j = 1; j <= nr; j++) {
+          row = title[steps[i]] "\t" rc[j]; hot = 0
+          for (s = 0; s < 2; s++) {
+            k = (s ? "B" : "A") SUBSEP steps[i] SUBSEP rc[j]; m = "-"
+            if (nb[k]) {
+              for (r = 1; r <= nb[k]; r++) a[r] = busy[k, r]
+              m = median(a, nb[k])
+              if (m >= 90) hot = 1
+              m = sprintf("%.0f", m)
+            }
+            row = row "\t" m
+          }
+          if (hot) print row
+        }
+    }' "$STEP_TITLES" "$CPUDATA"
+}
+
+# tx_on <core>: the TX workers of WireGuard on the core, for the report
+# ("; TX worker site1 → site2 of A and B"; nothing for none).
+tx_on() {
+  local S j on
+  for j in 0 1; do
+    on=()
+    for S in "${SIDES[@]}"; do
+      [ "${TX[S * 2 + j]:-}" != "$1" ] || on+=("${SID[S]}")
+    done
+    [ ${#on[@]} -gt 0 ] || continue
+    if [ "$j" = 0 ]; then printf '; TX worker site1 → site2'; else printf '; TX worker site2 → site1'; fi
+    [ ${#SIDES[@]} = 1 ] || printf ' of %s' "${on[0]}${on[1]:+ and ${on[1]}}"
+  done
 }
 
 # The counters that were not zero: per measurement, namespace and counter
@@ -1178,6 +1657,52 @@ side_label() { # for side S
   if [ "${COMMIT[S]}" = . ]; then echo "the working tree (${LABEL[S]}, wanderlan ${VERSION[S]}$way)"; else echo "${refs[S]} (${LABEL[S]}, wanderlan ${VERSION[S]}$way)"; fi
 }
 
+# (Not `times`: a special builtin, which bash in POSIX mode does not let a
+# function replace.)
+how_often() { case $1 in 0) echo never ;; 1) echo once ;; *) echo "$1 times" ;; esac; }
+
+# The paragraph of the header: how the underlay is split, where the TX
+# workers ran, and what the numbers in the clear are not.
+setup_paragraph() {
+  local k masks=() line plain=0 encrypted=0 j c
+  if [ "$SPLIT" = 1 ]; then
+    for k in 0 1 2 3; do masks+=("$(mask "${SPLIT_CORE[k]}")"); done
+    line="The underlay is split as the NIC of a real box would end it: RPS hands what comes in at the router from site1, at site2, at the router from site2 and at site1 to cores ${SPLIT_CORE[0]}, ${SPLIT_CORE[1]}, ${SPLIT_CORE[2]} and ${SPLIT_CORE[3]} (rps_cpus ${masks[0]}, ${masks[1]}, ${masks[2]}, ${masks[3]}; in every topology), so the core that sends a packet into the underlay no longer carries it through both host bridges, the router and the receiving site (--no-split: it does)."
+  else
+    line="The underlay is not split ($SPLIT_WHY): the core that sends a packet into the underlay also carries it through both host bridges, the router and the receiving site up to its socket, which no NIC does."
+  fi
+  for S in "${SIDES[@]}"; do
+    if [ "${ENCRYPT[S]}" = 1 ]; then encrypted=1; else plain=1; fi
+  done
+  if [ "$encrypted" = 1 ]; then
+    line+=" WireGuard sends from one TX worker per peer, on a core the kernel picks by the number of the peer:"
+    for S in "${SIDES[@]}"; do
+      [ "${ENCRYPT[S]}" = 1 ] || continue
+      [ ${#SIDES[@]} = 1 ] || line+=" ${SID[S]}"
+      for j in 0 1; do
+        c=${TX[S * 2 + j]}
+        if [ "$j" = 0 ]; then line+=" site1 → site2"; else line+=", site2 → site1"; fi
+        if [ -n "$c" ]; then line+=" core $c ($(class_of "$c"))"; else line+=" core unknown (none stood out)"; fi
+      done
+      if [ "$S" = 1 ] && [ "${ENCRYPT[0]}" = 1 ]; then
+        line+=" (its peers made anew in place to match A's class: site1 $(how_often "${TX_MADE[0]}"), site2 $(how_often "${TX_MADE[1]}")"
+        for j in 0 1; do
+          if [ -z "${TX[j]}" ] || [ -z "${TX[2 + j]}" ]; then
+            line+="; **site$((j + 1)) not matched: a core unknown**"
+          elif [ "$(class_of "${TX[2 + j]}")" != "$(class_of "${TX[j]}")" ]; then
+            line+="; **site$((j + 1)) not of A's class after $(how_often "${TX_MADE[j]}")**"
+          fi
+        done
+        line+=")"
+      fi
+      line+=";"
+    done
+    line="${line%;}."
+  fi
+  [ "$plain" = 0 ] || line+=" In the clear the veths pass TCP on in GSO packets of up to 64 KB, unsegmented (there is no NIC to cut them into frames): those numbers are no yardstick for a physical link."
+  echo "$line"
+}
+
 {
   case $MODE in
     single) S=0; echo "# Benchmark of $(side_label)" ;;
@@ -1218,6 +1743,8 @@ side_label() { # for side S
     fi
   done
   echo
+  setup_paragraph
+  echo
   if [ "$MODE" = single ]; then
     table_single
     echo
@@ -1226,6 +1753,18 @@ side_label() { # for side S
     table_ab
     echo
     echo "A, B: the medians over the rounds. B − A: the median of the differences of the rounds (A and B of a round right after each other), with a bootstrap 95 % confidence interval ($BOOTSTRAP resamples); \"not significant\" where it contains 0. In % of the median of A. With few rounds the interval is narrower than its name: with 7 it runs from the second smallest to the second largest difference and holds the true median in about 88 % of cases, so about one measurement in eight comes out \"significant\" in an A/A run; a change smaller than the interval of an A/A run is not one (more rounds: --rounds)."
+  fi
+  hot=$(busy_router)
+  if [ -n "$hot" ]; then
+    echo
+    echo "**Cores of RPS of the router at least 90 % busy** (median over the rounds): the router of the bench belongs to no site, so there it may be the limit, not the sites (an encrypted tunnel is one flow in the underlay, on one core per hop); where a TX worker of WireGuard shares the core, either may be."
+    echo
+    while IFS=$'\t' read -r t c a b; do
+      [ "$a" = - ] || a="$a %"
+      [ "$b" = - ] || b="$b %"
+      if [ "$MODE" = single ]; then v=$a; else v="A $a, B $b"; fi
+      echo "- $t: core $c ($(use_of "$c")$(tx_on "$c")): $v"
+    done <<<"$hot"
   fi
   echo
   echo "Loss events: seconds of a flow with retransmits (the 1-s intervals of iperf3). Retransmits: per 1000 segments the sender sent (nstat). CPU: over a window of $WINDOW s inside the run (from 1.5 s), summed over all cores (100 = one core); spread: how many cores the softirq work is spread over (all ÷ the busiest). UDP: received is what iperf3 read; arrived the datagrams that reached UDP in c-site2 (nstat InDatagrams and InErrors, per second of the run), the datapath without the drops of the receiving sockets (UdpRcvbufErrors in the counters); CPU per packet: busy time of all cores per packet arrived."
@@ -1238,7 +1777,12 @@ side_label() { # for side S
   echo
   echo "### CPU per core"
   echo
-  echo "The host's view: containers share /proc/stat, so this is every core of the box, also what else runs on it; the iperf3 flows are pinned (above), the softirq work of a flow mostly runs on the core of its sender (veth hands frames on in the same softirq). Medians over the rounds, over the window inside each run; the pinned cores and those at least 10 % busy on a side, the others together."
+  if [ "$SPLIT" = 1 ]; then
+    where="behind each hop of the underlay the core of its RPS (above)"
+  else
+    where="through the whole underlay (not split)"
+  fi
+  echo "The host's view: containers share /proc/stat, so this is every core of the box, also what else runs on it; the iperf3 flows are pinned (above). The softirq work of a frame runs on the core that hands it to a veth (veth hands it on in the same softirq): the core of the sender (in an encrypted tunnel from WireGuard on the core of its TX worker), $where. Medians over the rounds, over the window inside each run; the cores pinned, of RPS and of the TX workers, and those at least 10 % busy on a side, the others together."
   table_cpu
   echo
   echo "### Counters"

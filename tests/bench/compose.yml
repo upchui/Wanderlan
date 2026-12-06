@@ -17,7 +17,10 @@
 # The t-* containers hold the measuring tools (tests/bench/Dockerfile, the
 # same for every commit measured) and share the network namespace of a
 # client, a site or the router; t-site1 and t-site2 are privileged for
-# bpftool, the others may change their interfaces (ethtool).
+# bpftool and wg, t-router and they for the RPS of their interfaces (a
+# sysfs of their namespace, mounted writable: Docker mounts /sys
+# read-only where a namespace is shared), the others may change their
+# interfaces (ethtool).
 name: wanderlan-bench
 
 x-common: &common
@@ -102,7 +105,7 @@ services:
 
   t-router:
     <<: *tools
-    cap_add: [NET_ADMIN]
+    privileged: true
     network_mode: "service:router"
     depends_on: [router]
   t-site1:
