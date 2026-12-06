@@ -229,7 +229,9 @@ What it does is constants in
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
   (those of the tunnels inside WireGuard, which run over IPv4, and their
-  guard in `ip wanderlan`; each table only while it has rules). What 1.1.x had there besides (the rules `wl learn` with their sets
+  guard in `ip wanderlan`; each table, and each of its chains `pre` and
+  `out`, only while it has rules: a base chain hooks every packet, even
+  an empty one). What 1.1.x had there besides (the rules `wl learn` with their sets
   `ep-<tunnel>` and gates, `wl fixed` for the source port) goes with the
   next reconcile, after the programs that do it now are in place;
 * with `shape` (see [Performance](performance.md)): a `cake` root qdisc on

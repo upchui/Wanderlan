@@ -17,8 +17,11 @@
 //! nothing (its firewall accepts the tunnel port by port). A client keeps
 //! it for its uplink: its firewall may let the answers in by it. The rules
 //! of a network over IPv6 are the same, in the table `ip6 wanderlan` (but
-//! those of the tunnels inside WireGuard, which run over IPv4); each table
-//! is there only while it has rules.
+//! those of the tunnels inside WireGuard, which run over IPv4); each table,
+//! and each of its base chains (`pre`, `out`), is there only while it has
+//! rules: a base chain hooks every packet, even without rules. A chain that
+//! is not there is not missed; an empty one (older versions kept both)
+//! goes with the next reconcile.
 //!
 //! The VXLAN tunnels inside WireGuard (the encrypted ones) have a port of
 //! their own (the inner port, [`crate::config::inner_port_for`]); a VXLAN
@@ -238,6 +241,9 @@ pub struct LearnState {
     pub sets: BTreeSet<String>,
     /// The chain of older versions that learned where the clients are.
     pub learn_chain: bool,
+    /// A base chain without rules is there (older versions kept both `pre`
+    /// and `out` while the table was there).
+    pub empty_chain: bool,
     /// The table `ip wanderlan` is there.
     pub ip: bool,
     /// The table `ip6 wanderlan` is there.
@@ -257,13 +263,14 @@ impl LearnState {
     }
 
     /// The tables hold the exceptions of connection tracking of `want`
-    /// (each table there only with rules), and nothing older versions had
-    /// there.
+    /// (each table and each base chain there only with rules), and nothing
+    /// older versions had there.
     pub fn holds(&self, want: &LearnTable) -> bool {
         self.table == want.exceptions()
             && self.gates.is_empty()
             && self.sets.is_empty()
             && !self.learn_chain
+            && !self.empty_chain
             && self.ip == want.has_v4()
             && self.ip6 == want.has_v6()
     }
@@ -274,6 +281,7 @@ impl LearnState {
         self.gates.extend(other.gates);
         self.sets.extend(other.sets);
         self.learn_chain |= other.learn_chain;
+        self.empty_chain |= other.empty_chain;
         self.ip |= other.ip;
         self.ip6 |= other.ip6;
     }
@@ -335,8 +343,8 @@ pub trait LearnOps: Send + Sync {
     /// Writes the exceptions of connection tracking of `table` (the tunnel
     /// packets to and from the ports in `notrack` skip it; those of
     /// `notrack6` in the table `ip6 wanderlan`), and removes what older
-    /// versions had there (their rules, gates and sets) and a table without
-    /// rules.
+    /// versions had there (their rules, gates and sets) and a chain or a
+    /// table without rules.
     fn set_learn(&self, table: &LearnTable) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Deletes the tables.
@@ -354,41 +362,43 @@ pub trait LearnOps: Send + Sync {
 /// the source port of older versions); what else older versions had there
 /// (`left`: the chain that learned, the sets of the clients) is deleted.
 /// The rules of the networks over IPv6 go into the table `ip6 wanderlan`
-/// the same way; a table without rules goes.
+/// the same way; a chain without rules goes after its flush, a table
+/// without rules goes.
 pub fn learn_script(table: &LearnTable, left: &LearnState) -> String {
     let mut out = String::new();
     if table.has_v4() {
-        family_script(&mut out, "ip", &table.notrack, &table.notrack_out, left);
-        // Before the exceptions would not matter (a drop ends it); first
-        // all the same.
-        for guard in &table.guards {
-            let Guard { port, dev } = guard;
-            let _ = writeln!(
-                out,
-                "insert rule ip {TABLE} {CHAIN} udp dport {port} iifname != \"{dev}\" fib daddr type {{ local, broadcast, multicast }} drop comment \"{GUARD_PREFIX}{port} {dev}\""
-            );
-        }
+        let (notrack, notrack_out) = (&table.notrack, &table.notrack_out);
+        family_script(&mut out, "ip", notrack, notrack_out, &table.guards, left);
     } else if left.ip {
         let _ = writeln!(out, "delete table ip {TABLE}");
     }
     if table.has_v6() {
-        let none = LearnState::default();
-        family_script(&mut out, "ip6", &table.notrack6, &table.notrack_out6, &none);
+        // No guards (the tunnels inside WireGuard run over IPv4); older
+        // versions had no chain that learned and no sets there.
+        let (no_guards, none) = (BTreeSet::new(), LearnState::default());
+        let (notrack, notrack_out) = (&table.notrack6, &table.notrack_out6);
+        family_script(&mut out, "ip6", notrack, notrack_out, &no_guards, &none);
     } else if left.ip6 {
         let _ = writeln!(out, "delete table ip6 {TABLE}");
     }
     out
 }
 
-/// The part of [`learn_script`] for the table of `family` (`ip`, `ip6`).
+/// The part of [`learn_script`] for the table of `family` (`ip`, `ip6`),
+/// with the guards of the inner ports (only in the table `ip`). A base
+/// chain hooks every packet, with rules or without: one that gets none
+/// goes in the same transaction, after its flush (the `add` before makes
+/// sure the delete finds it, whether it was there or not).
 fn family_script(
     out: &mut String,
     family: &str,
     notrack: &BTreeSet<u16>,
     notrack_out: &BTreeSet<u16>,
+    guards: &BTreeSet<Guard>,
     left: &LearnState,
 ) {
     let t = format!("{family} {TABLE}");
+    let local: Vec<u16> = notrack.iter().copied().filter(|p| *p != 0).collect();
     let _ = writeln!(out, "add table {t}");
     // The raw priority: before connection tracking.
     let _ = writeln!(
@@ -411,7 +421,13 @@ fn family_script(
     for set in &left.sets {
         let _ = writeln!(out, "delete set {t} {set}");
     }
-    for port in notrack.iter().filter(|p| **p != 0) {
+    if local.is_empty() && guards.is_empty() {
+        let _ = writeln!(out, "delete chain {t} {CHAIN}");
+    }
+    if local.is_empty() && notrack_out.is_empty() {
+        let _ = writeln!(out, "delete chain {t} {OUT_CHAIN}");
+    }
+    for port in &local {
         let _ = writeln!(
             out,
             "add rule {t} {CHAIN} udp dport {port} fib daddr type local notrack comment \"{NOTRACK} {port}\""
@@ -425,6 +441,14 @@ fn family_script(
         let _ = writeln!(
             out,
             "add rule {t} {OUT_CHAIN} udp dport {port} notrack comment \"{NOTRACK_OUT}{port}\""
+        );
+    }
+    // Before the exceptions would not matter (a drop ends it); first all
+    // the same.
+    for Guard { port, dev } in guards {
+        let _ = writeln!(
+            out,
+            "insert rule {t} {CHAIN} udp dport {port} iifname != \"{dev}\" fib daddr type {{ local, broadcast, multicast }} drop comment \"{GUARD_PREFIX}{port} {dev}\""
         );
     }
 }
@@ -537,6 +561,9 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
             .unwrap_or("ip")
             .to_string()
     };
+    // The base chains there, and the chains with rules (by family).
+    let mut base = BTreeSet::new();
+    let mut used = BTreeSet::new();
     for object in value.get("nftables")?.as_array()? {
         if let Some(table) = object.get("table")
             && table.get("name").and_then(|n| n.as_str()) == Some(TABLE)
@@ -547,6 +574,9 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
                 _ => {}
             }
         } else if let Some(rule) = object.get("rule") {
+            if let Some(chain) = rule.get("chain").and_then(|c| c.as_str()) {
+                used.insert((family(rule), chain.to_string()));
+            }
             let comment = rule.get("comment").and_then(|c| c.as_str()).unwrap_or("");
             let v6 = family(rule) == "ip6";
             if let Some(port) = comment.strip_prefix("wl learn gate ") {
@@ -589,11 +619,16 @@ pub fn parse_state(json: &str) -> Option<LearnState> {
         {
             state.sets.insert(name.to_string());
         } else if let Some(chain) = object.get("chain")
-            && chain.get("name").and_then(|n| n.as_str()) == Some(LEARN_CHAIN)
+            && let Some(name) = chain.get("name").and_then(|n| n.as_str())
         {
-            state.learn_chain = true;
+            if name == LEARN_CHAIN {
+                state.learn_chain = true;
+            } else if name == CHAIN || name == OUT_CHAIN {
+                base.insert((family(chain), name.to_string()));
+            }
         }
     }
+    state.empty_chain = !base.is_subset(&used);
     Some(state)
 }
 
@@ -826,6 +861,30 @@ mod tests {
         let before =
             parse_state(&json.replace("wl notrack local 51822", "wl notrack local")).unwrap();
         assert!(before.table.notrack.contains(&0));
+        // A base chain without rules (older versions kept both) is
+        // rewritten away; one that is not there is not missed.
+        let guarded = LearnTable {
+            guards: [Guard {
+                port: 51824,
+                dev: "wlgx".into(),
+            }]
+            .into(),
+            ..LearnTable::default()
+        };
+        let json = r#"{"nftables": [
+            {"table": {"family": "ip", "name": "wanderlan", "handle": 1}},
+            {"chain": {"family": "ip", "table": "wanderlan", "name": "pre", "handle": 1, "type": "filter", "hook": "prerouting", "prio": -300, "policy": "accept"}},
+            {"chain": {"family": "ip", "table": "wanderlan", "name": "out", "handle": 2, "type": "filter", "hook": "output", "prio": -300, "policy": "accept"}},
+            {"rule": {"family": "ip", "table": "wanderlan", "chain": "pre", "handle": 3, "comment": "wl guard 51824 wlgx", "expr": []}}
+        ]}"#;
+        let old = parse_state(json).unwrap();
+        assert!(old.empty_chain && !old.holds(&guarded), "{old:?}");
+        let without_out: Vec<&str> = json
+            .lines()
+            .filter(|l| !l.contains(r#""name": "out""#))
+            .collect();
+        let now = parse_state(&without_out.join("\n")).unwrap();
+        assert!(!now.empty_chain && now.holds(&guarded), "{now:?}");
     }
 
     #[test]
@@ -873,6 +932,14 @@ mod tests {
             !script.contains("rule ip6 wanderlan pre udp dport 51824"),
             "{script}"
         );
+        // Without connection tracking to skip, the chain out of the table ip
+        // gets no rules: it goes in the same transaction (whether it was
+        // there or not); the others stay.
+        assert!(
+            script.contains("flush chain ip wanderlan out\ndelete chain ip wanderlan out\n"),
+            "{script}"
+        );
+        assert_eq!(script.matches("delete chain").count(), 1, "{script}");
         // Both: each its own; an IPv4 one alone leaves the IPv6 table out
         // (and removes one that is there).
         let both = LearnTable {

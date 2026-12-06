@@ -67,9 +67,10 @@ is 1.2.x.
   `ipv6.disable=1`, or with IPv6 off and a read-only /proc/sys (a
   container, a hardened unit), runs encrypted tunnels; the daemon sets no
   sysctl for them. A VXLAN socket tells its tunnels apart by the VNI
-  alone; nftables (table `ip wanderlan`) drops what comes to that port
-  other than out of a WireGuard device of wanderlan, so a forged plain
-  packet never reaches an encrypted tunnel.
+  alone; nftables (table `ip wanderlan`, which keeps no chain without
+  rules) drops what comes to that port other than out of a WireGuard
+  device of wanderlan, so a forged plain packet never reaches an
+  encrypted tunnel.
 - An encrypted tunnel carries up to 129 bytes more than the IP packet in
   its frame over IPv4, up to 149 over IPv6 (54 and 74 plain): WireGuard
   pads what it encrypts to a multiple of 16 bytes, never beyond the MTU of
