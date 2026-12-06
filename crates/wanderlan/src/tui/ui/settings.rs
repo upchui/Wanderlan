@@ -88,7 +88,7 @@ pub const ROWS: [SettingRow; 18] = [
         key: "rps_trunk",
         label: "RPS trunk",
         scope: Scope::Local,
-        help: "The same for the trunk ports (off or on; a measurement between the boxes cannot show their part). Compare with a speed test (S on a peer in the overview) before keeping it on.",
+        help: "The same for the trunk ports (off or on; a measurement between the boxes cannot show their part). Compare with a transfer between devices behind the trunks (a speed test between the boxes does not cross them).",
     },
     SettingRow {
         key: "rps_tunnel",

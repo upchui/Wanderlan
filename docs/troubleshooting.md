@@ -189,8 +189,12 @@
   the MTU of the VPN; set `mss` if probes are filtered.
 * **Slower than expected**: `wanderlan speedtest <site>` compares the
   transport with the tunnel; `wanderlan perf` during a transfer names what
-  limits the box (see [Performance](performance.md)). In a VM, RPS (`rps_transport`,
-  `rps_trunk`) often costs more than it gives: Multiqueue is better.
+  limits the box (see [Performance](performance.md)). In a VM with one
+  queue per network device, Multiqueue spreads the frames of the trunk and
+  of several tunnels over the cores (an encrypted tunnel is one flow and
+  stays on one queue); meanwhile `rps_trunk = "on"` spreads the frames
+  from the trunk, and `rps_transport = "auto"` and `rps_tunnel = "auto"`
+  measure whether RPS helps the tunnel packets.
 * <a id="dhcp-replies-get-lost"></a>**DHCP replies get lost** (`WARNING: DHCP replies for VLAN 114 … get
   lost`): the trunk of this site and that of a peer hang in one switch
   network (the status notes that much: `Note: Trunk ens19 is in one switch

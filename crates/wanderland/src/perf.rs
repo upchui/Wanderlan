@@ -444,6 +444,134 @@ fn vm_cpu(cpuinfo: &str, meltdown: &str) -> Option<Finding> {
     })
 }
 
+/// A NIC with one receive queue, as [`queue_finding`] judges it.
+#[derive(Debug, Clone, Default)]
+struct QueueCase {
+    /// The NIC (a real one, see `tuning::real_nics`).
+    nic: String,
+    /// The setting of RPS that applies to it: `rps-transport` or
+    /// `rps-trunk`.
+    key: &'static str,
+    /// Its value.
+    setting: RpsMode,
+    /// What the calibration keeps for it (`auto`).
+    calibrated: Option<tuning::Calibrated>,
+    /// Why the setting cannot take effect, if it cannot.
+    not_applied: Option<String>,
+    /// RPS is set (by anyone).
+    rps_set: bool,
+    /// A virtio device of a VM.
+    virtio: bool,
+    /// An encrypted tunnel leaves by it.
+    encrypted: bool,
+    /// The cores without its interrupts, where the calibration keeps RPS
+    /// on without them.
+    without_irq: Option<BTreeSet<usize>>,
+}
+
+/// More receive queues for the NIC of `q`, after `lead`; for a card an
+/// encrypted tunnel leaves by, that they do not spread that tunnel.
+fn more_queues(q: &QueueCase, cpus: u32, lead: &str) -> String {
+    let how = if q.virtio {
+        format!(
+            "it is a virtio device of a VM, in Proxmox \"Multiqueue\" = {cpus} on it (Hardware → Network Device → Advanced)"
+        )
+    } else {
+        format!("in a Proxmox VM \"Multiqueue\" = {cpus} on this network device")
+    };
+    let encrypted = if q.encrypted {
+        "; an encrypted tunnel stays on one queue: WireGuard sends it from one port to one port"
+    } else {
+        ""
+    };
+    format!("{lead}: {how}{encrypted}")
+}
+
+/// What a NIC with one receive queue for several cores gets: what RPS does
+/// there as set (and measured), and more queues. A speed test runs between
+/// the boxes and never crosses a trunk, so it cannot judge `rps-trunk`. A
+/// hint while the tunnels carry traffic (`loaded`), otherwise an ok line
+/// with the same words.
+fn queue_finding(q: &QueueCase, cpus: u32, loaded: bool) -> Finding {
+    let (nic, key) = (&q.nic, q.key);
+    let multiqueue = more_queues(q, cpus, "more queues");
+    let (text, fix) = match (q.setting, &q.calibrated, &q.not_applied) {
+        (_, _, Some(why)) => (
+            format!(
+                "{nic}: one receive queue; {key} = {} cannot take effect: {why}",
+                q.setting.as_str()
+            ),
+            multiqueue,
+        ),
+        (RpsMode::Auto, Some(c), None) => {
+            let d = c.decision;
+            let rps = match (d.rps, &q.without_irq) {
+                (tuning::Rps::NoIrq, Some(cores)) => {
+                    let cores: Vec<String> = cores.iter().map(ToString::to_string).collect();
+                    format!("{} ({})", d.rps.words(), cores.join(","))
+                }
+                _ => d.rps.words().to_string(),
+            };
+            (
+                format!(
+                    "{nic}: one receive queue; RPS {rps} as measured ({key} = auto) over {} tunnel(s), the last {} min ago ({})",
+                    d.tunnels,
+                    c.ago.as_secs() / 60,
+                    crate::speedtest::summary(&d.rates)
+                ),
+                multiqueue,
+            )
+        }
+        (RpsMode::Auto, None, None) => (
+            format!(
+                "{nic}: one receive queue; {key} = auto, not measured yet (RPS off until then)"
+            ),
+            format!("`wanderlan tune <site>` measures now; {multiqueue}"),
+        ),
+        (RpsMode::On, _, None) if key == "rps-trunk" => (
+            format!(
+                "{nic}: one receive queue; RPS on ({key} = on): the cores share the work of the frames from the trunk"
+            ),
+            more_queues(q, cpus, "more queues spread it in the card itself"),
+        ),
+        (RpsMode::On, _, None) => (
+            format!(
+                "{nic}: one receive queue; RPS on ({key} = on): the cores share the work of the tunnel packets that come in"
+            ),
+            format!(
+                "`wanderlan settings {key} auto` measures it with the peers and keeps it only where it helps; {multiqueue}"
+            ),
+        ),
+        (RpsMode::Off, _, None) if q.rps_set => (
+            format!(
+                "{nic}: one receive queue; RPS is set, not by wanderlan ({key} = off leaves it as it is)"
+            ),
+            multiqueue,
+        ),
+        (RpsMode::Off, _, None) => (
+            format!("{nic}: one receive queue for {cpus} cores; RPS off ({key} = off)"),
+            if key == "rps-trunk" {
+                format!(
+                    "{multiqueue}; or `wanderlan settings {key} on` (the cores share the work of the frames from the trunk; a speed test between the boxes does not cross the trunk, a transfer between devices behind the trunks shows it)"
+                )
+            } else {
+                format!(
+                    "{multiqueue}; or `wanderlan settings {key} auto` (measured with the peers, kept only where it helps)"
+                )
+            },
+        ),
+    };
+    Finding {
+        level: if loaded {
+            FindingLevel::Hint
+        } else {
+            FindingLevel::Ok
+        },
+        text,
+        fix: Some(fix),
+    }
+}
+
 /// What `perf` looks at besides the counters.
 #[derive(Debug, Clone, Default)]
 pub struct Input {
@@ -742,7 +870,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     // The receive queues, and what the settings say (and measured). A NIC
     // that is a trunk and carries tunnels too gets `rps_transport` (as the
     // daemon sets it).
-    let mut nics: Vec<(&String, RpsMode, &str)> = underlay
+    let mut nics: Vec<(&String, RpsMode, &'static str)> = underlay
         .iter()
         .map(|n| (n, input.rps_transport, "rps-transport"))
         .chain(trunk_nics.iter().map(|n| (n, input.rps_trunk, "rps-trunk")))
@@ -750,18 +878,18 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     // Stable: of the same NIC the first (the transport) stays.
     nics.sort_by(|a, b| a.0.cmp(b.0));
     nics.dedup_by(|a, b| a.0 == b.0);
+    // The cards an encrypted tunnel leaves by: more queues do not spread it.
+    let encrypted_nics: BTreeSet<String> = input
+        .underlay_peers
+        .iter()
+        .filter(|(_, peers)| peers.iter().any(|p| input.encrypted.contains(p)))
+        .flat_map(|(nic, _)| tuning::real_nics(nic))
+        .collect();
     for (nic, setting, key) in nics {
         let Ok(queues) = tuning::rx_queues(nic) else {
             continue;
         };
         let n = queues.len();
-        let multiqueue = if virtio.contains(nic) {
-            format!(
-                "more queues: it is a virtio device of a VM, in Proxmox \"Multiqueue\" = {cpus} on it (Hardware → Network Device → Advanced)"
-            )
-        } else {
-            format!("more queues: in a Proxmox VM \"Multiqueue\" = {cpus} on this network device")
-        };
         if n > 1 || cpus < 2 {
             findings.push(Finding {
                 level: FindingLevel::Ok,
@@ -775,68 +903,24 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             _ if tuning::mode(nic) == setting => None,
             _ => tuning::cannot(nic),
         };
-        let (text, fix) = match (setting, tuning::calibrated(nic), not_applied) {
-            (_, _, Some(why)) => (
-                format!(
-                    "{nic}: one receive queue; {key} = {} cannot take effect: {why}",
-                    setting.as_str()
-                ),
-                multiqueue,
-            ),
-            (RpsMode::Auto, Some(c), None) => {
-                let d = c.decision;
-                // Without the IRQ cores: which they are.
-                let rps = match (d.rps, tuning::without_irq(nic)) {
-                    (tuning::Rps::NoIrq, Ok(cores)) => {
-                        let cores: Vec<String> = cores.iter().map(ToString::to_string).collect();
-                        format!("{} ({})", d.rps.words(), cores.join(","))
-                    }
-                    _ => d.rps.words().to_string(),
-                };
-                (
-                    format!(
-                        "{nic}: one receive queue; RPS {rps} as measured ({key} = auto) over {} tunnel(s), the last {} min ago ({})",
-                        d.tunnels,
-                        c.ago.as_secs() / 60,
-                        crate::speedtest::summary(&d.rates)
-                    ),
-                    multiqueue,
-                )
-            }
-            (RpsMode::Auto, None, None) => (
-                format!(
-                    "{nic}: one receive queue; {key} = auto, not measured yet (RPS off until then)"
-                ),
-                format!("`wanderlan tune <site>` measures now; {multiqueue}"),
-            ),
-            (RpsMode::On, _, None) => (
-                format!("{nic}: one receive queue; RPS on ({key} = on)"),
-                format!(
-                    "in a VM RPS often costs more than it gives: compare `wanderlan speedtest <site>` with {key} off; {multiqueue}"
-                ),
-            ),
-            (RpsMode::Off, _, None) if tuning::rps_set(nic) => (
-                format!("{nic}: one receive queue; RPS is set, not by wanderlan"),
-                format!("in a VM RPS often costs more than it gives; {multiqueue}"),
-            ),
-            (RpsMode::Off, _, None) => (
-                format!("{nic}: one receive queue for {cpus} cores; RPS off ({key} = off)"),
-                format!(
-                    "{multiqueue}; or `wanderlan settings {key} {}` ({})",
-                    if key == "rps-transport" { "auto" } else { "on" },
-                    if key == "rps-transport" {
-                        "measured with the peers, kept only where it helps"
-                    } else {
-                        "compare with `wanderlan speedtest`"
-                    }
-                ),
-            ),
+        let calibrated = tuning::calibrated(nic);
+        // Without the IRQ cores: which they are.
+        let without_irq = calibrated
+            .as_ref()
+            .filter(|c| c.decision.rps == tuning::Rps::NoIrq)
+            .and_then(|_| tuning::without_irq(nic).ok());
+        let case = QueueCase {
+            nic: nic.clone(),
+            key,
+            setting,
+            calibrated,
+            not_applied,
+            rps_set: tuning::rps_set(nic),
+            virtio: virtio.contains(nic),
+            encrypted: encrypted_nics.contains(nic),
+            without_irq,
         };
-        findings.push(Finding {
-            level: FindingLevel::Hint,
-            text,
-            fix: Some(fix),
-        });
+        findings.push(queue_finding(&case, cpus, per_second >= LITTLE_TRAFFIC));
     }
 
     // What the network cards take over of the tunnel packets.
@@ -1119,6 +1203,91 @@ mod tests {
                 "{set}"
             );
         }
+    }
+
+    /// A speed test never crosses a trunk, and in a VM with one queue
+    /// `rps-trunk = on` carried 1120 instead of 788 Mbit/s with four flows:
+    /// nothing advises turning RPS off.
+    #[test]
+    fn the_receive_queue_findings_give_no_wrong_advice() {
+        let case = |key, setting| QueueCase {
+            nic: "ens19".into(),
+            key,
+            setting,
+            virtio: true,
+            ..QueueCase::default()
+        };
+        let all = |f: &Finding| format!("{} {}", f.text, f.fix.as_deref().unwrap_or_default());
+        // (a) A trunk with RPS on, under load.
+        let trunk = queue_finding(&case("rps-trunk", RpsMode::On), 4, true);
+        assert_eq!(trunk.level, FindingLevel::Hint);
+        assert!(
+            trunk
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("\"Multiqueue\" = 4")),
+            "{trunk:?}"
+        );
+        assert!(
+            !all(&trunk).contains("off") && !all(&trunk).contains("speedtest"),
+            "{trunk:?}"
+        );
+        // (b) RPS set by someone else.
+        let others = queue_finding(
+            &QueueCase {
+                rps_set: true,
+                ..case("rps-trunk", RpsMode::Off)
+            },
+            4,
+            true,
+        );
+        assert!(others.text.contains("not by wanderlan"), "{others:?}");
+        assert!(!all(&others).contains("costs more"), "{others:?}");
+        // (c) rps-transport on: auto measures it.
+        let transport = queue_finding(&case("rps-transport", RpsMode::On), 4, true);
+        assert!(
+            transport
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("`wanderlan settings rps-transport auto`")),
+            "{transport:?}"
+        );
+        assert!(!all(&transport).contains("costs more"), "{transport:?}");
+        // A trunk with RPS off: a transfer between devices behind the
+        // trunks shows what it does, not a speed test.
+        let off = queue_finding(&case("rps-trunk", RpsMode::Off), 4, true);
+        assert!(
+            off.fix
+                .as_deref()
+                .is_some_and(|f| f.contains("`wanderlan settings rps-trunk on`")
+                    && f.contains("a transfer between devices behind the trunks")),
+            "{off:?}"
+        );
+        // (d) An idle box: the same words, nothing to fix.
+        let idle = queue_finding(&case("rps-trunk", RpsMode::On), 4, false);
+        assert_eq!(idle.level, FindingLevel::Ok);
+        assert_eq!((&idle.text, &idle.fix), (&trunk.text, &trunk.fix));
+        // (e) More queues do not spread an encrypted tunnel.
+        let encrypted = queue_finding(
+            &QueueCase {
+                nic: "ens18".into(),
+                encrypted: true,
+                ..case("rps-transport", RpsMode::Off)
+            },
+            4,
+            true,
+        );
+        assert!(
+            encrypted
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("an encrypted tunnel stays on one queue")),
+            "{encrypted:?}"
+        );
+        assert!(
+            !all(&transport).contains("encrypted"),
+            "only where one leaves: {transport:?}"
+        );
     }
 
     #[test]

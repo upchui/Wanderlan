@@ -40,7 +40,9 @@ box itself:
   show while it runs and what it kept.
 * **`rps_trunk`** (`off`, `on`; default `off`): the same for the trunk
   ports. A measurement between the boxes does not show their part, so
-  there is no `auto`: compare with `wanderlan speedtest`.
+  there is no `auto`: compare with a transfer between devices behind the
+  trunks. In a Proxmox VM with one queue, `on` carried 1120 instead of 788
+  Mbit/s with four flows and 643 instead of 602 with one.
 * **`rps_tunnel`** (`off`, `on`, `auto`; default `off`): RPS on the tunnel
   interfaces (`vx…`, each with one receive queue), for the work after a
   packet is unpacked (the bridge, the trunk, tc), spread by the flows

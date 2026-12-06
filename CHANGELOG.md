@@ -207,6 +207,19 @@ is 1.2.x.
 - Older versions refuse a `local.toml` with `address`: take it back
   (`wanderlan settings tunnel-address <site> default`) before a downgrade.
 
+### `wanderlan perf` names what holds a box back under load, without wrong advice
+
+- `wanderlan perf` no longer advises turning `rps_trunk` off or comparing
+  it with a speed test, which never crosses a trunk. For a trunk with one
+  queue it says what RPS does there and points to more queues. With RPS
+  set by someone else, or `rps_transport = "on"`, it no longer says that
+  RPS costs more than it gives in a VM; for `rps_transport` it points to
+  `auto`. Where an encrypted tunnel leaves by a card, it says that more
+  queues do not spread that tunnel: WireGuard sends it as one flow. A
+  single receive queue is a hint only while tunnels carry traffic. In a
+  Proxmox VM with one queue, `rps_trunk = "on"` carried 1120 instead of
+  788 Mbit/s with four flows.
+
 ## [1.1.0] - 2026-11-30
 
 VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry
