@@ -641,6 +641,7 @@ impl Controller {
                 .filter(|t| t.encap.wireguard)
                 .map(|t| t.peer_name.clone())
                 .collect();
+            input.wireguard = desired.wireguard.iter().map(|w| w.name.clone()).collect();
             input.notrack = !desired.learn.notrack.is_empty();
             if self.shaping() {
                 let tunnels = topology::tunnels_for(&cfg.network, cfg.self_id())

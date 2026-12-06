@@ -87,6 +87,10 @@ is 1.2.x.
   tunnel leaves by it, and names those tunnels; WireGuard hands the card
   single UDP datagrams, no VXLAN. The advice is a hint only while tunnels
   carry traffic.
+- `wanderlan perf` shows per second the packets WireGuard carries next to
+  the tunnel packets. The tunnel interfaces count a bundle of segments
+  (GRO, GSO) as one, WireGuard counts every datagram (at one flow in a VM:
+  17164 tunnel packets/s against about 58 000).
 - A tunnel that cannot be encrypted stays down and says why: the
   WireGuard key of the peer has not come yet, or the kernel has no module
   `wireguard`; without nftables (the guard of the inner port) it does not

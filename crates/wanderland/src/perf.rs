@@ -7,10 +7,11 @@
 //! the drops of the transport, trunk and tunnel interfaces, the tunnel
 //! packets split outside and put together (IP fragments, `/proc/net/snmp`,
 //! `/proc/net/snmp6`), the TCP segments of the box itself and the tunnel
-//! traffic. Looked at once: the receive queues of the NICs the traffic
-//! comes in at, what the network cards take over of the tunnel packets
-//! (`offload`), the path MTU to the peers, connection tracking, bridge
-//! netfilter and the CPU type of a VM.
+//! traffic (as the tunnel interfaces count it, a bundle of segments once,
+//! and as WireGuard does, every datagram). Looked at once: the receive
+//! queues of the NICs the traffic comes in at, what the network cards take
+//! over of the tunnel packets (`offload`), the path MTU to the peers,
+//! connection tracking, bridge netfilter and the CPU type of a VM.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -285,6 +286,40 @@ impl Link {
     /// The packets it lost: see [`Link::rx_lost`].
     fn lost(self) -> u64 {
         self.rx_lost() + self.tx_dropped + self.missed
+    }
+}
+
+/// The counters of the interfaces `names` now (of those that are there).
+fn links_now(names: &BTreeSet<String>) -> BTreeMap<String, Link> {
+    names
+        .iter()
+        .filter_map(|n| Some((n.clone(), Link::now(n)?)))
+        .collect()
+}
+
+/// What was counted between `before` and `now`, of the interfaces in both.
+fn links_since(
+    now: BTreeMap<String, Link>,
+    before: &BTreeMap<String, Link>,
+) -> BTreeMap<String, Link> {
+    now.into_iter()
+        .filter_map(|(n, now)| {
+            let before = *before.get(&n)?;
+            Some((n, now.since(before)))
+        })
+        .collect()
+}
+
+/// The tunnel packets per second, with WireGuard's where it carried any:
+/// a tunnel interface counts a bundle of segments (GRO, GSO) once,
+/// WireGuard every datagram it sends and receives.
+fn tunnel_rates(per_second: u64, wg_per_second: u64) -> String {
+    if wg_per_second > 0 {
+        format!(
+            "{per_second} tunnel packets/s, a bundle counted once; WireGuard {wg_per_second} packets/s"
+        )
+    } else {
+        format!("{per_second} tunnel packets/s")
     }
 }
 
@@ -596,6 +631,8 @@ pub struct Input {
     pub over_ipv6: BTreeSet<String>,
     /// The peers whose tunnels run inside WireGuard.
     pub encrypted: BTreeSet<String>,
+    /// The WireGuard devices of those tunnels.
+    pub wireguard: Vec<String>,
     /// Connection tracking is loaded.
     pub conntrack: bool,
     /// The tunnel packets skip it.
@@ -697,16 +734,15 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         .chain(&input.tunnels)
         .cloned()
         .collect();
-    let links_now = || -> BTreeMap<String, Link> {
-        names
-            .iter()
-            .filter_map(|n| Some((n.clone(), Link::now(n)?)))
-            .collect()
-    };
+    // Counted for their rates only, never judged for drops: the WireGuard
+    // devices (one drops what waits for a peer that is offline, on an idle
+    // box too).
+    let counted: BTreeSet<String> = input.wireguard.iter().cloned().collect();
     // The TCP of a speed test runs between the boxes themselves.
     let tests0 = crate::speedtest::tests();
     let shapes0 = read_shapes(input.shapers.as_ref()).await;
-    let (cpu0, softnet0, snmp0, links0) = (CpuTimes::now(), Softnet::now(), snmp(), links_now());
+    let (cpu0, softnet0, snmp0) = (CpuTimes::now(), Softnet::now(), snmp());
+    let (links0, counted0) = (links_now(&names), links_now(&counted));
     // What the network cards take over, read while watching (it may wait
     // for a card's answer).
     let peers = input.underlay_peers.clone();
@@ -716,15 +752,10 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let shapes1 = read_shapes(input.shapers.as_ref()).await;
     let tests1 = crate::speedtest::tests();
     let testing = tests0.0 || tests1.0 || tests0.1 != tests1.1;
-    let (cpu1, softnet1, snmp1, links1) = (CpuTimes::now(), Softnet::now(), snmp(), links_now());
+    let (cpu1, softnet1, snmp1) = (CpuTimes::now(), Softnet::now(), snmp());
     // What was counted while watching.
-    let links: BTreeMap<String, Link> = links1
-        .into_iter()
-        .filter_map(|(n, now)| {
-            let before = *links0.get(&n)?;
-            Some((n, now.since(before)))
-        })
-        .collect();
+    let links = links_since(links_now(&names), &links0);
+    let counted = links_since(links_now(&counted), &counted0);
     let delta = |key: &str| {
         let at = |snmp: &BTreeMap<String, u64>| snmp.get(key).copied().unwrap_or(0);
         at(&snmp1).saturating_sub(at(&snmp0))
@@ -734,6 +765,13 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let mut findings = Vec::new();
     let cpus = u32::try_from(tuning::online_cpus()).unwrap_or(1);
     let per_second = tunnel_packets / u64::from(seconds.max(1));
+    let wg_per_second = input
+        .wireguard
+        .iter()
+        .map(|n| counted.get(n).map_or(0, |l| l.rx + l.tx))
+        .sum::<u64>()
+        / u64::from(seconds.max(1));
+    let rates = tunnel_rates(per_second, wg_per_second);
     // Advice that holds only under load waits for traffic.
     let loaded = per_second >= LITTLE_TRAFFIC;
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
@@ -775,7 +813,12 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         Some((cpu, share, all)) if share >= BUSY_CORE && cpus > 1 => findings.push(Finding {
             level: FindingLevel::Problem,
             text: format!(
-                "Core {cpu} spends {share} % on network work, all {cpus} cores on average {all} %: one core limits the throughput"
+                "Core {cpu} spends {share} % on network work, all {cpus} cores on average {all} %{}: one core limits the throughput",
+                if wg_per_second > 0 {
+                    format!(" ({rates})")
+                } else {
+                    String::new()
+                }
             ),
             fix: Some(format!(
                 "more receive queues: in a Proxmox VM \"Multiqueue\" = {cpus} on the network devices (Hardware → Network Device → Advanced); see the queues below"
@@ -784,7 +827,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         Some((cpu, share, all)) => findings.push(Finding {
             level: FindingLevel::Ok,
             text: format!(
-                "Network work: busiest core {cpu} at {share} %, all {cpus} cores {all} % ({per_second} tunnel packets/s)"
+                "Network work: busiest core {cpu} at {share} %, all {cpus} cores {all} % ({rates})"
             ),
             fix: None,
         }),
