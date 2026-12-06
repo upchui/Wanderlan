@@ -99,12 +99,14 @@ is 1.2.x.
   only where it is at least 85 % busy, at least half of that with network
   work: one core where the other cores have room on average, the CPU where
   they are as busy (the encryption: a plain tunnel where the way is
-  private, or a faster CPU). For one core it names what spreads the work:
-  more queues, for an encrypted tunnel, which comes in as one flow,
-  `rps_tunnel`, and it tells WireGuard's send worker from its receiving.
-  In the lab the receiving site's core 3 limited at 85-90 % busy while the
-  others were 28-34 % idle; at one flow it was 26 % idle and no limit.
-  Little tunnel traffic is an ok line now, not a hint.
+  private, or a faster CPU). For one core it names what spreads the work
+  (more queues; for an encrypted tunnel, which comes in as one flow,
+  `rps_tunnel`), and it tells WireGuard's one send worker per tunnel,
+  which more queues do not spread, from its receiving. In the lab the
+  receiving site's core 3 limited at 85-90 % busy while the others were
+  28-34 % idle; at one flow it was 26 % idle and no limit. Little traffic
+  (below 2000 tunnel packets/s and 10 000 of WireGuard's) is an ok line
+  now, not a hint.
 - A tunnel that cannot be encrypted stays down and says why: the
   WireGuard key of the peer has not come yet, or the kernel has no module
   `wireguard`; without nftables (the guard of the inner port) it does not
