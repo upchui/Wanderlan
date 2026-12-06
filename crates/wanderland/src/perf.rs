@@ -68,11 +68,28 @@ const BUSY_IRQ: u32 = 10;
 /// The TCP segments of the box itself, in percent of the tunnel packets,
 /// from which it is an endpoint worth naming.
 const ENDPOINT: u64 = 30;
-/// Incoming packets an interface drops in the window that count as lost
-/// only above this (and above one in a thousand received): the kernel
-/// counts frames no protocol takes as dropped too (LLDP on a bridge port,
-/// unknown ethertypes), a few now and then.
-const RX_DROPPED: u64 = 10;
+/// Packets an interface drops in the window, each way, that count as lost
+/// only above this (and above one in a thousand it received or sent): the
+/// kernel counts frames no protocol takes as dropped too (LLDP on a bridge
+/// port, unknown ethertypes), and a tunnel interface what WireGuard refuses
+/// below it (to a peer without an endpoint yet, as a server's to a client
+/// before its first handshake, or while a peer is replaced), a few now and
+/// then, on an idle box too.
+const DROPPED: u64 = 10;
+/// IP fragments per 100 packets of the tunnels from which split packets
+/// are worth naming. The fragment test after each path MTU measurement
+/// sends a full frame without DF to each peer whose path is smaller: two
+/// fragments made here for this box's test, two put together for the
+/// peer's (three tries where the path loses them); DNS answers and
+/// forwarded packets add a few. At the traffic of [`Rates::loaded`] (20
+/// per second watched) they stay below.
+const FRAGMENTS_PERCENT: u64 = 1;
+/// Packets that could not be put together in the window from which their
+/// loss is worth naming: the fragment test of a peer whose path loses all
+/// but the first fragment (what the test finds out) fails here once per
+/// try, three times per measurement, half a minute later, on an idle box
+/// too.
+const REASM_FAILS: u64 = 10;
 /// TCP segments sent again in the window from which they count as losses
 /// (and at least one in a thousand sent).
 const RETRANSMITS: u64 = 10;
@@ -377,20 +394,29 @@ impl Link {
         }
     }
 
-    /// The incoming packets dropped that count as lost (see
-    /// [`RX_DROPPED`]); those the backlog of a core dropped are among them
-    /// on the card they came in on.
+    /// The incoming packets dropped that count as lost (see [`DROPPED`]);
+    /// those the backlog of a core dropped are among them on the card they
+    /// came in on.
     fn rx_lost(self) -> u64 {
-        if self.rx_dropped > RX_DROPPED.max(self.rx / 1000) {
+        if self.rx_dropped > DROPPED.max(self.rx / 1000) {
             self.rx_dropped
         } else {
             0
         }
     }
 
-    /// The packets it lost: see [`Link::rx_lost`].
+    /// The outgoing packets dropped that count as lost (see [`DROPPED`]).
+    fn tx_lost(self) -> u64 {
+        if self.tx_dropped > DROPPED.max(self.tx / 1000) {
+            self.tx_dropped
+        } else {
+            0
+        }
+    }
+
+    /// The packets it lost: see [`Link::rx_lost`], [`Link::tx_lost`].
     fn lost(self) -> u64 {
-        self.rx_lost() + self.tx_dropped + self.missed
+        self.rx_lost() + self.tx_lost() + self.missed
     }
 }
 
@@ -844,8 +870,46 @@ impl std::fmt::Display for Rates {
 /// at the card it came in on, which one is not known).
 fn link_lost(links: &BTreeMap<String, Link>, backlog: u64) -> u64 {
     let rx: u64 = links.values().map(|l| l.rx_lost()).sum();
-    let rest: u64 = links.values().map(|l| l.tx_dropped + l.missed).sum();
+    let rest: u64 = links.values().map(|l| l.tx_lost() + l.missed).sum();
     rx.saturating_sub(backlog) + rest
+}
+
+/// What `perf` says of the IP fragments this box made (`made`) and that
+/// came in to be put together (`joined`) while watching, against the
+/// packets of the tunnels: as the tunnel interfaces count them (`tunnel`, a
+/// bundle once) or WireGuard's datagrams (`wireguard`, every one: those are
+/// what is split of an encrypted tunnel), the more of the two. Only with
+/// traffic through the tunnels (`loaded`), not while a speed test runs
+/// (`testing`: it splits its full frames on purpose), and from
+/// [`FRAGMENTS_PERCENT`] on; a problem from one in ten.
+fn fragment_finding(
+    made: u64,
+    joined: u64,
+    (tunnel, wireguard): (u64, u64),
+    loaded: bool,
+    testing: bool,
+) -> Option<Finding> {
+    let fragments = made + joined;
+    let packets = tunnel.max(wireguard);
+    if testing || !loaded || fragments == 0 || fragments * 100 < packets * FRAGMENTS_PERCENT {
+        return None;
+    }
+    let wg = if wireguard > 0 {
+        format!(", WireGuard packets: {wireguard}")
+    } else {
+        String::new()
+    };
+    Some(Finding {
+        level: if fragments * 10 > packets {
+            FindingLevel::Problem
+        } else {
+            FindingLevel::Hint
+        },
+        text: format!(
+            "{made} IP fragments made and {joined} put together while watching (tunnel packets: {tunnel}{wg})"
+        ),
+        fix: Some("a larger transport MTU (see the path MTU of the peers)".into()),
+    })
 }
 
 /// `part` of `total` in percent (rounded down).
@@ -1645,6 +1709,13 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     };
     let carried = |tunnel: &String| links.get(tunnel).map_or(0, |l| l.rx + l.tx);
     let tunnel_packets: u64 = input.tunnels.iter().map(carried).sum();
+    // WireGuard's packets both ways, every datagram.
+    let wireguard_packets: u64 = input
+        .wireguard
+        .iter()
+        .filter_map(|n| counted.get(n))
+        .map(|l| l.rx + l.tx)
+        .sum();
     let mut findings = Vec::new();
     let cpus = u32::try_from(tuning::online_cpus()).unwrap_or(1);
     let per_second = tunnel_packets / u64::from(seconds.max(1));
@@ -1869,7 +1940,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         }
         let parts: Vec<String> = [
             (l.rx_lost(), incoming),
-            (l.tx_dropped, "outgoing"),
+            (l.tx_lost(), "outgoing"),
             (l.missed, "missed by the card (its ring was full)"),
         ]
         .into_iter()
@@ -1914,15 +1985,6 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             |p| input.peer_tunnels.get(p).map_or(0, carried),
             floor,
         );
-        // WireGuard's packets both ways: what a card counted beyond them is
-        // other traffic (the return trip, an endpoint, a breakout), which
-        // more queues spread.
-        let wireguard_packets: u64 = input
-            .wireguard
-            .iter()
-            .filter_map(|n| counted.get(n))
-            .map(|l| l.rx + l.tx)
-            .sum();
         // What the root qdisc is (none: the kernel's default).
         let root =
             |s: &ShapeState, index: &u32| s.roots.get(index).map(|r| (r.kind.clone(), r.handle));
@@ -1935,6 +1997,8 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
                     return None;
                 }
                 let (tunnels, plain) = active.get(nic).copied().unwrap_or_default();
+                // What it counted beyond WireGuard's packets is other
+                // traffic (the return trip, an endpoint, a breakout).
                 let link = counted.get(nic).copied().unwrap_or_default();
                 let beyond = (link.rx + link.tx).saturating_sub(wireguard_packets);
                 Some(SendQueue {
@@ -2009,28 +2073,25 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             )),
         });
     }
-    if made + joined > 0 {
-        findings.push(Finding {
-            level: if (made + joined) * 10 > tunnel_packets {
-                FindingLevel::Problem
-            } else {
-                FindingLevel::Hint
-            },
-            text: format!(
-                "{made} IP fragments made and {joined} put together while watching (tunnel packets: {tunnel_packets})"
-            ),
-            fix: Some("a larger transport MTU (see above)".into()),
-        });
-    }
+    findings.extend(fragment_finding(
+        made,
+        joined,
+        (tunnel_packets, wireguard_packets),
+        rates.loaded(),
+        testing,
+    ));
     let failed = delta("Ip.ReasmFails") + delta("Ip6ReasmFails");
-    if failed > 0 {
+    if failed >= REASM_FAILS && rates.loaded() {
         let timed_out = delta("Ip.ReasmTimeout") + delta("Ip6ReasmTimeout");
         findings.push(Finding {
-            level: FindingLevel::Problem,
+            level: drop_level,
             text: format!(
-                "Putting fragments together failed {failed} times while watching ({timed_out} timed out: a part never came), and those packets are lost"
+                "Putting fragments together failed {failed} times while watching ({timed_out} timed out: a part never came), and those packets are lost{by_test}"
             ),
-            fix: Some("a larger transport MTU, so that nothing is split (see above)".into()),
+            fix: Some(
+                "a larger transport MTU, so that nothing is split (see the path MTU of the peers)"
+                    .into(),
+            ),
         });
     }
 
@@ -3079,15 +3140,46 @@ sk               RefCnt Type Proto  Iface R Rmem   User   Inode
             ..Link::default()
         };
         // 1000 in the backlog of a core, counted at eth0 too; vxb dropped
-        // 300 of its own.
+        // 300 of its own coming in and 20 going out.
         let links: BTreeMap<String, Link> = [
             ("eth0".to_string(), link(1000, 0)),
-            ("vxb".to_string(), link(300, 2)),
+            ("vxb".to_string(), link(300, 20)),
         ]
         .into();
-        assert_eq!(link_lost(&links, 1000), 302);
-        assert_eq!(links["vxb"].lost(), 302, "not hidden by the backlog");
-        // A few now and then are no loss.
+        assert_eq!(link_lost(&links, 1000), 320);
+        assert_eq!(links["vxb"].lost(), 320, "not hidden by the backlog");
+        // A few now and then are no loss: frames no protocol takes, what
+        // WireGuard refuses before a handshake.
         assert_eq!(link(10, 0).rx_lost(), 0);
+        assert_eq!(link(0, 2).lost(), 0);
+    }
+
+    /// Split packets count against the traffic of the tunnels: not the
+    /// fragment tests of the path MTU measurements on an idle site or beside
+    /// a transfer (the capture in the docs), nor a speed test's full frames;
+    /// an encrypted tunnel in WireGuard's datagrams (a window of a Proxmox
+    /// lab).
+    #[test]
+    fn fragments_count_against_the_traffic_of_the_tunnels() {
+        let level = |made, joined, packets, loaded, testing| {
+            fragment_finding(made, joined, packets, loaded, testing).map(|f| f.level)
+        };
+        assert_eq!(level(0, 4, (0, 0), false, false), None);
+        assert_eq!(level(2, 0, (10_735, 0), true, false), None);
+        assert_eq!(level(20_000, 20_000, (10_000, 0), true, true), None);
+        assert_eq!(
+            level(300, 0, (10_735, 0), true, false),
+            Some(FindingLevel::Hint)
+        );
+        assert_eq!(
+            level(2_000, 0, (10_735, 0), true, false),
+            Some(FindingLevel::Problem)
+        );
+        // 2 % of WireGuard's datagrams, 21 % of what the tunnel interface
+        // counted.
+        assert_eq!(
+            level(20_000, 0, (93_249, 991_513), true, false),
+            Some(FindingLevel::Hint)
+        );
     }
 }

@@ -289,6 +289,22 @@ is 1.2.x.
   number: those of a fanout group (the workers of one program, such as an
   IDS) share one copy, and `/proc/net/packet` lists each of them.
   wanderlan's own taps copy nothing the box sends and are left out.
+- `wanderlan perf` no longer raises alarms on an idle box over what the
+  box does by itself. Split packets count against the traffic of the
+  tunnels (as their interfaces count it, or WireGuard's datagrams, the
+  more), only while the tunnels carry traffic and not during a speed test:
+  a hint from 1 %, a problem from one in ten. A single fragment was a
+  hint, and on an idle box a problem, though the fragment test after each
+  path MTU measurement splits a full frame each way (the capture in the
+  docs showed 2 fragments beside 10 735 tunnel packets). Failed
+  reassemblies count from 10 in the window, also only under load: where
+  the path loses fragments, the peer's test fails here three times per
+  measurement, half a minute later. Outgoing drops of an
+  interface count only above 10 and one in a thousand sent, as incoming
+  ones do: a tunnel interface counts what WireGuard refuses below it, to
+  a peer without an endpoint yet (a server's to a client before its first
+  handshake) or while a peer is replaced, which gave a problem, the hint
+  on lost packets and the one on VMs.
 - docs/performance.md has a section for test labs in VMs (Proxmox): the
   endpoint behind the trunk, fq on the test senders, repeated runs with
   several flows, Multiqueue, the host's drops (tap, firewall, dropwatch),

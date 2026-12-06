@@ -253,6 +253,12 @@ WireGuard's one send worker per tunnel holds the core, which more queues
 do not spread: a plain tunnel where the way is private, or a faster CPU.
 Where the system calls of a program fill it (before Linux 6.16 WireGuard
 receives in softirq, not in a kernel thread): the endpoint off the box.
+perf names split packets (IP fragments made and put together) and failed
+reassemblies only while the tunnels carry traffic, fragments from 1 % of
+the tunnel packets (or of WireGuard's, the more), failures from 10 in the
+window: the fragment test after each path MTU measurement splits a full
+frame each way, on an idle box too, and where the path loses fragments
+the peer's test fails here three times per measurement.
 `wanderlan speedtest <site>`
 measures the throughput to a peer both ways: TCP between the boxes over
 the transport network, and frames through the tunnel (full ones and,
