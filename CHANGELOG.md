@@ -92,13 +92,18 @@ is 1.2.x.
   (GRO, GSO) as one, WireGuard counts every datagram (at one flow in a VM:
   17164 tunnel packets/s against about 58 000).
 - `wanderlan perf` counts the kernel time of WireGuard's workers in the
-  network work of the cores (on the encrypting site of a VM at four
-  flows: busiest core 61 % instead of 39 %, all cores 51 % instead of
-  21 %). It says whether one core limits or all of them (the encryption: a
-  plain tunnel where the way is private, or a faster CPU). For one core it
-  names what spreads the work: more queues, and for an encrypted tunnel,
-  which comes in as one flow, `rps_tunnel`. Little tunnel traffic is an ok
-  line now, not a hint.
+  network work of the cores where WireGuard carries at least 10 000
+  packets/s (on the encrypting site of a VM at four flows: busiest core
+  60 % instead of 40 %, all cores 50 % instead of 21 %). A core limits
+  only where it is at least 85 % busy, at least half of that with network
+  work: one core where the other cores have room on average, the CPU where
+  they are as busy (the encryption: a plain tunnel where the way is
+  private, or a faster CPU). For one core it names what spreads the work:
+  more queues, for an encrypted tunnel, which comes in as one flow,
+  `rps_tunnel`, and it tells WireGuard's send worker from its receiving.
+  In the lab the receiving site's core 3 limited at 85-90 % busy while the
+  others were 28-34 % idle; at one flow it was 26 % idle and no limit.
+  Little tunnel traffic is an ok line now, not a hint.
 - A tunnel that cannot be encrypted stays down and says why: the
   WireGuard key of the peer has not come yet, or the kernel has no module
   `wireguard`; without nftables (the guard of the inner port) it does not
