@@ -295,7 +295,12 @@ by published measurements (not ours; TCP with full frames, a path of
 | NanoPi R2S (RK3328) | 0.25–0.3 Gbit/s |
 
 The VXLAN inside costs a little more; `wanderlan speedtest <site>`
-measures what a tunnel carries between two boxes.
+measures what a tunnel carries between two boxes. On kernels before 6.16
+the daemon switches the WireGuard device to threaded NAPI (the kernel's
+default from 6.16 on; 16 tunnels went from 13 to 48 Gbit/s in the
+measurement of that change): the receive work of each tunnel runs in a
+kernel thread the scheduler places, not in the softirq of the core that
+decrypted its packets.
 
 A plain tunnel carries what VXLAN carries on the box, with the offloads
 of the cards (see [below](#hardware-acceleration)): in a LAN that is

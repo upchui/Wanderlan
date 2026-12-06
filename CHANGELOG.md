@@ -77,6 +77,12 @@ is 1.2.x.
   splitting of packets, the speed test and `wanderlan perf` count the
   padding exactly (a path of 1500: MSS 1346, 1314 over IPv6; a full frame
   needs 1614, 1634 over IPv6), the shaper the most for every packet.
+- The WireGuard device runs the receive work of its peers in threads of
+  their own (threaded NAPI) on kernels before 6.16 too, as the kernel
+  does from 6.16 on: several tunnels spread over the cores instead of
+  crowding into the softirq of a few (16 tunnels went from 13 to 48
+  Gbit/s in the measurement of that change). Where /sys is read-only (a
+  container) the device stays as the kernel makes it.
 - A tunnel that cannot be encrypted stays down and says why: the
   WireGuard key of the peer has not come yet, or the kernel has no module
   `wireguard`; without nftables (the guard of the inner port) it does not

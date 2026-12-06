@@ -55,7 +55,12 @@ once more before every start in case that could not run):
   as do servers among each other; a server has none for its clients and
   takes the address their packets come from. A peer whose probes say it
   restarted is set anew at once (no wait for the next handshake). A device
-  of the run before is taken over as it is, its sessions kept. A rule in
+  of the run before is taken over as it is, its sessions kept. On kernels
+  before 6.16 the daemon switches the device to threaded NAPI once it has
+  a peer (`/sys/class/net/wlg…/threaded`, the default from 6.16 on): the
+  receive work of each peer runs in a kernel thread of its own, not in
+  the softirq of the core that decrypted its packets (where /sys is
+  read-only, as in a container, it stays as it is). A rule in
   the chain `pre` of the nftables table `ip wanderlan` drops UDP to the
   tunnel port + 2 that did not come in at the device (comment `wl guard
   51824 wlgx`). Nothing of it needs IPv6, nor a sysctl: a box with IPv6
