@@ -1350,7 +1350,8 @@ impl Form {
                     candidate.local.set_tunnel_pin(id, pin);
                 }
                 // Where this box reaches it: empty, or its address in the
-                // network, is no entry.
+                // network, is no entry; refused as by `wanderlan settings
+                // tunnel-address` (not one of its own, another family).
                 if let Some(id) = id
                     && touched("tunnel_address")
                 {
@@ -1358,8 +1359,18 @@ impl Form {
                     let text = text.trim();
                     let at = if text.is_empty() {
                         None
-                    } else if let Ok(at) = text.parse::<std::net::IpAddr>() {
-                        (at != site.address).then_some(at)
+                    } else if let Ok(at) = text.parse::<IpAddr>() {
+                        let label = draft.network.label(id);
+                        if at == site.address {
+                            None
+                        } else if let Some(why) =
+                            settings::tunnel_address_error(&label, site.address, at)
+                        {
+                            self.set_error("tunnel_address", why);
+                            return None;
+                        } else {
+                            Some(at)
+                        }
                     } else {
                         self.set_error(
                             "tunnel_address",
@@ -2330,6 +2341,18 @@ mod tests {
         form.focus_on("tunnel_address");
         press(&mut form, &candidate, KeyCode::Char('x'));
         assert!(form.submit(&candidate).is_none(), "not an IP address");
+        // Another family than the network's: refused as by the command.
+        let mut form = Form::site(&d, at(&d, "lab"));
+        form.focus_on("tunnel_address");
+        type_text(&mut form, &d, "2001:db8::7");
+        assert!(form.submit(&d).is_none(), "another family");
+        let error = form.field("tunnel_address").and_then(|f| f.error.clone());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("a tunnel needs one family at both ends")),
+            "{error:?}"
+        );
         let shop = at(&d, "shop");
         assert!(Form::site(&d, shop).field("tunnel_address").is_none());
     }

@@ -1393,6 +1393,17 @@ impl Local {
         self.tunnel_addresses.get(&peer).copied()
     }
 
+    /// The address set here at which this box reaches `peer`, where it is
+    /// used ([`super::Config::reach`]): not for a client of this site,
+    /// which is answered where its packets come from, nor one of another
+    /// family than its address in the network (a tunnel needs one family
+    /// at both ends). The validation warns about both.
+    pub fn reach_set(&self, peer: &Site) -> Option<IpAddr> {
+        self.tunnel_address(peer.id)
+            .filter(|a| a.is_ipv6() == peer.address.is_ipv6())
+            .filter(|_| peer.uplink.is_none() || peer.uplink != self.self_id)
+    }
+
     /// Sets the address this box reaches `peer` at (`None`: its address in
     /// the network, no entry).
     pub fn set_tunnel_address(&mut self, peer: SiteId, address: Option<IpAddr>) {

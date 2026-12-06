@@ -680,11 +680,12 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
         .draft
         .as_ref()
         .and_then(|d| d.local.tunnel_trunks.get(&id));
-    // Where this box reaches it, where that is set here (in the draft).
+    // Where this box reaches it, where that is set here (in the draft) and
+    // used: not for a client of this site, as in the form.
     let reached = app
         .draft
         .as_ref()
-        .and_then(|d| d.local.tunnel_address(id))
+        .and_then(|d| d.local.reach_set(site))
         .filter(|_| from_here.is_some());
     if from_here.is_some() || trunk.is_some() {
         lines.push(Line::raw(""));

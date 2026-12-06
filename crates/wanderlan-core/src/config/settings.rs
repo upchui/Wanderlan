@@ -558,7 +558,8 @@ pub fn apply_tunnel_address(
     let not_sent_to =
         "an address is only for a site this box sends to (its server, or another server)";
     let Some(address) = address else {
-        // The entry of a tunnel that is gone may still be removed.
+        // The entry of a tunnel that is gone (or of a site that became a
+        // client of this one) may still be removed.
         if kind.is_none() && local.tunnel_address(id).is_none() {
             return Err(format!(
                 "this site has no tunnel to \"{label}\"; {not_sent_to}"
@@ -566,15 +567,14 @@ pub fn apply_tunnel_address(
         }
         local.set_tunnel_address(id, None);
         return Ok(match kind {
-            Some(_) => {
+            Some(TunnelKind::Server | TunnelKind::Uplink) => {
                 format!("This box reaches {label} at its address in the network again ({home})")
             }
-            None => format!("The address of the tunnel to {label} is removed"),
+            Some(TunnelKind::Client) | None => {
+                format!("The address of the tunnel to {label} is removed")
+            }
         });
     };
-    if let Some(why) = address_error(address) {
-        return Err(format!("{address} {why}"));
-    }
     match kind {
         None => Err(format!(
             "this site has no tunnel to \"{label}\"; {not_sent_to}"
@@ -582,26 +582,99 @@ pub fn apply_tunnel_address(
         Some(TunnelKind::Client) => Err(format!(
             "\"{label}\" is a client of this site, which answers it where its packets come from; {not_sent_to}"
         )),
-        Some(_) if address.is_ipv6() != home.is_ipv6() => Err(format!(
-            "this box would reach \"{label}\" over {}, but the network runs over {} (\"{label}\" is at {home} in it): a tunnel needs one family at both ends",
-            family_name(address),
-            family_name(home)
-        )),
-        Some(_) => {
-            local.set_tunnel_address(id, Some(address));
-            Ok(format!(
-                "This box reaches {label} at {address} (in the network: {home})"
-            ))
-        }
+        Some(_) => match tunnel_address_error(&label, home, address) {
+            Some(why) => Err(why),
+            None => {
+                local.set_tunnel_address(id, Some(address));
+                Ok(format!(
+                    "This box reaches {label} at {address} (in the network: {home})"
+                ))
+            }
+        },
     }
 }
 
-/// The sites this box reaches at an address set here, as shown.
-pub fn show_tunnel_addresses(network: &Network, local: &Local) -> String {
+/// Why `address` cannot be where this box reaches `label` (at `home` in
+/// the network): no unicast address of its own, or one of another family
+/// (a tunnel needs one family at both ends). The command line and the form
+/// of a site refuse it so.
+pub fn tunnel_address_error(
+    label: &str,
+    home: std::net::IpAddr,
+    address: std::net::IpAddr,
+) -> Option<String> {
+    if let Some(why) = address_error(address) {
+        return Some(format!("{address} {why}"));
+    }
+    (address.is_ipv6() != home.is_ipv6()).then(|| {
+        format!(
+            "this box would reach \"{label}\" over {}, but the network runs over {} (\"{label}\" is at {home} in it): a tunnel needs one family at both ends",
+            family_name(address),
+            family_name(home)
+        )
+    })
+}
+
+/// Why the address set here for reaching `peer` is not used by this box
+/// (site `me`), in a few words; `None` where it is.
+fn reach_unused(
+    network: &Network,
+    local: &Local,
+    me: SiteId,
+    peer: &super::Site,
+) -> Option<String> {
+    let kind = topology::tunnels_for(network, me)
+        .into_iter()
+        .find(|t| t.peer.id == peer.id)
+        .map(|t| t.kind);
+    match kind {
+        None => Some("no tunnel from here".into()),
+        Some(TunnelKind::Client) => {
+            Some("a client of this site, answered where its packets come from".into())
+        }
+        Some(_) if local.reach_set(peer).is_none() => Some(format!(
+            "the network runs over {}",
+            family_name(peer.address)
+        )),
+        Some(_) => None,
+    }
+}
+
+/// Where this box (site `me`) reaches `site` (a name or an identity), as
+/// `wanderlan settings tunnel-address <site>` shows it: the address in
+/// use and where it comes from, and one set here that is not used.
+pub fn show_tunnel_address(
+    network: &Network,
+    local: &Local,
+    me: SiteId,
+    site: &str,
+) -> Result<String, String> {
+    let peer = network.find(site)?;
+    let home = peer.address;
+    let Some(set) = local.tunnel_address(peer.id) else {
+        return Ok(format!("{home}  (its address in the network)"));
+    };
+    Ok(match reach_unused(network, local, me, peer) {
+        None => format!("{set}  (set here; in the network: {home})"),
+        Some(why) => {
+            format!("{home}  (its address in the network; {set} set here is not used: {why})")
+        }
+    })
+}
+
+/// The sites this box (site `me`) reaches at an address set here, as
+/// shown; one that is not used is marked.
+pub fn show_tunnel_addresses(network: &Network, local: &Local, me: SiteId) -> String {
     let mut set: Vec<String> = local
         .tunnel_addresses
         .iter()
-        .map(|(id, address)| format!("{} at {address}", network.label(*id)))
+        .map(|(id, address)| {
+            let used = network
+                .site(*id)
+                .is_some_and(|peer| reach_unused(network, local, me, peer).is_none());
+            let unused = if used { "" } else { " (not used)" };
+            format!("{} at {address}{unused}", network.label(*id))
+        })
         .collect();
     set.sort();
     if set.is_empty() {
@@ -951,7 +1024,7 @@ mod tests {
             uplink: Some(me),
             ..Site::new("lab", Ipv4Addr::new(10, 8, 0, 2))
         };
-        let dc_id = dc.id;
+        let (dc_id, lab_id) = (dc.id, lab.id);
         network.sites.extend([dc, far, lab]);
         let mut set =
             |site: &str, value: &str| apply_tunnel_address(&network, &mut local, me, site, value);
@@ -975,9 +1048,29 @@ mod tests {
             local.tunnel_addresses,
             BTreeMap::from([(dc_id, "203.0.113.20".parse().unwrap())])
         );
+        let shown = |local: &Local, site: &str| show_tunnel_address(&network, local, me, site);
         assert_eq!(
-            show_tunnel_addresses(&network, &local),
-            "set here: dc at 203.0.113.20; the others at their address in the network"
+            shown(&local, "dc").unwrap(),
+            "203.0.113.20  (set here; in the network: 10.8.0.3)"
+        );
+        assert_eq!(
+            shown(&local, "far").unwrap(),
+            "10.8.0.4  (its address in the network)"
+        );
+        // One left behind for a site that became a client of this one (or
+        // written by hand) is not used, and shown so.
+        local.set_tunnel_address(lab_id, "203.0.113.22".parse().ok());
+        assert_eq!(
+            shown(&local, "lab").unwrap(),
+            "10.8.0.2  (its address in the network; 203.0.113.22 set here is not used: a client of this site, answered where its packets come from)"
+        );
+        assert_eq!(
+            show_tunnel_addresses(&network, &local, me),
+            "set here: dc at 203.0.113.20, lab at 203.0.113.22 (not used); the others at their address in the network"
+        );
+        assert_eq!(
+            apply_tunnel_address(&network, &mut local, me, "lab", "default").unwrap(),
+            "The address of the tunnel to lab is removed"
         );
         // Its address in the network, or `default`: no entry.
         for back in ["10.8.0.3", "default"] {
@@ -989,7 +1082,7 @@ mod tests {
             assert!(local.tunnel_addresses.is_empty());
         }
         assert_eq!(
-            show_tunnel_addresses(&network, &local),
+            show_tunnel_addresses(&network, &local, me),
             "the address in the network for every tunnel  (default)"
         );
     }

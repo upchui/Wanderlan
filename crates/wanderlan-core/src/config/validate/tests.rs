@@ -974,6 +974,22 @@ fn a_tunnel_can_be_reached_at_another_address() {
         panic!("configured")
     };
     assert_eq!(reach(&cfg, "heim"), "10.8.0.1");
+    // Nor for a client of this site (left behind when it became one).
+    let client =
+        "self = \"heim\"\ntrunk = \"ens19\"\n\n[tunnels.haus3]\naddress = \"203.0.113.23\"\n";
+    let outcome = load(&example_with_client(), client).expect("only a warning");
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("\"haus3\" is a client of this site")),
+        "{:?}",
+        outcome.warnings
+    );
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(reach(&cfg, "haus3"), "10.8.0.12");
 }
 
 #[test]

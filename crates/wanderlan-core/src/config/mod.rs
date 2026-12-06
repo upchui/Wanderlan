@@ -99,13 +99,10 @@ impl Config {
     /// Where this box sends to `peer`: the address set here
     /// (`[tunnels."<id>"] address`, e.g. the public address of a router in
     /// front of it that forwards its ports), else its address in the
-    /// network. One of another family is not used (the validation warns): a
-    /// tunnel needs one family at both ends.
+    /// network. One set for a client of this site or of another family is
+    /// not used ([`Local::reach_set`]; the validation warns).
     pub fn reach(&self, peer: &Site) -> std::net::IpAddr {
-        self.local
-            .tunnel_address(peer.id)
-            .filter(|a| a.is_ipv6() == peer.address.is_ipv6())
-            .unwrap_or(peer.address)
+        self.local.reach_set(peer).unwrap_or(peer.address)
     }
 }
 

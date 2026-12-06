@@ -77,7 +77,7 @@ pub(crate) async fn settings(
             let shown = match setting_of(*name) {
                 Some(setting) => settings::show(&network, &local, me, setting),
                 None if *name == SettingName::TunnelAddress => {
-                    settings::show_tunnel_addresses(&network, &local)
+                    settings::show_tunnel_addresses(&network, &local, me)
                 }
                 None => settings::show_tunnel_modes(&network, &local),
             };
@@ -98,17 +98,15 @@ pub(crate) async fn settings(
         let site = value.context("give the site at the other end of the tunnel")?;
         let address = name == SettingName::TunnelAddress;
         let Some(mode) = mode else {
-            let peer = network.find(site).map_err(|e| anyhow!(e))?;
-            if !address {
-                println!("{}", local.tunnel_pin(peer.id));
-                return Ok(ExitCode::SUCCESS);
-            }
-            // The address in use, and where it comes from.
-            let set = local.tunnel_address(peer.id);
-            match set.filter(|a| a.is_ipv6() == peer.address.is_ipv6()) {
-                Some(at) => println!("{at}  (set here; in the network: {})", peer.address),
-                None => println!("{}  (its address in the network)", peer.address),
-            }
+            // The mode, or the address in use and where it comes from.
+            let shown = if address {
+                settings::show_tunnel_address(&network, &local, me, site)
+            } else {
+                network
+                    .find(site)
+                    .map(|peer| local.tunnel_pin(peer.id).to_string())
+            };
+            println!("{}", shown.map_err(|e| anyhow!(e))?);
             return Ok(ExitCode::SUCCESS);
         };
         let before = local.clone();
