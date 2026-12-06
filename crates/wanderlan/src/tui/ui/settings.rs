@@ -82,19 +82,19 @@ pub const ROWS: [SettingRow; 18] = [
         key: "rps_transport",
         label: "RPS transport",
         scope: Scope::Local,
-        help: "Spread the receive work of the interface the tunnel packets come in by over the cores (RPS; only a card with one receive queue). off: as the system has it. on: always. auto: measured with each peer when its tunnel comes up (about 30 s of full load on the transport), the card keeps what all its tunnels speak for. On real hardware it can double the throughput, in a VM with few cores it cost a third: Multiqueue on the VM's network device is better.",
+        help: "Spread the receive work of the interface the tunnel packets come in by over the cores (RPS; only a card with one receive queue). off: as the system has it. on: always. auto: measured with each peer when its tunnel comes up (about 30 s of full load on the transport), the card keeps what all its tunnels speak for. On real hardware it can double the throughput. In a VM Multiqueue on the network device spreads the trunk and several tunnels over the cores; an encrypted tunnel is one flow and stays on one queue either way, and auto measures what RPS brings.",
     },
     SettingRow {
         key: "rps_trunk",
         label: "RPS trunk",
         scope: Scope::Local,
-        help: "The same for the trunk ports (off or on; a measurement between the boxes cannot show their part). Compare with a transfer between devices behind the trunks (a speed test between the boxes does not cross them).",
+        help: "The same for the trunk ports (off or on). Compare with a transfer between devices behind the trunks: a speed test between the boxes does not cross them.",
     },
     SettingRow {
         key: "rps_tunnel",
         label: "RPS tunnel",
         scope: Scope::Local,
-        help: "Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS on each vx interface, by the flows inside the tunnel). A tunnel through NAT has one outer source port, so all its packets come in on one core of the transport, which RPS there cannot change; this spreads the rest of their work (bridge, trunk, tc) by their own flows. off: as the system has it. on: always. auto: measured with each peer on top of rps_transport (about 30 s more of full load). Costs a hand-off between cores per frame: worth it with several cores and a tunnel through NAT that carries most of the traffic.",
+        help: "Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS on each vx interface, by the flows inside the tunnel). A tunnel through NAT has one outer source port, so all its packets come in on one core of the transport, which RPS there cannot change, and an encrypted tunnel is one flow too (WireGuard sends from its port to that of the peer); this spreads the rest of their work (bridge, trunk, tc) by their own flows. off: as the system has it. on: always. auto: measured with each peer on top of rps_transport (about 30 s more of full load). Costs a hand-off between cores per frame: worth it with several cores and a tunnel through NAT or an encrypted tunnel that carries most of the traffic.",
     },
     SettingRow {
         key: "skip_conntrack",

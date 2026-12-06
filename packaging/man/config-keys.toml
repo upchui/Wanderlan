@@ -401,7 +401,7 @@ type = "\"off\", \"on\" or \"auto\""
 default = "off"
 meaning = """
 The same for the tunnel interfaces, after the packets are unpacked \
-(spreads the flows inside a tunnel through NAT)."""
+(spreads the flows inside a tunnel through NAT or an encrypted tunnel)."""
 
 [[table.key]]
 key = "skip_conntrack"

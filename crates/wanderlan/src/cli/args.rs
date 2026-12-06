@@ -982,8 +982,8 @@ pub enum SettingName {
     /// or on.
     RpsTrunk,
     /// Spread the frames of the tunnel interfaces over the cores after they
-    /// are unpacked (RPS; the flows inside a tunnel through NAT): off, on,
-    /// or auto (measured with each peer).
+    /// are unpacked (RPS; the flows inside a tunnel through NAT or an
+    /// encrypted tunnel): off, on, or auto (measured with each peer).
     RpsTunnel,
     /// Which tunnel packets skip connection tracking: clients (the client
     /// tunnels of a site with clients), all (on a server every tunnel), off.

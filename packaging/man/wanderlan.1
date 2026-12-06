@@ -694,7 +694,7 @@ Spread the receive work of the interfaces the tunnel packets come in by over the
 Spread the receive work of the trunk ports over the cores (RPS): off or on.
 .TP
 \fBrps\-tunnel\fR
-Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS; the flows inside a tunnel through NAT): off, on, or auto (measured with each peer).
+Spread the frames of the tunnel interfaces over the cores after they are unpacked (RPS; the flows inside a tunnel through NAT or an encrypted tunnel): off, on, or auto (measured with each peer).
 .TP
 \fBskip\-conntrack\fR
 Which tunnel packets skip connection tracking: clients (the client tunnels of a site with clients), all (on a server every tunnel), off.
@@ -1225,7 +1225,7 @@ Spread the receive work of the interfaces the tunnel packets come in by over the
 The same for the trunk ports. Default: \fBoff\fR.
 .TP
 \fBrps_tunnel\fR = \fI"off", "on" or "auto"\fR
-The same for the tunnel interfaces, after the packets are unpacked (spreads the flows inside a tunnel through NAT). Default: \fBoff\fR.
+The same for the tunnel interfaces, after the packets are unpacked (spreads the flows inside a tunnel through NAT or an encrypted tunnel). Default: \fBoff\fR.
 .TP
 \fBskip_conntrack\fR = \fI"clients", "all" or "off"\fR
 Which tunnel packets skip connection tracking where it is loaded: \fB"clients"\fR (on a site with clients those that come in at its tunnel port, from clients and servers alike), \fB"all"\fR (on a server every tunnel packet, both ways), \fB"off"\fR. Default: \fBclients\fR.

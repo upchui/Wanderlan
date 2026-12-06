@@ -238,10 +238,14 @@ is 1.2.x.
   set by someone else, or `rps_transport = "on"`, it no longer says that
   RPS costs more than it gives in a VM; for `rps_transport` it points to
   `auto`. Where an encrypted tunnel leaves by a card, it says that more
-  queues do not spread that tunnel: WireGuard sends it as one flow. A
-  single receive queue is a hint only while tunnels carry traffic. In a
-  Proxmox VM with one queue, `rps_trunk = "on"` carried 1120 instead of
-  788 Mbit/s with four flows.
+  queues do not spread that tunnel: WireGuard sends it as one flow, which
+  RPS gives one core, so with `rps_transport = "on"` it points to
+  `rps_tunnel` as well. A single receive queue is a hint only while
+  tunnels carry traffic and a core is busy with the network. In a Proxmox
+  VM with one queue, `rps_trunk = "on"` carried 1120 instead of 788 Mbit/s
+  with four flows. The help of `rps_tunnel` names an encrypted tunnel
+  beside one through NAT, that of `rps_transport` in the terminal UI no
+  longer says that RPS cost a third in a VM.
 - `wanderlan perf` names a transport or trunk card whose send queue was
   full: the requeues of its root qdisc, an mq with all its queues, at
   least 100 per second, on a virtio card also 5 per 1000 packets sent

@@ -158,7 +158,7 @@ was not restarted in between.
 | `mss` (local) | `network.mss` | Fixed TCP MSS (536 to 1460) on this site's tunnels instead of the measured value. |
 | `rps_transport` (local) | `"off"` | Spread the receive work of the interfaces the tunnel packets come in by over the cores (RPS): `"off"`, `"on"`, `"auto"` (measured with the peers, see [Performance](performance.md)). |
 | `rps_trunk` (local) | `"off"` | The same for the trunk ports: `"off"` or `"on"`. |
-| `rps_tunnel` (local) | `"off"` | The same for the tunnel interfaces, after the packets are unpacked (spreads the flows inside a tunnel through NAT): `"off"`, `"on"`, `"auto"`. |
+| `rps_tunnel` (local) | `"off"` | The same for the tunnel interfaces, after the packets are unpacked (spreads the flows inside a tunnel through NAT or an encrypted tunnel): `"off"`, `"on"`, `"auto"`. |
 | `skip_conntrack` (local) | `"clients"` | Which tunnel packets skip connection tracking where it is loaded: `"clients"` (on a site with clients those that come in at its tunnel port, from clients and servers alike), `"all"` (on a server every tunnel packet, both ways), `"off"`. |
 | `fragments` (local) | `"auto"` | Where IPv4 packets too large for the path are split: `"auto"` (by this box towards the peers whose path loses fragments, else the tunnel packets outside; in a network over IPv6 always by this box, as no router fragments IPv6), `"inside"` (by this box towards every peer whose path is smaller than a full frame), `"outside"`. See [MTU and MSS](how-it-works.md#mtu-and-mss). |
 | `shape` (local) | `"off"` | A shaper (`cake`) on every tunnel of this site: `"off"`, `"auto"` (90 % of what was measured through each tunnel towards its peer) or a rate such as `"500mbit"`, `"1.5gbit"`. See [Performance](performance.md). |

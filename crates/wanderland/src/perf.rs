@@ -1098,6 +1098,9 @@ struct QueueCase {
     virtio: bool,
     /// An encrypted tunnel leaves by it.
     encrypted: bool,
+    /// The setting `rps_tunnel`, which spreads an encrypted tunnel after
+    /// the unpacking.
+    rps_tunnel: RpsMode,
     /// The cores without its interrupts, where the calibration keeps RPS
     /// on without them.
     without_irq: Option<BTreeSet<usize>>,
@@ -1168,13 +1171,27 @@ fn queue_finding(q: &QueueCase, cpus: u32, loaded: bool) -> Finding {
             ),
             more_queues(q, cpus, "more queues spread it in the card itself"),
         ),
+        // RPS sends a flow to one core: an encrypted tunnel, from port to
+        // port, to one.
         (RpsMode::On, _, None) => (
             format!(
-                "{nic}: one receive queue; RPS on ({key} = on): the cores share the work of the tunnel packets that come in"
+                "{nic}: one receive queue; RPS on ({key} = on): the cores share the flows of the tunnel packets that come in, each flow on one core{}",
+                if q.encrypted {
+                    " (an encrypted tunnel is one flow)"
+                } else {
+                    ""
+                }
             ),
-            format!(
-                "`wanderlan settings {key} auto` measures it with the peers and keeps it only where it helps; {multiqueue}"
-            ),
+            if q.encrypted {
+                format!(
+                    "`wanderlan settings {key} auto` measures it with the peers and keeps it only where it helps; for an encrypted tunnel {}; {multiqueue}",
+                    rps_tunnel_fix(q.rps_tunnel)
+                )
+            } else {
+                format!(
+                    "`wanderlan settings {key} auto` measures it with the peers and keeps it only where it helps; {multiqueue}"
+                )
+            },
         ),
         (RpsMode::Off, _, None) if q.rps_set => (
             format!(
@@ -1548,6 +1565,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
             rps_set: tuning::rps_set(nic),
             virtio: virtio.contains(nic),
             encrypted: encrypted_nics.contains(nic),
+            rps_tunnel: input.rps_tunnel,
             without_irq,
         };
         findings.push(queue_finding(&case, cpus, loaded));
@@ -2241,6 +2259,28 @@ mod tests {
         assert!(
             !all(&transport).contains("encrypted"),
             "only where one leaves: {transport:?}"
+        );
+        // (f) rps-transport on where an encrypted tunnel comes in: RPS
+        // gives that one flow one core; rps-tunnel spreads it after the
+        // unpacking.
+        let one_flow = queue_finding(
+            &QueueCase {
+                encrypted: true,
+                ..case("rps-transport", RpsMode::On)
+            },
+            4,
+            true,
+        );
+        assert!(
+            one_flow
+                .text
+                .ends_with("each flow on one core (an encrypted tunnel is one flow)")
+                && one_flow
+                    .fix
+                    .as_deref()
+                    .is_some_and(|f| f.starts_with("`wanderlan settings rps-transport auto`")
+                        && f.contains("`wanderlan settings rps-tunnel auto`")),
+            "{one_flow:?}"
         );
     }
 
