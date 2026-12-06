@@ -281,26 +281,42 @@ its interfaces, or at the tap of the host when a guest does not keep up.
 ## Encrypted and plain tunnels
 
 An encrypted tunnel costs CPU on both boxes: WireGuard encrypts and
-authenticates every packet (ChaCha20-Poly1305, in the kernel), on every
-core, and decrypts the packets of one peer on every core too, so even a
-single flow is not held to one core. What WireGuard in the kernel carries
-by published measurements (not ours; TCP with full frames, a path of
-1500 bytes), as a guide to what an encrypted tunnel can carry at most:
+authenticates every packet (ChaCha20-Poly1305, in the kernel). It encrypts
+and decrypts on every core, but each peer, and so each tunnel, has one
+worker that sends its packets in order and one NAPI instance that takes
+them in, each on one core at a time: more flows in one tunnel do not make
+it faster (one tunnel stays at about 5 Gbit/s from 1 to 32 flows on a
+server with 32 cores, Netdev 0x18), more tunnels do. The kernel picks the
+core of each tunnel's worker by a count of the peers made on the box, not
+by load, and on a CPU with performance and efficiency cores that can swing
+the rate of a tunnel. In our bench that made a tunnel from 20 % slower to
+25 % faster, but there both sites ran on one laptop and that core also
+carried the whole way to the other site; between two boxes the worker
+only sends the packets to the card. What WireGuard in the kernel carries
+by published measurements (not ours; TCP with full frames, a path of 1500
+bytes), as a guide to what an encrypted tunnel can carry at most:
 
 | Box | WireGuard in the kernel |
 |-----|------------------------------|
-| x86 (a current desktop or server CPU) | about 5.7 Gbit/s per flow, up to about 25 Gbit/s per peer with several flows |
+| x86 | about 5 Gbit/s per tunnel on a server CPU of 2.4 GHz, up to about 10–12 on a fast desktop CPU; with one flow as with many |
 | Raspberry Pi 5 | 2.6–3 Gbit/s |
 | Raspberry Pi 4 | 0.7–0.9 Gbit/s |
 | NanoPi R2S (RK3328) | 0.25–0.3 Gbit/s |
 
-The VXLAN inside costs a little more; `wanderlan speedtest <site>`
-measures what a tunnel carries between two boxes. On kernels before 6.16
-the daemon switches the WireGuard device to threaded NAPI (the kernel's
-default from 6.16 on; 16 tunnels went from 13 to 48 Gbit/s in the
-measurement of that change): the receive work of each tunnel runs in a
-kernel thread the scheduler places, not in the softirq of the core that
-decrypted its packets.
+The VXLAN inside costs against WireGuard alone on the same path: the
+kernel's WireGuard takes no GSO for tunnels, so it gets every segment of
+the VXLAN tunnel on its own and encrypts and hands off each one by itself
+(TCP straight through WireGuard comes in batches of about 45). In our
+bench (two sites in Docker on one laptop) that cost about 20–25 % where
+the way between the sites ran on cores of its own, 13 % where the worker's
+core carried it too. There an encrypted tunnel of wanderlan carried within
+a few percent of the same VXLAN in WireGuard built by hand; `wanderlan
+speedtest <site>` measures what a tunnel carries between two boxes. On
+kernels before 6.16 the daemon switches the WireGuard device to threaded
+NAPI (the kernel's default from 6.16 on; 16 tunnels went from 13 to 48
+Gbit/s in the measurement of that change): the receive work of each tunnel
+runs in a kernel thread the scheduler places, not in the softirq of the
+core that decrypted its packets.
 
 A plain tunnel carries what VXLAN carries on the box, with the offloads
 of the cards (see [below](#hardware-acceleration)): in a LAN that is

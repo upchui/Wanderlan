@@ -19,8 +19,12 @@ is 1.2.x.
   stay in the kernel all the way (VXLAN, then WireGuard with its own
   handshake, Noise IK, new keys every 2 minutes); nothing per packet runs
   in user space. Published measurements of WireGuard in the kernel (not
-  ours): about 5.7 Gbit/s per flow on x86 (up to about 25 per peer with
-  several flows), 2.6–3 on a Raspberry Pi 5, 0.7–0.9 on a Pi 4.
+  ours): per tunnel about 5 Gbit/s on a server CPU of 2.4 GHz, up to about
+  10–12 on a fast desktop CPU, with one flow as with many (each peer has
+  one worker that sends and one that receives; the crypto runs on every
+  core), 2.6–3 on a Raspberry Pi 5, 0.7–0.9 on a Pi 4. In our bench the
+  VXLAN inside cost 13–25 % of what WireGuard alone carried: the kernel's
+  WireGuard takes no GSO for tunnels.
 - **New tunnels are encrypted**: the tunnel of a site that joins with an
   invitation, of a site added by hand (`wanderlan site add`) and of a site
   made a server or a client (`wanderlan role`), unless `--plain` says

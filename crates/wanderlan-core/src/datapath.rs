@@ -336,8 +336,10 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
 }
 
 /// The tunnels whose VXLAN packets come in through the uplinks: those in
-/// the clear (the encrypted ones come out of their WireGuard device, which
-/// takes the hash and the ECN of its packets as it unpacks them).
+/// the clear. The encrypted ones come out of their WireGuard device, which
+/// zeroes the flow hash of each packet as it unpacks it (`wg_reset_packet`),
+/// so that the next hash comes from the VXLAN packet inside, and carries
+/// the ECN of the outer header over to it.
 fn plain(desired: &Desired) -> impl Iterator<Item = &TunnelSpec> {
     desired.tunnels.iter().filter(|t| !t.encap.wireguard)
 }
