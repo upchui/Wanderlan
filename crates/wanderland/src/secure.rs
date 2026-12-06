@@ -11,13 +11,18 @@
 //! bodies), with no idea of the encryption. A transport message with an
 //! empty payload ends a direction (the peer read all of it); a connection
 //! that ends without one ends the plain stream too, so a protocol on top
-//! that knows its lengths finds it cut short.
+//! that knows its lengths finds it cut short. A side that sent all reads
+//! on up to the end of the other, for a moment ([`LINGER`]), before it
+//! closes the connection: an end that arrives at a closed socket draws a
+//! reset, and where a firewall drops that, the other side sends its end
+//! again for a minute.
 
 use std::fmt;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
+use tokio::task::JoinHandle;
 use tracing::debug;
 use wanderlan_core::channel::{Handshake, MAX_MESSAGE, MAX_PAYLOAD, Opener, Sealer};
 use wanderlan_core::identity::{Identity, SiteId};
@@ -29,6 +34,9 @@ const DUPLEX_BUFFER: usize = 64 * 1024;
 /// The longest the peer may take to take one message of the transport
 /// (it reads all the time an exchange runs).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest a side that sent all waits for the end of the other before
+/// it closes the connection (see the module doc).
+const LINGER: Duration = Duration::from_secs(3);
 
 /// The peer closed the connection before its first message of the
 /// handshake: a site of an older version, which does not know the
@@ -176,37 +184,44 @@ where
     };
     let start = Handshake::control_initiator(me)?;
     let (sealer, opener, remote) = handshake(&mut io, start, timeout, check).await?;
-    Ok((spawn_pump(io, sealer, opener), remote))
+    // (The pump runs on by itself.)
+    let (plain, _) = spawn_pump(io, sealer, opener);
+    Ok((plain, remote))
 }
 
 /// Accepts the channel of a site over `io` (as responder; the first line
-/// is read already): this box proves `me`. The plain end of the channel
-/// and the peer's identity, which the handshake proved.
+/// is read already): this box proves `me`. The plain end of the channel,
+/// the peer's identity, which the handshake proved, and the pump (see
+/// [`spawn_pump`]).
 pub async fn accept<S>(
     mut io: S,
     me: &Identity,
     timeout: Duration,
-) -> Result<(DuplexStream, SiteId)>
+) -> Result<(DuplexStream, SiteId, JoinHandle<()>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let start = Handshake::control_responder(me)?;
     let (sealer, opener, remote) = handshake(&mut io, start, timeout, |_| Ok(())).await?;
-    Ok((spawn_pump(io, sealer, opener), remote))
+    let (plain, pump) = spawn_pump(io, sealer, opener);
+    Ok((plain, remote, pump))
 }
 
 /// Moves the transport of a channel between `io` and a duplex stream in a
-/// task of its own; returns the plain end. The task ends once the plain
-/// end is dropped or shut down (after it sent what was written) or the
-/// connection fails, and the reading direction once the peer ended its
-/// side.
-pub fn spawn_pump<S>(io: S, sealer: Sealer, opener: Opener) -> DuplexStream
+/// task of its own; returns the plain end and the task. The reading
+/// direction ends once the peer ended its side. The task ends once the
+/// connection fails, or once the plain end is dropped or shut down (after
+/// it sent what was written) and the peer ended its side too (waited for
+/// at most [`LINGER`]). A side that answers awaits the task, so that the
+/// wait counts within its connection; one that drops it leaves it to run
+/// on.
+pub fn spawn_pump<S>(io: S, sealer: Sealer, opener: Opener) -> (DuplexStream, JoinHandle<()>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (plain, inner) = tokio::io::duplex(DUPLEX_BUFFER);
-    tokio::spawn(pump(io, inner, sealer, opener));
-    plain
+    let pump = tokio::spawn(pump(io, inner, sealer, opener));
+    (plain, pump)
 }
 
 async fn pump<S>(io: S, inner: DuplexStream, mut sealer: Sealer, mut opener: Opener)
@@ -250,12 +265,21 @@ where
     };
     tokio::pin!(outgoing, incoming);
     tokio::select! {
-        // All sent: what still comes is of no use to anybody.
-        sent = &mut outgoing => {
-            if let Err(e) = sent {
-                debug!("encrypted channel: {e:#}");
-            }
-        }
+        // All sent: the end of the peer follows. Read up to it, for a
+        // moment, so that it does not hit a closed socket (a reset). What
+        // comes before it still goes to the plain end; where that is gone,
+        // the first of it ends the wait.
+        sent = &mut outgoing => match sent {
+            Err(e) => debug!("encrypted channel: {e:#}"),
+            Ok(()) => match tokio::time::timeout(LINGER, incoming).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => debug!("encrypted channel: {e:#}"),
+                Err(_) => debug!(
+                    "encrypted channel: the peer did not end its side within {} s",
+                    LINGER.as_secs()
+                ),
+            },
+        },
         received = &mut incoming => {
             if let Err(e) = received {
                 debug!("encrypted channel: {e:#}");
@@ -285,7 +309,7 @@ mod tests {
                 let mut line = [0u8; 5];
                 far.read_exact(&mut line).await.unwrap();
                 assert_eq!(&line, b"WLC1\n");
-                let Ok((plain, remote)) = accept(far, &server, timeout).await else {
+                let Ok((plain, remote, _)) = accept(far, &server, timeout).await else {
                     return;
                 };
                 let (read, mut write) = tokio::io::split(plain);
@@ -326,5 +350,35 @@ mod tests {
         drop(far);
         let err = connect(near, &a, None, timeout).await.unwrap_err();
         assert!(err.is::<Closed>(), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn the_side_that_answers_closes_after_the_end_of_the_other() {
+        let a = Identity::from_secret([1; 32]);
+        let b = Identity::from_secret([2; 32]);
+        let timeout = Duration::from_secs(5);
+        let (near, mut far) = tokio::io::duplex(1024);
+        let answering = async {
+            let mut line = [0u8; 5];
+            far.read_exact(&mut line).await.unwrap();
+            accept(far, &b, timeout).await.unwrap()
+        };
+        let (asking, (mut answer, _, pump)) =
+            tokio::join!(connect(near, &a, Some(b.id()), timeout), answering);
+        let (mut asking, _) = asking.unwrap();
+        answer.write_all(b"OK\n").await.unwrap();
+        drop(answer);
+        let mut text = String::new();
+        asking.read_to_string(&mut text).await.unwrap();
+        assert_eq!(text, "OK\n");
+        // All sent and read, but the asking side has not ended its side:
+        // the connection stays open for its end, which then closes it (not
+        // the end of the wait).
+        assert!(!pump.is_finished());
+        drop(asking);
+        tokio::time::timeout(LINGER / 3, pump)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

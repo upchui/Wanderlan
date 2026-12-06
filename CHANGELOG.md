@@ -198,6 +198,11 @@ is 1.2.x.
   address says to join at the router's public address. The inviting site
   says which port it waits for probes on and, after a rollback, whether
   any probe of the new site arrived.
+- The control connections end without a reset: the side that answers
+  reads up to the end of the other (for at most 3 s) before it closes.
+  Before, the end of the joining box hit a closed socket, and where a
+  firewall dropped the reset, the box sent its end again for a minute
+  (harmless, but it looked like a failure in every capture).
 - Older versions refuse a `local.toml` with `address`: take it back
   (`wanderlan settings tunnel-address <site> default`) before a downgrade.
 

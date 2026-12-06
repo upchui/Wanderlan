@@ -466,8 +466,13 @@ async fn serve(
         let Some(me) = &offer.me else {
             bail!("{from} asked for the channel, but this site has no identity yet");
         };
-        let (plain, remote) = secure::accept(stream, &me.0, LINE_TIMEOUT).await?;
-        return serve_channel(plain, remote, from, offer, inputs).await;
+        let (plain, remote, pump) = secure::accept(stream, &me.0, LINE_TIMEOUT).await?;
+        let served = serve_channel(plain, remote, from, offer, inputs).await;
+        // The connection closes after the end of the peer (or after a
+        // moment), within its slot: also for a box that is no site of the
+        // network (any key gets through the handshake).
+        let _ = pump.await;
+        return served;
     }
     if line == JOIN {
         return serve_join(stream, from, offer, inputs).await;
@@ -601,7 +606,7 @@ async fn serve_join(
             bail!("{from} did not complete the exchange over the invitation code: {e:#}");
         }
     };
-    let plain = secure::spawn_pump(stream, sealer, opener);
+    let (plain, pump) = secure::spawn_pump(stream, sealer, opener);
     let (read, mut write) = tokio::io::split(plain);
     let mut reader = BufReader::new(read);
     let line = read_line(&mut reader, LINE_TIMEOUT).await?;
@@ -633,6 +638,10 @@ async fn serve_join(
     text.push('\n');
     write.write_all(text.as_bytes()).await?;
     write.shutdown().await?;
+    // The connection closes after the end of the joining box (or a
+    // moment), within its slot.
+    drop((reader, write));
+    let _ = pump.await;
     Ok(())
 }
 
@@ -1046,7 +1055,8 @@ pub async fn join(
     let (sealer, opener, inviter) = secure::handshake(&mut stream, start, TIMEOUT, |_| Ok(()))
         .await
         .map_err(|e| if e.is::<Closed>() { wrong() } else { e })?;
-    let plain = secure::spawn_pump(stream, sealer, opener);
+    // (The pump runs on by itself.)
+    let (plain, _) = secure::spawn_pump(stream, sealer, opener);
     let (read, mut write) = tokio::io::split(plain);
     let mut line = serde_json::to_string(request).context("cannot encode the request")?;
     line.insert_str(0, "JOIN ");
@@ -1393,6 +1403,8 @@ mod tests {
         write.write_all(line.as_bytes()).await.unwrap();
         let mut text = String::new();
         let _ = BufReader::new(read).read_to_string(&mut text).await;
+        // (The server closes after this end, or after a moment.)
+        drop(write);
         assert_eq!(text, "NO not the identity of this connection\n");
         // An identity the server does not know.
         let err = fetch_sync(addr, None, &c, b.id(), &c.pair(&b.id()).unwrap())
