@@ -5,12 +5,12 @@
 # NAT sees no VXLAN of theirs and the control port no plaintext; the plain
 # tunnel site3 – site1 runs beside them; switched off, a tunnel runs plain
 # through NAT again. Plain VXLAN from outside to the inner port (51824)
-# does not get in. natc1 joins as from the internet: at 198.51.100.3, which
-# the router forwards to site3 (a port forward in front of a server), while
-# the NAT drops (and counts) what natc1 sends to site3's own address; it
-# keeps that address and reaches site3 only there. (After 20; 92 leaves
-# natc1 and natc2 at site1. At the end they leave site3 again: 95 makes
-# site3 a client.)
+# does not get in. natc1 joins as from the internet: at 198.51.100.3, whose
+# ports TCP 51821 and UDP 51821 to 51823 (no more) the router forwards to
+# site3 (a port forward in front of a server), while the NAT drops (and
+# counts) what natc1 sends to site3's own address; it keeps that address
+# and reaches site3 only there. (After 20; 92 leaves natc1 and natc2 at
+# site1. At the end they leave site3 again: 95 makes site3 a client.)
 
 enc_code() { awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}'; }
 enc_peer() { # enc_peer <site> <peer> <jq expression on the peer>
@@ -37,7 +37,7 @@ nat_opened() {
 lan=$(x nat "ip -o -4 addr show | awk '/ 192\\.168\\.77\\./ {print \$2; exit}'")
 # What the NAT dropped of natc1 towards site3's own address.
 blocked94() {
-  x nat "nft -j list chain ip block94 fwd" |
+  x nat "nft -j list chain ip block94 fw94" |
     jq '[.nftables[].rule? | select(.) | .expr[] | .counter? | select(.) | .packets] | add // 0'
 }
 
@@ -57,15 +57,20 @@ wait_eq 60 "site3 knows no natc1 or natc2 any more" 0 \
   jqs site3 '[.sites[] | select(.name == "natc1" or .name == "natc2")] | length'
 opened=$(nat_opened)
 
-# The router forwards 198.51.100.3 to site3, as a router in front of a
-# server forwards its ports; the NAT drops what natc1 sends to site3's own
-# address, which a box elsewhere cannot reach.
-x router "nft delete table ip fwd94 2>/dev/null; nft add table ip fwd94 &&
-          nft add chain ip fwd94 pre '{ type nat hook prerouting priority dstnat; }' &&
-          nft add rule ip fwd94 pre ip daddr 198.51.100.3 dnat to 10.100.11.10"
-x nat "nft delete table ip block94 2>/dev/null; nft add table ip block94 &&
-       nft add chain ip block94 fwd '{ type filter hook forward priority 0; }' &&
-       nft add rule ip block94 fwd ip saddr 192.168.77.11 ip daddr 10.100.11.10 counter drop"
+# The router forwards the ports the docs name at 198.51.100.3 to site3
+# (TCP 51821, UDP 51821 to 51823), as a router in front of a server
+# forwards its ports: anything else sent there goes nowhere. The NAT drops
+# what natc1 sends to site3's own address, which a box elsewhere cannot
+# reach. (A chain called fwd is a syntax error: nft reads a keyword.)
+check "the router forwards TCP 51821 and UDP 51821 to 51823 at 198.51.100.3 to site3" \
+  x router "nft delete table ip fwd94 2>/dev/null; nft add table ip fwd94 &&
+            nft add chain ip fwd94 pre '{ type nat hook prerouting priority dstnat; }' &&
+            nft add rule ip fwd94 pre ip daddr 198.51.100.3 tcp dport 51821 dnat to 10.100.11.10 &&
+            nft add rule ip fwd94 pre ip daddr 198.51.100.3 udp dport 51821-51823 dnat to 10.100.11.10"
+check "the NAT drops what natc1 sends to site3's own address" \
+  x nat "nft delete table ip block94 2>/dev/null; nft add table ip block94 &&
+         nft add chain ip block94 fw94 '{ type filter hook forward priority 0; }' &&
+         nft add rule ip block94 fw94 ip saddr 192.168.77.11 ip daddr 10.100.11.10 counter drop"
 
 x nat "rm -f /tmp/join.txt; (timeout 60 tcpdump -nli $lan -A -s 0 'tcp port 51821' > /tmp/join.txt 2>/dev/null) & sleep 1"
 codes=""
