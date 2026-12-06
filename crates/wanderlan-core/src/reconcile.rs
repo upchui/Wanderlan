@@ -409,8 +409,9 @@ pub enum Change {
     /// Delete the nftables table `bridge wanderlan` of older versions.
     DeleteNftTable,
     /// Put wanderlan's cake on a tunnel at `rate` (bit/s), with four tins
-    /// (`diffserv4`: VLANs have a class) or one, or change the one there
-    /// ([`crate::sys::shape`]).
+    /// (`diffserv4`: VLANs have a class) or one, in the place of the
+    /// kernel's default or of wanderlan's fq (in one request), or change the
+    /// one there ([`crate::sys::shape`]).
     SetShaper {
         dev: String,
         rate: u64,
@@ -420,6 +421,14 @@ pub enum Change {
     },
     /// Remove wanderlan's cake from a tunnel.
     DelShaper { dev: String },
+    /// Put wanderlan's fq on a tunnel, in the place of the kernel's default
+    /// or of wanderlan's cake (in one request), or change the one there.
+    SetFq {
+        dev: String,
+        options: crate::sys::shape::FqOptions,
+    },
+    /// Remove wanderlan's fq from a tunnel.
+    DelFq { dev: String },
 }
 
 fn vid_list(vids: impl IntoIterator<Item = u16>) -> String {
@@ -722,6 +731,12 @@ impl fmt::Display for Change {
                 }
             ),
             Self::DelShaper { dev } => write!(f, "Removing the shaper (cake) from {dev}"),
+            Self::SetFq { dev, options } => write!(
+                f,
+                "Pacing {dev} (fq, limit {}, flow_limit {})",
+                options.limit, options.flow_limit
+            ),
+            Self::DelFq { dev } => write!(f, "Removing the pacer (fq) from {dev}"),
         }
     }
 }
@@ -1935,6 +1950,8 @@ pub async fn apply<N: System>(net: &N, actual: &Actual, change: &Change) -> Resu
                 .await?;
         }
         Change::DelShaper { dev } => net.del_shaper(index_of(dev)?).await?,
+        Change::SetFq { dev, options } => net.set_fq(index_of(dev)?, *options).await?,
+        Change::DelFq { dev } => net.del_fq(index_of(dev)?).await?,
     }
     Ok(())
 }
@@ -2039,11 +2056,20 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
     // version is in it (its split horizon only drops more), so the rest
     // goes on, and it is tried again with the next reconcile.
     let mut table_failed: Option<SysError> = None;
-    // A shaper only concerns the queue of its tunnel: the rest goes on
-    // without it (where the kernel has no cake, that is no error: the next
-    // round leaves the shapers out and says why).
-    let is_shaper = |c: &Change| matches!(c, Change::SetShaper { .. } | Change::DelShaper { .. });
-    let mut shaper_failed: Option<SysError> = None;
+    // The root qdisc of a tunnel (its shaper, its pacer) only concerns its
+    // queue: the rest goes on without it (where the kernel has no module
+    // for it, that is no error: the next round leaves it out, and says why
+    // for the shapers).
+    let is_root_qdisc = |c: &Change| {
+        matches!(
+            c,
+            Change::SetShaper { .. }
+                | Change::DelShaper { .. }
+                | Change::SetFq { .. }
+                | Change::DelFq { .. }
+        )
+    };
+    let mut root_failed: Option<(SysError, Change)> = None;
     // The WireGuard devices only concern the encrypted tunnels: the rest
     // goes on without them, and the encrypted tunnels do not come up.
     let encrypted: BTreeSet<&str> = desired
@@ -2092,8 +2118,8 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
         if nat_failed.is_some() {
             changes.retain(|c| !is_nat(c));
         }
-        if shaper_failed.is_some() {
-            changes.retain(|c| !is_shaper(c));
+        if root_failed.is_some() {
+            changes.retain(|c| !is_root_qdisc(c));
         }
         if wg_failed.is_some() {
             changes.retain(|c| !is_wireguard(c));
@@ -2131,7 +2157,9 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
                     .map(|e| SysError::new("read the local breakout", e))
             });
             note_unread_table(actual.nft_error.as_deref());
-            let shaper_failed = shaper_failed.filter(|_| actual.shape.unavailable.is_none());
+            let root_failed = root_failed
+                .filter(|(_, c)| shape::module_missing(c, &actual.shape).is_none())
+                .map(|(e, _)| e);
             // Not read: a problem while there is an encrypted tunnel.
             let wg_error = wg_failed.or_else(|| {
                 (!desired.wireguard.is_empty())
@@ -2141,7 +2169,7 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
             });
             return match (nat_failed.or(wg_error), breakout_error) {
                 (Some(e), _) | (None, Some(e)) => Err(e.into()),
-                (None, None) => match hook_failed.or(table_failed).or(shaper_failed) {
+                (None, None) => match hook_failed.or(table_failed).or(root_failed) {
                     Some(e) => Err(e.into()),
                     None => Ok((applied, actual)),
                 },
@@ -2202,8 +2230,8 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
                     table_failed = Some(e);
                     continue;
                 }
-                Err(e) if is_shaper(failing) => {
-                    shaper_failed = Some(e);
+                Err(e) if is_root_qdisc(failing) => {
+                    root_failed = Some((e, failing.clone()));
                     continue;
                 }
                 Err(e) if is_wireguard(failing) => {
@@ -2269,7 +2297,7 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
     pending.retain(|c| {
         !refused.holds(c)
             && !(table_failed.is_some() && matches!(c, Change::DeleteNftTable))
-            && !(shaper_failed.is_some() && is_shaper(c))
+            && !(root_failed.is_some() && is_root_qdisc(c))
             && !(wg_failed.is_some() && is_wireguard(c))
     });
     if pending.is_empty() {

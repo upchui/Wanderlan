@@ -2,7 +2,7 @@
 //! of the receive work with a peer, the shapers lifted meanwhile, and what
 //! limits the throughput of the box (`perf`).
 
-use wanderlan_core::sys::shape::ShapeOps as _;
+use wanderlan_core::sys::shape::{Owner, ShapeOps as _};
 
 use super::*;
 
@@ -571,7 +571,11 @@ impl Controller {
             return true;
         };
         let state = self.sys.shape_state().await;
-        state.error.is_none() && !state.roots.get(&link.index).is_some_and(|r| r.ours())
+        state.error.is_none()
+            && !state
+                .roots
+                .get(&link.index)
+                .is_some_and(|r| r.owner() == Owner::Cake)
     }
 
     /// What the tunnel to `peer` carries towards it, as measured: with

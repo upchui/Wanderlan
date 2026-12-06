@@ -1562,7 +1562,7 @@ impl super::shape::ShapeOps for FakeNet {
         }
         if s.roots
             .get(&index)
-            .is_some_and(|r| !r.ours() && !r.our_fq())
+            .is_some_and(|r| r.owner() == super::shape::Owner::Foreign)
         {
             return Err(err("set shaper", "a root qdisc of someone else replaced"));
         }
@@ -1589,7 +1589,10 @@ impl super::shape::ShapeOps for FakeNet {
         let mut s = self.lock();
         s.calls.push(format!("del_shaper #{index}"));
         // (One of someone else stays.)
-        if s.roots.get(&index).is_some_and(|r| r.ours()) {
+        if s.roots
+            .get(&index)
+            .is_some_and(|r| r.owner() == super::shape::Owner::Cake)
+        {
             s.roots.remove(&index);
         }
         Ok(())
@@ -1603,7 +1606,7 @@ impl super::shape::ShapeOps for FakeNet {
         }
         if s.roots
             .get(&index)
-            .is_some_and(|r| !r.ours() && !r.our_fq())
+            .is_some_and(|r| r.owner() == super::shape::Owner::Foreign)
         {
             return Err(err("set fq", "a root qdisc of someone else replaced"));
         }
@@ -1627,7 +1630,7 @@ impl super::shape::ShapeOps for FakeNet {
         // (One of someone else stays.)
         if s.roots
             .get(&index)
-            .is_some_and(super::shape::RootQdisc::our_fq)
+            .is_some_and(|r| r.owner() == super::shape::Owner::Fq)
         {
             s.roots.remove(&index);
         }

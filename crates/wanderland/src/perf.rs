@@ -25,7 +25,7 @@ use wanderlan_core::api::{Finding, FindingLevel, Perf};
 use wanderlan_core::config::{ConntrackSkip, RpsMode, format_rate};
 use wanderlan_core::mtu;
 use wanderlan_core::sys::linux::LinuxSystem;
-use wanderlan_core::sys::shape::{QdiscCounts, ShapeOps as _, ShapeState};
+use wanderlan_core::sys::shape::{Owner, QdiscCounts, ShapeOps as _, ShapeState};
 
 use crate::offload;
 use crate::tuning;
@@ -1606,7 +1606,7 @@ fn shaper_findings(
         let counts = |s: &ShapeState| {
             index
                 .and_then(|i| s.roots.get(&i))
-                .filter(|r| r.ours())
+                .filter(|r| r.owner() == Owner::Cake)
                 .map(|r| r.counts)
         };
         let tunnel = format!("Tunnel to \"{}\" ({})", t.peer, t.port);

@@ -3058,7 +3058,7 @@ fn shaped(rate: Option<u64>) -> Desired {
 /// The rate (bytes/s) of wanderlan's cake on a link.
 fn cake(net: &FakeNet, name: &str) -> Option<u64> {
     net.root(name)
-        .filter(crate::sys::shape::RootQdisc::ours)
+        .filter(|r| r.owner() == crate::sys::shape::Owner::Cake)
         .and_then(|r| r.rate)
 }
 
@@ -3219,6 +3219,128 @@ async fn without_cake_the_tunnels_run_unshaped() {
         .to_string()
         .contains("Shaping vx-buero to 1.5gbit")
     );
+}
+
+/// The root qdisc of a tunnel, wanted against the one there: one of
+/// someone else stays; one of wanderlan's takes the place of the other in
+/// one change (none is removed first) or is changed in place; one whose
+/// module the kernel lacks is not put in place, and the other of
+/// wanderlan's goes as where none is wanted.
+#[test]
+fn the_root_qdisc_of_a_tunnel_is_decided_by_its_owner() {
+    use crate::sys::shape::{
+        CAKE_DIFFSERV_BESTEFFORT, CAKE_HANDLE, FQ_HANDLE, FqOptions, QdiscCounts, RootQdisc,
+        ShapeState,
+    };
+    use shape::{Root, root_change};
+    let root = |kind: &str, handle, rate, fq| RootQdisc {
+        kind: kind.into(),
+        handle,
+        rate,
+        overhead: Some(54),
+        diffserv: rate.map(|_| CAKE_DIFFSERV_BESTEFFORT),
+        fq,
+        counts: QdiscCounts::default(),
+    };
+    // The cake there shapes to 100 Mbit/s, the fq there has `paced`.
+    let (rate, faster) = (100_000_000, 200_000_000);
+    let paced = FqOptions::default();
+    let more = FqOptions {
+        flow_limit: 3_000,
+        ..paced
+    };
+    let cake = root("cake", CAKE_HANDLE, Some(12_500_000), None);
+    let fq = root("fq", FQ_HANDLE, None, Some(paced));
+    let foreign = root("fq", 0x1_0000, None, Some(paced));
+    let shaped = |rate| Root::Cake {
+        rate,
+        diffserv4: false,
+        overhead: 54,
+    };
+    let set_shaper = |rate| {
+        Some(Change::SetShaper {
+            dev: "vx-a".into(),
+            rate,
+            diffserv4: false,
+            overhead: 54,
+        })
+    };
+    let set_fq = |options| {
+        Some(Change::SetFq {
+            dev: "vx-a".into(),
+            options,
+        })
+    };
+    let del_shaper = Some(Change::DelShaper { dev: "vx-a".into() });
+    let del_fq = Some(Change::DelFq { dev: "vx-a".into() });
+    let all = ShapeState::default();
+    let no_cake = ShapeState {
+        unavailable: Some("no cake".into()),
+        ..ShapeState::default()
+    };
+    let no_fq = ShapeState {
+        fq_unavailable: Some("no fq".into()),
+        ..ShapeState::default()
+    };
+    let cases = [
+        (Root::Default, None, &all, None),
+        (Root::Default, Some(&cake), &all, del_shaper.clone()),
+        (Root::Default, Some(&fq), &all, del_fq.clone()),
+        (Root::Default, Some(&foreign), &all, None),
+        (shaped(rate), None, &all, set_shaper(rate)),
+        (shaped(rate), Some(&cake), &all, None),
+        (shaped(faster), Some(&cake), &all, set_shaper(faster)),
+        (shaped(rate), Some(&fq), &all, set_shaper(rate)),
+        (shaped(rate), Some(&foreign), &all, None),
+        (shaped(rate), None, &no_cake, None),
+        (shaped(rate), Some(&fq), &no_cake, del_fq.clone()),
+        (shaped(faster), Some(&cake), &no_fq, set_shaper(faster)),
+        (Root::Fq(paced), None, &all, set_fq(paced)),
+        (Root::Fq(paced), Some(&fq), &all, None),
+        (Root::Fq(more), Some(&fq), &all, set_fq(more)),
+        (Root::Fq(paced), Some(&cake), &all, set_fq(paced)),
+        (Root::Fq(paced), Some(&foreign), &all, None),
+        (Root::Fq(paced), None, &no_fq, None),
+        (Root::Fq(paced), Some(&cake), &no_fq, del_shaper.clone()),
+    ];
+    for (want, have, state, change) in cases {
+        assert_eq!(
+            root_change("vx-a", want, have, state),
+            change,
+            "{want:?} on {have:?} ({state:?})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_shaper_takes_the_place_of_wanderlans_fq_and_both_go_without_shape() {
+    use crate::sys::shape::{FqOptions, ShapeOps as _};
+    let net = fresh();
+    run(&net, &shaped(None)).await;
+    let index = net.link("vx-buero").unwrap().index;
+    net.set_fq(index, FqOptions::default()).await.unwrap();
+    let d = shaped(Some(100_000_000));
+    let changes = run(&net, &d).await;
+    assert!(
+        changes.contains(&Change::SetShaper {
+            dev: "vx-buero".into(),
+            rate: 100_000_000,
+            diffserv4: false,
+            overhead: 54,
+        }) && !changes.iter().any(|c| matches!(c, Change::DelFq { .. })),
+        "in one step: {changes:?}"
+    );
+    assert_eq!(cake(&net, "vx-buero"), Some(12_500_000));
+    assert!(shape::left_out(&d, &Actual::observe(&net).await.unwrap()).is_empty());
+    net.set_fq(index, FqOptions::default()).await.unwrap();
+    let changes = run(&net, &shaped(None)).await;
+    assert!(
+        changes.contains(&Change::DelFq {
+            dev: "vx-buero".into()
+        }),
+        "{changes:?}"
+    );
+    assert!(net.state().roots.is_empty());
 }
 
 // --- TCX ----------------------------------------------------------------------

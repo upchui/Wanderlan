@@ -11,14 +11,37 @@
 //! on a tunnel is never touched: its shaper is left out ([`left_out`]).
 //! The programs of the tunnel (its clsact qdisc) are not part of it: they
 //! stay as they are.
+//!
+//! What the root qdisc of a tunnel is to be, and whose the one there is
+//! ([`crate::sys::shape::Owner`]), is decided in one place
+//! ([`root_change`]): one of wanderlan's (its cake, its fq: the pacer of
+//! the controller per tunnel, which nothing wants yet) takes the place of
+//! the other in one request, never by a delete and an add.
 
 use std::collections::BTreeSet;
 
 use super::{Actual, Change, is_owned};
 use crate::desired::Desired;
-use crate::sys::shape::{RootQdisc, cake_rate, diffserv_mode};
+use crate::sys::shape::{FqOptions, Owner, RootQdisc, ShapeState, cake_rate, diffserv_mode};
 use crate::sys::tc::Direction;
 use crate::topology::is_tunnel_name;
+
+/// The root qdisc a tunnel is to have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Root {
+    /// The kernel's default: none of wanderlan's.
+    Default,
+    /// wanderlan's cake at `rate` (bit/s; [`Change::SetShaper`]).
+    Cake {
+        rate: u64,
+        diffserv4: bool,
+        overhead: u16,
+    },
+    /// wanderlan's fq ([`Change::SetFq`]). (Nothing wants it yet: the
+    /// controller per tunnel will; until then the tests do.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    Fq(FqOptions),
+}
 
 /// The changes of the shapers. `going`: links this plan deletes.
 pub(super) fn shape_changes(
@@ -49,37 +72,101 @@ pub(super) fn shape_changes(
             continue;
         }
         let tunnel = desired.tunnels.iter().find(|t| t.name == link.name);
-        let want = tunnel.and_then(|t| t.shape);
-        // Four tins where VLANs have a class (in the program).
-        let diffserv4 = classes.contains(&link.name);
-        let dev = || link.name.clone();
-        // An overhead missing or wrong (put in place by a version that
-        // could not read the links then) is put right.
-        let overhead = tunnel.map_or(0, |t| t.encap.overhead());
-        let as_wanted = |bps, root: &RootQdisc| {
-            root.rate == Some(cake_rate(bps))
-                && (root.overhead.is_none() || root.overhead == Some(i32::from(overhead)))
-                && root
-                    .diffserv
-                    .is_none_or(|mode| mode == diffserv_mode(diffserv4))
+        let want = match tunnel.map(|t| (t, t.shape)) {
+            Some((t, Some(rate))) => Root::Cake {
+                rate,
+                // Four tins where VLANs have a class (in the program).
+                diffserv4: classes.contains(&link.name),
+                overhead: t.encap.overhead(),
+            },
+            _ => Root::Default,
         };
-        match (want, state.roots.get(&link.index)) {
-            // Someone else's: left alone.
-            (_, Some(root)) if !root.ours() => {}
-            (Some(bps), Some(root)) if as_wanted(bps, root) => {}
-            // A kernel without cake.
-            (Some(_), None) if state.unavailable.is_some() => {}
-            (Some(rate), _) => out.push(Change::SetShaper {
-                dev: dev(),
+        out.extend(root_change(
+            &link.name,
+            want,
+            state.roots.get(&link.index),
+            state,
+        ));
+    }
+    out
+}
+
+/// The change that gives tunnel `dev` the root qdisc it is to have
+/// (`want`) in place of the one it has (`have`; `None`: the kernel's
+/// default), if any. One of someone else is left alone. One of wanderlan's
+/// takes the place of the other in one request (the tunnel is never
+/// without either in between). One whose module the kernel lacks
+/// (`state.unavailable`, `state.fq_unavailable`) is not put in place: the
+/// tunnel is left as where none of wanderlan's is wanted.
+pub(super) fn root_change(
+    dev: &str,
+    want: Root,
+    have: Option<&RootQdisc>,
+    state: &ShapeState,
+) -> Option<Change> {
+    let owner = have.map_or(Owner::Default, RootQdisc::owner);
+    // (Where it is there, so is its module.)
+    let lacking = match want {
+        Root::Default => false,
+        Root::Cake { .. } => owner != Owner::Cake && state.unavailable.is_some(),
+        Root::Fq(_) => owner != Owner::Fq && state.fq_unavailable.is_some(),
+    };
+    let want = if lacking { Root::Default } else { want };
+    let dev = dev.to_string();
+    match (want, owner) {
+        // Someone else's: left alone.
+        (_, Owner::Foreign) | (Root::Default, Owner::Default) => None,
+        (Root::Default, Owner::Cake) => Some(Change::DelShaper { dev }),
+        (Root::Default, Owner::Fq) => Some(Change::DelFq { dev }),
+        (
+            Root::Cake {
                 rate,
                 diffserv4,
                 overhead,
-            }),
-            (None, Some(_)) => out.push(Change::DelShaper { dev: dev() }),
-            (None, None) => {}
-        }
+            },
+            Owner::Cake,
+        ) if have.is_some_and(|r| cake_as_wanted(r, rate, diffserv4, overhead)) => None,
+        // In the place of the kernel's default or of wanderlan's fq, or
+        // changed in place.
+        (
+            Root::Cake {
+                rate,
+                diffserv4,
+                overhead,
+            },
+            _,
+        ) => Some(Change::SetShaper {
+            dev,
+            rate,
+            diffserv4,
+            overhead,
+        }),
+        (Root::Fq(options), Owner::Fq) if have.is_some_and(|r| r.fq == Some(options)) => None,
+        // In the place of the kernel's default or of wanderlan's cake, or
+        // changed in place.
+        (Root::Fq(options), _) => Some(Change::SetFq { dev, options }),
     }
-    out
+}
+
+/// Why the kernel lacks the module of the root qdisc `change` is about
+/// (cake's, fq's), once that turned out; `None` for any other change.
+pub(super) fn module_missing<'a>(change: &Change, state: &'a ShapeState) -> Option<&'a str> {
+    match change {
+        Change::SetShaper { .. } | Change::DelShaper { .. } => state.unavailable.as_deref(),
+        Change::SetFq { .. } | Change::DelFq { .. } => state.fq_unavailable.as_deref(),
+        _ => None,
+    }
+}
+
+/// wanderlan's cake `root` is as wanted: its rate, its tins and the
+/// overhead of the tunnel (one missing or wrong, put in place by a version
+/// that could not read the links then, is put right).
+fn cake_as_wanted(root: &RootQdisc, rate: u64, diffserv4: bool, overhead: u16) -> bool {
+    root.rate == Some(cake_rate(rate))
+        && (root.overhead.is_none() || root.overhead == Some(i32::from(overhead)))
+        && root
+            .diffserv
+            .is_none_or(|mode| mode == diffserv_mode(diffserv4))
 }
 
 /// The shapers that are left out, and why, for the log: where a root
@@ -91,7 +178,7 @@ pub(super) fn left_out(desired: &Desired, actual: &Actual) -> Vec<String> {
         .filter_map(|t| {
             let link = actual.links.get(&t.name)?;
             let root = actual.shape.roots.get(&link.index)?;
-            (!root.ours()).then(|| {
+            (root.owner() == Owner::Foreign).then(|| {
                 format!(
                     "{}: a root qdisc of someone else is on it ({}); its shaper (shape) is left out, wanderlan will not touch it",
                     t.name,

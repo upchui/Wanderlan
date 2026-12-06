@@ -234,7 +234,9 @@ What it does is constants in
   each tunnel interface, handle `574c:` (`tc qdisc show dev <tunnel>`:
   `qdisc cake 574c: root … bandwidth … besteffort … nonat`). It goes with
   the tunnel, and with `shape = "off"`; a root qdisc with another handle
-  is someone else's and is never replaced or removed;
+  is someone else's and is never replaced or removed (but an `fq` with
+  handle `5746:`: wanderlan's own, for a pacing of the tunnels that
+  nothing puts in place yet);
 * with `tcp_congestion = "bbr"` (the default, see
   [Performance](performance.md#tcp-of-the-box-itself)): `bbr` as the TCP
   congestion control of its network namespace

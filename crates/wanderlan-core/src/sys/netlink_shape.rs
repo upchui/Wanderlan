@@ -10,7 +10,7 @@ use rtnetlink::packet_route::tc::{TcAttribute, TcHandle, TcMessage, TcOption, Tc
 use super::netlink::Netlink;
 use super::netlink_tc::errno;
 use super::shape::{
-    CAKE_HANDLE, CAKE_KIND, FQ_HANDLE, FQ_KIND, FqOptions, QdiscCounts, RootQdisc, ShapeOps,
+    CAKE_HANDLE, CAKE_KIND, FQ_HANDLE, FQ_KIND, FqOptions, Owner, QdiscCounts, RootQdisc, ShapeOps,
     ShapeState, cake_options, diffserv_of, ecn_marks_of, fq_of, fq_options, overhead_of, rate_of,
 };
 use super::{SysError, SysResult};
@@ -188,15 +188,15 @@ impl Netlink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Removes the root qdisc of `msg` from interface `index` (`what`: for
-    /// the error), where it is the root with its handle and kind (the
-    /// kernel checks both); `ours` tells it in a state read afterwards.
+    /// Removes the root qdisc of `msg` (wanderlan's of `owner`) from
+    /// interface `index` (`what`: for the error), where it is the root with
+    /// its handle and kind (the kernel checks both).
     async fn del_root(
         &self,
         what: &str,
         index: u32,
         msg: TcMessage,
-        ours: fn(&RootQdisc) -> bool,
+        owner: Owner,
     ) -> SysResult<()> {
         // Where another one is the root (the default too), the kernel
         // answers EINVAL: none of ours is there, done.
@@ -211,7 +211,9 @@ impl Netlink {
             Err(e) if matches!(errno(&e), Some(ENOENT | ENODEV)) => Ok(()),
             Err(e) if errno(&e) == Some(EINVAL) => {
                 let state = self.shape_state().await;
-                if state.error.is_none() && state.roots.get(&index).is_none_or(|r| !ours(r)) {
+                if state.error.is_none()
+                    && state.roots.get(&index).is_none_or(|r| r.owner() != owner)
+                {
                     Ok(())
                 } else {
                     Err(e)
@@ -286,7 +288,7 @@ impl ShapeOps for Netlink {
             "remove the shaper (cake)",
             index,
             cake_message(index)?,
-            RootQdisc::ours,
+            Owner::Cake,
         )
         .await
     }
@@ -323,7 +325,7 @@ impl ShapeOps for Netlink {
             "remove the pacer (fq)",
             index,
             fq_message(index)?,
-            RootQdisc::our_fq,
+            Owner::Fq,
         )
         .await
     }
@@ -393,7 +395,7 @@ mod tests {
                     return;
                 }
                 let ours = root().await.unwrap();
-                assert!(ours.ours(), "{ours:?}");
+                assert_eq!(ours.owner(), Owner::Cake, "{ours:?}");
                 // The counts of a root qdisc of its own, the same in both.
                 let state = net.shape_state().await;
                 assert_eq!(
@@ -496,7 +498,7 @@ mod tests {
                     return;
                 }
                 let fq = root().await.unwrap();
-                assert_eq!((fq.kind.as_str(), fq.handle), (FQ_KIND, FQ_HANDLE));
+                assert_eq!(fq.owner(), Owner::Fq, "{fq:?}");
                 assert_eq!(fq.fq, Some(options));
                 assert_eq!((fq.rate, fq.counts.ecn_marks), (None, None));
                 // Changed in place, and back.
@@ -516,11 +518,11 @@ mod tests {
                 match net.set_shaper(a, 100_000_000, false, None).await {
                     Ok(()) => {
                         let cake = root().await.unwrap();
-                        assert!(cake.ours(), "{cake:?}");
+                        assert_eq!(cake.owner(), Owner::Cake, "{cake:?}");
                         assert_eq!(cake.rate, Some(12_500_000));
                         net.set_fq(a, options).await.unwrap();
-                        assert_eq!(root().await.unwrap().fq, Some(options));
-                        assert!(!root().await.unwrap().ours(), "no cake left");
+                        let fq = root().await.unwrap();
+                        assert_eq!((fq.owner(), fq.fq), (Owner::Fq, Some(options)));
                     }
                     Err(e) => {
                         let state = net.shape_state().await;

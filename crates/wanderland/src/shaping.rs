@@ -20,7 +20,7 @@ use wanderlan_core::api::{ShaperStatus, SpeedRun, Speedtest};
 use wanderlan_core::config::{SHAPE_AUTO_PERCENT, Shape, format_rate};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::mtu::Encap;
-use wanderlan_core::sys::shape::ShapeState;
+use wanderlan_core::sys::shape::{Owner, ShapeState};
 
 use crate::daemon::Input;
 
@@ -228,9 +228,12 @@ impl Tunnel {
             note: Some(text),
             ..ShaperStatus::default()
         };
-        let root = index.and_then(|i| state.roots.get(&i));
+        // (wanderlan's fq, the pacer, is no shaper.)
+        let root = index
+            .and_then(|i| state.roots.get(&i))
+            .filter(|r| r.owner() != Owner::Fq);
         match (root, self.measured) {
-            (Some(root), _) if !root.ours() => note(format!(
+            (Some(root), _) if root.owner() == Owner::Foreign => note(format!(
                 "a root qdisc of someone else is on {} ({}): wanderlan leaves it alone",
                 self.port,
                 root.describe()
@@ -264,7 +267,7 @@ impl Tunnel {
 mod tests {
     use wanderlan_core::api::SpeedRun;
     use wanderlan_core::mtu::Family;
-    use wanderlan_core::sys::shape::{CAKE_HANDLE, QdiscCounts, RootQdisc};
+    use wanderlan_core::sys::shape::{CAKE_HANDLE, FQ_HANDLE, FqOptions, QdiscCounts, RootQdisc};
 
     use super::*;
 
@@ -443,6 +446,18 @@ mod tests {
             t.status(&state, Some(7)).text(),
             "cake at 450mbit (90 % of 500mbit measured); 3 packets dropped, 7 marked with ECN"
         );
+        // wanderlan's fq, the pacer, is no shaper (nor its drops a shaper's).
+        let pacer = RootQdisc {
+            kind: "fq".into(),
+            handle: FQ_HANDLE,
+            rate: None,
+            overhead: None,
+            diffserv: None,
+            fq: Some(FqOptions::default()),
+            ..ours.clone()
+        };
+        state.roots.insert(7, pacer);
+        assert_eq!(t.status(&state, Some(7)).text(), "none: not in place yet");
         let theirs = RootQdisc {
             kind: "fq_codel".into(),
             handle: 0x1_0000,

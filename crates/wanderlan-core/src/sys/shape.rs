@@ -18,11 +18,12 @@
 //! packet of 106) would count for less than half of what it takes on the
 //! way.
 //!
-//! wanderlan knows its own qdisc by its handle ([`CAKE_HANDLE`], `574c:`,
-//! "WL") and kind: any other root qdisc but the kernel's default (handle 0)
-//! is someone else's and is never replaced or removed. The BPF programs of
-//! the tunnel run on the egress of its `clsact` qdisc, before the root
-//! qdisc: both are independent of each other.
+//! wanderlan knows its own qdiscs by handle and kind ([`Owner`]): its cake
+//! ([`CAKE_HANDLE`], `574c:`, "WL") and its fq (below). Any other root
+//! qdisc but the kernel's default (handle 0) is someone else's and is never
+//! replaced or removed. The BPF programs of the tunnel run on the egress of
+//! its `clsact` qdisc, before the root qdisc: both are independent of each
+//! other.
 //!
 //! The pacer of a tunnel, for the controller per tunnel, will be
 //! wanderlan's `fq` ([`FQ_HANDLE`], `5746:`, "WF"; [`FqOptions`]): it sends
@@ -135,6 +136,20 @@ impl Default for FqOptions {
     }
 }
 
+/// Whose the root qdisc of an interface is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// No one's: the kernel's default (handle 0, not in
+    /// [`ShapeState::roots`]).
+    Default,
+    /// wanderlan's cake, the shaper ([`CAKE_HANDLE`]).
+    Cake,
+    /// wanderlan's fq, the pacer ([`FQ_HANDLE`]).
+    Fq,
+    /// Someone else's: never replaced or removed.
+    Foreign,
+}
+
 /// The root qdisc of an interface, other than the kernel's default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootQdisc {
@@ -156,14 +171,14 @@ pub struct RootQdisc {
 }
 
 impl RootQdisc {
-    /// It is wanderlan's ([`CAKE_HANDLE`], cake).
-    pub fn ours(&self) -> bool {
-        self.kind == CAKE_KIND && self.handle == CAKE_HANDLE
-    }
-
-    /// It is wanderlan's fq ([`FQ_HANDLE`], fq).
-    pub fn our_fq(&self) -> bool {
-        self.kind == FQ_KIND && self.handle == FQ_HANDLE
+    /// Whose it is, by its handle and kind (a cake or fq with another
+    /// handle is someone else's).
+    pub fn owner(&self) -> Owner {
+        match (self.kind.as_str(), self.handle) {
+            (CAKE_KIND, CAKE_HANDLE) => Owner::Cake,
+            (FQ_KIND, FQ_HANDLE) => Owner::Fq,
+            _ => Owner::Foreign,
+        }
     }
 
     /// As tc names it: `fq_codel 1:`.
@@ -475,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn ours_is_known_by_handle_and_kind() {
+    fn the_owner_is_known_by_handle_and_kind() {
         let root = |kind: &str, handle| RootQdisc {
             kind: kind.into(),
             handle,
@@ -485,9 +500,17 @@ mod tests {
             fq: None,
             counts: QdiscCounts::default(),
         };
-        assert!(root("cake", CAKE_HANDLE).ours());
-        assert!(!root("cake", 0x8001_0000).ours(), "a cake of someone else");
-        assert!(!root("fq_codel", CAKE_HANDLE).ours());
+        assert_eq!(root("cake", CAKE_HANDLE).owner(), Owner::Cake);
+        assert_eq!(root("fq", FQ_HANDLE).owner(), Owner::Fq);
+        for (kind, handle, why) in [
+            ("cake", 0x8001_0000, "a cake of someone else"),
+            ("fq", 0x8001_0000, "an fq of someone else"),
+            ("fq_codel", CAKE_HANDLE, "another kind with the handle"),
+            ("cake", FQ_HANDLE, "the handle of the other"),
+            ("fq", CAKE_HANDLE, "the handle of the other"),
+        ] {
+            assert_eq!(root(kind, handle).owner(), Owner::Foreign, "{why}");
+        }
         assert_eq!(root("cake", CAKE_HANDLE).describe(), "cake 574c:");
         assert_eq!(root("htb", 0x1_0000).describe(), "htb 1:");
     }
