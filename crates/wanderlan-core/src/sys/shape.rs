@@ -57,7 +57,8 @@ const TCA_CAKE_STATS_TIN_STATS: u16 = 10;
 /// `TCA_CAKE_TIN_STATS_ECN_MARKED_PACKETS` (u32).
 const TCA_CAKE_TIN_STATS_ECN_MARKED_PACKETS: u16 = 8;
 
-/// What a root qdisc counted.
+/// What a root qdisc counted. The counters of `TCA_STATS_QUEUE` have 32
+/// bits in the kernel and wrap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QdiscCounts {
     /// Packets dropped (`TCA_STATS_QUEUE`).
@@ -65,6 +66,13 @@ pub struct QdiscCounts {
     /// Packets cake marked with ECN instead of dropping them (its
     /// statistics, summed over its tins); `None` for other qdiscs.
     pub ecn_marks: Option<u64>,
+    /// Packets put back because the card would not take them: its send
+    /// queue was full (`TCA_STATS_QUEUE`; an `mq` sums those of its
+    /// queues).
+    pub requeues: u64,
+    /// Packets over the qdisc's limit (`TCA_STATS_QUEUE`; a shaper's
+    /// throttling).
+    pub overlimits: u64,
 }
 
 /// The root qdisc of an interface, other than the kernel's default.
@@ -97,12 +105,16 @@ impl RootQdisc {
     }
 }
 
-/// The root qdiscs of the interfaces, as far as the shaper cares.
+/// The root qdiscs of the interfaces, as far as the shaper cares, and
+/// what each counted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShapeState {
     /// The root qdiscs other than the kernel's default (handle 0), by
     /// interface index.
     pub roots: BTreeMap<u32, RootQdisc>,
+    /// What the root qdisc of every interface counted, the kernel's default
+    /// too (`wanderlan perf`), by interface index.
+    pub queues: BTreeMap<u32, QdiscCounts>,
     /// Why they could not be read: nothing of the shapers is changed then.
     pub error: Option<String>,
     /// Why this kernel has no cake (module `sch_cake`), once that turned

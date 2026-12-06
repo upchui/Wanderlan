@@ -236,6 +236,12 @@ is 1.2.x.
   single receive queue is a hint only while tunnels carry traffic. In a
   Proxmox VM with one queue, `rps_trunk = "on"` carried 1120 instead of
   788 Mbit/s with four flows.
+- `wanderlan perf` names a transport or trunk card whose send queue was
+  full: the requeues of its root qdisc, an mq with all its queues, at
+  least 100 per second and 5 per 1000 packets sent. In a VM it points to
+  Multiqueue and the host's vhost, on a card to a larger ring or more
+  queues. In the lab VM the sending site's ens18 requeued 12.6-14.3k times
+  per run at four flows.
 
 ## [1.1.0] - 2026-11-30
 

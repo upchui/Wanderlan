@@ -48,6 +48,50 @@ fn value_of(nla: &impl Nla) -> Vec<u8> {
     out
 }
 
+/// The kind of a qdisc of a dump.
+fn kind_of(q: &TcMessage) -> Option<String> {
+    q.attributes.iter().find_map(|a| match a {
+        TcAttribute::Kind(k) => Some(k.clone()),
+        _ => None,
+    })
+}
+
+/// What a qdisc of a dump counted (the ECN marks of cake where `cake`).
+fn counts_of(q: &TcMessage, cake: bool) -> QdiscCounts {
+    let mut counts = QdiscCounts::default();
+    for attribute in &q.attributes {
+        let TcAttribute::Stats2(stats) = attribute else {
+            continue;
+        };
+        for s in stats {
+            match s {
+                TcStats2::Queue(queue) => {
+                    counts.drops = u64::from(queue.drops);
+                    counts.requeues = u64::from(queue.requeues);
+                    counts.overlimits = u64::from(queue.overlimits);
+                }
+                TcStats2::App(TcXstats::Other(bytes)) if cake => {
+                    counts.ecn_marks = ecn_marks_of(bytes);
+                }
+                _ => {}
+            }
+        }
+    }
+    counts
+}
+
+/// What the root qdisc of an interface counted, from a dump, the kernel's
+/// default too (an `mq` sums its queues as the kernel dumps it): its
+/// interface and its counts.
+fn queue_of(q: &TcMessage) -> Option<(u32, QdiscCounts)> {
+    if u32::from(q.header.parent) != TC_H_ROOT {
+        return None;
+    }
+    let index = u32::try_from(q.header.index).ok()?;
+    let cake = kind_of(q).is_some_and(|k| k == CAKE_KIND);
+    Some((index, counts_of(q, cake)))
+}
+
 /// A root qdisc other than the kernel's default, from a dump: its
 /// interface and what it is.
 fn root_of(q: &TcMessage) -> Option<(u32, RootQdisc)> {
@@ -56,10 +100,7 @@ fn root_of(q: &TcMessage) -> Option<(u32, RootQdisc)> {
         return None;
     }
     let index = u32::try_from(q.header.index).ok()?;
-    let kind = q.attributes.iter().find_map(|a| match a {
-        TcAttribute::Kind(k) => Some(k.clone()),
-        _ => None,
-    })?;
+    let kind = kind_of(q)?;
     let cake = kind == CAKE_KIND;
     let mut root = RootQdisc {
         kind,
@@ -67,34 +108,22 @@ fn root_of(q: &TcMessage) -> Option<(u32, RootQdisc)> {
         rate: None,
         overhead: None,
         diffserv: None,
-        counts: QdiscCounts::default(),
+        counts: counts_of(q, cake),
     };
     for attribute in &q.attributes {
-        match attribute {
-            // (The options of a kind the crate does not know come as one
-            // attribute.)
-            TcAttribute::Options(options) if cake => {
-                for o in options {
-                    if let TcOption::Other(nla) = o {
-                        let value = value_of(nla);
-                        root.rate = root.rate.or(rate_of(&value));
-                        root.overhead = root.overhead.or(overhead_of(&value));
-                        root.diffserv = root.diffserv.or(diffserv_of(&value));
-                    }
+        // (The options of a kind the crate does not know come as one
+        // attribute.)
+        if let TcAttribute::Options(options) = attribute
+            && cake
+        {
+            for o in options {
+                if let TcOption::Other(nla) = o {
+                    let value = value_of(nla);
+                    root.rate = root.rate.or(rate_of(&value));
+                    root.overhead = root.overhead.or(overhead_of(&value));
+                    root.diffserv = root.diffserv.or(diffserv_of(&value));
                 }
             }
-            TcAttribute::Stats2(stats) => {
-                for s in stats {
-                    match s {
-                        TcStats2::Queue(queue) => root.counts.drops = u64::from(queue.drops),
-                        TcStats2::App(TcXstats::Other(bytes)) if cake => {
-                            root.counts.ecn_marks = ecn_marks_of(bytes);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
         }
     }
     Some((index, root))
@@ -148,6 +177,7 @@ impl ShapeOps for Netlink {
         {
             Ok(qdiscs) => ShapeState {
                 roots: qdiscs.iter().filter_map(root_of).collect(),
+                queues: qdiscs.iter().filter_map(queue_of).collect(),
                 error: None,
                 unavailable,
             },
@@ -266,6 +296,12 @@ mod tests {
                         .is_some_and(|t| t.clsact)
                 };
                 assert_eq!(root().await, None, "the kernel's default");
+                // What the kernel's default counted is there all the same
+                // (noqueue: a veth has no queue of its own).
+                assert!(
+                    net.shape_state().await.queues.contains_key(&a),
+                    "the counts of the default root"
+                );
                 if let Err(e) = net.set_shaper(a, 100_000_000, false, None).await {
                     // A kernel without cake: it says so.
                     let state = net.shape_state().await;
@@ -275,6 +311,13 @@ mod tests {
                 }
                 let ours = root().await.unwrap();
                 assert!(ours.ours(), "{ours:?}");
+                // The counts of a root qdisc of its own, the same in both.
+                let state = net.shape_state().await;
+                assert_eq!(
+                    state.queues.get(&a),
+                    state.roots.get(&a).map(|r| &r.counts),
+                    "{state:?}"
+                );
                 assert_eq!(ours.rate, Some(12_500_000));
                 assert_eq!(ours.overhead, Some(0), "no tunnel: none");
                 assert_eq!(ours.counts.ecn_marks, Some(0), "one tin, nothing marked");

@@ -1535,6 +1535,7 @@ impl super::shape::ShapeOps for FakeNet {
         let s = self.lock();
         super::shape::ShapeState {
             roots: s.roots.clone(),
+            queues: std::collections::BTreeMap::new(),
             error: None,
             unavailable: s.cake_missing.then(|| "no cake".to_string()),
         }

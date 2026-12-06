@@ -5,10 +5,11 @@
 //! (softirq, and with traffic through WireGuard the other kernel time, where
 //! its workers run), in hard interrupts and waiting for the hypervisor
 //! (steal, all from `/proc/stat`), the backlogs of the cores
-//! (`/proc/net/softnet_stat`),
-//! the drops of the transport, trunk and tunnel interfaces, the tunnel
-//! packets split outside and put together (IP fragments, `/proc/net/snmp`,
-//! `/proc/net/snmp6`), the TCP segments of the box itself and the tunnel
+//! (`/proc/net/softnet_stat`), the requeues of the root qdiscs of the cards
+//! below the transport and the trunks (a full send queue), the drops of the
+//! transport, trunk and tunnel interfaces, the tunnel packets split outside
+//! and put together (IP fragments, `/proc/net/snmp`, `/proc/net/snmp6`),
+//! the TCP segments of the box itself and the tunnel
 //! traffic (as the tunnel interfaces count it, a bundle of segments once,
 //! and as WireGuard does, every datagram). Looked at once: the receive
 //! queues of the NICs the traffic comes in at, what the network cards take
@@ -22,7 +23,7 @@ use wanderlan_core::api::{Finding, FindingLevel, Perf};
 use wanderlan_core::config::{ConntrackSkip, RpsMode, format_rate};
 use wanderlan_core::mtu;
 use wanderlan_core::sys::linux::LinuxSystem;
-use wanderlan_core::sys::shape::{ShapeOps as _, ShapeState};
+use wanderlan_core::sys::shape::{QdiscCounts, ShapeOps as _, ShapeState};
 
 use crate::offload;
 use crate::tuning;
@@ -54,6 +55,14 @@ const RX_DROPPED: u64 = 10;
 /// TCP segments sent again in the window from which they count as losses
 /// (and at least one in a thousand sent).
 const RETRANSMITS: u64 = 10;
+/// Requeues per second of a card's root qdisc from which its send queue
+/// counts as full (with [`REQUEUES_PER_MILLE`]): a few bursts on a quiet
+/// card stay below.
+const REQUEUES: u64 = 100;
+/// Requeues per 1000 packets a card sent from which its send queue counts
+/// as full: a queue that stands in front of the card, not one that fills
+/// in bursts (below 1 in 1000).
+const REQUEUES_PER_MILLE: u64 = 5;
 /// Flags a generic CPU type of a VM lacks that cost per packet: PCID and
 /// INVPCID spare flushing the TLB at every system call and interrupt under
 /// PTI, AES-NI and AVX speed up the crypto.
@@ -346,6 +355,75 @@ fn links_since(
         .filter_map(|(n, now)| {
             let before = *before.get(&n)?;
             Some((n, now.since(before)))
+        })
+        .collect()
+}
+
+/// A card below the transport or a trunk, whose send queue `perf` watches
+/// ([`send_queue_findings`]).
+#[derive(Debug, Clone, Default)]
+struct SendQueue {
+    /// Its interface.
+    nic: String,
+    /// A virtio device of a VM.
+    virtio: bool,
+    /// What its root qdisc counted when the watching began.
+    before: QdiscCounts,
+    /// And when it ended.
+    after: QdiscCounts,
+    /// The packets it sent meanwhile.
+    sent: u64,
+}
+
+/// What a counter of 32 bits (those of a qdisc) counted from `before` to
+/// `now`, across a wrap.
+fn counted32(before: u64, now: u64) -> u64 {
+    let low = |v: u64| u32::try_from(v & u64::from(u32::MAX)).unwrap_or_default();
+    u64::from(low(now).wrapping_sub(low(before)))
+}
+
+/// The cards whose send queue was full while watching (`seconds`): the
+/// qdisc took a packet out, but the card would not take it (its ring was
+/// full, or the host of a VM did not drain it), and put it back
+/// (`requeues`), at least [`REQUEUES`] per second and
+/// [`REQUEUES_PER_MILLE`] of what the card sent. Its drops and overlimits
+/// are named with it: CoDel drops where the card is the bottleneck, which
+/// is its job.
+fn send_queue_findings(cards: &[SendQueue], seconds: u32, cpus: u32) -> Vec<Finding> {
+    cards
+        .iter()
+        .filter_map(|c| {
+            let requeues = counted32(c.before.requeues, c.after.requeues);
+            if requeues < REQUEUES * u64::from(seconds.max(1))
+                || requeues * 1000 < REQUEUES_PER_MILLE * c.sent
+            {
+                return None;
+            }
+            let nic = &c.nic;
+            let mut what = format!("{} per 1000 sent", requeues * 1000 / c.sent.max(1));
+            let drops = counted32(c.before.drops, c.after.drops);
+            if drops > 0 {
+                what.push_str(&format!("; its qdisc dropped {drops}"));
+            }
+            let overlimits = counted32(c.before.overlimits, c.after.overlimits);
+            if overlimits > 0 {
+                what.push_str(&format!("; over its limit {overlimits} times"));
+            }
+            Some(Finding {
+                level: FindingLevel::Hint,
+                text: format!(
+                    "{nic} could not send as fast as the box handed it packets: its send queue was full {requeues} times while watching ({what})"
+                ),
+                fix: Some(if c.virtio {
+                    format!(
+                        "in Proxmox \"Multiqueue\" = {cpus} on this network device (a send queue, and a vhost thread of the host, per vCPU); the vhost thread of this queue may lack CPU time on the host (`top -H` there: vhost-<pid>); the transmit ring of the tap backend stays at 256"
+                    )
+                } else {
+                    format!(
+                        "a larger transmit ring: `ethtool -g {nic}` shows the largest, `ethtool -G {nic} tx <that>` sets it; more queues: `ethtool -L {nic} combined {cpus}`"
+                    )
+                }),
+            })
         })
         .collect()
 }
@@ -848,23 +926,26 @@ pub struct Input {
     pub rps_tunnel: RpsMode,
     /// The setting `skip_conntrack`.
     pub skip_conntrack: ConntrackSkip,
-    /// With the setting `shape` on: the system to read the shapers from,
-    /// and the tunnels.
-    pub shapers: Option<(LinuxSystem, Vec<crate::shaping::Tunnel>)>,
+    /// The system to read the root qdiscs from (what they counted, the
+    /// shapers).
+    pub sys: Option<LinuxSystem>,
+    /// With the setting `shape` on: the tunnels.
+    pub shapers: Option<Vec<crate::shaping::Tunnel>>,
 }
 
-/// The root qdiscs, and the interface of each tunnel (with the setting
-/// `shape` on).
+/// The root qdiscs (what they counted, the shapers), and the interface
+/// index of each of `names` (the cards below the transport and the trunks,
+/// the tunnels with the setting `shape` on).
 async fn read_shapes(
-    shapers: Option<&(LinuxSystem, Vec<crate::shaping::Tunnel>)>,
+    sys: Option<&LinuxSystem>,
+    names: &BTreeSet<String>,
 ) -> Option<(ShapeState, BTreeMap<String, u32>)> {
-    let (sys, tunnels) = shapers?;
-    let state = sys.shape_state().await;
-    let indexes = tunnels
+    let state = sys?.shape_state().await;
+    let indexes = names
         .iter()
-        .filter_map(|t| {
-            let index = std::fs::read_to_string(format!("/sys/class/net/{}/ifindex", t.port));
-            Some((t.port.clone(), index.ok()?.trim().parse().ok()?))
+        .filter_map(|n| {
+            let index = std::fs::read_to_string(format!("/sys/class/net/{n}/ifindex"));
+            Some((n.clone(), index.ok()?.trim().parse().ok()?))
         })
         .collect();
     Some((state, indexes))
@@ -935,13 +1016,37 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         .chain(&input.tunnels)
         .cloned()
         .collect();
+    // The NICs below a VLAN interface or bond of the transport: their queues
+    // and RPS are what counts (see `tuning::real_nics`).
+    let mut underlay: Vec<String> = input
+        .underlay
+        .iter()
+        .flat_map(|n| tuning::real_nics(n))
+        .collect();
+    underlay.sort();
+    underlay.dedup();
+    // Those of the trunks the same way.
+    let mut trunk_nics: Vec<String> = input
+        .trunks
+        .iter()
+        .flat_map(|n| tuning::real_nics(n))
+        .collect();
+    trunk_nics.sort();
+    trunk_nics.dedup();
+    // Their send queues: a VLAN interface or bond has no qdisc of its own.
+    let cards: BTreeSet<String> = underlay.iter().chain(&trunk_nics).cloned().collect();
     // Counted for their rates only, never judged for drops: the WireGuard
     // devices (one drops what waits for a peer that is offline, on an idle
-    // box too).
-    let counted: BTreeSet<String> = input.wireguard.iter().cloned().collect();
+    // box too) and the packets the cards send.
+    let counted: BTreeSet<String> = input.wireguard.iter().chain(&cards).cloned().collect();
+    let qdiscs: BTreeSet<String> = cards
+        .iter()
+        .cloned()
+        .chain(input.shapers.iter().flatten().map(|t| t.port.clone()))
+        .collect();
     // The TCP of a speed test runs between the boxes themselves.
     let tests0 = crate::speedtest::tests();
-    let shapes0 = read_shapes(input.shapers.as_ref()).await;
+    let shapes0 = read_shapes(input.sys.as_ref(), &qdiscs).await;
     let (cpu0, softnet0, snmp0) = (CpuTimes::now(), Softnet::now(), snmp());
     let (links0, counted0) = (links_now(&names), links_now(&counted));
     // What the network cards take over, read while watching (it may wait
@@ -950,7 +1055,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let offloads = tokio::task::spawn_blocking(move || offload::gather(&peers));
     tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
     let offloads = offloads.await.unwrap_or_default();
-    let shapes1 = read_shapes(input.shapers.as_ref()).await;
+    let shapes1 = read_shapes(input.sys.as_ref(), &qdiscs).await;
     let tests1 = crate::speedtest::tests();
     let testing = tests0.0 || tests1.0 || tests0.1 != tests1.1;
     let (cpu1, softnet1, snmp1) = (CpuTimes::now(), Softnet::now(), snmp());
@@ -975,23 +1080,6 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     // Advice that holds only under load waits for traffic.
     let loaded = per_second >= LITTLE_TRAFFIC;
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    // The NICs below a VLAN interface or bond of the transport: their queues
-    // and RPS are what counts (see `tuning::real_nics`).
-    let mut underlay: Vec<String> = input
-        .underlay
-        .iter()
-        .flat_map(|n| tuning::real_nics(n))
-        .collect();
-    underlay.sort();
-    underlay.dedup();
-    // Those of the trunks the same way.
-    let mut trunk_nics: Vec<String> = input
-        .trunks
-        .iter()
-        .flat_map(|n| tuning::real_nics(n))
-        .collect();
-    trunk_nics.sort();
-    trunk_nics.dedup();
     let virtio: BTreeSet<&String> = underlay
         .iter()
         .chain(&trunk_nics)
@@ -1208,6 +1296,24 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
         });
     }
 
+    // Full send queues of the cards below the transport and the trunks.
+    if let (Some((before, indexes)), Some((after, _))) = (&shapes0, &shapes1) {
+        let queues: Vec<SendQueue> = cards
+            .iter()
+            .filter_map(|nic| {
+                let index = indexes.get(nic)?;
+                Some(SendQueue {
+                    nic: nic.clone(),
+                    virtio: virtio.contains(nic),
+                    before: *before.queues.get(index)?,
+                    after: *after.queues.get(index)?,
+                    sent: counted.get(nic).map_or(0, |l| l.tx),
+                })
+            })
+            .collect();
+        findings.extend(send_queue_findings(&queues, seconds, cpus));
+    }
+
     // Split outside.
     let made = delta("Ip.FragCreates") + delta("Ip6FragCreates");
     let joined = delta("Ip.ReasmReqds") + delta("Ip6ReasmReqds");
@@ -1310,7 +1416,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     }
 
     // The shapers of the tunnels.
-    if let (Some((_, tunnels)), Some(before), Some(after)) = (&input.shapers, &shapes0, &shapes1) {
+    if let (Some(tunnels), Some(before), Some(after)) = (&input.shapers, &shapes0, &shapes1) {
         findings.extend(shaper_findings(tunnels, before, after));
     }
 
@@ -1709,7 +1815,7 @@ mod tests {
     #[test]
     fn the_shapers_are_watched() {
         use wanderlan_core::config::Shape;
-        use wanderlan_core::sys::shape::{CAKE_HANDLE, QdiscCounts, RootQdisc};
+        use wanderlan_core::sys::shape::{CAKE_HANDLE, RootQdisc};
         let tunnel = |port: &str, peer: &str| crate::shaping::Tunnel {
             port: port.into(),
             peer: peer.into(),
@@ -1727,6 +1833,7 @@ mod tests {
             counts: QdiscCounts {
                 drops,
                 ecn_marks: Some(marks),
+                ..QdiscCounts::default()
             },
         };
         let state = |drops, marks| ShapeState {
@@ -1747,6 +1854,85 @@ mod tests {
                 "Tunnel to \"a\" (vxa): shaped to 100mbit (cake, shape = auto); while watching 3 packets dropped, 4 marked with ECN",
                 "Tunnel to \"b\" (vxb): no shaper (shape = auto): not measured yet (`wanderlan speedtest b`)",
             ]
+        );
+    }
+
+    /// A card whose send queue was full while watching: the requeues of
+    /// its root qdisc. The uplink of the sending site of a Proxmox lab
+    /// (virtio, one queue) over 10 s.
+    #[test]
+    fn a_full_send_queue_is_named() {
+        let card = |nic: &str, virtio: bool, requeues: u64, drops: u64, sent: u64| SendQueue {
+            nic: nic.into(),
+            virtio,
+            before: QdiscCounts {
+                requeues: 1000,
+                drops: 5,
+                ..QdiscCounts::default()
+            },
+            after: QdiscCounts {
+                requeues: 1000 + requeues,
+                drops: 5 + drops,
+                ..QdiscCounts::default()
+            },
+            sent,
+        };
+        // Four flows: 12660 requeues, about 1.1 million packets sent.
+        let found = send_queue_findings(&[card("ens18", true, 12_660, 2, 1_120_000)], 10, 4);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            (found[0].level, found[0].text.as_str()),
+            (
+                FindingLevel::Hint,
+                "ens18 could not send as fast as the box handed it packets: its send queue was full 12660 times while watching (11 per 1000 sent; its qdisc dropped 2)"
+            )
+        );
+        assert!(
+            found[0]
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("\"Multiqueue\" = 4") && f.contains("vhost")),
+            "{found:?}"
+        );
+        // One flow (569 of 636019, in bursts) and an idle card: nothing.
+        assert!(
+            send_queue_findings(
+                &[
+                    card("ens18", true, 569, 0, 636_019),
+                    card("ens19", true, 0, 0, 12)
+                ],
+                10,
+                4
+            )
+            .is_empty()
+        );
+        // A card of a box that is no VM: a larger ring.
+        let found = send_queue_findings(&[card("eth0", false, 12_660, 0, 1_120_000)], 10, 4);
+        assert!(
+            found[0]
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("`ethtool -G eth0 tx <that>`")),
+            "{found:?}"
+        );
+        // The counters have 32 bits and wrap.
+        let wrapped = SendQueue {
+            before: QdiscCounts {
+                requeues: u64::from(u32::MAX) - 99,
+                ..QdiscCounts::default()
+            },
+            after: QdiscCounts {
+                requeues: 12_560,
+                ..QdiscCounts::default()
+            },
+            ..card("ens18", true, 0, 0, 1_120_000)
+        };
+        let found = send_queue_findings(&[wrapped], 10, 4);
+        assert!(
+            found
+                .first()
+                .is_some_and(|f| f.text.contains("full 12660 times")),
+            "{found:?}"
         );
     }
 

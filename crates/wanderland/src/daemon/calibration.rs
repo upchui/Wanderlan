@@ -605,6 +605,7 @@ impl Controller {
             underlay: self.underlay_nics.iter().cloned().collect(),
             conntrack: self.runtime.conntrack,
             bridge_netfilter: bridge_netfilter_warning(),
+            sys: Some(self.sys.clone()),
             ..crate::perf::Input::default()
         };
         if let Some(cfg) = &self.config {
@@ -648,7 +649,7 @@ impl Controller {
                     .iter()
                     .map(|t| self.shaper_of(cfg, t))
                     .collect();
-                input.shapers = Some((self.sys.clone(), tunnels));
+                input.shapers = Some(tunnels);
             }
             input.pmtu = self
                 .runtime

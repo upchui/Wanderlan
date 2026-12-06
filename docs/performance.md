@@ -220,7 +220,9 @@ for an encrypted tunnel (1574 and 1634 over IPv6).
 and names what limits it, with what helps: the network work, hard
 interrupts and steal time of each core, every drop it can see (the backlogs
 of the cores, the transport, trunk and tunnel interfaces, fragments that
-were never put together), lost TCP segments of the box, the receive queues,
+were never put together), full send queues of the cards of the transport
+and the trunks (the requeues of their root qdisc), lost TCP segments of
+the box, the receive queues,
 a tunnel through NAT that carries most of the traffic (its packets all go
 to one queue and one core of the receiver; `rps_tunnel` spreads what comes
 after the unpacking), an endpoint on the box itself
@@ -376,7 +378,8 @@ In a Proxmox VM most of the limits are the VM's:
   machine version 7.1 on; `qm showcmd <vmid> --pretty | grep queue_size`
   shows it. With an older machine type: a newer one, or `qm set <vmid>
   -args '-global virtio-net-pci.rx_queue_size=1024'`. The transmit ring
-  stays at 256 with the tap backend (QEMU takes no more there).
+  stays at 256 with the tap backend (QEMU takes no more there); `wanderlan
+  perf` names a full one.
 * **The tap device on the host**: `ip -s link show tap<vmid>i<n>` (`net0`
   is `i0`). TX drops there are packets the guest did not take in time; the
   VM does not see them, only the retransmits they cause.

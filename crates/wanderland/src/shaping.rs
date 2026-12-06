@@ -413,6 +413,7 @@ mod tests {
             counts: QdiscCounts {
                 drops: 3,
                 ecn_marks: Some(7),
+                ..Default::default()
             },
         };
         let mut t = Tunnel {
