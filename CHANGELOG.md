@@ -285,7 +285,10 @@ is 1.2.x.
   show that). dhcpcd on the uplink of a VM cost about 3 % of a core at one
   flow (7 % of the busy time of the core that sent, about 0.5 µs per
   copy). It names the program where it can see it; otherwise `ss -0 -p`
-  does. wanderlan's own taps copy nothing the box sends and are left out.
+  does. Several such sockets on one interface are one finding with their
+  number: those of a fanout group (the workers of one program, such as an
+  IDS) share one copy, and `/proc/net/packet` lists each of them.
+  wanderlan's own taps copy nothing the box sends and are left out.
 - docs/performance.md has a section for test labs in VMs (Proxmox): the
   endpoint behind the trunk, fq on the test senders, repeated runs with
   several flows, Multiqueue, the host's drops (tap, firewall, dropwatch),

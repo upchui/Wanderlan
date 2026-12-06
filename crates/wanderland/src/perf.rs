@@ -608,15 +608,15 @@ fn packet_sockets(text: &str) -> Vec<PacketSocket> {
         .collect()
 }
 
-/// A packet socket for all protocols that copies what the box sends where
-/// it sends much (see [`taps`]).
+/// The packet sockets for all protocols on one interface that copy what
+/// the box sends where it sends much (see [`taps`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Tap {
-    /// Its inode.
-    inode: u64,
-    /// The interface it is bound to; `None`: all of them.
+    /// Their inodes.
+    inodes: Vec<u64>,
+    /// The interface they are bound to; `None`: all of them.
     iface: Option<String>,
-    /// The interface that sent the most of those it copies, and its packets
+    /// The interface that sent the most of those they copy, and its packets
     /// per second.
     busiest: (String, u64),
 }
@@ -625,28 +625,38 @@ struct Tap {
 /// packet an interface sends (`dev_queue_xmit_nit`, before the packet goes
 /// to the card; not for one that ignores outgoing packets, which
 /// `/proc/net/packet` does not show), where that sent at least [`TAP_TX`]
-/// per second (`sent`:
-/// interface index → name and packets per second, the transport and the
-/// trunks with their cards). One on all interfaces sees every one of them.
-/// Those of this process (`own`) are left out: its taps ignore what the box
-/// sends.
+/// per second (`sent`: interface index → name and packets per second, the
+/// transport and the trunks with their cards), by interface: those of one
+/// fanout group (the workers of one program) share one copy, and
+/// `/proc/net/packet` shows each of them as a socket of its own. One on all
+/// interfaces sees every one of them; those come last. Those of this
+/// process (`own`) are left out: its taps ignore what the box sends.
 fn taps(
     sockets: &[PacketSocket],
     own: &BTreeSet<u64>,
     sent: &BTreeMap<u32, (String, u64)>,
 ) -> Vec<Tap> {
-    sockets
+    let mut by_iface: BTreeMap<(bool, u32), Vec<u64>> = BTreeMap::new();
+    for s in sockets
         .iter()
         .filter(|s| s.proto == ETH_P_ALL && s.running && !own.contains(&s.inode))
-        .filter_map(|s| {
-            let busiest = if s.ifindex == 0 {
+    {
+        by_iface
+            .entry((s.ifindex == 0, s.ifindex))
+            .or_default()
+            .push(s.inode);
+    }
+    by_iface
+        .into_iter()
+        .filter_map(|((all, ifindex), inodes)| {
+            let busiest = if all {
                 sent.values().max_by_key(|(_, rate)| *rate)?
             } else {
-                sent.get(&s.ifindex)?
+                sent.get(&ifindex)?
             };
             (busiest.1 >= TAP_TX).then(|| Tap {
-                inode: s.inode,
-                iface: (s.ifindex != 0).then(|| busiest.0.clone()),
+                inodes,
+                iface: (!all).then(|| busiest.0.clone()),
                 busiest: busiest.clone(),
             })
         })
@@ -658,34 +668,66 @@ fn taps(
 fn tap_findings(taps: &[Tap], owners: &BTreeMap<u64, String>) -> Vec<Finding> {
     taps.iter()
         .map(|t| {
-            let owner = owners.get(&t.inode);
-            let who = owner.map_or("A program", String::as_str);
             let (card, rate) = &t.busiest;
-            // PACKET_IGNORE_OUTGOING spares the copies.
-            let unless =
-                "unless the socket ignores outgoing packets (/proc/net/packet does not show that)";
-            let text = match &t.iface {
-                Some(iface) => format!(
-                    "{who} holds a packet socket for all protocols on {iface}, which sent {rate} packets/s while watching: the kernel copies every packet the box sends there for it, {unless}"
+            let mut known: Vec<&str> = t
+                .inodes
+                .iter()
+                .filter_map(|i| owners.get(i).map(String::as_str))
+                .collect();
+            let unknown = known.len() < t.inodes.len();
+            known.sort_unstable();
+            known.dedup();
+            let place = t.iface.as_deref().unwrap_or("all interfaces");
+            // PACKET_IGNORE_OUTGOING spares the copies; a fanout group has
+            // one hook, which hands each packet to one of its sockets.
+            let (sockets, copies, unless) = match t.inodes.len() {
+                1 => (
+                    format!(
+                        "{} holds a packet socket for all protocols on {place}",
+                        known.first().copied().unwrap_or("A program")
+                    ),
+                    "for it",
+                    "unless the socket ignores outgoing packets",
                 ),
-                None => format!(
-                    "{who} holds a packet socket for all protocols on all interfaces ({card} sent {rate} packets/s while watching): the kernel copies every packet the box sends, on every interface (a tunnel packet up to three times), {unless}"
+                n => (
+                    format!("{n} packet sockets for all protocols are on {place}"),
+                    "for each, but once for all the sockets of a fanout group (the workers of one program, which `perf` cannot tell from separate programs)",
+                    "unless they ignore outgoing packets",
                 ),
+            };
+            let unless = format!("{unless} (/proc/net/packet does not show that)");
+            let text = if t.iface.is_some() {
+                format!(
+                    "{sockets}, which sent {rate} packets/s while watching: the kernel copies every packet the box sends there {copies}, {unless}"
+                )
+            } else {
+                format!(
+                    "{sockets} ({card} sent {rate} packets/s while watching): the kernel copies every packet the box sends, on every interface (a tunnel packet up to three times), {copies}, {unless}"
+                )
             };
             let on = t
                 .iface
                 .as_ref()
                 .map_or_else(String::new, |iface| format!(" on {iface}"));
-            let name = if owner.is_some() {
-                ""
+            let (it, programs) = if t.inodes.len() == 1 {
+                ("it is", "the program")
             } else {
-                "; `ss -0 -p` names the program"
+                ("one is", "the programs")
+            };
+            let held = match (t.inodes.len(), known.is_empty()) {
+                (1, _) | (_, true) => String::new(),
+                _ => format!("; held by {}", known.join(", ")),
+            };
+            let name = if unknown {
+                format!("; `ss -0 -p` names {programs}")
+            } else {
+                String::new()
             };
             Finding {
                 level: FindingLevel::Hint,
                 text,
                 fix: Some(format!(
-                    "if it is a DHCP client: a static address{on}, or a DHCP client that keeps no such socket once it has its address{name}"
+                    "if {it} a DHCP client: a static address{on}, or a DHCP client that keeps no such socket once it has its address{held}{name}"
                 )),
             }
         })
@@ -1931,7 +1973,7 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
     let sockets = packet_sockets(&std::fs::read_to_string("/proc/net/packet").unwrap_or_default());
     own.extend(socket_inodes(Path::new("/proc/self/fd")));
     let costly = taps(&sockets, &own, &sent);
-    let owners = socket_owners(&costly.iter().map(|t| t.inode).collect());
+    let owners = socket_owners(&costly.iter().flat_map(|t| t.inodes.clone()).collect());
     findings.extend(tap_findings(&costly, &owners));
 
     // Split outside.
@@ -2928,8 +2970,9 @@ mod tests {
     }
 
     /// The packet sockets for all protocols that copy what the box sends
-    /// (dhcpcd's on the uplink of a Proxmox lab); the daemon's own taps
-    /// ignore it.
+    /// (dhcpcd's on the uplink of a Proxmox lab), by interface (two on the
+    /// trunk, as the workers of one program in a fanout group would be);
+    /// the daemon's own taps ignore it.
     #[test]
     fn packet_sockets_for_all_protocols_are_found() {
         let text = "\
@@ -2939,9 +2982,11 @@ sk               RefCnt Type Proto  Iface R Rmem   User   Inode
 0000000022222222 3      3    0003   2     0 0      0      6200
 0000000033333333 3      3    0003   0     1 0      0      6300
 0000000044444444 3      3    0003   3     1 0      0      6400
+0000000055555555 3      3    0003   3     1 0      0      6500
+0000000066666666 3      3    0003   3     1 0      0      6600
 ";
         let sockets = packet_sockets(text);
-        assert_eq!(sockets.len(), 5);
+        assert_eq!(sockets.len(), 7);
         assert_eq!(
             sockets[0],
             PacketSocket {
@@ -2960,10 +3005,10 @@ sk               RefCnt Type Proto  Iface R Rmem   User   Inode
         ]
         .into();
         let found = taps(&sockets, &own, &sent);
-        let inodes: Vec<u64> = found.iter().map(|t| t.inode).collect();
-        assert_eq!(inodes, [6024, 6300]);
-        assert_eq!(found[1].iface, None);
-        assert_eq!(found[1].busiest, ("ens18".to_string(), 58_000));
+        let inodes: Vec<&[u64]> = found.iter().map(|t| t.inodes.as_slice()).collect();
+        assert_eq!(inodes, [&[6024][..], &[6500, 6600], &[6300]]);
+        assert_eq!(found[2].iface, None);
+        assert_eq!(found[2].busiest, ("ens18".to_string(), 58_000));
         let owners: BTreeMap<u64, String> = [(6024, "dhcpcd (pid 777)".to_string())].into();
         let texts = tap_findings(&found, &owners);
         assert_eq!(
@@ -2979,15 +3024,25 @@ sk               RefCnt Type Proto  Iface R Rmem   User   Inode
             texts[0]
         );
         assert!(
+            texts[1].text.starts_with(
+                "2 packet sockets for all protocols are on ens19, which sent 30000 packets/s while watching: the kernel copies every packet the box sends there for each, but once for all the sockets of a fanout group"
+            ) && texts[1]
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.ends_with("`ss -0 -p` names the programs")),
+            "{:?}",
             texts[1]
+        );
+        assert!(
+            texts[2]
                 .text
                 .starts_with("A program holds a packet socket for all protocols on all interfaces")
-                && texts[1]
+                && texts[2]
                     .fix
                     .as_deref()
                     .is_some_and(|f| f.contains("`ss -0 -p`")),
             "{:?}",
-            texts[1]
+            texts[2]
         );
         // Little sent, below 1 % of a core: nothing.
         let quiet: BTreeMap<u32, (String, u64)> = [
