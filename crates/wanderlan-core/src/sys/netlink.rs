@@ -56,6 +56,8 @@ pub struct Netlink {
     pub(super) programs: std::sync::Arc<std::sync::Mutex<super::netlink_tc::Programs>>,
     /// Why there is no cake for the shapers, once that turned out.
     pub(super) cake_missing: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Why there is no fq for the pacers, once that turned out.
+    pub(super) fq_missing: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The generic netlink connection to the WireGuard devices, opened
     /// when it is first needed (see [`super::netlink_wg`]).
     pub(super) genl: std::sync::Arc<tokio::sync::Mutex<Option<genetlink::GenetlinkHandle>>>,
@@ -77,6 +79,7 @@ impl Netlink {
             connection: std::sync::Arc::new(std::sync::Mutex::new(Some(task))),
             programs: std::sync::Arc::default(),
             cake_missing: std::sync::Arc::default(),
+            fq_missing: std::sync::Arc::default(),
             genl: std::sync::Arc::default(),
             wg_missing: std::sync::Arc::default(),
         })

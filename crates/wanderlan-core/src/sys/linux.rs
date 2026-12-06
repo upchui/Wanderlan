@@ -265,6 +265,12 @@ impl ShapeOps for LinuxSystem {
     async fn del_shaper(&self, index: u32) -> SysResult<()> {
         self.net.del_shaper(index).await
     }
+    async fn set_fq(&self, index: u32, options: super::shape::FqOptions) -> SysResult<()> {
+        self.net.set_fq(index, options).await
+    }
+    async fn del_fq(&self, index: u32) -> SysResult<()> {
+        self.net.del_fq(index).await
+    }
 }
 
 impl NftOps for LinuxSystem {

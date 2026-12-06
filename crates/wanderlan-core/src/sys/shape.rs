@@ -23,6 +23,13 @@
 //! is someone else's and is never replaced or removed. The BPF programs of
 //! the tunnel run on the egress of its `clsact` qdisc, before the root
 //! qdisc: both are independent of each other.
+//!
+//! The pacer of a tunnel, for the controller per tunnel, will be
+//! wanderlan's `fq` ([`FQ_HANDLE`], `5746:`, "WF"; [`FqOptions`]): it sends
+//! every frame at the departure time the tunnel's program gave it. Nothing
+//! puts it in place yet. Either of wanderlan's roots replaces the other in
+//! one request (`NLM_F_CREATE | NLM_F_REPLACE` with the other handle: the
+//! kernel grafts the new one in its place), never by a delete and an add.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -51,6 +58,24 @@ pub const CAKE_DIFFSERV_BESTEFFORT: u32 = 3;
 /// `CAKE_DIFFSERV_DIFFSERV4`: four tins (Bulk, Best Effort, Video, Voice;
 /// [`super::prio`]).
 pub const CAKE_DIFFSERV_DIFFSERV4: u32 = 1;
+/// The handle of wanderlan's fq qdisc (`5746:`).
+pub const FQ_HANDLE: u32 = 0x5746_0000;
+/// The kind of the qdisc.
+pub const FQ_KIND: &str = "fq";
+
+/// `TCA_FQ_PLIMIT` (u32): the packets in the qdisc at most.
+pub const TCA_FQ_PLIMIT: u16 = 1;
+/// `TCA_FQ_FLOW_PLIMIT` (u32): the packets of one flow at most.
+pub const TCA_FQ_FLOW_PLIMIT: u16 = 2;
+/// `TCA_FQ_ORPHAN_MASK` (u32): the bits of its hash that put a frame
+/// without a socket into a flow.
+pub const TCA_FQ_ORPHAN_MASK: u16 = 10;
+/// `TCA_FQ_HORIZON` (u32, µs): how far ahead a departure time may be.
+pub const TCA_FQ_HORIZON: u16 = 14;
+/// `TCA_FQ_HORIZON_DROP` (u8): a frame beyond the horizon dropped (1) or
+/// sent at the horizon (0).
+pub const TCA_FQ_HORIZON_DROP: u16 = 15;
+
 /// `TCA_CAKE_STATS_TIN_STATS` (in cake's statistics, `TCA_STATS_APP`): a
 /// nest of the tins, each a nest of its own (type: its number from 1).
 const TCA_CAKE_STATS_TIN_STATS: u16 = 10;
@@ -75,6 +100,41 @@ pub struct QdiscCounts {
     pub overlimits: u64,
 }
 
+/// The options of wanderlan's fq (the rest are the kernel's defaults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FqOptions {
+    /// `limit`: the packets in the qdisc at most.
+    pub limit: u32,
+    /// `flow_limit`: the packets of one flow at most (the kernel's 100
+    /// would drop what a paced connection has waiting).
+    pub flow_limit: u32,
+    /// `orphan_mask`: the frames of a tunnel come without a socket (they are
+    /// forwarded), and fq puts them into flows by these bits of their hash
+    /// (with the kernel's 1023, two of ten connections share a flow with a
+    /// chance of about 5 %).
+    pub orphan_mask: u32,
+    /// `horizon` in µs: a departure time further ahead is beyond it.
+    pub horizon_us: u32,
+    /// A frame beyond the horizon is dropped (`horizon_drop`), else sent
+    /// at the horizon (`horizon_cap`).
+    pub horizon_drop: bool,
+}
+
+impl Default for FqOptions {
+    /// The least the controller will take: `limit 10000 flow_limit 1000
+    /// orphan_mask 65535 horizon 1s horizon_cap` (a frame dropped beyond
+    /// the horizon would be a loss made by the box).
+    fn default() -> Self {
+        Self {
+            limit: 10_000,
+            flow_limit: 1_000,
+            orphan_mask: 65_535,
+            horizon_us: 1_000_000,
+            horizon_drop: false,
+        }
+    }
+}
+
 /// The root qdisc of an interface, other than the kernel's default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootQdisc {
@@ -89,6 +149,8 @@ pub struct RootQdisc {
     /// For cake: its diffserv mode ([`CAKE_DIFFSERV_BESTEFFORT`],
     /// [`CAKE_DIFFSERV_DIFFSERV4`], …).
     pub diffserv: Option<u32>,
+    /// For fq: its options.
+    pub fq: Option<FqOptions>,
     /// What it counted.
     pub counts: QdiscCounts,
 }
@@ -97,6 +159,11 @@ impl RootQdisc {
     /// It is wanderlan's ([`CAKE_HANDLE`], cake).
     pub fn ours(&self) -> bool {
         self.kind == CAKE_KIND && self.handle == CAKE_HANDLE
+    }
+
+    /// It is wanderlan's fq ([`FQ_HANDLE`], fq).
+    pub fn our_fq(&self) -> bool {
+        self.kind == FQ_KIND && self.handle == FQ_HANDLE
     }
 
     /// As tc names it: `fq_codel 1:`.
@@ -120,6 +187,9 @@ pub struct ShapeState {
     /// Why this kernel has no cake (module `sch_cake`), once that turned
     /// out: no shaper is put in place.
     pub unavailable: Option<String>,
+    /// Why this kernel has no fq (module `sch_fq`), once that turned out:
+    /// no pacer is put in place.
+    pub fq_unavailable: Option<String>,
 }
 
 /// Operations on the shapers.
@@ -130,8 +200,9 @@ pub trait ShapeOps: Send + Sync {
     /// Puts wanderlan's cake on interface `index` with `bps` (bit/s of the
     /// tunnel packets, with the encapsulation of the tunnel as `overhead`,
     /// [`crate::mtu::Encap::overhead`]; `None`: as it is), with four tins
-    /// (`diffserv4`) or one, or changes the one there. The interface has no
-    /// root qdisc of someone else.
+    /// (`diffserv4`) or one, in place of the kernel's default or of
+    /// wanderlan's fq (in one request), or changes wanderlan's cake there.
+    /// The interface has no root qdisc of someone else.
     fn set_shaper(
         &self,
         index: u32,
@@ -141,9 +212,21 @@ pub trait ShapeOps: Send + Sync {
     ) -> impl Future<Output = SysResult<()>> + Send;
 
     /// Removes wanderlan's cake from interface `index` (the kernel's
-    /// default comes back); where none of ours is the root, nothing (a
-    /// root qdisc of someone else stays).
+    /// default comes back); where wanderlan's cake is not the root, nothing
+    /// (wanderlan's fq or a root qdisc of someone else stays).
     fn del_shaper(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Puts wanderlan's fq on interface `index` with `options`, in place of
+    /// the kernel's default or of wanderlan's cake (in one request), or
+    /// changes the one there in place (what waits in it stays, up to the
+    /// new `limit`: fq drops the excess). The interface has no root qdisc
+    /// of someone else.
+    fn set_fq(&self, index: u32, options: FqOptions) -> impl Future<Output = SysResult<()>> + Send;
+
+    /// Removes wanderlan's fq from interface `index` (the kernel's default
+    /// comes back); where wanderlan's fq is not the root, nothing
+    /// (wanderlan's cake or a root qdisc of someone else stays).
+    fn del_fq(&self, index: u32) -> impl Future<Output = SysResult<()>> + Send;
 }
 
 /// The rate cake takes (bytes per second) for `bps` bit/s.
@@ -188,6 +271,40 @@ pub fn cake_options(
         out.push(DefaultNla::new(TCA_CAKE_NAT, 0_u32.to_ne_bytes().to_vec()));
     }
     out
+}
+
+/// The options (`TCA_OPTIONS`) of wanderlan's fq: `limit`, `flow_limit`,
+/// `orphan_mask`, `horizon` and `horizon_drop` or `horizon_cap`.
+pub fn fq_options(options: FqOptions) -> Vec<DefaultNla> {
+    vec![
+        DefaultNla::new(TCA_FQ_PLIMIT, options.limit.to_ne_bytes().to_vec()),
+        DefaultNla::new(
+            TCA_FQ_FLOW_PLIMIT,
+            options.flow_limit.to_ne_bytes().to_vec(),
+        ),
+        DefaultNla::new(
+            TCA_FQ_ORPHAN_MASK,
+            options.orphan_mask.to_ne_bytes().to_vec(),
+        ),
+        DefaultNla::new(TCA_FQ_HORIZON, options.horizon_us.to_ne_bytes().to_vec()),
+        DefaultNla::new(TCA_FQ_HORIZON_DROP, vec![u8::from(options.horizon_drop)]),
+    ]
+}
+
+/// The options of an fq qdisc as the kernel dumps them (it dumps all of
+/// them; `None` where one is missing).
+pub fn fq_of(options: &[u8]) -> Option<FqOptions> {
+    let word = |kind| {
+        let value = find(options, kind)?;
+        Some(u32::from_ne_bytes(value.get(..4)?.try_into().ok()?))
+    };
+    Some(FqOptions {
+        limit: word(TCA_FQ_PLIMIT)?,
+        flow_limit: word(TCA_FQ_FLOW_PLIMIT)?,
+        orphan_mask: word(TCA_FQ_ORPHAN_MASK)?,
+        horizon_us: word(TCA_FQ_HORIZON)?,
+        horizon_drop: *find(options, TCA_FQ_HORIZON_DROP)?.first()? != 0,
+    })
 }
 
 /// The attributes in `nested` (type without its flags, value), up to the
@@ -305,6 +422,37 @@ mod tests {
         assert!(options.iter().all(|o| !o.is_nested()));
     }
 
+    /// `limit 10000 flow_limit 1000 orphan_mask 65535 horizon 1s
+    /// horizon_cap` as tc sends it (in another order, which the kernel does
+    /// not mind): four u32 and a u8, each attribute padded to 4 bytes.
+    #[test]
+    fn the_options_of_fq_are_those_of_tc() {
+        let mut want = Vec::new();
+        for (kind, value) in [(1, 10_000_u32), (2, 1_000), (10, 65_535), (14, 1_000_000)] {
+            want.extend(u16s(8));
+            want.extend(u16s(kind));
+            want.extend(value.to_ne_bytes());
+        }
+        want.extend(u16s(5));
+        want.extend(u16s(15)); // TCA_FQ_HORIZON_DROP
+        want.extend([0, 0, 0, 0]);
+        let options = FqOptions::default();
+        assert_eq!(bytes(&fq_options(options)), want);
+        // Read back as the kernel dumps it (more attributes among them).
+        let dumped = [
+            bytes(&[DefaultNla::new(3, 3_028_u32.to_ne_bytes().to_vec())]),
+            want.clone(),
+        ]
+        .concat();
+        assert_eq!(fq_of(&dumped), Some(options));
+        let dropped = FqOptions {
+            horizon_drop: true,
+            ..options
+        };
+        assert_eq!(fq_of(&bytes(&fq_options(dropped))), Some(dropped));
+        assert_eq!(fq_of(&want[..32]), None, "no horizon_drop");
+    }
+
     #[test]
     fn the_ecn_marks_are_summed_over_the_tins() {
         // A tin: packets sent (2), dropped (4), marked (8).
@@ -334,6 +482,7 @@ mod tests {
             rate: None,
             overhead: None,
             diffserv: None,
+            fq: None,
             counts: QdiscCounts::default(),
         };
         assert!(root("cake", CAKE_HANDLE).ours());

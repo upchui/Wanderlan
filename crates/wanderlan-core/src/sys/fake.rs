@@ -324,6 +324,7 @@ impl FakeNet {
                 rate: None,
                 overhead: None,
                 diffserv: None,
+                fq: None,
                 counts: super::shape::QdiscCounts::default(),
             };
             s.roots.insert(index, root);
@@ -1538,6 +1539,7 @@ impl super::shape::ShapeOps for FakeNet {
             queues: std::collections::BTreeMap::new(),
             error: None,
             unavailable: s.cake_missing.then(|| "no cake".to_string()),
+            fq_unavailable: None,
         }
     }
 
@@ -1558,7 +1560,10 @@ impl super::shape::ShapeOps for FakeNet {
         if !s.links.contains_key(&index) {
             return Err(err("set shaper", "No such device"));
         }
-        if s.roots.get(&index).is_some_and(|r| !r.ours()) {
+        if s.roots
+            .get(&index)
+            .is_some_and(|r| !r.ours() && !r.our_fq())
+        {
             return Err(err("set shaper", "a root qdisc of someone else replaced"));
         }
         let counts = s.roots.get(&index).map(|r| r.counts).unwrap_or_default();
@@ -1573,6 +1578,7 @@ impl super::shape::ShapeOps for FakeNet {
             rate: Some(super::shape::cake_rate(bps)),
             overhead: Some(overhead),
             diffserv: Some(super::shape::diffserv_mode(diffserv4)),
+            fq: None,
             counts,
         };
         s.roots.insert(index, root);
@@ -1584,6 +1590,45 @@ impl super::shape::ShapeOps for FakeNet {
         s.calls.push(format!("del_shaper #{index}"));
         // (One of someone else stays.)
         if s.roots.get(&index).is_some_and(|r| r.ours()) {
+            s.roots.remove(&index);
+        }
+        Ok(())
+    }
+
+    async fn set_fq(&self, index: u32, options: super::shape::FqOptions) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("set_fq #{index}"));
+        if !s.links.contains_key(&index) {
+            return Err(err("set fq", "No such device"));
+        }
+        if s.roots
+            .get(&index)
+            .is_some_and(|r| !r.ours() && !r.our_fq())
+        {
+            return Err(err("set fq", "a root qdisc of someone else replaced"));
+        }
+        let counts = s.roots.get(&index).map(|r| r.counts).unwrap_or_default();
+        let root = super::shape::RootQdisc {
+            kind: super::shape::FQ_KIND.into(),
+            handle: super::shape::FQ_HANDLE,
+            rate: None,
+            overhead: None,
+            diffserv: None,
+            fq: Some(options),
+            counts,
+        };
+        s.roots.insert(index, root);
+        Ok(())
+    }
+
+    async fn del_fq(&self, index: u32) -> SysResult<()> {
+        let mut s = self.lock();
+        s.calls.push(format!("del_fq #{index}"));
+        // (One of someone else stays.)
+        if s.roots
+            .get(&index)
+            .is_some_and(super::shape::RootQdisc::our_fq)
+        {
             s.roots.remove(&index);
         }
         Ok(())
