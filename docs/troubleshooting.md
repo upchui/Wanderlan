@@ -189,7 +189,20 @@
   the MTU of the VPN; set `mss` if probes are filtered.
 * **Slower than expected**: `wanderlan speedtest <site>` compares the
   transport with the tunnel; `wanderlan perf` during a transfer names what
-  limits the box (see [Performance](performance.md)). In a VM with one
+  limits the box (see [Performance](performance.md)). Where the tunnel
+  carries far less than TCP and loses frames without a busy core, a direct
+  tunnel may fare better through NAT (the test names the comparison;
+  between servers, for the way back, the setting at the other end); one
+  that is one flow already (every encrypted tunnel, a plain one through
+  NAT) has its UDP packets lost on the way while TCP gets through. Compare
+  UDP without the tunnel at the rate TCP had (`iperf3 -s` on the peer,
+  here `iperf3 -c <peer> -u -b <rate> -l <size>`, the test gives the
+  command; for the way back with `-R`, so that the peer sends, also to a
+  box behind NAT): lost too, a VPN or a policer on the way limits UDP;
+  `wanderlan perf` on the receiver during a test says whether the box
+  drops them itself. Where the tunnel carries more than one TCP connection
+  reached, the tunnel is not the limit: over a long round trip one
+  connection (CUBIC) grows back slowly after each loss. In a VM with one
   queue per network device, Multiqueue spreads the frames of the trunk and
   of several tunnels over the cores (an encrypted tunnel is one flow and
   stays on one queue); meanwhile `rps_trunk = "on"` spreads the frames

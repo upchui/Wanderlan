@@ -108,7 +108,7 @@ Parameters marked `?` are optional. The results are the types of
 | `unblock` | `port` (a trunk port or tunnel interface, or the site of the tunnel) | `Done`: the port shut down by the loop guard is enabled again |
 | `probe_now` | | `Done`: the path MTU to every peer is measured again |
 | `perf` | `seconds?` | `Perf`: what limits the throughput of this box, watched for that long (default 3 s, at most 30) |
-| `speedtest` | `site`, `seconds?` | `SpeedtestResult`: the throughput to a peer, both ways |
+| `speedtest` | `site`, `seconds?` | `SpeedtestResult`: the throughput to a peer, both ways (`runs`); for a plain tunnel `mode`, how this box sends into it (`direct` or `nat`; between servers, `between_servers`, the other end sends as set there), and `port`, the UDP port of the peer for the tunnel (its WireGuard port where `encrypted`) |
 | `tune` | `site`, `detach?` | `Tune`: whether RPS helps with that peer, and what was kept; with `detach`, `Done` as soon as it measures |
 | `invite` | `name?`, `vlans?`, `native?`, `translations?` (`[{"local":130,"shared":30}]`), `changes?` (`server`, `client`, `both`), `valid_secs?`, `plain?` (`true`: the tunnel of the new site is plain; without it encrypted) | `Invitation`: the code and the command to run on the new site, and for a site at a private address `note`: that a box outside its LAN or VPN joins at the public address of the router in front of it, which forwards its ports |
 | `invites` | | `[Invitation]`: the open invitations of this site |

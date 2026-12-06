@@ -487,9 +487,17 @@ impl Draft {
             .filter(|id| before.tunnel_pin(**id) != self.local.tunnel_pin(**id))
             .map(|id| {
                 let name = self.network.label(*id);
-                match self.local.tunnel_pin(*id) {
-                    TunnelPin::Nat => format!("Tunnel to {name} through NAT (this box)"),
-                    TunnelPin::Auto => format!("Tunnel to {name} auto again (this box)"),
+                // (Inside WireGuard it is one flow whatever the mode.)
+                let encrypted = self
+                    .local
+                    .self_id
+                    .is_some_and(|me| self.network.tunnel_encrypted(me, *id));
+                match (self.local.tunnel_pin(*id), encrypted) {
+                    (TunnelPin::Nat, false) => format!("Tunnel to {name} through NAT (this box)"),
+                    (TunnelPin::Nat, true) => {
+                        format!("Tunnel to {name}: nat (this box; no effect while encrypted)")
+                    }
+                    (TunnelPin::Auto, _) => format!("Tunnel to {name} auto again (this box)"),
                 }
             });
         let addresses = before
@@ -644,6 +652,17 @@ mod tests {
         let diff = draft.diff(Some(&running));
         assert_eq!(diff[0].text, "Tunnel to lab through NAT (this box)");
         assert_eq!(diff[0].kind, DiffKind::Header);
+        // Inside WireGuard it is one flow whatever the mode.
+        draft
+            .network
+            .set_tunnel_encrypted(id("hq"), id("office"), true);
+        assert_eq!(
+            draft.tunnel_changes(Some(&running))[1],
+            "Tunnel to office: nat (this box; no effect while encrypted)"
+        );
+        draft
+            .network
+            .set_tunnel_encrypted(id("hq"), id("office"), false);
         // Running with nat, the draft back to auto.
         running.local.set_tunnel_pin(id("lab"), TunnelPin::Nat);
         draft.local.set_tunnel_pin(id("lab"), TunnelPin::Auto);

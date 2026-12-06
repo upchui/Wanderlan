@@ -493,8 +493,10 @@ other end is reached, else through NAT (a client tunnel direct where its \
 server reaches the client; between servers direct); `"nat"` always through \
 NAT, one answered flow from tunnel port to tunnel port. On a client tunnel \
 one end is enough; between two servers it sets how this end sends, so set \
-it on both. `wanderlan settings tunnel-mode <site> nat|auto`; `"auto"` is \
-never written."""
+it on both. An encrypted tunnel is one WireGuard flow from port to port \
+either way: there the mode counts only once the tunnel is plain. \
+`wanderlan settings tunnel-mode <site> nat|auto`; `"auto"` is never \
+written."""
 
 [[table.key]]
 key = "address"

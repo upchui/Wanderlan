@@ -187,10 +187,14 @@ pub fn changed(old: &Draft, new: &Draft) -> String {
             out.push(format!("the trunk to {name}"));
         }
         if old.local.pinned_nat(site.id) != new.local.pinned_nat(site.id) {
-            let how = if new.local.pinned_nat(site.id) {
-                "through NAT"
-            } else {
-                "auto"
+            let encrypted = new
+                .local
+                .self_id
+                .is_some_and(|me| new.network.tunnel_encrypted(me, site.id));
+            let how = match (new.local.pinned_nat(site.id), encrypted) {
+                (true, false) => "through NAT",
+                (true, true) => "nat (no effect while encrypted)",
+                (false, _) => "auto",
             };
             out.push(format!("the tunnel to {name} {how}"));
         }
@@ -308,8 +312,16 @@ pub fn settings(draft: Option<&Draft>) -> Vec<Setting> {
 
 /// How the tunnel to `site` runs as set here, and (`auto`) how it runs now.
 fn tunnel_mode(app: &App, draft: &Draft, site: SiteId) -> String {
-    if draft.local.pinned_nat(site) {
-        return "nat (set here): always through NAT, one flow".into();
+    // Inside WireGuard it is one flow whatever the mode.
+    let encrypted = draft
+        .local
+        .self_id
+        .is_some_and(|me| draft.network.tunnel_encrypted(me, site));
+    match (draft.local.pinned_nat(site), encrypted) {
+        (true, false) => return "nat (set here): always through NAT, one flow".into(),
+        (true, true) => return "nat (set here): no effect while encrypted".into(),
+        (false, true) => return "auto (encrypted: one WireGuard flow)".into(),
+        (false, false) => {}
     }
     match app.peer(&draft.network.label(site)) {
         Some(peer) if peer.tunnel == wanderlan_core::config::TunnelMode::Direct => {
@@ -361,8 +373,13 @@ fn help_text(draft: &Draft, setting: Option<Setting>) -> String {
             } else {
                 String::new()
             };
+            let encrypted = if me.is_some_and(|me| draft.network.tunnel_encrypted(me, site.id)) {
+                " While the tunnel is encrypted the mode has no effect: WireGuard carries it as one UDP flow from port to port either way."
+            } else {
+                ""
+            };
             format!(
-                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {}) before and after.{both}",
+                "This box's tunnel to {name}: auto (direct where the other end is reached, else through NAT; direct is a flow per connection, spread over the cores) or nat (always through NAT, one flow from tunnel port to tunnel port); only on this box. Enter switches at once (c keeps it); compare with a speed test (S in {}) before and after.{both}{encrypted}",
                 View::Overview.key()
             )
         }

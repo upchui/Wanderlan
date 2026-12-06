@@ -1548,6 +1548,9 @@ fn speed_test_window() {
         seconds: 5,
         pmtu: None,
         encrypted: false,
+        mode: None,
+        between_servers: false,
+        port: None,
         runs: vec![
             run(None, true, 940_000_000),
             run(None, false, 610_000_000),

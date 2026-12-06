@@ -120,7 +120,8 @@ effect at once, without a restart. One end of a client tunnel is enough: a
 client set so asks for no test, a server set so tests the client no more and
 never tells it that the tunnel runs direct. `auto` sets it back; the next
 test (at once at the client) finds out again. The status says `nat: through
-NAT (set here)`.
+NAT (set here)`. On an encrypted tunnel the setting has no effect until
+the tunnel is plain: WireGuard is one flow from port to port either way.
 
 Between servers the plain tunnels run `direct` (an end set to `nat` sends
 from the tunnel port to the address of the other one; set it on both); the

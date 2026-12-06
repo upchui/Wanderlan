@@ -203,8 +203,9 @@ pub enum Command {
     ///
     /// It says what the result means (the CPU of a box as the limit, a
     /// sender that could not send faster, a tunnel far below TCP with
-    /// losses, an asymmetric uplink, split frames) and shows the test before
-    /// with that peer for comparison (`previous` in `--json`).
+    /// losses, a tunnel above what one TCP connection reached, an
+    /// asymmetric uplink, split frames) and shows the test before with that
+    /// peer for comparison (`previous` in `--json`).
     Speedtest {
         /// The peer.
         site: String,
@@ -1018,7 +1019,8 @@ pub enum SettingName {
     /// NAT (one answered flow from tunnel port to tunnel port), `<site>
     /// auto` direct where the other end is reached, else through NAT (a
     /// client tunnel direct where its server reaches the client, between
-    /// servers direct).
+    /// servers direct). An encrypted tunnel is one WireGuard flow either
+    /// way: there it counts only once the tunnel is plain.
     TunnelMode,
     /// Where this box reaches a site instead of at its address in the
     /// network: `<site> <address>` (e.g. the public address of a router in

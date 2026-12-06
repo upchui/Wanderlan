@@ -86,7 +86,8 @@ box itself:
   between the sites: compare with `wanderlan speedtest <site>` before and
   after; `auto` sets it back. `wanderlan perf` suggests the comparison for
   a direct tunnel that leaves by an interface without Ethernet and names
-  that interface. See [Tunnel modes and
+  that interface. An encrypted tunnel is one WireGuard flow either way:
+  there the mode has no effect. See [Tunnel modes and
   flows](how-it-works.md#tunnel-modes-and-flows).
 * **`shape`** (`off`, `auto` or a rate like `500mbit`, `1.5gbit`; default
   `off`): a shaper on every tunnel of this site, slightly below what the
@@ -382,7 +383,9 @@ tunnel, which go through WireGuard where the tunnel is encrypted. Where
 the tunnel carries much less than TCP, with the busiest core of a box near
 100 %, the encryption is the limit: a plain tunnel, or a faster box.
 `shape = "auto"` takes the rate of the tunnel, so its shaper fits what
-WireGuard carries.
+WireGuard carries. Much less with lost frames and no core near its limit:
+WireGuard's UDP packets get lost on the way while TCP gets through (see
+[Troubleshooting](troubleshooting.md), slower than expected).
 
 ## Test labs in VMs (Proxmox)
 

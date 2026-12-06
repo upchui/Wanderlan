@@ -712,7 +712,8 @@ pub const SPEEDTEST_MAX_SECONDS: u32 = 10;
 pub struct Speedtest {
     /// The peer.
     pub peer: String,
-    /// Its address in the network.
+    /// Where this box reaches it: its address in the network, or the one
+    /// `local.toml` sets.
     pub address: String,
     /// Seconds per measurement.
     pub seconds: u32,
@@ -723,6 +724,24 @@ pub struct Speedtest {
     /// more of the path ([`crate::mtu::Encap::probe_max`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub encrypted: bool,
+    /// How this box sends into a plain tunnel: direct (a source port per
+    /// inner connection) or through NAT (one flow from tunnel port to
+    /// tunnel port). A client tunnel runs so both ways; between servers
+    /// ([`Self::between_servers`]) the other end sends as set there.
+    /// `None` for an encrypted one (one flow of WireGuard whatever the
+    /// mode), and from a daemon before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::config::TunnelMode>,
+    /// The peer is a server as this site is: each end sets how it sends
+    /// (`tunnel-mode`). Else it is this site's server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub between_servers: bool,
+    /// The UDP port of the peer for the tunnel: its WireGuard port where
+    /// the tunnel is encrypted, else its tunnel port. The packets from here
+    /// go to it; where the tunnel is one flow, those of the peer come from
+    /// it (`None` from a daemon before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     /// The measurements.
     pub runs: Vec<SpeedRun>,
 }

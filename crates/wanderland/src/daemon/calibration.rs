@@ -166,6 +166,8 @@ impl Controller {
         })?;
         // Where this box reaches it (its address, or the one set here).
         let at = cfg.reach(target);
+        let encrypted = cfg.network.tunnel_encrypted(cfg.self_id(), target.id);
+        let tunnel_port = self.runtime.tunnel_port_of(&cfg.network, target.id);
         Ok(crate::speedtest::Peer {
             name: label,
             control: SocketAddr::new(at, self.runtime.control_port_of(&cfg.network, target.id)),
@@ -177,7 +179,16 @@ impl Controller {
             pmtu: self.runtime.pmtu.get(&target.id).copied(),
             encap: wanderlan_core::mtu::Encap {
                 family: wanderlan_core::mtu::Family::of(at),
-                wireguard: cfg.network.tunnel_encrypted(cfg.self_id(), target.id),
+                wireguard: encrypted,
+            },
+            // A plain tunnel direct or through NAT (between servers this
+            // end); WireGuard is one flow to its port whatever the mode.
+            mode: (!encrypted).then(|| self.runtime.mode(&tunnel, &cfg.local)),
+            between_servers: tunnel.kind == TunnelKind::Server,
+            port: if encrypted {
+                config::wireguard_port_for(tunnel_port)
+            } else {
+                tunnel_port
             },
         })
     }

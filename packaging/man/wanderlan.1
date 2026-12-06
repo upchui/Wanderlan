@@ -289,7 +289,7 @@ Print JSON.
 .PP
 Measure the throughput to a peer: TCP between the boxes over the transport network, and frames through the tunnel, both ways. Towards a client behind NAT, start it on the client.
 .PP
-It says what the result means (the CPU of a box as the limit, a sender that could not send faster, a tunnel far below TCP with losses, an asymmetric uplink, split frames) and shows the test before with that peer for comparison (\fBprevious\fR in \fB\-\-json\fR).
+It says what the result means (the CPU of a box as the limit, a sender that could not send faster, a tunnel far below TCP with losses, a tunnel above what one TCP connection reached, an asymmetric uplink, split frames) and shows the test before with that peer for comparison (\fBprevious\fR in \fB\-\-json\fR).
 .TP
 \fISITE\fR
 The peer.
@@ -721,7 +721,7 @@ The limit of one VLAN instead of that of every VLAN: \fB<vlan> <frames/s>\fR, \f
 The class of a VLAN in the shaper of the tunnels (with shape): \fB<vlan> voice\fR, \fBvideo\fR, \fBbulk\fR, or \fBdefault\fR (best effort).
 .TP
 \fBtunnel\-mode\fR
-How this box's tunnel to a site runs: \fB<site> nat\fR always through NAT (one answered flow from tunnel port to tunnel port), \fB<site> auto\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client, between servers direct).
+How this box's tunnel to a site runs: \fB<site> nat\fR always through NAT (one answered flow from tunnel port to tunnel port), \fB<site> auto\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client, between servers direct). An encrypted tunnel is one WireGuard flow either way: there it counts only once the tunnel is plain.
 .TP
 \fBtunnel\-address\fR
 Where this box reaches a site instead of at its address in the network: \fB<site> <address>\fR (e.g. the public address of a router in front of it that forwards its ports with the same numbers), \fB<site> default\fR its address in the network again. Only for its server or another server, in the family of the network; never synced.
@@ -1254,7 +1254,7 @@ The tunnel from this box to one site, by the identity of that site.
 A trunk of its own for the tunnel to that site (a segment of its own). A port belongs to one segment. Default: \fBtrunk\fR.
 .TP
 \fBmode\fR = \fI"auto" or "nat"\fR
-How the tunnel from this box to that site runs: \fB"auto"\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client; between servers direct); \fB"nat"\fR always through NAT, one answered flow from tunnel port to tunnel port. On a client tunnel one end is enough; between two servers it sets how this end sends, so set it on both. \fBwanderlan settings tunnel\-mode <site> nat|auto\fR; \fB"auto"\fR is never written. Default: \fBauto\fR.
+How the tunnel from this box to that site runs: \fB"auto"\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client; between servers direct); \fB"nat"\fR always through NAT, one answered flow from tunnel port to tunnel port. On a client tunnel one end is enough; between two servers it sets how this end sends, so set it on both. An encrypted tunnel is one WireGuard flow from port to port either way: there the mode counts only once the tunnel is plain. \fBwanderlan settings tunnel\-mode <site> nat|auto\fR; \fB"auto"\fR is never written. Default: \fBauto\fR.
 .TP
 \fBaddress\fR = \fIIP address\fR
 Where this box reaches that site, instead of at its address in the network: e.g. the public address of a router in front of it that forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to 51823). Probes, sync, the tunnel, WireGuard and speed tests go there, on the ports of that site. \fBwanderlan join\fR writes it when the box joined at another address than the site's address in the network. Only for a site this box sends to (its server, another server), in the family of the network; elsewhere it is not used (a warning). Never synced. \fBwanderlan settings tunnel\-address <site> <address>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBits address in the network\fR.

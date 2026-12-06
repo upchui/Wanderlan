@@ -200,10 +200,15 @@ fn encap_of(test: &wanderlan_core::api::Speedtest) -> wanderlan_core::mtu::Encap
     }
 }
 
+/// From this share of what one TCP connection reached (percent) the tunnel
+/// carries clearly more, not about as much: TCP did not fill the way.
+const MORE_THAN_TCP: u64 = 120;
+
 /// What a speed test means, one finding per direction (and both together),
 /// in the form of `wanderlan perf`: the CPU of the receiver as the limit, a
 /// sender that could not send faster, a tunnel far below TCP with losses
-/// (direct, a try with `nat`), or the transport as the limit.
+/// ([`lossy_tunnel`]), the transport as the limit, or a tunnel that carries
+/// more than one TCP connection reached.
 pub fn speedtest_verdict(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
     let peer = &test.peer;
     let mut out = Vec::new();
@@ -251,12 +256,26 @@ pub fn speedtest_verdict(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
                 None,
             );
         } else if share <= 50 && lost.is_some_and(|l| l >= 1) && core.is_none_or(|(_, b)| b < 60) {
+            let (why, fix) = lossy_tunnel(test, up, tcp);
             say(
                 "PROBLEM",
-                format!("{way}: the tunnel carries {share} % of TCP and loses frames"),
-                Some(format!(
-                    "if it runs direct (a flow per inner connection, each one way): compare with `wanderlan settings tunnel-mode {peer} nat` (always through NAT, one flow from tunnel port to tunnel port), then test again (auto sets it back)"
-                )),
+                format!("{way}: the tunnel carries {share} % of TCP and loses frames{why}"),
+                Some(fix),
+            );
+        } else if share >= MORE_THAN_TCP {
+            // One connection (CUBIC) shrinks its window at each loss and
+            // grows it back by the round trip: over a long one it fills
+            // less of the way than the paced frames do. No advice to change
+            // the senders: wanderlan is meant to carry one connection as it
+            // is.
+            say(
+                "ok     ",
+                format!(
+                    "{way}: the tunnel carries {}, more than one TCP connection reached ({}, {share} %): the tunnel is not the limit; one TCP connection does not fill this way, after each loss it grows back only slowly, round trip by round trip",
+                    format_rate(fit.bits_per_second),
+                    format_rate(tcp.bits_per_second)
+                ),
+                None,
             );
         } else if share >= 85 {
             say(
@@ -312,6 +331,75 @@ pub fn speedtest_verdict(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
         }
     }
     out
+}
+
+/// What a tunnel far below TCP with losses means, after "the tunnel carries
+/// N % of TCP and loses frames", and what to try. A plain tunnel that runs
+/// direct is a flow per inner connection, each one way: through NAT it is
+/// one flow from tunnel port to tunnel port. A client tunnel runs one way
+/// both ways; between servers each end sends as set there, so back the
+/// peer's setting counts, which this box does not know. One that is one
+/// flow already (encrypted: WireGuard's, whatever its mode; plain through
+/// NAT) gets its UDP packets lost where TCP gets through: compared with UDP
+/// without the tunnel on the same way.
+fn lossy_tunnel(
+    test: &wanderlan_core::api::Speedtest,
+    up: bool,
+    tcp: &wanderlan_core::api::SpeedRun,
+) -> (String, String) {
+    use wanderlan_core::config::TunnelMode;
+    let peer = &test.peer;
+    if !test.encrypted && !up && test.between_servers {
+        return (
+            String::new(),
+            format!(
+                "if {peer} sends direct (a flow per inner connection, each one way; between servers each end sets how it sends): compare with `wanderlan settings tunnel-mode <this site> nat` on {peer} (it sends from its tunnel port then, one flow), then test again (auto sets it back)"
+            ),
+        );
+    }
+    if !test.encrypted && test.mode != Some(TunnelMode::Nat) {
+        // (Not known from a daemon before.)
+        let runs = if test.mode == Some(TunnelMode::Direct) {
+            "it runs direct"
+        } else {
+            "if it runs direct"
+        };
+        return (
+            String::new(),
+            format!(
+                "{runs} (a flow per inner connection, each one way): compare with `wanderlan settings tunnel-mode {peer} nat` (always through NAT, one flow from tunnel port to tunnel port), then test again (auto sets it back)"
+            ),
+        );
+    }
+    let packets = if test.encrypted {
+        "WireGuard's UDP packets"
+    } else {
+        "the tunnel's UDP packets"
+    };
+    // Here they go to the port of the peer, back they come from it.
+    let port = test.port.map_or_else(String::new, |p| {
+        format!(" ({} port {p} of {peer})", if up { "to" } else { "from" })
+    });
+    // At the rate TCP had, in datagrams as large as the path takes; back
+    // the peer sends (`-R`: from here, also from behind NAT).
+    let mbit = tcp.bits_per_second.div_ceil(1_000_000).max(1);
+    let size = test
+        .pmtu
+        .unwrap_or(1500)
+        .min(1500)
+        .saturating_sub(encap_of(test).family.ip_udp());
+    let (way, back, receiver) = if up {
+        (format!("from this box to {peer}"), "", peer.as_str())
+    } else {
+        (format!("from {peer} to this box"), " -R", "this box")
+    };
+    (
+        format!(": TCP gets through, but {packets}{port} are lost on the way"),
+        format!(
+            "compare UDP without the tunnel {way} (`iperf3 -s` on {peer}, here `iperf3 -c {}{back} -u -b {mbit}M -l {size}`): if that is lost too, a VPN or a policer on the way limits UDP; `wanderlan perf` on {receiver} during a test says whether it drops them itself",
+            test.address
+        ),
+    )
 }
 
 /// The test before next to this one: the tunnel with frames that fit and
@@ -455,27 +543,140 @@ mod tests {
             seconds: 5,
             pmtu: None,
             encrypted: false,
+            mode: None,
+            between_servers: false,
+            port: None,
             runs,
         }
     }
 
     #[test]
     fn the_verdict_names_what_limits() {
+        use wanderlan_core::config::TunnelMode;
         // Here → office: the tunnel far below TCP with losses (a try with
-        // nat); back: a core of this box at its limit.
-        let lines = speedtest_verdict(&test(vec![
+        // nat, where it may run direct); back: a core of this box at its
+        // limit.
+        let lossy = test(vec![
             run(None, true, 900, 0, None),
             run(None, false, 880, 0, None),
             run(Some(1400), true, 60, 5, Some(20)),
             run(Some(1400), false, 590, 1, Some(97)),
-        ]));
+        ]);
+        let lines = speedtest_verdict(&lossy);
         assert!(
             lines[0].starts_with("PROBLEM here → office: the tunnel carries 6 %"),
             "{lines:#?}"
         );
-        assert!(lines[1].contains("tunnel-mode office nat"), "{lines:#?}");
+        assert!(
+            lines[1].starts_with("        → if it runs direct")
+                && lines[1].contains("tunnel-mode office nat"),
+            "{lines:#?}"
+        );
         assert!(
             lines[2].starts_with("PROBLEM office → here: core 3 of this box"),
+            "{lines:#?}"
+        );
+        let direct = Speedtest {
+            mode: Some(TunnelMode::Direct),
+            port: Some(51822),
+            ..lossy.clone()
+        };
+        assert!(
+            speedtest_verdict(&direct)[1].starts_with("        → it runs direct (a flow"),
+            "{direct:#?}"
+        );
+        // One flow already: inside WireGuard (whatever its mode), or plain
+        // through NAT. TCP gets through, their UDP packets are lost.
+        let wireguard = Speedtest {
+            encrypted: true,
+            port: Some(51823),
+            pmtu: Some(1438),
+            ..lossy.clone()
+        };
+        let lines = speedtest_verdict(&wireguard);
+        assert_eq!(
+            lines[..2],
+            [
+                "PROBLEM here → office: the tunnel carries 6 % of TCP and loses frames: TCP gets through, but WireGuard's UDP packets (to port 51823 of office) are lost on the way",
+                "        → compare UDP without the tunnel from this box to office (`iperf3 -s` on office, here `iperf3 -c 10.8.0.2 -u -b 900M -l 1410`): if that is lost too, a VPN or a policer on the way limits UDP; `wanderlan perf` on office during a test says whether it drops them itself",
+            ],
+        );
+        // Back they come from the peer's port, and the peer sends: `-R`
+        // from here (the second test over the internet, through a VPN).
+        let back = Speedtest {
+            encrypted: true,
+            port: Some(51823),
+            pmtu: Some(1438),
+            ..test(vec![
+                run(None, true, 122, 0, None),
+                run(None, false, 79, 0, None),
+                run(Some(1340), true, 212, 13, None),
+                run(Some(1340), false, 6, 85, None),
+            ])
+        };
+        let lines = speedtest_verdict(&back);
+        assert_eq!(
+            lines[1..3],
+            [
+                "PROBLEM office → here: the tunnel carries 7 % of TCP and loses frames: TCP gets through, but WireGuard's UDP packets (from port 51823 of office) are lost on the way",
+                "        → compare UDP without the tunnel from office to this box (`iperf3 -s` on office, here `iperf3 -c 10.8.0.2 -R -u -b 79M -l 1410`): if that is lost too, a VPN or a policer on the way limits UDP; `wanderlan perf` on this box during a test says whether it drops them itself",
+            ],
+            "{lines:#?}"
+        );
+        let nat = Speedtest {
+            mode: Some(TunnelMode::Nat),
+            port: Some(51822),
+            ..lossy
+        };
+        let lines = speedtest_verdict(&nat);
+        assert!(
+            lines[0].ends_with(
+                "the tunnel's UDP packets (to port 51822 of office) are lost on the way"
+            ) && lines[1].contains("-l 1472"),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("tunnel-mode")),
+            "{lines:#?}"
+        );
+        // Between servers each end sets how it sends: here through NAT (one
+        // flow); back as set at office, which this box does not know.
+        let servers = Speedtest {
+            mode: Some(TunnelMode::Nat),
+            between_servers: true,
+            port: Some(51822),
+            ..test(vec![
+                run(None, true, 900, 0, None),
+                run(None, false, 900, 0, None),
+                run(Some(1400), true, 60, 5, None),
+                run(Some(1400), false, 60, 5, None),
+            ])
+        };
+        let lines = speedtest_verdict(&servers);
+        assert!(
+            lines[0].ends_with(
+                "the tunnel's UDP packets (to port 51822 of office) are lost on the way"
+            ),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            lines[3],
+            "        → if office sends direct (a flow per inner connection, each one way; between servers each end sets how it sends): compare with `wanderlan settings tunnel-mode <this site> nat` on office (it sends from its tunnel port then, one flow), then test again (auto sets it back)"
+        );
+        // Far more than one TCP connection reached (a long round trip): not
+        // the tunnel.
+        let lines = speedtest_verdict(&test(vec![
+            run(None, true, 82, 0, None),
+            run(None, false, 56, 0, None),
+            run(Some(1404), true, 226, 30, None),
+            run(Some(1404), false, 101, 55, None),
+        ]));
+        assert_eq!(
+            lines[0],
+            "ok      here → office: the tunnel carries 226.0 Mbit/s, more than one TCP connection reached (82.0 Mbit/s, 275 %): the tunnel is not the limit; one TCP connection does not fill this way, after each loss it grows back only slowly, round trip by round trip",
+        );
+        assert!(
+            lines[1].starts_with("ok      office → here: the tunnel carries 101.0 Mbit/s"),
             "{lines:#?}"
         );
         // As much as TCP: the transport is the limit; an asymmetric uplink.

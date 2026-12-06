@@ -126,7 +126,8 @@ port). Settings (`8`), "Mode per tunnel", `Enter` on the tunnel (or `n` in
 the details of the neighbour), then `c`; or Sites (`2`), `e` on the site,
 "Tunnel from here" `nat`, then `a` and `c` (through the draft); `wanderlan
 settings tunnel-mode <site> nat --confirm`. A speed test (`S`) before and after shows whether it
-helps; `auto` sets it back. See [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows).
+helps; `auto` sets it back. An encrypted tunnel is one WireGuard flow either way: there the mode
+has no effect. See [Tunnel modes and flows](how-it-works.md#tunnel-modes-and-flows).
 
 **Encrypt a tunnel, or make one plain.** VLANs (`3`), `t`: the column
 `DATA` says whether a tunnel is `encrypted` or `plain`; `w` switches the

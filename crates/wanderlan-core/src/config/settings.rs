@@ -492,6 +492,13 @@ pub fn apply_tunnel_mode(
         ));
     }
     local.set_tunnel_pin(peer, pin);
+    // Inside WireGuard it is one flow whatever the mode: kept for when the
+    // tunnel is plain again.
+    if kind.is_some() && network.tunnel_encrypted(me, peer) {
+        return Ok(format!(
+            "The tunnel to {label} is set to {pin} here, with no effect while it is encrypted: WireGuard carries it as one UDP flow from port to port either way"
+        ));
+    }
     Ok(match (pin, kind) {
         (TunnelPin::Nat, Some(TunnelKind::Server)) => format!(
             "The tunnel to {label} sends from the tunnel port, one flow (set it on {label} too for both ways)"
@@ -1001,8 +1008,15 @@ mod tests {
             show_tunnel_modes(&network, &local),
             "nat (set here): dc, lab; the others auto"
         );
+        // Inside WireGuard it is one flow whatever the mode: taken, and said
+        // so (no claim of NAT).
+        network.set_tunnel_encrypted(me, lab, true);
         let mut set =
             |site: &str, mode: &str| apply_tunnel_mode(&network, &mut local, me, site, mode);
+        assert_eq!(
+            set("lab", "nat").unwrap(),
+            "The tunnel to lab is set to nat here, with no effect while it is encrypted: WireGuard carries it as one UDP flow from port to port either way"
+        );
         set("lab", "auto").unwrap();
         set("dc", "default").unwrap();
         assert!(local.tunnel_modes.is_empty());

@@ -311,19 +311,32 @@ fn vxlan_line(peer: &PeerStatus) -> Line<'static> {
     Line::from(spans)
 }
 
-/// How the tunnel may run as set here, with the key that changes it.
+/// How the tunnel may run as set here, with the key that changes it (an
+/// encrypted one is one flow of WireGuard whatever its mode).
 fn mode_line(peer: &PeerStatus) -> Line<'static> {
     use wanderlan_core::config::TunnelPin;
+    let encrypted = if peer.encrypted {
+        "no effect while encrypted; "
+    } else {
+        ""
+    };
     match peer.tunnel_setting {
         TunnelPin::Nat => Line::from(vec![
             label("Mode"),
             Span::styled("nat (set here)", theme::bold()),
-            Span::styled("   (n: back to auto)", theme::dim()),
+            Span::styled(format!("   ({encrypted}n: back to auto)"), theme::dim()),
         ]),
         TunnelPin::Auto => Line::from(vec![
             label("Mode"),
             Span::raw("auto"),
-            Span::styled("   (direct where reached; n pins it to NAT)", theme::dim()),
+            Span::styled(
+                if peer.encrypted {
+                    format!("   ({encrypted}n pins it to NAT)")
+                } else {
+                    "   (direct where reached; n pins it to NAT)".to_string()
+                },
+                theme::dim(),
+            ),
         ]),
     }
 }

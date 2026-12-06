@@ -1189,6 +1189,14 @@ pub struct Peer {
     /// How the tunnel to it is wrapped on the path (inside WireGuard or
     /// not): what its frames grow by.
     pub encap: mtu::Encap,
+    /// How this box sends into the tunnel where it is plain (direct or
+    /// through NAT; `None`: encrypted), for what the test means.
+    pub mode: Option<wanderlan_core::config::TunnelMode>,
+    /// It is a server as this site is: each end sets how it sends.
+    pub between_servers: bool,
+    /// The UDP port of the peer for the tunnel (its WireGuard port where
+    /// the tunnel is encrypted), the same.
+    pub port: u16,
 }
 
 /// An authenticated channel for one measurement, with the token for the
@@ -1696,6 +1704,9 @@ pub async fn run(
         seconds,
         pmtu: peer.pmtu,
         encrypted: peer.encap.wireguard,
+        mode: peer.mode,
+        between_servers: peer.between_servers,
+        port: Some(peer.port),
         runs,
     };
     let collapsed = |way: &str, why: &str| {

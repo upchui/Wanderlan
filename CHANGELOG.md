@@ -310,6 +310,39 @@ is 1.2.x.
   several flows, Multiqueue, the host's drops (tap, firewall, dropwatch),
   a DHCP client's packet socket, and what lanes would and would not do.
 
+### Over the internet the speed test, the details of a peer and the status say what an encrypted tunnel needs
+
+- `wanderlan speedtest` and `S` no longer send an encrypted tunnel that
+  carries far less than TCP and loses frames to `tunnel-mode nat`:
+  WireGuard is one UDP flow from port to port whatever the mode. They say
+  that TCP gets through but WireGuard's UDP packets (to port 51823 of the
+  peer, or back from it) are lost on the way, and to compare UDP without
+  the tunnel at the rate TCP had, in datagrams as large as the path takes
+  (`iperf3 -s` on the peer, here `iperf3 -c <peer> -u -b 900M -l 1410`;
+  back with `-R`, so that the peer sends, also to a box behind NAT): lost
+  too, a VPN or a policer on the way limits UDP; `wanderlan perf` on the
+  receiver during a test says whether it drops them itself. A plain
+  tunnel through NAT, one flow as well, gets the same; one that runs
+  direct the comparison with `nat` as before, between servers for the way
+  back with `nat` at the other end (each end sets how it sends). The
+  daemon says how the tunnel ran (`mode`, `between_servers` and `port` in
+  `--json`).
+- A tunnel that carries more than one TCP connection reached (from
+  120 %) is an ok line of its own: the tunnel is not the limit, one TCP
+  connection does not fill the way (after each loss it grows back only
+  round trip by round trip). Over the internet a test with 82 Mbit/s of
+  TCP and 226 through the tunnel said `about as much as TCP (275 %): the
+  transport is the limit`.
+- `wanderlan settings tunnel-mode <site> nat` on an encrypted tunnel takes
+  the setting, which counts once the tunnel is plain, and says so instead
+  of the sentence of a plain tunnel (`The tunnel to hq is set to nat here,
+  with no effect while it is encrypted: WireGuard carries it as one UDP
+  flow from port to port either way`; it said that the tunnel runs
+  through NAT). The details of a peer (`no effect while encrypted; n: back
+  to auto`), the row of the tunnel in Settings (`auto (encrypted: one
+  WireGuard flow)`, not `direct now`) and the review of a draft (`Tunnel
+  to hq: nat (this box; no effect while encrypted)`) say the same.
+
 ## [1.1.0] - 2026-11-30
 
 VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry

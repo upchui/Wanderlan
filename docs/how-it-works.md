@@ -258,8 +258,10 @@ what it changes itself, and not for its own interfaces.
 
 An encrypted tunnel has no modes: its packets are one WireGuard flow
 between the WireGuard ports of the two boxes (from a client to its server
-through NAT as well), which WireGuard spreads over the cores itself. What
-follows is about the plain tunnels.
+through NAT as well), which WireGuard spreads over the cores itself. A
+`tunnel-mode` set for it stays in `local.toml` and counts once the tunnel
+is plain (`wanderlan settings tunnel-mode` says that it has no effect
+meanwhile). What follows is about the plain tunnels.
 
 Both modes are VXLAN to the same address and tunnel port of the peer (see
 [Clients behind NAT](concepts.md#clients-behind-nat)); they differ in the
@@ -300,7 +302,12 @@ One end of a client tunnel is enough, so it also works against an older
 version on the other end. `wanderlan perf` names a direct tunnel that
 leaves by an interface without Ethernet (a tun, PPP, WireGuard or xfrm
 interface), with the interface: compare `nat` there with `wanderlan
-speedtest <site>`.
+speedtest <site>`. The speed test suggests the same comparison where a
+direct tunnel carries far less than TCP and loses frames; between servers,
+for the way back, the setting at the other end. Where the tunnel is one
+flow already (through NAT, or encrypted), it says instead that its UDP
+packets get lost on the way while TCP gets through (see
+[Troubleshooting](troubleshooting.md)).
 
 ## Control probes
 
