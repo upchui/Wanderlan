@@ -191,6 +191,11 @@ pub struct ProbeConfig {
     /// Direct peers by name: where their daemon listens (each site has its
     /// own control port).
     pub peers: BTreeMap<SiteId, SocketAddr>,
+    /// The direct peers this box reaches at another address than theirs in
+    /// the network (`local.toml`): that address of theirs, from which their
+    /// hellos and requests count as theirs too (a peer that sends from its
+    /// LAN or VPN address).
+    pub homes: BTreeMap<SiteId, IpAddr>,
     /// Further sites whose probes are answered but which are not probed
     /// (peers removed recently, so they can still fetch the new network).
     pub responders: BTreeMap<SiteId, IpAddr>,
@@ -278,12 +283,19 @@ impl ProbeConfig {
             .unwrap_or_else(|| peer.fingerprint())
     }
 
-    /// The peer (or responder, `false`) at `ip`.
+    /// The peer (or responder, `false`) at `ip`: where this box reaches it,
+    /// or its address in the network.
     fn peer_at(&self, ip: IpAddr) -> Option<(SiteId, bool)> {
         self.peers
             .iter()
             .find(|(_, a)| a.ip() == ip)
             .map(|(n, _)| (*n, true))
+            .or_else(|| {
+                self.homes
+                    .iter()
+                    .find(|(_, a)| **a == ip)
+                    .map(|(n, _)| (*n, true))
+            })
             .or_else(|| {
                 self.responders
                     .iter()
@@ -2762,6 +2774,16 @@ mod tests {
         assert!(answers(&hello, elsewhere).is_empty());
         let own = wire::hello(6, &announce(2), &a.id());
         assert!(answers(&own, at).is_empty());
+        // A peer this box reaches at another address (`local.toml`): also
+        // from its address in the network.
+        let cfg = ProbeConfig {
+            homes: [(OTHER, elsewhere.ip())].into(),
+            ..cfg.clone()
+        };
+        let seq = AtomicU32::new(FORMER_SEQ);
+        let nonce = [0; wire::NONCE_LEN];
+        let out = former_answer(&cfg, &hello, elsewhere, &nonce, &mut HashMap::new(), &seq);
+        assert_eq!(out.len(), 1, "{out:?}");
     }
 
     #[tokio::test]

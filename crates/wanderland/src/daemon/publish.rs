@@ -103,6 +103,17 @@ impl Controller {
             return;
         }
         let peers = self.direct_peers();
+        // The addresses in the network of the peers this box reaches at
+        // another one (`peers` has where it reaches them, `local.toml` may
+        // set that apart): what they send from there counts as theirs too.
+        let homes: BTreeMap<SiteId, IpAddr> =
+            self.config.as_ref().map_or_else(BTreeMap::new, |cfg| {
+                topology::tunnels_for(&cfg.network, cfg.self_id())
+                    .into_iter()
+                    .filter(|t| peers.get(&t.peer.id) != Some(&t.peer.address))
+                    .map(|t| (t.peer.id, t.peer.address))
+                    .collect()
+            });
         let now = Instant::now();
         // Former peers still answer for a while; a current peer at the same
         // address (renamed) wins.
@@ -264,6 +275,7 @@ impl Controller {
                 tunnel: cfg.tunnel_port(),
             }),
             peers: probe_peers,
+            homes: homes.clone(),
             responders: responders.clone(),
             generation: self.generation,
             mtu_interval,
@@ -306,16 +318,6 @@ impl Controller {
                     .collect()
             }),
         });
-        let addresses = self.direct_peers();
-        // Their addresses in the network (`addresses` has where this box
-        // reaches them, which `local.toml` may set apart).
-        let in_network: BTreeMap<SiteId, IpAddr> =
-            self.config.as_ref().map_or_else(BTreeMap::new, |cfg| {
-                topology::tunnels_for(&cfg.network, cfg.self_id())
-                    .into_iter()
-                    .map(|t| (t.peer.id, t.peer.address))
-                    .collect()
-            });
         let clients: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())
                 .into_iter()
@@ -335,14 +337,16 @@ impl Controller {
             .peer_keys
             .iter()
             .filter_map(|(name, k)| {
-                let reached = *addresses.get(name)?;
-                let address = in_network.get(name).copied().unwrap_or(reached);
+                // Its address in the network, and where this box reaches it
+                // where that is another one.
+                let reached = *peers.get(name)?;
+                let home = homes.get(name).copied();
                 Some((
                     k.id,
                     sync_net::Keyed {
                         name: self.peer_label(*name),
-                        address,
-                        reached: (reached != address).then_some(reached),
+                        address: home.unwrap_or(reached),
+                        reached: home.map(|_| reached),
                         client: clients.contains(name),
                         view: Arc::from(texts.get(name)?.as_str()),
                         keys: k.keys.clone(),
@@ -370,7 +374,7 @@ impl Controller {
                 ))
             }))
             .collect();
-        let unnamed = self.unnamed_peers(&peers, &texts);
+        let unnamed = self.unnamed_peers(&peers, &homes, &texts);
         self.offer.send_replace(Offer {
             bind,
             former,
@@ -434,12 +438,15 @@ impl Controller {
     }
 
     /// The direct peers this site knows only by their name, with what each
-    /// gets (`texts`; see [`sync_net::Unnamed`]). None while the own entry
-    /// does not carry this box's identity (its claim is not in the network
-    /// yet, or another box joined as this site).
+    /// gets (`texts`; see [`sync_net::Unnamed`]), at where this box reaches
+    /// them (`peers`) and at their address in the network where that is
+    /// another one (`homes`). None while the own entry does not carry this
+    /// box's identity (its claim is not in the network yet, or another box
+    /// joined as this site).
     fn unnamed_peers(
         &self,
         peers: &BTreeMap<SiteId, IpAddr>,
+        homes: &BTreeMap<SiteId, IpAddr>,
         texts: &BTreeMap<SiteId, String>,
     ) -> sync_net::Unnamed {
         let (Some(identity), Some(cfg)) = (&self.identity, &self.config) else {
@@ -452,9 +459,15 @@ impl Controller {
             .iter()
             .filter(|(id, _)| id.is_provisional())
             .filter_map(|(id, address)| {
-                let view = Arc::from(texts.get(id)?.as_str());
-                Some((*address, (self.peer_label(*id), view)))
+                let view: Arc<str> = Arc::from(texts.get(id)?.as_str());
+                let label = self.peer_label(*id);
+                Some(
+                    std::iter::once(*address)
+                        .chain(homes.get(id).copied())
+                        .map(move |at| (at, (label.clone(), view.clone()))),
+                )
             })
+            .flatten()
             .collect();
         let taken = cfg
             .network

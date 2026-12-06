@@ -1329,6 +1329,36 @@ async fn exchange_steps(
 mod tests {
     use super::*;
 
+    /// A peer server asks from its address in the network or from where
+    /// this box reaches it (a router in front of it that masquerades what it
+    /// sends); a client from anywhere.
+    #[test]
+    fn a_peer_asks_from_its_addresses() {
+        let a = Identity::from_secret([1; 32]);
+        let b = Identity::from_secret([2; 32]);
+        let at = |a, b, c, d| IpAddr::from([a, b, c, d]);
+        let dc = Keyed {
+            name: "dc".into(),
+            address: at(10, 8, 0, 2),
+            reached: Some(at(203, 0, 113, 20)),
+            client: false,
+            view: Arc::from("the network\n"),
+            keys: Arc::new(b.pair(&a.id()).unwrap()),
+            tunnel: None,
+            underlay: None,
+        };
+        assert!(dc.may_ask_from(at(10, 8, 0, 2)));
+        assert!(dc.may_ask_from(at(203, 0, 113, 20)));
+        assert!(!dc.may_ask_from(at(198, 51, 100, 7)));
+        let at_home = Keyed {
+            reached: None,
+            ..dc.clone()
+        };
+        assert!(!at_home.may_ask_from(at(203, 0, 113, 20)));
+        let client = Keyed { client: true, ..dc };
+        assert!(client.may_ask_from(at(198, 51, 100, 7)));
+    }
+
     #[tokio::test]
     async fn the_authenticated_sync_needs_both_keys() {
         let a = Identity::from_secret([1; 32]);
