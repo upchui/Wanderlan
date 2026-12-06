@@ -234,6 +234,9 @@ pub struct ProbeConfig {
     /// The peers whose tunnels run inside WireGuard: their path MTU is
     /// searched up to where a full frame passes through it.
     pub encrypted: BTreeSet<SiteId>,
+    /// This box has no WireGuard (its kernel lacks it): every request says
+    /// so ([`wire::FLAG_NO_WIREGUARD`]).
+    pub no_wireguard: bool,
 }
 
 /// The tunnel of a client to its uplink, for the test.
@@ -265,6 +268,16 @@ impl ProbeConfig {
         ports.extend(self.former.iter().map(SocketAddr::port));
         ports.extend(self.other_ports.iter().copied());
         ports
+    }
+
+    /// The flags of every request of this site
+    /// ([`wire::FLAG_NO_WIREGUARD`]).
+    fn own_flags(&self) -> u8 {
+        if self.no_wireguard {
+            wire::FLAG_NO_WIREGUARD
+        } else {
+            0
+        }
     }
 
     /// What to announce to `peer`.
@@ -359,6 +372,10 @@ pub struct PeerProbe {
     /// requests).
     #[serde(skip)]
     pub wireguard: Option<[u8; wanderlan_core::identity::KEY_LEN]>,
+    /// The peer says in its last authenticated request that it has no
+    /// WireGuard ([`wire::FLAG_NO_WIREGUARD`]).
+    #[serde(skip)]
+    pub no_wireguard: bool,
     /// When a request of the peer arrived last at the socket of this
     /// daemon's control port (not at a former one).
     #[serde(skip)]
@@ -941,7 +958,7 @@ fn former_answer(
         nudged.insert(peer, now);
         let ask = own_request(
             seq.fetch_add(1, Ordering::Relaxed),
-            0,
+            cfg.own_flags(),
             announce,
             &me.0,
             *nonce,
@@ -1425,7 +1442,8 @@ fn answer(
 /// verified `request` that counts the ports it says it uses, the version it
 /// says it runs and the key of its WireGuard device (a change is told to
 /// the controller, kept as known only once told, so a full queue gets it
-/// with the next request).
+/// with the next request), and whether it says it has no WireGuard (read
+/// with the status).
 fn note_request(
     table: &ProbeTable,
     events: &mpsc::Sender<ProbeEvent>,
@@ -1461,6 +1479,7 @@ fn note_request(
     {
         entry.wireguard = Some(key);
     }
+    entry.no_wireguard = request.flags & wire::FLAG_NO_WIREGUARD != 0;
 }
 
 /// A verified request of a client of this site: sends the test frame it
@@ -1717,13 +1736,14 @@ async fn probe_seq(
     seq: u32,
     fragmented: bool,
 ) -> Outcome {
-    let (announce, me, keys, ports) = {
+    let (announce, me, keys, ports, own_flags) = {
         let cfg = shared.config.borrow();
         (
             cfg.announce_of(name),
             cfg.me.clone(),
             cfg.keys.get(&name).cloned(),
             cfg.ports,
+            cfg.own_flags(),
         )
     };
     let (Some(me), Some(PeerKeys { id, keys })) = (me, keys) else {
@@ -1731,7 +1751,7 @@ async fn probe_seq(
     };
     // Encoded by the size of the packet over IPv4 (the payload is the same).
     let wire_size = mtu::Family::of(peer.ip()).as_v4_size(size);
-    let request = own_request(seq, flags, announce, &me.0, shared.nonce, ports);
+    let request = own_request(seq, flags | own_flags, announce, &me.0, shared.nonce, ports);
     let Some(packet) = request_packet(&request, wire_size, &keys) else {
         return Outcome::Lost;
     };
@@ -2807,6 +2827,33 @@ mod tests {
         shared.socket.local_addr().unwrap()
     }
 
+    /// A box without WireGuard says so in its requests, and its peer notes
+    /// it: its encrypted tunnels stay down for that reason, not a port.
+    #[tokio::test]
+    async fn a_box_without_wireguard_says_so() {
+        let a = Arc::new(Identity::from_secret([4; 32]));
+        let b = Arc::new(Identity::from_secret([5; 32]));
+        let (sa, _, _) = service_with(&a, Some(b.id()), "127.0.0.1:0", |c| {
+            c.no_wireguard = true;
+        })
+        .await
+        .unwrap();
+        let (sb, table_b, _) = service_with(&b, Some(a.id()), "127.0.0.1:0", |_| {})
+            .await
+            .unwrap();
+        let out = probe_once(&sa, OTHER, port(&sb), RTT_SIZE, Duration::from_millis(500)).await;
+        assert!(matches!(out, Outcome::Answered(..)), "{out:?}");
+        // (Noted after the answer.)
+        let without = || table_b.read().unwrap().get(&OTHER).map(|p| p.no_wireguard);
+        for _ in 0..50 {
+            if without() == Some(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(without(), Some(true));
+    }
+
     #[tokio::test]
     async fn authenticated_probes_confirm_the_right_box_only() {
         let a = Arc::new(Identity::from_secret([1; 32]));
@@ -2852,6 +2899,9 @@ mod tests {
             .get(&OTHER)
             .and_then(|p| p.wireguard);
         assert_eq!(key, Some(a.wireguard_public()));
+        // It has WireGuard (it does not say otherwise).
+        let without = table_b.read().unwrap().get(&OTHER).map(|p| p.no_wireguard);
+        assert_eq!(without, Some(false));
 
         // b does not know a's identity yet: it answers with the claimed one.
         let (sb2, _) = service(&b, None).await;

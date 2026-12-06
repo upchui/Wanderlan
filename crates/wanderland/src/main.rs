@@ -39,6 +39,7 @@ mod sync_net;
 mod trunk_check;
 mod tuning;
 mod upnp;
+mod wg_watch;
 
 use std::fs::File;
 use std::io::IsTerminal as _;

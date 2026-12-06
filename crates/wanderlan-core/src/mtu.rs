@@ -458,6 +458,10 @@ pub mod wire {
     /// Flag of a request of a client to its server: your last test frame
     /// reached me.
     pub const FLAG_REACHED: u8 = 2;
+    /// Flag of every request: the sender has no WireGuard (its kernel
+    /// lacks it), so its encrypted tunnels stay down. Versions before
+    /// ignore it.
+    pub const FLAG_NO_WIREGUARD: u8 = 4;
 
     /// The clear header of a request, as decoded (nothing of it checked
     /// yet).
@@ -478,7 +482,8 @@ pub mod wire {
         pub seq: u32,
         /// Received payload length (not sent: the size of the packet).
         pub len: usize,
-        /// Flags ([`FLAG_TEST_ME`], [`FLAG_REACHED`]).
+        /// Flags ([`FLAG_TEST_ME`], [`FLAG_REACHED`],
+        /// [`FLAG_NO_WIREGUARD`]).
         pub flags: u8,
         /// The sender's configuration state.
         pub announce: Announce,

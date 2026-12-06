@@ -317,6 +317,7 @@ impl Controller {
                     .copied()
                     .collect()
             }),
+            no_wireguard: self.runtime.wg_unavailable.is_some(),
         });
         let clients: BTreeSet<SiteId> = self.config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             topology::tunnels_for(&cfg.network, cfg.self_id())

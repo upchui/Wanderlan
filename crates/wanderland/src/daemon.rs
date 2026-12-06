@@ -366,6 +366,10 @@ const LEARN_WAITING: Duration = Duration::from_secs(2);
 /// How often once all are known (a NAT that rebinds is noticed with the
 /// next keepalive, then within this time).
 const LEARN_KNOWN: Duration = Duration::from_secs(10);
+/// How often the WireGuard of the encrypted tunnels is looked at for the
+/// log (the early warning comes [`api::WgPeerStatus::FIRST_SECS`] after a
+/// peer is ready, this much later at most).
+const WG_WATCH_EVERY: Duration = Duration::from_secs(5);
 /// A site that answered probes within this time (three probe rounds)
 /// counts as running: a join does not take over its entry.
 const ALIVE_WINDOW: Duration = Duration::from_secs(15);
@@ -610,6 +614,14 @@ struct Controller {
     /// the network (the status counts the time without a handshake from
     /// there at most).
     wg_set: BTreeMap<SiteId, Instant>,
+    /// Since when each encrypted peer may shake hands with WireGuard: it
+    /// answers the probes, its tunnel is up, both run the same network and
+    /// no change waits here (as [`Self::watch_wireguard`] saw it last).
+    wg_ready: BTreeMap<SiteId, Instant>,
+    /// What the log said of the WireGuard of the encrypted peers.
+    wg_watch: crate::wg_watch::WgWatch,
+    /// When to look at WireGuard next.
+    wg_watch_next: Instant,
     /// A push to the uplink is running.
     pushing: bool,
     /// The tunnels this site sends keepalives through.
@@ -985,6 +997,9 @@ impl Controller {
             learn_next: Instant::now(),
             endpoint_seen: BTreeMap::new(),
             wg_set: BTreeMap::new(),
+            wg_ready: BTreeMap::new(),
+            wg_watch: crate::wg_watch::WgWatch::default(),
+            wg_watch_next: Instant::now(),
             pushing: false,
             keepalive: keepalive_tx,
             switch_check: switch_tx,
@@ -3202,6 +3217,7 @@ impl Controller {
             Err(e) => self.error_once(format!("{e:#}")),
         }
         self.learn_endpoints().await;
+        self.watch_wireguard().await;
         // The names of the devices, for the next start.
         if self.names_at.elapsed() >= NAMES_EVERY {
             let _ = self.mac_table().await;
@@ -4139,8 +4155,13 @@ impl Controller {
             !std::path::Path::new(wanderlan_core::sys::breakout::SYSCTL_ROOT)
                 .join("ipv6")
                 .exists();
-        // (Also what the encrypted tunnels need.)
+        // (Also what the encrypted tunnels need. That this box has no
+        // WireGuard its probes tell the peers from now on.)
+        let had = self.runtime.wg_unavailable.is_some();
         self.runtime.wg_unavailable = self.sys.wireguard_unavailable();
+        if self.runtime.wg_unavailable.is_some() != had {
+            self.publish();
+        }
         if !breaks {
             self.runtime.sysctls.clear();
             self.forward_drops.clear();

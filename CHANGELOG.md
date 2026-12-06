@@ -354,6 +354,36 @@ is 1.2.x.
   at the end of the line it was cut off in most terminals. The port state
   (`PORT` in `wanderlan status`) is that of the tunnel interface, as it
   was: up once the tunnel is built, also before a WireGuard handshake.
+- An encrypted tunnel whose peer answers the probes while WireGuard gets
+  no first handshake is named after 30 s instead of 5 minutes, on both
+  ends: `no WireGuard handshake with "hq" 30 s after it was set, though
+  its control port answers: is UDP 51823 forwarded to it at the router in
+  front of it, and open?`, on the server `client "office" answers, but
+  its WireGuard has not reached this site 30 s after it was set: is UDP
+  51823 forwarded to this box at the router in front of this site, and
+  open?`. With 51821 forwarded and 51823 not, a tunnel said up and
+  carried nothing for 5 minutes. The 30 s count from when the peer was
+  put into the device and is ready: it answers, its tunnel is up, both
+  ends run the same network and no change waits for confirmation here
+  (the peer may not have the tunnel yet). So the start, a peer set anew,
+  a change before it is confirmed and a peer that answers again (its
+  WireGuard tries with the next keepalive) give no false alarm
+  (`ready_secs` in the status). `wanderlan status` prints it as a
+  WARNING, the overview of the terminal UI in full (the status line said
+  `1 no WireGuard (see 1)`, and the overview did not), the details of the
+  peer `no handshake 45 s after it was set`. The log, which said nothing
+  of it, has it once when it starts and the handshake that ends it once
+  (`First WireGuard handshake with "hq", 52 s after it was set`), also
+  where the peer was set anew meanwhile (it restarted). A tunnel that had
+  handshakes keeps the rule of 5 minutes, now logged the same way
+  (`WireGuard handshake with "hq" again`), and like the early one only
+  once the peer has answered for 30 s: right after an outage it said so
+  until the next keepalive brought a handshake.
+- A box whose kernel has no WireGuard says so in its probes, and the
+  other end of an encrypted tunnel names that instead of a port to open:
+  `"lab" has no WireGuard, its kernel lacks it: the encrypted tunnel stays
+  down there`, with `wanderlan kernel` on that box for what is missing.
+  Versions before ignore the flag.
 
 ## [1.1.0] - 2026-11-30
 

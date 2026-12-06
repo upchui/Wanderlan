@@ -1178,6 +1178,13 @@ pub struct WgPeerStatus {
     /// it started), where it knows.
     #[serde(default)]
     pub set_secs: Option<u64>,
+    /// Seconds since the peer has been ready for a handshake: it answers
+    /// the probes, the tunnel interface is up, both ends run the same
+    /// network, no change waits here for confirmation and it does not say
+    /// that it has no WireGuard. `None` while it is not (and from a daemon
+    /// before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_secs: Option<u64>,
     /// Where it is: set (the servers), or learned from its handshakes.
     #[serde(default)]
     pub endpoint: Option<String>,
@@ -1195,14 +1202,27 @@ pub struct WgPeerStatus {
     /// site's own where it waits.
     #[serde(default)]
     pub port: u16,
+    /// The peer says in its probes that it has no WireGuard (its kernel
+    /// lacks it): its side of the tunnel stays down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub none_there: bool,
 }
 
 impl WgPeerStatus {
-    /// Without a handshake this long (seconds) the tunnel counts as stuck:
-    /// a session lives three minutes at most, and every peer with a
-    /// keepalive renews it before (the clients and servers here all have
-    /// one, or their peer has).
+    /// Without a handshake this long (seconds) after there were some, the
+    /// tunnel counts as stuck: a session lives three minutes at most, and
+    /// every peer with a keepalive renews it before (the clients and
+    /// servers here all have one, or their peer has).
     pub const SILENT_SECS: u64 = 300;
+
+    /// Without a first handshake this long (seconds) after the peer was
+    /// put into the device and became ready ([`Self::ready_secs`]),
+    /// WireGuard does not get through where the control traffic does:
+    /// where its port is open the first handshake comes within seconds.
+    /// The end with an endpoint sends an initiation at once and again
+    /// every 5 s, after 90 s in vain with each keepalive (25 s); the
+    /// other end waits for it.
+    pub const FIRST_SECS: u64 = 30;
 
     /// Seconds without a handshake: since the last one, or since the peer
     /// was put into the device where that is later; `None` where neither
@@ -1214,17 +1234,88 @@ impl WgPeerStatus {
         }
     }
 
-    /// No handshake for [`Self::SILENT_SECS`] or longer.
+    /// No handshake for [`Self::SILENT_SECS`] or longer after there were
+    /// some (since the last one, or since the peer was set anew where that
+    /// is later), with the peer ready for [`Self::FIRST_SECS`]: not right
+    /// after it answers again from an outage, when its WireGuard tries
+    /// again with the next keepalive. Without any: [`Self::first_overdue`].
     pub fn stuck(&self) -> bool {
-        self.silent_secs()
-            .is_some_and(|secs| secs >= Self::SILENT_SECS)
+        self.handshake_secs.is_some()
+            && self
+                .silent_secs()
+                .is_some_and(|secs| secs >= Self::SILENT_SECS)
+            && self.ready_secs.is_some_and(|secs| secs >= Self::FIRST_SECS)
     }
 
-    /// In words: "handshake 12 s ago, endpoint 192.0.2.1:51823".
+    /// No handshake at all since the peer was put into the device, for
+    /// [`Self::FIRST_SECS`] or longer since it was set and became ready,
+    /// whichever was later. Not at the start or right after the peer is
+    /// set, nor while it is not ready (a change waits, which the peer may
+    /// not have; it runs another network; it does not answer), nor right
+    /// after it is ready again (a WireGuard that gave up tries again with
+    /// its next keepalive).
+    pub fn first_overdue(&self) -> bool {
+        self.handshake_secs.is_none()
+            && self
+                .set_secs
+                .zip(self.ready_secs)
+                .is_some_and(|(set, ready)| set.min(ready) >= Self::FIRST_SECS)
+    }
+
+    /// What holds the tunnel to `peer` up while it answers the probes
+    /// (`reachable`) and the tunnel interface is up (`port_state`), as the
+    /// status and the log name it: the peer has no WireGuard
+    /// ([`Self::none_there`]), or with the port to open no first handshake
+    /// ([`Self::first_overdue`]) or none for a while after there were some
+    /// ([`Self::stuck`]). `at`: the address this box reaches the peer at,
+    /// where `local.toml` sets one.
+    pub fn problem(
+        &self,
+        reachable: bool,
+        port_state: PortState,
+        peer: &str,
+        at: Option<&str>,
+    ) -> Option<String> {
+        if !reachable || port_state != PortState::Up {
+            return None;
+        }
+        if self.none_there {
+            return Some(format!(
+                "\"{peer}\" has no WireGuard, its kernel lacks it: the encrypted tunnel stays down there (`wanderlan kernel` on \"{peer}\" says what is missing)"
+            ));
+        }
+        if !self.first_overdue() && !self.stuck() {
+            return None;
+        }
+        let secs = self.silent_secs().unwrap_or_default();
+        let at = at.map_or_else(String::new, |at| format!(" ({at})"));
+        let port = self.port;
+        Some(match (self.handshake_secs.is_none(), self.waits) {
+            (true, true) => format!(
+                "client \"{peer}\" answers, but its WireGuard has not reached this site {secs} s after it was set: is UDP {port} forwarded to this box at the router in front of this site, and open?"
+            ),
+            (true, false) => format!(
+                "no WireGuard handshake with \"{peer}\" {secs} s after it was set, though its control port answers: is UDP {port} forwarded to it at the router in front of it{at}, and open?"
+            ),
+            (false, true) => format!(
+                "\"{peer}\" has not reached this site over WireGuard for {secs} s: is UDP {port} open here?"
+            ),
+            (false, false) => format!(
+                "no WireGuard handshake with \"{peer}\" for {secs} s: is UDP {port} open at \"{peer}\"{at}?"
+            ),
+        })
+    }
+
+    /// In words: "handshake 12 s ago, endpoint 192.0.2.1:51823"; without
+    /// one, from [`Self::FIRST_SECS`] on: "no handshake 45 s after it was
+    /// set".
     pub fn text(&self) -> String {
-        let mut out = match self.handshake_secs {
-            Some(secs) => format!("handshake {secs} s ago"),
-            None => "no handshake yet".to_string(),
+        let mut out = match (self.handshake_secs, self.set_secs) {
+            (Some(secs), _) => format!("handshake {secs} s ago"),
+            (None, Some(set)) if set >= Self::FIRST_SECS => {
+                format!("no handshake {set} s after it was set")
+            }
+            (None, _) => "no handshake yet".to_string(),
         };
         match &self.endpoint {
             Some(at) => out.push_str(&format!(", endpoint {at}")),
@@ -1233,6 +1324,15 @@ impl WgPeerStatus {
         }
         out
     }
+}
+
+/// `text` as a sentence of its own (a problem in the log or a line of the
+/// terminal UI): with a capital letter.
+pub fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 /// The broadcasts and multicasts of one VLAN that the program of a tunnel
@@ -1322,6 +1422,17 @@ impl PeerStatus {
         } else {
             self.tunnel.to_string()
         }
+    }
+
+    /// What holds its encrypted tunnel up while the peer answers the
+    /// probes and its tunnel interface is up: WireGuard does not get
+    /// through, or the peer has none ([`WgPeerStatus::problem`]).
+    pub fn wireguard_problem(&self) -> Option<String> {
+        // (With the address it is reached at where that is set here.)
+        let at = self.network_address.as_ref().map(|_| self.address.as_str());
+        self.wireguard
+            .as_ref()?
+            .problem(self.reachable, self.port_state, &self.name, at)
     }
 
     /// For an encrypted tunnel: "encrypted (WireGuard), handshake 12 s
@@ -2622,6 +2733,106 @@ mod tests {
         assert_eq!(
             trunk(Some(7)).mapped_drops_note().as_deref(),
             Some("7 frames tagged with a mapped source VLAN dropped")
+        );
+    }
+
+    /// No first WireGuard handshake while the control port answers: named
+    /// after 30 s on both ends, not before the peer was set and ready that
+    /// long; after handshakes from 300 s without one, with the peer ready
+    /// for 30 s too. A peer without WireGuard says so.
+    #[test]
+    fn wireguard_without_a_first_handshake_is_named_early() {
+        let peer = |wg: WgPeerStatus| -> PeerStatus {
+            let mut p: PeerStatus = serde_json::from_str(
+                r#"{"name":"hq","address":"192.0.2.1","port":"vx-hq","port_state":"up","reachable":true,"macs":0,"rx_bps":0,"tx_bps":0}"#,
+            )
+            .unwrap();
+            p.encrypted = true;
+            p.wireguard = Some(wg);
+            p
+        };
+        let sends = |set, ready| WgPeerStatus {
+            set_secs: Some(set),
+            ready_secs: ready,
+            endpoint: Some("192.0.2.1:51823".into()),
+            port: 51823,
+            ..WgPeerStatus::default()
+        };
+        // Not at the start or right after the peer was set, nor right after
+        // it became ready (it answers again, a change was confirmed).
+        assert_eq!(peer(sends(29, Some(600))).wireguard_problem(), None);
+        assert_eq!(peer(sends(600, Some(29))).wireguard_problem(), None);
+        // Nor while it is not ready (a change waits, it runs another
+        // network): no handshake is due then, however long.
+        assert_eq!(peer(sends(900, None)).wireguard_problem(), None);
+        assert_eq!(
+            peer(sends(31, Some(31))).wireguard_problem().as_deref(),
+            Some(
+                "no WireGuard handshake with \"hq\" 31 s after it was set, though its control port answers: is UDP 51823 forwarded to it at the router in front of it, and open?"
+            )
+        );
+        assert_eq!(
+            sends(31, Some(31)).text(),
+            "no handshake 31 s after it was set, endpoint 192.0.2.1:51823"
+        );
+        assert_eq!(
+            sends(29, Some(29)).text(),
+            "no handshake yet, endpoint 192.0.2.1:51823"
+        );
+        // Reached at an address set here: that of the router in front.
+        let mut there = peer(sends(31, Some(31)));
+        there.network_address = Some("10.8.0.1".into());
+        assert!(
+            there
+                .wireguard_problem()
+                .is_some_and(|p| p.ends_with("in front of it (192.0.2.1), and open?"))
+        );
+        // Only where the control port answers and the tunnel is up.
+        let mut lost = peer(sends(600, Some(600)));
+        lost.reachable = false;
+        assert_eq!(lost.wireguard_problem(), None);
+        // The end that waits: a server for its client.
+        let waits = WgPeerStatus {
+            set_secs: Some(45),
+            ready_secs: Some(40),
+            waits: true,
+            port: 51823,
+            ..WgPeerStatus::default()
+        };
+        assert_eq!(
+            peer(waits.clone()).wireguard_problem().as_deref(),
+            Some(
+                "client \"hq\" answers, but its WireGuard has not reached this site 45 s after it was set: is UDP 51823 forwarded to this box at the router in front of this site, and open?"
+            )
+        );
+        assert_eq!(
+            waits.text(),
+            "no handshake 45 s after it was set, waiting for it to reach this site"
+        );
+        // After handshakes: from 300 s without one; a peer set anew is not
+        // silent, nor one right after it answers again from an outage (its
+        // WireGuard tries again with the next keepalive).
+        let had = |handshake, set, ready| WgPeerStatus {
+            handshake_secs: Some(handshake),
+            ..sends(set, Some(ready))
+        };
+        assert_eq!(peer(had(299, 900, 900)).wireguard_problem(), None);
+        assert_eq!(peer(had(900, 10, 10)).wireguard_problem(), None);
+        assert_eq!(peer(had(900, 900, 5)).wireguard_problem(), None);
+        assert_eq!(
+            peer(had(300, 900, 30)).wireguard_problem().as_deref(),
+            Some("no WireGuard handshake with \"hq\" for 300 s: is UDP 51823 open at \"hq\"?")
+        );
+        // A peer that says it has no WireGuard: that, not a port.
+        let none = WgPeerStatus {
+            none_there: true,
+            ..sends(5, None)
+        };
+        assert_eq!(
+            peer(none).wireguard_problem().as_deref(),
+            Some(
+                "\"hq\" has no WireGuard, its kernel lacks it: the encrypted tunnel stays down there (`wanderlan kernel` on \"hq\" says what is missing)"
+            )
         );
     }
 }

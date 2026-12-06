@@ -43,18 +43,34 @@
   packets inside, IPv4 to the tunnel port + 2; `tcpdump -ni wlgx` shows
   them arrive); it must accept them (see [Firewall and port
   forwarding](installation.md#firewall-and-port-forwarding)).
-* <a id="no-handshake"></a>**"no WireGuard handshake with "hq" for 300 s:
-  is UDP 51823 open at "hq"?"** (on a server: ""office" has not reached
-  this site over WireGuard for 300 s: is UDP 51823 open here?"): the
-  tunnel is encrypted, its peer answers the probes, but the WireGuard
-  packets do not get through (a session is renewed every 2 minutes, so
-  5 minutes without a handshake mean a closed port). UDP to the
-  tunnel port + 1 (51823 by default) must reach the server: a firewall in
-  front of it or on it, a router without the port forwarding (see
-  [Firewall and port forwarding](installation.md#firewall-and-port-forwarding)).
-  The probes get through all the same (they use the control port), so
-  the peer is reachable and the tunnel still down. `wanderlan status
-  --json` shows the last handshake of each peer (`wireguard`), `wg show`
+* <a id="no-handshake"></a>**"no WireGuard handshake with "hq" 45 s
+  after it was set, though its control port answers: is UDP 51823
+  forwarded to it at the router in front of it, and open?"** (on the
+  server: "client "office" answers, but its WireGuard has not reached
+  this site 45 s after it was set: is UDP 51823 forwarded to this box at
+  the router in front of this site, and open?"): the tunnel is encrypted,
+  its peer answers the probes, but the WireGuard packets do not get
+  through. Typically a router forwards the control port (51821) to the
+  server and not the tunnel port + 1 (51823): the tunnel says up and
+  carries nothing. Where the port is open the first handshake comes
+  within seconds, so both ends say so 30 s after the peer was put into
+  the WireGuard device and answers, with the same network on both sides
+  and no change waiting for confirmation (until then the peer may not
+  have the tunnel yet; after the peer answers again WireGuard tries with
+  its next keepalive, within 25 s). The log has it once (`wanderlan log`),
+  and the handshake that ends it once, also where the peer was set anew
+  meanwhile (it restarted). A tunnel that had handshakes and then has none
+  for 5 minutes (a session is renewed every 2 minutes) says `no WireGuard
+  handshake with "hq" for 300 s: is UDP 51823 open at "hq"?` (on a
+  server: `"office" has not reached this site over WireGuard for 300 s: is
+  UDP 51823 open here?`), once the peer has answered for 30 s as well (not
+  right after an outage). UDP to the tunnel port + 1 (51823
+  by default) must reach the server: a firewall in front of it or on it,
+  a router without the port forwarding (see [Firewall and port
+  forwarding](installation.md#firewall-and-port-forwarding)). The probes
+  get through all the same (they use the control port), so the peer is
+  reachable and the tunnel still down. `wanderlan status --json` shows
+  the last handshake of each peer (`wireguard`), `wg show`
   (wireguard-tools) the device itself. A firewall on the box must also
   accept what comes in at `wlg*`.
 * **An encrypted tunnel stays down** with "it is encrypted, but this
@@ -63,8 +79,11 @@
   BPF](installation.md#kernel-modules-and-bpf); `wanderlan kernel` names
   it, nftables too: without the guard of the inner port the tunnel does
   not come up). IPv6 is not needed. Or make the tunnel plain (`wanderlan
-  encrypt <site> off`), where the transport is private. "waiting for the
-  WireGuard key of site "hq" (its encrypted control probes)": its probes
+  encrypt <site> off`), where the transport is private. The other end
+  learns it from the probes and says ""lab" has no WireGuard, its kernel
+  lacks it: the encrypted tunnel stays down there (`wanderlan kernel` on
+  "lab" says what is missing)" instead of asking for a port. "waiting for
+  the WireGuard key of site "hq" (its encrypted control probes)": its probes
   have not arrived yet (see [below](#control-probes)). "its inner address
   24x.… is that of site "hq" too (re-join one of them)": two sites got
   the same inner address by chance; `wanderlan reset` and a new join of

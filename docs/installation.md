@@ -94,9 +94,11 @@ unless it has one of its own) and the two ports after the tunnel port
   nothing. For example `iifname "wlg*" accept` in nftables, `iptables -A
   INPUT -i wlg+ -j ACCEPT`, `ufw allow in on wlgx`. The tunnels
   themselves (`vx*`) are ports of the bridge and see no input chain.
-* No WireGuard handshake with a peer for a while: `wanderlan status`
-  names the port (`no WireGuard handshake with "hq" for 300 s: is UDP
-  51823 open at "hq"?`), see [Troubleshooting](troubleshooting.md).
+* No WireGuard handshake with a peer that answers the probes:
+  `wanderlan status` and the log name the port after 30 s (`no WireGuard
+  handshake with "hq" 30 s after it was set, though its control port
+  answers: is UDP 51823 forwarded to it at the router in front of it, and
+  open?`), see [Troubleshooting](troubleshooting.md#no-handshake).
 
 ## Versions and updates
 

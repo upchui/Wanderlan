@@ -286,17 +286,7 @@ impl Controller {
                 let port = t.ifname(self.tag);
                 let link = links.iter().find(|l| l.name == port);
                 let self_online = me.is_none_or(|s| s.online);
-                let port_state = if self.runtime.blocked.contains(&port) {
-                    PortState::Blocked
-                } else if !self_online || !t.peer.online {
-                    PortState::Offline
-                } else {
-                    match link {
-                        None => PortState::Missing,
-                        Some(l) if l.admin_up => PortState::Up,
-                        Some(_) => PortState::Down,
-                    }
-                };
+                let port_state = self.port_state(t, link, self_online);
                 let macs = link.map_or(0, |l| macs_per_port.get(&l.index).copied().unwrap_or(0));
                 let id = t.peer.id;
                 let probe = probes.get(&id);
@@ -369,26 +359,16 @@ impl Controller {
                     .map(|l| self.storm_drops(l.index, &view))
                     .unwrap_or_default();
                 let encrypted = cfg.network.tunnel_encrypted(cfg.self_id(), id);
-                // Its peer in the WireGuard device: the handshakes, and the
-                // port they go to (the peer's, or this site's own where it
-                // waits for the peer).
-                let wireguard = wg_spec.zip(wg_device.as_ref()).and_then(|(spec, device)| {
-                    let peer = spec.peer(id)?;
-                    let state = device.peer(&peer.set.public_key)?;
-                    let set_at = self.wg_set.get(&id).copied().unwrap_or(self.started);
-                    Some(api::WgPeerStatus {
-                        handshake_secs: state
-                            .handshake
-                            .and_then(|t| t.elapsed().ok())
-                            .map(|d| d.as_secs()),
-                        set_secs: Some(set_at.elapsed().as_secs()),
-                        endpoint: state.endpoint.map(|e| e.to_string()),
-                        rx_bytes: state.rx_bytes,
-                        tx_bytes: state.tx_bytes,
-                        waits: peer.set.endpoint.is_none(),
-                        port: peer.set.endpoint.map_or(spec.listen_port, |e| e.port()),
-                    })
-                });
+                let reachable = probe.is_some_and(|p| p.reachable);
+                let in_sync = self.in_sync(t, announce.as_ref(), &confirmed_fp);
+                // Since when it may shake hands (as the watch saw it last,
+                // or now).
+                let ready = self
+                    .wg_ready_now(probe, port_state, in_sync)
+                    .then(|| self.wg_ready.get(&id).copied().unwrap_or_else(Instant::now));
+                let wireguard = wg_spec
+                    .zip(wg_device.as_ref())
+                    .and_then(|(spec, device)| self.wg_peer_status(id, spec, device, ready, probe));
                 PeerStatus {
                     shaper,
                     storm_drops,
@@ -402,7 +382,7 @@ impl Controller {
                     port_state,
                     vlans,
                     trunk: cfg.trunk_ports_for(id).join("+"),
-                    reachable: probe.is_some_and(|p| p.reachable),
+                    reachable,
                     last_reply_secs: probe
                         .and_then(|p| p.last_reply)
                         .and_then(|r| r.elapsed().ok())
@@ -422,17 +402,7 @@ impl Controller {
                     rx_bps,
                     tx_bps,
                     revision: announce.map(|a| a.revision),
-                    in_sync: announce.map(|a| {
-                        let theirs = fingerprint_hex(&a.fingerprint);
-                        if t.kind == TunnelKind::Client {
-                            self.sync
-                                .expected
-                                .get(&id)
-                                .is_some_and(|v| v.fingerprint == theirs)
-                        } else {
-                            theirs == confirmed_fp
-                        }
-                    }),
+                    in_sync,
                     refused: self.sync.refused.get(&id).map(|r| r.reason.clone()),
                     sync_error: self.sync.sync_failed.get(&id).map(|f| {
                         format!(
@@ -640,6 +610,190 @@ impl Controller {
             bpf_programs: programs,
             signatures: self.signature_status(),
             file_problems: self.host.file_problems(),
+        }
+    }
+
+    /// The state of the tunnel interface `link` to the peer of `t`
+    /// (`self_online`: this site is online).
+    fn port_state(
+        &self,
+        t: &topology::Tunnel,
+        link: Option<&wanderlan_core::sys::LinkState>,
+        self_online: bool,
+    ) -> PortState {
+        if self.runtime.blocked.contains(&t.ifname(self.tag)) {
+            PortState::Blocked
+        } else if !self_online || !t.peer.online {
+            PortState::Offline
+        } else {
+            match link {
+                None => PortState::Missing,
+                Some(l) if l.admin_up => PortState::Up,
+                Some(_) => PortState::Down,
+            }
+        }
+    }
+
+    /// Whether the peer of `t` runs the network of this site, by what it
+    /// announced last: a client what this site sent it, the others what is
+    /// confirmed here (`confirmed`, its fingerprint). `None` before it
+    /// announced anything.
+    fn in_sync(
+        &self,
+        t: &topology::Tunnel,
+        announce: Option<&wire::Announce>,
+        confirmed: &str,
+    ) -> Option<bool> {
+        announce.map(|a| {
+            let theirs = fingerprint_hex(&a.fingerprint);
+            if t.kind == TunnelKind::Client {
+                self.sync
+                    .expected
+                    .get(&t.peer.id)
+                    .is_some_and(|v| v.fingerprint == theirs)
+            } else {
+                theirs == confirmed
+            }
+        })
+    }
+
+    /// The peer of an encrypted tunnel may shake hands with WireGuard now:
+    /// it answers the probes (`probe`) and does not say that it has no
+    /// WireGuard, the tunnel interface is up, it runs the network of this
+    /// site and no change waits here for confirmation (the peer may not
+    /// have it).
+    fn wg_ready_now(
+        &self,
+        probe: Option<&probe::PeerProbe>,
+        port_state: PortState,
+        in_sync: Option<bool>,
+    ) -> bool {
+        probe.is_some_and(|p| p.reachable && !p.no_wireguard)
+            && port_state == PortState::Up
+            && in_sync != Some(false)
+            && self.pending.is_none()
+    }
+
+    /// The peer `id` in the WireGuard `device` of the network (built
+    /// after `spec`): the handshakes, and the port they go to (the
+    /// peer's, or this site's own where it waits for the peer). `ready`:
+    /// since when it may shake hands, where it may; `probe`: what its
+    /// probes say.
+    fn wg_peer_status(
+        &self,
+        id: SiteId,
+        spec: &desired::WgSpec,
+        device: &wanderlan_core::sys::WgDevice,
+        ready: Option<Instant>,
+        probe: Option<&probe::PeerProbe>,
+    ) -> Option<api::WgPeerStatus> {
+        let peer = spec.peer(id)?;
+        let state = device.peer(&peer.set.public_key)?;
+        let set_at = self.wg_set.get(&id).copied().unwrap_or(self.started);
+        Some(api::WgPeerStatus {
+            // (The kernel's wall clock: one stepped back puts the last
+            // handshake ahead, which counts as just now.)
+            handshake_secs: state
+                .handshake
+                .map(|t| t.elapsed().unwrap_or_default().as_secs()),
+            set_secs: Some(set_at.elapsed().as_secs()),
+            ready_secs: ready.map(|at| at.elapsed().as_secs()),
+            endpoint: state.endpoint.map(|e| e.to_string()),
+            rx_bytes: state.rx_bytes,
+            tx_bytes: state.tx_bytes,
+            waits: peer.set.endpoint.is_none(),
+            port: peer.set.endpoint.map_or(spec.listen_port, |e| e.port()),
+            none_there: probe.is_some_and(|p| p.no_wireguard),
+        })
+    }
+
+    /// The WireGuard of the encrypted tunnels, every
+    /// [`WG_WATCH_EVERY`]: keeps since when each peer may shake hands
+    /// ([`Self::wg_ready_now`]), and logs a problem the status names once
+    /// when it starts and the handshake that ends it ([`crate::wg_watch`]).
+    pub(super) async fn watch_wireguard(&mut self) {
+        let now = Instant::now();
+        if now < self.wg_watch_next {
+            return;
+        }
+        self.wg_watch_next = now + WG_WATCH_EVERY;
+        let derived = self.derived();
+        // (No encrypted tunnel: nothing to look at.)
+        let (Some(cfg), Some(spec)) = (
+            &self.config,
+            derived
+                .desired
+                .as_ref()
+                .and_then(|d| d.wireguard.first().cloned()),
+        ) else {
+            self.wg_ready.clear();
+            self.wg_watch.feed(&[]);
+            return;
+        };
+        // (Read again next time: without the links every tunnel would look
+        // missing, and the watch would start over.)
+        let links = match self.links(KERNEL_TTL).await {
+            Ok(links) => links,
+            Err(e) => {
+                debug!("{e}");
+                return;
+            }
+        };
+        let device = match links.iter().find(|l| l.name == spec.name) {
+            Some(link) => match self.sys.wireguard(link.index).await {
+                Ok(device) => device,
+                Err(e) => {
+                    // (Read again next time.)
+                    debug!("{e}");
+                    return;
+                }
+            },
+            None => None,
+        };
+        let probes = self.probes.read().map(|t| t.clone()).unwrap_or_default();
+        let confirmed = derived
+            .confirmed
+            .as_ref()
+            .map(|v| v.fingerprint.clone())
+            .unwrap_or_default();
+        let self_online = cfg.self_site().is_none_or(|s| s.online);
+        let mut ready = BTreeMap::new();
+        let mut seen = Vec::new();
+        for t in topology::tunnels_for(&cfg.network, cfg.self_id()) {
+            let id = t.peer.id;
+            if !cfg.network.tunnel_encrypted(cfg.self_id(), id) {
+                continue;
+            }
+            let port = t.ifname(self.tag);
+            let port_state =
+                self.port_state(&t, links.iter().find(|l| l.name == port), self_online);
+            let probe = probes.get(&id);
+            let reachable = probe.is_some_and(|p| p.reachable);
+            let in_sync = self.in_sync(&t, probe.and_then(|p| p.announce.as_ref()), &confirmed);
+            if self.wg_ready_now(probe, port_state, in_sync) {
+                ready.insert(id, self.wg_ready.get(&id).copied().unwrap_or(now));
+            }
+            let Some(wg) = device.as_ref().and_then(|device| {
+                self.wg_peer_status(id, &spec, device, ready.get(&id).copied(), probe)
+            }) else {
+                continue;
+            };
+            let name = cfg.network.label(id);
+            // (With the address it is reached at where that is set here.)
+            let reach = cfg.reach(t.peer);
+            let at = (reach != t.peer.address).then(|| reach.to_string());
+            let problem = wg.problem(reachable, port_state, &name, at.as_deref());
+            seen.push(crate::wg_watch::Seen {
+                peer: id,
+                name,
+                wg,
+                problem,
+            });
+        }
+        self.wg_ready = ready;
+        for news in self.wg_watch.feed(&seen) {
+            let level = if news.warn { Level::Warn } else { Level::Info };
+            self.events.emit(level, Some(&news.peer), news.text);
         }
     }
 

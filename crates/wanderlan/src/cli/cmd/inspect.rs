@@ -121,6 +121,13 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
     for other in st.peers.iter().filter_map(|p| p.other_version(&st.version)) {
         println!("WARNING: {other}; this site runs {}", st.version);
     }
+    for problem in st
+        .peers
+        .iter()
+        .filter_map(wanderlan_core::api::PeerStatus::wireguard_problem)
+    {
+        println!("WARNING: {problem}");
+    }
     for warning in st.shared_switch.iter().filter_map(|s| s.warning()) {
         println!("WARNING: {warning}");
     }

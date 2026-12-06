@@ -348,6 +348,34 @@ fn peer_details_name_the_wireguard_port_of_an_encrypted_tunnel() {
 }
 
 #[test]
+fn the_overview_says_where_wireguard_does_not_get_through() {
+    let mut app = connected();
+    let mut status = fixtures::status();
+    status.peers[0].encrypted = true;
+    status.peers[0].wireguard = Some(wanderlan_core::api::WgPeerStatus {
+        set_secs: Some(45),
+        ready_secs: Some(45),
+        endpoint: Some("10.8.0.2:51823".into()),
+        port: 51823,
+        ..Default::default()
+    });
+    reply(&mut app, Request::Status, Reply::Status(Box::new(status)));
+    let overview = render_size(&app, 120, 40);
+    assert!(
+        overview.contains(" No WireGuard handshake with \"office\" 45 s after it was set, though"),
+        "{overview}"
+    );
+    key(&mut app, KeyCode::Enter);
+    let details = render_size(&app, 120, 40);
+    assert!(
+        details.contains(
+            "Encryption   encrypted (WireGuard), no handshake 45 s after it was set, endpoint 10.8.0.2:51823"
+        ),
+        "{details}"
+    );
+}
+
+#[test]
 fn overview_with_sync_problem() {
     let mut app = connected();
     let mut status = fixtures::status();

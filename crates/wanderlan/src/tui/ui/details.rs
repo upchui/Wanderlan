@@ -514,7 +514,8 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
         ]));
     }
     if let Some(text) = peer.encryption_text() {
-        let stuck = peer.wireguard.as_ref().is_some_and(|wg| wg.stuck());
+        // (What to open, in the overview and the status line.)
+        let stuck = peer.wireguard_problem().is_some();
         lines.push(Line::from(vec![
             label("Encryption"),
             Span::styled(text, if stuck { theme::warn() } else { theme::dim() }),

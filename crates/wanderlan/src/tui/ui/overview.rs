@@ -326,6 +326,18 @@ fn header_lines(app: &App, status: &Status) -> Vec<Line<'static>> {
     if let Some(problem) = &status.address_problem {
         lines.push(Line::styled(format!(" {problem}"), theme::warn()));
     }
+    // WireGuard that does not get through, with the port to open (as a
+    // sentence).
+    for problem in status
+        .peers
+        .iter()
+        .filter_map(PeerStatus::wireguard_problem)
+    {
+        lines.push(Line::styled(
+            format!(" {}", wanderlan_core::api::sentence(&problem)),
+            theme::warn(),
+        ));
+    }
     for suspect in &status.suspect_macs {
         lines.push(Line::styled(format!(" {suspect}"), theme::warn()));
     }

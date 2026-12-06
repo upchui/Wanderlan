@@ -182,32 +182,12 @@ pub fn problems(status: &Status) -> Vec<Problem> {
         ));
     }
     // Encrypted tunnels whose peer answers the probes but not WireGuard:
-    // its port is closed somewhere (a session is renewed every few
-    // minutes, so a quiet one is stuck).
+    // its port is closed somewhere (no first handshake within seconds, or
+    // none for minutes: a session is renewed every few minutes).
     let silent: Vec<String> = status
         .peers
         .iter()
-        .filter(|p| p.reachable && p.port_state == PortState::Up)
-        .filter_map(|p| {
-            let wg = p.wireguard.as_ref().filter(|wg| wg.stuck())?;
-            let secs = wg.silent_secs().unwrap_or_default();
-            Some(if wg.waits {
-                format!(
-                    "\"{}\" has not reached this site over WireGuard for {secs} s: is UDP {} open here?",
-                    p.name, wg.port
-                )
-            } else {
-                // (With the address it is reached at where that is set here.)
-                let at = p
-                    .network_address
-                    .as_ref()
-                    .map_or_else(String::new, |_| format!(" ({})", p.address));
-                format!(
-                    "no WireGuard handshake with \"{}\" for {secs} s: is UDP {} open at \"{}\"{at}?",
-                    p.name, wg.port, p.name
-                )
-            })
-        })
+        .filter_map(wanderlan_core::api::PeerStatus::wireguard_problem)
         .collect();
     if !silent.is_empty() {
         out.push(Problem::new(
