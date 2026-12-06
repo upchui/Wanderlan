@@ -75,11 +75,27 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         short(&st.fingerprint)
     );
     if let Some(p) = &st.pending {
-        println!(
-            "PENDING CHANGE: rolled back in {} s unless confirmed ({})",
-            p.remaining_secs,
-            wl("confirm")
-        );
+        let secs = p.remaining_secs;
+        match &p.source {
+            api::ChangeSource::Local => println!(
+                "PENDING CHANGE: rolled back in {secs} s unless confirmed ({})",
+                wl("confirm")
+            ),
+            // Confirmed by the daemon itself once the other side answers,
+            // as the banner of the terminal UI says: also the network a
+            // joining box got from the inviting site.
+            api::ChangeSource::Sync { peer } => println!(
+                "PENDING CHANGE from \"{peer}\": confirmed by itself once \"{peer}\" answers, else rolled back in {secs} s"
+            ),
+            api::ChangeSource::Join { site } => println!(
+                "PENDING CHANGE: site \"{site}\" joining, confirmed by itself once it answers, else rolled back in {secs} s"
+            ),
+        }
+        // The join of this box, once the inviting site did not answer for a
+        // while: what to forward and open.
+        if let Some(note) = &p.note {
+            println!("  {note}");
+        }
     }
     if let Some(e) = &st.last_error {
         println!("ERROR: {e}");

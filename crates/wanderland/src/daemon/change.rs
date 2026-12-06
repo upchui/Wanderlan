@@ -725,11 +725,21 @@ impl Controller {
             } else {
                 format!("{} (the tunnel)", cfg.tunnel_port())
             };
-            let own = cfg
+            // A joining box of a version before the address it joined at
+            // was kept probes only at this site's address in the network,
+            // which a box outside its LAN or VPN cannot reach where it is a
+            // private one.
+            let older = cfg
                 .self_site()
-                .map_or_else(String::new, |s| s.address.to_string());
+                .map(|s| s.address)
+                .filter(|own| wanderlan_core::join::is_private(*own))
+                .map_or_else(String::new, |own| {
+                    format!(
+                        ". A joining box of an older version than this site's may probe only at {own}, this site's address in the network, which a box outside its LAN or VPN does not reach: update it"
+                    )
+                });
             format!(
-                "no probe of it reached this site at UDP {control} within {} s. It probes this site where it joined (versions before this one only at {own}, this site's address in the network), so a router in front of this site must forward UDP {control} and {tunnel} to it as well as TCP {control}, and the firewalls must let them in",
+                "no probe of it reached this site at UDP {control} within {} s. UDP {control} and {tunnel} must get here as well as TCP {control}: through the firewalls on the way and, where a router in front of this site forwards its ports, through that forward too{older}",
                 cfg.commit_timeout().as_secs()
             )
         };
