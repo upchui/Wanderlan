@@ -243,10 +243,16 @@ is 1.2.x.
   788 Mbit/s with four flows.
 - `wanderlan perf` names a transport or trunk card whose send queue was
   full: the requeues of its root qdisc, an mq with all its queues, at
-  least 100 per second and 5 per 1000 packets sent. In a VM it points to
-  Multiqueue and the host's vhost, on a card to a larger ring or more
-  queues. In the lab VM the sending site's ens18 requeued 12.6-14.3k times
-  per run at four flows.
+  least 100 per second, on a virtio card also 5 per 1000 packets sent
+  (other drivers count every segment sent, the qdisc a bundle once).
+  Where only encrypted tunnels leave by the card it points to the host's
+  vhost thread in a VM and to a larger ring on a card: WireGuard sends a
+  tunnel from one worker on one core, so it stays on one send queue
+  whatever their number. Multiqueue or more queues it names for the trunks
+  and plain tunnels. A speed test meanwhile, which fills the narrowest
+  queue on purpose, is named with it. In the lab VM the sending site's
+  ens18, which carried only the encrypted tunnel, requeued 12.6-14.3k
+  times per run at four flows.
 - `wanderlan perf` names a packet socket for all protocols on a transport
   or trunk card, or on all interfaces, while the card sends at least
   10 000 packets/s: the kernel copies every sent packet for it (dhcpcd on

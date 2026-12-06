@@ -69,9 +69,10 @@ const RETRANSMITS: u64 = 10;
 /// counts as full (with [`REQUEUES_PER_MILLE`]): a few bursts on a quiet
 /// card stay below.
 const REQUEUES: u64 = 100;
-/// Requeues per 1000 packets a card sent from which its send queue counts
-/// as full: a queue that stands in front of the card, not one that fills
-/// in bursts (below 1 in 1000).
+/// Requeues per 1000 packets a virtio card sent from which its send queue
+/// counts as full: a queue that stands in front of the card, not one that
+/// fills in bursts (below 1 in 1000). Virtio counts a bundle of segments
+/// once, as the qdisc does; most other drivers count every segment.
 const REQUEUES_PER_MILLE: u64 = 5;
 /// The protocol of a packet socket for all protocols (`ETH_P_ALL`).
 const ETH_P_ALL: u16 = 3;
@@ -388,62 +389,114 @@ struct SendQueue {
     nic: String,
     /// A virtio device of a VM.
     virtio: bool,
+    /// An encrypted tunnel leaves by it: WireGuard sends each from one
+    /// worker on one core, so it stays on one send queue (XPS gives each
+    /// core one), whatever their number.
+    encrypted: bool,
+    /// More send queues spread what it sends: a trunk is above it, a plain
+    /// tunnel leaves by it, or no encrypted one does.
+    spread: bool,
     /// What its root qdisc counted when the watching began.
     before: QdiscCounts,
     /// And when it ended.
     after: QdiscCounts,
-    /// The packets it sent meanwhile.
+    /// The packets it sent meanwhile, as it counts them: virtio a bundle of
+    /// segments (GSO) once, as the qdisc does, most other drivers every
+    /// segment.
     sent: u64,
 }
 
 /// What a counter of 32 bits (those of a qdisc) counted from `before` to
-/// `now`, across a wrap.
-fn counted32(before: u64, now: u64) -> u64 {
+/// `now`, across a wrap; `None` where it went back by more than half its
+/// range: the qdisc was made anew meanwhile and counts from 0 again (no
+/// card wraps half of it while `perf` watches, 30 s at most).
+fn counted32(before: u64, now: u64) -> Option<u64> {
     let low = |v: u64| u32::try_from(v & u64::from(u32::MAX)).unwrap_or_default();
-    u64::from(low(now).wrapping_sub(low(before)))
+    let counted = low(now).wrapping_sub(low(before));
+    (counted <= u32::MAX / 2).then_some(u64::from(counted))
 }
 
 /// The cards whose send queue was full while watching (`seconds`): the
 /// qdisc took a packet out, but the card would not take it (its ring was
 /// full, or the host of a VM did not drain it), and put it back
-/// (`requeues`), at least [`REQUEUES`] per second and
-/// [`REQUEUES_PER_MILLE`] of what the card sent. Its drops and overlimits
-/// are named with it: CoDel drops where the card is the bottleneck, which
-/// is its job.
-fn send_queue_findings(cards: &[SendQueue], seconds: u32, cpus: u32) -> Vec<Finding> {
+/// (`requeues`), at least [`REQUEUES`] per second, and on a virtio card
+/// [`REQUEUES_PER_MILLE`] of the packets it sent (both count a bundle of
+/// segments once; other drivers count every segment sent, so there the
+/// rate alone counts). Its drops and overlimits are named with it: CoDel
+/// drops where the card is the bottleneck, which is its job. `by_test`:
+/// what is said where a speed test ran meanwhile, which sends more than
+/// the way takes on purpose.
+fn send_queue_findings(
+    cards: &[SendQueue],
+    seconds: u32,
+    cpus: u32,
+    by_test: &str,
+) -> Vec<Finding> {
     cards
         .iter()
         .filter_map(|c| {
-            let requeues = counted32(c.before.requeues, c.after.requeues);
+            let requeues = counted32(c.before.requeues, c.after.requeues)?;
             if requeues < REQUEUES * u64::from(seconds.max(1))
-                || requeues * 1000 < REQUEUES_PER_MILLE * c.sent
+                || c.virtio && (c.sent == 0 || requeues * 1000 < REQUEUES_PER_MILLE * c.sent)
             {
                 return None;
             }
             let nic = &c.nic;
-            let mut what = format!("{} per 1000 sent", requeues * 1000 / c.sent.max(1));
-            let drops = counted32(c.before.drops, c.after.drops);
-            if drops > 0 {
-                what.push_str(&format!("; its qdisc dropped {drops}"));
+            // In the unit of the qdisc only where the card counts the same.
+            let mut what = Vec::new();
+            if c.virtio {
+                what.push(format!(
+                    "{} per 1000 packets the card counted",
+                    requeues * 1000 / c.sent.max(1)
+                ));
             }
-            let overlimits = counted32(c.before.overlimits, c.after.overlimits);
-            if overlimits > 0 {
-                what.push_str(&format!("; over its limit {overlimits} times"));
+            if let Some(drops) = counted32(c.before.drops, c.after.drops).filter(|d| *d > 0) {
+                what.push(format!("its qdisc dropped {drops}"));
             }
+            if let Some(over) =
+                counted32(c.before.overlimits, c.after.overlimits).filter(|o| *o > 0)
+            {
+                what.push(format!("over its limit {over} times"));
+            }
+            let what = if what.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", what.join("; "))
+            };
+            // WireGuard sends a tunnel from one worker on one core: one
+            // send queue, one vhost thread of the host.
+            let one_queue = |whatever: &str| {
+                format!(
+                    "an encrypted tunnel stays on one send queue whatever {whatever}, as WireGuard sends it from one worker on one core"
+                )
+            };
+            let mixed = if c.encrypted {
+                " for the trunks and plain tunnels (an encrypted tunnel stays on one send queue: WireGuard sends it from one worker on one core)"
+            } else {
+                ""
+            };
+            let ring = format!(
+                "a larger transmit ring: `ethtool -g {nic}` shows the largest, `ethtool -G {nic} tx <that>` sets it"
+            );
+            let fix = match (c.virtio, c.spread) {
+                (true, true) => format!(
+                    "in Proxmox \"Multiqueue\" = {cpus} on this network device (a send queue, and a vhost thread of the host, per vCPU){mixed}; the vhost thread of this queue may lack CPU time on the host (`top -H` there: vhost-<pid>); the transmit ring of the tap backend stays at 256"
+                ),
+                (true, false) => format!(
+                    "the host drains this queue too slowly: its vhost thread may lack CPU time (`top -H` on the host: vhost-<pid> of the VM; a host core of its own helps); {}; the transmit ring of the tap backend stays at 256",
+                    one_queue("\"Multiqueue\" says")
+                ),
+                (false, true) => {
+                    format!("{ring}; more queues: `ethtool -L {nic} combined {cpus}`{mixed}")
+                }
+                (false, false) => format!("{ring}; {}", one_queue("the number of queues")),
+            };
             Some(Finding {
                 level: FindingLevel::Hint,
                 text: format!(
-                    "{nic} could not send as fast as the box handed it packets: its send queue was full {requeues} times while watching ({what})"
+                    "{nic} could not send as fast as the box handed it packets: its send queue was full {requeues} times while watching{what}{by_test}"
                 ),
-                fix: Some(if c.virtio {
-                    format!(
-                        "in Proxmox \"Multiqueue\" = {cpus} on this network device (a send queue, and a vhost thread of the host, per vCPU); the vhost thread of this queue may lack CPU time on the host (`top -H` there: vhost-<pid>); the transmit ring of the tap backend stays at 256"
-                    )
-                } else {
-                    format!(
-                        "a larger transmit ring: `ethtool -g {nic}` shows the largest, `ethtool -G {nic} tx <that>` sets it; more queues: `ethtool -L {nic} combined {cpus}`"
-                    )
-                }),
+                fix: Some(fix),
             })
         })
         .collect()
@@ -1558,20 +1611,30 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
 
     // Full send queues of the cards below the transport and the trunks.
     if let (Some((before, indexes)), Some((after, _))) = (&shapes0, &shapes1) {
+        // The cards a plain tunnel leaves by: more queues spread its flows.
+        let plain_nics: BTreeSet<String> = input
+            .underlay_peers
+            .iter()
+            .filter(|(_, peers)| peers.iter().any(|p| !input.encrypted.contains(p)))
+            .flat_map(|(nic, _)| tuning::real_nics(nic))
+            .collect();
         let queues: Vec<SendQueue> = cards
             .iter()
             .filter_map(|nic| {
                 let index = indexes.get(nic)?;
+                let encrypted = encrypted_nics.contains(nic);
                 Some(SendQueue {
                     nic: nic.clone(),
                     virtio: virtio.contains(nic),
+                    encrypted,
+                    spread: !encrypted || trunk_nics.contains(nic) || plain_nics.contains(nic),
                     before: *before.queues.get(index)?,
                     after: *after.queues.get(index)?,
                     sent: counted.get(nic).map_or(0, |l| l.tx),
                 })
             })
             .collect();
-        findings.extend(send_queue_findings(&queues, seconds, cpus));
+        findings.extend(send_queue_findings(&queues, seconds, cpus, by_test));
     }
 
     // Packet sockets for all protocols, which cost a copy of every packet
@@ -2279,12 +2342,14 @@ mod tests {
 
     /// A card whose send queue was full while watching: the requeues of
     /// its root qdisc. The uplink of the sending site of a Proxmox lab
-    /// (virtio, one queue) over 10 s.
+    /// (virtio, one queue, only an encrypted tunnel leaves by it) over 10 s.
     #[test]
     fn a_full_send_queue_is_named() {
         let card = |nic: &str, virtio: bool, requeues: u64, drops: u64, sent: u64| SendQueue {
             nic: nic.into(),
             virtio,
+            encrypted: false,
+            spread: true,
             before: QdiscCounts {
                 requeues: 1000,
                 drops: 5,
@@ -2297,43 +2362,115 @@ mod tests {
             },
             sent,
         };
-        // Four flows: 12660 requeues, about 1.1 million packets sent.
-        let found = send_queue_findings(&[card("ens18", true, 12_660, 2, 1_120_000)], 10, 4);
+        let encrypted = |c: SendQueue, spread: bool| SendQueue {
+            encrypted: true,
+            spread,
+            ..c
+        };
+        let fix = |found: &[Finding]| {
+            found
+                .first()
+                .and_then(|f| f.fix.clone())
+                .unwrap_or_default()
+        };
+        // Four flows: 12660 requeues, about 1.1 million packets sent. The
+        // encrypted tunnel stays on one send queue: the host's side helps.
+        let ens18 = encrypted(card("ens18", true, 12_660, 2, 1_120_000), false);
+        let found = send_queue_findings(std::slice::from_ref(&ens18), 10, 4, "");
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(
             (found[0].level, found[0].text.as_str()),
             (
                 FindingLevel::Hint,
-                "ens18 could not send as fast as the box handed it packets: its send queue was full 12660 times while watching (11 per 1000 sent; its qdisc dropped 2)"
+                "ens18 could not send as fast as the box handed it packets: its send queue was full 12660 times while watching (11 per 1000 packets the card counted; its qdisc dropped 2)"
             )
         );
+        let only = fix(&found);
         assert!(
-            found[0]
-                .fix
-                .as_deref()
-                .is_some_and(|f| f.contains("\"Multiqueue\" = 4") && f.contains("vhost")),
+            only.starts_with("the host drains this queue too slowly: its vhost thread")
+                && only.contains("whatever \"Multiqueue\" says")
+                && !only.contains("\"Multiqueue\" = 4"),
+            "{only}"
+        );
+        // A trunk or a plain tunnel on the card too: more queues spread
+        // those.
+        let mixed = fix(&send_queue_findings(
+            &[encrypted(ens18.clone(), true)],
+            10,
+            4,
+            "",
+        ));
+        assert!(
+            mixed.starts_with("in Proxmox \"Multiqueue\" = 4")
+                && mixed.contains("for the trunks and plain tunnels")
+                && mixed.contains("vhost"),
+            "{mixed}"
+        );
+        let trunk = fix(&send_queue_findings(
+            &[card("ens19", true, 12_660, 0, 1_120_000)],
+            10,
+            4,
+            "",
+        ));
+        assert!(
+            trunk.starts_with("in Proxmox \"Multiqueue\" = 4") && !trunk.contains("encrypted"),
+            "{trunk}"
+        );
+        // A speed test meanwhile fills the narrowest queue on purpose.
+        let found = send_queue_findings(
+            std::slice::from_ref(&ens18),
+            10,
+            4,
+            " (a speed test ran meanwhile)",
+        );
+        assert!(
+            found.first().is_some_and(|f| f
+                .text
+                .ends_with("its qdisc dropped 2) (a speed test ran meanwhile)")),
             "{found:?}"
         );
-        // One flow (569 of 636019, in bursts) and an idle card: nothing.
+        // One flow (569 of 636019, in bursts), an idle card and a virtio
+        // card whose packets were not counted: nothing.
         assert!(
             send_queue_findings(
                 &[
                     card("ens18", true, 569, 0, 636_019),
-                    card("ens19", true, 0, 0, 12)
+                    card("ens19", true, 0, 0, 12),
+                    card("ens20", true, 12_660, 0, 0)
                 ],
                 10,
-                4
+                4,
+                ""
             )
             .is_empty()
         );
-        // A card of a box that is no VM: a larger ring.
-        let found = send_queue_findings(&[card("eth0", false, 12_660, 0, 1_120_000)], 10, 4);
+        // A card of a box that is no VM counts every segment it sends, many
+        // per requeue: the rate alone counts. A larger ring, and more
+        // queues only for what they spread.
+        let found = send_queue_findings(&[card("eth0", false, 12_660, 0, 40_000_000)], 10, 4, "");
         assert!(
-            found[0]
-                .fix
-                .as_deref()
-                .is_some_and(|f| f.contains("`ethtool -G eth0 tx <that>`")),
+            found.first().is_some_and(|f| f
+                .text
+                .ends_with("its send queue was full 12660 times while watching")),
             "{found:?}"
+        );
+        let more = fix(&found);
+        assert!(
+            more.contains("`ethtool -G eth0 tx <that>`")
+                && more.contains("`ethtool -L eth0 combined 4`"),
+            "{more}"
+        );
+        let one = fix(&send_queue_findings(
+            &[encrypted(card("eth0", false, 12_660, 0, 40_000_000), false)],
+            10,
+            4,
+            "",
+        ));
+        assert!(
+            one.contains("`ethtool -G eth0 tx <that>`")
+                && one.contains("whatever the number of queues")
+                && !one.contains("ethtool -L"),
+            "{one}"
         );
         // The counters have 32 bits and wrap.
         let wrapped = SendQueue {
@@ -2345,15 +2482,29 @@ mod tests {
                 requeues: 12_560,
                 ..QdiscCounts::default()
             },
-            ..card("ens18", true, 0, 0, 1_120_000)
+            ..ens18.clone()
         };
-        let found = send_queue_findings(&[wrapped], 10, 4);
+        let found = send_queue_findings(&[wrapped], 10, 4, "");
         assert!(
             found
                 .first()
                 .is_some_and(|f| f.text.contains("full 12660 times")),
             "{found:?}"
         );
+        // A qdisc made anew meanwhile counts from 0 again: no count.
+        let anew = SendQueue {
+            before: QdiscCounts {
+                requeues: 50_000,
+                drops: 40,
+                ..QdiscCounts::default()
+            },
+            after: QdiscCounts {
+                requeues: 300,
+                ..QdiscCounts::default()
+            },
+            ..ens18
+        };
+        assert!(send_queue_findings(&[anew], 10, 4, "").is_empty());
     }
 
     /// The packet sockets for all protocols that copy what the box sends
