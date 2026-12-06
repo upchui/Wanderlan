@@ -1,23 +1,24 @@
 $ wanderlan status
 Site hq (server), address 10.100.1.10, trunk trunk0, VLANs 10-50
-Identity of this box: VD4hSUW3Tt2Ij9Te5n/XlahrwU7tJwZ5YFxZmDDqTkY=
-Daemon version 1.2.65 (095d2b9)
-Network revision 109 (4b101342a9c6)
+Identity of this box: xXSQ8xRady5RYILLX35Q1Vm2Ce45J7jvhBCdKaUsiwI=
+Daemon version 1.2.70 (5cdb5a3)
+Network revision 109 (9360dbcf8ff2)
 Signed changes: stage 2, only signed changes are taken (11 of 11 parts signed)
+TCP congestion control of this box: cubic (cannot set bbr: /proc/sys is read-only here)
 
 SITE         ADDRESS         ID        ROLE                       LINK
-hq           10.100.1.10     VD4hSUW3  server                     this site
-office       10.100.2.10     ETpS+1Tu  server                     tunnel
+hq           10.100.1.10     xXSQ8xRa  server                     this site
+office       10.100.2.10     U+Qa5X9E  server                     tunnel
 
 PEER         ADDRESS         PORT     SYNC   REPLY      RTT  PMTU   MSS  MACS         RX         TX  VERSION  VLANS
-office       10.100.2.10     up       yes       3s    0.2ms  1500  1406     1 447.1kbit/s 900.8Mbit/s  1.2.65   10-50
+office       10.100.2.10     up       yes       3s    0.4ms  1500  1406     1 477.1kbit/s 900.7Mbit/s  1.2.70   10-50
 BPF programs: the frames are read directly and written through helpers (the kernel takes it without CAP_PERFMON)
 BPF programs: on filters of cls_bpf (no BPF file system is mounted at /sys/fs/bpf (where the links are pinned))
-  eth0             ingress  cls_bpf  wl i824fcbe5 ecn
+  eth1             ingress  cls_bpf  wl i824fcbe5 ecn
   trunk0           ingress  cls_bpf  wl i9141dcf7 neigh
-  vxce5ff62u522eh  egress   cls_bpf  wl e73b4c092 mss=1406/1386
-  vxce5ff62u522eh  ingress  cls_bpf  wl iad02b957 mss=1406/1386 neigh
+  vxkpsbvzl7iqwo2  egress   cls_bpf  wl e73b4c092 mss=1406/1386
+  vxkpsbvzl7iqwo2  ingress  cls_bpf  wl iad02b957 mss=1406/1386 neigh
 
 Tunnel to office: VXLAN direct: the servers reach each other
-  interface vxce5ff62u522eh; the same network as here
-  runs wanderlan 1.2.65 (095d2b9)
+  interface vxkpsbvzl7iqwo2; the same network as here
+  runs wanderlan 1.2.70 (5cdb5a3)

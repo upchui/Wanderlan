@@ -49,6 +49,12 @@ errors).
 | `cli-perf.svg` | `wanderlan perf` during the same transfer (`iperf3` in VLAN 20) |
 | `cli-kernel.svg` | `wanderlan kernel` |
 
+The sites of that topology are containers with a read-only `/proc/sys`, so
+the status of `hq` says that the box cannot set its TCP congestion control
+(`TCP congestion control of this box: cubic (cannot set bbr: /proc/sys is
+read-only here)`); on a box of its own the line reads `bbr (set by
+wanderlan; was cubic, back when it stops)`.
+
     scripts/screenshots.sh cli
 
 It loads the kernel modules and builds the testnode image as

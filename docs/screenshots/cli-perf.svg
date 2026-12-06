@@ -22,9 +22,9 @@
 <text x="67.2" y="131.8" textLength="940.8">→ on a server `wanderlan settings skip-conntrack all` spares it (its firewall must then accept the tunnel port b</text>
 <text x="0" y="148.8" textLength="58.8">y port)</text>
 <text x="0" y="165.8" fill="#98c379" textLength="16.8">ok</text>
-<text x="67.2" y="165.8" textLength="739.2">Network work: busiest core 8 at 2 %, 88 % idle; all 16 cores 1 % (3580 tunnel packets/s)</text>
+<text x="67.2" y="165.8" textLength="739.2">Network work: busiest core 7 at 2 %, 73 % idle; all 16 cores 1 % (3647 tunnel packets/s)</text>
 <text x="0" y="182.8" fill="#98c379" textLength="16.8">ok</text>
-<text x="67.2" y="182.8" textLength="562.8">eth0: one receive queue for 16 cores; RPS off (rps-transport = off)</text>
+<text x="67.2" y="182.8" textLength="562.8">eth1: one receive queue for 16 cores; RPS off (rps-transport = off)</text>
 <text x="67.2" y="199.8" textLength="940.8">→ more queues: in a Proxmox VM "Multiqueue" = 16 on this network device; or `wanderlan settings rps-transport au</text>
 <text x="0" y="216.8" textLength="462">to` (measured with the peers, kept only where it helps)</text>
 <text x="0" y="233.8" fill="#98c379" textLength="16.8">ok</text>
@@ -33,7 +33,7 @@
 <text x="0" y="267.8" textLength="1008">he cores share the work of the frames from the trunk; a speed test between the boxes does not cross the trunk, a transfe</text>
 <text x="0" y="284.8" textLength="378">r between devices behind the trunks shows it)</text>
 <text x="0" y="301.8" fill="#98c379" textLength="16.8">ok</text>
-<text x="67.2" y="301.8" textLength="856.8">eth0 (no network card of this box below it): offloads apply at the network card of the host, if at all</text>
+<text x="67.2" y="301.8" textLength="856.8">eth1 (no network card of this box below it): offloads apply at the network card of the host, if at all</text>
 <text x="0" y="318.8" fill="#56b6c2" font-weight="bold">$</text>
 </g>
 </g>

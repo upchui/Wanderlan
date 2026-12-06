@@ -11,13 +11,13 @@
 <g font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="14" fill="#d4d7dd" xml:space="preserve">
 <text x="0" y="12.8" fill="#56b6c2" font-weight="bold">$</text>
 <text x="16.8" y="12.8" fill="#56b6c2" textLength="226.8">wanderlan invite --name lab</text>
-<text x="0" y="29.8" textLength="436.8">Invitation 8GSQ8-XDVBR created. On the new site run:</text>
-<text x="33.6" y="63.8" textLength="319.2">wanderlan join 10.100.1.10 8GSQ8-XDVBR</text>
+<text x="0" y="29.8" textLength="436.8">Invitation JSRA4-98NAR created. On the new site run:</text>
+<text x="33.6" y="63.8" textLength="319.2">wanderlan join 10.100.1.10 JSRA4-98NAR</text>
 <text x="0" y="97.8" textLength="1008">10.100.1.10 is a private address: a new site outside the LAN or VPN of this site joins at the public address of the rout</text>
 <text x="0" y="114.8" textLength="924">er in front of it instead, which forwards TCP 51821 and UDP 51821 to 51823 to this site with the same numbers.</text>
 <text x="0" y="131.8" textLength="277.2">Rules for the new site: name lab.</text>
 <text x="0" y="148.8" textLength="646.8">It starts offline; take it online here with `wanderlan online lab --confirm`.</text>
-<text x="0" y="165.8" textLength="680.4">The code works once and is valid for 1 d (`wanderlan invite delete 8GSQ8-XDVBR`).</text>
+<text x="0" y="165.8" textLength="680.4">The code works once and is valid for 1 d (`wanderlan invite delete JSRA4-98NAR`).</text>
 <text x="0" y="182.8" fill="#56b6c2" font-weight="bold">$</text>
 </g>
 </g>

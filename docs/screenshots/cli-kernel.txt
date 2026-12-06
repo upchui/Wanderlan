@@ -9,6 +9,7 @@ Local breakout                   ok: NAT, masquerading, policy routing (the port
 Fast path of the local breakout  ok: a flowtable for the established connections of the breakout
 Shaper of the tunnels            ok: cake on the tunnels (shape)
 Encrypted tunnels (WireGuard)    ok: VXLAN inside WireGuard, guarded by nftables
+BBR for the TCP of the box       ok: the congestion control of the connections of the box itself (tcp_congestion)
 Direct packet access             ok: the BPF programs read the frames directly and write them through helpers
 TCX links                        ok, another way: the BPF programs hang on filters of cls_bpf: no BPF file system is mounted at /sys/fs/bpf (where the links are pinned)
 
@@ -33,12 +34,13 @@ Modules:
   nft_flow_offload   loaded
   sch_cake           loaded
   wireguard          loaded
+  tcp_bbr            loaded
 Kernel configuration: /proc/config.gz
 
 BPF programs of wanderlan:
-  eth0             ingress  cls_bpf  wl i824fcbe5 ecn
+  eth1             ingress  cls_bpf  wl i824fcbe5 ecn
   trunk0           ingress  cls_bpf  wl i9141dcf7 neigh
-  vxce5ff62u522eh  egress   cls_bpf  wl e73b4c092 mss=1406/1386
-  vxce5ff62u522eh  ingress  cls_bpf  wl iad02b957 mss=1406/1386 neigh
+  vxkpsbvzl7iqwo2  egress   cls_bpf  wl e73b4c092 mss=1406/1386
+  vxkpsbvzl7iqwo2  ingress  cls_bpf  wl iad02b957 mss=1406/1386 neigh
 
 wanderlan runs on this kernel.

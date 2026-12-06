@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1019.2" height="466" viewBox="0 0 1019.2 466">
-<rect x="0.5" y="0.5" width="1018.2" height="465" rx="10" fill="#1b1e24" stroke="#3a3f4b"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1019.2" height="483" viewBox="0 0 1019.2 483">
+<rect x="0.5" y="0.5" width="1018.2" height="482" rx="10" fill="#1b1e24" stroke="#3a3f4b"/>
 <path fill="#22262d" d="M1 30V10.5A9.5 9.5 0 0 1 10.5 1H1008.7A9.5 9.5 0 0 1 1018.2 10.5V30z"/>
 <path stroke="#3a3f4b" d="M1 29.5H1018.2"/>
 <circle cx="20" cy="15" r="6" fill="#e06c75"/>
@@ -7,76 +7,77 @@
 <circle cx="60" cy="15" r="6" fill="#98c379"/>
 <text x="509.6" y="19.5" text-anchor="middle" font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="13" fill="#8b929e">root@hq: ~</text>
 <g transform="translate(14 44)">
-<path fill="#abb2bf" d="M16.8 391h8.4v17h-8.4z"/>
+<path fill="#abb2bf" d="M16.8 408h8.4v17h-8.4z"/>
 <g font-family="'DejaVu Sans Mono','JetBrains Mono',Menlo,Consolas,monospace" font-size="14" fill="#d4d7dd" xml:space="preserve">
 <text x="0" y="12.8" fill="#56b6c2" font-weight="bold">$</text>
 <text x="16.8" y="12.8" fill="#56b6c2" textLength="134.4">wanderlan status</text>
 <text x="0" y="29.8" textLength="537.6">Site hq (server), address 10.100.1.10, trunk trunk0, VLANs 10-50</text>
-<text x="0" y="46.8" textLength="554.4">Identity of this box: VD4hSUW3Tt2Ij9Te5n/XlahrwU7tJwZ5YFxZmDDqTkY=</text>
-<text x="0" y="63.8" textLength="260.4">Daemon version 1.2.65 (095d2b9)</text>
-<text x="0" y="80.8" textLength="294">Network revision 109 (4b101342a9c6)</text>
+<text x="0" y="46.8" textLength="554.4">Identity of this box: xXSQ8xRady5RYILLX35Q1Vm2Ce45J7jvhBCdKaUsiwI=</text>
+<text x="0" y="63.8" textLength="260.4">Daemon version 1.2.70 (5cdb5a3)</text>
+<text x="0" y="80.8" textLength="294">Network revision 109 (9360dbcf8ff2)</text>
 <text x="0" y="97.8" textLength="655.2">Signed changes: stage 2, only signed changes are taken (11 of 11 parts signed)</text>
-<text x="0" y="131.8" textLength="33.6">SITE</text>
-<text x="109.2" y="131.8" textLength="58.8">ADDRESS</text>
-<text x="243.6" y="131.8" textLength="16.8">ID</text>
-<text x="327.6" y="131.8" textLength="33.6">ROLE</text>
-<text x="554.4" y="131.8" textLength="33.6">LINK</text>
-<text x="0" y="148.8" textLength="16.8">hq</text>
-<text x="109.2" y="148.8" textLength="92.4">10.100.1.10</text>
-<text x="243.6" y="148.8" textLength="67.2">VD4hSUW3</text>
-<text x="327.6" y="148.8" textLength="50.4">server</text>
-<text x="554.4" y="148.8" textLength="75.6">this site</text>
-<text x="0" y="165.8" textLength="50.4">office</text>
-<text x="109.2" y="165.8" textLength="92.4">10.100.2.10</text>
-<text x="243.6" y="165.8" textLength="67.2">ETpS+1Tu</text>
+<text x="0" y="114.8" textLength="730.8">TCP congestion control of this box: cubic (cannot set bbr: /proc/sys is read-only here)</text>
+<text x="0" y="148.8" textLength="33.6">SITE</text>
+<text x="109.2" y="148.8" textLength="58.8">ADDRESS</text>
+<text x="243.6" y="148.8" textLength="16.8">ID</text>
+<text x="327.6" y="148.8" textLength="33.6">ROLE</text>
+<text x="554.4" y="148.8" textLength="33.6">LINK</text>
+<text x="0" y="165.8" textLength="16.8">hq</text>
+<text x="109.2" y="165.8" textLength="92.4">10.100.1.10</text>
+<text x="243.6" y="165.8" textLength="67.2">xXSQ8xRa</text>
 <text x="327.6" y="165.8" textLength="50.4">server</text>
-<text x="554.4" y="165.8" textLength="50.4">tunnel</text>
-<text x="0" y="199.8" textLength="33.6">PEER</text>
-<text x="109.2" y="199.8" textLength="58.8">ADDRESS</text>
-<text x="243.6" y="199.8" textLength="33.6">PORT</text>
-<text x="319.2" y="199.8" textLength="33.6">SYNC</text>
-<text x="378" y="199.8" textLength="42">REPLY</text>
-<text x="470.4" y="199.8" textLength="25.2">RTT</text>
-<text x="512.4" y="199.8" textLength="33.6">PMTU</text>
-<text x="571.2" y="199.8" textLength="25.2">MSS</text>
-<text x="613.2" y="199.8" textLength="33.6">MACS</text>
-<text x="722.4" y="199.8" textLength="16.8">RX</text>
-<text x="814.8" y="199.8" textLength="16.8">TX</text>
-<text x="848.4" y="199.8" textLength="58.8">VERSION</text>
-<text x="924" y="199.8" textLength="42">VLANS</text>
-<text x="0" y="216.8" textLength="50.4">office</text>
-<text x="109.2" y="216.8" textLength="92.4">10.100.2.10</text>
-<text x="243.6" y="216.8" textLength="16.8">up</text>
-<text x="319.2" y="216.8" textLength="25.2">yes</text>
-<text x="403.2" y="216.8" textLength="16.8">3s</text>
-<text x="453.6" y="216.8" textLength="42">0.2ms</text>
-<text x="512.4" y="216.8" textLength="33.6">1500</text>
-<text x="562.8" y="216.8" textLength="33.6">1406</text>
-<text x="638.4" y="216.8" textLength="210">1 447.1kbit/s 900.8Mbit/s</text>
-<text x="865.2" y="216.8" textLength="50.4">1.2.65</text>
-<text x="940.8" y="216.8" textLength="42">10-50</text>
-<text x="0" y="233.8" textLength="940.8">BPF programs: the frames are read directly and written through helpers (the kernel takes it without CAP_PERFMON)</text>
-<text x="0" y="250.8" textLength="932.4">BPF programs: on filters of cls_bpf (no BPF file system is mounted at /sys/fs/bpf (where the links are pinned))</text>
-<text x="16.8" y="267.8" textLength="33.6">eth0</text>
-<text x="159.6" y="267.8" textLength="58.8">ingress</text>
-<text x="235.2" y="267.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="267.8" textLength="134.4">wl i824fcbe5 ecn</text>
-<text x="16.8" y="284.8" textLength="50.4">trunk0</text>
+<text x="554.4" y="165.8" textLength="75.6">this site</text>
+<text x="0" y="182.8" textLength="50.4">office</text>
+<text x="109.2" y="182.8" textLength="92.4">10.100.2.10</text>
+<text x="243.6" y="182.8" textLength="67.2">U+Qa5X9E</text>
+<text x="327.6" y="182.8" textLength="50.4">server</text>
+<text x="554.4" y="182.8" textLength="50.4">tunnel</text>
+<text x="0" y="216.8" textLength="33.6">PEER</text>
+<text x="109.2" y="216.8" textLength="58.8">ADDRESS</text>
+<text x="243.6" y="216.8" textLength="33.6">PORT</text>
+<text x="319.2" y="216.8" textLength="33.6">SYNC</text>
+<text x="378" y="216.8" textLength="42">REPLY</text>
+<text x="470.4" y="216.8" textLength="25.2">RTT</text>
+<text x="512.4" y="216.8" textLength="33.6">PMTU</text>
+<text x="571.2" y="216.8" textLength="25.2">MSS</text>
+<text x="613.2" y="216.8" textLength="33.6">MACS</text>
+<text x="722.4" y="216.8" textLength="16.8">RX</text>
+<text x="814.8" y="216.8" textLength="16.8">TX</text>
+<text x="848.4" y="216.8" textLength="58.8">VERSION</text>
+<text x="924" y="216.8" textLength="42">VLANS</text>
+<text x="0" y="233.8" textLength="50.4">office</text>
+<text x="109.2" y="233.8" textLength="92.4">10.100.2.10</text>
+<text x="243.6" y="233.8" textLength="16.8">up</text>
+<text x="319.2" y="233.8" textLength="25.2">yes</text>
+<text x="403.2" y="233.8" textLength="16.8">3s</text>
+<text x="453.6" y="233.8" textLength="42">0.4ms</text>
+<text x="512.4" y="233.8" textLength="33.6">1500</text>
+<text x="562.8" y="233.8" textLength="33.6">1406</text>
+<text x="638.4" y="233.8" textLength="210">1 477.1kbit/s 900.7Mbit/s</text>
+<text x="865.2" y="233.8" textLength="50.4">1.2.70</text>
+<text x="940.8" y="233.8" textLength="42">10-50</text>
+<text x="0" y="250.8" textLength="940.8">BPF programs: the frames are read directly and written through helpers (the kernel takes it without CAP_PERFMON)</text>
+<text x="0" y="267.8" textLength="932.4">BPF programs: on filters of cls_bpf (no BPF file system is mounted at /sys/fs/bpf (where the links are pinned))</text>
+<text x="16.8" y="284.8" textLength="33.6">eth1</text>
 <text x="159.6" y="284.8" textLength="58.8">ingress</text>
 <text x="235.2" y="284.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="284.8" textLength="151.2">wl i9141dcf7 neigh</text>
-<text x="16.8" y="301.8" textLength="126">vxce5ff62u522eh</text>
-<text x="159.6" y="301.8" textLength="50.4">egress</text>
+<text x="310.8" y="284.8" textLength="134.4">wl i824fcbe5 ecn</text>
+<text x="16.8" y="301.8" textLength="50.4">trunk0</text>
+<text x="159.6" y="301.8" textLength="58.8">ingress</text>
 <text x="235.2" y="301.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="301.8" textLength="218.4">wl e73b4c092 mss=1406/1386</text>
-<text x="16.8" y="318.8" textLength="126">vxce5ff62u522eh</text>
-<text x="159.6" y="318.8" textLength="58.8">ingress</text>
+<text x="310.8" y="301.8" textLength="151.2">wl i9141dcf7 neigh</text>
+<text x="16.8" y="318.8" textLength="126">vxkpsbvzl7iqwo2</text>
+<text x="159.6" y="318.8" textLength="50.4">egress</text>
 <text x="235.2" y="318.8" textLength="58.8">cls_bpf</text>
-<text x="310.8" y="318.8" textLength="268.8">wl iad02b957 mss=1406/1386 neigh</text>
-<text x="0" y="352.8" textLength="504">Tunnel to office: VXLAN direct: the servers reach each other</text>
-<text x="16.8" y="369.8" textLength="428.4">interface vxce5ff62u522eh; the same network as here</text>
-<text x="16.8" y="386.8" textLength="260.4">runs wanderlan 1.2.65 (095d2b9)</text>
-<text x="0" y="403.8" fill="#56b6c2" font-weight="bold">$</text>
+<text x="310.8" y="318.8" textLength="218.4">wl e73b4c092 mss=1406/1386</text>
+<text x="16.8" y="335.8" textLength="126">vxkpsbvzl7iqwo2</text>
+<text x="159.6" y="335.8" textLength="58.8">ingress</text>
+<text x="235.2" y="335.8" textLength="58.8">cls_bpf</text>
+<text x="310.8" y="335.8" textLength="268.8">wl iad02b957 mss=1406/1386 neigh</text>
+<text x="0" y="369.8" textLength="504">Tunnel to office: VXLAN direct: the servers reach each other</text>
+<text x="16.8" y="386.8" textLength="428.4">interface vxkpsbvzl7iqwo2; the same network as here</text>
+<text x="16.8" y="403.8" textLength="260.4">runs wanderlan 1.2.70 (5cdb5a3)</text>
+<text x="0" y="420.8" fill="#56b6c2" font-weight="bold">$</text>
 </g>
 </g>
 </svg>
