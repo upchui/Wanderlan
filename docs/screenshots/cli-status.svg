@@ -12,9 +12,9 @@
 <text x="0" y="12.8" fill="#56b6c2" font-weight="bold">$</text>
 <text x="16.8" y="12.8" fill="#56b6c2" textLength="134.4">wanderlan status</text>
 <text x="0" y="29.8" textLength="537.6">Site hq (server), address 10.100.1.10, trunk trunk0, VLANs 10-50</text>
-<text x="0" y="46.8" textLength="554.4">Identity of this box: 0XRp6nD1lrrbFWwG0ZMbbZPwKeLdxMlxTYuP0kBYpyo=</text>
-<text x="0" y="63.8" textLength="268.8">Daemon version 1.1.256 (da83a3e)</text>
-<text x="0" y="80.8" textLength="294">Network revision 110 (c0d813801334)</text>
+<text x="0" y="46.8" textLength="554.4">Identity of this box: VD4hSUW3Tt2Ij9Te5n/XlahrwU7tJwZ5YFxZmDDqTkY=</text>
+<text x="0" y="63.8" textLength="260.4">Daemon version 1.2.65 (095d2b9)</text>
+<text x="0" y="80.8" textLength="294">Network revision 109 (4b101342a9c6)</text>
 <text x="0" y="97.8" textLength="655.2">Signed changes: stage 2, only signed changes are taken (11 of 11 parts signed)</text>
 <text x="0" y="131.8" textLength="33.6">SITE</text>
 <text x="109.2" y="131.8" textLength="58.8">ADDRESS</text>
@@ -23,12 +23,12 @@
 <text x="554.4" y="131.8" textLength="33.6">LINK</text>
 <text x="0" y="148.8" textLength="16.8">hq</text>
 <text x="109.2" y="148.8" textLength="92.4">10.100.1.10</text>
-<text x="243.6" y="148.8" textLength="67.2">0XRp6nD1</text>
+<text x="243.6" y="148.8" textLength="67.2">VD4hSUW3</text>
 <text x="327.6" y="148.8" textLength="50.4">server</text>
 <text x="554.4" y="148.8" textLength="75.6">this site</text>
 <text x="0" y="165.8" textLength="50.4">office</text>
 <text x="109.2" y="165.8" textLength="92.4">10.100.2.10</text>
-<text x="243.6" y="165.8" textLength="67.2">2FgToNbX</text>
+<text x="243.6" y="165.8" textLength="67.2">ETpS+1Tu</text>
 <text x="327.6" y="165.8" textLength="50.4">server</text>
 <text x="554.4" y="165.8" textLength="50.4">tunnel</text>
 <text x="0" y="199.8" textLength="33.6">PEER</text>
@@ -48,12 +48,12 @@
 <text x="109.2" y="216.8" textLength="92.4">10.100.2.10</text>
 <text x="243.6" y="216.8" textLength="16.8">up</text>
 <text x="319.2" y="216.8" textLength="25.2">yes</text>
-<text x="403.2" y="216.8" textLength="16.8">2s</text>
+<text x="403.2" y="216.8" textLength="16.8">3s</text>
 <text x="453.6" y="216.8" textLength="42">0.2ms</text>
 <text x="512.4" y="216.8" textLength="33.6">1500</text>
 <text x="562.8" y="216.8" textLength="33.6">1406</text>
-<text x="638.4" y="216.8" textLength="210">1 467.4kbit/s 901.0Mbit/s</text>
-<text x="865.2" y="216.8" textLength="58.8">1.1.256</text>
+<text x="638.4" y="216.8" textLength="210">1 447.1kbit/s 900.8Mbit/s</text>
+<text x="865.2" y="216.8" textLength="50.4">1.2.65</text>
 <text x="940.8" y="216.8" textLength="42">10-50</text>
 <text x="0" y="233.8" textLength="940.8">BPF programs: the frames are read directly and written through helpers (the kernel takes it without CAP_PERFMON)</text>
 <text x="0" y="250.8" textLength="932.4">BPF programs: on filters of cls_bpf (no BPF file system is mounted at /sys/fs/bpf (where the links are pinned))</text>
@@ -65,17 +65,17 @@
 <text x="159.6" y="284.8" textLength="58.8">ingress</text>
 <text x="235.2" y="284.8" textLength="58.8">cls_bpf</text>
 <text x="310.8" y="284.8" textLength="151.2">wl i9141dcf7 neigh</text>
-<text x="16.8" y="301.8" textLength="126">vx3bmbhigw27pry</text>
+<text x="16.8" y="301.8" textLength="126">vxce5ff62u522eh</text>
 <text x="159.6" y="301.8" textLength="50.4">egress</text>
 <text x="235.2" y="301.8" textLength="58.8">cls_bpf</text>
 <text x="310.8" y="301.8" textLength="218.4">wl e73b4c092 mss=1406/1386</text>
-<text x="16.8" y="318.8" textLength="126">vx3bmbhigw27pry</text>
+<text x="16.8" y="318.8" textLength="126">vxce5ff62u522eh</text>
 <text x="159.6" y="318.8" textLength="58.8">ingress</text>
 <text x="235.2" y="318.8" textLength="58.8">cls_bpf</text>
 <text x="310.8" y="318.8" textLength="268.8">wl iad02b957 mss=1406/1386 neigh</text>
 <text x="0" y="352.8" textLength="504">Tunnel to office: VXLAN direct: the servers reach each other</text>
-<text x="16.8" y="369.8" textLength="428.4">interface vx3bmbhigw27pry; the same network as here</text>
-<text x="16.8" y="386.8" textLength="268.8">runs wanderlan 1.1.256 (da83a3e)</text>
+<text x="16.8" y="369.8" textLength="428.4">interface vxce5ff62u522eh; the same network as here</text>
+<text x="16.8" y="386.8" textLength="260.4">runs wanderlan 1.2.65 (095d2b9)</text>
 <text x="0" y="403.8" fill="#56b6c2" font-weight="bold">$</text>
 </g>
 </g>

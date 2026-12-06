@@ -73,8 +73,8 @@
 <text x="201.6" y="590.8" textLength="394.8">details: role, VLANs, tunnels, mappings, rights</text>
 <text x="33.6" y="607.8" font-weight="bold">e</text>
 <text x="201.6" y="607.8" textLength="403.2">edit the site; "Changes": who changes its tunnel</text>
-<text x="33.6" y="624.8" font-weight="bold">N</text>
-<text x="201.6" y="624.8" textLength="361.2">new name: this site always, and its clients</text>
+<text x="33.6" y="624.8" font-weight="bold" textLength="142.8">i/n/e: Encryption</text>
+<text x="201.6" y="624.8" textLength="411.6">its tunnel through WireGuard, or plain (in a LAN)</text>
 <text x="571.2" y="658.8" fill="#e06c75" textLength="210">1 blocked, 1 down (see 1)</text>
 <text x="798" y="658.8" fill="#81848a" textLength="142.8">draft: no changes</text>
 <text x="957.6" y="658.8" fill="#98c379" textLength="42">hq r7</text>

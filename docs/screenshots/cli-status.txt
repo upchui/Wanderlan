@@ -1,23 +1,23 @@
 $ wanderlan status
 Site hq (server), address 10.100.1.10, trunk trunk0, VLANs 10-50
-Identity of this box: 0XRp6nD1lrrbFWwG0ZMbbZPwKeLdxMlxTYuP0kBYpyo=
-Daemon version 1.1.256 (da83a3e)
-Network revision 110 (c0d813801334)
+Identity of this box: VD4hSUW3Tt2Ij9Te5n/XlahrwU7tJwZ5YFxZmDDqTkY=
+Daemon version 1.2.65 (095d2b9)
+Network revision 109 (4b101342a9c6)
 Signed changes: stage 2, only signed changes are taken (11 of 11 parts signed)
 
 SITE         ADDRESS         ID        ROLE                       LINK
-hq           10.100.1.10     0XRp6nD1  server                     this site
-office       10.100.2.10     2FgToNbX  server                     tunnel
+hq           10.100.1.10     VD4hSUW3  server                     this site
+office       10.100.2.10     ETpS+1Tu  server                     tunnel
 
 PEER         ADDRESS         PORT     SYNC   REPLY      RTT  PMTU   MSS  MACS         RX         TX  VERSION  VLANS
-office       10.100.2.10     up       yes       2s    0.2ms  1500  1406     1 467.4kbit/s 901.0Mbit/s  1.1.256  10-50
+office       10.100.2.10     up       yes       3s    0.2ms  1500  1406     1 447.1kbit/s 900.8Mbit/s  1.2.65   10-50
 BPF programs: the frames are read directly and written through helpers (the kernel takes it without CAP_PERFMON)
 BPF programs: on filters of cls_bpf (no BPF file system is mounted at /sys/fs/bpf (where the links are pinned))
   eth0             ingress  cls_bpf  wl i824fcbe5 ecn
   trunk0           ingress  cls_bpf  wl i9141dcf7 neigh
-  vx3bmbhigw27pry  egress   cls_bpf  wl e73b4c092 mss=1406/1386
-  vx3bmbhigw27pry  ingress  cls_bpf  wl iad02b957 mss=1406/1386 neigh
+  vxce5ff62u522eh  egress   cls_bpf  wl e73b4c092 mss=1406/1386
+  vxce5ff62u522eh  ingress  cls_bpf  wl iad02b957 mss=1406/1386 neigh
 
 Tunnel to office: VXLAN direct: the servers reach each other
-  interface vx3bmbhigw27pry; the same network as here
-  runs wanderlan 1.1.256 (da83a3e)
+  interface vxce5ff62u522eh; the same network as here
+  runs wanderlan 1.2.65 (095d2b9)

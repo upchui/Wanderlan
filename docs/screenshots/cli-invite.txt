@@ -1,8 +1,9 @@
 $ wanderlan invite --name lab
-Invitation YSZ2F-N4270 created. On the new site run:
+Invitation 8GSQ8-XDVBR created. On the new site run:
 
-    wanderlan join 10.100.1.10 YSZ2F-N4270
+    wanderlan join 10.100.1.10 8GSQ8-XDVBR
 
+10.100.1.10 is a private address: a new site outside the LAN or VPN of this site joins at the public address of the router in front of it instead, which forwards TCP 51821 and UDP 51821 to 51823 to this site with the same numbers.
 Rules for the new site: name lab.
 It starts offline; take it online here with `wanderlan online lab --confirm`.
-The code works once and is valid for 1 d (`wanderlan invite delete YSZ2F-N4270`).
+The code works once and is valid for 1 d (`wanderlan invite delete 8GSQ8-XDVBR`).
