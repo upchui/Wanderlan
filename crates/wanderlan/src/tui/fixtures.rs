@@ -2,8 +2,9 @@
 //! different states.
 
 use wanderlan_core::api::{
-    ConfigTexts, Event, History, Interface, Level, MacEntry, PeerHistory, PeerStatus, PortState,
-    RttPoint, SiteState, SiteSummary, Status, TrafficPoint, VlanPortTraffic, VlanTraffic,
+    ConfigTexts, CongestionStatus, Event, History, Interface, Level, MacEntry, PeerHistory,
+    PeerStatus, PortState, RttPoint, SiteState, SiteSummary, Status, TrafficPoint, VlanPortTraffic,
+    VlanTraffic,
 };
 use wanderlan_core::config::{Local, fingerprint, parse_network, render_local, render_network};
 use wanderlan_core::identity::SiteId;
@@ -206,6 +207,10 @@ pub fn status() -> Status {
         bpf_programs: Vec::new(),
         signatures: None,
         file_problems: Vec::new(),
+        tcp_congestion: Some(CongestionStatus {
+            value: "bbr".into(),
+            note: "set by wanderlan; was cubic, back when it stops".into(),
+        }),
         peers: vec![
             PeerStatus {
                 macs: 12,
@@ -303,6 +308,7 @@ pub fn unconfigured_status() -> Status {
         bpf_programs: Vec::new(),
         signatures: None,
         file_problems: Vec::new(),
+        tcp_congestion: None,
         peers: Vec::new(),
         sites: Vec::new(),
         blocked: Vec::new(),

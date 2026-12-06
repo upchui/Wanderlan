@@ -217,9 +217,10 @@ What it does is constants in
   forwarding was on before); what was changed is written down
   first (`/var/lib/wanderlan/breakout-sysctl`) and put back when the
   breakout ends or the service stops. The unit may write
-  `/proc/sys/net/ipv{4,6}/conf` for that, the rest of `/proc/sys` stays
-  read-only. All of it runs in the kernel; only the breakout traffic is
-  connection-tracked;
+  `/proc/sys/net/ipv{4,6}/conf` for that (and
+  `/proc/sys/net/ipv4/tcp_congestion_control`, see below), the rest of
+  `/proc/sys` stays read-only. All of it runs in the kernel; only the
+  breakout traffic is connection-tracked;
 * where connection tracking is loaded and tunnel packets skip it
   (`skip_conntrack`): the nftables table `ip wanderlan`, only its `notrack`
   rules, and for a network over IPv6 the same in the table `ip6 wanderlan`
@@ -233,7 +234,22 @@ What it does is constants in
   each tunnel interface, handle `574c:` (`tc qdisc show dev <tunnel>`:
   `qdisc cake 574c: root … bandwidth … besteffort … nonat`). It goes with
   the tunnel, and with `shape = "off"`; a root qdisc with another handle
-  is someone else's and is never replaced or removed.
+  is someone else's and is never replaced or removed;
+* with `tcp_congestion = "bbr"` (the default, see
+  [Performance](performance.md#tcp-of-the-box-itself)): `bbr` as the TCP
+  congestion control of its network namespace
+  (`net.ipv4.tcp_congestion_control`, which loads `tcp_bbr`), only in
+  place of the kernel's own default (`CONFIG_DEFAULT_TCP_CONG`, nearly
+  always `cubic`) and not where a sysctl file sets it. The value before
+  is written down first (`/var/lib/wanderlan/tcp-congestion-before`, with
+  the boot and the network namespace) and put back when a network of the
+  box has `system` or none is configured any more (a reset), when the
+  service stops, and by the cleanup or the next start after a crash or a
+  kill; each time only if the box still has `bbr` (a value someone set
+  since stays). It concerns what the box itself sends over TCP, not the
+  frames it carries. A network namespace made while it is set (a
+  container started meanwhile, also at the boot) takes `bbr` as its own
+  default and keeps it after the box's is put back.
 
 Everything it creates carries the interface alias `wanderlan` (a tunnel
 `wanderlan <peer>`; the kernel takes no alias with a new interface, so it

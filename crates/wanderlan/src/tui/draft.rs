@@ -223,6 +223,7 @@ impl Draft {
             local_setting!(fragments);
             local_setting!(shape);
             local_setting!(breakout_fastpath);
+            local_setting!(tcp_congestion);
             local_setting!(storm);
             local_setting!(storm_vlans);
             local_setting!(priority);
@@ -392,6 +393,7 @@ impl Draft {
                 + usize::from(l.fragments != self.local.fragments)
                 + usize::from(l.shape != self.local.shape)
                 + usize::from(l.breakout_fastpath != self.local.breakout_fastpath)
+                + usize::from(l.tcp_congestion != self.local.tcp_congestion)
                 + usize::from(l.storm != self.local.storm)
                 + usize::from(l.storm_vlans != self.local.storm_vlans)
                 + usize::from(l.priority != self.local.priority)

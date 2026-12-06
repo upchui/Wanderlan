@@ -23,7 +23,10 @@
 //!   direction ([`bulk`]); from any address: a NAT may give the two
 //!   connections of a client different public addresses.
 //! * `tcp-down`: the same with `WLB1 <token> down`: S sends on it for
-//!   `<seconds>`, then closes it.
+//!   `<seconds>`, then closes it, and answers in the channel the congestion
+//!   control it sent with (`bbr`; `-` where it cannot tell). An older S
+//!   closes the channel without, an older C does not read it. In `tcp-up`
+//!   C knows its own.
 //! * `tunnel-up`: S starts counting on its tunnel interface to C and
 //!   answers `READY`; C sends frames through its tunnel interface for
 //!   `<seconds>`, then `DONE`; S answers `<arrived> <bit/s> <core> <share>`
@@ -701,6 +704,19 @@ fn parse_core<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<(u32, u32)
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
+/// The congestion control a peer names (`bbr`): a name as the kernel has
+/// them, else none (`-`: it could not tell).
+fn congestion_name(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .next()
+        .filter(|w| {
+            (1..16).contains(&w.len())
+                && w.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+        .map(str::to_string)
+}
+
 /// Bits per second of `bytes` in `took`.
 fn rate(bytes: u64, took: Duration) -> u64 {
     let micros = took.as_micros().max(1);
@@ -1030,8 +1046,13 @@ where
         }
         (What::TcpDown, Some(waiting)) => {
             let mut bulk = waiting.arrived().await?;
+            // What it sends with (the default of this box when the
+            // connection came in), told after the bytes: a client of an
+            // older version does not read it.
+            let congestion =
+                crate::sockopt::tcp_congestion(bulk.get_ref()).unwrap_or_else(|_| "-".into());
             send_for(&mut bulk, ask.duration()).await?;
-            None
+            Some(congestion)
         }
         (What::TcpUp | What::TcpDown, None) => None,
         (What::TunnelUp, _) => {
@@ -1411,7 +1432,9 @@ impl Peer {
             .token
             .with_context(|| format!("\"{}\" gave no token for the measurement", self.name))?;
         let mut bulk = self.bulk(&token, up).await?;
-        let (bytes, took, core) = if up {
+        let (bytes, took, core, congestion) = if up {
+            // The sender's: this box's.
+            let congestion = crate::sockopt::tcp_congestion(&bulk).ok();
             send_for(&mut bulk, ask.duration()).await?;
             let text = self.reply(&mut conn, TIMEOUT).await?;
             let mut parts = text.split_whitespace();
@@ -1423,14 +1446,22 @@ impl Peer {
                 .next()
                 .and_then(|m| m.parse().ok())
                 .context("no time")?;
-            (bytes, Duration::from_micros(micros), parse_core(parts))
+            let core = parse_core(parts);
+            (bytes, Duration::from_micros(micros), core, congestion)
         } else {
             let before = CpuTimes::now();
             let (bytes, took) = receive(&mut bulk, ask.duration() + TIMEOUT).await?;
             let core = CpuTimes::now()
                 .busiest_since(&before)
                 .map(|(c, s, _)| (c, s));
-            (bytes, took, core)
+            // The sender's, as the peer tells it after the bytes (an older
+            // version closes the channel without).
+            let congestion = self
+                .reply(&mut conn, TIMEOUT)
+                .await
+                .ok()
+                .and_then(|text| congestion_name(&text));
+            (bytes, took, core, congestion)
         };
         if bytes == 0 {
             bail!("nothing arrived");
@@ -1442,6 +1473,7 @@ impl Peer {
             sent: None,
             arrived: None,
             busiest_core: core,
+            congestion,
             error: None,
         })
     }
@@ -1533,6 +1565,7 @@ impl Peer {
             sent: Some(sent),
             arrived: Some(arrived),
             busiest_core: core,
+            congestion: None,
             error: None,
         };
         Ok((run, rate(bytes(sent), took)))
@@ -1648,6 +1681,7 @@ fn failed(frame: Option<u16>, up: bool, error: &anyhow::Error) -> SpeedRun {
         sent: None,
         arrived: None,
         busiest_core: None,
+        congestion: None,
         error: Some(format!("{error:#}")),
     }
 }
@@ -2443,6 +2477,7 @@ mod tests {
             sent: Some(sent),
             arrived: Some(arrived),
             busiest_core: None,
+            congestion: None,
             error: None,
         };
         let mut pace = Pace::from_tcp(Some(100), None);
@@ -2475,5 +2510,15 @@ mod tests {
         assert!(!budget.take(a, 1, now), "a sent its budget");
         assert!(budget.take(b, 10, now), "b has its own");
         assert!(budget.take(a, 10, now + BUDGET_SPAN), "again later");
+    }
+
+    #[test]
+    fn the_sender_names_its_congestion_control_as_the_kernel_does() {
+        assert_eq!(congestion_name("bbr").as_deref(), Some("bbr"));
+        assert_eq!(congestion_name("bbr3 later").as_deref(), Some("bbr3"));
+        // It could not tell, or the answer is something else.
+        for text in ["-", "", "ERR busy", "OK 1 2", "a_name_too_long_x"] {
+            assert_eq!(congestion_name(text), None, "{text:?}");
+        }
     }
 }

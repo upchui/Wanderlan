@@ -840,6 +840,10 @@ pub struct SpeedRun {
     /// network work (softirq) in percent.
     #[serde(default)]
     pub busiest_core: Option<(u32, u32)>,
+    /// The congestion control of the sending box (TCP only), e.g. `bbr`;
+    /// none where an older peer sent and did not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub congestion: Option<String>,
     /// Why it failed.
     #[serde(default)]
     pub error: Option<String>,
@@ -1763,6 +1767,28 @@ pub struct Status {
     /// by root only, a symbolic link where one belongs, a network left out.
     #[serde(default)]
     pub file_problems: Vec<String>,
+    /// The TCP congestion control of the box (`tcp_congestion`; none from an
+    /// older daemon, or while no network of the box is configured).
+    #[serde(default)]
+    pub tcp_congestion: Option<CongestionStatus>,
+}
+
+/// The TCP congestion control of the box (`tcp_congestion`): the default
+/// of its network namespace, which the connections of the box itself take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CongestionStatus {
+    /// The default now (`net.ipv4.tcp_congestion_control`), e.g. `bbr`.
+    pub value: String,
+    /// Who set it, or why it is not BBR, e.g. `set by wanderlan; was
+    /// cubic, back when it stops`.
+    pub note: String,
+}
+
+impl CongestionStatus {
+    /// In one line: the value and the note.
+    pub fn text(&self) -> String {
+        format!("{} ({})", self.value, self.note)
+    }
 }
 
 /// How far the network signs its changes (see [`crate::signed`]).

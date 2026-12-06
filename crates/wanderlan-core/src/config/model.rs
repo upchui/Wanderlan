@@ -790,6 +790,60 @@ impl std::str::FromStr for Fastpath {
     }
 }
 
+/// The TCP congestion control of this box (`tcp_congestion`): the default
+/// of its network namespace, with which the box itself sends over TCP
+/// (the speed tests, the sync, a service on the box). The devices behind
+/// the trunk keep their own: the box only carries their frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TcpCongestion {
+    /// BBR where the kernel has it, in place of the kernel's own default
+    /// (`CONFIG_DEFAULT_TCP_CONG`, nearly always CUBIC); what someone else
+    /// chose, also in a sysctl file, stays.
+    #[default]
+    Bbr,
+    /// As the box has it: what wanderlan changed goes back. With several
+    /// networks, one with it is enough.
+    System,
+}
+
+impl TcpCongestion {
+    /// All options, in the order they are offered.
+    pub const ALL: [Self; 2] = [Self::Bbr, Self::System];
+
+    /// Its value in `local.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bbr => "bbr",
+            Self::System => "system",
+        }
+    }
+
+    /// For displays.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bbr => "bbr",
+            Self::System => "system (as the box has it)",
+        }
+    }
+}
+
+impl std::str::FromStr for TcpCongestion {
+    type Err = String;
+
+    /// `bbr` or `system`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str() == text || m.label() == text)
+            .ok_or_else(|| {
+                format!(
+                    "\"{text}\" is not bbr or system (system leaves the box its own, which sysctl sets)"
+                )
+            })
+    }
+}
+
 /// A shaper on each tunnel of this site (`shape`): a `cake` qdisc slightly
 /// below the tunnel's capacity keeps the queue in this box, where it drops
 /// (or marks with ECN) early and fairly per flow, instead of a buffer on
@@ -1299,6 +1353,8 @@ pub struct Local {
     /// The fast path of the local breakouts (only in `local.toml`: older
     /// sites refuse a key they do not know in the network).
     pub breakout_fastpath: Fastpath,
+    /// The TCP congestion control of the box.
+    pub tcp_congestion: TcpCongestion,
     /// The limit of the broadcast and multicast frames into the tunnels,
     /// per VLAN and tunnel.
     pub storm: Storm,

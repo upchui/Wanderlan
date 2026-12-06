@@ -276,6 +276,7 @@ mod tests {
             sent: None,
             arrived: None,
             busiest_core: None,
+            congestion: None,
             error: None,
         }
     }

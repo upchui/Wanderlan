@@ -23,8 +23,13 @@ for case in "null true TCP to site5" "null false TCP from site5" \
     fail "speedtest: $what: '$bps $arrived $error' in $speed"
   fi
 done
+# Both ends run this version: each TCP run names the congestion control
+# its sender sent with (site1 reads its own socket, site5 tells its own).
+check "speedtest: both TCP runs name the sender's congestion control" \
+  jq -e '[.runs[] | select(.frame == null) | .congestion // "" | test("^[a-z0-9_]+$")] | length == 2 and all' <<<"$speed"
 text=$(x site1 "wanderlan speedtest site5 --seconds 1" 2>&1)
 check "the text names the split frames" grep -q "Path MTU 1400: full frames are split in two outside" <<<"$text"
+check "the TCP row names it" grep -q '^  TCP (transport) .* with [a-z0-9_]' <<<"$text"
 
 # RPS is a setting of each site: by default off, and nothing is measured.
 tune=$(x site1 "wanderlan tune site5" 2>&1)

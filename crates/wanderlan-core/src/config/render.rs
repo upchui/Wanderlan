@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::model::{
     Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, Network, RpsMode,
-    Shape, SitePorts, Storm, TunnelPin, TunnelVlans,
+    Shape, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
 };
 use crate::identity::SiteId;
 
@@ -422,6 +422,13 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
             out,
             "breakout_fastpath = \"{}\"",
             local.breakout_fastpath.as_str()
+        );
+    }
+    if local.tcp_congestion != TcpCongestion::default() {
+        let _ = writeln!(
+            out,
+            "tcp_congestion = \"{}\"",
+            local.tcp_congestion.as_str()
         );
     }
     if local.storm != Storm::default() {

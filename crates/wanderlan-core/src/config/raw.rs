@@ -33,8 +33,8 @@ use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::model::{
     Breakout, Breakouts, Changes, ConntrackSkip, DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT,
     DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward, ForwardProto, Fragments, Local, LocalVid,
-    Network, PortRange, Priority, RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm, TunnelPin,
-    TunnelVlans, VlanMap, site_pair,
+    Network, PortRange, Priority, RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm, TcpCongestion,
+    TunnelPin, TunnelVlans, VlanMap, site_pair,
 };
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
@@ -253,6 +253,7 @@ struct RawLocal {
     fragments: Option<Spanned<String>>,
     shape: Option<Spanned<String>>,
     breakout_fastpath: Option<Spanned<String>>,
+    tcp_congestion: Option<Spanned<String>>,
     storm: Option<Spanned<RawLimit>>,
     /// VLAN ID (key) = its limit.
     storm_vlans: Option<Spanned<Ordered<Spanned<RawLimit>>>>,
@@ -1817,6 +1818,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let fragments: Fragments = choice(&mut lw, "fragments", raw.fragments);
     let shape: Shape = choice(&mut lw, "shape", raw.shape);
     let breakout_fastpath: Fastpath = choice(&mut lw, "breakout_fastpath", raw.breakout_fastpath);
+    let tcp_congestion: TcpCongestion = choice(&mut lw, "tcp_congestion", raw.tcp_congestion);
     // The storm limits: one for every VLAN, and those of single VLANs.
     let path = FieldPath::local("storm");
     let storm = lw
@@ -1902,6 +1904,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         fragments,
         shape,
         breakout_fastpath,
+        tcp_congestion,
         storm,
         storm_vlans,
         priority,

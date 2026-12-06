@@ -920,6 +920,12 @@ impl Form {
                 "established connections of the local breakouts past conntrack and the firewall: on, off",
                 l.breakout_fastpath.as_str(),
             ),
+            setting_choice(
+                Setting::TcpCongestion,
+                "TCP congestion",
+                "of the TCP of this box itself, not of the devices behind it: bbr, system (the box's own)",
+                l.tcp_congestion.as_str(),
+            ),
             Field::text(
                 Setting::Storm.key(),
                 "Storm limit",
@@ -2557,6 +2563,7 @@ mod tests {
                 "fragments",
                 "shape",
                 "breakout_fastpath",
+                "tcp_congestion",
                 "storm",
                 "storm_vlans",
                 "priority",

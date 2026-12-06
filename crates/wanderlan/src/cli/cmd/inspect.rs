@@ -115,6 +115,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             println!("WARNING: not signed as it must be: {problem}");
         }
     }
+    if let Some(tcp) = &st.tcp_congestion {
+        println!("TCP congestion control of this box: {}", tcp.text());
+    }
     for suspect in &st.suspect_macs {
         println!("WARNING: {suspect}");
     }

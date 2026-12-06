@@ -169,6 +169,9 @@ box itself:
   look at it. `wanderlan settings priority 20 voice`,
   `… 20 default`; in the terminal UI the field Priority of Settings `8`
   (`20=voice, 40=bulk`).
+* **`tcp_congestion`** (`bbr`, `system`; default `bbr`): the congestion
+  control with which this box itself sends over TCP, not that of the
+  devices behind it, see [TCP of the box itself](#tcp-of-the-box-itself).
 
 RPS only touches cards with one receive queue, on a box with more than one
 core, where nobody set it before; the old value comes back when the
@@ -316,6 +319,70 @@ CPU model `qemu64` unless `--queues`, `--vcpus`, `--rx-ring 1024` or `--cpu
 host` say otherwise; with `--endpoint-on-box` the receiver is the box
 itself) and shows where packets are dropped: in the backlog of a guest, at
 its interfaces, or at the tap of the host when a guest does not keep up.
+
+## TCP of the box itself
+
+`tcp_congestion` (`wanderlan settings tcp-congestion bbr|system`, Settings
+`8`) sets the congestion control with which the box itself sends over TCP:
+the TCP measurement of `wanderlan speedtest`, the sync between the sites,
+iperf3 or a service run on the box. It paces what the box sends; what
+comes to the box, its sender paces (a PC that uploads to a service on the
+box keeps its own). It does nothing for the devices behind the trunk: the
+box carries their frames over UDP, their TCP is their own, and a PC behind
+a box gets no faster by it (BBR on the PC itself would change its
+uploads).
+
+* **What BBR does:** CUBIC, the kernel's own default, cuts its window to
+  70 % at each loss (once per round trip with losses) and grows it back
+  slowly; where a provider drops early (a policer, a small buffer), one
+  connection rarely reaches the line. BBR measures the rate of the
+  bottleneck and the round trip and sends at that rate; a loss alone does
+  not slow it down, so one connection fills such a line. On a clean line
+  both fill it.
+* **What changes:** `bbr` (the default) sets the default of the network
+  namespace wanderland runs in, normally the host's
+  (`net.ipv4.tcp_congestion_control`), where the kernel has BBR (module
+  `tcp_bbr`, which the kernel loads when the daemon sets it). Every
+  connection the box opens afterwards takes it, and every connection it
+  accepts afterwards: a listener that did not choose one itself gives each
+  connection the default of the moment it comes in, so a service in that
+  network namespace need not restart. A connection keeps what it started
+  with, and a program that sets its own (`iperf3 -C cubic`) keeps its own.
+* **Containers:** a container or service with a network namespace of its
+  own (Docker without `--network host`, LXC, `PrivateNetwork=`) took the
+  host's default once, when it was made. One made before keeps its own
+  until it is made anew; one made while wanderlan has set `bbr` (also at
+  the boot, by the order of the services) keeps `bbr` after the value
+  before came back. A container that must have another sets it itself
+  (`docker run --sysctl net.ipv4.tcp_congestion_control=cubic`).
+* **Only the kernel's own default is replaced:** the one the kernel was
+  built with (`CONFIG_DEFAULT_TCP_CONG`, `cubic` on nearly every kernel),
+  and not where a sysctl file sets it (`/etc/sysctl.d`, `/etc/sysctl.conf`
+  and the like). Another value someone chose on the box (`htcp`, `reno`,
+  or `bbr` already) stays, and the status says so. A `cubic` set by hand
+  (`sysctl -w`) looks like the kernel's own: wanderlan leaves it while it
+  runs, but its next start sets `bbr` again. Whoever wants CUBIC sets
+  `system`, or writes it into a sysctl file.
+* **Given back:** the value before is written down first
+  (`tcp-congestion-before` in the state directory, with the boot and the
+  network namespace; where it cannot be written, nothing is set) and comes
+  back with `system`, a reset, and when wanderlan stops (after a crash or a
+  kill: by the cleanup or the next start); not where someone changed it
+  since. A box with several networks keeps its own while one of them has
+  `system`.
+* **Where it cannot:** without `tcp_bbr` (`wanderlan kernel`: "BBR for the
+  TCP of the box"; `modprobe tcp_bbr` where the daemon may not have it
+  loaded), where `/proc/sys` is read-only (a container), or in a network
+  namespace of its own where the host does not allow `bbr` (the host's
+  `net.ipv4.tcp_allowed_congestion_control`), the box keeps its own; the
+  log says it once, and the status.
+
+`wanderlan status` shows it: `TCP congestion control of this box: bbr (set
+by wanderlan; was cubic, back when it stops)`. `wanderlan speedtest`
+names the congestion control of the sending box in the TCP row (`912.4
+Mbit/s with bbr`): each box sends with its own. A peer of an older version
+names none for its row (`<peer> → here`); where the two ways sent with
+different ones, the test says so instead of blaming the uplink.
 
 ## Encrypted and plain tunnels
 

@@ -59,17 +59,22 @@ static STATE_DIR_SET: OnceLock<PathBuf> = OnceLock::new();
 /// The record could not be written (said once, until it can again).
 static RECORD_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Keeps the record in `dir` (the daemon's `--state-dir`), before anything
-/// is set or put back.
+/// Keeps the records in `dir` (the daemon's `--state-dir`; also that of
+/// [`crate::congestion`]), before anything is set or put back.
 pub fn set_state_dir(dir: &Path) {
     let _ = STATE_DIR_SET.set(dir.to_path_buf());
 }
 
 /// Where the record is ([`RECORD`]).
 fn record_path() -> PathBuf {
+    state_file(RECORD)
+}
+
+/// A file of the box in the state directory ([`set_state_dir`]).
+pub fn state_file(name: &str) -> PathBuf {
     STATE_DIR_SET
         .get()
-        .map_or_else(|| Path::new(STATE_DIR).join(RECORD), |dir| dir.join(RECORD))
+        .map_or_else(|| Path::new(STATE_DIR).join(name), |dir| dir.join(name))
 }
 /// The boot the record belongs to (after a reboot the NICs start anew).
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
@@ -834,7 +839,8 @@ struct Record {
     nics: BTreeMap<String, (PathBuf, u32, String)>,
 }
 
-fn boot_id() -> String {
+/// The boot the records belong to.
+pub fn boot_id() -> String {
     std::fs::read_to_string(BOOT_ID)
         .unwrap_or_default()
         .trim()

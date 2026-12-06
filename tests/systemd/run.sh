@@ -367,6 +367,65 @@ for s in alpha beta; do
 done
 healthy
 
+begin "The TCP congestion control of the box under the hardened unit: BBR, and the value before back"
+# beta's network namespace took the host's default when it was made; the
+# daemon replaces only the kernel's own. So beta starts from that (written
+# in its network namespace while the daemon is stopped), found as the
+# daemon finds it: CONFIG_DEFAULT_TCP_CONG, else cubic where the kernel has
+# it. A network namespace of its own may only take a default the host
+# allows (tcp_allowed_congestion_control; a host allows reno and its own
+# default, and what it ever had as its default): without bbr there, or
+# without BBR in the kernel, the status must say why the box keeps its own.
+congestion() { x beta "cat /proc/sys/net/ipv4/tcp_congestion_control"; }
+tcp_line() { x beta "wanderlan status 2>/dev/null | grep '^TCP congestion control'"; }
+has() { x beta "grep -qw $2 /proc/sys/net/ipv4/tcp_$1_congestion_control"; }
+record=/var/lib/wanderlan/tcp-congestion-before
+own=$(x beta "{ cat /boot/config-\$(uname -r) 2>/dev/null || zcat /proc/config.gz 2>/dev/null; } |
+  sed -n 's/^CONFIG_DEFAULT_TCP_CONG=\"\(.*\)\"\$/\1/p'")
+if [ -z "$own" ]; then
+  own=reno
+  if has available cubic; then own=cubic; fi
+fi
+x beta "systemctl stop wanderland"
+pinned=$(x beta "echo $own > /proc/sys/net/ipv4/tcp_congestion_control && echo yes" 2>/dev/null)
+x beta "systemctl start wanderland"
+wait_for 30 "beta: the status names the TCP congestion control of the box" eval '[ -n "$(tcp_line)" ]'
+line=$(tcp_line)
+echo "  info  beta: $line"
+if [ "$pinned" != yes ] || [ "$own" = bbr ]; then
+  echo "  info  beta cannot start from the kernel's own default ($own): not checked"
+elif ! has available bbr; then
+  check "beta: the kernel has no BBR, the status says so" \
+    grep -qF "TCP congestion control of this box: $own (BBR is not loaded and the kernel did not load it" <<<"$line"
+elif ! has allowed bbr; then
+  check "beta: the host does not allow bbr in a network namespace of its own, the status says so" \
+    grep -qF "TCP congestion control of this box: $own (cannot set bbr: a network namespace of its own may only take what the host allows" <<<"$line"
+else
+  check "beta: bbr in place of $own (ReadWritePaths, tcp_bbr)" test "$(congestion)" = bbr
+  check "beta: the value before is written down" test "$(x beta "jq -r .before $record")" = "$own"
+  check "beta: the status says it" \
+    test "$line" = "TCP congestion control of this box: bbr (set by wanderlan; was $own, back when it stops)"
+  check "beta: tcp-congestion system" x beta "wanderlan settings tcp-congestion system --confirm"
+  wait_for 20 "beta: $own again, the record gone" \
+    eval '[ "$(congestion)" = "$own" ] && x beta "[ ! -e $record ]"'
+  check "beta: tcp-congestion default" x beta "wanderlan settings tcp-congestion default --confirm"
+  wait_for 20 "beta: bbr again" eval '[ "$(congestion)" = bbr ]'
+  # Killed, the daemon cannot put it back itself: the cleanup does, from the
+  # record; the new daemon sets it again.
+  cursor=$(journal_cursor beta)
+  x beta "systemctl kill -s KILL wanderland"
+  wait_for 30 "beta: after a kill the cleanup put $own back (from the record)" \
+    eval 'journal_since beta "$cursor" | grep -F "TCP congestion control of this box back to $own (left by an earlier run)" >/dev/null'
+  wait_for 30 "beta: started again, bbr again" eval '[ "$(congestion)" = bbr ]'
+  x beta "systemctl stop wanderland"
+  check "beta: after a stop $own again, the record gone" \
+    eval '[ "$(congestion)" = "$own" ] && x beta "[ ! -e $record ]"'
+  x beta "systemctl start wanderland"
+  wait_for 30 "beta: bbr again after the start" eval '[ "$(congestion)" = bbr ]'
+fi
+wait_for 30 "VLAN 20: the clients reach each other again" ping_ok
+healthy
+
 begin "Splitting packets under the hardened unit (CAP_BPF, the call bpf), and taken down"
 # The ids of the programs of beta's tunnel to alpha (on a TCX link or a
 # filter, bpftool says them); released: the kernel has no program with that

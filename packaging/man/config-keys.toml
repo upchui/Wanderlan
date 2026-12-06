@@ -444,6 +444,19 @@ the box until they end or have been idle for 30 s (where the kernel has \
 flowtables)."""
 
 [[table.key]]
+key = "tcp_congestion"
+type = "\"bbr\" or \"system\""
+default = "bbr"
+meaning = """
+The TCP congestion control with which this box itself sends (the default \
+of net.ipv4.tcp_congestion_control of its network namespace), over the TCP \
+connections that start or end on the box: "bbr" in place of the kernel's \
+own default (nearly always cubic), where the kernel has BBR and no sysctl \
+file sets it; "system" leaves the box its own. The devices behind the \
+trunk keep theirs. The value before comes back at a stop, a reset and with \
+"system" (with several networks, "system" in one of them is enough)."""
+
+[[table.key]]
 key = "storm"
 type = "frames per second, or \"off\""
 default = "off"

@@ -1002,6 +1002,10 @@ pub enum SettingName {
     /// (established connections skip connection tracking, routing and the
     /// firewall of the box) or off.
     BreakoutFastpath,
+    /// The TCP congestion control of this box itself, not of the devices
+    /// behind it: bbr (in place of the kernel's own default, cubic) or
+    /// system (the box's own).
+    TcpCongestion,
     /// The name of the bridge of the default trunk (br0; another where this
     /// box has a br0 of its own; at most 15 characters). A new name makes a
     /// new bridge: the trunk and the tunnels are off a bridge for a moment.

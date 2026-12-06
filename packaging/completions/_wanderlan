@@ -613,6 +613,7 @@ skip-conntrack\:"Which tunnel packets skip connection tracking\: clients (the cl
 fragments\:"Where IPv4 packets too large for the path are split\: auto (by this box towards the peers whose path loses fragments, else the tunnel packets outside; over IPv6 always by this box), inside (by this box towards every peer), outside"
 shape\:"A shaper (cake) on every tunnel\: off, auto (90 % of what a speed test or calibration measured towards the peer), or a rate such as 500mbit"
 breakout-fastpath\:"The fast path of the local breakouts of this box (a flowtable)\: on (established connections skip connection tracking, routing and the firewall of the box) or off"
+tcp-congestion\:"The TCP congestion control of this box itself, not of the devices behind it\: bbr (in place of the kernel'\''s own default, cubic) or system (the box'\''s own)"
 bridge\:"The name of the bridge of the default trunk (br0; another where this box has a br0 of its own; at most 15 characters). A new name makes a new bridge\: the trunk and the tunnels are off a bridge for a moment"
 storm\:"The most broadcast and multicast frames per second of a VLAN into each tunnel (the rest is dropped)\: off, or e.g. 1000"
 storm-vlan\:"The limit of one VLAN instead of that of every VLAN\: \`<vlan> <frames/s>\`, \`<vlan> off\` (none), \`<vlan> default\`"

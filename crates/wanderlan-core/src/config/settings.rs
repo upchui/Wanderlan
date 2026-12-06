@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use super::{
     ConntrackSkip, Fastpath, Fragments, Local, MSS_MAX, MSS_MIN, Network, Priority, RpsMode, Shape,
-    SitePorts, Storm, TunnelPin, VID_MAX, VID_MIN, address_error, family_name,
+    SitePorts, Storm, TcpCongestion, TunnelPin, VID_MAX, VID_MIN, address_error, family_name,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -45,6 +45,8 @@ pub enum Setting {
     Shape,
     /// The fast path of the local breakouts.
     BreakoutFastpath,
+    /// The TCP congestion control of the box.
+    TcpCongestion,
     /// The name of the bridge of the default trunk.
     Bridge,
     /// The limit of broadcast and multicast into the tunnels.
@@ -57,7 +59,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::CommitTimeout,
         Self::MtuCheck,
         Self::Mss,
@@ -70,6 +72,7 @@ impl Setting {
         Self::Fragments,
         Self::Shape,
         Self::BreakoutFastpath,
+        Self::TcpCongestion,
         Self::Bridge,
         Self::Storm,
         Self::StormVlans,
@@ -91,6 +94,7 @@ impl Setting {
             Self::Fragments => "fragments",
             Self::Shape => "shape",
             Self::BreakoutFastpath => "breakout_fastpath",
+            Self::TcpCongestion => "tcp_congestion",
             Self::Bridge => "bridge",
             Self::Storm => "storm",
             Self::StormVlans => "storm_vlans",
@@ -113,6 +117,7 @@ impl Setting {
             Self::SkipConntrack => ConntrackSkip::ALL.iter().map(|m| m.as_str()).collect(),
             Self::Fragments => Fragments::ALL.iter().map(|m| m.as_str()).collect(),
             Self::BreakoutFastpath => Fastpath::ALL.iter().map(|m| m.as_str()).collect(),
+            Self::TcpCongestion => TcpCongestion::ALL.iter().map(|m| m.as_str()).collect(),
             _ => Vec::new(),
         }
     }
@@ -156,6 +161,8 @@ pub enum Value {
     Shape(Shape),
     /// [`Setting::BreakoutFastpath`].
     BreakoutFastpath(Fastpath),
+    /// [`Setting::TcpCongestion`].
+    TcpCongestion(TcpCongestion),
     /// [`Setting::Bridge`].
     Bridge(Option<String>),
     /// [`Setting::Storm`].
@@ -211,6 +218,7 @@ pub fn parse(setting: Setting, text: &str) -> Result<Value, String> {
         Setting::Fragments => Value::Fragments(choice(text, default)?),
         Setting::Shape => Value::Shape(choice(text, default)?),
         Setting::BreakoutFastpath => Value::BreakoutFastpath(choice(text, default)?),
+        Setting::TcpCongestion => Value::TcpCongestion(choice(text, default)?),
         Setting::Bridge if default || text == crate::BRIDGE_NAME => Value::Bridge(None),
         Setting::Bridge => match super::bridge_name_error(text) {
             Some(msg) => return Err(msg),
@@ -359,6 +367,13 @@ pub fn apply(
             format!(
                 "The fast path of the local breakouts of this box: {}",
                 fastpath.label()
+            )
+        }
+        Value::TcpCongestion(congestion) => {
+            local.tcp_congestion = congestion;
+            format!(
+                "The TCP congestion control of this box itself: {}; the devices behind it keep their own",
+                congestion.label()
             )
         }
         Value::Bridge(bridge) => {
@@ -772,6 +787,10 @@ pub fn show(network: &Network, local: &Local, me: SiteId, setting: Setting) -> S
         Setting::BreakoutFastpath => marked(
             local.breakout_fastpath.label(),
             local.breakout_fastpath == Fastpath::default(),
+        ),
+        Setting::TcpCongestion => marked(
+            local.tcp_congestion.label(),
+            local.tcp_congestion == TcpCongestion::default(),
         ),
         Setting::Bridge => marked(local.bridge(), local.bridge.is_none()),
         Setting::Storm => match local.storm {

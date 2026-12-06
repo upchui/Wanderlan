@@ -198,6 +198,7 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::Fragments => Setting::Fragments,
         SettingName::Shape => Setting::Shape,
         SettingName::BreakoutFastpath => Setting::BreakoutFastpath,
+        SettingName::TcpCongestion => Setting::TcpCongestion,
         SettingName::Bridge => Setting::Bridge,
         SettingName::Storm => Setting::Storm,
         SettingName::StormVlan => Setting::StormVlans,

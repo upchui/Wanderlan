@@ -715,9 +715,11 @@ struct Shared {
 /// Runs the daemon until SIGTERM or SIGINT.
 pub async fn run(args: Args) -> Result<()> {
     info!("wanderland {} starting", wanderlan_core::version_line());
-    // RPS an earlier run could not put back itself (a crash, a kill).
+    // RPS and the TCP congestion control an earlier run could not put back
+    // itself (a crash, a kill).
     crate::tuning::set_state_dir(&args.state_dir);
     crate::tuning::restore_recorded();
+    crate::congestion::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
     let mut sigterm = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
     let mut sigint = signal(SignalKind::interrupt()).context("cannot handle SIGINT")?;
@@ -855,6 +857,7 @@ pub async fn run(args: Args) -> Result<()> {
             warn!("{e:#}");
         }
         crate::tuning::restore_all();
+        crate::congestion::restore_all();
         if let Some(task) = connection {
             task.abort();
         }
@@ -868,6 +871,7 @@ pub async fn run(args: Args) -> Result<()> {
         warn!("{e}");
     }
     crate::tuning::restore_all();
+    crate::congestion::restore_all();
     let removed = removed?;
     if let Some(task) = connection {
         task.abort();
@@ -1392,9 +1396,11 @@ pub async fn cleanup(args: &Args) -> Result<()> {
     if let Err(e) = wanderlan_core::sys::tcx::clear(&wanderlan_core::sys::tcx::dir(), true) {
         warn!("Cleanup: {e}");
     }
-    // RPS as it was before (the daemon puts it back itself when it can).
+    // RPS and the TCP congestion control as they were before (the daemon
+    // puts them back itself when it can).
     crate::tuning::set_state_dir(&args.state_dir);
     crate::tuning::restore_recorded();
+    crate::congestion::restore_recorded();
     // The socket also after a failure.
     let _ = std::fs::remove_file(&args.socket);
     result
@@ -3518,6 +3524,9 @@ impl Controller {
         self.runtime.conntrack = std::path::Path::new(CONNTRACK_MAX).exists();
         let events = self.events.clone();
         let Some(cfg) = self.config.clone() else {
+            if let Some(said) = crate::congestion::want(&self.network, None) {
+                events.info(said);
+            }
             self.runtime.source6 = None;
             self.address_problem = None;
             self.clear_upnp(false);
@@ -3533,6 +3542,11 @@ impl Controller {
                 .await?;
             return Ok(Vec::new());
         };
+        // The TCP of the box itself, whatever else of the configuration
+        // fails (see `congestion`).
+        if let Some(said) = crate::congestion::want(&self.network, Some(cfg.local.tcp_congestion)) {
+            events.info(said);
+        }
         self.follow_own_address(&cfg);
         let (mtus, underlay, ether) = self.underlay(&cfg).await;
         self.runtime.underlay_mtu = mtus;
@@ -4903,11 +4917,13 @@ fn check_kernel(encrypted: bool) -> Vec<String> {
             .functions
             .iter()
             // (No cake matters only with the setting shape: the status says it
-            // then. Without flowtables the breakout works, its status says so.)
+            // then. Without flowtables the breakout works, its status says so;
+            // without BBR the box keeps its TCP, which the status says too.)
             .filter(|f| {
                 f.verdict == wanderlan_core::kernel::Verdict::Missing
                     && f.name != wanderlan_core::kernel::SHAPER
                     && f.name != wanderlan_core::kernel::FASTPATH
+                    && f.name != wanderlan_core::kernel::BBR
             })
             .map(|f| format!("{}: {}", f.name, f.text))
             .collect();

@@ -211,6 +211,11 @@ impl Controller {
         // What other networks of the box have stays.
         let alone = !self.host.others_configured(&self.network).await;
         self.forget_tunnels();
+        // The TCP congestion control of the box back (where no other
+        // network of it wants BBR).
+        if let Some(said) = crate::congestion::want(&self.network, None) {
+            self.events.info(said);
+        }
         match reconcile::Actual::observe(&self.sys).await {
             Ok(_) if !alone => {}
             Ok(mut actual) => {

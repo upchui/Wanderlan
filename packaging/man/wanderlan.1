@@ -708,6 +708,9 @@ A shaper (cake) on every tunnel: off, auto (90 % of what a speed test or calibra
 \fBbreakout\-fastpath\fR
 The fast path of the local breakouts of this box (a flowtable): on (established connections skip connection tracking, routing and the firewall of the box) or off.
 .TP
+\fBtcp\-congestion\fR
+The TCP congestion control of this box itself, not of the devices behind it: bbr (in place of the kernel's own default, cubic) or system (the box's own).
+.TP
 \fBbridge\fR
 The name of the bridge of the default trunk (br0; another where this box has a br0 of its own; at most 15 characters). A new name makes a new bridge: the trunk and the tunnels are off a bridge for a moment.
 .TP
@@ -1238,6 +1241,9 @@ A shaper (cake) on every tunnel of this site: \fB"off"\fR, \fB"auto"\fR (90 % of
 .TP
 \fBbreakout_fastpath\fR = \fI"on" or "off"\fR
 The fast path of the local breakouts of this box: their established connections skip connection tracking, routing and the firewall rules of the box until they end or have been idle for 30 s (where the kernel has flowtables). Default: \fBon\fR.
+.TP
+\fBtcp_congestion\fR = \fI"bbr" or "system"\fR
+The TCP congestion control with which this box itself sends (the default of net.ipv4.tcp_congestion_control of its network namespace), over the TCP connections that start or end on the box: "bbr" in place of the kernel's own default (nearly always cubic), where the kernel has BBR and no sysctl file sets it; "system" leaves the box its own. The devices behind the trunk keep theirs. The value before comes back at a stop, a reset and with "system" (with several networks, "system" in one of them is enough). Default: \fBbbr\fR.
 .TP
 \fBstorm\fR = \fIframes per second, or "off"\fR
 The most broadcast and multicast frames per second of a VLAN that go into each tunnel of this box, e.g. \fB1000\fR; the rest is dropped, counted and reported (\fBwanderlan status\fR, \fBwanderlan check\fR, the log). Each tunnel has its own count. Unknown unicast is not limited. Default: \fBoff\fR.

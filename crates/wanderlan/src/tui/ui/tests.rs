@@ -1608,6 +1608,7 @@ fn speed_test_window() {
         sent: frame.map(|_| 1000),
         arrived: frame.map(|_| 990),
         busiest_core: None,
+        congestion: None,
         error: None,
     };
     let test = Speedtest {

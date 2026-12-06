@@ -173,6 +173,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("nft_flow_offload", "NFT_FLOW_OFFLOAD"),
     ("sch_cake", "NET_SCH_CAKE"),
     ("wireguard", "WIREGUARD"),
+    ("tcp_bbr", "TCP_CONG_BBR"),
 ];
 
 /// The function of the shapers (`shape`): only of use where the setting is
@@ -188,6 +189,11 @@ pub const FASTPATH: &str = "Fast path of the local breakout";
 /// only of use where this site has encrypted tunnels, so the daemon names
 /// it missing only then.
 pub const WIREGUARD: &str = "Encrypted tunnels (WireGuard)";
+
+/// The function of BBR for the TCP of the box (`tcp_congestion`): without
+/// it the box keeps its own, so the daemon does not warn of it (its status
+/// says it).
+pub const BBR: &str = "BBR for the TCP of the box";
 
 /// Kernel options without a module of their own that wanderlan needs.
 const OPTIONS: &[&str] = &["BRIDGE_VLAN_FILTERING", "BPF_SYSCALL"];
@@ -311,6 +317,17 @@ fn option(config: &str, name: &str) -> Option<String> {
             (line.trim() == unset).then(|| "n".to_string())
         }
     })
+}
+
+/// The default TCP congestion control the kernel under `root` (normally
+/// `/`) was built with (`CONFIG_DEFAULT_TCP_CONG`, e.g. `cubic`), where its
+/// configuration can be read.
+pub fn default_congestion(root: &Path) -> Option<String> {
+    let release = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease")).ok()?;
+    let (_, config) = read_config(root, release.trim())?;
+    option(&config, "DEFAULT_TCP_CONG")
+        .map(|value| value.trim_matches('"').to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// Where the service unit leaves the report of `wanderlan kernel --json`,
@@ -753,6 +770,28 @@ fn functions(report: &Report) -> Vec<Function> {
             ),
         },
     ));
+
+    // BBR as the default congestion control of the box (`tcp_congestion`):
+    // the kernel loads it when the daemon sets it.
+    let (verdict, gone) = all(report, &["tcp_bbr"]);
+    out.push(function(
+        BBR,
+        false,
+        match verdict {
+            Verdict::Missing => (
+                verdict,
+                format!(
+                    "{}: the TCP of the box keeps its congestion control (tcp_congestion has no effect)",
+                    missing(&gone)
+                ),
+            ),
+            _ => (
+                verdict,
+                "the congestion control of the connections of the box itself (tcp_congestion)"
+                    .into(),
+            ),
+        },
+    ));
     out
 }
 
@@ -835,10 +874,11 @@ mod tests {
         let t = Tree::new("config", "5.15.0-custom");
         t.write(
             "boot/config-5.15.0-custom",
-            "CONFIG_BRIDGE=y\nCONFIG_VXLAN=m\nCONFIG_VETH=y\n# CONFIG_BRIDGE_VLAN_FILTERING is not set\n# CONFIG_BPF_SYSCALL is not set\nCONFIG_NET_CLS_BPF=y\n# CONFIG_NF_TABLES is not set\n",
+            "CONFIG_BRIDGE=y\nCONFIG_VXLAN=m\nCONFIG_VETH=y\n# CONFIG_BRIDGE_VLAN_FILTERING is not set\n# CONFIG_BPF_SYSCALL is not set\nCONFIG_NET_CLS_BPF=y\n# CONFIG_NF_TABLES is not set\nCONFIG_DEFAULT_TCP_CONG=\"cubic\"\n",
         );
         let r = check(&t.0);
         assert_eq!(r.config.as_deref(), Some("/boot/config-5.15.0-custom"));
+        assert_eq!(default_congestion(&t.0).as_deref(), Some("cubic"));
         assert_eq!(r.have("bridge"), Have::BuiltIn);
         assert_eq!(r.have("vxlan"), Have::Unknown, "m, but no list of modules");
         // Without VLAN filtering the bridge cannot do it, without BPF no

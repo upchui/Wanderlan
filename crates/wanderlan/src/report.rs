@@ -265,13 +265,21 @@ pub fn speedtest_verdict(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
         } else if share >= MORE_THAN_TCP {
             // One connection (CUBIC) shrinks its window at each loss and
             // grows it back by the round trip: over a long one it fills
-            // less of the way than the paced frames do. No advice to change
-            // the senders: wanderlan is meant to carry one connection as it
-            // is.
+            // less of the way than the paced frames do. BBR does not
+            // shrink it so: where it sent, only that is named. No advice to
+            // change the senders: wanderlan is meant to carry one
+            // connection as it is.
+            let (with, why) = match tcp.congestion.as_deref() {
+                Some(bbr) if bbr.starts_with("bbr") => (format!(" with {bbr}"), ""),
+                _ => (
+                    String::new(),
+                    ", after each loss it grows back only slowly, round trip by round trip",
+                ),
+            };
             say(
                 "ok     ",
                 format!(
-                    "{way}: the tunnel carries {}, more than one TCP connection reached ({}, {share} %): the tunnel is not the limit; one TCP connection does not fill this way, after each loss it grows back only slowly, round trip by round trip",
+                    "{way}: the tunnel carries {}, more than one TCP connection reached ({}, {share} %): the tunnel is not the limit; one TCP connection{with} does not fill this way{why}",
                     format_rate(fit.bits_per_second),
                     format_rate(tcp.bits_per_second)
                 ),
@@ -319,7 +327,10 @@ pub fn speedtest_verdict(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
             (b, a, format!("{peer} → here"))
         };
         let share = percent(slow.bits_per_second, fast.bits_per_second);
-        if share < 75 && slow.busiest_core.is_none_or(|(_, busy)| busy < 90) {
+        if share < 75 && slow.congestion != fast.congestion {
+            let (text, fix) = other_congestion(&way, 100 - share, slow, fast);
+            say("hint   ", text, Some(fix));
+        } else if share < 75 && slow.busiest_core.is_none_or(|(_, busy)| busy < 90) {
             say(
                 "hint   ",
                 format!(
@@ -402,6 +413,33 @@ fn lossy_tunnel(
     )
 }
 
+/// The congestion control a TCP run sent with (none named where a peer of
+/// an older version sent).
+fn congestion_of(run: &wanderlan_core::api::SpeedRun) -> &str {
+    run.congestion
+        .as_deref()
+        .unwrap_or("one not named (a peer of an older version)")
+}
+
+/// The hint where TCP is much slower one way (`slower` percent) and the
+/// two ways sent with different congestion controls: that may make the
+/// difference, not the uplink alone. The text and the fix.
+fn other_congestion(
+    way: &str,
+    slower: u64,
+    slow: &wanderlan_core::api::SpeedRun,
+    fast: &wanderlan_core::api::SpeedRun,
+) -> (String, String) {
+    (
+        format!(
+            "{way} is {slower} % slower over TCP, which sent with {} that way and with {} the other: the congestion control may make the difference, not the uplink alone",
+            congestion_of(slow),
+            congestion_of(fast)
+        ),
+        "the same on both boxes (`wanderlan settings tcp-congestion`; a peer of an older version sends with its own), then test again".into(),
+    )
+}
+
 /// The test before next to this one: the tunnel with frames that fit and
 /// TCP, each way.
 fn comparison(
@@ -412,6 +450,9 @@ fn comparison(
     let age = humantime::format_duration(std::time::Duration::from_secs(before.age_secs));
     let mut out = vec![format!("Before ({age} ago):")];
     let mut transport_moved = false;
+    // TCP sent with another congestion control (the setting, a peer of a
+    // newer version): its change says little of the transport.
+    let mut congestion = Vec::new();
     for (tunnel, label) in [(Some(false), "tunnel"), (None, "TCP")] {
         for up in [true, false] {
             let way = if up {
@@ -425,9 +466,17 @@ fn comparison(
             ) else {
                 continue;
             };
+            let other = tunnel.is_none() && old.congestion != new.congestion;
+            if other {
+                congestion.push(format!(
+                    "  TCP {way} sent with {} now and with {} before: the congestion control changed, not necessarily the transport.",
+                    congestion_of(new),
+                    congestion_of(old)
+                ));
+            }
             let (old, new) = (old.bits_per_second, new.bits_per_second);
             let change = i128::from(new) * 100 / i128::from(old.max(1)) - 100;
-            if tunnel.is_none() && change.abs() > 15 {
+            if tunnel.is_none() && !other && change.abs() > 15 {
                 transport_moved = true;
             }
             out.push(format!(
@@ -437,6 +486,7 @@ fn comparison(
             ));
         }
     }
+    out.extend(congestion);
     if transport_moved {
         out.push(
             "  The transport itself measured differently (TCP): compare the tunnel with care."
@@ -474,6 +524,9 @@ fn table_lines(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
                 text.push_str(&format!(", {}.{} % lost", lost / 10, lost % 10));
             }
         }
+        if let Some(congestion) = &run.congestion {
+            text.push_str(&format!(" with {congestion}"));
+        }
         if let Some((core, share)) = run.busiest_core {
             text.push_str(&format!(" (core {core}: {share} %)"));
         }
@@ -507,9 +560,14 @@ fn table_lines(test: &wanderlan_core::api::Speedtest) -> Vec<String> {
             "Path MTU {pmtu}: full frames are split in two outside; the smaller frames fit."
         ));
     }
-    out.push(
-        "Frames speed up while they arrive: what arrives per second is what the way takes (\"lost\": what it could not take; ≥: all arrived, the sender was the limit). Core: the busiest core of the receiver and its share of network work.".into(),
-    );
+    let mut legend = "Frames speed up while they arrive: what arrives per second is what the way takes (\"lost\": what it could not take; ≥: all arrived, the sender was the limit). Core: the busiest core of the receiver and its share of network work.".to_string();
+    // (Not from a peer of an older version.)
+    if let Some(congestion) = test.runs.iter().find_map(|r| r.congestion.as_ref()) {
+        legend.push_str(&format!(
+            " \"with {congestion}\": the congestion control of the sending box's TCP; the devices behind the boxes use their own."
+        ));
+    }
+    out.push(legend);
     out
 }
 
@@ -532,6 +590,7 @@ mod tests {
             sent: frame.map(|_| 1000),
             arrived: frame.map(|_| 1000 - lost * 10),
             busiest_core: core.map(|share| (3, share)),
+            congestion: None,
             error: None,
         }
     }
@@ -713,5 +772,52 @@ mod tests {
         assert!(split("10.8.0.2", true, 1613));
         assert!(!split("10.8.0.2", true, 1614));
         assert!(split("2001:db8::2", true, 1633));
+    }
+
+    #[test]
+    fn tcp_sent_with_different_congestion_controls_is_not_blamed_on_the_uplink() {
+        let tcp = |up: bool, mbit: u64, congestion: Option<&str>| SpeedRun {
+            congestion: congestion.map(str::to_string),
+            ..run(None, up, mbit, 0, None)
+        };
+        // A peer of an older version names none.
+        let t = test(vec![tcp(true, 200, Some("bbr")), tcp(false, 40, None)]);
+        assert_eq!(
+            speedtest_verdict(&t)[0],
+            "hint    office → here is 80 % slower over TCP, which sent with one not named (a peer of an older version) that way and with bbr the other: the congestion control may make the difference, not the uplink alone"
+        );
+        let table = table_lines(&t);
+        assert!(table[2].contains("with bbr"), "{table:#?}");
+        assert!(
+            table[3].ends_with("the congestion control of the sending box's TCP; the devices behind the boxes use their own."),
+            "{table:#?}"
+        );
+        // Before, this box sent with cubic: TCP's change is that of the
+        // congestion control.
+        let before = wanderlan_core::api::PreviousSpeedtest {
+            age_secs: 60,
+            test: test(vec![tcp(true, 40, Some("cubic")), tcp(false, 40, None)]),
+        };
+        let lines = comparison(&t, &before);
+        assert!(
+            lines.contains(&"  TCP here → office sent with bbr now and with cubic before: the congestion control changed, not necessarily the transport.".to_string()),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("The transport itself")),
+            "{lines:#?}"
+        );
+        // A tunnel above one TCP connection of BBR: no window that grows
+        // back after each loss.
+        let lines = speedtest_verdict(&test(vec![
+            tcp(true, 82, Some("bbr")),
+            run(Some(1404), true, 226, 30, None),
+        ]));
+        assert_eq!(
+            lines,
+            [
+                "ok      here → office: the tunnel carries 226.0 Mbit/s, more than one TCP connection reached (82.0 Mbit/s, 275 %): the tunnel is not the limit; one TCP connection with bbr does not fill this way"
+            ]
+        );
     }
 }

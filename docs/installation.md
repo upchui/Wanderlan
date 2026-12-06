@@ -14,8 +14,10 @@ The kernel modules `bridge`, `vxlan`, `veth`, `sch_ingress`, `cls_bpf` and
 `nf_tables`, and BPF (standard kernels, Raspberry Pi and vendor kernels
 have them; the service loads them when it starts); for encrypted tunnels
 `wireguard` (part of the kernel since 5.6); for a local breakout
-also the NAT modules of nftables, and for the setting `shape` the module
-`sch_cake`, which the kernel loads by itself. The
+also the NAT modules of nftables, for the setting `shape` the module
+`sch_cake`, and for the TCP of the box itself `tcp_bbr` (setting
+`tcp_congestion`; without it the box keeps its own), which the kernel loads
+by itself. The
 MSS clamping, the VLAN mappings, the split horizon of a site that passes
 VLANs on between servers, the broadcast DHCP replies, the splitting of
 packets where fragments are lost, the clients behind NAT and which frames

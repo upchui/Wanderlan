@@ -83,8 +83,11 @@ ProtectSystem=strict
 # (PCI, platform devices of small boards, virtual ones), and systemd takes
 # no patterns, so all of it is writable but /sys/devices/system (CPUs and
 # memory on and off line), where no NIC is. The pins of the TCX links: see
-# ExecStartPre above.
-ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf -/proc/sys/net/ipv6/conf /sys/devices -/sys/fs/bpf/wanderlan
+# ExecStartPre above. The TCP congestion control of the box: BBR in place
+# of the kernel's own default (setting tcp_congestion), the value before
+# back on stop; writing it loads tcp_bbr (the kernel does, for the daemon's
+# CAP_NET_ADMIN).
+ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf -/proc/sys/net/ipv6/conf /proc/sys/net/ipv4/tcp_congestion_control /sys/devices -/sys/fs/bpf/wanderlan
 ReadOnlyPaths=-/sys/devices/system
 ProtectHome=yes
 PrivateTmp=yes

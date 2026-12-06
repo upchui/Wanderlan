@@ -255,6 +255,7 @@ impl Controller {
                 bpf_programs: programs,
                 signatures: None,
                 file_problems: self.host.file_problems(),
+                tcp_congestion: crate::congestion::status(&self.network),
             };
         };
         let desired = derived
@@ -610,6 +611,7 @@ impl Controller {
             bpf_programs: programs,
             signatures: self.signature_status(),
             file_problems: self.host.file_problems(),
+            tcp_congestion: crate::congestion::status(&self.network),
         }
     }
 

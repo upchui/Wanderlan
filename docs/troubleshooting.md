@@ -221,7 +221,10 @@
   `wanderlan perf` on the receiver during a test says whether the box
   drops them itself. Where the tunnel carries more than one TCP connection
   reached, the tunnel is not the limit: over a long round trip one
-  connection (CUBIC) grows back slowly after each loss. In a VM with one
+  connection with CUBIC grows back slowly after each loss (the TCP row
+  names what the sending box used; by default a box sends with BBR where
+  it can set it, see [TCP of the box
+  itself](performance.md#tcp-of-the-box-itself)). In a VM with one
   queue per network device, Multiqueue spreads the frames of the trunk and
   of several tunnels over the cores (an encrypted tunnel is one flow and
   stays on one queue); meanwhile `rps_trunk = "on"` spreads the frames

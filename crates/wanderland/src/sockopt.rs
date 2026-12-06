@@ -66,6 +66,70 @@ pub fn pmtudisc(socket: &impl AsRawFd) -> io::Result<libc::c_int> {
     }
 }
 
+/// The congestion control of a TCP socket (`TCP_CONGESTION`), e.g. `bbr`:
+/// the default of the box when it connected or came in, unless it set its
+/// own.
+#[allow(unsafe_code)]
+pub fn tcp_congestion(socket: &impl AsRawFd) -> io::Result<String> {
+    // TCP_CA_NAME_MAX of the kernel, with the NUL.
+    let mut name = [0u8; 16];
+    let mut len = libc::socklen_t::try_from(name.len())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: the socket is open; `name` and `len` live for the call and
+    // `len` is the size of `name`.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            name.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let written = name
+        .get(..usize::try_from(len).unwrap_or(0))
+        .unwrap_or(&name);
+    let end = written
+        .iter()
+        .position(|b| *b == 0)
+        .unwrap_or(written.len());
+    Ok(String::from_utf8_lossy(&written[..end]).into_owned())
+}
+
+/// `SO_NETNS_COOKIE` of `asm-generic/socket.h` (Linux 5.14 on; that of x86
+/// and Arm).
+const SO_NETNS_COOKIE: libc::c_int = 71;
+
+/// The cookie of the network namespace of this process
+/// (`SO_NETNS_COOKIE` of a socket in it): unique within a boot and never
+/// given again, unlike the inode of `/proc/self/ns/net`.
+#[allow(unsafe_code)]
+pub fn netns_cookie() -> io::Result<u64> {
+    let socket = std::os::unix::net::UnixDatagram::unbound()?;
+    let mut cookie: u64 = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<u64>())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: the socket is open; `cookie` and `len` live for the call and
+    // `len` is the size of `cookie`.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_NETNS_COOKIE,
+            std::ptr::from_mut(&mut cookie).cast(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(cookie)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// `IPV6_ADDR_PREFERENCES` and `IPV6_PREFER_SRC_PUBLIC` of `linux/in6.h`
 /// (RFC 5014).
 const IPV6_ADDR_PREFERENCES: libc::c_int = 72;
@@ -251,5 +315,21 @@ mod tests {
             set_pmtudisc(&v6, libc::IP_PMTUDISC_DONT).unwrap();
             assert_eq!(domain(v6.as_raw_fd()).unwrap(), libc::AF_INET6);
         }
+    }
+
+    #[test]
+    fn a_tcp_socket_names_its_congestion_control() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let default = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control")
+            .unwrap_or_default();
+        assert_eq!(tcp_congestion(&stream).unwrap(), default.trim());
+    }
+
+    #[test]
+    fn every_socket_tells_the_cookie_of_its_network_namespace() {
+        let cookie = netns_cookie().unwrap();
+        assert_ne!(cookie, 0);
+        assert_eq!(netns_cookie().unwrap(), cookie);
     }
 }

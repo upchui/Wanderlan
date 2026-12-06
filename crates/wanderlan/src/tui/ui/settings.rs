@@ -41,7 +41,7 @@ pub struct SettingRow {
 
 /// The settings of this host, in display order. Every one changes this
 /// host only: what other sites do they decide themselves.
-pub const ROWS: [SettingRow; 18] = [
+pub const ROWS: [SettingRow; 19] = [
     SettingRow {
         key: "self",
         label: "This site",
@@ -119,6 +119,12 @@ pub const ROWS: [SettingRow; 18] = [
         label: "Breakout fast path",
         scope: Scope::Local,
         help: "A fast path for the local breakouts (a flowtable of nftables, in software): once a connection of a device is established and the firewall of the box let it through, its packets skip connection tracking, routing and the firewall rules (several times faster per core) until it ends or has been idle for 30 s. on: where the kernel has flowtables (the breakout's status says whether). off: every packet the full way.",
+    },
+    SettingRow {
+        key: "tcp_congestion",
+        label: "TCP congestion",
+        scope: Scope::Local,
+        help: "The congestion control of what this box itself sends over TCP (the TCP of a speed test, the sync, a service on the box), not of the devices behind it: the box only carries their frames, their TCP is their own, and what comes to the box its sender paces. bbr: in place of the kernel's own default (cubic), where the kernel has BBR. CUBIC cuts its window to 70 % at each loss and grows it back slowly; BBR sends at the rate it measured, so one connection fills a line whose provider drops early. A value someone chose on the box (also in a sysctl file) stays. system: the box's own; what wanderlan set goes back, as when it stops (with several networks, system in one of them is enough). A connection keeps what it started with, a container the default it was made with.",
     },
     SettingRow {
         key: "storm",
@@ -439,6 +445,16 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             ])
             .style(severity_style(draft.worst_at(&path))),
         );
+        // What the box has: a kernel without BBR, a value chosen on the box
+        // or a read-only /proc/sys keep it from the setting.
+        if row.key == config_settings::Setting::TcpCongestion.key()
+            && let Some(tcp) = app.status.as_ref().and_then(|s| s.tcp_congestion.as_ref())
+        {
+            rows.push(Row::new(vec![
+                Cell::from(Span::styled("    now", theme::dim())),
+                Cell::from(Span::styled(tcp.text(), theme::dim())),
+            ]));
+        }
     }
     rows.push(Row::new(vec![
         Cell::from(Span::styled("Role and rights", theme::header())),
