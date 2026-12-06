@@ -212,6 +212,7 @@ impl Draft {
             local_setting!(trunk);
             local_setting!(tunnel_trunks);
             local_setting!(tunnel_modes);
+            local_setting!(tunnel_addresses);
             local_setting!(commit_timeout);
             local_setting!(mtu_probe_interval);
             local_setting!(mss);
@@ -408,6 +409,13 @@ impl Draft {
                     .into_iter()
                     .filter(|k| l.tunnel_modes.get(*k) != self.local.tunnel_modes.get(*k))
                     .count()
+                + l.tunnel_addresses
+                    .keys()
+                    .chain(self.local.tunnel_addresses.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|k| l.tunnel_address(**k) != self.local.tunnel_address(**k))
+                    .count()
         });
         settings + sites + maps + limits + pairs + local
     }
@@ -462,14 +470,15 @@ impl Draft {
         rows
     }
 
-    /// The tunnels of this box the draft sets to `nat` or back to `auto`
-    /// against `running`, in words ("Tunnel to lab through NAT (this
-    /// box)"), by name.
-    pub fn tunnel_mode_changes(&self, running: Option<&Running>) -> Vec<String> {
+    /// The tunnels of this box the draft sets to `nat` or back to `auto`,
+    /// or to another address this box reaches the site at, against
+    /// `running`, in words ("Tunnel to lab through NAT (this box)", "Reach
+    /// lab at 203.0.113.20 (this box)"), by name.
+    pub fn tunnel_changes(&self, running: Option<&Running>) -> Vec<String> {
         let Some(before) = running.map(|r| &r.local) else {
             return Vec::new();
         };
-        let mut changes: Vec<String> = before
+        let modes = before
             .tunnel_modes
             .keys()
             .chain(self.local.tunnel_modes.keys())
@@ -482,8 +491,22 @@ impl Draft {
                     TunnelPin::Nat => format!("Tunnel to {name} through NAT (this box)"),
                     TunnelPin::Auto => format!("Tunnel to {name} auto again (this box)"),
                 }
-            })
-            .collect();
+            });
+        let addresses = before
+            .tunnel_addresses
+            .keys()
+            .chain(self.local.tunnel_addresses.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| before.tunnel_address(**id) != self.local.tunnel_address(**id))
+            .map(|id| {
+                let name = self.network.label(*id);
+                match self.local.tunnel_address(*id) {
+                    Some(at) => format!("Reach {name} at {at} (this box)"),
+                    None => format!("Reach {name} at its address again (this box)"),
+                }
+            });
+        let mut changes: Vec<String> = modes.chain(addresses).collect();
         changes.sort();
         changes
     }
@@ -507,7 +530,7 @@ impl Draft {
                 })
         };
         let mut lines: Vec<DiffLine> = self
-            .tunnel_mode_changes(running)
+            .tunnel_changes(running)
             .into_iter()
             .map(|text| DiffLine {
                 kind: DiffKind::Header,
@@ -608,11 +631,11 @@ mod tests {
     fn the_review_names_the_tunnels_set_here() {
         let mut running = Running::parse(&fixtures::config_texts()).unwrap();
         let mut draft = Draft::from_running(&running).unwrap();
-        assert!(draft.tunnel_mode_changes(Some(&running)).is_empty());
+        assert!(draft.tunnel_changes(Some(&running)).is_empty());
         draft.local.set_tunnel_pin(id("office"), TunnelPin::Nat);
         draft.local.set_tunnel_pin(id("lab"), TunnelPin::Nat);
         assert_eq!(
-            draft.tunnel_mode_changes(Some(&running)),
+            draft.tunnel_changes(Some(&running)),
             [
                 "Tunnel to lab through NAT (this box)",
                 "Tunnel to office through NAT (this box)"
@@ -626,8 +649,23 @@ mod tests {
         draft.local.set_tunnel_pin(id("lab"), TunnelPin::Auto);
         draft.local.set_tunnel_pin(id("office"), TunnelPin::Auto);
         assert_eq!(
-            draft.tunnel_mode_changes(Some(&running)),
+            draft.tunnel_changes(Some(&running)),
             ["Tunnel to lab auto again (this box)"]
+        );
+        // Where this box reaches a site, and back.
+        draft
+            .local
+            .set_tunnel_address(id("office"), "203.0.113.20".parse().ok());
+        running
+            .local
+            .set_tunnel_address(id("lab"), "203.0.113.21".parse().ok());
+        assert_eq!(
+            draft.tunnel_changes(Some(&running)),
+            [
+                "Reach lab at its address again (this box)",
+                "Reach office at 203.0.113.20 (this box)",
+                "Tunnel to lab auto again (this box)"
+            ]
         );
     }
 

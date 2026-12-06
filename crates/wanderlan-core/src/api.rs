@@ -1270,6 +1270,17 @@ impl ShaperStatus {
 }
 
 impl PeerStatus {
+    /// Where this box reaches it, where `local.toml` sets that apart from
+    /// its address in the network: "reached at 203.0.113.20, set here (in
+    /// the network: 10.8.0.1)".
+    pub fn reach_text(&self) -> Option<String> {
+        let home = self.network_address.as_deref()?;
+        Some(format!(
+            "reached at {}, set here (in the network: {home})",
+            self.address
+        ))
+    }
+
     /// How the tunnel runs, in a word: `wg` inside WireGuard, else as its
     /// VXLAN runs (`nat`, `direct`).
     pub fn mode_label(&self) -> String {

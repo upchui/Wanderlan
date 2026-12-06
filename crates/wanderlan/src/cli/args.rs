@@ -434,18 +434,19 @@ pub enum Command {
     /// Example: `wanderlan settings`, `wanderlan settings commit-timeout 2m`,
     /// `wanderlan settings control-port 52821 --confirm`,
     /// `wanderlan settings tunnel-mode hq nat`,
+    /// `wanderlan settings tunnel-address hq 203.0.113.20`,
     /// `wanderlan settings storm-vlan 20 5000`,
     /// `wanderlan settings priority 20 voice`.
     Settings {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
-        /// Its value, or "default" (the network's). For tunnel-mode: the
-        /// site at the other end of the tunnel; for storm-vlan and
-        /// priority: the VLAN.
+        /// Its value, or "default" (the network's). For tunnel-mode and
+        /// tunnel-address: the site at the other end of the tunnel; for
+        /// storm-vlan and priority: the VLAN.
         value: Option<String>,
-        /// For tunnel-mode: nat or auto; for storm-vlan: frames/s, off or
-        /// default; for priority: voice, video, bulk or default (without
-        /// it: shown).
+        /// For tunnel-mode: nat or auto; for tunnel-address: an IP address
+        /// or default; for storm-vlan: frames/s, off or default; for
+        /// priority: voice, video, bulk or default (without it: shown).
         mode: Option<String>,
         /// Print all settings as JSON.
         #[arg(long, conflicts_with_all = ["setting", "confirm", "dry_run", "timeout"])]
@@ -1012,6 +1013,12 @@ pub enum SettingName {
     /// client tunnel direct where its server reaches the client, between
     /// servers direct).
     TunnelMode,
+    /// Where this box reaches a site instead of at its address in the
+    /// network: `<site> <address>` (e.g. the public address of a router in
+    /// front of it that forwards its ports with the same numbers), `<site>
+    /// default` its address in the network again. Only for its server or
+    /// another server, in the family of the network; never synced.
+    TunnelAddress,
 }
 
 /// Whether a command line (without the program) that clap refuses is

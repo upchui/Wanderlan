@@ -2793,7 +2793,7 @@ _wanderlan() {
             return 0
             ;;
         wanderlan__subcmd__settings)
-            opts="-h --json --confirm --dry-run --timeout --socket --net --help commit-timeout mtu-check mss control-port tunnel-port rps-transport rps-trunk rps-tunnel skip-conntrack fragments shape breakout-fastpath bridge storm storm-vlan priority tunnel-mode"
+            opts="-h --json --confirm --dry-run --timeout --socket --net --help commit-timeout mtu-check mss control-port tunnel-port rps-transport rps-trunk rps-tunnel skip-conntrack fragments shape breakout-fastpath bridge storm storm-vlan priority tunnel-mode tunnel-address"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

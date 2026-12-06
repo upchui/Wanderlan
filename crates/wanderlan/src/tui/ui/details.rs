@@ -132,10 +132,17 @@ fn probes_line(app: &App, peer: &PeerStatus) -> Line<'static> {
         .map_or((0, 0), |(n, id)| {
             (n.control_port_of(id), n.tunnel_port_of(id))
         });
+    // (Where this box reaches it, if `local.toml` sets that apart.)
+    let set_here = peer
+        .network_address
+        .as_ref()
+        .map_or_else(String::new, |home| {
+            format!(" (set here; in the network {home})")
+        });
     let mut spans = vec![
         label("Probes"),
         Span::raw(format!(
-            "to {} UDP/TCP {control}, tunnel UDP {tunnel}",
+            "to {}{set_here} UDP/TCP {control}, tunnel UDP {tunnel}",
             peer.address
         )),
     ];
@@ -673,6 +680,12 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
         .draft
         .as_ref()
         .and_then(|d| d.local.tunnel_trunks.get(&id));
+    // Where this box reaches it, where that is set here (in the draft).
+    let reached = app
+        .draft
+        .as_ref()
+        .and_then(|d| d.local.tunnel_address(id))
+        .filter(|_| from_here.is_some());
     if from_here.is_some() || trunk.is_some() {
         lines.push(Line::raw(""));
     }
@@ -681,6 +694,13 @@ pub fn site(frame: &mut Frame, app: &App, name: &str, scroll: u16, area: Rect) {
             dim(" Tunnel from here: "),
             Span::raw(state),
             dim("   e: auto or nat"),
+        ]));
+    }
+    if let Some(at) = reached {
+        lines.push(Line::from(vec![
+            dim(" Address from here: "),
+            Span::raw(at.to_string()),
+            dim("   e: edit"),
         ]));
     }
     // Which ports of this host carry the tunnel to the site.

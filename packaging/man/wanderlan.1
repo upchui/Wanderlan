@@ -666,7 +666,7 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .PP
 The settings of this site: shown, or one of them changed. They change this site only; every site sets its own.
 .PP
-Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
+Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
 .TP
 \fISETTING\fR
 The setting to change; without it all are shown.
@@ -722,13 +722,16 @@ The class of a VLAN in the shaper of the tunnels (with shape): \fB<vlan> voice\f
 .TP
 \fBtunnel\-mode\fR
 How this box's tunnel to a site runs: \fB<site> nat\fR always through NAT (one answered flow from tunnel port to tunnel port), \fB<site> auto\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client, between servers direct).
+.TP
+\fBtunnel\-address\fR
+Where this box reaches a site instead of at its address in the network: \fB<site> <address>\fR (e.g. the public address of a router in front of it that forwards its ports with the same numbers), \fB<site> default\fR its address in the network again. Only for its server or another server, in the family of the network; never synced.
 .RE
 .TP
 \fIVALUE\fR
-Its value, or "default" (the network's). For tunnel\-mode: the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
+Its value, or "default" (the network's). For tunnel\-mode and tunnel\-address: the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
 .TP
 \fIMODE\fR
-For tunnel\-mode: nat or auto; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
+For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
 .TP
 \fB\-\-json\fR
 Print all settings as JSON.

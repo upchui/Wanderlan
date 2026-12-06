@@ -312,6 +312,24 @@ impl Form {
                 draft.local.tunnel_pin(site.id).as_str(),
             ));
         }
+        // Where this box reaches it (local.toml): only for a site this box
+        // sends to, its server or another server (a client is answered
+        // where its packets come from).
+        if let (Some(site), Some(me)) = (existing, me)
+            && topology::tunnels_for(network, me)
+                .iter()
+                .any(|t| t.peer.id == site.id && t.kind != topology::TunnelKind::Client)
+        {
+            fields.push(Field::text(
+                "tunnel_address",
+                "Address from here",
+                ADDRESS_FROM_HERE_HINT,
+                draft
+                    .local
+                    .tunnel_address(site.id)
+                    .map_or_else(String::new, |a| a.to_string()),
+            ));
+        }
         for f in &mut fields {
             let (allowed, who) = match f.key {
                 "address" | "server" => (may_manage, "its server decides this"),
@@ -1212,6 +1230,9 @@ impl Form {
             FormKind::Site(Some(id)) if key == "tunnel_mode" => {
                 FieldPath::local(&format!("tunnels.{id}.mode"))
             }
+            FormKind::Site(Some(id)) if key == "tunnel_address" => {
+                FieldPath::local(&format!("tunnels.{id}.address"))
+            }
             FormKind::Site(_)
             | FormKind::Invite
             | FormKind::OwnVlans(_)
@@ -1327,6 +1348,28 @@ impl Form {
                 {
                     let pin = self.value("tunnel_mode").parse().unwrap_or_default();
                     candidate.local.set_tunnel_pin(id, pin);
+                }
+                // Where this box reaches it: empty, or its address in the
+                // network, is no entry.
+                if let Some(id) = id
+                    && touched("tunnel_address")
+                {
+                    let text = self.value("tunnel_address");
+                    let text = text.trim();
+                    let at = if text.is_empty() {
+                        None
+                    } else if let Ok(at) = text.parse::<std::net::IpAddr>() {
+                        (at != site.address).then_some(at)
+                    } else {
+                        self.set_error(
+                            "tunnel_address",
+                            format!(
+                                "\"{text}\" is not an IP address (IPv4 like 203.0.113.7 or IPv6 like 2001:db8::7); empty: its address in the network"
+                            ),
+                        );
+                        return None;
+                    };
+                    candidate.local.set_tunnel_address(id, at);
                 }
                 match index.and_then(|i| candidate.network.sites.get_mut(i)) {
                     Some(slot) => {
@@ -2065,6 +2108,11 @@ fn encryption_field(encrypted: bool, hint: &str) -> Field {
 const TUNNEL_FROM_HERE_HINT: &str = "this box's tunnel to it: auto (direct where the other end \
     is reached, else through NAT) or nat (always through NAT, one flow); only on this box";
 
+/// What "Address from here" of a site sets.
+const ADDRESS_FROM_HERE_HINT: &str = "where this box reaches it, if not at its address in the \
+    network: e.g. the public address of a router in front of it that forwards its ports with \
+    the same numbers; empty: its address in the network; only on this box";
+
 /// What UPnP of a breakout does (a line break starts a new line).
 const UPNP_HINT: &str = "on: devices of this VLAN (game consoles, NAS, torrent clients) \
     open ports on the uplink themselves, and the internet reaches them there (a router in \
@@ -2229,7 +2277,8 @@ mod tests {
         let d = draft();
         let at = |d: &Draft, name: &str| d.network.sites.iter().position(|s| s.name == name);
         let mut form = Form::site(&d, at(&d, "lab"));
-        assert_eq!(form.fields.last().map(|f| f.key), Some("tunnel_mode"));
+        let keys: Vec<&str> = form.fields.iter().rev().take(2).map(|f| f.key).collect();
+        assert_eq!(keys, ["tunnel_address", "tunnel_mode"]);
         assert_eq!(form.value("tunnel_mode"), "auto");
         form.focus_on("tunnel_mode");
         press(&mut form, &d, KeyCode::Right);
@@ -2265,6 +2314,24 @@ mod tests {
                 .field("tunnel_mode")
                 .is_none()
         );
+        // "Address from here": where this box reaches it, only on this box;
+        // empty again: no entry. Not for a client of this site.
+        let mut form = Form::site(&d, at(&d, "lab"));
+        form.focus_on("tunnel_address");
+        type_text(&mut form, &d, "203.0.113.20");
+        let candidate = form.submit(&d).unwrap();
+        assert_eq!(
+            candidate.local.tunnel_address(id("lab")),
+            "203.0.113.20".parse().ok()
+        );
+        assert_eq!(candidate.network_text(), d.network_text(), "only this box");
+        let mut form = Form::site(&candidate, at(&candidate, "lab"));
+        assert_eq!(form.value("tunnel_address"), "203.0.113.20");
+        form.focus_on("tunnel_address");
+        press(&mut form, &candidate, KeyCode::Char('x'));
+        assert!(form.submit(&candidate).is_none(), "not an IP address");
+        let shop = at(&d, "shop");
+        assert!(Form::site(&d, shop).field("tunnel_address").is_none());
     }
 
     #[test]

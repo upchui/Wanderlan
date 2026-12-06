@@ -197,8 +197,13 @@ pub fn problems(status: &Status) -> Vec<Problem> {
                     p.name, wg.port
                 )
             } else {
+                // (With the address it is reached at where that is set here.)
+                let at = p
+                    .network_address
+                    .as_ref()
+                    .map_or_else(String::new, |_| format!(" ({})", p.address));
                 format!(
-                    "no WireGuard handshake with \"{}\" for {secs} s: is UDP {} open at \"{}\"?",
+                    "no WireGuard handshake with \"{}\" for {secs} s: is UDP {} open at \"{}\"{at}?",
                     p.name, wg.port, p.name
                 )
             })

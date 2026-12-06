@@ -1052,7 +1052,7 @@ fn a_restricted_site_changes_no_vlans() {
     app.update(ch('m'));
     assert!(refused(&app));
     // Its server (a client changes nothing above it): only how the tunnel
-    // from here runs, a setting of this box.
+    // from here runs and where this box reaches it, settings of this box.
     app.message = None;
     app.update(ch('2'));
     app.sites_selected = 1;
@@ -1065,7 +1065,7 @@ fn a_restricted_site_changes_no_vlans() {
                 .filter(|f| f.enabled)
                 .map(|f| f.key)
                 .collect();
-            assert_eq!(enabled, ["tunnel_mode"]);
+            assert_eq!(enabled, ["tunnel_mode", "tunnel_address"]);
             assert_eq!(form.fields[form.focus].key, "tunnel_mode");
         }
         other => panic!("{other:?}"),

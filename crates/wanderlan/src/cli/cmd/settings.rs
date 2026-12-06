@@ -76,6 +76,9 @@ pub(crate) async fn settings(
                 .unwrap_or_default();
             let shown = match setting_of(*name) {
                 Some(setting) => settings::show(&network, &local, me, setting),
+                None if *name == SettingName::TunnelAddress => {
+                    settings::show_tunnel_addresses(&network, &local)
+                }
                 None => settings::show_tunnel_modes(&network, &local),
             };
             if json {
@@ -90,16 +93,31 @@ pub(crate) async fn settings(
         return Ok(ExitCode::SUCCESS);
     };
     let Some(setting) = setting_of(name) else {
-        // tunnel-mode <site> <nat|auto>: the mode of one tunnel.
+        // tunnel-mode <site> <nat|auto>, tunnel-address <site>
+        // <address|default>: a setting of one tunnel.
         let site = value.context("give the site at the other end of the tunnel")?;
+        let address = name == SettingName::TunnelAddress;
         let Some(mode) = mode else {
-            let id = network.find(site).map_err(|e| anyhow!(e))?.id;
-            println!("{}", local.tunnel_pin(id));
+            let peer = network.find(site).map_err(|e| anyhow!(e))?;
+            if !address {
+                println!("{}", local.tunnel_pin(peer.id));
+                return Ok(ExitCode::SUCCESS);
+            }
+            // The address in use, and where it comes from.
+            let set = local.tunnel_address(peer.id);
+            match set.filter(|a| a.is_ipv6() == peer.address.is_ipv6()) {
+                Some(at) => println!("{at}  (set here; in the network: {})", peer.address),
+                None => println!("{}  (its address in the network)", peer.address),
+            }
             return Ok(ExitCode::SUCCESS);
         };
         let before = local.clone();
-        let done = settings::apply_tunnel_mode(&network, &mut local, me, site, mode)
-            .map_err(|e| anyhow!(e))?;
+        let done = if address {
+            settings::apply_tunnel_address(&network, &mut local, me, site, mode)
+        } else {
+            settings::apply_tunnel_mode(&network, &mut local, me, site, mode)
+        }
+        .map_err(|e| anyhow!(e))?;
         if local == before {
             println!("Unchanged: {done}.");
             return Ok(ExitCode::SUCCESS);
@@ -167,7 +185,7 @@ pub(crate) async fn settings(
 }
 
 /// The setting a name of the command line stands for (`None`: the mode
-/// of a tunnel, which names the tunnel too).
+/// or the address of a tunnel, which name the tunnel too).
 fn setting_of(name: SettingName) -> Option<Setting> {
     Some(match name {
         SettingName::CommitTimeout => Setting::CommitTimeout,
@@ -186,7 +204,7 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::Storm => Setting::Storm,
         SettingName::StormVlan => Setting::StormVlans,
         SettingName::Priority => Setting::Priority,
-        SettingName::TunnelMode => return None,
+        SettingName::TunnelMode | SettingName::TunnelAddress => return None,
     })
 }
 

@@ -270,6 +270,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
             p.tunnel_reason.clone()
         };
         println!("Tunnel to {}: VXLAN {how}", p.name);
+        if let Some(text) = p.reach_text() {
+            println!("  {text}");
+        }
         let sync = match (p.in_sync, p.revision) {
             (Some(true), _) => "the same network as here".to_string(),
             (Some(false), Some(r)) => format!(
