@@ -79,13 +79,11 @@ ProtectSystem=strict
 # there would keep the daemon from starting. A NIC with one receive queue
 # gets its receive work spread over the CPUs (RPS, in
 # /sys/devices/…/queues/rx-0/rps_cpus, only if a setting rps_* asks for it)
-# and the old value back on stop. A WireGuard device of wanderlan gets
-# threaded NAPI on kernels before 6.16 (/sys/class/net/wlg…/threaded, that
-# is /sys/devices/virtual/net/wlg…/threaded). NICs hang anywhere below
-# /sys/devices (PCI, platform devices of small boards, virtual ones), and
-# systemd takes no patterns, so all of it is writable but
-# /sys/devices/system (CPUs and memory on and off line), where no NIC is.
-# The pins of the TCX links: see ExecStartPre above.
+# and the old value back on stop. NICs hang anywhere below /sys/devices
+# (PCI, platform devices of small boards, virtual ones), and systemd takes
+# no patterns, so all of it is writable but /sys/devices/system (CPUs and
+# memory on and off line), where no NIC is. The pins of the TCX links: see
+# ExecStartPre above.
 ReadWritePaths=/etc/wanderlan /proc/sys/net/ipv4/conf -/proc/sys/net/ipv6/conf /sys/devices -/sys/fs/bpf/wanderlan
 ReadOnlyPaths=-/sys/devices/system
 ProtectHome=yes

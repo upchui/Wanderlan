@@ -10,11 +10,6 @@
 //! of [`PEERS_PER_MESSAGE`]. No key is ever logged: the messages carry them
 //! (and their `Debug` would show them), so no message is; the private key
 //! the kernel gives back is not kept.
-//!
-//! The device runs the receive work of its peers (a NAPI instance each) in
-//! threads of their own, as WireGuard does by itself from 6.16 on
-//! ([`thread_napi`]): before, each runs in the softirq of the core that
-//! decrypted its packets, and several tunnels crowd onto few cores.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -183,25 +178,6 @@ fn remove_message(key: &WgKey) -> WireguardPeer {
         WireguardPeerAttribute::PublicKey(*key),
         WireguardPeerAttribute::Flags(WireguardPeerFlags::RemoveMe),
     ])
-}
-
-/// Switches the WireGuard device `name` to threaded NAPI
-/// (`/sys/class/net/<name>/threaded`) where it reads 0: the kernel before
-/// 6.16. It takes the setting only from a device with NAPI instances, and
-/// WireGuard has one per peer, so it is written once a peer is set (the
-/// device keeps it, for later peers too), not right after the device is
-/// made. Where it cannot be written (a read-only /sys in a container, no
-/// such file before 5.12) the device stays as it is: a debug message.
-fn thread_napi(name: &str) {
-    let path = format!("/sys/class/net/{name}/threaded");
-    let result = match std::fs::read_to_string(&path) {
-        Ok(value) if value.trim() == "0" => std::fs::write(&path, "1"),
-        Ok(_) => Ok(()),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = result {
-        tracing::debug!("{name} keeps its NAPI as it is: {path}: {e}");
-    }
 }
 
 /// A route of wanderlan to an inner address through the device `index`:
@@ -430,10 +406,6 @@ impl Netlink {
             )
             .await?;
         }
-        // With a peer the kernel takes threaded NAPI.
-        if !upsert.is_empty() {
-            thread_napi(name);
-        }
         Ok(())
     }
 
@@ -607,11 +579,10 @@ mod tests {
         use crate::sys::{LinkUpdate, NetOps as _};
 
         /// A WireGuard device as the reconciliation makes it: created, its
-        /// key and port set, a peer with its inner address (and with it
-        /// threaded NAPI), the site's address and the route to the peer on
-        /// it, all read back; set again without an endpoint (the one there
-        /// stays), the peer removed, the device removed. With the
-        /// capabilities of the service.
+        /// key and port set, a peer with its inner address, the site's
+        /// address and the route to the peer on it, all read back; set again
+        /// without an endpoint (the one there stays), the peer removed, the
+        /// device removed. With the capabilities of the service.
         #[test]
         #[ignore = "needs CAP_NET_ADMIN"]
         fn a_wireguard_device_takes_its_key_port_and_peer() {
@@ -660,17 +631,6 @@ mod tests {
                 net.set_wg_peers(index, name, std::slice::from_ref(&set), &[])
                     .await
                     .unwrap();
-                // Its peers' NAPI in threads (from 6.16 the kernel's own
-                // default), where /sys may be written.
-                let threaded = format!("/sys/class/net/{name}/threaded");
-                if std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&threaded)
-                    .is_ok()
-                {
-                    let value = std::fs::read_to_string(&threaded).unwrap();
-                    assert_eq!(value.trim(), "1", "{threaded}");
-                }
                 net.add_inner_address(index, name, me).await.unwrap();
                 net.set_inner_route(index, name, other, true).await.unwrap();
 

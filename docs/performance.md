@@ -311,12 +311,7 @@ bench (two sites in Docker on one laptop) that cost about 20–25 % where
 the way between the sites ran on cores of its own, 13 % where the worker's
 core carried it too. There an encrypted tunnel of wanderlan carried within
 a few percent of the same VXLAN in WireGuard built by hand; `wanderlan
-speedtest <site>` measures what a tunnel carries between two boxes. On
-kernels before 6.16 the daemon switches the WireGuard device to threaded
-NAPI (the kernel's default from 6.16 on; 16 tunnels went from 13 to 48
-Gbit/s in the measurement of that change): the receive work of each tunnel
-runs in a kernel thread the scheduler places, not in the softirq of the
-core that decrypted its packets.
+speedtest <site>` measures what a tunnel carries between two boxes.
 
 A plain tunnel carries what VXLAN carries on the box, with the offloads
 of the cards (see [below](#hardware-acceleration)): in a LAN that is
