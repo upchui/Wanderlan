@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, Wrap};
 use wanderlan_core::api::{PeerStatus, Traffic};
-use wanderlan_core::config::LocalVid;
+use wanderlan_core::config::{LocalVid, wireguard_port_for};
 use wanderlan_core::{policy, topology};
 
 use super::{health_style, list, port_state, titled};
@@ -123,15 +123,55 @@ fn peer_vlans(frame: &mut Frame, app: &App, peer: &str, vlan: Option<u16>, area:
     );
 }
 
-/// Where the peer is probed (its own ports) and, without answers, what to
-/// check.
-fn probes_line(app: &App, peer: &PeerStatus) -> Line<'static> {
+/// Where the peer is probed (its own ports), where its tunnel goes and,
+/// without answers, the ports to check on a line of their own: those of
+/// the peer, or this site's own for a client of this site, which comes to
+/// them. Only the control port is probed: an encrypted tunnel goes to a
+/// WireGuard port, which its handshakes check, that of the peer, or this
+/// site's own where it waits for a client.
+fn probes_lines(app: &App, peer: &PeerStatus) -> Vec<Line<'static>> {
     let network = app.running.as_ref().and_then(|r| r.network.as_ref());
-    let (control, tunnel) = network
-        .and_then(|n| Some((n, n.find(&peer.name).ok()?.id)))
-        .map_or((0, 0), |(n, id)| {
+    let me = app.running.as_ref().and_then(|r| r.local.self_id);
+    let site = network.and_then(|n| n.find(&peer.name).ok());
+    let ports_of = |id: Option<wanderlan_core::identity::SiteId>| {
+        network.zip(id).map_or((0, 0), |(n, id)| {
             (n.control_port_of(id), n.tunnel_port_of(id))
-        });
+        })
+    };
+    let (control, tunnel) = ports_of(site.map(|s| s.id));
+    let client = site.is_some_and(|s| s.uplink.is_some() && s.uplink == me);
+    let (own_control, own_tunnel) = ports_of(me);
+    // (As the status has it; before the peer is in the device, as the
+    // network says.)
+    let wireguard = peer.encrypted.then(|| {
+        peer.wireguard.as_ref().map_or_else(
+            || {
+                let at = if client { me } else { site.map(|s| s.id) };
+                (client, wireguard_port_for(ports_of(at).1))
+            },
+            |wg| (wg.waits, wg.port),
+        )
+    });
+    let (tunnel, check) = match wireguard {
+        None if client => (
+            format!(", tunnel UDP {tunnel}"),
+            format!("that this site lets UDP/TCP {own_control} and UDP {own_tunnel} in"),
+        ),
+        None => (
+            format!(", tunnel UDP {tunnel}"),
+            format!("that its firewall lets UDP/TCP {control} and UDP {tunnel} in"),
+        ),
+        Some((false, port)) => (
+            format!(", WireGuard UDP {port} (checked by its handshakes, not probed)"),
+            format!("that its firewall lets UDP/TCP {control} and UDP {port} in"),
+        ),
+        Some((true, port)) => (
+            format!(
+                "; its WireGuard comes to UDP {port} here (checked by its handshakes, not probed)"
+            ),
+            format!("that this site lets UDP/TCP {own_control} and UDP {port} in"),
+        ),
+    };
     // (Where this box reaches it, if `local.toml` sets that apart.)
     let set_here = peer
         .network_address
@@ -139,26 +179,27 @@ fn probes_line(app: &App, peer: &PeerStatus) -> Line<'static> {
         .map_or_else(String::new, |home| {
             format!(" (set here; in the network {home})")
         });
-    let mut spans = vec![
+    let mut lines = vec![Line::from(vec![
         label("Probes"),
         Span::raw(format!(
-            "to {}{set_here} UDP/TCP {control}, tunnel UDP {tunnel}",
+            "to {}{set_here} UDP/TCP {control}{tunnel}",
             peer.address
         )),
-    ];
+    ])];
     if !peer.reachable {
         let since = peer.last_reply_secs.map_or_else(
             || "never answered".to_string(),
             |s| format!("last answer {}", format::age(s)),
         );
-        spans.push(Span::styled(
-            format!(
-                "   {since}: check the route to it and that its firewall lets these ports in (log: 5, p)"
+        lines.push(Line::from(vec![
+            label(""),
+            Span::styled(
+                format!("{since}: check the route to it and {check} (log: 5, p)"),
+                theme::warn(),
             ),
-            theme::warn(),
-        ));
+        ]));
     }
-    Line::from(spans)
+    lines
 }
 
 /// The optimization of the tunnel (RPS measured with the peer, setting
@@ -393,7 +434,9 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             )),
         ]),
         rtt_line(peer),
-        probes_line(app, peer),
+    ];
+    lines.extend(probes_lines(app, peer));
+    lines.extend([
         identity_line(peer, app.status.as_ref().map_or("", |s| s.version.as_str())),
         vxlan_line(peer),
         mode_line(peer),
@@ -435,7 +478,7 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             Span::styled(format!("{}bit/s", format::rate(peer.tx_bps)), theme::tx()),
             Span::raw(format!(" now, {}", counters(&peer.traffic, false))),
         ]),
-    ];
+    ]);
     if let Some(reason) = &peer.down_reason {
         lines.insert(
             1,

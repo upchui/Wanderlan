@@ -342,6 +342,18 @@ is 1.2.x.
   to auto`), the row of the tunnel in Settings (`auto (encrypted: one
   WireGuard flow)`, not `direct now`) and the review of a draft (`Tunnel
   to hq: nat (this box; no effect while encrypted)`) say the same.
+- The details of a peer in the terminal UI named the plain tunnel port for
+  every tunnel (`tunnel UDP 51822`), which an encrypted tunnel does not use
+  and which need not be open for it. For an encrypted one they name its
+  WireGuard port, which its handshakes check, not the probes (`to
+  192.0.2.1 UDP/TCP 51821, WireGuard UDP 51823 (checked by its handshakes,
+  not probed)`; for a client of this site `its WireGuard comes to UDP 51823
+  here`). Without answers, what to check stands on a line of its own with
+  the ports that matter for that tunnel: those of the peer, or this site's
+  own for a client (`that this site lets UDP/TCP 51821 and UDP 51823 in`);
+  at the end of the line it was cut off in most terminals. The port state
+  (`PORT` in `wanderlan status`) is that of the tunnel interface, as it
+  was: up once the tunnel is built, also before a WireGuard handshake.
 
 ## [1.1.0] - 2026-11-30
 
