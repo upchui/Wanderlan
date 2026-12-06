@@ -36,6 +36,9 @@
 #                         by their highest frequency)
 #   --server-cores LIST   cores of the servers on c-site2 (default: the next
 #                         fastest after those of the clients)
+#   --bpf-stats           one more round per side with BPF statistics (see
+#                         below; a setting of the whole host, so not by
+#                         default)
 #   --name NAME           of the report (default: the ref or `worktree`;
 #                         A/B <A>-vs-<B>; A/A <A>-aa)
 #
@@ -62,11 +65,11 @@
 # the host's /proc/stat: it is the host's view, so the box should be idle,
 # and the pinning keeps the flows on known cores.
 #
-# Then one more round per side with kernel.bpf_stats_enabled=1 (host-wide;
-# the previous value is restored) for the run time of the wl_ BPF programs
-# attached in the sites; it does not count for the other numbers (the
-# statistics cost time per run). The cost of each block of the programs
-# alone: scripts/bpf-cost.sh.
+# With --bpf-stats, one more round per side with kernel.bpf_stats_enabled=1
+# (host-wide; the previous value is restored) for the run time of the wl_
+# BPF programs attached in the sites; it does not count for the other
+# numbers (the statistics cost time per run). The cost of each block of the
+# programs alone: scripts/bpf-cost.sh.
 #
 # Output: target/bench/<name>.md (also printed), with the host kernel, CPU,
 # governor and turbo; the raw results in target/bench/<name>/ (data.tsv:
@@ -85,7 +88,6 @@
 #   scripts/bench.sh --ref 358b5a2 --ref .
 #
 #   CONNS=1000    connections per short-connection run
-#   BPF_STATS=0   no round with BPF statistics
 #   SPEEDTEST=0   no `wanderlan speedtest`
 #   BOOTSTRAP     resamples for the confidence intervals (default 10000)
 #   KEEP=1        keep the containers afterwards
@@ -100,7 +102,7 @@ FLOWS=${FLOWS:-4}
 CORES=${CORES:-}
 SERVER_CORES=${SERVER_CORES:-}
 CONNS=${CONNS:-1000}
-BPF_STATS=${BPF_STATS:-1}
+BPF_STATS=0
 SPEEDTEST=${SPEEDTEST:-1}
 BOOTSTRAP=${BOOTSTRAP:-10000}
 PROJECT=${PROJECT:-wanderlan-bench}
@@ -140,6 +142,7 @@ while [ $# -gt 0 ]; do
     --flows) FLOWS=${2:?}; shift 2 ;;
     --cores) CORES=${2:?}; shift 2 ;;
     --server-cores) SERVER_CORES=${2:?}; shift 2 ;;
+    --bpf-stats) BPF_STATS=1; shift ;;
     --name) name=${2:?}; shift 2 ;;
     --) shift; build_args=("$@"); break ;;
     -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
@@ -875,11 +878,11 @@ for S in "${SIDES[@]}"; do
   wait "$pid" || true
 done
 
-# One more round per side with BPF statistics, if there is something to
-# measure and the sysctl can be set.
+# With --bpf-stats, one more round per side with BPF statistics, if there
+# is something to measure and the sysctl can be set.
 STATS_NOTE=""
 if [ "$BPF_STATS" != 1 ]; then
-  STATS_NOTE="Not measured (BPF_STATS=0)."
+  STATS_NOTE="Not measured: only with --bpf-stats, which sets kernel.bpf_stats_enabled for the whole host."
 elif ! STATS_OLD=$(docker run --rm --privileged --network none "$BENCH_TOOLS_IMAGE" \
   sh -c 'cat /proc/sys/kernel/bpf_stats_enabled && echo 1 > /proc/sys/kernel/bpf_stats_enabled'); then
   STATS_OLD=""
@@ -1251,11 +1254,16 @@ side_label() { # for side S
   fi
   echo
   echo "### BPF programs (one more round with kernel.bpf_stats_enabled=1)"
-  for S in "${SIDES[@]}"; do
+  if [ -n "$STATS_NOTE" ]; then
     echo
-    [ ${#SIDES[@]} = 1 ] || { echo "#### ${SID[S]}"; echo; }
-    if [ -n "$STATS_NOTE" ]; then echo "$STATS_NOTE"; else bpf_tables; fi
-  done
+    echo "$STATS_NOTE"
+  else
+    for S in "${SIDES[@]}"; do
+      echo
+      [ ${#SIDES[@]} = 1 ] || { echo "#### ${SID[S]}"; echo; }
+      bpf_tables
+    done
+  fi
   echo
   echo "### wanderlan perf on site2 (during TCP, 1 flow; not counted)"
   for S in "${SIDES[@]}"; do
