@@ -50,13 +50,13 @@ box itself:
   source port, so the receiving box takes them on one receive queue and
   one core, which neither more queues nor `rps_transport` change. An
   encrypted tunnel is one flow too: WireGuard sends from its port to that
-  of the peer. A direct tunnel has a source port per flow and is spread by
-  the transport already. For it, the BPF program on every uplink clears the flow hash of
-  the tunnel packets as they come in (`wanderlan status` shows
-  `rehash=<port>` in the program of the uplink, ingress; RPS of the
-  transport picked its core before, so that stays): the kernel keeps a
-  hash of layer 4 when it unpacks a packet, and every frame of the tunnel
-  would keep that of its one outer flow. The
+  of the peer. A plain direct tunnel has a source port per flow and is
+  spread by the transport already. For it, the BPF program on every
+  uplink clears the flow hash of the tunnel packets as they come in
+  (`wanderlan status` shows `rehash=<port>` in the program of the uplink,
+  ingress; RPS of the transport picked its core before, so that stays):
+  the kernel keeps a hash of layer 4 when it unpacks a packet, and every
+  frame of the tunnel would keep that of its one outer flow. The
   unpacking itself stays on the core the packet came in on. `on` sets RPS
   on every tunnel interface; `auto` measures it with the peers as
   `rps_transport` does (its third setting leaves out the IRQ cores of the
@@ -382,12 +382,13 @@ between them.
   box.
 * **fq on the test senders**: `tc qdisc replace dev <nic> root fq`, or
   `net.core.default_qdisc=fq`, on the devices that send (not on the
-  boxes). The bursts of a sender without pacing are lost in the host
-  before they reach wanderlan, and CUBIC slows down hard at every single
-  drop: fq instead of fq_codel on the sender, still with CUBIC, carried
-  1133 instead of 627 Mbit/s with one flow (+81 %) and 1321 instead of
-  1167 with four. BBR (`net.ipv4.tcp_congestion_control=bbr`) does not
-  slow down at every drop.
+  boxes). The bursts of a sender without pacing can be lost in the host
+  before they reach wanderlan (in the lab 63-177 segments in 15-19 bursts
+  per run of 10 s), and CUBIC slows down hard at every single drop: fq
+  instead of fq_codel on the sender, still with CUBIC, carried 1133
+  instead of 627 Mbit/s with one flow (+81 %) and 1321 instead of 1167
+  with four. BBR (`net.ipv4.tcp_congestion_control=bbr`) does not slow
+  down at every drop.
 * **Repeated runs and several flows**: at least three runs of each,
   alternated, with one flow and with four (`iperf3 -P 4`); compare the
   medians with their ranges. In the lab the median of four flows moved
@@ -402,7 +403,7 @@ In a Proxmox VM most of the limits are the VM's:
   each side whatever Multiqueue says; Multiqueue spreads the flows of the
   trunk, the return trip and several tunnels. For the work after the
   unpacking `rps_tunnel = "auto"` measures whether RPS on the tunnel
-  interfaces helps. With one queue keep `rps_trunk = "on"`: off, four
+  interfaces helps. With one queue set `rps_trunk = "on"`: off, four
   flows carried 788 instead of 1120 Mbit/s. Threaded NAPI, set by hand on
   a card, moves its receive work into kernel threads: `wanderlan perf`
   counts it as network work only with traffic through WireGuard.
@@ -423,8 +424,10 @@ In a Proxmox VM most of the limits are the VM's:
   (`fwbr<vmid>i<n>`) and a veth pair in the path: switch it off for a
   test, and set no rate limit on the device. `dropwatch -l kas` (then
   `start`) on the host and in the guest, or Linux's `perf record -e
-  skb:kfree_skb -ag`, shows where packets are dropped; WireGuard's drops in
-  the guest show at `wg_packet_send_staged_packets` (no counter has them).
+  skb:kfree_skb -ag`, shows where packets are dropped. In the guest the
+  drops of a full WireGuard peer queue show at
+  `wg_packet_send_staged_packets` (no counter has them; an overflow of its
+  staged queue counts in `tx_dropped`).
 * **vhost** on (the default for virtio): the host's kernel moves the
   packets, not QEMU.
 * **A DHCP client's packet socket on the uplink**: dhcpcd, Debian 13's
@@ -438,12 +441,19 @@ In a Proxmox VM most of the limits are the VM's:
 WireGuard peer: one worker on one core sends its packets, from a queue of
 1024. The VXLAN tunnel inside reaches WireGuard as single segments
 (WireGuard takes no GSO for tunnels), one entry each, so the bursts of
-several flows overflow that queue without a trace: in the lab 281-415
-packets per run of 10 s at four flows, in neither `tx_dropped` nor
-`tx_errors`. Several peers per pair of sites (lanes) would add workers
-and queues: plain WireGuard with two lanes carried 1846 instead of 1640
-Mbit/s at four flows (in another session 2011 instead of 1318). One flow
-stays in one lane and gains nothing. wanderlan builds no lanes.
+several flows overflow that queue: in the lab 281-415 packets per run of
+10 s at four flows, in no counter (neither `tx_dropped` nor
+`tx_errors`). Several peers per pair of sites (lanes) would add workers
+and queues. As an upper bound, plain WireGuard between the boxes
+themselves (no VXLAN, no return trip, no client hop; its sender hands
+WireGuard whole TCP bundles) carried 1846 instead of 1640 Mbit/s at four
+flows with two lanes. On wanderlan's path the lab expects 0 to +13 % at
+four flows, not measured: all lanes still arrive on the one receive
+queue of the receiving site, which carries the return trip too, and with
+two plain lanes its core was already 92-94 % busy. Only Multiqueue would
+give each lane a queue of its own (the port of each lane can hash to
+another). One flow stays in one lane and gains nothing. wanderlan builds
+no lanes.
 
 ## Hardware acceleration
 
