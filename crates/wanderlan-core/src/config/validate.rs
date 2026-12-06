@@ -1094,6 +1094,20 @@ impl Validator {
                 }
             }
         }
+        // The address a tunnel is reached at: a unicast one of its own. That
+        // depends on the line alone (what depends on the network only warns,
+        // below: a sync changes the network, and is never refused for it).
+        for (site, address) in &local.tunnel_addresses {
+            if let Some(why) = address_error(*address) {
+                push(
+                    &format!("tunnels.{site}.address"),
+                    format!(
+                        "the address of the tunnel to \"{}\": {address} {why}",
+                        network.label(*site)
+                    ),
+                );
+            }
+        }
         let me = local.self_id;
         // The uplink of a breakout is never a trunk port.
         if let Some((i, site)) = network
@@ -1182,6 +1196,34 @@ impl Validator {
                     ),
                 ));
             }
+        }
+        // Where this box reaches a peer instead of at its address in the
+        // network: unused (and only warned about) where it cannot apply;
+        // [`super::Config::reach`] then takes the address in the network.
+        let tunnels = me.map_or_else(Vec::new, |me| crate::topology::tunnels_for(network, me));
+        for (id, address) in &local.tunnel_addresses {
+            if address_error(*address).is_some() {
+                continue;
+            }
+            let label = network.label(*id);
+            let msg = match tunnels.iter().find(|t| t.peer.id == *id) {
+                None => format!(
+                    "there is no tunnel to \"{label}\" (not a peer of this site); this address is not used"
+                ),
+                Some(t) if t.kind == crate::topology::TunnelKind::Client => format!(
+                    "\"{label}\" is a client of this site, which answers it where its packets come from; this address is not used"
+                ),
+                Some(t) if address.is_ipv6() != t.peer.address.is_ipv6() => format!(
+                    "this box would reach \"{label}\" over {} ({address}), but the network runs over {}; this address is not used",
+                    family_name(*address),
+                    family_name(t.peer.address)
+                ),
+                Some(t) if *address == t.peer.address => format!(
+                    "\"{label}\" has this address in the network anyway; the line changes nothing"
+                ),
+                Some(_) => continue,
+            };
+            unused.push((format!("tunnels.{id}.address"), msg));
         }
         if !local.priority.is_empty() && local.shape == super::Shape::Off {
             unused.push((

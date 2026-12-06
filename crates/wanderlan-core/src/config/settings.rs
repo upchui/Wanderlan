@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use super::{
     ConntrackSkip, Fastpath, Fragments, Local, MSS_MAX, MSS_MIN, Network, Priority, RpsMode, Shape,
-    SitePorts, Storm, TunnelPin, VID_MAX, VID_MIN,
+    SitePorts, Storm, TunnelPin, VID_MAX, VID_MIN, address_error, family_name,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -525,6 +525,95 @@ pub fn show_tunnel_modes(network: &Network, local: &Local) -> String {
     }
 }
 
+/// Sets where this box (site `me`) reaches `site` (a name or an
+/// identity): `value` is an IP address, or `default` (its address in the
+/// network, as is that address itself: no entry). Only for a site this box
+/// sends to (its server, another server), in the family of the network.
+/// Returns what changed, in a sentence.
+pub fn apply_tunnel_address(
+    network: &Network,
+    local: &mut Local,
+    me: SiteId,
+    site: &str,
+    value: &str,
+) -> Result<String, String> {
+    let peer = network.find(site)?;
+    let (id, home) = (peer.id, peer.address);
+    let label = network.label(id);
+    let kind = topology::tunnels_for(network, me)
+        .into_iter()
+        .find(|t| t.peer.id == id)
+        .map(|t| t.kind);
+    let address = match value.trim() {
+        "default" | "" => None,
+        text => {
+            let address = text.parse::<std::net::IpAddr>().map_err(|_| {
+                format!(
+                    "\"{text}\" is not an IP address (IPv4 like 203.0.113.7 or IPv6 like 2001:db8::7)"
+                )
+            })?;
+            (address != home).then_some(address)
+        }
+    };
+    let not_sent_to =
+        "an address is only for a site this box sends to (its server, or another server)";
+    let Some(address) = address else {
+        // The entry of a tunnel that is gone may still be removed.
+        if kind.is_none() && local.tunnel_address(id).is_none() {
+            return Err(format!(
+                "this site has no tunnel to \"{label}\"; {not_sent_to}"
+            ));
+        }
+        local.set_tunnel_address(id, None);
+        return Ok(match kind {
+            Some(_) => {
+                format!("This box reaches {label} at its address in the network again ({home})")
+            }
+            None => format!("The address of the tunnel to {label} is removed"),
+        });
+    };
+    if let Some(why) = address_error(address) {
+        return Err(format!("{address} {why}"));
+    }
+    match kind {
+        None => Err(format!(
+            "this site has no tunnel to \"{label}\"; {not_sent_to}"
+        )),
+        Some(TunnelKind::Client) => Err(format!(
+            "\"{label}\" is a client of this site, which answers it where its packets come from; {not_sent_to}"
+        )),
+        Some(_) if address.is_ipv6() != home.is_ipv6() => Err(format!(
+            "this box would reach \"{label}\" over {}, but the network runs over {} (\"{label}\" is at {home} in it): a tunnel needs one family at both ends",
+            family_name(address),
+            family_name(home)
+        )),
+        Some(_) => {
+            local.set_tunnel_address(id, Some(address));
+            Ok(format!(
+                "This box reaches {label} at {address} (in the network: {home})"
+            ))
+        }
+    }
+}
+
+/// The sites this box reaches at an address set here, as shown.
+pub fn show_tunnel_addresses(network: &Network, local: &Local) -> String {
+    let mut set: Vec<String> = local
+        .tunnel_addresses
+        .iter()
+        .map(|(id, address)| format!("{} at {address}", network.label(*id)))
+        .collect();
+    set.sort();
+    if set.is_empty() {
+        "the address in the network for every tunnel  (default)".into()
+    } else {
+        format!(
+            "set here: {}; the others at their address in the network",
+            set.join(", ")
+        )
+    }
+}
+
 /// The ports of this site `me`: in its own entry of the network.
 fn own_ports(network: &mut Network, me: SiteId) -> Result<&mut SitePorts, String> {
     network
@@ -847,6 +936,61 @@ mod tests {
         assert_eq!(
             show_tunnel_modes(&network, &local),
             "auto for every tunnel  (default)"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_is_reached_at_another_address_and_back() {
+        let (mut network, mut local, me) = config();
+        let dc = Site::new("dc", Ipv4Addr::new(10, 8, 0, 3));
+        let far = Site {
+            uplink: Some(dc.id),
+            ..Site::new("far", Ipv4Addr::new(10, 8, 0, 4))
+        };
+        let lab = Site {
+            uplink: Some(me),
+            ..Site::new("lab", Ipv4Addr::new(10, 8, 0, 2))
+        };
+        let dc_id = dc.id;
+        network.sites.extend([dc, far, lab]);
+        let mut set =
+            |site: &str, value: &str| apply_tunnel_address(&network, &mut local, me, site, value);
+        assert_eq!(
+            set("dc", "203.0.113.20").unwrap(),
+            "This box reaches dc at 203.0.113.20 (in the network: 10.8.0.3)"
+        );
+        // Refused: no address, not one of its own, another family, a site
+        // this box does not send to.
+        for (site, value, says) in [
+            ("dc", "router", "is not an IP address"),
+            ("dc", "127.0.0.1", "is not a usable unicast address"),
+            ("dc", "2001:db8::7", "but the network runs over IPv4"),
+            ("far", "203.0.113.21", "this site has no tunnel to \"far\""),
+            ("lab", "203.0.113.22", "is a client of this site"),
+        ] {
+            let e = set(site, value).unwrap_err();
+            assert!(e.contains(says), "{site} {value}: {e}");
+        }
+        assert_eq!(
+            local.tunnel_addresses,
+            BTreeMap::from([(dc_id, "203.0.113.20".parse().unwrap())])
+        );
+        assert_eq!(
+            show_tunnel_addresses(&network, &local),
+            "set here: dc at 203.0.113.20; the others at their address in the network"
+        );
+        // Its address in the network, or `default`: no entry.
+        for back in ["10.8.0.3", "default"] {
+            local.set_tunnel_address(dc_id, "203.0.113.20".parse().ok());
+            assert_eq!(
+                apply_tunnel_address(&network, &mut local, me, "dc", back).unwrap(),
+                "This box reaches dc at its address in the network again (10.8.0.3)"
+            );
+            assert!(local.tunnel_addresses.is_empty());
+        }
+        assert_eq!(
+            show_tunnel_addresses(&network, &local),
+            "the address in the network for every tunnel  (default)"
         );
     }
 }

@@ -454,32 +454,46 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 .filter(|(_, m)| **m != TunnelPin::Auto)
                 .map(|(s, _)| s),
         )
+        .chain(local.tunnel_addresses.keys())
         .copied()
         .collect();
     for site in sites {
         let trunk = local.tunnel_trunks.get(&site);
         let mode = local.tunnel_pin(site);
+        let address = local.tunnel_address(site);
         let label = comment(&name(site));
+        out.push('\n');
         let _ = match (trunk, mode) {
-            (Some(_), TunnelPin::Auto) => write!(
+            (Some(_), TunnelPin::Auto) => writeln!(
                 out,
-                "\n# The tunnel to \"{label}\" has its own trunk (a segment of its own).\n"
+                "# The tunnel to \"{label}\" has its own trunk (a segment of its own)."
             ),
-            (Some(_), _) => write!(
+            (Some(_), _) => writeln!(
                 out,
-                "\n# The tunnel to \"{label}\" has its own trunk (a segment of its own)\n# and always runs through NAT (one flow).\n"
+                "# The tunnel to \"{label}\" has its own trunk (a segment of its own)\n# and always runs through NAT (one flow)."
             ),
-            (None, _) => write!(
+            (None, TunnelPin::Nat) => writeln!(
                 out,
-                "\n# The tunnel to \"{label}\" always runs through NAT (one flow).\n"
+                "# The tunnel to \"{label}\" always runs through NAT (one flow)."
             ),
+            (None, TunnelPin::Auto) => Ok(()),
         };
+        // (No address of the network here: it would go stale with it.)
+        if address.is_some() {
+            let _ = writeln!(
+                out,
+                "# This box reaches \"{label}\" at the address below, not at its address in the network."
+            );
+        }
         let _ = writeln!(out, "[tunnels.{}]", quote(&site.to_string()));
         if let Some(trunk) = trunk {
             let _ = writeln!(out, "trunk = {}", ports(trunk));
         }
         if mode != TunnelPin::Auto {
             let _ = writeln!(out, "mode = \"{}\"", mode.as_str());
+        }
+        if let Some(address) = address {
+            let _ = writeln!(out, "address = \"{address}\"");
         }
     }
     out

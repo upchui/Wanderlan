@@ -358,7 +358,7 @@ network of a box has this bridge; further networks bridge their trunks in \
 [[table.key]]
 key = "tunnels"
 type = "table"
-meaning = "The tunnels of this box with a trunk or mode of their own; below."
+meaning = "The tunnels of this box with a trunk, mode or address of their own; below."
 
 [[table.key]]
 key = "commit_timeout"
@@ -495,6 +495,22 @@ NAT, one answered flow from tunnel port to tunnel port. On a client tunnel \
 one end is enough; between two servers it sets how this end sends, so set \
 it on both. `wanderlan settings tunnel-mode <site> nat|auto`; `"auto"` is \
 never written."""
+
+[[table.key]]
+key = "address"
+type = "IP address"
+default = "its address in the network"
+meaning = """
+Where this box reaches that site, instead of at its address in the \
+network: e.g. the public address of a router in front of it that \
+forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to \
+51823). Probes, sync, the tunnel, WireGuard and speed tests go there, on \
+the ports of that site. `wanderlan join` writes it when the box joined at \
+another address than the site's address in the network. Only for a site \
+this box sends to (its server, another server), in the family of the \
+network; elsewhere it is not used (a warning). Never synced. \
+`wanderlan settings tunnel-address <site> <address>|default`. Older \
+versions refuse a local.toml with it: take it back before a downgrade."""
 
 [[table]]
 file = "network.toml"

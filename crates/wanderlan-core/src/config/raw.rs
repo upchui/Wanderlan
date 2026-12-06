@@ -274,6 +274,7 @@ enum RawLimit {
 struct RawLocalTunnel {
     trunk: Option<Spanned<RawPorts>>,
     mode: Option<Spanned<String>>,
+    address: Option<Spanned<String>>,
 }
 
 /// One interface or a list of them.
@@ -1713,11 +1714,12 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         .filter(|b| b != crate::BRIDGE_NAME);
     let mut tunnel_trunks = std::collections::BTreeMap::new();
     let mut tunnel_modes = std::collections::BTreeMap::new();
+    let mut tunnel_addresses = std::collections::BTreeMap::new();
     for (site, tunnel) in raw.tunnels.unwrap_or_default() {
-        let key = if tunnel.trunk.is_some() || tunnel.mode.is_none() {
-            "trunk"
-        } else {
-            "mode"
+        let key = match (&tunnel.trunk, &tunnel.mode, &tunnel.address) {
+            (None, Some(_), _) => "mode",
+            (None, None, Some(_)) => "address",
+            _ => "trunk",
         };
         let r = Ref {
             path: FieldPath::local(&format!("tunnels.{site}.{key}")),
@@ -1757,6 +1759,24 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                     }
                 }
                 Err(e) => lw.error(path, format!("the mode of the tunnel to \"{name}\": {e}")),
+            }
+        }
+        // Where this box reaches that site (the validation checks it
+        // against the network).
+        let path = FieldPath::local(&format!("tunnels.{id}.address"));
+        if let Some(text) = lw.take(&path, tunnel.address) {
+            match text.trim().parse::<IpAddr>() {
+                Ok(address) => {
+                    if tunnel_addresses.insert(id, address).is_some() {
+                        twice(&mut lw, path);
+                    }
+                }
+                Err(_) => lw.error(
+                    path,
+                    format!(
+                        "the address of the tunnel to \"{name}\": \"{text}\" is not an IP address (IPv4 like 203.0.113.7 or IPv6 like 2001:db8::7)"
+                    ),
+                ),
             }
         }
     }
@@ -1871,6 +1891,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         bridge,
         tunnel_trunks,
         tunnel_modes,
+        tunnel_addresses,
         commit_timeout,
         mtu_probe_interval,
         mss,

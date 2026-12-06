@@ -894,6 +894,89 @@ fn a_tunnel_can_be_set_to_run_through_nat() {
 }
 
 #[test]
+fn a_tunnel_can_be_reached_at_another_address() {
+    use crate::identity::SiteId;
+    // Alone in its table, and next to a mode.
+    let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\naddress = \"203.0.113.20\"\n\n[tunnels.buero]\nmode = \"nat\"\naddress = \" 203.0.113.21 \"\n";
+    let outcome = load(EXAMPLE_NETWORK, local).expect("valid");
+    assert!(
+        !outcome
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("address")),
+        "{:?}",
+        outcome.warnings
+    );
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    let reach = |cfg: &crate::config::Config, name: &str| {
+        cfg.reach(cfg.network.by_name(name).expect("site"))
+            .to_string()
+    };
+    assert_eq!(reach(&cfg, "heim"), "203.0.113.20");
+    assert_eq!(reach(&cfg, "buero"), "203.0.113.21");
+    assert_eq!(reach(&cfg, "haus3"), "10.8.0.12");
+    assert!(cfg.local.pinned_nat("buero".into()));
+    // The canonical form keeps it and reads back the same.
+    let rendered = render_local(&cfg.local, Some(&cfg.network));
+    let heim = SiteId::provisional("heim");
+    assert!(
+        rendered.contains(&format!(
+            "# This box reaches \"heim\" at the address below, not at its address in the network.\n[tunnels.\"{heim}\"]\naddress = \"203.0.113.20\"\n"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("mode = \"nat\"\naddress = \"203.0.113.21\"\n"),
+        "{rendered}"
+    );
+    let again = load(EXAMPLE_NETWORK, &rendered).expect("valid");
+    let Loaded::Configured(again) = again.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(again.local, cfg.local);
+    // No address: an error at its line; nor one of its own.
+    for (value, says) in [
+        ("router.example", "\"router.example\" is not an IP address"),
+        ("224.0.0.1", "224.0.0.1 is not a usable unicast address"),
+    ] {
+        let wrong = format!(
+            "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\naddress = \"{value}\"\n"
+        );
+        let err = single_error(EXAMPLE_NETWORK, &wrong);
+        assert_eq!(err.file, ConfigFile::Local);
+        assert_eq!(err.line, Some(5), "{err}");
+        assert!(
+            err.message
+                .starts_with("the address of the tunnel to \"heim\": ")
+                && err.message.contains(says),
+            "{err}"
+        );
+    }
+    // What depends on the network only warns (a sync is never refused for
+    // it), and the address in the network applies.
+    let unused = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\naddress = \"2001:db8::7\"\n\n[tunnels.nowhere]\naddress = \"203.0.113.22\"\n\n[tunnels.haus3]\naddress = \"10.8.0.12\"\n";
+    let outcome = load(EXAMPLE_NETWORK, unused).expect("only warnings");
+    let warnings: Vec<&str> = outcome
+        .warnings
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect();
+    for says in [
+        "this box would reach \"heim\" over IPv6 (2001:db8::7), but the network runs over IPv4; this address is not used",
+        "there is no tunnel to \"nowhere\" (not a peer of this site); this address is not used",
+        "\"haus3\" has this address in the network anyway; the line changes nothing",
+    ] {
+        assert!(warnings.contains(&says), "{warnings:#?}");
+    }
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(reach(&cfg, "heim"), "10.8.0.1");
+}
+
+#[test]
 fn the_trunk_of_a_tunnel_is_checked() {
     let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\ntrunk = \"vx-heim\"\n";
     let err = single_error(EXAMPLE_NETWORK, local);

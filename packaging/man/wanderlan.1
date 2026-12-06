@@ -1204,7 +1204,7 @@ The interface carrying the VLANs, or several (\fB["ens19", "ens22"]\fR, bridged 
 The name of the bridge of the trunk and the tunnels, for a box that has a \fBbr0\fR of its own: at most 15 characters, not \fBwl\-\[u2026]\fR, not the name of a tunnel, a breakout or a trunk port, not the uplink of a breakout. Set it before the setup on such a box, or later with \fBwanderlan settings bridge <name>\fR: a new name makes a new bridge, and the trunk and the tunnels are off a bridge for a moment. Only the default network of a box has this bridge; further networks bridge their trunks in \fBwl\-<trunk>\fR. Default: \fBbr0\fR.
 .TP
 \fBtunnels\fR = \fItable\fR
-The tunnels of this box with a trunk or mode of their own; below.
+The tunnels of this box with a trunk, mode or address of their own; below.
 .TP
 \fBcommit_timeout\fR = \fIduration\fR
 The time to confirm a change on this site (10 s to 1 h). Default: \fBnetwork.commit_timeout\fR.
@@ -1252,6 +1252,9 @@ A trunk of its own for the tunnel to that site (a segment of its own). A port be
 .TP
 \fBmode\fR = \fI"auto" or "nat"\fR
 How the tunnel from this box to that site runs: \fB"auto"\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client; between servers direct); \fB"nat"\fR always through NAT, one answered flow from tunnel port to tunnel port. On a client tunnel one end is enough; between two servers it sets how this end sends, so set it on both. \fBwanderlan settings tunnel\-mode <site> nat|auto\fR; \fB"auto"\fR is never written. Default: \fBauto\fR.
+.TP
+\fBaddress\fR = \fIIP address\fR
+Where this box reaches that site, instead of at its address in the network: e.g. the public address of a router in front of it that forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to 51823). Probes, sync, the tunnel, WireGuard and speed tests go there, on the ports of that site. \fBwanderlan join\fR writes it when the box joined at another address than the site's address in the network. Only for a site this box sends to (its server, another server), in the family of the network; elsewhere it is not used (a warning). Never synced. \fBwanderlan settings tunnel\-address <site> <address>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBits address in the network\fR.
 .SS "network.toml: older forms"
 The forms of older versions are read too, and written back in the form above: \fB[site.<name>]\fR tables (1.0.21 and later) and \fB[[site]]\fR with \fBname\fR, \fB[[map]]\fR and \fB[[tunnel]]\fR (1.0.20 and older), with the sites named by their names. Where the daemon starts with such a file, the file as it was is kept as \fBnetwork.toml.v1\fR or \fB.v2\fR.
 .TP

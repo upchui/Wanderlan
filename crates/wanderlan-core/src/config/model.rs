@@ -1269,6 +1269,11 @@ pub struct Local {
     /// How single tunnels may run (peer site → its setting here); every
     /// other tunnel is [`TunnelPin::Auto`], which is never kept here.
     pub tunnel_modes: BTreeMap<SiteId, TunnelPin>,
+    /// Where this box reaches single peers (peer site → address), instead
+    /// of at their address in the network: e.g. the public address of a
+    /// router in front of a server that forwards its ports. Never synced
+    /// (it depends on where this box is); see [`super::Config::reach`].
+    pub tunnel_addresses: BTreeMap<SiteId, IpAddr>,
     /// Time to confirm a change on this site; `None`: the network's.
     pub commit_timeout: Option<Duration>,
     /// How often this site measures the path MTU; `None`: the network's.
@@ -1382,8 +1387,24 @@ impl Local {
         }
     }
 
+    /// The address this box reaches `peer` at, as set here (`None`: its
+    /// address in the network).
+    pub fn tunnel_address(&self, peer: SiteId) -> Option<IpAddr> {
+        self.tunnel_addresses.get(&peer).copied()
+    }
+
+    /// Sets the address this box reaches `peer` at (`None`: its address in
+    /// the network, no entry).
+    pub fn set_tunnel_address(&mut self, peer: SiteId, address: Option<IpAddr>) {
+        match address {
+            Some(address) => self.tunnel_addresses.insert(peer, address),
+            None => self.tunnel_addresses.remove(&peer),
+        };
+    }
+
     /// Follows a site that got another identity ([`Network::rekey`]): this
-    /// site itself, or the trunk and the mode of the tunnel to it.
+    /// site itself, or the trunk, the mode and the address of the tunnel to
+    /// it.
     pub fn rekey(&mut self, old: SiteId, new: SiteId) {
         if self.self_id == Some(old) {
             self.self_id = Some(new);
@@ -1393,6 +1414,9 @@ impl Local {
         }
         if let Some(mode) = self.tunnel_modes.remove(&old) {
             self.tunnel_modes.insert(new, mode);
+        }
+        if let Some(address) = self.tunnel_addresses.remove(&old) {
+            self.tunnel_addresses.insert(new, address);
         }
     }
 
