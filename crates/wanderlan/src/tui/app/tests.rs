@@ -1682,6 +1682,7 @@ fn the_setup_says_how_a_join_ended() {
                 sites: 7,
                 revision: 8,
                 version: None,
+                notes: Vec::new(),
             }),
         ));
         // A status from before the join changes nothing.

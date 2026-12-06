@@ -351,8 +351,9 @@ pub enum Input {
     JoinAnswer {
         /// What the user asked for.
         params: JoinParams,
-        /// The answer, or why there is none.
-        result: Result<JoinReply, String>,
+        /// The answer with the identity the inviting site proved in the
+        /// exchange (names may repeat), or why there is none.
+        result: Result<(JoinReply, SiteId), String>,
         /// Where to send the API result.
         reply: oneshot::Sender<Result<serde_json::Value, ApiError>>,
     },

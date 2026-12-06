@@ -530,6 +530,11 @@ pub struct Joined {
     /// version before it said one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// What to tell at once: where this box reaches that site, if not at
+    /// its address in the network (where it joined), a join at another
+    /// port than its control port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// What to say where the site that let this one join (`via`) runs another

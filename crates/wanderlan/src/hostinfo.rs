@@ -309,7 +309,7 @@ pub fn address_warning(address: IpAddr, known: &[HostAddress]) -> Option<String>
     let host = known.iter().find(|h| h.address == address)?;
     (host.default_route && !host.vpn).then(|| {
         format!(
-            "{address} is the address of the default route ({}), not of a VPN: the other sites must reach it there (behind NAT: forward TCP and UDP on the control port and UDP on the two ports above it to this box)",
+            "{address} is the address of the default route ({}), not of a VPN: the other sites must reach it there (behind NAT: forward TCP and UDP on the control port and UDP on the two ports above it to this box with the same numbers; a box outside this LAN then joins at the public address of the router, and keeps it)",
             host.interface
         )
     })

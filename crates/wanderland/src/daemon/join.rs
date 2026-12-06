@@ -527,7 +527,8 @@ impl Controller {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                     Ok((answer, inviter)) => {
-                        break inviter_named(&answer, inviter, identity.id()).map(|()| answer);
+                        break inviter_named(&answer, inviter, identity.id())
+                            .map(|()| (answer, inviter));
                     }
                     Err(e) => break Err(format!("{e:#}")),
                 }
@@ -547,10 +548,10 @@ impl Controller {
     pub(super) async fn finish_join(
         &mut self,
         params: JoinParams,
-        result: Result<JoinReply, String>,
+        result: Result<(JoinReply, SiteId), String>,
     ) -> Result<serde_json::Value, ApiError> {
         self.joining = false;
-        let answer = result.map_err(|e| {
+        let (answer, inviter) = result.map_err(|e| {
             self.events.warn(format!("Joining failed: {e}"));
             ApiError::new(format!("cannot join: {e}"))
         })?;
@@ -607,9 +608,42 @@ impl Controller {
             .own_id()
             .filter(|id| network.site(*id).is_some())
             .or_else(|| network.by_name(&site).map(|s| s.id));
+        // Where this box joined: where it reaches the inviting site from
+        // now on, if that is not the site's address in the network (a
+        // router in front of it that forwards its ports). The pending
+        // configuration probes there at once; local.toml keeps it once the
+        // join is confirmed. Another family cannot work: refused before
+        // anything is applied (the inviting site rolls back by itself).
+        let target = join::parse_target(&params.target, config::DEFAULT_CONTROL_PORT)
+            .map_err(ApiError::new)?;
+        let sent_to = me.and_then(|me| {
+            topology::tunnels_for(&network, me)
+                .into_iter()
+                .find(|t| t.peer.id == inviter && t.kind != TunnelKind::Client)
+                .map(|t| (me, t.peer))
+        });
+        let joined = match sent_to {
+            Some((me, at)) => {
+                let tunnel = network.tunnel_port_of(inviter);
+                let encrypted = network.tunnel_encrypted(me, inviter);
+                let udp = if encrypted {
+                    config::wireguard_port_for(tunnel)
+                } else {
+                    tunnel
+                };
+                let control = network.control_port_of(inviter);
+                join::joined_at(target, &network.label(inviter), at, control, udp, encrypted)
+                    .map_err(|e| {
+                        self.events.warn(format!("Joining failed: {e}"));
+                        ApiError::new(format!("cannot join: {e}"))
+                    })?
+            }
+            None => join::JoinedAt::default(),
+        };
         let local = config::Local {
             self_id: me,
             trunk: vec![params.trunk.clone()],
+            tunnel_addresses: joined.keep.map(|at| (inviter, at)).into_iter().collect(),
             ..Default::default()
         };
         let (received, ancestry) = (config::fingerprint(&network), ancestry_of(&text));
@@ -651,6 +685,9 @@ impl Controller {
         self.events.info(format!(
             "Joining the network via \"{via}\" as \"{site}\" ({sites} sites); confirmed automatically as soon as \"{via}\" answers"
         ));
+        for note in &joined.notes {
+            self.events.info(note.clone());
+        }
         if let Some(other) = api::join_version_warning(&via, version.as_deref()) {
             self.events.warn(other);
         }
@@ -660,6 +697,7 @@ impl Controller {
             sites,
             revision,
             version,
+            notes: joined.notes,
         })
     }
 }

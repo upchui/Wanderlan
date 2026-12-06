@@ -5,8 +5,12 @@
 # NAT sees no VXLAN of theirs and the control port no plaintext; the plain
 # tunnel site3 – site1 runs beside them; switched off, a tunnel runs plain
 # through NAT again. Plain VXLAN from outside to the inner port (51824)
-# does not get in. (After 20; 92 leaves natc1 and natc2 at site1. At the
-# end they leave site3 again: 95 makes site3 a client.)
+# does not get in. natc1 joins as from the internet: at 198.51.100.3, which
+# the router forwards to site3 (a port forward in front of a server), while
+# the NAT drops (and counts) what natc1 sends to site3's own address; it
+# keeps that address and reaches site3 only there. (After 20; 92 leaves
+# natc1 and natc2 at site1. At the end they leave site3 again: 95 makes
+# site3 a client.)
 
 enc_code() { awk '$1 == "wanderlan" && $2 == "join" {print $4; exit}'; }
 enc_peer() { # enc_peer <site> <peer> <jq expression on the peer>
@@ -31,6 +35,11 @@ nat_opened() {
     jq '[.nftables[].rule? | select(.comment == "new from wan") | .expr[] | .counter? | select(.) | .packets] | add // 0'
 }
 lan=$(x nat "ip -o -4 addr show | awk '/ 192\\.168\\.77\\./ {print \$2; exit}'")
+# What the NAT dropped of natc1 towards site3's own address.
+blocked94() {
+  x nat "nft -j list chain ip block94 fwd" |
+    jq '[.nftables[].rule? | select(.) | .expr[] | .counter? | select(.) | .packets] | add // 0'
+}
 
 begin "Encryption: two boxes behind one NAT join site3, encrypted by default"
 
@@ -48,19 +57,38 @@ wait_eq 60 "site3 knows no natc1 or natc2 any more" 0 \
   jqs site3 '[.sites[] | select(.name == "natc1" or .name == "natc2")] | length'
 opened=$(nat_opened)
 
+# The router forwards 198.51.100.3 to site3, as a router in front of a
+# server forwards its ports; the NAT drops what natc1 sends to site3's own
+# address, which a box elsewhere cannot reach.
+x router "nft delete table ip fwd94 2>/dev/null; nft add table ip fwd94 &&
+          nft add chain ip fwd94 pre '{ type nat hook prerouting priority dstnat; }' &&
+          nft add rule ip fwd94 pre ip daddr 198.51.100.3 dnat to 10.100.11.10"
+x nat "nft delete table ip block94 2>/dev/null; nft add table ip block94 &&
+       nft add chain ip block94 fwd '{ type filter hook forward priority 0; }' &&
+       nft add rule ip block94 fwd ip saddr 192.168.77.11 ip daddr 10.100.11.10 counter drop"
+
 x nat "rm -f /tmp/join.txt; (timeout 60 tcpdump -nli $lan -A -s 0 'tcp port 51821' > /tmp/join.txt 2>/dev/null) & sleep 1"
 codes=""
 for c in natc1 natc2; do
   code=$(x site3 "wanderlan invite --name $c" | enc_code)
   codes+="$code "
-  out=$(x "$c" "wanderlan join 10.100.11.10 $code" 2>&1)
+  target=10.100.11.10
+  [ "$c" = natc1 ] && target=198.51.100.3
+  out=$(x "$c" "wanderlan join $target $code" 2>&1)
   if grep -q "Done: \"$c\" is part of the network" <<<"$out"; then
-    pass "$c joined site3 through the NAT"
+    pass "$c joined site3 through the NAT (at $target)"
   else
     fail "unexpected join output of $c: $out"
   fi
+  [ "$c" = natc1 ] && joined1=$out
 done
 x nat "pkill -INT -x tcpdump; sleep 1"
+check "natc1 was told that it reaches site3 where it joined" \
+  grep -qF 'This box reaches "site3" at 198.51.100.3, where it joined' <<<"$joined1"
+check "natc1 keeps that address in local.toml" \
+  x natc1 "grep -qx 'address = \"198.51.100.3\"' /etc/wanderlan/local.toml"
+check "natc2, which joined at site3's address in the network, keeps none" \
+  x natc2 "! grep -q '^address' /etc/wanderlan/local.toml"
 read -r packets <<<"$(x nat "grep -c ' > ' /tmp/join.txt")"
 clear=""
 for word in $codes JOIN '[site.' 'address =' natc1 natc2 site3; do
@@ -85,6 +113,10 @@ for c in natc1 natc2; do
 done
 check "the NAT gave the two boxes different ports" \
   test "$(enc_peer site3 natc1 .wireguard.endpoint)" != "$(enc_peer site3 natc2 .wireguard.endpoint)"
+check "natc1 reaches site3 at 198.51.100.3, set there (site3 is at 10.100.11.10 in the network)" \
+  test "$(enc_peer natc1 site3 '"\(.address) \(.network_address)"')" = "198.51.100.3 10.100.11.10"
+check "natc1's WireGuard endpoint of site3 is the forward, on site3's own port" \
+  test "$(enc_peer natc1 site3 .wireguard.endpoint)" = "198.51.100.3:51823"
 check "site3 has the WireGuard device of its network (wlgx)" \
   x site3 "ip -d link show wlgx | grep -q wireguard"
 check "natc1: its tunnel to site3 is VXLAN between the inner addresses (240.0.0.0/5), on port 51824" \
@@ -165,6 +197,8 @@ wait_for 30 "site3 learned where the plain tunnel packets of natc1 come from (th
   eval "enc_peer site3 natc1 .endpoint | grep -q '^10\\.100\\.20\\.10:[0-9]*\$'"
 check "natc1 sends its tunnel packets from 51822 (nat=51822)" \
   x natc1 "wl-hooks \$(tun site3) egress | grep -qE '^wl e[0-9a-f]{8} .*nat=51822'"
+check "natc1 sends them to the forward (198.51.100.3)" \
+  x natc1 "bridge fdb show dev \$(tun site3) | grep -q '^00:00:00:00:00:00 dst 198.51.100.3 '"
 wait_for 30 "VLAN 20: natc1 reaches site3's client through the plain tunnel" ping_once c-natc1 10.20.0.11
 check "natc2 stays encrypted" test "$(enc_peer site3 natc2 '.encrypted // false')" = true
 out=$(x site3 "wanderlan encrypt natc1 on --confirm" 2>&1)
@@ -209,6 +243,12 @@ check "they did not get in (site3 never learned their MAC)" \
 check "c-site3 heard nothing of them" \
   x c-site3 "! ip neigh show | grep -qi '02:00:00:00:94:01'"
 x router "ip link del fake94; ip route del $own_inner/32; ip addr del $peer_inner/32 dev lo"
+
+dropped=$(blocked94)
+check "natc1 never sent anything to site3's address in the network (the NAT dropped ${dropped:-?} packets of it)" \
+  test "${dropped:-x}" = 0
+x router "nft delete table ip fwd94"
+x nat "nft delete table ip block94"
 
 # They leave site3 again: 95 makes site3 a client of site2.
 for c in natc1 natc2; do

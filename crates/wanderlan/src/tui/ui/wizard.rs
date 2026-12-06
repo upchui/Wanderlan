@@ -98,7 +98,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         Step::Welcome => welcome(&mut page, app),
         Step::Target => {
             page.text(
-                "The address of the site that created the invitation, in the transport network (as shown by `wanderlan invite` there, e.g. 10.8.0.1, or fd00:8::1 over IPv6; with a port [fd00:8::1]:51821). Or paste the whole `wanderlan join ...` line it shows.",
+                "The address of the site that created the invitation, in the transport network (as shown by `wanderlan invite` there, e.g. 10.8.0.1, or fd00:8::1 over IPv6; with a port [fd00:8::1]:51821). Or paste the whole `wanderlan join ...` line it shows. From outside its LAN or VPN: the public address of the router in front of it, which forwards its ports to it; this box keeps that address for it.",
                 Style::new(),
             );
             page.blank();
@@ -175,6 +175,10 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                     Style::new(),
                 );
+                // Where this box reaches it, a join at another port.
+                for note in &joined.notes {
+                    page.text(note, Style::new());
+                }
                 let left = app
                     .pending()
                     .map_or_else(String::new, |p| format!(" ({} s left)", p.remaining_secs));

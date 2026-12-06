@@ -590,6 +590,64 @@ pub fn parse_target(text: &str, default_port: u16) -> Result<SocketAddr, String>
     Ok(SocketAddr::new(address.to_canonical(), port))
 }
 
+/// What a box that joined a site keeps of the address it joined at, and
+/// tells (see [`joined_at`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinedAt {
+    /// Where this box reaches the inviting site from now on
+    /// (`[tunnels."<identity>"] address` in `local.toml`): the address it
+    /// joined at, where that is not the site's address in the network.
+    pub keep: Option<IpAddr>,
+    /// What to tell the user at once: the address kept, a join at another
+    /// port than the site's control port.
+    pub notes: Vec<String>,
+}
+
+/// What a box that joined the inviting site `inviter` (called `label`) at
+/// `joined` keeps and tells. The exchange over TCP proved the identity of
+/// the site there, so that address is where this box reaches it, also
+/// where the site has another one in the network (a private one, behind a
+/// router that forwards its ports). The ports stay the site's own:
+/// `control` (TCP and UDP) and `tunnel_udp`, the UDP port of its tunnel
+/// (its WireGuard port for an `encrypted` tunnel). Another family than the
+/// network's cannot work (one family at both ends of a tunnel): the error.
+pub fn joined_at(
+    joined: SocketAddr,
+    label: &str,
+    inviter: &Site,
+    control: u16,
+    tunnel_udp: u16,
+    encrypted: bool,
+) -> Result<JoinedAt, String> {
+    let (at, home) = (joined.ip().to_canonical(), inviter.address);
+    if at.is_ipv6() != home.is_ipv6() {
+        return Err(format!(
+            "this box joined \"{label}\" over {} ({at}), but the network runs over {} (\"{label}\" is at {home} in it): the tunnels need one family at both ends",
+            crate::config::family_name(at),
+            crate::config::family_name(home)
+        ));
+    }
+    let mut out = JoinedAt::default();
+    if at != home {
+        out.keep = Some(at);
+        out.notes.push(format!(
+            "This box reaches \"{label}\" at {at}, where it joined, not at its address in the network ({home}); wanderlan settings tunnel-address {label} changes that."
+        ));
+    }
+    if joined.port() != control {
+        let tunnel = if encrypted {
+            format!("UDP {tunnel_udp} (WireGuard)")
+        } else {
+            format!("UDP {tunnel_udp} (the tunnel)")
+        };
+        out.notes.push(format!(
+            "Joined at port {}, but \"{label}\" uses its own ports: this box reaches it at {at} on TCP and UDP {control} and {tunnel}, so those must lead to it with the same numbers.",
+            joined.port()
+        ));
+    }
+    Ok(out)
+}
+
 /// How a target is written for `wanderlan join`: `<address>` with the
 /// default port, else `<address>:<port>` (an IPv6 address in brackets).
 pub fn target_text(address: IpAddr, port: u16, default_port: u16) -> String {
@@ -995,6 +1053,45 @@ mod tests {
         assert_eq!(code, "0123Z-018ZA");
         assert_eq!(normalize_code("k7f3q-9qx2m"), "K7F3Q9QX2M");
         assert_eq!(normalize_code("O1L I"), "0111");
+    }
+
+    /// A box that joined at another address than the inviting site's in
+    /// the network keeps it; at another port it is told that the site's
+    /// own ports apply; over another family it cannot join.
+    #[test]
+    fn the_address_a_box_joined_at_is_kept() {
+        let site1 = Site::new("site1", SITE1);
+        let at = |text: &str| parse_target(text, 51821).unwrap();
+        let joined = |text: &str, encrypted| {
+            let udp = if encrypted { 51823 } else { 51822 };
+            joined_at(at(text), "site1", &site1, 51821, udp, encrypted)
+        };
+        assert_eq!(joined("10.13.0.103", true), Ok(JoinedAt::default()));
+        let kept = joined("203.0.113.20", true).unwrap();
+        assert_eq!(kept.keep, Some(IpAddr::from([81, 223, 217, 147])));
+        assert_eq!(
+            kept.notes,
+            [
+                "This box reaches \"site1\" at 203.0.113.20, where it joined, not at its address in the network (10.13.0.103); wanderlan settings tunnel-address site1 changes that."
+            ]
+        );
+        let port = joined("203.0.113.20:40001", true).unwrap();
+        assert_eq!(port.notes.len(), 2);
+        assert_eq!(
+            port.notes[1],
+            "Joined at port 40001, but \"site1\" uses its own ports: this box reaches it at 203.0.113.20 on TCP and UDP 51821 and UDP 51823 (WireGuard), so those must lead to it with the same numbers."
+        );
+        let plain = joined("10.13.0.103:40001", false).unwrap();
+        assert_eq!(plain.keep, None);
+        assert!(
+            plain.notes[0].contains("UDP 51822 (the tunnel)"),
+            "{plain:?}"
+        );
+        let e = joined("[2001:db8::7]", true).unwrap_err();
+        assert_eq!(
+            e,
+            "this box joined \"site1\" over IPv6 (2001:db8::7), but the network runs over IPv4 (\"site1\" is at 10.13.0.103 in it): the tunnels need one family at both ends"
+        );
     }
 
     #[test]

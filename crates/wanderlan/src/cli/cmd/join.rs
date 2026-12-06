@@ -81,6 +81,9 @@ pub(crate) async fn join_network(
         "Received the network configuration from \"{}\": this site is \"{}\", {} sites.",
         joined.via, joined.site, joined.sites
     );
+    for note in &joined.notes {
+        println!("{note}");
+    }
     if let Some(other) = api::join_version_warning(&joined.via, joined.version.as_deref()) {
         println!("WARNING: {other}");
     }
