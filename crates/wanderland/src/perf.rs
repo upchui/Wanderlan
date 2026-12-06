@@ -423,13 +423,19 @@ struct SendQueue {
     nic: String,
     /// A virtio device of a VM.
     virtio: bool,
-    /// An encrypted tunnel leaves by it: WireGuard sends each from one
-    /// worker on one core, so it stays on one send queue (XPS gives each
-    /// core one), whatever their number.
-    encrypted: bool,
-    /// More send queues spread what it sends: a trunk is above it, a plain
-    /// tunnel leaves by it, or no encrypted one does.
-    spread: bool,
+    /// Its send queues.
+    queues: u32,
+    /// The encrypted tunnels that left by it and carried traffic while
+    /// watching ([`active_tunnels`]). WireGuard sends each from one worker,
+    /// on a core picked by the number of its peer: XPS (virtio sets it,
+    /// many drivers with several queues do) ties that core to one send
+    /// queue, so more of them spread several tunnels, never one.
+    tunnels: usize,
+    /// It carries more than encrypted tunnels, which more send queues
+    /// spread: a trunk is above it, a plain tunnel that carried traffic
+    /// leaves by it, or it counted clearly more packets than WireGuard (the
+    /// return trip, an endpoint, a breakout).
+    other: bool,
     /// What its root qdisc counted when the watching began.
     before: QdiscCounts,
     /// And when it ended.
@@ -440,10 +446,31 @@ struct SendQueue {
     sent: u64,
 }
 
+/// The tunnels that leave by each card (`cards`: card → peers) and carried
+/// at least `floor` packets while watching (`carried`, by peer), as
+/// (encrypted, plain): a peer that is configured but idle or down does not
+/// count.
+fn active_tunnels(
+    cards: &BTreeMap<String, Vec<String>>,
+    encrypted: &BTreeSet<String>,
+    carried: impl Fn(&String) -> u64,
+    floor: u64,
+) -> BTreeMap<String, (usize, usize)> {
+    cards
+        .iter()
+        .map(|(nic, peers)| {
+            let active = peers.iter().filter(|p| carried(p) >= floor);
+            let secret = active.clone().filter(|p| encrypted.contains(*p)).count();
+            (nic.clone(), (secret, active.count() - secret))
+        })
+        .collect()
+}
+
 /// What a counter of 32 bits (those of a qdisc) counted from `before` to
-/// `now`, across a wrap; `None` where it went back by more than half its
-/// range: the qdisc was made anew meanwhile and counts from 0 again (no
-/// card wraps half of it while `perf` watches, 30 s at most).
+/// `now`, across a wrap of the low 32 bits; `None` where those went back by
+/// less than half their range: the qdisc was made anew meanwhile and counts
+/// from 0 again. A drop by more than half reads as counted forward (made
+/// anew after at least 2^31: the plausibility of the count must catch it).
 fn counted32(before: u64, now: u64) -> Option<u64> {
     let low = |v: u64| u32::try_from(v & u64::from(u32::MAX)).unwrap_or_default();
     let counted = low(now).wrapping_sub(low(before));
@@ -456,10 +483,14 @@ fn counted32(before: u64, now: u64) -> Option<u64> {
 /// (`requeues`), at least [`REQUEUES`] per second, and on a virtio card
 /// [`REQUEUES_PER_MILLE`] of the packets it sent (both count a bundle of
 /// segments once; other drivers count every segment sent, so there the
-/// rate alone counts). Its drops and overlimits are named with it: CoDel
-/// drops where the card is the bottleneck, which is its job. `by_test`:
-/// what is said where a speed test ran meanwhile, which sends more than
-/// the way takes on purpose.
+/// rate alone counts). More requeues than packets sent are no count: a
+/// packet put back goes out once the card takes packets again (it is
+/// seldom put back twice), so the qdisc was made anew meanwhile, or a
+/// queue of an `mq` (which sums those of its queues). Its drops and
+/// overlimits are named with it: CoDel drops where the card is the
+/// bottleneck, which is its job. More queues are named only where the card
+/// has fewer than `cpus`. `by_test`: what is said where a speed test ran
+/// meanwhile, which sends more than the way takes on purpose.
 fn send_queue_findings(
     cards: &[SendQueue],
     seconds: u32,
@@ -471,7 +502,8 @@ fn send_queue_findings(
         .filter_map(|c| {
             let requeues = counted32(c.before.requeues, c.after.requeues)?;
             if requeues < REQUEUES * u64::from(seconds.max(1))
-                || c.virtio && (c.sent == 0 || requeues * 1000 < REQUEUES_PER_MILLE * c.sent)
+                || requeues > c.sent
+                || c.virtio && requeues * 1000 < REQUEUES_PER_MILLE * c.sent
             {
                 return None;
             }
@@ -498,32 +530,40 @@ fn send_queue_findings(
                 format!(" ({})", what.join("; "))
             };
             // WireGuard sends a tunnel from one worker on one core: one
-            // send queue, one vhost thread of the host.
-            let one_queue = |whatever: &str| {
-                format!(
-                    "an encrypted tunnel stays on one send queue whatever {whatever}, as WireGuard sends it from one worker on one core"
-                )
-            };
-            let mixed = if c.encrypted {
-                " for the trunks and plain tunnels (an encrypted tunnel stays on one send queue: WireGuard sends it from one worker on one core)"
-            } else {
-                ""
+            // send queue where XPS ties that core to one (virtio does), one
+            // vhost thread of the host.
+            let spread = c.other || c.tunnels != 1;
+            let more = spread && c.queues < cpus;
+            let note = match (c.tunnels, c.virtio) {
+                (0, _) => String::new(),
+                (1, true) => " for the other flows, which move to other queue pairs and vhost threads (the encrypted tunnel stays on one: WireGuard sends it from one worker on one core)".to_string(),
+                (1, false) => " for the other flows (the encrypted tunnel stays on one where XPS ties the core of WireGuard's worker to a queue, as many drivers set it)".to_string(),
+                (n, _) => format!(
+                    " (the {n} encrypted tunnels may spread over them: each is sent by one worker, on a core picked by the number of its peer)"
+                ),
             };
             let ring = format!(
                 "a larger transmit ring: `ethtool -g {nic}` shows the largest, `ethtool -G {nic} tx <that>` sets it"
             );
-            let fix = match (c.virtio, c.spread) {
+            let fix = match (c.virtio, more) {
                 (true, true) => format!(
-                    "in Proxmox \"Multiqueue\" = {cpus} on this network device (a send queue, and a vhost thread of the host, per vCPU){mixed}; the vhost thread of this queue may lack CPU time on the host (`top -H` there: vhost-<pid>); the transmit ring of the tap backend stays at 256"
+                    "in Proxmox \"Multiqueue\" = {cpus} on this network device (a send queue, and a vhost thread of the host, per vCPU){note}; the vhost thread of this queue may lack CPU time on the host (`top -H` there: vhost-<pid>); the transmit ring of the tap backend stays at 256"
                 ),
                 (true, false) => format!(
-                    "the host drains this queue too slowly: its vhost thread may lack CPU time (`top -H` on the host: vhost-<pid> of the VM; a host core of its own helps); {}; the transmit ring of the tap backend stays at 256",
-                    one_queue("\"Multiqueue\" says")
+                    "the host drains this queue too slowly: its vhost thread may lack CPU time (`top -H` on the host: vhost-<pid> of the VM; a host core of its own helps){}; the transmit ring of the tap backend stays at 256",
+                    if spread {
+                        ""
+                    } else {
+                        "; an encrypted tunnel stays on one send queue whatever \"Multiqueue\" says, as WireGuard sends it from one worker on one core"
+                    }
                 ),
                 (false, true) => {
-                    format!("{ring}; more queues: `ethtool -L {nic} combined {cpus}`{mixed}")
+                    format!("{ring}; more queues: `ethtool -L {nic} combined {cpus}`{note}")
                 }
-                (false, false) => format!("{ring}; {}", one_queue("the number of queues")),
+                (false, false) if !spread && c.queues < cpus => format!(
+                    "{ring}; more queues (`ethtool -L {nic} combined {cpus}`) spread one encrypted tunnel only where no XPS map ties the core of WireGuard's worker, which sends it, to one of them"
+                ),
+                (false, false) => ring,
             };
             Some(Finding {
                 level: FindingLevel::Hint,
@@ -1814,26 +1854,59 @@ pub async fn run(input: Input, seconds: u32) -> Perf {
 
     // Full send queues of the cards below the transport and the trunks.
     if let (Some((before, indexes)), Some((after, _))) = (&shapes0, &shapes1) {
-        // The cards a plain tunnel leaves by: more queues spread its flows.
-        let plain_nics: BTreeSet<String> = input
-            .underlay_peers
+        // The peers whose tunnels leave by each card, and of those the
+        // tunnels that carried traffic while watching.
+        let mut by_card: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (nic, peers) in &input.underlay_peers {
+            for card in tuning::real_nics(nic) {
+                by_card
+                    .entry(card)
+                    .or_default()
+                    .extend(peers.iter().cloned());
+            }
+        }
+        let floor = LITTLE_TRAFFIC * u64::from(seconds.max(1));
+        let active = active_tunnels(
+            &by_card,
+            &input.encrypted,
+            |p| input.peer_tunnels.get(p).map_or(0, carried),
+            floor,
+        );
+        // WireGuard's packets both ways: what a card counted beyond them is
+        // other traffic (the return trip, an endpoint, a breakout), which
+        // more queues spread.
+        let wireguard_packets: u64 = input
+            .wireguard
             .iter()
-            .filter(|(_, peers)| peers.iter().any(|p| !input.encrypted.contains(p)))
-            .flat_map(|(nic, _)| tuning::real_nics(nic))
-            .collect();
+            .filter_map(|n| counted.get(n))
+            .map(|l| l.rx + l.tx)
+            .sum();
+        // What the root qdisc is (none: the kernel's default).
+        let root =
+            |s: &ShapeState, index: &u32| s.roots.get(index).map(|r| (r.kind.clone(), r.handle));
         let queues: Vec<SendQueue> = cards
             .iter()
             .filter_map(|nic| {
                 let index = indexes.get(nic)?;
-                let encrypted = encrypted_nics.contains(nic);
+                // Another one put in place meanwhile counts from 0.
+                if root(before, index) != root(after, index) {
+                    return None;
+                }
+                let (tunnels, plain) = active.get(nic).copied().unwrap_or_default();
+                let link = counted.get(nic).copied().unwrap_or_default();
+                let beyond = (link.rx + link.tx).saturating_sub(wireguard_packets);
                 Some(SendQueue {
                     nic: nic.clone(),
                     virtio: virtio.contains(nic),
-                    encrypted,
-                    spread: !encrypted || trunk_nics.contains(nic) || plain_nics.contains(nic),
+                    queues: tuning::tx_queues(nic)
+                        .map_or(1, |q| u32::try_from(q.len()).unwrap_or(u32::MAX)),
+                    tunnels,
+                    other: plain > 0
+                        || beyond >= floor && beyond * 4 >= wireguard_packets
+                        || trunk_nics.contains(nic),
                     before: *before.queues.get(index)?,
                     after: *after.queues.get(index)?,
-                    sent: counted.get(nic).map_or(0, |l| l.tx),
+                    sent: link.tx,
                 })
             })
             .collect();
@@ -2648,8 +2721,9 @@ mod tests {
         let card = |nic: &str, virtio: bool, requeues: u64, drops: u64, sent: u64| SendQueue {
             nic: nic.into(),
             virtio,
-            encrypted: false,
-            spread: true,
+            queues: 1,
+            tunnels: 0,
+            other: true,
             before: QdiscCounts {
                 requeues: 1000,
                 drops: 5,
@@ -2662,9 +2736,9 @@ mod tests {
             },
             sent,
         };
-        let encrypted = |c: SendQueue, spread: bool| SendQueue {
-            encrypted: true,
-            spread,
+        let encrypted = |c: SendQueue, other: bool| SendQueue {
+            tunnels: 1,
+            other,
             ..c
         };
         let fix = |found: &[Finding]| {
@@ -2692,8 +2766,8 @@ mod tests {
                 && !only.contains("\"Multiqueue\" = 4"),
             "{only}"
         );
-        // A trunk or a plain tunnel on the card too: more queues spread
-        // those.
+        // A trunk, a plain tunnel or other traffic on the card too: more
+        // queues spread those.
         let mixed = fix(&send_queue_findings(
             &[encrypted(ens18.clone(), true)],
             10,
@@ -2702,9 +2776,54 @@ mod tests {
         ));
         assert!(
             mixed.starts_with("in Proxmox \"Multiqueue\" = 4")
-                && mixed.contains("for the trunks and plain tunnels")
+                && mixed.contains("for the other flows")
                 && mixed.contains("vhost"),
             "{mixed}"
+        );
+        // Of the encrypted tunnels by a card those that carried traffic
+        // count: two spread over more queues, each from its own worker.
+        let peers = |p: &[&str]| p.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let by_card = BTreeMap::from([
+            ("ens18".to_string(), peers(&["a", "b", "c", "d"])),
+            ("ens19".to_string(), peers(&["e"])),
+        ]);
+        let secret: BTreeSet<String> = ["a", "b", "c", "e"].map(String::from).into();
+        let carried = |p: &String| match p.as_str() {
+            "a" => 500_000,
+            "b" => 30_000,
+            _ => 12,
+        };
+        assert_eq!(
+            active_tunnels(&by_card, &secret, carried, 20_000),
+            BTreeMap::from([("ens18".to_string(), (2, 0)), ("ens19".to_string(), (0, 0))])
+        );
+        let two = fix(&send_queue_findings(
+            &[SendQueue {
+                tunnels: 2,
+                ..ens18.clone()
+            }],
+            10,
+            4,
+            "",
+        ));
+        assert!(
+            two.starts_with("in Proxmox \"Multiqueue\" = 4")
+                && two.contains("the 2 encrypted tunnels may spread over them"),
+            "{two}"
+        );
+        // "Multiqueue" set already: the host's side.
+        let set = fix(&send_queue_findings(
+            &[SendQueue {
+                queues: 4,
+                ..card("ens19", true, 12_660, 0, 1_120_000)
+            }],
+            10,
+            4,
+            "",
+        ));
+        assert!(
+            set.starts_with("the host drains this queue too slowly") && !set.contains("Multiqueue"),
+            "{set}"
         );
         let trunk = fix(&send_queue_findings(
             &[card("ens19", true, 12_660, 0, 1_120_000)],
@@ -2768,8 +2887,7 @@ mod tests {
         ));
         assert!(
             one.contains("`ethtool -G eth0 tx <that>`")
-                && one.contains("whatever the number of queues")
-                && !one.contains("ethtool -L"),
+                && one.contains("spread one encrypted tunnel only where no XPS map ties"),
             "{one}"
         );
         // The counters have 32 bits and wrap.
@@ -2791,10 +2909,12 @@ mod tests {
                 .is_some_and(|f| f.text.contains("full 12660 times")),
             "{found:?}"
         );
-        // A qdisc made anew meanwhile counts from 0 again: no count.
+        // A qdisc made anew meanwhile counts from 0 again: no count, also
+        // after 2^31 and more on the old one (more requeues than packets
+        // sent).
         let anew = SendQueue {
             before: QdiscCounts {
-                requeues: 50_000,
+                requeues: 3_000_000_000,
                 drops: 40,
                 ..QdiscCounts::default()
             },

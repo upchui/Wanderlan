@@ -972,9 +972,19 @@ pub fn rps_set(nic: &str) -> bool {
 
 /// The receive queues of `nic` (`queues/rx-*`).
 pub fn rx_queues(nic: &str) -> std::io::Result<Vec<PathBuf>> {
+    queues(nic, "rx-")
+}
+
+/// The send queues of `nic` (`queues/tx-*`, those it uses).
+pub fn tx_queues(nic: &str) -> std::io::Result<Vec<PathBuf>> {
+    queues(nic, "tx-")
+}
+
+/// The queues of `nic` whose names start with `prefix`.
+fn queues(nic: &str, prefix: &str) -> std::io::Result<Vec<PathBuf>> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(PathBuf::from(NET).join(nic).join("queues"))?
         .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with("rx-"))
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
         .map(|e| e.path())
         .collect();
     out.sort();
