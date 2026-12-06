@@ -2320,7 +2320,7 @@ impl Controller {
         let note = wanderlan_core::join::silent_note(
             &cfg.network.label(inviter.id),
             cfg.reach(inviter),
-            wait.target.port(),
+            wait.target,
             self.runtime.control_port_of(&cfg.network, inviter.id),
             udp,
             encrypted,

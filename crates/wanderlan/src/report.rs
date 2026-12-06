@@ -104,20 +104,30 @@ pub(crate) fn format_rate(bps: u64) -> String {
 
 /// Why a join was rolled back and what to check: the inviting site `via`
 /// (joined at `target`) took this site in but did not answer its probes in
-/// time; `note` what the daemon said meanwhile about it (the command line
-/// and the terminal UI say it so).
+/// time; `note` what the daemon said meanwhile about it, with the site's
+/// own ports (the command line and the terminal UI say it so).
 pub fn join_rolled_back(via: &str, target: std::net::SocketAddr, note: Option<&str>) -> String {
     if let Some(note) = note {
         return format!(
             "The join was rolled back: {note} Join again once that is fixed (the invitation works again)."
         );
     }
+    // (Without the note, from a daemon before it: the port joined at names
+    // the site's ports where it is the default control port; another one
+    // may be that of a forward, which says nothing of them.)
     let port = target.port();
+    let ports = if port == wanderlan_core::config::DEFAULT_CONTROL_PORT {
+        format!(
+            "TCP and UDP {port}, and UDP {} for an encrypted tunnel (the default) or {} for a plain one",
+            port.saturating_add(2),
+            port.saturating_add(1)
+        )
+    } else {
+        "TCP and UDP on its control port, and UDP on its WireGuard port for an encrypted tunnel (the default) or on its tunnel port for a plain one".into()
+    };
     format!(
-        "\"{via}\" did not answer in time; the join was rolled back. Check that this box reaches it at {}: TCP and UDP {port}, and UDP {} for an encrypted tunnel (the default) or {} for a plain one, through the port forward of a router in front of it (if any) and in both firewalls; then join again (the invitation works again).",
-        target.ip(),
-        port.saturating_add(2),
-        port.saturating_add(1)
+        "\"{via}\" did not answer in time; the join was rolled back. Check that this box reaches it at {}: {ports}, through the port forward of a router in front of it (if any) and in both firewalls; then join again (the invitation works again).",
+        target.ip()
     )
 }
 

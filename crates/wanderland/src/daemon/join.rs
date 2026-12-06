@@ -637,11 +637,19 @@ impl Controller {
                     tunnel
                 };
                 let control = network.control_port_of(inviter);
-                join::joined_at(target, &network.label(inviter), at, control, udp, encrypted)
-                    .map_err(|e| {
+                // (The commands it names act on this network.)
+                let command = if self.network == api::DEFAULT_NETWORK {
+                    "wanderlan".to_string()
+                } else {
+                    format!("wanderlan --net {}", self.network)
+                };
+                let label = network.label(inviter);
+                join::joined_at(target, &label, at, control, udp, encrypted, &command).map_err(
+                    |e| {
                         self.events.warn(format!("Joining failed: {e}"));
                         ApiError::new(format!("cannot join: {e}"))
-                    })?
+                    },
+                )?
             }
             None => join::JoinedAt::default(),
         };

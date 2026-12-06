@@ -611,6 +611,10 @@ pub struct JoinedAt {
 /// `control` (TCP and UDP) and `tunnel_udp`, the UDP port of its tunnel
 /// (its WireGuard port for an `encrypted` tunnel). Another family than the
 /// network's cannot work (one family at both ends of a tunnel): the error.
+/// An address of this box itself (127.0.0.1, a forward such as `ssh -L`)
+/// is kept nowhere: the site is reached at its address in the network.
+/// `command` starts the commands the notes name (`wanderlan`, with `--net
+/// <name>` for another network than the default one).
 pub fn joined_at(
     joined: SocketAddr,
     label: &str,
@@ -618,8 +622,17 @@ pub fn joined_at(
     control: u16,
     tunnel_udp: u16,
     encrypted: bool,
+    command: &str,
 ) -> Result<JoinedAt, String> {
     let (at, home) = (joined.ip().to_canonical(), inviter.address);
+    let mut out = JoinedAt::default();
+    if crate::config::address_error(at).is_some() {
+        // (Its port says nothing of the site's ports either.)
+        out.notes.push(format!(
+            "This box joined \"{label}\" through {at}, an address of this box itself (a forward, say): it reaches \"{label}\" at its address in the network ({home})."
+        ));
+        return Ok(out);
+    }
     if at.is_ipv6() != home.is_ipv6() {
         return Err(format!(
             "this box joined \"{label}\" over {} ({at}), but the network runs over {} (\"{label}\" is at {home} in it): the tunnels need one family at both ends",
@@ -627,11 +640,10 @@ pub fn joined_at(
             crate::config::family_name(home)
         ));
     }
-    let mut out = JoinedAt::default();
     if at != home {
         out.keep = Some(at);
         out.notes.push(format!(
-            "This box reaches \"{label}\" at {at}, where it joined, not at its address in the network ({home}); wanderlan settings tunnel-address {label} changes that."
+            "This box reaches \"{label}\" at {at}, where it joined, not at its address in the network ({home}); `{command} settings tunnel-address {label}` changes that."
         ));
     }
     if joined.port() != control {
@@ -648,16 +660,16 @@ pub fn joined_at(
     Ok(out)
 }
 
-/// What a box that joined says once the inviting site (`label`), which it
-/// reaches at `at`, did not answer its probes for a while: TCP
-/// `joined_port` took the join there, so the address is right, but the
-/// site's control port (`control`, UDP) gets no answer, and its tunnel
-/// needs `tunnel_udp` (the WireGuard port of an `encrypted` tunnel, else
-/// its tunnel port) as well.
+/// What a box that joined at `joined` says once the inviting site
+/// (`label`), which it reaches at `at`, did not answer its probes for a
+/// while: where it joined there, TCP took the join, so the address is
+/// right, but the site's control port (`control`, UDP) gets no answer, and
+/// its tunnel needs `tunnel_udp` (the WireGuard port of an `encrypted`
+/// tunnel, else its tunnel port) as well.
 pub fn silent_note(
     label: &str,
     at: IpAddr,
-    joined_port: u16,
+    joined: SocketAddr,
     control: u16,
     tunnel_udp: u16,
     encrypted: bool,
@@ -667,6 +679,14 @@ pub fn silent_note(
     } else {
         format!("{tunnel_udp} (the tunnel)")
     };
+    let joined_port = joined.port();
+    if joined.ip() != at {
+        // Joined elsewhere (through a forward on this box): nothing tells
+        // that the site is reached here.
+        return format!(
+            "\"{label}\" does not answer at {at}: this box's probes to UDP {control} get no answer there (it joined through {joined}). TCP and UDP {control} and UDP {tunnel} must lead to it, and the firewalls on the way must let them through."
+        );
+    }
     let forward = if joined_port == control {
         format!("UDP {control} and {tunnel}")
     } else {
@@ -1099,22 +1119,31 @@ mod tests {
 
     /// A box that joined at another address than the inviting site's in
     /// the network keeps it; at another port it is told that the site's
-    /// own ports apply; over another family it cannot join.
+    /// own ports apply; over another family it cannot join; through a
+    /// forward on this box it keeps nothing.
     #[test]
     fn the_address_a_box_joined_at_is_kept() {
         let site1 = Site::new("site1", SITE1);
         let at = |text: &str| parse_target(text, 51821).unwrap();
         let joined = |text: &str, encrypted| {
             let udp = if encrypted { 51823 } else { 51822 };
-            joined_at(at(text), "site1", &site1, 51821, udp, encrypted)
+            joined_at(
+                at(text),
+                "site1",
+                &site1,
+                51821,
+                udp,
+                encrypted,
+                "wanderlan",
+            )
         };
         assert_eq!(joined("10.13.0.103", true), Ok(JoinedAt::default()));
         let kept = joined("203.0.113.20", true).unwrap();
-        assert_eq!(kept.keep, Some(IpAddr::from([81, 223, 217, 147])));
+        assert_eq!(kept.keep, Some(IpAddr::from([203, 0, 113, 20])));
         assert_eq!(
             kept.notes,
             [
-                "This box reaches \"site1\" at 203.0.113.20, where it joined, not at its address in the network (10.13.0.103); wanderlan settings tunnel-address site1 changes that."
+                "This box reaches \"site1\" at 203.0.113.20, where it joined, not at its address in the network (10.13.0.103); `wanderlan settings tunnel-address site1` changes that."
             ]
         );
         let port = joined("203.0.113.20:40001", true).unwrap();
@@ -1134,22 +1163,58 @@ mod tests {
             e,
             "this box joined \"site1\" over IPv6 (2001:db8::7), but the network runs over IPv4 (\"site1\" is at 10.13.0.103 in it): the tunnels need one family at both ends"
         );
+        // Through a forward on this box (`ssh -L`, the published port of a
+        // container), also of the other family: nothing kept, the address
+        // in the network applies.
+        for local in ["127.0.0.1:40001", "0.0.0.0", "[::1]:51821"] {
+            let through = joined(local, true).unwrap();
+            assert_eq!(through.keep, None, "{local}");
+            assert_eq!(through.notes.len(), 1, "{local}: {through:?}");
+            assert!(
+                through.notes[0].ends_with(
+                    "an address of this box itself (a forward, say): it reaches \"site1\" at its address in the network (10.13.0.103)."
+                ),
+                "{through:?}"
+            );
+        }
+        // The command for another network than the default one.
+        let other = joined_at(
+            at("203.0.113.20"),
+            "site1",
+            &site1,
+            51821,
+            51823,
+            true,
+            "wanderlan --net lab",
+        );
+        assert!(
+            other.unwrap().notes[0]
+                .ends_with("`wanderlan --net lab settings tunnel-address site1` changes that."),
+        );
     }
 
     /// A box whose inviting site does not answer says where it joined
     /// and which ports must lead to the site as well.
     #[test]
     fn a_silent_inviting_site_is_told_with_its_ports() {
-        let at = IpAddr::from([81, 223, 217, 147]);
+        let at = IpAddr::from([203, 0, 113, 20]);
+        let joined = |port| SocketAddr::new(at, port);
         assert_eq!(
-            silent_note("site1", at, 51821, 51821, 51823, true),
+            silent_note("site1", at, joined(51821), 51821, 51823, true),
             "\"site1\" does not answer at 203.0.113.20: TCP 51821 took the join there, but this box's probes to UDP 51821 get no answer. A router in front of \"site1\" must forward UDP 51821 and 51823 (WireGuard) to it as well, and the firewalls on the way must let them through."
         );
-        let other = silent_note("site1", at, 40001, 51821, 51822, false);
+        let other = silent_note("site1", at, joined(40001), 51821, 51822, false);
         assert!(
             other.contains("TCP 40001 took the join there")
                 && other.contains("forward TCP and UDP 51821 and UDP 51822 (the tunnel)"),
             "{other}"
+        );
+        // Joined through a forward on this box: not "there".
+        let home = IpAddr::from([10, 13, 0, 103]);
+        let forward = parse_target("127.0.0.1:40001", 51821).unwrap();
+        assert_eq!(
+            silent_note("site1", home, forward, 51821, 51823, true),
+            "\"site1\" does not answer at 10.13.0.103: this box's probes to UDP 51821 get no answer there (it joined through 127.0.0.1:40001). TCP and UDP 51821 and UDP 51823 (WireGuard) must lead to it, and the firewalls on the way must let them through."
         );
         for (address, private) in [
             ("10.13.0.103", true),
