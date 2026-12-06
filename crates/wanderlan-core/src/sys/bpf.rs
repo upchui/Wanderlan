@@ -721,13 +721,22 @@ pub(super) const BPF_ADJ_ROOM_MAC: i32 = 1;
 
 const BPF_MAP_CREATE: libc::c_long = 0;
 const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
+const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
 const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
 const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
 const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+/// (5.6 on.)
+const BPF_MAP_LOOKUP_BATCH: libc::c_long = 24;
+const BPF_MAP_TYPE_HASH: u32 = 1;
+const BPF_MAP_TYPE_ARRAY: u32 = 2;
 const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
 const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
+/// The flags of an update: an entry whether there is one or not, only a
+/// new one.
+const BPF_ANY: u64 = 0;
+const BPF_NOEXIST: u64 = 1;
 const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
 /// Size of the part of `union bpf_attr` passed (the kernel takes a shorter
 /// or a longer one, the rest zero).
@@ -758,7 +767,11 @@ pub struct Map {
 
 impl Map {
     /// Creates an LRU hash map named `name` (at most 15 characters) with
-    /// keys and values of these sizes and at most `max` entries.
+    /// keys and values of these sizes and at most `max` entries. One list
+    /// of the least recently used for all CPUs (not
+    /// `BPF_F_NO_COMMON_LRU`: with a list per CPU, a CPU gets `max` / CPUs
+    /// entries, and the one that creates them all, that of the receive of
+    /// a LAN, evicts while the others' stay free).
     pub fn lru_hash(name: &str, key_size: u32, value_size: u32, max: u32) -> Result<Self, String> {
         Self::create(
             BPF_MAP_TYPE_LRU_HASH,
@@ -766,6 +779,31 @@ impl Map {
             (key_size, value_size, max),
             None,
         )
+    }
+
+    /// Creates a hash map (`BPF_MAP_TYPE_HASH`) named `name` (at most 15
+    /// characters), keys and values of these sizes, at most `max` entries,
+    /// all allocated with it. An update ([`Map::update`]) links a new
+    /// element in the place of the old one, which a program that looked it
+    /// up keeps reading, but only until the next update of the map on that
+    /// CPU, of any key: the old element is that CPU's spare, which the next
+    /// update fills (`htab_map_update_elem`, 5.15 to 6.18;
+    /// `BPF_F_NO_PREALLOC` is no help: from 6.1 on its allocator hands a
+    /// freed element out again as soon). So a value the programs must read
+    /// whole has a map of its own. A value the programs add to is created
+    /// once ([`Map::insert`]) and never updated: their adds would go to the
+    /// old element.
+    pub fn hash(name: &str, key_size: u32, value_size: u32, max: u32) -> Result<Self, String> {
+        Self::create(BPF_MAP_TYPE_HASH, name, (key_size, value_size, max), None)
+    }
+
+    /// Creates an array (`BPF_MAP_TYPE_ARRAY`) named `name` (at most 15
+    /// characters): `max` entries (keys `0..max`, u32) of values of
+    /// `value_size` bytes, all zero. An update copies into the entry in
+    /// place, so a program may read part of the old value and part of the
+    /// new: for values only the programs write, the daemon reads.
+    pub fn array(name: &str, value_size: u32, max: u32) -> Result<Self, String> {
+        Self::create(BPF_MAP_TYPE_ARRAY, name, (4, value_size, max), None)
     }
 
     /// Creates an array with a value per CPU (`BPF_MAP_TYPE_PERCPU_ARRAY`)
@@ -921,19 +959,116 @@ impl Map {
             .collect())
     }
 
-    /// Sets the entry of `key` to `value` (the tests: an entry of their
-    /// own).
-    #[cfg(test)]
-    pub(super) fn update(&self, key: &[u8], value: &[u8]) -> Result<(), String> {
-        const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
+    /// The value of `key` (of a map with a value per CPU those of every
+    /// CPU, see [`Map::value_len`]); `None`: no entry.
+    pub fn lookup(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        if key.len() != self.key_size {
+            return Err(format!("a key of {} bytes for the BPF map", key.len()));
+        }
+        let mut value = vec![0u8; self.value_len()];
+        let mut attr = self.elem(Some(key), Some(&mut value));
+        match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) {
+            Ok(_) => Ok(Some(value)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+            Err(e) => Err(format!("read the BPF map: {e}")),
+        }
+    }
+
+    /// Sets the entry of `key` to `value`, whether there is one or not (of
+    /// a hash a new element, see [`Map::hash`]).
+    pub fn update(&self, key: &[u8], value: &[u8]) -> Result<(), String> {
+        self.put(key, value, BPF_ANY)
+            .map_err(|e| format!("update the BPF map: {e}"))
+    }
+
+    /// Creates the entry of `key` with `value` where there is none: whether
+    /// it did. One that is there stays as it is, with what the programs
+    /// added to it meanwhile. (An array has all its entries from the
+    /// start.)
+    pub fn insert(&self, key: &[u8], value: &[u8]) -> Result<bool, String> {
+        match self.put(key, value, BPF_NOEXIST) {
+            Ok(()) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(false),
+            Err(e) => Err(format!("add to the BPF map: {e}")),
+        }
+    }
+
+    /// `BPF_MAP_UPDATE_ELEM` with `flags`.
+    fn put(&self, key: &[u8], value: &[u8], flags: u64) -> std::io::Result<()> {
         if key.len() != self.key_size || value.len() != self.value_len() {
-            return Err("a key or value of the wrong size for the BPF map".into());
+            return Err(std::io::Error::other(format!(
+                "a key of {} or a value of {} bytes for a map of {} and {}",
+                key.len(),
+                value.len(),
+                self.key_size,
+                self.value_len()
+            )));
         }
         let mut value = value.to_vec();
         let mut attr = self.elem(Some(key), Some(&mut value));
-        sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr)
-            .map(drop)
-            .map_err(|e| format!("update the BPF map: {e}"))
+        put64(&mut attr, 24, flags);
+        sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr).map(drop)
+    }
+
+    /// All entries, read in batches of up to 1024 (`BPF_MAP_LOOKUP_BATCH`,
+    /// 5.6 on: one system call for many, where [`Map::entries`] takes two
+    /// per entry), of a map without a value per CPU. Of a hash bucket by
+    /// bucket, each whole as it was: an entry that comes or goes meanwhile
+    /// may be missing; none is listed twice.
+    pub fn lookup_batch(&self) -> Result<Entries, String> {
+        self.lookup_batch_by(self.max.clamp(1, 1024))
+    }
+
+    /// [`Map::lookup_batch`], at first `count` entries per call.
+    fn lookup_batch_by(&self, mut count: u32) -> Result<Entries, String> {
+        let fail = |e: &dyn std::fmt::Display| format!("read the BPF map in batches: {e}");
+        if self.cpus.is_some() {
+            return Err(fail(&"a map with a value per CPU"));
+        }
+        let map_fd = u32::try_from(self.fd.as_raw_fd()).map_err(|e| fail(&e))?;
+        // Where a call ended and the next goes on: of a hash a bucket (u32),
+        // of an array a key.
+        let token = self.key_size.max(4);
+        let mut from: Option<Vec<u8>> = None;
+        let mut out = Vec::new();
+        // (Each call but the last gives at least one entry.)
+        for _ in 0..u64::from(self.max) * 2 + 16 {
+            let n = usize::try_from(count).map_err(|e| fail(&e))?;
+            let mut keys = vec![0u8; n * self.key_size];
+            let mut values = vec![0u8; n * self.value_size];
+            let mut next = vec![0u8; token];
+            let mut attr = [0u8; ATTR_SIZE];
+            put64(&mut attr, 0, from.as_ref().map_or(0, |f| f.as_ptr() as u64));
+            put64(&mut attr, 8, next.as_mut_ptr() as u64);
+            put64(&mut attr, 16, keys.as_mut_ptr() as u64);
+            put64(&mut attr, 24, values.as_mut_ptr() as u64);
+            put32(&mut attr, 32, count);
+            put32(&mut attr, 36, map_fd);
+            let done = match sys_bpf(BPF_MAP_LOOKUP_BATCH, &mut attr) {
+                Ok(_) => false,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => true,
+                // A bucket with more entries than `count`: again, with room
+                // for more.
+                Err(e) if e.raw_os_error() == Some(libc::ENOSPC) && count < self.max => {
+                    count = count.saturating_mul(2).min(self.max);
+                    continue;
+                }
+                Err(e) => return Err(fail(&e)),
+            };
+            let got = u32::from_ne_bytes([attr[32], attr[33], attr[34], attr[35]]);
+            let got = usize::try_from(got).map_err(|e| fail(&e))?.min(n);
+            out.extend(
+                keys.chunks(self.key_size)
+                    .zip(values.chunks(self.value_size))
+                    .take(got)
+                    .map(|(k, v)| (k.to_vec(), v.to_vec())),
+            );
+            if done {
+                return Ok(out);
+            }
+            from = Some(next);
+        }
+        Err(fail(&"it does not end"))
     }
 }
 
@@ -1263,20 +1398,61 @@ pub(super) struct TestRun {
 /// program changes (an MSS clamped, a packet split) is changed only in the
 /// first run.
 #[cfg(test)]
-#[allow(unsafe_code)]
 pub(super) fn test_run_repeat(
     prog: &OwnedFd,
     frame: &[u8],
     came_in_on: u32,
     repeat: u32,
 ) -> Result<TestRun, String> {
-    const BPF_PROG_TEST_RUN: libc::c_long = 10;
-    let mut out = vec![0u8; frame.len() + 512];
-    let size = |n: usize| u32::try_from(n).map_err(|e| e.to_string());
     // The start of `struct __sk_buff`, up to `ingress_ifindex`.
     let mut ctx = [0u8; 40];
     ctx[usize::try_from(SKB_INGRESS_IFINDEX).unwrap_or(36)..]
         .copy_from_slice(&came_in_on.to_ne_bytes());
+    test_run_ctx(
+        prog,
+        frame,
+        (came_in_on != 0).then_some(&ctx[..]),
+        None,
+        repeat,
+    )
+}
+
+/// The size of `struct __sk_buff` up to `hwtstamp` (5.16 on; 5.15 ends at
+/// 184 and takes a longer one whose rest is zero).
+#[cfg(test)]
+pub(super) const SKB_SIZE: usize = 192;
+
+/// [`test_run_repeat`] on a frame whose metadata `skb` gives (`struct
+/// __sk_buff`, of the fields the kernel takes: `mark`, `priority`,
+/// `ingress_ifindex` from 6.1 on, `ifindex`, `cb`, `tstamp`, `wire_len`,
+/// `gso_segs`, `gso_size`, `hwtstamp`; the rest zero), and its metadata as
+/// the last run left it.
+#[cfg(test)]
+pub(super) fn test_run_skb(
+    prog: &OwnedFd,
+    frame: &[u8],
+    skb: &[u8; SKB_SIZE],
+    repeat: u32,
+) -> Result<(TestRun, [u8; SKB_SIZE]), String> {
+    let mut out = [0u8; SKB_SIZE];
+    let run = test_run_ctx(prog, frame, Some(skb), Some(&mut out), repeat)?;
+    Ok((run, out))
+}
+
+/// `BPF_PROG_TEST_RUN` of `prog` on `frame`, `repeat` times, with the
+/// context `ctx_in` and its state after into `ctx_out`.
+#[cfg(test)]
+#[allow(unsafe_code)]
+fn test_run_ctx(
+    prog: &OwnedFd,
+    frame: &[u8],
+    ctx_in: Option<&[u8]>,
+    ctx_out: Option<&mut [u8]>,
+    repeat: u32,
+) -> Result<TestRun, String> {
+    const BPF_PROG_TEST_RUN: libc::c_long = 10;
+    let mut out = vec![0u8; frame.len() + 512];
+    let size = |n: usize| u32::try_from(n).map_err(|e| e.to_string());
     let mut attr = [0u8; ATTR_SIZE];
     put32(
         &mut attr,
@@ -1288,15 +1464,19 @@ pub(super) fn test_run_repeat(
     put64(&mut attr, 16, frame.as_ptr() as u64);
     put64(&mut attr, 24, out.as_mut_ptr() as u64);
     put32(&mut attr, 32, repeat);
-    if came_in_on != 0 {
+    if let Some(ctx) = ctx_in {
         put32(&mut attr, 40, size(ctx.len())?);
         put64(&mut attr, 48, ctx.as_ptr() as u64);
     }
+    if let Some(ctx) = ctx_out {
+        put32(&mut attr, 44, size(ctx.len())?);
+        put64(&mut attr, 56, ctx.as_mut_ptr() as u64);
+    }
     // SAFETY: `attr` is a zeroed `union bpf_attr` prefix for
     // BPF_PROG_TEST_RUN; the frame, the buffer for the result and the
-    // context live for the duration of the call, with their sizes (the
-    // context only read). The kernel writes the return
-    // value, the size of the result and the duration back into `attr`.
+    // contexts live for the duration of the call, with their sizes. The
+    // kernel writes the return value, the size of the result and the
+    // duration back into `attr`.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_bpf,
@@ -1467,5 +1647,240 @@ mod tests {
         assert_eq!(cpus_up_to("0-1,4-5"), Some(6));
         assert_eq!(cpus_up_to(""), None);
         assert_eq!(cpus_up_to("3-1"), None);
+    }
+
+    /// The tests that need a real kernel (see the tests of
+    /// [`crate::sys::frag`]).
+    mod in_kernel {
+        use super::*;
+        use crate::sys::caps::Tstamp;
+
+        /// `__sk_buff.mark`.
+        const SKB_MARK: i16 = 8;
+        /// What the daemon gives a tunnel in `ctl`: a step of the departure
+        /// time and a divisor.
+        const DELTA: u64 = 1500;
+        const DIVISOR: u64 = 3;
+        /// The metadata of the frames of the runs.
+        const T0: u64 = 1_000_000_000;
+        const WIRE_LEN: u32 = 3000;
+        const GSO_SEGS: u32 = 2;
+        const RUNS: u32 = 10;
+
+        /// The release of the running kernel, and its major and minor
+        /// version.
+        fn kernel() -> (String, (u32, u32)) {
+            let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let mut parts = release.split(|c: char| !c.is_ascii_digit());
+            let mut next = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+            let version = (next(), next());
+            (release, version)
+        }
+
+        /// The arithmetic, the atomic adds and the departure time of the
+        /// controller per tunnel in one program: with `ctl[ifindex]` (the
+        /// step, the divisor) into `stat[0]` the sums of `wire_len` (u64 at
+        /// `sum_at`) and of `gso_segs` (u32 at 8), then `wire_len` × 10^6
+        /// × `gso_segs` (16), that / the divisor (24), that / 1024 (32) and
+        /// `wire_len` / `mark` (40); the departure time one step later,
+        /// with the helper where `helper`, else by a store. TC_ACT_SHOT
+        /// where an entry is missing or the helper fails.
+        fn program(ctl: &Map, stat: &Map, helper: bool, sum_at: i16) -> Vec<Insn> {
+            let mut a = Asm::default();
+            let shot = a.label();
+            a.mov(R6, R1);
+            a.ldx(Size::W, R2, R6, SKB_IFINDEX);
+            a.stx(Size::W, R10, -4, R2);
+            a.ld_map_fd(R1, ctl.fd().as_raw_fd());
+            a.mov(R2, R10);
+            a.alui(ADD, R2, -4);
+            a.call(MAP_LOOKUP_ELEM);
+            a.jmpi(JEQ, R0, 0, shot);
+            a.ldx(Size::DW, R7, R0, 0);
+            a.ldx(Size::DW, R8, R0, 8);
+            a.sti(Size::W, R10, -8, 0);
+            a.ld_map_fd(R1, stat.fd().as_raw_fd());
+            a.mov(R2, R10);
+            a.alui(ADD, R2, -8);
+            a.call(MAP_LOOKUP_ELEM);
+            a.jmpi(JEQ, R0, 0, shot);
+            a.mov(R9, R0);
+            a.ldx(Size::W, R1, R6, SKB_WIRE_LEN);
+            a.atomic_add(Size::DW, R9, sum_at, R1);
+            a.ldx(Size::W, R2, R6, SKB_GSO_SEGS);
+            a.atomic_add(Size::W, R9, 8, R2);
+            a.alui(MUL, R1, 1_000_000);
+            a.alu(MUL, R1, R2);
+            a.stx(Size::DW, R9, 16, R1);
+            a.mov(R3, R1);
+            a.alu(DIV, R3, R8);
+            a.stx(Size::DW, R9, 24, R3);
+            a.mov(R3, R1);
+            a.alui(DIV, R3, 1024);
+            a.stx(Size::DW, R9, 32, R3);
+            // By a register the verifier knows nothing of, which holds 0.
+            a.ldx(Size::W, R3, R6, SKB_WIRE_LEN);
+            a.ldx(Size::W, R4, R6, SKB_MARK);
+            a.alu(DIV, R3, R4);
+            a.stx(Size::DW, R9, 40, R3);
+            a.ldx(Size::DW, R2, R6, SKB_TSTAMP);
+            a.alu(ADD, R2, R7);
+            if helper {
+                a.mov(R1, R6);
+                a.movi(R3, BPF_SKB_CLOCK_MONOTONIC);
+                a.call(SKB_SET_TSTAMP);
+                a.jmpi(JNE, R0, 0, shot);
+            } else {
+                a.stx(Size::DW, R6, SKB_TSTAMP, R2);
+            }
+            a.movi(R0, TC_ACT_OK);
+            a.exit();
+            a.bind(shot);
+            a.movi(R0, TC_ACT_SHOT);
+            a.exit();
+            a.finish()
+        }
+
+        /// An Ethernet frame with IPv4 and UDP, 100 bytes.
+        fn frame() -> Vec<u8> {
+            let mut f = [&TEST_RUN_HOST[..], &[2, 0, 0, 0, 0, 1, 8, 0]].concat();
+            f.extend_from_slice(&[0x45, 0, 0, 86, 0, 0, 0x40, 0, 64, 17, 0, 0]);
+            f.extend_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+            f.extend_from_slice(&[0x9c, 0x40, 0x12, 0xb5, 0, 66, 0, 0]);
+            f.resize(100, 0x5a);
+            f
+        }
+
+        fn u64_at(v: &[u8], at: usize) -> u64 {
+            u64::from_ne_bytes(v[at..at + 8].try_into().unwrap())
+        }
+
+        fn u32_at(v: &[u8], at: usize) -> u32 {
+            u32::from_ne_bytes(v[at..at + 4].try_into().unwrap())
+        }
+
+        /// With the capabilities of the service: the programs of the
+        /// controller per tunnel multiply and divide in 64 bits (by a
+        /// register that holds 0: 0), add atomically on fields aligned to
+        /// their size (one that is not, the verifier refuses), read the
+        /// length of a frame on the wire and its segments and move its
+        /// departure time, by a store, and with the helper where the probe
+        /// finds it (5.18 on, else the store: the line `BPF departure time
+        /// on …`); the daemon reads and writes their maps, also in batches.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_controller_s_instructions_and_maps_work() {
+            let (release, version) = kernel();
+            let probe = restricted(probe_tstamp);
+            let way = Tstamp::of(probe.clone());
+            {
+                // (Past the capture of the test's output: the console of
+                // scripts/pi-kernels.sh shows it.)
+                use std::io::Write as _;
+                let how = match &way {
+                    Ok(Tstamp::Helper) => "with its clock (bpf_skb_set_tstamp)".to_string(),
+                    Ok(Tstamp::Store(why)) => format!("by a store ({why})"),
+                    Err(e) => format!("not found out ({e})"),
+                };
+                let _ = writeln!(std::io::stderr(), "BPF departure time on {release}: {how}");
+            }
+            if version >= (5, 18) {
+                assert_eq!(way, Ok(Tstamp::Helper), "{probe:?}");
+            } else {
+                assert!(matches!(way, Ok(Tstamp::Store(_))), "{way:?}");
+            }
+            restricted(|| {
+                let ctl = Map::hash("wl_test_ctl", 4, 16, 64).unwrap();
+                // The interface of the runs: loopback.
+                let one = 1u32.to_ne_bytes();
+                let value = [DELTA.to_ne_bytes(), DIVISOR.to_ne_bytes()].concat();
+                assert_eq!(ctl.lookup(&one), Ok(None));
+                ctl.update(&one, &value).unwrap();
+                assert_eq!(ctl.lookup(&one), Ok(Some(value.clone())));
+                let mut skb = [0u8; SKB_SIZE];
+                skb[usize::try_from(SKB_TSTAMP).unwrap()..][..8].copy_from_slice(&T0.to_ne_bytes());
+                skb[usize::try_from(SKB_WIRE_LEN).unwrap()..][..4]
+                    .copy_from_slice(&WIRE_LEN.to_ne_bytes());
+                skb[usize::try_from(SKB_GSO_SEGS).unwrap()..][..4]
+                    .copy_from_slice(&GSO_SEGS.to_ne_bytes());
+                let variants: &[bool] = if way == Ok(Tstamp::Helper) {
+                    &[false, true]
+                } else {
+                    &[false]
+                };
+                for &helper in variants {
+                    let stat = Map::array("wl_test_stat", 48, 1).unwrap();
+                    let prog = load(&program(&ctl, &stat, helper, 0), "test_ctl").unwrap();
+                    let (run, out) = test_run_skb(&prog, &frame(), &skb, RUNS).unwrap();
+                    assert_eq!(run.ret, 0, "helper {helper}: TC_ACT_OK");
+                    let at = |off: i16| usize::try_from(off).unwrap();
+                    assert_eq!(
+                        u64_at(&out, at(SKB_TSTAMP)),
+                        T0 + u64::from(RUNS) * DELTA,
+                        "helper {helper}"
+                    );
+                    let sums = stat.lookup(&0u32.to_ne_bytes()).unwrap().unwrap();
+                    assert_eq!(u64_at(&sums, 0), u64::from(RUNS * WIRE_LEN));
+                    assert_eq!(u32_at(&sums, 8), RUNS * GSO_SEGS);
+                    let product = u64::from(WIRE_LEN) * 1_000_000 * u64::from(GSO_SEGS);
+                    assert!(product > u64::from(u32::MAX));
+                    assert_eq!(u64_at(&sums, 16), product);
+                    assert_eq!(u64_at(&sums, 24), product / DIVISOR);
+                    assert_eq!(u64_at(&sums, 32), product / 1024);
+                    assert_eq!(u64_at(&sums, 40), 0, "divided by a register of 0");
+                }
+                // A u64 at 12 of the value: refused.
+                let stat = Map::array("wl_test_stat", 48, 1).unwrap();
+                let e = load_program(&program(&ctl, &stat, false, 12), "test_ctl").unwrap_err();
+                assert!(e.message.contains("misaligned"), "{e}");
+                // An entry is created once; the second time it stays.
+                assert_eq!(stat.insert(&0u32.to_ne_bytes(), &[1; 48]), Ok(false));
+                let seven = 7u32.to_ne_bytes();
+                assert_eq!(ctl.insert(&seven, &[7; 16]), Ok(true));
+                assert_eq!(ctl.insert(&seven, &[8; 16]), Ok(false));
+                assert_eq!(ctl.lookup(&seven), Ok(Some(vec![7; 16])));
+
+                // In batches as one by one: a hash with buckets of more
+                // entries than a batch at first takes (41 keys in 64
+                // buckets), an LRU hash in three batches, an array in two.
+                for key in 2..42u32 {
+                    ctl.insert(&key.to_ne_bytes(), &[0; 16]).unwrap();
+                }
+                let sorted = |mut entries: Entries| {
+                    entries.sort();
+                    entries
+                };
+                let all = sorted(ctl.entries().unwrap());
+                assert_eq!(all.len(), 41);
+                assert_eq!(sorted(ctl.lookup_batch().unwrap()), all);
+                assert_eq!(sorted(ctl.lookup_batch_by(1).unwrap()), all);
+                let conn = Map::lru_hash("wl_test_conn", 8, 8, 8192).unwrap();
+                for key in 0..3000u64 {
+                    conn.update(&key.to_ne_bytes(), &(key * 3).to_ne_bytes())
+                        .unwrap();
+                }
+                let all = sorted(conn.entries().unwrap());
+                assert_eq!(all.len(), 3000);
+                assert_eq!(sorted(conn.lookup_batch().unwrap()), all);
+                let array = Map::array("wl_test_array", 8, 3).unwrap();
+                for key in 0..3u32 {
+                    array
+                        .update(&key.to_ne_bytes(), &u64::from(key + 10).to_ne_bytes())
+                        .unwrap();
+                }
+                let want: Entries = (0..3u32)
+                    .map(|k| {
+                        (
+                            k.to_ne_bytes().to_vec(),
+                            u64::from(k + 10).to_ne_bytes().to_vec(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(array.lookup_batch_by(2).unwrap(), want);
+            });
+        }
     }
 }
