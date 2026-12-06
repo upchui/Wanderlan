@@ -430,6 +430,17 @@ is 1.2.x.
   of an older 1.2 does not name its own (the row `<peer> → here` shows
   none) and ignores what this version says.
 
+### `wanderlan kernel` checks what a pacing of the tunnels will need
+
+- Two more lines, for a pacing of the tunnels that nothing uses yet:
+  "Departure times of frames" (as root: whether the BPF programs can give
+  a frame its departure time with its clock, `bpf_skb_set_tstamp`, 5.18
+  and later; else by a store, which does as well) and "Pacing of the
+  tunnels" (the module `sch_fq`, among the modules). Neither is needed:
+  the daemon warns of neither.
+- The service loads `sch_fq` at its start, with the other modules. No
+  qdisc and no program changes.
+
 ## [1.1.0] - 2026-11-30
 
 VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry

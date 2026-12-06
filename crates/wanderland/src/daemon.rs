@@ -4918,12 +4918,14 @@ fn check_kernel(encrypted: bool) -> Vec<String> {
             .iter()
             // (No cake matters only with the setting shape: the status says it
             // then. Without flowtables the breakout works, its status says so;
-            // without BBR the box keeps its TCP, which the status says too.)
+            // without BBR the box keeps its TCP, which the status says too;
+            // no fq: nothing paces the tunnels yet.)
             .filter(|f| {
                 f.verdict == wanderlan_core::kernel::Verdict::Missing
                     && f.name != wanderlan_core::kernel::SHAPER
                     && f.name != wanderlan_core::kernel::FASTPATH
                     && f.name != wanderlan_core::kernel::BBR
+                    && f.name != wanderlan_core::kernel::PACER
             })
             .map(|f| format!("{}: {}", f.name, f.text))
             .collect();

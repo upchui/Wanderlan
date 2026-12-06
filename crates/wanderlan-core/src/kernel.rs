@@ -208,6 +208,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("nf_flow_table_inet", "NF_FLOW_TABLE_INET"),
     ("nft_flow_offload", "NFT_FLOW_OFFLOAD"),
     ("sch_cake", "NET_SCH_CAKE"),
+    ("sch_fq", "NET_SCH_FQ"),
     ("wireguard", "WIREGUARD"),
     ("tcp_bbr", "TCP_CONG_BBR"),
 ];
@@ -215,6 +216,11 @@ pub const MODULES: &[(&str, &str)] = &[
 /// The function of the shapers (`shape`): only of use where the setting is
 /// on, so the daemon names it missing only then.
 pub const SHAPER: &str = "Shaper of the tunnels";
+
+/// The function of the pacing of the tunnels (fq as their root qdisc, for
+/// the controller per tunnel, which nothing runs yet): the daemon does not
+/// warn of it.
+pub const PACER: &str = "Pacing of the tunnels";
 
 /// The function of the fast path of the local breakout
 /// (`breakout_fastpath`): the breakout works without it, so the daemon does
@@ -785,6 +791,25 @@ fn functions(report: &Report) -> Vec<Function> {
                 format!("{}: the setting shape has no effect", missing(&gone)),
             ),
             _ => (verdict, "cake on the tunnels (shape)".into()),
+        },
+    ));
+
+    // The pacing of the tunnels: fq as their root qdisc, which sends every
+    // frame at the departure time its program gave it (the controller per
+    // tunnel; nothing puts fq in place yet).
+    let (verdict, gone) = all(report, &["sch_fq"]);
+    out.push(function(
+        PACER,
+        false,
+        match verdict {
+            Verdict::Missing => (
+                verdict,
+                format!(
+                    "{}: no pacing of the tunnels (not used yet)",
+                    missing(&gone)
+                ),
+            ),
+            _ => (verdict, "fq on the tunnels (not used yet)".into()),
         },
     ));
 
