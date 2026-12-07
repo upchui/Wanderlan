@@ -1411,11 +1411,13 @@ impl ShaperStatus {
     }
 }
 
-/// What the pacer of a tunnel measures of the TCP through it: the blocks of
-/// the tunnel's programs follow every connection (sequence numbers, ACKs,
-/// SACK), the daemon reads their counters every 100 ms. It only measures in
-/// this version. The fields of what it does about it (its phase, the window
-/// it holds) come later, each with a default.
+/// What the pacer of a tunnel measures of the TCP through it and what it
+/// does about it: the blocks of the tunnel's programs follow every
+/// connection (sequence numbers, ACKs, SACK), the daemon reads their
+/// counters every 100 ms and its law decides how much the tunnel may have
+/// in flight (the window), which the programs hold the connections to,
+/// and with wanderlan's fq paced. The fields of the law have a default:
+/// a daemon before 1.3 sends none of them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PacerStatus {
     /// Why it measures nothing: the kernel refused the blocks, there are no
@@ -1489,6 +1491,35 @@ pub struct PacerStatus {
     /// How long the last reading of all connections took (every 5 s, ms).
     #[serde(default)]
     pub reconcile_ms: Option<f64>,
+    /// The law steers the tunnel: the programs hold its connections to
+    /// the window (`None`: a daemon that only measures).
+    #[serde(default)]
+    pub steering: Option<bool>,
+    /// ... and pace them through wanderlan's fq (departure times).
+    #[serde(default)]
+    pub paced: Option<bool>,
+    /// Why it does not steer (`the loss budget is off`, `shape is set: …`,
+    /// `a speed test runs`, `stepped aside: …`, `no TCP through it yet`),
+    /// or, steering, why it does not pace (`no loss over the budget within
+    /// 10 min`, `fq is not in place yet`, `this kernel has no fq qdisc …`,
+    /// `a root qdisc of someone else is on it …`).
+    #[serde(default)]
+    pub why_not: Option<String>,
+    /// The phase of the law: `startup`, `seeded` (the first probe), `refill`
+    /// and `up` (a probe), `down`, `cruise`, `measure` (stepped aside).
+    #[serde(default)]
+    pub phase: Option<String>,
+    /// The window: how much the tunnel may have in flight (bytes).
+    #[serde(default)]
+    pub window_bytes: Option<u64>,
+    /// The edge: 0.98 x what was in flight when a probe lost more than the
+    /// budget allows (bytes; `None` before one did).
+    #[serde(default)]
+    pub edge_bytes: Option<u64>,
+    /// The box's own BBR yields to an outside upload (more headroom,
+    /// probes further apart).
+    #[serde(default)]
+    pub competition: Option<bool>,
 }
 
 impl PacerStatus {
@@ -1555,6 +1586,37 @@ impl PacerStatus {
             out.push_str(&format!("; {note}"));
         }
         out + &self.late_text()
+    }
+
+    /// What the law does, in words (`None`: a daemon that only measures):
+    /// "cruise, window 1.2 MB (edge 1.3 MB), class cubic, paced", "up,
+    /// window 840 KB, class free, competition, window only: fq is not in
+    /// place yet", "off: the loss budget is off".
+    pub fn steering_text(&self) -> Option<String> {
+        let steering = self.steering?;
+        if !steering {
+            let why = self.why_not.as_deref().unwrap_or("measuring only");
+            return Some(format!("off: {why}"));
+        }
+        let mut out = self.phase.clone().unwrap_or_else(|| "steering".to_string());
+        if let Some(window) = self.window_bytes {
+            out.push_str(&format!(", window {}", bytes_text(window)));
+            if let Some(edge) = self.edge_bytes {
+                out.push_str(&format!(" (edge {})", bytes_text(edge)));
+            }
+        }
+        if let Some(class) = &self.class {
+            out.push_str(&format!(", class {class}"));
+        }
+        if self.competition == Some(true) {
+            out.push_str(", competition");
+        }
+        match (self.paced, &self.why_not) {
+            (Some(true), _) => out.push_str(", paced"),
+            (_, Some(why)) => out.push_str(&format!(", window only: {why}")),
+            _ => out.push_str(", window only"),
+        }
+        Some(out)
     }
 
     /// "; ticks late by up to 40 ms" where the tick was 10 ms late or more
@@ -2998,6 +3060,37 @@ mod tests {
             quiet.text(),
             "measuring: 41.2kbit, 1 connection; retransmitted 0.00 % over 60 s (budget off)"
         );
+        // What the law does.
+        assert_eq!(quiet.steering_text(), None);
+        let steered = PacerStatus {
+            steering: Some(true),
+            paced: Some(true),
+            phase: Some("cruise".into()),
+            window_bytes: Some(1_234_567),
+            edge_bytes: Some(1_300_000),
+            class: Some("cubic".into()),
+            ..PacerStatus::default()
+        };
+        assert_eq!(
+            steered.steering_text().unwrap(),
+            "cruise, window 1.2 MB (edge 1.3 MB), class cubic, paced"
+        );
+        let unpaced = PacerStatus {
+            paced: Some(false),
+            why_not: Some("this kernel has no fq qdisc (module sch_fq)".into()),
+            competition: Some(true),
+            ..steered
+        };
+        assert_eq!(
+            unpaced.steering_text().unwrap(),
+            "cruise, window 1.2 MB (edge 1.3 MB), class cubic, competition, window only: this kernel has no fq qdisc (module sch_fq)"
+        );
+        let off = PacerStatus {
+            steering: Some(false),
+            why_not: Some("the loss budget is off".into()),
+            ..PacerStatus::default()
+        };
+        assert_eq!(off.steering_text().unwrap(), "off: the loss budget is off");
     }
 
     /// No first WireGuard handshake while the control port answers: named

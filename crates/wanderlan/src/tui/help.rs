@@ -64,9 +64,10 @@ pub const SECTIONS: &[Section] = &[
                from tunnel port to tunnel port) instead of auto (direct where the other end \
                is reached, else through NAT), or back to auto; only on this box, applied at \
                once, c keeps it. b there sets the loss budget of the tunnel: the share of \
-               retransmitted segments it may have (auto: 0.5 %; 0.1 % to 10 %; or off), which \
-               the row Pacer shows beside what it measures (only measured for now); only on \
-               this box, applied at once.",
+               retransmitted segments it may have (auto: 0.5 %; 0.1 % to 10 %; or off: only \
+               measured), which the pacer holds its TCP to; only on this box, applied at once. \
+               The row Steering shows what the pacer does (its phase, the window, whether fq \
+               paces the tunnel, or why it does not steer), the row Pacer what it measures.",
     },
     Section {
         title: "2 Sites",

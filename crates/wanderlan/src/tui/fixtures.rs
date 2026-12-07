@@ -184,6 +184,7 @@ fn pacer_measuring() -> PacerStatus {
         lag_ms: Some(0.4),
         reconcile_ms: Some(1.1),
         note: None,
+        ..PacerStatus::default()
     }
 }
 
