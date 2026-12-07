@@ -40,6 +40,8 @@
 //! and corrects the sum in flight of each tunnel by what evictions took
 //! from it (the bias), forgets the entries of interfaces that are no
 //! tunnel any more and reads the TCP congestion control of the box again.
+//! Every 5 min a thread of its own writes the seeds into their file (two
+//! fsyncs can take longer on an SD card than the lease lasts).
 //!
 //! The networks feed it their tunnels after each reconcile ([`Pacer::feed`]),
 //! the status reads what it measured and decided ([`Pacer::status`]);
@@ -156,6 +158,21 @@ fn read_seeds(path: &Path) -> BTreeMap<String, Seed> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
+}
+
+/// Writes the seeds `text` into `path`: whether that went (where not, the
+/// log says why).
+fn write_seeds(path: &Path, text: &str) -> bool {
+    match crate::files::write_atomic(path, text) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(
+                "The pacer cannot keep the edges of the tunnels in {}: {e:#}",
+                path.display()
+            );
+            false
+        }
+    }
 }
 
 /// The time of the wall clock (s since 1970).
@@ -377,8 +394,12 @@ struct Core {
     seeds: BTreeMap<String, Seed>,
     seeds_path: Option<PathBuf>,
     seeds_at: u64,
-    /// The seeds as their file has them.
+    /// The seeds as their file has them (or will, once the write in flight
+    /// is done).
     seeds_kept: BTreeMap<String, Seed>,
+    /// The write of the seeds in flight, on a thread of its own: whether it
+    /// went.
+    seeds_writing: Option<JoinHandle<bool>>,
 }
 
 impl Core {
@@ -396,6 +417,7 @@ impl Core {
             seeds_path: None,
             seeds_at: 0,
             seeds_kept: BTreeMap::new(),
+            seeds_writing: None,
         }
     }
 
@@ -466,9 +488,25 @@ impl Core {
         }
     }
 
-    /// Writes the seeds of the tunnels into their file where they changed,
-    /// at most every [`SEEDS_EVERY_NS`] but at the stop (`now`: `None`).
+    /// Writes the seeds of the tunnels into their file where they changed:
+    /// at most every [`SEEDS_EVERY_NS`] on a thread of its own, at the stop
+    /// (`now`: `None`) here, after the write in flight. A write ends with
+    /// two fsyncs, which can take seconds on an SD card: longer than the
+    /// lease of the tunnels, so the ticks never wait for one.
     fn save_seeds(&mut self, now: Option<u64>) {
+        // The write in flight, once it is done (the stop waits for it: both
+        // use one temporary file); where it failed, the next one writes
+        // the seeds again. None begins before.
+        if let Some(writing) = self
+            .seeds_writing
+            .take_if(|writing| now.is_none() || writing.is_finished())
+            && !writing.join().unwrap_or(false)
+        {
+            self.seeds_kept.clear();
+        }
+        if self.seeds_writing.is_some() {
+            return;
+        }
         if let Some(now) = now {
             if now.saturating_sub(self.seeds_at) < SEEDS_EVERY_NS {
                 return;
@@ -486,15 +524,29 @@ impl Core {
         if self.seeds == self.seeds_kept {
             return;
         }
-        let written = serde_json::to_string_pretty(&self.seeds)
-            .map_err(anyhow::Error::from)
-            .and_then(|text| crate::files::write_atomic(&path, &text));
-        match written {
-            Ok(()) => self.seeds_kept = self.seeds.clone(),
-            Err(e) => warn!(
-                "The pacer cannot keep the edges of the tunnels in {}: {e:#}",
-                path.display()
-            ),
+        let text = match serde_json::to_string_pretty(&self.seeds) {
+            Ok(text) => text,
+            Err(e) => {
+                warn!("The pacer cannot keep the edges of the tunnels: {e}");
+                return;
+            }
+        };
+        self.seeds_kept = self.seeds.clone();
+        if now.is_none() {
+            write_seeds(&path, &text);
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("pacer-seeds".into())
+            .spawn(move || write_seeds(&path, &text));
+        match spawned {
+            Ok(writing) => self.seeds_writing = Some(writing),
+            Err(e) => {
+                warn!(
+                    "The pacer cannot keep the edges of the tunnels: no thread to write them: {e}"
+                );
+                self.seeds_kept.clear();
+            }
         }
     }
 
@@ -1889,6 +1941,61 @@ mod tests {
         assert_eq!(ctl.flags, CF_MEASURE);
         t.want_fq(at(2) + lead);
         assert!(!wished());
+    }
+
+    /// The seeds go into their file every 5 min on a thread of their own
+    /// (a write ends with two fsyncs: the ticks never wait for the disk),
+    /// at the stop here; a write that failed is done again by the next.
+    #[test]
+    fn the_seeds_are_written_off_the_tick() {
+        let dir = std::env::temp_dir().join(format!("wl-pacer-seeds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("pacer.json");
+        let maps = Arc::new(FakeMaps::default());
+        let mut core = core(&maps, &[tunnel("v1a2b", IF)]);
+        core.seeds_path = Some(path.clone());
+        let keep = |core: &mut Core, w_hi| {
+            let seed = Seed {
+                w_hi,
+                bhat: 1e6,
+                t: 1.0,
+            };
+            core.tunnels.get_mut("v1a2b").unwrap().seed = Some(seed);
+            BTreeMap::from([("v1a2b".to_string(), seed)])
+        };
+        let written = |core: &Core| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while core
+                .seeds_writing
+                .as_ref()
+                .is_some_and(|w| !w.is_finished())
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let seeds = keep(&mut core, 100_000.0);
+        core.save_seeds(Some(SEEDS_EVERY_NS));
+        let writing = core.seeds_writing.as_ref().expect("a thread writes them");
+        assert_eq!(writing.thread().name(), Some("pacer-seeds"));
+        written(&core);
+        assert_eq!(read_seeds(&path), seeds);
+        // Not again within 5 min; at the stop, here.
+        let seeds = keep(&mut core, 120_000.0);
+        core.save_seeds(Some(SEEDS_EVERY_NS + 1));
+        assert!(core.seeds_writing.is_none());
+        core.save_seeds(None);
+        assert_eq!(read_seeds(&path), seeds);
+        // A write that failed (no directory where the file is).
+        let seeds = keep(&mut core, 130_000.0);
+        core.seeds_path = Some(path.join("pacer.json"));
+        core.save_seeds(Some(2 * SEEDS_EVERY_NS));
+        written(&core);
+        core.seeds_path = Some(path.clone());
+        core.save_seeds(Some(3 * SEEDS_EVERY_NS));
+        written(&core);
+        assert_eq!(read_seeds(&path), seeds);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A map that fails: the status notes why, the thread goes on, the
