@@ -725,9 +725,11 @@ user space; the end points keep their TCP.
   the box's own BBR sends, 15 % while that yields to an upload outside the
   tunnel (the competition mode: it found that the line got slower while
   it gave way for a while). A cruise that loses more than the budget sets
-  a lower bound from what was in flight then; where the round trip grows
-  without loss (a queue in front of the line), knee tests step the window
-  back as long as the rate holds.
+  a lower bound from what was in flight then (where the box's own BBR
+  loses more than the budget below the window, the line got slower: the
+  next probe comes all the same and finds the edge from what BBR had in
+  flight); where the round trip grows without loss (a queue in front of
+  the line), knee tests step the window back as long as the rate holds.
 * **The start**: a tunnel's law starts with its first connection: at the
   last edge of the tunnel less the headroom where that is under an hour
   old (the edges are kept in `pacer.json` in the state directory, over a

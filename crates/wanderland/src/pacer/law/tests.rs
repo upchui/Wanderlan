@@ -15,6 +15,12 @@
 //! outside upload beside the box's bbr (the yield test and the competition
 //! mode, with its times shortened), and stepping aside (a tunnel without
 //! loss or queue measures only, a loss over the budget makes it act).
+//!
+//! Where the port decides otherwise on purpose, the records never meet the
+//! case, and tests of their own show it: a queue makes a law that stepped
+//! aside act again, and the model of `budget` at 1 %, where the box's bbr
+//! stays under 0.8 x a window that no longer binds it, is held to the
+//! budget.
 
 use serde_json::Value;
 
@@ -227,6 +233,136 @@ fn a_queue_makes_a_law_that_stepped_aside_act_again() {
         events.first().map(String::as_str),
         Some("act"),
         "{events:?}"
+    );
+}
+
+/// The model of the record `budget` in a closed loop, as the prototype's
+/// recorder runs it: the box's own bbr with 2 x the BDP of the line in
+/// flight, whatever it loses; a FIFO of 125 kB at 100 Mbit/s and 20 ms
+/// that drops to 60 % at 10 s; the window the programs hold it to, the
+/// cut of a probe, the retransmissions of a connection counted only at
+/// 0.8 x its cap. What the law decided in each of `ticks`, with the
+/// segments sent and all those sent again.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_cmp
+)]
+fn bbr_on_a_line_that_drops(budget: f64, ticks: u32) -> Vec<(TickOut, u64, u64)> {
+    const MSS: f64 = 1448.0;
+    let (r0, buf) = (0.02, 125e3);
+    let params = Params {
+        step_aside: true,
+        ..Params::default()
+    };
+    let start = Start {
+        mss: MSS,
+        budget,
+        probe_rtt: Some(r0),
+        last_w_hi: Some(367_500.0),
+        last_w_hi_age: Some(100.0),
+        ..Start::default()
+    };
+    let mut law = Law::new(params, start, Rng::new(11));
+    let mut noise = Rng::new(12_345);
+    let round = |x: f64, digits: i32| (x * 10_f64.powi(digits)).round() / 10_f64.powi(digits);
+    let mut c = 12.5e6;
+    let (mut rabs, mut f_prev) = (0, 0.0_f64);
+    let (mut cut, mut cut_pending) = (None::<f64>, None);
+    let (mut generation, mut at_gen, mut segs, mut h_cut) = (law.generation, 0, 3, 0.93);
+    let mut out = Vec::new();
+    for k in 1..=ticks {
+        if k == 100 {
+            c = 7.5e6;
+        }
+        let mut w = if law.act { law.w } else { INF };
+        if let Some(cut) = cut {
+            w = w.min(cut);
+        }
+        let f = (2.0 * c * r0).min(w).trunc();
+        let bdp = c * r0;
+        let lost = ((f - bdp - buf).max(0.0) / MSS) as u64;
+        let bg = u64::from(k % 37 == 0);
+        let rate = c * (f / bdp).min(1.0) * (1.0 + 0.03 * (2.0 * noise.random() - 1.0));
+        let delivered = (rate * 0.1).trunc();
+        let rtt = round(r0 + (f - bdp).max(0.0) / c, 5);
+        let sent = (delivered / MSS) as u64 + lost;
+        let ctl = if law.act && f >= 0.8 * w { lost } else { 0 };
+        rabs += ctl + bg;
+        let mut at_allow = if w == INF {
+            0.0
+        } else if f >= 0.97 * w {
+            1.0
+        } else {
+            round((f / w).min(1.0), 3)
+        };
+        if at_allow < 0.97 {
+            at_allow = round(at_allow * 0.5, 3);
+        }
+        let (cut_gen, cut_inflight) = cut_pending
+            .take()
+            .map_or((None, 0.0), |(g, f)| (Some(g), f));
+        if law.act && law.phase.probes() && cut.is_none() && rabs.saturating_sub(at_gen) >= segs {
+            cut = Some((f * h_cut).trunc());
+            cut_pending = Some((generation, f));
+        }
+        let pk = f.max(f_prev);
+        let o = law.tick(&TickIn {
+            t: f64::from(k) / 10.0,
+            dt: 0.1,
+            delivered,
+            inflight: f,
+            inflight_pk: pk,
+            inflight_now: f,
+            rtt_sum: rtt,
+            rtt_cnt: 1,
+            rtt_min: rtt,
+            sent_segs: sent,
+            retrans_ctl: ctl + bg,
+            retrans_all: lost + bg,
+            retrans_ctl_abs: rabs,
+            n_bulk: 1,
+            at_allow,
+            cut_gen,
+            cut_inflight,
+            free: true,
+            ..TickIn::default()
+        });
+        if o.generation != generation {
+            generation = o.generation;
+            (cut, cut_pending) = (None, None);
+        }
+        (at_gen, segs, h_cut) = (o.retrans_at_gen, o.cut_segs, o.h_cut);
+        f_prev = f;
+        out.push((o, sent, lost + bg));
+    }
+    out
+}
+
+/// The box's own bbr under a window that no longer binds it (its edge
+/// from before the line got slower), at the budget of `auto`: bbr keeps
+/// 2 x its BDP in flight, 0.8 x the window, and loses 3 % of what it
+/// sends; none of it is counted (only at 0.8 x its cap), and its ACKs are
+/// not at its allowance. The law probes all the same, UP's lossy stall
+/// sets the edge from bbr's own in flight, and the window binds it again:
+/// the second half loses no more than the budget (3.2 % without the
+/// probe, as law3 runs it).
+#[test]
+fn the_box_s_bbr_under_a_stale_window_is_held_to_the_budget() {
+    let ticks = bbr_on_a_line_that_drops(0.01, 300);
+    let said = |what: &str| {
+        ticks
+            .iter()
+            .position(|(o, ..)| o.events.iter().any(|e| e == what))
+            .map(|i| i + 1)
+    };
+    assert!(said("edge from the lossy stall").is_some_and(|k| k > 100));
+    let (sent, lost) = ticks[150..]
+        .iter()
+        .fold((0, 0), |(sent, lost), (_, s, l)| (sent + s, lost + l));
+    assert!(
+        float(lost) <= 0.01 * float(sent),
+        "{lost} of {sent} sent again"
     );
 }
 

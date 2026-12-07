@@ -13,7 +13,11 @@
 //! stepped aside would never act again), and while it measures only, a
 //! queue counts without connections at their allowance (else only a
 //! tick that lost more than the budget brought it back, which the loss
-//! events of a CUBIC upload on a fast line never are).
+//! events of a CUBIC upload on a fast line never are). And the cruise of
+//! the box's own BBR probes where all its retransmissions over a second
+//! are more than the budget while those it counts are not (a bbr under
+//! 0.8 x a window that no longer binds it: law3 cruised on beside its
+//! loss).
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
 //! 0.98 x the data in flight when a probe ended on loss), a lower one for
@@ -481,11 +485,14 @@ pub struct Start {
 }
 
 /// A tick of the ones that hold the last second (and the knee test's
-/// two): what the W_lo rule, the knee test and the rate before UP read.
+/// two): what the W_lo rule, the knee test and the rate before UP read;
+/// besides the controlled retransmissions (`l`) all of them, less the
+/// D-SACKed ones (`lall`).
 #[derive(Debug, Clone, Copy)]
 struct Win1 {
     t: f64,
     l: u64,
+    lall: u64,
     sent: u64,
     f: f64,
     at_allow: f64,
@@ -1405,6 +1412,7 @@ impl Law {
         self.win1.push_back(Win1 {
             t,
             l,
+            lall: x.retrans_all.saturating_sub(x.dsack_all),
             sent: x.sent_segs,
             f,
             at_allow: x.at_allow,
@@ -1840,7 +1848,22 @@ impl Law {
             let target = self.target();
             self.set_w(target);
         }
-        if t >= self.t_probe && x.at_allow >= 0.5 && self.kt.is_none() {
+        // The box's own bbr below 0.8 x its cap (a W that no longer binds
+        // it: an edge from before the line got slower) loses more than the
+        // budget unseen: a connection's retransmissions are counted only
+        // at 0.8 x its cap, and its ACKs are not at its allowance, so
+        // neither the W_lo rule nor a probe came, and the cruise lost 3 %
+        // for good where the line dropped to 60 %. Over a second that lost
+        // more than the budget in all it probes all the same (unlike law3):
+        // UP's lossy stall sets the edge from bbr's own peak, and W binds
+        // it from then on. W_lo stays with the controlled losses (L-F1:
+        // the background never moves it).
+        let lossy = self.cls == Class::Free
+            && full
+            && s1 > 0
+            && float(l1) / float(s1) <= self.budget
+            && float(w1.iter().map(|e| e.lall).sum::<u64>()) / float(s1) > self.budget;
+        if t >= self.t_probe && (x.at_allow >= 0.5 || lossy) && self.kt.is_none() {
             self.refill(ev);
         }
     }
