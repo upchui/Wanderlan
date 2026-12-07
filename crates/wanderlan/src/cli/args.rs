@@ -35,8 +35,11 @@ pub enum Command {
     /// Show the state of this site and its peers.
     ///
     /// This site, all known sites with role and link, the tunnel
-    /// neighbours, what the BPF programs counted (frames split, Packet Too
-    /// Big sent, frames dropped for the mappings), how they get at the
+    /// neighbours (each with what the pacer of its tunnel measures of the
+    /// TCP through it: rate, round trip, bytes in flight, connections, and
+    /// the retransmissions beside the loss budget; in `--json`: `pacer`),
+    /// what the BPF programs counted (frames split, Packet Too Big sent,
+    /// frames dropped for the mappings), how they get at the
     /// frames (directly or through helpers, why, and those that fell back),
     /// where they hang (TCX links or filters of cls_bpf, and why) and each
     /// program per interface and direction with what it does (in `--json`:

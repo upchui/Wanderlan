@@ -334,6 +334,9 @@ pub(crate) async fn status(socket: &Path, json: bool) -> Result<ExitCode> {
         if let Some(shaper) = &p.shaper {
             println!("  shaper: {}", shaper.text());
         }
+        if let Some(pacer) = &p.pacer {
+            println!("  pacer: {}", pacer.text());
+        }
         if let Some(note) = p.storm_note() {
             println!("  broadcasts dropped (storm): {note}");
         }
