@@ -32,7 +32,8 @@
 //! from under a queue in fq: a frame without a time would pass those of
 //! its connection that wait); when the law stops acting, PACE stays
 //! through the drain, and the wish is withdrawn once what waits in fq
-//! with a time is gone (the lead limit later). Without fq (no loss over
+//! with a time is gone (the latest time the programs wrote until then
+//! has passed, and the deadline of their drain). Without fq (no loss over
 //! the budget lately, no `sch_fq`, a root qdisc of someone else) the law
 //! sets the windows only.
 //!
@@ -690,16 +691,10 @@ impl Core {
 
     /// The stop at `now`: the programs of every tunnel act and measure no
     /// more; the thread waits until what waits in fq with a departure time
-    /// left (the longest lead limit of a tunnel that paced), then keeps the
-    /// seeds.
+    /// left (the latest drain of a tunnel that paced, at most fq's horizon:
+    /// fq holds no frame longer), then keeps the seeds.
     fn stop(&mut self, now: u64) {
         let mut cleared = 0;
-        let drain = self
-            .tunnels
-            .values()
-            .filter(|t| t.timed)
-            .map(|t| t.lead_max_ns)
-            .max();
         for (device, tunnel) in &mut self.tunnels {
             match tunnel.stop(&*self.maps, now) {
                 Ok(()) => cleared += 1,
@@ -709,8 +704,16 @@ impl Core {
         if cleared > 0 {
             info!("The pacer stopped the measuring of {cleared} tunnels");
         }
-        if let Some(ns) = drain {
-            std::thread::sleep(Duration::from_nanos(u64::from(ns)));
+        let horizon = u64::from(FqOptions::default().horizon_us).saturating_mul(1_000);
+        let drain = self
+            .tunnels
+            .values()
+            .map(|t| t.drain_end.saturating_sub(now))
+            .max()
+            .unwrap_or(0)
+            .min(horizon);
+        if drain > 0 {
+            std::thread::sleep(Duration::from_nanos(drain));
         }
         self.save_seeds(None);
     }
@@ -932,11 +935,18 @@ struct Tunnel {
     lost_at: Option<u64>,
     /// ... and whether that was within it, as of the last tick.
     pace_ok: bool,
-    /// Departure times were written last (ON and PACE), and when that
-    /// stopped (ns): what waits in fq with one left by then plus the lead
-    /// limit.
+    /// Departure times were written last (ON and PACE), and once that
+    /// stopped, when what waits in fq with one has left (ns): the latest
+    /// time the programs wrote, or the deadline of their drain (`off_ns`
+    /// and the lead limit), whichever is later. Fixed when it stops (but
+    /// for a larger lead limit since): the latest time as the programs
+    /// keep it goes on growing under PACE with every frame, a
+    /// millisecond ahead of now.
     timed: bool,
-    timed_off_ns: u64,
+    drain_end: u64,
+    /// The control computed last stopped the departure times: the latest
+    /// one written is read right after its write ([`Tunnel::write`]).
+    drain_began: bool,
     /// What it asks of fq (`None`: nothing).
     fq: Option<FqOptions>,
     /// The seed of its next law: its last edge.
@@ -972,7 +982,8 @@ impl Tunnel {
             lost_at: None,
             pace_ok: false,
             timed: false,
-            timed_off_ns: 0,
+            drain_end: 0,
+            drain_began: false,
             fq: None,
             seed,
             stopped: false,
@@ -1052,8 +1063,7 @@ impl Tunnel {
                 .lost_at
                 .is_some_and(|at| now.saturating_sub(at) <= aside_ns);
         let ctl = self.ctl(estimates.as_ref(), now);
-        maps.set_ctl(self.spec.ifindex, &ctl)?;
-        self.epoch = ctl.epoch;
+        self.write(maps, &ctl)?;
         self.want_fq(now);
         if let Some(e) = estimates {
             self.idle = if e.busy { 0 } else { self.idle + 1 };
@@ -1157,10 +1167,9 @@ impl Tunnel {
         // Departure times where fq is there and the tunnel lost more than
         // its budget lately (DESIGN 1.7). Once the programs write them, they
         // go on while the law acts, and PACE stays through the drain after
-        // (the lead limit since they stopped): a frame without a time would
-        // pass those of its connection that still wait in fq.
-        let draining = self.timed_off_ns > 0
-            && now.saturating_sub(self.timed_off_ns) < u64::from(self.lead_max_ns);
+        // (until the latest time written has passed): a frame without a
+        // time would pass those of its connection that still wait in fq.
+        let draining = !self.timed && now < self.drain_end;
         let pace = self.spec.paced && (self.pace_ok || self.timed || draining);
         let mut flags = if pace { CF_PACE } else { 0 };
         if on {
@@ -1176,9 +1185,8 @@ impl Tunnel {
             self.off_ns = now;
         }
         self.on_prev = Some(on);
-        if self.timed && !(on && pace) {
-            self.timed_off_ns = now;
-        }
+        let began = self.timed && !(on && pace);
+        self.drain_began |= began;
         self.timed = on && pace;
         if let Some(e) = e
             && d.generation != self.generation
@@ -1212,7 +1220,16 @@ impl Tunnel {
             .filter(|l| *l != 0.0)
             .unwrap_or(LEAD_RAMP);
         let hold = d.note.map(|n| n.hold).filter(|h| *h != 0.0).unwrap_or(HOLD);
-        self.lead_max_ns = u32_of(lead * 1e9);
+        let mut lead_max_ns = u32_of(lead * 1e9);
+        if !self.timed && (began || draining) {
+            // The drain behind what waits goes on with the lead limit it
+            // began with (a decision without a law has a shorter one), up
+            // to its deadline, and ends no earlier.
+            lead_max_ns = lead_max_ns.max(self.lead_max_ns);
+            let deadline = self.off_ns.saturating_add(u64::from(lead_max_ns));
+            self.drain_end = self.drain_end.max(deadline);
+        }
+        self.lead_max_ns = lead_max_ns;
         let share = |x: u64| u32::try_from(x).unwrap_or(u32::MAX);
         TunCtl {
             lease_ns: now.saturating_add(LEASE_NS),
@@ -1293,8 +1310,7 @@ impl Tunnel {
                 })
             }
             None => {
-                let drained = !self.timed
-                    && now.saturating_sub(self.timed_off_ns) >= u64::from(self.lead_max_ns);
+                let drained = !self.timed && now >= self.drain_end;
                 if drained { None } else { self.fq }
             }
         };
@@ -1309,8 +1325,27 @@ impl Tunnel {
     fn stop(&mut self, maps: &dyn PacerMaps, now: u64) -> Result<(), String> {
         self.stopped = true;
         let ctl = self.ctl(None, now);
-        maps.set_ctl(self.spec.ifindex, &ctl)?;
+        self.write(maps, &ctl)
+    }
+
+    /// Writes the control `ctl` into the programs. Where it stopped their
+    /// departure times, the drain lasts at least until the latest time they
+    /// wrote, as they keep it right after the write: a frame of a capped
+    /// connection waits at the line rate behind its queue, past the lead
+    /// limit, and one timed while the control was decided counts too.
+    fn write(&mut self, maps: &dyn PacerMaps, ctl: &TunCtl) -> Result<(), String> {
+        maps.set_ctl(self.spec.ifindex, ctl)?;
         self.epoch = ctl.epoch;
+        if self.drain_began {
+            self.drain_began = false;
+            match maps.state(self.spec.ifindex) {
+                Ok(state) => {
+                    let t_hi = state.map_or(0, |s| s.t_hi);
+                    self.drain_end = self.drain_end.max(t_hi);
+                }
+                Err(e) => debug!("pacer: the latest departure time is not known: {e}"),
+            }
+        }
         Ok(())
     }
 
@@ -1959,6 +1994,74 @@ mod tests {
         let ctl = t.ctl(None, at(2) + lead);
         assert_eq!(ctl.flags, CF_MEASURE);
         t.want_fq(at(2) + lead);
+        assert!(!wished());
+    }
+
+    /// The drain lasts until the latest departure time the programs wrote
+    /// has passed (a capped connection waits at the line rate behind its
+    /// queue, past the lead limit), as they kept it when their times
+    /// stopped: under PACE every frame raises it to a millisecond ahead,
+    /// read again it would never pass. A decision without a law (the
+    /// budget off) has a shorter lead limit: the drain keeps the one it
+    /// began with, the programs too, and ends no earlier.
+    #[test]
+    fn the_drain_lasts_until_what_waits_left() {
+        let device = "v1late";
+        let maps = FakeMaps::default();
+        let paced = PacerTunnel {
+            paced: true,
+            ..tunnel(device, IF)
+        };
+        let mut t = Tunnel::new(paced, "default", None);
+        t.d = Decision {
+            on: true,
+            note: Some(Note {
+                retrans_at_gen: 0,
+                lead_max: 0.165,
+                lead_ramp: 0.108,
+                hold: 1.0,
+                fq_limit: 10_000,
+                fq_flow_limit: 1_000,
+            }),
+            ..Decision::off(WHY_NO_TCP)
+        };
+        let wished = || pacer_fq::wanted().contains_key(device);
+        let tick = |t: &mut Tunnel, now: u64| {
+            let ctl = t.ctl(None, now);
+            t.write(&maps, &ctl).unwrap();
+            t.want_fq(now);
+            ctl
+        };
+        t.pace_ok = true;
+        assert_eq!(tick(&mut t, at(0)).flags, CF_ON | CF_PACE);
+        assert!(wished());
+        // The latest time written: 300 ms ahead, behind a capped queue.
+        let state = |t_hi| TunState {
+            t_hi,
+            ..TunState::default()
+        };
+        let end = at(1) + 300_000_000;
+        maps.put_state(IF, &state(end));
+        t.d = Decision::off(WHY_BUDGET_OFF);
+        t.pace_ok = false;
+        let ctl = tick(&mut t, at(1));
+        assert_eq!(
+            (ctl.flags, ctl.off_ns, ctl.lead_max),
+            (CF_MEASURE | CF_PACE, at(1), 165_000_000)
+        );
+        assert!(wished());
+        // Frames without a time of their own raise it on.
+        maps.put_state(IF, &state(end + 1_048_576));
+        for now in [at(1) + 165_000_000, end - 1] {
+            let ctl = tick(&mut t, now);
+            assert_eq!(
+                (ctl.flags, ctl.lead_max),
+                (CF_MEASURE | CF_PACE, 165_000_000)
+            );
+            assert!(wished(), "what waits in fq drains first");
+        }
+        let ctl = tick(&mut t, end);
+        assert_eq!((ctl.flags, ctl.lead_max), (CF_MEASURE, 20_000_000));
         assert!(!wished());
     }
 

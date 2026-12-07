@@ -765,7 +765,8 @@ details of the terminal UI in the row `Steering`: the phase (`startup`;
 competition mode, and `paced` or `window only: …` with why fq does not
 pace it; or `off: …` with why it does not steer. At its stop the daemon
 clears the steering of every tunnel and waits until nothing waits in fq
-with a departure time (at most 0.4 s), then keeps the edges.
+with a departure time (at most 1 s, the horizon of fq), then keeps the
+edges.
 
 ## Loops
 

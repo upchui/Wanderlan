@@ -517,9 +517,9 @@ is 1.2.x.
   …`; or `off: …` with why it does not steer. A daemon before shows no
   such line.
 - At its stop the daemon clears the steering of every tunnel and waits
-  until nothing waits in fq with a departure time (at most 0.4 s). The
-  lease of 3 s stays: a daemon that hangs leaves no tunnel steered for
-  longer.
+  until nothing waits in fq with a departure time (at most 1 s, the
+  horizon of fq). The lease of 3 s stays: a daemon that hangs leaves no
+  tunnel steered for longer.
 
 ## [1.1.0] - 2026-11-30
 
