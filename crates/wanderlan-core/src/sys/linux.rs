@@ -238,7 +238,7 @@ impl TcOps for LinuxSystem {
     fn direct_refused(&self) -> std::collections::BTreeSet<u32> {
         self.net.direct_refused()
     }
-    fn hooks_refused(&self) -> std::collections::BTreeSet<u32> {
+    fn hooks_refused(&self) -> std::collections::BTreeMap<u32, String> {
         self.net.hooks_refused()
     }
     async fn hook_counts(&self) -> SysResult<BTreeMap<(u32, Count), u64>> {

@@ -166,11 +166,13 @@ pub(super) fn hook_changes(
                     }
                     let same = have.and_then(|h| h.hash) == Some(spec.hash());
                     // (With the map of a daemon before; the drops of the
-                    // broadcasts count into that of its counters.)
+                    // broadcasts count into that of its counters. The
+                    // pacer reads only the maps of this daemon.)
                     let maps = spec.learn.is_some()
                         || uses_routers6(&spec.breakout)
                         || spec.neigh.is_some()
-                        || spec.storm.is_some();
+                        || spec.storm.is_some()
+                        || spec.pacer;
                     let rebind = maps && !have.is_some_and(|h| h.own);
                     let set = (!same || rebind).then(|| Change::SetHook {
                         dev: dev(),

@@ -74,6 +74,9 @@ use crate::topology::is_tunnel_name;
 pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out = hooks_of(desired, actual);
     for spec in out.values_mut() {
+        if without_pace(spec, actual) {
+            spec.pacer = false;
+        }
         if without_neigh(spec, actual) {
             spec.neigh = None;
         }
@@ -98,10 +101,28 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
 }
 
 /// True if the kernel refused the program of `spec` (the helper variant)
+/// with the blocks of the pacer ([`pace_refused`]): it is loaded without
+/// them, before anything else of it is left out.
+fn without_pace(spec: &HookSpec, actual: &Actual) -> bool {
+    spec.pacer && pace_refused(spec, actual).is_some()
+}
+
+/// Why the kernel refused the program of `spec` (the helper variant, with
+/// the blocks of the pacer; [`Actual::hooks_refused`]): that program, or
+/// the blocks alone in its direction ([`HookSpec::measuring`]; also where
+/// there are no maps for them), which it then refuses in every program.
+fn pace_refused<'a>(spec: &HookSpec, actual: &'a Actual) -> Option<&'a String> {
+    let refused = &actual.hooks_refused;
+    refused
+        .get(&spec.hash())
+        .or_else(|| refused.get(&HookSpec::measuring(spec.direction).hash()))
+}
+
+/// True if the kernel refused the program of `spec` (the helper variant)
 /// that learns the devices ([`Actual::hooks_refused`]): it is loaded
 /// without that.
 fn without_neigh(spec: &HookSpec, actual: &Actual) -> bool {
-    spec.neigh.is_some() && actual.hooks_refused.contains(&spec.hash())
+    spec.neigh.is_some() && actual.hooks_refused.contains_key(&spec.hash())
 }
 
 /// The program of a tunnel with the split horizon (`spec`, the helper
@@ -111,7 +132,7 @@ fn without_neigh(spec: &HookSpec, actual: &Actual) -> bool {
 /// (its cake has one tin then) or limit of the broadcasts there. `None`
 /// for any other, and where there is nothing to leave out.
 fn reduced(spec: &HookSpec, actual: &Actual) -> Option<HookSpec> {
-    if spec.split.is_empty() || !actual.hooks_refused.contains(&spec.hash()) {
+    if spec.split.is_empty() || !actual.hooks_refused.contains_key(&spec.hash()) {
         return None;
     }
     let less = HookSpec {
@@ -127,7 +148,15 @@ fn reduced(spec: &HookSpec, actual: &Actual) -> Option<HookSpec> {
 /// reduced to their split horizon ([`reduced`]), and of those that run
 /// without the learning of the devices ([`without_neigh`]), one line each.
 pub fn reduced_notes(desired: &Desired, actual: &Actual) -> Vec<String> {
-    let all = hooks_of(desired, actual);
+    let all: BTreeMap<(String, Direction), HookSpec> = hooks_of(desired, actual)
+        .into_iter()
+        .map(|(key, mut spec)| {
+            if without_pace(&spec, actual) {
+                spec.pacer = false;
+            }
+            (key, spec)
+        })
+        .collect();
     let mut out: Vec<String> = all
         .iter()
         .filter(|(_, spec)| without_neigh(spec, actual))
@@ -163,6 +192,51 @@ pub fn reduced_notes(desired: &Desired, actual: &Actual) -> Vec<String> {
                 "The program of the tunnel{peer} ({name}) was refused by the kernel; only its split horizon is loaded ({without})"
             )
         }));
+    out
+}
+
+/// Why the programs of a tunnel measure nothing for the pacer, by the name
+/// of its interface ([`crate::sys::pacer::set_missing`]): this kernel runs
+/// no programs of wanderlan, there are no maps for the measuring
+/// ([`crate::sys::pacer::NO_MAPS`]), or the kernel refused the program of
+/// the tunnel with it (the reason of the first refused, outgoing before
+/// incoming; [`without_pace`]).
+pub fn pacer_notes(desired: &Desired, actual: &Actual) -> BTreeMap<String, String> {
+    let tunnels = desired
+        .tunnels
+        .iter()
+        .filter(|t| actual.links.contains_key(&t.name));
+    if let Some(why) = &actual.bpf_unavailable {
+        return tunnels
+            .map(|t| {
+                (
+                    t.name.clone(),
+                    format!("no BPF programs on this kernel: {why}"),
+                )
+            })
+            .collect();
+    }
+    let all = hooks_of(desired, actual);
+    let mut out = BTreeMap::new();
+    for direction in [Direction::Egress, Direction::Ingress] {
+        for ((name, _), spec) in all.iter().filter(|((_, d), _)| *d == direction) {
+            if !spec.pacer || out.contains_key(name) {
+                continue;
+            }
+            let Some(why) = pace_refused(spec, actual) else {
+                continue;
+            };
+            let note = if why.starts_with(crate::sys::pacer::NO_MAPS) {
+                why.clone()
+            } else {
+                let why = why.strip_prefix("load the BPF program: ").unwrap_or(why);
+                format!(
+                    "the kernel refused the program of {name} with the measuring of the pacer ({why}); it runs without it"
+                )
+            };
+            out.insert(name.clone(), note);
+        }
+    }
     out
 }
 
@@ -216,6 +290,12 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
                 .or_insert_with(|| HookSpec::new(Direction::Egress))
                 .prio
                 .clone_from(&tunnel.priority);
+        }
+        // The measuring of the pacer, of every tunnel, both ways.
+        for direction in [Direction::Ingress, Direction::Egress] {
+            out.entry((tunnel.name.clone(), direction))
+                .or_insert_with(|| HookSpec::new(direction))
+                .pacer = true;
         }
         let through_nat = FixedRule {
             port: tunnel.params.port,
@@ -823,13 +903,17 @@ mod tests {
         d.frag.insert(tunnel.clone(), 1446);
         let hooks = hooks(&d, &actual(&d, &[]));
         let keys: Vec<(&str, Direction)> = hooks.keys().map(|(n, d)| (n.as_str(), *d)).collect();
-        assert_eq!(
-            keys,
-            [
-                ("ens19", Direction::Ingress),
-                ("ens19", Direction::Egress),
-                (tunnel.as_str(), Direction::Egress)
-            ]
+        // Every tunnel measures for its pacer, both ways.
+        let mut want = vec![("ens19", Direction::Ingress), ("ens19", Direction::Egress)];
+        for t in &d.tunnels {
+            want.extend([Direction::Ingress, Direction::Egress].map(|d| (t.name.as_str(), d)));
+        }
+        want.sort();
+        assert_eq!(keys, want);
+        assert!(
+            hooks
+                .iter()
+                .all(|((name, _), spec)| spec.pacer == (name != "ens19"))
         );
         let ingress = &hooks[&("ens19".to_string(), Direction::Ingress)];
         assert_eq!(
@@ -864,7 +948,12 @@ mod tests {
         }
         d.frag.insert(tunnel.clone(), 1446);
         let hooks = hooks(&d, &actual(&d, &[]));
-        assert_eq!(hooks.len(), 2, "only that tunnel has an MSS: {hooks:?}");
+        assert!(
+            hooks
+                .iter()
+                .all(|((name, _), spec)| spec.mss.is_some() == (*name == tunnel)),
+            "only that tunnel has an MSS: {hooks:?}"
+        );
         let ingress = &hooks[&(tunnel.clone(), Direction::Ingress)];
         assert_eq!(
             (ingress.mss, ingress.frag),
@@ -991,8 +1080,9 @@ mod tests {
         );
         assert!(
             hooks
-                .keys()
-                .all(|(_, direction)| *direction == Direction::Egress),
+                .iter()
+                .all(|((_, direction), spec)| *direction == Direction::Egress
+                    || spec.split.is_empty()),
             "only on the way out: {hooks:?}"
         );
         // A tunnel that is not there yet: none for it, and none from it.
@@ -1478,21 +1568,95 @@ mod tests {
     }
 
     #[test]
-    fn nothing_to_do_no_program() {
-        // heim maps nothing; a tunnel that is not there gets none.
+    fn with_nothing_else_to_do_the_tunnels_only_measure() {
+        // heim maps nothing: its tunnels measure for their pacer, both
+        // ways; a tunnel that is not there gets none.
         let mut d = desired("heim");
-        assert!(hooks(&d, &actual(&d, &[])).is_empty());
+        let all = hooks(&d, &actual(&d, &[]));
+        assert_eq!(all.len(), 2 * d.tunnels.len());
+        for spec in all.values() {
+            let only = HookSpec {
+                pacer: true,
+                count: true,
+                ..HookSpec::new(spec.direction)
+            };
+            assert_eq!(spec, &only);
+        }
         let mut there = actual(&d, &[]);
         let tunnel = d.tunnels[0].name.clone();
         there.links.remove(&tunnel);
-        d.frag.insert(tunnel, 1446);
-        assert!(hooks(&d, &there).is_empty());
+        d.frag.insert(tunnel.clone(), 1446);
+        let all = hooks(&d, &there);
+        assert_eq!(all.len(), 2 * (d.tunnels.len() - 1));
+        assert!(all.keys().all(|(name, _)| *name != tunnel));
         // Without BPF: none at all.
         let d = desired("haus3");
         let mut there = actual(&d, &[]);
         assert!(!hooks(&d, &there).is_empty());
         there.bpf_unavailable = Some("no BPF".into());
         assert!(hooks(&d, &there).is_empty());
+    }
+
+    #[test]
+    fn a_tunnel_runs_without_the_measuring_the_kernel_refused() {
+        let mut d = desired("haus3");
+        let tunnel = d.tunnels[0].name.clone();
+        d.frag.insert(tunnel.clone(), 1446);
+        let there = actual(&d, &[]);
+        let all = hooks(&d, &there);
+        let (out, into) = (
+            (tunnel.clone(), Direction::Egress),
+            (tunnel.clone(), Direction::Ingress),
+        );
+        assert!(all[&out].pacer && all[&into].pacer);
+        assert!(pacer_notes(&d, &there).is_empty());
+        // Its program out: only the blocks go, from that program alone.
+        let why =
+            "load the BPF program: Permission denied (os error 13) (R4 min value is negative)";
+        let mut refused = there.clone();
+        refused.hooks_refused = [(all[&out].hash(), why.to_string())].into();
+        let less = hooks(&d, &refused);
+        let without = HookSpec {
+            pacer: false,
+            ..all[&out].clone()
+        };
+        assert_eq!(less[&out], without);
+        assert_eq!(less[&into], all[&into]);
+        assert!(
+            less.iter()
+                .all(|(key, spec)| key == &out || spec.pacer == all[key].pacer)
+        );
+        assert!(reduced_notes(&d, &refused).is_empty());
+        assert_eq!(
+            pacer_notes(&d, &refused),
+            [(
+                tunnel.clone(),
+                format!(
+                    "the kernel refused the program of {tunnel} with the measuring of the pacer (Permission denied (os error 13) (R4 min value is negative)); it runs without it"
+                )
+            )]
+            .into()
+        );
+        // The blocks alone (or no maps for them): they leave every program
+        // of that direction; a tunnel with nothing else has none.
+        let alone = HookSpec::measuring(Direction::Ingress).hash();
+        let no_maps = format!("{}: Operation not permitted", crate::sys::pacer::NO_MAPS);
+        refused.hooks_refused = [(alone, no_maps.clone())].into();
+        let less = hooks(&d, &refused);
+        assert!(
+            less.iter()
+                .all(|(key, spec)| spec.pacer == (all[key].pacer && key.1 == Direction::Egress))
+        );
+        assert!(!less.contains_key(&into));
+        let notes = pacer_notes(&d, &refused);
+        assert_eq!(notes.len(), d.tunnels.len());
+        assert!(notes.values().all(|n| *n == no_maps), "{notes:?}");
+        // No BPF: every tunnel.
+        let mut none = there.clone();
+        none.bpf_unavailable = Some("no BPF".into());
+        let notes = pacer_notes(&d, &none);
+        assert_eq!(notes.len(), d.tunnels.len());
+        assert_eq!(notes[&tunnel], "no BPF programs on this kernel: no BPF");
     }
 
     #[test]
@@ -1510,7 +1674,7 @@ mod tests {
         assert!(reduced_notes(&d, &there).is_empty());
         // The kernel refused the program of the trunk: it goes without.
         let mut refused = there.clone();
-        refused.hooks_refused = [all[&trunk].hash()].into();
+        refused.hooks_refused = [(all[&trunk].hash(), "refused".into())].into();
         let less = hooks(&d, &refused);
         assert_eq!(less[&trunk].neigh, None);
         assert_eq!(less[&trunk].vlan, all[&trunk].vlan);
@@ -1525,7 +1689,7 @@ mod tests {
         let mut there = actual(&d, &[]);
         let trunk = &hooks(&d, &there)[&("ens19".to_string(), Direction::Ingress)];
         assert_eq!(trunk.neigh, Some(Neigh { untagged_vid: None }));
-        there.hooks_refused = [trunk.hash()].into();
+        there.hooks_refused = [(trunk.hash(), "refused".into())].into();
         assert!(!hooks(&d, &there).contains_key(&("ens19".to_string(), Direction::Ingress)));
     }
 }

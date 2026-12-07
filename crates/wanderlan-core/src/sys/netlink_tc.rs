@@ -33,6 +33,15 @@
 //! [`hook::DHCP_SCRATCH_MAP`] where a request is put together): those a
 //! daemon before left are replaced, as those of the endpoints are.
 //!
+//! The programs of the tunnels measure for the pacer into the maps of the
+//! process ([`super::pacer::kernel_maps`], also the pacer's thread reads
+//! them, not under the lock of the programs): those a daemon before left
+//! are replaced too. Before the first of them the blocks alone are loaded,
+//! once per direction: where the kernel refuses them, or there are no maps,
+//! that is a refusal ([`TcOps::hooks_refused`]) after which the programs of
+//! the tunnels go in place without the blocks, as one the verifier refused
+//! with them does.
+//!
 //! The same programs go on TCX links instead where the daemon decided so
 //! ([`super::tcx`]): [`TcOps::tc_state`] reads their pins too
 //! ([`IfTc::tcx`]), [`TcOps::set_tcx_hook`] and [`TcOps::del_tcx_hook`] put
@@ -151,6 +160,8 @@ struct Uses {
     storm: bool,
     /// Those of the devices ([`NEIGH_MAP`] and the others).
     neigh: bool,
+    /// Those of the pacer ([`super::pacer::CONN_MAP`] and the others).
+    pacer: bool,
 }
 
 impl Uses {
@@ -161,13 +172,14 @@ impl Uses {
             count: hookgen::counts(spec),
             storm: spec.storm.is_some(),
             neigh: spec.neigh.is_some(),
+            pacer: spec.pacer,
         }
     }
 
     /// It uses a map whose programs a new daemon loads anew (not that of
     /// the counters: see the module doc).
     fn any(self) -> bool {
-        self.learn || self.routers6 || self.neigh
+        self.learn || self.routers6 || self.neigh || self.pacer
     }
 }
 
@@ -212,8 +224,13 @@ pub(super) struct Programs {
     /// variant for the rest of the run, see [`Netlink::program`]).
     refused: BTreeMap<u32, String>,
     /// The specs whose helper variant the verifier refused too, by the hash
-    /// of that variant ([`TcOps::hooks_refused`]).
-    refused_all: BTreeSet<u32>,
+    /// of that variant, and why ([`TcOps::hooks_refused`]; the blocks of the
+    /// pacer alone also where there are no maps for them,
+    /// [`Programs::measuring`]).
+    refused_all: BTreeMap<u32, String>,
+    /// The directions in which the kernel takes the blocks of the pacer
+    /// alone ([`Programs::measuring`]).
+    measuring: BTreeSet<Direction>,
     /// The names ([`HookSpec::name`]) of the programs this daemon loaded,
     /// by hash, and of those on TCX links a daemon before loaded (from
     /// [`tcx::names_file`]): a TCX link names only its program
@@ -298,19 +315,7 @@ impl Programs {
         probe: impl FnOnce() -> Result<(), super::bpf::LoadError>,
         load: impl FnOnce(hookgen::Maps<'_>) -> Result<OwnedFd, String>,
     ) -> Result<u32, String> {
-        if !self.probed {
-            match probe() {
-                Err(e) if e.transient() => return Err(e.message),
-                Err(e) => {
-                    self.unavailable.get_or_insert(e.message);
-                }
-                Ok(()) => {}
-            }
-            self.probed = true;
-        }
-        if let Some(why) = &self.unavailable {
-            return Err(why.clone());
-        }
+        self.available(probe)?;
         if let Some(program) = self.hooks.get(&hash) {
             return u32::try_from(program.fd.as_raw_fd()).map_err(|e| e.to_string());
         }
@@ -343,6 +348,11 @@ impl Programs {
                 Map::percpu_array(DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, 1)?,
             ]);
         }
+        let pacer = if uses.pacer {
+            Some(super::pacer::kernel_maps()?)
+        } else {
+            None
+        };
         let fd =
             load(hookgen::Maps {
                 learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
@@ -360,7 +370,7 @@ impl Programs {
                         scratch: s.fd(),
                     }
                 }),
-                pacer: None,
+                pacer: pacer.as_ref().map(|m| m.fds()),
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -370,6 +380,71 @@ impl Programs {
         let raw = u32::try_from(fd.as_raw_fd()).map_err(|e| e.to_string())?;
         self.hooks.insert(hash, Program { fd, id });
         Ok(raw)
+    }
+
+    /// Whether this kernel runs programs of wanderlan: found out before the
+    /// first program (`probe`), its failure remembered, but for one of the
+    /// moment (see [`Programs::fd`]).
+    fn available(
+        &mut self,
+        probe: impl FnOnce() -> Result<(), super::bpf::LoadError>,
+    ) -> Result<(), String> {
+        if !self.probed {
+            match probe() {
+                Err(e) if e.transient() => return Err(e.message),
+                Err(e) => {
+                    self.unavailable.get_or_insert(e.message);
+                }
+                Ok(()) => {}
+            }
+            self.probed = true;
+        }
+        self.unavailable.clone().map_or(Ok(()), Err)
+    }
+
+    /// Whether the kernel takes the blocks of the pacer alone in a program
+    /// of `direction` ([`HookSpec::measuring`], with the maps of this
+    /// process): found out once, before the first program with them. Where
+    /// it refuses them, or there are no maps, that program is refused as
+    /// the verifier refuses one ([`Programs::refused_all`], why), and so
+    /// the blocks leave every program at once
+    /// ([`crate::datapath::hooks`]), not one program after the other (a
+    /// round of the reconcile each). A failure of the moment is not
+    /// remembered.
+    fn measuring(&mut self, direction: Direction) -> Result<(), String> {
+        let alone = HookSpec::measuring(direction);
+        let hash = alone.hash();
+        if let Some(why) = self.refused_all.get(&hash) {
+            return Err(why.clone());
+        }
+        if self.measuring.contains(&direction) {
+            return Ok(());
+        }
+        let loaded = match super::pacer::kernel_maps() {
+            Err(e) => Err(super::bpf::LoadError::other(format!(
+                "{}: {e}",
+                super::pacer::NO_MAPS
+            ))),
+            Ok(maps) => hookgen::load(
+                &alone,
+                hookgen::Maps {
+                    pacer: Some(maps.fds()),
+                    ..hookgen::Maps::default()
+                },
+            )
+            .map(drop),
+        };
+        match loaded {
+            Ok(()) => {
+                self.measuring.insert(direction);
+                Ok(())
+            }
+            Err(e) if e.transient() => Err(e.message),
+            Err(e) => {
+                self.refused_all.insert(hash, e.message.clone());
+                Err(e.message)
+            }
+        }
     }
 
     /// The ids of the programs this daemon loaded.
@@ -639,6 +714,13 @@ impl Netlink {
         let hash = spec.hash();
         let mut programs = self.programs();
         let direct = spec.access == Access::Direct;
+        // The blocks of the pacer alone first (where the kernel runs
+        // programs at all): refused, or without maps, they are refused in
+        // this one too.
+        if spec.pacer {
+            programs.available(super::bpf::probe)?;
+            programs.measuring(spec.direction)?;
+        }
         if !(direct && programs.refused.contains_key(&hash)) {
             let mut refused = None;
             let mut helper_refused = false;
@@ -658,7 +740,7 @@ impl Netlink {
                 }
                 (Err(e), None) => {
                     if helper_refused {
-                        programs.refused_all.insert(hash);
+                        programs.refused_all.insert(hash, e.clone());
                     }
                     return Err(e);
                 }
@@ -682,8 +764,8 @@ impl Netlink {
                 e.message
             })
         });
-        if refused {
-            programs.refused_all.insert(helper_hash);
+        if refused && let Err(e) = &fd {
+            programs.refused_all.insert(helper_hash, e.clone());
         }
         let fd = fd?;
         programs.names.insert(helper_hash, helper.name());
@@ -1430,7 +1512,7 @@ impl TcOps for Netlink {
         self.programs().refused.keys().copied().collect()
     }
 
-    fn hooks_refused(&self) -> BTreeSet<u32> {
+    fn hooks_refused(&self) -> BTreeMap<u32, String> {
         self.programs().refused_all.clone()
     }
 
@@ -1591,6 +1673,7 @@ mod tests {
             count: true,
             storm: true,
             neigh: true,
+            pacer: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")),

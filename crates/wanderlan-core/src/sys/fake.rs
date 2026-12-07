@@ -50,9 +50,11 @@ pub struct FakeState {
     pub refuse_vlan: bool,
     /// The verifier refuses the programs that split packets.
     pub refuse_frag: bool,
+    /// The verifier refuses the programs that measure for the pacer.
+    pub refuse_pacer: bool,
     /// The programs the verifier refused, by the hash of their helper
-    /// variant ([`TcOps::hooks_refused`]).
-    pub refused_hooks: BTreeSet<u32>,
+    /// variant, and why ([`TcOps::hooks_refused`]).
+    pub refused_hooks: BTreeMap<u32, String>,
     /// The specs of the programs, by index and direction.
     pub hooks: BTreeMap<(u32, Direction), HookSpec>,
     /// The specs of the programs on TCX links, by index and direction.
@@ -239,6 +241,13 @@ impl FakeNet {
     /// packets.
     pub fn refuse_frag_programs(&self) {
         self.lock().refuse_frag = true;
+    }
+
+    /// Behaves like a kernel whose verifier refuses the blocks of the pacer
+    /// (alone first, as the daemon loads them; the programs without them
+    /// load).
+    pub fn refuse_pacer_programs(&self) {
+        self.lock().refuse_pacer = true;
     }
 
     /// Behaves like a kernel whose verifier refuses the programs with parts
@@ -1167,6 +1176,13 @@ impl FakeState {
         if let Some(why) = &self.no_bpf {
             return Some(why.clone());
         }
+        let why = "load the BPF program: Permission denied".to_string();
+        if self.refuse_pacer && spec.pacer {
+            // The blocks alone are refused first, as the kernel's are.
+            let alone = HookSpec::measuring(spec.direction);
+            self.refused_hooks.insert(alone.hash(), why.clone());
+            return Some(why);
+        }
         let refuse_breakout = spec.breakout != super::hook::BreakoutHook::default()
             && index
                 .and_then(|index| self.links.get(&index))
@@ -1181,9 +1197,9 @@ impl FakeState {
                 access: super::bpf::Access::Helper,
                 ..spec.clone()
             };
-            self.refused_hooks.insert(helper.hash());
+            self.refused_hooks.insert(helper.hash(), why.clone());
         }
-        refused.then(|| "load the BPF program: Permission denied".to_string())
+        refused.then_some(why)
     }
 }
 
@@ -1419,7 +1435,7 @@ impl TcOps for FakeNet {
         self.lock().no_bpf.clone()
     }
 
-    fn hooks_refused(&self) -> BTreeSet<u32> {
+    fn hooks_refused(&self) -> BTreeMap<u32, String> {
         self.lock().refused_hooks.clone()
     }
 

@@ -782,6 +782,11 @@ pub fn monotonic_ns() -> u64 {
     super::netlink_tc::monotonic_ns()
 }
 
+/// How a note of [`missing`] starts where this process has no maps for the
+/// measuring ([`kernel_maps`] failed): the programs of the tunnels are in
+/// place without its blocks.
+pub const NO_MAPS: &str = "no maps for the measuring";
+
 /// Why the programs of a tunnel measure nothing, by the name of its
 /// interface: the kernel refused them with the blocks of the pacer (they
 /// run without them), or there are no maps. Set by every round of a

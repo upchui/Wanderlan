@@ -112,13 +112,28 @@ fn measured(site: &str, peer: &str, pmtu: u16) -> Desired {
 }
 
 /// The program of a tunnel that splits packets larger than `limit` (and
-/// counts, as those of the daemon do).
+/// counts, as those of the daemon do; it measures, as that of every
+/// tunnel).
 fn split(limit: u16) -> HookSpec {
     HookSpec {
         frag: Some(limit),
-        count: true,
-        ..HookSpec::new(Direction::Egress)
+        ..measuring(Direction::Egress)
     }
+}
+
+/// The program of a tunnel with nothing else to do but measure for its
+/// pacer.
+fn measuring(direction: Direction) -> HookSpec {
+    HookSpec {
+        pacer: true,
+        count: true,
+        ..HookSpec::new(direction)
+    }
+}
+
+/// What the name of the filter of `spec` tells.
+fn name_of(spec: &HookSpec) -> HookName {
+    crate::sys::hook::parse_name(&spec.name()).expect("a name of ours")
 }
 
 #[tokio::test]
@@ -154,13 +169,19 @@ async fn packets_are_split_on_the_tunnels_that_need_it() {
             tcx: false,
         }]
     );
-    // No longer needed: the program and its qdisc go.
+    // No longer needed: the program measures alone again.
     d.frag.clear();
     run(&net, &d).await;
-    assert_eq!(frag(&net), None);
-    assert!(!net.state().tc.get(&index).is_some_and(|t| t.clsact));
+    assert_eq!(
+        net.hook("vx-buero", Direction::Egress),
+        Some(measuring(Direction::Egress))
+    );
+    assert!(net.state().tc.get(&index).is_some_and(|t| t.clsact));
     // A kernel that cannot: nothing is tried.
+    let net = fresh();
     net.without_bpf();
+    run(&net, &d).await;
+    assert!(net.state().hooks.is_empty());
     d.frag.insert("vx-buero".into(), 1446);
     assert!(run(&net, &d).await.is_empty());
 }
@@ -793,8 +814,12 @@ fn the_programs_are_described_as_the_filters_before() {
         set(&vlan, None),
         "On ens19: translate mapped VLAN 130 to source VLAN 30 (incoming); drop incoming frames tagged with VLAN 30 (here source VLAN 30 is reached through a mapped VLAN)"
     );
+    let frag = HookSpec {
+        frag: Some(1446),
+        ..HookSpec::new(Direction::Egress)
+    };
     assert_eq!(
-        set(&split(1446), None),
+        set(&frag, None),
         "On ens19: IPv4 packets larger than 1446 bytes are split by this box"
     );
     // What the new program no longer does is said as before.
@@ -825,7 +850,7 @@ fn the_programs_are_described_as_the_filters_before() {
         "On ens19: no VLAN rules for incoming frames any more"
     );
     assert_eq!(
-        del(Direction::Egress, name(&split(1446))),
+        del(Direction::Egress, name(&frag)),
         "On ens19: packets larger than the path are fragmented outside again"
     );
     assert_eq!(
@@ -835,15 +860,15 @@ fn the_programs_are_described_as_the_filters_before() {
     // The MSS of a tunnel.
     let clamp = HookSpec {
         mss: Some(Mss { v4: 1406, v6: 1386 }),
-        ..split(1446)
+        ..frag.clone()
     };
     assert_eq!(
         set(&clamp, None),
         "On ens19: TCP SYNs clamped to MSS 1406 (IPv4) and 1386 (IPv6); IPv4 packets larger than 1446 bytes are split by this box"
     );
     assert_eq!(
-        set(&split(1446), name(&clamp)),
-        format!("{}; TCP SYNs no longer clamped", set(&split(1446), None))
+        set(&frag, name(&clamp)),
+        format!("{}; TCP SYNs no longer clamped", set(&frag, None))
     );
     assert_eq!(
         del(Direction::Egress, name(&clamp)),
@@ -856,17 +881,17 @@ fn the_programs_are_described_as_the_filters_before() {
             ifindex: 4,
             vlans: vec![(10, 39), (41, 50)],
         }],
-        ..split(1446)
+        ..frag.clone()
     };
     assert_eq!(
         set(&horizon, None),
         "On ens19: VLANs 10-39,41-50 from vx-a not passed on here; IPv4 packets larger than 1446 bytes are split by this box"
     );
     assert_eq!(
-        set(&split(1446), name(&horizon)),
+        set(&frag, name(&horizon)),
         format!(
             "{}; VLANs of the split horizon passed on here again",
-            set(&split(1446), None)
+            set(&frag, None)
         )
     );
     assert_eq!(
@@ -880,17 +905,17 @@ fn the_programs_are_described_as_the_filters_before() {
             ifindex: 3,
             vid: 30,
         }],
-        ..split(1446)
+        ..frag.clone()
     };
     assert_eq!(
         set(&dhcp, None),
         "On ens19: DHCP broadcasts from ens20 in VLAN 30 ask for broadcast replies; IPv4 packets larger than 1446 bytes are split by this box"
     );
     assert_eq!(
-        set(&split(1446), name(&dhcp)),
+        set(&frag, name(&dhcp)),
         format!(
             "{}; DHCP broadcasts no longer ask for broadcast replies",
-            set(&split(1446), None)
+            set(&frag, None)
         )
     );
     assert_eq!(
@@ -1222,10 +1247,10 @@ async fn the_vlan_filters_of_an_older_version_are_replaced_in_place() {
         .filter(|c| {
             matches!(
                 c,
-                Change::AddClsact { .. }
-                    | Change::DelClsact { .. }
-                    | Change::SetHook { .. }
-                    | Change::DelHook { .. }
+                Change::AddClsact { dev }
+                    | Change::DelClsact { dev }
+                    | Change::SetHook { dev, .. }
+                    | Change::DelHook { dev, .. } if dev == "ens19"
             )
         })
         .collect();
@@ -1240,7 +1265,9 @@ async fn the_vlan_filters_of_an_older_version_are_replaced_in_place() {
     let calls: Vec<String> = net
         .take_calls()
         .into_iter()
-        .filter(|c| c.contains("hook") || c.contains("clsact"))
+        .filter(|c| {
+            (c.contains("hook") || c.contains("clsact")) && c.split(' ').nth(1) == Some("#1")
+        })
         .collect();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(
@@ -1282,7 +1309,7 @@ async fn the_split_filter_of_an_older_version_goes_after_the_program() {
             &Change::SetHook {
                 dev: "vx-buero".into(),
                 spec: split(1446),
-                old: None,
+                old: Some(name_of(&measuring(Direction::Egress))),
                 tcx: false,
             },
             &Change::DelOldFrag {
@@ -1299,8 +1326,7 @@ async fn the_split_filter_of_an_older_version_goes_after_the_program() {
     );
     assert!(run(&net, &d).await.is_empty());
 
-    // No longer wanted: the old filter goes; the qdisc an older version
-    // added stays.
+    // No longer wanted: the old filter goes; the program measures alone.
     d.frag.clear();
     run(&net, &d).await;
     net.add_old_frag("vx-buero");
@@ -1311,38 +1337,37 @@ async fn the_split_filter_of_an_older_version_goes_after_the_program() {
             dev: "vx-buero".into()
         }]
     );
-    assert_eq!(
-        net.tc("vx-buero"),
-        IfTc {
-            clsact: true,
-            ..IfTc::default()
-        }
-    );
+    let tc = net.tc("vx-buero");
+    assert!(tc.clsact && !tc.old_frag && tc.hooks.len() == 2, "{tc:?}");
 }
 
 #[tokio::test]
 async fn the_counter_of_a_speed_test_a_stopped_daemon_left_goes() {
-    // Nothing else of ours on the tunnel: the qdisc goes with it.
+    // Nothing else of ours on the port (heim maps nothing on its trunk):
+    // the qdisc goes with it.
     let net = fresh();
-    let mut d = desired("heim");
+    let d = desired("heim");
     run(&net, &d).await;
-    net.add_old_speed("vx-buero");
-    let dev = || "vx-buero".to_string();
+    net.add_old_speed("ens19");
+    let dev = |name: &str| name.to_string();
     assert_eq!(
         run(&net, &d).await,
         [
-            Change::DelOldSpeed { dev: dev() },
-            Change::DelClsact { dev: dev() }
+            Change::DelOldSpeed { dev: dev("ens19") },
+            Change::DelClsact { dev: dev("ens19") }
         ]
     );
-    assert_eq!(net.tc("vx-buero"), IfTc::default());
-    // With a program of ours: the counter alone.
-    d.frag.insert("vx-buero".into(), 1446);
-    run(&net, &d).await;
+    assert_eq!(net.tc("ens19"), IfTc::default());
+    // With programs of ours (those of every tunnel): the counter alone.
     net.add_old_speed("vx-buero");
-    assert_eq!(run(&net, &d).await, [Change::DelOldSpeed { dev: dev() }]);
+    assert_eq!(
+        run(&net, &d).await,
+        [Change::DelOldSpeed {
+            dev: dev("vx-buero")
+        }]
+    );
     let tc = net.tc("vx-buero");
-    assert!(tc.clsact && tc.hooks.len() == 1 && !tc.old_speed);
+    assert!(tc.clsact && tc.hooks.len() == 2 && !tc.old_speed);
     // `wanderland --cleanup`, where the interface stays: both go.
     net.add_old_speed("ens19");
     teardown(&net, |_| {}).await.unwrap();
@@ -1354,27 +1379,27 @@ async fn the_filters_of_the_switch_check_a_daemon_before_left_go() {
     let net = fresh();
     let d = desired("heim");
     run(&net, &d).await;
-    let dev = || "vx-buero".to_string();
+    let dev = || "ens19".to_string();
     let del = |filter| Change::DelSwitch { dev: dev(), filter };
-    // Nothing else of ours on the tunnel: the qdisc goes with it.
-    net.add_switch("vx-buero", SwitchFilter::Marker, false);
+    // Nothing else of ours on the port (heim maps nothing on its trunk):
+    // the qdisc goes with it.
+    net.add_switch("ens19", SwitchFilter::Marker, false);
     assert_eq!(
         run(&net, &d).await,
         [del(SwitchFilter::Marker), Change::DelClsact { dev: dev() }]
     );
-    assert_eq!(net.tc("vx-buero"), IfTc::default());
+    assert_eq!(net.tc("ens19"), IfTc::default());
     // Held by this daemon: left alone, it keeps the qdisc (also for one a
     // daemon before left).
-    net.add_switch("vx-buero", SwitchFilter::Watch, true);
+    net.add_switch("ens19", SwitchFilter::Watch, true);
     assert_eq!(run(&net, &d).await, []);
-    net.add_switch("vx-buero", SwitchFilter::Marker, false);
+    net.add_switch("ens19", SwitchFilter::Marker, false);
     assert_eq!(run(&net, &d).await, [del(SwitchFilter::Marker)]);
-    let tc = net.tc("vx-buero");
+    let tc = net.tc("ens19");
     assert!(tc.clsact && tc.old_switch.is_empty() && tc.foreign == 1);
     assert_eq!(tc.held_switch, [SwitchFilter::Watch].into());
     // The teardown, where the interface stays: all of them go, the qdisc
     // too.
-    net.add_switch("ens19", SwitchFilter::Watch, true);
     net.add_switch("ens19", SwitchFilter::Marker, false);
     teardown(&net, |_| {}).await.unwrap();
     assert_eq!(net.tc("ens19"), IfTc::default());
@@ -1408,17 +1433,26 @@ async fn a_filter_of_someone_else_in_our_place_is_never_replaced() {
     assert!(!net.vlans("ens19").contains_key(&130));
     assert_eq!(net.tc("ens19").taken.len(), 1, "never touched");
 
-    // Splitting packets is left out; the filter of an older version that
-    // splits them there stays (nothing of ours can).
+    // Splitting packets is left out (the measuring with it); the filter of
+    // an older version that splits them there stays (nothing of ours can).
+    use crate::sys::tc::TcOps as _;
     let net = fresh();
     let mut d = desired("heim");
     run(&net, &d).await;
+    let index = net.link("vx-buero").unwrap().index;
+    net.del_hook(index, Direction::Egress).await.unwrap();
     net.add_foreign_at_slot("vx-buero", Direction::Egress);
     net.add_old_frag("vx-buero");
     d.frag.insert("vx-buero".into(), 1446);
     assert!(run(&net, &d).await.is_empty());
     let tc = net.tc("vx-buero");
-    assert!(tc.clsact && tc.hooks.is_empty() && tc.taken.len() == 1 && tc.old_frag);
+    assert!(
+        tc.clsact
+            && tc.hooks.keys().eq([&Direction::Ingress])
+            && tc.taken.len() == 1
+            && tc.old_frag,
+        "{tc:?}"
+    );
     // The tunnel goes with all its filters; nothing is tried on them.
     net.take_calls();
     teardown(&net, |_| {}).await.unwrap();
@@ -1474,19 +1508,28 @@ async fn a_restart_finds_the_programs_in_place() {
     );
     // Those that count do so into the map of the daemon before: not
     // loaded anew for that (their counts are not known until they change).
-    let tunnel = d.tunnels[0].name.clone();
-    net.count(&tunnel, Count::Split, 3);
+    net.count("ens19", Count::MappedDropIn, 3);
     assert_eq!(net.hook_counts().await.unwrap().len(), 1);
     net.restart();
     assert!(net.hook_counts().await.unwrap().is_empty());
-    net.take_calls();
+    // Those of the tunnels measure into the maps of the pacer of this
+    // daemon: the same programs, loaded anew.
     let changes = run(&net, &d).await;
-    assert!(changes.is_empty(), "{changes:#?}");
+    assert_eq!(changes.len(), 6, "{changes:#?}");
+    assert!(
+        changes.iter().all(|c| matches!(c,
+            Change::SetHook { dev, spec, old: Some(old), .. }
+                if is_tunnel_name(dev) && spec.pacer && old.hash == spec.hash())),
+        "{changes:#?}"
+    );
+    net.take_calls();
+    assert!(run(&net, &d).await.is_empty());
     assert!(net.take_calls().is_empty());
-    net.count(&tunnel, Count::Split, 3);
+    net.count("ens19", Count::MappedDropIn, 3);
     assert!(net.hook_counts().await.unwrap().is_empty());
     // Changed, the program is this daemon's and counts into its map; the
     // counters of an interface go with its last program.
+    let tunnel = d.tunnels[0].name.clone();
     d.frag.insert(tunnel.clone(), 1346);
     run(&net, &d).await;
     net.count(&tunnel, Count::Split, 2);
@@ -1543,14 +1586,17 @@ async fn teardown_removes_what_older_versions_left_on_the_trunk() {
 async fn mss_clamping_follows_measurements() {
     let net = fresh();
     run(&net, &desired("heim")).await;
-    assert!(net.state().hooks.is_empty(), "no measurement, no clamping");
+    assert!(
+        net.state().hooks.values().all(|h| h.mss.is_none()),
+        "no measurement, no clamping"
+    );
     // The tunnels without a measurement take the smallest measured path.
     let d = measured("heim", "buero", 1400);
     let changes = run(&net, &d).await;
     let text: Vec<String> = changes.iter().map(ToString::to_string).collect();
     assert_eq!(
         text.iter()
-            .filter(|t| t.ends_with(": TCP SYNs clamped to MSS 1306 (IPv4) and 1286 (IPv6)"))
+            .filter(|t| t.contains(": TCP SYNs clamped to MSS 1306 (IPv4) and 1286 (IPv6)"))
             .count(),
         6,
         "both ways on each of the three tunnels: {text:#?}"
@@ -2105,6 +2151,42 @@ async fn a_refused_program_of_the_split_horizon_stops_the_round() {
 }
 
 #[tokio::test]
+async fn the_tunnels_go_in_place_without_the_measuring_the_kernel_refuses() {
+    // In the same reconcile, every tunnel at once (each with a program of
+    // its own: the split horizon); the rest of their programs stays (the
+    // MSS clamping, the split horizon), the status says why they measure
+    // nothing.
+    let net = fresh();
+    net.refuse_pacer_programs();
+    let mut runtime = Runtime::default();
+    runtime.pmtu.insert("heim".into(), 1400);
+    let d = derive(
+        &config_from(&format!("{NETWORK}{PASSING_ON}"), "buero"),
+        &runtime,
+    );
+    run(&net, &d).await;
+    for tunnel in &d.tunnels {
+        for direction in [Direction::Ingress, Direction::Egress] {
+            let spec = net.hook(&tunnel.name, direction).expect("a program");
+            assert!(
+                !spec.pacer && spec.mss.is_some(),
+                "{}: {spec:?}",
+                tunnel.name
+            );
+        }
+    }
+    assert_eq!(split_of(&net, &d).len(), d.tunnels.len());
+    let notes = crate::datapath::pacer_notes(&d, &Actual::observe(&net).await.unwrap());
+    assert_eq!(notes.len(), d.tunnels.len(), "{notes:?}");
+    assert!(
+        notes.values().all(|n| n
+            .ends_with("with the measuring of the pacer (Permission denied); it runs without it")),
+        "{notes:?}"
+    );
+    assert!(run(&net, &d).await.is_empty(), "once");
+}
+
+#[tokio::test]
 async fn a_refused_program_of_a_tunnel_leaves_its_split_horizon() {
     // Its program also splits packets, limits the broadcasts and gives
     // VLAN 20 its class: refused, it goes in place with the split horizon
@@ -2465,8 +2547,12 @@ async fn a_restart_loads_the_programs_that_learn_anew() {
     );
     net.restart();
     let changes = run(&net, &server).await;
+    // (Those of the tunnels too: they measure into the maps of the pacer.)
+    let learns = |c: &Change| matches!(c, Change::SetHook { dev, spec, old: Some(_), .. } if dev == "eth0" && spec.learn.is_some());
+    let measures = |c: &Change| matches!(c, Change::SetHook { dev, spec, old: Some(_), .. } if is_tunnel_name(dev) && spec.pacer);
     assert!(
-        matches!(&changes[..], [Change::SetHook { dev, spec, old: Some(_), .. }] if dev == "eth0" && spec.learn.is_some()),
+        changes.iter().filter(|c| learns(c)).count() == 1
+            && changes.iter().all(|c| learns(c) || measures(c)),
         "{changes:#?}"
     );
     assert!(run(&net, &server).await.is_empty());
@@ -2483,8 +2569,8 @@ async fn a_restart_loads_the_programs_that_learn_anew() {
     let tunnel = &limited.tunnels[0].name;
     let anew = |c: &Change| matches!(c, Change::SetHook { dev, spec, old: Some(_), .. } if dev == tunnel && spec.storm.is_some());
     assert!(
-        changes.len() == 2 && changes.iter().any(anew),
-        "the learning on eth0 and the tunnel: {changes:#?}"
+        changes.iter().any(anew) && changes.iter().all(|c| learns(c) || measures(c)),
+        "the learning on eth0 and the tunnels: {changes:#?}"
     );
     assert!(run(&net, &limited).await.is_empty());
     // The cleanup of another process removes the qdisc of the uplink too.
@@ -3387,10 +3473,16 @@ async fn on_tcx_the_programs_need_no_qdisc_and_stay_over_a_restart() {
     assert!(run(&net, &d).await.is_empty());
     assert!(net.take_calls().is_empty());
     // A new daemon finds them by their pins (the names of what they do
-    // too): nothing to do.
+    // too): those of the trunk stay; those of the tunnels measure into the
+    // maps of the pacer of this daemon, loaded anew on their links.
     net.restart();
     let changes = run(&net, &d).await;
-    assert!(changes.is_empty(), "{changes:#?}");
+    assert_eq!(changes.len(), 2 * d.tunnels.len(), "{changes:#?}");
+    assert!(
+        changes.iter().all(|c| matches!(c,
+            Change::SetHook { dev, spec, tcx: true, .. } if is_tunnel_name(dev) && spec.pacer)),
+        "{changes:#?}"
+    );
     // The teardown takes them away (those of the tunnels with them).
     teardown(&net, |_| {}).await.unwrap();
     assert_eq!(net.tc("ens19"), IfTc::default());

@@ -81,10 +81,11 @@ pub struct Actual {
     /// that variant): they get the helper variant.
     pub direct_refused: BTreeSet<u32>,
     /// The specs whose helper variant the kernel refused too (by the hash
-    /// of that variant): one that learns the devices is loaded without
-    /// that, the program of a tunnel with the split horizon gets only that
+    /// of that variant), and why: the program of a tunnel is loaded without
+    /// the blocks of the pacer, one that learns the devices without that,
+    /// the program of a tunnel with the split horizon gets only that
     /// ([`crate::datapath::hooks`]).
-    pub hooks_refused: BTreeSet<u32>,
+    pub hooks_refused: BTreeMap<u32, String>,
     /// The root qdiscs (the shapers of the tunnels, [`crate::sys::shape`]).
     pub shape: ShapeState,
     /// The programs go on TCX links ([`crate::sys::tcx`]); else on filters
@@ -2112,6 +2113,7 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
         *REDUCED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = reduced.clone();
+        crate::sys::pacer::set_missing(crate::datapath::pacer_notes(desired, &actual));
         left.extend(reduced);
         note_left_out(&left);
         let mut changes = plan(desired, &actual)?;
@@ -2261,6 +2263,17 @@ pub async fn reconcile_seen<N: System + Clone + 'static>(
                 // (`datapath::hooks`); the port stays isolated until then.
                 Err(e)
                     if matches!(failing, Change::SetHook { spec, .. } if !spec.split.is_empty())
+                        && net.hooks_refused() != actual.hooks_refused =>
+                {
+                    tracing::warn!("{e}");
+                    continue 'rounds;
+                }
+                // The kernel refused the program of a tunnel with the
+                // measuring of the pacer (or there are no maps for it): the
+                // next round puts it in place without that
+                // (`datapath::hooks`), all else of it stays.
+                Err(e)
+                    if matches!(failing, Change::SetHook { spec, .. } if spec.pacer)
                         && net.hooks_refused() != actual.hooks_refused =>
                 {
                     tracing::warn!("{e}");
@@ -2574,7 +2587,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         bpf_unavailable: None,
         access: Access::Helper,
         direct_refused: BTreeSet::new(),
-        hooks_refused: BTreeSet::new(),
+        hooks_refused: BTreeMap::new(),
         // (The tunnels take their shapers along.)
         shape: ShapeState::default(),
         tcx: false,

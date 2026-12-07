@@ -405,12 +405,15 @@ pub trait TcOps: Send + Sync {
     }
 
     /// The hashes of the specs whose program the kernel refused in its
-    /// helper variant (the hash of that variant), in this run: the program
-    /// of a tunnel with the split horizon is then reduced to it
+    /// helper variant (the hash of that variant), in this run, and why: the
+    /// program of a tunnel is then loaded without the blocks of the pacer,
+    /// one of a trunk or a tunnel without the learning of the devices, that
+    /// of a tunnel with the split horizon reduced to it
     /// ([`crate::datapath::hooks`]); any other is tried again with every
-    /// reconcile.
-    fn hooks_refused(&self) -> BTreeSet<u32> {
-        BTreeSet::new()
+    /// reconcile. A spec with the blocks of the pacer is refused also where
+    /// there are no maps for them.
+    fn hooks_refused(&self) -> BTreeMap<u32, String> {
+        BTreeMap::new()
     }
 
     /// What the programs this daemon put in place counted
