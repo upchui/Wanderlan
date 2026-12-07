@@ -497,8 +497,9 @@ is 1.2.x.
   loses, the edge is at least half the peak in flight of the tick that
   lost, and where only the box's own BBR sends half what was in flight at
   the loss until its first probe finds the edge. A loss of a device's
-  slow start while the tunnel's fq is on the way (up to 5 s) sets no
-  edge: the start goes on, paced once fq is there. The first probe after
+  slow start while the tunnel's fq is on the way (up to 5 s), or within
+  three round trips after fq began to pace, sets no edge: the start goes
+  on, paced once fq is there. The first probe after
   a start that lost comes once the senders lost nothing for a second (at
   least 10 round trips) and grows the window by a step that doubles every
   100 ms or round trip (up to a sixteenth of it) while the senders fill

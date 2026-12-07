@@ -339,8 +339,9 @@ pub struct TickIn {
     /// Every active connection is the box's own, with BBR.
     pub free: bool,
     /// fq paces the tunnel soon: it is asked for and not in place yet (for
-    /// a few seconds at most). Not in `law3.TickIn`: the prototype paced
-    /// every tunnel from the start.
+    /// a few seconds at most), or began to pace a few round trips ago at
+    /// most (what left before may still be lost and sent again). Not in
+    /// `law3.TickIn`: the prototype paced every tunnel from the start.
     pub pace_soon: bool,
     /// The tunnel is in no LAN: its law does not step aside. Not in
     /// `law3.TickIn`: the prototype paced every tunnel all along.

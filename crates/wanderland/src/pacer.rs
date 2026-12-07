@@ -32,16 +32,18 @@
 //! tunnel in a LAN, which asks only where it lost more than its budget
 //! within the last 10 min (DESIGN 1.7). The reconcile of its network puts
 //! it in place, and the next feed says it is there (until then, for 5 s
-//! at most, a loss of a device's slow start sets no edge:
-//! `TickIn::pace_soon`). Then the programs write departure times as long
-//! as the law acts (PACE is never taken from under a queue in fq: a frame
-//! without a time would pass those of its connection that wait); when the
-//! law stops acting (a tunnel in a LAN that steps aside), PACE stays
-//! through the drain, and the wish is withdrawn once what waits in fq
-//! with a time is gone (the latest time the programs wrote until then has
-//! passed, and the deadline of their drain). Without fq (a tunnel in a LAN
-//! without loss over the budget lately, no `sch_fq`, a root qdisc of
-//! someone else) the law sets the windows only.
+//! at most, and for three round trips after the departure times began, a
+//! loss of a device's slow start sets no edge: what left before them is
+//! lost and sent again within those; `TickIn::pace_soon`). Then the
+//! programs write departure times as long as the law acts (PACE is never
+//! taken from under a queue in fq: a frame without a time would pass
+//! those of its connection that wait); when the law stops acting (a
+//! tunnel in a LAN that steps aside), PACE stays through the drain, and
+//! the wish is withdrawn once what waits in fq with a time is gone (the
+//! latest time the programs wrote until then has passed, and the deadline
+//! of their drain). Without fq (a tunnel in a LAN without loss over the
+//! budget lately, no `sch_fq`, a root qdisc of someone else) the law sets
+//! the windows only.
 //!
 //! Every 5 s, right after a tick, the thread reads all connections at once
 //! and corrects the sum in flight of each tunnel by what evictions took
@@ -124,6 +126,13 @@ const LAN_RTT: f64 = 0.002;
 /// meanwhile a loss of a device's slow start sets no edge (the reconcile
 /// puts fq in place within about a second).
 const PACE_WAIT_NS: u64 = 5_000_000_000;
+/// ... and for how many round trips after the programs began to write
+/// departure times: what left before them in bursts is dropped on the
+/// way, seen lost a round trip later (the SACKs of what came after it),
+/// and sent again over about one more (the recovery spreads it over a
+/// round); one more for RACK's wait for reordering and a queue that grew
+/// meanwhile.
+const PACE_SETTLE_RTTS: f64 = 3.0;
 
 /// A tunnel the pacer measures, as its network feeds it.
 #[derive(Debug, Clone, PartialEq)]
@@ -962,6 +971,8 @@ struct Tunnel {
     /// millisecond ahead of now.
     timed: bool,
     drain_end: u64,
+    /// When the departure times began, as long as they are written (ns).
+    paced_at: Option<u64>,
     /// The control computed last stopped the departure times: the latest
     /// one written is read right after its write ([`Tunnel::write`]).
     drain_began: bool,
@@ -1002,6 +1013,7 @@ impl Tunnel {
             pace_ok: false,
             timed: false,
             drain_end: 0,
+            paced_at: None,
             drain_began: false,
             fq: None,
             fq_since: None,
@@ -1129,13 +1141,26 @@ impl Tunnel {
 
     /// fq paces it soon, as of the tick `e` at `now` ([`TickIn::pace_soon`]):
     /// it asked for fq less than [`PACE_WAIT_NS`] ago, or will in this tick
-    /// (before its first wish, a tunnel in no LAN), and fq is not in place
-    /// yet; nothing keeps it out (no `sch_fq`, a root qdisc of someone
-    /// else, a shaper) and no speed test runs.
+    /// (before its first wish, a tunnel in no LAN), and the programs write
+    /// no departure times yet (also in the tick in which the feed says fq
+    /// is there: PACE is written at its end), or began to less than
+    /// [`PACE_SETTLE_RTTS`] round trips before the tick began; nothing
+    /// keeps fq out (no `sch_fq`, a root qdisc of someone else, a shaper)
+    /// and no speed test runs.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn pace_soon(&self, e: &Estimates, now: u64) -> bool {
         let spec = &self.spec;
-        if spec.paced || self.timed || spec.unpaced.is_some() || spec.shaped || spec.testing {
+        if spec.unpaced.is_some() || spec.shaped || spec.testing {
             return false;
+        }
+        if let Some(at) = self.paced_at {
+            // The tick counts what was sent again since it began: some of
+            // it may have left before PACE, in bursts. The smoothed round
+            // trip has the queue of a slow start in it.
+            let r = e.rs.max(e.r_min).max(spec.rtt.unwrap_or(0.0));
+            let settle = (PACE_SETTLE_RTTS * r * 1e9) as u64;
+            let began = now.saturating_sub((e.dt * 1e9) as u64);
+            return began < at.saturating_add(settle);
         }
         match self.fq_since {
             Some(since) => now.saturating_sub(since) < PACE_WAIT_NS,
@@ -1254,7 +1279,13 @@ impl Tunnel {
         self.on_prev = Some(on);
         let began = self.timed && !(on && pace);
         self.drain_began |= began;
-        self.timed = on && pace;
+        let timed = on && pace;
+        if !timed {
+            self.paced_at = None;
+        } else if !self.timed {
+            self.paced_at = Some(now);
+        }
+        self.timed = timed;
         if let Some(e) = e
             && d.generation != self.generation
         {
@@ -2120,6 +2151,48 @@ mod tests {
         assert_eq!(phase, law::Phase::Startup);
         assert!(w_hi.is_none());
         let (phase, w_hi, events) = ticks(&mut core, 1, 5);
+        assert_eq!(phase, law::Phase::Down, "{events:?}");
+        assert!(w_hi.is_some());
+    }
+
+    /// What left before the departure times is lost and sent again up to a
+    /// few round trips after they began: a loss of a device's slow start
+    /// sets no edge in the tick in which the feed says fq is there (PACE
+    /// is written at its end), nor in one that began within three round
+    /// trips (60 ms here) of that write; the next one sets it.
+    #[test]
+    fn a_slow_start_that_loses_as_its_fq_comes_sets_no_edge() {
+        let maps = Arc::new(FakeMaps::default());
+        let device = "v1came";
+        let mut core = core(&maps, &[tunnel(device, IF)]);
+        let (mut sim, mut step) = (Sim::default(), 0);
+        let mut ticks = |core: &mut Core, n, retrans| {
+            run(
+                core,
+                &maps,
+                &mut sim,
+                &mut step,
+                device,
+                n,
+                &transfer(retrans),
+            );
+            let o = core.tunnels[device].out.clone().unwrap();
+            (o.phase, o.w_hi, o.events, maps.ctl(IF).unwrap().flags)
+        };
+        ticks(&mut core, 2, 0);
+        assert!(pacer_fq::wanted().contains_key(device));
+        let paced = PacerTunnel {
+            paced: true,
+            ..tunnel(device, IF)
+        };
+        core.follow(&BTreeMap::from([("default".to_string(), vec![paced])]));
+        for _ in 0..2 {
+            let (phase, w_hi, events, flags) = ticks(&mut core, 1, 5);
+            assert_eq!((phase, w_hi), (law::Phase::Startup, None));
+            assert_eq!(events, ["STARTUP loss before pacing"]);
+            assert_eq!(flags & CF_PACE, CF_PACE);
+        }
+        let (phase, w_hi, events, _) = ticks(&mut core, 1, 5);
         assert_eq!(phase, law::Phase::Down, "{events:?}");
         assert!(w_hi.is_some());
     }

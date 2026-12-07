@@ -743,9 +743,11 @@ user space; the end points keep their TCP.
   at the loss (its slow start ran on to 1.5–2 × the edge) until its
   first probe finds the edge. A loss of a device's slow start while the
   tunnel's fq is on the way (asked for and not in place yet, for 5 s at
-  most) sets no edge: its rounds left in bursts, and a small buffer on
-  the way dropped them far below the edge; the start goes on, paced once
-  fq is there. The first probe after a start that lost comes early: once
+  most), or within three round trips after fq began to pace (what left
+  before is dropped, seen lost and sent again within them), sets no
+  edge: its rounds left in bursts, and a small buffer on the way dropped
+  them far below the edge; the start goes on, paced once fq is there.
+  The first probe after a start that lost comes early: once
   the senders lost nothing for a second (at least 10 round trips: they
   recovered from that loss) and fill the window. Its window grows by a
   step that doubles every 100 ms, or every round trip where that is
