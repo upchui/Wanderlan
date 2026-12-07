@@ -16,7 +16,7 @@ browser.
 | Image | What it shows |
 |---|---|
 | `overview.svg` | Overview (`1`) at 120×40: this site, the graph of all tunnels, the direct peers with their load, the sites of the network |
-| `peer.svg` | The details of the peer `office` (Enter) at 100×40: traffic and round trips over 10 minutes, the traffic per VLAN |
+| `peer.svg` | The details of the peer `office` (Enter) at 100×40: the steering and the measuring of the pacer of its tunnel, traffic and round trips over 10 minutes, the traffic per VLAN |
 | `sites.svg` | Sites (`2`) as a tree: `shop` is a client of `hq` |
 | `vlans.svg` | VLANs (`3`) at 120×24: the VLANs of the network and the mappings of a client |
 | `log.svg` | Log (`7`): the events of the network, in local time |

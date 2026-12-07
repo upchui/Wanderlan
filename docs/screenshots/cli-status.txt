@@ -1,24 +1,26 @@
 $ wanderlan status
 Site hq (server), address 10.100.1.10, trunk trunk0, VLANs 10-50
-Identity of this box: /4vyMzFHhCV8N69WQRZjZG8z3829+WTjPKf1hkNvZWE=
-Daemon version 1.2.77 (373f350)
-Network revision 109 (6a10ae93eb67)
+Identity of this box: SUw+culyYlfrgPRdL5jPnY+HzRm6WEuPJ/L9fYvj+RE=
+Daemon version 1.2.105 (9cd8790)
+Network revision 110 (fc132102c06b)
 Signed changes: stage 2, only signed changes are taken (11 of 11 parts signed)
 TCP congestion control of this box: cubic (cannot set bbr: /proc/sys is read-only here)
 
 SITE         ADDRESS         ID        ROLE                       LINK
-hq           10.100.1.10     /4vyMzFH  server                     this site
-office       10.100.2.10     VsCgHhV0  server                     tunnel
+hq           10.100.1.10     SUw+culy  server                     this site
+office       10.100.2.10     b1cWZ+tO  server                     tunnel
 
 PEER         ADDRESS         PORT     SYNC   REPLY      RTT  PMTU   MSS  MACS         RX         TX  VERSION  VLANS
-office       10.100.2.10     up       yes       3s    0.3ms  1500  1406     1 477.8kbit/s 901.3Mbit/s  1.2.77   10-50
+office       10.100.2.10     up       yes       2s    0.1ms  1500  1406     1 976.7kbit/s 900.8Mbit/s  1.2.105  10-50
 BPF programs: the frames are read directly and written through helpers (the kernel takes it without CAP_PERFMON)
 BPF programs: on filters of cls_bpf (no BPF file system is mounted at /sys/fs/bpf (where the links are pinned))
   eth1             ingress  cls_bpf  wl i824fcbe5 ecn
   trunk0           ingress  cls_bpf  wl i9141dcf7 neigh
-  vxk3akahqvoqmer  egress   cls_bpf  wl e73b4c092 mss=1406/1386
-  vxk3akahqvoqmer  ingress  cls_bpf  wl iad02b957 mss=1406/1386 neigh
+  vxn5lrmz7lj3pvx  egress   cls_bpf  wl e31cc06e9 mss=1406/1386 pace
+  vxn5lrmz7lj3pvx  ingress  cls_bpf  wl i82c22301 mss=1406/1386 win neigh
 
 Tunnel to office: VXLAN direct: the servers reach each other
-  interface vxk3akahqvoqmer; the same network as here
-  runs wanderlan 1.2.77 (373f350)
+  interface vxn5lrmz7lj3pvx; the same network as here
+  runs wanderlan 1.2.105 (9cd8790)
+  pacer: measuring: 900mbit (best 902mbit), RTT 0.0 ms (min 0.0 ms), 22.6 KB in flight, 1 connection; retransmitted 0.00 % over 60 s, 0.00 % since the start (budget 0.5 %)
+  steering: startup, window 2.1 MB, class cubic, window only: no loss over the budget within 10 min

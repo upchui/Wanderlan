@@ -8,12 +8,13 @@ Skipping connection tracking     ok: notrack for the tunnel packets
 Local breakout                   ok: NAT, masquerading, policy routing (the port forwards too)
 Fast path of the local breakout  ok: a flowtable for the established connections of the breakout
 Shaper of the tunnels            ok: cake on the tunnels (shape)
-Pacing of the tunnels            ok: fq on the tunnels (not used yet)
+Pacing of the tunnels            ok: fq on the tunnels, for the pacer of each
 Encrypted tunnels (WireGuard)    ok: VXLAN inside WireGuard, guarded by nftables
 BBR for the TCP of the box       ok: the congestion control of the connections of the box itself (tcp_congestion)
 Direct packet access             ok: the BPF programs read the frames directly and write them through helpers
 TCX links                        ok, another way: the BPF programs hang on filters of cls_bpf: no BPF file system is mounted at /sys/fs/bpf (where the links are pinned)
-Departure times of frames        ok: with their clock (bpf_skb_set_tstamp), for the pacing of the tunnels (not used yet)
+Departure times of frames        ok: with their clock (bpf_skb_set_tstamp), for the pacing of the tunnels
+Measuring of the tunnels         ok: the BPF programs of the tunnels measure and steer their TCP for the pacer
 
 Modules:
   bridge             loaded
@@ -43,7 +44,7 @@ Kernel configuration: /proc/config.gz
 BPF programs of wanderlan:
   eth1             ingress  cls_bpf  wl i824fcbe5 ecn
   trunk0           ingress  cls_bpf  wl i9141dcf7 neigh
-  vxk3akahqvoqmer  egress   cls_bpf  wl e73b4c092 mss=1406/1386
-  vxk3akahqvoqmer  ingress  cls_bpf  wl iad02b957 mss=1406/1386 neigh
+  vxn5lrmz7lj3pvx  egress   cls_bpf  wl e31cc06e9 mss=1406/1386 pace
+  vxn5lrmz7lj3pvx  ingress  cls_bpf  wl i82c22301 mss=1406/1386 win neigh
 
 wanderlan runs on this kernel.

@@ -22,7 +22,7 @@
 <text x="67.2" y="131.8" textLength="940.8">→ on a server `wanderlan settings skip-conntrack all` spares it (its firewall must then accept the tunnel port b</text>
 <text x="0" y="148.8" textLength="58.8">y port)</text>
 <text x="0" y="165.8" fill="#98c379" textLength="16.8">ok</text>
-<text x="67.2" y="165.8" textLength="739.2">Network work: busiest core 3 at 2 %, 76 % idle; all 16 cores 1 % (3703 tunnel packets/s)</text>
+<text x="67.2" y="165.8" textLength="739.2">Network work: busiest core 0 at 1 %, 86 % idle; all 16 cores 0 % (4764 tunnel packets/s)</text>
 <text x="0" y="182.8" fill="#98c379" textLength="16.8">ok</text>
 <text x="67.2" y="182.8" textLength="562.8">eth1: one receive queue for 16 cores; RPS off (rps-transport = off)</text>
 <text x="67.2" y="199.8" textLength="940.8">→ more queues: in a Proxmox VM "Multiqueue" = 16 on this network device; or `wanderlan settings rps-transport au</text>
