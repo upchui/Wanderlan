@@ -49,6 +49,7 @@ use wanderlan_core::sys::nft::PortDir;
 use wanderlan_core::sys::nft_ip::LearnOps as _;
 use wanderlan_core::sys::observe::ObserveOps as _;
 use wanderlan_core::sys::pacer::PacerMaps;
+use wanderlan_core::sys::shape::{Owner, RootQdisc, ShapeState};
 use wanderlan_core::sys::tc::{Direction, TcOps as _};
 use wanderlan_core::sys::{LinkKind, NetOps as _};
 use wanderlan_core::topology::{self, ForwardingKey, TunnelKind};
@@ -156,6 +157,10 @@ struct Lineage {
 
 /// Name of the netlink connection among the background tasks.
 const NETLINK_TASK: &str = "netlink connection";
+
+/// The file in the state directory that keeps the edges of the laws of the
+/// tunnels over a restart ([`crate::pacer`]).
+const PACER_SEEDS: &str = "pacer.json";
 
 /// Inputs of the controller.
 #[derive(Debug)]
@@ -695,6 +700,13 @@ struct Controller {
     /// What the box measures in its tunnels: fed with those of this
     /// network.
     pacer: crate::pacer::Pacer,
+    /// The tunnels fed to it after the last reconcile, by peer: what
+    /// changes between reconciles (a speed test, the round trip) is fed
+    /// every second.
+    pacer_fed: Vec<(SiteId, crate::pacer::PacerTunnel)>,
+    /// How often the pacer's wishes for fq on the tunnels of this network
+    /// had changed at the last reconcile ([`wanderlan_core::sys::pacer_fq`]).
+    fq_wishes: u64,
 }
 
 /// A network of the daemon: its controller and how to reach it.
@@ -770,7 +782,11 @@ pub async fn run(args: Args) -> Result<()> {
     if maps.is_ok() {
         info!("The pacer measures the tunnels (its maps are made)");
     }
-    let pacer = crate::pacer::spawn(maps.map(|m| m as Arc<dyn PacerMaps>));
+    // The edges of the tunnels' laws are kept over a restart.
+    let pacer = crate::pacer::spawn(
+        maps.map(|m| m as Arc<dyn PacerMaps>),
+        Some(args.state_dir.join(PACER_SEEDS)),
+    );
     let shared = Shared {
         sys,
         host: host.clone(),
@@ -1051,6 +1067,8 @@ impl Controller {
             former_binds: Vec::new(),
             last_bind: None,
             pacer: shared.pacer.clone(),
+            pacer_fed: Vec::new(),
+            fq_wishes: 0,
         };
         let interval = shared.reconcile_interval;
         let task = tokio::spawn(ctl.run(inputs, probe_events, services, interval));
@@ -2151,6 +2169,7 @@ impl Controller {
         // No tunnels without a configuration (a reset): the pacer forgets
         // them at once.
         if self.config.is_none() {
+            self.pacer_fed.clear();
             self.pacer.feed(&self.network, Vec::new());
         }
         let new_peers = self.direct_peers();
@@ -3248,6 +3267,13 @@ impl Controller {
         for (peer, at) in due {
             self.tunnel_direct(peer, at).await;
         }
+        // The pacer: a speed test began or ended, the probes measured
+        // another round trip; a reconcile where it asks for fq anew, or no
+        // more.
+        self.refeed_pacer();
+        if wanderlan_core::sys::pacer_fq::generation(&self.network) != self.fq_wishes {
+            self.reconcile().await;
+        }
         // A peer that stopped measuring (gone, restarted).
         for (t, news) in self.tuning.values_mut() {
             if t.state == api::TuningState::Running && t.by_peer && news.elapsed() > TUNING_SILENT {
@@ -3577,6 +3603,7 @@ impl Controller {
             self.runtime.source6 = None;
             self.address_problem = None;
             self.clear_upnp(false);
+            self.pacer_fed.clear();
             self.pacer.feed(&self.network, Vec::new());
             // What the box carries on its interfaces, for the warnings about
             // the trunk of a first configuration (`validate`).
@@ -3650,6 +3677,9 @@ impl Controller {
             let peer = cfg.network.label(*peer);
             self.error_once(format!("No tunnel to site \"{peer}\": {reason}"));
         }
+        // The wishes of the pacer for fq as this round reads them: one that
+        // comes meanwhile makes the next (`every_second`).
+        self.fq_wishes = wanderlan_core::sys::pacer_fq::generation(&self.network);
         let applied = self
             .host
             .reconcile(&self.network, Some(desired.clone()), |c| {
@@ -3666,7 +3696,7 @@ impl Controller {
             return Ok(Vec::new());
         }
         if let Some(links) = &applied.links {
-            self.feed_pacer(&cfg, &desired, links);
+            self.feed_pacer(&cfg, &desired, links, applied.shape.as_ref());
         }
         let changes = applied.changes;
         // The peers this put into the WireGuard device of the network.
@@ -3763,29 +3793,97 @@ impl Controller {
         Ok(changes)
     }
 
-    /// The tunnels of this network the pacer measures: those that are up,
-    /// with the index of their interface as the reconcile left it (`links`)
-    /// and their loss budget. One down or gone is left out: its entries go.
+    /// The tunnels of this network the pacer measures and steers: those
+    /// that are up, with the index of their interface and their root qdisc
+    /// as the reconcile left them (`links`, `shape`: whether wanderlan's fq
+    /// paces it, or why it cannot), their loss budget, MSS and shaper. One
+    /// down or gone is left out: its entries go.
     fn feed_pacer(
-        &self,
+        &mut self,
         cfg: &Config,
         desired: &desired::Desired,
         links: &[wanderlan_core::sys::LinkState],
+        shape: Option<&ShapeState>,
     ) {
-        let tunnels = desired
+        self.pacer_fed = desired
             .tunnels
             .iter()
             .filter(|t| t.enabled)
             .filter_map(|t| {
                 let link = links.iter().find(|l| l.name == t.name)?;
-                Some(crate::pacer::PacerTunnel {
+                let root = shape.and_then(|s| s.roots.get(&link.index));
+                let owner = root.map(RootQdisc::owner);
+                let unpaced = match root {
+                    Some(root) if owner == Some(Owner::Foreign) => Some(format!(
+                        "a root qdisc of someone else is on it ({})",
+                        root.describe()
+                    )),
+                    _ if owner == Some(Owner::Fq) => None,
+                    _ => shape.and_then(|s| s.fq_unavailable.clone()),
+                };
+                // The MSS its TCP is clamped to (the same both ways).
+                let mss = desired
+                    .mss
+                    .iter()
+                    .find(|r| r.port == t.name && !r.ipv6)
+                    .map_or(crate::pacer::MSS_DEFAULT, |r| u32::from(r.mss));
+                let tunnel = crate::pacer::PacerTunnel {
                     device: t.name.clone(),
                     ifindex: link.index,
                     peer: t.peer_name.clone(),
                     budget: cfg.local.loss_budget(t.peer),
-                })
+                    mss,
+                    line: None,
+                    rtt: None,
+                    shaped: t.shape.is_some(),
+                    testing: false,
+                    paced: owner == Some(Owner::Fq),
+                    unpaced,
+                };
+                Some((t.peer, tunnel))
             })
             .collect();
+        self.refeed_pacer();
+    }
+
+    /// The tunnels fed after the last reconcile, with what changes between
+    /// reconciles: a speed test or calibration through it, the round trip
+    /// of the probes (the least of the recent ones), the rate of its line
+    /// as the last speed test measured it (TCP from here to the peer over
+    /// the transport: a little more than fits through the tunnel).
+    #[allow(clippy::cast_precision_loss)]
+    fn refeed_pacer(&self) {
+        let tunnels = {
+            let probes = self.probes.read().ok();
+            let tests = self.speedtests.lock().ok();
+            self.pacer_fed
+                .iter()
+                .map(|(peer, tunnel)| {
+                    let rtt = probes
+                        .as_ref()
+                        .and_then(|t| t.get(peer)?.rtt_stats())
+                        .map(|s| s.min_ms / 1e3);
+                    let line = tests
+                        .as_ref()
+                        .and_then(|t| t.get(peer))
+                        .and_then(|(test, _)| {
+                            test.runs
+                                .iter()
+                                .filter(|r| r.up && r.frame.is_none() && r.error.is_none())
+                                .map(|r| r.bits_per_second)
+                                .max()
+                        })
+                        .filter(|bps| *bps > 0)
+                        .map(|bps| bps as f64 / 8.0);
+                    crate::pacer::PacerTunnel {
+                        rtt,
+                        line,
+                        testing: self.measuring(*peer),
+                        ..tunnel.clone()
+                    }
+                })
+                .collect()
+        };
         self.pacer.feed(&self.network, tunnels);
     }
 

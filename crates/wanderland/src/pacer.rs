@@ -1,46 +1,74 @@
 //! The pacer of the tunnels, in the daemon: one thread for every tunnel of
-//! the box, which reads what the programs of each tunnel count and tells
-//! them to go on (the daemon side of the prototype of the controller,
-//! `ctl3.py`; the maps and their layouts are in
-//! [`wanderlan_core::sys::pacer`]).
+//! the box, which reads what the programs of each tunnel count, decides
+//! how much the tunnel may have in flight and tells the programs (the
+//! daemon side of the prototype of the controller, `ctl3.py`; the maps and
+//! their layouts are in [`wanderlan_core::sys::pacer`]).
 //!
-//! In this version the pacer only measures. Every 100 ms the thread reads
-//! the counters of each tunnel, keeps its estimators ([`estimate`]) and
-//! writes the control of the tunnel once, the whole value: [`CF_MEASURE`],
-//! a lease of 3 s, the next epoch and the bias of its sum in flight. The
-//! programs count only while that lease lasts: a daemon that hangs or is
-//! killed leaves no tunnel counted for long. A tunnel without TCP for a
-//! second is read and written once a second; the lease outlasts that.
-//! Every 5 s, right after a tick, it reads all connections at once and
-//! corrects the sum in flight of each tunnel by what evictions took from
-//! it (the bias), forgets the entries of interfaces that are no tunnel any
-//! more and reads the TCP congestion control of the box again.
+//! Every 100 ms the thread reads the counters of each tunnel and the cut of
+//! its last probe, keeps its estimators ([`estimate`]), runs the law of the
+//! tunnel ([`law`]) and writes the control of the tunnel once, the whole
+//! value: [`CF_ON`] where the law acts (the programs rewrite the windows of
+//! the connections, and with [`CF_PACE`], where wanderlan's fq is the root
+//! qdisc of the tunnel, write departure times), else [`CF_MEASURE`]; the
+//! window, the phase and its generation, the cut of the probe, the rates
+//! of the pacing, a lease of 3 s, the next epoch and the bias of its sum in
+//! flight. The programs count and act only while that lease lasts: a
+//! daemon that hangs or is killed leaves no tunnel steered for long. A
+//! tunnel without TCP for a second is read and written once a second (the
+//! lease outlasts that), and fully again as soon as TCP moves.
+//!
+//! The law starts with the first connection through the tunnel, from the
+//! last edge of the tunnel where that is under an hour old (the seeds,
+//! kept in a file over a restart), else from the speed test. It only
+//! measures where the loss budget is `off`, where `shape` is set (the
+//! shaper paces the tunnel), while a speed test runs, and where it stepped
+//! aside: a tunnel without loss over its budget or a queue for 10 min is
+//! only counted (DESIGN 1.7), and acts again at the next loss over it.
+//! While the law acts and the tunnel lost more than its budget within the
+//! last 10 min (DESIGN 1.7), the tunnel asks for wanderlan's fq with the
+//! limits the law needs ([`pacer_fq`]); the reconcile of its network puts
+//! it in place, and the next feed says it is there. When that no longer
+//! holds, the programs write no more departure times and the wish is
+//! withdrawn once what waits in fq with one is gone (the lead limit
+//! later). Without fq (no loss over the budget lately, no `sch_fq`, a root
+//! qdisc of someone else) the law sets the windows only.
+//!
+//! Every 5 s, right after a tick, the thread reads all connections at once
+//! and corrects the sum in flight of each tunnel by what evictions took
+//! from it (the bias), forgets the entries of interfaces that are no
+//! tunnel any more and reads the TCP congestion control of the box again.
 //!
 //! The networks feed it their tunnels after each reconcile ([`Pacer::feed`]),
-//! the status reads what it measured ([`Pacer::status`]); neither waits for
-//! a map call, and nothing of it runs on the runtime. A tunnel made anew (a
-//! new index of its interface) starts afresh; one gone from the feed is
-//! forgotten. At the stop the thread clears the measuring of every tunnel.
+//! the status reads what it measured and decided ([`Pacer::status`]);
+//! neither waits for a map call, and nothing of it runs on the runtime. A
+//! tunnel made anew (a new index of its interface) starts afresh; one gone
+//! from the feed is forgotten. At the stop the thread clears ON and the
+//! measuring of every tunnel, waits until nothing waits in fq with a
+//! departure time, and keeps the edges of the tunnels for the next start.
 
 mod estimate;
-// (Only its tests use the law until the pacer steers with it.)
-#[cfg_attr(not(test), allow(dead_code))]
 mod law;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use wanderlan_core::api::PacerStatus;
 use wanderlan_core::config::LossBudget;
 use wanderlan_core::sys::pacer::{
-    CF_MEASURE, PH_MEASURE, PacerMaps, TUN_MAP_SIZE, TunCtl, missing, monotonic_ns,
+    CF_CUT, CF_MEASURE, CF_ON, CF_PACE, PH_MEASURE, PacerMaps, TUN_MAP_SIZE, TunCtl, missing,
+    monotonic_ns,
 };
+use wanderlan_core::sys::pacer_fq;
+use wanderlan_core::sys::shape::FqOptions;
 
-use self::estimate::{Estimates, Estimator};
+use self::estimate::{Class, Estimates, Estimator, LINE_DEFAULT};
+use self::law::{Law, Params, Rng, Start, TickIn, TickOut};
 
 /// The tick (ns).
 const TICK_NS: u64 = 100_000_000;
@@ -60,6 +88,21 @@ const SECOND_NS: u64 = 1_000_000_000;
 const LAG_WINDOW_NS: u64 = 60_000_000_000;
 /// How often the log has a line of each tunnel (debug, ns).
 const DEBUG_EVERY_NS: u64 = 10_000_000_000;
+/// The lead limit at the cap without a law (s): 2 R within these.
+const LEAD_LO: f64 = 0.020;
+const LEAD_HI: f64 = 0.200;
+/// The lead limit while ramping without a law (s).
+const LEAD_RAMP: f64 = 0.003;
+/// How long a cap holds without a law (s).
+const HOLD: f64 = 1.0;
+/// The MSS of a tunnel whose MSS clamping is not known.
+pub const MSS_DEFAULT: u32 = 1448;
+/// How often the seeds are written while laws run (ns): a daemon that is
+/// killed loses at most this much of them.
+const SEEDS_EVERY_NS: u64 = 300_000_000_000;
+/// What fq's limits grow by at least: each change is a reconcile.
+const FQ_LIMIT_STEP: u32 = 10_000;
+const FQ_FLOW_STEP: u32 = 1_000;
 
 /// A tunnel the pacer measures, as its network feeds it.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +115,65 @@ pub struct PacerTunnel {
     pub peer: String,
     /// Its loss budget.
     pub budget: LossBudget,
+    /// The MSS of its TCP (the MSS clamping of the tunnel).
+    pub mss: u32,
+    /// The rate of its line from the speed test (bytes of TCP payload per
+    /// second), if it was measured.
+    pub line: Option<f64>,
+    /// The round trip of its probes (s), if they are answered.
+    pub rtt: Option<f64>,
+    /// Its shaper is set (`shape`): the shaper paces it, the law only
+    /// measures.
+    pub shaped: bool,
+    /// A speed test runs through it: the law only measures meanwhile.
+    pub testing: bool,
+    /// wanderlan's fq is its root qdisc: departure times may be written.
+    pub paced: bool,
+    /// Why wanderlan's fq cannot be its root qdisc (no `sch_fq`, a root
+    /// qdisc of someone else).
+    pub unpaced: Option<String>,
+}
+
+/// The seed of the law of a tunnel: its last edge, as kept over a restart
+/// (`{"w_hi", "bhat", "t"}` per tunnel, as the prototype keeps them).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Seed {
+    /// The edge (`W_hi`, bytes).
+    w_hi: f64,
+    /// The bandwidth then (bytes/s).
+    bhat: f64,
+    /// When (s since 1970).
+    t: f64,
+}
+
+/// The seeds of the tunnels in `path`, by interface (none where it cannot
+/// be read).
+fn read_seeds(path: &Path) -> BTreeMap<String, Seed> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// The time of the wall clock (s since 1970).
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// The params of the law as the daemon runs it: the prototype's, with
+/// stepping aside on (DESIGN 1.7).
+fn params() -> Params {
+    Params {
+        step_aside: true,
+        ..Params::default()
+    }
+}
+
+/// The loss budget as a share (`None`: `off`).
+fn budget_share(budget: LossBudget) -> Option<f64> {
+    budget.percent().map(|percent| percent / 100.0)
 }
 
 /// The tunnels of the networks, and how often they changed.
@@ -102,15 +204,20 @@ struct Inner {
 }
 
 /// Starts the thread of the pacer with the maps of the process (or without
-/// any: why there are none).
-pub fn spawn(maps: Result<Arc<dyn PacerMaps>, String>) -> Pacer {
+/// any: why there are none), and the file of the seeds of the laws.
+pub fn spawn(maps: Result<Arc<dyn PacerMaps>, String>, seeds: Option<PathBuf>) -> Pacer {
     let feed = Arc::new(Mutex::new(Feed::default()));
     let shown = Arc::new(RwLock::new(Shown::new()));
     let (error, thread) = match maps {
         Err(why) => (Some(format!("no maps for the measuring: {why}")), None),
         Ok(maps) => {
             let (stop, stopped) = mpsc::channel();
-            let core = Core::new(maps, crate::congestion::current);
+            let mut core = Core::new(maps, crate::congestion::current);
+            if let Some(path) = seeds {
+                core.seeds = read_seeds(&path);
+                core.seeds_kept = core.seeds.clone();
+                core.seeds_path = Some(path);
+            }
             let (feed, shown) = (feed.clone(), shown.clone());
             match std::thread::Builder::new()
                 .name("pacer".into())
@@ -175,8 +282,9 @@ impl Pacer {
             .cloned()
     }
 
-    /// Stops the thread: it clears the measuring of every tunnel and ends.
-    /// Its handle, to wait for that (`None`: none runs).
+    /// Stops the thread: it clears ON and the measuring of every tunnel,
+    /// waits until what waits in fq left, keeps the seeds and ends. Its
+    /// handle, to wait for that (`None`: none runs).
     pub fn stop(&self) -> Option<JoinHandle<()>> {
         let (stop, handle) = self
             .inner
@@ -225,6 +333,7 @@ fn run(mut core: Core, feed: &Mutex<Feed>, shown: &RwLock<Shown>, stop: &mpsc::R
         core.tick(now, lag);
         if now >= reconcile_due {
             core.reconcile();
+            core.save_seeds(Some(now));
             reconcile_due = now.saturating_add(RECONCILE_NS);
         }
         let status = core.status();
@@ -258,6 +367,15 @@ struct Core {
     reconcile_ms: Option<f64>,
     /// Why the last one could not read the connections (logged once).
     reconcile_error: Option<String>,
+    /// The params of the laws.
+    params: Params,
+    /// The seeds of the laws by interface, the file they are kept in, and
+    /// when they were written last (ns).
+    seeds: BTreeMap<String, Seed>,
+    seeds_path: Option<PathBuf>,
+    seeds_at: u64,
+    /// The seeds as their file has them.
+    seeds_kept: BTreeMap<String, Seed>,
 }
 
 impl Core {
@@ -270,16 +388,24 @@ impl Core {
             lags: VecDeque::new(),
             reconcile_ms: None,
             reconcile_error: None,
+            params: params(),
+            seeds: BTreeMap::new(),
+            seeds_path: None,
+            seeds_at: 0,
+            seeds_kept: BTreeMap::new(),
         }
     }
 
     /// The tunnels are those of `networks` now: one gone is forgotten (its
-    /// entries go), one made anew starts afresh.
+    /// entries go, and its wish for fq), one made anew starts afresh.
     fn follow(&mut self, networks: &BTreeMap<String, Vec<PacerTunnel>>) {
-        let wanted: BTreeMap<&str, &PacerTunnel> = networks
-            .values()
-            .flatten()
-            .map(|t| (t.device.as_str(), t))
+        let wanted: BTreeMap<&str, (&str, &PacerTunnel)> = networks
+            .iter()
+            .flat_map(|(network, tunnels)| {
+                tunnels
+                    .iter()
+                    .map(move |t| (t.device.as_str(), (network.as_str(), t)))
+            })
             .collect();
         let gone: Vec<String> = self
             .tunnels
@@ -293,10 +419,13 @@ impl Core {
                     "The pacer no longer measures {device} (the tunnel to \"{}\")",
                     tunnel.spec.peer
                 );
+                pacer_fq::set(&tunnel.network, &device, None);
+                self.keep_seed(&device, &tunnel);
                 self.forget(tunnel.spec.ifindex);
             }
         }
-        for (device, spec) in wanted {
+        for (device, (network, spec)) in wanted {
+            let seed = self.seeds.get(device).copied();
             match self.tunnels.get_mut(device) {
                 Some(tunnel) if tunnel.spec.ifindex == spec.ifindex => {
                     tunnel.spec = spec.clone();
@@ -305,7 +434,9 @@ impl Core {
                     // What the programs keep of the old interface goes; its
                     // connections age out of the map.
                     let old = tunnel.spec.ifindex;
-                    *tunnel = Tunnel::new(spec.clone());
+                    let seed = tunnel.seed().or(seed);
+                    pacer_fq::set(&tunnel.network, device, None);
+                    *tunnel = Tunnel::new(spec.clone(), network, seed);
                     debug!(
                         "pacer: {device} was made anew (index {old}, now {})",
                         spec.ifindex
@@ -318,9 +449,49 @@ impl Core {
                         spec.peer
                     );
                     self.tunnels
-                        .insert(device.to_string(), Tunnel::new(spec.clone()));
+                        .insert(device.to_string(), Tunnel::new(spec.clone(), network, seed));
                 }
             }
+        }
+    }
+
+    /// The seed of the law of `tunnel` (interface `device`), for its next
+    /// law.
+    fn keep_seed(&mut self, device: &str, tunnel: &Tunnel) {
+        if let Some(seed) = tunnel.seed() {
+            self.seeds.insert(device.to_string(), seed);
+        }
+    }
+
+    /// Writes the seeds of the tunnels into their file where they changed,
+    /// at most every [`SEEDS_EVERY_NS`] but at the stop (`now`: `None`).
+    fn save_seeds(&mut self, now: Option<u64>) {
+        if let Some(now) = now {
+            if now.saturating_sub(self.seeds_at) < SEEDS_EVERY_NS {
+                return;
+            }
+            self.seeds_at = now;
+        }
+        for (device, tunnel) in &self.tunnels {
+            if let Some(seed) = tunnel.seed() {
+                self.seeds.insert(device.clone(), seed);
+            }
+        }
+        let Some(path) = self.seeds_path.clone() else {
+            return;
+        };
+        if self.seeds == self.seeds_kept {
+            return;
+        }
+        let written = serde_json::to_string_pretty(&self.seeds)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| crate::files::write_atomic(&path, &text));
+        match written {
+            Ok(()) => self.seeds_kept = self.seeds.clone(),
+            Err(e) => warn!(
+                "The pacer cannot keep the edges of the tunnels in {}: {e:#}",
+                path.display()
+            ),
         }
     }
 
@@ -353,13 +524,15 @@ impl Core {
         // More than the maps hold: the tunnels beyond have no entries.
         let crowded = self.tunnels.len() > TUN_MAP_SIZE as usize;
         for (device, tunnel) in &mut self.tunnels {
-            let done = tunnel.tick(&*self.maps, now, &self.box_cc).map_err(|e| {
-                if crowded {
-                    format!("no counters: more than {TUN_MAP_SIZE} tunnels on this box")
-                } else {
-                    e
-                }
-            });
+            let done = tunnel
+                .tick(&*self.maps, now, &self.box_cc, &self.params)
+                .map_err(|e| {
+                    if crowded {
+                        format!("no counters: more than {TUN_MAP_SIZE} tunnels on this box")
+                    } else {
+                        e
+                    }
+                });
             tunnel.noted(device, done);
             tunnel.log(device, now, lag_ms);
         }
@@ -460,9 +633,18 @@ impl Core {
             .collect()
     }
 
-    /// The stop at `now`: the programs of every tunnel measure no more.
+    /// The stop at `now`: the programs of every tunnel act and measure no
+    /// more; the thread waits until what waits in fq with a departure time
+    /// left (the longest lead limit of a tunnel that paced), then keeps the
+    /// seeds.
     fn stop(&mut self, now: u64) {
         let mut cleared = 0;
+        let drain = self
+            .tunnels
+            .values()
+            .filter(|t| t.timed)
+            .map(|t| t.lead_max_ns)
+            .max();
         for (device, tunnel) in &mut self.tunnels {
             match tunnel.stop(&*self.maps, now) {
                 Ok(()) => cleared += 1,
@@ -472,6 +654,10 @@ impl Core {
         if cleared > 0 {
             info!("The pacer stopped the measuring of {cleared} tunnels");
         }
+        if let Some(ns) = drain {
+            std::thread::sleep(Duration::from_nanos(u64::from(ns)));
+        }
+        self.save_seeds(None);
     }
 }
 
@@ -484,10 +670,166 @@ fn bias(before: i64, after: i64, sum: i64) -> i64 {
     i64::try_from(bias).unwrap_or(if bias < 0 { i64::MIN } else { i64::MAX })
 }
 
-/// A tunnel the thread measures.
+/// What the law decided for the control of a tunnel (`Decision` of the
+/// prototype): what its tick gives the programs.
+#[derive(Debug, Clone, PartialEq)]
+struct Decision {
+    /// Act (the law's own: whether it may, the tunnel decides).
+    on: bool,
+    /// Why not.
+    why_off: &'static str,
+    phase: u32,
+    generation: u32,
+    /// The window and the share of a connection at its allowance (bytes;
+    /// a fair share of 0: the window over the connections at it).
+    w: u32,
+    fair: u32,
+    /// Growth per round across the connections (bytes).
+    grow: u64,
+    /// The cut of the probe is armed, after so many segments.
+    cut_armed: bool,
+    cut_segs: u64,
+    /// The headroom.
+    h: f64,
+    /// What else the law says (none without a law).
+    note: Option<Note>,
+}
+
+/// What a decision of the law carries besides (`Decision.note` of the
+/// prototype).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Note {
+    /// Where the cut counts from.
+    retrans_at_gen: u64,
+    /// The lead limits and the hold (s).
+    lead_max: f64,
+    lead_ramp: f64,
+    hold: f64,
+    /// What fq needs: packets in all, of one flow.
+    fq_limit: u32,
+    fq_flow_limit: u32,
+}
+
+impl Decision {
+    /// Measure only, for `why`.
+    fn off(why: &'static str) -> Self {
+        Self {
+            on: false,
+            why_off: why,
+            phase: PH_MEASURE,
+            generation: 0,
+            w: 0,
+            fair: 0,
+            grow: 0,
+            cut_armed: false,
+            cut_segs: 0,
+            h: 0.05,
+            note: None,
+        }
+    }
+
+    /// What the law decided in its tick `o` on the estimates `e`
+    /// (`Ctl3Law.tick` of the prototype; `hi_factor` the law's).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn of(o: &TickOut, e: &Estimates, mss: f64, hi_factor: f64) -> Self {
+        let f = e.f.max(4.0 * mss);
+        Self {
+            on: o.act,
+            why_off: if o.act { "" } else { WHY_ASIDE },
+            phase: o.phase.code(),
+            generation: o.generation,
+            w: o.w as u32,
+            fair: o.fair as u32,
+            grow: (o.grow_k * f) as u64,
+            cut_armed: o.phase.probes(),
+            cut_segs: o.cut_segs,
+            h: 1.0 - o.h_cut / hi_factor,
+            note: Some(Note {
+                retrans_at_gen: o.retrans_at_gen,
+                lead_max: o.lead_max,
+                lead_ramp: o.lead_ramp,
+                hold: o.hold,
+                fq_limit: o.fq_limit,
+                fq_flow_limit: o.fq_flow_limit,
+            }),
+        }
+    }
+}
+
+/// Why a law does not act, in the status.
+const WHY_ASIDE: &str = "stepped aside: no loss over the budget and no queue for 10 min";
+const WHY_NO_TCP: &str = "no TCP through it yet";
+const WHY_BUDGET_OFF: &str = "the loss budget is off";
+const WHY_SHAPED: &str = "shape is set: the shaper paces it";
+const WHY_TESTING: &str = "a speed test runs";
+/// Why a law that acts sets the windows only, without fq.
+const WHY_NO_LOSS: &str = "no loss over the budget within 10 min";
+
+/// A u32 of the control from a float, as the prototype's `u32()`: toward
+/// zero, within 0 and `u32::MAX`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn u32_of(x: f64) -> u32 {
+    x as u32
+}
+
+/// A number of packets as a multiple of `step` above it (fq's limits grow
+/// in steps: each change is a reconcile).
+fn in_steps(n: u32, step: u32) -> u32 {
+    n.div_ceil(step).saturating_mul(step)
+}
+
+/// The random numbers of the probe schedule of a law: from the kernel,
+/// else from the clock.
+fn rng(ifindex: u32) -> Rng {
+    let seed = crate::random::bytes::<8>()
+        .map(u64::from_le_bytes)
+        .unwrap_or_else(|_| monotonic_ns() ^ u64::from(ifindex));
+    Rng::new(seed)
+}
+
+/// What the law of a tunnel is given in a tick (`tickin_from_estimates`
+/// of the prototype).
+#[allow(clippy::cast_precision_loss)]
+fn tick_in(e: &Estimates) -> TickIn {
+    let at_allow = e.at_allow.unwrap_or(if e.n_act > 0 {
+        (e.n_bulk as f64 / e.n_act as f64).min(1.0)
+    } else {
+        0.0
+    });
+    TickIn {
+        t: e.t,
+        dt: e.dt,
+        delivered: e.r * e.dt,
+        inflight: e.f,
+        inflight_pk: e.f_pk,
+        inflight_now: e.inflight.max(0) as f64,
+        rtt_sum: e.rtt_mean,
+        rtt_cnt: u64::from(e.rtt_mean > 0.0),
+        rtt_min: e.rtt_min,
+        sent_segs: e.sent_segs,
+        retrans_ctl: e.l,
+        dsack_ctl: 0,
+        retrans_all: e.retrans,
+        dsack_all: e.dsack,
+        retrans_ctl_abs: e.retrans_ctl,
+        n_bulk: e.n_bulk,
+        at_allow: at_allow.clamp(0.0, 1.0),
+        cut_gen: e.cut.map(|c| c.generation),
+        cut_inflight: e.cut.map_or(0.0, |c| c.inflight as f64),
+        free: e.class == Class::Free,
+    }
+}
+
+/// A tunnel the thread measures and steers.
 #[derive(Debug)]
 struct Tunnel {
     spec: PacerTunnel,
+    /// Its network (whose reconcile puts its fq in place).
+    network: String,
     est: Estimator,
     /// The epoch the programs use now: the one written last (the first
     /// write has 2, as in the prototype).
@@ -509,12 +851,43 @@ struct Tunnel {
     missing: Option<String>,
     /// When the log had a line of it last (debug, ns).
     logged: Option<u64>,
+    /// Its law, from its first connection while the budget is on.
+    law: Option<Law>,
+    /// What the law decided last, and its tick.
+    d: Decision,
+    out: Option<TickOut>,
+    /// The generation written last, and the counter of the controlled
+    /// retransmissions the cut counts from.
+    generation: u32,
+    retrans_at_gen: u64,
+    /// ON as written last (`None`: nothing written yet), when it went off,
+    /// and the lead limit written last (ns).
+    on_prev: Option<bool>,
+    off_ns: u64,
+    lead_max_ns: u32,
+    /// When a tick lost more than the budget last (ns): DESIGN 1.7 paces
+    /// a tunnel only within [`Params::aside_after`] of that.
+    lost_at: Option<u64>,
+    /// ... and whether that was within it, as of the last tick.
+    pace_ok: bool,
+    /// Departure times were written last (ON and PACE), and when that
+    /// stopped (ns): what waits in fq with one left by then plus the lead
+    /// limit.
+    timed: bool,
+    timed_off_ns: u64,
+    /// What it asks of fq (`None`: nothing).
+    fq: Option<FqOptions>,
+    /// The seed of its next law: its last edge.
+    seed: Option<Seed>,
+    /// The daemon stops.
+    stopped: bool,
 }
 
 impl Tunnel {
-    fn new(spec: PacerTunnel) -> Self {
+    fn new(spec: PacerTunnel, network: &str, seed: Option<Seed>) -> Self {
         Self {
             spec,
+            network: network.to_string(),
             est: Estimator::default(),
             epoch: 1,
             bias: 0,
@@ -525,39 +898,100 @@ impl Tunnel {
             error: None,
             missing: None,
             logged: None,
+            law: None,
+            d: Decision::off(WHY_NO_TCP),
+            out: None,
+            generation: 0,
+            retrans_at_gen: 0,
+            on_prev: None,
+            off_ns: 0,
+            lead_max_ns: u32_of(LEAD_LO * 1e9),
+            lost_at: None,
+            pace_ok: false,
+            timed: false,
+            timed_off_ns: 0,
+            fq: None,
+            seed,
+            stopped: false,
         }
     }
 
-    /// The control of its programs at `now`, with `flags`.
-    fn ctl(&self, now: u64, flags: u32) -> TunCtl {
-        TunCtl {
-            lease_ns: now.saturating_add(LEASE_NS),
-            bias: self.bias,
-            flags,
-            phase: PH_MEASURE,
-            epoch: self.epoch.wrapping_add(1),
-            ..TunCtl::default()
+    /// The seed for its next law: the edge of its law now, else the one
+    /// kept.
+    fn seed(&self) -> Option<Seed> {
+        self.law
+            .as_ref()
+            .and_then(Law::seed)
+            .map(|(w_hi, bhat)| Seed {
+                w_hi,
+                bhat,
+                t: unix_now(),
+            })
+            .or(self.seed)
+    }
+
+    /// Why its law may not act whatever it decides: `shape` is set, a
+    /// speed test runs (`requested_off` of the prototype).
+    fn held(&self) -> Option<&'static str> {
+        if self.spec.shaped {
+            Some(WHY_SHAPED)
+        } else if self.spec.testing {
+            Some(WHY_TESTING)
+        } else {
+            None
         }
     }
 
-    /// One tick (`Tunnel.tick` of the prototype, without the law): the
-    /// counters read, the estimators, one write of the control. Skipped
-    /// while it is idle, but once a second.
-    fn tick(&mut self, maps: &dyn PacerMaps, now: u64, box_cc: &str) -> Result<(), String> {
+    /// One tick (`Tunnel.tick` of the prototype): the counters and the cut
+    /// read, the estimators, the law, one write of the control, what it
+    /// asks of fq. Skipped while it is idle, but once a second or when TCP
+    /// moved.
+    fn tick(
+        &mut self,
+        maps: &dyn PacerMaps,
+        now: u64,
+        box_cc: &str,
+        params: &Params,
+    ) -> Result<(), String> {
         if self.skip > 0 {
             self.skip -= 1;
             if !self.skip.is_multiple_of(TICKS_PER_SECOND) {
-                return Ok(());
+                // TCP moved on the idle tunnel: the whole tick now. Until
+                // the law sees a connection it does not act, and a transfer
+                // would run up to a second without it.
+                let moved = maps
+                    .stat(self.spec.ifindex)?
+                    .is_some_and(|st| self.est.moved(&st));
+                if !moved {
+                    return Ok(());
+                }
+                self.skip = 0;
             }
         }
         // (None until its programs counted a frame: the control is written
         // all the same, they count only once it is there.)
         let stat = maps.stat(self.spec.ifindex)?;
-        let estimates =
+        let state = maps.state(self.spec.ifindex)?;
+        self.est.line = self.spec.line;
+        let mut estimates =
             stat.and_then(|st| self.est.update(now, &st, self.epoch, self.bias, box_cc));
-        let ctl = self.ctl(now, CF_MEASURE);
+        if let (Some(e), Some(state)) = (estimates.as_mut(), state.as_ref()) {
+            e.cut = self.est.cut(state, self.generation);
+        }
+        if let Some(e) = &estimates {
+            self.decide(e, params);
+            self.note_loss(e, now);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let aside_ns = (params.aside_after * 1e9) as u64;
+        self.pace_ok = !params.step_aside
+            || self
+                .lost_at
+                .is_some_and(|at| now.saturating_sub(at) <= aside_ns);
+        let ctl = self.ctl(estimates.as_ref(), now);
         maps.set_ctl(self.spec.ifindex, &ctl)?;
         self.epoch = ctl.epoch;
+        self.want_fq(now);
         if let Some(e) = estimates {
             self.idle = if e.busy { 0 } else { self.idle + 1 };
             if self.idle >= IDLE_TICKS && self.skip == 0 {
@@ -576,13 +1010,228 @@ impl Tunnel {
         Ok(())
     }
 
-    /// The stop: the control without [`CF_MEASURE`], the time of the stop
-    /// in `off_ns`.
-    fn stop(&mut self, maps: &dyn PacerMaps, now: u64) -> Result<(), String> {
-        let ctl = TunCtl {
-            off_ns: now,
-            ..self.ctl(now, 0)
+    /// A tick `e` at `now` that lost more than the budget: every segment
+    /// sent again less those reported twice, as the law's step aside counts.
+    #[allow(clippy::cast_precision_loss)]
+    fn note_loss(&mut self, e: &Estimates, now: u64) {
+        let lost = e.retrans.saturating_sub(e.dsack) as f64;
+        if let Some(budget) = budget_share(self.spec.budget)
+            && e.sent_segs > 0
+            && lost > budget * e.sent_segs as f64
+        {
+            self.lost_at = Some(now);
+        }
+    }
+
+    /// The law's tick on `e` (`Ctl3Law.tick` of the prototype): none where
+    /// the budget is off (its law goes, its edge stays for the next) or
+    /// before the first connection; the law made at that, from the seed.
+    fn decide(&mut self, e: &Estimates, params: &Params) {
+        let Some(budget) = budget_share(self.spec.budget) else {
+            if self.law.is_some() {
+                self.seed = self.seed();
+                self.law = None;
+                self.out = None;
+            }
+            self.d = Decision::off(WHY_BUDGET_OFF);
+            return;
         };
+        let mss = f64::from(self.spec.mss);
+        if self.law.is_none() {
+            if e.n_act == 0 {
+                self.d = Decision::off(WHY_NO_TCP);
+                return;
+            }
+            // The round trip of its probes, else the first of TCP.
+            let rtt = self
+                .spec
+                .rtt
+                .filter(|r| *r > 0.0)
+                .or((e.rtt_min > 0.0).then_some(e.rtt_min))
+                .or((e.rs > 0.0).then_some(e.rs));
+            let start = Start {
+                mss,
+                budget,
+                t0: e.t,
+                c_line_test: self.spec.line,
+                probe_rtt: rtt,
+                last_w_hi: self.seed.map(|s| s.w_hi),
+                last_w_hi_age: self.seed.map(|s| (unix_now() - s.t).max(0.0)),
+            };
+            self.law = Some(Law::new(params.clone(), start, rng(self.spec.ifindex)));
+        }
+        let Some(law) = self.law.as_mut() else {
+            return;
+        };
+        law.budget = budget;
+        let o = law.tick(&tick_in(e));
+        self.d = Decision::of(&o, e, mss, params.hi_factor);
+        self.out = Some(o);
+    }
+
+    /// The control of its programs at `now` from the decision, with the
+    /// estimates of the tick (`None`: none, the stop): `Tunnel.ctl_value`
+    /// of the prototype.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn ctl(&mut self, e: Option<&Estimates>, now: u64) -> TunCtl {
+        let d = &self.d;
+        let mss = self.spec.mss;
+        let on =
+            d.on && self.spec.budget != LossBudget::Off && !self.stopped && self.held().is_none();
+        // Departure times only where fq is there and the tunnel lost more
+        // than its budget lately (DESIGN 1.7).
+        let pace = self.spec.paced && self.pace_ok;
+        let mut flags = if pace { CF_PACE } else { 0 };
+        if on {
+            flags |= CF_ON;
+            if d.cut_armed {
+                flags |= CF_CUT;
+            }
+        } else if !self.stopped {
+            flags |= CF_MEASURE;
+        }
+        // The drain counts from here.
+        if self.on_prev.is_none_or(|was| was && !on) {
+            self.off_ns = now;
+        }
+        self.on_prev = Some(on);
+        if self.timed && !(on && pace) {
+            self.timed_off_ns = now;
+        }
+        self.timed = on && pace;
+        if let Some(e) = e
+            && d.generation != self.generation
+        {
+            self.retrans_at_gen = e.retrans_ctl;
+        }
+        if let Some(note) = &d.note {
+            // The cut's baseline every tick (the free class's counts from
+            // the start of the last tick), never above the counter.
+            self.retrans_at_gen = e.map_or(note.retrans_at_gen, |e| {
+                note.retrans_at_gen.min(e.retrans_ctl)
+            });
+        }
+        self.generation = d.generation;
+        let n_bulk = e.map_or(0, |e| e.n_bulk);
+        let nb = n_bulk.max(1);
+        let w = d.w;
+        let f = e.map_or(0.0, |e| e.f).max(4.0 * f64::from(mss));
+        let rs = e.map_or(0.0, |e| e.rs);
+        let bhat = e.map_or(0.0, |e| e.bhat);
+        let c_free = e.map_or(0.0, |e| e.c_free);
+        let c_line = e.map_or(self.spec.line.unwrap_or(LINE_DEFAULT), |e| e.c_line);
+        let lead = match d.note.map(|n| n.lead_max).filter(|l| *l != 0.0) {
+            Some(lead) => lead,
+            None if rs > 0.0 => (2.0 * rs).clamp(LEAD_LO, LEAD_HI),
+            None => LEAD_LO,
+        };
+        let lead_ramp = d
+            .note
+            .map(|n| n.lead_ramp)
+            .filter(|l| *l != 0.0)
+            .unwrap_or(LEAD_RAMP);
+        let hold = d.note.map(|n| n.hold).filter(|h| *h != 0.0).unwrap_or(HOLD);
+        self.lead_max_ns = u32_of(lead * 1e9);
+        let share = |x: u64| u32::try_from(x).unwrap_or(u32::MAX);
+        TunCtl {
+            lease_ns: now.saturating_add(LEASE_NS),
+            off_ns: self.off_ns,
+            bias: self.bias,
+            retrans_at_gen: self.retrans_at_gen,
+            cap_k: if rs > 0.0 {
+                (0.8 * rs * 1e9 * 1024.0) as u64
+            } else {
+                0
+            },
+            ramp_k: if rs > 0.0 {
+                (0.5 * rs * 1e9 * 1024.0) as u64
+            } else {
+                0
+            },
+            flags,
+            generation: self.generation,
+            phase: d.phase,
+            epoch: self.epoch.wrapping_add(1),
+            allow: w,
+            fair: if d.fair != 0 {
+                d.fair
+            } else {
+                (2 * mss).max(share(u64::from(w) / nb))
+            },
+            grow_k: u32_of((d.grow as f64 * 65536.0 / f).min(65536.0)),
+            head: share(d.grow.max(u64::from(4 * mss))),
+            slack: 2 * mss,
+            floor: 2 * mss,
+            init_cap: (16 * mss).min((4 * mss).max(share(u64::from(w) / (n_bulk + 1)))),
+            cut_segs: share(d.cut_segs),
+            h_cut: u32_of((1.0 - d.h) * 0.98 * 65536.0),
+            bhat_npk: if bhat > 0.0 {
+                u32_of(nb as f64 * 1024e9 / (1.1 * bhat))
+            } else {
+                0
+            },
+            free_npk: if c_free > 0.0 {
+                u32_of(1024e9 / c_free)
+            } else {
+                0
+            },
+            line_npk: if c_line > 0.0 {
+                u32_of(1024e9 / c_line)
+            } else {
+                0
+            },
+            lead_max: self.lead_max_ns,
+            lead_ramp: u32_of(lead_ramp * 1e9),
+            hold: u32_of(hold * 1e9),
+            own_iif: 0,
+        }
+    }
+
+    /// What it asks of fq after a tick at `now`: wanderlan's fq with the
+    /// limits its law needs (raised, never lowered: a lower limit drops
+    /// what waits above it) while the law acts, the tunnel lost more than
+    /// its budget lately and no shaper is set; none once no departure times
+    /// are written and what waited with one left. A speed test leaves it as
+    /// it is.
+    fn want_fq(&mut self, now: u64) {
+        if self.spec.testing {
+            return;
+        }
+        let acting = !self.stopped
+            && self.d.on
+            && self.pace_ok
+            && !self.spec.shaped
+            && self.spec.budget != LossBudget::Off;
+        let next = match self.d.note.filter(|_| acting) {
+            Some(note) => {
+                let old = self.fq.unwrap_or_default();
+                Some(FqOptions {
+                    limit: in_steps(note.fq_limit, FQ_LIMIT_STEP).max(old.limit),
+                    flow_limit: in_steps(note.fq_flow_limit, FQ_FLOW_STEP).max(old.flow_limit),
+                    ..FqOptions::default()
+                })
+            }
+            None => {
+                let drained = !self.timed
+                    && now.saturating_sub(self.timed_off_ns) >= u64::from(self.lead_max_ns);
+                if drained { None } else { self.fq }
+            }
+        };
+        if next != self.fq {
+            self.fq = next;
+            pacer_fq::set(&self.network, &self.spec.device, next);
+        }
+    }
+
+    /// The stop: ON and MEASURE off (what waits in fq drains in order),
+    /// the time of the stop in `off_ns` where it acted.
+    fn stop(&mut self, maps: &dyn PacerMaps, now: u64) -> Result<(), String> {
+        self.stopped = true;
+        let ctl = self.ctl(None, now);
         maps.set_ctl(self.spec.ifindex, &ctl)?;
         self.epoch = ctl.epoch;
         Ok(())
@@ -609,8 +1258,56 @@ impl Tunnel {
         }
     }
 
+    /// What the law did in the tick, in the log: when it acts again or
+    /// steps aside, and the competition mode (info); the phases, edges and
+    /// knees (debug).
+    fn log_law(&self, device: &str) {
+        let Some(o) = &self.out else {
+            return;
+        };
+        if o.events.is_empty() {
+            return;
+        }
+        let events = o.events.join(", ");
+        let known = |w: Option<f64>| w.map_or_else(|| "-".to_string(), |w| format!("{w:.0}"));
+        let state = format!(
+            "W {:.0}, edge {}, W_lo {}, knee {}{}, h {:.2}, class {}, b {:.2}/s, probe every {:.1} s (next in {:.1} s, {} so far)",
+            o.w,
+            known(o.w_hi),
+            known(o.w_lo),
+            known(o.w_knee),
+            if o.knee_test { " (testing)" } else { "" },
+            o.h,
+            o.class,
+            o.b,
+            o.interval,
+            (o.t_probe - self.out_t()).max(0.0),
+            o.probes,
+        );
+        let notable = o.events.iter().any(|e| {
+            matches!(
+                e.as_str(),
+                "act" | "MEASURE" | "competition on" | "competition off"
+            )
+        });
+        if notable {
+            info!(
+                "The pacer of {device} (the tunnel to \"{}\"): {events} ({state})",
+                self.spec.peer
+            );
+        } else {
+            debug!("pacer {device}: {events} ({state})");
+        }
+    }
+
+    /// The time of the last tick of the law (s).
+    fn out_t(&self) -> f64 {
+        self.second.back().map_or(0.0, |(_, e)| e.t)
+    }
+
     /// A line of the log every 10 s (debug).
     fn log(&mut self, device: &str, now: u64, lag_ms: f64) {
+        self.log_law(device);
         let Some((_, e)) = self.second.back() else {
             return;
         };
@@ -624,7 +1321,7 @@ impl Tunnel {
         debug!(
             "pacer {device}: {:.2} Mbit/s (best {:.2}), RTT {:.2} ms (min {:.2} over 10 s; tick mean {:.2}, min {:.2}), \
              in flight {:.0} B (peak {:.0}, sum {}, bias {}), {} connections ({} own, {} bulk), L {} ({} in 1 s), \
-             retransmitted {:.3} % over 60 s ({:.3} % in all), class {}, lag {:.1} ms",
+             retransmitted {:.3} % over 60 s ({:.3} % in all), class {}, lag {:.1} ms; {}",
             e.r * 8e-6,
             e.bhat * 8e-6,
             e.rs * 1e3,
@@ -644,7 +1341,45 @@ impl Tunnel {
             e.loss_all * 100.0,
             e.class,
             lag_ms,
+            self.steering_words(),
         );
+    }
+
+    /// Why it does not steer or pace, for the status (`None`: it paces).
+    fn why_not(&self) -> Option<String> {
+        if self.on_prev != Some(true) {
+            let why = match self.held() {
+                Some(why) if self.law.is_some() => why,
+                _ if self.spec.budget == LossBudget::Off => WHY_BUDGET_OFF,
+                _ => self.d.why_off,
+            };
+            return Some(why.to_string());
+        }
+        if !self.pace_ok {
+            return Some(WHY_NO_LOSS.to_string());
+        }
+        if self.spec.paced {
+            return None;
+        }
+        Some(
+            self.spec
+                .unpaced
+                .clone()
+                .unwrap_or_else(|| "fq is not in place yet".to_string()),
+        )
+    }
+
+    /// The steering in words, for the log.
+    fn steering_words(&self) -> String {
+        match (&self.out, self.why_not()) {
+            (Some(o), why) if self.on_prev == Some(true) => format!(
+                "{} at {:.0} B{}",
+                o.phase.name(),
+                o.w,
+                why.map_or_else(|| ", paced".to_string(), |w| format!(", window only: {w}"))
+            ),
+            (_, why) => format!("not steering: {}", why.unwrap_or_default()),
+        }
     }
 
     /// What the status shows of it.
@@ -654,13 +1389,23 @@ impl Tunnel {
         clippy::cast_sign_loss
     )]
     fn status(&self, lag_ms: f64, reconcile_ms: Option<f64>) -> PacerStatus {
+        let steering = self.on_prev == Some(true);
         let mut status = PacerStatus {
             note: self.error.clone(),
             budget_percent: self.spec.budget.percent(),
             lag_ms: Some(lag_ms),
             reconcile_ms,
+            steering: Some(steering),
+            paced: Some(steering && self.timed),
+            why_not: self.why_not(),
             ..PacerStatus::default()
         };
+        if let Some(o) = &self.out {
+            status.phase = Some(o.phase.name().to_lowercase());
+            status.window_bytes = Some(o.w.max(0.0).round() as u64);
+            status.edge_bytes = o.w_hi.map(|w| w.max(0.0).round() as u64);
+            status.competition = Some(o.competition);
+        }
         let Some((_, e)) = self.second.back().filter(|_| self.seen) else {
             return status;
         };
@@ -718,6 +1463,46 @@ mod tests {
             ifindex,
             peer: "site2".into(),
             budget: LossBudget::Auto,
+            mss: MSS_DEFAULT,
+            line: None,
+            rtt: None,
+            shaped: false,
+            testing: false,
+            paced: false,
+            unpaced: None,
+        }
+    }
+
+    /// A transfer of 1.25 MB/s with one connection, 60 KB in flight and a
+    /// round trip of 20 ms; `retrans` of its 87 segments sent again.
+    fn transfer(retrans: u64) -> Traffic {
+        Traffic {
+            delivered: 125_000,
+            sent_segs: 87,
+            retrans,
+            rtts: vec![0.020],
+            fl: vec![60_000],
+            act: 1,
+            ..Traffic::default()
+        }
+    }
+
+    /// `ticks` ticks of `traffic` through the tunnel `device` (index
+    /// [`IF`]), from `*step` on.
+    fn run(
+        core: &mut Core,
+        maps: &FakeMaps,
+        sim: &mut Sim,
+        step: &mut u64,
+        device: &str,
+        ticks: u64,
+        traffic: &Traffic,
+    ) {
+        for _ in 0..ticks {
+            let epoch = core.tunnels[device].epoch;
+            maps.put_stat(IF, &sim.tick(epoch, traffic));
+            core.tick(at(*step), 0);
+            *step += 1;
         }
     }
 
@@ -754,7 +1539,8 @@ mod tests {
 
     /// One write per tunnel and tick from the first on, also before its
     /// programs counted anything: MEASURE, a lease of 3 s, the next epoch
-    /// (2 first, as in the prototype), the bias; the rest zero.
+    /// (2 first, as in the prototype), the bias; the rest as `ctl_value`
+    /// of the prototype has it without a law.
     #[test]
     fn every_tick_writes_the_control() {
         let maps = Arc::new(FakeMaps::default());
@@ -765,9 +1551,20 @@ mod tests {
             ctl,
             TunCtl {
                 lease_ns: T0 + 3_000_000_000,
+                off_ns: T0,
                 flags: CF_MEASURE,
                 phase: PH_MEASURE,
                 epoch: 2,
+                fair: 2896,
+                head: 5792,
+                slack: 2896,
+                floor: 2896,
+                init_cap: 5792,
+                h_cut: 61014,
+                line_npk: 8192,
+                lead_max: 20_000_000,
+                lead_ramp: 3_000_000,
+                hold: 1_000_000_000,
                 ..TunCtl::default()
             }
         );
@@ -788,7 +1585,8 @@ mod tests {
 
     /// The values of `t_idle` of the prototype: a tunnel without TCP is
     /// read and written about once a second, never less often than its
-    /// lease asks; with traffic again every tick within a second.
+    /// lease asks; with traffic again every tick, from the tick in which
+    /// TCP moved (the law must not miss the start of a transfer).
     #[test]
     fn an_idle_tunnel_is_read_once_a_second() {
         let maps = Arc::new(FakeMaps::default());
@@ -817,11 +1615,10 @@ mod tests {
                 },
             ),
         );
-        for step in 41..=52 {
-            core.tick(at(step), 0);
-        }
+        core.tick(at(41), 0);
+        assert_eq!(maps.ctl_writes(), 15);
         let tunnel = &core.tunnels["v1a2b"];
-        assert!(tunnel.skip == 0 && tunnel.idle <= 3, "idle {}", tunnel.idle);
+        assert_eq!((tunnel.skip, tunnel.idle), (0, 0));
     }
 
     /// The values of `t_reconcile` of the prototype: the bias is the mean
@@ -925,7 +1722,8 @@ mod tests {
         assert_eq!(core.tunnels["v1a2b"].epoch, 3);
     }
 
-    /// The stop writes every tunnel's control without MEASURE.
+    /// The stop writes every tunnel's control without MEASURE (ON was
+    /// off since the first write).
     #[test]
     fn the_stop_clears_the_measuring() {
         let maps = Arc::new(FakeMaps::default());
@@ -934,8 +1732,105 @@ mod tests {
         core.stop(at(1));
         for ifindex in [IF, 8] {
             let ctl = maps.ctl(ifindex).unwrap();
-            assert_eq!((ctl.flags, ctl.off_ns, ctl.epoch), (0, at(1), 3));
+            assert_eq!((ctl.flags, ctl.off_ns, ctl.epoch), (0, at(0), 3));
         }
+    }
+
+    /// With the loss budget off the law steers nothing, whatever the loss:
+    /// the programs only measure, nothing is asked of fq, the status says
+    /// why.
+    #[test]
+    fn the_budget_off_only_measures() {
+        let maps = Arc::new(FakeMaps::default());
+        let device = "v1off";
+        let off = PacerTunnel {
+            budget: LossBudget::Off,
+            ..tunnel(device, IF)
+        };
+        let mut core = core(&maps, &[off]);
+        let (mut sim, mut step) = (Sim::default(), 0);
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            20,
+            &transfer(5),
+        );
+        let ctl = maps.ctl(IF).unwrap();
+        assert_eq!((ctl.flags, ctl.phase), (CF_MEASURE, PH_MEASURE));
+        assert!(core.tunnels[device].law.is_none());
+        assert!(!pacer_fq::wanted().contains_key(device));
+        let status = &core.status()[device];
+        assert_eq!(status.steering, Some(false));
+        assert_eq!(
+            status.steering_text().as_deref(),
+            Some("off: the loss budget is off")
+        );
+    }
+
+    /// Stepping aside (DESIGN 1.7; 5 s here, 10 min in the daemon): the
+    /// law acts from the first connection, with the windows only until a
+    /// tick loses more than the budget, then it asks for fq; without loss
+    /// over the budget or a queue it measures only, and its fq goes; the
+    /// next loss over the budget makes it act again, with fq.
+    #[test]
+    fn a_tunnel_without_loss_steps_aside() {
+        let maps = Arc::new(FakeMaps::default());
+        let device = "v1aside";
+        let mut core = core(&maps, &[tunnel(device, IF)]);
+        core.params.aside_after = 5.0;
+        let (mut sim, mut step) = (Sim::default(), 0);
+        let wished = || pacer_fq::wanted().contains_key(device);
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            2,
+            &transfer(0),
+        );
+        assert_eq!(maps.ctl(IF).unwrap().flags & CF_ON, CF_ON);
+        assert!(!wished());
+        let status = &core.status()[device];
+        assert_eq!(status.why_not.as_deref(), Some(WHY_NO_LOSS));
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            1,
+            &transfer(5),
+        );
+        assert!(wished());
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            60,
+            &transfer(0),
+        );
+        let ctl = maps.ctl(IF).unwrap();
+        assert_eq!((ctl.flags, ctl.phase), (CF_MEASURE, PH_MEASURE));
+        assert!(!wished());
+        let status = &core.status()[device];
+        assert_eq!(status.why_not.as_deref(), Some(WHY_ASIDE));
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            1,
+            &transfer(5),
+        );
+        assert_eq!(maps.ctl(IF).unwrap().flags & CF_ON, CF_ON);
+        assert!(wished());
     }
 
     /// A map that fails: the status notes why, the thread goes on, the
@@ -1022,14 +1917,14 @@ mod tests {
     /// for every tunnel; the thread stops and clears what it measured.
     #[test]
     fn the_handle_feeds_and_stops_the_thread() {
-        let pacer = spawn(Err("Operation not permitted".into()));
+        let pacer = spawn(Err("Operation not permitted".into()), None);
         assert_eq!(
             pacer.status("v1a2b").unwrap().text(),
             "none: no maps for the measuring: Operation not permitted"
         );
         assert!(pacer.stop().is_none());
         let maps = Arc::new(FakeMaps::default());
-        let pacer = spawn(Ok(maps.clone()));
+        let pacer = spawn(Ok(maps.clone()), None);
         let generation = || pacer.inner.feed.lock().unwrap().generation;
         pacer.feed("default", vec![tunnel("v1a2b", IF)]);
         pacer.feed("default", vec![tunnel("v1a2b", IF)]);

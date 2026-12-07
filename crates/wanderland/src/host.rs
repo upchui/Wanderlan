@@ -22,6 +22,7 @@ use wanderlan_core::desired::Desired;
 use wanderlan_core::merge::{self, Merged};
 use wanderlan_core::reconcile::{self, Change, PlanError, ReconcileError};
 use wanderlan_core::sys::linux::LinuxSystem;
+use wanderlan_core::sys::shape::ShapeState;
 use wanderlan_core::sys::{LinkState, SysError};
 
 /// How long one reconcile may take (a hanging kernel or nft call must not
@@ -45,6 +46,9 @@ pub struct Applied {
     /// The links as the reconcile saw them last, with nothing left to do
     /// (by index; `None`: nothing was reconciled).
     pub links: Option<Arc<Vec<LinkState>>>,
+    /// The root qdiscs of the interfaces then (whether wanderlan's fq paces
+    /// a tunnel; `None`: nothing was reconciled).
+    pub shape: Option<ShapeState>,
 }
 
 impl Applied {
@@ -56,6 +60,7 @@ impl Applied {
             ports: true,
             waiting: true,
             links: None,
+            shape: None,
         }
     }
 }
@@ -522,6 +527,7 @@ impl Host {
                         ports: merged.has_ports(network),
                         waiting: false,
                         links: Some(Arc::new(by_index(actual.links))),
+                        shape: Some(actual.shape),
                     });
                 }
                 // Only a plan that cannot be reached is tried without a

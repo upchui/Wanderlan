@@ -1,6 +1,7 @@
 //! What the counters of a tunnel tell, tick by tick: the estimators of the
-//! prototype of the controller (`Estimator.update` of `ctl3.py`), without
-//! what only steering needs (the rate of the line, the cut of a probe).
+//! prototype of the controller (`Estimator.update` of `ctl3.py`): the rate,
+//! the bandwidth, the round trip, the data in flight, the losses, who
+//! sends, the rate of the line and the cut of a probe.
 //!
 //! Every tick the thread reads the counters the programs of the tunnel keep
 //! ([`TunStat`]) and takes the deltas from the read before; they wrap at
@@ -12,7 +13,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use wanderlan_core::sys::pacer::{RTT_UNIT_NS, TunStat};
+use wanderlan_core::sys::pacer::{CUT_TAG, RTT_UNIT_NS, TunStat, TunState};
 
 /// The ticks of the bandwidth: B̂ is the highest rate of the last ten that
 /// saw no loss and did not follow one.
@@ -25,6 +26,13 @@ const RMIN_WIN_NS: u64 = 10_000_000_000;
 const WIN60_NS: u64 = 60_000_000_000;
 /// The ticks of the losses of the last second.
 const L1_TICKS: usize = 10;
+/// The window of the highest bandwidth, the rate of the line without a
+/// speed test (ns).
+const LINE_HOUR_NS: u64 = 3_600_000_000_000;
+/// The rate of the line at least without a speed test (bytes/s: 1 Gbit/s).
+/// The bandwidth alone made the first tick of a slow start the line: the
+/// drain at the line rate and the floor of the ramp held a delay line.
+pub const LINE_DEFAULT: f64 = 125e6;
 /// Seconds per unit of the times of the RTT samples.
 #[allow(clippy::cast_precision_loss)]
 const RTT_UNIT_S: f64 = RTT_UNIT_NS as f64 / 1e9;
@@ -49,10 +57,22 @@ impl fmt::Display for Class {
     }
 }
 
+/// The cut of a probe the programs made (from [`TunState`]), as read in
+/// the tick after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cut {
+    /// The generation it was made in.
+    pub generation: u32,
+    /// The tunnel's in flight then (bytes).
+    pub inflight: u64,
+}
+
 /// What one tick tells of a tunnel (times in s, rates in bytes/s, `0.0`
 /// for an RTT: none).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Estimates {
+    /// The time of the read (`CLOCK_MONOTONIC`).
+    pub t: f64,
     /// The time since the read before.
     pub dt: f64,
     /// The rate of the tick: bytes delivered (`r`).
@@ -95,6 +115,24 @@ pub struct Estimates {
     pub class: Class,
     /// ACKs, new data or retransmissions went through in the tick.
     pub busy: bool,
+    /// The rate of the line (`C_line`): the speed test, else the highest
+    /// bandwidth of the last hour, at least [`LINE_DEFAULT`].
+    pub c_line: f64,
+    /// What is free of it for one connection (`C_free`).
+    pub c_free: f64,
+    /// The share of the tick's ACKs from connections at their allowance
+    /// (`None`: no ACK).
+    pub at_allow: Option<f64>,
+    /// The counter of the retransmissions of the controlled connections
+    /// (not a delta).
+    pub retrans_ctl: u64,
+    /// Segments sent again, D-SACKs and segments with new data in the
+    /// tick.
+    pub retrans: u64,
+    pub dsack: u64,
+    pub sent_segs: u64,
+    /// The cut of the probe, in the tick after the programs made it.
+    pub cut: Option<Cut>,
 }
 
 /// The counts of a tick, or of the ticks of the last 60 s.
@@ -157,6 +195,12 @@ pub struct Estimator {
     /// The counts since the tunnel is measured.
     total: Counts,
     class: Class,
+    /// The rate of the line from the speed test (bytes/s of TCP payload).
+    pub line: Option<f64>,
+    /// The bandwidths of the last hour, one per 10 s at most: when (ns).
+    bhat_hour: VecDeque<(u64, f64)>,
+    /// When the last cut was made (ns): each is read once.
+    last_cut_ns: u64,
 }
 
 impl Estimator {
@@ -270,8 +314,32 @@ impl Estimator {
             self.hist.pop_front();
         }
         self.total.add(&counts);
+        // The rate of the line: the speed test; without one 1 Gbit/s, or the
+        // highest bandwidth of the last hour where that is higher.
+        if self.bhat > 0.0
+            && self
+                .bhat_hour
+                .back()
+                .is_none_or(|(at, b)| now.saturating_sub(*at) >= 10_000_000_000 || self.bhat > *b)
+        {
+            self.bhat_hour.push_back((now, self.bhat));
+        }
+        while self
+            .bhat_hour
+            .front()
+            .is_some_and(|(at, _)| at.saturating_add(LINE_HOUR_NS) < now)
+        {
+            self.bhat_hour.pop_front();
+        }
+        let c_line = self.line.filter(|l| *l > 0.0).unwrap_or_else(|| {
+            self.bhat_hour
+                .iter()
+                .map(|(_, b)| *b)
+                .fold(LINE_DEFAULT, f64::max)
+        });
         let n_act = d(|s| s.act);
         let n_own = d(|s| s.act_own);
+        let acks = d(|s| s.acks);
         // (Kept while no connection sends.)
         if n_act > 0 {
             self.class = if n_own == n_act && box_cc == "bbr" {
@@ -281,6 +349,7 @@ impl Estimator {
             };
         }
         Some(Estimates {
+            t: now as f64 / 1e9,
             dt,
             r,
             bhat: self.bhat,
@@ -299,7 +368,39 @@ impl Estimator {
             loss_60s: self.window().loss(),
             loss_all: self.total.loss(),
             class: self.class,
-            busy: d(|s| s.acks) > 0 || d(|s| s.sent) > 0 || counts.retrans > 0,
+            busy: acks > 0 || d(|s| s.sent) > 0 || counts.retrans > 0,
+            c_line,
+            c_free: (c_line - r).max(c_line / n_act.max(1) as f64),
+            at_allow: (acks > 0).then(|| (d(|s| s.lim_acks) as f64 / acks as f64).min(1.0)),
+            retrans_ctl: st.retrans_ctl,
+            retrans: counts.retrans,
+            dsack: counts.dsack,
+            sent_segs: counts.sent,
+            cut: None,
+        })
+    }
+
+    /// The cut of the probe the programs made in `generation` (the one
+    /// written last), once: `state` as read in this tick.
+    pub fn cut(&mut self, state: &TunState, generation: u32) -> Option<Cut> {
+        let tag = u32::try_from(state.cut >> 32).unwrap_or(0);
+        if tag != generation ^ CUT_TAG || state.cut_ns == 0 || state.cut_ns == self.last_cut_ns {
+            return None;
+        }
+        self.last_cut_ns = state.cut_ns;
+        Some(Cut {
+            generation,
+            inflight: state.cut_inflight,
+        })
+    }
+
+    /// TCP moved through the tunnel since the read before: `st` has other
+    /// data sent, ACKs or retransmissions (an idle tunnel, read once a
+    /// second, gets a whole tick at once: a transfer that began would run
+    /// up to a second without its law).
+    pub fn moved(&self, st: &TunStat) -> bool {
+        self.prev.as_ref().is_some_and(|(prev, _)| {
+            st.sent != prev.sent || st.acks != prev.acks || st.retrans_segs != prev.retrans_segs
         })
     }
 
@@ -340,6 +441,8 @@ pub(super) mod sim {
         pub inflight: Option<i64>,
         pub own: u64,
         pub nontcp: u64,
+        /// ACKs of connections at their allowance.
+        pub lim_acks: u64,
     }
 
     /// The counters of one tunnel.
@@ -383,6 +486,7 @@ pub(super) mod sim {
             } else {
                 t.fl.len() as u64
             };
+            s.lim_acks += t.lim_acks;
             let (ep, min, max, fmax) = if epoch & 1 == 0 {
                 (&mut s.ep0, &mut s.rtt_min0, &mut s.rtt_max0, &mut s.fmax0)
             } else {
