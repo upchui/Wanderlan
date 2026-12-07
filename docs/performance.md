@@ -341,6 +341,10 @@ SACK 429 ns. The prototype of the controller, loaded as root, took 303 ns
 for data, 306 ns for an ACK and 523 ns for an ACK with SACK. On a
 Raspberry Pi 4 or a NanoPi R2S the blocks are not measured yet: an
 estimate of 4 to 6 times that gives about 2 % of a core at 250 Mbit/s.
+The table is of the blocks before they gave the data departure times and
+rewrote the windows of the ACKs; what a tunnel costs where the box acts
+on it (a time per frame, a window and its checksum per ACK) is not
+measured yet.
 
 `scripts/vm-bench.sh` measures in VMs on KVM like a Proxmox setup (QEMU in
 a container, virtio-net with vhost; one queue, receive rings of 256 and the
