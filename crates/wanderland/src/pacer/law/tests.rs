@@ -67,6 +67,8 @@ fn replay(name: &str, json: &str) {
             probe_rtt: field("probe_rtt"),
             last_w_hi: field("last_w_hi"),
             last_w_hi_age: field("last_w_hi_age"),
+            generation: 0,
+            retrans_abs: 0,
         },
         Rng::new(doc["seed"].as_u64().unwrap()),
     );

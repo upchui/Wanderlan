@@ -453,7 +453,8 @@ impl Rng {
 }
 
 /// How a law starts: the MSS, the budget, the clock, the line and the
-/// round trip where known, and the seed (the last edge and its age).
+/// round trip where known, the seed (the last edge and its age), its first
+/// generation and the counter of the controlled retransmissions then.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Start {
     pub mss: f64,
@@ -467,6 +468,13 @@ pub struct Start {
     /// The last edge of the tunnel, and how old it is (s).
     pub last_w_hi: Option<f64>,
     pub last_w_hi_age: Option<f64>,
+    /// The generation of its first probe, and `stat.retrans_ctl` then
+    /// (where its cut counts from): 0 and 0 for the first law of a
+    /// tunnel. A law after one before goes on after that one's generations,
+    /// from the counter as it is: the programs keep the cut of a probe by
+    /// its generation, and the counter of the tunnel.
+    pub generation: u32,
+    pub retrans_abs: u64,
 }
 
 /// A tick of the ones that hold the last second (and the knee test's
@@ -767,9 +775,9 @@ impl Law {
             up_sent: 0,
             st_raw: 0,
             hi_prov: false,
-            generation: 0,
-            retrans_abs: 0,
-            retrans_at_gen: 0,
+            generation: start.generation,
+            retrans_abs: start.retrans_abs,
+            retrans_at_gen: start.retrans_abs,
             rabs_hist: VecDeque::new(),
             sent_rate: 0.0,
             prev_hi: None,

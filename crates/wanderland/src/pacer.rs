@@ -915,6 +915,11 @@ struct Tunnel {
     /// retransmissions the cut counts from.
     generation: u32,
     retrans_at_gen: u64,
+    /// The last generation of the law before (`None`: there was none): the
+    /// next law goes on after it, as the programs keep the cut of a probe
+    /// by its generation (one of the law before would cap the new law's
+    /// window and keep its probe from being cut).
+    gen_before: Option<u32>,
     /// ON as written last (`None`: nothing written yet), when it went off,
     /// and the lead limit written last (ns).
     on_prev: Option<bool>,
@@ -958,6 +963,7 @@ impl Tunnel {
             out: None,
             generation: 0,
             retrans_at_gen: 0,
+            gen_before: None,
             on_prev: None,
             off_ns: 0,
             lead_max_ns: u32_of(LEAD_LO * 1e9),
@@ -1080,11 +1086,14 @@ impl Tunnel {
 
     /// The law's tick on `e` (`Ctl3Law.tick` of the prototype): none where
     /// the budget is off (its law goes, its edge stays for the next) or
-    /// before the first connection; the law made at that, from the seed.
+    /// before the first connection; the law made at that, from the seed,
+    /// after the generations of the law before (where the budget was off
+    /// in between).
     fn decide(&mut self, e: &Estimates, params: &Params) {
         let Some(budget) = budget_share(self.spec.budget) else {
             if self.law.is_some() {
                 self.seed = self.seed();
+                self.gen_before = Some(self.generation);
                 self.law = None;
                 self.out = None;
             }
@@ -1112,6 +1121,8 @@ impl Tunnel {
                 probe_rtt: rtt,
                 last_w_hi: self.seed.map(|s| s.w_hi),
                 last_w_hi_age: self.seed.map(|s| (unix_now() - s.t).max(0.0)),
+                generation: self.gen_before.map_or(0, |g| g.wrapping_add(1)),
+                retrans_abs: e.retrans_ctl,
             };
             self.law = Some(Law::new(params.clone(), start, rng(self.spec.ifindex)));
         }
@@ -1507,7 +1518,9 @@ impl Tunnel {
 mod tests {
     use std::net::SocketAddr;
 
-    use wanderlan_core::sys::pacer::{Conn, ConnKey, FakeMaps, ST_DONE, TunStat};
+    use wanderlan_core::sys::pacer::{
+        CUT_TAG, Conn, ConnKey, FakeMaps, ST_DONE, TunStat, TunState,
+    };
 
     use super::estimate::sim::{Sim, Traffic};
     use super::*;
@@ -1941,6 +1954,73 @@ mod tests {
         assert_eq!(ctl.flags, CF_MEASURE);
         t.want_fq(at(2) + lead);
         assert!(!wished());
+    }
+
+    /// A law made anew after the budget was off goes on after the
+    /// generations of the one before, its cut counting from the counter of
+    /// the controlled retransmissions as it is: the programs keep the cut
+    /// of the old law's probe by its generation (it would cap the new
+    /// law's window and keep its probe from being cut) and the counter
+    /// (counted from 0, the first retransmission would cut the new probe).
+    #[test]
+    fn a_law_anew_goes_on_after_the_one_before() {
+        let maps = Arc::new(FakeMaps::default());
+        let device = "v1again";
+        let spec = tunnel(device, IF);
+        let mut core = core(&maps, std::slice::from_ref(&spec));
+        let (mut sim, mut step) = (Sim::default(), 0);
+        let lossy = Traffic {
+            retrans_ctl: 5,
+            ..transfer(5)
+        };
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            2,
+            &transfer(0),
+        );
+        let first = maps.ctl(IF).unwrap();
+        assert_eq!(first.flags & (CF_ON | CF_CUT), CF_ON | CF_CUT);
+        assert_eq!(first.generation, 0);
+        // The programs cut the first probe, in generation 0.
+        let cut = TunState {
+            cut: (u64::from(CUT_TAG) << 32) | 40_000,
+            cut_inflight: 60_000,
+            cut_ns: at(step),
+            ..TunState::default()
+        };
+        maps.put_state(IF, &cut);
+        run(&mut core, &maps, &mut sim, &mut step, device, 3, &lossy);
+        let old = core.tunnels[device].generation;
+        let set_budget = |core: &mut Core, budget| {
+            let spec = PacerTunnel {
+                budget,
+                ..spec.clone()
+            };
+            core.follow(&BTreeMap::from([("default".to_string(), vec![spec])]));
+        };
+        set_budget(&mut core, LossBudget::Off);
+        run(&mut core, &maps, &mut sim, &mut step, device, 2, &lossy);
+        assert!(core.tunnels[device].law.is_none());
+        set_budget(&mut core, LossBudget::Auto);
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            1,
+            &transfer(0),
+        );
+        let ctl = maps.ctl(IF).unwrap();
+        assert_eq!(ctl.flags & (CF_ON | CF_CUT), CF_ON | CF_CUT);
+        assert_eq!(ctl.generation, old + 1, "after the old law's {old}");
+        assert_ne!(cut.cut >> 32, u64::from(ctl.generation ^ CUT_TAG));
+        assert!(sim.stat.retrans_ctl > 0);
+        assert_eq!(ctl.retrans_at_gen, sim.stat.retrans_ctl);
     }
 
     /// The seeds go into their file every 5 min on a thread of their own
