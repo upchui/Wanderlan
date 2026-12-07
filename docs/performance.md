@@ -308,10 +308,39 @@ both variants (through helpers and directly), and what the program of a
 trunk port costs per frame on a veth pair without and with a tap (cloned
 frames), as a filter of
 cls_bpf and through a TCX link, round by round right after each other
-(`--veth`: only that, to repeat it).
+(`--veth`: only that, to repeat it), and what the blocks of the pacer cost
+per frame (`--pacer`: only that).
 `scripts/bench.sh --ref . --ref . --access-a helper` compares the variants
 on one build: A with `WANDERLAN_BPF_ACCESS=helper`, B as the daemon
 decides.
+
+The programs of every tunnel measure its TCP for the pacer of the
+tunnels, a block each way: the data that leaves into the tunnel and the
+ACKs that come back (`wanderlan kernel` says whether the kernel takes
+them; where it does not, the tunnels run without them and the status says
+why). They count only while the daemon asks for it; else a frame costs
+one lookup. What they cost per frame, loaded as the daemon loads them,
+the empty program subtracted (`scripts/bpf-cost.sh --pacer` on a laptop,
+x86 of 4.8 GHz at most, kernel 7.3; measured in its low-power profile,
+where the empty program takes 22 ns per run instead of 5, so these are
+high):
+
+| Frame | Through helpers | Directly |
+|---|---:|---:|
+| Data, a new segment | 525 ns | 453 ns |
+| Data sent again | 607 ns | 559 ns |
+| An ACK | 590 ns | 507 ns |
+| An ACK with a SACK block | 846 ns | 731 ns |
+| Not TCP | 197 ns | 170 ns |
+| The tunnel not measuring | 30 ns | 31 ns |
+
+About half of that is the hardening against Spectre that the verifier
+puts into the programs of a process without CAP_PERFMON, as the daemon
+is: with it, directly, data costs 201 ns, an ACK 216 ns and an ACK with
+SACK 429 ns. The prototype of the controller, loaded as root, took 303 ns
+for data, 306 ns for an ACK and 523 ns for an ACK with SACK. On a
+Raspberry Pi 4 or a NanoPi R2S the blocks are not measured yet: an
+estimate of 4 to 6 times that gives about 2 % of a core at 250 Mbit/s.
 
 `scripts/vm-bench.sh` measures in VMs on KVM like a Proxmox setup (QEMU in
 a container, virtio-net with vhost; one queue, receive rings of 256 and the
