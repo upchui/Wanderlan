@@ -1,0 +1,2082 @@
+//! The control law of the pacer of a tunnel: from what the programs of the
+//! tunnel counted in a tick (100 ms), how much the tunnel may have in
+//! flight (`W`), and when to probe for more. A port of the law of the
+//! prototype of the controller (`law3.py`: DESIGN 1.4 with the review's
+//! changes and the rules the emulation of a real line forced), as it runs
+//! there by default. Its variants for the experiments (the design read
+//! literally, the edge from the start of a loss episode, a softer headroom
+//! after a lowered window) are left out, and so are the loss shares it
+//! keeps for its status: the daemon's estimators have them. One rule
+//! differs: stepping aside (DESIGN 1.7) counts every retransmission less
+//! the D-SACKed ones, not only those of the connections it controls; it
+//! controls none while it measures only, so a tunnel that stepped aside
+//! would never act again.
+//!
+//! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
+//! 0.98 x the data in flight when a probe ended on loss), a lower one for
+//! the box's own BBR, `W_lo` (inflight_lo: from a second that lost more
+//! than the budget), and on lines with a deep FIFO a knee (`W_knee`: the
+//! window below which the rate falls). The tunnel cruises at the least of
+//! them less a headroom `h`, and probes now and then: back up to the edge
+//! (REFILL), then 1.5 % per tick (UP) until the losses pass the budget of
+//! the probe (the programs cut it within the round: the BPF cut) or the
+//! window ran 25 % past the old edge without loss.
+//!
+//! Who sends decides how it probes: the box's own BBR alone (class
+//! `free`) probes every 2.5 s against the tunnel's budget per round; a
+//! device behind the box with CUBIC (class `cubic`) loses 30 % of its
+//! window at each loss event, so its probes come 10 s and more apart
+//! (longer as the window grows: the time CUBIC needs to recover), and
+//! with at most 1 % of loss. Beside an outside upload (the edge falls and
+//! stays low after the free class gave way for a while) the free class
+//! yields: 15 % of headroom and probes further apart (competition).
+//!
+//! Units: bytes of TCP payload, seconds, bytes per second. The caller owns
+//! the clock ([`TickIn::t`]); nothing here blocks, reads files or touches
+//! the kernel, so the same law runs at the speed of a test.
+
+use std::collections::VecDeque;
+
+use wanderlan_core::sys::pacer::{
+    PH_CRUISE, PH_DOWN, PH_MEASURE, PH_REFILL, PH_SEEDED, PH_STARTUP, PH_UP,
+};
+
+use super::estimate::Class;
+
+/// A GSO/GRO unit fq releases whole (bytes).
+const GSO_MAX: f64 = 65536.0;
+const INF: f64 = f64::INFINITY;
+
+/// The constants of the law (those of `law3.Params`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Params {
+    /// The nominal tick the probe steps assume (s).
+    pub tick: f64,
+    /// The headroom of the cubic class.
+    pub h_cubic: f64,
+    /// ... of the free class.
+    pub h_free: f64,
+    /// ... of the free class in the competition mode.
+    pub h_comp: f64,
+    /// The yield test: h_comp this long (at least 4 tau_rec).
+    pub comp_yield: f64,
+    /// The edge after the yield lower than before by this share (at least
+    /// comp_k x the spread of the edges): someone took the room.
+    pub comp_thr: f64,
+    pub comp_k: f64,
+    /// A failed test waits this long, doubling up to comp_quiet_max.
+    pub comp_quiet0: f64,
+    pub comp_quiet_max: f64,
+    /// The competition mode ends after this at the latest.
+    pub comp_max: f64,
+    /// No test in the first minute of a tunnel (seed, first probes, b).
+    pub comp_start: f64,
+    /// A test waits this many times its yield after the start and the last.
+    pub comp_duty: f64,
+    /// b: the least rate of the blocks of this length in the cruises of
+    /// the last bg_win.
+    pub bg_block: f64,
+    /// W_hi: this x the data in flight when a probe ended on loss.
+    pub hi_factor: f64,
+    /// A new edge below this x the old one counts after a second probe.
+    pub hi_floor: f64,
+    /// The cruise keeps at most this share of the edge's queue as margin.
+    pub edge_frac: f64,
+    /// Two edges within this share are the same.
+    pub same_edge: f64,
+    /// UP: the window grows by this share per tick.
+    pub up_frac: f64,
+    /// UP ends without loss this far past the old edge.
+    pub up_end: f64,
+    /// REFILL goes back up to this x the old edge.
+    pub refill_to: f64,
+    /// Its steps start at this share of the window.
+    pub refill_frac: f64,
+    /// The senders use the window: in flight at least this share of it.
+    pub f_full: f64,
+    /// ... less this many MSS (the in flight is sampled at ACKs).
+    pub up_slack: f64,
+    /// The loss share of a probe of the cubic class at most.
+    pub pb_cubic_max: f64,
+    /// The cut of a probe: at least cut_min0 + cut_min_b x b x its age.
+    pub cut_min0: u64,
+    pub cut_min_b: f64,
+    /// UP without growth this long (the senders below the window): DOWN.
+    pub up_stall: f64,
+    /// UP goes past up_end while the rate grew this share of the window.
+    pub up_follow: f64,
+    /// The probe intervals (s): the cubic class from T0 doubling to Tmax,
+    /// at least k_T0 and k_Tmax x tau_rec.
+    pub t0_cubic: f64,
+    pub tmax_cubic: f64,
+    pub t0_free: f64,
+    pub tmax_free: f64,
+    pub tmax_comp: f64,
+    /// A random spread of the intervals (+-).
+    pub t_rand: f64,
+    pub k_t0: f64,
+    pub k_tmax: f64,
+    pub k_tcomp: f64,
+    /// The windows of B^, the W_lo rule, b and R_min (s).
+    pub bhat_win: f64,
+    pub lo_win: f64,
+    pub bg_win: f64,
+    pub rmin_win: f64,
+    /// Windows of at least this many RTTs.
+    pub win_rtts: f64,
+    /// The seed: REFILL after this long at it (s).
+    pub seed_hold: f64,
+    /// ... unless the rate is this share of the line.
+    pub seed_full: f64,
+    /// Without an edge: this x the line rate x the RTT.
+    pub seed_bdp: f64,
+    /// An edge older than this is no seed (s).
+    pub seed_age: f64,
+    /// STARTUP starts at this many MSS.
+    pub startup_w: f64,
+    /// ... and grows by min(2^(dt/R), this) per tick.
+    pub startup_gmax: f64,
+    /// The rate trigger: blocks of this length (s).
+    pub trig_block: f64,
+    pub trig_rise: f64,
+    pub trig_allow: f64,
+    pub trig_min_blocks: usize,
+    pub trig_k: f64,
+    pub trig_floor: f64,
+    /// The knee test: the window x knee_step for knee_ticks ticks.
+    pub knee_step: f64,
+    pub knee_ticks: i64,
+    pub knee_pass: f64,
+    pub knee_passes: u32,
+    pub knee_set: f64,
+    pub knee_gap: f64,
+    pub knee_desc_gap: f64,
+    pub knee_fail_gap: f64,
+    pub knee_quiet: f64,
+    pub knee_age: f64,
+    pub knee_up: f64,
+    pub knee_gain: f64,
+    pub knee_rises: u32,
+    /// The lead limit while ramping (s).
+    pub lead_ramp: f64,
+    /// The lead limit at the cap: 2 R within these (s).
+    pub lead_lo: f64,
+    pub lead_hi: f64,
+    /// No shrink of a cap this long after its allowance (s), at least
+    /// bbr's ProbeRTT and 2 R.
+    pub hold: f64,
+    pub probe_rtt_mode: f64,
+    /// fq's limits at least.
+    pub fq_limit_min: u32,
+    pub fq_flow_min: u32,
+    /// Stepping aside (DESIGN 1.7): act only after a loss over the budget
+    /// or a queue within the last aside_after seconds.
+    pub step_aside: bool,
+    pub aside_after: f64,
+    /// A queue: the smoothed RTT above the least by this (s) or share.
+    pub queue_min: f64,
+    pub queue_frac: f64,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            tick: 0.1,
+            h_cubic: 0.05,
+            h_free: 0.02,
+            h_comp: 0.15,
+            comp_yield: 20.0,
+            comp_thr: 0.05,
+            comp_k: 2.5,
+            comp_quiet0: 60.0,
+            comp_quiet_max: 1800.0,
+            comp_max: 1800.0,
+            comp_start: 60.0,
+            comp_duty: 2.0,
+            bg_block: 5.0,
+            hi_factor: 0.98,
+            hi_floor: 0.85,
+            edge_frac: 0.5,
+            same_edge: 0.03,
+            up_frac: 0.015,
+            up_end: 1.25,
+            refill_to: 0.99,
+            refill_frac: 0.005,
+            f_full: 0.97,
+            up_slack: 2.0,
+            pb_cubic_max: 0.01,
+            cut_min0: 3,
+            cut_min_b: 3.0,
+            up_stall: 1.0,
+            up_follow: 0.5,
+            t0_cubic: 10.0,
+            tmax_cubic: 60.0,
+            t0_free: 2.5,
+            tmax_free: 2.5,
+            tmax_comp: 20.0,
+            t_rand: 0.2,
+            k_t0: 1.5,
+            k_tmax: 8.0,
+            k_tcomp: 4.0,
+            bhat_win: 1.0,
+            lo_win: 1.0,
+            bg_win: 60.0,
+            rmin_win: 10.0,
+            win_rtts: 10.0,
+            seed_hold: 1.0,
+            seed_full: 0.95,
+            seed_bdp: 0.9,
+            seed_age: 3600.0,
+            startup_w: 32.0,
+            startup_gmax: 16.0,
+            trig_block: 3.0,
+            trig_rise: 0.10,
+            trig_allow: 0.8,
+            trig_min_blocks: 4,
+            trig_k: 1.3,
+            trig_floor: 0.02,
+            knee_step: 0.8,
+            knee_ticks: 2,
+            knee_pass: 0.97,
+            knee_passes: 3,
+            knee_set: 0.9,
+            knee_gap: 60.0,
+            knee_desc_gap: 3.0,
+            knee_fail_gap: 600.0,
+            knee_quiet: 2.0,
+            knee_age: 3600.0,
+            knee_up: 1.15,
+            knee_gain: 1.03,
+            knee_rises: 2,
+            lead_ramp: 0.003,
+            lead_lo: 0.020,
+            lead_hi: 0.200,
+            hold: 1.0,
+            probe_rtt_mode: 0.2,
+            fq_limit_min: 10_000,
+            fq_flow_min: 1_000,
+            step_aside: false,
+            aside_after: 600.0,
+            queue_min: 0.005,
+            queue_frac: 0.5,
+        }
+    }
+}
+
+/// What the programs of the tunnel counted in a tick (deltas over the
+/// tick unless said otherwise; `law3.TickIn`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TickIn {
+    /// The end of the tick (monotonic, s).
+    pub t: f64,
+    /// Its length (s).
+    pub dt: f64,
+    /// Payload bytes delivered.
+    pub delivered: f64,
+    /// The mean in flight of the tunnel over the tick.
+    pub inflight: f64,
+    /// Its peak in the tick.
+    pub inflight_pk: f64,
+    /// The in flight at the read (0: not known).
+    pub inflight_now: f64,
+    /// RTT samples of the tick (s), their number and the least.
+    pub rtt_sum: f64,
+    pub rtt_cnt: u64,
+    pub rtt_min: f64,
+    /// Segments sent for the first time.
+    pub sent_segs: u64,
+    /// Retransmitted segments of controlled connections, and their
+    /// D-SACKed ones.
+    pub retrans_ctl: u64,
+    pub dsack_ctl: u64,
+    /// Every retransmission, and the D-SACKed ones.
+    pub retrans_all: u64,
+    pub dsack_all: u64,
+    /// The counter of the controlled retransmissions (not a delta).
+    pub retrans_ctl_abs: u64,
+    /// Connections at their allowance.
+    pub n_bulk: u64,
+    /// The share of the tick's ACKs from connections at their allowance.
+    pub at_allow: f64,
+    /// The BPF cut of the probe: the generation it fired in and the in
+    /// flight then (none: `None`).
+    pub cut_gen: Option<u32>,
+    pub cut_inflight: f64,
+    /// Every active connection is the box's own, with BBR.
+    pub free: bool,
+}
+
+/// A phase of the law.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Stepped aside: measuring only.
+    Measure,
+    /// The first probe without a seed: the window doubles per round.
+    Startup,
+    /// The first probe from a seed.
+    Seeded,
+    /// Back up to the edge.
+    Refill,
+    /// Above it, 1.5 % per tick.
+    Up,
+    /// Down after the probe, to the cruise.
+    Down,
+    /// At the target.
+    Cruise,
+}
+
+impl Phase {
+    /// Its number in the control of the programs (`PH_*`).
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Measure => PH_MEASURE,
+            Self::Startup => PH_STARTUP,
+            Self::Seeded => PH_SEEDED,
+            Self::Refill => PH_REFILL,
+            Self::Up => PH_UP,
+            Self::Down => PH_DOWN,
+            Self::Cruise => PH_CRUISE,
+        }
+    }
+
+    /// Its name, as the log and the status say it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Measure => "MEASURE",
+            Self::Startup => "STARTUP",
+            Self::Seeded => "SEEDED",
+            Self::Refill => "REFILL",
+            Self::Up => "UP",
+            Self::Down => "DOWN",
+            Self::Cruise => "CRUISE",
+        }
+    }
+
+    /// A probe: the BPF cut is armed.
+    pub fn probes(self) -> bool {
+        matches!(self, Self::Seeded | Self::Startup | Self::Refill | Self::Up)
+    }
+}
+
+/// The competition mode of the free class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comp {
+    Off,
+    /// Yielding, to see whether someone takes the room.
+    Test,
+    On,
+}
+
+/// What the law decided in a tick (`law3.TickOut`, the parts the daemon
+/// uses).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TickOut {
+    /// The tunnel's in-flight target (allow), and per connection at its
+    /// allowance.
+    pub w: f64,
+    pub fair: f64,
+    pub phase: Phase,
+    /// Bumped at REFILL and DOWN.
+    pub generation: u32,
+    /// Act: rewrite windows, write departure times (not: stepped aside).
+    pub act: bool,
+    /// The BPF cut: segments since `retrans_at_gen` that end the probe,
+    /// and what the allowance falls to then (a share of the in flight).
+    pub cut_segs: u64,
+    pub retrans_at_gen: u64,
+    pub h_cut: f64,
+    /// Growth per acked byte.
+    pub grow_k: f64,
+    /// The cap hold, the lead limits at the cap and while ramping (s).
+    pub hold: f64,
+    pub lead_max: f64,
+    pub lead_ramp: f64,
+    /// What fq needs: packets in all, and of one flow.
+    pub fq_limit: u32,
+    pub fq_flow_limit: u32,
+    /// The bounds, for the status and the log.
+    pub w_hi: Option<f64>,
+    pub w_lo: Option<f64>,
+    pub w_knee: Option<f64>,
+    pub h: f64,
+    pub class: Class,
+    pub competition: bool,
+    /// The background loss of the cruise (segments per s).
+    pub b: f64,
+    /// The probe interval, and when the next probe is due.
+    pub interval: f64,
+    pub t_probe: f64,
+    /// A knee test runs.
+    pub knee_test: bool,
+    /// The probes since the start.
+    pub probes: u64,
+    /// What happened in this tick, in words (the phases it entered among
+    /// them).
+    pub events: Vec<String>,
+}
+
+/// The random numbers of the probe schedule (xorshift64): the same
+/// sequence in the tests of the port as in the runs of `law3.py` they
+/// compare with.
+#[derive(Debug, Clone)]
+pub struct Rng(u64);
+
+impl Rng {
+    /// From `seed` (0: a fixed one).
+    pub fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    /// In [0, 1).
+    #[allow(clippy::cast_precision_loss)]
+    fn random(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / 9_007_199_254_740_992.0)
+    }
+
+    /// In [a, b) (`random.uniform`).
+    fn uniform(&mut self, a: f64, b: f64) -> f64 {
+        a + (b - a) * self.random()
+    }
+}
+
+/// How a law starts: the MSS, the budget, the clock, the line and the
+/// round trip where known, and the seed (the last edge and its age).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Start {
+    pub mss: f64,
+    /// The loss budget (a share: 0.005 is 0.5 %).
+    pub budget: f64,
+    pub t0: f64,
+    /// The line rate from the speed test (TCP payload, B/s).
+    pub c_line_test: Option<f64>,
+    /// The round trip of the tunnel (s).
+    pub probe_rtt: Option<f64>,
+    /// The last edge of the tunnel, and how old it is (s).
+    pub last_w_hi: Option<f64>,
+    pub last_w_hi_age: Option<f64>,
+}
+
+/// A tick of the ones that hold the last second (and the knee test's
+/// two): what the W_lo rule, the knee test and the rate before UP read.
+#[derive(Debug, Clone, Copy)]
+struct Win1 {
+    t: f64,
+    l: u64,
+    sent: u64,
+    f: f64,
+    at_allow: f64,
+    r: f64,
+}
+
+/// A knee test: the window before it, the rate then, ticks left, whether
+/// it saw loss, the least in flight during it.
+#[derive(Debug, Clone, Copy)]
+struct KneeTest {
+    w: f64,
+    r0: f64,
+    left: i64,
+    loss: bool,
+    fmin: f64,
+}
+
+/// The law of one tunnel.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Law {
+    p: Params,
+    mss: f64,
+    /// The loss budget (a share); may change while it runs.
+    pub budget: f64,
+    rng: Rng,
+    c_test: Option<f64>,
+    /// The smoothed RTT: the probe's at first, then an EWMA of the ticks.
+    rs: Option<f64>,
+    t: f64,
+    t_start: f64,
+    // The estimators.
+    f: f64,
+    f_pk_prev: f64,
+    rtt_win: VecDeque<(f64, f64)>,
+    r_min: Option<f64>,
+    rates: VecDeque<(f64, f64)>,
+    after_loss: bool,
+    bhat: f64,
+    bh_hour: VecDeque<(i64, f64)>,
+    c_line: f64,
+    win1: VecDeque<Win1>,
+    /// The mean rate of the last cruise (set at REFILL).
+    cr_rate: f64,
+    b: f64,
+    cls: Class,
+    // The model.
+    w_hi: Option<f64>,
+    w_hi_low: Option<f64>,
+    w_lo: f64,
+    w_knee: Option<f64>,
+    r_knee: Option<f64>,
+    t_knee: f64,
+    /// UPs in a row that ended above the knee's rate.
+    knee_rises: u32,
+    comp: Comp,
+    comp_ref: Option<f64>,
+    /// Test: when the yield ends; on: when the next check is.
+    comp_t: f64,
+    comp_quiet_until: f64,
+    comp_quiet: f64,
+    last_edge: Option<f64>,
+    /// |ln(edge / edge before)| outside competition (the last 12).
+    dlog: VecDeque<f64>,
+    comp_half: f64,
+    comp_y: f64,
+    comp_sched_until: f64,
+    comp_seen: Vec<f64>,
+    comp_on_since: f64,
+    last_was_loss: bool,
+    edges_hist: VecDeque<f64>,
+    edge_found: bool,
+    bg_blocks: VecDeque<(f64, f64, f64)>,
+    bg_cur: [f64; 2],
+    /// (t, L, F_pk) of the ticks since the last change of the generation.
+    pticks: Vec<(f64, u64, f64)>,
+    /// UP: its rates, the window and the rate when it began, the most in
+    /// flight, its retransmissions (all, less D-SACKs) and segments.
+    up_r: Vec<f64>,
+    up_w0: f64,
+    up_r0: f64,
+    up_fmax: f64,
+    up_rall: u64,
+    up_sent: u64,
+    /// STARTUP's retransmissions, all of them.
+    st_raw: u64,
+    /// W_hi is STARTUP's (an overshoot): no probe set it yet.
+    hi_prov: bool,
+    generation: u32,
+    retrans_abs: u64,
+    retrans_at_gen: u64,
+    /// stat.retrans_ctl at the end of the last 2 ticks.
+    rabs_hist: VecDeque<u64>,
+    /// Segments sent per second in the last tick.
+    sent_rate: f64,
+    prev_hi: Option<f64>,
+    refill_k: i32,
+    t_probe_start: f64,
+    t_phase: f64,
+    seed_since: Option<f64>,
+    seed_rsum: f64,
+    seed_dt: f64,
+    up_grew_t: f64,
+    w_base: Option<f64>,
+    // The statistics of the cruise (rate trigger, knee test).
+    cr_t0: f64,
+    cr_blocks: Vec<(f64, f64)>,
+    cr_acc: [f64; 4],
+    blk_var: Option<f64>,
+    knee_next: f64,
+    knee_passn: u32,
+    knee_desc: bool,
+    knee_back: f64,
+    kt: Option<KneeTest>,
+    /// The probes since the start.
+    probes: u64,
+    // Stepping aside.
+    act: bool,
+    need_t: f64,
+    phase: Phase,
+    w: f64,
+    /// The probe interval.
+    interval: f64,
+    t_probe: f64,
+}
+
+/// A value of Python's truth: neither none nor zero.
+fn truthy(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| *x != 0.0)
+}
+
+/// The sum of floats as Python's `sum` makes it (from 3.12 on: Neumaier's
+/// compensated sum), so that the port computes what the prototype did.
+fn psum(values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut it = values.into_iter();
+    let Some(mut sum) = it.next() else {
+        return 0.0;
+    };
+    let mut c = 0.0;
+    for x in it {
+        let t = sum + x;
+        if sum.abs() >= x.abs() {
+            c += (sum - t) + x;
+        } else {
+            c += (x - t) + sum;
+        }
+        sum = t;
+    }
+    if c != 0.0 && c.is_finite() {
+        sum += c;
+    }
+    sum
+}
+
+/// `v // w` of Python for floats.
+fn floordiv(v: f64, w: f64) -> f64 {
+    let m = v % w;
+    let mut div = (v - m) / w;
+    if m != 0.0 && ((w < 0.0) != (m < 0.0)) {
+        div -= 1.0;
+    }
+    if div != 0.0 {
+        let floor = div.floor();
+        if div - floor > 0.5 {
+            floor + 1.0
+        } else {
+            floor
+        }
+    } else {
+        0.0_f64.copysign(v / w)
+    }
+}
+
+/// The median (`None`: no value).
+fn median(values: &[f64]) -> Option<f64> {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(v[n / 2]),
+        _ => Some(0.5 * (v[n / 2 - 1] + v[n / 2])),
+    }
+}
+
+/// The Student t quantile 0.99865 (one-sided 3 sigma) for `df` degrees of
+/// freedom: the value of the table at the largest df it holds that is at
+/// most `df` (on the safe side), 3.0 from 1000 on.
+fn t3(df: usize) -> f64 {
+    const T3: [(usize, f64); 18] = [
+        (1, 235.78),
+        (2, 19.21),
+        (3, 9.22),
+        (4, 6.62),
+        (5, 5.51),
+        (6, 4.90),
+        (7, 4.53),
+        (8, 4.28),
+        (9, 4.09),
+        (10, 3.96),
+        (12, 3.76),
+        (15, 3.59),
+        (20, 3.42),
+        (25, 3.33),
+        (30, 3.27),
+        (40, 3.20),
+        (60, 3.13),
+        (120, 3.06),
+    ];
+    if df >= 1000 {
+        return 3.0;
+    }
+    T3.iter()
+        .take_while(|(k, _)| *k <= df)
+        .last()
+        .map_or(T3[0].1, |(_, v)| *v)
+}
+
+/// `int(math.ceil(x))`.
+#[allow(clippy::cast_possible_truncation)]
+fn ceil(x: f64) -> i64 {
+    x.ceil() as i64
+}
+
+/// A count as a float.
+#[allow(clippy::cast_precision_loss)]
+fn float(n: u64) -> f64 {
+    n as f64
+}
+
+impl Law {
+    /// A law that starts at `start` (`Law3.__init__`): SEEDED at the last
+    /// edge of the tunnel less the headroom where it is under an hour old,
+    /// else at 0.9 x the line x the RTT where both are known; else
+    /// STARTUP at 32 MSS.
+    pub fn new(p: Params, start: Start, rng: Rng) -> Self {
+        let t0 = start.t0;
+        let c_test = truthy(start.c_line_test);
+        let mut law = Self {
+            mss: start.mss,
+            budget: start.budget,
+            rng,
+            c_test,
+            rs: start.probe_rtt,
+            t: t0,
+            t_start: t0,
+            f: 0.0,
+            f_pk_prev: 0.0,
+            rtt_win: VecDeque::new(),
+            r_min: None,
+            rates: VecDeque::new(),
+            after_loss: false,
+            bhat: 0.0,
+            bh_hour: VecDeque::new(),
+            c_line: c_test.unwrap_or(0.0),
+            win1: VecDeque::new(),
+            cr_rate: 0.0,
+            b: 0.0,
+            cls: Class::Cubic,
+            w_hi: None,
+            w_hi_low: None,
+            w_lo: INF,
+            w_knee: None,
+            r_knee: None,
+            t_knee: 0.0,
+            knee_rises: 0,
+            comp: Comp::Off,
+            comp_ref: None,
+            comp_t: -INF,
+            comp_quiet_until: -INF,
+            comp_quiet: p.comp_quiet0,
+            last_edge: None,
+            dlog: VecDeque::new(),
+            comp_half: -INF,
+            comp_y: p.comp_yield,
+            comp_sched_until: -INF,
+            comp_seen: Vec::new(),
+            comp_on_since: -INF,
+            last_was_loss: false,
+            edges_hist: VecDeque::new(),
+            edge_found: false,
+            bg_blocks: VecDeque::new(),
+            bg_cur: [0.0; 2],
+            pticks: Vec::new(),
+            up_r: Vec::new(),
+            up_w0: 0.0,
+            up_r0: 0.0,
+            up_fmax: 0.0,
+            up_rall: 0,
+            up_sent: 0,
+            st_raw: 0,
+            hi_prov: false,
+            generation: 0,
+            retrans_abs: 0,
+            retrans_at_gen: 0,
+            rabs_hist: VecDeque::new(),
+            sent_rate: 0.0,
+            prev_hi: None,
+            refill_k: 0,
+            t_probe_start: t0,
+            t_phase: t0,
+            seed_since: None,
+            seed_rsum: 0.0,
+            seed_dt: 0.0,
+            up_grew_t: t0,
+            w_base: None,
+            cr_t0: t0,
+            cr_blocks: Vec::new(),
+            cr_acc: [0.0; 4],
+            blk_var: None,
+            knee_next: t0 + p.knee_quiet,
+            knee_passn: 0,
+            knee_desc: false,
+            knee_back: p.knee_gap,
+            kt: None,
+            probes: 0,
+            act: true,
+            need_t: t0,
+            phase: Phase::Startup,
+            w: 0.0,
+            interval: 0.0,
+            t_probe: INF,
+            p,
+        };
+        // The seed.
+        let mut w0 = None;
+        if let Some(w_hi) = truthy(start.last_w_hi)
+            && start.last_w_hi_age.unwrap_or(0.0) < law.p.seed_age
+        {
+            law.w_hi = Some(w_hi);
+            w0 = Some((1.0 - law.h()) * w_hi);
+        } else if let (Some(line), Some(rtt)) = (c_test, truthy(start.probe_rtt)) {
+            w0 = Some(law.p.seed_bdp * line * rtt);
+        }
+        match truthy(w0) {
+            Some(w0) => {
+                law.phase = Phase::Seeded;
+                law.w = w0.max(4.0 * law.mss);
+            }
+            None => {
+                law.phase = Phase::Startup;
+                law.w = law.p.startup_w * law.mss;
+            }
+        }
+        law.interval = law.t0();
+        law
+    }
+
+    /// The last edge and the bandwidth: the seed of the next start (none
+    /// before a probe found an edge).
+    pub fn seed(&self) -> Option<(f64, f64)> {
+        self.w_hi.map(|w_hi| (w_hi, self.bhat))
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    fn rs(&self) -> f64 {
+        truthy(self.rs).unwrap_or(0.03)
+    }
+
+    /// A window of at least win_rtts RTTs.
+    fn win(&self, base: f64) -> f64 {
+        base.max(self.p.win_rtts * self.rs())
+    }
+
+    fn h(&self) -> f64 {
+        match self.cls {
+            Class::Free if self.competing() => self.p.h_comp,
+            Class::Free => self.p.h_free,
+            Class::Cubic => self.p.h_cubic,
+        }
+    }
+
+    fn competing(&self) -> bool {
+        self.cls == Class::Free && self.comp != Comp::Off
+    }
+
+    /// The threshold of the yield test: the median of |change| of the
+    /// edges as a robust sigma; the test compares two medians of 3-5
+    /// edges, whose difference has about 0.6 x the sigma of one change.
+    fn comp_thr(&self) -> f64 {
+        let sig = if self.dlog.len() >= 3 {
+            let mut v: Vec<f64> = self.dlog.iter().copied().collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2] / 0.6745
+        } else {
+            0.0
+        };
+        self.p.comp_thr.max(self.p.comp_k * 0.6 * sig)
+    }
+
+    /// How long a CUBIC sender needs after a probe's loss (its window x
+    /// 0.7) to be back at the cubic class's cruise cap (0.931 of the loss
+    /// in flight): the mean of the cases with and without fast convergence
+    /// (`tcp_cubic.c`), bounded by the Reno-friendly growth of 0.53 packets
+    /// per RTT. 650 packets at 40 ms: 7 s.
+    fn tau_rec(&self) -> f64 {
+        let w = truthy(self.w_hi).unwrap_or(self.w);
+        let n = (w / self.mss).max(4.0);
+        let cap = (1.0 - self.p.h_cubic) * self.p.hi_factor;
+        let third = 1.0 / 3.0;
+        let t_nofc = (0.3 * n / 0.4).powf(third) - ((1.0 - cap) * n / 0.4).powf(third);
+        let t_fc = (0.15 * n / 0.4).powf(third) + ((cap - 0.85).max(0.0) * n / 0.4).powf(third);
+        let t_reno = (cap - 0.7) * n / 0.53 * self.rs();
+        (0.5 * (t_nofc + t_fc)).min(t_reno)
+    }
+
+    fn t0(&self) -> f64 {
+        match self.cls {
+            Class::Free => self.p.t0_free,
+            Class::Cubic => self.p.t0_cubic.max(self.p.k_t0 * self.tau_rec()),
+        }
+    }
+
+    fn tmax(&self) -> f64 {
+        match self.cls {
+            Class::Free if self.competing() => {
+                self.p.tmax_comp.max(self.p.k_tcomp * self.tau_rec())
+            }
+            Class::Free => self.p.tmax_free,
+            Class::Cubic => self.p.tmax_cubic.max(self.p.k_tmax * self.tau_rec()),
+        }
+    }
+
+    /// The loss share a probe may cost: the budget; at most 1 % in the
+    /// cubic class (each loss event cuts a CUBIC sender to 0.7 x).
+    fn p_b(&self) -> f64 {
+        match self.cls {
+            Class::Free => self.budget,
+            Class::Cubic => self.budget.min(self.p.pb_cubic_max),
+        }
+    }
+
+    /// 3 + 3 x b x span: a probe never ends on the background alone. Span
+    /// is the probe's age for the BPF cut; a rule of one tick counts the
+    /// background of its tick (the probe's age made the cruise rule of the
+    /// cubic class ever harder to meet as the cruise went on).
+    fn cut_min(&self, span: Option<f64>) -> u64 {
+        let span = span.unwrap_or_else(|| (self.t - self.t_probe_start).max(0.0));
+        let extra = ceil(self.p.cut_min_b * self.b * span);
+        self.p.cut_min0 + u64::try_from(extra).unwrap_or(0)
+    }
+
+    /// The free class's cut counts a loss share over the last two ticks.
+    fn window_cut(&self) -> bool {
+        self.cls == Class::Free && self.phase.probes()
+    }
+
+    fn cut_segs(&self) -> u64 {
+        if self.window_cut() {
+            // A loss share over the last 1-2 ticks, as BBRv3's loss_thresh
+            // per round (the count since the generation ended the free
+            // class's probes at the first loss event whatever the budget).
+            // The send rate is at least the best delivery rate: after a
+            // tick of bbr's ProbeRTT the cut was 3 segments, and the first
+            // burst after it cut the probe at 0.7 BDP.
+            let span = 2.0 * self.p.tick;
+            let rate = self.sent_rate.max(self.bhat / self.mss);
+            let share = ceil(self.p_b() * rate * span);
+            return self
+                .cut_min(Some(span))
+                .max(u64::try_from(share).unwrap_or(0));
+        }
+        let mut wc = self.w;
+        if self.phase == Phase::Startup {
+            // STARTUP's window runs ahead of the senders (11 x per tick at
+            // 28 ms): p_b x W made the cut 28 segments, and a CUBIC
+            // device's loss events went on for 103 s. One window is what
+            // is in flight.
+            wc = self.w.min(self.f_pk_prev.max(self.f).max(4.0 * self.mss));
+        }
+        let share = ceil(self.p_b() * wc / self.mss);
+        self.cut_min(None).max(u64::try_from(share).unwrap_or(0))
+    }
+
+    /// Where the BPF cut counts from: the counter at the last change of
+    /// the generation, or (the free class's cut) at the start of the last
+    /// tick.
+    fn cut_base(&self) -> u64 {
+        if self.window_cut() && self.rabs_hist.len() == 2 {
+            return self.retrans_at_gen.max(self.rabs_hist[0]);
+        }
+        self.retrans_at_gen
+    }
+
+    /// The mean delivery rate of the last second x R_min, or 0.
+    fn bdp_est(&self) -> f64 {
+        match truthy(self.r_min) {
+            Some(r_min) if !self.win1.is_empty() => {
+                psum(self.win1.iter().map(|e| e.r)) / float(self.win1.len() as u64) * r_min
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// The target of the cruise: min(W_hi x (1 - h), W_lo, W_knee).
+    fn target(&self) -> f64 {
+        let mut hi = match self.w_hi {
+            Some(w_hi) => w_hi * (1.0 - self.h()),
+            None => truthy(self.w_base).unwrap_or(self.w),
+        };
+        if let Some(w_hi) = self.w_hi
+            && !self.competing()
+        {
+            // The margin below the edge E (W_hi / 0.98) is at most
+            // edge_frac of E's queue part E - BDP: where the buffer is
+            // under about 8 % of the BDP, 0.98 x (1 - h) x E put the cruise
+            // below the BDP (85-90 % of the line).
+            let e = w_hi / self.p.hi_factor;
+            let bdp = self.bdp_est();
+            if 0.0 < bdp && bdp < e {
+                hi = hi.max(w_hi.min(bdp + (1.0 - self.p.edge_frac) * (e - bdp)));
+            }
+        }
+        let mut w = hi.min(self.w_lo);
+        if let Some(knee) = self.w_knee {
+            w = w.min(knee);
+        }
+        w.max(4.0 * self.mss)
+    }
+
+    fn rand(&mut self) -> f64 {
+        let (a, b) = (1.0 - self.p.t_rand, 1.0 + self.p.t_rand);
+        self.rng.uniform(a, b)
+    }
+
+    /// Starts a yield test where one may start (the free class only).
+    fn comp_mark(&mut self, ev: &mut Vec<String>, reference: Option<f64>) {
+        if self.cls != Class::Free {
+            return;
+        }
+        let p = &self.p;
+        let y = p.comp_yield.max(4.0 * self.tau_rec());
+        // A test waits comp_duty x its yield after the start and after the
+        // last test (a yield of 133 s at 10 Gbit/s x 80 ms made the tests
+        // half of the first minutes).
+        if self.t < self.comp_sched_until
+            || self.t - self.t_start < p.comp_start.max(p.comp_duty * y)
+        {
+            return;
+        }
+        if self.comp == Comp::Off
+            && self.t >= self.comp_quiet_until
+            && self.t - self.t_start >= p.comp_start
+        {
+            self.comp = Comp::Test;
+            self.comp_ref = reference.or(self.last_edge);
+            self.comp_y = y;
+            self.comp_t = self.t + y;
+            self.comp_half = self.t + y / 2.0;
+            self.comp_seen.clear();
+            ev.push("competition test".into());
+        }
+    }
+
+    /// The yield test's decisions, at every probe that ended on loss.
+    fn comp_edge(&mut self, new: f64, ev: &mut Vec<String>) {
+        if self.cls != Class::Free {
+            return;
+        }
+        let t = self.t;
+        let thr = self.comp_thr();
+        if self.comp == Comp::Off && self.edges_hist.len() >= 3 {
+            // A test also without a cause, on its schedule: a CUBIC upload
+            // that starves beside the tunnel changes neither the edge nor
+            // the loss enough to be a cause. Its reference: the median of
+            // the last 3 edges.
+            let last3: Vec<f64> = self
+                .edges_hist
+                .iter()
+                .rev()
+                .take(3)
+                .rev()
+                .copied()
+                .collect();
+            self.comp_mark(ev, median(&last3));
+        }
+        if self.comp == Comp::Test && t >= self.comp_half {
+            self.comp_seen.push(new);
+        }
+        if self.comp == Comp::Test && t >= self.comp_t {
+            // Someone took the room: the median edge of the yield's second
+            // half lies below the reference.
+            let med = median(&self.comp_seen);
+            let reference = truthy(self.comp_ref);
+            match (med, reference) {
+                (Some(med), Some(reference)) if med < (1.0 - thr) * reference => {
+                    self.comp = Comp::On;
+                    self.comp_on_since = t;
+                    self.comp_t = t + self
+                        .p
+                        .comp_yield
+                        .max(4.0 * self.tau_rec())
+                        .max(3.0 * self.tmax());
+                    self.comp_seen.clear();
+                    self.comp_quiet = self.p.comp_quiet0;
+                    ev.push("competition on".into());
+                }
+                _ => {
+                    self.comp = Comp::Off;
+                    self.comp_quiet_until = t + self.comp_quiet;
+                    self.comp_sched_until = t + self.comp_quiet.max(self.p.comp_duty * self.comp_y);
+                    self.comp_quiet = (2.0 * self.comp_quiet).min(self.p.comp_quiet_max);
+                    ev.push("competition test failed".into());
+                }
+            }
+        } else if self.comp == Comp::On {
+            // The mode ends when the median edge of a whole period is back
+            // near the reference (the room is free again), or after
+            // comp_max.
+            self.comp_seen.push(new);
+            if t >= self.comp_t {
+                let med = median(&self.comp_seen).unwrap_or(new);
+                self.comp_seen.clear();
+                self.comp_t = t + self
+                    .p
+                    .comp_yield
+                    .max(4.0 * self.tau_rec())
+                    .max(3.0 * self.tmax());
+                let back = truthy(self.comp_ref).is_some_and(|r| med >= (1.0 - thr / 2.0) * r);
+                if back || t - self.comp_on_since > self.p.comp_max {
+                    self.comp = Comp::Off;
+                    self.comp_quiet_until = t + self.p.comp_quiet0;
+                    ev.push("competition off".into());
+                }
+            }
+        }
+    }
+
+    fn set_gen(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.retrans_at_gen = self.retrans_abs;
+        self.pticks.clear();
+    }
+
+    fn reset_cruise(&mut self) {
+        self.cr_t0 = self.t;
+        self.cr_blocks.clear();
+        self.cr_acc = [0.0; 4];
+    }
+
+    fn set_w(&mut self, w: f64) {
+        if (w - self.w).abs() > 0.01 * self.w.max(1.0) && self.phase == Phase::Cruise {
+            self.reset_cruise();
+        }
+        self.w = w;
+    }
+
+    // ---------------------------------------------------------------- the edge
+
+    /// W_hi from a probe that ended on loss: 0.98 x the in flight; a fall
+    /// below 0.85 x the old one counts after a second probe confirms it
+    /// (within 3 %), until then 0.85 x the old one.
+    fn set_edge(&mut self, f_loss: f64, ev: &mut Vec<String>) {
+        let new = self.p.hi_factor * f_loss;
+        let mut old = self.w_hi;
+        let prov = self.hi_prov && self.cls == Class::Free;
+        self.hi_prov = false;
+        if prov {
+            // STARTUP's W_hi came from a slow start's overshoot (bbr
+            // doubling per RTT past the overflow): the first probe's edge
+            // replaces it as is. The 0.85 floor held it for 10 s and W_hi
+            // came down 2 % per probe. The box's bbr only: a device's CUBIC
+            // leaves its slow start near the edge (HyStart).
+            old = None;
+            ev.push("STARTUP's edge replaced".into());
+        }
+        match old {
+            Some(old) if new < self.p.hi_floor * old => {
+                if let Some(low) = self.w_hi_low
+                    && (new - low).abs() <= self.p.same_edge * low
+                {
+                    self.w_hi = Some(new);
+                    self.w_hi_low = None;
+                    ev.push("edge confirmed low".into());
+                } else {
+                    self.w_hi_low = Some(new);
+                    self.w_hi = Some(self.p.hi_floor * old);
+                    ev.push("edge low, held at 0.85".into());
+                }
+            }
+            _ => {
+                self.w_hi = Some(new);
+                self.w_hi_low = None;
+            }
+        }
+        let mut reference = self.prev_hi.or(old);
+        if prov {
+            // No change against STARTUP's (no yield test, no spread).
+            reference = None;
+        }
+        if let Some(r) = reference
+            && r > 0.0
+        {
+            let d = (new / r).ln();
+            // The design's cause starts a yield test; the change from probe
+            // to probe outside competition gives its threshold (the 3 %
+            // rule fired on a third of the probes, as often as beside an
+            // outside upload: it cannot tell them apart).
+            self.comp_edge(new, ev);
+            if !self.competing()
+                && self.last_edge.is_some()
+                && self.last_was_loss
+                && self.t - self.t_start >= 10.0
+            {
+                if self.dlog.len() == 12 {
+                    self.dlog.pop_front();
+                }
+                self.dlog.push_back(d.abs());
+            }
+            if new < (1.0 - self.p.same_edge) * r {
+                self.comp_mark(ev, Some(new));
+            }
+        }
+        self.last_edge = Some(new);
+        self.last_was_loss = true;
+        self.edge_found = true;
+        if !self.competing() {
+            if self.edges_hist.len() == 5 {
+                self.edges_hist.pop_front();
+            }
+            self.edges_hist.push_back(new);
+        }
+        let same = reference.is_some_and(|r| (new - r).abs() <= self.p.same_edge * r);
+        if self.cls == Class::Free && self.comp == Comp::On {
+            // In the competition mode the free class probes every Tmax:
+            // beside a CUBIC sawtooth the edge never repeats within 3 %,
+            // so T stayed at 2.5 s and each probe cut the other flow again.
+            self.interval = self.tmax();
+        } else if same {
+            self.interval = (2.0 * self.interval).min(self.tmax());
+        } else {
+            self.interval = self.t0();
+        }
+    }
+
+    // ---------------------------------------------------------------- phases
+
+    fn enter(&mut self, phase: Phase, ev: &mut Vec<String>) {
+        self.phase = phase;
+        self.t_phase = self.t;
+        ev.push(phase.name().into());
+    }
+
+    fn down(&mut self, ev: &mut Vec<String>) {
+        self.set_gen();
+        self.enter(Phase::Down, ev);
+        self.w = self.target();
+    }
+
+    fn refill(&mut self, ev: &mut Vec<String>) {
+        // The mean rate of the cruise that ends here (the trigger's blocks
+        // and the one in progress; no knee-test ticks).
+        let a = self.cr_acc;
+        let n = self.cr_blocks.len();
+        let tt = float(n as u64) * self.p.trig_block + a[1];
+        self.cr_rate = if tt > 0.0 {
+            (psum(self.cr_blocks.iter().map(|(m, _)| *m)) * self.p.trig_block + a[0]) / tt
+        } else {
+            0.0
+        };
+        self.set_gen();
+        self.w_lo = INF;
+        self.prev_hi = Some(self.w_hi.unwrap_or(self.w));
+        self.refill_k = 0;
+        self.t_probe_start = self.t;
+        self.kt = None;
+        self.enter(Phase::Refill, ev);
+        self.probes += 1;
+    }
+
+    fn cruise(&mut self, ev: &mut Vec<String>) {
+        self.enter(Phase::Cruise, ev);
+        let mut interval = self.interval;
+        if self.knee_rises > 0 && self.w_knee.is_some() {
+            // A rise above the knee waits for the next UP to confirm it:
+            // that UP comes after T0_free (10 RTTs), not T0 (the cubic
+            // class's 10 s and more doubled the time a faster line stayed
+            // capped).
+            interval = interval.min(self.p.t0_free.max(self.p.win_rtts * self.rs()));
+        }
+        self.t_probe = self.t + interval * self.rand();
+        self.reset_cruise();
+        self.knee_next = self.knee_next.max(self.t + self.p.knee_quiet);
+    }
+
+    /// The in flight at which a probe ended on loss, or none: the BPF cut
+    /// of this generation, or a tick with L >= cut_min and L / sent > p_b.
+    fn probe_loss(&self, x: &TickIn, l: u64) -> Option<f64> {
+        let mut hit = None;
+        if x.cut_gen == Some(self.generation) && x.cut_inflight != 0.0 {
+            hit = Some(x.cut_inflight.max(self.f_pk_prev));
+        } else if l >= self.cut_min(Some(x.dt))
+            && x.sent_segs > 0
+            && float(l) / float(x.sent_segs) > self.p_b()
+        {
+            hit = Some(self.prev_pk(x).max(4.0 * self.mss));
+        }
+        if let Some(h) = hit
+            && self.cls == Class::Free
+            && !self.pticks.is_empty()
+        {
+            // The free class's edge is the highest in flight of the probe:
+            // bbr's in flight swings with its gain cycle, its loss comes at
+            // the top of a 1.25 round while the cut fires a round later; on
+            // 64 KB buffers the edge came out 3-5 % low.
+            let top = self
+                .pticks
+                .iter()
+                .map(|(_, _, fpk)| *fpk)
+                .fold(f64::NEG_INFINITY, f64::max);
+            hit = Some(h.max(top));
+        }
+        hit
+    }
+
+    /// The previous tick's peak in flight; in the law's first tick this
+    /// tick's (a loss in the first tick set W_hi = 4 MSS, and the probes
+    /// took 60 s to grow back).
+    fn prev_pk(&self, x: &TickIn) -> f64 {
+        if self.f_pk_prev > 0.0 {
+            return self.f_pk_prev;
+        }
+        x.inflight_pk.max(x.inflight)
+    }
+
+    /// The highest peak in flight of this probe's ticks up to the first one
+    /// with counted loss (its data left about one RTT earlier).
+    fn first_loss_f(&self) -> Option<f64> {
+        let mut best: f64 = 0.0;
+        for (_, l, fpk) in &self.pticks {
+            best = best.max(*fpk);
+            if *l > 0 {
+                return Some(best);
+            }
+        }
+        None
+    }
+
+    // ---------------------------------------------------------------- the tick
+
+    /// One tick: what the programs counted in it, and what they are to do.
+    #[allow(clippy::too_many_lines)]
+    pub fn tick(&mut self, x: &TickIn) -> TickOut {
+        let mut ev = Vec::new();
+        let t = x.t;
+        let dt = x.dt.max(1e-4);
+        self.t = t;
+        if x.retrans_ctl_abs != 0 {
+            self.retrans_abs = x.retrans_ctl_abs;
+        }
+        if self.rabs_hist.len() == 2 {
+            self.rabs_hist.pop_front();
+        }
+        self.rabs_hist.push_back(self.retrans_abs);
+        self.sent_rate = float(x.sent_segs) / dt;
+        // The estimators.
+        let r = x.delivered / dt;
+        let l = x.retrans_ctl.saturating_sub(x.dsack_ctl);
+        let f = x.inflight;
+        let f_pk = x.inflight_pk.max(f);
+        self.f = f;
+        if x.rtt_cnt > 0 {
+            let rm = x.rtt_sum / float(x.rtt_cnt);
+            self.rs = Some(match self.rs {
+                None => rm,
+                Some(rs) => rs + (rm - rs) / 8.0,
+            });
+            let sample = if x.rtt_min > 0.0 { x.rtt_min } else { rm };
+            self.rtt_win.push_back((t, sample));
+        }
+        while self
+            .rtt_win
+            .front()
+            .is_some_and(|(at, _)| *at < t - self.p.rmin_win)
+        {
+            self.rtt_win.pop_front();
+        }
+        if !self.rtt_win.is_empty() {
+            self.r_min = Some(self.rtt_win.iter().map(|(_, v)| *v).fold(INF, f64::min));
+        }
+        let clean = l == 0 && !self.after_loss;
+        self.after_loss = l > 0;
+        if clean && x.delivered > 0.0 {
+            self.rates.push_back((t, r));
+        }
+        let bw = self.win(self.p.bhat_win);
+        while self.rates.front().is_some_and(|(at, _)| *at <= t - bw) {
+            self.rates.pop_front();
+        }
+        if !self.rates.is_empty() {
+            self.bhat = self
+                .rates
+                .iter()
+                .map(|(_, v)| *v)
+                .fold(f64::NEG_INFINITY, f64::max);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let minute = floordiv(t, 60.0) as i64;
+        match self.bh_hour.back_mut() {
+            Some((m, v)) if *m == minute => {
+                if self.bhat > *v {
+                    *v = self.bhat;
+                }
+            }
+            _ => self.bh_hour.push_back((minute, self.bhat)),
+        }
+        while self.bh_hour.front().is_some_and(|(m, _)| *m < minute - 60) {
+            self.bh_hour.pop_front();
+        }
+        let hour = self
+            .bh_hour
+            .iter()
+            .map(|(_, v)| *v)
+            .fold(f64::NEG_INFINITY, f64::max);
+        self.c_line = self.c_test.unwrap_or(0.0).max(hour);
+        self.win1.push_back(Win1 {
+            t,
+            l,
+            sent: x.sent_segs,
+            f,
+            at_allow: x.at_allow,
+            r,
+        });
+        let lw = self.win(self.p.lo_win).max(self.p.knee_quiet);
+        while self.win1.front().is_some_and(|e| e.t <= t - lw) {
+            self.win1.pop_front();
+        }
+        let cls = if x.free { Class::Free } else { Class::Cubic };
+        if cls != self.cls {
+            self.cls = cls;
+            self.interval = self.t0();
+            ev.push(format!("class {cls}"));
+        }
+        // Stepping aside (DESIGN 1.7). Unlike law3, the loss of every
+        // connection counts: no connection is controlled while the law
+        // measures only, so retrans_ctl stays 0 and a tunnel that stepped
+        // aside would never act again.
+        if self.p.step_aside {
+            self.need(x, x.retrans_all.saturating_sub(x.dsack_all), &mut ev);
+        }
+        // The phases.
+        let phase = self.phase;
+        if phase.probes() {
+            self.pticks.push((t, l, f_pk));
+        }
+        match phase {
+            Phase::Measure => {}
+            Phase::Seeded => self.seeded(x, r, l, &mut ev),
+            Phase::Startup => self.startup(x, l, f_pk, dt, &mut ev),
+            Phase::Refill => self.refill_tick(x, l, &mut ev),
+            Phase::Up => self.up(x, r, l, f, &mut ev),
+            Phase::Down => {
+                if f_pk <= 1.02 * self.w
+                    || t - self.t_phase >= (2.0 * self.p.tick).max(2.0 * self.rs())
+                {
+                    self.cruise(&mut ev);
+                }
+            }
+            Phase::Cruise => self.cruise_tick(x, r, l, f, dt, &mut ev),
+        }
+        self.f_pk_prev = f_pk;
+        self.out(x, ev)
+    }
+
+    /// DESIGN 1.7's step aside: act only where the path shows loss over
+    /// the budget or a queue; step aside after aside_after without either.
+    fn need(&mut self, x: &TickIn, l: u64, ev: &mut Vec<String>) {
+        let p = &self.p;
+        let loss = x.sent_segs > 0 && float(l) / float(x.sent_segs) > self.budget;
+        let queue = match (self.rs, self.r_min) {
+            (Some(rs), Some(r_min)) => {
+                x.at_allow >= 0.5 && rs - r_min > p.queue_min.max(p.queue_frac * r_min)
+            }
+            _ => false,
+        };
+        if loss || queue {
+            self.need_t = self.t;
+            if !self.act {
+                self.act = true;
+                ev.push("act".into());
+                let f = self.f_pk_prev.max(x.inflight_pk).max(4.0 * self.mss);
+                self.w = f;
+                self.w_base = Some(f);
+                if loss {
+                    self.w_hi = Some(self.p.hi_factor * f);
+                }
+                self.down(ev);
+            }
+        } else if self.act && self.t - self.need_t > p.aside_after {
+            self.act = false;
+            self.kt = None;
+            self.enter(Phase::Measure, ev);
+        }
+    }
+
+    fn seeded(&mut self, x: &TickIn, r: f64, l: u64, ev: &mut Vec<String>) {
+        if let Some(fl) = self.probe_loss(x, l) {
+            self.set_edge(fl, ev);
+            self.down(ev);
+            return;
+        }
+        if x.at_allow >= 0.5 && l == 0 {
+            if self.seed_since.is_none() {
+                self.seed_since = Some(self.t - x.dt);
+                self.seed_rsum = 0.0;
+                self.seed_dt = 0.0;
+            }
+            self.seed_rsum += r * x.dt;
+            self.seed_dt += x.dt;
+        } else {
+            self.seed_since = None;
+        }
+        if let Some(since) = self.seed_since
+            && self.t - since >= self.win(self.p.seed_hold) - 1e-9
+        {
+            let rmean = self.seed_rsum / self.seed_dt.max(1e-9);
+            if self.c_line != 0.0 && rmean >= self.p.seed_full * self.c_line {
+                self.w_base = Some(self.w);
+                ev.push("seed full".into());
+                self.cruise(ev);
+            } else {
+                self.refill(ev);
+            }
+        }
+    }
+
+    fn startup(&mut self, x: &TickIn, l: u64, f_pk: f64, dt: f64, ev: &mut Vec<String>) {
+        if let Some(fl) = self.probe_loss(x, l) {
+            self.set_edge(fl, ev);
+            self.hi_prov = true;
+            self.down(ev);
+            return;
+        }
+        // The senders' own loss ends STARTUP. W runs ahead of the senders
+        // here, so a CUBIC device past its slow start is below 0.8 x its
+        // cap and its losses never count in retrans_ctl: STARTUP lasted
+        // 18-100 s. Before the first edge there is nothing to protect from
+        // the background: every retransmission the box sends counts.
+        self.st_raw += x.retrans_all.saturating_sub(x.dsack_all);
+        if self.st_raw >= self.cut_segs() {
+            ev.push("STARTUP loss".into());
+            let f = self.prev_pk(x).max(4.0 * self.mss);
+            self.set_edge(f, ev);
+            self.hi_prov = true;
+            self.down(ev);
+            return;
+        }
+        let g = 2.0_f64.powf(dt / self.rs()).min(self.p.startup_gmax);
+        // The in flight now too: a flow that starts in a tick has its first
+        // window out and no ACK yet (F_pk 0), and W stayed at 32 MSS for 3
+        // rounds: bbr left its STARTUP at 17 Mbit/s.
+        let f_pk = f_pk.max(x.inflight_now);
+        self.w = self.w.max(g * f_pk);
+    }
+
+    fn refill_tick(&mut self, x: &TickIn, l: u64, ev: &mut Vec<String>) {
+        if let Some(fl) = self.probe_loss(x, l) {
+            self.set_edge(fl, ev);
+            self.down(ev);
+            return;
+        }
+        let mut goal = self.p.refill_to * self.prev_hi.unwrap_or(self.w);
+        if let Some(knee) = self.w_knee {
+            // With a knee known the probe starts at the knee and UP tests
+            // the rate above it, instead of refilling the whole buffer.
+            goal = goal.min(knee.max(self.w));
+        }
+        if self.w < goal {
+            let base = self.mss.max(self.p.refill_frac * self.w);
+            self.w = (self.w + base * 2.0_f64.powi(self.refill_k)).min(goal);
+            self.refill_k += 1;
+        }
+        if self.w >= goal {
+            self.enter(Phase::Up, ev);
+            self.up_grew_t = self.t;
+            self.up_r.clear();
+            let rr: Vec<f64> = self.win1.iter().rev().take(3).rev().map(|e| e.r).collect();
+            self.up_w0 = self.w;
+            self.up_r0 = if rr.is_empty() {
+                0.0
+            } else {
+                psum(rr.iter().copied()) / float(rr.len() as u64)
+            };
+            self.up_fmax = 0.0;
+            self.up_rall = 0;
+            self.up_sent = 0;
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn up(&mut self, x: &TickIn, r: f64, l: u64, f: f64, ev: &mut Vec<String>) {
+        if let Some(fl) = self.probe_loss(x, l) {
+            self.set_edge(fl, ev);
+            self.down(ev);
+            return;
+        }
+        if let Some(prev_hi) = self.prev_hi
+            && self.w >= self.p.up_end * prev_hi
+        {
+            if self.up_r.len() >= 3 && self.up_r0 > 0.0 && !self.competing() {
+                let rm = psum(self.up_r[self.up_r.len() - 3..].iter().copied()) / 3.0;
+                if rm >= self.up_r0 * (1.0 + self.p.up_follow * (self.w / self.up_w0 - 1.0)) {
+                    // The rate followed W, the path has room: UP goes on
+                    // instead of stopping and waiting T0 for the next probe
+                    // (behind the reverse queue of an asymmetric line the
+                    // window it needs was 2 x the seed: 3 probes and 35 s).
+                    self.prev_hi = Some(self.w);
+                    self.up_w0 = self.w;
+                    self.up_r0 = rm;
+                    self.up_r.clear();
+                    ev.push("UP extended".into());
+                    return;
+                }
+            }
+            self.w_hi = Some(self.w);
+            self.w_hi_low = None;
+            self.hi_prov = false;
+            self.last_was_loss = false;
+            // A probe without loss disturbed no CUBIC sender: the next one
+            // need not wait tau_rec; the free class's T0, at least 10 RTTs.
+            self.interval = self
+                .t0()
+                .min(self.p.t0_free.max(self.p.win_rtts * self.rs()));
+            ev.push("edge raised".into());
+            self.down(ev);
+            return;
+        }
+        self.up_r.push(r);
+        let last3 = &self.up_r[self.up_r.len().saturating_sub(3)..];
+        let rm = psum(last3.iter().copied()) / float(last3.len() as u64);
+        if let (Some(knee), Some(r_knee)) = (self.w_knee, truthy(self.r_knee)) {
+            // Against the rate when this UP began and the mean rate of the
+            // cruise before it as well: a 3-5 % dip of noise in r_knee
+            // dropped a good knee. One verdict per UP, at knee_up x the
+            // knee, and the knee goes only after knee_rises UPs in a row
+            // above the reference (a 3-tick mean beat it by 3 % on noise).
+            let reference = r_knee.max(self.up_r0).max(self.cr_rate);
+            if self.w >= self.p.knee_up * knee && self.up_r.len() >= 3 {
+                if rm < self.p.knee_gain * reference {
+                    self.knee_rises = 0;
+                    ev.push("knee holds".into());
+                    self.down(ev);
+                    return;
+                }
+                self.knee_rises += 1;
+                if self.knee_rises < self.p.knee_rises {
+                    ev.push("knee holds (rate above it once)".into());
+                    self.down(ev);
+                    return;
+                }
+                self.knee_rises = 0;
+                self.w_knee = None;
+                ev.push("knee dropped (rate above it)".into());
+            }
+        }
+        // The tick's peak shows whether the senders use W: a bbr capped
+        // near its BDP averages 0.97 x the cap. It is sampled at ACKs, after
+        // the acked bytes left: a window-limited sender peaks a delayed ACK
+        // (2 MSS) below W.
+        let fu = f.max(x.inflight_pk);
+        self.up_fmax = self.up_fmax.max(fu);
+        self.up_rall += x.retrans_all.saturating_sub(x.dsack_all);
+        self.up_sent += x.sent_segs;
+        let slack = self.p.up_slack * self.mss;
+        if fu >= self.p.f_full * self.w - slack {
+            self.w += self.mss.max(self.p.up_frac * self.w);
+            self.up_grew_t = self.t;
+        } else if self.t - self.up_grew_t >= self.win(self.p.up_stall) {
+            ev.push("UP stalled".into());
+            let span = (self.t - self.t_probe_start).max(0.0);
+            let since = i128::from(self.retrans_abs) - i128::from(self.retrans_at_gen);
+            let above = ceil(self.p.cut_min_b * self.b * span).max(1);
+            if self.cls == Class::Cubic && since >= i128::from(above) {
+                // A loss above the background's share but below cut_segs
+                // stopped the senders: a CUBIC device cuts its window at
+                // one loss event (about 3 segments on a drop-tail FIFO)
+                // while the cut needs 4-5. W_hi stayed 5-8 % above the edge
+                // and the cruise lost every few seconds.
+                if let Some(fl) = truthy(self.first_loss_f()) {
+                    self.set_edge(fl, ev);
+                    ev.push("edge from the stall".into());
+                    self.down(ev);
+                    return;
+                }
+            }
+            if self.cls == Class::Free
+                && self.up_fmax > 0.0
+                && float(self.up_rall)
+                    >= float(self.p.cut_min0).max(self.budget * float(self.up_sent))
+            {
+                // The box's bbr stopped below W by itself and lost more
+                // than the budget on the way: its own in flight found the
+                // edge, and its losses never reached retrans_ctl (below 0.8
+                // x its cap a connection is not counted).
+                let fmax = self.up_fmax;
+                self.set_edge(fmax, ev);
+                ev.push("edge from the lossy stall".into());
+                self.down(ev);
+                return;
+            }
+            if self.up_fmax > self.w_hi.unwrap_or(0.0) {
+                // The senders reached up_fmax without loss: keep it as the
+                // edge (a bbr that paces itself below the cap never let UP
+                // reach up_end, and W stayed at the seed: 93 % of the line).
+                self.w_hi = Some(self.up_fmax);
+                self.w_hi_low = None;
+                self.hi_prov = false;
+                self.last_was_loss = false;
+                ev.push("edge raised to the stall".into());
+            } else if self.hi_prov && self.cls == Class::Free && self.up_fmax > 0.0 {
+                // The box's bbr stopped below STARTUP's provisional W_hi by
+                // itself and filled nothing above up_fmax: that is the first
+                // measured value (the cruise at 0.98 x STARTUP's never bound
+                // bbr, whose own probes lost 0.7 %). A CUBIC device that
+                // stalls is still growing back after a cut: not its edge.
+                self.w_hi = Some(self.up_fmax.max(4.0 * self.mss));
+                self.w_hi_low = None;
+                self.hi_prov = false;
+                self.last_was_loss = false;
+                ev.push("STARTUP's edge replaced by the stall".into());
+            }
+            self.down(ev);
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn cruise_tick(&mut self, x: &TickIn, r: f64, l: u64, f: f64, dt: f64, ev: &mut Vec<String>) {
+        let t = self.t;
+        if self.kt.is_none() {
+            self.bg_cur[0] += float(l);
+            self.bg_cur[1] += dt;
+            if self.bg_cur[1] >= self.p.bg_block - 1e-9 {
+                self.bg_blocks
+                    .push_back((t, self.bg_cur[0], self.bg_cur[1]));
+                self.bg_cur = [0.0; 2];
+            }
+        }
+        while self
+            .bg_blocks
+            .front()
+            .is_some_and(|(at, _, _)| *at <= t - self.p.bg_win)
+        {
+            self.bg_blocks.pop_front();
+        }
+        // b: the least rate of the 5 s blocks of cruise in the last 60 s
+        // (before the first block: the block so far, from 1 s on). The
+        // plain mean counted the cruise's own edge losses as background:
+        // cut_min grew to 30-190 segments and the next probe overshot.
+        self.b = if self.bg_blocks.is_empty() {
+            if self.bg_cur[1] >= 1.0 {
+                self.bg_cur[0] / self.bg_cur[1]
+            } else {
+                0.0
+            }
+        } else {
+            self.bg_blocks
+                .iter()
+                .map(|(_, l, d)| l / d)
+                .fold(INF, f64::min)
+        };
+        let lw = self.win(self.p.lo_win);
+        // The W_lo window holds data sent after DOWN only: this cruise.
+        let w1: Vec<Win1> = self
+            .win1
+            .iter()
+            .filter(|e| e.t > t - lw && e.t > self.t_phase)
+            .copied()
+            .collect();
+        let l1: u64 = w1.iter().map(|e| e.l).sum();
+        let s1: u64 = w1.iter().map(|e| e.sent).sum();
+        #[allow(clippy::cast_possible_truncation)]
+        let full = i64::try_from(w1.len()).unwrap_or(i64::MAX)
+            >= (lw / self.p.tick).round_ties_even() as i64 - 1;
+        if self.cls == Class::Free {
+            // Over a full second (after a W_lo the next one waited for a
+            // single tick, whose losses were sent before the cut).
+            let comp_lo = self.competing()
+                && self.kt.is_none()
+                && w1.len() >= 2
+                && l >= self.cut_min(Some(dt))
+                && f >= self.p.f_full * self.w;
+            if comp_lo {
+                // In the competition mode and its test every loss event of
+                // the cruise lowers W_lo, as BBRv3's inflight_lo: beside an
+                // outside CUBIC the overflows split by window share.
+                self.w_lo = self.w_lo.min((1.0 - self.h()) * self.p.hi_factor * f);
+                ev.push("W_lo".into());
+                let target = self.target();
+                self.set_w(target);
+                self.win1.clear();
+            } else if full && s1 > 0 && float(l1) / float(s1) > self.budget && self.kt.is_none() {
+                let n = float(w1.len() as u64);
+                let fm = psum(w1.iter().map(|e| e.f)) / n;
+                // The box's own bbr sets its in flight itself (below W): a
+                // loss share over the budget sets W_lo from it whether the
+                // senders filled W or not (it lost 1.8 % at 0.79 W, and W
+                // never bound it).
+                self.w_lo = self.w_lo.min((1.0 - self.h()) * self.p.hi_factor * fm);
+                self.comp_mark(ev, Some(self.p.hi_factor * fm));
+                ev.push("W_lo".into());
+                if let Some(w_hi) = self.w_hi
+                    && !self.competing()
+                    && self.p.hi_factor * fm < w_hi
+                {
+                    // The cruise below W_hi lost more than the budget: the
+                    // edge is below W_hi, and the next probe would find it
+                    // only from above (8 probes and 25 s of cruises that
+                    // lost until W_lo after an edge 18 % too high). W_hi
+                    // comes down to 0.98 x the second's mean in flight (the
+                    // floor 0.85 x the old edge; none for STARTUP's).
+                    let mut new = self.p.hi_factor * fm;
+                    if !self.hi_prov {
+                        new = new.max(self.p.hi_floor * w_hi);
+                    }
+                    self.w_hi = Some(new.max(4.0 * self.mss));
+                    self.w_hi_low = None;
+                    self.hi_prov = false;
+                    ev.push("edge from W_lo".into());
+                }
+                let target = self.target();
+                self.set_w(target);
+                self.win1.clear();
+            }
+            if s1 > 0 && float(l1) / float(s1) > self.budget / 4.0 && self.comp != Comp::On {
+                self.interval = self.t0();
+            }
+        } else if l >= self.cut_min(Some(dt)) && f >= self.p.f_full * self.w && self.kt.is_none() {
+            // The edge moved: probe soon.
+            self.interval = self.t0();
+            let tp = t + self.interval * self.rand();
+            if tp < self.t_probe {
+                self.t_probe = tp;
+                ev.push(format!("cruise loss: probe at {tp:.1}"));
+            }
+        }
+        self.trigger(x, r, dt, ev);
+        self.knee(x, r, l, ev);
+        if self.w_knee.is_some() && t - self.t_knee > self.p.knee_age {
+            self.w_knee = None;
+            self.knee_rises = 0;
+            ev.push("knee aged out".into());
+            let target = self.target();
+            self.set_w(target);
+        }
+        if t >= self.t_probe && x.at_allow >= 0.5 && self.kt.is_none() {
+            self.refill(ev);
+        }
+    }
+
+    /// A faster line: two 3 s means of r in a row above the mean of this
+    /// cruise's earlier blocks by 10 % and by more than 3 standard errors
+    /// (a Student t factor for the few blocks), the senders at their
+    /// allowance in 80 % of the ticks.
+    fn trigger(&mut self, x: &TickIn, r: f64, dt: f64, ev: &mut Vec<String>) {
+        if self.kt.is_some() {
+            return;
+        }
+        let a = &mut self.cr_acc;
+        a[0] += r * dt;
+        a[1] += dt;
+        a[2] += 1.0;
+        a[3] += if x.at_allow >= 0.5 { 1.0 } else { 0.0 };
+        if a[1] < self.p.trig_block - 1e-9 {
+            return;
+        }
+        let block = (a[0] / a[1], a[3] / a[2].max(1.0));
+        self.cr_blocks.push(block);
+        self.cr_acc = [0.0; 4];
+        let bl = &self.cr_blocks;
+        let n_bl = bl.len();
+        if n_bl >= 2 && bl[n_bl - 2].0 > 0.0 {
+            // The line's block-to-block variation over all cruises.
+            let v = (bl[n_bl - 1].0 / bl[n_bl - 2].0 - 1.0).powi(2) / 2.0;
+            self.blk_var = Some(match self.blk_var {
+                None => v,
+                Some(old) => old + (v - old) / 16.0,
+            });
+        }
+        if n_bl < 2 + self.p.trig_min_blocks {
+            return;
+        }
+        // Against the mean of this cruise's earlier blocks, with the
+        // standard error of the difference of the two means: the first
+        // block as the reference and a plain 3 SD fired on noise in 14 % of
+        // the cruises.
+        let hist: Vec<f64> = bl[..n_bl - 2].iter().map(|(m, _)| *m).collect();
+        let n = hist.len();
+        let nf = float(n as u64);
+        let mu = psum(hist.iter().copied()) / nf;
+        let sd = (psum(hist.iter().map(|v| (v - mu).powi(2))) / (nf - 1.0)).sqrt();
+        // This cruise's few blocks underestimate the spread by chance: at
+        // least the long-run spread of the line.
+        let sd = sd
+            .max(self.p.trig_floor * mu)
+            .max(self.blk_var.unwrap_or(0.0).sqrt() * mu);
+        let last = [bl[n_bl - 2], bl[n_bl - 1]];
+        // (Blocks of an idle tunnel all have the rate 0.)
+        let den = sd * (0.5 + 1.0 / nf).sqrt();
+        let z = if den > 0.0 {
+            (psum(last.iter().map(|(m, _)| *m)) / 2.0 - mu) / den
+        } else {
+            0.0
+        };
+        // 1.3 x: adjacent blocks correlate and the rate's noise is skewed
+        // upward; with 1.0 x the test still fired in 10 % of the cruises.
+        let ok = z > self.p.trig_k * t3(n - 1)
+            && last
+                .iter()
+                .all(|(m, _)| *m >= (1.0 + self.p.trig_rise) * mu)
+            && last.iter().all(|(_, al)| *al >= self.p.trig_allow);
+        if n_bl > 40 {
+            self.cr_blocks.remove(0);
+        }
+        if ok {
+            self.t_probe = self.t;
+            ev.push("rate trigger".into());
+            if self.w_knee.is_some() {
+                self.w_knee = None;
+                self.knee_rises = 0;
+                ev.push("knee dropped (trigger)".into());
+            }
+            self.reset_cruise();
+        }
+    }
+
+    /// The descending knee test: W x 0.8 for a few ticks; it passes if the
+    /// rate of the last tick is at least 0.97 x the mean of the 2 ticks
+    /// before. The first knee needs 3 passes in a row, 3 s apart; after it
+    /// each pass steps W_knee down by 10 %; a fail ends the descent;
+    /// descents at most once per 60 s, after a fail 60 s doubling to 10 min.
+    fn knee(&mut self, x: &TickIn, r: f64, l: u64, ev: &mut Vec<String>) {
+        let t = self.t;
+        if let Some(mut k) = self.kt {
+            k.left -= 1;
+            if l > 0 {
+                k.loss = true;
+            }
+            k.fmin = k.fmin.min(x.inflight);
+            if k.left > 0 {
+                self.kt = Some(k);
+                return;
+            }
+            self.kt = None;
+            self.w = k.w;
+            if k.fmin < 0.5 * self.p.knee_step * k.w {
+                // The senders left the window during the test (bbr's
+                // ProbeRTT): no verdict, test again soon.
+                ev.push("knee test void".into());
+                self.knee_next = t + self.p.knee_desc_gap.max(20.0 * self.rs());
+                return;
+            }
+            let passed = !k.loss && r >= self.p.knee_pass * k.r0;
+            if passed {
+                self.knee_passn += 1;
+                self.knee_back = self.p.knee_gap;
+                let need = if self.knee_desc {
+                    1
+                } else {
+                    self.p.knee_passes
+                };
+                if self.knee_passn >= need {
+                    let knee = self.p.knee_set * k.w;
+                    self.w_knee = Some(knee);
+                    self.r_knee = Some(k.r0);
+                    self.t_knee = t;
+                    self.knee_rises = 0;
+                    self.knee_desc = true;
+                    ev.push(format!("knee {knee:.0}"));
+                    let target = self.target();
+                    self.set_w(target);
+                } else {
+                    ev.push(format!("knee pass {}", self.knee_passn));
+                }
+                self.knee_next = t + self.p.knee_desc_gap.max(20.0 * self.rs());
+            } else {
+                ev.push("knee fail".into());
+                if self.knee_desc {
+                    self.knee_next = t + self.p.knee_gap;
+                } else {
+                    // 60 s after a first fail, doubling to 10 min: one
+                    // noisy fail held a deep FIFO at 2.9 BDP for 10 min.
+                    self.knee_next = t + self.knee_back;
+                    self.knee_back = (2.0 * self.knee_back).min(self.p.knee_fail_gap);
+                }
+                self.knee_passn = 0;
+                self.knee_desc = false;
+            }
+            return;
+        }
+        if t < self.knee_next || t - self.cr_t0 < self.p.knee_quiet {
+            return;
+        }
+        // Not before a probe found the edge by loss (the first test ran at
+        // the seed, failed, and the next one waited 10 min).
+        if !self.edge_found {
+            return;
+        }
+        let ticks = self
+            .p
+            .knee_ticks
+            .max(ceil(2.0 * self.rs() / self.p.tick) + 1);
+        let recent: Vec<Win1> = self
+            .win1
+            .iter()
+            .filter(|e| e.t > t - self.p.knee_quiet)
+            .copied()
+            .collect();
+        #[allow(clippy::cast_possible_truncation)]
+        let quiet_ticks = (self.p.knee_quiet / self.p.tick) as i64;
+        if i64::try_from(recent.len()).unwrap_or(i64::MAX) < quiet_ticks - 1 {
+            return;
+        }
+        if recent
+            .iter()
+            .any(|e| e.l > 0 || e.at_allow < self.p.trig_allow)
+        {
+            return;
+        }
+        if recent.len() < 2 {
+            return;
+        }
+        let r0 = (recent[recent.len() - 1].r + recent[recent.len() - 2].r) / 2.0;
+        if r0 <= 0.0 {
+            return;
+        }
+        self.kt = Some(KneeTest {
+            w: self.w,
+            r0,
+            left: ticks,
+            loss: false,
+            fmin: INF,
+        });
+        self.w *= self.p.knee_step;
+        // A due test postpones the probe (the free class's 2-3 s cruises
+        // left no room for one).
+        #[allow(clippy::cast_precision_loss)]
+        let until = t + ticks as f64 * self.p.tick + 0.5;
+        self.t_probe = self.t_probe.max(until);
+        ev.push("knee test".into());
+    }
+
+    // ---------------------------------------------------------------- outputs
+
+    fn out(&self, x: &TickIn, events: Vec<String>) -> TickOut {
+        let p = &self.p;
+        let rs = self.rs();
+        // A GSO unit at the line rate on top of the lead limits (never
+        // longer than lead_hi: without a speed test the line is B^, a few
+        // kB/s in the first ticks of a trickle, and a unit of seconds
+        // overflowed the lead of the programs).
+        let unit_t = if self.c_line == 0.0 {
+            0.0
+        } else {
+            (GSO_MAX / self.c_line).min(p.lead_hi)
+        };
+        let lead_max = (2.0 * rs).max(p.lead_lo).min(p.lead_hi) + unit_t;
+        let lead_ramp = p.lead_ramp + unit_t;
+        let hold = p.hold.max(p.probe_rtt_mode + 2.0 * rs);
+        let n = x.n_bulk.max(1);
+        let w = self.w;
+        let whi = truthy(self.w_hi).unwrap_or(w);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let packets = |bytes: f64| (bytes / self.mss) as u32;
+        let mut fq_flow = p.fq_flow_min.max(packets(1.5 * whi));
+        if self.c_line != 0.0 {
+            fq_flow = fq_flow.max(packets(self.c_line * lead_max));
+        }
+        let fq_limit = p
+            .fq_limit_min
+            .max(packets(whi).saturating_mul(3))
+            .max(fq_flow);
+        TickOut {
+            w,
+            fair: w / float(n),
+            phase: self.phase,
+            generation: self.generation,
+            act: self.act,
+            cut_segs: self.cut_segs(),
+            retrans_at_gen: self.cut_base(),
+            h_cut: (1.0 - self.h()) * p.hi_factor,
+            grow_k: 1.0,
+            hold,
+            lead_max,
+            lead_ramp,
+            fq_limit,
+            fq_flow_limit: fq_flow,
+            w_hi: self.w_hi,
+            w_lo: (self.w_lo < INF).then_some(self.w_lo),
+            w_knee: self.w_knee,
+            h: self.h(),
+            class: self.cls,
+            competition: self.competing(),
+            b: self.b,
+            interval: self.interval,
+            t_probe: self.t_probe,
+            knee_test: self.kt.is_some(),
+            probes: self.probes,
+            events,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

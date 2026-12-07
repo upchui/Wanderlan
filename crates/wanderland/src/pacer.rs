@@ -23,6 +23,9 @@
 //! forgotten. At the stop the thread clears the measuring of every tunnel.
 
 mod estimate;
+// (Only its tests use the law until the pacer steers with it.)
+#[cfg_attr(not(test), allow(dead_code))]
+mod law;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc;
