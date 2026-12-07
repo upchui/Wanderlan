@@ -162,9 +162,16 @@ fn peer(name: &str, address: &str) -> PeerStatus {
 }
 
 /// What the pacer measured in the tunnel to office (its traffic in the
-/// screenshots: about 500 kbit/s out, now and then a transfer).
+/// screenshots: about 500 kbit/s out, now and then a transfer), and what
+/// its law does: it cruises below the edge a probe found, paced by fq.
 fn pacer_measuring() -> PacerStatus {
     PacerStatus {
+        steering: Some(true),
+        paced: Some(true),
+        phase: Some("cruise".into()),
+        window_bytes: Some(61_800),
+        edge_bytes: Some(66_400),
+        competition: Some(false),
         rate_bps: Some(498_000),
         bandwidth_bps: Some(5_180_000),
         rtt_min_ms: Some(11.3),
