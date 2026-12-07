@@ -144,6 +144,63 @@ pub fn tcx() -> Function {
     }
 }
 
+/// The name of the function [`pacer`] tells about.
+pub const MEASURING: &str = "Measuring of the tunnels";
+
+/// Whether the BPF programs of the tunnels can measure their TCP for the
+/// pacer on this kernel ([`crate::sys::pace`], [`crate::sys::win`]): the
+/// blocks of each direction alone, through helpers, with maps of their own,
+/// loaded in a thread with the daemon's capabilities. Where the kernel
+/// refuses them, the programs of the tunnels run without them (`wanderlan
+/// status` says it). Unknown where this process may not load BPF programs
+/// (no root).
+pub fn pacer() -> Function {
+    use crate::sys::hook::HookSpec;
+    use crate::sys::tc::Direction;
+    use crate::sys::{bpf, caps, hookgen, pacer};
+    // Not checked (Err), or why the programs of the tunnels would run
+    // without the blocks (Ok(Err)).
+    let load = || -> Result<Result<(), String>, String> {
+        bpf::probe().map_err(|e| e.message)?;
+        let maps = match pacer::KernelMaps::create() {
+            Ok(maps) => maps,
+            Err(e) => return Ok(Err(format!("{}: {e}", pacer::NO_MAPS))),
+        };
+        for direction in [Direction::Egress, Direction::Ingress] {
+            let maps = hookgen::Maps {
+                pacer: Some(maps.fds()),
+                ..hookgen::Maps::default()
+            };
+            if let Err(e) = hookgen::load(&HookSpec::measuring(direction), maps) {
+                let why = e.message.strip_prefix("load the BPF program: ");
+                let why = why.unwrap_or(&e.message);
+                return Ok(Err(format!("the kernel refuses it ({why})")));
+            }
+        }
+        Ok(Ok(()))
+    };
+    let (verdict, text) = match caps::with_caps(caps::SERVICE, load) {
+        Err(e) | Ok(Err(e)) => (
+            Verdict::Unknown,
+            format!("not checked: {e} (see `wanderlan status`)"),
+        ),
+        Ok(Ok(Ok(()))) => (
+            Verdict::Ok,
+            "the BPF programs of the tunnels measure their TCP for the pacer".into(),
+        ),
+        Ok(Ok(Err(why))) => (
+            Verdict::Missing,
+            format!("{why}; the BPF programs of the tunnels run without it"),
+        ),
+    };
+    Function {
+        name: MEASURING.into(),
+        required: false,
+        verdict,
+        text,
+    }
+}
+
 /// True if this process runs as root.
 #[allow(unsafe_code)]
 fn is_root() -> bool {

@@ -102,6 +102,7 @@ pub(crate) async fn kernel_report() -> wanderlan_core::kernel::Report {
     report.functions.push(wanderlan_core::kernel::access());
     report.functions.push(wanderlan_core::kernel::tcx());
     report.functions.push(wanderlan_core::kernel::tstamp());
+    report.functions.push(wanderlan_core::kernel::pacer());
     report.programs = programs_in_place().await;
     report
 }
