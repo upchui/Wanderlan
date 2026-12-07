@@ -1,11 +1,11 @@
 # shellcheck shell=bash
 # The pacer of a tunnel: a TCP transfer of 20 s from the client of site1 to
-# that of site2 (VLAN 20) through their tunnel, with 1 % loss and 20 ms of
+# that of site2 (VLAN 20) through their tunnel, with 2 % loss and 20 ms of
 # delay on the hop between them (netem on the router, toward site2). site1
 # measures it: no note, the segments it counts as sent again are those the
 # sender sent again (TcpRetransSegs), its round trip is that of a ping
 # through the tunnel. Its law acts (its phase leaves measure) and, after
-# the losses over the budget (0.5 %), asks for wanderlan's fq, which then
+# the losses over the budget (auto, 1 %), asks for wanderlan's fq, which then
 # paces the tunnel. With the budget off the law stops, and fq drains and
 # goes; auto again, a new law waits for the next connection. (After 10:
 # site1 and site2 have a tunnel that carries VLAN 20.)
@@ -30,10 +30,10 @@ client_vlan c-site1 20 10.20.0.1/24
 client_vlan c-site2 20 10.20.0.2/24
 expect_ping c-site1 10.20.0.2 "VLAN 20: site1's client reaches site2's client"
 wait_for 20 "site1 measures its tunnel to site2 ($vx): its pacer has no note" \
-  pacer_is site1 site2 '.note == null and .budget_percent == 0.5'
+  pacer_is site1 site2 '.note == null and .budget_percent == 1'
 
-check "netem on the hop toward site2 ($hop): 20 ms, 1 % loss" \
-  x router "tc qdisc replace dev $hop root netem delay 20ms loss 1% limit 100000"
+check "netem on the hop toward site2 ($hop): 20 ms, 2 % loss" \
+  x router "tc qdisc replace dev $hop root netem delay 20ms loss 2% limit 100000"
 ping_ms=$(x c-site1 "ping -c 20 -i 0.2 -q 10.20.0.2 | awk -F/ '/^rtt/ {print \$5}'")
 info "ping through the tunnel: ${ping_ms:-none} ms"
 

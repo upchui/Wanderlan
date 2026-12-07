@@ -1042,7 +1042,7 @@ pub enum SettingName {
     /// another server, in the family of the network; never synced.
     TunnelAddress,
     /// The share of retransmitted segments the tunnel to a site may have:
-    /// `<site> 1%` (0.1 % to 10 %), `<site> auto` (0.5 %), `<site> off`
+    /// `<site> 1%` (0.1 % to 10 %), `<site> auto` (1 %), `<site> off`
     /// (only measured). The pacer of the tunnel holds its TCP to it.
     LossBudget,
 }

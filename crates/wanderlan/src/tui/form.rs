@@ -2181,7 +2181,7 @@ fn loss_budget_field(budget: LossBudget) -> Field {
     Field::text(
         "loss_budget",
         "Loss budget",
-        "the share of retransmitted segments this box's tunnel to it may have: auto (0.5 %), \
+        "the share of retransmitted segments this box's tunnel to it may have: auto (1 %), \
          0.1% to 10%, or off (only measured); only on this box",
         budget.to_string(),
     )

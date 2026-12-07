@@ -22,5 +22,5 @@ BPF programs: on filters of cls_bpf (no BPF file system is mounted at /sys/fs/bp
 Tunnel to office: VXLAN direct: the servers reach each other
   interface vxn5lrmz7lj3pvx; the same network as here
   runs wanderlan 1.2.105 (9cd8790)
-  pacer: measuring: 900mbit (best 902mbit), RTT 0.0 ms (min 0.0 ms), 22.6 KB in flight, 1 connection; retransmitted 0.00 % over 60 s, 0.00 % since the start (budget 0.5 %)
+  pacer: measuring: 900mbit (best 902mbit), RTT 0.0 ms (min 0.0 ms), 22.6 KB in flight, 1 connection; retransmitted 0.00 % over 60 s, 0.00 % since the start (budget 1 %)
   steering: startup, window 2.1 MB, class cubic, window only: no loss over the budget within 10 min

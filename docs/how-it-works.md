@@ -704,7 +704,7 @@ says whether this kernel takes them (`Measuring of the tunnels`).
 ## Pacing and windows in the tunnel
 
 The pacer of each tunnel holds the TCP that the box sends into it to the
-loss budget of the tunnel (`loss_budget`, 0.5 % by default; see
+loss budget of the tunnel (`loss_budget`, 1 % by default; see
 [Configuration](configuration.md)). Every 100 ms its law decides how much
 the connections through the tunnel may have in flight together: the
 window. The programs of the tunnel hold each connection to its share of

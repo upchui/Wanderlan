@@ -514,10 +514,10 @@ written."""
 [[table.key]]
 key = "loss_budget"
 type = "\"auto\", a share in percent or \"off\""
-default = "auto (0.5 %)"
+default = "auto (1 %)"
 meaning = """
 The share of segments sent again that the tunnel may cost: `"0.1%"` to \
-`"10%"` (at most two decimals), `"auto"` (0.5 %) or `"off"` (measure \
+`"10%"` (at most two decimals), `"auto"` (1 %) or `"off"` (measure \
 only). The pacer of the tunnel holds the TCP through it to this budget: \
 its window stays a headroom below where more is lost, and fq paces it; \
 the status puts the retransmissions it counts next to the budget. \

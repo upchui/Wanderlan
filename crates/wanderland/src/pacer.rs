@@ -1659,7 +1659,7 @@ mod tests {
         // Before TCP went through, the status says so.
         let status = &core.status()["v1a2b"];
         assert_eq!(status.text(), "measuring; no TCP through it yet");
-        assert_eq!(status.budget_percent, Some(0.5));
+        assert_eq!(status.budget_percent, Some(1.0));
     }
 
     /// The values of `t_idle` of the prototype: a tunnel without TCP is

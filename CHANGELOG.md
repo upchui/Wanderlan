@@ -460,7 +460,7 @@ is 1.2.x.
   reordered before the box: no loss of the tunnel), the D-SACKs and the
   share that is not TCP; or why it measures nothing (`none: …`).
 - **A loss budget per tunnel**: `loss_budget` in the table of the tunnel
-  in `local.toml` (`[tunnels."<identity>"]`): `"auto"` (0.5 %, the
+  in `local.toml` (`[tunnels."<identity>"]`): `"auto"` (1 %, the
   default, never written), `"0.1%"` to `"10%"`, or `"off"`. `wanderlan
   settings loss-budget <site> <share>|auto|off`, `b` in the peer details
   of the terminal UI, or "Loss budget" in the form of the site. It
@@ -494,7 +494,7 @@ is 1.2.x.
   tunnel where that is under an hour old (kept in `pacer.json` in the
   state directory over a restart), else from the last speed test with
   the peer, else from 32 segments.
-- The loss budget steers: `auto` (0.5 %), `"0.1%"` to `"10%"`, or `off`:
+- The loss budget steers: `auto` (1 %), `"0.1%"` to `"10%"`, or `off`:
   the tunnel is only measured. A tunnel without loss over its budget and
   without a queue for 10 min steps aside (only measured) until the next
   loss over it. Where `shape` is set the shaper paces the tunnel and the

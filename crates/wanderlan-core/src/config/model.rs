@@ -1247,8 +1247,8 @@ pub enum LossBudget {
 }
 
 impl LossBudget {
-    /// What `auto` stands for: 0.5 % (hundredths of a percent).
-    pub const AUTO_HUNDREDTHS: u16 = 50;
+    /// What `auto` stands for: 1 % (hundredths of a percent).
+    pub const AUTO_HUNDREDTHS: u16 = 100;
     /// The least budget: 0.1 %.
     pub const MIN_HUNDREDTHS: u16 = 10;
     /// The largest: 10 %.
@@ -1263,7 +1263,7 @@ impl LossBudget {
         }
     }
 
-    /// For displays: `0.5 %`, `auto (0.5 %)`, `off`.
+    /// For displays: `0.5 %`, `auto (1 %)`, `off`.
     pub fn label(self) -> String {
         match self {
             Self::Auto => format!("auto ({} %)", hundredths(Self::AUTO_HUNDREDTHS)),

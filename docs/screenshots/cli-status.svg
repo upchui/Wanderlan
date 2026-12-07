@@ -78,7 +78,7 @@
 <text x="16.8" y="386.8" textLength="428.4">interface vxn5lrmz7lj3pvx; the same network as here</text>
 <text x="16.8" y="403.8" textLength="268.8">runs wanderlan 1.2.105 (9cd8790)</text>
 <text x="16.8" y="420.8" textLength="991.2">pacer: measuring: 900mbit (best 902mbit), RTT 0.0 ms (min 0.0 ms), 22.6 KB in flight, 1 connection; retransmitted 0.00</text>
-<text x="8.4" y="437.8" textLength="420">% over 60 s, 0.00 % since the start (budget 0.5 %)</text>
+<text x="8.4" y="437.8" textLength="403.2">% over 60 s, 0.00 % since the start (budget 1 %)</text>
 <text x="16.8" y="454.8" textLength="814.8">steering: startup, window 2.1 MB, class cubic, window only: no loss over the budget within 10 min</text>
 <text x="0" y="471.8" fill="#56b6c2" font-weight="bold">$</text>
 </g>

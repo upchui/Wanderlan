@@ -289,7 +289,7 @@ tunnel](how-it-works.md#what-the-box-measures-in-each-tunnel). What the
 pacer does about it is the line below, `steering:` (see [The steering of
 a tunnel](#the-steering-of-a-tunnel)).
 
-* **`retransmitted 2.10 % over 60 s … (budget 0.5 %)`**: segments that
+* **`retransmitted 2.10 % over 60 s … (budget 1 %)`**: segments that
   had gone through the box into the tunnel were sent again, and the
   receivers did not report them twice (D-SACK; the share leaves those
   out): they got lost behind the box, on the way or at the other end. A

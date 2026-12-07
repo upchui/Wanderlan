@@ -550,7 +550,7 @@ pub fn show_tunnel_modes(network: &Network, local: &Local) -> String {
 
 /// Sets the loss budget of the tunnel of this site `me` to `site` (a name or
 /// an identity): `value` is a share in percent (0.1 to 10, `1%`), `off`
-/// (measure only), or `auto` or `default` (0.5 %). Returns what changed,
+/// (measure only), or `auto` or `default` (1 %). Returns what changed,
 /// in a sentence.
 pub fn apply_loss_budget(
     network: &Network,
@@ -1149,7 +1149,7 @@ mod tests {
         assert_eq!(local.loss_budget(lab), LossBudget::Percent(150));
         assert_eq!(
             show_loss_budgets(&network, &local),
-            "lab 1.5% (set here); the others auto (0.5 %)"
+            "lab 1.5% (set here); the others auto (1 %)"
         );
         let mut set =
             |site: &str, value: &str| apply_loss_budget(&network, &mut local, me, site, value);
@@ -1161,7 +1161,7 @@ mod tests {
         assert!(local.loss_budgets.is_empty(), "auto is no entry");
         assert_eq!(
             show_loss_budgets(&network, &local),
-            "auto (0.5 %) for every tunnel  (default)"
+            "auto (1 %) for every tunnel  (default)"
         );
     }
 
