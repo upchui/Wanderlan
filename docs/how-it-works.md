@@ -745,7 +745,19 @@ user space; the end points keep their TCP.
   tunnel's fq is on the way (asked for and not in place yet, for 5 s at
   most) sets no edge: its rounds left in bursts, and a small buffer on
   the way dropped them far below the edge; the start goes on, paced once
-  fq is there.
+  fq is there. The first probe after a start that lost comes early: once
+  the senders lost nothing for a second (at least 10 round trips: they
+  recovered from that loss) and fill the window. Its window grows by a
+  step that doubles every 100 ms, or every round trip where that is
+  longer (1.5 %, 3 %, 6 % of it, at most a sixteenth), as long as the
+  senders fill it, past where the start lost, until it loses more than
+  the budget (the edge is then the middle of its last step) or the
+  senders stop following it for a second (as after any probe, the edge
+  is then the most they had in flight where that is higher; a device
+  that lost on its way sets no edge below the start's). A start that
+  lost far below the line reaches it within seconds instead of the 10 s
+  and more of the regular probes; one that lost at the edge costs one
+  probe's loss. Every later probe is a regular one.
 * **Stepping aside**: a tunnel without loss over its budget and without a
   queue for 10 min is only measured (phase `measure`), and the next loss
   over its budget or the next queue (the round trip more than 5 ms, and

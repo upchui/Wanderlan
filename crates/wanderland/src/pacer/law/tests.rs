@@ -5,12 +5,14 @@
 //! with the prototype's later change, the box's own bbr takes half the in
 //! flight at the loss of its STARTUP as its edge (at the senders' own loss
 //! the peak of that tick, at least the previous tick's: `competition`
-//! meets it in its second tick), and the port's three changes: stepping
+//! meets it in its second tick), and the port's four changes: stepping
 //! aside counts every retransmission less the D-SACKs, a device's STARTUP
 //! that ends on the senders' own loss keeps at least half the peak in
-//! flight of that tick as its edge, and one that loses while fq is on the
-//! way sets no edge (no record has `pace_soon`: the prototype paced from
-//! the start).
+//! flight of that tick as its edge, one that loses while fq is on the way
+//! sets no edge (no record has `pace_soon`: the prototype paced from the
+//! start), and the first probe after STARTUP's provisional edge comes
+//! early and grows fast, its edge from the middle of its last step
+//! (`start` and `competition` meet it, a second after STARTUP's loss).
 //! The inputs are short decimals, so the port is given the very same
 //! doubles; the random numbers of the probe schedule come from the same
 //! xorshift.
@@ -31,7 +33,9 @@
 //! aside act again, the model of `budget` at 1 %, where the box's bbr
 //! stays under 0.8 x a window that no longer binds it, is held to the
 //! budget, and a device's slow start that loses before the pacing sets no
-//! edge.
+//! edge. The early probe has tests of its own on the recorder's model in
+//! a closed loop: an edge far below the line, a right one (and in a LAN),
+//! the box's bbr, and senders that do not follow it.
 
 use serde_json::Value;
 
@@ -545,6 +549,374 @@ fn the_box_s_bbr_under_a_stale_window_is_held_to_the_budget() {
     assert!(
         float(lost) <= 0.01 * float(sent),
         "{lost} of {sent} sent again"
+    );
+}
+
+/// A line of the recorder's model: a FIFO of `buf` bytes at `c` bytes/s
+/// and a base RTT of `r0`. Until the senders' first loss it drops what is
+/// in flight past `burst_at`: the rounds of a slow start overflowing a
+/// small buffer on the way, below the edge.
+#[derive(Clone, Copy)]
+struct Line {
+    c: f64,
+    r0: f64,
+    buf: f64,
+    burst_at: f64,
+}
+
+impl Line {
+    /// The in flight past which it drops.
+    fn edge(self) -> f64 {
+        self.c * self.r0 + self.buf
+    }
+}
+
+/// The senders of the model.
+#[derive(Clone, Copy, PartialEq)]
+enum Senders {
+    /// A device's CUBIC: its slow start doubles its window every tick, a
+    /// loss event takes 30 % of it, then it climbs `climb` of it per tick;
+    /// a window that binds it holds it to 1.1 x the window, or, `kept`,
+    /// leaves it as it is (Linux grows the cwnd only where it is the limit
+    /// and never lowers it for the receive window).
+    Cubic { climb: f64, kept: bool },
+    /// The box's own bbr: its STARTUP doubles every tick up to 2 x its
+    /// BDP, whatever it loses.
+    Bbr,
+}
+
+/// A tick of the model: what the law decided, the in flight, the segments
+/// lost, whether the cut of the probe was reported in it.
+struct Tick {
+    o: TickOut,
+    f: f64,
+    lost: u64,
+    cut: bool,
+}
+
+impl Tick {
+    fn said(&self, what: &str) -> bool {
+        self.o.events.iter().any(|e| e == what)
+    }
+}
+
+const MSS: f64 = 1448.0;
+
+/// The recorder's model in a closed loop for `ticks`, as
+/// `bbr_on_a_line_that_drops` without noise: the window the programs hold
+/// the senders to, the cut of a probe, the retransmissions of a connection
+/// counted at 0.8 x its cap, and `stray(law)` segments lost before a tick
+/// (off the edge: counted, not the line's).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn on_a_line(
+    line: Line,
+    senders: Senders,
+    ticks: u32,
+    mut stray: impl FnMut(&Law) -> u64,
+) -> Vec<Tick> {
+    let params = Params {
+        step_aside: true,
+        ..Params::default()
+    };
+    let start = Start {
+        mss: MSS,
+        budget: 0.01,
+        probe_rtt: Some(line.r0),
+        ..Start::default()
+    };
+    let mut law = Law::new(params, start, Rng::new(7));
+    let bdp = line.c * line.r0;
+    let free = senders == Senders::Bbr;
+    let mut cwnd = if free { 32.0 * MSS } else { 10.0 * MSS };
+    let (mut slow_start, mut burst, mut lost_prev) = (true, true, 0);
+    let (mut rabs, mut f_prev) = (0, 0.0_f64);
+    let (mut cut, mut cut_pending) = (None::<f64>, None);
+    let (mut generation, mut at_gen, mut segs, mut h_cut) = (law.generation, 0, 3, 0.93);
+    let mut out = Vec::new();
+    for k in 1..=ticks {
+        let mut w = if law.act { law.w } else { INF };
+        if let Some(cut) = cut {
+            w = w.min(cut);
+        }
+        let f = cwnd.min(w).trunc();
+        let edge = if burst {
+            line.burst_at.min(line.edge())
+        } else {
+            line.edge()
+        };
+        let lost = ((f - edge).max(0.0) / MSS) as u64;
+        burst &= lost == 0;
+        let bg = stray(&law);
+        let delivered = (line.c * (f / bdp).min(1.0) * 0.1).trunc();
+        let rtt = line.r0 + (f - bdp).max(0.0) / line.c;
+        let bound = w < INF && f >= 0.97 * w;
+        let ctl = if law.act && f >= 0.8 * w { lost } else { 0 } + bg;
+        rabs += ctl;
+        let mut at_allow = if w == INF {
+            0.0
+        } else if bound {
+            1.0
+        } else {
+            (f / w).min(1.0)
+        };
+        if at_allow < 0.97 {
+            at_allow *= 0.5;
+        }
+        let (cut_gen, cut_inflight) = cut_pending
+            .take()
+            .map_or((None, 0.0), |(g, f)| (Some(g), f));
+        if law.act && law.phase.probes() && cut.is_none() && rabs.saturating_sub(at_gen) >= segs {
+            cut = Some((f * h_cut).trunc());
+            cut_pending = Some((generation, f));
+        }
+        let o = law.tick(&TickIn {
+            t: f64::from(k) / 10.0,
+            dt: 0.1,
+            delivered,
+            inflight: f,
+            inflight_pk: f.max(f_prev),
+            inflight_now: f,
+            rtt_sum: rtt,
+            rtt_cnt: 1,
+            rtt_min: rtt,
+            sent_segs: (delivered / MSS) as u64 + lost + bg,
+            retrans_ctl: ctl,
+            retrans_all: lost + bg,
+            retrans_ctl_abs: rabs,
+            n_bulk: 1,
+            at_allow,
+            cut_gen,
+            cut_inflight,
+            free,
+            ..TickIn::default()
+        });
+        if o.generation != generation {
+            generation = o.generation;
+            (cut, cut_pending) = (None, None);
+        }
+        (at_gen, segs, h_cut) = (o.retrans_at_gen, o.cut_segs, o.h_cut);
+        let lost = lost + bg;
+        match senders {
+            Senders::Cubic { climb, kept } => {
+                if lost > 0 && lost_prev == 0 {
+                    cwnd *= 0.7;
+                    slow_start = false;
+                } else if slow_start {
+                    cwnd *= 2.0;
+                } else if !kept || cwnd < w {
+                    cwnd += MSS.max(climb * cwnd);
+                }
+                if bound && !kept {
+                    cwnd = cwnd.min(1.1 * w);
+                }
+            }
+            Senders::Bbr => cwnd = (2.0 * cwnd).min(2.0 * bdp),
+        }
+        lost_prev = lost;
+        f_prev = f;
+        out.push(Tick {
+            o,
+            f,
+            lost,
+            cut: cut_gen.is_some(),
+        });
+    }
+    out
+}
+
+/// The first tick (from 0) that said `what`.
+fn first(ticks: &[Tick], what: &str) -> usize {
+    ticks
+        .iter()
+        .position(|tk| tk.said(what))
+        .unwrap_or_else(|| panic!("no {what}"))
+}
+
+/// The first tick from `from` on whose edge is at least `edge`.
+fn edge_at(ticks: &[Tick], from: usize, edge: f64) -> Option<usize> {
+    (from..ticks.len()).find(|&i| ticks[i].o.w_hi.is_some_and(|w_hi| w_hi >= edge))
+}
+
+/// A device's slow start that lost early, at a third of the BDP (its
+/// rounds overflowed a small buffer on the way), and the window binds its
+/// CUBIC from then on (cwnd 1.5 x W; CUBIC keeps it, and its clock ran on:
+/// it follows a larger window at once). The early probe comes a second
+/// after the last loss, and the edge is the line's 3.9 s after STARTUP's
+/// loss. On the schedule the first probe came 8.3 s after it, UP grew 25 %
+/// at a time, and the edge was the line's after 18.3 s.
+#[test]
+fn an_edge_that_a_slow_start_set_far_below_the_line_is_replaced_within_seconds() {
+    let line = Line {
+        c: 12.5e6,
+        r0: 0.028,
+        buf: 70e3,
+        burst_at: 120e3,
+    };
+    let senders = Senders::Cubic {
+        climb: 0.5,
+        kept: true,
+    };
+    let ticks = on_a_line(line, senders, 200, |_| 0);
+    let lost = first(&ticks, "STARTUP loss");
+    let w_hi = ticks[lost].o.w_hi.unwrap();
+    assert!(w_hi < 0.35 * line.c * line.r0, "STARTUP's edge {w_hi}");
+    assert!(
+        ticks[lost + 2].f >= 0.97 * ticks[lost + 1].o.w,
+        "the window binds"
+    );
+    let early = first(&ticks, "early probe");
+    assert!(
+        early - lost <= 12,
+        "the early probe {early}, STARTUP's loss {lost}"
+    );
+    let found = edge_at(&ticks, lost, 0.9 * 0.98 * line.edge());
+    assert!(
+        found.is_some_and(|i| i - lost <= 50),
+        "the edge {found:?}, STARTUP's loss {lost}"
+    );
+}
+
+/// Where STARTUP's edge was right (the in flight a tick before the slow
+/// start lost, 3 % below the line's edge), the early probe crosses the
+/// edge in its third step and ends at its cut: it loses one step past the
+/// edge (at most fast_cap x W) and the segments of the cut, here 5, as
+/// many as the first probe on the schedule, 8 s after the loss, lost
+/// without the change. Its edge comes from the middle of that step: from
+/// the in flight at the cut alone it was 3.5 % above the line's in the
+/// LAN (10 Gbit/s, 0.15 ms), where this one probe is all the change
+/// costs.
+#[test]
+fn an_early_probe_over_a_right_edge_ends_at_its_cut() {
+    let senders = Senders::Cubic {
+        climb: 0.03,
+        kept: false,
+    };
+    let fast_cap = Params::default().fast_cap;
+    for line in [
+        Line {
+            c: 12.5e6,
+            r0: 0.016,
+            buf: 40e3,
+            burst_at: INF,
+        },
+        Line {
+            c: 1.25e9,
+            r0: 0.000_15,
+            buf: 52.5e3,
+            burst_at: INF,
+        },
+    ] {
+        let ticks = on_a_line(line, senders, 100, |_| 0);
+        let lost = first(&ticks, "STARTUP loss");
+        let w_hi = ticks[lost].o.w_hi.unwrap();
+        let edge = 0.98 * line.edge();
+        assert!(
+            w_hi >= 0.94 * edge,
+            "STARTUP's edge {w_hi}, the line's {edge}"
+        );
+        let early = first(&ticks, "early probe");
+        assert!(
+            early - lost <= 12,
+            "the early probe {early}, STARTUP's loss {lost}"
+        );
+        let end = (early..ticks.len())
+            .find(|&i| ticks[i].o.phase == Phase::Down)
+            .unwrap();
+        assert!(end - early <= 10, "the early probe from {early} to {end}");
+        assert!(ticks[end].cut, "the early probe ended without its cut");
+        let new = ticks[end].o.w_hi.unwrap();
+        assert!(
+            (0.95 * edge..=1.02 * edge).contains(&new),
+            "its edge {new}, the line's {edge}"
+        );
+        let lost_probe: u64 = ticks[early..=end].iter().map(|tk| tk.lost).sum();
+        let step = fast_cap * line.edge() / MSS;
+        assert!(
+            float(lost_probe) <= step.ceil() + 3.0,
+            "{lost_probe} segments lost, a step {step}"
+        );
+        for i in early + 1..=end {
+            let (w0, w1) = (ticks[i - 1].o.w, ticks[i].o.w);
+            assert!(w1 <= w0 * (1.0 + fast_cap) + 1.0, "W {w0} to {w1}");
+        }
+    }
+}
+
+/// The box's own bbr whose STARTUP lost in its second tick (its round
+/// overflowed a small buffer on the way): the edge is half the in flight
+/// at that loss, an eighth of the line's. The early probe finds the line
+/// 4.9 s after the loss; the regular ones (every 2.5 s, UP 1.5 % per tick
+/// and 25 % at a time) took 16.2 s.
+#[test]
+fn the_box_s_bbr_finds_the_line_soon_after_an_early_startup_loss() {
+    let line = Line {
+        c: 12.5e6,
+        r0: 0.02,
+        buf: 125e3,
+        burst_at: 80e3,
+    };
+    let ticks = on_a_line(line, Senders::Bbr, 250, |_| 0);
+    let lost = first(&ticks, "STARTUP loss");
+    let w_hi = ticks[lost].o.w_hi.unwrap();
+    assert!(w_hi < 0.15 * line.edge(), "STARTUP's edge {w_hi}");
+    let early = first(&ticks, "early probe");
+    assert!(
+        early - lost <= 12,
+        "the early probe {early}, STARTUP's loss {lost}"
+    );
+    let found = edge_at(&ticks, lost, 0.9 * 0.98 * line.edge());
+    assert!(
+        found.is_some_and(|i| i - lost <= 60),
+        "the edge {found:?}, STARTUP's loss {lost}"
+    );
+}
+
+/// Senders that do not follow the early probe: a device's CUBIC that a
+/// stray loss (2 segments, under the cut) cut to 0.7 in the probe's first
+/// UP tick, and that climbs back 1 % per tick. W grows only where they
+/// filled it, and after a second without growth the probe stalls: the
+/// loss on their way sets no edge below STARTUP's (the stall of a regular
+/// probe took 0.98 x the in flight before it: 3 % below), no W they never
+/// filled becomes the edge, and the next probe comes on the schedule.
+#[test]
+fn senders_that_do_not_follow_the_early_probe_set_no_lower_edge() {
+    let line = Line {
+        c: 12.5e6,
+        r0: 0.028,
+        buf: 175e3,
+        burst_at: 120e3,
+    };
+    let senders = Senders::Cubic {
+        climb: 0.01,
+        kept: false,
+    };
+    let mut done = false;
+    let ticks = on_a_line(line, senders, 200, |law| {
+        let now = !done && law.phase == Phase::Up;
+        done |= now;
+        u64::from(now) * 2
+    });
+    let lost = first(&ticks, "STARTUP loss");
+    let w_hi = ticks[lost].o.w_hi.unwrap();
+    let early = first(&ticks, "early probe");
+    assert!(
+        early - lost <= 12,
+        "the early probe {early}, STARTUP's loss {lost}"
+    );
+    let stalled = first(&ticks, "UP stalled");
+    let after = ticks[stalled].o.w_hi.unwrap();
+    assert!(after >= w_hi, "the edge {after}, STARTUP's {w_hi}");
+    let most = ticks[early..=stalled]
+        .iter()
+        .map(|tk| tk.f)
+        .fold(w_hi, f64::max);
+    assert!(after <= most, "the edge {after}, the most in flight {most}");
+    assert!(
+        ticks[stalled + 1..]
+            .iter()
+            .take(50)
+            .all(|tk| tk.o.phase != Phase::Refill),
+        "no probe right after"
     );
 }
 

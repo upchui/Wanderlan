@@ -5,8 +5,8 @@
 //! changes and the rules the emulation of a real line forced), as it runs
 //! there by default, with the prototype's later change for the box's own
 //! BBR: the edge of its STARTUP is half the in flight at its loss. Its
-//! variants for the experiments (the design read
-//! literally, the edge from the start of a loss episode, a softer headroom
+//! variants for the experiments (the design read literally, the edge of
+//! every probe from the start of its loss episode, a softer headroom
 //! after a lowered window) are left out, and so are the loss shares it
 //! keeps for its status: the daemon's estimators have them. Stepping
 //! aside (DESIGN 1.7) differs, as the law controls no connection while it
@@ -22,7 +22,11 @@
 //! loss). And a STARTUP of the cubic class that loses while fq is on the
 //! way to the tunnel ([`TickIn::pace_soon`]) sets no edge: the prototype
 //! paced every tunnel from the start, and the bursts of an unpaced slow
-//! start lose far below the edge.
+//! start lose far below the edge. And the first probe after STARTUP's
+//! provisional edge comes early and grows fast (see `early_due`): law3
+//! waited for its schedule (the cubic class's 10 s and more) and grew 1.5 %
+//! per tick, 25 % at a time, so an edge that a slow start set far below
+//! the line held the senders there for 10 s and more.
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
 //! 0.98 x the data in flight when a probe ended on loss), a lower one for
@@ -117,6 +121,13 @@ pub struct Params {
     pub up_stall: f64,
     /// UP goes past up_end while the rate grew this share of the window.
     pub up_follow: f64,
+    /// The early probe (the first after STARTUP's provisional edge) is due
+    /// once the senders lost nothing for this long (s, at least win_rtts
+    /// RTTs) ...
+    pub fast_after: f64,
+    /// ... and its UP grows by a step that doubles each round, at most
+    /// this share of the window per round.
+    pub fast_cap: f64,
     /// The probe intervals (s): the cubic class from T0 doubling to Tmax,
     /// at least k_T0 and k_Tmax x tau_rec.
     pub t0_cubic: f64,
@@ -224,6 +235,8 @@ impl Default for Params {
             cut_min_b: 3.0,
             up_stall: 1.0,
             up_follow: 0.5,
+            fast_after: 1.0,
+            fast_cap: 0.0625,
             t0_cubic: 10.0,
             tmax_cubic: 60.0,
             t0_free: 2.5,
@@ -594,6 +607,16 @@ pub struct Law {
     st_raw: u64,
     /// W_hi is STARTUP's (an overshoot): no probe set it yet.
     hi_prov: bool,
+    /// The next probe is the early one (STARTUP set a provisional edge).
+    fast_due: bool,
+    /// The probe that runs is the early one.
+    fast: bool,
+    /// The last tick with a retransmission (all of them, less D-SACKs).
+    t_lossy: f64,
+    /// The early probe's step.
+    up_inc: f64,
+    /// The in flight when the probe began.
+    w_start: f64,
     generation: u32,
     retrans_abs: u64,
     retrans_at_gen: u64,
@@ -798,6 +821,11 @@ impl Law {
             up_sent: 0,
             st_raw: 0,
             hi_prov: false,
+            fast_due: false,
+            fast: false,
+            t_lossy: -INF,
+            up_inc: 0.0,
+            w_start: 0.0,
             generation: start.generation,
             retrans_abs: start.retrans_abs,
             retrans_at_gen: start.retrans_abs,
@@ -1251,12 +1279,23 @@ impl Law {
     }
 
     fn down(&mut self, ev: &mut Vec<String>) {
+        self.fast = false;
         self.set_gen();
         self.enter(Phase::Down, ev);
         self.w = self.target();
     }
 
     fn refill(&mut self, ev: &mut Vec<String>) {
+        self.fast = self.fast_due && self.hi_prov;
+        self.fast_due = false;
+        if self.fast {
+            ev.push("early probe".into());
+        }
+        self.w_start = if self.f_pk_prev != 0.0 {
+            self.f_pk_prev
+        } else {
+            self.w
+        };
         // The mean rate of the cruise that ends here (the trigger's blocks
         // and the one in progress; no knee-test ticks).
         let a = self.cr_acc;
@@ -1319,7 +1358,55 @@ impl Law {
                 .fold(f64::NEG_INFINITY, f64::max);
             hit = Some(h.max(top));
         }
+        if self.fast
+            && let Some(h) = hit
+        {
+            // The early probe's last step can be fast_cap x W, four times
+            // UP's, and the in flight at its loss up to a step past the
+            // edge: the edge is the middle of the step that crossed it,
+            // from the in flight a round before the loss episode began
+            // (BBRv3 takes inflight_hi from where its loss rate crossed the
+            // threshold, between the in flight before and after the lost
+            // packet). In the record `competition` the box's bbr lost at
+            // 6.7 % past the line's edge, and a cruise 2 % below the edge
+            // from that lost in every tick.
+            let start = self.episode_f();
+            if start < h {
+                hit = Some(0.5 * (start + h));
+            }
+        }
         hit
+    }
+
+    /// The in flight when the loss episode that ended the probe began
+    /// (law3's `_episode_F`, which law3 tried as the edge of every probe):
+    /// the shortest run of the probe's last ticks that holds cut_min0 +
+    /// cut_min_b x b x its length of segments is the episode; its data
+    /// left about one R^s before its first tick, at the peak in flight of
+    /// that tick (before the probe's first: the in flight it began from).
+    /// Infinite where no run holds them.
+    fn episode_f(&self) -> f64 {
+        let Some(&(t_end, _, _)) = self.pticks.last() else {
+            return INF;
+        };
+        let mut acc = 0.0;
+        let mut first = None;
+        for (i, (t, l, _)) in self.pticks.iter().enumerate().rev() {
+            acc += float(*l);
+            let span = t_end - t + self.p.tick;
+            if acc >= float(self.p.cut_min0) + self.p.cut_min_b * self.b * span {
+                first = Some(i);
+                break;
+            }
+        }
+        let Some(first) = first else {
+            return INF;
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let back = ((self.rs() / self.p.tick).round_ties_even() as usize).max(1);
+        first
+            .checked_sub(back)
+            .map_or(self.w_start, |j| self.pticks[j].2)
     }
 
     /// The previous tick's peak in flight; in the law's first tick this
@@ -1354,6 +1441,9 @@ impl Law {
         let t = x.t;
         let dt = x.dt.max(1e-4);
         self.t = t;
+        if x.retrans_all.saturating_sub(x.dsack_all) > 0 {
+            self.t_lossy = t;
+        }
         if x.retrans_ctl_abs != 0 {
             self.retrans_abs = x.retrans_ctl_abs;
         }
@@ -1508,6 +1598,7 @@ impl Law {
         } else if self.act && self.t - self.need_t > p.aside_after {
             self.act = false;
             self.kt = None;
+            self.fast_due = false;
             self.enter(Phase::Measure, ev);
         }
     }
@@ -1575,6 +1666,7 @@ impl Law {
                 let f = self.startup_edge(fl);
                 self.set_edge(f, ev);
                 self.hi_prov = true;
+                self.fast_due = true;
                 self.down(ev);
                 return;
             }
@@ -1634,6 +1726,7 @@ impl Law {
         };
         self.set_edge(f, ev);
         self.hi_prov = true;
+        self.fast_due = true;
         self.down(ev);
         true
     }
@@ -1658,6 +1751,7 @@ impl Law {
         if self.w >= goal {
             self.enter(Phase::Up, ev);
             self.up_grew_t = self.t;
+            self.up_inc = self.mss.max(self.p.up_frac * self.w);
             self.up_r.clear();
             let rr: Vec<f64> = self.win1.iter().rev().take(3).rev().map(|e| e.r).collect();
             self.up_w0 = self.w;
@@ -1672,6 +1766,45 @@ impl Law {
         }
     }
 
+    /// The early probe is due: the first probe after STARTUP's provisional
+    /// edge (either exit, either class), once the senders lost nothing for
+    /// fast_after, at least win_rtts RTTs. Their recovery from STARTUP's
+    /// loss is over then (its retransmissions would count towards the
+    /// probe's cut and end it at once); it starts as any probe, where the
+    /// senders are at their allowance. law3 probed first on its schedule
+    /// (the cubic class's T0, 10 s +- 20 % and more) and UP grew 1.5 % per
+    /// tick, 25 % at a time: where a slow start lost early, at a third of
+    /// the BDP, and the window bound the CUBIC device from then on, its
+    /// first probe came 8 s after the loss and the edge was the line's
+    /// after 18 s (the test's model; the box's own bbr, probing every
+    /// 2.5 s, after 16 s from an eighth of the line). The early probe's UP
+    /// grows fast (`fast_step`) and has no end without loss: it ends as any
+    /// probe at its loss, the BPF cut or a tick over p_b (the edge from the
+    /// middle of its last step, see `probe_loss`), or at its stall. Every
+    /// later probe is the regular one.
+    fn early_due(&self) -> bool {
+        self.fast_due && self.hi_prov && self.t - self.t_lossy >= self.win(self.p.fast_after) - 1e-9
+    }
+
+    /// The early probe's step: W grows by `up_inc`, which starts at UP's
+    /// step (1.5 % of W) and doubles each round (at most once a tick: W
+    /// changes once a tick), up to fast_cap x W per round, as BBRv3's
+    /// PROBE_UP doubles its increment each round; W grows only where the
+    /// senders filled it, as in UP. The cap holds what the probe has in
+    /// flight past the edge before the cut acts to one step, at most 6 %
+    /// of W (a regular probe's 1.5 %); STARTUP once more would overshoot as
+    /// far as STARTUP did. From a third of the line the edge is about 20
+    /// steps away; an edge that STARTUP got right the probe crosses in its
+    /// second or third step (3 or 6 % of W).
+    fn fast_step(&mut self) {
+        self.w += self.up_inc;
+        let k = (self.p.tick / self.rs()).min(1.0);
+        self.up_inc = self
+            .mss
+            .max(self.p.up_frac * self.w)
+            .max((self.up_inc * 2.0_f64.powf(k)).min(self.p.fast_cap * k * self.w));
+    }
+
     #[allow(clippy::too_many_lines)]
     fn up(&mut self, x: &TickIn, r: f64, l: u64, f: f64, ev: &mut Vec<String>) {
         if let Some(fl) = self.probe_loss(x, l) {
@@ -1679,7 +1812,10 @@ impl Law {
             self.down(ev);
             return;
         }
-        if let Some(prev_hi) = self.prev_hi
+        // The early probe has no end without loss: it goes on as long as
+        // the senders fill W.
+        if !self.fast
+            && let Some(prev_hi) = self.prev_hi
             && self.w >= self.p.up_end * prev_hi
         {
             if self.up_r.len() >= 3 && self.up_r0 > 0.0 && !self.competing() {
@@ -1748,7 +1884,11 @@ impl Law {
         self.up_sent += x.sent_segs;
         let slack = self.p.up_slack * self.mss;
         if fu >= self.p.f_full * self.w - slack {
-            self.w += self.mss.max(self.p.up_frac * self.w);
+            if self.fast {
+                self.fast_step();
+            } else {
+                self.w += self.mss.max(self.p.up_frac * self.w);
+            }
             self.up_grew_t = self.t;
         } else if self.t - self.up_grew_t >= self.win(self.p.up_stall) {
             ev.push("UP stalled".into());
@@ -1760,8 +1900,13 @@ impl Law {
                 // stopped the senders: a CUBIC device cuts its window at
                 // one loss event (about 3 segments on a drop-tail FIFO)
                 // while the cut needs 4-5. W_hi stayed 5-8 % above the edge
-                // and the cruise lost every few seconds.
-                if let Some(fl) = truthy(self.first_loss_f()) {
+                // and the cruise lost every few seconds. Not below
+                // STARTUP's edge in the early probe: senders that did not
+                // follow W (a CUBIC device still growing back after
+                // STARTUP's loss) lost on their way, not at the edge.
+                if let Some(fl) = truthy(self.first_loss_f())
+                    && (!self.fast || self.p.hi_factor * fl > self.w_hi.unwrap_or(0.0))
+                {
                     self.set_edge(fl, ev);
                     ev.push("edge from the stall".into());
                     self.down(ev);
@@ -1811,6 +1956,9 @@ impl Law {
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn cruise_tick(&mut self, x: &TickIn, r: f64, l: u64, f: f64, dt: f64, ev: &mut Vec<String>) {
         let t = self.t;
+        if self.early_due() {
+            self.t_probe = self.t_probe.min(t);
+        }
         if self.kt.is_none() {
             self.bg_cur[0] += float(l);
             self.bg_cur[1] += dt;

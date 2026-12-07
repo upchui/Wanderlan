@@ -498,7 +498,12 @@ is 1.2.x.
   lost, and where only the box's own BBR sends half what was in flight at
   the loss until its first probe finds the edge. A loss of a device's
   slow start while the tunnel's fq is on the way (up to 5 s) sets no
-  edge: the start goes on, paced once fq is there.
+  edge: the start goes on, paced once fq is there. The first probe after
+  a start that lost comes once the senders lost nothing for a second (at
+  least 10 round trips) and grows the window by a step that doubles every
+  100 ms or round trip (up to a sixteenth of it) while the senders fill
+  it: a start that lost far below the line reaches it within seconds,
+  not after 10 s and more.
 - The loss budget steers: `auto` (1 %), `"0.1%"` to `"10%"`, or `off`:
   the tunnel is only measured. A tunnel without loss over its budget and
   without a queue for 10 min steps aside (only measured) until the next
