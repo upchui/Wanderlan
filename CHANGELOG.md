@@ -505,7 +505,11 @@ is 1.2.x.
   the window by a step that doubles every
   100 ms or round trip (up to a sixteenth of it) while the senders fill
   it: a start that lost far below the line reaches it within seconds,
-  not after 10 s and more.
+  not after 10 s and more. The senders fill the window of a probe also
+  where most ACKs come from connections at the edge it sets: at a small
+  window ACKs that cover several segments (a receiver's GRO, a line that
+  delivers in slots) kept the in flight measured at them below the test,
+  and no probe grew it.
 - The loss budget steers: `auto` (1 %), `"0.1%"` to `"10%"`, or `off`:
   the tunnel is only measured. A tunnel in a LAN (the least round trip
   of its probes and its TCP under 2 ms) without loss over its budget and

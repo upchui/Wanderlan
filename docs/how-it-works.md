@@ -719,7 +719,13 @@ user space; the end points keep their TCP.
 
 * **The edge**: now and then the law probes with a little more in flight
   (every 10 s, doubling to every 60 s, where devices with CUBIC send;
-  every 2.5 s where only the box's own BBR sends; ± 20 % at random). Where
+  every 2.5 s where only the box's own BBR sends; ± 20 % at random). A
+  probe's window grows only while the senders fill it: what they have in
+  flight reaches 97 % of it less two segments (measured at the ACKs, after
+  the bytes an ACK covers left), or most ACKs come from connections whose
+  sender reached the edge the window sets (an ACK that covers several
+  segments, behind a receiver's GRO or a line that delivers in slots,
+  keeps the measured in flight further below a small window). Where
   a probe loses more than the budget, 0.98 × what was in flight then is
   the edge, and the window stays a headroom below it: 5 %, 2 % where only
   the box's own BBR sends, 15 % while that yields to an upload outside the

@@ -12,7 +12,10 @@
 //! sets no edge (no record has `pace_soon`: the prototype paced from the
 //! start), and the first probe after STARTUP's provisional edge comes
 //! early and grows fast, its edge from the middle of its last step
-//! (`start` and `competition` meet it, a second after STARTUP's loss).
+//! (`start` and `competition` meet it, a second after STARTUP's loss). And
+//! the senders fill W also where most ACKs of a tick are at the allowance
+//! (no record meets it: the recorder's model has them there only where
+//! the in flight is 0.97 x the window).
 //! The inputs are short decimals, so the port is given the very same
 //! doubles; the random numbers of the probe schedule come from the same
 //! xorshift.
@@ -36,8 +39,9 @@
 //! budget, and a device's slow start that loses before the pacing sets no
 //! edge (from STARTUP or a seed). The early probe has tests of its own on
 //! the recorder's model in a closed loop: an edge far below the line, a
-//! right one (and in a LAN), the box's bbr, and senders that do not
-//! follow it.
+//! right one (and in a LAN), the box's bbr, senders that do not follow it,
+//! and a small window whose ACKs cover 4 segments each; an app that sends
+//! less than W in UP does not grow it.
 
 use serde_json::Value;
 
@@ -668,13 +672,18 @@ fn the_box_s_bbr_under_a_stale_window_is_held_to_the_budget() {
 /// A line of the recorder's model: a FIFO of `buf` bytes at `c` bytes/s
 /// and a base RTT of `r0`. Until the senders' first loss it drops what is
 /// in flight past `burst_at`: the rounds of a slow start overflowing a
-/// small buffer on the way, below the edge.
+/// small buffer on the way, below the edge. Each ACK covers `acked`
+/// segments (a receiver's GRO, a line that delivers in slots): the
+/// programs sample the in flight at an ACK after its bytes left, so the
+/// mean and the peak of a tick are that far below the sum in flight (read
+/// as it is at the end of the tick); 0 as in the recorder's model.
 #[derive(Clone, Copy)]
 struct Line {
     c: f64,
     r0: f64,
     buf: f64,
     burst_at: f64,
+    acked: f64,
 }
 
 impl Line {
@@ -687,12 +696,12 @@ impl Line {
 /// The senders of the model.
 #[derive(Clone, Copy, PartialEq)]
 enum Senders {
-    /// A device's CUBIC: its slow start doubles its window every tick, a
-    /// loss event takes 30 % of it, then it climbs `climb` of it per tick;
-    /// a window that binds it holds it to 1.1 x the window, or, `kept`,
-    /// leaves it as it is (Linux grows the cwnd only where it is the limit
-    /// and never lowers it for the receive window).
-    Cubic { climb: f64, kept: bool },
+    /// A device's CUBIC: its slow start doubles its window every tick from
+    /// `iw` segments, a loss event takes 30 % of it, then it climbs `climb`
+    /// of it per tick; a window that binds it holds it to 1.1 x the
+    /// window, or, `kept`, leaves it as it is (Linux grows the cwnd only
+    /// where it is the limit and never lowers it for the receive window).
+    Cubic { iw: f64, climb: f64, kept: bool },
     /// The box's own bbr: its STARTUP doubles every tick up to 2 x its
     /// BDP, whatever it loses.
     Bbr,
@@ -740,7 +749,11 @@ fn on_a_line(
     let mut law = Law::new(params, start, Rng::new(7));
     let bdp = line.c * line.r0;
     let free = senders == Senders::Bbr;
-    let mut cwnd = if free { 32.0 * MSS } else { 10.0 * MSS };
+    let mut cwnd = match senders {
+        Senders::Cubic { iw, .. } => iw * MSS,
+        Senders::Bbr => 32.0 * MSS,
+    };
+    let below = line.acked * MSS;
     let (mut slow_start, mut burst, mut lost_prev) = (true, true, 0);
     let (mut rabs, mut f_prev) = (0, 0.0_f64);
     let (mut cut, mut cut_pending) = (None::<f64>, None);
@@ -786,8 +799,8 @@ fn on_a_line(
             t: f64::from(k) / 10.0,
             dt: 0.1,
             delivered,
-            inflight: f,
-            inflight_pk: f.max(f_prev),
+            inflight: (f - below).max(0.0),
+            inflight_pk: (f.max(f_prev) - below).max(0.0),
             inflight_now: f,
             rtt_sum: rtt,
             rtt_cnt: 1,
@@ -810,7 +823,7 @@ fn on_a_line(
         (at_gen, segs, h_cut) = (o.retrans_at_gen, o.cut_segs, o.h_cut);
         let lost = lost + bg;
         match senders {
-            Senders::Cubic { climb, kept } => {
+            Senders::Cubic { climb, kept, .. } => {
                 if lost > 0 && lost_prev == 0 {
                     cwnd *= 0.7;
                     slow_start = false;
@@ -864,8 +877,10 @@ fn an_edge_that_a_slow_start_set_far_below_the_line_is_replaced_within_seconds()
         r0: 0.028,
         buf: 70e3,
         burst_at: 120e3,
+        acked: 0.0,
     };
     let senders = Senders::Cubic {
+        iw: 10.0,
         climb: 0.5,
         kept: true,
     };
@@ -901,6 +916,7 @@ fn an_edge_that_a_slow_start_set_far_below_the_line_is_replaced_within_seconds()
 #[test]
 fn an_early_probe_over_a_right_edge_ends_at_its_cut() {
     let senders = Senders::Cubic {
+        iw: 10.0,
         climb: 0.03,
         kept: false,
     };
@@ -911,12 +927,14 @@ fn an_early_probe_over_a_right_edge_ends_at_its_cut() {
             r0: 0.016,
             buf: 40e3,
             burst_at: INF,
+            acked: 0.0,
         },
         Line {
             c: 1.25e9,
             r0: 0.000_15,
             buf: 52.5e3,
             burst_at: INF,
+            acked: 0.0,
         },
     ] {
         let ticks = on_a_line(line, senders, 100, |_| 0);
@@ -967,6 +985,7 @@ fn the_box_s_bbr_finds_the_line_soon_after_an_early_startup_loss() {
         r0: 0.02,
         buf: 125e3,
         burst_at: 80e3,
+        acked: 0.0,
     };
     let ticks = on_a_line(line, Senders::Bbr, 250, |_| 0);
     let lost = first(&ticks, "STARTUP loss");
@@ -998,8 +1017,10 @@ fn senders_that_do_not_follow_the_early_probe_set_no_lower_edge() {
         r0: 0.028,
         buf: 175e3,
         burst_at: 120e3,
+        acked: 0.0,
     };
     let senders = Senders::Cubic {
+        iw: 10.0,
         climb: 0.01,
         kept: false,
     };
@@ -1031,6 +1052,117 @@ fn senders_that_do_not_follow_the_early_probe_set_no_lower_edge() {
             .all(|tk| tk.o.phase != Phase::Refill),
         "no probe right after"
     );
+}
+
+/// The download of the emulation whose probes never grew the window
+/// (100 Mbit/s, 33 ms, a FIFO of 64 kB): its slow start lost at a sixth of
+/// the line's edge (a round into a small buffer on the way), W about 50
+/// segments; its CUBIC keeps a cwnd half as large again, the window binds
+/// it, and each ACK covers 4 segments. The in flight sampled at the ACKs
+/// peaks 4 segments below W, more than the 3 % and 2 segments of law3's
+/// test at 50: UP stalled after a second without growing W, and the edge
+/// was not the line's within 15 s (in the emulation the download held at
+/// 12 Mbit/s for 40 s). With the ACKs at the allowance the early probe
+/// grows W from a second after the loss, and the edge is 0.9 x the
+/// line's 4.5 s after it.
+#[test]
+fn a_window_bound_sender_with_acks_of_4_segments_grows_a_small_window() {
+    let line = Line {
+        c: 12.5e6,
+        r0: 0.033,
+        buf: 64e3,
+        burst_at: 120e3,
+        acked: 4.0,
+    };
+    let senders = Senders::Cubic {
+        iw: 14.0,
+        climb: 0.5,
+        kept: true,
+    };
+    let ticks = on_a_line(line, senders, 150, |_| 0);
+    let lost = first(&ticks, "STARTUP loss");
+    let w = ticks[lost].o.w;
+    assert!(
+        (45.0 * MSS..=55.0 * MSS).contains(&w),
+        "W {} segments after STARTUP",
+        w / MSS
+    );
+    assert!(
+        ticks[lost + 2].f >= ticks[lost + 1].o.w.trunc(),
+        "the window binds"
+    );
+    let early = first(&ticks, "early probe");
+    assert!(
+        early - lost <= 12,
+        "the early probe {early}, STARTUP's loss {lost}"
+    );
+    let found = edge_at(&ticks, lost, 0.9 * 0.98 * line.edge());
+    assert!(
+        found.is_some_and(|i| i - lost <= 50),
+        "the edge {found:?}, STARTUP's loss {lost}"
+    );
+}
+
+/// An app that sends less than W: a download the window binds until the
+/// probe (W about 50 segments, ACKs of 4 segments as in the test before),
+/// then its server sends 3 segments less than the window of UP. Not at
+/// its allowance (more than 2 segments below the edge the programs set),
+/// the in flight at its ACKs 7 segments below W: W does not grow, though
+/// the sum in flight it has is within law3's 3 % and 2 segments of W, and
+/// UP stalls after a second without an edge from it.
+#[test]
+fn an_app_that_sends_less_than_the_window_does_not_grow_it() {
+    let w_hi = 76_600.0;
+    let start = Start {
+        mss: MSS,
+        budget: 0.01,
+        probe_rtt: Some(0.033),
+        last_w_hi: Some(w_hi),
+        last_w_hi_age: Some(60.0),
+        ..Start::default()
+    };
+    let mut law = Law::new(Params::default(), start, Rng::new(1));
+    // Tick `k` with `sum` in flight and `at_allow` of its ACKs at the
+    // allowance, each ACK 4 segments.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let tick = |k: u32, sum: f64, at_allow: f64| {
+        let delivered = (sum / 0.033 * 0.1).trunc();
+        TickIn {
+            t: f64::from(k) / 10.0,
+            dt: 0.1,
+            delivered,
+            inflight: sum - 4.0 * MSS,
+            inflight_pk: sum - 4.0 * MSS,
+            inflight_now: sum,
+            rtt_sum: 0.033,
+            rtt_cnt: 1,
+            rtt_min: 0.033,
+            sent_segs: (delivered / MSS) as u64,
+            n_bulk: u64::from(at_allow >= 0.5),
+            at_allow,
+            ..TickIn::default()
+        }
+    };
+    let mut k = 0;
+    while law.phase != Phase::Up {
+        k += 1;
+        assert!(k < 300, "no probe");
+        let w = law.w;
+        law.tick(&tick(k, w, 1.0));
+    }
+    let w = law.w;
+    let app = w - 3.0 * MSS;
+    assert!(
+        app >= Params::default().f_full * w - 2.0 * MSS,
+        "within law3's slack"
+    );
+    let stalled = (1..=15).find_map(|i| {
+        let o = law.tick(&tick(k + i, app, 0.0));
+        assert!(o.w <= w, "W {} past {w}: {:?}", o.w, o.events);
+        o.events.iter().any(|e| e == "UP stalled").then_some(o)
+    });
+    let o = stalled.expect("UP stalls");
+    assert_eq!(o.w_hi, Some(w_hi), "{:?}", o.events);
 }
 
 /// The helpers that mirror Python: `sum` (Neumaier's compensated sum from

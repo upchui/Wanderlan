@@ -30,7 +30,12 @@
 //! provisional edge comes early and grows fast (see `early_due`): law3
 //! waited for its schedule (the cubic class's 10 s and more) and grew
 //! 1.5 % per tick, 25 % at a time, so an edge that a slow start set far
-//! below the line held the senders there for 10 s and more.
+//! below the line held the senders there for 10 s and more. And the
+//! senders fill W (UP grows it, the cubic class's cruise loss brings the
+//! probe forward) also where most ACKs of the tick come from connections
+//! at their allowance (see `filled`): law3 read only the in flight sampled
+//! at the ACKs, which ACKs that cover several segments leave further below
+//! W than its slack at a small window, and no probe grew it there.
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
 //! 0.98 x the data in flight when a probe ended on loss), a lower one for
@@ -112,9 +117,10 @@ pub struct Params {
     pub refill_to: f64,
     /// Its steps start at this share of the window.
     pub refill_frac: f64,
-    /// The senders use the window: in flight at least this share of it.
+    /// The senders use the window: in flight at least this share of it
+    /// (or most ACKs at the allowance, see `filled`).
     pub f_full: f64,
-    /// ... less this many MSS (the in flight is sampled at ACKs).
+    /// ... in UP less this many MSS (the in flight is sampled at ACKs).
     pub up_slack: f64,
     /// The loss share of a probe of the cubic class at most.
     pub pb_cubic_max: f64,
@@ -1441,6 +1447,29 @@ impl Law {
         None
     }
 
+    /// The senders filled W in this tick: the in flight `f` the caller
+    /// compares (UP: the tick's peak, at least the mean; the cruise: the
+    /// mean) is at least f_full x W less `slack` (law3's test), or most of
+    /// the tick's ACKs came from connections at their allowance (their
+    /// sender reached the edge the programs set, within 2 segments, in
+    /// that round or the one before), as the probe's start reads it.
+    ///
+    /// The in flight is sampled at ACKs, after their bytes left: a sender
+    /// the window binds peaks an ACK below W, 2 segments for a delayed
+    /// ACK, 4 and more behind a receiver's GRO or a line that delivers in
+    /// slots. At a small window that is more than the 3 % and 2 segments
+    /// law3 allows: at 50 segments with 4 per ACK the peak sat 4 segments
+    /// below a sum in flight that was W to the byte, and no probe grew W
+    /// (a download held at 12 Mbit/s on a line of 100 for 40 s). The share
+    /// at the allowance holds at any window and whatever an ACK covers,
+    /// and no sender that leaves W unfilled raises it: an app that sends
+    /// less and a bbr that paces below W stay short of the edge, and a
+    /// connection that died sends no ACKs (its stale in flight stays in
+    /// the sums).
+    fn filled(&self, x: &TickIn, f: f64, slack: f64) -> bool {
+        f >= self.p.f_full * self.w - slack || x.at_allow >= 0.5
+    }
+
     // ---------------------------------------------------------------- the tick
 
     /// One tick: what the programs counted in it, and what they are to do.
@@ -1906,13 +1935,15 @@ impl Law {
         // The tick's peak shows whether the senders use W: a bbr capped
         // near its BDP averages 0.97 x the cap. It is sampled at ACKs, after
         // the acked bytes left: a window-limited sender peaks a delayed ACK
-        // (2 MSS) below W.
+        // (2 MSS) below W, and an ACK that covers more further below
+        // (`filled`: then most ACKs are at the allowance). The same test
+        // grows the early probe and stalls both.
         let fu = f.max(x.inflight_pk);
         self.up_fmax = self.up_fmax.max(fu);
         self.up_rall += x.retrans_all.saturating_sub(x.dsack_all);
         self.up_sent += x.sent_segs;
         let slack = self.p.up_slack * self.mss;
-        if fu >= self.p.f_full * self.w - slack {
+        if self.filled(x, fu, slack) {
             if self.fast {
                 self.fast_step();
             } else {
@@ -2035,7 +2066,12 @@ impl Law {
             >= (lw / self.p.tick).round_ties_even() as i64 - 1;
         if self.cls == Class::Free {
             // Over a full second (after a W_lo the next one waited for a
-            // single tick, whose losses were sent before the cut).
+            // single tick, whose losses were sent before the cut). The mean
+            // in flight both tests that W bound the senders at the loss and
+            // gives W_lo, so it stays law3's test, not `filled`: the share
+            // at the allowance would pass where ACKs that cover several
+            // segments hold the mean far below W (0.72 W at 50 segments with
+            // ACKs in 16 ms slots), and W_lo would come out that far too low.
             let comp_lo = self.competing()
                 && self.kt.is_none()
                 && w1.len() >= 2
@@ -2086,8 +2122,10 @@ impl Law {
             if s1 > 0 && float(l1) / float(s1) > self.budget / 4.0 && self.comp != Comp::On {
                 self.interval = self.t0();
             }
-        } else if l >= self.cut_min(Some(dt)) && f >= self.p.f_full * self.w && self.kt.is_none() {
-            // The edge moved: probe soon.
+        } else if l >= self.cut_min(Some(dt)) && self.filled(x, f, 0.0) && self.kt.is_none() {
+            // The edge moved: probe soon (where W bound the senders, as UP
+            // judges it: ACKs that cover several segments, or come in
+            // slots, hold the mean in flight below 0.97 x W).
             self.interval = self.t0();
             let tp = t + self.interval * self.rand();
             if tp < self.t_probe {
