@@ -3605,6 +3605,10 @@ impl Controller {
             self.clear_upnp(false);
             self.pacer_fed.clear();
             self.pacer.feed(&self.network, Vec::new());
+            // The wishes of the pacer for fq as this round reads them, as
+            // below: the pacer withdraws those of the tunnels that go, and
+            // `every_second` reconciles once for that, not every second.
+            self.fq_wishes = wanderlan_core::sys::pacer_fq::generation(&self.network);
             // What the box carries on its interfaces, for the warnings about
             // the trunk of a first configuration (`validate`).
             match self.sys.uplinks().await {
