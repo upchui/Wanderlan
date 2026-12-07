@@ -13,8 +13,8 @@ use crossterm::event::{KeyCode, KeyEvent};
 use wanderlan_core::api::{Interface, SiteRules, Translation};
 use wanderlan_core::config::settings::{self, Setting};
 use wanderlan_core::config::{
-    Changes, Diagnostic, FieldPath, Forward, ForwardProto, LocalVid, Network, PortRange, Severity,
-    Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
+    Changes, Diagnostic, FieldPath, Forward, ForwardProto, LocalVid, LossBudget, Network,
+    PortRange, Severity, Site, TunnelPin, VID_MAX, VID_MIN, VlanMap, VlanSet, site_name_error,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::{policy, topology};
@@ -52,6 +52,8 @@ pub enum FormKind {
     /// A port forward of a site (as it was: site and forward); `None` adds
     /// one.
     Forward(Option<(SiteId, Forward)>),
+    /// The loss budget of the tunnel of this box to a site (local.toml).
+    LossBudget(SiteId),
 }
 
 /// The editable value of a field.
@@ -311,6 +313,7 @@ impl Form {
                     .collect(),
                 draft.local.tunnel_pin(site.id).as_str(),
             ));
+            fields.push(loss_budget_field(draft.local.loss_budget(site.id)));
         }
         // Where this box reaches it (local.toml): only for a site this box
         // sends to, its server or another server (a client is answered
@@ -788,6 +791,18 @@ impl Form {
         )
     }
 
+    /// Form for the loss budget of the tunnel of this box to `site`
+    /// (local.toml): `b` in the details of a peer.
+    pub fn loss_budget(draft: &Draft, site: SiteId) -> Self {
+        let fields = vec![loss_budget_field(draft.local.loss_budget(site))];
+        Self::new(
+            FormKind::LossBudget(site),
+            format!("Loss budget of the tunnel to {}", draft.network.label(site)),
+            fields,
+            draft,
+        )
+    }
+
     /// Form for the VLANs of the tunnel between the sites `a` and `b`.
     pub fn tunnel_vlans(draft: &Draft, a: SiteId, b: SiteId) -> Self {
         let value = draft
@@ -1189,7 +1204,7 @@ impl Form {
                         .unwrap_or(draft.network.tunnels.len()),
                 )
             }
-            FormKind::Vlans | FormKind::Local => None,
+            FormKind::Vlans | FormKind::Local | FormKind::LossBudget(_) => None,
         }
     }
 
@@ -1208,7 +1223,7 @@ impl Form {
                 i,
                 &format!("forward.{}", self.forward_index(draft)),
             )),
-            FormKind::Vlans | FormKind::Local => None,
+            FormKind::Vlans | FormKind::Local | FormKind::LossBudget(_) => None,
         }
     }
 
@@ -1239,6 +1254,9 @@ impl Form {
             FormKind::Site(Some(id)) if key == "tunnel_address" => {
                 FieldPath::local(&format!("tunnels.{id}.address"))
             }
+            FormKind::Site(Some(id)) | FormKind::LossBudget(id) if key == "loss_budget" => {
+                FieldPath::local(&format!("tunnels.{id}.loss_budget"))
+            }
             FormKind::Site(_)
             | FormKind::Invite
             | FormKind::OwnVlans(_)
@@ -1266,7 +1284,7 @@ impl Form {
                 }
             }
             FormKind::Vlans => FieldPath::network(key),
-            FormKind::Local => FieldPath::local(key),
+            FormKind::Local | FormKind::LossBudget(_) => FieldPath::local(key),
         }
     }
 
@@ -1337,6 +1355,13 @@ impl Form {
                     return None;
                 }
                 let encrypt = self.value("encrypted") != PLAIN;
+                // The loss budget of the tunnel from here, where it was
+                // changed.
+                let budget = if self.field("loss_budget").is_some_and(|f| f.touched) {
+                    Some(self.parse_loss_budget()?)
+                } else {
+                    None
+                };
                 // What was not touched stays as it is now: a sync may have
                 // changed it since the form was opened.
                 let touched = |key: &str| self.field(key).is_some_and(|f| f.touched);
@@ -1354,6 +1379,9 @@ impl Form {
                 {
                     let pin = self.value("tunnel_mode").parse().unwrap_or_default();
                     candidate.local.set_tunnel_pin(id, pin);
+                }
+                if let (Some(id), Some(budget)) = (id, budget) {
+                    candidate.local.set_loss_budget(id, budget);
                 }
                 // Where this box reaches it: empty, or its address in the
                 // network, is no entry; refused as by `wanderlan settings
@@ -1584,6 +1612,13 @@ impl Form {
                     .self_id
                     .unwrap_or_else(|| SiteId::provisional(""));
                 self.apply_settings(&mut candidate, me)?;
+            }
+            FormKind::LossBudget(id) => {
+                if draft.network.site(id).is_none() {
+                    return self.gone(&format!("Site {}", draft.network.label(id)));
+                }
+                let budget = self.parse_loss_budget()?;
+                candidate.local.set_loss_budget(id, budget);
             }
             FormKind::Breakout(old) => {
                 if let Some((site, vid)) = &old {
@@ -1978,6 +2013,21 @@ impl Form {
         Some(vlans)
     }
 
+    /// The loss budget field: empty is `auto`.
+    fn parse_loss_budget(&mut self) -> Option<LossBudget> {
+        let text = self.value("loss_budget");
+        if text.is_empty() {
+            return Some(LossBudget::Auto);
+        }
+        match text.parse() {
+            Ok(budget) => Some(budget),
+            Err(e) => {
+                self.set_error("loss_budget", e);
+                None
+            }
+        }
+    }
+
     /// The own VLANs field: empty or "none" for none.
     fn parse_own_vlans(&mut self) -> Option<Option<VlanSet>> {
         let text = self.value("own_vlans");
@@ -2124,6 +2174,18 @@ fn encryption_field(encrypted: bool, hint: &str) -> Field {
 /// What "Tunnel from here" of a site sets.
 const TUNNEL_FROM_HERE_HINT: &str = "this box's tunnel to it: auto (direct where the other end \
     is reached, else through NAT) or nat (always through NAT, one flow); only on this box";
+
+/// The field `loss_budget`: the loss budget of a tunnel of this box, as
+/// written (`auto`, `1%`, `off`).
+fn loss_budget_field(budget: LossBudget) -> Field {
+    Field::text(
+        "loss_budget",
+        "Loss budget",
+        "the share of retransmitted segments this box's tunnel to it may have: auto (0.5 %), \
+         0.1% to 10%, or off (only measured); only on this box",
+        budget.to_string(),
+    )
+}
 
 /// What "Address from here" of a site sets.
 const ADDRESS_FROM_HERE_HINT: &str = "where this box reaches it, if not at its address in the \
@@ -2294,8 +2356,8 @@ mod tests {
         let d = draft();
         let at = |d: &Draft, name: &str| d.network.sites.iter().position(|s| s.name == name);
         let mut form = Form::site(&d, at(&d, "lab"));
-        let keys: Vec<&str> = form.fields.iter().rev().take(2).map(|f| f.key).collect();
-        assert_eq!(keys, ["tunnel_address", "tunnel_mode"]);
+        let keys: Vec<&str> = form.fields.iter().rev().take(3).map(|f| f.key).collect();
+        assert_eq!(keys, ["tunnel_address", "loss_budget", "tunnel_mode"]);
         assert_eq!(form.value("tunnel_mode"), "auto");
         form.focus_on("tunnel_mode");
         press(&mut form, &d, KeyCode::Right);
@@ -2361,6 +2423,43 @@ mod tests {
         );
         let shop = at(&d, "shop");
         assert!(Form::site(&d, shop).field("tunnel_address").is_none());
+    }
+
+    /// The loss budget of this box's tunnel to a site: a row of the site
+    /// form and a form of its own (`b` in the details of the peer), in
+    /// local.toml of the draft; empty is auto again, a share out of range an
+    /// error on the field.
+    #[test]
+    fn the_loss_budget_is_a_setting_of_this_box() {
+        let d = draft();
+        let lab = d.network.sites.iter().position(|s| s.name == "lab");
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let mut form = Form::site(&d, lab);
+        assert_eq!(form.value("loss_budget"), "auto");
+        form.focus_on("loss_budget");
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &d, "1.5%");
+        let candidate = form.submit(&d).unwrap();
+        assert_eq!(
+            candidate.local.loss_budget(id("lab")),
+            LossBudget::Percent(150)
+        );
+        assert_eq!(candidate.network_text(), d.network_text(), "only this box");
+        let mut form = Form::loss_budget(&candidate, id("lab"));
+        assert_eq!(form.title, "Loss budget of the tunnel to lab");
+        assert_eq!(form.value("loss_budget"), "1.5%");
+        form.handle_key(&ctrl_u);
+        let back = form.submit(&candidate).unwrap();
+        assert!(back.local.loss_budgets.is_empty());
+        type_text(&mut form, &candidate, "20");
+        assert!(form.submit(&candidate).is_none(), "above 10 %");
+        let error = form.field("loss_budget").and_then(|f| f.error.clone());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("0.1 % to 10 %")),
+            "{error:?}"
+        );
     }
 
     #[test]

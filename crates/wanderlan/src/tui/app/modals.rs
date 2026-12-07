@@ -231,6 +231,9 @@ impl App {
                 self.toggle_tunnel_mode(&name, fx);
                 Some(Modal::Peer { name, vlan })
             }
+            KeyCode::Char('b') => self
+                .loss_budget_form(&name)
+                .or(Some(Modal::Peer { name, vlan })),
             KeyCode::Enter => match vids.get(at) {
                 Some(&vid) => {
                     self.request_vlan_traffic(fx);
@@ -285,6 +288,32 @@ impl App {
         new.local.set_tunnel_pin(peer, pin);
         new.revalidate();
         self.apply_setting(&new, fx);
+    }
+
+    /// The form of the loss budget of the tunnel to the peer `name`: a
+    /// setting of this host (local.toml), applied at once when saved (`c`
+    /// keeps it). A refused one comes back as it was.
+    fn loss_budget_form(&mut self, name: &str) -> Option<Modal> {
+        let Some(running) = self.running.as_ref().and_then(Draft::from_running) else {
+            self.not_configured();
+            return None;
+        };
+        let peer = match running.network.find(name) {
+            Ok(site) => site.id,
+            Err(e) => {
+                self.say(MessageKind::Error, e);
+                return None;
+            }
+        };
+        let fresh = Form::loss_budget(&running, peer);
+        let form = match self.setting_pending.take() {
+            Some(p) if !self.setting_applying() && p.kind == fresh.kind => p,
+            other => {
+                self.setting_pending = other;
+                fresh
+            }
+        };
+        Some(Modal::Form(form))
     }
 
     /// The VLAN window: Up/Down the previous or next VLAN, m its MAC

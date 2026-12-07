@@ -340,6 +340,41 @@ fn n_in_the_peer_details_sets_its_tunnel_to_nat_at_once() {
 }
 
 #[test]
+fn b_in_the_peer_details_sets_its_loss_budget_at_once() {
+    let mut app = connected();
+    app.update(key(KeyCode::Enter));
+    app.update(ch('b'));
+    assert!(
+        matches!(&app.modal, Some(Modal::Form(f)) if f.title == "Loss budget of the tunnel to office")
+    );
+    app.update(Msg::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    app.update(ch('1'));
+    let fx = app.update(key(KeyCode::Enter));
+    let apply = requests(&fx)
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Apply(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("apply request");
+    assert!(
+        apply.config.local.contains(&format!(
+            "[tunnels.\"{}\"]\nloss_budget = \"1%\"\n",
+            id("office")
+        )),
+        "{}",
+        apply.config.local
+    );
+    // A setting of this host: not in the draft, back to the peer.
+    assert!(!app.draft_dirty());
+    assert!(matches!(&app.modal, Some(Modal::Peer { name, .. }) if name == "office"));
+    assert_eq!(app.busy, Some(Busy::Applying));
+}
+
+#[test]
 fn enter_on_a_tunnel_mode_in_the_settings_sets_it_at_once() {
     use crate::tui::ui::settings::{Setting, settings};
     let mut app = connected();
@@ -1056,7 +1091,8 @@ fn a_restricted_site_changes_no_vlans() {
     app.update(ch('m'));
     assert!(refused(&app));
     // Its server (a client changes nothing above it): only how the tunnel
-    // from here runs and where this box reaches it, settings of this box.
+    // from here runs, its loss budget and where this box reaches it,
+    // settings of this box.
     app.message = None;
     app.update(ch('2'));
     app.sites_selected = 1;
@@ -1069,7 +1105,7 @@ fn a_restricted_site_changes_no_vlans() {
                 .filter(|f| f.enabled)
                 .map(|f| f.key)
                 .collect();
-            assert_eq!(enabled, ["tunnel_mode", "tunnel_address"]);
+            assert_eq!(enabled, ["tunnel_mode", "loss_budget", "tunnel_address"]);
             assert_eq!(form.fields[form.focus].key, "tunnel_mode");
         }
         other => panic!("{other:?}"),

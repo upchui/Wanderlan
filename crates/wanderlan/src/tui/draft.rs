@@ -7,8 +7,8 @@
 
 use wanderlan_core::api::ConfigTexts;
 use wanderlan_core::config::{
-    Diagnostic, FieldPath, Local, LocalVid, Network, Severity, Site, TunnelPin, TunnelVlans,
-    VlanSet, parse_local, parse_network, render_local, render_network, validate,
+    Diagnostic, FieldPath, Local, LocalVid, LossBudget, Network, Severity, Site, TunnelPin,
+    TunnelVlans, VlanSet, parse_local, parse_network, render_local, render_network, validate,
 };
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::topology;
@@ -212,6 +212,7 @@ impl Draft {
             local_setting!(trunk);
             local_setting!(tunnel_trunks);
             local_setting!(tunnel_modes);
+            local_setting!(loss_budgets);
             local_setting!(tunnel_addresses);
             local_setting!(commit_timeout);
             local_setting!(mtu_probe_interval);
@@ -411,6 +412,13 @@ impl Draft {
                     .into_iter()
                     .filter(|k| l.tunnel_modes.get(*k) != self.local.tunnel_modes.get(*k))
                     .count()
+                + l.loss_budgets
+                    .keys()
+                    .chain(self.local.loss_budgets.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|k| l.loss_budget(**k) != self.local.loss_budget(**k))
+                    .count()
                 + l.tunnel_addresses
                     .keys()
                     .chain(self.local.tunnel_addresses.keys())
@@ -473,9 +481,10 @@ impl Draft {
     }
 
     /// The tunnels of this box the draft sets to `nat` or back to `auto`,
-    /// or to another address this box reaches the site at, against
-    /// `running`, in words ("Tunnel to lab through NAT (this box)", "Reach
-    /// lab at 203.0.113.20 (this box)"), by name.
+    /// to another loss budget, or to another address this box reaches the
+    /// site at, against `running`, in words ("Tunnel to lab through NAT
+    /// (this box)", "Loss budget of the tunnel to lab: 1 % (this box)",
+    /// "Reach lab at 203.0.113.20 (this box)"), by name.
     pub fn tunnel_changes(&self, running: Option<&Running>) -> Vec<String> {
         let Some(before) = running.map(|r| &r.local) else {
             return Vec::new();
@@ -502,6 +511,25 @@ impl Draft {
                     (TunnelPin::Auto, _) => format!("Tunnel to {name} auto again (this box)"),
                 }
             });
+        let budgets = before
+            .loss_budgets
+            .keys()
+            .chain(self.local.loss_budgets.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| before.loss_budget(**id) != self.local.loss_budget(**id))
+            .map(|id| {
+                let name = self.network.label(*id);
+                match self.local.loss_budget(*id) {
+                    LossBudget::Auto => {
+                        format!("Loss budget of the tunnel to {name} auto again (this box)")
+                    }
+                    budget => format!(
+                        "Loss budget of the tunnel to {name}: {} (this box)",
+                        budget.label()
+                    ),
+                }
+            });
         let addresses = before
             .tunnel_addresses
             .keys()
@@ -516,7 +544,7 @@ impl Draft {
                     None => format!("Reach {name} at its address again (this box)"),
                 }
             });
-        let mut changes: Vec<String> = modes.chain(addresses).collect();
+        let mut changes: Vec<String> = modes.chain(budgets).chain(addresses).collect();
         changes.sort();
         changes
     }
@@ -636,7 +664,7 @@ mod tests {
     }
 
     /// The review names a tunnel of this box set to `nat` or back to
-    /// `auto` above the diff.
+    /// `auto`, or to another loss budget, above the diff.
     #[test]
     fn the_review_names_the_tunnels_set_here() {
         let mut running = Running::parse(&fixtures::config_texts()).unwrap();
@@ -686,6 +714,18 @@ mod tests {
                 "Reach lab at its address again (this box)",
                 "Reach office at 203.0.113.20 (this box)",
                 "Tunnel to lab auto again (this box)"
+            ]
+        );
+        // The loss budget of a tunnel, and back to auto.
+        draft
+            .local
+            .set_loss_budget(id("office"), LossBudget::Percent(100));
+        running.local.set_loss_budget(id("lab"), LossBudget::Off);
+        assert_eq!(
+            draft.tunnel_changes(Some(&running))[..2],
+            [
+                "Loss budget of the tunnel to lab auto again (this box)",
+                "Loss budget of the tunnel to office: 1 % (this box)"
             ]
         );
     }

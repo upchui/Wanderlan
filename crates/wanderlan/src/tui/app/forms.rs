@@ -13,13 +13,27 @@ use crate::tui::form::{Form, FormEvent, FormKind};
 use crate::tui::ports::{PortPicker, PortTarget};
 use crate::tui::uplinks::UplinkPicker;
 
-/// The forms of the settings of this host (local.toml, its own ports): they
-/// are applied when saved, not kept in the draft.
+/// The forms of the settings of this host (local.toml, its own ports, the
+/// loss budget of a tunnel): they are applied when saved, not kept in the
+/// draft.
 fn applies_at_once(kind: &FormKind) -> bool {
-    matches!(kind, FormKind::Local | FormKind::OwnPorts(_))
+    matches!(
+        kind,
+        FormKind::Local | FormKind::OwnPorts(_) | FormKind::LossBudget(_)
+    )
 }
 
 impl App {
+    /// Where a form goes once closed: the loss budget of a tunnel back to
+    /// the details of its peer (`b` there), the others to the view.
+    fn form_closed(&self, form: &Form) -> Option<Modal> {
+        let FormKind::LossBudget(site) = &form.kind else {
+            return None;
+        };
+        let name = self.running.as_ref()?.network.as_ref()?.label(*site);
+        Some(Modal::Peer { name, vlan: None })
+    }
+
     /// The form of the breakout of VLAN `selected.1` of site `selected.0`.
     pub(super) fn edit_breakout(&mut self, selected: (SiteId, u16)) {
         let Some(draft) = self.draft.clone() else {
@@ -220,7 +234,7 @@ impl App {
                     action: AskAction::DiscardInput(Box::new(form)),
                 }));
             }
-            FormEvent::Cancel => return None,
+            FormEvent::Cancel => return self.form_closed(&form),
             FormEvent::Submit if form.kind == FormKind::Invite => {
                 if form.submit(draft).is_some() {
                     if form.notes.iter().any(Diagnostic::is_error) {
@@ -241,10 +255,11 @@ impl App {
                     match self.apply_setting(&new, fx) {
                         // Kept until the daemon answers: a refusal brings it back.
                         SettingApply::Sent => {
+                            let back = self.form_closed(&form);
                             self.setting_pending = Some(form);
-                            return None;
+                            return back;
                         }
-                        SettingApply::Unchanged => return None,
+                        SettingApply::Unchanged => return self.form_closed(&form),
                         SettingApply::NotNow => {}
                     }
                 }

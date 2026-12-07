@@ -204,6 +204,10 @@ pub fn changed(old: &Draft, new: &Draft) -> String {
             };
             out.push(format!("the tunnel to {name} {how}"));
         }
+        if old.local.loss_budget(site.id) != new.local.loss_budget(site.id) {
+            let budget = new.local.loss_budget(site.id).label();
+            out.push(format!("the loss budget of the tunnel to {name} {budget}"));
+        }
     }
     match out.len() {
         0 => "a setting of this host".to_string(),
