@@ -27,11 +27,14 @@
 //! While the law acts and the tunnel lost more than its budget within the
 //! last 10 min (DESIGN 1.7), the tunnel asks for wanderlan's fq with the
 //! limits the law needs ([`pacer_fq`]); the reconcile of its network puts
-//! it in place, and the next feed says it is there. When that no longer
-//! holds, the programs write no more departure times and the wish is
-//! withdrawn once what waits in fq with one is gone (the lead limit
-//! later). Without fq (no loss over the budget lately, no `sch_fq`, a root
-//! qdisc of someone else) the law sets the windows only.
+//! it in place, and the next feed says it is there. Then the programs
+//! write departure times as long as the law acts (PACE is never taken
+//! from under a queue in fq: a frame without a time would pass those of
+//! its connection that wait); when the law stops acting, PACE stays
+//! through the drain, and the wish is withdrawn once what waits in fq
+//! with a time is gone (the lead limit later). Without fq (no loss over
+//! the budget lately, no `sch_fq`, a root qdisc of someone else) the law
+//! sets the windows only.
 //!
 //! Every 5 s, right after a tick, the thread reads all connections at once
 //! and corrects the sum in flight of each tunnel by what evictions took
@@ -1082,9 +1085,14 @@ impl Tunnel {
         let mss = self.spec.mss;
         let on =
             d.on && self.spec.budget != LossBudget::Off && !self.stopped && self.held().is_none();
-        // Departure times only where fq is there and the tunnel lost more
-        // than its budget lately (DESIGN 1.7).
-        let pace = self.spec.paced && self.pace_ok;
+        // Departure times where fq is there and the tunnel lost more than
+        // its budget lately (DESIGN 1.7). Once the programs write them, they
+        // go on while the law acts, and PACE stays through the drain after
+        // (the lead limit since they stopped): a frame without a time would
+        // pass those of its connection that still wait in fq.
+        let draining = self.timed_off_ns > 0
+            && now.saturating_sub(self.timed_off_ns) < u64::from(self.lead_max_ns);
+        let pace = self.spec.paced && (self.pace_ok || self.timed || draining);
         let mut flags = if pace { CF_PACE } else { 0 };
         if on {
             flags |= CF_ON;
@@ -1194,16 +1202,16 @@ impl Tunnel {
     /// What it asks of fq after a tick at `now`: wanderlan's fq with the
     /// limits its law needs (raised, never lowered: a lower limit drops
     /// what waits above it) while the law acts, the tunnel lost more than
-    /// its budget lately and no shaper is set; none once no departure times
-    /// are written and what waited with one left. A speed test leaves it as
-    /// it is.
+    /// its budget lately or fq paces it already, and no shaper is set; none
+    /// once no departure times are written and what waited with one left.
+    /// A speed test leaves it as it is.
     fn want_fq(&mut self, now: u64) {
         if self.spec.testing {
             return;
         }
         let acting = !self.stopped
             && self.d.on
-            && self.pace_ok
+            && (self.pace_ok || self.timed)
             && !self.spec.shaped
             && self.spec.budget != LossBudget::Off;
         let next = match self.d.note.filter(|_| acting) {
@@ -1355,11 +1363,11 @@ impl Tunnel {
             };
             return Some(why.to_string());
         }
+        if self.timed {
+            return None;
+        }
         if !self.pace_ok {
             return Some(WHY_NO_LOSS.to_string());
-        }
-        if self.spec.paced {
-            return None;
         }
         Some(
             self.spec
@@ -1831,6 +1839,56 @@ mod tests {
         );
         assert_eq!(maps.ctl(IF).unwrap().flags & CF_ON, CF_ON);
         assert!(wished());
+    }
+
+    /// Departure times go on while the law acts, also once the tunnel lost
+    /// nothing over its budget for a while, and PACE stays through the
+    /// drain after the law stops acting, from `off_ns` for the lead limit
+    /// (a frame without a time would pass those of its connection that
+    /// wait in fq); only then the wish for fq goes.
+    #[test]
+    fn pace_stays_through_the_drain() {
+        let device = "v1drain";
+        let paced = PacerTunnel {
+            paced: true,
+            ..tunnel(device, IF)
+        };
+        let mut t = Tunnel::new(paced, "default", None);
+        t.d = Decision {
+            on: true,
+            note: Some(Note {
+                retrans_at_gen: 0,
+                lead_max: 0.05,
+                lead_ramp: 0.003,
+                hold: 1.0,
+                fq_limit: 10_000,
+                fq_flow_limit: 1_000,
+            }),
+            ..Decision::off(WHY_NO_TCP)
+        };
+        let wished = || pacer_fq::wanted().contains_key(device);
+        t.pace_ok = true;
+        assert_eq!(t.ctl(None, at(0)).flags, CF_ON | CF_PACE);
+        t.want_fq(at(0));
+        assert!(wished());
+        t.pace_ok = false;
+        assert_eq!(t.ctl(None, at(1)).flags, CF_ON | CF_PACE);
+        t.want_fq(at(1));
+        assert!(wished());
+        assert_eq!(t.why_not(), None);
+        t.d.on = false;
+        let ctl = t.ctl(None, at(2));
+        assert_eq!((ctl.flags, ctl.off_ns), (CF_MEASURE | CF_PACE, at(2)));
+        let lead = u64::from(ctl.lead_max);
+        assert_eq!(lead, 50_000_000);
+        t.want_fq(at(2));
+        assert!(wished(), "what waits in fq drains first");
+        let ctl = t.ctl(None, at(2) + lead - 1);
+        assert_eq!(ctl.flags, CF_MEASURE | CF_PACE);
+        let ctl = t.ctl(None, at(2) + lead);
+        assert_eq!(ctl.flags, CF_MEASURE);
+        t.want_fq(at(2) + lead);
+        assert!(!wished());
     }
 
     /// A map that fails: the status notes why, the thread goes on, the

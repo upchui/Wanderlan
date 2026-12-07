@@ -737,9 +737,10 @@ user space; the end points keep their TCP.
   `flow_limit`, raised in steps and never lowered while it is there;
   `orphan_mask 65535`, `horizon 1s` with `horizon_cap`), and the
   reconcile puts it in the place of the kernel's default in one step.
-  Once that no longer holds, the programs write no more departure times,
-  and when nothing waits in fq with one, the reconcile takes it away
-  again. Without such a loss, where the kernel has no `sch_fq`
+  Then fq paces the tunnel as long as its law acts; once the law no
+  longer acts, the programs write no more departure times, and when
+  nothing waits in fq with one, the reconcile takes it away again.
+  Without such a loss, where the kernel has no `sch_fq`
   (`wanderlan kernel`, "Pacing of the tunnels"), or where a root qdisc of
   someone else is on the tunnel, the law sets the windows only.
 * **Only measured**: where the loss budget is `off`, where `shape` is
