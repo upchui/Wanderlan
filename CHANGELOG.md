@@ -430,16 +430,15 @@ is 1.2.x.
   of an older 1.2 does not name its own (the row `<peer> → here` shows
   none) and ignores what this version says.
 
-### `wanderlan kernel` checks what a pacing of the tunnels will need
+### `wanderlan kernel` checks what the pacing of the tunnels needs
 
-- Two more lines, for a pacing of the tunnels that nothing uses yet:
+- Two more lines, for the pacing of the tunnels:
   "Departure times of frames" (as root: whether the BPF programs can give
   a frame its departure time with its clock, `bpf_skb_set_tstamp`, 5.18
   and later; else by a store, which does as well) and "Pacing of the
   tunnels" (the module `sch_fq`, among the modules). Neither is needed:
   the daemon warns of neither.
-- The service loads `sch_fq` at its start, with the other modules. No
-  qdisc and no program changes.
+- The service loads `sch_fq` at its start, with the other modules.
 
 ### The box measures the TCP through each tunnel, beside a loss budget
 
@@ -448,9 +447,8 @@ is 1.2.x.
   holes that were lost or reordered before the box), the ACKs with SACK
   and D-SACK, and one round trip per round of a connection. The daemon
   reads what they counted every 100 ms, in one thread for all tunnels.
-  They only measure: no frame is changed for it. It is what a pacing of
-  the tunnels will act on in a version to come (see [What the box
-  measures in each
+  The measuring itself changes no frame; the pacer of the tunnel acts on
+  it (see the next section, and [What the box measures in each
   tunnel](docs/how-it-works.md#what-the-box-measures-in-each-tunnel)).
 - `wanderlan status` shows it at each tunnel in a line `pacer:`
   (`--json`: `pacer`), the peer details of the terminal UI in the row
@@ -465,17 +463,17 @@ is 1.2.x.
   in `local.toml` (`[tunnels."<identity>"]`): `"auto"` (0.5 %, the
   default, never written), `"0.1%"` to `"10%"`, or `"off"`. `wanderlan
   settings loss-budget <site> <share>|auto|off`, `b` in the peer details
-  of the terminal UI, or "Loss budget" in the form of the site. In this
-  version it only stands beside the retransmissions in the status. Older
-  versions refuse a `local.toml` with it: set it back to `auto` before a
-  downgrade.
+  of the terminal UI, or "Loss budget" in the form of the site. It
+  steers the pacer of the tunnel (see the next section) and stands beside
+  the retransmissions in the status. Older versions refuse a
+  `local.toml` with it: set it back to `auto` before a downgrade.
 - The daemon gives the programs of each tunnel a lease of 3 s, renewed
-  every 100 ms: they stop measuring by themselves when it hangs or ends,
-  and a stop ends it at once. Where the kernel refuses the programs with
-  the measuring, a tunnel gets them without it (its MSS clamping,
-  splitting and the rest stay), and the status says why; `wanderlan
-  kernel` says whether the kernel of the box takes them (`Measuring of
-  the tunnels`).
+  every 100 ms: they stop measuring and steering by themselves when it
+  hangs or ends, and a stop ends it at once. Where the kernel refuses
+  the programs with the measuring, a tunnel gets them without it (its
+  MSS clamping, splitting and the rest stay), and the status says why;
+  `wanderlan kernel` says whether the kernel of the box takes them
+  (`Measuring of the tunnels`).
 
 ### The pacer steers the TCP through each tunnel within its loss budget
 

@@ -17,8 +17,8 @@ have them; the service loads them when it starts); for encrypted tunnels
 also the NAT modules of nftables, for the setting `shape` the module
 `sch_cake`, and for the TCP of the box itself `tcp_bbr` (setting
 `tcp_congestion`; without it the box keeps its own), which the kernel loads
-by itself. The service also loads `sch_fq`, for a pacing of the tunnels
-that nothing uses yet. The
+by itself. The service also loads `sch_fq`, for the pacing of the tunnels
+(without it the pacer of a tunnel sets its windows only). The
 MSS clamping, the VLAN mappings, the split horizon of a site that passes
 VLANs on between servers, the broadcast DHCP replies, the splitting of
 packets where fragments are lost, the clients behind NAT and which frames

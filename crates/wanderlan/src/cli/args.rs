@@ -180,9 +180,11 @@ pub enum Command {
     /// (without `CAP_PERFMON`; else they go through helpers), whether they
     /// can hang on TCX links (and why not), whether they can give a frame
     /// its departure time with its clock (`bpf_skb_set_tstamp`; for the
-    /// pacing of the tunnels, not used yet), and the programs of wanderlan
-    /// on the interfaces now (TCX or cls_bpf), with what of other software
-    /// runs before them.
+    /// pacing of the tunnels), whether the programs of the tunnels load
+    /// with the blocks that measure and steer their TCP for the pacer (and
+    /// why not: they run without them), and the programs of wanderlan on
+    /// the interfaces now (TCX or cls_bpf), with what of other software runs
+    /// before them.
     Kernel {
         /// Print JSON.
         #[arg(long)]

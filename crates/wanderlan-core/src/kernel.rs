@@ -62,8 +62,8 @@ pub const TSTAMP: &str = "Departure times of frames";
 
 /// How the BPF programs of the daemon would give a frame its departure time
 /// on this kernel (see [`crate::sys::caps::tstamp`]; for the pacing of the
-/// tunnels, which nothing does yet): the daemon's probe, in a thread with
-/// its capabilities. Unknown where this process may not load BPF programs
+/// tunnels, [`crate::sys::pace`]): the daemon's probe, in a thread with its
+/// capabilities. Unknown where this process may not load BPF programs
 /// (no root).
 pub fn tstamp() -> Function {
     use crate::sys::{bpf, caps};
@@ -71,13 +71,12 @@ pub fn tstamp() -> Function {
     let (verdict, text) = match told {
         Ok(caps::Tstamp::Helper) => (
             Verdict::Ok,
-            "with their clock (bpf_skb_set_tstamp), for the pacing of the tunnels (not used yet)"
-                .into(),
+            "with their clock (bpf_skb_set_tstamp), for the pacing of the tunnels".into(),
         ),
         Ok(caps::Tstamp::Store(why)) => (
             Verdict::Fallback,
             format!(
-                "without their clock, which fq takes as well: the kernel has no bpf_skb_set_tstamp before 5.18 ({why}); for the pacing of the tunnels (not used yet)"
+                "without their clock, which fq takes as well: the kernel has no bpf_skb_set_tstamp before 5.18 ({why}); for the pacing of the tunnels"
             ),
         ),
         Err(why) => (
@@ -188,7 +187,7 @@ pub fn pacer() -> Function {
         ),
         Ok(Ok(Ok(()))) => (
             Verdict::Ok,
-            "the BPF programs of the tunnels measure their TCP for the pacer".into(),
+            "the BPF programs of the tunnels measure and steer their TCP for the pacer".into(),
         ),
         Ok(Ok(Err(why))) => (
             Verdict::Missing,
@@ -276,9 +275,10 @@ pub const MODULES: &[(&str, &str)] = &[
 /// on, so the daemon names it missing only then.
 pub const SHAPER: &str = "Shaper of the tunnels";
 
-/// The function of the pacing of the tunnels (fq as their root qdisc, for
-/// the controller per tunnel, which nothing runs yet): the daemon does not
-/// warn of it.
+/// The function of the pacing of the tunnels (fq as their root qdisc,
+/// which the pacer of a tunnel asks for after a loss over its budget):
+/// without it the pacer sets the windows only, so the daemon does not warn
+/// of it (the status says it).
 pub const PACER: &str = "Pacing of the tunnels";
 
 /// The function of the fast path of the local breakout
@@ -854,8 +854,8 @@ fn functions(report: &Report) -> Vec<Function> {
     ));
 
     // The pacing of the tunnels: fq as their root qdisc, which sends every
-    // frame at the departure time its program gave it (the controller per
-    // tunnel; nothing puts fq in place yet).
+    // frame at the departure time its program gave it (the pacer of a
+    // tunnel asks for it; without it the pacer sets the windows only).
     let (verdict, gone) = all(report, &["sch_fq"]);
     out.push(function(
         PACER,
@@ -864,11 +864,11 @@ fn functions(report: &Report) -> Vec<Function> {
             Verdict::Missing => (
                 verdict,
                 format!(
-                    "{}: no pacing of the tunnels (not used yet)",
+                    "{}: the pacer of a tunnel sets its windows only",
                     missing(&gone)
                 ),
             ),
-            _ => (verdict, "fq on the tunnels (not used yet)".into()),
+            _ => (verdict, "fq on the tunnels, for the pacer of each".into()),
         },
     ));
 

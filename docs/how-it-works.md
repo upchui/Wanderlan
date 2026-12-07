@@ -235,8 +235,15 @@ What it does is constants in
   `qdisc cake 574c: root … bandwidth … besteffort … nonat`). It goes with
   the tunnel, and with `shape = "off"`; a root qdisc with another handle
   is someone else's and is never replaced or removed (but an `fq` with
-  handle `5746:`: wanderlan's own, for a pacing of the tunnels that
-  nothing puts in place yet);
+  handle `5746:`: wanderlan's own, see below);
+* for the pacer of a tunnel, while it asks for it: an `fq` root qdisc on
+  the tunnel interface, handle `5746:` (`tc qdisc show dev <tunnel>`:
+  `qdisc fq 5746: root … limit …p flow_limit …p … orphan_mask 65535 …
+  horizon 1s horizon_cap`), which sends each segment at the departure
+  time the programs gave it. It goes once the pacer no longer asks for
+  it, and with the tunnel; where `shape` is set, the cake takes its place
+  (see [Pacing and windows in the
+  tunnel](#pacing-and-windows-in-the-tunnel));
 * with `tcp_congestion = "bbr"` (the default, see
   [Performance](performance.md#tcp-of-the-box-itself)): `bbr` as the TCP
   congestion control of its network namespace
