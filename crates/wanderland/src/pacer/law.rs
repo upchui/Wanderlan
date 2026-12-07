@@ -1545,7 +1545,13 @@ impl Law {
         self.st_raw += x.retrans_all.saturating_sub(x.dsack_all);
         if self.st_raw >= self.cut_segs() {
             ev.push("STARTUP loss".into());
-            let f = self.prev_pk(x).max(4.0 * self.mss);
+            // A sender in its slow start sees its loss about a round after
+            // the path began to drop, its flight doubled by then: half this
+            // tick's peak is where the path dropped. The previous tick's
+            // peak alone was a connection's first window when it lost in
+            // its second tick (a law already running for smaller
+            // connections): the edge 30 KB, and 10-30 s at 6 Mbit/s.
+            let f = self.prev_pk(x).max(x.inflight_pk / 2.0).max(4.0 * self.mss);
             self.set_edge(f, ev);
             self.hi_prov = true;
             self.down(ev);

@@ -1,7 +1,10 @@
 //! The port against the prototype. `law3.py` ran on models of a line (a
 //! FIFO with a buffer, a device's CUBIC or the box's own bbr, the BPF cut
 //! emulated as in its own smoke run, a little noise) and recorded what it
-//! was given and what it decided, tick by tick: `fixtures/*.json`. The
+//! was given and what it decided, tick by tick: `fixtures/*.json`. It ran
+//! with the port's two changes: stepping aside counts every retransmission
+//! less the D-SACKs, and a STARTUP that ends on the senders' own loss keeps
+//! at least half the peak in flight of that tick as its edge. The
 //! inputs are short decimals, so the port is given the very same doubles;
 //! the random numbers of the probe schedule come from the same xorshift.
 //! The port must decide the same in every tick: the phase, the generation,
@@ -234,6 +237,53 @@ fn a_queue_makes_a_law_that_stepped_aside_act_again() {
         Some("act"),
         "{events:?}"
     );
+}
+
+/// A law already in STARTUP for a small connection, then a download whose
+/// slow start loses in its second tick (seen in the emulation: 11 segments
+/// lost 0.2 s in, at 130-250 KB in flight). The edge is half the peak of
+/// that tick, not the download's first window of the tick before (the edge
+/// was 30 KB, and the download crawled at 6 Mbit/s for 10 s).
+#[test]
+fn a_slow_start_that_loses_in_its_second_tick_keeps_half_its_peak() {
+    let start = Start {
+        mss: 1448.0,
+        budget: 0.01,
+        probe_rtt: Some(0.03),
+        ..Start::default()
+    };
+    let mut law = Law::new(Params::default(), start, Rng::new(1));
+    let tick = |k: u32, peak: f64, sent: u64, lost: u64| TickIn {
+        t: f64::from(k) / 10.0,
+        dt: 0.1,
+        delivered: peak,
+        inflight: peak / 2.0,
+        inflight_pk: peak,
+        inflight_now: peak,
+        rtt_sum: 0.03,
+        rtt_cnt: 1,
+        rtt_min: 0.03,
+        sent_segs: sent,
+        retrans_all: lost,
+        ..TickIn::default()
+    };
+    // A control connection for 5 s: a few hundred bytes in flight.
+    for k in 1..=50 {
+        let o = law.tick(&tick(k, 600.0, 1, 0));
+        assert_eq!(o.phase, Phase::Startup, "tick {k}: {:?}", o.events);
+    }
+    // The download's first tick: its first windows, no loss.
+    let o = law.tick(&tick(51, 30_000.0, 25, 0));
+    assert_eq!(o.phase, Phase::Startup, "{:?}", o.events);
+    // Its second: 250 KB at the peak, 12 segments sent again.
+    let o = law.tick(&tick(52, 250_000.0, 180, 12));
+    assert!(
+        o.events.iter().any(|e| e == "STARTUP loss"),
+        "{:?}",
+        o.events
+    );
+    let w_hi = o.w_hi.expect("an edge");
+    assert!(w_hi >= 0.98 * 125_000.0 - 1.0, "W_hi {w_hi}");
 }
 
 /// The model of the record `budget` in a closed loop, as the prototype's
