@@ -2,9 +2,9 @@
 //! different states.
 
 use wanderlan_core::api::{
-    ConfigTexts, CongestionStatus, Event, History, Interface, Level, MacEntry, PeerHistory,
-    PeerStatus, PortState, RttPoint, SiteState, SiteSummary, Status, TrafficPoint, VlanPortTraffic,
-    VlanTraffic,
+    ConfigTexts, CongestionStatus, Event, History, Interface, Level, MacEntry, PacerStatus,
+    PeerHistory, PeerStatus, PortState, RttPoint, SiteState, SiteSummary, Status, TrafficPoint,
+    VlanPortTraffic, VlanTraffic,
 };
 use wanderlan_core::config::{Local, fingerprint, parse_network, render_local, render_network};
 use wanderlan_core::identity::SiteId;
@@ -144,6 +144,12 @@ fn peer(name: &str, address: &str) -> PeerStatus {
         tunnel: wanderlan_core::config::TunnelMode::Direct,
         tuning: None,
         shaper: None,
+        pacer: Some(PacerStatus {
+            budget_percent: Some(0.5),
+            lag_ms: Some(0.4),
+            reconcile_ms: Some(1.1),
+            ..PacerStatus::default()
+        }),
         encrypted: false,
         wireguard: None,
         storm_drops: Vec::new(),
@@ -153,6 +159,41 @@ fn peer(name: &str, address: &str) -> PeerStatus {
         endpoint: None,
         endpoint_age_secs: None,
     }
+}
+
+/// What the pacer measured in the tunnel to office (its traffic in the
+/// screenshots: about 500 kbit/s out, now and then a transfer).
+fn pacer_measuring() -> PacerStatus {
+    PacerStatus {
+        rate_bps: Some(498_000),
+        bandwidth_bps: Some(5_180_000),
+        rtt_min_ms: Some(11.3),
+        rtt_ms: Some(12.6),
+        in_flight_bytes: Some(812),
+        connections: Some(3),
+        own_connections: Some(1),
+        retrans_percent_60s: Some(0.039),
+        retrans_percent_total: Some(0.021),
+        budget_percent: Some(0.5),
+        retrans_segs_60s: Some(2),
+        late_segs_60s: Some(2),
+        dsack_segs_60s: Some(1),
+        sent_segs_60s: Some(2_580),
+        not_tcp_percent_60s: Some(4.2),
+        class: Some("cubic".into()),
+        lag_ms: Some(0.4),
+        reconcile_ms: Some(1.1),
+        note: None,
+    }
+}
+
+/// The pacer of a tunnel that is down.
+fn pacer_down() -> Option<PacerStatus> {
+    Some(PacerStatus {
+        note: Some("the tunnel is down".into()),
+        budget_percent: Some(0.5),
+        ..PacerStatus::default()
+    })
 }
 
 pub fn summary(name: &str, address: &str, vlans: &str) -> SiteSummary {
@@ -216,6 +257,7 @@ pub fn status() -> Status {
                 macs: 12,
                 rx_bps: 1_234_000,
                 tx_bps: 345_600,
+                pacer: Some(pacer_measuring()),
                 ..peer("office", "10.8.0.2")
             },
             PeerStatus {
@@ -223,6 +265,7 @@ pub fn status() -> Status {
                 last_reply_secs: Some(2),
                 rtt_ms: Some(3.1),
                 vlans: "20,30".into(),
+                pacer: pacer_down(),
                 ..peer("lab", "10.8.0.11")
             },
             PeerStatus {
@@ -253,6 +296,7 @@ pub fn status() -> Status {
                 mss: None,
                 revision: None,
                 in_sync: None,
+                pacer: pacer_down(),
                 ..peer("shop", "10.8.0.16")
             },
         ],

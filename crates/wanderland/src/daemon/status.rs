@@ -281,6 +281,8 @@ impl Controller {
             }),
             None => None,
         };
+        // Why the programs of a tunnel measure nothing, read once.
+        let unmeasured = wanderlan_core::sys::pacer::missing();
         let peers = tunnels
             .iter()
             .map(|t| {
@@ -370,8 +372,14 @@ impl Controller {
                 let wireguard = wg_spec
                     .zip(wg_device.as_ref())
                     .and_then(|(spec, device)| self.wg_peer_status(id, spec, device, ready, probe));
+                let pacer = desired
+                    .tunnels
+                    .iter()
+                    .find(|d| d.name == port)
+                    .map(|d| self.pacer_status(cfg, d, &unmeasured));
                 PeerStatus {
                     shaper,
+                    pacer,
                     storm_drops,
                     encrypted,
                     wireguard,
@@ -613,6 +621,34 @@ impl Controller {
             file_problems: self.host.file_problems(),
             tcp_congestion: crate::congestion::status(&self.network),
         }
+    }
+
+    /// What the pacer measures in the tunnel `spec`, with its loss budget
+    /// from `local.toml`: why nothing where its programs run without the
+    /// blocks of the pacer (`unmeasured`, by interface) or there are no maps;
+    /// else what the thread measured, and before it measures the tunnel
+    /// (down, or just made) that it waits.
+    fn pacer_status(
+        &self,
+        cfg: &Config,
+        spec: &desired::TunnelSpec,
+        unmeasured: &BTreeMap<String, String>,
+    ) -> api::PacerStatus {
+        let mut status = match unmeasured.get(&spec.name) {
+            Some(why) => api::PacerStatus {
+                note: Some(why.clone()),
+                ..api::PacerStatus::default()
+            },
+            None => self
+                .pacer
+                .status(&spec.name)
+                .unwrap_or_else(|| api::PacerStatus {
+                    note: (!spec.enabled).then(|| "the tunnel is down".to_string()),
+                    ..api::PacerStatus::default()
+                }),
+        };
+        status.budget_percent = cfg.local.loss_budget(spec.peer).percent();
+        status
     }
 
     /// The state of the tunnel interface `link` to the peer of `t`

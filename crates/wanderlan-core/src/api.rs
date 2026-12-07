@@ -1159,6 +1159,11 @@ pub struct PeerStatus {
     /// The shaper of the tunnel (`shape`), where the setting is not `off`.
     #[serde(default)]
     pub shaper: Option<ShaperStatus>,
+    /// What the pacer of the tunnel measures of the TCP through it, or why
+    /// it measures nothing (`None`: a peer without a tunnel; a daemon
+    /// before sends none).
+    #[serde(default)]
+    pub pacer: Option<PacerStatus>,
     /// The tunnel runs inside WireGuard (encrypted).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub encrypted: bool,
@@ -1403,6 +1408,191 @@ impl ShaperStatus {
             _ => {}
         }
         out
+    }
+}
+
+/// What the pacer of a tunnel measures of the TCP through it: the blocks of
+/// the tunnel's programs follow every connection (sequence numbers, ACKs,
+/// SACK), the daemon reads their counters every 100 ms. It only measures in
+/// this version. The fields of what it does about it (its phase, the window
+/// it holds) come later, each with a default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PacerStatus {
+    /// Why it measures nothing: the kernel refused the blocks, there are no
+    /// maps, a map cannot be read (`None` while it measures).
+    #[serde(default)]
+    pub note: Option<String>,
+    /// TCP payload delivered through the tunnel over the last second
+    /// (bit/s); `None` until TCP went through it.
+    #[serde(default)]
+    pub rate_bps: Option<u64>,
+    /// The highest rate of a tick (100 ms) within the last second (bit/s),
+    /// leaving out the ticks in which connections the pacer acts on lost
+    /// segments, and those right after (none while it only measures).
+    #[serde(default)]
+    pub bandwidth_bps: Option<u64>,
+    /// The lowest round trip of the last 10 s (ms).
+    #[serde(default)]
+    pub rtt_min_ms: Option<f64>,
+    /// The round trip, smoothed (ms): from a segment's departure to its ACK,
+    /// one sample per round of a connection.
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    /// Bytes in flight in the tunnel, the mean over the ACKs of the last
+    /// tick (without ACKs: the sum the programs keep).
+    #[serde(default)]
+    pub in_flight_bytes: Option<u64>,
+    /// Connections that sent data, the most in a tick of the last second.
+    #[serde(default)]
+    pub connections: Option<u32>,
+    /// ... of them of the box itself (its own sockets).
+    #[serde(default)]
+    pub own_connections: Option<u32>,
+    /// Segments sent again less those the receivers reported twice
+    /// (D-SACK), as a share of the segments sent, over the last 60 s (%).
+    #[serde(default)]
+    pub retrans_percent_60s: Option<f64>,
+    /// The same since the tunnel is measured (%).
+    #[serde(default)]
+    pub retrans_percent_total: Option<f64>,
+    /// The loss budget of the tunnel (%; `None`: `off`).
+    #[serde(default)]
+    pub budget_percent: Option<f64>,
+    /// Segments sent again (seen by the box before), over 60 s.
+    #[serde(default)]
+    pub retrans_segs_60s: Option<u64>,
+    /// First sightings after a gap: segments lost or reordered before the
+    /// box (in the LAN, a WiFi), never sent again past it; no loss of the
+    /// tunnel.
+    #[serde(default)]
+    pub late_segs_60s: Option<u64>,
+    /// Segments the receivers reported as duplicates (D-SACK): sent again
+    /// although they had arrived.
+    #[serde(default)]
+    pub dsack_segs_60s: Option<u64>,
+    /// Segments with new data, over 60 s.
+    #[serde(default)]
+    pub sent_segs_60s: Option<u64>,
+    /// Bytes into the tunnel that are no TCP (UDP, QUIC, a VPN inside), as
+    /// a share of all, over 60 s (%): what the pacer does not see.
+    #[serde(default)]
+    pub not_tcp_percent_60s: Option<f64>,
+    /// `free` where every connection that sends is of the box itself and
+    /// its TCP is BBR, else `cubic` (the senders the pacer will have to
+    /// live with).
+    #[serde(default)]
+    pub class: Option<String>,
+    /// The most the 100 ms tick of the daemon was late within the last
+    /// 60 s (ms).
+    #[serde(default)]
+    pub lag_ms: Option<f64>,
+    /// How long the last reading of all connections took (every 5 s, ms).
+    #[serde(default)]
+    pub reconcile_ms: Option<f64>,
+}
+
+impl PacerStatus {
+    /// In words: "measuring: 412mbit (best 480mbit), RTT 18.2 ms (min
+    /// 17.9 ms), 1.2 MB in flight, 6 connections (2 of this box);
+    /// retransmitted 0.31 % over 60 s, 0.12 % since the start (budget
+    /// 0.5 %); 40 first sightings, 12 D-SACKs; 3 % not TCP", "measuring; no
+    /// TCP through it yet", or why it measures nothing.
+    pub fn text(&self) -> String {
+        let Some(rate) = self.rate_bps else {
+            return match &self.note {
+                Some(note) => format!("none: {note}"),
+                None => format!("measuring; no TCP through it yet{}", self.late_text()),
+            };
+        };
+        let mut out = format!("measuring: {}", rate3(rate));
+        if let Some(best) = self.bandwidth_bps {
+            out.push_str(&format!(" (best {})", rate3(best)));
+        }
+        if let Some(rtt) = self.rtt_ms {
+            out.push_str(&format!(", RTT {rtt:.1} ms"));
+            if let Some(min) = self.rtt_min_ms {
+                out.push_str(&format!(" (min {min:.1} ms)"));
+            }
+        }
+        if let Some(bytes) = self.in_flight_bytes {
+            out.push_str(&format!(", {} in flight", bytes_text(bytes)));
+        }
+        if let Some(n) = self.connections {
+            out.push_str(&format!(
+                ", {n} connection{}",
+                if n == 1 { "" } else { "s" }
+            ));
+            match self.own_connections {
+                Some(own) if own > 0 => out.push_str(&format!(" ({own} of this box)")),
+                _ => {}
+            }
+        }
+        if let Some(share) = self.retrans_percent_60s {
+            out.push_str(&format!("; retransmitted {share:.2} % over 60 s"));
+            if let Some(total) = self.retrans_percent_total {
+                out.push_str(&format!(", {total:.2} % since the start"));
+            }
+            match self.budget_percent {
+                Some(budget) => out.push_str(&format!(" (budget {} %)", trimmed(budget))),
+                None => out.push_str(" (budget off)"),
+            }
+        }
+        let (late, dsack) = (
+            self.late_segs_60s.unwrap_or(0),
+            self.dsack_segs_60s.unwrap_or(0),
+        );
+        if late > 0 || dsack > 0 {
+            out.push_str(&format!(
+                "; {late} first sighting{}, {dsack} D-SACK{}",
+                if late == 1 { "" } else { "s" },
+                if dsack == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some(share) = self.not_tcp_percent_60s.filter(|s| *s >= 0.5) {
+            out.push_str(&format!("; {share:.0} % not TCP"));
+        }
+        if let Some(note) = &self.note {
+            out.push_str(&format!("; {note}"));
+        }
+        out + &self.late_text()
+    }
+
+    /// "; ticks late by up to 40 ms" where the tick was 10 ms late or more
+    /// within the last minute (the daemon is short of CPU time).
+    fn late_text(&self) -> String {
+        match self.lag_ms {
+            Some(lag) if lag >= 10.0 => format!("; ticks late by up to {lag:.0} ms"),
+            _ => String::new(),
+        }
+    }
+}
+
+/// A measured rate in three digits, in the unit of a setting: `412mbit`,
+/// `41.2mbit`, `1.23gbit`.
+fn rate3(bps: u64) -> String {
+    let mut scale = 1u64;
+    while bps / scale >= 1000 {
+        scale *= 10;
+    }
+    let rounded = bps.saturating_add(scale / 2) / scale * scale;
+    crate::config::format_rate(rounded)
+}
+
+/// A number of percent without trailing zeros: `0.5`, `1`, `1.25`.
+fn trimmed(percent: f64) -> String {
+    let text = format!("{percent:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// A number of bytes, short: `950 B`, `12.5 KB`, `1.2 MB`, `3.4 GB`.
+fn bytes_text(n: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let v = n as f64;
+    match n {
+        0..1000 => format!("{n} B"),
+        1000..1_000_000 => format!("{:.1} KB", v / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", v / 1e6),
+        _ => format!("{:.1} GB", v / 1e9),
     }
 }
 
@@ -2759,6 +2949,54 @@ mod tests {
         assert_eq!(
             trunk(Some(7)).mapped_drops_note().as_deref(),
             Some("7 frames tagged with a mapped source VLAN dropped")
+        );
+    }
+
+    /// The pacer in words: why it measures nothing, nothing to measure yet,
+    /// or what it measures, with the parts it has (from a daemon before:
+    /// none of it).
+    #[test]
+    fn the_pacer_in_words() {
+        let none: PacerStatus = serde_json::from_str(r#"{"note":"no maps"}"#).unwrap();
+        assert_eq!(none.text(), "none: no maps");
+        let idle = PacerStatus {
+            budget_percent: Some(0.5),
+            lag_ms: Some(3.0),
+            ..PacerStatus::default()
+        };
+        assert_eq!(idle.text(), "measuring; no TCP through it yet");
+        let busy = PacerStatus {
+            rate_bps: Some(412_345_678),
+            bandwidth_bps: Some(479_600_000),
+            rtt_ms: Some(18.24),
+            rtt_min_ms: Some(17.9),
+            in_flight_bytes: Some(1_234_567),
+            connections: Some(6),
+            own_connections: Some(2),
+            retrans_percent_60s: Some(0.314),
+            retrans_percent_total: Some(0.12),
+            late_segs_60s: Some(40),
+            dsack_segs_60s: Some(12),
+            not_tcp_percent_60s: Some(3.2),
+            lag_ms: Some(42.0),
+            ..idle
+        };
+        assert_eq!(
+            busy.text(),
+            "measuring: 412mbit (best 480mbit), RTT 18.2 ms (min 17.9 ms), 1.2 MB in flight, \
+             6 connections (2 of this box); retransmitted 0.31 % over 60 s, 0.12 % since the \
+             start (budget 0.5 %); 40 first sightings, 12 D-SACKs; 3 % not TCP; ticks late by \
+             up to 42 ms"
+        );
+        let quiet = PacerStatus {
+            rate_bps: Some(41_234),
+            connections: Some(1),
+            retrans_percent_60s: Some(0.0),
+            ..PacerStatus::default()
+        };
+        assert_eq!(
+            quiet.text(),
+            "measuring: 41.2kbit, 1 connection; retransmitted 0.00 % over 60 s (budget off)"
         );
     }
 
