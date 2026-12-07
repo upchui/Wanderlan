@@ -239,11 +239,12 @@ What it does is constants in
 * for the pacer of a tunnel, while it asks for it: an `fq` root qdisc on
   the tunnel interface, handle `5746:` (`tc qdisc show dev <tunnel>`:
   `qdisc fq 5746: root … limit …p flow_limit …p … orphan_mask 65535 …
-  horizon 1s horizon_cap`), which sends each segment at the departure
-  time the programs gave it. It goes once the pacer no longer asks for
-  it, and with the tunnel; where `shape` is set, the cake takes its place
-  (see [Pacing and windows in the
-  tunnel](#pacing-and-windows-in-the-tunnel));
+  nopacing … horizon 1s horizon_cap`), which sends each segment at the
+  departure time the programs gave it, and paces no socket by itself
+  (`nopacing`: the box's own TCP keeps pacing itself, also once fq is
+  gone). It goes once the pacer no longer asks for it, and with the
+  tunnel; where `shape` is set, the cake takes its place (see [Pacing
+  and windows in the tunnel](#pacing-and-windows-in-the-tunnel));
 * with `tcp_congestion = "bbr"` (the default, see
   [Performance](performance.md#tcp-of-the-box-itself)): `bbr` as the TCP
   congestion control of its network namespace
@@ -742,8 +743,8 @@ user space; the end points keep their TCP.
   (a tunnel that loses nothing, a fast one in a LAN, say, pays nothing
   for a qdisc), with the limits the window needs (`limit` and
   `flow_limit`, raised in steps and never lowered while it is there;
-  `orphan_mask 65535`, `horizon 1s` with `horizon_cap`), and the
-  reconcile puts it in the place of the kernel's default in one step.
+  `nopacing`, `orphan_mask 65535`, `horizon 1s` with `horizon_cap`), and
+  the reconcile puts it in the place of the kernel's default in one step.
   Then fq paces the tunnel as long as its law acts; once the law no
   longer acts, the programs write no more departure times, and when
   nothing waits in fq with one, the reconcile takes it away again.

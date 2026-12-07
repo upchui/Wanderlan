@@ -69,6 +69,11 @@ pub const FQ_KIND: &str = "fq";
 pub const TCA_FQ_PLIMIT: u16 = 1;
 /// `TCA_FQ_FLOW_PLIMIT` (u32): the packets of one flow at most.
 pub const TCA_FQ_FLOW_PLIMIT: u16 = 2;
+/// `TCA_FQ_RATE_ENABLE` (u32, 0 or 1): fq paces the sockets whose frames
+/// pass it at their own rate (1, the kernel's default), and marks them so
+/// (`SK_PACING_FQ`); 0 is tc's `nopacing`. A departure time in a frame
+/// holds it either way.
+pub const TCA_FQ_RATE_ENABLE: u16 = 5;
 /// `TCA_FQ_ORPHAN_MASK` (u32): the bits of its hash that put a frame
 /// without a socket into a flow.
 pub const TCA_FQ_ORPHAN_MASK: u16 = 10;
@@ -290,7 +295,13 @@ pub fn cake_options(
 }
 
 /// The options (`TCA_OPTIONS`) of wanderlan's fq: `limit`, `flow_limit`,
-/// `orphan_mask`, `horizon` and `horizon_drop` or `horizon_cap`.
+/// `orphan_mask`, `horizon` and `horizon_drop` or `horizon_cap`, always
+/// with `nopacing`. fq holds every frame until the departure time the
+/// programs gave it all the same; with its own pacing on it would mark
+/// every socket of the box whose frames pass it (the box's own TCP, a
+/// container behind a veth) as paced by fq, for the socket's life: TCP
+/// paces such a socket no more itself, also once this fq is gone, and its
+/// bbr sends its bursts unpaced into the line.
 pub fn fq_options(options: FqOptions) -> Vec<DefaultNla> {
     vec![
         DefaultNla::new(TCA_FQ_PLIMIT, options.limit.to_ne_bytes().to_vec()),
@@ -298,6 +309,7 @@ pub fn fq_options(options: FqOptions) -> Vec<DefaultNla> {
             TCA_FQ_FLOW_PLIMIT,
             options.flow_limit.to_ne_bytes().to_vec(),
         ),
+        DefaultNla::new(TCA_FQ_RATE_ENABLE, 0_u32.to_ne_bytes().to_vec()),
         DefaultNla::new(
             TCA_FQ_ORPHAN_MASK,
             options.orphan_mask.to_ne_bytes().to_vec(),
@@ -308,12 +320,16 @@ pub fn fq_options(options: FqOptions) -> Vec<DefaultNla> {
 }
 
 /// The options of an fq qdisc as the kernel dumps them (it dumps all of
-/// them; `None` where one is missing).
+/// them; `None` where one is missing, or where it paces sockets by itself:
+/// not as wanderlan makes it, the next reconcile changes it in place).
 pub fn fq_of(options: &[u8]) -> Option<FqOptions> {
     let word = |kind| {
         let value = find(options, kind)?;
         Some(u32::from_ne_bytes(value.get(..4)?.try_into().ok()?))
     };
+    if word(TCA_FQ_RATE_ENABLE)? != 0 {
+        return None;
+    }
     Some(FqOptions {
         limit: word(TCA_FQ_PLIMIT)?,
         flow_limit: word(TCA_FQ_FLOW_PLIMIT)?,
@@ -438,13 +454,19 @@ mod tests {
         assert!(options.iter().all(|o| !o.is_nested()));
     }
 
-    /// `limit 10000 flow_limit 1000 orphan_mask 65535 horizon 1s
+    /// `limit 10000 flow_limit 1000 nopacing orphan_mask 65535 horizon 1s
     /// horizon_cap` as tc sends it (in another order, which the kernel does
-    /// not mind): four u32 and a u8, each attribute padded to 4 bytes.
+    /// not mind): five u32 and a u8, each attribute padded to 4 bytes.
     #[test]
     fn the_options_of_fq_are_those_of_tc() {
         let mut want = Vec::new();
-        for (kind, value) in [(1, 10_000_u32), (2, 1_000), (10, 65_535), (14, 1_000_000)] {
+        for (kind, value) in [
+            (1, 10_000_u32),
+            (2, 1_000),
+            (5, 0), // TCA_FQ_RATE_ENABLE: nopacing
+            (10, 65_535),
+            (14, 1_000_000),
+        ] {
             want.extend(u16s(8));
             want.extend(u16s(kind));
             want.extend(value.to_ne_bytes());
@@ -466,7 +488,13 @@ mod tests {
             ..options
         };
         assert_eq!(fq_of(&bytes(&fq_options(dropped))), Some(dropped));
-        assert_eq!(fq_of(&want[..32]), None, "no horizon_drop");
+        assert_eq!(fq_of(&want[..40]), None, "no horizon_drop");
+        // One that paces the sockets by itself (an fq of an older version)
+        // is not as wanted: the reconcile changes it in place.
+        let mut pacing = want.clone();
+        pacing[20..24].copy_from_slice(&1_u32.to_ne_bytes());
+        assert_eq!(fq_of(&pacing), None);
+        assert_eq!(fq_of(&[&want[..16], &want[24..]].concat()), None);
     }
 
     #[test]

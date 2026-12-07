@@ -503,11 +503,12 @@ is 1.2.x.
 - The daemon asks for wanderlan's fq on a tunnel while its law acts and
   the tunnel lost more than its budget within the last 10 min, with the
   limits the window needs, and the reconcile puts it in the place of the
-  kernel's default in one step; fq then paces the tunnel while the law
-  acts, and the reconcile takes it away once the law no longer acts and
-  nothing waits in it. Without such a loss, without `sch_fq` (`wanderlan
-  kernel`), or under a root qdisc of someone else, the law sets the
-  windows only.
+  kernel's default in one step (with `nopacing`: the box's own TCP keeps
+  pacing itself, also once fq is gone); fq then paces the tunnel while
+  the law acts, and the reconcile takes it away once the law no longer
+  acts and nothing waits in it. Without such a loss, without `sch_fq`
+  (`wanderlan kernel`), or under a root qdisc of someone else, the law
+  sets the windows only.
 - `wanderlan status` says what it does in a line `steering:` at each
   tunnel (`--json`: `steering`, `paced`, `why_not`, `phase`,
   `window_bytes`, `edge_bytes`, `competition` in `pacer`), the peer
