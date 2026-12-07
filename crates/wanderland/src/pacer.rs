@@ -23,7 +23,8 @@
 //! measures where the loss budget is `off`, where `shape` is set (the
 //! shaper paces the tunnel), while a speed test runs, and where it stepped
 //! aside: a tunnel without loss over its budget or a queue for 10 min is
-//! only counted (DESIGN 1.7), and acts again at the next loss over it.
+//! only counted (DESIGN 1.7), and acts again at the next loss over it or
+//! the next queue.
 //! While the law acts and the tunnel lost more than its budget within the
 //! last 10 min (DESIGN 1.7), the tunnel asks for wanderlan's fq with the
 //! limits the law needs ([`pacer_fq`]); the reconcile of its network puts

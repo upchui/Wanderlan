@@ -737,7 +737,9 @@ user space; the end points keep their TCP.
   longer grows.
 * **Stepping aside**: a tunnel without loss over its budget and without a
   queue for 10 min is only measured (phase `measure`), and the next loss
-  over its budget makes it act again, from what is in flight then.
+  over its budget or the next queue (the round trip more than 5 ms, and
+  more than half, above its least of the last 10 s) makes it act again,
+  from what is in flight then.
 * **fq**: the daemon asks for wanderlan's fq on a tunnel while its law
   acts and the tunnel lost more than its budget within the last 10 min
   (a tunnel that loses nothing, a fast one in a LAN, say, pays nothing

@@ -497,7 +497,7 @@ is 1.2.x.
 - The loss budget steers: `auto` (1 %), `"0.1%"` to `"10%"`, or `off`:
   the tunnel is only measured. A tunnel without loss over its budget and
   without a queue for 10 min steps aside (only measured) until the next
-  loss over it. Where `shape` is set the shaper paces the tunnel and the
+  loss over it or the next queue. Where `shape` is set the shaper paces the tunnel and the
   law only measures, as it does while a speed test or calibration runs
   through the tunnel.
 - The daemon asks for wanderlan's fq on a tunnel while its law acts and

@@ -6,11 +6,14 @@
 //! there by default. Its variants for the experiments (the design read
 //! literally, the edge from the start of a loss episode, a softer headroom
 //! after a lowered window) are left out, and so are the loss shares it
-//! keeps for its status: the daemon's estimators have them. One rule
-//! differs: stepping aside (DESIGN 1.7) counts every retransmission less
-//! the D-SACKed ones, not only those of the connections it controls; it
-//! controls none while it measures only, so a tunnel that stepped aside
-//! would never act again.
+//! keeps for its status: the daemon's estimators have them. Stepping
+//! aside (DESIGN 1.7) differs, as the law controls no connection while it
+//! measures only: it counts every retransmission less the D-SACKed ones,
+//! not only those of the connections it controls (else a tunnel that
+//! stepped aside would never act again), and while it measures only, a
+//! queue counts without connections at their allowance (else only a
+//! tick that lost more than the budget brought it back, which the loss
+//! events of a CUBIC upload on a fast line never are).
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
 //! 0.98 x the data in flight when a probe ended on loss), a lower one for
@@ -1420,7 +1423,8 @@ impl Law {
         // Stepping aside (DESIGN 1.7). Unlike law3, the loss of every
         // connection counts: no connection is controlled while the law
         // measures only, so retrans_ctl stays 0 and a tunnel that stepped
-        // aside would never act again.
+        // aside would never act again (and a queue counts then without
+        // connections at their allowance, see `need`).
         if self.p.step_aside {
             self.need(x, x.retrans_all.saturating_sub(x.dsack_all), &mut ev);
         }
@@ -1450,12 +1454,20 @@ impl Law {
 
     /// DESIGN 1.7's step aside: act only where the path shows loss over
     /// the budget or a queue; step aside after aside_after without either.
+    /// While it acts, a queue counts where the senders are at their
+    /// allowance (the window binds them: the queue is the tunnel's own);
+    /// while it measures only, no sender is (the programs rewrite no
+    /// window), and a queue counts as it is. Else only a tick that lost
+    /// more than the budget brought it back, which a loss event of a CUBIC
+    /// upload on a fast line never is (about 3 segments: 0.35 % of a tick
+    /// at 100 Mbit/s), and the queue it fills stayed.
     fn need(&mut self, x: &TickIn, l: u64, ev: &mut Vec<String>) {
         let p = &self.p;
         let loss = x.sent_segs > 0 && float(l) / float(x.sent_segs) > self.budget;
         let queue = match (self.rs, self.r_min) {
             (Some(rs), Some(r_min)) => {
-                x.at_allow >= 0.5 && rs - r_min > p.queue_min.max(p.queue_frac * r_min)
+                (!self.act || x.at_allow >= 0.5)
+                    && rs - r_min > p.queue_min.max(p.queue_frac * r_min)
             }
             _ => false,
         };

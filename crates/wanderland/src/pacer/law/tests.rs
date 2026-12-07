@@ -165,6 +165,71 @@ fn stepping_aside_as_the_prototype() {
     replay("aside", include_str!("fixtures/aside.json"));
 }
 
+/// A law that stepped aside acts again on a queue, unlike law3.py: while
+/// it measures only, no connection is at its allowance (the programs
+/// rewrite no window), and the queue counts without one. Else only a tick
+/// that lost more than the budget brought it back, and a CUBIC upload that
+/// fills a deep buffer on a fast line loses less in any tick (a loss event
+/// of 3 segments is 0.35 % of a tick at 100 Mbit/s).
+#[test]
+fn a_queue_makes_a_law_that_stepped_aside_act_again() {
+    let params = Params {
+        step_aside: true,
+        aside_after: 5.0,
+        ..Params::default()
+    };
+    let start = Start {
+        mss: 1448.0,
+        budget: 0.01,
+        probe_rtt: Some(0.02),
+        ..Start::default()
+    };
+    let mut law = Law::new(params, start, Rng::new(1));
+    // Tick `k` of an upload of 100 Mbit/s at `rtt`, `at_allow` of its ACKs
+    // from connections at their allowance, a loss event of CUBIC in it
+    // where `lossy`.
+    let tick = |k: u32, rtt: f64, at_allow: f64, lossy: bool| TickIn {
+        t: f64::from(k) / 10.0,
+        dt: 0.1,
+        delivered: 1_250_000.0,
+        inflight: 250_000.0,
+        inflight_pk: 250_000.0,
+        inflight_now: 250_000.0,
+        rtt_sum: rtt,
+        rtt_cnt: 1,
+        rtt_min: rtt,
+        sent_segs: 863,
+        retrans_all: if lossy { 3 } else { 0 },
+        n_bulk: 1,
+        at_allow,
+        ..TickIn::default()
+    };
+    // No loss and no queue for 5 s: it measures only.
+    for k in 1..=60 {
+        law.tick(&tick(k, 0.02, 1.0, false));
+    }
+    assert!(!law.act);
+    assert_eq!(law.phase, Phase::Measure);
+    // Its connections at no allowance now; a loss event alone is under
+    // the budget.
+    for k in 61..=80 {
+        let o = law.tick(&tick(k, 0.02, 0.0, k == 70));
+        assert!(!o.act, "tick {k}: {:?}", o.events);
+    }
+    // The upload fills the buffer: 60 ms of queue.
+    let acted = (81..=90).find_map(|k| {
+        let o = law.tick(&tick(k, 0.08, 0.0, false));
+        o.act.then_some((k, o.events))
+    });
+    let (k, events) = acted.expect("it acts again");
+    assert!(k <= 83, "after {} ticks of the queue", k - 80);
+    assert_eq!(
+        events.first().map(String::as_str),
+        Some("act"),
+        "{events:?}"
+    );
+}
+
 /// The helpers that mirror Python: `sum` (Neumaier's compensated sum from
 /// 3.12 on), `//` of floats, the median, the t table.
 #[test]
