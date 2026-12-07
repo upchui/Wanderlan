@@ -7,7 +7,8 @@
 # through the tunnel. Its law acts (its phase leaves measure) and, after
 # the losses over the budget (0.5 %), asks for wanderlan's fq, which then
 # paces the tunnel. With the budget off the law stops, and fq drains and
-# goes. (After 10: site1 and site2 have a tunnel that carries VLAN 20.)
+# goes; auto again, a new law waits for the next connection. (After 10:
+# site1 and site2 have a tunnel that carries VLAN 20.)
 
 begin "The pacer measures and steers a TCP transfer through a tunnel with loss"
 
@@ -86,4 +87,6 @@ wait_for 20 "the law stops steering, and the status says why" \
 wait_for 20 "fq drains and goes from $vx" x site1 "! tc qdisc show dev $vx root | grep -q 'fq 5746:'"
 check "site1: the loss budget auto again" \
   x site1 "wanderlan settings loss-budget site2 auto --confirm"
+wait_for 20 "its law waits for the next connection, and the status says so" \
+  pacer_is site1 site2 '.steering == false and .why_not == "no TCP through it since the loss budget is on again"'
 x router "tc qdisc del dev $hop root" >/dev/null 2>&1 || true

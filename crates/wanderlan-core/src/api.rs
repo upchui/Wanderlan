@@ -1499,7 +1499,8 @@ pub struct PacerStatus {
     #[serde(default)]
     pub paced: Option<bool>,
     /// Why it does not steer (`the loss budget is off`, `shape is set: …`,
-    /// `a speed test runs`, `stepped aside: …`, `no TCP through it yet`),
+    /// `a speed test runs`, `stepped aside: …`, `no TCP through it yet`,
+    /// `no TCP through it since the loss budget is on again`),
     /// or, steering, why it does not pace (`no loss over the budget within
     /// 10 min`, `fq is not in place yet`, `this kernel has no fq qdisc …`,
     /// `a root qdisc of someone else is on it …`).

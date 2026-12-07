@@ -818,6 +818,8 @@ impl Decision {
 /// Why a law does not act, in the status.
 const WHY_ASIDE: &str = "stepped aside: no loss over the budget and no queue for 10 min";
 const WHY_NO_TCP: &str = "no TCP through it yet";
+/// ... where its law went with the budget off, and it is on again.
+const WHY_NO_TCP_AGAIN: &str = "no TCP through it since the loss budget is on again";
 const WHY_BUDGET_OFF: &str = "the loss budget is off";
 const WHY_SHAPED: &str = "shape is set: the shaper paces it";
 const WHY_TESTING: &str = "a speed test runs";
@@ -1103,7 +1105,11 @@ impl Tunnel {
         let mss = f64::from(self.spec.mss);
         if self.law.is_none() {
             if e.n_act == 0 {
-                self.d = Decision::off(WHY_NO_TCP);
+                self.d = Decision::off(if self.gen_before.is_some() {
+                    WHY_NO_TCP_AGAIN
+                } else {
+                    WHY_NO_TCP
+                });
                 return;
             }
             // The round trip of its probes, else the first of TCP.
@@ -1962,6 +1968,7 @@ mod tests {
     /// of the old law's probe by its generation (it would cap the new
     /// law's window and keep its probe from being cut) and the counter
     /// (counted from 0, the first retransmission would cut the new probe).
+    /// Until its first connection the status says that none came since.
     #[test]
     fn a_law_anew_goes_on_after_the_one_before() {
         let maps = Arc::new(FakeMaps::default());
@@ -2006,6 +2013,20 @@ mod tests {
         run(&mut core, &maps, &mut sim, &mut step, device, 2, &lossy);
         assert!(core.tunnels[device].law.is_none());
         set_budget(&mut core, LossBudget::Auto);
+        run(
+            &mut core,
+            &maps,
+            &mut sim,
+            &mut step,
+            device,
+            1,
+            &Traffic::default(),
+        );
+        let status = &core.status()[device];
+        assert_eq!(
+            status.steering_text().as_deref(),
+            Some("off: no TCP through it since the loss budget is on again")
+        );
         run(
             &mut core,
             &maps,

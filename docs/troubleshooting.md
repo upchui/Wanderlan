@@ -359,6 +359,8 @@ tunnel](how-it-works.md#pacing-and-windows-in-the-tunnel).
   runs`**: the law only measures meanwhile.
 * **`off: no TCP through it yet`**: its law starts with the first
   connection.
+* **`off: no TCP through it since the loss budget is on again`**: its law
+  went when the budget was off, and the next connection starts a new one.
 
 **Switching the steering of a tunnel off**: `wanderlan settings
 loss-budget <site> off` (or `b` in the peer details, `loss_budget =
