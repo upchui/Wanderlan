@@ -1385,6 +1385,42 @@ fn raise_memlock() {
 
 // --- For the tests ----------------------------------------------------------
 
+/// [`load`], with what the verifier says of a program it takes: how many
+/// instructions it went through, the depth of the stack and its time
+/// (`processed 1234; stack 416; 2345 µs`).
+#[cfg(test)]
+pub(super) fn load_stats(insns: &[Insn], name: &str) -> Result<(OwnedFd, String), String> {
+    raise_memlock();
+    let code: Vec<u8> = insns.iter().copied().flat_map(Insn::bytes).collect();
+    let mut log = vec![0u8; LOG_SIZE];
+    let fd = prog_load(&code, name, Some((&mut log, BPF_LOG_STATS)))
+        .map_err(|e| format!("load the BPF program: {e}"))?;
+    let text = String::from_utf8_lossy(&log);
+    // The rest of the line after `prefix`, and its first word.
+    let rest = |prefix: &str| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(prefix))
+            .map(|rest| rest.trim_end_matches('\0').trim().to_string())
+            .unwrap_or_else(|| "?".into())
+    };
+    let after = |prefix: &str| {
+        rest(prefix)
+            .split_whitespace()
+            .next()
+            .unwrap_or("?")
+            .to_string()
+    };
+    // (The depth of the stack as the kernel says it: of each function, or
+    // with more words on some kernels.)
+    let stats = format!(
+        "processed {}; stack {}; {} µs",
+        after("processed "),
+        rest("stack depth "),
+        after("verification time ")
+    );
+    Ok((fd, stats))
+}
+
 /// The destination MAC address of a frame for this host in a test run: that
 /// of the loopback device, all zero. `BPF_PROG_TEST_RUN` sets `pkt_type` as
 /// for a frame coming in on that device (`eth_type_trans`): a frame to any

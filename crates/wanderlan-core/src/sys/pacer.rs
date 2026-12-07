@@ -767,6 +767,15 @@ impl PacerMaps for KernelMaps {
     }
 }
 
+#[cfg(test)]
+impl KernelMaps {
+    /// Takes the entry of a connection out of [`CONN_MAP`], as an eviction
+    /// from the LRU hash does (the tests of the programs).
+    pub(super) fn evict(&self, key: &ConnKey) -> Result<(), String> {
+        self.conn.delete(&key.to_bytes())
+    }
+}
+
 /// The maps of this process: made by the first call (the daemon's start)
 /// and kept until it ends; where that failed (no BPF, too little locked
 /// memory), why, for the rest of the run.

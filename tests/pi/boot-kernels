@@ -19,8 +19,8 @@
 # PI_KERNEL_CMDLINE: more parameters for the kernel command line, those of
 # a module (<module>.<parameter>=…) also for insmod as modprobe does it
 # (e.g. ipv6.disable=1; the line IN-KERNEL says "no IPv6" then).
-# PI_KERNEL_FILTER: the tests to run instead (a filter of the test binary,
-# e.g. netlink_wg::tests::in_kernel::).
+# PI_KERNEL_FILTER: the tests to run instead (filters of the test binary,
+# separated by spaces, e.g. netlink_wg::tests::in_kernel::).
 #
 # A kernel is <series>:<variant>:
 #   6.18:v8, 6.18:2712   Raspberry Pi OS 12+ (v8: Pi 3/4/400/Zero 2/CM4,
@@ -239,7 +239,8 @@ for m in $(cat /modules/order); do
     echo "insmod $m failed"
 done
 echo "IN-KERNEL $(uname -r) $(uname -m)$([ -d /proc/sys/net/ipv6 ] || echo ' (no IPv6)')"
-/kernel-tests --include-ignored --test-threads=1 "$(cat /filter)"
+# (The filters one word each.)
+/kernel-tests --include-ignored --test-threads=1 $(cat /filter)
 echo "IN-KERNEL-RESULT $?"
 poweroff -f
 EOF

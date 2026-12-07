@@ -1359,4 +1359,1118 @@ mod tests {
     fn leak(name: String) -> &'static str {
         Box::leak(name.into_boxed_str())
     }
+
+    /// The tests that need a real kernel (see the tests of
+    /// [`crate::sys::frag`]): the sequences of the prototype
+    /// (`test_rwnd.py`: those of its accounting, `t_p1_*`, and those it kept
+    /// from before) through both blocks, each alone in its program, frames
+    /// of test runs (`BPF_PROG_TEST_RUN`, on the loopback interface of the
+    /// test's network namespace), in both variants with the capabilities of
+    /// the service (the direct one with `CAP_PERFMON` where the kernel takes
+    /// it only so, as the other tests do). What the prototype checks of the
+    /// windows it rewrites comes with them.
+    mod in_kernel {
+        use std::collections::BTreeSet;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        use std::os::fd::{AsRawFd as _, OwnedFd};
+        use std::time::Duration;
+
+        use super::*;
+        use crate::sys::bpf::{SKB_SIZE, restricted, restricted_perfmon, test_run_skb};
+        use crate::sys::hook::HookSpec;
+        use crate::sys::hookgen;
+        use crate::sys::pacer::{ConnKey, KernelMaps, PacerMaps as _, ST_CTRL, ST_OURS};
+
+        /// The loopback interface of the test's network namespace: that of
+        /// every frame of a test run (`__sk_buff.ifindex`), the tunnel here.
+        pub(super) const IF: u32 = 1;
+        /// The MSS of the connections.
+        pub(super) const MSS: u32 = 1448;
+        /// The device behind this box and the one on the other side, its
+        /// port.
+        const A: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);
+        const B: Ipv4Addr = Ipv4Addr::new(10, 0, 4, 2);
+        const PORT: u16 = 5201;
+        /// The initial sequence numbers of either side, the first byte of
+        /// data of the local one.
+        pub(super) const ISN: u32 = 1000;
+        const RISN: u32 = 900_000;
+        pub(super) const S0: u32 = ISN + 1;
+        /// The flags of TCP, as a header has them.
+        const TH_FIN: u8 = 0x01;
+        const TH_SYN: u8 = 0x02;
+        const TH_RST: u8 = 0x04;
+        const TH_PSH: u8 = 0x08;
+        const TH_ACK: u8 = 0x10;
+
+        /// What a frame of a test run carries besides its bytes: the
+        /// interface it came in on (`ingress_ifindex`, 0 for one of the
+        /// box's own; kernels before 6.1 take none) and its GSO segments.
+        #[derive(Debug, Clone, Copy, Default)]
+        pub(super) struct Meta {
+            iif: u32,
+            gso_segs: u32,
+            gso_size: u32,
+        }
+
+        /// `struct __sk_buff` with `meta`.
+        pub(super) fn skb(meta: Meta) -> [u8; SKB_SIZE] {
+            let mut skb = [0u8; SKB_SIZE];
+            let mut put = |at: i16, bytes: &[u8]| {
+                let at = usize::try_from(at).unwrap();
+                skb[at..at + bytes.len()].copy_from_slice(bytes);
+            };
+            put(SKB_INGRESS_IFINDEX, &meta.iif.to_ne_bytes());
+            put(SKB_GSO_SEGS, &meta.gso_segs.to_ne_bytes());
+            put(SKB_GSO_SIZE, &meta.gso_size.to_ne_bytes());
+            skb
+        }
+
+        /// A segment of TCP (its options a multiple of 4 bytes).
+        #[derive(Debug, Clone, Default)]
+        pub(super) struct Seg {
+            seq: u32,
+            ack: u32,
+            flags: u8,
+            win: u16,
+            options: Vec<u8>,
+            payload: u32,
+        }
+
+        impl Seg {
+            /// Data of the local end, as the prototype sends it.
+            pub(super) fn data(seq: u32, payload: u32) -> Self {
+                Self {
+                    seq,
+                    ack: RISN + 1,
+                    flags: TH_ACK | TH_PSH,
+                    win: 502,
+                    options: Vec::new(),
+                    payload,
+                }
+            }
+
+            /// An ACK of the remote end.
+            pub(super) fn ack(ack: u32, win: u16, options: &[u8]) -> Self {
+                Self {
+                    seq: RISN + 1,
+                    ack,
+                    flags: TH_ACK,
+                    win,
+                    options: options.to_vec(),
+                    payload: 0,
+                }
+            }
+
+            /// A SYN (with `TH_ACK`: a SYN-ACK) with the options of Linux:
+            /// the MSS, the window scale `ws`, SACK permitted.
+            fn syn(seq: u32, ack: u32, flags: u8, ws: Option<u8>, mss: u16) -> Self {
+                let mut options = vec![2, 4];
+                options.extend(mss.to_be_bytes());
+                if let Some(ws) = ws {
+                    options.extend([1, 3, 3, ws]);
+                }
+                options.extend([1, 1, 4, 2]);
+                Self {
+                    seq,
+                    ack,
+                    flags,
+                    win: 64240,
+                    options,
+                    payload: 0,
+                }
+            }
+        }
+
+        /// The SACK option with `blocks` behind NOP NOP, after a timestamp
+        /// where `ts`, as Linux sends them.
+        pub(super) fn sack(blocks: &[(u32, u32)], ts: bool) -> Vec<u8> {
+            let mut o = Vec::new();
+            if ts {
+                o.extend([1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 5]);
+            }
+            o.extend([1, 1, 5, u8::try_from(2 + 8 * blocks.len()).unwrap()]);
+            for (left, right) in blocks {
+                o.extend(left.to_be_bytes());
+                o.extend(right.to_be_bytes());
+            }
+            o
+        }
+
+        /// The frame of `seg` from `from` to `to` (both IPv4 or both IPv6;
+        /// no checksums: the blocks read none).
+        fn frame(from: SocketAddr, to: SocketAddr, seg: &Seg) -> Vec<u8> {
+            assert_eq!(seg.options.len() % 4, 0);
+            let mut tcp = Vec::new();
+            tcp.extend(from.port().to_be_bytes());
+            tcp.extend(to.port().to_be_bytes());
+            tcp.extend(seg.seq.to_be_bytes());
+            tcp.extend(seg.ack.to_be_bytes());
+            tcp.push(u8::try_from((20 + seg.options.len()) / 4).unwrap() << 4);
+            tcp.push(seg.flags);
+            tcp.extend(seg.win.to_be_bytes());
+            tcp.extend([0; 4]);
+            tcp.extend(&seg.options);
+            tcp.extend((0..seg.payload).map(|i| (i % 251) as u8));
+            let len = u16::try_from(tcp.len()).unwrap();
+            let mut f = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1];
+            match (from.ip(), to.ip()) {
+                (IpAddr::V4(s), IpAddr::V4(d)) => {
+                    f.extend([8, 0, 0x45, 0]);
+                    f.extend((len + 20).to_be_bytes());
+                    f.extend([0, 1, 0x40, 0, 64, 6, 0, 0]);
+                    f.extend(s.octets());
+                    f.extend(d.octets());
+                }
+                (IpAddr::V6(s), IpAddr::V6(d)) => {
+                    f.extend([0x86, 0xdd, 0x60, 0, 0, 0]);
+                    f.extend(len.to_be_bytes());
+                    f.extend([6, 64]);
+                    f.extend(s.octets());
+                    f.extend(d.octets());
+                }
+                _ => panic!("{from} to {to}"),
+            }
+            f.extend(tcp);
+            f
+        }
+
+        /// A datagram of UDP from the device behind the box, `n` bytes.
+        pub(super) fn udp(n: u16) -> Vec<u8> {
+            let mut f = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 8, 0, 0x45, 0];
+            f.extend((20 + 8 + n).to_be_bytes());
+            f.extend([0, 1, 0x40, 0, 64, 17, 0, 0]);
+            f.extend(A.octets());
+            f.extend(B.octets());
+            f.extend([0x13, 0x88, 0x17, 0x70]);
+            f.extend((8 + n).to_be_bytes());
+            f.extend([0, 0]);
+            f.resize(f.len() + usize::from(n), 0);
+            f
+        }
+
+        /// A connection through the tunnel: its end behind this box, the
+        /// other one.
+        #[derive(Debug, Clone, Copy)]
+        pub(super) struct Flow {
+            local: SocketAddr,
+            remote: SocketAddr,
+        }
+
+        impl Flow {
+            /// From [`A`], port `port`, to [`B`].
+            pub(super) fn v4(port: u16) -> Self {
+                Self {
+                    local: SocketAddr::new(A.into(), port),
+                    remote: SocketAddr::new(B.into(), PORT),
+                }
+            }
+
+            /// Its key, untagged.
+            fn key(self) -> ConnKey {
+                ConnKey::new(IF, 0, self.local, self.remote)
+            }
+
+            /// The frame of `seg` out into the tunnel (from the local end).
+            pub(super) fn out(self, seg: &Seg) -> Vec<u8> {
+                frame(self.local, self.remote, seg)
+            }
+
+            /// The frame of `seg` back from the tunnel.
+            pub(super) fn back(self, seg: &Seg) -> Vec<u8> {
+                frame(self.remote, self.local, seg)
+            }
+        }
+
+        /// The program of `spec` with the maps `maps`, each frame first
+        /// tagged with VLAN `vid` in its metadata (as the bridge leaves it;
+        /// a test run's frame has none).
+        fn program(spec: &HookSpec, maps: &KernelMaps, vid: Option<u16>) -> Vec<Insn> {
+            let mut insns = Vec::new();
+            if let Some(vid) = vid {
+                let mut a = Asm::default();
+                a.mov(R6, R1);
+                a.movi(R2, be16(0x8100));
+                a.movi(R3, i32::from(vid));
+                a.call(SKB_VLAN_PUSH);
+                a.mov(R1, R6);
+                insns = a.finish();
+            }
+            insns.extend(hookgen::program(spec));
+            let fds = maps.fds();
+            let placed = set_maps(
+                &mut insns,
+                &[
+                    (MAP_CONN, fds.conn.as_raw_fd()),
+                    (MAP_TUN_CTL, fds.ctl.as_raw_fd()),
+                    (MAP_TUN_STAT, fds.stat.as_raw_fd()),
+                    (MAP_TUN_ZEROS, fds.zeros.as_raw_fd()),
+                ],
+            );
+            assert!(placed > 0);
+            insns
+        }
+
+        /// Runs `prog` on `frame` with `meta`: the frame goes on as it was.
+        fn run(prog: &OwnedFd, frame: &[u8], meta: Meta) {
+            let (run, _) = test_run_skb(prog, frame, &skb(meta), 1).unwrap();
+            assert_eq!(run.ret, TC_ACT_UNSPEC as u32, "the frame goes on");
+            assert_eq!(run.out, frame, "as it was");
+        }
+
+        /// The blocks of both directions, each alone in its program, with
+        /// maps of their own; the tunnel measures (its control entry with
+        /// [`CF_MEASURE`], a lease without end).
+        pub(super) struct Rig {
+            pub(super) maps: KernelMaps,
+            pub(super) egress: OwnedFd,
+            pub(super) ingress: OwnedFd,
+            /// Whether the kernel takes the interface a frame came in on in
+            /// a test run (6.1 on).
+            iif: bool,
+        }
+
+        impl Rig {
+            /// In the variant `access`, every frame tagged with VLAN `vid`
+            /// (the direct variant with `CAP_PERFMON` where the kernel takes
+            /// it only so).
+            fn new(access: Access, vid: Option<u16>) -> Self {
+                let perfmon =
+                    access == Access::Direct && restricted(crate::sys::bpf::probe_direct).is_err();
+                Self::load(access, perfmon, vid).unwrap()
+            }
+
+            /// [`Rig::new`] with the capabilities of the service, and
+            /// `CAP_PERFMON` where `perfmon`: why the kernel refused it.
+            pub(super) fn load(
+                access: Access,
+                perfmon: bool,
+                vid: Option<u16>,
+            ) -> Result<Self, String> {
+                let maps = restricted(KernelMaps::create)?;
+                let load = |direction| {
+                    let spec = HookSpec {
+                        access,
+                        ..HookSpec::measuring(direction)
+                    };
+                    let insns = program(&spec, &maps, vid);
+                    let load = || crate::sys::bpf::load(&insns, "test_pacer");
+                    if perfmon {
+                        restricted_perfmon(load)
+                    } else {
+                        restricted(load)
+                    }
+                    .map_err(|e| format!("{access:?}, {direction:?}: {e}"))
+                };
+                let egress = load(Direction::Egress)?;
+                let ingress = load(Direction::Ingress)?;
+                // (Before the tunnel measures: nothing is counted.)
+                let iif = Meta {
+                    iif: 7,
+                    ..Meta::default()
+                };
+                let iif = test_run_skb(&egress, &udp(10), &skb(iif), 1).is_ok();
+                let rig = Self {
+                    maps,
+                    egress,
+                    ingress,
+                    iif,
+                };
+                rig.set_ctl(|_| {});
+                Ok(rig)
+            }
+
+            /// The control entry of the tunnel: it measures, as `f` changes
+            /// that.
+            fn set_ctl(&self, f: impl FnOnce(&mut TunCtl)) {
+                let mut ctl = TunCtl {
+                    lease_ns: u64::MAX,
+                    flags: CF_MEASURE,
+                    ..TunCtl::default()
+                };
+                f(&mut ctl);
+                self.maps.set_ctl(IF, &ctl).unwrap();
+            }
+
+            /// `frame` out into the tunnel.
+            fn out(&self, frame: &[u8], meta: Meta) {
+                run(&self.egress, frame, meta);
+            }
+
+            /// `frame` back from the tunnel.
+            fn back(&self, frame: &[u8]) {
+                run(&self.ingress, frame, Meta::default());
+            }
+
+            /// The handshake of `flow` (the local end opens with the ISN
+            /// `isn`, [`RISN`] the other's), the window scale 7 both ways;
+            /// the frames out came in on `iif`.
+            pub(super) fn handshake(&self, flow: Flow, isn: u32, iif: u32) {
+                let meta = Meta {
+                    iif,
+                    ..Meta::default()
+                };
+                let mss = u16::try_from(MSS).unwrap();
+                self.out(&flow.out(&Seg::syn(isn, 0, TH_SYN, Some(7), mss)), meta);
+                let synack = Seg::syn(RISN, isn + 1, TH_SYN | TH_ACK, Some(7), mss);
+                self.back(&flow.back(&synack));
+                let ack = Seg {
+                    win: 502,
+                    ..Seg::data(isn + 1, 0)
+                };
+                self.out(&flow.out(&ack), meta);
+            }
+
+            /// `n` segments of `size` bytes from `seq` on, out: where the
+            /// next starts.
+            pub(super) fn data(&self, flow: Flow, seq: u32, n: u32, size: u32) -> u32 {
+                self.data_from(flow, seq, n, size, 0)
+            }
+
+            /// [`Rig::data`] of frames that came in on `iif`.
+            fn data_from(&self, flow: Flow, seq: u32, n: u32, size: u32, iif: u32) -> u32 {
+                let meta = Meta {
+                    iif,
+                    ..Meta::default()
+                };
+                for i in 0..n {
+                    self.out(&flow.out(&Seg::data(seq + i * size, size)), meta);
+                }
+                seq + n * size
+            }
+
+            /// A GSO packet of `payload` bytes from `seq` on, out, in
+            /// segments of `size` bytes.
+            fn gso(&self, flow: Flow, seq: u32, payload: u32, size: u32) {
+                let meta = Meta {
+                    gso_segs: payload.div_ceil(size),
+                    gso_size: size,
+                    ..Meta::default()
+                };
+                self.out(&flow.out(&Seg::data(seq, payload)), meta);
+            }
+
+            /// An ACK of `ack` back, the window `win` (raw), `options`.
+            pub(super) fn ack(&self, flow: Flow, ack: u32, win: u16, options: &[u8]) {
+                self.back(&flow.back(&Seg::ack(ack, win, options)));
+            }
+
+            /// The counters of the tunnel.
+            fn stat(&self) -> TunStat {
+                self.maps
+                    .stat(IF)
+                    .unwrap()
+                    .expect("the counters of the tunnel")
+            }
+
+            /// The entry of the connection of `key`.
+            fn find(&self, key: &ConnKey) -> Option<Conn> {
+                let conns = self.maps.conns().unwrap();
+                conns.into_iter().find(|(k, _)| k == key).map(|(_, c)| c)
+            }
+
+            /// The entry of `flow`.
+            fn conn(&self, flow: Flow) -> Conn {
+                self.find(&flow.key()).expect("the entry of the connection")
+            }
+
+            /// The sum in flight of all its entries, as the daemon takes it.
+            fn in_flight(&self) -> u32 {
+                let conns = self.maps.conns().unwrap();
+                conns.iter().map(|(_, c)| c.in_flight()).sum()
+            }
+        }
+
+        /// `test` on the blocks of each variant, with maps of their own.
+        fn variants(test: impl Fn(&Rig)) {
+            for access in Access::ALL {
+                println!("{access:?}");
+                test(&Rig::new(access, None));
+            }
+        }
+
+        /// The release of the running kernel.
+        fn release() -> String {
+            std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map(|r| r.trim().to_string())
+                .unwrap_or_default()
+        }
+
+        /// The verifier of the running kernel takes both blocks (each alone
+        /// in its program) with the capabilities of the service in the
+        /// variant of helpers, in the direct one where the probe of the
+        /// daemon finds it takes that, and with `CAP_PERFMON` in both. The
+        /// line `BPF pacer on …` says what it took and its statistics per
+        /// program (scripts/pi-kernels.sh shows it per kernel).
+        #[test]
+        #[ignore = "needs CAP_BPF and CAP_PERFMON"]
+        fn the_kernel_takes_the_blocks() {
+            let maps = restricted(KernelMaps::create).unwrap();
+            let direct = restricted(crate::sys::bpf::probe_direct).is_ok();
+            let mut lines = Vec::new();
+            for access in Access::ALL {
+                for perfmon in [false, true] {
+                    for direction in [Direction::Egress, Direction::Ingress] {
+                        let spec = HookSpec {
+                            access,
+                            ..HookSpec::measuring(direction)
+                        };
+                        let insns = program(&spec, &maps, None);
+                        let load = || crate::sys::bpf::load_stats(&insns, "test_pacer");
+                        let what = format!(
+                            "{direction:?} {access:?}{}",
+                            if perfmon { " + CAP_PERFMON" } else { "" }
+                        );
+                        match if perfmon {
+                            restricted_perfmon(load)
+                        } else {
+                            restricted(load)
+                        } {
+                            Ok((_, stats)) => lines.push(format!("{what}: {stats}")),
+                            Err(e) if access == Access::Direct && !perfmon && !direct => {
+                                lines.push(format!("{what}: refused, as every direct program"));
+                                assert!(e.contains("Permission denied"), "{what}: {e}");
+                            }
+                            Err(e) => panic!("{what}: {e}"),
+                        }
+                    }
+                }
+            }
+            // (Past the capture of the test's output: the console of
+            // scripts/pi-kernels.sh shows it.)
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "BPF pacer on {}: {}",
+                release(),
+                lines.join("; ")
+            );
+        }
+
+        /// A segment lost before the box (on the device's WiFi): the box
+        /// sees a gap, a hole, then the device's repair, which it never saw
+        /// before: a first sighting, not a retransmission
+        /// (`t_p1_lost_before_box`).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_segment_lost_before_the_box_is_first_seen_late() {
+            variants(|rig| {
+                let f = Flow::v4(40100);
+                let at = |i: u32| S0 + i * MSS;
+                rig.handshake(f, ISN, 0);
+                rig.data(f, at(0), 3, MSS);
+                rig.data(f, at(4), 6, MSS);
+                let c = rig.conn(f);
+                assert_eq!((c.holes, c.hole_lo0, c.hole_hi0), (HOLE0, at(3), at(4)));
+                rig.ack(f, at(3), 32768, &sack(&[(at(4), at(10))], true));
+                rig.data(f, at(3), 1, MSS);
+                let s = rig.stat();
+                assert_eq!((s.retrans_segs, s.late_segs), (0, 1), "a first sighting");
+                let c = rig.conn(f);
+                assert_eq!((c.holes, c.retrans), (0, 0), "the hole is filled");
+                rig.ack(f, at(10), 32768, &[]);
+                let s = rig.stat();
+                assert_eq!(
+                    (s.inflight, s.sent_segs, s.delivered),
+                    (0, 9, u64::from(10 * MSS)),
+                    "nothing in flight; 9 sent, 1 late"
+                );
+            });
+        }
+
+        /// Reordering before the box (0, 1, 3, 2, 4) is no retransmission;
+        /// two gaps at once take both slots, a third counts as `hole_full`
+        /// (its repair as a retransmission: an overcount the design
+        /// accepts); a segment in the middle of a hole splits it
+        /// (`t_p1_reorder_before_box`).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn reordering_before_the_box_is_no_retransmission() {
+            variants(|rig| {
+                let f = Flow::v4(40101);
+                rig.handshake(f, ISN, 0);
+                let send = |i: u32| {
+                    rig.data(f, S0 + i * MSS, 1, MSS);
+                };
+                [0, 1, 3, 2, 4].into_iter().for_each(send);
+                let s = rig.stat();
+                assert_eq!((s.retrans_segs, s.late_segs, rig.conn(f).holes), (0, 1, 0));
+                [5, 7, 9, 11].into_iter().for_each(send);
+                assert_eq!(
+                    (rig.conn(f).holes, rig.stat().hole_full),
+                    (HOLE0 | HOLE1, 1)
+                );
+                [8, 6].into_iter().for_each(send);
+                let s = rig.stat();
+                assert_eq!((s.late_segs, s.retrans_segs), (3, 0), "both holes");
+                send(10);
+                assert_eq!(rig.stat().retrans_segs, 1, "the gap not recorded");
+                send(16);
+                send(13);
+                let c = rig.conn(f);
+                let mut holes = [(c.hole_lo0, c.hole_hi0), (c.hole_lo1, c.hole_hi1)];
+                holes.sort_unstable();
+                let at = |i: u32| S0 + i * MSS;
+                assert_eq!(c.holes, HOLE0 | HOLE1);
+                assert_eq!(holes, [(at(12), at(13)), (at(14), at(16))], "split");
+                [12, 14, 15].into_iter().for_each(send);
+                let s = rig.stat();
+                assert_eq!((s.late_segs, s.retrans_segs, rig.conn(f).holes), (7, 1, 0));
+            });
+        }
+
+        /// A loss after the box: the device's repair is a segment seen
+        /// again, counted once per segment (a GSO repair of 3 counts 3; one
+        /// that grew by new data counts its old part)
+        /// (`t_p1_real_retrans`).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_repair_after_the_box_counts_per_segment() {
+            variants(|rig| {
+                let f = Flow::v4(40102);
+                let at = |i: u32| S0 + i * MSS;
+                rig.handshake(f, ISN, 0);
+                rig.data(f, at(0), 10, MSS);
+                rig.ack(f, at(3), 32768, &sack(&[(at(4), at(10))], true));
+                rig.data(f, at(3), 1, MSS);
+                let s = rig.stat();
+                assert_eq!(
+                    (s.retrans_segs, s.late_segs, rig.conn(f).retrans),
+                    (1, 0, 1)
+                );
+                rig.gso(f, at(4), 3000, 1000);
+                let s = rig.stat();
+                assert_eq!(s.retrans_segs, 4, "a GSO repair of 3 segments");
+                assert_eq!(s.inflight, 0, "all SACKed, the repairs add nothing");
+                rig.gso(f, at(9), 2 * MSS, MSS);
+                let s = rig.stat();
+                assert_eq!((s.retrans_segs, s.sent_segs), (5, 11), "1 old, 1 new");
+                assert_eq!(rig.conn(f).snd_nxt, at(11));
+            });
+        }
+
+        /// D-SACK blocks (RFC 2883) are counted: a first block below the
+        /// ACK, or one inside the second block; a plain SACK is none; they
+        /// move no right edge (`t_p1_dsack`).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn d_sack_blocks_are_counted() {
+            variants(|rig| {
+                let f = Flow::v4(40103);
+                let at = |i: u32| S0 + i * MSS;
+                rig.handshake(f, ISN, 0);
+                rig.data(f, at(0), 20, MSS);
+                rig.ack(f, at(5), 32768, &sack(&[(at(2), at(3))], true));
+                assert_eq!(rig.stat().dsack_segs, 1, "below the ACK");
+                let blocks = [(at(8), at(9)), (at(7), at(12))];
+                rig.ack(f, at(5), 32768, &sack(&blocks, true));
+                assert_eq!(rig.stat().dsack_segs, 2, "inside the second block");
+                let blocks = [(at(13), at(15)), (at(7), at(12))];
+                rig.ack(f, at(5), 32768, &sack(&blocks, true));
+                assert_eq!(rig.stat().dsack_segs, 2, "a plain SACK");
+                rig.ack(f, at(5), 32768, &sack(&[(at(1), at(4))], false));
+                assert_eq!(rig.stat().dsack_segs, 5, "3 segments, no timestamps");
+                assert_eq!(rig.conn(f).sack_hi, at(15));
+            });
+        }
+
+        /// A SACK loss episode and its repair: the tunnel's sum stays
+        /// `snd_nxt - max(ACK, highest SACK)` of each connection (a byte
+        /// leaves once: the repair's cumulative ACK over SACKed bytes moves
+        /// nothing), the sum of the entries the same, and returns to the
+        /// true in flight (`t_p1_sack_episode`).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_sum_in_flight_follows_a_loss_episode() {
+            variants(|rig| {
+                let f = Flow::v4(40104);
+                let other = Flow::v4(40105);
+                let at = |i: u32| S0 + i * MSS;
+                rig.handshake(f, ISN, 0);
+                rig.handshake(other, 70000, 0);
+                let mut nxt = rig.data(f, at(0), 30, MSS);
+                rig.data(other, 70001, 10, MSS);
+                let step = |what: &str, segments: u32| {
+                    let want = (segments + 10) * MSS;
+                    let sum = rig.stat().inflight;
+                    assert_eq!((sum, rig.in_flight()), (i64::from(want), want), "{what}");
+                };
+                rig.ack(f, at(4), 32768, &[]);
+                step("ACK 4", 26);
+                for hi in [6, 12, 20, 30] {
+                    rig.ack(f, at(4), 32768, &sack(&[(at(5), at(hi))], true));
+                    step(&format!("SACK up to {hi}"), 30 - hi);
+                }
+                nxt = rig.data(f, nxt, 5, MSS);
+                step("5 new", 5);
+                rig.data(f, at(4), 1, MSS);
+                step("the repair", 5);
+                rig.ack(f, at(30), 32768, &[]);
+                step("its cumulative ACK", 5);
+                rig.ack(f, nxt, 32768, &[]);
+                step("all acked", 0);
+                let s = rig.stat();
+                assert_eq!((s.retrans_segs, s.delivered), (1, u64::from(35 * MSS)));
+                assert_eq!(rig.conn(f).m, nxt);
+            });
+        }
+
+        /// While the tunnel only measures, the edge the sender sees is the
+        /// receiver's: `re_adv` follows the highest, also past the
+        /// receiver's own shrink, and the box never takes a connection over
+        /// (`ST_OURS`); every ACK passes as it was (the part of
+        /// `t_p1_fail_open_and_back` for measuring).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn while_measuring_the_edge_is_the_receiver_s() {
+            variants(|rig| {
+                let f = Flow::v4(40106);
+                rig.handshake(f, ISN, 0);
+                rig.data(f, S0, 120, MSS);
+                let windows = (50..56)
+                    .map(|i| (i, 300))
+                    .chain((56..62).zip([400, 800, 1200, 1600, 2000, 300]));
+                let mut edge = ISN + 64240 + 1;
+                for (i, win) in windows {
+                    let ack = S0 + i * MSS;
+                    rig.ack(f, ack, win, &[]);
+                    edge = edge.max(ack + (u32::from(win) << 7));
+                    let c = rig.conn(f);
+                    assert_eq!(c.re_adv, edge, "ACK {i}, window {win}");
+                    assert_eq!(c.state & (ST_CTRL | ST_OURS), ST_CTRL, "ACK {i}");
+                }
+            });
+        }
+
+        /// The payload of the box's own sockets and that of forwarded
+        /// frames (and those of them with a socket: test runs give every
+        /// frame one), what is no TCP, ACKs of connections not tracked; the
+        /// interface the daemon names is the box's own too
+        /// (`t_p1_counters`; kernels before 6.1 take no interface a frame
+        /// came in on in a test run: its own frames only).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_box_s_own_and_forwarded_frames_are_told_apart() {
+            variants(|rig| {
+                let own = Flow::v4(40107);
+                rig.handshake(own, ISN, 0);
+                rig.data(own, S0, 2, MSS);
+                rig.out(&udp(300), Meta::default());
+                let stranger = Flow {
+                    local: SocketAddr::new(Ipv4Addr::new(10, 0, 1, 99).into(), 1234),
+                    ..own
+                };
+                let ack = Seg {
+                    seq: 1,
+                    ..Seg::ack(1, 100, &[])
+                };
+                rig.back(&stranger.back(&ack));
+                let s = rig.stat();
+                assert_eq!((s.own_bytes, s.fwd_bytes), (u64::from(2 * MSS), 0));
+                assert_eq!(
+                    (s.nontcp_bytes, s.unk_acks, s.sk_fwd),
+                    (14 + 20 + 8 + 300, 1, 0)
+                );
+                assert_eq!(rig.conn(own).flags & CN_OWN, CN_OWN);
+                if !rig.iif {
+                    return;
+                }
+                let fwd = Flow {
+                    local: SocketAddr::new(Ipv4Addr::new(10, 0, 1, 2).into(), 40108),
+                    ..own
+                };
+                rig.handshake(fwd, ISN, 7);
+                rig.data_from(fwd, S0, 3, MSS, 7);
+                let s = rig.stat();
+                assert_eq!(
+                    (s.own_bytes, s.fwd_bytes),
+                    (u64::from(2 * MSS), u64::from(3 * MSS))
+                );
+                assert_eq!(s.sk_fwd, 5, "2 of the handshake, 3 of data");
+                assert_eq!(rig.conn(fwd).flags & CN_OWN, 0);
+                // The interface the daemon names (`own_iif`).
+                rig.set_ctl(|c| c.own_iif = 9);
+                let third = Flow {
+                    local: SocketAddr::new(Ipv4Addr::new(10, 0, 1, 3).into(), 40109),
+                    ..own
+                };
+                rig.handshake(third, ISN, 9);
+                rig.data_from(third, S0, 1, MSS, 9);
+                rig.data_from(fwd, S0 + 3 * MSS, 1, MSS, 7);
+                let s = rig.stat();
+                assert_eq!(
+                    (s.own_bytes, s.fwd_bytes),
+                    (u64::from(3 * MSS), u64::from(4 * MSS))
+                );
+                assert_eq!(s.sk_fwd, 6);
+                assert_eq!(rig.conn(third).flags & CN_OWN, CN_OWN);
+            });
+        }
+
+        /// An entry evicted from the LRU hash leaves its bytes in the sum of
+        /// the tunnel; the sum of the entries the daemon reads tells it the
+        /// bias, which the programs then take off the tunnel's in flight
+        /// (`t_p1_reconcile`).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn an_evicted_connection_leaves_its_bytes_in_the_sum() {
+            variants(|rig| {
+                let flows: Vec<(Flow, u32)> = (0..5_u16)
+                    .map(|i| (Flow::v4(40110 + i), ISN + u32::from(i) * 100_000))
+                    .collect();
+                for (i, &(f, isn)) in (0..).zip(&flows) {
+                    rig.handshake(f, isn, 0);
+                    rig.data(f, isn + 1, 3 + i, MSS);
+                }
+                rig.maps.evict(&flows[2].0.key()).unwrap();
+                let s = rig.stat();
+                assert_eq!(s.inflight, i64::from(25 * MSS));
+                assert_eq!(rig.maps.conns().unwrap().len(), 4);
+                assert_eq!(s.inflight - i64::from(rig.in_flight()), i64::from(5 * MSS));
+                rig.set_ctl(|c| c.bias = i64::from(5 * MSS));
+                rig.ack(flows[0].0, S0 + MSS, 32768, &[]);
+                let s = rig.stat();
+                assert_eq!((s.fsum, s.fcnt), (u64::from(19 * MSS), 1));
+                assert_eq!((s.ep0, s.fmax0), (0, i64::from(19 * MSS)));
+            });
+        }
+
+        /// The round trip of a connection whose segments come in trains a
+        /// few ms apart is timed from the first train until its ACK (one
+        /// sample per round); a timed segment not acked for 4 s gives way
+        /// to new data (`t_p1_rtt_trains`). It sleeps 4 s per variant.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_round_trip_is_timed_from_its_first_train() {
+            variants(|rig| {
+                let f = Flow::v4(40112);
+                let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+                let mark = || rig.conn(f).rtt_mark;
+                rig.handshake(f, ISN, 0);
+                let n1 = rig.data(f, S0, 2, MSS);
+                let m0 = mark();
+                assert_eq!(m0 >> 32, u64::from(S0 + MSS), "the first segment");
+                sleep(3);
+                let n2 = rig.data(f, n1, 2, MSS);
+                sleep(3);
+                let n3 = rig.data(f, n2, 2, MSS);
+                assert_eq!(mark(), m0, "kept across trains 3 ms apart");
+                rig.ack(f, S0 + 2 * MSS, 32768, &[]);
+                let s = rig.stat();
+                let us = s.rtt_sum * 1024 / 1000;
+                assert_eq!(s.rtt_cnt, 1);
+                assert!((6000..1_000_000).contains(&us), "{us} µs");
+                assert_eq!(mark(), 0, "cleared by its ACK");
+                let n4 = rig.data(f, n3, 1, MSS);
+                assert_eq!(mark() >> 32, u64::from(n3 + MSS), "the next round");
+                rig.ack(f, n4, 32768, &[]);
+                assert_eq!(rig.stat().rtt_cnt, 2);
+                let n5 = rig.data(f, n4, 1, MSS);
+                let m1 = mark();
+                sleep(500);
+                let n6 = rig.data(f, n5, 1, MSS);
+                assert_eq!((m1 >> 32, mark()), (u64::from(n4 + MSS), m1), "kept 0.5 s");
+                sleep(3600);
+                rig.data(f, n6, 1, MSS);
+                assert_eq!(mark() >> 32, u64::from(n6 + MSS), "4.1 s: given up");
+                assert_eq!(rig.stat().rtt_cnt, 2, "no sample of it");
+            });
+        }
+
+        /// A RST ends a connection, its entry goes, its bytes leave the
+        /// sum; a FIN counts one byte, its ACK ends the connection
+        /// (`t_rst_fin`).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_reset_or_an_acked_fin_ends_a_connection() {
+            variants(|rig| {
+                let f = Flow::v4(40003);
+                rig.handshake(f, ISN, 0);
+                rig.data(f, S0, 5, MSS);
+                rig.ack(f, S0 + MSS, 32768, &[]);
+                let rst = Seg {
+                    flags: TH_RST,
+                    ..Seg::ack(0, 0, &[])
+                };
+                rig.back(&f.back(&rst));
+                assert_eq!(rig.find(&f.key()), None, "its entry goes");
+                assert_eq!(rig.stat().inflight, 0);
+                let g = Flow::v4(40004);
+                rig.handshake(g, ISN, 0);
+                let nxt = rig.data(g, S0, 2, MSS);
+                let fin = Seg {
+                    flags: TH_ACK | TH_FIN,
+                    ..Seg::data(nxt, 0)
+                };
+                rig.out(&g.out(&fin), Meta::default());
+                assert_eq!(rig.conn(g).snd_nxt, nxt + 1);
+                assert_eq!(rig.stat().inflight, i64::from(2 * MSS + 1));
+                rig.ack(g, nxt + 1, 32768, &[]);
+                assert_eq!(rig.conn(g).state & ST_DONE, ST_DONE);
+                assert_eq!(rig.stat().inflight, 0);
+            });
+        }
+
+        /// The payload of a GSO packet by the length of the skb (its IP
+        /// header may say one segment); the padding of a short ACK is no
+        /// payload; a connection whose handshake the box did not see is
+        /// made mid-stream, counted, never controlled
+        /// (`t_gso_padding_paceonly`).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn gso_padding_and_connections_made_mid_stream() {
+            variants(|rig| {
+                let f = Flow::v4(40005);
+                rig.handshake(f, ISN, 0);
+                let mut gso = f.out(&Seg::data(S0, 3000));
+                gso[16..18].copy_from_slice(&(20u16 + 20 + 1000).to_be_bytes());
+                let meta = Meta {
+                    gso_segs: 3,
+                    gso_size: 1000,
+                    ..Meta::default()
+                };
+                rig.out(&gso, meta);
+                assert_eq!((rig.conn(f).snd_nxt, rig.stat().sent_segs), (S0 + 3000, 3));
+                let mut ack = f.back(&Seg::ack(S0 + 1000, 32768, &[]));
+                ack.resize(60, 0);
+                rig.back(&ack);
+                let c = rig.conn(f);
+                assert_eq!(
+                    (c.snd_una, c.credit),
+                    (S0 + 1000, 0),
+                    "padding is no payload"
+                );
+                let p = Flow {
+                    local: SocketAddr::new(Ipv4Addr::new(10, 0, 1, 9).into(), 41000),
+                    ..f
+                };
+                let data = Seg {
+                    seq: 77,
+                    ack: 5,
+                    flags: TH_ACK,
+                    ..Seg::data(77, MSS)
+                };
+                rig.out(&p.out(&data), Meta::default());
+                let ack = Seg {
+                    seq: 5,
+                    ..Seg::ack(77 + MSS, 32768, &[])
+                };
+                rig.back(&p.back(&ack));
+                let c = rig.conn(p);
+                assert_eq!((c.flags & CN_PACEONLY, c.state & ST_CTRL), (CN_PACEONLY, 0));
+                let s = rig.stat();
+                assert_eq!((s.paceonly_bytes, s.paceonly_new), (u64::from(MSS), 1));
+                assert_eq!((c.m, s.inflight), (77 + MSS, 2000), "the other's 2000 B");
+            });
+        }
+
+        /// A device on the other side connects to one behind the box over
+        /// IPv6: the SYN comes from the tunnel (`t_local_server_ipv6`).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_device_behind_the_box_serves_over_ipv6() {
+            variants(|rig| {
+                let ip = |last: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 4, last));
+                let f = Flow {
+                    local: SocketAddr::new(ip(1), 445),
+                    remote: SocketAddr::new(ip(2), 50000),
+                };
+                rig.back(&f.back(&Seg {
+                    win: 64800,
+                    ..Seg::syn(7000, 0, TH_SYN, Some(8), 1420)
+                }));
+                rig.out(
+                    &f.out(&Seg {
+                        win: 64800,
+                        ..Seg::syn(300, 7001, TH_SYN | TH_ACK, Some(7), 1420)
+                    }),
+                    Meta::default(),
+                );
+                let c = rig.conn(f);
+                assert_eq!((c.hs_in, c.hs_out), (HS_SYN | HS_WS, HS_SYNACK | HS_WS));
+                assert_eq!(
+                    (c.rshift, c.mss, c.mss_in, c.syn_win),
+                    (8, 1420, 1420, 64800)
+                );
+                let nxt = rig.data(f, 301, 8, 1420);
+                let ack = Seg {
+                    seq: 7001,
+                    ..Seg::ack(301 + 1420, 8000, &[])
+                };
+                rig.back(&f.back(&ack));
+                assert_eq!(rig.stat().inflight, i64::from(nxt - 301 - 1420));
+            });
+        }
+
+        /// Without the daemon nothing is counted and no entry made: no
+        /// control entry, its flags 0, or its lease lapsed; then renewed,
+        /// counted, and lapsed again, no more (`t_lease`, as the blocks
+        /// that only measure have it).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn without_the_daemon_nothing_is_counted() {
+            variants(|rig| {
+                let lapsed = TunCtl {
+                    lease_ns: 1,
+                    flags: CF_MEASURE,
+                    ..TunCtl::default()
+                };
+                let off = TunCtl {
+                    lease_ns: u64::MAX,
+                    ..TunCtl::default()
+                };
+                let f = Flow::v4(40020);
+                for (what, ctl) in [("none", None), ("off", Some(off)), ("lapsed", Some(lapsed))] {
+                    rig.maps.forget(IF).unwrap();
+                    if let Some(ctl) = ctl {
+                        rig.maps.set_ctl(IF, &ctl).unwrap();
+                    }
+                    rig.handshake(f, ISN, 0);
+                    rig.data(f, S0, 4, MSS);
+                    rig.ack(f, S0 + MSS, 32768, &[]);
+                    rig.out(&udp(100), Meta::default());
+                    assert_eq!(rig.maps.stat(IF), Ok(None), "{what}");
+                    assert_eq!(rig.maps.conns().map(|c| c.len()), Ok(0), "{what}");
+                }
+                rig.set_ctl(|_| {});
+                rig.handshake(f, ISN, 0);
+                rig.data(f, S0, 4, MSS);
+                let before = rig.stat();
+                assert_eq!(before.sent, u64::from(4 * MSS));
+                rig.set_ctl(|c| c.lease_ns = 1);
+                rig.ack(f, S0 + MSS, 32768, &[]);
+                rig.data(f, S0 + 4 * MSS, 1, MSS);
+                assert_eq!(rig.stat(), before);
+            });
+        }
+
+        /// What the daemon writes the programs read where it puts it (the
+        /// generation, the epoch: its slot of the counters), what they
+        /// write it finds (`interfaces`); a tunnel it forgets has no
+        /// entries left and counts nothing, its connections stay until
+        /// they age out.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_daemon_and_the_programs_agree_on_the_maps() {
+            variants(|rig| {
+                rig.set_ctl(|c| {
+                    c.generation = 5;
+                    c.epoch = 7;
+                });
+                let f = Flow::v4(40030);
+                rig.handshake(f, ISN, 0);
+                rig.data(f, S0, 2, MSS);
+                let c = rig.conn(f);
+                assert_eq!((c.gen_seen, c.act_epoch), (5, 7));
+                rig.ack(f, S0 + MSS, 32768, &[]);
+                let s = rig.stat();
+                assert_eq!((s.act, s.act_own, s.rtt_cnt), (1, 1, 1));
+                assert_eq!((s.ep1, s.fmax1, s.rtt_min1), (7, i64::from(MSS), s.rtt_sum));
+                assert_eq!((s.ep0, s.fmax0, s.rtt_max1), (0, 0, s.rtt_sum));
+                assert_eq!(rig.maps.interfaces(), Ok(BTreeSet::from([IF])));
+                rig.maps.forget(IF).unwrap();
+                assert_eq!(rig.maps.interfaces(), Ok(BTreeSet::new()));
+                rig.data(f, S0 + 2 * MSS, 1, MSS);
+                assert_eq!(rig.maps.stat(IF), Ok(None));
+                assert_eq!(rig.conn(f).snd_nxt, S0 + 2 * MSS);
+            });
+        }
+
+        /// The VLAN of a frame (its tag in the metadata, as the bridge
+        /// leaves it) keys its connection.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_vlan_of_a_frame_keys_its_connection() {
+            for access in Access::ALL {
+                println!("{access:?}");
+                let rig = Rig::new(access, Some(30));
+                let f = Flow::v4(40040);
+                rig.handshake(f, ISN, 0);
+                rig.data(f, S0, 2, MSS);
+                rig.ack(f, S0 + MSS, 32768, &[]);
+                let conns = rig.maps.conns().unwrap();
+                let tagged = ConnKey::new(IF, 30, f.local, f.remote);
+                assert_eq!(conns.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [tagged]);
+                assert_eq!(conns[0].1.snd_una, S0 + MSS);
+            }
+        }
+
+        /// The TCP header behind IPv4 options (a router alert) is found, in
+        /// both directions.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn tcp_behind_ipv4_options_is_found() {
+            variants(|rig| {
+                let f = Flow::v4(40050);
+                let with_options = |mut frame: Vec<u8>| {
+                    frame.splice(34..34, [0x94, 4, 0, 0]);
+                    frame[14] = 0x46;
+                    let len = u16::from_be_bytes([frame[16], frame[17]]) + 4;
+                    frame[16..18].copy_from_slice(&len.to_be_bytes());
+                    frame
+                };
+                let mss = u16::try_from(MSS).unwrap();
+                let syn = Seg::syn(ISN, 0, TH_SYN, Some(7), mss);
+                rig.out(&with_options(f.out(&syn)), Meta::default());
+                let synack = Seg::syn(RISN, S0, TH_SYN | TH_ACK, Some(7), mss);
+                rig.back(&with_options(f.back(&synack)));
+                rig.out(&with_options(f.out(&Seg::data(S0, MSS))), Meta::default());
+                rig.back(&with_options(f.back(&Seg::ack(S0 + MSS, 32768, &[]))));
+                let c = rig.conn(f);
+                assert_eq!(
+                    (c.hs_out, c.hs_in, c.mss),
+                    (HS_SYN | HS_WS, HS_SYNACK | HS_WS, mss)
+                );
+                assert_eq!((c.snd_nxt, c.snd_una), (S0 + MSS, S0 + MSS));
+                assert_eq!(rig.stat().delivered, u64::from(MSS));
+            });
+        }
+
+        /// A fragment of IPv4 (the first, a later one) counts as no TCP.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_fragment_is_no_tcp() {
+            variants(|rig| {
+                let f = Flow::v4(40060);
+                rig.handshake(f, ISN, 0);
+                let mut len = 0;
+                for flags_offset in [0x2000_u16, 185] {
+                    let mut frame = f.out(&Seg::data(S0, MSS));
+                    frame[20..22].copy_from_slice(&flags_offset.to_be_bytes());
+                    rig.out(&frame, Meta::default());
+                    len += frame.len();
+                }
+                let s = rig.stat();
+                assert_eq!((s.nontcp_bytes, s.sent), (u64::try_from(len).unwrap(), 0));
+                assert_eq!(rig.conn(f).snd_nxt, S0);
+            });
+        }
+
+        /// The window scale of a SYN is read where its option ends the
+        /// header and the frame (3 bytes); one above 14 is taken as 14 (RFC
+        /// 7323).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_window_scale_that_ends_a_syn_is_read() {
+            variants(|rig| {
+                for (port, ws, shift) in [(40070, 9, 9), (40071, 15, 14)] {
+                    let f = Flow::v4(port);
+                    let options = |ws| vec![2, 4, 0x05, 0xa8, 4, 2, 1, 1, 1, 3, 3, ws];
+                    let syn = Seg {
+                        options: options(6),
+                        ..Seg::syn(ISN, 0, TH_SYN, None, 0)
+                    };
+                    rig.out(&f.out(&syn), Meta::default());
+                    let synack = Seg {
+                        options: options(ws),
+                        ..Seg::syn(RISN, S0, TH_SYN | TH_ACK, None, 0)
+                    };
+                    rig.back(&f.back(&synack));
+                    let c = rig.conn(f);
+                    assert_eq!((c.hs_out, c.hs_in), (HS_SYN | HS_WS, HS_SYNACK | HS_WS));
+                    assert_eq!((c.rshift, c.mss, c.mss_in), (shift, 1448, 1448), "{ws}");
+                }
+            });
+        }
+    }
 }
