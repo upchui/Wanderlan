@@ -40,6 +40,11 @@
 //!   nftables saw it before a trunk translated it);
 //! * clamping the MSS of TCP SYNs on a tunnel ([`super::mss`]; the copies
 //!   of the split are fragments, never clamped);
+//! * the measuring of the pacer on a tunnel, the data outgoing
+//!   ([`super::pace`]), the ACKs incoming ([`super::win`]): after every
+//!   block that drops (a frame dropped is not counted) and after the MSS
+//!   clamping (the MSS it sees is the one that holds); it never changes or
+//!   drops a frame;
 //! * the hash from which a tunnel through NAT picks its source port,
 //!   outgoing ([`super::nat`]): after every block that may still drop or
 //!   change the frame, for every part of the split;
@@ -54,9 +59,10 @@
 //!   network; it never changes or drops a frame.
 //!
 //! The programs of an uplink and of the ports of a breakout refer to the
-//! maps of the learned endpoints and of the IPv6 routers: in the code
-//! placeholders (so the program and its hash are the same for every
-//! daemon), the daemon's maps put in where it is loaded ([`load`]).
+//! maps of the learned endpoints and of the IPv6 routers, those of a tunnel
+//! to the maps of the pacer: in the code placeholders (so the program and
+//! its hash are the same for every daemon), the daemon's maps put in where
+//! it is loaded ([`load`]).
 //!
 //! The rare ways of the blocks count into a map of the daemon
 //! ([`HookSpec::count`], [`count`]): a frame split, a Packet Too Big sent,
@@ -107,9 +113,11 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 
 use super::bpf::*;
 use super::hook::{Count, HookSpec};
+use super::pacer::PacerFds;
 use super::tc::{Direction, TcAction};
 use super::{
-    breakout_hook, dhcp, ecn, frag, learn, mss, nat, neigh, prio, rehash, split, storm, vlan,
+    breakout_hook, dhcp, ecn, frag, learn, mss, nat, neigh, pace, prio, rehash, split, storm, vlan,
+    win,
 };
 
 /// The program for `spec` (the map of the learned endpoints a placeholder,
@@ -174,6 +182,14 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     if let Some(clamp) = spec.mss {
         let next = a.label();
         mss::emit(&mut a, spec.access, clamp, spec.direction, next, drop);
+        a.bind(next);
+    }
+    if spec.pacer {
+        let next = a.label();
+        match spec.direction {
+            Direction::Egress => pace::emit(&mut a, spec.access, next),
+            Direction::Ingress => win::emit(&mut a, spec.access, next),
+        }
         a.bind(next);
     }
     if spec.nat.is_some() {
@@ -286,6 +302,8 @@ pub struct Maps<'a> {
     pub storm: Option<BorrowedFd<'a>>,
     /// The maps of the devices ([`super::neigh`]).
     pub neigh: Option<NeighMaps<'a>>,
+    /// The maps of the pacer of the tunnels ([`super::pacer`]).
+    pub pacer: Option<PacerFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -304,8 +322,10 @@ pub struct NeighMaps<'a> {
 /// learned endpoints where the spec learns where clients are, that of the
 /// IPv6 routers where it learns them or diverts IPv6 to them
 /// ([`breakout_hook::uses_routers6`]), that of the counters where it counts
-/// ([`counts`]), those of the devices where it learns them. The error says
-/// why not, also where the program is too
+/// ([`counts`]), those of the devices where it learns them, those of the
+/// pacer where it measures (the maps its code refers to: not
+/// [`super::pacer::STATE_MAP`] yet). The error says why not, also where the
+/// program is too
 /// large for the jumps of BPF: refused then, as one the verifier finds too
 /// complex ([`LoadError::too_large`]), so that its helper variant (smaller)
 /// is tried, and the reduced spec of a tunnel after that.
@@ -356,6 +376,17 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_NEIGH, m.addresses.as_raw_fd()));
         fds.push((MAP_DHCP_SEEN, m.requests.as_raw_fd()));
         fds.push((MAP_DHCP_SCRATCH, m.scratch.as_raw_fd()));
+    }
+    if spec.pacer {
+        let Some(m) = maps.pacer else {
+            return Err(LoadError::other(
+                "load the BPF program: it measures for the pacer, but has no maps for that".into(),
+            ));
+        };
+        fds.push((MAP_CONN, m.conn.as_raw_fd()));
+        fds.push((MAP_TUN_CTL, m.ctl.as_raw_fd()));
+        fds.push((MAP_TUN_STAT, m.stat.as_raw_fd()));
+        fds.push((MAP_TUN_ZEROS, m.zeros.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -857,6 +888,44 @@ mod tests {
             breakout: every,
             ..HookSpec::new(Direction::Egress)
         });
+        // The measuring of the pacer: alone, after the MSS (every tunnel,
+        // both ways), after every other block of a tunnel (incoming: the
+        // routers of a breakout, learning the devices). Only on a tunnel:
+        // with the blocks of every interface at once (above) the verifier
+        // of 6.6 gives up on the program (more than 10^6 instructions).
+        for direction in [Direction::Ingress, Direction::Egress] {
+            out.push(HookSpec {
+                pacer: true,
+                ..HookSpec::new(direction)
+            });
+            out.push(HookSpec {
+                mss: Some(MSS),
+                pacer: true,
+                ..HookSpec::new(direction)
+            });
+        }
+        out.push(HookSpec {
+            mss: Some(MSS),
+            breakout: BreakoutHook {
+                learn6: trunk_in(0).learn6,
+                ..BreakoutHook::default()
+            },
+            neigh: Some(Neigh { untagged_vid: None }),
+            pacer: true,
+            ..HookSpec::new(Direction::Ingress)
+        });
+        out.push(HookSpec {
+            split: split(true),
+            dhcp: dhcp(),
+            mss: Some(MSS),
+            nat: Some(51822),
+            frag: Some(1446),
+            storm: Some(storm(true)),
+            prio: prio(true),
+            breakout: tunnel_out(),
+            pacer: true,
+            ..HookSpec::new(Direction::Egress)
+        });
         // Learning the devices: alone (a trunk port without a PVID, a
         // tunnel), after the VLAN rules and the breakouts of a trunk port
         // (its PVID 30), after the MSS and the routers of a tunnel.
@@ -957,6 +1026,34 @@ mod tests {
             .filter(|i| i.code == ALU64 | MOV | K && i.regs & 0x0f == R0)
             .map(|i| i.imm)
             .collect()
+    }
+
+    /// The measuring of the pacer comes after the MSS clamping (it sees the
+    /// MSS that holds) and before the hash of the source port through NAT,
+    /// both ways.
+    #[test]
+    fn the_pacer_measures_after_the_mss_clamping_and_before_nat() {
+        for direction in [Direction::Ingress, Direction::Egress] {
+            let insns = program(&HookSpec {
+                mss: Some(MSS),
+                nat: (direction == Direction::Egress).then_some(51822),
+                pacer: true,
+                ..HookSpec::new(direction)
+            });
+            let at = |f: &dyn Fn(&Insn) -> bool| -> Vec<usize> {
+                (0..insns.len()).filter(|&at| f(&insns[at])).collect()
+            };
+            let call = |helper: i32| at(&|i| i.code == JMP | CALL && i.imm == helper);
+            let mss = call(L4_CSUM_REPLACE);
+            let gate = at(&|i| i.code == LD | IMM | Size::DW as u8 && i.imm == MAP_TUN_CTL);
+            let counts = at(&|i| i.code == STX | ATOMIC | Size::DW as u8);
+            assert!(!mss.is_empty() && !gate.is_empty() && !counts.is_empty());
+            assert!(mss.last() < gate.first(), "{direction:?}");
+            if direction == Direction::Egress {
+                let nat = call(GET_HASH_RECALC);
+                assert!(!nat.is_empty() && counts.last() < nat.first());
+            }
+        }
     }
 
     #[test]
@@ -1378,12 +1475,12 @@ mod tests {
     }
 
     /// The helpers that do not write onto the stack (they may read it):
-    /// map lookup and update, ktime, a random number, store bytes, l4
-    /// checksum, clone redirect, VLAN push and pop, redirect, csum diff,
+    /// map lookup, update and delete, ktime, a random number, store bytes,
+    /// l4 checksum, clone redirect, VLAN push and pop, redirect, csum diff,
     /// get hash, change tail, clear the hash, set hash, adjust room, l3
     /// checksum.
-    const READ_ONLY: [i32; 17] = [
-        1, 2, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50,
+    const READ_ONLY: [i32; 18] = [
+        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50,
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
@@ -1712,7 +1809,7 @@ mod tests {
         match helper {
             KTIME_GET_NS | GET_PRANDOM_U32 => 0,
             SKB_VLAN_POP | GET_HASH_RECALC | SET_HASH_INVALID => 1,
-            MAP_LOOKUP_ELEM | REDIRECT | SET_HASH => 2,
+            MAP_LOOKUP_ELEM | MAP_DELETE_ELEM | REDIRECT | SET_HASH => 2,
             CLONE_REDIRECT | SKB_VLAN_PUSH | SKB_CHANGE_TAIL => 3,
             MAP_UPDATE_ELEM | SKB_LOAD_BYTES | SKB_ADJUST_ROOM => 4,
             SKB_STORE_BYTES | L3_CSUM_REPLACE | L4_CSUM_REPLACE | CSUM_DIFF => 5,
@@ -1849,11 +1946,15 @@ mod tests {
                         // stack.)
                         Some(Reg::Map(MAP_DHCP_SEEN)) => (16, 0),
                         Some(Reg::Map(MAP_DHCP_SCRATCH)) => (4, 0),
+                        // (The values of the pacer are made from those of
+                        // its zeros, not on the stack.)
+                        Some(Reg::Map(MAP_CONN)) => (44, 0),
+                        Some(Reg::Map(MAP_TUN_CTL | MAP_TUN_STAT | MAP_TUN_ZEROS)) => (4, 0),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
                         SKB_STORE_BYTES | CSUM_DIFF => vec![(3, len(4))],
-                        MAP_LOOKUP_ELEM => vec![(2, key)],
+                        MAP_LOOKUP_ELEM | MAP_DELETE_ELEM => vec![(2, key)],
                         MAP_UPDATE_ELEM if value == 0 => vec![(2, key)],
                         MAP_UPDATE_ELEM => vec![(2, key), (3, value)],
                         _ => Vec::new(),
@@ -1931,15 +2032,19 @@ mod tests {
             DHCP_VALUE_SIZE, LEARN_MAP, LEARN_MAP_SIZE, NEIGH_KEY_SIZE, NEIGH_MAP, NEIGH_MAP_SIZE,
             NEIGH_VALUE_SIZE, ROUTERS6_MAP, ROUTERS6_MAP_SIZE,
         };
+        use crate::sys::pacer::{CF_MEASURE, KernelMaps, PacerMaps as _, TunCtl};
         use crate::sys::storm::{STORM_KEY_SIZE, STORM_MAP, STORM_MAP_SIZE, STORM_VALUE_SIZE};
 
-        /// The maps of a daemon, twice (a program takes any of them).
+        /// The maps of a daemon, twice (a program takes any of them); the
+        /// pacer of the tunnels measures (on the interface of a test run,
+        /// the loopback one).
         struct DaemonMaps {
             learn: [Map; 2],
             routers: [Map; 2],
             count: [Map; 2],
             storm: [Map; 2],
             neigh: [[Map; 3]; 2],
+            pacer: [KernelMaps; 2],
         }
 
         impl DaemonMaps {
@@ -1969,6 +2074,16 @@ mod tests {
                             Map::percpu_array(DHCP_SCRATCH_MAP, DHCP_VALUE_SIZE, 1).unwrap(),
                         ]
                     }),
+                    pacer: [(), ()].map(|()| {
+                        let maps = KernelMaps::create().unwrap();
+                        let ctl = TunCtl {
+                            lease_ns: u64::MAX,
+                            flags: CF_MEASURE,
+                            ..TunCtl::default()
+                        };
+                        maps.set_ctl(1, &ctl).unwrap();
+                        maps
+                    }),
                 }
             }
 
@@ -1991,6 +2106,7 @@ mod tests {
                     count: counts(spec).then(|| self.count[k].fd()),
                     storm: spec.storm.is_some().then(|| self.storm[k].fd()),
                     neigh: spec.neigh.is_some().then(|| self.neigh(k)),
+                    pacer: spec.pacer.then(|| self.pacer[k].fds()),
                 }
             }
         }
@@ -2009,6 +2125,7 @@ mod tests {
                     count: Some(maps.count[0].fd()),
                     storm: Some(maps.storm[0].fd()),
                     neigh: Some(maps.neigh(0)),
+                    pacer: Some(maps.pacer[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -2020,6 +2137,7 @@ mod tests {
                     needs.count.map(|_| Maps { count: None, ..all }),
                     needs.storm.map(|_| Maps { storm: None, ..all }),
                     needs.neigh.map(|_| Maps { neigh: None, ..all }),
+                    needs.pacer.map(|_| Maps { pacer: None, ..all }),
                 ]
                 .into_iter()
                 .flatten()
@@ -2820,6 +2938,7 @@ mod tests {
                 count: None,
                 storm: None,
                 neigh: None,
+                pacer: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -2846,6 +2965,7 @@ mod tests {
                 count: None,
                 storm: None,
                 neigh: None,
+                pacer: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

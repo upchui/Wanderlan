@@ -360,6 +360,7 @@ impl Programs {
                         scratch: s.fd(),
                     }
                 }),
+                pacer: None,
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),

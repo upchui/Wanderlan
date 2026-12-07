@@ -66,24 +66,20 @@ pub(super) const JMP32: u8 = 0x06;
 pub(super) const ALU64: u8 = 0x07;
 pub(super) const IMM: u8 = 0x00;
 pub(super) const MEM: u8 = 0x60;
-// (The arithmetic, the atomic add and the fields of the departure time
-// below are for the blocks of the controller per tunnel; until then the
-// tests use them.)
 /// The mode of an atomic operation on memory, the operation in the
 /// immediate ([`Asm::atomic_add`]).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const ATOMIC: u8 = 0xc0;
 pub(super) const K: u8 = 0x00;
 pub(super) const X: u8 = 0x08;
 pub(super) const ADD: u8 = 0x00;
 pub(super) const SUB: u8 = 0x10;
-/// `dst *= src`: the low 64 bits of the product.
+/// `dst *= src`: the low 64 bits of the product. (For the departure times
+/// of the pacer, which come later; until then the tests use it.)
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) const MUL: u8 = 0x20;
 /// `dst /= src`, unsigned. By a register that holds 0 the result is 0 (the
 /// verifier puts that check in front of the division); an immediate 0 it
 /// refuses. An immediate is sign-extended to 64 bits first.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const DIV: u8 = 0x30;
 pub(super) const OR: u8 = 0x40;
 pub(super) const AND: u8 = 0x50;
@@ -98,8 +94,12 @@ pub(super) const JEQ: u8 = 0x10;
 pub(super) const JGT: u8 = 0x20;
 pub(super) const JGE: u8 = 0x30;
 pub(super) const JNE: u8 = 0x50;
+/// Greater, and less or equal, both values signed (the in flight of a
+/// tunnel less its correction may be below 0; a difference of 32 bits).
+pub(super) const JSGT: u8 = 0x60;
 pub(super) const JLT: u8 = 0xa0;
 pub(super) const JLE: u8 = 0xb0;
+pub(super) const JSLE: u8 = 0xd0;
 pub(super) const CALL: u8 = 0x80;
 pub(super) const EXIT: u8 = 0x90;
 /// The source register of a load of 64 bits (two instructions) whose
@@ -127,6 +127,16 @@ pub(super) const MAP_STORM: i32 = 8;
 pub(super) const MAP_NEIGH: i32 = 10;
 pub(super) const MAP_DHCP_SEEN: i32 = 11;
 pub(super) const MAP_DHCP_SCRATCH: i32 = 12;
+/// The maps of the pacer of the tunnels ([`super::pacer`]): the
+/// connections ([`super::pacer::CONN_MAP`]), what the daemon says to the
+/// programs of a tunnel ([`super::pacer::CTL_MAP`]), their counters
+/// ([`super::pacer::STAT_MAP`]) and the zeros new entries are made from
+/// ([`super::pacer::ZEROS_MAP`]). (What they keep besides,
+/// [`super::pacer::STATE_MAP`], comes with the departure times.)
+pub(super) const MAP_CONN: i32 = 6;
+pub(super) const MAP_TUN_CTL: i32 = 7;
+pub(super) const MAP_TUN_STAT: i32 = 9;
+pub(super) const MAP_TUN_ZEROS: i32 = 13;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -188,6 +198,12 @@ impl Asm {
         self.push(ALU64 | op | X, dst, src, 0, 0);
     }
 
+    /// `dst op= src` on the low 32 bits, the upper half cleared (sequence
+    /// numbers of TCP, which wrap).
+    pub(super) fn alu32(&mut self, op: u8, dst: u8, src: u8) {
+        self.push(ALU | op | X, dst, src, 0, 0);
+    }
+
     /// Network to host order of the low 16 bits (the rest cleared); the
     /// same instruction turns host into network order.
     pub(super) fn swap16(&mut self, dst: u8) {
@@ -244,7 +260,6 @@ impl Asm {
     /// other atomic operation. The verifier wants `dst + off` aligned to the
     /// size also where the CPU would not: the fields of a map value laid out
     /// so.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn atomic_add(&mut self, size: Size, dst: u8, off: i16, src: u8) {
         debug_assert!(
             matches!(size, Size::W | Size::DW),
@@ -475,6 +490,20 @@ impl Bytes {
             a.alui(ADD, self.reg, i32::from(at));
         }
     }
+
+    /// The same bytes from `by` on (the header after a header read with
+    /// it): a register that points to them moves on, one instruction; on
+    /// the stack the offset does. Those before stay at negative offsets.
+    pub(super) fn advance(self, a: &mut Asm, by: i16) -> Self {
+        if self.reg == R10 {
+            return Self {
+                reg: R10,
+                off: self.off + by,
+            };
+        }
+        a.alui(ADD, self.reg, i32::from(by));
+        self
+    }
 }
 
 /// The Ethernet header in front of the IP header (a VLAN tag is in the
@@ -660,16 +689,20 @@ pub(super) const SKB_GSO_SIZE: i16 = 176;
 /// The departure time of the frame (`skb->tstamp`, ns; read and written
 /// whole, 64 bits, by a program of tc): fq sends the frame not before it. A
 /// store sets the time alone, [`SKB_SET_TSTAMP`] its clock as well.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const SKB_TSTAMP: i16 = 152;
 /// The bytes of the frame on the wire (`qdisc_skb_cb(skb)->pkt_len`; of a
-/// GSO packet with the headers of every segment), read only.
+/// GSO packet with the headers of every segment), read only. (For the
+/// departure times of the pacer, which come later; until then the tests use
+/// it.)
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) const SKB_WIRE_LEN: i16 = 160;
 /// The segments of a GSO packet (`skb_shinfo(skb)->gso_segs`; 0 or 1 for a
 /// frame that is none).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const SKB_GSO_SEGS: i16 = 164;
+/// The socket of the frame (`skb->sk`, 64 bits, a pointer that may be
+/// null; read only and compared with 0): a frame the box forwards carries
+/// none, but in a container or a namespace whose veth keeps it.
+pub(super) const SKB_SK: i16 = 168;
 /// The frame itself: where its linear part starts and ends (`data`,
 /// `data_end`; [`Access::Direct`]).
 pub(super) const SKB_DATA: i16 = 76;
@@ -677,6 +710,7 @@ pub(super) const SKB_DATA_END: i16 = 80;
 // Helpers.
 pub(super) const MAP_LOOKUP_ELEM: i32 = 1;
 pub(super) const MAP_UPDATE_ELEM: i32 = 2;
+pub(super) const MAP_DELETE_ELEM: i32 = 3;
 pub(super) const KTIME_GET_NS: i32 = 5;
 pub(super) const GET_PRANDOM_U32: i32 = 7;
 pub(super) const SKB_STORE_BYTES: i32 = 9;

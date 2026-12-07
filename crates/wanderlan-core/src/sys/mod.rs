@@ -30,6 +30,7 @@ mod netlink_wg;
 pub mod nft;
 pub mod nft_ip;
 pub mod observe;
+pub mod pace;
 pub mod pacer;
 pub mod prio;
 pub mod rehash;
@@ -41,6 +42,7 @@ pub mod switch_check;
 pub mod tc;
 pub mod tcx;
 pub mod vlan;
+pub mod win;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

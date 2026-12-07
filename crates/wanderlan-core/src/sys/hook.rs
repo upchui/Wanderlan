@@ -110,6 +110,11 @@ pub struct HookSpec {
     /// Learning the IP addresses and the DHCP names of the devices
     /// (incoming frames of a trunk port or a tunnel, [`super::neigh`]).
     pub neigh: Option<Neigh>,
+    /// The measuring of the pacer of the tunnels: the TCP connections
+    /// through a tunnel, their data as it leaves ([`super::pace`]) and
+    /// their ACKs as they come back ([`super::win`]), counted into the
+    /// maps of the pacer ([`super::pacer`]) while the daemon asks for it.
+    pub pacer: bool,
 }
 
 /// What the block that learns the devices needs to know of its interface
@@ -500,6 +505,18 @@ impl HookSpec {
             count: false,
             access: Access::Helper,
             neigh: None,
+            pacer: false,
+        }
+    }
+
+    /// The program of a tunnel that only measures for its pacer: where the
+    /// kernel refuses it, it refuses the blocks in any program of that
+    /// direction ([`crate::datapath::hooks`] leaves them out of all at
+    /// once).
+    pub fn measuring(direction: Direction) -> Self {
+        Self {
+            pacer: true,
+            ..Self::new(direction)
         }
     }
 
@@ -519,6 +536,7 @@ impl HookSpec {
             && self.storm.is_none()
             && self.prio.is_empty()
             && self.neigh.is_none()
+            && !self.pacer
     }
 
     /// The hash identifying the program: FNV-1a over the direction, what
@@ -608,6 +626,15 @@ impl HookSpec {
         }
         if let Some(mss) = self.mss {
             rest.push(format!("mss={}/{}", mss.v4, mss.v6));
+        }
+        if self.pacer {
+            rest.push(
+                match self.direction {
+                    Direction::Egress => "pace",
+                    Direction::Ingress => "win",
+                }
+                .into(),
+            );
         }
         if let Some(port) = self.nat {
             rest.push(format!("nat={port}"));
@@ -770,6 +797,15 @@ impl HookSpec {
                 "TCP SYNs clamped to MSS {} (IPv4) and {} (IPv6)",
                 mss.v4, mss.v6
             ));
+        }
+        if self.pacer {
+            parts.push(
+                match self.direction {
+                    Direction::Egress => "the TCP data into the tunnel is measured for its pacer",
+                    Direction::Ingress => "the TCP ACKs from the tunnel are measured for its pacer",
+                }
+                .into(),
+            );
         }
         if let Some(port) = self.nat {
             parts.push(format!(
@@ -1112,6 +1148,46 @@ mod tests {
         };
         assert_eq!(many(1300).tokens(), many(1301).tokens());
         assert_ne!(many(1300).hash(), many(1301).hash());
+    }
+
+    #[test]
+    fn the_measuring_of_the_pacer_is_named() {
+        let mss = Some(Mss { v4: 1406, v6: 1386 });
+        for (direction, nat, tokens, says) in [
+            (
+                Direction::Egress,
+                Some(51822),
+                "mss=1406/1386 pace nat=51822",
+                "the TCP data into the tunnel is measured for its pacer",
+            ),
+            (
+                Direction::Ingress,
+                None,
+                "mss=1406/1386 win",
+                "the TCP ACKs from the tunnel are measured for its pacer",
+            ),
+        ] {
+            let without = HookSpec {
+                mss,
+                nat,
+                ..HookSpec::new(direction)
+            };
+            let with = HookSpec {
+                pacer: true,
+                ..without.clone()
+            };
+            assert_eq!(with.tokens(), tokens);
+            assert!(with.describe().contains(says), "{}", with.describe());
+            assert_ne!(with.hash(), without.hash());
+            assert_eq!(
+                parse_name(&with.name()),
+                parse_name(&without.name()).map(|n| HookName {
+                    hash: with.hash(),
+                    ..n
+                })
+            );
+            assert!(!HookSpec::measuring(direction).is_empty());
+        }
     }
 
     #[test]
