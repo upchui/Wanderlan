@@ -12,13 +12,21 @@
 //! The programs of the tunnel (its clsact qdisc) are not part of it: they
 //! stay as they are.
 //!
+//! wanderlan's fq goes on a tunnel whose pacer asks for it
+//! ([`crate::sys::pacer_fq`]: its law acts after a loss over the budget
+//! of the tunnel, which has no shaper),
+//! with the limits it asks for, and comes off when the pacer withdrew its
+//! wish (once nothing waits in it with a departure time). A shaper set
+//! meanwhile waits for that: the pacer stops writing departure times,
+//! lets fq drain and withdraws its wish, and the next reconcile puts the
+//! cake in its place.
+//!
 //! What the root qdisc of a tunnel is to be, and whose the one there is
 //! ([`crate::sys::shape::Owner`]), is decided in one place
-//! ([`root_change`]): one of wanderlan's (its cake, its fq: the pacer of
-//! the controller per tunnel, which nothing wants yet) takes the place of
-//! the other in one request, never by a delete and an add.
+//! ([`root_change`]): one of wanderlan's (its cake, its fq) takes the place
+//! of the other in one request, never by a delete and an add.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Actual, Change, is_owned};
 use crate::desired::Desired;
@@ -37,17 +45,18 @@ pub(super) enum Root {
         diffserv4: bool,
         overhead: u16,
     },
-    /// wanderlan's fq ([`Change::SetFq`]). (Nothing wants it yet: the
-    /// controller per tunnel will; until then the tests do.)
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// wanderlan's fq ([`Change::SetFq`]): the pacer of the tunnel asks
+    /// for it.
     Fq(FqOptions),
 }
 
-/// The changes of the shapers. `going`: links this plan deletes.
+/// The changes of the shapers. `going`: links this plan deletes; `paced`:
+/// the tunnels the pacer wants wanderlan's fq on, with its options.
 pub(super) fn shape_changes(
     desired: &Desired,
     actual: &Actual,
     going: &BTreeSet<String>,
+    paced: &BTreeMap<String, FqOptions>,
 ) -> Vec<Change> {
     let state = &actual.shape;
     // Not read: nothing changes (a root qdisc may be someone else's).
@@ -72,21 +81,23 @@ pub(super) fn shape_changes(
             continue;
         }
         let tunnel = desired.tunnels.iter().find(|t| t.name == link.name);
-        let want = match tunnel.map(|t| (t, t.shape)) {
-            Some((t, Some(rate))) => Root::Cake {
+        let have = state.roots.get(&link.index);
+        let fq = paced.get(&link.name).copied();
+        let want = match (tunnel.map(|t| (t, t.shape)), fq) {
+            // The pacer's fq stays until it drained: the cake follows.
+            (Some((_, Some(_))), Some(options)) if have.is_some_and(|r| r.owner() == Owner::Fq) => {
+                Root::Fq(options)
+            }
+            (Some((t, Some(rate))), _) => Root::Cake {
                 rate,
                 // Four tins where VLANs have a class (in the program).
                 diffserv4: classes.contains(&link.name),
                 overhead: t.encap.overhead(),
             },
+            (Some(_), Some(options)) => Root::Fq(options),
             _ => Root::Default,
         };
-        out.extend(root_change(
-            &link.name,
-            want,
-            state.roots.get(&link.index),
-            state,
-        ));
+        out.extend(root_change(&link.name, want, have, state));
     }
     out
 }
