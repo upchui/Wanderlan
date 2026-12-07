@@ -55,26 +55,21 @@
 <text x="33.6" y="386.8" textLength="571.2">(Enter) what was kept. In the details, n pins the tunnel to NAT: nat</text>
 <text x="33.6" y="403.8" textLength="613.2">(always through NAT, one flow from tunnel port to tunnel port) instead of</text>
 <text x="33.6" y="420.8" textLength="621.6">auto (direct where the other end is reached, else through NAT), or back to</text>
-<text x="33.6" y="437.8" textLength="436.8">auto; only on this box, applied at once, c keeps it.</text>
-<text x="16.8" y="471.8" fill="#56b6c2" font-weight="bold" textLength="58.8">2 Sites</text>
-<text x="33.6" y="488.8" font-weight="bold" textLength="58.8">Up/Down</text>
-<text x="201.6" y="488.8" textLength="109.2">select a site</text>
-<text x="33.6" y="505.8" font-weight="bold">/</text>
-<text x="201.6" y="505.8" textLength="369.6">search (name, address, VLANs, role, changes)</text>
-<text x="33.6" y="522.8" font-weight="bold">i</text>
-<text x="201.6" y="522.8" textLength="445.2">invite a new site with its own rules (code + command)</text>
-<text x="33.6" y="539.8" font-weight="bold">I</text>
-<text x="201.6" y="539.8" textLength="252">open invitations: show, delete</text>
-<text x="33.6" y="556.8" font-weight="bold">o</text>
-<text x="201.6" y="556.8" textLength="378">take the site online / offline (in the draft)</text>
-<text x="33.6" y="573.8" font-weight="bold">n</text>
-<text x="201.6" y="573.8" textLength="134.4">new site by hand</text>
-<text x="33.6" y="590.8" font-weight="bold" textLength="42">Enter</text>
-<text x="201.6" y="590.8" textLength="394.8">details: role, VLANs, tunnels, mappings, rights</text>
-<text x="33.6" y="607.8" font-weight="bold">e</text>
-<text x="201.6" y="607.8" textLength="403.2">edit the site; "Changes": who changes its tunnel</text>
-<text x="33.6" y="624.8" font-weight="bold" textLength="142.8">i/n/e: Encryption</text>
-<text x="201.6" y="624.8" textLength="411.6">its tunnel through WireGuard, or plain (in a LAN)</text>
+<text x="33.6" y="437.8" textLength="621.6">auto; only on this box, applied at once, c keeps it. b there sets the loss</text>
+<text x="33.6" y="454.8" textLength="579.6">budget of the tunnel: the share of retransmitted segments it may have</text>
+<text x="33.6" y="471.8" textLength="621.6">(auto: 0.5 %; 0.1 % to 10 %; or off: only measured), which the pacer holds</text>
+<text x="33.6" y="488.8" textLength="621.6">its TCP to; only on this box, applied at once. The row Steering shows what</text>
+<text x="33.6" y="505.8" textLength="621.6">the pacer does (its phase, the window, whether fq paces the tunnel, or why</text>
+<text x="33.6" y="522.8" textLength="428.4">it does not steer), the row Pacer what it measures.</text>
+<text x="16.8" y="556.8" fill="#56b6c2" font-weight="bold" textLength="58.8">2 Sites</text>
+<text x="33.6" y="573.8" font-weight="bold" textLength="58.8">Up/Down</text>
+<text x="201.6" y="573.8" textLength="109.2">select a site</text>
+<text x="33.6" y="590.8" font-weight="bold">/</text>
+<text x="201.6" y="590.8" textLength="369.6">search (name, address, VLANs, role, changes)</text>
+<text x="33.6" y="607.8" font-weight="bold">i</text>
+<text x="201.6" y="607.8" textLength="445.2">invite a new site with its own rules (code + command)</text>
+<text x="33.6" y="624.8" font-weight="bold">I</text>
+<text x="201.6" y="624.8" textLength="252">open invitations: show, delete</text>
 <text x="571.2" y="658.8" fill="#e06c75" textLength="210">1 blocked, 1 down (see 1)</text>
 <text x="798" y="658.8" fill="#81848a" textLength="142.8">draft: no changes</text>
 <text x="957.6" y="658.8" fill="#98c379" textLength="42">hq r7</text>
