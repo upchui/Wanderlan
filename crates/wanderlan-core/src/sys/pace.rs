@@ -2473,4 +2473,160 @@ mod tests {
             });
         }
     }
+
+    /// What the blocks cost on the running kernel, each alone in its
+    /// program, the tunnel measuring: ns per run of a test run
+    /// (`BPF_PROG_TEST_RUN`) on the frames of a connection, beside the empty
+    /// program. A measurement, not one of the kernel tests:
+    /// `scripts/bpf-cost.sh` (pinned to a core, nothing else running).
+    mod cost {
+        use std::os::fd::OwnedFd;
+
+        use super::in_kernel::{Flow, IF, ISN, MSS, Meta, Rig, S0, Seg, sack, skb, udp};
+        use super::*;
+        use crate::sys::bpf::{restricted, restricted_perfmon, test_run_skb};
+        use crate::sys::hook::HookSpec;
+        use crate::sys::pacer::PacerMaps as _;
+
+        /// Runs per call, the kernel's mean of them one value.
+        const REPEAT: u32 = 1_000_000;
+        /// Calls of [`REPEAT`] runs per frame (their median).
+        const CALLS: usize = 3;
+        /// Calls of one run each, every one on a fresh frame (their median).
+        const SINGLE: u32 = 1001;
+
+        /// The frames, the rows of the table.
+        const CASES: [&str; 9] = [
+            "new data (a fresh segment each run)",
+            "ACK of a segment (a fresh one each run)",
+            "ACK of a segment with a SACK block (a fresh one each run)",
+            "old data (the same segment again: sent again)",
+            "the same ACK again (nothing new acked)",
+            "the same ACK with a SACK block again",
+            "no TCP (UDP, 100 bytes; the same again)",
+            "no control entry: the gate off (the same ACK again)",
+            "the empty program: a fresh segment / the same again",
+        ];
+
+        /// The median of `values`.
+        fn median(mut values: Vec<u32>) -> u32 {
+            values.sort_unstable();
+            values[values.len() / 2]
+        }
+
+        /// ns per run of `prog` on `frame`, [`REPEAT`] runs on one skb (the
+        /// median of [`CALLS`] calls).
+        fn repeated(prog: &OwnedFd, frame: &[u8]) -> u32 {
+            let call = || {
+                let (run, _) = test_run_skb(prog, frame, &skb(Meta::default()), REPEAT).unwrap();
+                run.ns
+            };
+            median((0..CALLS).map(|_| call()).collect())
+        }
+
+        /// ns of one run of `prog` on each of `frames` (their median; with
+        /// the kernel's timer around it).
+        fn single(prog: &OwnedFd, frames: impl Iterator<Item = Vec<u8>>) -> u32 {
+            let call = |frame: Vec<u8>| {
+                let (run, _) = test_run_skb(prog, &frame, &skb(Meta::default()), 1).unwrap();
+                run.ns
+            };
+            median(frames.map(call).collect())
+        }
+
+        /// ns per run of each of [`CASES`] in the variant `access`, with the
+        /// capabilities of the service (and `CAP_PERFMON` where `perfmon`);
+        /// `None` where the kernel refuses it. One connection: its
+        /// handshake, then [`SINGLE`] new segments, each acked, as many
+        /// again, each acked with a SACK block of the one after the next.
+        fn column(access: Access, perfmon: bool) -> Option<Vec<String>> {
+            let rig = Rig::load(access, perfmon, None).ok()?;
+            let insns = crate::sys::hookgen::program(&HookSpec::new(Direction::Egress));
+            let load = || crate::sys::bpf::load(&insns, "test_empty").unwrap();
+            let empty = if perfmon {
+                restricted_perfmon(load)
+            } else {
+                restricted(load)
+            };
+            let f = Flow::v4(40030);
+            let at = |i: u32| S0 + i * MSS;
+            let data = |i: u32| f.out(&Seg::data(at(i), MSS));
+            let ack = |i: u32, blocks: &[(u32, u32)]| {
+                let options = if blocks.is_empty() {
+                    Vec::new()
+                } else {
+                    sack(blocks, true)
+                };
+                f.back(&Seg::ack(at(i), 32768, &options))
+            };
+            rig.handshake(f, ISN, 0);
+            let new = single(&rig.egress, (0..SINGLE).map(data));
+            let acked = single(&rig.ingress, (1..=SINGLE).map(|i| ack(i, &[])));
+            rig.data(f, at(SINGLE), SINGLE + 2, MSS);
+            let sacked = single(
+                &rig.ingress,
+                (SINGLE + 1..=2 * SINGLE).map(|i| ack(i, &[(at(i + 1), at(i + 2))])),
+            );
+            let last = 2 * SINGLE;
+            let old = repeated(&rig.egress, &data(last + 1));
+            let again = repeated(&rig.ingress, &ack(last, &[]));
+            let again_sacked = repeated(&rig.ingress, &ack(last, &[(at(last + 1), at(last + 2))]));
+            let other = repeated(&rig.egress, &udp(100));
+            rig.maps.forget(IF).unwrap();
+            let off = repeated(&rig.ingress, &ack(last, &[]));
+            let floor = single(&empty, (0..SINGLE).map(data));
+            let floor_repeated = repeated(&empty, &data(0));
+            let mut out: Vec<String> = [new, acked, sacked, old, again, again_sacked, other, off]
+                .iter()
+                .map(u32::to_string)
+                .collect();
+            out.push(format!("{floor} / {floor_repeated}"));
+            Some(out)
+        }
+
+        /// ns per run of each frame through both blocks, in both variants,
+        /// with the capabilities of the service and with `CAP_PERFMON` as
+        /// well (the verifier hardens a program against Spectre without
+        /// it: the cost of that).
+        #[test]
+        #[ignore = "a measurement: scripts/bpf-cost.sh"]
+        fn per_frame() {
+            let columns: Vec<(String, Option<Vec<String>>)> = [false, true]
+                .into_iter()
+                .flat_map(|perfmon| Access::ALL.map(|access| (access, perfmon)))
+                .map(|(access, perfmon)| {
+                    let name = match access {
+                        Access::Helper => "helpers",
+                        Access::Direct => "direct",
+                    };
+                    let caps = if perfmon { ", CAP_PERFMON" } else { "" };
+                    (format!("{name}{caps}"), column(access, perfmon))
+                })
+                .collect();
+            let names: Vec<&str> = columns.iter().map(|(n, _)| n.as_str()).collect();
+            let head = format!("| Frame | {} |", names.join(" | "));
+            let line = format!("|---|{}", "---:|".repeat(columns.len()));
+            let rows: Vec<String> = CASES
+                .iter()
+                .enumerate()
+                .map(|(i, case)| {
+                    let cells: Vec<String> = columns
+                        .iter()
+                        .map(|(_, c)| c.as_ref().map_or("refused".into(), |c| c[i].clone()))
+                        .collect();
+                    format!("| {case} | {} |", cells.join(" | "))
+                })
+                .collect();
+            println!("--- bpf-cost begin ---");
+            println!(
+                "The blocks of the pacer (each alone in its program, the tunnel measuring), \
+                 ns per run: one run on a fresh frame (the median of {SINGLE} calls; the \
+                 kernel's timer included), or the same frame again (the mean of {REPEAT} \
+                 runs, the median of {CALLS} calls):"
+            );
+            println!();
+            println!("{head}\n{line}\n{}", rows.join("\n"));
+            println!("--- bpf-cost end ---");
+        }
+    }
 }

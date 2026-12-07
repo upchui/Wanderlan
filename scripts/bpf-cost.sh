@@ -12,20 +12,25 @@
 # frames sent through it without and with a tap (cloned frames), as a
 # filter of cls_bpf and through a TCX link (where the kernel has TCX),
 # the ways right after each other round by round, with the empty program
-# also through no program at all. The programs come from the working tree.
+# also through no program at all. Then the blocks of the pacer of the
+# tunnels on the frames of a connection (the test `cost::per_frame` in
+# crates/wanderlan-core/src/sys/pace.rs), also with CAP_PERFMON (without
+# it the verifier hardens the programs against Spectre). The programs come
+# from the working tree.
 #
 # Like scripts/kernel-tests.sh: in the base image as root with CAP_NET_ADMIN,
 # CAP_BPF and CAP_PERFMON, built into the same Docker volume (on every
 # core), then run pinned to one core. Nothing else should run on the box
 # meanwhile.
 #
-# Usage: scripts/bpf-cost.sh [--core N] [--name NAME] [--veth]
+# Usage: scripts/bpf-cost.sh [--core N] [--name NAME] [--veth | --pacer]
 #   --core N     the core to run on (default: the fastest a container may
 #                use, by its highest frequency)
 #   --name NAME  the report: target/bench/NAME.md (default bpf-cost, with
-#                --veth bpf-cost-veth); the whole output of the test in
-#                target/bench/NAME.log
+#                --veth bpf-cost-veth, with --pacer bpf-cost-pacer); the
+#                whole output of the tests in target/bench/NAME.log
 #   --veth       only the frames through the veth pair (to repeat them)
+#   --pacer      only the blocks of the pacer
 set -euo pipefail
 cd "$(dirname "$0")/.."
 core=""
@@ -36,14 +41,26 @@ while [ $# -gt 0 ]; do
     --core) core=${2:?--core needs a core}; shift 2 ;;
     --name) name=${2:?--name needs a name}; shift 2 ;;
     --veth) test=veth_only; shift ;;
+    --pacer) test=pacer; shift ;;
     -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
 [ -z "$core" ] || [[ $core =~ ^[0-9]+$ ]] || { echo "not a core: $core" >&2; exit 2; }
 if [ -z "$name" ]; then
-  if [ "$test" = veth_only ]; then name=bpf-cost-veth; else name=bpf-cost; fi
+  case "$test" in
+    veth_only) name=bpf-cost-veth ;;
+    pacer) name=bpf-cost-pacer ;;
+    *) name=bpf-cost ;;
+  esac
 fi
+# The tests (each prints its tables between the lines --- bpf-cost begin
+# --- and --- bpf-cost end ---).
+case "$test" in
+  per_block) tests=(sys::hookgen::tests::cost::per_block sys::pace::tests::cost::per_frame) ;;
+  pacer) tests=(sys::pace::tests::cost::per_frame) ;;
+  *) tests=("sys::hookgen::tests::cost::$test") ;;
+esac
 
 docker build -q -f docker/Dockerfile --target base -t wanderlan-base . >/dev/null
 if [ -z "$core" ]; then
@@ -81,7 +98,7 @@ LOG=target/bench/$name.log
 mkdir -p target/bench
 # A test that fails still leaves its output (and what it measured before).
 rc=0
-out=$(in_base --cpuset-cpus "$core" -- -- --ignored --exact "sys::hookgen::tests::cost::$test" \
+out=$(in_base --cpuset-cpus "$core" -- -- --ignored --exact "${tests[@]}" \
   --nocapture --test-threads=1) || rc=$?
 printf '%s\n' "$out" >"$LOG"
 if [ "$rc" != 0 ]; then
@@ -89,7 +106,8 @@ if [ "$rc" != 0 ]; then
   echo "the test failed (exit code $rc); its output: $LOG" >&2
 fi
 # (The test's output starts on the line of its name.)
-table=$(sed -n '/--- bpf-cost begin ---$/,/^--- bpf-cost end ---$/p' <<<"$out" | sed '1d;$d')
+table=$(sed -n '/--- bpf-cost begin ---$/,/^--- bpf-cost end ---$/p' <<<"$out" |
+  sed -e '/--- bpf-cost begin ---$/d' -e 's/^--- bpf-cost end ---$//')
 if [ -z "$table" ]; then
   [ "$rc" != 0 ] || echo "$out" >&2
   echo "no table in the output" >&2
@@ -113,6 +131,8 @@ mhz=$(awk '{ printf "%d", $1 / 1000 }' "$cpufreq/cpuinfo_max_freq" 2>/dev/null |
 {
   if [ "$test" = veth_only ]; then
     echo "# Cost of the BPF programs on a veth pair ($(scripts/version.sh --commit), wanderlan $(scripts/version.sh))"
+  elif [ "$test" = pacer ]; then
+    echo "# Cost of the BPF blocks of the pacer ($(scripts/version.sh --commit), wanderlan $(scripts/version.sh))"
   else
     echo "# Cost of the BPF blocks ($(scripts/version.sh --commit), wanderlan $(scripts/version.sh))"
   fi
@@ -132,9 +152,13 @@ mhz=$(awk '{ printf "%d", $1 / 1000 }' "$cpufreq/cpuinfo_max_freq" 2>/dev/null |
     echo "- A test run has no VLAN tag in the metadata of the frame: the VLAN rules see untagged frames (they go on after two instructions), the breakouts of the trunk see them in its untagged VLAN."
     echo "- The parts of a packet split go to the loopback interface in a test run; its receive path runs in the softirq the run raised, inside the time of the first run."
     echo "- \`, direct\`: the variant that reads the frame directly (both write it through helpers), loaded with CAP_PERFMON where the kernel takes it only so (the daemon takes the helpers there; left out where not even then). A test run's frame is linear and never a clone: no direct access falls back to a helper. The veth pair shows the clones."
-  else
+  elif [ "$test" = veth_only ]; then
     echo
     echo "- \`, direct\`: the variant that reads the frame directly (both write it through helpers), loaded with CAP_PERFMON where the kernel takes it only so (the daemon takes the helpers there; left out where not even then). The programs of each block alone: scripts/bpf-cost.sh without --veth."
+  fi
+  if [ "$test" != veth_only ]; then
+    [ "$test" = per_block ] || echo
+    echo "- The pacer: its blocks of both directions, each alone in its program, with maps of their own, on the frames of one connection of IPv4 through the tunnel (the loopback interface of the test run); a block costs the difference to the empty program in the last row. \`refused\`: the kernel takes the variant only with CAP_PERFMON (the daemon takes the helpers there). With CAP_PERFMON the verifier does not harden the programs against Spectre (the daemon has it not)."
   fi
 } >"$OUT"
 cat "$OUT"
