@@ -485,6 +485,15 @@ is 1.2.x.
   instead of in bursts. Nothing of it runs per packet in user space (see
   [Pacing and windows in the
   tunnel](docs/how-it-works.md#pacing-and-windows-in-the-tunnel)).
+- What a connection sends past its lead limit leaves at the rate of the
+  line: the last speed test's with the peer; without one, once the law
+  found the edge, 1.25 × the highest bandwidth of the last hour (or the
+  one at the last edge where that is higher), and at least 1 Gbit/s only
+  until then. A burst on a line of 100 Mbit/s that delivers in slots
+  left at 1 Gbit/s into a small buffer on the way; at 1.25 × the line it
+  adds a fifth of itself to the queue. The rate stays above the pace the
+  bandwidth gives a connection, and a faster line's bandwidth grows by a
+  quarter every 100 ms (1 to 10 Gbit/s in about a second).
 - The law probes for the edge now and then (every 10 s, doubling to
   60 s, with the CUBIC of devices; every 2.5 s where only the box's own
   BBR sends) and keeps a headroom below where a probe lost more than the

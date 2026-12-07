@@ -81,8 +81,8 @@ use wanderlan_core::sys::pacer::{
 use wanderlan_core::sys::pacer_fq;
 use wanderlan_core::sys::shape::FqOptions;
 
-use self::estimate::{Class, Estimates, Estimator, LINE_DEFAULT};
-use self::law::{Law, Params, Rng, Start, TickIn, TickOut};
+use self::estimate::{Class, Estimates, Estimator};
+use self::law::{Law, Params, Phase, Rng, Start, TickIn, TickOut};
 
 /// The tick (ns).
 const TICK_NS: u64 = 100_000_000;
@@ -910,6 +910,20 @@ fn tick_in(e: &Estimates) -> TickIn {
     }
 }
 
+/// The law found the edge in its tick `o` (`before`: its tick before,
+/// `None` in its first): its start (STARTUP, SEEDED) ended but by stepping
+/// aside (at a loss, or the senders held the seed's window), or its edge
+/// moved (a probe ended at a loss or past the old edge, a cruise lost more
+/// than the budget below it, a law that stepped aside lost on acting
+/// again). The senders were at the line then.
+fn found_edge(before: Option<&TickOut>, o: &TickOut) -> bool {
+    let start = |phase: Phase| matches!(phase, Phase::Startup | Phase::Seeded);
+    let ended =
+        before.is_none_or(|b| start(b.phase)) && !start(o.phase) && o.phase != Phase::Measure;
+    let moved = o.w_hi.is_some() && before.is_some_and(|b| b.w_hi != o.w_hi);
+    ended || moved
+}
+
 /// A tunnel the thread measures and steers.
 #[derive(Debug)]
 struct Tunnel {
@@ -987,10 +1001,12 @@ struct Tunnel {
 
 impl Tunnel {
     fn new(spec: PacerTunnel, network: &str, seed: Option<Seed>) -> Self {
+        let mut est = Estimator::default();
+        est.line = spec.line;
         Self {
             spec,
             network: network.to_string(),
-            est: Estimator::default(),
+            est,
             epoch: 1,
             bias: 0,
             idle: 0,
@@ -1238,6 +1254,9 @@ impl Tunnel {
             stay,
             ..tick_in(e)
         });
+        if found_edge(self.out.as_ref(), &o) {
+            self.est.edge();
+        }
         self.d = Decision::of(&o, e, mss, params.hi_factor);
         self.out = Some(o);
     }
@@ -1306,7 +1325,8 @@ impl Tunnel {
         let rs = e.map_or(0.0, |e| e.rs);
         let bhat = e.map_or(0.0, |e| e.bhat);
         let c_free = e.map_or(0.0, |e| e.c_free);
-        let c_line = e.map_or(self.spec.line.unwrap_or(LINE_DEFAULT), |e| e.c_line);
+        // (The stop drains at the line as measured, too.)
+        let c_line = e.map_or_else(|| self.est.c_line(), |e| e.c_line);
         let lead = match d.note.map(|n| n.lead_max).filter(|l| *l != 0.0) {
             Some(lead) => lead,
             None if rs > 0.0 => (2.0 * rs).clamp(LEAD_LO, LEAD_HI),
@@ -1427,6 +1447,7 @@ impl Tunnel {
     /// the time of the stop in `off_ns` where it acted.
     fn stop(&mut self, maps: &dyn PacerMaps, now: u64) -> Result<(), String> {
         self.stopped = true;
+        self.est.line = self.spec.line;
         let ctl = self.ctl(None, now);
         self.write(maps, &ctl)
     }
@@ -1534,11 +1555,12 @@ impl Tunnel {
         }
         self.logged = Some(now);
         debug!(
-            "pacer {device}: {:.2} Mbit/s (best {:.2}), RTT {:.2} ms (min {:.2} over 10 s; tick mean {:.2}, min {:.2}), \
+            "pacer {device}: {:.2} Mbit/s (best {:.2}, line {:.2}), RTT {:.2} ms (min {:.2} over 10 s; tick mean {:.2}, min {:.2}), \
              in flight {:.0} B (peak {:.0}, sum {}, bias {}), {} connections ({} own, {} bulk), L {} ({} in 1 s), \
              retransmitted {:.3} % over 60 s ({:.3} % in all), class {}, lag {:.1} ms; {}",
             e.r * 8e-6,
             e.bhat * 8e-6,
+            e.c_line * 8e-6,
             e.rs * 1e3,
             e.r_min * 1e3,
             e.rtt_mean * 1e3,
@@ -2195,6 +2217,111 @@ mod tests {
         let (phase, w_hi, events, _) = ticks(&mut core, 1, 5);
         assert_eq!(phase, law::Phase::Down, "{events:?}");
         assert!(w_hi.is_some());
+    }
+
+    /// The law found the edge where its start ended other than by stepping
+    /// aside, or where its edge moved; a seed's edge is none, nor is a law
+    /// that acts again without a loss.
+    #[test]
+    fn the_edge_is_found_where_the_start_ends_or_the_edge_moves() {
+        let out = |phase: Phase, w_hi: Option<f64>| TickOut {
+            w: 100_000.0,
+            fair: 100_000.0,
+            phase,
+            generation: 1,
+            act: true,
+            cut_segs: 0,
+            retrans_at_gen: 0,
+            h_cut: 0.0,
+            grow_k: 1.0,
+            hold: 1.0,
+            lead_max: 0.04,
+            lead_ramp: 0.003,
+            fq_limit: 0,
+            fq_flow_limit: 0,
+            w_hi,
+            w_lo: None,
+            w_knee: None,
+            h: 0.0,
+            class: Class::Cubic,
+            competition: false,
+            b: 0.0,
+            interval: 0.0,
+            t_probe: 0.0,
+            knee_test: false,
+            probes: 0,
+            events: Vec::new(),
+        };
+        let found = |before: Option<(Phase, Option<f64>)>, (phase, w_hi): (Phase, Option<f64>)| {
+            found_edge(before.map(|(p, w)| out(p, w)).as_ref(), &out(phase, w_hi))
+        };
+        let edge = Some(100_000.0);
+        // The start goes on or steps aside; the seed's edge.
+        assert!(!found(None, (Phase::Startup, None)));
+        assert!(!found(None, (Phase::Seeded, edge)));
+        assert!(!found(Some((Phase::Seeded, edge)), (Phase::Seeded, edge)));
+        assert!(!found(Some((Phase::Startup, None)), (Phase::Measure, None)));
+        // It ended at a loss, or the senders held the seed's window.
+        assert!(found(None, (Phase::Down, edge)));
+        assert!(found(Some((Phase::Startup, None)), (Phase::Down, edge)));
+        assert!(found(Some((Phase::Seeded, edge)), (Phase::Refill, edge)));
+        // Then only where the edge moved.
+        assert!(found(
+            Some((Phase::Up, edge)),
+            (Phase::Down, Some(120_000.0))
+        ));
+        assert!(found(
+            Some((Phase::Measure, edge)),
+            (Phase::Down, Some(90_000.0))
+        ));
+        assert!(!found(Some((Phase::Cruise, edge)), (Phase::Refill, edge)));
+        assert!(!found(Some((Phase::Measure, edge)), (Phase::Down, edge)));
+    }
+
+    /// Without a speed test what runs past its lead limit, and the drain
+    /// after the stop, leave at 1 Gbit/s until the law found its edge, then
+    /// at 1.25 x the bandwidth (1.25 MB/s here, 1024e9 / 1.5625e6 ns per
+    /// KiB); with one at its rate throughout (its law starts from it).
+    #[test]
+    fn past_the_lead_limit_at_the_measured_line_once_the_law_found_its_edge() {
+        for (line, start, before, after) in [
+            (None, Phase::Startup, 8192, 655_360),
+            (Some(50e6), Phase::Seeded, 20_480, 20_480),
+        ] {
+            let maps = Arc::new(FakeMaps::default());
+            let device = "v1line";
+            let paced = PacerTunnel {
+                paced: true,
+                line,
+                ..tunnel(device, IF)
+            };
+            let mut core = core(&maps, &[paced]);
+            let (mut sim, mut step) = (Sim::default(), 0);
+            let mut ticks = |core: &mut Core, n, traffic: &Traffic| {
+                run(core, &maps, &mut sim, &mut step, device, n, traffic);
+                let o = core.tunnels[device].out.clone().unwrap();
+                (o.phase, o.w_hi, maps.ctl(IF).unwrap().line_npk)
+            };
+            let (phase, w_hi, npk) = ticks(&mut core, 5, &transfer(0));
+            assert_eq!((phase, w_hi, npk), (start, None, before));
+            let lost = Traffic {
+                retrans_ctl: 5,
+                ..transfer(5)
+            };
+            let (phase, w_hi, npk) = ticks(&mut core, 1, &lost);
+            assert_eq!((phase, npk), (Phase::Down, before), "{line:?}");
+            assert!(w_hi.is_some());
+            let (_, _, npk) = ticks(&mut core, 1, &transfer(0));
+            assert!(npk.abs_diff(after) <= 1, "{line:?}: {npk}");
+            core.stop(at(8));
+            let ctl = maps.ctl(IF).unwrap();
+            assert_eq!(ctl.flags & CF_ON, 0);
+            assert!(
+                ctl.line_npk.abs_diff(after) <= 1,
+                "{line:?}: {}",
+                ctl.line_npk
+            );
+        }
     }
 
     /// Departure times go on while the law acts, also once the tunnel lost

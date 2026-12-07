@@ -29,9 +29,22 @@ const L1_TICKS: usize = 10;
 /// The window of the highest bandwidth, the rate of the line without a
 /// speed test (ns).
 const LINE_HOUR_NS: u64 = 3_600_000_000_000;
-/// The rate of the line at least without a speed test (bytes/s: 1 Gbit/s).
-/// The bandwidth alone made the first tick of a slow start the line: the
-/// drain at the line rate and the floor of the ramp held a delay line.
+/// The rate of the line without a speed test is this x the highest
+/// bandwidth. A connection's segments past its lead limit leave at the
+/// rate of the line for the rest of its round: the clump an ACK-clocked
+/// sender sends at once behind a line that delivers in slots (16 ms at
+/// 100 Mbit/s, 200 KB) adds a fifth of itself to the queue at the line at
+/// 1.25 x (40 KB, a FIFO of 64 KB holds it), a third at 1.5 x (67 KB), 90 %
+/// at 1 Gbit/s. It stays above the pace the bandwidth gives a connection
+/// (1.1 x B̂, `bhat_npk`), as a cap paces a window over 0.8 R̂s, and a
+/// bandwidth below the line grows by as much per tick: what leaves at
+/// 1.25 x B̂ arrives at that rate where the line has room.
+pub const LINE_K: f64 = 1.25;
+/// The rate of the line at least without a speed test, until the law of
+/// the tunnel found an edge (bytes/s: 1 Gbit/s). The bandwidth alone made
+/// the first tick of a slow start the line: the drain at the line rate and
+/// the floor of the ramp held a delay line. Once the senders reached the
+/// edge, the bandwidth is the line's.
 pub const LINE_DEFAULT: f64 = 125e6;
 /// Seconds per unit of the times of the RTT samples.
 #[allow(clippy::cast_precision_loss)]
@@ -115,8 +128,7 @@ pub struct Estimates {
     pub class: Class,
     /// ACKs, new data or retransmissions went through in the tick.
     pub busy: bool,
-    /// The rate of the line (`C_line`): the speed test, else the highest
-    /// bandwidth of the last hour, at least [`LINE_DEFAULT`].
+    /// The rate of the line (`C_line`, [`Estimator::c_line`]).
     pub c_line: f64,
     /// What is free of it for one connection (`C_free`).
     pub c_free: f64,
@@ -199,6 +211,9 @@ pub struct Estimator {
     pub line: Option<f64>,
     /// The bandwidths of the last hour, one per 10 s at most: when (ns).
     bhat_hour: VecDeque<(u64, f64)>,
+    /// The bandwidth at the last edge the law of the tunnel found (`None`:
+    /// it found none yet with a bandwidth known).
+    edge_bhat: Option<f64>,
     /// When the last cut was made (ns): each is read once.
     last_cut_ns: u64,
 }
@@ -314,8 +329,7 @@ impl Estimator {
             self.hist.pop_front();
         }
         self.total.add(&counts);
-        // The rate of the line: the speed test; without one 1 Gbit/s, or the
-        // highest bandwidth of the last hour where that is higher.
+        // The bandwidths of the last hour, for the rate of the line.
         if self.bhat > 0.0
             && self
                 .bhat_hour
@@ -331,12 +345,7 @@ impl Estimator {
         {
             self.bhat_hour.pop_front();
         }
-        let c_line = self.line.filter(|l| *l > 0.0).unwrap_or_else(|| {
-            self.bhat_hour
-                .iter()
-                .map(|(_, b)| *b)
-                .fold(LINE_DEFAULT, f64::max)
-        });
+        let c_line = self.c_line();
         let n_act = d(|s| s.act);
         let n_own = d(|s| s.act_own);
         let acks = d(|s| s.acks);
@@ -378,6 +387,40 @@ impl Estimator {
             sent_segs: counts.sent,
             cut: None,
         })
+    }
+
+    /// The law of the tunnel found the edge in the tick read last: the
+    /// senders reached it (a loss at it, or they filled the window there).
+    /// The bandwidths measure the line from then on, and the one then
+    /// stands for it as long as no later edge replaces it, as the law keeps
+    /// its edge: after an hour without traffic the next transfer's first
+    /// ticks are no line. An edge without a bandwidth (no tick of the last
+    /// ten delivered without loss) counts from the next one.
+    pub fn edge(&mut self) {
+        if self.bhat > 0.0 {
+            self.edge_bhat = Some(self.bhat);
+        }
+    }
+
+    /// The rate of the line (`C_line`): the speed test's; without one
+    /// [`LINE_K`] x the highest bandwidth of the last hour and the one at
+    /// the law's last edge, at least [`LINE_DEFAULT`] until the law found
+    /// an edge.
+    pub fn c_line(&self) -> f64 {
+        if let Some(line) = self.line.filter(|l| *l > 0.0) {
+            return line;
+        }
+        let best = self
+            .bhat_hour
+            .iter()
+            .map(|(_, b)| *b)
+            .fold(self.edge_bhat.unwrap_or(0.0), f64::max);
+        let line = LINE_K * best;
+        if self.edge_bhat.is_some() {
+            line
+        } else {
+            line.max(LINE_DEFAULT)
+        }
     }
 
     /// The cut of the probe the programs made in `generation` (the one
@@ -756,5 +799,72 @@ mod tests {
         assert_eq!(run.tick(&own(0, 0)).class, Class::Free);
         run.cc = "cubic";
         assert_eq!(run.tick(&own(1, 1)).class, Class::Cubic);
+    }
+
+    /// `rate` (bytes/s) through the tunnel by one connection, RTT 20 ms.
+    fn at(rate: u64) -> Traffic {
+        Traffic {
+            delivered: rate / 10,
+            rtts: vec![0.020],
+            fl: vec![(rate / 50).cast_signed()],
+            act: 1,
+            bulk: 1,
+            ..Traffic::default()
+        }
+    }
+
+    /// Without a speed test the line is 1 Gbit/s at least until the law
+    /// found its edge (one without a bandwidth known yet does not count),
+    /// then 1.25 x the highest bandwidth of the last hour and the one at
+    /// the edge, which stands for the line after an hour without traffic.
+    /// A speed test's rate stays.
+    #[test]
+    fn the_line_is_measured_once_the_law_found_its_edge() {
+        let mut run = Run::new("cubic");
+        run.est.edge();
+        let e = run.ticks(10, &at(12_500_000));
+        assert!(near(e.bhat, 12.5e6, 1.0), "B̂: {}", e.bhat);
+        assert_eq!((e.c_line, e.c_free), (LINE_DEFAULT, LINE_DEFAULT));
+        run.est.edge();
+        let e = run.tick(&at(12_500_000));
+        assert!(near(e.c_line, 15.625e6, 1.0), "1.25 x B̂: {}", e.c_line);
+        assert!(near(e.c_free, e.c_line, 1e-6), "one connection");
+        let e = run.tick(&at(20_000_000));
+        assert!(near(e.c_line, 25e6, 1.0), "a higher B̂: {}", e.c_line);
+        // Idle, an hour later a trickle: the bandwidths of the hour are
+        // gone, the edge's is the line.
+        assert_eq!(run.ticks(10, &Traffic::default()).bhat, 0.0);
+        run.now += LINE_HOUR_NS;
+        let e = run.ticks(20, &at(10_000));
+        assert!(near(e.bhat, 10_000.0, 1e-6), "B̂: {}", e.bhat);
+        assert!(near(e.c_line, 15.625e6, 1.0), "the edge's: {}", e.c_line);
+        // A speed test, below the floor too.
+        run.est.line = Some(5e6);
+        assert_eq!(run.tick(&at(12_500_000)).c_line, 5e6);
+        let mut run = Run::new("cubic");
+        run.est.line = Some(5e6);
+        assert_eq!(run.tick(&at(12_500_000)).c_line, 5e6);
+    }
+
+    /// A line faster than 1 Gbit/s: 1.25 x B̂ before the edge too. Once the
+    /// law found its edge at 2 Gbit/s on a line of 10 Gbit/s, what leaves
+    /// at the line's rate arrives at it: B̂ grows by a quarter per tick, to
+    /// the line in 8 ticks.
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn a_fast_line_grows_by_a_quarter_per_tick() {
+        const LINE: f64 = 1.25e9;
+        let mut run = Run::new("cubic");
+        let e = run.ticks(10, &at(250_000_000));
+        assert!(near(e.c_line, 312.5e6, 1.0), "{}", e.c_line);
+        run.est.edge();
+        let mut c_line = e.c_line;
+        for tick in 1..=8 {
+            let e = run.tick(&at(c_line.min(LINE) as u64));
+            let bhat = (250e6 * LINE_K.powi(tick)).min(LINE);
+            assert!(near(e.bhat, bhat, 1e3), "tick {tick}: B̂ {}", e.bhat);
+            c_line = e.c_line;
+        }
+        assert!(near(c_line, LINE_K * LINE, 1e3), "{c_line}");
     }
 }

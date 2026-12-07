@@ -766,6 +766,24 @@ user space; the end points keep their TCP.
   lost far below the line reaches it within seconds instead of the 10 s
   and more of the regular probes; one that lost at the edge costs one
   probe's loss. Every later probe is a regular one.
+* **The rate of the line**: a connection's segments leave at its pace up
+  to a lead limit ahead of now (twice the round trip, within 20 to
+  200 ms; 3 ms while it ramps up; one GSO unit at the line on top). What
+  it sends past that leaves at the rate of the line behind what it has
+  waiting, for the rest of its round, and so does what waits in fq after
+  the law stopped acting, up to the lead limit after the stop. That rate
+  is the last speed test's with the peer; without one it is 1.25 × the
+  highest bandwidth the tunnel delivered within the last hour, or the
+  bandwidth at the law's last edge where that is higher (after an hour
+  without traffic it stands for the line), and at least 1 Gbit/s until
+  the law found the edge. A burst on a line of 100 Mbit/s thus leaves at
+  125 Mbit/s, not at 1 Gbit/s into a small buffer on the way: a line
+  that delivers in slots of 16 ms clumps the ACKs, and the burst a
+  sender releases at such a clump adds a fifth of itself to the queue at
+  the line at 1.25 × its rate, nine tenths at 1 Gbit/s. The rate stays
+  above the pace the bandwidth gives a connection (1.1 ×), and where the
+  line has room the bandwidth grows by a quarter every 100 ms: from 1 to
+  10 Gbit/s in about a second.
 * **Stepping aside**: a tunnel in a LAN (the least round trip of its
   probes and its TCP under 2 ms) without loss over its budget and
   without a queue for 10 min is only measured (phase `measure`), and the
