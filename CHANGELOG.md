@@ -499,9 +499,10 @@ is 1.2.x.
   the loss until its first probe finds the edge. A loss of a device's
   slow start while the tunnel's fq is on the way (up to 5 s), or within
   three round trips after fq began to pace, sets no edge: the start goes
-  on, paced once fq is there. The first probe after
-  a start that lost comes once the senders lost nothing for a second (at
-  least 10 round trips) and grows the window by a step that doubles every
+  on (one from the last edge or a speed test at its window), paced once
+  fq is there. The first probe after a start that lost comes once the
+  senders lost nothing for a second (at least 10 round trips) and grows
+  the window by a step that doubles every
   100 ms or round trip (up to a sixteenth of it) while the senders fill
   it: a start that lost far below the line reaches it within seconds,
   not after 10 s and more.

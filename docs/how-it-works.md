@@ -735,24 +735,24 @@ user space; the end points keep their TCP.
   old (the edges are kept in `pacer.json` in the state directory, over a
   restart of the daemon), else at 0.9 × the rate of the last speed test
   with the peer × the round trip of the probes, else at 32 segments,
-  doubled every round trip until a loss over the budget or the rate no
-  longer grows. A slow start sees its loss about a round after the line
-  began to drop, with up to twice as much in flight by then: where
-  devices send, the edge is at least half the peak in flight of the tick
-  that lost; where only the box's own BBR sends, half what was in flight
-  at the loss (its slow start ran on to 1.5–2 × the edge) until its
-  first probe finds the edge. A loss of a device's slow start while the
-  tunnel's fq is on the way (asked for and not in place yet, for 5 s at
-  most), or within three round trips after fq began to pace (what left
-  before is dropped, seen lost and sent again within them), sets no
-  edge: its rounds left in bursts, and a small buffer on the way dropped
-  them far below the edge; the start goes on, paced once fq is there.
-  The first probe after a start that lost comes early: once
-  the senders lost nothing for a second (at least 10 round trips: they
-  recovered from that loss) and fill the window. Its window grows by a
-  step that doubles every 100 ms, or every round trip where that is
-  longer (1.5 %, 3 %, 6 % of it, at most a sixteenth), as long as the
-  senders fill it, past where the start lost, until it loses more than
+  doubled every round trip until a loss over the budget. A slow start
+  sees its loss about a round after the line began to drop, with up to
+  twice as much in flight by then: where devices send, the edge is at
+  least half the peak in flight of the tick that lost; where only the
+  box's own BBR sends, half what was in flight at the loss (its slow
+  start ran on to 1.5–2 × the edge) until its first probe finds the
+  edge. A loss of a device's slow start while the tunnel's fq is on the
+  way (asked for and not in place yet, for 5 s at most), or within three
+  round trips after fq began to pace (what left before is dropped, seen
+  lost and sent again within them), sets no edge: its rounds left in
+  bursts, and a small buffer on the way dropped them far below the edge;
+  the start goes on (one from an edge or a speed test at its window),
+  paced once fq is there. The first probe after a start that lost comes
+  early: once the senders lost nothing for a second (at least 10 round
+  trips: they recovered from that loss) and fill the window. Its window
+  grows by a step that doubles every 100 ms, or every round trip where
+  that is longer (1.5 %, 3 %, 6 % of it, at most a sixteenth), as long
+  as the senders fill it, past where the start lost, until it loses more than
   the budget (the edge is then the middle of its last step) or the
   senders stop following it for a second (as after any probe, the edge
   is then the most they had in flight where that is higher; a device

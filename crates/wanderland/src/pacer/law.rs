@@ -22,15 +22,15 @@
 //! transfer left unpaced). And the cruise of the box's own BBR probes
 //! where all its retransmissions over a second are more than the budget
 //! while those it counts are not (a bbr under 0.8 x a window that no
-//! longer binds it: law3 cruised on beside its loss). And a STARTUP of
-//! the cubic class that loses while fq is on the way to the tunnel
-//! ([`TickIn::pace_soon`]) sets no edge: the prototype paced every tunnel
-//! from the start, and the bursts of an unpaced slow start lose far below
-//! the edge. And the first probe after STARTUP's provisional edge comes
-//! early and grows fast (see `early_due`): law3 waited for its schedule
-//! (the cubic class's 10 s and more) and grew 1.5 % per tick, 25 % at a
-//! time, so an edge that a slow start set far below the line held the
-//! senders there for 10 s and more.
+//! longer binds it: law3 cruised on beside its loss). And a start of the
+//! cubic class (STARTUP or SEEDED) that loses while fq is on the way to
+//! the tunnel ([`TickIn::pace_soon`]) sets no edge: the prototype paced
+//! every tunnel from the start, and the bursts of an unpaced slow start
+//! lose far below the edge. And the first probe after STARTUP's
+//! provisional edge comes early and grows fast (see `early_due`): law3
+//! waited for its schedule (the cubic class's 10 s and more) and grew
+//! 1.5 % per tick, 25 % at a time, so an edge that a slow start set far
+//! below the line held the senders there for 10 s and more.
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
 //! 0.98 x the data in flight when a probe ended on loss), a lower one for
@@ -1622,8 +1622,20 @@ impl Law {
 
     fn seeded(&mut self, x: &TickIn, r: f64, l: u64, ev: &mut Vec<String>) {
         if let Some(fl) = self.probe_loss(x, l) {
-            self.set_edge(fl, ev);
-            self.down(ev);
+            if !(x.pace_soon && self.cls == Class::Cubic) {
+                self.set_edge(fl, ev);
+                self.down(ev);
+                return;
+            }
+            // As in STARTUP: a device's slow start before fq paces the
+            // tunnel lost its bursts far below the edge (a seed from the
+            // speed test has no edge to hold W_hi at 0.85 of). No edge: the
+            // seed holds, from a new generation (the programs' cut of the
+            // old one caps the window no more), its hold from the next tick
+            // at the allowance without loss.
+            ev.push("SEEDED loss before pacing".into());
+            self.set_gen();
+            self.seed_since = None;
             return;
         }
         if x.at_allow >= 0.5 && l == 0 {

@@ -34,9 +34,10 @@
 //! record has `stay`), the model of `budget` at 1 %, where the box's bbr
 //! stays under 0.8 x a window that no longer binds it, is held to the
 //! budget, and a device's slow start that loses before the pacing sets no
-//! edge. The early probe has tests of its own on the recorder's model in
-//! a closed loop: an edge far below the line, a right one (and in a LAN),
-//! the box's bbr, and senders that do not follow it.
+//! edge (from STARTUP or a seed). The early probe has tests of its own on
+//! the recorder's model in a closed loop: an edge far below the line, a
+//! right one (and in a LAN), the box's bbr, and senders that do not
+//! follow it.
 
 use serde_json::Value;
 
@@ -473,6 +474,65 @@ fn a_device_s_slow_start_that_loses_before_the_pacing_sets_no_edge() {
     law.tick(&tick(1, 60_000.0, 0, None, true, true));
     let o = law.tick(&tick(2, 120_000.0, 100, None, true, true));
     assert_eq!(o.phase, Phase::Down, "{:?}", o.events);
+}
+
+/// A start from a seed (from the file after a restart of the daemon, or
+/// from a speed test) whose device's slow start loses while fq is on the
+/// way sets no edge either: the seed holds, from a new generation. Paced,
+/// the same loss sets the edge; the box's own bbr sets it as ever.
+#[test]
+fn a_seeded_start_that_loses_before_the_pacing_keeps_its_seed() {
+    let file = Start {
+        mss: 1448.0,
+        budget: 0.01,
+        probe_rtt: Some(0.02),
+        last_w_hi: Some(2_500_000.0),
+        last_w_hi_age: Some(600.0),
+        ..Start::default()
+    };
+    let speed_test = Start {
+        last_w_hi: None,
+        last_w_hi_age: None,
+        c_line_test: Some(125e6),
+        ..file
+    };
+    // A slow start's tick: 150 kB in flight, 20 of 1000 segments sent
+    // again (its connection at its allowance: counted).
+    let lossy = |soon: bool, free: bool| TickIn {
+        t: 0.1,
+        dt: 0.1,
+        delivered: 150_000.0,
+        inflight: 75_000.0,
+        inflight_pk: 150_000.0,
+        inflight_now: 150_000.0,
+        rtt_sum: 0.02,
+        rtt_cnt: 1,
+        rtt_min: 0.02,
+        sent_segs: 1000,
+        retrans_ctl: 20,
+        retrans_all: 20,
+        n_bulk: 1,
+        at_allow: 1.0,
+        free,
+        pace_soon: soon,
+        ..TickIn::default()
+    };
+    for start in [file, speed_test] {
+        let mut law = Law::new(Params::default(), start, Rng::new(1));
+        assert_eq!(law.phase, Phase::Seeded);
+        let w = law.w;
+        let o = law.tick(&lossy(true, false));
+        assert_eq!(o.phase, Phase::Seeded, "{:?}", o.events);
+        assert_eq!(o.events, ["SEEDED loss before pacing"]);
+        assert_eq!((o.generation, o.w_hi), (1, start.last_w_hi));
+        assert!(near(o.w, w, 1e-6), "W {} != {w}", o.w);
+        for (soon, free) in [(false, false), (true, true)] {
+            let mut law = Law::new(Params::default(), start, Rng::new(1));
+            let o = law.tick(&lossy(soon, free));
+            assert_eq!(o.phase, Phase::Down, "{:?}", o.events);
+            assert_ne!(o.w_hi, start.last_w_hi);
+        }
+    }
 }
 
 /// The model of the record `budget` in a closed loop, as the prototype's
