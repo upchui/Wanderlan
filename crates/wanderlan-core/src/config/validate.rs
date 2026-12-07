@@ -1181,7 +1181,17 @@ impl Validator {
                 ));
             }
         }
-        for id in local.tunnel_modes.keys() {
+        let per_tunnel = local
+            .tunnel_modes
+            .keys()
+            .map(|id| (id, "mode", "mode"))
+            .chain(
+                local
+                    .loss_budgets
+                    .keys()
+                    .map(|id| (id, "loss_budget", "loss budget")),
+            );
+        for (id, key, what) in per_tunnel {
             let is_peer = me.is_some_and(|me| {
                 crate::topology::tunnels_for(network, me)
                     .iter()
@@ -1189,9 +1199,9 @@ impl Validator {
             });
             if !is_peer {
                 unused.push((
-                    format!("tunnels.{id}.mode"),
+                    format!("tunnels.{id}.{key}"),
                     format!(
-                        "there is no tunnel to \"{}\" (not a peer of this site); this mode is not used",
+                        "there is no tunnel to \"{}\" (not a peer of this site); this {what} is not used",
                         network.label(*id)
                     ),
                 ));

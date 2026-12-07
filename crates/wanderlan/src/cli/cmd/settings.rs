@@ -79,6 +79,9 @@ pub(crate) async fn settings(
                 None if *name == SettingName::TunnelAddress => {
                     settings::show_tunnel_addresses(&network, &local, me)
                 }
+                None if *name == SettingName::LossBudget => {
+                    settings::show_loss_budgets(&network, &local)
+                }
                 None => settings::show_tunnel_modes(&network, &local),
             };
             if json {
@@ -94,26 +97,35 @@ pub(crate) async fn settings(
     };
     let Some(setting) = setting_of(name) else {
         // tunnel-mode <site> <nat|auto>, tunnel-address <site>
-        // <address|default>: a setting of one tunnel.
+        // <address|default>, loss-budget <site> <percent|auto|off>: a
+        // setting of one tunnel.
         let site = value.context("give the site at the other end of the tunnel")?;
-        let address = name == SettingName::TunnelAddress;
         let Some(mode) = mode else {
-            // The mode, or the address in use and where it comes from.
-            let shown = if address {
-                settings::show_tunnel_address(&network, &local, me, site)
-            } else {
-                network
+            // The mode, the budget, or the address in use and where it
+            // comes from.
+            let shown = match name {
+                SettingName::TunnelAddress => {
+                    settings::show_tunnel_address(&network, &local, me, site)
+                }
+                SettingName::LossBudget => network
                     .find(site)
-                    .map(|peer| local.tunnel_pin(peer.id).to_string())
+                    .map(|peer| local.loss_budget(peer.id).label()),
+                _ => network
+                    .find(site)
+                    .map(|peer| local.tunnel_pin(peer.id).to_string()),
             };
             println!("{}", shown.map_err(|e| anyhow!(e))?);
             return Ok(ExitCode::SUCCESS);
         };
         let before = local.clone();
-        let done = if address {
-            settings::apply_tunnel_address(&network, &mut local, me, site, mode)
-        } else {
-            settings::apply_tunnel_mode(&network, &mut local, me, site, mode)
+        let done = match name {
+            SettingName::TunnelAddress => {
+                settings::apply_tunnel_address(&network, &mut local, me, site, mode)
+            }
+            SettingName::LossBudget => {
+                settings::apply_loss_budget(&network, &mut local, me, site, mode)
+            }
+            _ => settings::apply_tunnel_mode(&network, &mut local, me, site, mode),
         }
         .map_err(|e| anyhow!(e))?;
         if local == before {
@@ -182,8 +194,8 @@ pub(crate) async fn settings(
     send_edit(&client, Some(&running), &network, local, change, &done).await
 }
 
-/// The setting a name of the command line stands for (`None`: the mode
-/// or the address of a tunnel, which name the tunnel too).
+/// The setting a name of the command line stands for (`None`: the mode,
+/// the address or the loss budget of a tunnel, which name the tunnel too).
 fn setting_of(name: SettingName) -> Option<Setting> {
     Some(match name {
         SettingName::CommitTimeout => Setting::CommitTimeout,
@@ -203,7 +215,9 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::Storm => Setting::Storm,
         SettingName::StormVlan => Setting::StormVlans,
         SettingName::Priority => Setting::Priority,
-        SettingName::TunnelMode | SettingName::TunnelAddress => return None,
+        SettingName::TunnelMode | SettingName::TunnelAddress | SettingName::LossBudget => {
+            return None;
+        }
     })
 }
 

@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::{
-    ConntrackSkip, Fastpath, Fragments, Local, MSS_MAX, MSS_MIN, Network, Priority, RpsMode, Shape,
-    SitePorts, Storm, TcpCongestion, TunnelPin, VID_MAX, VID_MIN, address_error, family_name,
+    ConntrackSkip, Fastpath, Fragments, Local, LossBudget, MSS_MAX, MSS_MIN, Network, Priority,
+    RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, VID_MAX, VID_MIN, address_error,
+    family_name,
 };
 use crate::identity::SiteId;
 use crate::topology::{self, TunnelKind};
@@ -547,6 +548,66 @@ pub fn show_tunnel_modes(network: &Network, local: &Local) -> String {
     }
 }
 
+/// Sets the loss budget of the tunnel of this site `me` to `site` (a name or
+/// an identity): `value` is a share in percent (0.1 to 10, `1%`), `off`
+/// (measure only), or `auto` or `default` (0.5 %). Returns what changed,
+/// in a sentence.
+pub fn apply_loss_budget(
+    network: &Network,
+    local: &mut Local,
+    me: SiteId,
+    site: &str,
+    value: &str,
+) -> Result<String, String> {
+    let budget = match value.trim() {
+        "default" | "" => LossBudget::Auto,
+        other => other.parse::<LossBudget>()?,
+    };
+    let peer = network.find(site)?.id;
+    let label = network.label(peer);
+    let tunnel = topology::tunnels_for(network, me)
+        .iter()
+        .any(|t| t.peer.id == peer);
+    // `auto` still removes the entry of a tunnel that is gone.
+    if !tunnel && !(budget == LossBudget::Auto && local.loss_budgets.contains_key(&peer)) {
+        return Err(format!(
+            "this site has no tunnel to \"{label}\"; a loss budget is only for the tunnel to a peer"
+        ));
+    }
+    local.set_loss_budget(peer, budget);
+    Ok(match (budget, tunnel) {
+        (LossBudget::Auto, false) => format!("The loss budget of the tunnel to {label} is removed"),
+        (LossBudget::Auto, true) => format!(
+            "The tunnel to {label} has the default loss budget again, {}; the status compares its retransmissions with it",
+            budget.label()
+        ),
+        (LossBudget::Percent(_), _) => format!(
+            "The tunnel to {label} has a loss budget of {}; the status compares its retransmissions with it",
+            budget.label()
+        ),
+        (LossBudget::Off, _) => {
+            format!("The tunnel to {label} has no loss budget: its pacer only measures")
+        }
+    })
+}
+
+/// The loss budgets of the tunnels, as shown: those set here by name, the
+/// others `auto`.
+pub fn show_loss_budgets(network: &Network, local: &Local) -> String {
+    let mut set: Vec<String> = local
+        .loss_budgets
+        .iter()
+        .map(|(id, b)| format!("{} {b}", network.label(*id)))
+        .collect();
+    set.sort();
+    let auto = LossBudget::Auto.label();
+    if set.is_empty() {
+        format!("{auto} for every tunnel  (default)")
+    } else {
+        format!("{} (set here); the others {auto}", set.join(", "))
+    }
+}
+
 /// Sets where this box (site `me`) reaches `site` (a name or an
 /// identity): `value` is an IP address, or `default` (its address in the
 /// network, as is that address itself: no entry). Only for a site this box
@@ -1042,6 +1103,65 @@ mod tests {
         assert_eq!(
             show_tunnel_modes(&network, &local),
             "auto for every tunnel  (default)"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_gets_a_loss_budget_and_back() {
+        let (mut network, mut local, me) = config();
+        network.sites.push(Site {
+            uplink: Some(me),
+            ..Site::new("lab", Ipv4Addr::new(10, 8, 0, 2))
+        });
+        let lab = network.sites[1].id;
+        // As written, typed with a space or without the sign: two decimals
+        // at most, 0.1 % to 10 %.
+        for (text, want) in [
+            ("0.5%", LossBudget::Percent(50)),
+            ("0.25 %", LossBudget::Percent(25)),
+            ("2", LossBudget::Percent(200)),
+            ("10%", LossBudget::Percent(1000)),
+            ("off", LossBudget::Off),
+            ("auto", LossBudget::Auto),
+        ] {
+            assert_eq!(text.parse::<LossBudget>(), Ok(want), "{text}");
+        }
+        assert_eq!(LossBudget::Percent(125).to_string(), "1.25%");
+        assert_eq!(LossBudget::Percent(10).to_string(), "0.1%");
+        for (text, says) in [
+            ("0.05%", "a loss budget is 0.1 % to 10 %"),
+            ("12%", "a loss budget is 0.1 % to 10 %"),
+            ("0.125", "at most two decimals"),
+            ("much", "is no loss budget"),
+            ("-1", "is no loss budget"),
+        ] {
+            let e = text.parse::<LossBudget>().unwrap_err();
+            assert!(e.contains(says), "{text}: {e}");
+        }
+        let mut set =
+            |site: &str, value: &str| apply_loss_budget(&network, &mut local, me, site, value);
+        assert_eq!(
+            set("lab", "1.5").unwrap(),
+            "The tunnel to lab has a loss budget of 1.5 %; the status compares its retransmissions with it"
+        );
+        assert!(set("heim", "1%").unwrap_err().contains("no tunnel to"));
+        assert!(set("nobody", "1%").is_err());
+        assert_eq!(local.loss_budget(lab), LossBudget::Percent(150));
+        assert_eq!(
+            show_loss_budgets(&network, &local),
+            "lab 1.5% (set here); the others auto (0.5 %)"
+        );
+        let mut set =
+            |site: &str, value: &str| apply_loss_budget(&network, &mut local, me, site, value);
+        assert_eq!(
+            set("lab", "off").unwrap(),
+            "The tunnel to lab has no loss budget: its pacer only measures"
+        );
+        set("lab", "default").unwrap();
+        assert!(local.loss_budgets.is_empty(), "auto is no entry");
+        assert_eq!(
+            show_loss_budgets(&network, &local),
+            "auto (0.5 %) for every tunnel  (default)"
         );
     }
 

@@ -358,7 +358,7 @@ network of a box has this bridge; further networks bridge their trunks in \
 [[table.key]]
 key = "tunnels"
 type = "table"
-meaning = "The tunnels of this box with a trunk, mode or address of their own; below."
+meaning = "The tunnels of this box with a trunk, mode, loss budget or address of their own; below."
 
 [[table.key]]
 key = "commit_timeout"
@@ -510,6 +510,19 @@ it on both. An encrypted tunnel is one WireGuard flow from port to port \
 either way: there the mode counts only once the tunnel is plain. \
 `wanderlan settings tunnel-mode <site> nat|auto`; `"auto"` is never \
 written."""
+
+[[table.key]]
+key = "loss_budget"
+type = "\"auto\", a share in percent or \"off\""
+default = "auto (0.5 %)"
+meaning = """
+The share of segments sent again that the tunnel may cost: `"0.1%"` to \
+`"10%"` (at most two decimals), `"auto"` (0.5 %) or `"off"` (measure \
+only). The pacer of the tunnel only measures in this version: the status \
+puts the retransmissions it counts next to this budget, nothing else \
+changes. `wanderlan settings loss-budget <site> <percent>|auto|off`; \
+`"auto"` is never written. Older versions refuse a local.toml with it: \
+set it back to auto before a downgrade."""
 
 [[table.key]]
 key = "address"

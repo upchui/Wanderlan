@@ -666,7 +666,7 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .PP
 The settings of this site: shown, or one of them changed. They change this site only; every site sets its own.
 .PP
-Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
+Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings loss\-budget hq 1%\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
 .TP
 \fISETTING\fR
 The setting to change; without it all are shown.
@@ -728,13 +728,16 @@ How this box's tunnel to a site runs: \fB<site> nat\fR always through NAT (one a
 .TP
 \fBtunnel\-address\fR
 Where this box reaches a site instead of at its address in the network: \fB<site> <address>\fR (e.g. the public address of a router in front of it that forwards its ports with the same numbers), \fB<site> default\fR its address in the network again. Only for its server or another server, in the family of the network; never synced.
+.TP
+\fBloss\-budget\fR
+The share of retransmitted segments the tunnel to a site may have: \fB<site> 1%\fR (0.1 % to 10 %), \fB<site> auto\fR (0.5 %), \fB<site> off\fR (only measured). The status of the tunnel compares its retransmissions with it.
 .RE
 .TP
 \fIVALUE\fR
-Its value, or "default" (the network's). For tunnel\-mode and tunnel\-address: the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
+Its value, or "default" (the network's). For tunnel\-mode, tunnel\-address and loss\-budget: the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
 .TP
 \fIMODE\fR
-For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
+For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
 .TP
 \fB\-\-json\fR
 Print all settings as JSON.
@@ -1210,7 +1213,7 @@ The interface carrying the VLANs, or several (\fB["ens19", "ens22"]\fR, bridged 
 The name of the bridge of the trunk and the tunnels, for a box that has a \fBbr0\fR of its own: at most 15 characters, not \fBwl\-\[u2026]\fR, not the name of a tunnel, a breakout or a trunk port, not the uplink of a breakout. Set it before the setup on such a box, or later with \fBwanderlan settings bridge <name>\fR: a new name makes a new bridge, and the trunk and the tunnels are off a bridge for a moment. Only the default network of a box has this bridge; further networks bridge their trunks in \fBwl\-<trunk>\fR. Default: \fBbr0\fR.
 .TP
 \fBtunnels\fR = \fItable\fR
-The tunnels of this box with a trunk, mode or address of their own; below.
+The tunnels of this box with a trunk, mode, loss budget or address of their own; below.
 .TP
 \fBcommit_timeout\fR = \fIduration\fR
 The time to confirm a change on this site (10 s to 1 h). Default: \fBnetwork.commit_timeout\fR.
@@ -1261,6 +1264,9 @@ A trunk of its own for the tunnel to that site (a segment of its own). A port be
 .TP
 \fBmode\fR = \fI"auto" or "nat"\fR
 How the tunnel from this box to that site runs: \fB"auto"\fR direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client; between servers direct); \fB"nat"\fR always through NAT, one answered flow from tunnel port to tunnel port. On a client tunnel one end is enough; between two servers it sets how this end sends, so set it on both. An encrypted tunnel is one WireGuard flow from port to port either way: there the mode counts only once the tunnel is plain. \fBwanderlan settings tunnel\-mode <site> nat|auto\fR; \fB"auto"\fR is never written. Default: \fBauto\fR.
+.TP
+\fBloss_budget\fR = \fI"auto", a share in percent or "off"\fR
+The share of segments sent again that the tunnel may cost: \fB"0.1%"\fR to \fB"10%"\fR (at most two decimals), \fB"auto"\fR (0.5 %) or \fB"off"\fR (measure only). The pacer of the tunnel only measures in this version: the status puts the retransmissions it counts next to this budget, nothing else changes. \fBwanderlan settings loss\-budget <site> <percent>|auto|off\fR; \fB"auto"\fR is never written. Older versions refuse a local.toml with it: set it back to auto before a downgrade. Default: \fBauto (0.5 %)\fR.
 .TP
 \fBaddress\fR = \fIIP address\fR
 Where this box reaches that site, instead of at its address in the network: e.g. the public address of a router in front of it that forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to 51823). Probes, sync, the tunnel, WireGuard and speed tests go there, on the ports of that site. \fBwanderlan join\fR writes it when the box joined at another address than the site's address in the network. Only for a site this box sends to (its server, another server), in the family of the network; elsewhere it is not used (a warning). Never synced. \fBwanderlan settings tunnel\-address <site> <address>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBits address in the network\fR.

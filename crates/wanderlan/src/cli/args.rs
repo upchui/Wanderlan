@@ -440,18 +440,20 @@ pub enum Command {
     /// `wanderlan settings control-port 52821 --confirm`,
     /// `wanderlan settings tunnel-mode hq nat`,
     /// `wanderlan settings tunnel-address hq 203.0.113.20`,
+    /// `wanderlan settings loss-budget hq 1%`,
     /// `wanderlan settings storm-vlan 20 5000`,
     /// `wanderlan settings priority 20 voice`.
     Settings {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
-        /// Its value, or "default" (the network's). For tunnel-mode and
-        /// tunnel-address: the site at the other end of the tunnel; for
-        /// storm-vlan and priority: the VLAN.
+        /// Its value, or "default" (the network's). For tunnel-mode,
+        /// tunnel-address and loss-budget: the site at the other end of the
+        /// tunnel; for storm-vlan and priority: the VLAN.
         value: Option<String>,
         /// For tunnel-mode: nat or auto; for tunnel-address: an IP address
-        /// or default; for storm-vlan: frames/s, off or default; for
-        /// priority: voice, video, bulk or default (without it: shown).
+        /// or default; for loss-budget: a share such as 1%, auto or off;
+        /// for storm-vlan: frames/s, off or default; for priority: voice,
+        /// video, bulk or default (without it: shown).
         mode: Option<String>,
         /// Print all settings as JSON.
         #[arg(long, conflicts_with_all = ["setting", "confirm", "dry_run", "timeout"])]
@@ -1034,6 +1036,11 @@ pub enum SettingName {
     /// default` its address in the network again. Only for its server or
     /// another server, in the family of the network; never synced.
     TunnelAddress,
+    /// The share of retransmitted segments the tunnel to a site may have:
+    /// `<site> 1%` (0.1 % to 10 %), `<site> auto` (0.5 %), `<site> off`
+    /// (only measured). The status of the tunnel compares its
+    /// retransmissions with it.
+    LossBudget,
 }
 
 /// Whether a command line (without the program) that clap refuses is

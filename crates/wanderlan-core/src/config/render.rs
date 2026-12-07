@@ -14,8 +14,8 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use super::model::{
-    Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, Network, RpsMode,
-    Shape, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
+    Breakouts, ConntrackSkip, Fastpath, Forward, Fragments, Local, LocalVid, LossBudget, Network,
+    RpsMode, Shape, SitePorts, Storm, TcpCongestion, TunnelPin, TunnelVlans,
 };
 use crate::identity::SiteId;
 
@@ -462,11 +462,19 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 .map(|(s, _)| s),
         )
         .chain(local.tunnel_addresses.keys())
+        .chain(
+            local
+                .loss_budgets
+                .iter()
+                .filter(|(_, b)| **b != LossBudget::Auto)
+                .map(|(s, _)| s),
+        )
         .copied()
         .collect();
     for site in sites {
         let trunk = local.tunnel_trunks.get(&site);
         let mode = local.tunnel_pin(site);
+        let budget = local.loss_budget(site);
         let address = local.tunnel_address(site);
         let label = comment(&name(site));
         out.push('\n');
@@ -485,6 +493,21 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
             ),
             (None, TunnelPin::Auto) => Ok(()),
         };
+        match budget {
+            LossBudget::Auto => {}
+            LossBudget::Off => {
+                let _ = writeln!(
+                    out,
+                    "# The pacer of the tunnel to \"{label}\" only measures (no loss budget)."
+                );
+            }
+            LossBudget::Percent(_) => {
+                let _ = writeln!(
+                    out,
+                    "# The tunnel to \"{label}\" has a loss budget of its own (retransmitted segments)."
+                );
+            }
+        }
         // (No address of the network here: it would go stale with it.)
         if address.is_some() {
             let _ = writeln!(
@@ -498,6 +521,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         }
         if mode != TunnelPin::Auto {
             let _ = writeln!(out, "mode = \"{}\"", mode.as_str());
+        }
+        if budget != LossBudget::Auto {
+            let _ = writeln!(out, "loss_budget = \"{budget}\"");
         }
         if let Some(address) = address {
             let _ = writeln!(out, "address = \"{address}\"");
