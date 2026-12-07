@@ -5,10 +5,12 @@
 //! with the prototype's later change, the box's own bbr takes half the in
 //! flight at the loss of its STARTUP as its edge (at the senders' own loss
 //! the peak of that tick, at least the previous tick's: `competition`
-//! meets it in its second tick), and the port's two changes: stepping
-//! aside counts every retransmission less the D-SACKs, and a device's
-//! STARTUP that ends on the senders' own loss keeps at least half the
-//! peak in flight of that tick as its edge.
+//! meets it in its second tick), and the port's three changes: stepping
+//! aside counts every retransmission less the D-SACKs, a device's STARTUP
+//! that ends on the senders' own loss keeps at least half the peak in
+//! flight of that tick as its edge, and one that loses while fq is on the
+//! way sets no edge (no record has `pace_soon`: the prototype paced from
+//! the start).
 //! The inputs are short decimals, so the port is given the very same
 //! doubles; the random numbers of the probe schedule come from the same
 //! xorshift.
@@ -26,9 +28,10 @@
 //!
 //! Where the port decides otherwise on purpose, the records never meet the
 //! case, and tests of their own show it: a queue makes a law that stepped
-//! aside act again, and the model of `budget` at 1 %, where the box's bbr
+//! aside act again, the model of `budget` at 1 %, where the box's bbr
 //! stays under 0.8 x a window that no longer binds it, is held to the
-//! budget.
+//! budget, and a device's slow start that loses before the pacing sets no
+//! edge.
 
 use serde_json::Value;
 
@@ -118,6 +121,7 @@ fn replay(name: &str, json: &str) {
             cut_gen: u32::try_from(row[9].as_i64().unwrap()).ok(),
             cut_inflight: f(10),
             free,
+            pace_soon: false,
         };
         let o = law.tick(&x);
         let w = |j: usize| want[j].as_f64().unwrap();
@@ -353,6 +357,65 @@ fn the_box_s_bbr_takes_half_the_in_flight_at_its_startup_loss_as_its_edge() {
     let mut second = vec![600.0; 50];
     second.extend([30_000.0, 250_000.0]);
     is(edge(true, &second, 40, 0.0), 0.98 * 125_000.0);
+}
+
+/// A device's slow start that loses while fq is on the way to the tunnel
+/// (`pace_soon`) lost its bursts, far below the edge: no edge, STARTUP
+/// goes on from a new generation (the cut of the old one caps nothing),
+/// at either exit; the first loss once paced sets the edge. The box's own
+/// bbr paces itself: its loss sets the edge all the same.
+#[test]
+fn a_device_s_slow_start_that_loses_before_the_pacing_sets_no_edge() {
+    let start = Start {
+        mss: 1448.0,
+        budget: 0.01,
+        probe_rtt: Some(0.02),
+        ..Start::default()
+    };
+    // Tick `k` at `peak` in flight, `lost` segments sent again, the BPF
+    // cut of generation `cut` at the peak.
+    let tick = |k: u32, peak: f64, lost: u64, cut: Option<u32>, soon: bool, free: bool| TickIn {
+        t: f64::from(k) / 10.0,
+        dt: 0.1,
+        delivered: peak,
+        inflight: peak / 2.0,
+        inflight_pk: peak,
+        inflight_now: peak,
+        rtt_sum: 0.02,
+        rtt_cnt: 1,
+        rtt_min: 0.02,
+        sent_segs: 1000,
+        retrans_all: lost,
+        n_bulk: 1,
+        at_allow: 1.0,
+        cut_gen: cut,
+        cut_inflight: if cut.is_some() { peak } else { 0.0 },
+        free,
+        pace_soon: soon,
+        ..TickIn::default()
+    };
+    let mut law = Law::new(Params::default(), start, Rng::new(1));
+    law.tick(&tick(1, 60_000.0, 0, None, true, false));
+    let o = law.tick(&tick(2, 120_000.0, 20, None, true, false));
+    assert_eq!(o.phase, Phase::Startup, "{:?}", o.events);
+    assert_eq!(o.events, ["STARTUP loss before pacing"]);
+    assert_eq!(o.generation, 1);
+    assert!(o.w_hi.is_none());
+    let o = law.tick(&tick(3, 200_000.0, 0, Some(1), true, false));
+    assert_eq!(o.phase, Phase::Startup, "{:?}", o.events);
+    assert_eq!(o.generation, 2);
+    assert!(o.w_hi.is_none());
+    // Paced: the loss near the edge sets it.
+    law.tick(&tick(4, 400_000.0, 0, None, false, false));
+    let o = law.tick(&tick(5, 500_000.0, 20, None, false, false));
+    assert_eq!(o.phase, Phase::Down, "{:?}", o.events);
+    let w_hi = o.w_hi.expect("an edge");
+    assert!(near(w_hi, 0.98 * 400_000.0, 1.0), "W_hi {w_hi}");
+    // The box's own bbr.
+    let mut law = Law::new(Params::default(), start, Rng::new(1));
+    law.tick(&tick(1, 60_000.0, 0, None, true, true));
+    let o = law.tick(&tick(2, 120_000.0, 100, None, true, true));
+    assert_eq!(o.phase, Phase::Down, "{:?}", o.events);
 }
 
 /// The model of the record `budget` in a closed loop, as the prototype's

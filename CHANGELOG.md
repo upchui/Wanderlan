@@ -496,7 +496,9 @@ is 1.2.x.
   the peer, else from 32 segments, doubled every round trip; where that
   loses, the edge is at least half the peak in flight of the tick that
   lost, and where only the box's own BBR sends half what was in flight at
-  the loss until its first probe finds the edge.
+  the loss until its first probe finds the edge. A loss of a device's
+  slow start while the tunnel's fq is on the way (up to 5 s) sets no
+  edge: the start goes on, paced once fq is there.
 - The loss budget steers: `auto` (1 %), `"0.1%"` to `"10%"`, or `off`:
   the tunnel is only measured. A tunnel without loss over its budget and
   without a queue for 10 min steps aside (only measured) until the next

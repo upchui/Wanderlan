@@ -19,7 +19,10 @@
 //! the box's own BBR probes where all its retransmissions over a second
 //! are more than the budget while those it counts are not (a bbr under
 //! 0.8 x a window that no longer binds it: law3 cruised on beside its
-//! loss).
+//! loss). And a STARTUP of the cubic class that loses while fq is on the
+//! way to the tunnel ([`TickIn::pace_soon`]) sets no edge: the prototype
+//! paced every tunnel from the start, and the bursts of an unpaced slow
+//! start lose far below the edge.
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
 //! 0.98 x the data in flight when a probe ended on loss), a lower one for
@@ -317,6 +320,10 @@ pub struct TickIn {
     pub cut_inflight: f64,
     /// Every active connection is the box's own, with BBR.
     pub free: bool,
+    /// fq paces the tunnel soon: it is asked for and not in place yet (for
+    /// a few seconds at most). Not in `law3.TickIn`: the prototype paced
+    /// every tunnel from the start.
+    pub pace_soon: bool,
 }
 
 /// A phase of the law.
@@ -1555,40 +1562,24 @@ impl Law {
     }
 
     fn startup(&mut self, x: &TickIn, l: u64, f_pk: f64, dt: f64, ev: &mut Vec<String>) {
+        // A device's slow start before fq paces the tunnel sends each round
+        // as a burst at the speed of the box, and a small buffer on the way
+        // drops it far below the edge. CUBIC leaves its slow start there;
+        // as the edge, that held it until probes 10 s and more apart found
+        // the line. Such a loss sets no edge, and STARTUP goes on (law3
+        // never met it: the prototype paced from the start). The box's own
+        // bbr paces itself.
+        let unpaced = x.pace_soon && self.cls == Class::Cubic;
         if let Some(fl) = self.probe_loss(x, l) {
-            let f = self.startup_edge(fl);
-            self.set_edge(f, ev);
-            self.hi_prov = true;
-            self.down(ev);
-            return;
-        }
-        // The senders' own loss ends STARTUP. W runs ahead of the senders
-        // here, so a CUBIC device past its slow start is below 0.8 x its
-        // cap and its losses never count in retrans_ctl: STARTUP lasted
-        // 18-100 s. Before the first edge there is nothing to protect from
-        // the background: every retransmission the box sends counts.
-        self.st_raw += x.retrans_all.saturating_sub(x.dsack_all);
-        if self.st_raw >= self.cut_segs() {
-            ev.push("STARTUP loss".into());
-            // A sender in its slow start sees its loss about a round after
-            // the path began to drop, its flight doubled by then: half this
-            // tick's peak is where the path dropped. The previous tick's
-            // peak alone was a connection's first window when it lost in
-            // its second tick (a law already running for smaller
-            // connections): the edge 30 KB, and 10-30 s at 6 Mbit/s. So
-            // the in flight at the free class's loss is this tick's peak,
-            // at least the previous tick's, and `startup_edge` halves it.
-            // (law3 halves the previous tick's peak alone: half a first
-            // window where the loss came in the second tick, and 4 MSS
-            // where a law already running met it in a transfer's first.)
-            let f = if self.cls == Class::Free {
-                self.startup_edge(self.prev_pk(x).max(f_pk).max(4.0 * self.mss))
-            } else {
-                self.prev_pk(x).max(x.inflight_pk / 2.0).max(4.0 * self.mss)
-            };
-            self.set_edge(f, ev);
-            self.hi_prov = true;
-            self.down(ev);
+            if !unpaced {
+                let f = self.startup_edge(fl);
+                self.set_edge(f, ev);
+                self.hi_prov = true;
+                self.down(ev);
+                return;
+            }
+            self.startup_unpaced(ev);
+        } else if self.startup_loss(x, f_pk, unpaced, ev) {
             return;
         }
         let g = 2.0_f64.powf(dt / self.rs()).min(self.p.startup_gmax);
@@ -1597,6 +1588,54 @@ impl Law {
         // rounds: bbr left its STARTUP at 17 Mbit/s.
         let f_pk = f_pk.max(x.inflight_now);
         self.w = self.w.max(g * f_pk);
+    }
+
+    /// A loss of the cubic class's STARTUP before the pacing came: no edge;
+    /// STARTUP goes on from a new generation (the programs' cut of the old
+    /// one caps the window no more), its count from 0.
+    fn startup_unpaced(&mut self, ev: &mut Vec<String>) {
+        ev.push("STARTUP loss before pacing".into());
+        self.st_raw = 0;
+        self.set_gen();
+    }
+
+    /// STARTUP's exit on the senders' own loss (`unpaced`: none, see
+    /// `startup`): whether it ended.
+    fn startup_loss(&mut self, x: &TickIn, f_pk: f64, unpaced: bool, ev: &mut Vec<String>) -> bool {
+        // The senders' own loss ends STARTUP. W runs ahead of the senders
+        // here, so a CUBIC device past its slow start is below 0.8 x its
+        // cap and its losses never count in retrans_ctl: STARTUP lasted
+        // 18-100 s. Before the first edge there is nothing to protect from
+        // the background: every retransmission the box sends counts.
+        self.st_raw += x.retrans_all.saturating_sub(x.dsack_all);
+        if self.st_raw < self.cut_segs() {
+            return false;
+        }
+        if unpaced {
+            self.startup_unpaced(ev);
+            return false;
+        }
+        ev.push("STARTUP loss".into());
+        // A sender in its slow start sees its loss about a round after the
+        // path began to drop, its flight doubled by then: half this tick's
+        // peak is where the path dropped. The previous tick's peak alone
+        // was a connection's first window when it lost in its second tick
+        // (a law already running for smaller connections): the edge 30 KB,
+        // and 10-30 s at 6 Mbit/s. So the in flight at the free class's
+        // loss is this tick's peak, at least the previous tick's, and
+        // `startup_edge` halves it. (law3 halves the previous tick's peak
+        // alone: half a first window where the loss came in the second
+        // tick, and 4 MSS where a law already running met it in a
+        // transfer's first.)
+        let f = if self.cls == Class::Free {
+            self.startup_edge(self.prev_pk(x).max(f_pk).max(4.0 * self.mss))
+        } else {
+            self.prev_pk(x).max(x.inflight_pk / 2.0).max(4.0 * self.mss)
+        };
+        self.set_edge(f, ev);
+        self.hi_prov = true;
+        self.down(ev);
+        true
     }
 
     fn refill_tick(&mut self, x: &TickIn, l: u64, ev: &mut Vec<String>) {

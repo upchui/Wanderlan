@@ -741,7 +741,11 @@ user space; the end points keep their TCP.
   devices send, the edge is at least half the peak in flight of the tick
   that lost; where only the box's own BBR sends, half what was in flight
   at the loss (its slow start ran on to 1.5–2 × the edge) until its
-  first probe finds the edge.
+  first probe finds the edge. A loss of a device's slow start while the
+  tunnel's fq is on the way (asked for and not in place yet, for 5 s at
+  most) sets no edge: its rounds left in bursts, and a small buffer on
+  the way dropped them far below the edge; the start goes on, paced once
+  fq is there.
 * **Stepping aside**: a tunnel without loss over its budget and without a
   queue for 10 min is only measured (phase `measure`), and the next loss
   over its budget or the next queue (the round trip more than 5 ms, and
