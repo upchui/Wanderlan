@@ -285,8 +285,9 @@
 it sends into it (`pacer:`; the peer details of the terminal UI: `Pacer`;
 `--json`: `pacer`; the other way shows at the other end), see [What the
 box measures in each
-tunnel](how-it-works.md#what-the-box-measures-in-each-tunnel). In this
-version it only measures.
+tunnel](how-it-works.md#what-the-box-measures-in-each-tunnel). What the
+pacer does about it is the line below, `steering:` (see [The steering of
+a tunnel](#the-steering-of-a-tunnel)).
 
 * **`retransmitted 2.10 % over 60 s … (budget 0.5 %)`**: segments that
   had gone through the box into the tunnel were sent again, and the
@@ -322,6 +323,51 @@ version it only measures.
   the measuring hold 1024 tunnels; those beyond count nothing.
 * **`none: the tunnel is down`**: a site is offline, or the loop guard
   blocked the tunnel: nothing to measure.
+
+## The steering of a tunnel
+
+`wanderlan status` shows at each tunnel what its pacer does (`steering:`;
+the peer details of the terminal UI: `Steering`; `--json`: `steering`,
+`paced`, `why_not`, `phase`, `window_bytes`, `edge_bytes`, `competition`
+in `pacer`), see [Pacing and windows in the
+tunnel](how-it-works.md#pacing-and-windows-in-the-tunnel).
+
+* **`cruise, window 1.2 MB (edge 1.3 MB), class cubic, paced`**: the TCP
+  through the tunnel may have 1.2 MB in flight, the edge is 0.98 × what
+  was in flight when a probe lost more than the budget, and fq paces it.
+  `startup`, `seeded`, `refill`, `up` and `down` come and go with the
+  probes.
+* **`… window only: no loss over the budget within 10 min`**: the law
+  holds the windows; fq comes with the first loss over the budget (a
+  tunnel that loses nothing needs no pacing).
+* **`… window only: this kernel has no fq qdisc (module sch_fq)`**: the
+  windows hold, nothing paces the segments. `wanderlan kernel` says
+  whether the module is there (`Pacing of the tunnels`); the service loads
+  it at its start.
+* **`… window only: a root qdisc of someone else is on it (…)`**: a
+  qdisc that wanderlan did not put there is the root of the tunnel
+  interface, and wanderlan leaves it alone. Remove it (`tc qdisc del dev
+  vx… root`) for the pacing.
+* **`… window only: fq is not in place yet`**: the law acts and the next
+  reconcile (within a second) puts fq in place.
+* **`competition`**: an upload outside the tunnel takes part of the line;
+  the box's own BBR yields (more headroom, probes further apart) until
+  the line is free again.
+* **`off: stepped aside: no loss over the budget and no queue for 10
+  min`**: nothing to do; the next loss over the budget makes it act.
+* **`off: shape is set: the shaper paces it`**, **`off: a speed test
+  runs`**: the law only measures meanwhile.
+* **`off: no TCP through it yet`**: its law starts with the first
+  connection.
+
+**Switching the steering of a tunnel off**: `wanderlan settings
+loss-budget <site> off` (or `b` in the peer details, `loss_budget =
+"off"` in `local.toml`) on this box: the tunnel is only measured, its fq
+goes, and the status says `off: the loss budget is off`. `wanderlan
+settings loss-budget <site> auto` steers it again. Where a tunnel is
+slower with the steering than without, compare `wanderlan speedtest` both
+ways and say so in a report, with `wanderlan support` (the log has the
+phases, edges and probes of the law at the debug level).
 
 ## Support bundle
 

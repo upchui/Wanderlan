@@ -1231,9 +1231,9 @@ impl std::str::FromStr for TunnelPin {
 }
 
 /// The share of the segments the pacer of a tunnel may see sent again
-/// (`[tunnels."<id>"] loss_budget` in `local.toml`): what the status puts
-/// its retransmissions next to. The pacer only measures in this version, so
-/// the budget changes nothing else yet.
+/// (`[tunnels."<id>"] loss_budget` in `local.toml`): its law holds the TCP
+/// through the tunnel to a window that loses no more than that, and the
+/// status puts the retransmissions next to it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum LossBudget {
     /// The default, [`LossBudget::AUTO_HUNDREDTHS`] (never written).

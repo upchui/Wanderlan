@@ -477,6 +477,49 @@ is 1.2.x.
   kernel` says whether the kernel of the box takes them (`Measuring of
   the tunnels`).
 
+### The pacer steers the TCP through each tunnel within its loss budget
+
+- Every 100 ms the law of each tunnel decides how much its TCP may have
+  in flight (the window); the programs of the tunnel hold each connection
+  to its share through the window of the ACKs coming back, and where
+  wanderlan's fq is the root qdisc of the tunnel they give each segment a
+  departure time, which fq keeps: a window leaves at the rate of the line
+  instead of in bursts. Nothing of it runs per packet in user space (see
+  [Pacing and windows in the
+  tunnel](docs/how-it-works.md#pacing-and-windows-in-the-tunnel)).
+- The law probes for the edge now and then (every 10 s, doubling to
+  60 s, with the CUBIC of devices; every 2.5 s where only the box's own
+  BBR sends) and keeps a headroom below where a probe lost more than the
+  budget: 5 %, 2 % for the box's BBR, 15 % while that yields to an upload
+  outside the tunnel; knee tests step it back where a queue grows without
+  loss. It starts with the first connection, from the last edge of the
+  tunnel where that is under an hour old (kept in `pacer.json` in the
+  state directory over a restart), else from the last speed test with
+  the peer, else from 32 segments.
+- The loss budget steers: `auto` (0.5 %), `"0.1%"` to `"10%"`, or `off`:
+  the tunnel is only measured. A tunnel without loss over its budget and
+  without a queue for 10 min steps aside (only measured) until the next
+  loss over it. Where `shape` is set the shaper paces the tunnel and the
+  law only measures, as it does while a speed test or calibration runs
+  through the tunnel.
+- The daemon asks for wanderlan's fq on a tunnel while its law acts and
+  the tunnel lost more than its budget within the last 10 min, with the
+  limits the window needs, and the reconcile puts it in the place of the
+  kernel's default in one step, and takes it away once nothing waits in
+  it. Without such a loss, without `sch_fq` (`wanderlan kernel`), or
+  under a root qdisc of someone else, the law sets the windows only.
+- `wanderlan status` says what it does in a line `steering:` at each
+  tunnel (`--json`: `steering`, `paced`, `why_not`, `phase`,
+  `window_bytes`, `edge_bytes`, `competition` in `pacer`), the peer
+  details of the terminal UI in a row `Steering`: the phase, the window
+  and the edge, the class, the competition, and `paced` or `window only:
+  …`; or `off: …` with why it does not steer. A daemon before shows no
+  such line.
+- At its stop the daemon clears the steering of every tunnel and waits
+  until nothing waits in fq with a departure time (at most 0.4 s). The
+  lease of 3 s stays: a daemon that hangs leaves no tunnel steered for
+  longer.
+
 ## [1.1.0] - 2026-11-30
 
 VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry

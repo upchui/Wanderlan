@@ -1041,8 +1041,7 @@ pub enum SettingName {
     TunnelAddress,
     /// The share of retransmitted segments the tunnel to a site may have:
     /// `<site> 1%` (0.1 % to 10 %), `<site> auto` (0.5 %), `<site> off`
-    /// (only measured). The status of the tunnel compares its
-    /// retransmissions with it.
+    /// (only measured). The pacer of the tunnel holds its TCP to it.
     LossBudget,
 }
 

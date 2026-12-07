@@ -518,9 +518,10 @@ default = "auto (0.5 %)"
 meaning = """
 The share of segments sent again that the tunnel may cost: `"0.1%"` to \
 `"10%"` (at most two decimals), `"auto"` (0.5 %) or `"off"` (measure \
-only). The pacer of the tunnel only measures in this version: the status \
-puts the retransmissions it counts next to this budget, nothing else \
-changes. `wanderlan settings loss-budget <site> <percent>|auto|off`; \
+only). The pacer of the tunnel holds the TCP through it to this budget: \
+its window stays a headroom below where more is lost, and fq paces it; \
+the status puts the retransmissions it counts next to the budget. \
+`wanderlan settings loss-budget <site> <percent>|auto|off`; \
 `"auto"` is never written. Older versions refuse a local.toml with it: \
 set it back to auto before a downgrade."""
 

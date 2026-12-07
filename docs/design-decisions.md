@@ -341,6 +341,25 @@
   handled: an outer header with IP options, fragments of tunnel packets
   (their ECN must stay the same in every fragment). An outer IPv6 header
   is handled where a tunnel of the box runs over IPv6 (`v6`).
+* <a id="pacing"></a>**The pacing of the tunnels: windows and departure
+  times from the BPF programs, fq on the tunnel device, nothing in user
+  space.** The pacer holds the TCP that a box sends into a tunnel to its
+  loss budget without touching the data: the programs of the tunnel lower
+  the window of the ACKs coming back (a sender has no more in flight than
+  the receiver allows) and give each segment a departure time (EDT), which
+  wanderlan's fq on the tunnel interface keeps. On the tunnel interface,
+  not on the uplink: there the frames are still those of each connection,
+  before VXLAN and WireGuard make one flow of them, so fq paces each
+  connection apart, and nothing else of the box waits behind a tunnel.
+  Departure times, not a shaper: a fixed rate (cake, HTB) must be known
+  and drops what exceeds it, while a departure time follows the window of
+  the moment; `shape` stays for a rate set by hand (the law then only
+  measures). No proxy that ends the TCP of the devices at the box (a split
+  TCP, as PEPs do): it would hold every byte in the daemon, copy it twice,
+  acknowledge data that has not arrived and fail with the daemon. The
+  daemon only reads counters and writes one control per tunnel every
+  100 ms, with a lease of 3 s: a daemon that hangs or ends leaves the
+  tunnels as they would be without it.
 * **Raspberry Pi OS 11 is not supported.** Its kernels (5.15, 6.1) are
   built without the VLAN filtering of the bridge
   (`CONFIG_BRIDGE_VLAN_FILTERING`), which every site needs; `wanderlan
