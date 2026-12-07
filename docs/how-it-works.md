@@ -736,7 +736,12 @@ user space; the end points keep their TCP.
   restart of the daemon), else at 0.9 × the rate of the last speed test
   with the peer × the round trip of the probes, else at 32 segments,
   doubled every round trip until a loss over the budget or the rate no
-  longer grows.
+  longer grows. A slow start sees its loss about a round after the line
+  began to drop, with up to twice as much in flight by then: where
+  devices send, the edge is at least half the peak in flight of the tick
+  that lost; where only the box's own BBR sends, half what was in flight
+  at the loss (its slow start ran on to 1.5–2 × the edge) until its
+  first probe finds the edge.
 * **Stepping aside**: a tunnel without loss over its budget and without a
   queue for 10 min is only measured (phase `measure`), and the next loss
   over its budget or the next queue (the round trip more than 5 ms, and

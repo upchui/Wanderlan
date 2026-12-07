@@ -2,11 +2,16 @@
 //! FIFO with a buffer, a device's CUBIC or the box's own bbr, the BPF cut
 //! emulated as in its own smoke run, a little noise) and recorded what it
 //! was given and what it decided, tick by tick: `fixtures/*.json`. It ran
-//! with the port's two changes: stepping aside counts every retransmission
-//! less the D-SACKs, and a STARTUP that ends on the senders' own loss keeps
-//! at least half the peak in flight of that tick as its edge. The
-//! inputs are short decimals, so the port is given the very same doubles;
-//! the random numbers of the probe schedule come from the same xorshift.
+//! with the prototype's later change, the box's own bbr takes half the in
+//! flight at the loss of its STARTUP as its edge (at the senders' own loss
+//! the peak of that tick, at least the previous tick's: `competition`
+//! meets it in its second tick), and the port's two changes: stepping
+//! aside counts every retransmission less the D-SACKs, and a device's
+//! STARTUP that ends on the senders' own loss keeps at least half the
+//! peak in flight of that tick as its edge.
+//! The inputs are short decimals, so the port is given the very same
+//! doubles; the random numbers of the probe schedule come from the same
+//! xorshift.
 //! The port must decide the same in every tick: the phase, the generation,
 //! acting, the cut and its baseline, fq's limits and the events exactly,
 //! the windows and times within the rounding of the record.
@@ -284,6 +289,70 @@ fn a_slow_start_that_loses_in_its_second_tick_keeps_half_its_peak() {
     );
     let w_hi = o.w_hi.expect("an edge");
     assert!(w_hi >= 0.98 * 125_000.0 - 1.0, "W_hi {w_hi}");
+}
+
+/// The box's own bbr ends its STARTUP at 1.5-2 x the edge (its gain 2.89,
+/// and a round before it sees its loss): the edge is half the in flight
+/// at the loss, at both of STARTUP's exits. At the BPF cut that is the
+/// probe's peak; at the senders' own loss the peak of that tick, at least
+/// the previous tick's (that alone, halved, was half a first window where
+/// a law already running met the loss in a transfer's second tick). A
+/// device's CUBIC keeps the cut's in flight, and at its own loss the
+/// previous tick's peak, at least half that tick's.
+#[test]
+fn the_box_s_bbr_takes_half_the_in_flight_at_its_startup_loss_as_its_edge() {
+    let start = Start {
+        mss: 1448.0,
+        budget: 0.01,
+        probe_rtt: Some(0.02),
+        ..Start::default()
+    };
+    // Tick `k` of a slow start at `peak`, `lost` segments sent again, the
+    // BPF cut of generation 0 at `cut` in flight (0: none).
+    let tick = |k: u32, peak: f64, lost: u64, cut: f64, free: bool| TickIn {
+        t: f64::from(k) / 10.0,
+        dt: 0.1,
+        delivered: peak,
+        inflight: peak / 2.0,
+        inflight_pk: peak,
+        inflight_now: peak,
+        rtt_sum: 0.02,
+        rtt_cnt: 1,
+        rtt_min: 0.02,
+        sent_segs: 1000,
+        retrans_all: lost,
+        n_bulk: 1,
+        at_allow: 1.0,
+        cut_gen: (cut > 0.0).then_some(0),
+        cut_inflight: cut,
+        free,
+        ..TickIn::default()
+    };
+    // The edge after ticks at `peaks`, the last of them losing `lost`
+    // segments or cut at `cut`.
+    let edge = |free: bool, peaks: &[f64], lost: u64, cut: f64| {
+        let mut law = Law::new(Params::default(), start, Rng::new(1));
+        let (last, before) = peaks.split_last().unwrap();
+        for (k, peak) in (1..).zip(before) {
+            let o = law.tick(&tick(k, *peak, 0, 0.0, free));
+            assert_eq!(o.phase, Phase::Startup, "tick {k}: {:?}", o.events);
+        }
+        let k = u32::try_from(peaks.len()).unwrap();
+        let o = law.tick(&tick(k, *last, lost, cut, free));
+        assert_eq!(o.phase, Phase::Down, "{:?}", o.events);
+        o.w_hi.expect("an edge")
+    };
+    let is = |got: f64, want: f64| assert!(near(got, want, 1.0), "W_hi {got}, not {want}");
+    let slow_start = [400_000.0, 800_000.0, 900_000.0];
+    is(edge(true, &slow_start, 200, 0.0), 0.98 * 450_000.0);
+    is(edge(true, &slow_start, 0, 700_000.0), 0.98 * 450_000.0);
+    is(edge(false, &slow_start, 200, 0.0), 0.98 * 800_000.0);
+    is(edge(false, &slow_start, 0, 700_000.0), 0.98 * 800_000.0);
+    // A control connection for 5 s, then a transfer that loses in its
+    // second tick.
+    let mut second = vec![600.0; 50];
+    second.extend([30_000.0, 250_000.0]);
+    is(edge(true, &second, 40, 0.0), 0.98 * 125_000.0);
 }
 
 /// The model of the record `budget` in a closed loop, as the prototype's

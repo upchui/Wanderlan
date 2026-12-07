@@ -493,7 +493,10 @@ is 1.2.x.
   loss. It starts with the first connection, from the last edge of the
   tunnel where that is under an hour old (kept in `pacer.json` in the
   state directory over a restart), else from the last speed test with
-  the peer, else from 32 segments.
+  the peer, else from 32 segments, doubled every round trip; where that
+  loses, the edge is at least half the peak in flight of the tick that
+  lost, and where only the box's own BBR sends half what was in flight at
+  the loss until its first probe finds the edge.
 - The loss budget steers: `auto` (1 %), `"0.1%"` to `"10%"`, or `off`:
   the tunnel is only measured. A tunnel without loss over its budget and
   without a queue for 10 min steps aside (only measured) until the next

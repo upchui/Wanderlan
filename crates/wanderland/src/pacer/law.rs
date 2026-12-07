@@ -3,7 +3,9 @@
 //! flight (`W`), and when to probe for more. A port of the law of the
 //! prototype of the controller (`law3.py`: DESIGN 1.4 with the review's
 //! changes and the rules the emulation of a real line forced), as it runs
-//! there by default. Its variants for the experiments (the design read
+//! there by default, with the prototype's later change for the box's own
+//! BBR: the edge of its STARTUP is half the in flight at its loss. Its
+//! variants for the experiments (the design read
 //! literally, the edge from the start of a loss episode, a softer headroom
 //! after a lowered window) are left out, and so are the loss shares it
 //! keeps for its status: the daemon's estimators have them. Stepping
@@ -143,6 +145,9 @@ pub struct Params {
     pub startup_w: f64,
     /// ... and grows by min(2^(dt/R), this) per tick.
     pub startup_gmax: f64,
+    /// The free class's STARTUP edge: the in flight at its loss / this
+    /// (1: the in flight as it is).
+    pub startup_free_div: f64,
     /// The rate trigger: blocks of this length (s).
     pub trig_block: f64,
     pub trig_rise: f64,
@@ -236,6 +241,7 @@ impl Default for Params {
             seed_age: 3600.0,
             startup_w: 32.0,
             startup_gmax: 16.0,
+            startup_free_div: 2.0,
             trig_block: 3.0,
             trig_rise: 0.10,
             trig_allow: 0.8,
@@ -1530,9 +1536,28 @@ impl Law {
         }
     }
 
+    /// The edge of a STARTUP that ended on loss with `f_loss` in flight:
+    /// for the free class half of it, at least 4 MSS. bbr's STARTUP (gain
+    /// 2.89) sees its loss about a round after the queue overflowed: its
+    /// peaks were 1.5-2 x the edges the probes found, and the first cruise
+    /// at 0.98 x such a peak lost 1300-2200 segments in its first second
+    /// (its budget check waits for a full second, and bbr's in flight
+    /// under 0.8 x its cap keeps them out of the counted loss). Half the
+    /// peak is the in flight a round earlier, where the overflow began
+    /// (BBRv3 takes inflight_hi from the in flight when the lost packet
+    /// was sent). The edge stays provisional: the first probe's replaces
+    /// it.
+    fn startup_edge(&self, f_loss: f64) -> f64 {
+        if self.cls == Class::Free && self.p.startup_free_div > 1.0 {
+            return (f_loss / self.p.startup_free_div).max(4.0 * self.mss);
+        }
+        f_loss
+    }
+
     fn startup(&mut self, x: &TickIn, l: u64, f_pk: f64, dt: f64, ev: &mut Vec<String>) {
         if let Some(fl) = self.probe_loss(x, l) {
-            self.set_edge(fl, ev);
+            let f = self.startup_edge(fl);
+            self.set_edge(f, ev);
             self.hi_prov = true;
             self.down(ev);
             return;
@@ -1550,8 +1575,17 @@ impl Law {
             // tick's peak is where the path dropped. The previous tick's
             // peak alone was a connection's first window when it lost in
             // its second tick (a law already running for smaller
-            // connections): the edge 30 KB, and 10-30 s at 6 Mbit/s.
-            let f = self.prev_pk(x).max(x.inflight_pk / 2.0).max(4.0 * self.mss);
+            // connections): the edge 30 KB, and 10-30 s at 6 Mbit/s. So
+            // the in flight at the free class's loss is this tick's peak,
+            // at least the previous tick's, and `startup_edge` halves it.
+            // (law3 halves the previous tick's peak alone: half a first
+            // window where the loss came in the second tick, and 4 MSS
+            // where a law already running met it in a transfer's first.)
+            let f = if self.cls == Class::Free {
+                self.startup_edge(self.prev_pk(x).max(f_pk).max(4.0 * self.mss))
+            } else {
+                self.prev_pk(x).max(x.inflight_pk / 2.0).max(4.0 * self.mss)
+            };
             self.set_edge(f, ev);
             self.hi_prov = true;
             self.down(ev);
