@@ -18,11 +18,13 @@ check "site4's interfaces survive the crash" x site4 "[ -n \"\$(tun site1)\" ]"
 mark=$(daemon_log_lines site4)
 x site4 "wl-daemon start"
 sleep 6
-# The programs that learn the devices write into maps of the daemon, which
-# reads them for the MAC table: a new daemon replaces those its predecessor
-# left (in place, at once). Nothing else changes.
+# The programs that learn the devices and those that measure the TCP of the
+# tunnels for the pacer write into maps of the daemon, which makes them anew
+# when it starts: a new daemon replaces those programs its predecessor left
+# (in place, at once). Nothing else changes.
 changes=$(daemon_log_since site4 "$mark" | grep -E "$CHANGE_RE" |
-  grep -cv "the IP addresses and DHCP names of the devices are learned" || true)
+  grep -v "the IP addresses and DHCP names of the devices are learned" |
+  grep -cv "is measured for its pacer" || true)
 if [ "$changes" = 0 ]; then
   pass "the restarted daemon changed nothing"
 else

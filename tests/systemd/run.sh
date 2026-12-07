@@ -209,7 +209,10 @@ for s in alpha beta; do
   check "$s: the BPF programs hang on TCX links (pinned in /sys/fs/bpf/wanderlan)" \
     x "$s" "wanderlan status --json | jq -e '.bpf_attach.tcx' && test -d /sys/fs/bpf/wanderlan"
 done
-expect_none "the kernel has no BPF program or map of wanderlan (no other test runs)" bpf_orphans alpha
+# The daemons hold the maps of their pacers from the start, unconfigured
+# too; nothing else of wanderlan is in the kernel.
+expect_none "the kernel has no BPF program or map of wanderlan but the maps the daemons hold (no other test runs)" \
+  bpf_orphans alpha alpha beta
 for c in c-alpha c-beta; do
   wait_for 30 "$c is ready" x "$c" "test -f /run/node-ready"
 done
@@ -437,7 +440,7 @@ check "beta: fragments inside" x beta "wanderlan settings fragments inside --con
 # down to a multiple of 16 (1440, what WireGuard encrypts), less the VXLAN
 # inside (54).
 wait_for 30 "beta splits IPv4 packets larger than 1386 bytes on its tunnel to alpha (BPF loaded)" \
-  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1386( |$)'"
+  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(pace )?(nat=[0-9]+ )?frag=1386( |$)'"
 check "beta: on a TCX link, no filter of tc" \
   x beta "wl-hooks --attach \$(tun alpha) egress | grep -q '^tcx wl e' && [ -z \"\$(tc filter show dev \$(tun alpha) egress)\" ]"
 ids=$(split_ids)
@@ -450,7 +453,7 @@ check "beta stopped: no tunnel left, its program released" \
 nothing_left "beta stopped: nothing of wanderlan left" beta alpha
 x beta "systemctl start wanderland"
 wait_for 30 "beta started again: it splits again (fragments inside)" \
-  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(nat=[0-9]+ )?frag=1386( |$)'"
+  x beta "wl-hooks \$(tun alpha) egress | grep -qE '^wl e[0-9a-f]{8} (mss=[0-9]+/[0-9]+ )?(pace )?(nat=[0-9]+ )?frag=1386( |$)'"
 ids=$(split_ids)
 check "the kernel has the program of the filter (id ${ids:-none})" \
   eval '[ "$(wc -w <<<"$ids")" = 1 ] && x beta "bpftool prog show id $ids | grep -q \"name wl_e_\""'
