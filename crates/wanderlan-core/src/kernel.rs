@@ -150,10 +150,11 @@ pub const MEASURING: &str = "Measuring of the tunnels";
 /// Whether the BPF programs of the tunnels can measure their TCP for the
 /// pacer on this kernel ([`crate::sys::pace`], [`crate::sys::win`]): the
 /// blocks of each direction alone, through helpers, with maps of their own,
-/// loaded in a thread with the daemon's capabilities. Where the kernel
-/// refuses them, the programs of the tunnels run without them (`wanderlan
-/// status` says it). Unknown where this process may not load BPF programs
-/// (no root).
+/// loaded in a thread with the daemon's capabilities, the departure times
+/// written as the daemon would ([`crate::sys::caps::tstamp`]). Where the
+/// kernel refuses them, the programs of the tunnels run without them
+/// (`wanderlan status` says it). Unknown where this process may not load
+/// BPF programs (no root).
 pub fn pacer() -> Function {
     use crate::sys::hook::HookSpec;
     use crate::sys::tc::Direction;
@@ -162,6 +163,7 @@ pub fn pacer() -> Function {
     // without the blocks (Ok(Err)).
     let load = || -> Result<Result<(), String>, String> {
         bpf::probe().map_err(|e| e.message)?;
+        caps::tstamp(bpf::probe_tstamp);
         let maps = match pacer::KernelMaps::create() {
             Ok(maps) => maps,
             Err(e) => return Ok(Err(format!("{}: {e}", pacer::NO_MAPS))),
