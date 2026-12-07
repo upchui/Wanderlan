@@ -279,6 +279,50 @@
   it once more. The message goes away with the next change confirmed on the
   client.
 
+## The pacer line of a tunnel
+
+`wanderlan status` shows at each tunnel what the box measures of the TCP
+it sends into it (`pacer:`; the peer details of the terminal UI: `Pacer`;
+`--json`: `pacer`; the other way shows at the other end), see [What the
+box measures in each
+tunnel](how-it-works.md#what-the-box-measures-in-each-tunnel). In this
+version it only measures.
+
+* **`retransmitted 2.10 % over 60 s … (budget 0.5 %)`**: segments that
+  had gone through the box into the tunnel were sent again, and the
+  receivers did not report them twice (D-SACK; the share leaves those
+  out): they got lost behind the box, on the way or at the other end. A
+  share above the budget for minutes is a path that loses packets: compare
+  with `wanderlan speedtest`, and UDP without the tunnel (see above, *Slower
+  than expected*).
+* **Many `D-SACKs`**: the senders sent again what had arrived: round trips
+  that jump, or reordering on the way. No loss.
+* **Many `first sightings`**: segments the box saw for the first time
+  only after a gap in their connection: lost or reordered before the box,
+  in the LAN or a WiFi of this site, or in a device itself. They never
+  count as retransmissions of the tunnel.
+* **`40 % not TCP`**: much of what goes into the tunnel is UDP (QUIC of
+  browsers, calls), a VPN inside it or other protocols, which the box does
+  not measure: rate, round trip and losses are those of the TCP alone.
+* **`measuring; no TCP through it yet`**: no connection sent data through
+  the tunnel since the daemon started.
+* **`ticks late by up to 40 ms`**: the daemon reads the counters every
+  100 ms and was that late within the last minute: the box is short of CPU
+  time. Past 3 s the measuring stops until the next tick (the log warns
+  from 1 s on).
+* **`none: the kernel refused the program of vx… with the measuring of the
+  pacer (…)`**: the tunnel runs with its program without the measuring
+  (its MSS clamping, splitting and the rest stay); `wanderlan kernel`
+  (as root) says whether this kernel takes it (`Measuring of the tunnels`)
+  and why not.
+* **`none: no maps for the measuring: …`**: the daemon could not make the
+  maps of the measuring at its start (the log says why at the start);
+  every tunnel runs without it.
+* **`none: no counters: more than 1024 tunnels on this box`**: the maps of
+  the measuring hold 1024 tunnels; those beyond count nothing.
+* **`none: the tunnel is down`**: a site is offline, or the loop guard
+  blocked the tunnel: nothing to measure.
+
 ## Support bundle
 
 `wanderlan support` writes `wanderlan-support-<site>-<date>.tar.gz` (`-o`

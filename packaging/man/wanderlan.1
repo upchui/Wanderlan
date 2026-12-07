@@ -1447,7 +1447,9 @@ own invitations and ports, and is chosen with \fB\-\-net\fR or
 It reads the configuration files of every network of the box, builds the
 bridge, the tunnels, the BPF programs and the rules of this site, keeps them
 as configured (it looks again every 30 s), measures the path MTU to its
-neighbours and keeps the network in sync with them.
+neighbours and what the TCP it sends through each tunnel does (every
+100 ms: \fBpacer:\fR in \fBwanderlan status\fR), and keeps the network in
+sync with them.
 .PP
 It runs as the systemd service \fBwanderland\fR, which the package
 installs, enables and starts: as root, but with CAP_NET_ADMIN, CAP_NET_RAW

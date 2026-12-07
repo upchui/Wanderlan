@@ -441,6 +441,42 @@ is 1.2.x.
 - The service loads `sch_fq` at its start, with the other modules. No
   qdisc and no program changes.
 
+### The box measures the TCP through each tunnel, beside a loss budget
+
+- The BPF programs of every tunnel follow the TCP that the box sends
+  through it: the handshakes, the sequence numbers (data sent again, and
+  holes that were lost or reordered before the box), the ACKs with SACK
+  and D-SACK, and one round trip per round of a connection. The daemon
+  reads what they counted every 100 ms, in one thread for all tunnels.
+  They only measure: no frame is changed for it. It is what a pacing of
+  the tunnels will act on in a version to come (see [What the box
+  measures in each
+  tunnel](docs/how-it-works.md#what-the-box-measures-in-each-tunnel)).
+- `wanderlan status` shows it at each tunnel in a line `pacer:`
+  (`--json`: `pacer`), the peer details of the terminal UI in the row
+  `Pacer`: the rate over the last second and the best 100 ms, the round
+  trip (smoothed, and the least of 10 s), the data in flight, the
+  connections and how many of them are the box's own, the share
+  retransmitted over 60 s and since the start (less what the receivers
+  got twice) beside the loss budget, the first sightings (lost or
+  reordered before the box: no loss of the tunnel), the D-SACKs and the
+  share that is not TCP; or why it measures nothing (`none: …`).
+- **A loss budget per tunnel**: `loss_budget` in the table of the tunnel
+  in `local.toml` (`[tunnels."<identity>"]`): `"auto"` (0.5 %, the
+  default, never written), `"0.1%"` to `"10%"`, or `"off"`. `wanderlan
+  settings loss-budget <site> <share>|auto|off`, `b` in the peer details
+  of the terminal UI, or "Loss budget" in the form of the site. In this
+  version it only stands beside the retransmissions in the status. Older
+  versions refuse a `local.toml` with it: set it back to `auto` before a
+  downgrade.
+- The daemon gives the programs of each tunnel a lease of 3 s, renewed
+  every 100 ms: they stop measuring by themselves when it hangs or ends,
+  and a stop ends it at once. Where the kernel refuses the programs with
+  the measuring, a tunnel gets them without it (its MSS clamping,
+  splitting and the rest stay), and the status says why; `wanderlan
+  kernel` says whether the kernel of the box takes them (`Measuring of
+  the tunnels`).
+
 ## [1.1.0] - 2026-11-30
 
 VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry

@@ -620,6 +620,78 @@ kernels of Raspberry Pi OS 11, 5.15 and 6.1, are built without the VLAN
 filtering of the bridge, which wanderlan needs; there only the programs are
 checked.)
 
+## What the box measures in each tunnel
+
+The BPF programs of every tunnel interface follow the TCP that this box
+sends into the tunnel: on the way in its segments with data, on the way
+back the ACKs (the other way the box at the other end measures). The
+daemon reads what they counted every 100 ms
+(one thread for all tunnels of the box) and makes of it what `wanderlan
+status` shows at each tunnel (`pacer:`) and the peer details of the
+terminal UI in the row `Pacer`. In this version it only measures: no frame
+is changed, held back or dropped for it.
+
+* **Connections**: each is followed by its addresses, ports and VLAN from
+  its handshake (the SYN of a device or of the box, or the SYN-ACK of one
+  that a device at the other end opened), or from its next segment with
+  data where it began before (a restart of the daemon), until its RST or
+  the ACK of its FIN. IPv4 and IPv6 without extension headers, whole
+  packets only: a fragment counts as not TCP.
+* **Sequence numbers**: the highest sent so far tells new data from data
+  sent again. A segment beyond it leaves a gap (a hole): what is in between
+  was lost or reordered before the box (in the LAN, a WiFi). What fills a
+  hole later the box sees for the first time (a *first sighting*), which is
+  no loss of the tunnel; everything else sent again is a retransmission
+  (each connection keeps two holes, further gaps are only counted).
+* **ACKs, SACK and D-SACK**: the ACKs and their SACK blocks say what
+  arrived; the rest of what was sent is in flight. A D-SACK (RFC 2883)
+  says that a segment arrived twice: it was sent again although it had
+  arrived. The share retransmitted is (segments sent again − segments
+  reported twice) / segments sent, over the last 60 s and since the
+  tunnel is measured; the status puts it beside the loss budget of the
+  tunnel (`loss_budget`, see [Configuration](configuration.md)).
+* **Round trips**: one sample per round of a connection, from the
+  departure of a segment to the ACK that covers it, never from a segment
+  sent again (Karn's rule: its ACK may be that of the first one). Shown
+  smoothed (every 100 ms an eighth of the way to the mean of the new
+  samples) and the least of the last 10 s.
+* **Rate and bandwidth**: what was delivered per 100 ms, shown over the
+  last second; the best 100 ms of the last second is the bandwidth the
+  tunnel showed.
+* **Own and forwarded**: the connections of the box itself (its own
+  sockets: a speed test, the sync, a service on the box) are counted apart
+  from those of the devices behind it, which it only carries. `class` in
+  `--json`: `free` where every connection that sends is the box's own and
+  its TCP is BBR, else `cubic` (the congestion control of a device is its
+  own, mostly CUBIC).
+* **TCP only**: only TCP has sequence numbers and ACKs that tell what got
+  through. UDP (QUIC, calls, DNS), a VPN inside the tunnel and other
+  protocols are counted as bytes: the share not TCP.
+
+Why: over a long round trip one TCP connection of a device behind a box
+often does not fill an internet line. A sender with CUBIC fills the
+buffers on the way until they overflow, loses packets in bursts, cuts its
+window to 70 % each time and grows it back slowly; the shaper (`shape`)
+helps with a rate measured once, while the rate, the round trip and the
+losses of a tunnel change with the line and with what else runs on it.
+The next version acts on what is measured here: it gives the segments of
+each connection a departure time as they leave into the tunnel and caps
+the data in flight through the window of the ACKs coming back, within the
+loss budget of the tunnel.
+
+The daemon writes the control of each tunnel every 100 ms (that of an
+idle tunnel once a second) with a lease of 3 s: the programs measure only
+while it runs, so a daemon that hangs or ends leaves them doing nothing
+after 3 s at the most, and a stop clears it at once. Every 5 s it adds up
+the data in flight of all connections it follows and corrects the sum of
+each tunnel by it (connections that ended without the box seeing it, or
+that a full table forgot: it holds 16384, for at most 1024 tunnels). The
+maps of the measuring belong to the daemon: made at its start, gone with
+it. Where the kernel refuses the programs of a tunnel with the measuring,
+the tunnel gets them without it (its MSS clamping, splitting and the rest
+stay), and the status says why (`pacer: none: …`); `wanderlan kernel`
+says whether this kernel takes them (`Measuring of the tunnels`).
+
 ## Loops
 
 The network itself is loop-free: split horizon between the servers, a tree
