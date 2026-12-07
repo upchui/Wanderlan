@@ -251,6 +251,13 @@ pub fn tstamp(probe: impl FnOnce() -> Result<(), LoadError>) -> Option<&'static 
     Some(TSTAMP.get_or_init(|| way))
 }
 
+/// The way [`tstamp`] decided for this process, without a probe; `None`
+/// until it did (the programs then store the time,
+/// [`super::bpf::Stamp::decided`]).
+pub fn tstamp_decided() -> Option<&'static Tstamp> {
+    TSTAMP.get()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

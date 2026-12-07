@@ -73,9 +73,7 @@ pub(super) const K: u8 = 0x00;
 pub(super) const X: u8 = 0x08;
 pub(super) const ADD: u8 = 0x00;
 pub(super) const SUB: u8 = 0x10;
-/// `dst *= src`: the low 64 bits of the product. (For the departure times
-/// of the pacer, which come later; until then the tests use it.)
-#[cfg_attr(not(test), allow(dead_code))]
+/// `dst *= src`: the low 64 bits of the product.
 pub(super) const MUL: u8 = 0x20;
 /// `dst /= src`, unsigned. By a register that holds 0 the result is 0 (the
 /// verifier puts that check in front of the division); an immediate 0 it
@@ -130,13 +128,14 @@ pub(super) const MAP_DHCP_SCRATCH: i32 = 12;
 /// The maps of the pacer of the tunnels ([`super::pacer`]): the
 /// connections ([`super::pacer::CONN_MAP`]), what the daemon says to the
 /// programs of a tunnel ([`super::pacer::CTL_MAP`]), their counters
-/// ([`super::pacer::STAT_MAP`]) and the zeros new entries are made from
-/// ([`super::pacer::ZEROS_MAP`]). (What they keep besides,
-/// [`super::pacer::STATE_MAP`], comes with the departure times.)
+/// ([`super::pacer::STAT_MAP`]), the zeros new entries are made from
+/// ([`super::pacer::ZEROS_MAP`]) and what they keep besides
+/// ([`super::pacer::STATE_MAP`]: the latest departure time, the cut).
 pub(super) const MAP_CONN: i32 = 6;
 pub(super) const MAP_TUN_CTL: i32 = 7;
 pub(super) const MAP_TUN_STAT: i32 = 9;
 pub(super) const MAP_TUN_ZEROS: i32 = 13;
+pub(super) const MAP_TUN_STATE: i32 = 14;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -460,6 +459,36 @@ pub enum Access {
 impl Access {
     /// Both variants, the helper first.
     pub const ALL: [Self; 2] = [Self::Helper, Self::Direct];
+}
+
+/// How a program gives a frame its departure time (`skb->tstamp`, which fq
+/// on a tunnel interface keeps; the pacer of the tunnels, [`super::pace`]):
+/// the variant the daemon decided at its start ([`super::caps::tstamp`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Stamp {
+    /// A store to `__sk_buff.tstamp`: the time without its clock, which fq
+    /// takes all the same. Every kernel takes it (5.15 has no helper).
+    #[default]
+    Store,
+    /// `bpf_skb_set_tstamp` with `CLOCK_MONOTONIC` (5.18 on), the time and
+    /// its clock as the kernel's TCP sets them; the store where the helper
+    /// refuses a frame (counted, [`super::pacer::TunStat::seterr`]).
+    Helper,
+}
+
+impl Stamp {
+    /// Both variants, the store first.
+    pub const ALL: [Self; 2] = [Self::Store, Self::Helper];
+
+    /// The variant of this process: the helper where the daemon's probe at
+    /// its start found it ([`super::caps::tstamp_decided`]), else the store
+    /// (also where nothing was probed: tests, other processes).
+    pub fn decided() -> Self {
+        match super::caps::tstamp_decided() {
+            Some(super::caps::Tstamp::Helper) => Self::Helper,
+            _ => Self::Store,
+        }
+    }
 }
 
 /// Where a block finds the bytes of the frame a [`read`] took: what it adds

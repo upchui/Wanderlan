@@ -1,6 +1,6 @@
-//! The measuring of the pacer of the tunnels, in eBPF: the block of the
-//! data that leaves into a tunnel ([`emit`]), and what it shares with the
-//! block of the ACKs that come back ([`super::win`]).
+//! The pacer of the tunnels, in eBPF: the block of the data that leaves
+//! into a tunnel ([`emit`]), and what it shares with the block of the ACKs
+//! that come back ([`super::win`]).
 //!
 //! The blocks follow the TCP connections through the tunnel, one entry per
 //! connection in [`super::pacer::CONN_MAP`] (the key: the tunnel, the VLAN,
@@ -11,25 +11,37 @@
 //! lost or reordered before the box (first seen after a gap), what the
 //! receiver reported twice (D-SACK), the round-trip times (one timed
 //! segment per connection at a time, Karn) and per ACK the tunnel's in
-//! flight. The daemon reads them ([`super::pacer`]). It is the accounting
-//! of the prototype of the controller (`rwnd.bpf.c`), ported as it is; its
-//! departure times and the windows it rewrites come later (the places are
-//! marked "P2:" and "P3:").
+//! flight. The daemon reads them ([`super::pacer`]). It is the controller
+//! of the prototype (`rwnd.bpf.c`), ported as it is: its accounting and
+//! the departure times of the data ([`departure`]); the windows it rewrites
+//! and the cut of its probe come later (the places are marked "P3:").
 //!
 //! Only while the daemon asks for it: the entry of the tunnel in
 //! [`super::pacer::CTL_MAP`] with [`CF_MEASURE`] or [`CF_ON`], its lease
-//! not over ([`gate`]). Without it a frame costs one lookup. The counters
-//! of a tunnel are made from the zeros of [`super::pacer::ZEROS_MAP`] by
-//! its first frame, the entry of a connection likewise by its SYN (either
-//! way), or by its first data where the box did not see it open (made
-//! mid-stream, [`CN_PACEONLY`]). A connection counts once both sides of its
-//! handshake passed (or made mid-stream) until a RST, or until its FIN was
-//! acked; what it had in flight then leaves the sum ([`retire`]).
+//! not over, or while the departure times written before drain
+//! ([`CF_PACE`], [`gate`]). Without it a frame costs one lookup. The
+//! counters of a tunnel are made from the zeros of
+//! [`super::pacer::ZEROS_MAP`] by its first frame, the entry of a
+//! connection likewise by its SYN (either way), or by its first data where
+//! the box did not see it open (made mid-stream, [`CN_PACEONLY`]). A
+//! connection counts once both sides of its handshake passed (or made
+//! mid-stream) until a RST, or until its FIN was acked; what it had in
+//! flight then leaves the sum ([`retire`]).
 //!
-//! The blocks never change, drop or delay a frame. On every tunnel, after
-//! the blocks that drop (a frame they drop is not counted) and after the
-//! MSS clamping (they see the MSS that holds), before the hash of the
-//! source port through NAT.
+//! The departure times, where fq is the root qdisc of the tunnel
+//! ([`CF_PACE`]): while the box acts ([`CF_ON`], not [`CF_MEASURE`], the
+//! lease holds), a frame of a connection leaves at the time of the one
+//! before and its payload at the rate of the connection (the daemon's
+//! bounds, the window of the connection, [`super::win`]), at most a lead
+//! limit ahead of now; fq holds it until then. Never earlier than the time
+//! of the frame before nor than the frame's own (fq sorts a flow by time:
+//! an earlier time would overtake what waits). Once the box stops acting
+//! (the daemon turns it off, the lease lapses), what still comes drains
+//! behind what waits at the line rate, up to a deadline; then, and once the
+//! queue left, no time is written. The blocks never drop a frame nor
+//! change its bytes. On every tunnel, after the blocks that drop (a frame
+//! they drop is not counted) and after the MSS clamping (they see the MSS
+//! that holds), before the hash of the source port through NAT.
 //!
 //! The headers are read as the prototype reads them ([`parse`]): IPv4 or
 //! IPv6 right after the Ethernet header, TCP, whole packets (no fragment,
@@ -44,13 +56,13 @@
 //! stores of words put together in registers (never a narrow store or a
 //! helper into a spilled slot, see `st8` in [`super::frag`]); the headers
 //! and the options the helper loads in [-104, -33], where `mss` loads its
-//! headers too. The other blocks of a tunnel write elsewhere (the storm
-//! limits below -464, the counters at -136 and -144, the breakouts and the
-//! devices above -312).
+//! headers too. The other blocks of a tunnel write elsewhere (the storm limits below -464, the
+//! counters at -136 and -144, the breakouts and the devices above -312).
 
 use super::bpf::*;
 use super::pacer::{
-    CF_MEASURE, CF_ON, CN_OWN, CN_PACEONLY, HOLE0, HOLE1, HS_FIN, HS_SYN, HS_SYNACK, HS_WS, ST_DONE,
+    CF_MEASURE, CF_ON, CF_PACE, CN_OWN, CN_PACEONLY, HOLE0, HOLE1, HS_FIN, HS_SYN, HS_SYNACK,
+    HS_WS, LEAD_BOUNDS_MS, LEAD_MAX_DEFAULT_NS, LEAD_RAMP_DEFAULT_NS, ST_DONE,
 };
 use super::tc::Direction;
 
@@ -81,6 +93,13 @@ const MARK_STALE: u32 = 4_000_000_000 >> 10;
 /// header of 60 after its first 20.
 const SYN_STEPS: usize = 39;
 
+/// A second in ns: an own departure time of a frame is at most this far
+/// ahead (else it is none, a time of another clock).
+const NS_PER_SEC: i32 = 1_000_000_000;
+/// The latest departure time of a tunnel ([`tstate::T_HI`]) is rounded up
+/// to this (about 1 ms): at most about 950 stores a second.
+const T_HI_MASK: i32 = (1 << 20) - 1;
+
 /// A connection of the box's own: its bit of the flags, also the bit 32 of
 /// [`S_HDRW`] says so.
 const _: () = assert!(CN_OWN == 1);
@@ -89,6 +108,7 @@ const _: () = assert!(CN_OWN == 1);
 /// value (the test `the_offsets_are_those_of_the_layouts` holds them to its
 /// layout).
 pub(super) mod conn {
+    pub(in crate::sys) const T_LAST: i16 = 0;
     pub(in crate::sys) const RTT_MARK: i16 = 8;
     pub(in crate::sys) const LAST_NS: i16 = 16;
     pub(in crate::sys) const LIM_NS: i16 = 24;
@@ -114,6 +134,7 @@ pub(super) mod conn {
     pub(in crate::sys) const HOLE_HI: [i16; 2] = [116, 120];
     pub(in crate::sys) const GEN_SEEN: i16 = 124;
     pub(in crate::sys) const GEN_NXT: i16 = 128;
+    pub(in crate::sys) const NS_PER_KIB: i16 = 132;
     pub(in crate::sys) const ACT_EPOCH: i16 = 136;
     pub(in crate::sys) const MSS: i16 = 140;
     pub(in crate::sys) const MSS_IN: i16 = 142;
@@ -123,6 +144,7 @@ pub(super) mod conn {
     pub(in crate::sys) const STATE: i16 = 147;
     pub(in crate::sys) const FLAGS: i16 = 148;
     pub(in crate::sys) const HOLES: i16 = 149;
+    pub(in crate::sys) const AT_CAP: i16 = 150;
     pub(in crate::sys) const LIM_STREAK: i16 = 151;
 }
 
@@ -130,12 +152,26 @@ pub(super) mod conn {
 /// ([`super::pacer::TunCtl`]) are in its value.
 pub(super) mod ctl {
     pub(in crate::sys) const LEASE_NS: i16 = 0;
+    pub(in crate::sys) const OFF_NS: i16 = 8;
     pub(in crate::sys) const BIAS: i16 = 16;
+    pub(in crate::sys) const CAP_K: i16 = 32;
+    pub(in crate::sys) const RAMP_K: i16 = 40;
     pub(in crate::sys) const FLAGS: i16 = 48;
     pub(in crate::sys) const GENERATION: i16 = 52;
     pub(in crate::sys) const EPOCH: i16 = 60;
     pub(in crate::sys) const INIT_CAP: i16 = 88;
+    pub(in crate::sys) const BHAT_NPK: i16 = 100;
+    pub(in crate::sys) const FREE_NPK: i16 = 104;
+    pub(in crate::sys) const LINE_NPK: i16 = 108;
+    pub(in crate::sys) const LEAD_MAX: i16 = 112;
+    pub(in crate::sys) const LEAD_RAMP: i16 = 116;
     pub(in crate::sys) const OWN_IIF: i16 = 124;
+}
+
+/// Where the fields of what the programs keep of a tunnel besides its
+/// counters ([`super::pacer::TunState`]) are in its value.
+pub(super) mod tstate {
+    pub(in crate::sys) const T_HI: i16 = 0;
 }
 
 /// Where the counters of a tunnel ([`super::pacer::TunStat`]) are in its
@@ -157,7 +193,11 @@ pub(super) mod stat {
     pub(in crate::sys) const UNK_ACKS: i16 = 120;
     pub(in crate::sys) const ACKS: i16 = 128;
     pub(in crate::sys) const LIM_ACKS: i16 = 144;
+    pub(in crate::sys) const CAPPED: i16 = 152;
     pub(in crate::sys) const SK_FWD: i16 = 160;
+    pub(in crate::sys) const SETERR: i16 = 168;
+    pub(in crate::sys) const LEAD_SUM: i16 = 176;
+    pub(in crate::sys) const LEAD_B: [i16; 6] = [184, 192, 200, 208, 216, 224];
     pub(in crate::sys) const RTT_SUM: i16 = 232;
     pub(in crate::sys) const RTT_CNT: i16 = 240;
     pub(in crate::sys) const FSUM: i16 = 248;
@@ -169,6 +209,7 @@ pub(super) mod stat {
     pub(in crate::sys) const RTT_MIN: [i16; 2] = [304, 312];
     pub(in crate::sys) const RTT_MAX: [i16; 2] = [320, 328];
     pub(in crate::sys) const FMAX: [i16; 2] = [336, 344];
+    pub(in crate::sys) const STALE: i16 = 352;
 }
 
 // The stack (offsets from r10).
@@ -183,6 +224,8 @@ pub(super) const S_NOW: i16 = -328;
 pub(super) const S_SEQ: i16 = -336;
 /// Its ACK number (incoming).
 pub(super) const S_ACK: i16 = -344;
+/// Outgoing: its departure time (ns).
+const S_T: i16 = S_ACK;
 /// Its payload (bytes).
 pub(super) const S_PAY: i16 = -352;
 /// Its TCP flags, the length of its TCP header (bytes) << 8, its window
@@ -252,39 +295,91 @@ fn difference(a: &mut Asm, x: u8, y: u8, t: u8) {
 }
 
 /// The gate of both blocks: on to `next` unless the daemon asks the
-/// programs of the tunnel to measure (its control entry with
-/// [`CF_MEASURE`] or [`CF_ON`], the lease not over). Then r7 = the counters
-/// of the tunnel (made from zeros where it has none yet; on to `next` where
-/// that fails: more tunnels than the map holds), and [`S_CTL`], [`S_NOW`].
-/// r0 to r5 and r9 used.
+/// programs of the tunnel to count (its control entry with [`CF_MEASURE`]
+/// or [`CF_ON`], the lease not over), or a drain of the departure times
+/// goes on ([`CF_PACE`] without that: until [`off_deadline`], and after it
+/// while a time written before may still wait in fq, up to the latest of
+/// the tunnel, [`tstate::T_HI`]; both blocks count then too, so that the
+/// sum in flight stays whole). Then r7 = the counters of the tunnel (made
+/// from zeros where it has none yet; on to `next` where that fails: more
+/// tunnels than the map holds), and [`S_CTL`], [`S_NOW`]. r0 to r5 and r9
+/// used.
 pub(super) fn gate(a: &mut Asm, next: Label) {
-    let have = a.label();
+    let counting = a.label();
+    let drain = a.label();
     a.ldx(Size::W, R2, R6, SKB_IFINDEX);
     a.stx(Size::DW, R10, S_IDX, R2);
     lookup(a, MAP_TUN_CTL, S_IDX);
     a.jmpi(JEQ, R0, 0, next);
-    a.ldx(Size::W, R2, R0, ctl::FLAGS);
-    a.alui(AND, R2, (CF_ON | CF_MEASURE) as i32);
-    a.jmpi(JEQ, R2, 0, next);
     a.stx(Size::DW, R10, S_CTL, R0);
-    a.ldx(Size::DW, R9, R0, ctl::LEASE_NS);
+    a.ldx(Size::W, R9, R0, ctl::FLAGS);
+    a.mov(R2, R9);
+    a.alui(AND, R2, (CF_ON | CF_MEASURE | CF_PACE) as i32);
+    a.jmpi(JEQ, R2, 0, next);
     a.call(KTIME_GET_NS);
-    a.jmp(JGT, R0, R9, next);
     a.stx(Size::DW, R10, S_NOW, R0);
-    lookup(a, MAP_TUN_STAT, S_IDX);
+    a.ldx(Size::DW, R1, R10, S_CTL);
+    a.mov(R2, R9);
+    a.alui(AND, R2, (CF_ON | CF_MEASURE) as i32);
+    a.jmpi(JEQ, R2, 0, drain);
+    a.ldx(Size::DW, R2, R1, ctl::LEASE_NS);
+    a.jmp(JLE, R0, R2, counting);
+    a.bind(drain);
+    a.alui(AND, R9, CF_PACE as i32);
+    a.jmpi(JEQ, R9, 0, next);
+    off_deadline(a, R1, R2, R3);
+    a.jmp(JLE, R0, R2, counting);
+    lookup(a, MAP_TUN_STATE, S_IDX);
+    a.jmpi(JEQ, R0, 0, next);
+    a.ldx(Size::DW, R2, R0, tstate::T_HI);
+    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.jmp(JGT, R3, R2, next);
+    a.bind(counting);
+    entry(a, MAP_TUN_STAT, next);
+    a.mov(R7, R0);
+}
+
+/// r0 = the entry of the tunnel in `map` (its counters, what the programs
+/// keep of it), made from zeros where it has none yet; on to `none` where
+/// that fails (more tunnels than the map holds). r0 to r5 used.
+fn entry(a: &mut Asm, map: i32, none: Label) {
+    let have = a.label();
+    lookup(a, map, S_IDX);
     a.jmpi(JNE, R0, 0, have);
     lookup(a, MAP_TUN_ZEROS, S_IDX + 4);
-    a.jmpi(JEQ, R0, 0, next);
+    a.jmpi(JEQ, R0, 0, none);
     a.mov(R3, R0);
-    a.ld_map_fd(R1, MAP_TUN_STAT);
+    a.ld_map_fd(R1, map);
     a.mov(R2, R10);
     a.alui(ADD, R2, i32::from(S_IDX));
     a.movi(R4, NOEXIST);
     a.call(MAP_UPDATE_ELEM);
-    lookup(a, MAP_TUN_STAT, S_IDX);
-    a.jmpi(JEQ, R0, 0, next);
+    lookup(a, map, S_IDX);
+    a.jmpi(JEQ, R0, 0, none);
     a.bind(have);
-    a.mov(R7, R0);
+}
+
+/// `out` = the deadline of a drain (`off_deadline` of the prototype): from
+/// the end of the lease where the tunnel acts ([`CF_ON`], not
+/// [`CF_MEASURE`]: the lease lapsed), else from when the daemon turned it
+/// off ([`super::pacer::TunCtl::off_ns`]), plus the lead limit at the cap
+/// (`lead_max`): no spacing is added after it (a drain at a line rate
+/// estimated too low would hold a connection for ever). `c` the control
+/// entry, `t` used.
+fn off_deadline(a: &mut Asm, c: u8, out: u8, t: u8) {
+    let off = a.label();
+    let lead = a.label();
+    a.ldx(Size::W, t, c, ctl::FLAGS);
+    a.alui(AND, t, (CF_ON | CF_MEASURE) as i32);
+    a.ldx(Size::DW, out, c, ctl::OFF_NS);
+    a.jmpi(JNE, t, CF_ON as i32, off);
+    a.ldx(Size::DW, out, c, ctl::LEASE_NS);
+    a.bind(off);
+    a.ldx(Size::W, t, c, ctl::LEAD_MAX);
+    a.jmpi(JNE, t, 0, lead);
+    a.movi(t, LEAD_MAX_DEFAULT_NS as i32);
+    a.bind(lead);
+    a.alu(ADD, out, t);
 }
 
 /// r2 = the 32-bit words at `lo` and `hi` of `h` (the low and the high
@@ -642,39 +737,36 @@ pub(super) fn make(a: &mut Asm, flags: i32, failed: Label) {
 }
 
 /// A new entry where a SYN opens a connection ([`ANY`]: one that was there
-/// ends, [`retire`]): r8 = it; on to `failed` where there is none.
+/// ends, [`retire`], and its departure time stays: never before its queue;
+/// `S_X[2]` used): r8 = it; on to `failed` where there is none.
 pub(super) fn opened(a: &mut Asm, failed: Label) {
     let fresh = a.label();
+    a.movi(R2, 0);
     a.jmpi(JEQ, R8, 0, fresh);
     retire(a);
-    // P2: the departure time of the old entry for the new one (never
-    // before its queue).
+    a.ldx(Size::DW, R2, R8, conn::T_LAST);
     a.bind(fresh);
+    a.stx(Size::DW, R10, S_X[2], R2);
     make(a, ANY, failed);
+    a.ldx(Size::DW, R2, R10, S_X[2]);
+    a.stx(Size::DW, R8, conn::T_LAST, R2);
 }
 
-/// A RST (r8 the connection): it ends and its entry goes; on to `next`.
-/// Else on after it. r0 to r5 used.
-pub(super) fn reset(a: &mut Asm, next: Label) {
-    let alive = a.label();
-    a.ldx(Size::DW, R2, R10, S_HDRW);
-    a.alui(AND, R2, RST);
-    a.jmpi(JEQ, R2, 0, alive);
-    retire(a);
-    // P2: deleted after its departure time is set (never before its
-    // queue).
-    a.ld_map_fd(R1, MAP_CONN);
-    a.mov(R2, R10);
-    a.alui(ADD, R2, i32::from(S_KEY));
-    a.call(MAP_DELETE_ELEM);
-    a.ja(next);
-    a.bind(alive);
+/// The rate of a new connection (r8) until its first round ends: the free
+/// share of the line. r2 and r3 used.
+fn free_rate(a: &mut Asm) {
+    a.ldx(Size::DW, R3, R10, S_CTL);
+    a.ldx(Size::W, R2, R3, ctl::FREE_NPK);
+    a.stx(Size::W, R8, conn::NS_PER_KIB, R2);
 }
 
 /// The block of the data into a tunnel (outgoing on it), r6 the skb: on to
-/// `next`, always, the frame as it was. Nothing is left in the registers.
-pub(super) fn emit(a: &mut Asm, access: Access, next: Label) {
+/// `next`, always, the frame as it was but for its departure time
+/// ([`departure`], written as `stamp` says). Nothing is left in the
+/// registers.
+pub(super) fn emit(a: &mut Asm, access: Access, stamp: Stamp, next: Label) {
     let nontcp = a.label();
+    let depart = a.label();
     gate(a, next);
     parse(a, access, Direction::Egress, nontcp);
 
@@ -699,10 +791,12 @@ pub(super) fn emit(a: &mut Asm, access: Access, next: Label) {
     a.mov(R8, R0);
 
     // A SYN: a device behind this box (or the box) opens a connection, a
-    // new entry; a SYN-ACK answers one from the other side.
+    // new entry; a SYN-ACK answers one from the other side (one sent again
+    // only gets its time).
     let not_syn = a.label();
     let synack = a.label();
     let fill = a.label();
+    let again = a.label();
     a.ldx(Size::DW, R2, R10, S_HDRW);
     a.alui(AND, R2, SYN);
     a.jmpi(JEQ, R2, 0, not_syn);
@@ -717,7 +811,7 @@ pub(super) fn emit(a: &mut Asm, access: Access, next: Label) {
     a.jmpi(JEQ, R8, 0, next);
     a.ldx(Size::B, R2, R8, conn::HS_OUT);
     a.alui(AND, R2, i32::from(HS_SYNACK));
-    a.jmpi(JNE, R2, 0, next);
+    a.jmpi(JNE, R2, 0, again);
     a.movi(R9, i32::from(HS_SYNACK));
     a.bind(fill);
     let unscaled = a.label();
@@ -749,9 +843,10 @@ pub(super) fn emit(a: &mut Asm, access: Access, next: Label) {
     generation_seen(a);
     a.ldx(Size::DW, R2, R10, S_NOW);
     a.stx(Size::DW, R8, conn::LAST_NS, R2);
-    // P2: the rate of a new entry (ns_per_kib, the free share of the line);
-    // the departure time (the stamp) of a SYN.
-    a.ja(next);
+    free_rate(a);
+    a.bind(again);
+    a.movi(R9, 0);
+    a.ja(depart);
 
     // Data of a connection not in the map: made mid-stream (the box did
     // not see it open: a restart, an eviction), counted, never rewritten.
@@ -785,13 +880,35 @@ pub(super) fn emit(a: &mut Asm, access: Access, next: Label) {
     a.stx(Size::W, R8, conn::LIM_ROUND, R2);
     a.ldx(Size::DW, R2, R10, S_NOW);
     a.stx(Size::DW, R8, conn::LAST_NS, R2);
-    // P2: its departure time behind every queue of the tunnel (t_last =
-    // the latest of now and t_hi), its rate (ns_per_kib, the free share).
+    free_rate(a);
+    // Its departure times behind every queue of the tunnel: from the
+    // latest of now and t_hi (its entry may have gone while a queue of it
+    // waits in fq).
+    let behind = a.label();
+    lookup(a, MAP_TUN_STATE, S_IDX);
+    a.ldx(Size::DW, R2, R10, S_NOW);
+    a.jmpi(JEQ, R0, 0, behind);
+    a.ldx(Size::DW, R3, R0, tstate::T_HI);
+    a.jmp(JLE, R3, R2, behind);
+    a.mov(R2, R3);
+    a.bind(behind);
+    a.stx(Size::DW, R8, conn::T_LAST, R2);
     add1(a, stat::PACEONLY_NEW, R2);
     a.bind(have);
 
-    reset(a, next);
-    tracked(a, next);
+    // A RST: the connection ends; its entry goes after its departure time
+    // is set (never before its queue).
+    let alive = a.label();
+    a.movi(R9, 0);
+    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.alui(AND, R2, RST);
+    a.jmpi(JEQ, R2, 0, alive);
+    retire(a);
+    a.movi(R9, 1);
+    a.alui(LSH, R9, 32);
+    a.ja(depart);
+    a.bind(alive);
+    tracked(a, depart);
     // Data sent before the phase of the controller changed belongs to the
     // phase before.
     let same = a.label();
@@ -803,7 +920,9 @@ pub(super) fn emit(a: &mut Asm, access: Access, next: Label) {
     a.stx(Size::W, R8, conn::GEN_NXT, R2);
     a.stx(Size::W, R8, conn::GEN_SEEN, R3);
     a.bind(same);
-    data(a, next);
+    data(a, depart);
+    a.bind(depart);
+    departure(a, stamp, next);
 
     a.bind(nontcp);
     a.ldx(Size::W, R2, R6, SKB_LEN);
@@ -825,7 +944,8 @@ const BACK_TO_END: i32 = 2;
 /// The data (or FIN) of a connection that counts (r8): new data (beyond
 /// what was sent: in flight, after a gap the gap a hole, the timed segment
 /// where none is), old data (sent before or first seen in a hole), the
-/// FIN; then on to `next`. A pure ACK or window update goes on at once.
+/// FIN; then on to `next` with r9 the end of the timed segment (0: none).
+/// A pure ACK or window update goes on at once (r9 0 as it came).
 fn data(a: &mut Asm, next: Label) {
     let new = a.label();
     let old = a.label();
@@ -990,27 +1110,253 @@ fn data(a: &mut Asm, next: Label) {
     a.bind(open);
     a.ldx(Size::DW, R1, R10, S_NOW);
     a.stx(Size::DW, R8, conn::LAST_NS, R1);
-    // P2: the departure time of the frame (the rate of the connection, the
-    // lead limits, the drain at the line rate, the deadline when off),
-    // t_last, t_hi, the lead counts, seterr and stale; the RTT mark with
-    // that time.
-    a.jmpi(JEQ, R9, 0, next);
-    // When it leaves: its own time (a sender's departure time) where that
-    // is ahead by at most 1 s, else now.
-    let t0 = a.label();
+    a.ja(next);
+}
+
+/// The departure time of the frame (r8 its connection; r9 the end of its
+/// timed segment, 0: none, | 1 << 32 where its entry goes after it: a
+/// RST), as the prototype gives it, then on to `next`:
+///
+/// * the tunnel paces ([`CF_PACE`]: fq is its root qdisc) and acts
+///   ([`CF_ON`], not [`CF_MEASURE`], the lease holds): the time of the
+///   frame of the connection before (`t_last`) and the payload at the rate
+///   of the connection (`ns_per_kib`); where that is further ahead of now
+///   than the lead limit (`lead_max` at its cap, else `lead_ramp`), the
+///   line rate behind its queue instead, for the connection until its
+///   round ends (a hit, [`stat::CAPPED`]: no delay line);
+/// * it paces and does not act (the lease lapsed, or the daemon turned it
+///   off): behind a queue of the connection that still waits, at the line
+///   rate, but no later than [`off_deadline`] (then at the queue's end);
+///   none once the queue left;
+/// * else none.
+///
+/// Never earlier than the frame's own time (a departure time of a sender,
+/// at most 1 s ahead), nor than `t_last`: fq sorts a frame with an earlier
+/// time before those of its flow that wait (pacing, an own time below
+/// `t_last` is raised to it, [`stat::STALE`]). A time ahead of now is
+/// written where it is not the frame's own ([`set_time`]); `t_last` = the
+/// time fq sorts the frame by. Pacing, the latest time of the tunnel goes
+/// into [`tstate::T_HI`] (rounded up: one store per ms at most), the lead
+/// of a frame with payload is counted. The timed segment gets the time it
+/// leaves. r0 to r5 and r9 used.
+fn departure(a: &mut Asm, stamp: Stamp, next: Label) {
+    let plain = a.label();
+    let off = a.label();
+    let timed = a.label();
+    // r1 = now, r3 = the frame's own time where it is ahead by at most a
+    // second, else now.
+    let own = a.label();
+    a.ldx(Size::DW, R1, R10, S_NOW);
     a.ldx(Size::DW, R2, R6, SKB_TSTAMP);
-    a.jmp(JLE, R2, R1, t0);
     a.mov(R3, R1);
-    a.alui(ADD, R3, 1_000_000_000);
-    a.jmp(JGT, R2, R3, t0);
+    a.jmp(JLE, R2, R1, own);
+    a.mov(R4, R1);
+    a.alui(ADD, R4, NS_PER_SEC);
+    a.jmp(JGT, R2, R4, own);
+    a.mov(R3, R2);
+    a.bind(own);
+    // r4 = t_last, r5 = the control entry.
+    a.ldx(Size::DW, R4, R8, conn::T_LAST);
+    a.ldx(Size::DW, R5, R10, S_CTL);
+    a.ldx(Size::W, R0, R5, ctl::FLAGS);
+    a.mov(R2, R0);
+    a.alui(AND, R2, CF_PACE as i32);
+    a.jmpi(JEQ, R2, 0, plain);
+    a.alui(AND, R0, (CF_ON | CF_MEASURE) as i32);
+    a.jmpi(JNE, R0, CF_ON as i32, off);
+    a.ldx(Size::DW, R0, R5, ctl::LEASE_NS);
+    a.jmp(JGT, R1, R0, off);
+    // Paced: r2 = t_last and the payload at the rate of the connection;
+    // r0 = now and the lead limit (where it is 0, its default added to it:
+    // no constant goes into r0 but what a program returns).
+    let ramp = a.label();
+    let limit = a.label();
+    let within = a.label();
+    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::W, R0, R8, conn::NS_PER_KIB);
+    a.alu(MUL, R2, R0);
+    a.alui(RSH, R2, 10);
+    a.alu(ADD, R2, R4);
+    a.ldx(Size::B, R0, R8, conn::AT_CAP);
+    a.jmpi(JEQ, R0, 0, ramp);
+    a.ldx(Size::W, R0, R5, ctl::LEAD_MAX);
+    a.jmpi(JNE, R0, 0, limit);
+    a.alui(ADD, R0, LEAD_MAX_DEFAULT_NS as i32);
+    a.ja(limit);
+    a.bind(ramp);
+    a.ldx(Size::W, R0, R5, ctl::LEAD_RAMP);
+    a.jmpi(JNE, R0, 0, limit);
+    a.alui(ADD, R0, LEAD_RAMP_DEFAULT_NS as i32);
+    a.bind(limit);
+    a.alu(ADD, R0, R1);
+    a.jmp(JLE, R2, R0, within);
+    // Too far ahead: the rate is below what arrives.
+    a.ldx(Size::W, R0, R5, ctl::LINE_NPK);
+    a.stx(Size::W, R8, conn::NS_PER_KIB, R0);
+    add1(a, stat::CAPPED, R2);
+    drain(a);
+    a.bind(within);
+    a.jmp(JGE, R2, R3, timed);
+    a.mov(R2, R3);
+    a.ja(timed);
+    // Not acting: behind a queue that still waits, at the line rate, not
+    // past the deadline (then at the queue's end).
+    let later = a.label();
+    a.bind(off);
+    a.jmp(JLE, R4, R1, plain);
+    drain(a);
+    a.jmp(JGE, R2, R3, later);
+    a.mov(R2, R3);
+    a.bind(later);
+    off_deadline(a, R5, R0, R1);
+    a.jmp(JLE, R2, R0, timed);
+    a.mov(R2, R4);
+    a.jmp(JGE, R2, R3, timed);
+    a.mov(R2, R3);
+    a.ja(timed);
+    a.bind(plain);
+    a.mov(R2, R3);
+    a.bind(timed);
+
+    // r2 = the time. Ahead of now: written where it is not the frame's own.
+    let past = a.label();
+    let stamped = a.label();
+    a.stx(Size::DW, R10, S_T, R2);
+    a.ldx(Size::DW, R1, R10, S_NOW);
+    a.ldx(Size::DW, R3, R6, SKB_TSTAMP);
+    a.jmp(JLE, R2, R1, past);
+    a.stx(Size::DW, R8, conn::T_LAST, R2);
+    a.jmp(JEQ, R2, R3, stamped);
+    set_time(a, stamp, (R10, S_T));
+    a.ja(stamped);
+    // Not ahead: fq sorts the frame by its own time (at most a second
+    // ahead), raised to t_last where it would go before what waits
+    // (pacing); else by now.
+    let none = a.label();
+    let kept = a.label();
+    a.bind(past);
+    a.jmpi(JEQ, R3, 0, none);
+    a.mov(R4, R1);
+    a.alui(ADD, R4, NS_PER_SEC);
+    a.jmp(JGT, R3, R4, none);
+    a.ldx(Size::DW, R4, R8, conn::T_LAST);
+    a.ldx(Size::DW, R5, R10, S_CTL);
+    a.ldx(Size::W, R5, R5, ctl::FLAGS);
+    a.alui(AND, R5, CF_PACE as i32);
+    a.jmpi(JEQ, R5, 0, kept);
+    a.jmp(JGE, R3, R4, kept);
+    add1(a, stat::STALE, R2);
+    set_time(a, stamp, (R8, conn::T_LAST));
+    a.ja(stamped);
+    a.bind(kept);
+    a.stx(Size::DW, R8, conn::T_LAST, R3);
+    a.ja(stamped);
+    a.bind(none);
+    a.stx(Size::DW, R8, conn::T_LAST, R2);
+    a.bind(stamped);
+
+    // Pacing: the latest time of the tunnel; the lead of a frame with
+    // payload.
+    let marked = a.label();
+    let highest = a.label();
+    let ahead = a.label();
+    a.ldx(Size::DW, R2, R10, S_CTL);
+    a.ldx(Size::W, R2, R2, ctl::FLAGS);
+    a.alui(AND, R2, CF_PACE as i32);
+    a.jmpi(JEQ, R2, 0, marked);
+    entry(a, MAP_TUN_STATE, highest);
+    a.ldx(Size::DW, R2, R10, S_T);
+    a.ldx(Size::DW, R3, R0, tstate::T_HI);
+    a.jmp(JLE, R2, R3, highest);
+    a.alui(OR, R2, T_HI_MASK);
+    a.alui(ADD, R2, 1);
+    a.stx(Size::DW, R0, tstate::T_HI, R2);
+    a.bind(highest);
+    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.jmpi(JEQ, R2, 0, marked);
+    a.ldx(Size::DW, R2, R10, S_T);
+    a.ldx(Size::DW, R1, R10, S_NOW);
+    a.jmp(JGT, R2, R1, ahead);
     a.mov(R1, R2);
-    a.bind(t0);
+    a.bind(ahead);
+    a.alu(SUB, R2, R1);
+    lead_count(a);
+    a.bind(marked);
+
+    // The timed segment, with the time it leaves.
+    let unmarked = a.label();
+    a.mov(R2, R9);
+    a.zext32(R2);
+    a.jmpi(JEQ, R2, 0, unmarked);
+    a.ldx(Size::DW, R1, R10, S_T);
     a.alui(RSH, R1, 10);
     a.zext32(R1);
-    a.alui(LSH, R9, 32);
-    a.alu(OR, R9, R1);
-    a.stx(Size::DW, R8, conn::RTT_MARK, R9);
+    a.alui(LSH, R2, 32);
+    a.alu(OR, R2, R1);
+    a.stx(Size::DW, R8, conn::RTT_MARK, R2);
+    a.bind(unmarked);
+    // A RST: the entry goes.
+    a.alui(RSH, R9, 32);
+    a.jmpi(JEQ, R9, 0, next);
+    a.ld_map_fd(R1, MAP_CONN);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S_KEY));
+    a.call(MAP_DELETE_ELEM);
     a.ja(next);
+}
+
+/// r2 = where the frame goes behind the queue of its connection at the
+/// line rate: `t_last` (r4) and its payload at `line_npk` (r5 the control
+/// entry) where `t_last` is ahead of now (r1), else now. r0 used.
+fn drain(a: &mut Asm) {
+    let done = a.label();
+    a.mov(R2, R1);
+    a.jmp(JLE, R4, R1, done);
+    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.ldx(Size::W, R0, R5, ctl::LINE_NPK);
+    a.alu(MUL, R2, R0);
+    a.alui(RSH, R2, 10);
+    a.alu(ADD, R2, R4);
+    a.bind(done);
+}
+
+/// The departure time at `at` (a register and an offset: on the stack, in
+/// the connection) into the frame: with the helper (and its clock), the
+/// store where it refuses the frame (counted, [`stat::SETERR`]); or the
+/// store alone ([`Stamp::Store`]). r0 to r5 used.
+fn set_time(a: &mut Asm, stamp: Stamp, (base, off): (u8, i16)) {
+    a.ldx(Size::DW, R2, base, off);
+    match stamp {
+        Stamp::Store => a.stx(Size::DW, R6, SKB_TSTAMP, R2),
+        Stamp::Helper => {
+            let done = a.label();
+            a.mov(R1, R6);
+            a.movi(R3, BPF_SKB_CLOCK_MONOTONIC);
+            a.call(SKB_SET_TSTAMP);
+            a.jmpi(JEQ, R0, 0, done);
+            a.ldx(Size::DW, R2, base, off);
+            a.stx(Size::DW, R6, SKB_TSTAMP, R2);
+            add1(a, stat::SETERR, R2);
+            a.bind(done);
+        }
+    }
+}
+
+/// The lead of a paced frame with payload (r2, ns): into the sum, and into
+/// its bucket ([`LEAD_BOUNDS_MS`]). r3 used.
+fn lead_count(a: &mut Asm) {
+    let done = a.label();
+    add(a, stat::LEAD_SUM, R2);
+    for (i, ms) in LEAD_BOUNDS_MS.into_iter().enumerate() {
+        let above = a.label();
+        let bound = i32::try_from(ms * 1_000_000).unwrap_or(i32::MAX);
+        a.jmpi(JGE, R2, bound, above);
+        add1(a, stat::LEAD_B[i], R3);
+        a.ja(done);
+        a.bind(above);
+    }
+    add1(a, stat::LEAD_B[LEAD_BOUNDS_MS.len()], R3);
+    a.bind(done);
 }
 
 /// r9 = the end of the segment to time (the first of the frame, not its
@@ -1248,7 +1594,7 @@ fn old_data(a: &mut Asm, new: Label, end: Label) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::pacer::{Conn, TunCtl, TunStat};
+    use crate::sys::pacer::{Conn, TunCtl, TunStat, TunState};
 
     /// The fields of a layout the blocks use: name, offset, size.
     fn check(layout: &[(&str, usize, usize)], fields: &[(&str, i16, usize)]) {
@@ -1267,6 +1613,7 @@ mod tests {
         check(
             &Conn::layout(),
             &[
+                ("t_last", conn::T_LAST, 8),
                 ("rtt_mark", conn::RTT_MARK, 8),
                 ("last_ns", conn::LAST_NS, 8),
                 ("lim_ns", conn::LIM_NS, 8),
@@ -1294,6 +1641,7 @@ mod tests {
                 ("hole_hi1", conn::HOLE_HI[1], 4),
                 ("gen_seen", conn::GEN_SEEN, 4),
                 ("gen_nxt", conn::GEN_NXT, 4),
+                ("ns_per_kib", conn::NS_PER_KIB, 4),
                 ("act_epoch", conn::ACT_EPOCH, 4),
                 ("mss", conn::MSS, 2),
                 ("mss_in", conn::MSS_IN, 2),
@@ -1303,6 +1651,7 @@ mod tests {
                 ("state", conn::STATE, 1),
                 ("flags", conn::FLAGS, 1),
                 ("holes", conn::HOLES, 1),
+                ("at_cap", conn::AT_CAP, 1),
                 ("lim_streak", conn::LIM_STREAK, 1),
             ],
         );
@@ -1310,14 +1659,23 @@ mod tests {
             &TunCtl::layout(),
             &[
                 ("lease_ns", ctl::LEASE_NS, 8),
+                ("off_ns", ctl::OFF_NS, 8),
                 ("bias", ctl::BIAS, 8),
+                ("cap_k", ctl::CAP_K, 8),
+                ("ramp_k", ctl::RAMP_K, 8),
                 ("flags", ctl::FLAGS, 4),
                 ("generation", ctl::GENERATION, 4),
                 ("epoch", ctl::EPOCH, 4),
                 ("init_cap", ctl::INIT_CAP, 4),
+                ("bhat_npk", ctl::BHAT_NPK, 4),
+                ("free_npk", ctl::FREE_NPK, 4),
+                ("line_npk", ctl::LINE_NPK, 4),
+                ("lead_max", ctl::LEAD_MAX, 4),
+                ("lead_ramp", ctl::LEAD_RAMP, 4),
                 ("own_iif", ctl::OWN_IIF, 4),
             ],
         );
+        check(&TunState::layout(), &[("t_hi", tstate::T_HI, 8)]);
         let mut counters = vec![
             ("inflight", stat::INFLIGHT, 8),
             ("delivered", stat::DELIVERED, 8),
@@ -1335,7 +1693,10 @@ mod tests {
             ("unk_acks", stat::UNK_ACKS, 8),
             ("acks", stat::ACKS, 8),
             ("lim_acks", stat::LIM_ACKS, 8),
+            ("capped", stat::CAPPED, 8),
             ("sk_fwd", stat::SK_FWD, 8),
+            ("seterr", stat::SETERR, 8),
+            ("lead_sum", stat::LEAD_SUM, 8),
             ("rtt_sum", stat::RTT_SUM, 8),
             ("rtt_cnt", stat::RTT_CNT, 8),
             ("fsum", stat::FSUM, 8),
@@ -1343,7 +1704,11 @@ mod tests {
             ("bulk", stat::BULK, 8),
             ("act", stat::ACT, 8),
             ("act_own", stat::ACT_OWN, 8),
+            ("stale", stat::STALE, 8),
         ];
+        for (i, at) in stat::LEAD_B.into_iter().enumerate() {
+            counters.push((leak(format!("lead_b{i}")), at, 8));
+        }
         for (s, name) in [(0, "0"), (1, "1")] {
             counters.extend([
                 (leak(format!("ep{name}")), stat::EP[s], 8),
@@ -1405,12 +1770,14 @@ mod tests {
 
         /// What a frame of a test run carries besides its bytes: the
         /// interface it came in on (`ingress_ifindex`, 0 for one of the
-        /// box's own; kernels before 6.1 take none) and its GSO segments.
+        /// box's own; kernels before 6.1 take none), its GSO segments, its
+        /// own departure time (0: none).
         #[derive(Debug, Clone, Copy, Default)]
         pub(super) struct Meta {
             iif: u32,
             gso_segs: u32,
             gso_size: u32,
+            tstamp: u64,
         }
 
         /// `struct __sk_buff` with `meta`.
@@ -1423,6 +1790,7 @@ mod tests {
             put(SKB_INGRESS_IFINDEX, &meta.iif.to_ne_bytes());
             put(SKB_GSO_SEGS, &meta.gso_segs.to_ne_bytes());
             put(SKB_GSO_SIZE, &meta.gso_size.to_ne_bytes());
+            put(SKB_TSTAMP, &meta.tstamp.to_ne_bytes());
             skb
         }
 
@@ -1497,8 +1865,38 @@ mod tests {
             o
         }
 
-        /// The frame of `seg` from `from` to `to` (both IPv4 or both IPv6;
-        /// no checksums: the blocks read none).
+        /// The checksum of IP and TCP over `bytes`: the ones' complement of
+        /// the ones' complement sum of their 16-bit words.
+        fn checksum(bytes: &[u8]) -> u16 {
+            let mut sum: u64 = bytes
+                .chunks(2)
+                .map(|w| u64::from(u16::from_be_bytes([w[0], w.get(1).copied().unwrap_or(0)])))
+                .sum();
+            while sum >> 16 != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            !u16::try_from(sum).unwrap()
+        }
+
+        /// The pseudo header of TCP from `from` to `to`, `len` bytes.
+        fn pseudo(from: IpAddr, to: IpAddr, len: u16) -> Vec<u8> {
+            match (from, to) {
+                (IpAddr::V4(s), IpAddr::V4(d)) => {
+                    [&s.octets()[..], &d.octets(), &[0, 6], &len.to_be_bytes()].concat()
+                }
+                (IpAddr::V6(s), IpAddr::V6(d)) => [
+                    &s.octets()[..],
+                    &d.octets(),
+                    &u32::from(len).to_be_bytes(),
+                    &[0, 0, 0, 6],
+                ]
+                .concat(),
+                _ => panic!("{from} to {to}"),
+            }
+        }
+
+        /// The frame of `seg` from `from` to `to` (both IPv4 or both IPv6),
+        /// its checksums right.
         fn frame(from: SocketAddr, to: SocketAddr, seg: &Seg) -> Vec<u8> {
             assert_eq!(seg.options.len() % 4, 0);
             let mut tcp = Vec::new();
@@ -1513,6 +1911,8 @@ mod tests {
             tcp.extend(&seg.options);
             tcp.extend((0..seg.payload).map(|i| (i % 251) as u8));
             let len = u16::try_from(tcp.len()).unwrap();
+            let sum = checksum(&[pseudo(from.ip(), to.ip(), len), tcp.clone()].concat());
+            tcp[16..18].copy_from_slice(&sum.to_be_bytes());
             let mut f = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1];
             match (from.ip(), to.ip()) {
                 (IpAddr::V4(s), IpAddr::V4(d)) => {
@@ -1521,6 +1921,8 @@ mod tests {
                     f.extend([0, 1, 0x40, 0, 64, 6, 0, 0]);
                     f.extend(s.octets());
                     f.extend(d.octets());
+                    let sum = checksum(&f[14..34]);
+                    f[24..26].copy_from_slice(&sum.to_be_bytes());
                 }
                 (IpAddr::V6(s), IpAddr::V6(d)) => {
                     f.extend([0x86, 0xdd, 0x60, 0, 0, 0]);
@@ -1605,6 +2007,7 @@ mod tests {
                     (MAP_TUN_CTL, fds.ctl.as_raw_fd()),
                     (MAP_TUN_STAT, fds.stat.as_raw_fd()),
                     (MAP_TUN_ZEROS, fds.zeros.as_raw_fd()),
+                    (MAP_TUN_STATE, fds.state.as_raw_fd()),
                 ],
             );
             assert!(placed > 0);
@@ -1635,15 +2038,21 @@ mod tests {
             /// (the direct variant with `CAP_PERFMON` where the kernel takes
             /// it only so).
             fn new(access: Access, vid: Option<u16>) -> Self {
-                let perfmon =
-                    access == Access::Direct && restricted(crate::sys::bpf::probe_direct).is_err();
-                Self::load(access, perfmon, vid).unwrap()
+                Self::with(access, Stamp::Store, vid)
             }
 
-            /// [`Rig::new`] with the capabilities of the service, and
+            /// [`Rig::new`], the departure times written as `stamp` says.
+            fn with(access: Access, stamp: Stamp, vid: Option<u16>) -> Self {
+                let perfmon =
+                    access == Access::Direct && restricted(crate::sys::bpf::probe_direct).is_err();
+                Self::load(access, stamp, perfmon, vid).unwrap()
+            }
+
+            /// [`Rig::with`] with the capabilities of the service, and
             /// `CAP_PERFMON` where `perfmon`: why the kernel refused it.
             pub(super) fn load(
                 access: Access,
+                stamp: Stamp,
                 perfmon: bool,
                 vid: Option<u16>,
             ) -> Result<Self, String> {
@@ -1651,6 +2060,7 @@ mod tests {
                 let load = |direction| {
                     let spec = HookSpec {
                         access,
+                        stamp,
                         ..HookSpec::measuring(direction)
                     };
                     let insns = program(&spec, &maps, vid);
@@ -1799,26 +2209,43 @@ mod tests {
         /// The verifier of the running kernel takes both blocks (each alone
         /// in its program) with the capabilities of the service in the
         /// variant of helpers, in the direct one where the probe of the
-        /// daemon finds it takes that, and with `CAP_PERFMON` in both. The
-        /// line `BPF pacer on …` says what it took and its statistics per
-        /// program (scripts/pi-kernels.sh shows it per kernel).
+        /// daemon finds it takes that, and with `CAP_PERFMON` in both; the
+        /// block of the data with the departure times stored, and through
+        /// the helper where the kernel has it (5.18 on). The line `BPF pacer
+        /// on …` says what it took and its statistics per program
+        /// (scripts/pi-kernels.sh shows it per kernel).
         #[test]
         #[ignore = "needs CAP_BPF and CAP_PERFMON"]
         fn the_kernel_takes_the_blocks() {
             let maps = restricted(KernelMaps::create).unwrap();
             let direct = restricted(crate::sys::bpf::probe_direct).is_ok();
+            let helper = restricted(crate::sys::bpf::probe_tstamp).is_ok();
+            let blocks = [
+                (Direction::Egress, Stamp::Store),
+                (Direction::Egress, Stamp::Helper),
+                (Direction::Ingress, Stamp::Store),
+            ];
+            let blocks = blocks
+                .into_iter()
+                .filter(|&(_, stamp)| stamp == Stamp::Store || helper);
             let mut lines = Vec::new();
             for access in Access::ALL {
                 for perfmon in [false, true] {
-                    for direction in [Direction::Egress, Direction::Ingress] {
+                    for (direction, stamp) in blocks.clone() {
                         let spec = HookSpec {
                             access,
+                            stamp,
                             ..HookSpec::measuring(direction)
                         };
                         let insns = program(&spec, &maps, None);
                         let load = || crate::sys::bpf::load_stats(&insns, "test_pacer");
                         let what = format!(
-                            "{direction:?} {access:?}{}",
+                            "{direction:?} {access:?}{}{}",
+                            if stamp == Stamp::Helper {
+                                " (time helper)"
+                            } else {
+                                ""
+                            },
                             if perfmon { " + CAP_PERFMON" } else { "" }
                         );
                         match if perfmon {
@@ -2472,6 +2899,292 @@ mod tests {
                 }
             });
         }
+
+        // The departure times (P2 of the prototype): the cases of
+        // `test_rwnd.py` that hold its rules of safety. The
+        // rates are lower than there (a frame of 1448 bytes every 11.6 ms):
+        // the times stay ahead of the clock also where a test run is slow
+        // (a kernel in QEMU).
+
+        /// ns per KiB at 1 Mbit/s, 100 Mbit/s, 200 Mbit/s.
+        const NPK1: u32 = 8_192_000;
+        const NPK100: u32 = 81_920;
+        const NPK200: u32 = 40_960;
+        /// A segment of [`MSS`] at those rates (ns).
+        const SPACE1: u64 = (MSS as u64 * NPK1 as u64) >> 10;
+        const SPACE100: u64 = (MSS as u64 * NPK100 as u64) >> 10;
+        const SPACE200: u64 = (MSS as u64 * NPK200 as u64) >> 10;
+
+        /// The control entry of a tunnel whose programs act and pace
+        /// (`BASE_CTL` and `pace_ctl` of the prototype): an allowance as good
+        /// as without end, a new connection at 1 Mbit/s, the line at 200,
+        /// lead limits of 1 s.
+        fn pacing() -> TunCtl {
+            TunCtl {
+                lease_ns: u64::MAX,
+                flags: CF_ON | CF_PACE,
+                generation: 1,
+                epoch: 1,
+                allow: 1 << 30,
+                fair: 1 << 30,
+                grow_k: 1 << 15,
+                head: 12 * MSS,
+                slack: 2 * MSS,
+                floor: 2 * MSS,
+                init_cap: 16 * MSS,
+                free_npk: NPK1,
+                line_npk: NPK200,
+                lead_max: 1_000_000_000,
+                lead_ramp: 1_000_000_000,
+                ..TunCtl::default()
+            }
+        }
+
+        /// The same without pacing (fq is not the root qdisc): the windows
+        /// alone.
+        fn acting() -> TunCtl {
+            TunCtl {
+                flags: CF_ON,
+                ..pacing()
+            }
+        }
+
+        impl Rig {
+            /// The control entry of the tunnel: `ctl`.
+            fn control(&self, ctl: TunCtl) {
+                self.maps.set_ctl(IF, &ctl).unwrap();
+            }
+
+            /// What the programs keep of the tunnel.
+            fn state(&self) -> TunState {
+                self.maps.state(IF).unwrap().unwrap_or_default()
+            }
+
+            /// `frame` out into the tunnel (as it was): its departure time
+            /// after the block (0: none).
+            fn depart(&self, frame: &[u8], meta: Meta) -> u64 {
+                let (run, ctx) = test_run_skb(&self.egress, frame, &skb(meta), 1).unwrap();
+                assert_eq!(run.ret, TC_ACT_UNSPEC as u32, "the frame goes on");
+                assert_eq!(run.out, frame, "as it was");
+                let at = usize::try_from(SKB_TSTAMP).unwrap();
+                u64::from_ne_bytes(ctx[at..at + 8].try_into().unwrap())
+            }
+
+            /// The departure times of `n` segments of `flow` from `seq` on.
+            fn times(&self, flow: Flow, seq: u32, n: u32) -> Vec<u64> {
+                (0..n)
+                    .map(|i| {
+                        self.depart(&flow.out(&Seg::data(seq + i * MSS, MSS)), Meta::default())
+                    })
+                    .collect()
+            }
+
+            /// The handshake of `flow` under `ctl`, its time past (idle for
+            /// two segments at 1 Mbit/s).
+            fn paced(&self, flow: Flow, ctl: TunCtl) {
+                self.control(ctl);
+                self.handshake(flow, ISN, 0);
+                std::thread::sleep(Duration::from_nanos(2 * SPACE1));
+            }
+        }
+
+        /// `test` on the blocks of each variant, the departure times stored
+        /// and through the helper where the kernel has it (5.18 on).
+        fn stamps(test: impl Fn(&Rig)) {
+            let helper = restricted(crate::sys::bpf::probe_tstamp).is_ok();
+            for access in Access::ALL {
+                for stamp in Stamp::ALL {
+                    if stamp == Stamp::Helper && !helper {
+                        continue;
+                    }
+                    println!("{access:?} {stamp:?}");
+                    test(&Rig::with(access, stamp, None));
+                }
+            }
+        }
+
+        /// Waits until the time `t` passed.
+        fn after(t: u64) {
+            while crate::sys::pacer::monotonic_ns() <= t {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// The departure times of a paced connection, never earlier than
+        /// its last nor than a time of the sender's own
+        /// (`t_p2_spacing`, `t_p2_own_time`, `t_p2_stale_time`,
+        /// `t_p2_recreated_entry`): the first frame after idle leaves at
+        /// once (no time), each after it at the previous time and its
+        /// payload at the rate of the connection; the latest time of the
+        /// tunnel (`t_hi`) rounded up, the leads counted. An own time later
+        /// than that is kept, an earlier one never taken (the frame goes
+        /// behind the queue), nor one in the past; once the queue left, an
+        /// own time below `t_last` is raised to it (stale), one after it is
+        /// kept. An entry made anew while its queue waits starts behind
+        /// `t_hi`.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn departure_times_are_never_earlier_than_t_last_or_an_own_time() {
+            stamps(|rig| {
+                let f = Flow::v4(40200);
+                rig.paced(f, pacing());
+                let now = crate::sys::pacer::monotonic_ns();
+                let times = rig.times(f, S0, 10);
+                assert_eq!(times[0], 0, "after idle: at once");
+                assert!(times[1] > now);
+                let gaps: Vec<u64> = times[1..].windows(2).map(|w| w[1] - w[0]).collect();
+                assert_eq!(gaps, [SPACE1; 8], "at the rate of the connection");
+                assert_eq!(rig.conn(f).t_last, times[9]);
+                let t_hi = rig.state().t_hi;
+                assert!(t_hi > times[9] && t_hi - times[9] <= 1 << 20, "t_hi");
+                let s = rig.stat();
+                let leads = [
+                    s.lead_b0, s.lead_b1, s.lead_b2, s.lead_b3, s.lead_b4, s.lead_b5,
+                ];
+                assert_eq!(leads.iter().sum::<u64>(), 10, "{leads:?}");
+                assert!(
+                    s.lead_b0 >= 1 && s.lead_b5 >= 1 && s.lead_sum > 0,
+                    "{leads:?}"
+                );
+                assert_eq!(s.seterr, 0);
+
+                // Own times: later, earlier, in the past.
+                let g = Flow::v4(40201);
+                rig.paced(
+                    g,
+                    TunCtl {
+                        free_npk: NPK100,
+                        ..pacing()
+                    },
+                );
+                rig.times(g, S0, 5);
+                let own = rig.conn(g).t_last + 30_000_000;
+                let at = |i: u32, tstamp: u64| {
+                    let meta = Meta {
+                        tstamp,
+                        ..Meta::default()
+                    };
+                    rig.depart(&g.out(&Seg::data(S0 + i * MSS, MSS)), meta)
+                };
+                assert_eq!(at(5, own), own, "a later own time as it is");
+                assert_eq!(rig.conn(g).t_last, own);
+                let early = crate::sys::pacer::monotonic_ns() + 1_000_000;
+                assert_eq!(at(6, early), own + SPACE100, "an earlier one: behind");
+                assert_eq!(at(7, 12_345), own + 2 * SPACE100, "one in the past: none");
+                let last = rig.conn(g).t_last;
+                after(last + 2 * SPACE100);
+                assert_eq!(at(8, last - 50_000), last, "stale: raised to t_last");
+                assert_eq!((rig.conn(g).t_last, rig.stat().stale), (last, 1));
+                assert_eq!(at(9, last + 1000), last + 1000, "at or after it: as it is");
+                assert_eq!((rig.conn(g).t_last, rig.stat().stale), (last + 1000, 1));
+                assert_eq!(at(10, 0), 0, "none: none");
+
+                // An entry lost while its queue waits.
+                let h = Flow::v4(40202);
+                rig.paced(h, pacing());
+                let last = *rig.times(h, S0, 10).last().unwrap();
+                rig.maps.evict(&h.key()).unwrap();
+                let t_hi = rig.state().t_hi;
+                let t = rig.depart(&h.out(&Seg::data(S0 + 10 * MSS, MSS)), Meta::default());
+                assert!(last <= t_hi && t_hi <= last + (1 << 20));
+                assert_eq!(t, t_hi + SPACE1, "made anew: behind t_hi");
+                let c = rig.conn(h);
+                assert_eq!(
+                    (c.flags & CN_PACEONLY, rig.stat().paceonly_new),
+                    (CN_PACEONLY, 1)
+                );
+            });
+        }
+
+        /// Off (the lease lapsed, ON cleared, MEASURE set) with a queue
+        /// waiting in fq: the next frames go behind it at the line rate,
+        /// never earlier; once it left no time is written
+        /// (`t_p2_off_drain`). A drain at a line rate too low ends: no time
+        /// past `off_ns` and `lead_max`, frozen before it (never earlier),
+        /// then none (`t_p2_off_deadline`). Without PACE (fq is not the
+        /// root qdisc) no time at all, no lead (`t_p2_no_pace_flag`).
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn nothing_is_written_after_the_off_deadline_or_without_pace() {
+            stamps(|rig| {
+                for (port, mode) in [(40210, "lease"), (40211, "on"), (40212, "measure")] {
+                    let f = Flow::v4(port);
+                    rig.paced(f, pacing());
+                    let next = rig.data(f, S0, 20, MSS);
+                    let queue = rig.conn(f).t_last;
+                    let now = crate::sys::pacer::monotonic_ns();
+                    rig.control(match mode {
+                        "lease" => TunCtl {
+                            lease_ns: now,
+                            ..pacing()
+                        },
+                        "on" => TunCtl {
+                            flags: CF_PACE,
+                            off_ns: now,
+                            ..pacing()
+                        },
+                        _ => TunCtl {
+                            flags: CF_ON | CF_PACE | CF_MEASURE,
+                            off_ns: now,
+                            ..pacing()
+                        },
+                    });
+                    let times = rig.times(f, next, 5);
+                    let gaps: Vec<u64> = [queue]
+                        .iter()
+                        .chain(&times)
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .map(|w| w[1] - w[0])
+                        .collect();
+                    assert!(queue > now, "{mode}");
+                    assert_eq!(
+                        gaps, [SPACE200; 5],
+                        "{mode}: behind the queue, the line rate"
+                    );
+                    after(rig.conn(f).t_last);
+                    let t = rig.depart(&f.out(&Seg::data(next + 5 * MSS, MSS)), Meta::default());
+                    assert_eq!(t, 0, "{mode}: the queue left: none");
+                }
+
+                // The deadline.
+                let ctl = TunCtl {
+                    line_npk: NPK1,
+                    lead_max: 200_000_000,
+                    lead_ramp: 200_000_000,
+                    ..pacing()
+                };
+                let f = Flow::v4(40213);
+                rig.paced(f, ctl);
+                let next = rig.data(f, S0, 5, MSS);
+                let now = crate::sys::pacer::monotonic_ns();
+                rig.control(TunCtl {
+                    flags: CF_PACE,
+                    off_ns: now,
+                    ..ctl
+                });
+                let times = rig.times(f, next, 25);
+                let deadline = now + 200_000_000;
+                assert!(times[0] > now);
+                assert!(times.windows(2).all(|w| w[1] >= w[0]), "never earlier");
+                assert!(times.windows(2).any(|w| w[1] - w[0] == SPACE1), "drained");
+                assert!(
+                    times.iter().all(|&t| t <= deadline),
+                    "none past the deadline"
+                );
+                assert!(times[15..].iter().all(|&t| t == times[24]), "frozen");
+                after(rig.conn(f).t_last);
+                let t = rig.depart(&f.out(&Seg::data(next + 25 * MSS, MSS)), Meta::default());
+                assert_eq!(t, 0, "then none");
+
+                // No PACE.
+                let f = Flow::v4(40214);
+                rig.paced(f, acting());
+                let leads = rig.stat().lead_sum;
+                assert_eq!(rig.times(f, S0, 10), [0; 10], "no time without PACE");
+                assert_eq!(rig.stat().lead_sum, leads, "no lead");
+            });
+        }
     }
 
     /// What the blocks cost on the running kernel, each alone in its
@@ -2540,7 +3253,7 @@ mod tests {
         /// handshake, then [`SINGLE`] new segments, each acked, as many
         /// again, each acked with a SACK block of the one after the next.
         fn column(access: Access, perfmon: bool) -> Option<Vec<String>> {
-            let rig = Rig::load(access, perfmon, None).ok()?;
+            let rig = Rig::load(access, Stamp::Store, perfmon, None).ok()?;
             let insns = crate::sys::hookgen::program(&HookSpec::new(Direction::Egress));
             let load = || crate::sys::bpf::load(&insns, "test_empty").unwrap();
             let empty = if perfmon {

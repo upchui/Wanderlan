@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 
-use super::bpf::Access;
+use super::bpf::{Access, Stamp};
 use super::tc::{Direction, TcAction, TcRule};
 
 /// tc priority of the programs (that of the VLAN filters of older
@@ -110,11 +110,17 @@ pub struct HookSpec {
     /// Learning the IP addresses and the DHCP names of the devices
     /// (incoming frames of a trunk port or a tunnel, [`super::neigh`]).
     pub neigh: Option<Neigh>,
-    /// The measuring of the pacer of the tunnels: the TCP connections
-    /// through a tunnel, their data as it leaves ([`super::pace`]) and
-    /// their ACKs as they come back ([`super::win`]), counted into the
-    /// maps of the pacer ([`super::pacer`]) while the daemon asks for it.
+    /// The pacer of the tunnels: the TCP connections through a tunnel,
+    /// their data as it leaves ([`super::pace`]: counted, given departure
+    /// times) and their ACKs as they come back ([`super::win`]: counted),
+    /// in the maps of the pacer ([`super::pacer`]) while the daemon asks
+    /// for it.
     pub pacer: bool,
+    /// How the pacer gives a frame its departure time: the variant the
+    /// daemon decided at its start ([`super::caps::tstamp`]; a store where
+    /// nothing decided it). Not in the name: the code, and with it the
+    /// hash, differs where the program paces.
+    pub stamp: Stamp,
 }
 
 /// What the block that learns the devices needs to know of its interface
@@ -506,6 +512,7 @@ impl HookSpec {
             access: Access::Helper,
             neigh: None,
             pacer: false,
+            stamp: Stamp::decided(),
         }
     }
 

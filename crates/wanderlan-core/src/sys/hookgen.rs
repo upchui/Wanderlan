@@ -40,11 +40,11 @@
 //!   nftables saw it before a trunk translated it);
 //! * clamping the MSS of TCP SYNs on a tunnel ([`super::mss`]; the copies
 //!   of the split are fragments, never clamped);
-//! * the measuring of the pacer on a tunnel, the data outgoing
-//!   ([`super::pace`]), the ACKs incoming ([`super::win`]): after every
-//!   block that drops (a frame dropped is not counted) and after the MSS
-//!   clamping (the MSS it sees is the one that holds); it never changes or
-//!   drops a frame;
+//! * the pacer on a tunnel, the data outgoing ([`super::pace`]: counted,
+//!   its departure time), the ACKs incoming ([`super::win`]: counted):
+//!   after every block that drops (a frame dropped is not counted) and
+//!   after the MSS clamping (the MSS it sees is the one that holds); it
+//!   never drops a frame;
 //! * the hash from which a tunnel through NAT picks its source port,
 //!   outgoing ([`super::nat`]): after every block that may still drop or
 //!   change the frame, for every part of the split;
@@ -187,7 +187,7 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
     if spec.pacer {
         let next = a.label();
         match spec.direction {
-            Direction::Egress => pace::emit(&mut a, spec.access, next),
+            Direction::Egress => pace::emit(&mut a, spec.access, spec.stamp, next),
             Direction::Ingress => win::emit(&mut a, spec.access, next),
         }
         a.bind(next);
@@ -323,10 +323,8 @@ pub struct NeighMaps<'a> {
 /// IPv6 routers where it learns them or diverts IPv6 to them
 /// ([`breakout_hook::uses_routers6`]), that of the counters where it counts
 /// ([`counts`]), those of the devices where it learns them, those of the
-/// pacer where it measures (the maps its code refers to: not
-/// [`super::pacer::STATE_MAP`] yet). The error says why not, also where the
-/// program is too
-/// large for the jumps of BPF: refused then, as one the verifier finds too
+/// pacer where it paces. The error says why not, also where the program is
+/// too large for the jumps of BPF: refused then, as one the verifier finds too
 /// complex ([`LoadError::too_large`]), so that its helper variant (smaller)
 /// is tried, and the reduced spec of a tunnel after that.
 pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
@@ -387,6 +385,7 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_TUN_CTL, m.ctl.as_raw_fd()));
         fds.push((MAP_TUN_STAT, m.stat.as_raw_fd()));
         fds.push((MAP_TUN_ZEROS, m.zeros.as_raw_fd()));
+        fds.push((MAP_TUN_STATE, m.state.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -904,6 +903,14 @@ mod tests {
                 ..HookSpec::new(direction)
             });
         }
+        // The departure times through the helper (5.18 on; the kernel
+        // tests load it where the kernel has it).
+        out.push(HookSpec {
+            mss: Some(MSS),
+            pacer: true,
+            stamp: Stamp::Helper,
+            ..HookSpec::new(Direction::Egress)
+        });
         out.push(HookSpec {
             mss: Some(MSS),
             breakout: BreakoutHook {
@@ -1222,8 +1229,11 @@ mod tests {
             // Where to go on, with the registers there.
             let next: Vec<(usize, [Ptr; 11])> = match class {
                 // The priority of the frame, into the skb (r6, from a
-                // register: the classes in the shaper).
-                STX if dst == usize::from(R6) && i.off == SKB_PRIORITY => vec![(at + 1, regs)],
+                // register: the classes in the shaper); its departure time
+                // (the pacer of the tunnels).
+                STX if dst == usize::from(R6) && [SKB_PRIORITY, SKB_TSTAMP].contains(&i.off) => {
+                    vec![(at + 1, regs)]
+                }
                 ST | STX => {
                     if dst != usize::from(R10) && regs[dst] != Ptr::Value {
                         out.push(format!("a store at {at} through r{dst} ({:?})", regs[dst]));
@@ -1478,9 +1488,9 @@ mod tests {
     /// map lookup, update and delete, ktime, a random number, store bytes,
     /// l4 checksum, clone redirect, VLAN push and pop, redirect, csum diff,
     /// get hash, change tail, clear the hash, set hash, adjust room, l3
-    /// checksum.
-    const READ_ONLY: [i32; 18] = [
-        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50,
+    /// checksum, set the departure time.
+    const READ_ONLY: [i32; 19] = [
+        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50, 192,
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
@@ -1810,7 +1820,7 @@ mod tests {
             KTIME_GET_NS | GET_PRANDOM_U32 => 0,
             SKB_VLAN_POP | GET_HASH_RECALC | SET_HASH_INVALID => 1,
             MAP_LOOKUP_ELEM | MAP_DELETE_ELEM | REDIRECT | SET_HASH => 2,
-            CLONE_REDIRECT | SKB_VLAN_PUSH | SKB_CHANGE_TAIL => 3,
+            CLONE_REDIRECT | SKB_VLAN_PUSH | SKB_CHANGE_TAIL | SKB_SET_TSTAMP => 3,
             MAP_UPDATE_ELEM | SKB_LOAD_BYTES | SKB_ADJUST_ROOM => 4,
             SKB_STORE_BYTES | L3_CSUM_REPLACE | L4_CSUM_REPLACE | CSUM_DIFF => 5,
             other => panic!("helper {other}"),
@@ -1949,7 +1959,9 @@ mod tests {
                         // (The values of the pacer are made from those of
                         // its zeros, not on the stack.)
                         Some(Reg::Map(MAP_CONN)) => (44, 0),
-                        Some(Reg::Map(MAP_TUN_CTL | MAP_TUN_STAT | MAP_TUN_ZEROS)) => (4, 0),
+                        Some(Reg::Map(
+                            MAP_TUN_CTL | MAP_TUN_STAT | MAP_TUN_ZEROS | MAP_TUN_STATE,
+                        )) => (4, 0),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
@@ -2117,7 +2129,11 @@ mod tests {
         fn load_all(access: Access) -> Vec<String> {
             let maps = DaemonMaps::new();
             let mut refused = Vec::new();
+            let helper = crate::sys::bpf::probe_tstamp().is_ok();
             for spec in specs() {
+                if spec.stamp == Stamp::Helper && !helper {
+                    continue;
+                }
                 let spec = HookSpec { access, ..spec };
                 let all = Maps {
                     learn: Some(maps.learn[0].fd()),
@@ -2179,8 +2195,10 @@ mod tests {
             assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
             let probe = restricted(crate::sys::bpf::probe_direct);
             let without = restricted(|| load_all(Access::Direct));
+            let helper = restricted(crate::sys::bpf::probe_tstamp).is_ok();
             let reads: usize = specs()
                 .into_iter()
+                .filter(|spec| spec.stamp != Stamp::Helper || helper)
                 .map(|spec| {
                     program(&HookSpec {
                         access: Access::Direct,

@@ -8,7 +8,8 @@
 //! delivered. It counts the segments a D-SACK block reports, the ACK and
 //! the tunnel's in flight then (its sum, its peak in the epoch the daemon
 //! names), the round-trip time where it acks the timed segment, the rounds
-//! of the connection and whether it was at its allowance. It ends the
+//! of the connection (at the end of one, the pacing interval of the next,
+//! [`pace_interval`]) and whether it was at its allowance. It ends the
 //! connection where it acks the local FIN, a RST does anyway. A SYN from
 //! the other side makes the entry of a connection, a SYN-ACK finishes it
 //! (the window scale, the MSS and the window of the handshake).
@@ -21,8 +22,8 @@
 
 use super::bpf::*;
 use super::pace::{
-    ACK, FIN, HALF, OPT_SACK, S_ACK, S_CTL, S_HDRW, S_KEY, S_L4, S_NOW, S_OPT, S_PAY, S_SEG, S_X,
-    SYN, add, add1, before, conn, ctl, gate, lookup, not_before, opened, option, parse, reset,
+    ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_HDRW, S_KEY, S_L4, S_NOW, S_OPT, S_PAY, S_SEG,
+    S_X, SYN, add, add1, before, conn, ctl, gate, lookup, not_before, opened, option, parse,
     retire, stat, syn_options, tracked,
 };
 use super::pacer::{CN_PACEONLY, HS_FIN, HS_SYN, HS_SYNACK, HS_WS, ST_CTRL, ST_OURS};
@@ -107,6 +108,22 @@ pub(super) fn emit(a: &mut Asm, access: Access, next: Label) {
     acked(a, next);
     per_ack(a);
     rounds(a, next);
+}
+
+/// A RST (r8 the connection): it ends and its entry goes; on to `next`.
+/// Else on after it. r0 to r5 used.
+fn reset(a: &mut Asm, next: Label) {
+    let alive = a.label();
+    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.alui(AND, R2, RST);
+    a.jmpi(JEQ, R2, 0, alive);
+    retire(a);
+    a.ld_map_fd(R1, MAP_CONN);
+    a.mov(R2, R10);
+    a.alui(ADD, R2, i32::from(S_KEY));
+    a.call(MAP_DELETE_ELEM);
+    a.ja(next);
+    a.bind(alive);
 }
 
 /// [`S_SEG`] = the MSS of the connection (r8): that of its SYN (1300
@@ -518,8 +535,9 @@ fn slot(a: &mut Asm, s: usize) {
 }
 
 /// The local FIN acked: the connection ends (on to `next`). The rounds of
-/// the connection: one ends where the data sent at its start is acked; the
-/// most it had in flight in a round. Whether it is at its allowance (only
+/// the connection: one ends where the data sent at its start is acked (the
+/// pacing interval of the next, [`pace_interval`]); the most it had in
+/// flight in a round. Whether it is at its allowance (only
 /// where the box sets its window, never yet). The edge the receiver
 /// advertised, which a later rewrite never goes below.
 fn rounds(a: &mut Asm, next: Label) {
@@ -560,14 +578,14 @@ fn rounds(a: &mut Asm, next: Label) {
     a.alui(ADD, R2, 1);
     a.stx(Size::B, R8, conn::LIM_STREAK, R2);
     a.bind(streak);
+    slow_start(a);
     a.alui(ADD, R3, 1);
     a.stx(Size::W, R8, conn::ROUND_NO, R3);
     a.stx(Size::W, R8, conn::ROUND_END, R0);
     a.ldx(Size::W, R2, R8, conn::MAX_IN);
     a.stx(Size::W, R8, conn::LAST_MAX_IN, R2);
     a.sti(Size::W, R8, conn::MAX_IN, 0);
-    // P3: the pacing interval of the connection for its next round
-    // (pace_interval: ns_per_kib, at_cap).
+    pace_interval(a);
     a.bind(in_round);
     let most = a.label();
     a.ldx(Size::W, R2, R8, conn::MAX_IN);
@@ -614,4 +632,82 @@ fn rounds(a: &mut Asm, next: Label) {
     a.ldx(Size::B, R2, R8, conn::STATE);
     a.alui(AND, R2, i32::from(!ST_OURS));
     a.stx(Size::B, R8, conn::STATE, R2);
+}
+
+/// r5 = 1 where the round that ends (r8) was one of slow start (it grew
+/// what it had in flight by 1.5 or more), the first, or one whose most in
+/// flight fell under half that of the round before (bbr's ProbeRTT, an
+/// RTO, an idle sender), else 0 (`ss` of the prototype): its next round is
+/// paced at the ramp rate, not by what it had in flight. r1, r2, r4 used.
+fn slow_start(a: &mut Asm) {
+    let done = a.label();
+    a.movi(R5, 1);
+    a.ldx(Size::W, R1, R8, conn::LAST_MAX_IN);
+    a.jmpi(JEQ, R1, 0, done);
+    a.ldx(Size::W, R2, R8, conn::MAX_IN);
+    a.alui(LSH, R2, 1);
+    a.mov(R4, R1);
+    a.alui(MUL, R4, 3);
+    a.jmp(JGE, R2, R4, done);
+    a.jmp(JLT, R2, R1, done);
+    a.movi(R5, 0);
+    a.bind(done);
+}
+
+/// The pacing interval of the connection (r8) for its next round (DESIGN
+/// 1.3; r5 = [`slow_start`]), its `ns_per_kib` and `at_cap`: at its
+/// allowance for 2 rounds, by its cap (`cap_k / cap`, the window binds and
+/// pacing only removes bursts; at_cap 1); past its slow start, by what it
+/// had in flight (`cap_k / last_max_in`; at_cap 2); both no slower than
+/// the share of the line (`bhat_npk`). Else ramping (`ramp_k /
+/// last_max_in`, no slower than the free line, `free_npk`; at_cap 0). A
+/// zero is no bound (a division by 0 gives 0 in BPF). r1 to r5 used.
+fn pace_interval(a: &mut Asm) {
+    let second = a.label();
+    let ramp = a.label();
+    let bound = a.label();
+    let lower = a.label();
+    let clamp = a.label();
+    let done = a.label();
+    a.ldx(Size::DW, R1, R10, S_CTL);
+    a.ldx(Size::B, R2, R8, conn::LIM_STREAK);
+    a.jmpi(JLT, R2, 2, second);
+    a.ldx(Size::W, R2, R8, conn::CAP);
+    a.jmpi(JEQ, R2, 0, second);
+    a.ldx(Size::DW, R3, R1, ctl::CAP_K);
+    a.alu(DIV, R3, R2);
+    a.ldx(Size::W, R4, R1, ctl::BHAT_NPK);
+    a.movi(R5, 1);
+    a.ja(bound);
+    a.bind(second);
+    a.ldx(Size::W, R2, R8, conn::LAST_MAX_IN);
+    a.jmpi(JNE, R5, 0, ramp);
+    a.jmpi(JEQ, R2, 0, ramp);
+    a.ldx(Size::DW, R3, R1, ctl::CAP_K);
+    a.alu(DIV, R3, R2);
+    a.ldx(Size::W, R4, R1, ctl::BHAT_NPK);
+    a.movi(R5, 2);
+    a.ja(bound);
+    a.bind(ramp);
+    a.ldx(Size::DW, R3, R1, ctl::RAMP_K);
+    a.alu(DIV, R3, R2);
+    a.ldx(Size::W, R4, R1, ctl::FREE_NPK);
+    a.movi(R5, 0);
+    // r3 = the lower of r3 and r4 where neither is 0, else the other; at
+    // most 32 bits. r5 = at_cap.
+    a.bind(bound);
+    a.jmpi(JEQ, R4, 0, clamp);
+    a.jmpi(JEQ, R3, 0, lower);
+    a.jmp(JLE, R3, R4, clamp);
+    a.bind(lower);
+    a.mov(R3, R4);
+    a.bind(clamp);
+    a.mov(R2, R3);
+    a.alui(RSH, R2, 32);
+    a.jmpi(JEQ, R2, 0, done);
+    a.movi(R3, -1);
+    a.zext32(R3);
+    a.bind(done);
+    a.stx(Size::W, R8, conn::NS_PER_KIB, R3);
+    a.stx(Size::B, R8, conn::AT_CAP, R5);
 }
