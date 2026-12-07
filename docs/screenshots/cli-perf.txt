@@ -4,7 +4,7 @@ hint    Path MTU to "office" is 1500: packets over 1446 bytes are split in two o
         → a transport MTU of at least 1554 where it can be had (on a LAN: jumbo frames on the switch, the Proxmox bridge and the VM network device)
 hint    Connection tracking looks at every tunnel packet (skip-conntrack = clients)
         → on a server `wanderlan settings skip-conntrack all` spares it (its firewall must then accept the tunnel port by port)
-ok      Network work: busiest core 7 at 2 %, 73 % idle; all 16 cores 1 % (3647 tunnel packets/s)
+ok      Network work: busiest core 3 at 2 %, 76 % idle; all 16 cores 1 % (3703 tunnel packets/s)
 ok      eth1: one receive queue for 16 cores; RPS off (rps-transport = off)
         → more queues: in a Proxmox VM "Multiqueue" = 16 on this network device; or `wanderlan settings rps-transport auto` (measured with the peers, kept only where it helps)
 ok      trunk0: one receive queue for 16 cores; RPS off (rps-trunk = off)

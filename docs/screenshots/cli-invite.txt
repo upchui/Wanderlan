@@ -1,9 +1,9 @@
 $ wanderlan invite --name lab
-Invitation JSRA4-98NAR created. On the new site run:
+Invitation W8V02-R4AJD created. On the new site run:
 
-    wanderlan join 10.100.1.10 JSRA4-98NAR
+    wanderlan join 10.100.1.10 W8V02-R4AJD
 
 10.100.1.10 is a private address: a new site outside the LAN or VPN of this site joins at the public address of the router in front of it instead, which forwards TCP 51821 and UDP 51821 to 51823 to this site with the same numbers.
 Rules for the new site: name lab.
 It starts offline; take it online here with `wanderlan online lab --confirm`.
-The code works once and is valid for 1 d (`wanderlan invite delete JSRA4-98NAR`).
+The code works once and is valid for 1 d (`wanderlan invite delete W8V02-R4AJD`).
