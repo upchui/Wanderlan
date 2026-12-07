@@ -112,9 +112,9 @@ pub struct HookSpec {
     pub neigh: Option<Neigh>,
     /// The pacer of the tunnels: the TCP connections through a tunnel,
     /// their data as it leaves ([`super::pace`]: counted, given departure
-    /// times) and their ACKs as they come back ([`super::win`]: counted),
-    /// in the maps of the pacer ([`super::pacer`]) while the daemon asks
-    /// for it.
+    /// times) and their ACKs as they come back ([`super::win`]: counted,
+    /// their windows rewritten), in the maps of the pacer
+    /// ([`super::pacer`]) while the daemon asks for it.
     pub pacer: bool,
     /// How the pacer gives a frame its departure time: the variant the
     /// daemon decided at its start ([`super::caps::tstamp`]; a store where

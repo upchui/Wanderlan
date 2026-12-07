@@ -41,10 +41,11 @@
 //! * clamping the MSS of TCP SYNs on a tunnel ([`super::mss`]; the copies
 //!   of the split are fragments, never clamped);
 //! * the pacer on a tunnel, the data outgoing ([`super::pace`]: counted,
-//!   its departure time), the ACKs incoming ([`super::win`]: counted):
-//!   after every block that drops (a frame dropped is not counted) and
-//!   after the MSS clamping (the MSS it sees is the one that holds); it
-//!   never drops a frame;
+//!   its departure time), the ACKs incoming ([`super::win`]: counted, their
+//!   window rewritten): after every block that drops (a frame dropped is
+//!   not counted) and after the MSS clamping (the MSS it sees is the one
+//!   that holds); it drops only an ACK whose checksum it could not keep
+//!   right;
 //! * the hash from which a tunnel through NAT picks its source port,
 //!   outgoing ([`super::nat`]): after every block that may still drop or
 //!   change the frame, for every part of the split;
@@ -188,7 +189,7 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         let next = a.label();
         match spec.direction {
             Direction::Egress => pace::emit(&mut a, spec.access, spec.stamp, next),
-            Direction::Ingress => win::emit(&mut a, spec.access, next),
+            Direction::Ingress => win::emit(&mut a, spec.access, next, drop),
         }
         a.bind(next);
     }
@@ -1051,7 +1052,17 @@ mod tests {
                 (0..insns.len()).filter(|&at| f(&insns[at])).collect()
             };
             let call = |helper: i32| at(&|i| i.code == JMP | CALL && i.imm == helper);
-            let mss = call(L4_CSUM_REPLACE);
+            // (The block of the ACKs keeps the checksum of the windows it
+            // rewrites right with the same helper, after those of the MSS.)
+            let clamping = program(&HookSpec {
+                mss: Some(MSS),
+                ..HookSpec::new(direction)
+            });
+            let clamps = clamping
+                .iter()
+                .filter(|i| i.code == JMP | CALL && i.imm == L4_CSUM_REPLACE)
+                .count();
+            let mss = call(L4_CSUM_REPLACE)[..clamps].to_vec();
             let gate = at(&|i| i.code == LD | IMM | Size::DW as u8 && i.imm == MAP_TUN_CTL);
             let counts = at(&|i| i.code == STX | ATOMIC | Size::DW as u8);
             assert!(!mss.is_empty() && !gate.is_empty() && !counts.is_empty());

@@ -12,9 +12,9 @@
 //! receiver reported twice (D-SACK), the round-trip times (one timed
 //! segment per connection at a time, Karn) and per ACK the tunnel's in
 //! flight. The daemon reads them ([`super::pacer`]). It is the controller
-//! of the prototype (`rwnd.bpf.c`), ported as it is: its accounting and
-//! the departure times of the data ([`departure`]); the windows it rewrites
-//! and the cut of its probe come later (the places are marked "P3:").
+//! of the prototype (`rwnd.bpf.c`), ported as it is: its accounting, the
+//! departure times of the data ([`departure`]), the windows of the ACKs
+//! ([`super::win`]) and the cut of the probe ([`cut`]).
 //!
 //! Only while the daemon asks for it: the entry of the tunnel in
 //! [`super::pacer::CTL_MAP`] with [`CF_MEASURE`] or [`CF_ON`], its lease
@@ -38,8 +38,10 @@
 //! an earlier time would overtake what waits). Once the box stops acting
 //! (the daemon turns it off, the lease lapses), what still comes drains
 //! behind what waits at the line rate, up to a deadline; then, and once the
-//! queue left, no time is written. The blocks never drop a frame nor
-//! change its bytes. On every tunnel, after the blocks that drop (a frame
+//! queue left, no time is written. The block of the data never drops a
+//! frame nor changes its bytes; that of the ACKs changes only their window
+//! (and their checksum with it) and drops an ACK whose checksum it could
+//! not keep right. On every tunnel, after the blocks that drop (a frame
 //! they drop is not counted) and after the MSS clamping (they see the MSS
 //! that holds), before the hash of the source port through NAT.
 //!
@@ -56,13 +58,14 @@
 //! stores of words put together in registers (never a narrow store or a
 //! helper into a spilled slot, see `st8` in [`super::frag`]); the headers
 //! and the options the helper loads in [-104, -33], where `mss` loads its
-//! headers too. The other blocks of a tunnel write elsewhere (the storm limits below -464, the
+//! headers too (and the window the block of the ACKs writes). The other
+//! blocks of a tunnel write elsewhere (the storm limits below -464, the
 //! counters at -136 and -144, the breakouts and the devices above -312).
 
 use super::bpf::*;
 use super::pacer::{
-    CF_MEASURE, CF_ON, CF_PACE, CN_OWN, CN_PACEONLY, HOLE0, HOLE1, HS_FIN, HS_SYN, HS_SYNACK,
-    HS_WS, LEAD_BOUNDS_MS, LEAD_MAX_DEFAULT_NS, LEAD_RAMP_DEFAULT_NS, ST_DONE,
+    CF_CUT, CF_MEASURE, CF_ON, CF_PACE, CN_OWN, CN_PACEONLY, CUT_TAG, HOLE0, HOLE1, HS_FIN, HS_SYN,
+    HS_SYNACK, HS_WS, LEAD_BOUNDS_MS, LEAD_MAX_DEFAULT_NS, LEAD_RAMP_DEFAULT_NS, ST_DONE, ST_OURS,
 };
 use super::tc::Direction;
 
@@ -154,17 +157,27 @@ pub(super) mod ctl {
     pub(in crate::sys) const LEASE_NS: i16 = 0;
     pub(in crate::sys) const OFF_NS: i16 = 8;
     pub(in crate::sys) const BIAS: i16 = 16;
+    pub(in crate::sys) const RETRANS_AT_GEN: i16 = 24;
     pub(in crate::sys) const CAP_K: i16 = 32;
     pub(in crate::sys) const RAMP_K: i16 = 40;
     pub(in crate::sys) const FLAGS: i16 = 48;
     pub(in crate::sys) const GENERATION: i16 = 52;
     pub(in crate::sys) const EPOCH: i16 = 60;
+    pub(in crate::sys) const ALLOW: i16 = 64;
+    pub(in crate::sys) const FAIR: i16 = 68;
+    pub(in crate::sys) const GROW_K: i16 = 72;
+    pub(in crate::sys) const HEAD: i16 = 76;
+    pub(in crate::sys) const SLACK: i16 = 80;
+    pub(in crate::sys) const FLOOR: i16 = 84;
     pub(in crate::sys) const INIT_CAP: i16 = 88;
+    pub(in crate::sys) const CUT_SEGS: i16 = 92;
+    pub(in crate::sys) const H_CUT: i16 = 96;
     pub(in crate::sys) const BHAT_NPK: i16 = 100;
     pub(in crate::sys) const FREE_NPK: i16 = 104;
     pub(in crate::sys) const LINE_NPK: i16 = 108;
     pub(in crate::sys) const LEAD_MAX: i16 = 112;
     pub(in crate::sys) const LEAD_RAMP: i16 = 116;
+    pub(in crate::sys) const HOLD: i16 = 120;
     pub(in crate::sys) const OWN_IIF: i16 = 124;
 }
 
@@ -172,6 +185,10 @@ pub(super) mod ctl {
 /// counters ([`super::pacer::TunState`]) are in its value.
 pub(super) mod tstate {
     pub(in crate::sys) const T_HI: i16 = 0;
+    pub(in crate::sys) const CUT: i16 = 8;
+    pub(in crate::sys) const CUT_INFLIGHT: i16 = 16;
+    pub(in crate::sys) const CUT_NS: i16 = 24;
+    pub(in crate::sys) const CUT_RETRANS: i16 = 32;
 }
 
 /// Where the counters of a tunnel ([`super::pacer::TunStat`]) are in its
@@ -182,8 +199,10 @@ pub(super) mod stat {
     pub(in crate::sys) const SENT: i16 = 16;
     pub(in crate::sys) const SENT_SEGS: i16 = 24;
     pub(in crate::sys) const RETRANS_SEGS: i16 = 32;
+    pub(in crate::sys) const RETRANS_CTL: i16 = 40;
     pub(in crate::sys) const LATE_SEGS: i16 = 48;
     pub(in crate::sys) const DSACK_SEGS: i16 = 56;
+    pub(in crate::sys) const DSACK_CTL: i16 = 64;
     pub(in crate::sys) const HOLE_FULL: i16 = 72;
     pub(in crate::sys) const OWN_BYTES: i16 = 80;
     pub(in crate::sys) const FWD_BYTES: i16 = 88;
@@ -192,6 +211,7 @@ pub(super) mod stat {
     pub(in crate::sys) const PACEONLY_NEW: i16 = 112;
     pub(in crate::sys) const UNK_ACKS: i16 = 120;
     pub(in crate::sys) const ACKS: i16 = 128;
+    pub(in crate::sys) const REWRITTEN: i16 = 136;
     pub(in crate::sys) const LIM_ACKS: i16 = 144;
     pub(in crate::sys) const CAPPED: i16 = 152;
     pub(in crate::sys) const SK_FWD: i16 = 160;
@@ -1525,9 +1545,10 @@ fn hole_take(a: &mut Asm, i: usize) {
 /// ACK), in segments of `seg` bytes, `n` of them at most (`S_X[1]`: seg |
 /// n << 32): first sightings (what lay in a hole: lost or reordered before
 /// the box) and segments sent again (the rest: the connection's
-/// retransmissions, its timed segment given up, Karn). Then back to `new`
-/// or `end` (`S_X[2]`, [`BACK_TO_NEW`] or [`BACK_TO_END`]; r9 = 0 there).
-/// r0 to r5 and r9 used.
+/// retransmissions, its timed segment given up, Karn; those the window of
+/// the tunnel answers for, [`ctl_retrans`], and the probe's [`cut`]). Then
+/// back to `new` or `end` (`S_X[2]`, [`BACK_TO_NEW`] or [`BACK_TO_END`];
+/// r9 = 0 there). r0 to r5 and r9 used.
 fn old_data(a: &mut Asm, new: Label, end: Label) {
     a.ldx(Size::DW, R1, R10, S_X[0]);
     a.mov(R2, R1);
@@ -1580,15 +1601,110 @@ fn old_data(a: &mut Asm, new: Label, end: Label) {
     a.stx(Size::W, R8, conn::RETRANS, R1);
     a.sti(Size::DW, R8, conn::RTT_MARK, 0);
     add(a, stat::RETRANS_SEGS, R5);
-    // P3: retrans_ctl, where the box rewrites the window of the connection
-    // (ST_OURS), it has 0.8 of its cap in flight and the data was sent in
-    // this generation; the cut of the probe into the tunnel's state
-    // (CF_CUT).
+    ctl_retrans(a, back);
+    add(a, stat::RETRANS_CTL, R5);
+    cut(a, back);
     a.bind(back);
     a.ldx(Size::DW, R1, R10, S_X[2]);
     a.jmpi(JEQ, R1, BACK_TO_NEW, new);
     a.movi(R9, 0);
     a.ja(end);
+}
+
+/// On to `no` unless the retransmission (of old data from the low half of
+/// `S_X[0]` on) counts toward the window of the tunnel and the probe's cut
+/// (`retrans_ctl`): the box rewrites the window of the connection
+/// ([`ST_OURS`]), it had 0.8 of its cap in flight (now, or at its most in
+/// this round or the last: the sender's recovery may have lowered it by the
+/// repair), and the data was sent in this generation (not before
+/// `gen_nxt`). r0 to r4 used.
+fn ctl_retrans(a: &mut Asm, no: Label) {
+    let positive = a.label();
+    a.ldx(Size::B, R1, R8, conn::STATE);
+    a.alui(AND, R1, i32::from(ST_OURS));
+    a.jmpi(JEQ, R1, 0, no);
+    a.ldx(Size::W, R1, R8, conn::SND_NXT);
+    a.ldx(Size::W, R2, R8, conn::M);
+    a.alu32(SUB, R1, R2);
+    a.jmp32i(JLT, R1, HALF, positive);
+    a.movi(R1, 0);
+    a.bind(positive);
+    for most in [conn::MAX_IN, conn::LAST_MAX_IN] {
+        let less = a.label();
+        a.ldx(Size::W, R2, R8, most);
+        a.jmp(JLE, R2, R1, less);
+        a.mov(R1, R2);
+        a.bind(less);
+    }
+    a.alui(MUL, R1, 5);
+    a.ldx(Size::W, R2, R8, conn::CAP);
+    a.alui(LSH, R2, 2);
+    a.jmp(JLT, R1, R2, no);
+    a.ldx(Size::DW, R1, R10, S_X[0]);
+    a.zext32(R1);
+    a.ldx(Size::W, R2, R8, conn::GEN_NXT);
+    before(a, R1, R2, R3, no);
+}
+
+/// The probe's cut (DESIGN 1.2), then on to `done`: where the tunnel acts
+/// with the cut armed ([`CF_CUT`] and [`CF_ON`], not [`CF_MEASURE`], the
+/// lease holds), the retransmissions counted since its generation began
+/// reach `cut_segs` and the generation was not cut yet, the window of the
+/// tunnel falls at once to its in flight times `h_cut` (16.16): into
+/// [`tstate::CUT`] with the generation (`generation ^ CUT_TAG` in the high
+/// half: a state of zeros matches none) in one store; the in flight, the
+/// time and the count with it. r0 to r5 and r9 used.
+fn cut(a: &mut Asm, done: Label) {
+    let positive = a.label();
+    let fits = a.label();
+    a.ldx(Size::DW, R1, R10, S_CTL);
+    a.ldx(Size::W, R2, R1, ctl::FLAGS);
+    a.alui(AND, R2, (CF_ON | CF_MEASURE | CF_CUT) as i32);
+    a.jmpi(JNE, R2, (CF_ON | CF_CUT) as i32, done);
+    a.ldx(Size::DW, R2, R1, ctl::LEASE_NS);
+    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.jmp(JGT, R3, R2, done);
+    entry(a, MAP_TUN_STATE, done);
+    a.mov(R9, R0);
+    // r2 = the tag of the generation; cut already?
+    a.ldx(Size::DW, R1, R10, S_CTL);
+    a.ldx(Size::W, R2, R1, ctl::GENERATION);
+    a.alu32i(XOR, R2, CUT_TAG);
+    a.ldx(Size::DW, R3, R9, tstate::CUT);
+    a.alui(RSH, R3, 32);
+    a.jmp(JEQ, R3, R2, done);
+    // r3 = retrans_ctl: enough since the generation began?
+    a.ldx(Size::DW, R3, R7, stat::RETRANS_CTL);
+    a.mov(R0, R3);
+    a.ldx(Size::DW, R4, R1, ctl::RETRANS_AT_GEN);
+    a.alu(SUB, R0, R4);
+    a.ldx(Size::W, R4, R1, ctl::CUT_SEGS);
+    a.jmp(JLT, R0, R4, done);
+    // r4 = the tunnel's in flight (not below 0), r0 = the window it leaves
+    // (at most 32 bits).
+    a.ldx(Size::DW, R4, R7, stat::INFLIGHT);
+    a.ldx(Size::DW, R0, R1, ctl::BIAS);
+    a.alu(SUB, R4, R0);
+    a.jmpi(JSGT, R4, 0, positive);
+    a.movi(R4, 0);
+    a.bind(positive);
+    a.stx(Size::DW, R9, tstate::CUT_INFLIGHT, R4);
+    a.ldx(Size::W, R0, R1, ctl::H_CUT);
+    a.alu(MUL, R0, R4);
+    a.alui(RSH, R0, 16);
+    a.mov(R4, R0);
+    a.alui(RSH, R4, 32);
+    a.jmpi(JEQ, R4, 0, fits);
+    a.movi(R4, -1);
+    a.zext32(R4);
+    a.mov(R0, R4);
+    a.bind(fits);
+    a.ldx(Size::DW, R4, R10, S_NOW);
+    a.stx(Size::DW, R9, tstate::CUT_NS, R4);
+    a.stx(Size::DW, R9, tstate::CUT_RETRANS, R3);
+    a.alui(LSH, R2, 32);
+    a.alu(OR, R2, R0);
+    a.stx(Size::DW, R9, tstate::CUT, R2);
 }
 
 #[cfg(test)]
@@ -1661,29 +1777,50 @@ mod tests {
                 ("lease_ns", ctl::LEASE_NS, 8),
                 ("off_ns", ctl::OFF_NS, 8),
                 ("bias", ctl::BIAS, 8),
+                ("retrans_at_gen", ctl::RETRANS_AT_GEN, 8),
                 ("cap_k", ctl::CAP_K, 8),
                 ("ramp_k", ctl::RAMP_K, 8),
                 ("flags", ctl::FLAGS, 4),
                 ("generation", ctl::GENERATION, 4),
                 ("epoch", ctl::EPOCH, 4),
+                ("allow", ctl::ALLOW, 4),
+                ("fair", ctl::FAIR, 4),
+                ("grow_k", ctl::GROW_K, 4),
+                ("head", ctl::HEAD, 4),
+                ("slack", ctl::SLACK, 4),
+                ("floor", ctl::FLOOR, 4),
                 ("init_cap", ctl::INIT_CAP, 4),
+                ("cut_segs", ctl::CUT_SEGS, 4),
+                ("h_cut", ctl::H_CUT, 4),
                 ("bhat_npk", ctl::BHAT_NPK, 4),
                 ("free_npk", ctl::FREE_NPK, 4),
                 ("line_npk", ctl::LINE_NPK, 4),
                 ("lead_max", ctl::LEAD_MAX, 4),
                 ("lead_ramp", ctl::LEAD_RAMP, 4),
+                ("hold", ctl::HOLD, 4),
                 ("own_iif", ctl::OWN_IIF, 4),
             ],
         );
-        check(&TunState::layout(), &[("t_hi", tstate::T_HI, 8)]);
+        check(
+            &TunState::layout(),
+            &[
+                ("t_hi", tstate::T_HI, 8),
+                ("cut", tstate::CUT, 8),
+                ("cut_inflight", tstate::CUT_INFLIGHT, 8),
+                ("cut_ns", tstate::CUT_NS, 8),
+                ("cut_retrans", tstate::CUT_RETRANS, 8),
+            ],
+        );
         let mut counters = vec![
             ("inflight", stat::INFLIGHT, 8),
             ("delivered", stat::DELIVERED, 8),
             ("sent", stat::SENT, 8),
             ("sent_segs", stat::SENT_SEGS, 8),
             ("retrans_segs", stat::RETRANS_SEGS, 8),
+            ("retrans_ctl", stat::RETRANS_CTL, 8),
             ("late_segs", stat::LATE_SEGS, 8),
             ("dsack_segs", stat::DSACK_SEGS, 8),
+            ("dsack_ctl", stat::DSACK_CTL, 8),
             ("hole_full", stat::HOLE_FULL, 8),
             ("own_bytes", stat::OWN_BYTES, 8),
             ("fwd_bytes", stat::FWD_BYTES, 8),
@@ -1692,6 +1829,7 @@ mod tests {
             ("paceonly_new", stat::PACEONLY_NEW, 8),
             ("unk_acks", stat::UNK_ACKS, 8),
             ("acks", stat::ACKS, 8),
+            ("rewritten", stat::REWRITTEN, 8),
             ("lim_acks", stat::LIM_ACKS, 8),
             ("capped", stat::CAPPED, 8),
             ("sk_fwd", stat::SK_FWD, 8),
@@ -1893,6 +2031,25 @@ mod tests {
                 .concat(),
                 _ => panic!("{from} to {to}"),
             }
+        }
+
+        /// Whether the TCP checksum of `frame` (IPv4 without options) is
+        /// right.
+        fn tcp_ok(frame: &[u8]) -> bool {
+            assert_eq!(frame[12..15], [8, 0, 0x45]);
+            let total = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+            let ip = |at: usize| -> IpAddr {
+                Ipv4Addr::from(<[u8; 4]>::try_from(&frame[at..at + 4]).unwrap()).into()
+            };
+            let tcp = &frame[34..14 + total];
+            let len = u16::try_from(tcp.len()).unwrap();
+            checksum(&[pseudo(ip(26), ip(30), len), tcp.to_vec()].concat()) == 0
+        }
+
+        /// The window of the TCP header of `frame` (IPv4 without options),
+        /// raw.
+        fn window_of(frame: &[u8]) -> u32 {
+            u32::from(u16::from_be_bytes([frame[48], frame[49]]))
         }
 
         /// The frame of `seg` from `from` to `to` (both IPv4 or both IPv6),
@@ -2900,8 +3057,8 @@ mod tests {
             });
         }
 
-        // The departure times (P2 of the prototype): the cases of
-        // `test_rwnd.py` that hold its rules of safety. The
+        // The departure times and the windows (P2 and P3 of the prototype):
+        // the cases of `test_rwnd.py` that hold its rules of safety. The
         // rates are lower than there (a frame of 1448 bytes every 11.6 ms):
         // the times stay ahead of the clock also where a test run is slow
         // (a kernel in QEMU).
@@ -2914,6 +3071,8 @@ mod tests {
         const SPACE1: u64 = (MSS as u64 * NPK1 as u64) >> 10;
         const SPACE100: u64 = (MSS as u64 * NPK100 as u64) >> 10;
         const SPACE200: u64 = (MSS as u64 * NPK200 as u64) >> 10;
+        /// The cut of the probe (16.16): (1 - h) 0.98 with h 5 %.
+        const H_CUT: u32 = 61_014;
 
         /// The control entry of a tunnel whose programs act and pace
         /// (`BASE_CTL` and `pace_ctl` of the prototype): an allowance as good
@@ -2977,6 +3136,14 @@ mod tests {
                         self.depart(&flow.out(&Seg::data(seq + i * MSS, MSS)), Meta::default())
                     })
                     .collect()
+            }
+
+            /// `frame` back from the tunnel: the verdict, the frame after
+            /// the block.
+            fn answer(&self, frame: &[u8]) -> (u32, Vec<u8>) {
+                let (run, _) =
+                    test_run_skb(&self.ingress, frame, &skb(Meta::default()), 1).unwrap();
+                (run.ret, run.out)
             }
 
             /// The handshake of `flow` under `ctl`, its time past (idle for
@@ -3183,6 +3350,241 @@ mod tests {
                 let leads = rig.stat().lead_sum;
                 assert_eq!(rig.times(f, S0, 10), [0; 10], "no time without PACE");
                 assert_eq!(rig.stat().lead_sum, leads, "no lead");
+            });
+        }
+
+        /// The window the box gives a connection (`t_handshake_and_rewrite`,
+        /// `t_never_shrink_never_above`, `t_no_creep`, `t_lease`): at the
+        /// first ACK the edge of the handshake held (rounded down to the
+        /// scale), the TCP checksum right, nothing else changed; with less
+        /// allowance the edge still never moves left (by a unit of the
+        /// scale at most) nor creeps right, the allowance follows the
+        /// tunnel; a receiver's window below it, a zero window and every
+        /// window once the lease lapsed pass as they are.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_window_edge_never_moves_left_and_the_checksum_stays_right() {
+            variants(|rig| {
+                rig.control(acting());
+                let f = Flow::v4(40220);
+                rig.handshake(f, ISN, 0);
+                rig.data(f, S0, 10, MSS);
+                let ack = f.back(&Seg::ack(S0 + 2 * MSS, 32768, &[]));
+                let (ret, out) = rig.answer(&ack);
+                let edge = ISN + 1 + 64240;
+                assert_eq!(ret, TC_ACT_UNSPEC as u32);
+                assert_eq!(window_of(&out), (edge - (S0 + 2 * MSS)) / 128, "held");
+                assert!(tcp_ok(&ack) && tcp_ok(&out), "the checksum right");
+                assert_eq!((&out[..48], &out[52..]), (&ack[..48], &ack[52..]));
+                let c = rig.conn(f);
+                assert_eq!(
+                    (c.re_adv, c.state & ST_OURS, c.cap),
+                    (edge, ST_OURS, 16 * MSS)
+                );
+                assert_eq!(rig.stat().rewritten, 1);
+
+                rig.control(TunCtl {
+                    allow: 4 * MSS,
+                    fair: 4 * MSS,
+                    ..acting()
+                });
+                for i in 3..9 {
+                    let ack = S0 + i * MSS;
+                    let (_, out) = rig.answer(&f.back(&Seg::ack(ack, 32768, &[])));
+                    let e = ack + window_of(&out) * 128;
+                    assert!(
+                        edge - 128 < e && e <= edge,
+                        "ACK {i}: {e}, never left, no creep"
+                    );
+                    assert!(tcp_ok(&out), "ACK {i}");
+                    assert!(rig.conn(f).cap <= 4 * MSS, "ACK {i}");
+                }
+                assert_eq!(rig.conn(f).re_adv, edge);
+
+                rig.control(acting());
+                for win in [10, 0] {
+                    let ack = f.back(&Seg::ack(S0 + 9 * MSS, win, &[]));
+                    assert_eq!(rig.answer(&ack), (TC_ACT_UNSPEC as u32, ack), "{win}");
+                }
+                rig.control(TunCtl {
+                    lease_ns: 1,
+                    ..acting()
+                });
+                let ack = f.back(&Seg::ack(S0 + 10 * MSS, 32768, &[]));
+                assert_eq!(rig.answer(&ack), (TC_ACT_UNSPEC as u32, ack), "lapsed");
+            });
+        }
+
+        /// A sender behind the box (`Sender` of `test_rwnd.py`): it sends
+        /// what the window allows (its congestion window without end), the
+        /// ACKs come back for `n` segments at a time, their windows as the
+        /// box leaves them.
+        struct Sender {
+            flow: Flow,
+            una: u32,
+            nxt: u32,
+            edge: u32,
+        }
+
+        impl Sender {
+            /// After the handshake, the receiver's window `rwin`.
+            fn new(rig: &Rig, port: u16, rwin: u16) -> Self {
+                let flow = Flow::v4(port);
+                let mss = u16::try_from(MSS).unwrap();
+                rig.out(
+                    &flow.out(&Seg::syn(ISN, 0, TH_SYN, Some(7), mss)),
+                    Meta::default(),
+                );
+                let synack = Seg {
+                    win: rwin,
+                    ..Seg::syn(RISN, S0, TH_SYN | TH_ACK, Some(7), mss)
+                };
+                rig.back(&flow.back(&synack));
+                let ack = Seg {
+                    win: 502,
+                    ..Seg::data(S0, 0)
+                };
+                rig.out(&flow.out(&ack), Meta::default());
+                Self {
+                    flow,
+                    una: S0,
+                    nxt: S0,
+                    edge: S0 + u32::from(rwin),
+                }
+            }
+
+            fn send(&mut self, rig: &Rig) {
+                while self.nxt + MSS <= self.edge {
+                    self.nxt = rig.data(self.flow, self.nxt, 1, MSS);
+                }
+            }
+
+            fn ack(&mut self, rig: &Rig, n: u32) -> bool {
+                if self.nxt - self.una < n * MSS {
+                    return false;
+                }
+                self.una += n * MSS;
+                let (_, out) = rig.answer(&self.flow.back(&Seg::ack(self.una, 32768, &[])));
+                self.edge = self.una + window_of(&out) * 128;
+                true
+            }
+
+            /// Sends and acks until `n` rounds of the connection ended.
+            fn rounds(&mut self, rig: &Rig, n: u32) {
+                let first = rig.conn(self.flow).round_no;
+                for _ in 0..2000 {
+                    if rig.conn(self.flow).round_no >= first + n {
+                        return;
+                    }
+                    self.send(rig);
+                    if !self.ack(rig, 2) {
+                        self.send(rig);
+                    }
+                }
+                panic!("{n} rounds");
+            }
+        }
+
+        /// A connection at its allowance (its window rewritten, 40
+        /// segments) for three rounds, on a tunnel of its own (the entries
+        /// of the tunnel new); then the daemon starts generation 5 with
+        /// `flags` (`CF_CUT`: the cut armed), and the sender sends 4
+        /// segments of it (`cut_setup` of `test_rwnd.py`): the sender,
+        /// where the data of the generation starts, the control entry.
+        fn cut_setup(rig: &Rig, port: u16, flags: u32) -> (Sender, u32, TunCtl) {
+            rig.maps.forget(IF).unwrap();
+            let cap = 40 * MSS;
+            let ctl = TunCtl {
+                allow: cap,
+                fair: cap,
+                init_cap: cap,
+                grow_k: 0,
+                generation: 4,
+                cut_segs: 3,
+                h_cut: H_CUT,
+                ..acting()
+            };
+            rig.control(ctl);
+            let mut snd = Sender::new(rig, port, u16::try_from(10 * MSS).unwrap());
+            snd.rounds(rig, 3);
+            let ctl = TunCtl {
+                generation: 5,
+                flags: CF_ON | flags,
+                retrans_at_gen: rig.stat().retrans_ctl,
+                ..ctl
+            };
+            rig.control(ctl);
+            snd.ack(rig, 2);
+            snd.ack(rig, 2);
+            let g0 = snd.nxt;
+            snd.send(rig);
+            let c = rig.conn(snd.flow);
+            assert_eq!((c.gen_seen, c.gen_nxt), (5, g0));
+            assert!(snd.nxt - g0 >= 4 * MSS);
+            (snd, g0, ctl)
+        }
+
+        /// The cut of the probe (`t_p3_cut`): the retransmissions of the
+        /// connections whose window the box sets, of data of this
+        /// generation, at 0.8 of their cap, reach `cut_segs`: the window of
+        /// the tunnel falls to `h_cut` of its in flight, the allowance in
+        /// the next ACK (the edge held); once per generation, a new one
+        /// takes it back. None where the cut is not armed, the tunnel only
+        /// measures, or the data is of the generation before.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn the_probe_is_cut_once_per_generation() {
+            variants(|rig| {
+                let (mut snd, g0, ctl) = cut_setup(rig, 40230, CF_CUT);
+                let flow = snd.flow;
+                let resend = |seq: u32| {
+                    rig.data(flow, seq, 1, MSS);
+                };
+                resend(g0);
+                resend(g0 + MSS);
+                assert_eq!((rig.state().cut, rig.stat().retrans_ctl), (0, 2), "2 of 3");
+                resend(g0 + 2 * MSS);
+                let (s, t) = (rig.stat(), rig.state());
+                let f = u64::try_from(s.inflight).unwrap();
+                let allow = (f * u64::from(H_CUT)) >> 16;
+                assert_eq!(t.cut, (u64::from(5 ^ CUT_TAG) << 32) | allow, "the cut");
+                assert_eq!((t.cut_inflight, t.cut_retrans), (f, 3));
+                let cap = rig.conn(flow).cap;
+                let edge = snd.edge;
+                snd.ack(rig, 1);
+                let lowered = rig.conn(flow).cap;
+                assert!(lowered < cap && u64::from(lowered) <= allow + u64::from(2 * MSS));
+                assert!(snd.edge > edge - 128, "the edge held");
+                resend(g0 + 3 * MSS);
+                assert_eq!(rig.state().cut, t.cut, "once per generation");
+                rig.control(TunCtl {
+                    generation: 6,
+                    ..ctl
+                });
+                snd.ack(rig, 1);
+                assert!(rig.conn(flow).cap >= lowered, "a new generation");
+
+                for (port, flags, measure, before) in [
+                    (40231, 0, false, false),
+                    (40232, CF_CUT, true, false),
+                    (40233, CF_CUT, false, true),
+                ] {
+                    let (snd, g0, ctl) = cut_setup(rig, port, flags);
+                    if measure {
+                        rig.control(TunCtl {
+                            flags: ctl.flags | CF_MEASURE,
+                            ..ctl
+                        });
+                    }
+                    let from = if before { snd.una } else { g0 };
+                    for i in 0..4 {
+                        rig.data(snd.flow, from + i * MSS, 1, MSS);
+                    }
+                    let s = rig.stat();
+                    let counted = if before { 0 } else { 4 };
+                    assert_eq!((s.retrans_segs, s.retrans_ctl), (4, counted), "{port}");
+                    assert_eq!(rig.state().cut, 0, "{port}: no cut");
+                }
             });
         }
     }

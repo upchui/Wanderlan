@@ -203,6 +203,19 @@ impl Asm {
         self.push(ALU | op | X, dst, src, 0, 0);
     }
 
+    /// `dst op= imm` on the low 32 bits, the upper half cleared: a value of
+    /// 32 bits as it is (not sign-extended, as an immediate of
+    /// [`Asm::alui`] is).
+    pub(super) fn alu32i(&mut self, op: u8, dst: u8, imm: u32) {
+        self.push(
+            ALU | op | K,
+            dst,
+            0,
+            0,
+            i32::from_ne_bytes(imm.to_ne_bytes()),
+        );
+    }
+
     /// Network to host order of the low 16 bits (the rest cleared); the
     /// same instruction turns host into network order.
     pub(super) fn swap16(&mut self, dst: u8) {

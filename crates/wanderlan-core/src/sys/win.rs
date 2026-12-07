@@ -1,6 +1,6 @@
-//! The measuring of the pacer of the tunnels, in eBPF: the block of the
-//! ACKs that come out of a tunnel (incoming on it), for the data the block
-//! of [`super::pace`] saw leave (see there).
+//! The pacer of the tunnels, in eBPF: the block of the ACKs that come out
+//! of a tunnel (incoming on it), for the data the block of [`super::pace`]
+//! saw leave (see there).
 //!
 //! An ACK of a connection that counts moves what left the network up to
 //! the higher of its cumulative ACK and its highest SACKed sequence (at
@@ -14,19 +14,29 @@
 //! the other side makes the entry of a connection, a SYN-ACK finishes it
 //! (the window scale, the MSS and the window of the handshake).
 //!
+//! Where the box acts ([`CF_ON`], not [`CF_MEASURE`], the lease holds), the
+//! window of the ACK of a connection whose handshake it saw gives the
+//! sender its allowance ([`allowance`]: its share of the window of the
+//! tunnel the daemon sets, or of what the cut of the probe left of it)
+//! beyond what left the network ([`edge`]), never left of the edge the
+//! sender had, never right of the receiver's, the TCP checksum kept right.
+//! Else the window passes as it is, and the receiver's edge is the one a
+//! later rewrite never goes below.
+//!
 //! The SACK option is looked for only where the options are not the
 //! timestamp alone (one load tells, most ACKs), up to 8 options as the
 //! prototype walks them, its blocks (at most 4) behind the walk once.
-//! Nothing is rewritten yet (the box never sets the window, "P3:"): the
-//! edge the receiver advertised is kept as the one never to go below.
 
 use super::bpf::*;
 use super::pace::{
-    ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_HDRW, S_KEY, S_L4, S_NOW, S_OPT, S_PAY, S_SEG,
-    S_X, SYN, add, add1, before, conn, ctl, gate, lookup, not_before, opened, option, parse,
-    retire, stat, syn_options, tracked,
+    ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_HDRW, S_IDX, S_KEY, S_L4, S_NOW, S_OPT, S_PAY,
+    S_SEG, S_X, SYN, add, add1, before, conn, ctl, gate, lookup, not_before, opened, option, parse,
+    retire, stat, syn_options, tracked, tstate,
 };
-use super::pacer::{CN_PACEONLY, HS_FIN, HS_SYN, HS_SYNACK, HS_WS, ST_CTRL, ST_OURS};
+use super::pacer::{
+    CF_MEASURE, CF_ON, CN_PACEONLY, CUT_TAG, HOLD_DEFAULT_NS, HS_FIN, HS_SYN, HS_SYNACK, HS_WS,
+    ST_CTRL, ST_OURS,
+};
 use super::tc::Direction;
 
 /// The steps of the walk over the options of an ACK for its SACK option.
@@ -36,10 +46,25 @@ const SACK_BLOCKS: usize = 4;
 /// The options of most ACKs: NOP NOP and a timestamp (01 01 08 0a), as a
 /// load of 4 bytes has them.
 const NOP_NOP_TS: i32 = 0x0a08_0101;
+/// Where the window and the checksum are in the TCP header.
+const TCP_WINDOW: i32 = 14;
+const TCP_CHECK: i32 = 16;
+
+// The stack: what [`acked`] found acked, then (where the box rewrites) the
+// edge of the receiver and that of the box, in slots of [`S_X`] the walk
+// over the SACK option no longer needs.
+/// The bytes of new data the ACK acked (0: none).
+const S_ACKED: i16 = S_X[1];
+/// The edge the box sets.
+const S_EDGE: i16 = S_X[2];
+/// The edge the receiver advertised.
+const S_RCV_EDGE: i16 = S_X[3];
 
 /// The block of the ACKs from a tunnel (incoming on it), r6 the skb: on to
-/// `next`, always, the frame as it was. Nothing is left in the registers.
-pub(super) fn emit(a: &mut Asm, access: Access, next: Label) {
+/// `next`, the frame as it was but for its window ([`window`]); on to
+/// `drop` where its checksum could not be kept right. Nothing is left in
+/// the registers.
+pub(super) fn emit(a: &mut Asm, access: Access, next: Label, drop: Label) {
     gate(a, next);
     parse(a, access, Direction::Ingress, next);
     lookup(a, MAP_CONN, S_KEY);
@@ -108,6 +133,7 @@ pub(super) fn emit(a: &mut Asm, access: Access, next: Label) {
     acked(a, next);
     per_ack(a);
     rounds(a, next);
+    window(a, next, drop);
 }
 
 /// A RST (r8 the connection): it ends and its entry goes; on to `next`.
@@ -332,15 +358,17 @@ fn first_block(a: &mut Asm, empty: Label) {
 }
 
 /// The cumulative ACK and what left the network (r9 the highest right
-/// edge of the SACK blocks): new data acked (the credit of the duplicate
-/// ACKs shrinks by it), a duplicate ACK (without SACK blocks a segment
-/// left: credit), an old ACK (on to `next`, as it is); then what left up to
-/// max(ACK, highest SACK), at most what was sent, leaves the sum once:
-/// delivered.
+/// edge of the SACK blocks): new data acked (into [`S_ACKED`]; the credit
+/// of the duplicate ACKs shrinks by it), a duplicate ACK (without SACK
+/// blocks a segment left: credit), an old ACK (on to `next`, as it is);
+/// then what left up to max(ACK, highest SACK), at most what was sent,
+/// leaves the sum once: delivered.
 fn acked(a: &mut Asm, next: Label) {
     let not_new = a.label();
     let counted = a.label();
     let old = a.label();
+    a.movi(R3, 0);
+    a.stx(Size::DW, R10, S_ACKED, R3);
     // r1 = ack, r2 = snd_una, r0 = snd_nxt.
     a.ldx(Size::DW, R1, R10, S_ACK);
     a.ldx(Size::W, R2, R8, conn::SND_UNA);
@@ -357,6 +385,7 @@ fn acked(a: &mut Asm, next: Label) {
     a.jmp32i(JLT, R4, HALF, positive);
     a.movi(R4, 0);
     a.bind(positive);
+    a.stx(Size::DW, R10, S_ACKED, R4);
     a.stx(Size::W, R8, conn::SND_UNA, R1);
     let spent = a.label();
     let credited = a.label();
@@ -437,7 +466,9 @@ fn acked(a: &mut Asm, next: Label) {
     a.bind(left);
 }
 
-/// Per ACK: the segments of a D-SACK block, the window, the ACK; the
+/// Per ACK: the segments of a D-SACK block (also as those the window of
+/// the tunnel answers for, where the box rewrites the connection's,
+/// [`ST_OURS`]), the window, the ACK; the
 /// tunnel's in flight (its sum and count, the peak of the epoch) and the
 /// RTT of the timed segment where this ACK covers it (the lowest and the
 /// highest of the epoch), in the slot of the epoch the daemon names (two
@@ -452,8 +483,10 @@ fn per_ack(a: &mut Asm) {
     a.alui(ADD, R2, -1);
     a.alu(DIV, R2, R3);
     add(a, stat::DSACK_SEGS, R2);
-    // P3: dsack_ctl, where the box rewrites the window of the connection
-    // (ST_OURS).
+    a.ldx(Size::B, R3, R8, conn::STATE);
+    a.alui(AND, R3, i32::from(ST_OURS));
+    a.jmpi(JEQ, R3, 0, no_dsack);
+    add(a, stat::DSACK_CTL, R2);
     a.bind(no_dsack);
     a.ldx(Size::DW, R2, R10, S_HDRW);
     a.alui(RSH, R2, 16);
@@ -537,9 +570,9 @@ fn slot(a: &mut Asm, s: usize) {
 /// The local FIN acked: the connection ends (on to `next`). The rounds of
 /// the connection: one ends where the data sent at its start is acked (the
 /// pacing interval of the next, [`pace_interval`]); the most it had in
-/// flight in a round. Whether it is at its allowance (only
-/// where the box sets its window, never yet). The edge the receiver
-/// advertised, which a later rewrite never goes below.
+/// flight in a round. Made mid-stream, on to `next` (never rewritten: no
+/// scale seen). Whether it is at its allowance: the sender used the window
+/// up to the edge the box set.
 fn rounds(a: &mut Asm, next: Label) {
     let open = a.label();
     a.ldx(Size::B, R2, R8, conn::HS_OUT);
@@ -597,8 +630,24 @@ fn rounds(a: &mut Asm, next: Label) {
     a.alui(AND, R2, i32::from(CN_PACEONLY));
     a.jmpi(JNE, R2, 0, next);
 
-    // P3: at its allowance (the sender used the window up to the edge the
-    // box set, ST_OURS): lim_round = round_no, lim_ns = now.
+    // At its allowance: the sender used the window up to the edge the box
+    // set (a Linux sender defers up to 1 ms to send TSO bursts: sticky for
+    // the round).
+    let below = a.label();
+    a.ldx(Size::B, R2, R8, conn::STATE);
+    a.alui(AND, R2, i32::from(ST_OURS));
+    a.jmpi(JEQ, R2, 0, below);
+    a.ldx(Size::W, R2, R8, conn::SND_NXT);
+    a.ldx(Size::DW, R3, R10, S_SEG);
+    a.alui(LSH, R3, 1);
+    a.alu32(ADD, R2, R3);
+    a.ldx(Size::W, R3, R8, conn::RE_ADV);
+    before(a, R2, R3, R4, below);
+    a.ldx(Size::W, R2, R8, conn::ROUND_NO);
+    a.stx(Size::W, R8, conn::LIM_ROUND, R2);
+    a.ldx(Size::DW, R2, R10, S_NOW);
+    a.stx(Size::DW, R8, conn::LIM_NS, R2);
+    a.bind(below);
     let unlimited = a.label();
     a.ldx(Size::W, R2, R8, conn::ROUND_NO);
     a.ldx(Size::W, R3, R8, conn::LIM_ROUND);
@@ -612,26 +661,6 @@ fn rounds(a: &mut Asm, next: Label) {
     a.stx(Size::W, R8, conn::BULK_EPOCH, R2);
     add1(a, stat::BULK, R2);
     a.bind(unlimited);
-
-    // The box does not rewrite (P3 behind CF_ON, not CF_MEASURE, the lease:
-    // the allowance with the cut of the probe, the growth and the
-    // validation of the cap, the edge, the window and its checksum,
-    // rewritten, ST_OURS): the sender sees the receiver's edge.
-    let kept = a.label();
-    a.ldx(Size::DW, R2, R10, S_HDRW);
-    a.alui(RSH, R2, 16);
-    a.ldx(Size::B, R3, R8, conn::RSHIFT);
-    a.alu(LSH, R2, R3);
-    a.ldx(Size::DW, R3, R10, S_ACK);
-    a.alu(ADD, R2, R3);
-    a.zext32(R2);
-    a.ldx(Size::W, R3, R8, conn::RE_ADV);
-    not_before(a, R3, R2, R4, kept);
-    a.stx(Size::W, R8, conn::RE_ADV, R2);
-    a.bind(kept);
-    a.ldx(Size::B, R2, R8, conn::STATE);
-    a.alui(AND, R2, i32::from(!ST_OURS));
-    a.stx(Size::B, R8, conn::STATE, R2);
 }
 
 /// r5 = 1 where the round that ends (r8) was one of slow start (it grew
@@ -710,4 +739,301 @@ fn pace_interval(a: &mut Asm) {
     a.bind(done);
     a.stx(Size::W, R8, conn::NS_PER_KIB, R3);
     a.stx(Size::B, R8, conn::AT_CAP, R5);
+}
+
+/// The window of the ACK of a connection (r8) whose handshake the box saw.
+/// Where the box acts ([`CF_ON`], not [`CF_MEASURE`], the lease holds):
+/// the allowance of the connection ([`allowance`]) and the edge it gives
+/// ([`edge`]: the window rewritten where that is left of the receiver's,
+/// on to `next`; on to `drop` where the checksum could not be kept right).
+/// Where it does not, or where the receiver's edge is the nearer one, the
+/// window passes as it is: the edge the sender sees is the receiver's, the
+/// one a later rewrite never goes below (`re_adv`), and the connection is
+/// not the box's ([`ST_OURS`]). r0 to r5 and r9 used.
+fn window(a: &mut Asm, next: Label, drop: Label) {
+    let receivers = a.label();
+    let release = a.label();
+    a.ldx(Size::DW, R1, R10, S_CTL);
+    a.ldx(Size::W, R2, R1, ctl::FLAGS);
+    a.alui(AND, R2, (CF_ON | CF_MEASURE) as i32);
+    a.jmpi(JNE, R2, CF_ON as i32, receivers);
+    a.ldx(Size::DW, R2, R1, ctl::LEASE_NS);
+    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.jmp(JGT, R3, R2, receivers);
+    allowance(a);
+    edge(a, next, release, drop);
+    // r2 = the receiver's edge: the ACK and its window, scaled.
+    a.bind(receivers);
+    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.alui(RSH, R2, 16);
+    a.ldx(Size::B, R3, R8, conn::RSHIFT);
+    a.alu(LSH, R2, R3);
+    a.ldx(Size::DW, R3, R10, S_ACK);
+    a.alu32(ADD, R2, R3);
+    a.bind(release);
+    let kept = a.label();
+    a.ldx(Size::W, R3, R8, conn::RE_ADV);
+    not_before(a, R3, R2, R4, kept);
+    a.stx(Size::W, R8, conn::RE_ADV, R2);
+    a.bind(kept);
+    a.ldx(Size::B, R2, R8, conn::STATE);
+    a.alui(AND, R2, i32::from(!ST_OURS));
+    a.stx(Size::B, R8, conn::STATE, R2);
+}
+
+/// The allowance of the connection (r8) for this ACK (DESIGN 1.1, 1.4), r2
+/// = it, also into its `cap`. The room the others leave it of the window
+/// of the tunnel (r9, signed: `allow`, or the cut of the probe in this
+/// generation where that is lower, [`tstate::CUT`], less what the others
+/// have in flight, the tunnel's less this one's, never below 0). Where it
+/// was at its allowance (in this round or the last) and the ACK acked new
+/// data, it grows: where the room is more than its cap and twice `slack`,
+/// by `grow_k` (16.16) of what was acked, at most that (S a round across
+/// the connections, each by its ACKs); where the tunnel is full, toward
+/// `fair` by what was acked at most (the others shrink as their room
+/// does: the sum stays). Not at its allowance for `hold`, it falls to what
+/// it had in flight at most (in this round or the last) and `head` (at
+/// least 4 segments: bbr's ProbeRTT, an idle sender). At most the room, or
+/// `slack` beyond it where that is below `fair`, at most `fair` then; at
+/// least `floor` and 2 segments. r0 to r5 and r9 used.
+fn allowance(a: &mut Asm) {
+    // r9 = the window of the tunnel.
+    let uncut = a.label();
+    a.ldx(Size::DW, R1, R10, S_CTL);
+    a.ldx(Size::W, R9, R1, ctl::ALLOW);
+    lookup(a, MAP_TUN_STATE, S_IDX);
+    a.jmpi(JEQ, R0, 0, uncut);
+    a.ldx(Size::DW, R2, R0, tstate::CUT);
+    a.mov(R3, R2);
+    a.alui(RSH, R3, 32);
+    a.ldx(Size::DW, R1, R10, S_CTL);
+    a.ldx(Size::W, R4, R1, ctl::GENERATION);
+    a.alu32i(XOR, R4, CUT_TAG);
+    a.jmp(JNE, R3, R4, uncut);
+    a.zext32(R2);
+    a.jmp(JGE, R2, R9, uncut);
+    a.mov(R9, R2);
+    a.bind(uncut);
+    // r9 = the room the others leave of it.
+    let positive = a.label();
+    let others = a.label();
+    a.ldx(Size::DW, R1, R10, S_CTL);
+    a.ldx(Size::DW, R2, R7, stat::INFLIGHT);
+    a.ldx(Size::DW, R3, R1, ctl::BIAS);
+    a.alu(SUB, R2, R3);
+    a.ldx(Size::W, R3, R8, conn::SND_NXT);
+    a.ldx(Size::W, R4, R8, conn::M);
+    a.alu32(SUB, R3, R4);
+    a.jmp32i(JLT, R3, HALF, positive);
+    a.movi(R3, 0);
+    a.bind(positive);
+    a.alu(SUB, R2, R3);
+    a.jmpi(JSGT, R2, 0, others);
+    a.movi(R2, 0);
+    a.bind(others);
+    a.alu(SUB, R9, R2);
+
+    // r2 = the cap: its growth (r4 what was acked), or its validation.
+    let bound = a.label();
+    let validate = a.label();
+    let grow = a.label();
+    let added = a.label();
+    a.ldx(Size::W, R2, R8, conn::CAP);
+    a.ldx(Size::W, R3, R8, conn::ROUND_NO);
+    a.ldx(Size::W, R4, R8, conn::LIM_ROUND);
+    a.alu32(SUB, R3, R4);
+    a.jmp32i(JSGT, R3, 1, validate);
+    a.ldx(Size::DW, R4, R10, S_ACKED);
+    a.jmpi(JEQ, R4, 0, bound);
+    a.ldx(Size::W, R5, R1, ctl::SLACK);
+    a.alui(LSH, R5, 1);
+    a.alu(ADD, R5, R2);
+    a.jmp(JSGT, R9, R5, grow);
+    a.ldx(Size::W, R5, R1, ctl::FAIR);
+    a.jmp(JGE, R2, R5, bound);
+    a.alu(SUB, R5, R2);
+    a.jmp(JLE, R5, R4, added);
+    a.mov(R5, R4);
+    a.ja(added);
+    a.bind(grow);
+    a.ldx(Size::W, R5, R1, ctl::GROW_K);
+    a.alu(MUL, R5, R4);
+    a.alui(RSH, R5, 16);
+    a.jmp(JLE, R5, R4, added);
+    a.mov(R5, R4);
+    a.bind(added);
+    a.alu(ADD, R2, R5);
+    a.ja(bound);
+    let held = a.label();
+    let most = a.label();
+    let head = a.label();
+    a.bind(validate);
+    a.ldx(Size::W, R4, R1, ctl::HOLD);
+    a.jmpi(JNE, R4, 0, held);
+    a.movi(R4, HOLD_DEFAULT_NS as i32);
+    a.bind(held);
+    a.ldx(Size::DW, R5, R10, S_NOW);
+    a.ldx(Size::DW, R0, R8, conn::LIM_NS);
+    a.alu(SUB, R5, R0);
+    a.jmp(JLE, R5, R4, bound);
+    a.ldx(Size::W, R4, R8, conn::LAST_MAX_IN);
+    a.ldx(Size::W, R5, R8, conn::MAX_IN);
+    a.jmp(JGE, R4, R5, most);
+    a.mov(R4, R5);
+    a.bind(most);
+    a.ldx(Size::W, R5, R1, ctl::HEAD);
+    a.ldx(Size::DW, R0, R10, S_SEG);
+    a.alui(LSH, R0, 2);
+    a.jmp(JGE, R5, R0, head);
+    a.mov(R5, R0);
+    a.bind(head);
+    a.alu(ADD, R4, R5);
+    a.jmp(JLE, R2, R4, bound);
+    a.mov(R2, R4);
+    a.bind(bound);
+
+    // Its bounds (signed: the room may be below 0).
+    let room = a.label();
+    let lower = a.label();
+    let floor = a.label();
+    let two = a.label();
+    a.ldx(Size::DW, R1, R10, S_CTL);
+    a.ldx(Size::W, R4, R1, ctl::FAIR);
+    a.mov(R5, R9);
+    a.jmp(JSLE, R4, R5, room);
+    a.ldx(Size::W, R5, R1, ctl::SLACK);
+    a.alu(ADD, R5, R9);
+    a.jmp(JSGT, R4, R5, room);
+    a.mov(R5, R4);
+    a.bind(room);
+    a.jmp(JSLE, R2, R5, lower);
+    a.mov(R2, R5);
+    a.bind(lower);
+    a.ldx(Size::W, R4, R1, ctl::FLOOR);
+    a.jmp(JSLE, R4, R2, floor);
+    a.mov(R2, R4);
+    a.bind(floor);
+    a.ldx(Size::DW, R4, R10, S_SEG);
+    a.alui(LSH, R4, 1);
+    a.jmp(JSLE, R4, R2, two);
+    a.mov(R2, R4);
+    a.bind(two);
+    a.stx(Size::W, R8, conn::CAP, R2);
+}
+
+/// The edge of the connection (r8) for the allowance r2 (DESIGN 1.1): the
+/// allowance beyond what left the network (the highest SACKed sequence,
+/// or the ACK and a segment per duplicate ACK without SACK blocks,
+/// `credit`, at most the allowance: anchored at the ACK alone the repair
+/// of a hole would open a whole allowance at once, a burst at the
+/// sender's line rate into the bottleneck), never left of the edge the
+/// sender has (`re_adv`: held there), never right of the receiver's (on to
+/// `release` with r2 = that, the frame as it was). The window of the ACK
+/// says it in units of the scale: a held edge rounded down (by less than a
+/// unit, the truncation RFC 7323 2.4 has senders accept; rounded up it
+/// would creep right on every ACK), one that grows rounded up, never a
+/// zero window; at least the receiver's window, the frame as it was. Then
+/// the TCP checksum kept right: where it could not be, on to `drop` (the
+/// sender never sees the frame); where the window could not be written,
+/// as it was. The new edge into `re_adv`, the connection the box's
+/// ([`ST_OURS`]); on to `next`. r0 to r5 and r9 used.
+fn edge(a: &mut Asm, next: Label, release: Label, drop: Label) {
+    // r5 = the anchor: the highest SACKed sequence, or the ACK and the
+    // credit where that is ahead.
+    let credit = a.label();
+    let anchored = a.label();
+    a.ldx(Size::W, R3, R8, conn::CREDIT);
+    a.jmp(JLE, R3, R2, credit);
+    a.mov(R3, R2);
+    a.bind(credit);
+    a.ldx(Size::DW, R4, R10, S_ACK);
+    a.alu32(ADD, R3, R4);
+    a.ldx(Size::W, R5, R8, conn::SACK_HI);
+    not_before(a, R5, R3, R0, anchored);
+    a.mov(R5, R3);
+    a.bind(anchored);
+    // r5 = the edge it wants; held at re_adv where that is ahead (r9 = 1).
+    let free = a.label();
+    a.alu32(ADD, R5, R2);
+    a.movi(R9, 0);
+    a.ldx(Size::W, R3, R8, conn::RE_ADV);
+    not_before(a, R5, R3, R0, free);
+    a.mov(R5, R3);
+    a.movi(R9, 1);
+    a.bind(free);
+    // r1 = the scale, r0 = the window of the ACK, r2 = the receiver's edge.
+    a.ldx(Size::B, R1, R8, conn::RSHIFT);
+    a.ldx(Size::DW, R0, R10, S_HDRW);
+    a.alui(RSH, R0, 16);
+    a.mov(R2, R0);
+    a.alu(LSH, R2, R1);
+    a.ldx(Size::DW, R3, R10, S_ACK);
+    a.alu32(ADD, R2, R3);
+    not_before(a, R5, R2, R4, release);
+    // r4 = the window for it.
+    let rounded = a.label();
+    let some = a.label();
+    a.mov(R4, R5);
+    a.alu32(SUB, R4, R3);
+    a.jmpi(JNE, R9, 0, rounded);
+    a.movi(R3, 1);
+    a.alu(LSH, R3, R1);
+    a.alui(ADD, R3, -1);
+    a.alu(ADD, R4, R3);
+    a.bind(rounded);
+    a.alu(RSH, R4, R1);
+    a.jmpi(JNE, R4, 0, some);
+    a.movi(R4, 1);
+    a.bind(some);
+    a.jmp(JGE, R4, R0, release);
+    // The edges (the box's as the window gives it) onto the stack; the
+    // window into the frame, as on the wire.
+    a.stx(Size::DW, R10, S_RCV_EDGE, R2);
+    a.mov(R9, R4);
+    a.alu(LSH, R4, R1);
+    a.ldx(Size::DW, R3, R10, S_ACK);
+    a.alu32(ADD, R4, R3);
+    a.stx(Size::DW, R10, S_EDGE, R4);
+    a.mov(R2, R9);
+    a.swap16(R2);
+    a.stx(Size::H, R10, S_OPT, R2);
+    let stored = a.label();
+    a.mov(R1, R6);
+    a.ldx(Size::DW, R2, R10, S_L4);
+    a.zext32(R2);
+    a.alui(ADD, R2, TCP_WINDOW);
+    a.mov(R3, R10);
+    a.alui(ADD, R3, i32::from(S_OPT));
+    a.movi(R4, 2);
+    a.movi(R5, 0);
+    a.call(SKB_STORE_BYTES);
+    a.jmpi(JEQ, R0, 0, stored);
+    a.ldx(Size::DW, R2, R10, S_RCV_EDGE);
+    a.ja(release);
+    // The checksum: the old and the new window as on the wire (16 bits at
+    // an even offset of the header).
+    a.bind(stored);
+    a.mov(R1, R6);
+    a.ldx(Size::DW, R2, R10, S_L4);
+    a.zext32(R2);
+    a.alui(ADD, R2, TCP_CHECK);
+    a.ldx(Size::DW, R3, R10, S_HDRW);
+    a.alui(RSH, R3, 16);
+    a.swap16(R3);
+    a.mov(R4, R9);
+    a.swap16(R4);
+    a.movi(R5, 2);
+    a.call(L4_CSUM_REPLACE);
+    a.jmpi(JNE, R0, 0, drop);
+    let kept = a.label();
+    a.ldx(Size::DW, R2, R10, S_EDGE);
+    a.ldx(Size::W, R3, R8, conn::RE_ADV);
+    not_before(a, R3, R2, R4, kept);
+    a.stx(Size::W, R8, conn::RE_ADV, R2);
+    a.bind(kept);
+    a.ldx(Size::B, R2, R8, conn::STATE);
+    a.alui(OR, R2, i32::from(ST_OURS));
+    a.stx(Size::B, R8, conn::STATE, R2);
+    add1(a, stat::REWRITTEN, R2);
+    a.ja(next);
 }

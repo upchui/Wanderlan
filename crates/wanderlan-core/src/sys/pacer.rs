@@ -14,8 +14,14 @@
 //! the counters every 100 ms and renews the lease; every 5 s it reads all
 //! connections at once, as the sum in flight the programs keep loses what
 //! an eviction from the LRU hash takes ([`TunCtl::bias`] corrects it).
-//! Departure times and the windows of the connections come later: their
-//! fields are in the layouts already.
+//! With [`CF_ON`] the programs act as well: they rewrite the windows of
+//! the ACKs ([`super::win`]) and, with [`CF_PACE`] (fq the root qdisc of
+//! the tunnel), give the data departure times ([`super::pace`]). To stop,
+//! the daemon clears [`CF_ON`] (or sets [`CF_MEASURE`]), keeps [`CF_PACE`]
+//! and writes [`TunCtl::off_ns`]: what still comes drains behind what waits
+//! in fq at the line rate, for [`TunCtl::lead_max`] at most; a lease that
+//! lapses ends the same way from [`TunCtl::lease_ns`]. Without [`CF_PACE`]
+//! no time is written, also none of a drain.
 //!
 //! | Map | Kind, entries | Key | Value | Written by | Read by |
 //! |---|---|---|---|---|---|
@@ -106,7 +112,8 @@ pub const HOLE1: u8 = 2;
 // TunCtl::flags.
 /// Act: rewrite windows, and write departure times with [`CF_PACE`].
 pub const CF_ON: u32 = 1;
-/// fq is the root qdisc of the tunnel: departure times may be written.
+/// fq is the root qdisc of the tunnel: departure times may be written (and
+/// drain after [`CF_ON`], see the module doc).
 pub const CF_PACE: u32 = 2;
 /// Measure only: [`CF_ON`] is off on purpose (measure-only, `shape`, a
 /// speed test, a loss budget of `off`). The programs count while this or
