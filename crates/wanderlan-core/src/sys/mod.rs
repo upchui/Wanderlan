@@ -30,6 +30,7 @@ mod netlink_wg;
 pub mod nft;
 pub mod nft_ip;
 pub mod observe;
+pub mod pacer;
 pub mod prio;
 pub mod rehash;
 pub mod shape;
