@@ -15,7 +15,9 @@
 //! (`start` and `competition` meet it, a second after STARTUP's loss). And
 //! the senders fill W also where most ACKs of a tick are at the allowance
 //! (no record meets it: the recorder's model has them there only where
-//! the in flight is 0.97 x the window).
+//! the in flight is 0.97 x the window). And a switch of the class after
+//! the law's start starts the new class's schedule (no record meets it:
+//! the free records switch in their first tick, in STARTUP or SEEDED).
 //! The inputs are short decimals, so the port is given the very same
 //! doubles; the random numbers of the probe schedule come from the same
 //! xorshift.
@@ -41,7 +43,10 @@
 //! the recorder's model in a closed loop: an edge far below the line, a
 //! right one (and in a LAN), the box's bbr, senders that do not follow it,
 //! and a small window whose ACKs cover 4 segments each; an app that sends
-//! less than W in UP does not grow it.
+//! less than W in UP does not grow it. The switch of the class has tests
+//! on that model with senders that change: the box's bbr after a device's
+//! CUBIC upload, a device's CUBIC after the box's bbr in the competition
+//! mode, a device's CUBIC that pauses for a tick.
 
 use serde_json::Value;
 
@@ -1163,6 +1168,335 @@ fn an_app_that_sends_less_than_the_window_does_not_grow_it() {
     });
     let o = stalled.expect("UP stalls");
     assert_eq!(o.w_hi, Some(w_hi), "{:?}", o.events);
+}
+
+/// The recorder's model as `on_a_line` (its law, without noise), for
+/// `ticks`, with the senders of `plan`: each `(tick, senders)` starts
+/// those senders at that tick from their first window (the box's bbr from
+/// 10 segments), or with `None` stops them (the tunnel idle, its class
+/// kept, as the estimator keeps it while no connection sends).
+/// `before(k, law)` runs before tick `k` and says how many segments were
+/// lost before it (counted, not the line's).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_cmp
+)]
+fn transfers(
+    line: Line,
+    plan: &[(u32, Option<Senders>)],
+    ticks: u32,
+    mut before: impl FnMut(u32, &mut Law) -> u64,
+) -> (Law, Vec<Tick>) {
+    let params = Params {
+        step_aside: true,
+        ..Params::default()
+    };
+    let start = Start {
+        mss: MSS,
+        budget: 0.01,
+        probe_rtt: Some(line.r0),
+        ..Start::default()
+    };
+    let mut law = Law::new(params, start, Rng::new(7));
+    let bdp = line.c * line.r0;
+    let (mut senders, mut free) = (None, false);
+    let mut cwnd = 0.0;
+    let (mut slow_start, mut lost_prev) = (true, 0);
+    let (mut rabs, mut f_prev) = (0, 0.0_f64);
+    let (mut cut, mut cut_pending) = (None::<f64>, None);
+    let (mut generation, mut at_gen, mut segs, mut h_cut) = (law.generation, 0, 3, 0.93);
+    let mut out = Vec::new();
+    for k in 1..=ticks {
+        let bg = before(k, &mut law);
+        if let Some((_, s)) = plan.iter().find(|(at, _)| *at == k) {
+            senders = *s;
+            if let Some(s) = senders {
+                free = s == Senders::Bbr;
+                cwnd = match s {
+                    Senders::Cubic { iw, .. } => iw * MSS,
+                    Senders::Bbr => 10.0 * MSS,
+                };
+                (slow_start, lost_prev) = (true, 0);
+            }
+        }
+        let mut w = if law.act { law.w } else { INF };
+        if let Some(cut) = cut {
+            w = w.min(cut);
+        }
+        let f = if senders.is_some() {
+            cwnd.min(w).trunc()
+        } else {
+            0.0
+        };
+        let lost = ((f - line.edge()).max(0.0) / MSS) as u64;
+        let delivered = (line.c * (f / bdp).min(1.0) * 0.1).trunc();
+        let rtt = line.r0 + (f - bdp).max(0.0) / line.c;
+        let bound = w < INF && f >= 0.97 * w;
+        let ctl = if law.act && f >= 0.8 * w { lost } else { 0 } + bg;
+        rabs += ctl;
+        let mut at_allow = if w == INF || senders.is_none() {
+            0.0
+        } else if bound {
+            1.0
+        } else {
+            (f / w).min(1.0)
+        };
+        if at_allow < 0.97 {
+            at_allow *= 0.5;
+        }
+        let (cut_gen, cut_inflight) = cut_pending
+            .take()
+            .map_or((None, 0.0), |(g, f)| (Some(g), f));
+        if law.act && law.phase.probes() && cut.is_none() && rabs.saturating_sub(at_gen) >= segs {
+            cut = Some((f * h_cut).trunc());
+            cut_pending = Some((generation, f));
+        }
+        let o = law.tick(&TickIn {
+            t: f64::from(k) / 10.0,
+            dt: 0.1,
+            delivered,
+            inflight: f,
+            inflight_pk: f.max(f_prev),
+            inflight_now: f,
+            rtt_sum: if senders.is_some() { rtt } else { 0.0 },
+            rtt_cnt: u64::from(senders.is_some()),
+            rtt_min: if senders.is_some() { rtt } else { 0.0 },
+            sent_segs: (delivered / MSS) as u64 + lost + bg,
+            retrans_ctl: ctl,
+            retrans_all: lost + bg,
+            retrans_ctl_abs: rabs,
+            n_bulk: u64::from(bound),
+            at_allow,
+            cut_gen,
+            cut_inflight,
+            free,
+            ..TickIn::default()
+        });
+        if o.generation != generation {
+            generation = o.generation;
+            (cut, cut_pending) = (None, None);
+        }
+        (at_gen, segs, h_cut) = (o.retrans_at_gen, o.cut_segs, o.h_cut);
+        let lost = lost + bg;
+        match senders {
+            Some(Senders::Cubic { climb, kept, .. }) => {
+                if lost > 0 && lost_prev == 0 {
+                    cwnd *= 0.7;
+                    slow_start = false;
+                } else if slow_start {
+                    cwnd *= 2.0;
+                } else if !kept || cwnd < w {
+                    cwnd += MSS.max(climb * cwnd);
+                }
+                if bound && !kept {
+                    cwnd = cwnd.min(1.1 * w);
+                }
+            }
+            Some(Senders::Bbr) => cwnd = (2.0 * cwnd).min(2.0 * bdp),
+            None => {}
+        }
+        lost_prev = lost;
+        f_prev = f;
+        out.push(Tick {
+            o,
+            f,
+            lost,
+            cut: cut_gen.is_some(),
+        });
+    }
+    (law, out)
+}
+
+/// The emulation's line (about 145 Mbit/s, 33 ms), with a FIFO of a
+/// quarter of its BDP (150 KB: the knee tests fail, no knee holds W).
+const LINE_145: Line = Line {
+    c: 18.125e6,
+    r0: 0.033,
+    buf: 150e3,
+    burst_at: INF,
+    acked: 0.0,
+};
+
+/// A device's CUBIC upload in the model.
+const CUBIC: Senders = Senders::Cubic {
+    iw: 10.0,
+    climb: 0.03,
+    kept: false,
+};
+
+/// The emulation of 750a529: a device's CUBIC upload, then 4 s without
+/// TCP, then an upload of the box's own bbr through the same tunnel (the
+/// class turns free). Here the cubic class's probes found the same edge
+/// three times, the interval doubled to 60 s, and the upload ended 2 s
+/// into a cruise whose next probe was 53 s after the switch. bbr's STARTUP
+/// loses 40 segments in each of 5 ticks of its first second (counted):
+/// in the first of them 8 % of what the last second sent, whose mean in
+/// flight (with the idle ticks before the switch) was 22 KB. law3 took it
+/// for a cruise that lost more than the budget: W_lo 21 KB and a yield
+/// test at once, held until the old schedule's probe. Now the free class's
+/// first probe comes 2.5 s after the switch, and the start sets no W_lo: W
+/// stays where the line is (from that probe on less the yield test the
+/// free class starts on its schedule, at 0.85 x the edge).
+#[test]
+fn the_box_s_bbr_after_a_device_s_cubic_upload_probes_on_the_free_class_s_schedule() {
+    let switch = 840;
+    let (_, ticks) = transfers(
+        LINE_145,
+        &[(1, Some(CUBIC)), (801, None), (switch, Some(Senders::Bbr))],
+        950,
+        |k, _| 40 * u64::from((switch + 3..switch + 8).contains(&k)),
+    );
+    let at = |k: u32| &ticks[k as usize - 1];
+    let t_switch = f64::from(switch) / 10.0;
+    let before = &at(switch - 1).o;
+    assert_eq!((before.phase, before.class), (Phase::Cruise, Class::Cubic));
+    assert!(before.interval >= 40.0, "interval {}", before.interval);
+    assert!(
+        before.t_probe >= t_switch + 30.0,
+        "the old schedule's probe at {}",
+        before.t_probe
+    );
+    let w_hi = before.w_hi.unwrap();
+    assert!(at(switch).said("class free"));
+    for k in switch..switch + 100 {
+        let o = &at(k).o;
+        assert!(
+            o.w >= 0.8 * w_hi,
+            "{:.1} s: W {} under the edge {w_hi}: {:?}",
+            f64::from(k) / 10.0,
+            o.w,
+            o.events
+        );
+        assert!(
+            o.w_lo.is_none_or(|lo| lo >= 0.8 * w_hi),
+            "{:.1} s: W_lo {:?}",
+            f64::from(k) / 10.0,
+            o.w_lo
+        );
+    }
+    let probe = (switch..=switch + 100)
+        .find(|&k| at(k).said("REFILL"))
+        .expect("a probe");
+    assert!(
+        f64::from(probe - switch) / 10.0 <= Params::default().t0_free + 0.1,
+        "the first probe {} s after the switch",
+        f64::from(probe - switch) / 10.0
+    );
+    assert!(
+        (switch..probe).all(|k| !at(k).said("competition test")),
+        "no yield test from the start"
+    );
+}
+
+/// The other way: the box's own bbr yields to an upload outside the
+/// tunnel (the competition mode: probes 27 s apart, W_lo at each loss
+/// event of its cruise), stops, and a second later a device's CUBIC
+/// uploads through the tunnel (the class turns cubic) 5 s into a cruise
+/// whose next probe was 21 s after the switch. The cubic class's first
+/// probe comes 10 s (its T0) after the switch, and its REFILL clears the
+/// W_lo of the box's bbr; law3 held the device there until the old
+/// schedule's probe.
+#[test]
+fn a_device_s_cubic_after_the_box_s_bbr_probes_on_the_cubic_class_s_schedule() {
+    let switch = 181;
+    let mut lossy = None;
+    let (_, ticks) = transfers(
+        LINE_145,
+        &[(1, Some(Senders::Bbr)), (171, None), (switch, Some(CUBIC))],
+        500,
+        |k, law| {
+            if k == 100 {
+                // The yield test's verdict: someone took the room.
+                law.comp = Comp::On;
+                law.comp_on_since = law.t;
+                law.comp_t = INF;
+                law.comp_ref = law.w_hi;
+            }
+            // A loss event of the cruise at the window, in the competition
+            // mode's schedule.
+            let now = lossy.is_none()
+                && law.comp == Comp::On
+                && law.phase == Phase::Cruise
+                && law.interval > 20.0
+                && law.t - law.t_phase > 1.0;
+            if now {
+                lossy = Some(k);
+            }
+            20 * u64::from(now)
+        },
+    );
+    let at = |k: u32| &ticks[k as usize - 1];
+    let t_switch = f64::from(switch) / 10.0;
+    let before = &at(switch - 1).o;
+    assert_eq!(
+        (before.phase, before.class, before.competition),
+        (Phase::Cruise, Class::Free, true)
+    );
+    assert!(before.w_lo.is_some(), "W_lo of the yield");
+    let o = &at(switch).o;
+    assert!(at(switch).said("class cubic"));
+    let t0 = o.interval;
+    assert!(t0 >= Params::default().t0_cubic);
+    assert!(
+        before.t_probe >= t_switch + t0 + 5.0,
+        "the old schedule's probe at {}",
+        before.t_probe
+    );
+    let probe = (switch..=switch + 300)
+        .find(|&k| at(k).said("REFILL"))
+        .expect("a probe");
+    let after = f64::from(probe - switch) / 10.0;
+    assert!(
+        after <= t0 + 0.2,
+        "the first probe {after} s after the switch, T0 {t0}"
+    );
+    assert!((probe..probe + 100).all(|k| at(k).o.w_lo.is_none()));
+}
+
+/// A device's CUBIC that pauses for a tick beside the box's bbr: the
+/// class is free for that tick, then cubic again. The free class's first
+/// probe goes with it: the cubic class's cruise keeps its schedule (its
+/// next probe 52 s away; one 10 s after the switch back is due at the
+/// latest), not the free class's 2.5 s, which would cut the device's
+/// CUBIC every time it paused.
+#[test]
+fn a_device_s_cubic_that_pauses_for_a_tick_keeps_the_cubic_class_s_schedule() {
+    let (mut law, ticks) = transfers(LINE_145, &[(1, Some(CUBIC))], 840, |_, _| 0);
+    let last = &ticks.last().unwrap().o;
+    assert_eq!(last.phase, Phase::Cruise);
+    assert!(last.t_probe >= 120.0, "the next probe at {}", last.t_probe);
+    let line = LINE_145;
+    for k in 841..=930 {
+        let f = law.w.trunc();
+        let delivered = (line.c * (f / (line.c * line.r0)).min(1.0) * 0.1).trunc();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let sent_segs = (delivered / MSS) as u64;
+        let o = law.tick(&TickIn {
+            t: f64::from(k) / 10.0,
+            dt: 0.1,
+            delivered,
+            inflight: f,
+            inflight_pk: f,
+            inflight_now: f,
+            rtt_sum: line.r0,
+            rtt_cnt: 1,
+            rtt_min: line.r0,
+            sent_segs,
+            retrans_ctl_abs: law.retrans_abs,
+            n_bulk: 1,
+            at_allow: 1.0,
+            free: k == 850,
+            ..TickIn::default()
+        });
+        assert_ne!(
+            o.phase,
+            Phase::Refill,
+            "a probe at {:.1} s: {:?}",
+            f64::from(k) / 10.0,
+            o.events
+        );
+    }
 }
 
 /// The helpers that mirror Python: `sum` (Neumaier's compensated sum from

@@ -35,7 +35,14 @@
 //! probe forward) also where most ACKs of the tick come from connections
 //! at their allowance (see `filled`): law3 read only the in flight sampled
 //! at the ACKs, which ACKs that cover several segments leave further below
-//! W than its slack at a small window, and no probe grew it there.
+//! W than its slack at a small window, and no probe grew it there. And
+//! where the senders change class after the law's start, the new class's
+//! first probe is due within its first interval, and the start of its
+//! senders is no cruise loss of the free class (see `switched`): law3 kept
+//! the old class's next probe (the cubic class's, up to a minute away),
+//! and took the losses of a bbr's STARTUP for a cruise that lost more
+//! than the budget, whose W_lo held the box's bbr at a quarter of the
+//! line until that probe.
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
 //! 0.98 x the data in flight when a probe ended on loss), a lower one for
@@ -668,6 +675,12 @@ pub struct Law {
     /// The probe interval.
     interval: f64,
     t_probe: f64,
+    /// The first probe of the class the senders turned to while the law
+    /// cruised is due by then (INF: none; see `switched`).
+    t_due: f64,
+    /// The free class's cruise loss over the budget counts the data sent
+    /// after this (a switch into the class: its senders' start; -INF: all).
+    lo_from: f64,
 }
 
 /// A value of Python's truth: neither none nor zero.
@@ -871,6 +884,8 @@ impl Law {
             w: 0.0,
             interval: 0.0,
             t_probe: INF,
+            t_due: INF,
+            lo_from: -INF,
             p,
         };
         // The seed.
@@ -1323,6 +1338,7 @@ impl Law {
         };
         self.set_gen();
         self.w_lo = INF;
+        self.t_due = INF;
         self.prev_hi = Some(self.w_hi.unwrap_or(self.w));
         self.refill_k = 0;
         self.t_probe_start = self.t;
@@ -1342,8 +1358,83 @@ impl Law {
             interval = interval.min(self.p.t0_free.max(self.p.win_rtts * self.rs()));
         }
         self.t_probe = self.t + interval * self.rand();
+        self.t_due = INF;
         self.reset_cruise();
         self.knee_next = self.knee_next.max(self.t + self.p.knee_quiet);
+    }
+
+    /// When the next probe is due: the cruise's schedule, or the first
+    /// probe of the class the senders turned to where that is sooner.
+    fn next_probe(&self) -> f64 {
+        self.t_probe.min(self.t_due)
+    }
+
+    /// The senders turned to the other class (`cls` is theirs now) after
+    /// the law's start: the new class's schedule starts. law3 set only its
+    /// interval, which the next cruise takes: a switch while the law
+    /// cruised left the old class's next probe due, and the new senders
+    /// waited for it, up to a minute after a cubic class's probes found
+    /// the same edge (`interval` doubles to Tmax), under whatever bound
+    /// held them. In the emulation a device's CUBIC upload ended in a cruise
+    /// whose next probe was due in 45.8 s; the box's bbr began an upload
+    /// 21 s before that probe, its STARTUP lost in its first second, the
+    /// free class's cruise loss took that second (with the idle ticks
+    /// before the switch, in flight 0) for a cruise that lost more than the
+    /// budget: W_lo 253 KB, then a yield test from it and 194 KB at its
+    /// next loss event, on a line of about 600 KB of BDP. bbr ran at
+    /// 31-39 Mbit/s until the probe, at 139-153 after it.
+    ///
+    /// So a switch while the law cruises makes the new class's first probe
+    /// due by its first interval from now: T0 (the free class's 2.5 s, the
+    /// cubic class's 10 s and more), at least 10 RTTs; in the free class's
+    /// competition mode its Tmax, the spacing that spares the CUBIC upload
+    /// it yields to. A switch back before it replaces it, so a device's
+    /// CUBIC that pauses for a tick beside the box's bbr (the class is
+    /// free for that tick) keeps the cubic class's spacing. The probe
+    /// starts as any (the senders at their allowance), and its REFILL
+    /// clears W_lo: a W_lo of the old class's senders holds no longer
+    /// than it. A switch in a probe or its DOWN needs no more: the probe
+    /// runs under the new class, and the cruise after it takes the new
+    /// class's interval.
+    ///
+    /// And a switch into the free class keeps the start of its senders out
+    /// of the cruise loss over the budget for its T0 (at least 10 RTTs):
+    /// that rule's second holds data sent from then on. bbr's STARTUP
+    /// overshoots and loses within its first rounds, and the mean in
+    /// flight of a second that holds its ramp (and the idle ticks before)
+    /// is no window the cruise could hold: as W_lo it held bbr at a
+    /// fraction of the line, as a cause it started a yield test that cost
+    /// 15 % for half a minute. The probe due by then finds where the line
+    /// lost. The competition mode's W_lo per loss event stays (the yield
+    /// beside an outside upload, the record `competition`), and so does
+    /// the cubic class's cruise loss, which brings the probe forward.
+    ///
+    /// The other ways were worse. W_lo cleared at the switch: the cubic
+    /// class never sets one, so a switch into the free class has none of
+    /// the old senders' (the evidence's came after it); and at a switch
+    /// into the cubic class it would drop the competition's yield at
+    /// every tick a device's TCP sends beside the box's bbr (a switch for
+    /// that tick and back). The early probe of STARTUP's provisional edge
+    /// as the first one: it waits for a second without loss, which the new
+    /// senders' start postpones, has no end but a loss (each one cuts a
+    /// CUBIC device's window by 30 %), and finds an edge from far below,
+    /// while the edge of the old class's probes is the line's, which the
+    /// new senders share: a regular probe tests it.
+    fn switched(&mut self) {
+        if matches!(self.phase, Phase::Startup | Phase::Seeded | Phase::Measure) {
+            return;
+        }
+        if self.phase == Phase::Cruise {
+            let first = if self.cls == Class::Free && self.comp == Comp::On {
+                self.tmax()
+            } else {
+                self.t0()
+            };
+            self.t_due = self.t + self.win(first);
+        }
+        if self.cls == Class::Free {
+            self.lo_from = self.t + self.win(self.t0());
+        }
     }
 
     /// The in flight at which a probe ended on loss, or none: the BPF cut
@@ -1568,6 +1659,7 @@ impl Law {
             self.cls = cls;
             self.interval = self.t0();
             ev.push(format!("class {cls}"));
+            self.switched();
         }
         // Stepping aside (DESIGN 1.7). Unlike law3, the loss of every
         // connection counts: no connection is controlled while the law
@@ -2062,8 +2154,8 @@ impl Law {
         let l1: u64 = w1.iter().map(|e| e.l).sum();
         let s1: u64 = w1.iter().map(|e| e.sent).sum();
         #[allow(clippy::cast_possible_truncation)]
-        let full = i64::try_from(w1.len()).unwrap_or(i64::MAX)
-            >= (lw / self.p.tick).round_ties_even() as i64 - 1;
+        let n_full = (lw / self.p.tick).round_ties_even() as i64 - 1;
+        let full = i64::try_from(w1.len()).unwrap_or(i64::MAX) >= n_full;
         if self.cls == Class::Free {
             // Over a full second (after a W_lo the next one waited for a
             // single tick, whose losses were sent before the cut). The mean
@@ -2077,6 +2169,13 @@ impl Law {
                 && w1.len() >= 2
                 && l >= self.cut_min(Some(dt))
                 && f >= self.p.f_full * self.w;
+            // The loss over the budget: a full second of what was sent
+            // after the start of the senders of a switch into the class
+            // (`switched`).
+            let lo: Vec<Win1> = w1.iter().filter(|e| e.t > self.lo_from).copied().collect();
+            let l_lo: u64 = lo.iter().map(|e| e.l).sum();
+            let s_lo: u64 = lo.iter().map(|e| e.sent).sum();
+            let full_lo = i64::try_from(lo.len()).unwrap_or(i64::MAX) >= n_full;
             if comp_lo {
                 // In the competition mode and its test every loss event of
                 // the cruise lowers W_lo, as BBRv3's inflight_lo: beside an
@@ -2086,9 +2185,13 @@ impl Law {
                 let target = self.target();
                 self.set_w(target);
                 self.win1.clear();
-            } else if full && s1 > 0 && float(l1) / float(s1) > self.budget && self.kt.is_none() {
-                let n = float(w1.len() as u64);
-                let fm = psum(w1.iter().map(|e| e.f)) / n;
+            } else if full_lo
+                && s_lo > 0
+                && float(l_lo) / float(s_lo) > self.budget
+                && self.kt.is_none()
+            {
+                let n = float(lo.len() as u64);
+                let fm = psum(lo.iter().map(|e| e.f)) / n;
                 // The box's own bbr sets its in flight itself (below W): a
                 // loss share over the budget sets W_lo from it whether the
                 // senders filled W or not (it lost 1.8 % at 0.79 W, and W
@@ -2128,7 +2231,7 @@ impl Law {
             // slots, hold the mean in flight below 0.97 x W).
             self.interval = self.t0();
             let tp = t + self.interval * self.rand();
-            if tp < self.t_probe {
+            if tp < self.next_probe() {
                 self.t_probe = tp;
                 ev.push(format!("cruise loss: probe at {tp:.1}"));
             }
@@ -2157,7 +2260,7 @@ impl Law {
             && s1 > 0
             && float(l1) / float(s1) <= self.budget
             && float(w1.iter().map(|e| e.lall).sum::<u64>()) / float(s1) > self.budget;
-        if t >= self.t_probe && (x.at_allow >= 0.5 || lossy) && self.kt.is_none() {
+        if t >= self.next_probe() && (x.at_allow >= 0.5 || lossy) && self.kt.is_none() {
             self.refill(ev);
         }
     }
@@ -2407,7 +2510,7 @@ impl Law {
             competition: self.competing(),
             b: self.b,
             interval: self.interval,
-            t_probe: self.t_probe,
+            t_probe: self.next_probe(),
             knee_test: self.kt.is_some(),
             probes: self.probes,
             events,

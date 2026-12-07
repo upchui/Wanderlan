@@ -719,8 +719,17 @@ user space; the end points keep their TCP.
 
 * **The edge**: now and then the law probes with a little more in flight
   (every 10 s, doubling to every 60 s, where devices with CUBIC send;
-  every 2.5 s where only the box's own BBR sends; ± 20 % at random). A
-  probe's window grows only while the senders fill it: what they have in
+  every 2.5 s where only the box's own BBR sends; ± 20 % at random).
+  Where the senders change class (the `class` of the status: a device's
+  CUBIC upload ends and the box's own BBR begins one, or the other way),
+  the new class's schedule starts with the change: its first probe comes
+  within its first interval (2.5 s, 10 s with CUBIC, at least 10 round
+  trips; 20 s and more in the competition mode below), not at the old
+  class's next one, up to a minute away, and a change back before that
+  probe sets it anew (a device's CUBIC that pauses for 100 ms beside the
+  box's BBR is not probed 2.5 s later). That probe clears the lower
+  bound of the old senders (below), as every probe does. A probe's
+  window grows only while the senders fill it: what they have in
   flight reaches 97 % of it less two segments (measured at the ACKs, after
   the bytes an ACK covers left), or most ACKs come from connections whose
   sender reached the edge the window sets (an ACK that covers several
@@ -734,8 +743,13 @@ user space; the end points keep their TCP.
   a lower bound from what was in flight then (where the box's own BBR
   loses more than the budget below the window, the line got slower: the
   next probe comes all the same and finds the edge from what BBR had in
-  flight); where the round trip grows without loss (a queue in front of
-  the line), knee tests step the window back as long as the rate holds.
+  flight), but not from the first 2.5 s (at least 10 round trips) of the
+  box's BBR after a change of class: its start overshoots the line and
+  loses, which says nothing of the window, and the probe due by then
+  finds the edge (while BBR yields to an upload outside the tunnel each
+  loss of the cruise lowers the bound all the same); where the round
+  trip grows without loss (a queue in front of the line), knee tests
+  step the window back as long as the rate holds.
 * **The start**: a tunnel's law starts with its first connection: at the
   last edge of the tunnel less the headroom where that is under an hour
   old (the edges are kept in `pacer.json` in the state directory, over a

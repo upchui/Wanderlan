@@ -499,7 +499,14 @@ is 1.2.x.
   BBR sends) and keeps a headroom below where a probe lost more than the
   budget: 5 %, 2 % for the box's BBR, 15 % while that yields to an upload
   outside the tunnel; knee tests step it back where a queue grows without
-  loss. It starts with the first connection, from the last edge of the
+  loss. Where the senders change class (a device's CUBIC upload ends and
+  the box's BBR begins one, or the other way), the new class's first
+  probe comes within its first interval (2.5 s, 10 s with CUBIC), not at
+  the old class's next one up to a minute away, and the first 2.5 s of
+  the box's BBR after it set no lower bound (after a device's upload the
+  losses of its start had held it at about a quarter of the line until
+  the old class's probe).
+  The law starts with the first connection, from the last edge of the
   tunnel where that is under an hour old (kept in `pacer.json` in the
   state directory over a restart), else from the last speed test with
   the peer, else from 32 segments, doubled every round trip; where that
