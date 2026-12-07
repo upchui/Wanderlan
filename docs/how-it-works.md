@@ -748,18 +748,22 @@ user space; the end points keep their TCP.
   more than half, above its least of the last 10 s) makes it act again,
   from what is in flight then.
 * **fq**: the daemon asks for wanderlan's fq on a tunnel while its law
-  acts and the tunnel lost more than its budget within the last 10 min
-  (a tunnel that loses nothing, a fast one in a LAN, say, pays nothing
-  for a qdisc), with the limits the window needs (`limit` and
-  `flow_limit`, raised in steps and never lowered while it is there;
-  `nopacing`, `orphan_mask 65535`, `horizon 1s` with `horizon_cap`), and
-  the reconcile puts it in the place of the kernel's default in one step.
-  Then fq paces the tunnel as long as its law acts; once the law no
-  longer acts, the programs write no more departure times, and when
-  nothing waits in fq with one, the reconcile takes it away again.
-  Without such a loss, where the kernel has no `sch_fq`
-  (`wanderlan kernel`, "Pacing of the tunnels"), or where a root qdisc of
-  someone else is on the tunnel, the law sets the windows only.
+  acts: from its first connection on, so that a slow start through the
+  tunnel leaves paced instead of in bursts that overflow a small buffer
+  on the way far below the edge; a tunnel in a LAN (the least round trip
+  of its probes and its TCP under 2 ms) only where it lost more than its
+  budget within the last 10 min (a fast tunnel in a LAN that loses
+  nothing pays nothing for a qdisc). fq comes with the limits the window
+  needs (`limit` and `flow_limit`, raised in steps and never lowered
+  while it is there; `nopacing`, `orphan_mask 65535`, `horizon 1s` with
+  `horizon_cap`), and the reconcile puts it in the place of the kernel's
+  default in one step, within about a second. Then fq paces the tunnel
+  as long as its law acts; once the law no longer acts, the programs
+  write no more departure times, and when nothing waits in fq with one,
+  the reconcile takes it away again. In a LAN without such a loss, where
+  the kernel has no `sch_fq` (`wanderlan kernel`, "Pacing of the
+  tunnels"), or where a root qdisc of someone else is on the tunnel, the
+  law sets the windows only.
 * **Only measured**: where the loss budget is `off`, where `shape` is
   set (the shaper paces the tunnel: its cake stays, and takes the place
   of fq once that drained), and while a speed test or calibration runs

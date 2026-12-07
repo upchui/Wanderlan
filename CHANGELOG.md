@@ -503,15 +503,18 @@ is 1.2.x.
   loss over it or the next queue. Where `shape` is set the shaper paces the tunnel and the
   law only measures, as it does while a speed test or calibration runs
   through the tunnel.
-- The daemon asks for wanderlan's fq on a tunnel while its law acts and
-  the tunnel lost more than its budget within the last 10 min, with the
+- The daemon asks for wanderlan's fq on a tunnel while its law acts,
+  from its first connection on (a slow start leaves paced, not in bursts
+  that overflow a small buffer on the way); on a tunnel in a LAN (the
+  least round trip of its probes and its TCP under 2 ms) only where it
+  lost more than its budget within the last 10 min. fq comes with the
   limits the window needs, and the reconcile puts it in the place of the
   kernel's default in one step (with `nopacing`: the box's own TCP keeps
   pacing itself, also once fq is gone); fq then paces the tunnel while
   the law acts, and the reconcile takes it away once the law no longer
-  acts and nothing waits in it. Without such a loss, without `sch_fq`
-  (`wanderlan kernel`), or under a root qdisc of someone else, the law
-  sets the windows only.
+  acts and nothing waits in it. In a LAN without such a loss, without
+  `sch_fq` (`wanderlan kernel`), or under a root qdisc of someone else,
+  the law sets the windows only.
 - `wanderlan status` says what it does in a line `steering:` at each
   tunnel (`--json`: `steering`, `paced`, `why_not`, `phase`,
   `window_bytes`, `edge_bytes`, `competition` in `pacer`), the peer

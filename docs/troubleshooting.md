@@ -337,9 +337,11 @@ tunnel](how-it-works.md#pacing-and-windows-in-the-tunnel).
   was in flight when a probe lost more than the budget, and fq paces it.
   `startup`, `seeded`, `refill`, `up` and `down` come and go with the
   probes.
-* **`… window only: no loss over the budget within 10 min`**: the law
-  holds the windows; fq comes with the first loss over the budget (a
-  tunnel that loses nothing needs no pacing).
+* **`… window only: no loss over the budget within 10 min`**: a tunnel
+  in a LAN (the least round trip of its probes and its TCP under 2 ms):
+  the law holds the windows; fq comes with the first loss over the
+  budget (a tunnel in a LAN that loses nothing needs no pacing). Any
+  other tunnel is paced while its law acts.
 * **`… window only: this kernel has no fq qdisc (module sch_fq)`**: the
   windows hold, nothing paces the segments. `wanderlan kernel` says
   whether the module is there (`Pacing of the tunnels`); the service loads
