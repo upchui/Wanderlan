@@ -13,9 +13,10 @@
 //! stay as they are.
 //!
 //! wanderlan's fq goes on a tunnel whose pacer asks for it
-//! ([`crate::sys::pacer_fq`]: its law acts after a loss over the budget
-//! of the tunnel, which has no shaper),
-//! with the limits it asks for, and comes off when the pacer withdrew its
+//! ([`crate::sys::pacer_fq`]: while its law acts, on a tunnel in no LAN
+//! from its first connection on, on one in a LAN within 10 min of a loss
+//! over its budget; the tunnel has no shaper), with the limits it asks
+//! for, and comes off when the pacer withdrew its
 //! wish (once nothing waits in it with a departure time). A shaper set
 //! meanwhile waits for that: the pacer stops writing departure times,
 //! lets fq drain and withdraws its wish, and the next reconcile puts the

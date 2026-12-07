@@ -276,7 +276,8 @@ pub const MODULES: &[(&str, &str)] = &[
 pub const SHAPER: &str = "Shaper of the tunnels";
 
 /// The function of the pacing of the tunnels (fq as their root qdisc,
-/// which the pacer of a tunnel asks for after a loss over its budget):
+/// which the pacer of a tunnel asks for while its law acts, in a LAN
+/// after a loss over its budget):
 /// without it the pacer sets the windows only, so the daemon does not warn
 /// of it (the status says it).
 pub const PACER: &str = "Pacing of the tunnels";

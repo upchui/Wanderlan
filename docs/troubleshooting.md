@@ -356,8 +356,9 @@ tunnel](how-it-works.md#pacing-and-windows-in-the-tunnel).
   the box's own BBR yields (more headroom, probes further apart) until
   the line is free again.
 * **`off: stepped aside: no loss over the budget and no queue for 10
-  min`**: nothing to do; the next loss over the budget or the next queue
-  makes it act.
+  min`**: a tunnel in a LAN; nothing to do: the next loss over the
+  budget or the next queue makes it act. The law of any other tunnel
+  does not step aside.
 * **`off: shape is set: the shaper paces it`**, **`off: a speed test
   runs`**: the law only measures meanwhile.
 * **`off: no TCP through it yet`**: its law starts with the first

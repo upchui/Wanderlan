@@ -1,7 +1,9 @@
 //! What the pacer of the daemon asks of the root qdiscs of the tunnels:
 //! wanderlan's fq ([`super::shape`]) on each tunnel it paces, with the
-//! limits its law needs. The thread of the pacer sets a wish when the law
-//! of a tunnel acts after a loss over its budget and withdraws it once
+//! limits its law needs. The thread of the pacer sets a wish while the law
+//! of a tunnel acts: on a tunnel in no LAN from its first connection on,
+//! as long as the law runs; on one in a LAN within 10 min of a loss over
+//! its budget. It withdraws the wish once the law no longer acts and
 //! nothing waits in fq with a departure time any more ([`set`]); the
 //! reconcile reads the wishes ([`wanted`]) and puts the root qdiscs in
 //! place; a network reconciles when a wish of one of its tunnels changed

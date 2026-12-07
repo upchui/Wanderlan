@@ -15,18 +15,22 @@
 //! stepped aside would never act again), and while it measures only, a
 //! queue counts without connections at their allowance (else only a
 //! tick that lost more than the budget brought it back, which the loss
-//! events of a CUBIC upload on a fast line never are). And the cruise of
-//! the box's own BBR probes where all its retransmissions over a second
-//! are more than the budget while those it counts are not (a bbr under
-//! 0.8 x a window that no longer binds it: law3 cruised on beside its
-//! loss). And a STARTUP of the cubic class that loses while fq is on the
-//! way to the tunnel ([`TickIn::pace_soon`]) sets no edge: the prototype
-//! paced every tunnel from the start, and the bursts of an unpaced slow
-//! start lose far below the edge. And the first probe after STARTUP's
-//! provisional edge comes early and grows fast (see `early_due`): law3
-//! waited for its schedule (the cubic class's 10 s and more) and grew 1.5 %
-//! per tick, 25 % at a time, so an edge that a slow start set far below
-//! the line held the senders there for 10 s and more.
+//! events of a CUBIC upload on a fast line never are); and only in a LAN:
+//! a law on a tunnel in no LAN ([`TickIn::stay`]) acts as long as it runs
+//! (DESIGN 1.7 meant the step aside for fast tunnels in a LAN; the
+//! prototype paced every tunnel all along, and after a step aside the next
+//! transfer left unpaced). And the cruise of the box's own BBR probes
+//! where all its retransmissions over a second are more than the budget
+//! while those it counts are not (a bbr under 0.8 x a window that no
+//! longer binds it: law3 cruised on beside its loss). And a STARTUP of
+//! the cubic class that loses while fq is on the way to the tunnel
+//! ([`TickIn::pace_soon`]) sets no edge: the prototype paced every tunnel
+//! from the start, and the bursts of an unpaced slow start lose far below
+//! the edge. And the first probe after STARTUP's provisional edge comes
+//! early and grows fast (see `early_due`): law3 waited for its schedule
+//! (the cubic class's 10 s and more) and grew 1.5 % per tick, 25 % at a
+//! time, so an edge that a slow start set far below the line held the
+//! senders there for 10 s and more.
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
 //! 0.98 x the data in flight when a probe ended on loss), a lower one for
@@ -196,7 +200,8 @@ pub struct Params {
     pub fq_limit_min: u32,
     pub fq_flow_min: u32,
     /// Stepping aside (DESIGN 1.7): act only after a loss over the budget
-    /// or a queue within the last aside_after seconds.
+    /// or a queue within the last aside_after seconds (but in no LAN:
+    /// [`TickIn::stay`]).
     pub step_aside: bool,
     pub aside_after: f64,
     /// A queue: the smoothed RTT above the least by this (s) or share.
@@ -337,6 +342,9 @@ pub struct TickIn {
     /// a few seconds at most). Not in `law3.TickIn`: the prototype paced
     /// every tunnel from the start.
     pub pace_soon: bool,
+    /// The tunnel is in no LAN: its law does not step aside. Not in
+    /// `law3.TickIn`: the prototype paced every tunnel all along.
+    pub stay: bool,
 }
 
 /// A phase of the law.
@@ -1572,6 +1580,14 @@ impl Law {
     /// more than the budget brought it back, which a loss event of a CUBIC
     /// upload on a fast line never is (about 3 segments: 0.35 % of a tick
     /// at 100 Mbit/s), and the queue it fills stayed.
+    ///
+    /// A tunnel in no LAN (`stay`) always needs it: once its law stepped
+    /// aside, its fq went, and the next transfer left unpaced, without a
+    /// window: its slow start lost its bursts far below the edge, which
+    /// became W_hi, and the probes 10 s and more apart climbed back from
+    /// there. A law that stepped aside in a LAN acts again in no LAN from
+    /// what is in flight, as on a queue: the loss of that tick was not
+    /// paced, and sets no edge.
     fn need(&mut self, x: &TickIn, l: u64, ev: &mut Vec<String>) {
         let p = &self.p;
         let loss = x.sent_segs > 0 && float(l) / float(x.sent_segs) > self.budget;
@@ -1582,7 +1598,7 @@ impl Law {
             }
             _ => false,
         };
-        if loss || queue {
+        if loss || queue || x.stay {
             self.need_t = self.t;
             if !self.act {
                 self.act = true;
@@ -1590,7 +1606,7 @@ impl Law {
                 let f = self.f_pk_prev.max(x.inflight_pk).max(4.0 * self.mss);
                 self.w = f;
                 self.w_base = Some(f);
-                if loss {
+                if loss && !x.stay {
                     self.w_hi = Some(self.p.hi_factor * f);
                 }
                 self.down(ev);

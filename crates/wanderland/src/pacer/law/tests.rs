@@ -30,7 +30,8 @@
 //!
 //! Where the port decides otherwise on purpose, the records never meet the
 //! case, and tests of their own show it: a queue makes a law that stepped
-//! aside act again, the model of `budget` at 1 %, where the box's bbr
+//! aside act again, a law on a tunnel in no LAN does not step aside (no
+//! record has `stay`), the model of `budget` at 1 %, where the box's bbr
 //! stays under 0.8 x a window that no longer binds it, is held to the
 //! budget, and a device's slow start that loses before the pacing sets no
 //! edge. The early probe has tests of its own on the recorder's model in
@@ -126,6 +127,7 @@ fn replay(name: &str, json: &str) {
             cut_inflight: f(10),
             free,
             pace_soon: false,
+            stay: false,
         };
         let o = law.tick(&x);
         let w = |j: usize| want[j].as_f64().unwrap();
@@ -250,6 +252,57 @@ fn a_queue_makes_a_law_that_stepped_aside_act_again() {
         Some("act"),
         "{events:?}"
     );
+}
+
+/// A law on a tunnel in no LAN (`stay`) does not step aside: without loss
+/// or a queue it acts on, so its fq stays and the next transfer leaves
+/// paced. One that stepped aside in a LAN (its round trip not known yet,
+/// say) acts again in its first tick in no LAN, and the loss of that tick
+/// (nothing paced it) sets no edge.
+#[test]
+fn a_law_in_no_lan_does_not_step_aside() {
+    let params = Params {
+        step_aside: true,
+        aside_after: 5.0,
+        ..Params::default()
+    };
+    let start = Start {
+        mss: 1448.0,
+        budget: 0.01,
+        probe_rtt: Some(0.02),
+        ..Start::default()
+    };
+    let tick = |k: u32, lost: u64, stay: bool| TickIn {
+        t: f64::from(k) / 10.0,
+        dt: 0.1,
+        delivered: 1_250_000.0,
+        inflight: 250_000.0,
+        inflight_pk: 250_000.0,
+        inflight_now: 250_000.0,
+        rtt_sum: 0.02,
+        rtt_cnt: 1,
+        rtt_min: 0.02,
+        sent_segs: 863,
+        retrans_all: lost,
+        n_bulk: 1,
+        at_allow: 1.0,
+        stay,
+        ..TickIn::default()
+    };
+    let mut law = Law::new(params.clone(), start, Rng::new(1));
+    for k in 1..=100 {
+        let o = law.tick(&tick(k, 0, true));
+        assert!(o.act, "tick {k}: {:?}", o.events);
+    }
+    let mut law = Law::new(params, start, Rng::new(1));
+    for k in 1..=60 {
+        law.tick(&tick(k, 0, false));
+    }
+    assert_eq!(law.phase, Phase::Measure);
+    let o = law.tick(&tick(61, 100, true));
+    assert!(o.act);
+    assert_eq!(o.events.first().map(String::as_str), Some("act"));
+    assert_eq!(o.w_hi, None, "{:?}", o.events);
 }
 
 /// A law already in STARTUP for a small connection, then a download whose

@@ -22,24 +22,26 @@
 //! kept in a file over a restart), else from the speed test. It only
 //! measures where the loss budget is `off`, where `shape` is set (the
 //! shaper paces the tunnel), while a speed test runs, and where it stepped
-//! aside: a tunnel without loss over its budget or a queue for 10 min is
-//! only counted (DESIGN 1.7), and acts again at the next loss over it or
-//! the next queue.
+//! aside: a tunnel in a LAN (its least round trip under 2 ms) without loss
+//! over its budget or a queue for 10 min is only counted (DESIGN 1.7), and
+//! acts again at the next loss over it or the next queue. The law of any
+//! other tunnel acts as long as it runs (`TickIn::stay`): its fq stays,
+//! and the next transfer leaves paced, under the window the law kept.
 //! While the law acts, the tunnel asks for wanderlan's fq with the limits
 //! the law needs ([`pacer_fq`]): from its first connection on, but for a
-//! tunnel in a LAN (its least round trip under 2 ms), which asks only
-//! where it lost more than its budget within the last 10 min (DESIGN
-//! 1.7). The reconcile of its network puts it in place, and the next feed
-//! says it is there (until then, for 5 s at most, a loss of a device's
-//! slow start sets no edge: `TickIn::pace_soon`). Then the programs write
-//! departure times as long as the law acts (PACE is never taken from
-//! under a queue in fq: a frame without a time would pass those of its
-//! connection that wait); when the law stops acting, PACE stays through
-//! the drain, and the wish is withdrawn once what waits in fq with a time
-//! is gone (the latest time the programs wrote until then has passed, and
-//! the deadline of their drain). Without fq (a tunnel in a LAN without
-//! loss over the budget lately, no `sch_fq`, a root qdisc of someone
-//! else) the law sets the windows only.
+//! tunnel in a LAN, which asks only where it lost more than its budget
+//! within the last 10 min (DESIGN 1.7). The reconcile of its network puts
+//! it in place, and the next feed says it is there (until then, for 5 s
+//! at most, a loss of a device's slow start sets no edge:
+//! `TickIn::pace_soon`). Then the programs write departure times as long
+//! as the law acts (PACE is never taken from under a queue in fq: a frame
+//! without a time would pass those of its connection that wait); when the
+//! law stops acting (a tunnel in a LAN that steps aside), PACE stays
+//! through the drain, and the wish is withdrawn once what waits in fq
+//! with a time is gone (the latest time the programs wrote until then has
+//! passed, and the deadline of their drain). Without fq (a tunnel in a LAN
+//! without loss over the budget lately, no `sch_fq`, a root qdisc of
+//! someone else) the law sets the windows only.
 //!
 //! Every 5 s, right after a tick, the thread reads all connections at once
 //! and corrects the sum in flight of each tunnel by what evictions took
@@ -114,8 +116,9 @@ const SEEDS_EVERY_NS: u64 = 300_000_000_000;
 const FQ_LIMIT_STEP: u32 = 10_000;
 const FQ_FLOW_STEP: u32 = 1_000;
 /// A tunnel whose least round trip is under this (s) is one in a LAN:
-/// fq paces it only within 10 min of a loss over its budget (DESIGN 1.7).
-/// Any other is paced while its law acts.
+/// fq paces it only within 10 min of a loss over its budget, and its law
+/// steps aside without loss over it or a queue (DESIGN 1.7). Any other is
+/// paced while its law runs, and its law does not step aside.
 const LAN_RTT: f64 = 0.002;
 /// How long the law waits for the fq its tunnel asked for, at most (ns):
 /// meanwhile a loss of a device's slow start sets no edge (the reconcile
@@ -894,6 +897,7 @@ fn tick_in(e: &Estimates) -> TickIn {
         cut_inflight: e.cut.map_or(0.0, |c| c.inflight as f64),
         free: e.class == Class::Free,
         pace_soon: false,
+        stay: false,
     }
 }
 
@@ -1109,8 +1113,10 @@ impl Tunnel {
     /// the prototype paced every tunnel: unpaced, each round leaves as a
     /// burst at the speed of the box, and a small buffer on the way (64
     /// KB) drops it far below the edge, where a device's CUBIC then leaves
-    /// its slow start. A tunnel in a LAN pays nothing for a qdisc where it
-    /// loses nothing; one whose round trip is not known yet counts as one.
+    /// its slow start. So its law does not step aside either: the next
+    /// transfer leaves paced too. A tunnel in a LAN pays nothing for a
+    /// qdisc where it loses nothing; one whose round trip is not known yet
+    /// counts as one.
     fn wan(&self, e: Option<&Estimates>) -> bool {
         let probes = self.spec.rtt.filter(|r| *r > 0.0);
         let tcp = e.map(|e| e.r_min).filter(|r| *r > 0.0);
@@ -1154,7 +1160,8 @@ impl Tunnel {
     /// the budget is off (its law goes, its edge stays for the next) or
     /// before the first connection; the law made at that, from the seed,
     /// after the generations of the law before (where the budget was off
-    /// in between). `soon`: fq paces the tunnel soon.
+    /// in between). `soon`: fq paces the tunnel soon. The law of a tunnel
+    /// in no LAN does not step aside ([`TickIn::stay`]).
     fn decide(&mut self, e: &Estimates, params: &Params, soon: bool) {
         let Some(budget) = budget_share(self.spec.budget) else {
             if self.law.is_some() {
@@ -1196,12 +1203,14 @@ impl Tunnel {
             };
             self.law = Some(Law::new(params.clone(), start, rng(self.spec.ifindex)));
         }
+        let stay = self.wan(Some(e));
         let Some(law) = self.law.as_mut() else {
             return;
         };
         law.budget = budget;
         let o = law.tick(&TickIn {
             pace_soon: soon,
+            stay,
             ..tick_in(e)
         });
         self.d = Decision::of(&o, e, mss, params.hi_factor);
@@ -2020,9 +2029,10 @@ mod tests {
 
     /// A tunnel in no LAN (a round trip of 20 ms) asks for fq from its
     /// law's first tick on, without a loss: its first slow start leaves
-    /// paced once fq is there. fq goes with the law's step aside, as in a
-    /// LAN. One whose probes answer within 2 ms is in a LAN, whatever the
-    /// round trip of its TCP (a queue in the LAN).
+    /// paced once fq is there. Its law does not step aside: without loss
+    /// or a queue it acts on, fq stays and paces the next transfer. One
+    /// whose probes answer within 2 ms is in a LAN, whatever the round trip
+    /// of its TCP (a queue in the LAN).
     #[test]
     fn a_tunnel_in_no_lan_is_paced_while_its_law_acts() {
         let maps = Arc::new(FakeMaps::default());
@@ -2050,10 +2060,12 @@ mod tests {
         let ctl = ticks(&mut core, 1);
         assert_eq!(ctl.flags & (CF_ON | CF_PACE), CF_ON | CF_PACE);
         assert_eq!(core.status()[device].why_not, None);
-        // No loss and no queue for 5 s: the law steps aside, fq goes.
+        // No loss and no queue for 5 s: the law acts on, paced, with fq.
         let ctl = ticks(&mut core, 60);
-        assert_eq!((ctl.flags, ctl.phase), (CF_MEASURE, PH_MEASURE));
-        assert!(!wished());
+        assert_eq!(ctl.flags & (CF_ON | CF_PACE), CF_ON | CF_PACE);
+        assert_ne!(ctl.phase, PH_MEASURE);
+        assert!(wished());
+        assert_eq!(core.status()[device].why_not, None);
 
         let device = "v1lanq";
         let lan = PacerTunnel {

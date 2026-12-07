@@ -758,11 +758,15 @@ user space; the end points keep their TCP.
   lost far below the line reaches it within seconds instead of the 10 s
   and more of the regular probes; one that lost at the edge costs one
   probe's loss. Every later probe is a regular one.
-* **Stepping aside**: a tunnel without loss over its budget and without a
-  queue for 10 min is only measured (phase `measure`), and the next loss
-  over its budget or the next queue (the round trip more than 5 ms, and
-  more than half, above its least of the last 10 s) makes it act again,
-  from what is in flight then.
+* **Stepping aside**: a tunnel in a LAN (the least round trip of its
+  probes and its TCP under 2 ms) without loss over its budget and
+  without a queue for 10 min is only measured (phase `measure`), and the
+  next loss over its budget or the next queue (the round trip more than
+  5 ms, and more than half, above its least of the last 10 s) makes it
+  act again, from what is in flight then. The law of any other tunnel
+  acts as long as it runs: its fq stays, and the next transfer leaves
+  paced, under the window the law kept, not in bursts that a small
+  buffer on the way drops far below the edge.
 * **fq**: the daemon asks for wanderlan's fq on a tunnel while its law
   acts: from its first connection on, so that a slow start through the
   tunnel leaves paced instead of in bursts that overflow a small buffer
@@ -774,7 +778,8 @@ user space; the end points keep their TCP.
   while it is there; `nopacing`, `orphan_mask 65535`, `horizon 1s` with
   `horizon_cap`), and the reconcile puts it in the place of the kernel's
   default in one step, within about a second. Then fq paces the tunnel
-  as long as its law acts; once the law no longer acts, the programs
+  as long as its law acts (in no LAN as long as the law runs); once the
+  law no longer acts (a tunnel in a LAN that stepped aside), the programs
   write no more departure times, and when nothing waits in fq with one,
   the reconcile takes it away again. In a LAN without such a loss, where
   the kernel has no `sch_fq` (`wanderlan kernel`, "Pacing of the
