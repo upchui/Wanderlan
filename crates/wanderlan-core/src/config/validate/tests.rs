@@ -894,6 +894,68 @@ fn a_tunnel_can_be_set_to_run_through_nat() {
 }
 
 #[test]
+fn a_tunnel_has_a_loss_budget_of_its_own() {
+    use crate::config::LossBudget;
+    let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nloss_budget = \"1.5 %\"\n\n[tunnels.buero]\nmode = \"nat\"\nloss_budget = \"off\"\n\n[tunnels.haus3]\nloss_budget = \"auto\"\n";
+    let outcome = load(EXAMPLE_NETWORK, local).expect("valid");
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(
+        cfg.local.loss_budget("heim".into()),
+        LossBudget::Percent(150)
+    );
+    assert_eq!(cfg.local.loss_budget("buero".into()), LossBudget::Off);
+    assert_eq!(cfg.local.loss_budget("haus3".into()), LossBudget::Auto);
+    // The canonical form: `auto` is never written.
+    let rendered = render_local(&cfg.local, Some(&cfg.network));
+    let heim = crate::identity::SiteId::provisional("heim");
+    assert!(
+        rendered.contains(&format!(
+            "# The tunnel to \"heim\" has a loss budget of its own (retransmitted segments).\n[tunnels.\"{heim}\"]\nloss_budget = \"1.5%\"\n"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("mode = \"nat\"\nloss_budget = \"off\"\n") && !rendered.contains("auto"),
+        "{rendered}"
+    );
+    let again = load(EXAMPLE_NETWORK, &rendered).expect("valid");
+    let Loaded::Configured(again) = again.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(again.local, cfg.local);
+    // Out of range: an error at its line that says the range.
+    let wrong = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nloss_budget = \"20%\"\n";
+    let err = single_error(EXAMPLE_NETWORK, wrong);
+    assert_eq!((err.file, err.line), (ConfigFile::Local, Some(5)));
+    assert!(
+        err.message
+            .starts_with("the loss budget of the tunnel to \"heim\": ")
+            && err.message.contains("0.1 % to 10 %"),
+        "{err}"
+    );
+    // The same tunnel by its name and by its identity: refused.
+    let twice = format!(
+        "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nloss_budget = \"1%\"\n\n[tunnels.\"{heim}\"]\nloss_budget = \"2%\"\n"
+    );
+    let err = single_error(EXAMPLE_NETWORK, &twice);
+    assert!(err.message.contains("is listed twice"), "{err}");
+    // A site that is no peer: a warning.
+    let nowhere =
+        "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.nowhere]\nloss_budget = \"1%\"\n";
+    let outcome = load(EXAMPLE_NETWORK, nowhere).expect("only a warning");
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("this loss budget is not used")),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
 fn a_tunnel_can_be_reached_at_another_address() {
     use crate::identity::SiteId;
     // Alone in its table, and next to a mode.

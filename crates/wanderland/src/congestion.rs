@@ -598,6 +598,12 @@ pub fn restore_recorded() {
     }
 }
 
+/// The default of the box now, for the class of the tunnels' pacer (the
+/// box's own connections with BBR); empty where it cannot be read.
+pub fn current() -> String {
+    Sysctl.read().unwrap_or_default()
+}
+
 /// The default of the box for the status of network `network`: none
 /// while no network of the box wants anything (none is configured).
 pub fn status(network: &str) -> Option<CongestionStatus> {

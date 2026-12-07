@@ -32,6 +32,7 @@ pub mod nft_ip;
 pub mod observe;
 pub mod pace;
 pub mod pacer;
+pub mod pacer_fq;
 pub mod prio;
 pub mod rehash;
 pub mod shape;

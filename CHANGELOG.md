@@ -441,6 +441,85 @@ is 1.2.x.
 - The service loads `sch_fq` at its start, with the other modules. No
   qdisc and no program changes.
 
+### The box measures the TCP through each tunnel, beside a loss budget
+
+- The BPF programs of every tunnel follow the TCP that the box sends
+  through it: the handshakes, the sequence numbers (data sent again, and
+  holes that were lost or reordered before the box), the ACKs with SACK
+  and D-SACK, and one round trip per round of a connection. The daemon
+  reads what they counted every 100 ms, in one thread for all tunnels.
+  They only measure: no frame is changed for it. It is what a pacing of
+  the tunnels will act on in a version to come (see [What the box
+  measures in each
+  tunnel](docs/how-it-works.md#what-the-box-measures-in-each-tunnel)).
+- `wanderlan status` shows it at each tunnel in a line `pacer:`
+  (`--json`: `pacer`), the peer details of the terminal UI in the row
+  `Pacer`: the rate over the last second and the best 100 ms, the round
+  trip (smoothed, and the least of 10 s), the data in flight, the
+  connections and how many of them are the box's own, the share
+  retransmitted over 60 s and since the start (less what the receivers
+  got twice) beside the loss budget, the first sightings (lost or
+  reordered before the box: no loss of the tunnel), the D-SACKs and the
+  share that is not TCP; or why it measures nothing (`none: …`).
+- **A loss budget per tunnel**: `loss_budget` in the table of the tunnel
+  in `local.toml` (`[tunnels."<identity>"]`): `"auto"` (0.5 %, the
+  default, never written), `"0.1%"` to `"10%"`, or `"off"`. `wanderlan
+  settings loss-budget <site> <share>|auto|off`, `b` in the peer details
+  of the terminal UI, or "Loss budget" in the form of the site. In this
+  version it only stands beside the retransmissions in the status. Older
+  versions refuse a `local.toml` with it: set it back to `auto` before a
+  downgrade.
+- The daemon gives the programs of each tunnel a lease of 3 s, renewed
+  every 100 ms: they stop measuring by themselves when it hangs or ends,
+  and a stop ends it at once. Where the kernel refuses the programs with
+  the measuring, a tunnel gets them without it (its MSS clamping,
+  splitting and the rest stay), and the status says why; `wanderlan
+  kernel` says whether the kernel of the box takes them (`Measuring of
+  the tunnels`).
+
+### The pacer steers the TCP through each tunnel within its loss budget
+
+- Every 100 ms the law of each tunnel decides how much its TCP may have
+  in flight (the window); the programs of the tunnel hold each connection
+  to its share through the window of the ACKs coming back, and where
+  wanderlan's fq is the root qdisc of the tunnel they give each segment a
+  departure time, which fq keeps: a window leaves at the rate of the line
+  instead of in bursts. Nothing of it runs per packet in user space (see
+  [Pacing and windows in the
+  tunnel](docs/how-it-works.md#pacing-and-windows-in-the-tunnel)).
+- The law probes for the edge now and then (every 10 s, doubling to
+  60 s, with the CUBIC of devices; every 2.5 s where only the box's own
+  BBR sends) and keeps a headroom below where a probe lost more than the
+  budget: 5 %, 2 % for the box's BBR, 15 % while that yields to an upload
+  outside the tunnel; knee tests step it back where a queue grows without
+  loss. It starts with the first connection, from the last edge of the
+  tunnel where that is under an hour old (kept in `pacer.json` in the
+  state directory over a restart), else from the last speed test with
+  the peer, else from 32 segments.
+- The loss budget steers: `auto` (0.5 %), `"0.1%"` to `"10%"`, or `off`:
+  the tunnel is only measured. A tunnel without loss over its budget and
+  without a queue for 10 min steps aside (only measured) until the next
+  loss over it. Where `shape` is set the shaper paces the tunnel and the
+  law only measures, as it does while a speed test or calibration runs
+  through the tunnel.
+- The daemon asks for wanderlan's fq on a tunnel while its law acts and
+  the tunnel lost more than its budget within the last 10 min, with the
+  limits the window needs, and the reconcile puts it in the place of the
+  kernel's default in one step, and takes it away once nothing waits in
+  it. Without such a loss, without `sch_fq` (`wanderlan kernel`), or
+  under a root qdisc of someone else, the law sets the windows only.
+- `wanderlan status` says what it does in a line `steering:` at each
+  tunnel (`--json`: `steering`, `paced`, `why_not`, `phase`,
+  `window_bytes`, `edge_bytes`, `competition` in `pacer`), the peer
+  details of the terminal UI in a row `Steering`: the phase, the window
+  and the edge, the class, the competition, and `paced` or `window only:
+  …`; or `off: …` with why it does not steer. A daemon before shows no
+  such line.
+- At its stop the daemon clears the steering of every tunnel and waits
+  until nothing waits in fq with a departure time (at most 0.4 s). The
+  lease of 3 s stays: a daemon that hangs leaves no tunnel steered for
+  longer.
+
 ## [1.1.0] - 2026-11-30
 
 VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry

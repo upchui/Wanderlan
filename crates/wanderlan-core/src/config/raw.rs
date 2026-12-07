@@ -33,8 +33,8 @@ use super::diag::{ConfigFile, Diagnostic, FieldPath, SpanMap};
 use super::model::{
     Breakout, Breakouts, Changes, ConntrackSkip, DEFAULT_COMMIT_TIMEOUT, DEFAULT_CONTROL_PORT,
     DEFAULT_MTU_PROBE_INTERVAL, Fastpath, Forward, ForwardProto, Fragments, Local, LocalVid,
-    Network, PortRange, Priority, RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm, TcpCongestion,
-    TunnelPin, TunnelVlans, VlanMap, site_pair,
+    LossBudget, Network, PortRange, Priority, RpsMode, STORM_MAX, Shape, Site, SitePorts, Storm,
+    TcpCongestion, TunnelPin, TunnelVlans, VlanMap, site_pair,
 };
 use super::vlan::{NATIVE_VID, VID_MAX, VID_MIN, VlanSet};
 use crate::identity::SiteId;
@@ -275,6 +275,7 @@ enum RawLimit {
 struct RawLocalTunnel {
     trunk: Option<Spanned<RawPorts>>,
     mode: Option<Spanned<String>>,
+    loss_budget: Option<Spanned<String>>,
     address: Option<Spanned<String>>,
 }
 
@@ -1715,11 +1716,20 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         .filter(|b| b != crate::BRIDGE_NAME);
     let mut tunnel_trunks = std::collections::BTreeMap::new();
     let mut tunnel_modes = std::collections::BTreeMap::new();
+    let mut loss_budgets = std::collections::BTreeMap::new();
     let mut tunnel_addresses = std::collections::BTreeMap::new();
     for (site, tunnel) in raw.tunnels.unwrap_or_default() {
-        let key = match (&tunnel.trunk, &tunnel.mode, &tunnel.address) {
-            (None, Some(_), _) => "mode",
-            (None, None, Some(_)) => "address",
+        // (The first key of the table names it in an error.)
+        let key = match (
+            &tunnel.trunk,
+            &tunnel.mode,
+            &tunnel.loss_budget,
+            &tunnel.address,
+        ) {
+            (Some(_), ..) => "trunk",
+            (None, Some(_), ..) => "mode",
+            (None, None, Some(_), _) => "loss_budget",
+            (None, None, None, Some(_)) => "address",
             _ => "trunk",
         };
         let r = Ref {
@@ -1760,6 +1770,22 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                     }
                 }
                 Err(e) => lw.error(path, format!("the mode of the tunnel to \"{name}\": {e}")),
+            }
+        }
+        // Its loss budget: `auto` (the default) is no entry either.
+        let path = FieldPath::local(&format!("tunnels.{id}.loss_budget"));
+        if let Some(text) = lw.take(&path, tunnel.loss_budget) {
+            match text.parse::<LossBudget>() {
+                Ok(LossBudget::Auto) => {}
+                Ok(budget) => {
+                    if loss_budgets.insert(id, budget).is_some() {
+                        twice(&mut lw, path);
+                    }
+                }
+                Err(e) => lw.error(
+                    path,
+                    format!("the loss budget of the tunnel to \"{name}\": {e}"),
+                ),
             }
         }
         // Where this box reaches that site (the validation checks it
@@ -1893,6 +1919,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         bridge,
         tunnel_trunks,
         tunnel_modes,
+        loss_budgets,
         tunnel_addresses,
         commit_timeout,
         mtu_probe_interval,

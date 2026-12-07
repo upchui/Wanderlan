@@ -63,7 +63,11 @@ pub const SECTIONS: &[Section] = &[
                In the details, n pins the tunnel to NAT: nat (always through NAT, one flow \
                from tunnel port to tunnel port) instead of auto (direct where the other end \
                is reached, else through NAT), or back to auto; only on this box, applied at \
-               once, c keeps it.",
+               once, c keeps it. b there sets the loss budget of the tunnel: the share of \
+               retransmitted segments it may have (auto: 0.5 %; 0.1 % to 10 %; or off: only \
+               measured), which the pacer holds its TCP to; only on this box, applied at once. \
+               The row Steering shows what the pacer does (its phase, the window, whether fq \
+               paces the tunnel, or why it does not steer), the row Pacer what it measures.",
     },
     Section {
         title: "2 Sites",
@@ -453,6 +457,7 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("Left/Right", "other peer"),
                 ("t", "optimize"),
                 ("n", "NAT/auto"),
+                ("b", "loss budget"),
                 ("z", "range"),
                 ("Esc", "close"),
             ],
@@ -475,12 +480,19 @@ pub fn bar(app: &App) -> Vec<Binding> {
                 ("Esc", "cancel"),
             ],
             // The settings of this host are applied when saved.
-            Modal::Form(f) if matches!(f.kind, FormKind::Local | FormKind::OwnPorts(_)) => vec![
-                ("Tab", "next field"),
-                ("Left/Right", "choose"),
-                ("Enter", "apply"),
-                ("Esc", "cancel"),
-            ],
+            Modal::Form(f)
+                if matches!(
+                    f.kind,
+                    FormKind::Local | FormKind::OwnPorts(_) | FormKind::LossBudget(_)
+                ) =>
+            {
+                vec![
+                    ("Tab", "next field"),
+                    ("Left/Right", "choose"),
+                    ("Enter", "apply"),
+                    ("Esc", "cancel"),
+                ]
+            }
             Modal::Form(f) if f.kind == FormKind::Invite => vec![
                 ("Tab", "next field"),
                 ("Left/Right", "choose"),

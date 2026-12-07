@@ -25,11 +25,12 @@
 //! its `clsact` qdisc, before the root qdisc: both are independent of each
 //! other.
 //!
-//! The pacer of a tunnel, for the controller per tunnel, will be
-//! wanderlan's `fq` ([`FQ_HANDLE`], `5746:`, "WF"; [`FqOptions`]): it sends
-//! every frame at the departure time the tunnel's program gave it. Nothing
-//! puts it in place yet. Either of wanderlan's roots replaces the other in
-//! one request (`NLM_F_CREATE | NLM_F_REPLACE` with the other handle: the
+//! The pacer of a tunnel is wanderlan's `fq` ([`FQ_HANDLE`], `5746:`,
+//! "WF"; [`FqOptions`]): it sends every frame at the departure time the
+//! tunnel's program gave it. The reconcile puts it on a tunnel whose pacer
+//! asks for it ([`super::pacer_fq`]) and takes it off when the pacer no
+//! longer does. Either of wanderlan's roots replaces the other in one
+//! request (`NLM_F_CREATE | NLM_F_REPLACE` with the other handle: the
 //! kernel grafts the new one in its place), never by a delete and an add.
 
 use std::collections::BTreeMap;

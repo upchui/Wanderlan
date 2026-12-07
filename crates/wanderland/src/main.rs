@@ -24,6 +24,7 @@ mod link_watch;
 mod logging;
 mod net;
 mod offload;
+mod pacer;
 mod perf;
 mod probe;
 mod random;

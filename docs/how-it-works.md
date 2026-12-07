@@ -620,6 +620,144 @@ kernels of Raspberry Pi OS 11, 5.15 and 6.1, are built without the VLAN
 filtering of the bridge, which wanderlan needs; there only the programs are
 checked.)
 
+## What the box measures in each tunnel
+
+The BPF programs of every tunnel interface follow the TCP that this box
+sends into the tunnel: on the way in its segments with data, on the way
+back the ACKs (the other way the box at the other end measures). The
+daemon reads what they counted every 100 ms
+(one thread for all tunnels of the box) and makes of it what `wanderlan
+status` shows at each tunnel (`pacer:`) and the peer details of the
+terminal UI in the row `Pacer`. The law of the tunnel acts on it (see
+[Pacing and windows in the tunnel](#pacing-and-windows-in-the-tunnel));
+the measuring itself changes, holds back or drops no frame.
+
+* **Connections**: each is followed by its addresses, ports and VLAN from
+  its handshake (the SYN of a device or of the box, or the SYN-ACK of one
+  that a device at the other end opened), or from its next segment with
+  data where it began before (a restart of the daemon), until its RST or
+  the ACK of its FIN. IPv4 and IPv6 without extension headers, whole
+  packets only: a fragment counts as not TCP.
+* **Sequence numbers**: the highest sent so far tells new data from data
+  sent again. A segment beyond it leaves a gap (a hole): what is in between
+  was lost or reordered before the box (in the LAN, a WiFi). What fills a
+  hole later the box sees for the first time (a *first sighting*), which is
+  no loss of the tunnel; everything else sent again is a retransmission
+  (each connection keeps two holes, further gaps are only counted).
+* **ACKs, SACK and D-SACK**: the ACKs and their SACK blocks say what
+  arrived; the rest of what was sent is in flight. A D-SACK (RFC 2883)
+  says that a segment arrived twice: it was sent again although it had
+  arrived. The share retransmitted is (segments sent again − segments
+  reported twice) / segments sent, over the last 60 s and since the
+  tunnel is measured; the status puts it beside the loss budget of the
+  tunnel (`loss_budget`, see [Configuration](configuration.md)).
+* **Round trips**: one sample per round of a connection, from the
+  departure of a segment to the ACK that covers it, never from a segment
+  sent again (Karn's rule: its ACK may be that of the first one). Shown
+  smoothed (every 100 ms an eighth of the way to the mean of the new
+  samples) and the least of the last 10 s.
+* **Rate and bandwidth**: what was delivered per 100 ms, shown over the
+  last second; the best 100 ms of the last second is the bandwidth the
+  tunnel showed.
+* **Own and forwarded**: the connections of the box itself (its own
+  sockets: a speed test, the sync, a service on the box) are counted apart
+  from those of the devices behind it, which it only carries. `class` in
+  `--json`: `free` where every connection that sends is the box's own and
+  its TCP is BBR, else `cubic` (the congestion control of a device is its
+  own, mostly CUBIC).
+* **TCP only**: only TCP has sequence numbers and ACKs that tell what got
+  through. UDP (QUIC, calls, DNS), a VPN inside the tunnel and other
+  protocols are counted as bytes: the share not TCP.
+
+Why: over a long round trip one TCP connection of a device behind a box
+often does not fill an internet line. A sender with CUBIC fills the
+buffers on the way until they overflow, loses packets in bursts, cuts its
+window to 70 % each time and grows it back slowly; the shaper (`shape`)
+helps with a rate measured once, while the rate, the round trip and the
+losses of a tunnel change with the line and with what else runs on it.
+So the pacer acts on what is measured here: it caps the data in flight
+through the window of the ACKs coming back and gives the segments a
+departure time as they leave into the tunnel, within the loss budget of
+the tunnel.
+
+The daemon writes the control of each tunnel every 100 ms (that of an
+idle tunnel once a second, and every 100 ms again as soon as TCP moves)
+with a lease of 3 s: the programs measure and steer only while it runs, so
+a daemon that hangs or ends leaves them doing nothing after 3 s at the
+most, and a stop clears it at once. Every 5 s it adds up
+the data in flight of all connections it follows and corrects the sum of
+each tunnel by it (connections that ended without the box seeing it, or
+that a full table forgot: it holds 16384, for at most 1024 tunnels). The
+maps of the measuring belong to the daemon: made at its start, gone with
+it. Where the kernel refuses the programs of a tunnel with the measuring,
+the tunnel gets them without it (its MSS clamping, splitting and the rest
+stay), and the status says why (`pacer: none: …`); `wanderlan kernel`
+says whether this kernel takes them (`Measuring of the tunnels`).
+
+## Pacing and windows in the tunnel
+
+The pacer of each tunnel holds the TCP that the box sends into it to the
+loss budget of the tunnel (`loss_budget`, 0.5 % by default; see
+[Configuration](configuration.md)). Every 100 ms its law decides how much
+the connections through the tunnel may have in flight together: the
+window. The programs of the tunnel hold each connection to its share of
+it through the window in the ACKs coming back (a sender has no more in
+flight than the receiver allows), and where wanderlan's `fq` is the root
+qdisc of the tunnel they give each segment a departure time as it leaves
+into the tunnel (EDT): fq sends it at that time, so a window leaves at
+the rate of the line instead of in a burst that overflows a buffer on the
+way. The box holds back no data of its own and nothing runs per packet in
+user space; the end points keep their TCP.
+
+* **The edge**: now and then the law probes with a little more in flight
+  (every 10 s, doubling to every 60 s, where devices with CUBIC send;
+  every 2.5 s where only the box's own BBR sends; ± 20 % at random). Where
+  a probe loses more than the budget, 0.98 × what was in flight then is
+  the edge, and the window stays a headroom below it: 5 %, 2 % where only
+  the box's own BBR sends, 15 % while that yields to an upload outside the
+  tunnel (the competition mode: it found that the line got slower while
+  it gave way for a while). A cruise that loses more than the budget sets
+  a lower bound from what was in flight then; where the round trip grows
+  without loss (a queue in front of the line), knee tests step the window
+  back as long as the rate holds.
+* **The start**: a tunnel's law starts with its first connection: at the
+  last edge of the tunnel less the headroom where that is under an hour
+  old (the edges are kept in `pacer.json` in the state directory, over a
+  restart of the daemon), else at 0.9 × the rate of the last speed test
+  with the peer × the round trip of the probes, else at 32 segments,
+  doubled every round trip until a loss over the budget or the rate no
+  longer grows.
+* **Stepping aside**: a tunnel without loss over its budget and without a
+  queue for 10 min is only measured (phase `measure`), and the next loss
+  over its budget makes it act again, from what is in flight then.
+* **fq**: the daemon asks for wanderlan's fq on a tunnel while its law
+  acts and the tunnel lost more than its budget within the last 10 min
+  (a tunnel that loses nothing, a fast one in a LAN, say, pays nothing
+  for a qdisc), with the limits the window needs (`limit` and
+  `flow_limit`, raised in steps and never lowered while it is there;
+  `orphan_mask 65535`, `horizon 1s` with `horizon_cap`), and the
+  reconcile puts it in the place of the kernel's default in one step.
+  Once that no longer holds, the programs write no more departure times,
+  and when nothing waits in fq with one, the reconcile takes it away
+  again. Without such a loss, where the kernel has no `sch_fq`
+  (`wanderlan kernel`, "Pacing of the tunnels"), or where a root qdisc of
+  someone else is on the tunnel, the law sets the windows only.
+* **Only measured**: where the loss budget is `off`, where `shape` is
+  set (the shaper paces the tunnel: its cake stays, and takes the place
+  of fq once that drained), and while a speed test or calibration runs
+  through the tunnel.
+
+`wanderlan status` says at each tunnel what the pacer does, in a line
+`steering:` (`--json`: `steering`, `paced`, `why_not`, `phase`,
+`window_bytes`, `edge_bytes` and `competition` in `pacer`), the peer
+details of the terminal UI in the row `Steering`: the phase (`startup`;
+`seeded`, the first probe from a seed; `refill` and `up` while it probes;
+`down` after a probe; `cruise`), the window and the edge, the class, the
+competition mode, and `paced` or `window only: …` with why fq does not
+pace it; or `off: …` with why it does not steer. At its stop the daemon
+clears the steering of every tunnel and waits until nothing waits in fq
+with a departure time (at most 0.4 s), then keeps the edges.
+
 ## Loops
 
 The network itself is loop-free: split horizon between the servers, a tree

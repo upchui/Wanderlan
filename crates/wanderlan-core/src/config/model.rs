@@ -1230,6 +1230,120 @@ impl std::str::FromStr for TunnelPin {
     }
 }
 
+/// The share of the segments the pacer of a tunnel may see sent again
+/// (`[tunnels."<id>"] loss_budget` in `local.toml`): its law holds the TCP
+/// through the tunnel to a window that loses no more than that, and the
+/// status puts the retransmissions next to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum LossBudget {
+    /// The default, [`LossBudget::AUTO_HUNDREDTHS`] (never written).
+    #[default]
+    Auto,
+    /// Hundredths of a percent, [`LossBudget::MIN_HUNDREDTHS`] to
+    /// [`LossBudget::MAX_HUNDREDTHS`].
+    Percent(u16),
+    /// None: the pacer only measures.
+    Off,
+}
+
+impl LossBudget {
+    /// What `auto` stands for: 0.5 % (hundredths of a percent).
+    pub const AUTO_HUNDREDTHS: u16 = 50;
+    /// The least budget: 0.1 %.
+    pub const MIN_HUNDREDTHS: u16 = 10;
+    /// The largest: 10 %.
+    pub const MAX_HUNDREDTHS: u16 = 1000;
+
+    /// The budget in percent (`None`: off).
+    pub fn percent(self) -> Option<f64> {
+        match self {
+            Self::Auto => Some(f64::from(Self::AUTO_HUNDREDTHS) / 100.0),
+            Self::Percent(h) => Some(f64::from(h) / 100.0),
+            Self::Off => None,
+        }
+    }
+
+    /// For displays: `0.5 %`, `auto (0.5 %)`, `off`.
+    pub fn label(self) -> String {
+        match self {
+            Self::Auto => format!("auto ({} %)", hundredths(Self::AUTO_HUNDREDTHS)),
+            Self::Percent(h) => format!("{} %", hundredths(h)),
+            Self::Off => "off".into(),
+        }
+    }
+}
+
+/// Hundredths of a percent as a number of percent: `0.5`, `1`, `1.25`.
+fn hundredths(h: u16) -> String {
+    let (whole, part) = (h / 100, h % 100);
+    if part == 0 {
+        whole.to_string()
+    } else {
+        format!("{whole}.{}", format!("{part:02}").trim_end_matches('0'))
+    }
+}
+
+impl fmt::Display for LossBudget {
+    /// Its value as written: `auto`, `0.5%`, `off`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Percent(h) => write!(f, "{}%", hundredths(*h)),
+            Self::Off => f.write_str("off"),
+        }
+    }
+}
+
+impl std::str::FromStr for LossBudget {
+    type Err = String;
+
+    /// `auto`, `off`, or a share in percent with at most two decimals, with
+    /// or without `%`: `0.5%`, `0.5 %`, `2`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        match text {
+            "auto" => return Ok(Self::Auto),
+            "off" => return Ok(Self::Off),
+            _ => {}
+        }
+        let number = text.strip_suffix('%').unwrap_or(text).trim_end();
+        let (whole, part) = number.split_once('.').unwrap_or((number, ""));
+        let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+        let no = || {
+            format!(
+                "\"{text}\" is no loss budget: a share of {} % to {} % such as \"1%\", \"auto\" ({} %) or \"off\" (measure only)",
+                hundredths(Self::MIN_HUNDREDTHS),
+                hundredths(Self::MAX_HUNDREDTHS),
+                hundredths(Self::AUTO_HUNDREDTHS)
+            )
+        };
+        if whole.is_empty() || !digits(whole) || !digits(part) {
+            return Err(no());
+        }
+        if part.len() > 2 {
+            return Err(format!(
+                "\"{text}\": a loss budget has at most two decimals (e.g. 0.25%)"
+            ));
+        }
+        let h = whole
+            .parse::<u32>()
+            .ok()
+            .and_then(|w| w.checked_mul(100))
+            .and_then(|w| w.checked_add(format!("{part:0<2}").parse::<u32>().ok()?))
+            .ok_or_else(no)?;
+        match u16::try_from(h) {
+            Ok(h) if (Self::MIN_HUNDREDTHS..=Self::MAX_HUNDREDTHS).contains(&h) => {
+                Ok(Self::Percent(h))
+            }
+            _ => Err(format!(
+                "\"{text}\": a loss budget is {} % to {} % (or auto, or off)",
+                hundredths(Self::MIN_HUNDREDTHS),
+                hundredths(Self::MAX_HUNDREDTHS)
+            )),
+        }
+    }
+}
+
 /// The local side of a VLAN mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LocalVid {
@@ -1323,6 +1437,10 @@ pub struct Local {
     /// How single tunnels may run (peer site → its setting here); every
     /// other tunnel is [`TunnelPin::Auto`], which is never kept here.
     pub tunnel_modes: BTreeMap<SiteId, TunnelPin>,
+    /// The loss budgets of single tunnels (peer site → its budget here);
+    /// every other tunnel has [`LossBudget::Auto`], which is never kept
+    /// here.
+    pub loss_budgets: BTreeMap<SiteId, LossBudget>,
     /// Where this box reaches single peers (peer site → address), instead
     /// of at their address in the network: e.g. the public address of a
     /// router in front of a server that forwards its ports. Never synced
@@ -1443,6 +1561,20 @@ impl Local {
         }
     }
 
+    /// The loss budget of the tunnel to `peer`, as set here.
+    pub fn loss_budget(&self, peer: SiteId) -> LossBudget {
+        self.loss_budgets.get(&peer).copied().unwrap_or_default()
+    }
+
+    /// Sets the loss budget of the tunnel to `peer` (`auto` is no entry).
+    pub fn set_loss_budget(&mut self, peer: SiteId, budget: LossBudget) {
+        if budget == LossBudget::Auto {
+            self.loss_budgets.remove(&peer);
+        } else {
+            self.loss_budgets.insert(peer, budget);
+        }
+    }
+
     /// The address this box reaches `peer` at, as set here (`None`: its
     /// address in the network).
     pub fn tunnel_address(&self, peer: SiteId) -> Option<IpAddr> {
@@ -1470,8 +1602,8 @@ impl Local {
     }
 
     /// Follows a site that got another identity ([`Network::rekey`]): this
-    /// site itself, or the trunk, the mode and the address of the tunnel to
-    /// it.
+    /// site itself, or the trunk, the mode, the loss budget and the address
+    /// of the tunnel to it.
     pub fn rekey(&mut self, old: SiteId, new: SiteId) {
         if self.self_id == Some(old) {
             self.self_id = Some(new);
@@ -1481,6 +1613,9 @@ impl Local {
         }
         if let Some(mode) = self.tunnel_modes.remove(&old) {
             self.tunnel_modes.insert(new, mode);
+        }
+        if let Some(budget) = self.loss_budgets.remove(&old) {
+            self.loss_budgets.insert(new, budget);
         }
         if let Some(address) = self.tunnel_addresses.remove(&old) {
             self.tunnel_addresses.insert(new, address);

@@ -35,8 +35,11 @@ pub enum Command {
     /// Show the state of this site and its peers.
     ///
     /// This site, all known sites with role and link, the tunnel
-    /// neighbours, what the BPF programs counted (frames split, Packet Too
-    /// Big sent, frames dropped for the mappings), how they get at the
+    /// neighbours (each with what the pacer of its tunnel measures of the
+    /// TCP through it: rate, round trip, bytes in flight, connections, and
+    /// the retransmissions beside the loss budget; in `--json`: `pacer`),
+    /// what the BPF programs counted (frames split, Packet Too Big sent,
+    /// frames dropped for the mappings), how they get at the
     /// frames (directly or through helpers, why, and those that fell back),
     /// where they hang (TCX links or filters of cls_bpf, and why) and each
     /// program per interface and direction with what it does (in `--json`:
@@ -440,18 +443,20 @@ pub enum Command {
     /// `wanderlan settings control-port 52821 --confirm`,
     /// `wanderlan settings tunnel-mode hq nat`,
     /// `wanderlan settings tunnel-address hq 203.0.113.20`,
+    /// `wanderlan settings loss-budget hq 1%`,
     /// `wanderlan settings storm-vlan 20 5000`,
     /// `wanderlan settings priority 20 voice`.
     Settings {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
-        /// Its value, or "default" (the network's). For tunnel-mode and
-        /// tunnel-address: the site at the other end of the tunnel; for
-        /// storm-vlan and priority: the VLAN.
+        /// Its value, or "default" (the network's). For tunnel-mode,
+        /// tunnel-address and loss-budget: the site at the other end of the
+        /// tunnel; for storm-vlan and priority: the VLAN.
         value: Option<String>,
         /// For tunnel-mode: nat or auto; for tunnel-address: an IP address
-        /// or default; for storm-vlan: frames/s, off or default; for
-        /// priority: voice, video, bulk or default (without it: shown).
+        /// or default; for loss-budget: a share such as 1%, auto or off;
+        /// for storm-vlan: frames/s, off or default; for priority: voice,
+        /// video, bulk or default (without it: shown).
         mode: Option<String>,
         /// Print all settings as JSON.
         #[arg(long, conflicts_with_all = ["setting", "confirm", "dry_run", "timeout"])]
@@ -1034,6 +1039,10 @@ pub enum SettingName {
     /// default` its address in the network again. Only for its server or
     /// another server, in the family of the network; never synced.
     TunnelAddress,
+    /// The share of retransmitted segments the tunnel to a site may have:
+    /// `<site> 1%` (0.1 % to 10 %), `<site> auto` (0.5 %), `<site> off`
+    /// (only measured). The pacer of the tunnel holds its TCP to it.
+    LossBudget,
 }
 
 /// Whether a command line (without the program) that clap refuses is

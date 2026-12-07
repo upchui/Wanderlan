@@ -513,6 +513,26 @@ pub fn peer(frame: &mut Frame, app: &App, name: &str, vlan: Option<u16>, area: R
             Span::styled(shaper.text(), style),
         ]));
     }
+    if let Some(steering) = peer.pacer.as_ref().and_then(|p| p.steering_text()) {
+        // What the pacer does: one line (cut where it is too long).
+        lines.push(Line::from(vec![
+            label("Steering"),
+            Span::styled(steering, theme::dim()),
+        ]));
+    }
+    if let Some(pacer) = &peer.pacer {
+        // (A long line: wrapped below its label.)
+        let style = if pacer.note.is_some() {
+            theme::warn()
+        } else {
+            theme::dim()
+        };
+        let width = usize::from(inner.width.saturating_sub(15));
+        for (i, text) in format::wrap(&pacer.text(), width).into_iter().enumerate() {
+            let head = if i == 0 { label("Pacer") } else { label("") };
+            lines.push(Line::from(vec![head, Span::styled(text, style)]));
+        }
+    }
     if let Some(text) = peer.encryption_text() {
         // (What to open, in the overview and the status line.)
         let stuck = peer.wireguard_problem().is_some();

@@ -1297,7 +1297,8 @@ pub fn plan(desired: &Desired, actual: &Actual) -> Result<Vec<Change>, PlanError
         .filter(|name| !name.is_empty())
         .collect();
     let hook_changes = hooks::hook_changes(desired, actual, &going)?;
-    let shape_changes = shape::shape_changes(desired, actual, &going);
+    let shape_changes =
+        shape::shape_changes(desired, actual, &going, &crate::sys::pacer_fq::wanted());
     // The table `bridge wanderlan` holds nothing this version wants: what
     // older versions left there (the split horizon, MSS, DHCP and VLAN
     // rules of 1.1.x) goes. Not read, it stays.

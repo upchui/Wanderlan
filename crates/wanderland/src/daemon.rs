@@ -48,6 +48,8 @@ use wanderlan_core::sys::linux::LinuxSystem;
 use wanderlan_core::sys::nft::PortDir;
 use wanderlan_core::sys::nft_ip::LearnOps as _;
 use wanderlan_core::sys::observe::ObserveOps as _;
+use wanderlan_core::sys::pacer::PacerMaps;
+use wanderlan_core::sys::shape::{Owner, RootQdisc, ShapeState};
 use wanderlan_core::sys::tc::{Direction, TcOps as _};
 use wanderlan_core::sys::{LinkKind, NetOps as _};
 use wanderlan_core::topology::{self, ForwardingKey, TunnelKind};
@@ -155,6 +157,10 @@ struct Lineage {
 
 /// Name of the netlink connection among the background tasks.
 const NETLINK_TASK: &str = "netlink connection";
+
+/// The file in the state directory that keeps the edges of the laws of the
+/// tunnels over a restart ([`crate::pacer`]).
+const PACER_SEEDS: &str = "pacer.json";
 
 /// Inputs of the controller.
 #[derive(Debug)]
@@ -691,6 +697,16 @@ struct Controller {
     former_binds: Vec<(SocketAddr, Instant)>,
     /// The address the probes and the sync were given last.
     last_bind: Option<SocketAddr>,
+    /// What the box measures in its tunnels: fed with those of this
+    /// network.
+    pacer: crate::pacer::Pacer,
+    /// The tunnels fed to it after the last reconcile, by peer: what
+    /// changes between reconciles (a speed test, the round trip) is fed
+    /// every second.
+    pacer_fed: Vec<(SiteId, crate::pacer::PacerTunnel)>,
+    /// How often the pacer's wishes for fq on the tunnels of this network
+    /// had changed at the last reconcile ([`wanderlan_core::sys::pacer_fq`]).
+    fq_wishes: u64,
 }
 
 /// A network of the daemon: its controller and how to reach it.
@@ -710,6 +726,9 @@ struct Shared {
     vlan_rates: VlanRates,
     history: SharedHistory,
     reconcile_interval: u64,
+    /// What the box measures in the tunnels of every network
+    /// ([`crate::pacer`]).
+    pacer: crate::pacer::Pacer,
 }
 
 /// Runs the daemon until SIGTERM or SIGINT.
@@ -756,6 +775,18 @@ pub async fn run(args: Args) -> Result<()> {
     host.set_file_problems(problems);
     // One for the box: a new uplink makes every network reconcile.
     tasks.push(("link watch", crate::link_watch::spawn(&sys, host.clone())));
+    // The maps of the measuring, made once for the run before the programs
+    // of a tunnel need them (where that fails, why stays for the run), and
+    // the thread that reads them.
+    let maps = wanderlan_core::sys::pacer::kernel_maps();
+    if maps.is_ok() {
+        info!("The pacer measures the tunnels (its maps are made)");
+    }
+    // The edges of the tunnels' laws are kept over a restart.
+    let pacer = crate::pacer::spawn(
+        maps.map(|m| m as Arc<dyn PacerMaps>),
+        Some(args.state_dir.join(PACER_SEEDS)),
+    );
     let shared = Shared {
         sys,
         host: host.clone(),
@@ -763,6 +794,7 @@ pub async fn run(args: Args) -> Result<()> {
         vlan_rates,
         history,
         reconcile_interval: args.reconcile_interval.max(1),
+        pacer,
     };
     let mut networks: Vec<NetworkHandle> = Vec::new();
     for (name, tag) in found {
@@ -840,6 +872,9 @@ pub async fn run(args: Args) -> Result<()> {
     for network in networks {
         stopped(&network.name, network.task, aborted, STOP_ABORTED).await;
     }
+    // The programs of the tunnels measure no more before the teardown
+    // removes them.
+    stop_pacer(&shared.pacer, stop_by).await;
     let limit = STOP_TEARDOWN.min(stop_by.saturating_duration_since(Instant::now()));
     let mut connection = None;
     for (name, task) in tasks {
@@ -1031,6 +1066,9 @@ impl Controller {
             shared: BTreeMap::new(),
             former_binds: Vec::new(),
             last_bind: None,
+            pacer: shared.pacer.clone(),
+            pacer_fed: Vec::new(),
+            fq_wishes: 0,
         };
         let interval = shared.reconcile_interval;
         let task = tokio::spawn(ctl.run(inputs, probe_events, services, interval));
@@ -1184,6 +1222,7 @@ async fn remove_network(
     handle.task.abort();
     stopped(name, handle.task, Instant::now(), STOP_WAIT).await;
     registry.remove(name);
+    shared.pacer.feed(name, Vec::new());
     shared.host.remove_network(name).await;
     if let Err(e) = layout.remove(name) {
         report.problems.push(format!("{e:#}"));
@@ -1270,6 +1309,27 @@ async fn stopped(name: &str, task: JoinHandle<anyhow::Error>, aborted: Instant, 
             "Network \"{name}\" did not stop within {:.1} s",
             aborted.elapsed().as_secs_f64()
         );
+    }
+}
+
+/// How long the stop waits for the thread of the pacer at most: it ends
+/// its tick (a few map calls per tunnel, a read of all connections every
+/// 5 s) and writes the control of every tunnel once.
+const STOP_PACER: Duration = Duration::from_secs(2);
+
+/// Stops the thread of the pacer and waits until it cleared the measuring
+/// of every tunnel (at most [`STOP_PACER`], and not past `stop_by`), off the
+/// runtime: it blocks in system calls.
+async fn stop_pacer(pacer: &crate::pacer::Pacer, stop_by: Instant) {
+    let Some(thread) = pacer.stop() else {
+        return;
+    };
+    let limit = STOP_PACER.min(stop_by.saturating_duration_since(Instant::now()));
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(move || thread.join())).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(_))) => warn!("The thread of the pacer ended with a panic"),
+        Ok(Err(e)) => warn!("The pacer did not stop: {e}"),
+        Err(_) => warn!("The pacer did not stop within {} ms", limit.as_millis()),
     }
 }
 
@@ -2106,6 +2166,12 @@ impl Controller {
         }
         self.config = cfg;
         self.config_id += 1;
+        // No tunnels without a configuration (a reset): the pacer forgets
+        // them at once.
+        if self.config.is_none() {
+            self.pacer_fed.clear();
+            self.pacer.feed(&self.network, Vec::new());
+        }
         let new_peers = self.direct_peers();
         let now = Instant::now();
         for (id, addr) in old_peers {
@@ -3201,6 +3267,13 @@ impl Controller {
         for (peer, at) in due {
             self.tunnel_direct(peer, at).await;
         }
+        // The pacer: a speed test began or ended, the probes measured
+        // another round trip; a reconcile where it asks for fq anew, or no
+        // more.
+        self.refeed_pacer();
+        if wanderlan_core::sys::pacer_fq::generation(&self.network) != self.fq_wishes {
+            self.reconcile().await;
+        }
         // A peer that stopped measuring (gone, restarted).
         for (t, news) in self.tuning.values_mut() {
             if t.state == api::TuningState::Running && t.by_peer && news.elapsed() > TUNING_SILENT {
@@ -3530,6 +3603,8 @@ impl Controller {
             self.runtime.source6 = None;
             self.address_problem = None;
             self.clear_upnp(false);
+            self.pacer_fed.clear();
+            self.pacer.feed(&self.network, Vec::new());
             // What the box carries on its interfaces, for the warnings about
             // the trunk of a first configuration (`validate`).
             match self.sys.uplinks().await {
@@ -3602,6 +3677,9 @@ impl Controller {
             let peer = cfg.network.label(*peer);
             self.error_once(format!("No tunnel to site \"{peer}\": {reason}"));
         }
+        // The wishes of the pacer for fq as this round reads them: one that
+        // comes meanwhile makes the next (`every_second`).
+        self.fq_wishes = wanderlan_core::sys::pacer_fq::generation(&self.network);
         let applied = self
             .host
             .reconcile(&self.network, Some(desired.clone()), |c| {
@@ -3616,6 +3694,9 @@ impl Controller {
         self.waiting = applied.waiting;
         if applied.waiting {
             return Ok(Vec::new());
+        }
+        if let Some(links) = &applied.links {
+            self.feed_pacer(&cfg, &desired, links, applied.shape.as_ref());
         }
         let changes = applied.changes;
         // The peers this put into the WireGuard device of the network.
@@ -3710,6 +3791,100 @@ impl Controller {
         crate::tuning::want(&self.network, rps, under);
         self.calibrate_new_tunnels(&cfg, &desired);
         Ok(changes)
+    }
+
+    /// The tunnels of this network the pacer measures and steers: those
+    /// that are up, with the index of their interface and their root qdisc
+    /// as the reconcile left them (`links`, `shape`: whether wanderlan's fq
+    /// paces it, or why it cannot), their loss budget, MSS and shaper. One
+    /// down or gone is left out: its entries go.
+    fn feed_pacer(
+        &mut self,
+        cfg: &Config,
+        desired: &desired::Desired,
+        links: &[wanderlan_core::sys::LinkState],
+        shape: Option<&ShapeState>,
+    ) {
+        self.pacer_fed = desired
+            .tunnels
+            .iter()
+            .filter(|t| t.enabled)
+            .filter_map(|t| {
+                let link = links.iter().find(|l| l.name == t.name)?;
+                let root = shape.and_then(|s| s.roots.get(&link.index));
+                let owner = root.map(RootQdisc::owner);
+                let unpaced = match root {
+                    Some(root) if owner == Some(Owner::Foreign) => Some(format!(
+                        "a root qdisc of someone else is on it ({})",
+                        root.describe()
+                    )),
+                    _ if owner == Some(Owner::Fq) => None,
+                    _ => shape.and_then(|s| s.fq_unavailable.clone()),
+                };
+                // The MSS its TCP is clamped to (the same both ways).
+                let mss = desired
+                    .mss
+                    .iter()
+                    .find(|r| r.port == t.name && !r.ipv6)
+                    .map_or(crate::pacer::MSS_DEFAULT, |r| u32::from(r.mss));
+                let tunnel = crate::pacer::PacerTunnel {
+                    device: t.name.clone(),
+                    ifindex: link.index,
+                    peer: t.peer_name.clone(),
+                    budget: cfg.local.loss_budget(t.peer),
+                    mss,
+                    line: None,
+                    rtt: None,
+                    shaped: t.shape.is_some(),
+                    testing: false,
+                    paced: owner == Some(Owner::Fq),
+                    unpaced,
+                };
+                Some((t.peer, tunnel))
+            })
+            .collect();
+        self.refeed_pacer();
+    }
+
+    /// The tunnels fed after the last reconcile, with what changes between
+    /// reconciles: a speed test or calibration through it, the round trip
+    /// of the probes (the least of the recent ones), the rate of its line
+    /// as the last speed test measured it (TCP from here to the peer over
+    /// the transport: a little more than fits through the tunnel).
+    #[allow(clippy::cast_precision_loss)]
+    fn refeed_pacer(&self) {
+        let tunnels = {
+            let probes = self.probes.read().ok();
+            let tests = self.speedtests.lock().ok();
+            self.pacer_fed
+                .iter()
+                .map(|(peer, tunnel)| {
+                    let rtt = probes
+                        .as_ref()
+                        .and_then(|t| t.get(peer)?.rtt_stats())
+                        .map(|s| s.min_ms / 1e3);
+                    let line = tests
+                        .as_ref()
+                        .and_then(|t| t.get(peer))
+                        .and_then(|(test, _)| {
+                            test.runs
+                                .iter()
+                                .filter(|r| r.up && r.frame.is_none() && r.error.is_none())
+                                .map(|r| r.bits_per_second)
+                                .max()
+                        })
+                        .filter(|bps| *bps > 0)
+                        .map(|bps| bps as f64 / 8.0);
+                    crate::pacer::PacerTunnel {
+                        rtt,
+                        line,
+                        testing: self.measuring(*peer),
+                        ..tunnel.clone()
+                    }
+                })
+                .collect()
+        };
+        self.pacer.feed(&self.network, tunnels);
     }
 
     /// The breakouts with UPnP whose router end is in place, for the gateway

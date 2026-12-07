@@ -18,7 +18,7 @@ expression: render(&app)
 "│ │                  the other servers (those of a server: w in VLANs, t)    █ │"
 "│ │ Own VLANs                                                                █ │"
 "│ │                  its trunk and its own clients only, never its server;   █ │"
-"│ │                  empty: none                                             █ │"
+"│ │                  empty: none                                             ║ │"
 "│ │ Tunnel from here < nat >  2 choices                                      ║ │"
 "└ │                  this box's tunnel to it: auto (direct where the other   ║ ┘"
 "  │                  end is reached, else through NAT) or nat (always        ║  "
