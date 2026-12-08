@@ -636,6 +636,16 @@ struct Controller {
     /// When the reconciles put the peers of the lanes into their devices,
     /// by (peer, lane).
     lane_set: BTreeMap<(SiteId, u8), Instant>,
+    /// The health of the lanes (see `crate::lanes`).
+    lane_health: crate::lanes::LaneHealth,
+    /// The tunnels whose lanes a failure rule switched off, until when and
+    /// why.
+    lane_paused: BTreeMap<SiteId, (Instant, String)>,
+    /// The lanes the rule of weak lanes found weak (`crate::lanes::weak`):
+    /// no new flows until a re-roll. Fed by the pacer's lane laws.
+    lane_weak: BTreeMap<(SiteId, u8), crate::lanes::Weak>,
+    /// The re-rolls of the lanes' ports on the wire.
+    lane_rerolls: crate::lanes::Rerolls,
     /// A push to the uplink is running.
     pushing: bool,
     /// The tunnels this site sends keepalives through.
@@ -1049,6 +1059,10 @@ impl Controller {
             wg_watch_next: Instant::now(),
             lane_failure: None,
             lane_set: BTreeMap::new(),
+            lane_health: crate::lanes::LaneHealth::default(),
+            lane_paused: BTreeMap::new(),
+            lane_weak: BTreeMap::new(),
+            lane_rerolls: crate::lanes::Rerolls::default(),
             pushing: false,
             keepalive: keepalive_tx,
             switch_check: switch_tx,

@@ -1,0 +1,897 @@
+//! The WireGuard lanes of the encrypted tunnels, as the daemon follows
+//! them ([`wanderlan_core::lanes`]): their health (which lanes take new
+//! flows), the two rules that switch the lanes of a tunnel off for a while,
+//! the choice of the ports the lanes take on the wire, the rule that finds
+//! a weak lane, and the file that keeps the chosen ports over a restart.
+//! All of it pure: the daemon feeds it what it reads.
+// The port trials and the pacer's lane laws feed the choice of ports, the
+// rule of weak lanes and the re-rolls; until they are built only the tests
+// use them.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use wanderlan_core::identity::SiteId;
+use wanderlan_core::lanes::Role;
+
+/// A session older than this carries no data (WireGuard's
+/// REJECT_AFTER_TIME): a lane is admitted on a younger handshake only.
+pub const ADMIT: Duration = Duration::from_secs(180);
+/// Rule A: a lane that sent more than [`STALL_BYTES`] since it last
+/// received, and received nothing for this long since: stalled. A peer that
+/// gets data answers within 10 s, with a keepalive at least.
+pub const STALL_AFTER: Duration = Duration::from_secs(15);
+/// Rule A: what a lane sends in [`STALL_AFTER`] without data (its own
+/// keepalives, unanswered initiations) stays below this.
+pub const STALL_BYTES: u64 = 512;
+/// Rule B: a lane whose last handshake is older than this: stalled (an
+/// idle lane renews its session by about 205 s).
+pub const HANDSHAKE_MAX: Duration = Duration::from_secs(240);
+/// The lane client takes a lane that waits this long for its first
+/// handshake while lane 0 runs as a failure ("no handshake").
+pub const FIRST_HANDSHAKE: Duration = Duration::from_secs(60);
+/// The lane server takes this many changes of lane 0's endpoint within
+/// [`ROAM_WINDOW`] while lanes are agreed as a failure ("lane 0 roams"): a
+/// lane handshake that lost its mark on the way reached lane 0.
+pub const ROAMS: usize = 3;
+/// See [`ROAMS`].
+pub const ROAM_WINDOW: Duration = Duration::from_secs(60);
+/// How long the two failure rules switch the lanes of a tunnel off.
+pub const FAILURE_PAUSE: Duration = Duration::from_secs(30 * 60);
+
+/// The state of a lane (1 on) of a tunnel; lane 0 has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneState {
+    /// Its peer was put into its device; no handshake since.
+    Waiting,
+    /// It shook hands and carries new flows.
+    Up,
+    /// It stopped carrying (rules A to C) until its next handshake.
+    Stalled,
+}
+
+impl LaneState {
+    /// As the status says it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Up => "up",
+            Self::Stalled => "stalled",
+        }
+    }
+}
+
+/// What the daemon read of one lane peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneSample {
+    /// The lane device is there and up.
+    pub device_up: bool,
+    /// How long ago its last handshake was (`None`: none).
+    pub handshake_ago: Option<Duration>,
+    /// Its WireGuard counters.
+    pub rx: u64,
+    pub tx: u64,
+}
+
+/// Why the lanes of a tunnel are switched off for [`FAILURE_PAUSE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// At the lane client: a lane waited [`FIRST_HANDSHAKE`] for its first
+    /// handshake while lane 0 ran.
+    NoHandshake(u8),
+    /// At the lane server: lane 0's endpoint changed [`ROAMS`] times within
+    /// [`ROAM_WINDOW`].
+    Lane0Roams,
+}
+
+impl Failure {
+    /// Why, for the status and the log.
+    pub fn reason(self) -> String {
+        match self {
+            Self::NoHandshake(lane) => format!(
+                "lane {lane} got no WireGuard handshake within {} s while lane 0 runs (the path or the other end drops or changes the marked packets)",
+                FIRST_HANDSHAKE.as_secs()
+            ),
+            Self::Lane0Roams => format!(
+                "lane 0 moved {ROAMS} times within {} s (the path changes the reserved bytes of WireGuard's packets)",
+                ROAM_WINDOW.as_secs()
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Track {
+    state: LaneState,
+    /// When it was set (Waiting) or stalled (Stalled): a handshake after
+    /// that admits it.
+    since: Instant,
+    /// When its peer was set.
+    set_at: Instant,
+    /// The rx counter when it last grew, the tx counter then, and when.
+    rx: u64,
+    tx_at_rx: u64,
+    rx_at: Instant,
+    /// Since when tx is [`STALL_BYTES`] past `tx_at_rx`.
+    over_since: Option<Instant>,
+}
+
+/// The health of the lanes of every tunnel, by (peer, lane).
+#[derive(Debug, Default)]
+pub struct LaneHealth {
+    lanes: BTreeMap<(SiteId, u8), Track>,
+    /// Lane 0's endpoints at the lane server, by peer: when it changed.
+    roams: BTreeMap<SiteId, (Option<SocketAddr>, VecDeque<Instant>)>,
+}
+
+/// One round of [`LaneHealth::tick`]: whether the live lanes changed, and
+/// the failures found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Tick {
+    pub changed: bool,
+    pub failures: Vec<(SiteId, Failure)>,
+}
+
+/// What [`LaneHealth::tick`] takes of one tunnel with lanes.
+#[derive(Debug, Clone)]
+pub struct TunnelSample {
+    pub role: Role,
+    /// Lane 0 had a handshake within [`ADMIT`].
+    pub lane0_up: bool,
+    /// Lane 0's endpoint as its device shows it.
+    pub lane0_endpoint: Option<SocketAddr>,
+    /// Its lane peers (1 on) in their devices: when each was set, and what
+    /// was read (`None`: the device or the peer is not there).
+    pub lanes: BTreeMap<u8, (Instant, Option<LaneSample>)>,
+}
+
+impl LaneHealth {
+    /// Takes what was read of every tunnel with lanes at `now`; lanes and
+    /// tunnels not in `tunnels` are forgotten.
+    pub fn tick(&mut self, now: Instant, tunnels: &BTreeMap<SiteId, TunnelSample>) -> Tick {
+        let before = self.live();
+        let mut failures = Vec::new();
+        self.lanes.retain(|(peer, lane), _| {
+            tunnels
+                .get(peer)
+                .is_some_and(|t| t.lanes.contains_key(lane))
+        });
+        self.roams.retain(|peer, _| tunnels.contains_key(peer));
+        for (peer, t) in tunnels {
+            for (lane, (set_at, sample)) in &t.lanes {
+                let key = (*peer, *lane);
+                let track = self.lanes.entry(key).or_insert_with(|| Track {
+                    state: LaneState::Waiting,
+                    since: *set_at,
+                    set_at: *set_at,
+                    rx: 0,
+                    tx_at_rx: 0,
+                    rx_at: now,
+                    over_since: None,
+                });
+                // Set anew (a reset, a re-made device): waits again.
+                if track.set_at != *set_at {
+                    *track = Track {
+                        state: LaneState::Waiting,
+                        since: *set_at,
+                        set_at: *set_at,
+                        rx: 0,
+                        tx_at_rx: 0,
+                        rx_at: now,
+                        over_since: None,
+                    };
+                }
+                step(track, now, sample.as_ref());
+                if t.role == Role::Client
+                    && t.lane0_up
+                    && track.state == LaneState::Waiting
+                    && now.saturating_duration_since(track.set_at) >= FIRST_HANDSHAKE
+                {
+                    failures.push((*peer, Failure::NoHandshake(*lane)));
+                }
+            }
+            if t.role == Role::Server {
+                let (last, changes) = self
+                    .roams
+                    .entry(*peer)
+                    .or_insert_with(|| (t.lane0_endpoint, VecDeque::new()));
+                if t.lane0_endpoint.is_some() && *last != t.lane0_endpoint {
+                    if last.is_some() {
+                        changes.push_back(now);
+                    }
+                    *last = t.lane0_endpoint;
+                }
+                while changes
+                    .front()
+                    .is_some_and(|at| now.saturating_duration_since(*at) > ROAM_WINDOW)
+                {
+                    changes.pop_front();
+                }
+                if changes.len() >= ROAMS {
+                    changes.clear();
+                    failures.push((*peer, Failure::Lane0Roams));
+                }
+            }
+        }
+        failures.dedup_by_key(|(peer, _)| *peer);
+        Tick {
+            changed: self.live() != before,
+            failures,
+        }
+    }
+
+    /// The lanes (beyond 0) of each tunnel that take new flows.
+    pub fn live(&self) -> BTreeMap<SiteId, BTreeSet<u8>> {
+        let mut out: BTreeMap<SiteId, BTreeSet<u8>> = BTreeMap::new();
+        for ((peer, lane), t) in &self.lanes {
+            if t.state == LaneState::Up {
+                out.entry(*peer).or_default().insert(*lane);
+            }
+        }
+        out
+    }
+
+    /// The state of lane `lane` of the tunnel to `peer`.
+    pub fn state(&self, peer: SiteId, lane: u8) -> Option<LaneState> {
+        self.lanes.get(&(peer, lane)).map(|t| t.state)
+    }
+}
+
+/// One step of the state of a lane.
+fn step(t: &mut Track, now: Instant, sample: Option<&LaneSample>) {
+    // Rule C: the device or the peer is gone, or down.
+    let Some(s) = sample.filter(|s| s.device_up) else {
+        if t.state == LaneState::Up {
+            t.state = LaneState::Stalled;
+            t.since = now;
+        }
+        return;
+    };
+    let shook = |after: Instant| {
+        s.handshake_ago
+            .is_some_and(|ago| ago < ADMIT && now.checked_sub(ago).is_some_and(|at| at > after))
+    };
+    if s.rx != t.rx || s.rx < t.rx {
+        t.rx = s.rx;
+        t.tx_at_rx = s.tx;
+        t.rx_at = now;
+        t.over_since = None;
+    } else if s.tx > t.tx_at_rx.saturating_add(STALL_BYTES) && t.over_since.is_none() {
+        t.over_since = Some(now);
+    }
+    match t.state {
+        LaneState::Waiting | LaneState::Stalled => {
+            if shook(t.since) {
+                t.state = LaneState::Up;
+                t.rx_at = now;
+                t.tx_at_rx = s.tx;
+                t.over_since = None;
+            }
+        }
+        LaneState::Up => {
+            let a = t
+                .over_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= STALL_AFTER);
+            let b = s.handshake_ago.is_none_or(|ago| ago > HANDSHAKE_MAX);
+            if a || b {
+                t.state = LaneState::Stalled;
+                t.since = now;
+            }
+        }
+    }
+}
+
+/// The trial of one candidate port on the wire (by the server's count and
+/// the pings it reflected; [`crate::speedtest`] runs it).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Trial {
+    /// The source port the client sent from.
+    pub port: u16,
+    /// What arrived, bit/s (after the warm-up).
+    pub score_bps: f64,
+    /// Share of the packets lost, 0 to 1.
+    pub loss: f64,
+    /// The base round trip (median of the pings before the burst), ms.
+    pub base_rtt_ms: f64,
+    /// The source port the server saw (after the client's NAT).
+    pub outside_port: u16,
+}
+
+/// The ports [`choose`] took for lanes 1 on, and why fewer where so.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    /// In lane order (lane 1 first): the latency lane, where taken, then
+    /// the bulk lanes.
+    pub ports: Vec<u16>,
+    /// Lane 0 is the lane of the lowest round trip (no latency lane taken).
+    pub lane0_latency: bool,
+    pub fewer: Option<String>,
+}
+
+/// A loss above this drops a candidate.
+pub const TRIAL_LOSS_MAX: f64 = 0.5;
+
+/// δ of the round trips: what counts as near (2 ms or 8 % of the round
+/// trip, the larger).
+pub fn near_ms(base_rtt_ms: f64) -> f64 {
+    (0.08 * base_rtt_ms).max(2.0)
+}
+
+/// The ports for `slots` lanes beyond lane 0 from the trials of the
+/// candidates and of lane 0 (its own port, the baseline): candidates with
+/// a loss over [`TRIAL_LOSS_MAX`] go, as do those whose outside port is
+/// that of another candidate or of lane 0 (a NAT that maps them onto one
+/// 5-tuple; fewer than two distinct outside ports left: no lane). Of those
+/// left with at least half the best score, the one with the lowest round
+/// trip is the latency lane, unless lane 0's round trip is near it; the
+/// bulk lanes are those with at least 0.9 of the best score, the lowest
+/// round trips first, those not near the lowest after the others in the
+/// order of their score.
+pub fn choose(trials: &[Trial], lane0: &Trial, slots: usize) -> Choice {
+    let none = |why: &str| Choice {
+        ports: Vec::new(),
+        lane0_latency: true,
+        fewer: Some(why.to_string()),
+    };
+    let mut outside: BTreeMap<u16, usize> = BTreeMap::new();
+    for t in trials.iter().chain(std::iter::once(lane0)) {
+        *outside.entry(t.outside_port).or_default() += 1;
+    }
+    if outside.len() < 2 {
+        return none("the NAT in front of this site maps its ports to one");
+    }
+    let ok: Vec<&Trial> = trials
+        .iter()
+        .filter(|t| t.loss <= TRIAL_LOSS_MAX && outside[&t.outside_port] == 1)
+        .collect();
+    let best = ok
+        .iter()
+        .map(|t| t.score_bps)
+        .chain(std::iter::once(lane0.score_bps))
+        .fold(0.0, f64::max);
+    if ok.is_empty() || best <= 0.0 {
+        return none("no other port of the path carries anything");
+    }
+    let mut ports = Vec::new();
+    // The latency lane.
+    let latency = ok
+        .iter()
+        .filter(|t| t.score_bps >= 0.5 * best)
+        .min_by(|a, b| a.base_rtt_ms.total_cmp(&b.base_rtt_ms));
+    let lane0_latency =
+        latency.is_none_or(|l| lane0.base_rtt_ms <= l.base_rtt_ms + near_ms(l.base_rtt_ms));
+    if let Some(l) = latency.filter(|_| !lane0_latency) {
+        ports.push(l.port);
+    }
+    // The bulk lanes.
+    let mut fast: Vec<&Trial> = ok
+        .iter()
+        .copied()
+        .filter(|t| t.score_bps >= 0.9 * best && !ports.contains(&t.port))
+        .collect();
+    let least = fast
+        .iter()
+        .map(|t| t.base_rtt_ms)
+        .fold(f64::INFINITY, f64::min);
+    let (mut close, mut far): (Vec<&Trial>, Vec<&Trial>) = fast
+        .drain(..)
+        .partition(|t| t.base_rtt_ms <= least + near_ms(least));
+    close.sort_by(|a, b| a.base_rtt_ms.total_cmp(&b.base_rtt_ms));
+    far.sort_by(|a, b| b.score_bps.total_cmp(&a.score_bps));
+    ports.extend(close.iter().chain(far.iter()).map(|t| t.port));
+    ports.truncate(slots);
+    let fewer = (ports.len() < slots).then(|| "no other port of the path is fast".to_string());
+    Choice {
+        ports,
+        lane0_latency,
+        fewer,
+    }
+}
+
+/// What the weak rule reads of one lane over its window (30 s, of the
+/// round trips 5 min).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaneWindow {
+    pub lane: u8,
+    /// Bytes of TCP it carried.
+    pub bytes: u64,
+    /// Its share of lost segments, 0 to 1.
+    pub loss: f64,
+    /// Its law's bandwidth estimate (bit/s) and edge rate (W_hi / R_min),
+    /// over the seconds both it and the best lane were busy; `None`: not
+    /// known.
+    pub bhat_bps: Option<f64>,
+    pub edge_bps: Option<f64>,
+    /// Seconds in which it and the best lane were busy together.
+    pub busy_together_secs: u64,
+    /// Its least round trip over the window, ms.
+    pub rtt_min_ms: Option<f64>,
+    /// Seconds its least round trip stayed above that of the latency lane
+    /// by [`RTT_GROWN_MS`] or 20 %, the larger.
+    pub rtt_above_secs: u64,
+}
+
+/// A lane carried this much TCP in its window to be judged.
+pub const WEAK_BYTES: u64 = 5_000_000;
+/// The share of the best lane below which a lane's law settled.
+pub const WEAK_SHARE: f64 = 0.75;
+/// How long both must have been busy for that.
+pub const WEAK_BUSY_SECS: u64 = 60;
+/// What a round trip must grow by (or 20 %) for [`WEAK_RTT_SECS`].
+pub const RTT_GROWN_MS: f64 = 5.0;
+/// See [`RTT_GROWN_MS`].
+pub const WEAK_RTT_SECS: u64 = 300;
+
+/// Why a lane is weak (its score drops to 0 and a re-roll is due).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weak {
+    /// It loses over the budget where another busy lane does not.
+    Loss,
+    /// Its law settled clearly below the best lane's.
+    Slow,
+    /// Its base round trip grew.
+    Rtt,
+}
+
+/// Which lanes (1 on) of a tunnel are weak, by the windows of its lanes
+/// (lane 0 included: it is judged against, never weak itself), the
+/// tunnel's loss budget (a share), and its latency lane.
+pub fn weak(lanes: &[LaneWindow], budget: f64, latency_lane: u8) -> BTreeMap<u8, Weak> {
+    let busy: Vec<&LaneWindow> = lanes.iter().filter(|l| l.bytes >= WEAK_BYTES).collect();
+    let best_bhat = busy.iter().filter_map(|l| l.bhat_bps).fold(0.0, f64::max);
+    let best_edge = busy.iter().filter_map(|l| l.edge_bps).fold(0.0, f64::max);
+    let mut out = BTreeMap::new();
+    for l in busy.iter().filter(|l| l.lane > 0) {
+        let lossy = l.loss > (2.0 * budget).max(budget + 0.005)
+            && busy.iter().any(|o| o.lane != l.lane && o.loss <= budget);
+        let slow = l.busy_together_secs >= WEAK_BUSY_SECS
+            && l.bhat_bps.is_some_and(|b| b < WEAK_SHARE * best_bhat)
+            && l.edge_bps.is_some_and(|e| e < WEAK_SHARE * best_edge);
+        let grown = l.lane != latency_lane && l.rtt_above_secs >= WEAK_RTT_SECS;
+        if lossy {
+            out.insert(l.lane, Weak::Loss);
+        } else if slow {
+            out.insert(l.lane, Weak::Slow);
+        } else if grown {
+            out.insert(l.lane, Weak::Rtt);
+        }
+    }
+    out
+}
+
+/// The least time between two re-rolls of a lane.
+pub const REROLL_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Re-rolls of a lane in a row without a better port before a pause.
+pub const REROLLS_IN_VAIN: u32 = 3;
+/// The pause then.
+pub const REROLL_PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
+/// A new port must score this much more than the current one.
+pub const REROLL_GAIN: f64 = 1.15;
+
+/// The re-rolls of the lanes, by (peer, lane).
+#[derive(Debug, Default)]
+pub struct Rerolls {
+    lanes: BTreeMap<(SiteId, u8), RerollTrack>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RerollTrack {
+    last: Option<Instant>,
+    in_vain: u32,
+    paused_until: Option<Instant>,
+    total: u32,
+}
+
+impl Rerolls {
+    /// A re-roll of lane `lane` of the tunnel to `peer` may start now.
+    pub fn may(&self, peer: SiteId, lane: u8, now: Instant) -> bool {
+        self.lanes.get(&(peer, lane)).is_none_or(|t| {
+            t.paused_until.is_none_or(|until| now >= until)
+                && t.last
+                    .is_none_or(|at| now.saturating_duration_since(at) >= REROLL_EVERY)
+        })
+    }
+
+    /// A re-roll ran: `better` where the lane took a new port.
+    pub fn ran(&mut self, peer: SiteId, lane: u8, now: Instant, better: bool) {
+        let t = self.lanes.entry((peer, lane)).or_default();
+        t.last = Some(now);
+        t.total += 1;
+        if better {
+            t.in_vain = 0;
+        } else {
+            t.in_vain += 1;
+            if t.in_vain >= REROLLS_IN_VAIN {
+                t.in_vain = 0;
+                t.paused_until = Some(now + REROLL_PAUSE);
+            }
+        }
+    }
+
+    /// How many re-rolls the lane had.
+    pub fn count(&self, peer: SiteId, lane: u8) -> u32 {
+        self.lanes.get(&(peer, lane)).map_or(0, |t| t.total)
+    }
+}
+
+/// A re-roll's verdict: the best of `trials` (in the order of [`choose`]
+/// for one slot) replaces `current` where it scores [`REROLL_GAIN`] more,
+/// or for a lane weak by its round trip where its round trip is lower by
+/// [`near_ms`] at 0.9 of the score; `None`: the lane keeps its port.
+pub fn reroll(current: &Trial, trials: &[Trial], weak: Weak) -> Option<u16> {
+    let best = trials
+        .iter()
+        .filter(|t| t.port != current.port && t.loss <= TRIAL_LOSS_MAX)
+        .max_by(|a, b| a.score_bps.total_cmp(&b.score_bps))?;
+    let gain = best.score_bps >= REROLL_GAIN * current.score_bps;
+    let lower = weak == Weak::Rtt
+        && best.score_bps >= 0.9 * current.score_bps
+        && best.base_rtt_ms + near_ms(current.base_rtt_ms) <= current.base_rtt_ms;
+    (gain || lower).then_some(best.port)
+}
+
+/// The chosen ports of the lanes, kept over a restart (`lanes.json` beside
+/// the pacer's seeds): a port younger than [`PORTS_MAX_AGE`] is taken
+/// again without a trial.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PortsFile {
+    /// By the peer's identity (its fingerprint).
+    #[serde(default)]
+    pub peers: BTreeMap<String, Vec<KeptPort>>,
+}
+
+/// One lane's port on the wire as kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptPort {
+    pub lane: u8,
+    pub port: u16,
+    /// Its trial's score, bit/s, and base round trip, ms.
+    #[serde(default)]
+    pub score_bps: f64,
+    #[serde(default)]
+    pub base_rtt_ms: f64,
+    /// When it was chosen, seconds since the Unix epoch.
+    pub t: u64,
+}
+
+/// How long a kept port is taken again.
+pub const PORTS_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+impl PortsFile {
+    /// The ports of the tunnel to `peer` (by its fingerprint) still young
+    /// enough at `now` (seconds since the epoch), by lane.
+    pub fn young(&self, peer: &str, now: u64) -> BTreeMap<u8, u16> {
+        self.peers
+            .get(peer)
+            .into_iter()
+            .flatten()
+            .filter(|k| now.saturating_sub(k.t) < PORTS_MAX_AGE.as_secs())
+            .map(|k| (k.lane, k.port))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEER: SiteId = SiteId::from_bytes([9; 32]);
+
+    fn sample(handshake: Option<u64>, rx: u64, tx: u64) -> Option<LaneSample> {
+        Some(LaneSample {
+            device_up: true,
+            handshake_ago: handshake.map(Duration::from_secs),
+            rx,
+            tx,
+        })
+    }
+
+    fn tunnel(
+        role: Role,
+        set: Instant,
+        lane1: Option<LaneSample>,
+    ) -> BTreeMap<SiteId, TunnelSample> {
+        [(
+            PEER,
+            TunnelSample {
+                role,
+                lane0_up: true,
+                lane0_endpoint: None,
+                lanes: [(1, (set, lane1))].into(),
+            },
+        )]
+        .into()
+    }
+
+    #[test]
+    fn a_lane_is_admitted_by_a_handshake_after_it_was_set_and_stalls_by_its_counters() {
+        let t0 = Instant::now();
+        let mut h = LaneHealth::default();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // A handshake from before it was set does not count.
+        let tick = h.tick(at(10), &tunnel(Role::Server, at(5), sample(Some(6), 0, 0)));
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Waiting));
+        assert!(!tick.changed);
+        // One after: up.
+        let tick = h.tick(
+            at(12),
+            &tunnel(Role::Server, at(5), sample(Some(1), 100, 100)),
+        );
+        assert!(tick.changed);
+        assert_eq!(h.live(), [(PEER, [1].into())].into());
+        // Sending without hearing back: stalled 15 s after it passed 512 B.
+        h.tick(
+            at(14),
+            &tunnel(Role::Server, at(5), sample(Some(3), 100, 10_000)),
+        );
+        h.tick(
+            at(20),
+            &tunnel(Role::Server, at(5), sample(Some(9), 100, 20_000)),
+        );
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Up));
+        let tick = h.tick(
+            at(30),
+            &tunnel(Role::Server, at(5), sample(Some(19), 100, 30_000)),
+        );
+        assert!(tick.changed);
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Stalled));
+        // A new handshake brings it back.
+        h.tick(
+            at(40),
+            &tunnel(Role::Server, at(5), sample(Some(2), 200, 30_100)),
+        );
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Up));
+    }
+
+    #[test]
+    fn a_flow_after_a_quiet_hour_is_no_stall_and_an_idle_lane_stalls_only_by_its_handshake() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut h = LaneHealth::default();
+        h.tick(at(1), &tunnel(Role::Server, at(0), sample(Some(0), 10, 10)));
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Up));
+        // An hour without traffic, renewing its session (rule B holds).
+        h.tick(
+            at(3600),
+            &tunnel(Role::Server, at(0), sample(Some(100), 10, 10)),
+        );
+        // Then a flow: sent and answered within a few seconds.
+        h.tick(
+            at(3602),
+            &tunnel(Role::Server, at(0), sample(Some(102), 10, 50_000)),
+        );
+        h.tick(
+            at(3610),
+            &tunnel(Role::Server, at(0), sample(Some(110), 40_000, 90_000)),
+        );
+        h.tick(
+            at(3625),
+            &tunnel(Role::Server, at(0), sample(Some(125), 80_000, 130_000)),
+        );
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Up));
+        // Rule B: no handshake for more than 240 s.
+        h.tick(
+            at(3900),
+            &tunnel(Role::Server, at(0), sample(Some(241), 80_000, 130_000)),
+        );
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Stalled));
+    }
+
+    #[test]
+    fn a_lane_whose_device_went_stalls_at_once() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut h = LaneHealth::default();
+        h.tick(at(1), &tunnel(Role::Server, at(0), sample(Some(0), 0, 0)));
+        let tick = h.tick(at(3), &tunnel(Role::Server, at(0), None));
+        assert!(tick.changed);
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Stalled));
+        assert!(h.live().is_empty());
+    }
+
+    #[test]
+    fn the_lane_client_gives_up_lanes_without_a_first_handshake_and_the_server_a_roaming_lane_0() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut h = LaneHealth::default();
+        let tick = h.tick(at(59), &tunnel(Role::Client, at(0), sample(None, 0, 444)));
+        assert!(tick.failures.is_empty());
+        let tick = h.tick(at(60), &tunnel(Role::Client, at(0), sample(None, 0, 592)));
+        assert_eq!(tick.failures, [(PEER, Failure::NoHandshake(1))]);
+        // The lane server never takes it so (it waits for the client).
+        let mut h = LaneHealth::default();
+        let tick = h.tick(at(600), &tunnel(Role::Server, at(0), sample(None, 0, 0)));
+        assert!(tick.failures.is_empty());
+        // Lane 0 at the server moves between two places: 3 times in 60 s.
+        let mut roam = |s: u64, port: u16| {
+            let mut t = tunnel(Role::Server, at(0), sample(Some(1), 0, 0));
+            t.get_mut(&PEER).unwrap().lane0_endpoint =
+                Some(SocketAddr::from(([192, 0, 2, 1], port)));
+            h.tick(at(s), &t).failures
+        };
+        assert!(roam(1, 1000).is_empty());
+        assert!(roam(10, 2000).is_empty());
+        assert!(roam(20, 1000).is_empty());
+        assert_eq!(roam(30, 2000), [(PEER, Failure::Lane0Roams)]);
+        // Once a minute is no failure.
+        assert!(roam(100, 1000).is_empty());
+        assert!(roam(170, 2000).is_empty());
+        assert!(roam(240, 1000).is_empty());
+    }
+
+    fn trial(port: u16, mbit: f64, loss: f64, rtt: f64) -> Trial {
+        Trial {
+            port,
+            score_bps: mbit * 1e6,
+            loss,
+            base_rtt_ms: rtt,
+            outside_port: port,
+        }
+    }
+
+    #[test]
+    fn the_fast_ports_with_the_lowest_round_trip_become_lanes() {
+        // The real line's spread: one slow port, the others fast, round
+        // trips 24 or 29 ms.
+        let lane0 = trial(51823, 260.0, 0.3, 28.0);
+        let trials = [
+            trial(61001, 255.0, 0.35, 24.0),
+            trial(61002, 370.0, 0.07, 29.0),
+            trial(61003, 366.0, 0.08, 24.2),
+            trial(61004, 369.0, 0.10, 24.5),
+            trial(61005, 340.0, 0.15, 23.9),
+            trial(61006, 120.0, 0.60, 23.0),
+        ];
+        let c = choose(&trials, &lane0, 3);
+        // The latency lane: the least round trip at half the best score
+        // or more (lane 0 is 4 ms slower), then the fast ones near the
+        // least round trip.
+        assert_eq!(c.ports, [61005, 61003, 61004]);
+        assert!(!c.lane0_latency && c.fewer.is_none());
+        // Lane 0 near the least round trip: no latency lane.
+        let low0 = trial(51823, 260.0, 0.3, 24.0);
+        let c = choose(&trials, &low0, 3);
+        assert!(c.lane0_latency);
+        assert_eq!(c.ports, [61005, 61003, 61004]);
+        // Fewer fast ports than lanes.
+        let c = choose(&trials[..2], &low0, 3);
+        assert_eq!(c.ports, [61002]);
+        assert!(c.fewer.is_some());
+    }
+
+    #[test]
+    fn ports_a_nat_maps_onto_one_are_no_lanes() {
+        let lane0 = Trial {
+            outside_port: 40000,
+            ..trial(51823, 300.0, 0.1, 24.0)
+        };
+        let same: Vec<Trial> = (0..4)
+            .map(|i| Trial {
+                outside_port: 40000,
+                ..trial(61000 + i, 300.0, 0.1, 24.0)
+            })
+            .collect();
+        let c = choose(&same, &lane0, 3);
+        assert!(c.ports.is_empty() && c.fewer.unwrap().contains("NAT"));
+        // Two that share one outside port drop out, the rest stays.
+        let mut mixed = same.clone();
+        for (i, t) in mixed.iter_mut().enumerate() {
+            t.outside_port = 41000 + u16::try_from(i / 2 * 2).unwrap();
+        }
+        mixed[3].outside_port = 42000;
+        let c = choose(&mixed, &lane0, 3);
+        assert_eq!(c.ports, [61002, 61003]);
+    }
+
+    fn window(lane: u8, loss: f64, bhat: f64) -> LaneWindow {
+        LaneWindow {
+            lane,
+            bytes: 50_000_000,
+            loss,
+            bhat_bps: Some(bhat * 1e6),
+            edge_bps: Some(bhat * 1e6),
+            busy_together_secs: 60,
+            rtt_min_ms: Some(24.0),
+            rtt_above_secs: 0,
+        }
+    }
+
+    #[test]
+    fn a_lane_is_weak_by_its_own_loss_its_settled_law_or_its_grown_round_trip() {
+        let budget = 0.01;
+        // Loss on lane 1 alone while lane 0 is clean.
+        let w = weak(
+            &[window(0, 0.004, 360.0), window(1, 0.03, 340.0)],
+            budget,
+            0,
+        );
+        assert_eq!(w, [(1, Weak::Loss)].into());
+        // Every lane loses: the shared link, no lane is weak.
+        let w = weak(&[window(0, 0.03, 360.0), window(1, 0.03, 340.0)], budget, 0);
+        assert!(w.is_empty());
+        // A law that settled below 0.75 of the best.
+        let w = weak(
+            &[window(0, 0.004, 360.0), window(1, 0.004, 250.0)],
+            budget,
+            0,
+        );
+        assert_eq!(w, [(1, Weak::Slow)].into());
+        // Not busy together long enough: not yet.
+        let mut short = window(1, 0.004, 250.0);
+        short.busy_together_secs = 30;
+        assert!(weak(&[window(0, 0.004, 360.0), short], budget, 0).is_empty());
+        // A grown round trip, but not on the latency lane.
+        let mut slow_rtt = window(2, 0.004, 360.0);
+        slow_rtt.rtt_above_secs = 300;
+        let w = weak(&[window(0, 0.004, 360.0), slow_rtt], budget, 0);
+        assert_eq!(w, [(2, Weak::Rtt)].into());
+        assert!(weak(&[window(0, 0.004, 360.0), slow_rtt], budget, 2).is_empty());
+        // Too little traffic: never judged.
+        let mut idle = window(1, 0.5, 10.0);
+        idle.bytes = 1000;
+        assert!(weak(&[window(0, 0.0, 360.0), idle], budget, 0).is_empty());
+    }
+
+    #[test]
+    fn re_rolls_need_a_clearly_better_port_and_pause_after_three_in_vain() {
+        let current = trial(61001, 250.0, 0.3, 24.0);
+        assert_eq!(
+            reroll(
+                &current,
+                &[
+                    trial(61010, 280.0, 0.1, 24.0),
+                    trial(61011, 300.0, 0.1, 24.0)
+                ],
+                Weak::Slow
+            ),
+            Some(61011)
+        );
+        assert_eq!(
+            reroll(&current, &[trial(61010, 280.0, 0.1, 24.0)], Weak::Slow),
+            None
+        );
+        // A lower round trip at nearly the score, for a lane weak by it.
+        let far = trial(61001, 360.0, 0.1, 30.0);
+        assert_eq!(
+            reroll(&far, &[trial(61012, 330.0, 0.1, 24.0)], Weak::Rtt),
+            Some(61012)
+        );
+        assert_eq!(
+            reroll(&far, &[trial(61012, 330.0, 0.1, 24.0)], Weak::Slow),
+            None
+        );
+        let t0 = Instant::now();
+        let mut r = Rerolls::default();
+        assert!(r.may(PEER, 1, t0));
+        r.ran(PEER, 1, t0, false);
+        assert!(!r.may(PEER, 1, t0 + Duration::from_secs(60)));
+        let mut t = t0;
+        for _ in 0..2 {
+            t += REROLL_EVERY;
+            assert!(r.may(PEER, 1, t));
+            r.ran(PEER, 1, t, false);
+        }
+        assert!(!r.may(PEER, 1, t + REROLL_EVERY));
+        assert!(r.may(PEER, 1, t + REROLL_PAUSE));
+        assert_eq!(r.count(PEER, 1), 3);
+    }
+
+    #[test]
+    fn kept_ports_age_out_after_a_day() {
+        let file: PortsFile = serde_json::from_str(
+            r#"{"peers":{"abc":[{"lane":1,"port":61001,"t":1000},{"lane":2,"port":61002,"score_bps":3e8,"base_rtt_ms":24.0,"t":100}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            file.young("abc", 1000 + 3600),
+            [(1, 61001), (2, 61002)].into()
+        );
+        assert_eq!(file.young("abc", 100 + 86_400), [(1, 61001)].into());
+        assert!(file.young("other", 1000).is_empty());
+        let back: PortsFile = serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
+        assert_eq!(back, file);
+    }
+}

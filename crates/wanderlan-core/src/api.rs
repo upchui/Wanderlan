@@ -1215,6 +1215,10 @@ pub struct WgPeerStatus {
     /// lacks it): its side of the tunnel stays down.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub none_there: bool,
+    /// Its WireGuard lanes, where either end offers more than one
+    /// ([`LanesStatus`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<LanesStatus>,
 }
 
 impl WgPeerStatus {
@@ -1330,6 +1334,147 @@ impl WgPeerStatus {
             Some(at) => out.push_str(&format!(", endpoint {at}")),
             None if self.waits => out.push_str(", waiting for it to reach this site"),
             None => {}
+        }
+        out
+    }
+
+    /// "WireGuard" with its lanes where it has more than one: "WireGuard,
+    /// 3 lanes", "WireGuard, 1 of 3 lanes up".
+    pub fn label(&self) -> String {
+        match &self.lanes {
+            Some(l) if l.agreed > 1 => {
+                let up = 1 + l.lanes.iter().filter(|x| x.state == "up").count();
+                if up >= usize::from(l.agreed) {
+                    format!("WireGuard, {} lanes", l.agreed)
+                } else {
+                    format!("WireGuard, {up} of {} lanes up", l.agreed)
+                }
+            }
+            _ => "WireGuard".to_string(),
+        }
+    }
+}
+
+/// The WireGuard lanes of an encrypted tunnel ([`crate::lanes`]): what
+/// both ends offer and agreed, and each lane beyond lane 0 (lane 0 is the
+/// peer itself, [`WgPeerStatus`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanesStatus {
+    /// What this site offers (1 to 4).
+    pub offer: u8,
+    /// This site set nothing for the tunnel: it follows the other end.
+    #[serde(default)]
+    pub follow: bool,
+    /// What is set here for the tunnel (`[tunnels."<id>"] lanes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<u8>,
+    /// What the peer offers; `None`: it says nothing (a version without
+    /// lanes, or nothing heard yet).
+    #[serde(default)]
+    pub peer_offer: Option<u8>,
+    /// The peer follows this site.
+    #[serde(default)]
+    pub peer_follow: bool,
+    /// The lanes both ends agree on, lane 0 included.
+    pub agreed: u8,
+    /// "client" (this site chooses the ports of the lanes on the wire) or
+    /// "server" (all lanes reach it on its WireGuard port).
+    #[serde(default)]
+    pub role: String,
+    /// Why this site offers fewer than it is set to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fewer: Option<String>,
+    /// The lanes beyond lane 0.
+    #[serde(default)]
+    pub lanes: Vec<LaneStatus>,
+}
+
+/// One WireGuard lane (1 on) of an encrypted tunnel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneStatus {
+    pub lane: u8,
+    /// "waiting" (no handshake since it was set), "up" (takes new flows),
+    /// "stalled".
+    pub state: String,
+    /// The UDP port of its device on this box.
+    pub port: u16,
+    /// At the lane client: the source port it takes on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_port: Option<u16>,
+    /// At the lane server: where its handshakes come from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub handshake_secs: Option<u64>,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    /// The rule of weak lanes found it weak: it takes no new flows until a
+    /// re-roll.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weak: bool,
+    /// How often it got a new port on the wire.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rerolls: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl LanesStatus {
+    /// One line on the agreement: "3 lanes (set here 3, the peer
+    /// follows), role client", with why fewer where so.
+    pub fn text(&self) -> String {
+        let here = match self.set {
+            Some(n) => format!("set here {n}"),
+            None => "not set here".to_string(),
+        };
+        let there = match (self.peer_offer, self.peer_follow) {
+            (None, _) => "the peer says nothing".to_string(),
+            (Some(_), true) => "the peer follows".to_string(),
+            (Some(n), false) => format!("the peer {n}"),
+        };
+        let mut out = format!(
+            "{} lane{} ({here}, {there}), this site the lane {}",
+            self.agreed,
+            if self.agreed == 1 { "" } else { "s" },
+            self.role
+        );
+        if let Some(why) = &self.fewer {
+            out.push_str(&format!("; offers {}: {why}", self.offer));
+        }
+        out
+    }
+}
+
+impl LaneStatus {
+    /// In words: "lane 2: up, handshake 40 s ago, 1.2 GB in, 0.9 GB out,
+    /// UDP 51826 (61423 on the wire)".
+    pub fn text(&self) -> String {
+        let mut out = format!("lane {}: {}", self.lane, self.state);
+        if self.weak {
+            out.push_str(" (weak)");
+        }
+        if let Some(secs) = self.handshake_secs {
+            out.push_str(&format!(", handshake {secs} s ago"));
+        }
+        out.push_str(&format!(
+            ", {} in, {} out, UDP {}",
+            bytes_text(self.rx_bytes),
+            bytes_text(self.tx_bytes),
+            self.port
+        ));
+        if let Some(wire) = self.wire_port {
+            out.push_str(&format!(" ({wire} on the wire)"));
+        }
+        if let Some(at) = &self.endpoint {
+            out.push_str(&format!(", from {at}"));
+        }
+        if self.rerolls > 0 {
+            out.push_str(&format!(", {} new ports", self.rerolls));
         }
         out
     }
@@ -1699,7 +1844,7 @@ impl PeerStatus {
             return None;
         }
         Some(match &self.wireguard {
-            Some(wg) => format!("encrypted (WireGuard), {}", wg.text()),
+            Some(wg) => format!("encrypted ({}), {}", wg.label(), wg.text()),
             None => "encrypted (WireGuard), its peer is not in the device yet".to_string(),
         })
     }
@@ -2815,6 +2960,54 @@ pub struct MacEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lanes_of_a_tunnel_read_as_a_line_and_one_per_lane() {
+        let lane = |lane, state: &str| LaneStatus {
+            lane,
+            state: state.into(),
+            port: 51824 + u16::from(lane),
+            wire_port: Some(61000 + u16::from(lane)),
+            handshake_secs: Some(40),
+            rx_bytes: 1_200_000_000,
+            tx_bytes: 900_000_000,
+            ..LaneStatus::default()
+        };
+        let mut wg = WgPeerStatus {
+            handshake_secs: Some(12),
+            lanes: Some(LanesStatus {
+                offer: 3,
+                set: Some(3),
+                peer_offer: Some(4),
+                peer_follow: true,
+                agreed: 3,
+                role: "client".into(),
+                lanes: vec![lane(1, "up"), lane(2, "waiting")],
+                ..LanesStatus::default()
+            }),
+            ..WgPeerStatus::default()
+        };
+        assert_eq!(wg.label(), "WireGuard, 2 of 3 lanes up");
+        let lanes = wg.lanes.as_mut().unwrap();
+        lanes.lanes[1].state = "up".into();
+        assert_eq!(wg.label(), "WireGuard, 3 lanes");
+        let lanes = wg.lanes.as_ref().unwrap();
+        assert_eq!(
+            lanes.text(),
+            "3 lanes (set here 3, the peer follows), this site the lane client"
+        );
+        assert_eq!(
+            lanes.lanes[0].text(),
+            "lane 1: up, handshake 40 s ago, 1.2 GB in, 900.0 MB out, UDP 51825 (61001 on the wire)"
+        );
+        // Without lanes nothing of them is in the JSON (older clients and
+        // daemons read the rest as before).
+        let plain = serde_json::to_value(WgPeerStatus::default()).unwrap();
+        assert!(plain.get("lanes").is_none());
+        let back: WgPeerStatus =
+            serde_json::from_value(serde_json::to_value(&wg).unwrap()).unwrap();
+        assert_eq!(back, wg);
+    }
 
     /// docs/api.md names every method, with an example request the daemon
     /// reads as that method ([`Request::method`] names it so too).

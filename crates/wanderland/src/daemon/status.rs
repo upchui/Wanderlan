@@ -281,6 +281,10 @@ impl Controller {
             }),
             None => None,
         };
+        let lane_devices = match wg_spec {
+            Some(spec) if !spec.lanes.is_empty() => self.read_lane_devices(spec, &links).await,
+            _ => super::lanes::LaneDevices::new(),
+        };
         // Why the programs of a tunnel measure nothing, read once.
         let unmeasured = wanderlan_core::sys::pacer::missing();
         let peers = tunnels
@@ -369,9 +373,9 @@ impl Controller {
                 let ready = self
                     .wg_ready_now(probe, port_state, in_sync)
                     .then(|| self.wg_ready.get(&id).copied().unwrap_or_else(Instant::now));
-                let wireguard = wg_spec
-                    .zip(wg_device.as_ref())
-                    .and_then(|(spec, device)| self.wg_peer_status(id, spec, device, ready, probe));
+                let wireguard = wg_spec.zip(wg_device.as_ref()).and_then(|(spec, device)| {
+                    self.wg_peer_status(id, spec, device, ready, probe, &lane_devices)
+                });
                 let pacer = desired
                     .tunnels
                     .iter()
@@ -724,6 +728,7 @@ impl Controller {
         device: &wanderlan_core::sys::WgDevice,
         ready: Option<Instant>,
         probe: Option<&probe::PeerProbe>,
+        lanes: &super::lanes::LaneDevices,
     ) -> Option<api::WgPeerStatus> {
         let peer = spec.peer(id)?;
         let state = device.peer(&peer.set.public_key)?;
@@ -742,6 +747,7 @@ impl Controller {
             waits: peer.set.endpoint.is_none(),
             port: peer.set.endpoint.map_or(spec.listen_port, |e| e.port()),
             none_there: probe.is_some_and(|p| p.no_wireguard),
+            lanes: self.lanes_status(id, spec, lanes),
         })
     }
 
@@ -788,6 +794,11 @@ impl Controller {
             },
             None => None,
         };
+        let lane_devices = if spec.lane_tunnels.is_empty() && spec.lanes.is_empty() {
+            super::lanes::LaneDevices::new()
+        } else {
+            self.read_lane_devices(&spec, &links).await
+        };
         let probes = self.probes.read().map(|t| t.clone()).unwrap_or_default();
         let confirmed = derived
             .confirmed
@@ -812,7 +823,14 @@ impl Controller {
                 ready.insert(id, self.wg_ready.get(&id).copied().unwrap_or(now));
             }
             let Some(wg) = device.as_ref().and_then(|device| {
-                self.wg_peer_status(id, &spec, device, ready.get(&id).copied(), probe)
+                self.wg_peer_status(
+                    id,
+                    &spec,
+                    device,
+                    ready.get(&id).copied(),
+                    probe,
+                    &lane_devices,
+                )
             }) else {
                 continue;
             };
@@ -833,6 +851,7 @@ impl Controller {
             let level = if news.warn { Level::Warn } else { Level::Info };
             self.events.emit(level, Some(&news.peer), news.text);
         }
+        self.tick_lanes(&spec, device.as_ref(), &lane_devices).await;
     }
 
     /// The local breakouts of this site as the status has them, without

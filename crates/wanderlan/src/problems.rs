@@ -1,7 +1,7 @@
 //! What is wrong at a site, read from its status: the status line of the
 //! terminal UI and `wanderlan check` say it in the same words.
 
-use wanderlan_core::api::{ChangeSource, PortState, SiteState, Status};
+use wanderlan_core::api::{ChangeSource, PortState, SiteState, Status, WgPeerStatus};
 
 /// How bad a problem is (the levels of a monitoring check).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -194,6 +194,41 @@ pub fn problems(status: &Status) -> Vec<Problem> {
             Warning,
             format!("{} no WireGuard", silent.len()),
             silent.join("; "),
+        ));
+    }
+    // WireGuard lanes that never shook hands, or a tunnel whose lanes are
+    // off for a while: the tunnel runs on lane 0 (and its other lanes).
+    let lanes: Vec<String> = status
+        .peers
+        .iter()
+        .filter_map(|p| {
+            let l = p.wireguard.as_ref()?.lanes.as_ref()?;
+            let waiting: Vec<String> = l
+                .lanes
+                .iter()
+                .filter(|x| x.state != "up" && x.handshake_secs.is_none())
+                .map(|x| x.lane.to_string())
+                .collect();
+            let paused = l.fewer.as_deref().filter(|f| f.starts_with("lanes off"));
+            match (waiting.is_empty(), paused) {
+                (_, Some(why)) => Some(format!("\"{}\": {why}", p.name)),
+                (false, None) if p.wireguard.as_ref()?.set_secs? >= WgPeerStatus::SILENT_SECS => {
+                    Some(format!(
+                        "lane {} to \"{}\": no WireGuard handshake for {} s (the tunnel runs on its other lanes)",
+                        waiting.join(", "),
+                        p.name,
+                        WgPeerStatus::SILENT_SECS
+                    ))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    if !lanes.is_empty() {
+        out.push(Problem::new(
+            Warning,
+            format!("{} lanes", lanes.len()),
+            lanes.join("; "),
         ));
     }
     let down = down(status);

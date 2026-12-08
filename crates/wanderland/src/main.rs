@@ -20,6 +20,7 @@ mod history;
 mod host;
 mod invites;
 mod keepalive;
+mod lanes;
 mod link_watch;
 mod logging;
 mod net;
