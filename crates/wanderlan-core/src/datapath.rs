@@ -524,7 +524,13 @@ fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
 /// The pacer's blocks of a tunnel with lanes know them
 /// ([`crate::sys::hook::PacerLanes`]): the network's WireGuard device,
 /// whose pins of the steering give each connection its lane, the peer's
-/// inner address, the lanes agreed.
+/// inner address, the lanes agreed. Not those of a tunnel whose lanes
+/// stripe its flows ([`crate::desired::LaneTunnelSpec::stripe`]): a
+/// connection's packets go through all lanes, its pin's lane is only where
+/// its first went, so a lane's law would bound it by one lane's room and
+/// count its in flight on one lane; its pacer runs it as one path, the
+/// tunnel's law alone, and without these blocks the daemon gives its pacer
+/// no lanes either ([`LanesApplied::pacer`]).
 fn pacer_lanes_of(
     desired: &Desired,
     actual: &Actual,
@@ -534,7 +540,11 @@ fn pacer_lanes_of(
         let Some(base) = actual.links.get(&wg.name) else {
             continue;
         };
-        for t in wg.lane_tunnels.iter().filter(|t| t.lanes >= 2) {
+        for t in wg
+            .lane_tunnels
+            .iter()
+            .filter(|t| t.lanes >= 2 && t.stripe == 0)
+        {
             for direction in [Direction::Ingress, Direction::Egress] {
                 if let Some(spec) = out.get_mut(&(t.tunnel.clone(), direction))
                     && spec.pacer

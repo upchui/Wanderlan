@@ -6,7 +6,7 @@
 //!
 //! | Block | Hook | Does |
 //! |---|---|---|
-//! | [`emit_steer`] | egress of `wlg<t>` | pins each new flow (the VXLAN packets to a peer's inner address, by their flow hash) to a live lane, by the weights the daemon writes ([`WEIGHTS_MAP`]: room per lane, less a step per new flow), and redirects it to that lane's device |
+//! | [`emit_steer`] | egress of `wlg<t>` | pins each new flow (the VXLAN packets to a peer's inner address, by their flow hash) to a live lane, by the weights the daemon writes ([`WEIGHTS_MAP`]: room per lane, less a step per new flow), and redirects it to that lane's device; where the weights stripe the flows ([`Weights::stripe`], an experiment, [`STRIPE_ENV`]) the later packets of a pinned flow go round the live lanes instead, `stripe` skbs on each |
 //! | [`emit_to_base`] | ingress of `wlg<t>L`, only under strict reverse path filtering ([`rp_strict`]) | redirects everything to the ingress of `wlg<t>`, where the source address of the peer has its route |
 //! | [`emit_ingress`] (mux, trials, pings) | ingress of every uplink, lane server | a marked WireGuard message to its WireGuard port: the mark cleared, the packet handed to the socket of its lane's device (`bpf_sk_assign`; it keeps its ports, so the host's firewall sees only the WireGuard port); a trial packet counted ([`TRIAL_MAP`]) and dropped; a ping with an armed token reflected as a pong |
 //! | [`emit_ingress`] (unmark) | ingress of every uplink, lane client | a reply from the server's WireGuard port to a lane's port on the wire: its ports back to what the lane device's peer expects (the server's lane device, the lane's own port) |
@@ -14,12 +14,19 @@
 //! | [`emit_egress`] (unmux) | egress of every uplink, lane server | a packet from a lane device's port: source port the WireGuard port |
 //!
 //! None of them buffers or holds a packet; none writes a value all CPUs
-//! write per packet: the steering writes per new flow only (two map
-//! updates: the count of new flows racy by design, a lost one only weighs
-//! the next choice a little less; the pin only where there is none, so
-//! that two CPUs that see a new flow at once send it the same way, the
-//! one that loses taking the other's lane), the trial counts go to this
-//! CPU's copy of a per-CPU map, the others write nothing but the packet.
+//! write per packet: the steering writes per new flow (two map updates:
+//! the count of new flows racy by design, a lost one only weighs the next
+//! choice a little less; the pin only where there is none, so that two
+//! CPUs that see a new flow at once send it the same way, the one that
+//! loses taking the other's lane) and, where it stripes a flow, per packet
+//! into that flow's pin only (the count of its skbs: a plain store, racy by
+//! design too, and the packets of a flow mostly come from one CPU, its
+//! sender's; a count two CPUs lose sends a packet to the lane before or
+//! after), the trial counts go to this CPU's copy of a per-CPU map, the
+//! others write nothing but the packet. The steering costs per packet one
+//! hash read and one lookup (the pin), striped or not: the weights are
+//! read per new flow only, and a pin keeps the stripe its flow was pinned
+//! with.
 //!
 //! The mark: WireGuard compares the first four bytes of a message (type and
 //! three reserved bytes) as one little-endian number with its types, so a
@@ -63,9 +70,10 @@ use super::hook::{Count, LanePeer, LaneServe, Steer, SteerPeer, UplinkLanes};
 
 /// The pins of the flows and the counts of new flows per lane (LRU hash,
 /// one for all tunnels of the box): key [`PinKey`] (12 bytes), value 8
-/// bytes: of a pin the lane (u32) and 0; of the cursor of a tunnel (the
-/// key with hash 0) the generation of the weights it counts in (u32) and
-/// the new flows per lane since (4 bytes).
+/// bytes: of a pin the lane (u32) and its stripe word (u32: 0, or where
+/// the lanes stripe the flow the word of [`stripe_word`]); of the cursor
+/// of a tunnel (the key with hash 0) the generation of the weights it
+/// counts in (u32) and the new flows per lane since (4 bytes).
 pub const PINS_MAP: &str = "wl_lanes";
 /// Its entries: flows through the lanes of the box (a flow idle long
 /// enough for the LRU to drop its pin is pinned anew, maybe elsewhere).
@@ -78,7 +86,8 @@ pub const PIN_VALUE_SIZE: u32 = 8;
 /// wire); value [`Weights`]. Written by the daemon (the whole value), read
 /// by the programs per new flow only. A program that reads half of an old
 /// value and half of a new one only chooses less well: which lanes it may
-/// choose is a constant of its code.
+/// choose is a constant of its code (the stripe never changes while the
+/// daemon runs).
 pub const WEIGHTS_MAP: &str = "wl_lane_w";
 /// Its entries: tunnels with lanes.
 pub const WEIGHTS_MAP_SIZE: u32 = 1024;
@@ -102,6 +111,67 @@ pub const WARMUP: u8 = 0x56;
 pub const PING: u8 = 0x58;
 /// Byte 0 of a reflected ping.
 pub const PONG: u8 = 0x59;
+
+/// The environment variable of an experiment: the lanes of each tunnel
+/// stripe its flows, every flow's skbs going round the live lanes, this
+/// many (1 to 255) on one before the next takes over (at the egress of
+/// `wlg<t>` an skb is often a GSO packet of up to 64 KB: 1 is about a
+/// burst). 0, unset or anything else: each flow stays on its lane. A flow
+/// spread over lanes arrives out of order wherever the lanes' paths
+/// differ; the experiment measures whether the lanes' shares of a
+/// bottleneck that limits each UDP flow outweigh that.
+pub const STRIPE_ENV: &str = "WANDERLAN_LANE_STRIPE";
+
+/// The stripe of this process, once set ([`start_stripe`]).
+static STRIPE: OnceLock<u8> = OnceLock::new();
+
+/// At the start of the daemon: the stripe of its lanes from `value`, the
+/// value of [`STRIPE_ENV`] ([`stripe_of`]). Once per process.
+pub fn start_stripe(value: Option<&str>) -> u8 {
+    *STRIPE.get_or_init(|| stripe_of(value))
+}
+
+/// The stripe of this process: 0 (off) where [`start_stripe`] did not set
+/// one (tests, other processes).
+pub fn stripe() -> u8 {
+    STRIPE.get().copied().unwrap_or(0)
+}
+
+/// The stripe a value of [`STRIPE_ENV`] asks for: a number of 1 to 255;
+/// 0 for nothing, 0 and anything else.
+pub fn stripe_of(value: Option<&str>) -> u8 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+/// The stripe word of the pin of a new flow ([`PINS_MAP`]) that the lanes
+/// stripe by `stripe` (0: none, the word 0) among `live` (sorted, lane 0
+/// first), pinned to `lane`: the stripe in its low byte, above it (24
+/// bits, wrapping) the count of the flow's next skb, which starts where
+/// its lane is among the live ones: its first skb left on its lane, and
+/// so do the rest of its first `stripe` (a short flow stays on the lane
+/// the weights chose). As the program writes it.
+pub fn stripe_word(live: &[u8], lane: u8, stripe: u8) -> u32 {
+    if stripe == 0 {
+        return 0;
+    }
+    let place = live.iter().position(|l| *l == lane).unwrap_or(0);
+    let place = u32::try_from(place).unwrap_or(0);
+    ((place * u32::from(stripe) + 1) << 8) | u32::from(stripe)
+}
+
+/// The lane among `live` of the next skb of a flow whose pin has the
+/// stripe word `word`, and the word after it: the `count / stripe`th live
+/// lane, round. `None`: the flow is not striped (or there is one lane), it
+/// goes where its pin says. As the program does it.
+pub fn striped(live: &[u8], word: u32) -> Option<(u8, u32)> {
+    let stripe = word & 0xff;
+    if stripe == 0 || live.len() < 2 {
+        return None;
+    }
+    let n = u32::try_from(live.len()).ok()?;
+    let at = usize::try_from((word >> 8) / stripe % n).ok()?;
+    Some((live[at], word.wrapping_add(1 << 8)))
+}
 
 /// `bpf_sk_lookup_udp(ctx, tuple, size, netns, flags)`.
 pub(super) const SK_LOOKUP_UDP: i32 = 85;
@@ -151,10 +221,17 @@ impl PinKey {
 /// The weights of the lanes of a tunnel ([`WEIGHTS_MAP`]), by lane: a new
 /// flow goes to the live lane with the most `score − new × step`, `new`
 /// the new flows the lane got in this generation; ties to the lower lane.
-/// Generation 0: no weights (the program takes its static lane).
+/// Generation 0: no weights (the program takes its static lane, and
+/// stripes nothing). In the map: the generation at byte 0, the stripe at
+/// 4, the scores at 8, the steps at 24 (each a u32 in the host's order).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Weights {
     pub generation: u32,
+    /// The skbs of a flow pinned in this generation that go on one lane
+    /// before the next live lane takes over (an experiment, [`STRIPE_ENV`];
+    /// the program takes the low byte, 1 to 255); 0: every packet of a flow
+    /// on its pin's lane.
+    pub stripe: u32,
     /// Room per lane (any unit; the daemon's: KiB/s).
     pub score: [u32; 4],
     /// What each new flow takes off its lane's score.
@@ -169,6 +246,7 @@ impl Weights {
     pub fn to_bytes(self) -> [u8; Self::SIZE] {
         let mut out = [0u8; Self::SIZE];
         out[..4].copy_from_slice(&self.generation.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.stripe.to_ne_bytes());
         for l in 0..4 {
             out[8 + 4 * l..12 + 4 * l].copy_from_slice(&self.score[l].to_ne_bytes());
             out[24 + 4 * l..28 + 4 * l].copy_from_slice(&self.step[l].to_ne_bytes());
@@ -268,6 +346,7 @@ impl TrialCount {
 
 // Fields of a weights value.
 const W_GEN: i16 = 0;
+const W_STRIPE: i16 = 4;
 const W_SCORE: i16 = 8;
 const W_STEP: i16 = 24;
 // Fields of a trial count.
@@ -290,6 +369,10 @@ const S_KEY: i16 = -376;
 const S_HASH: i16 = -360;
 /// The steering: the flags of the write of a new flow's pin.
 const S_FLAGS: i16 = S_TUP;
+/// The steering: the stripe word of a new flow's pin.
+const S_STRIPE: i16 = S_TUP + 8;
+/// Where a pin's stripe word is in its value.
+const PIN_STRIPE: i16 = 4;
 /// `BPF_NOEXIST`.
 const BPF_NOEXIST: i32 = 1;
 /// A value to write (into the frame or a map).
@@ -432,9 +515,10 @@ fn pass(a: &mut Asm) {
 /// The block of the egress of a network's WireGuard device: each new flow
 /// to a peer with lanes (UDP of IPv4 to the inner port of VXLAN, no
 /// fragment) is pinned to one of its live lanes ([`Steer`]), every later
-/// packet goes where its pin says (one hash read and one lookup); a lane
-/// other than 0 by a redirect to its device. Everything else, and a flow
-/// on lane 0, on to `next`.
+/// packet goes where its pin says (one hash read and one lookup), or,
+/// where its pin has a stripe ([`stripe_word`]), to the live lane its
+/// count says ([`striped`]); a lane other than 0 by a redirect to its
+/// device. Everything else, and a packet for lane 0, on to `next`.
 pub(super) fn emit_steer(a: &mut Asm, access: Access, steer: &Steer, next: Label) {
     if steer.peers.is_empty() {
         return;
@@ -500,6 +584,9 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
     a.jmpi(JEQ, R0, 0, fresh);
     a.ldx(Size::W, R7, R0, 0);
     a.movi(R8, 0);
+    if live.len() > 1 {
+        to_striped_lane(a, &send);
+    }
     to_lane(a, &send, fresh);
 
     // A new flow (or one whose lane is no longer live).
@@ -513,6 +600,7 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
     a.sti(Size::DW, R10, S_KEY + 8, 0);
     a.movi(R7, i32::from(first));
     if live.len() > 1 {
+        a.sti(Size::DW, R10, S_STRIPE, 0);
         lookup(a, MAP_LANE_W, S_KEY);
         a.jmpi(JEQ, R0, 0, pin);
         a.mov(R8, R0);
@@ -573,12 +661,37 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
         a.alu(OR, R2, R9);
         a.stx(Size::DW, R10, S_VAL, R2);
         update(a, MAP_LANES, S_KEY, S_VAL);
+        // The stripe of the weights (an experiment): the pin's stripe word,
+        // the count from the place of its lane among the live ones
+        // ([`stripe_word`]).
+        a.ldx(Size::W, R2, R8, W_STRIPE);
+        a.alui(AND, R2, 0xff);
+        a.jmpi(JEQ, R2, 0, pin);
+        a.movi(R3, 0);
+        for (i, l) in live.iter().enumerate().skip(1) {
+            let other = a.label();
+            a.jmpi(JNE, R7, i32::from(*l), other);
+            a.movi(R3, i32::try_from(i).unwrap_or(0));
+            a.bind(other);
+        }
+        a.alu(MUL, R3, R2);
+        a.alui(ADD, R3, 1);
+        a.alui(LSH, R3, 8);
+        a.alu(OR, R3, R2);
+        a.stx(Size::DW, R10, S_STRIPE, R3);
     }
-    // The pin.
+    // The pin: its lane (and its stripe word).
     a.bind(pin);
     a.ldx(Size::DW, R2, R10, S_HASH);
     a.stx(Size::DW, R10, S_KEY + 8, R2);
-    a.stx(Size::DW, R10, S_VAL, R7);
+    if live.len() > 1 {
+        a.ldx(Size::DW, R2, R10, S_STRIPE);
+        a.alui(LSH, R2, 32);
+        a.alu(OR, R2, R7);
+        a.stx(Size::DW, R10, S_VAL, R2);
+    } else {
+        a.stx(Size::DW, R10, S_VAL, R7);
+    }
     a.ldx(Size::DW, R4, R10, S_FLAGS);
     update_with(a, MAP_LANES, S_KEY, S_VAL);
     let pinned = a.label();
@@ -604,6 +717,39 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
             a.exit();
         }
     }
+}
+
+/// A packet of a pinned flow (r0 its pin, two or more live lanes in
+/// `send`): where the pin has a stripe word ([`stripe_word`]), the word
+/// with one skb more back into the pin and on to the label of the live
+/// lane its count says ([`striped`]); else on after the block. The store
+/// is a plain one, racy by design (as the counts of new flows): the
+/// packets of a flow mostly come from one CPU, and a count two CPUs lose
+/// only sends a packet to the lane before or after. r2 to r4 used, all of
+/// 32 bits (no division of 64 bits for the JIT of a 32-bit box).
+fn to_striped_lane(a: &mut Asm, send: &[(u8, Label)]) {
+    let Some(((_, last), rest)) = send.split_last() else {
+        return;
+    };
+    let pinned = a.label();
+    a.ldx(Size::W, R2, R0, PIN_STRIPE);
+    a.mov(R3, R2);
+    a.alu32i(AND, R3, 0xff);
+    a.jmpi(JEQ, R3, 0, pinned);
+    a.mov(R4, R2);
+    a.alu32i(ADD, R4, 1 << 8);
+    a.stx(Size::W, R0, PIN_STRIPE, R4);
+    // live[count / stripe % n]: the stripe is not 0 here (a divisor in a
+    // register, which the verifier guards as well), n a constant of the
+    // code.
+    a.alu32i(RSH, R2, 8);
+    a.alu32(DIV, R2, R3);
+    a.alu32i(MOD, R2, u32::try_from(send.len()).unwrap_or(1));
+    for (i, (_, label)) in rest.iter().enumerate() {
+        a.jmpi(JEQ, R2, i32::try_from(i).unwrap_or(0), *label);
+    }
+    a.ja(*last);
+    a.bind(pinned);
 }
 
 /// On to the label of the lane in r7 among `send`, else to `other`.

@@ -1117,6 +1117,23 @@ of the lanes runs the tunnels on lane 0; an interface with `rx-gro-list`
 on keeps the box at one lane (a list of packets comes in as one, and only
 its first would be rewritten).
 
+**Striping (an experiment).** With `WANDERLAN_LANE_STRIPE=N` in the
+daemon's environment (N from 1 to 255, e.g. `Environment=` in
+`systemctl edit wanderland`; unset, 0 or anything else: off, as above)
+the steering spreads every flow over the live lanes: a new flow is pinned
+as above, and its packets then go round the live lanes, N on each,
+starting with N on the lane it was pinned to (a packet at `wlgx` is often
+a GSO packet of up to 64 KB, so 1 is about a burst). Each lane is a UDP
+flow of its own on the wire, so where a bottleneck gives each flow its
+share, one connection gets the shares of all lanes. The risk is
+reordering: where the lanes' paths or queues differ, a connection's
+segments arrive out of order, which TCP takes for loss until it learns
+the reordering (Linux's RACK widens its window after D-SACKs), and the
+receiver holds back what overtook. The pacer runs such a tunnel as one
+path, by the tunnel's law alone (no lane laws, no lanes under its line in
+the status). Only what the box sends is striped; the other end steers its
+own flows as it is set.
+
 **The pacer with lanes.** Lanes lie on paths of different room, so the
 pacer runs a law per lane beside the tunnel's law: each lane's law for
 its own path (its window, edge, knee, probes, seed), the tunnel's law, as

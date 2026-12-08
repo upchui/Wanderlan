@@ -1660,10 +1660,13 @@ async fn sleep_until_opt(at: Option<Instant>) {
 }
 
 /// The runtime information before anything is known: the programs learn
-/// the devices for the MAC table.
+/// the devices for the MAC table; the lanes stripe the flows where the
+/// daemon's start said so (an experiment,
+/// [`wanderlan_core::sys::lanes::STRIPE_ENV`]).
 fn runtime() -> Runtime {
     Runtime {
         learn_devices: true,
+        lane_stripe: wanderlan_core::sys::lanes::stripe(),
         ..Runtime::default()
     }
 }

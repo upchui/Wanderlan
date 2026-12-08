@@ -118,6 +118,7 @@ fn main() -> ExitCode {
             },
             attach.why
         );
+        stripe_lanes();
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -149,6 +150,24 @@ fn main() -> ExitCode {
             tracing::error!("{e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The experiment of striping the flows over the WireGuard lanes
+/// ([`wanderlan_core::sys::lanes::STRIPE_ENV`]): read once, said once
+/// where it is on (or where its value is none).
+fn stripe_lanes() {
+    use wanderlan_core::sys::lanes::{STRIPE_ENV, start_stripe};
+    let value = std::env::var(STRIPE_ENV).ok();
+    let stripe = start_stripe(value.as_deref());
+    if stripe > 0 {
+        tracing::info!(
+            "WireGuard lanes: each flow goes round the lanes of its tunnel, {stripe} packets (skbs) on each ({STRIPE_ENV}={stripe}, an experiment; the pacer runs such a tunnel as one path)"
+        );
+    } else if let Some(v) = value.filter(|v| !matches!(v.trim(), "" | "0")) {
+        tracing::warn!(
+            "{STRIPE_ENV}={v} is no number of 1 to 255; each flow stays on its WireGuard lane"
+        );
     }
 }
 

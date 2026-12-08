@@ -131,6 +131,7 @@ fn weights_choose_the_most_room_less_the_steps() {
         generation: 5,
         score: [100, 400, 300, 900],
         step: [10, 100, 100, 0],
+        ..Weights::default()
     };
     let live = [0, 1, 2];
     assert_eq!(w.choose(&live, [0; 4]), 1);
@@ -138,16 +139,91 @@ fn weights_choose_the_most_room_less_the_steps() {
     assert_eq!(w.choose(&live, [0, 2, 0, 0]), 2);
     assert_eq!(w.choose(&live, [0, 9, 9, 0]), 0, "all used up");
     assert_eq!(w.choose(&[0], [0; 4]), 0);
+}
+
+/// The weights in the map as the program reads them: the generation at 0,
+/// the stripe at 4 (zero where there is none, as before it had a place),
+/// the scores at 8, the steps at 24, 40 bytes.
+#[test]
+fn the_weights_are_laid_out_as_the_program_reads_them() {
+    let at = |b: &[u8; Weights::SIZE], i: i16| {
+        let i = usize::try_from(i).unwrap();
+        u32::from_ne_bytes(b[i..i + 4].try_into().unwrap())
+    };
+    let w = Weights {
+        generation: 5,
+        stripe: 3,
+        score: [100, 400, 300, 900],
+        step: [10, 100, 70, 0],
+    };
     let b = w.to_bytes();
-    assert_eq!(b.len(), Weights::SIZE);
-    assert_eq!(
-        u32::from_ne_bytes(b[8 + 4..12 + 4].try_into().unwrap()),
-        400
-    );
-    assert_eq!(
-        u32::from_ne_bytes(b[24 + 8..28 + 8].try_into().unwrap()),
-        100
-    );
+    assert_eq!(b.len(), 40);
+    assert_eq!(at(&b, W_GEN), 5);
+    assert_eq!(at(&b, W_STRIPE), 3);
+    for l in 0..4 {
+        let off = 4 * i16::try_from(l).unwrap();
+        assert_eq!(at(&b, W_SCORE + off), w.score[l]);
+        assert_eq!(at(&b, W_STEP + off), w.step[l]);
+    }
+    let off = Weights { stripe: 0, ..w };
+    assert_eq!(off.to_bytes()[4..8], [0; 4]);
+    assert_eq!(off.to_bytes()[..4], b[..4]);
+    assert_eq!(off.to_bytes()[8..], b[8..]);
+}
+
+/// The stripe of the environment: 1 to 255, anything else off.
+#[test]
+fn the_stripe_is_a_number_of_1_to_255_or_off() {
+    for (value, want) in [
+        (None, 0),
+        (Some(""), 0),
+        (Some("0"), 0),
+        (Some("1"), 1),
+        (Some(" 16\n"), 16),
+        (Some("255"), 255),
+        (Some("256"), 0),
+        (Some("-1"), 0),
+        (Some("on"), 0),
+    ] {
+        assert_eq!(stripe_of(value), want, "{value:?}");
+    }
+}
+
+/// A striped flow goes round the live lanes `stripe` skbs on each, its
+/// first `stripe` on the lane it was pinned to (where its first left), on
+/// to the next live lane; without a stripe where its pin says.
+#[test]
+fn a_striped_flow_goes_round_the_live_lanes_from_its_own() {
+    // The lanes of the skbs after the first (which left on `lane`).
+    let lanes = |live: &[u8], lane: u8, stripe: u8, n: usize| {
+        let mut word = stripe_word(live, lane, stripe);
+        let mut out = vec![lane];
+        for _ in 1..n {
+            match striped(live, word) {
+                Some((l, next)) => {
+                    out.push(l);
+                    word = next;
+                }
+                None => out.push(lane),
+            }
+        }
+        out
+    };
+    let live = [0, 1, 2, 3];
+    assert_eq!(lanes(&live, 2, 1, 8), [2, 3, 0, 1, 2, 3, 0, 1]);
+    assert_eq!(lanes(&live, 0, 2, 9), [0, 0, 1, 1, 2, 2, 3, 3, 0]);
+    assert_eq!(lanes(&live, 3, 3, 8), [3, 3, 3, 0, 0, 0, 1, 1]);
+    // Lane 1 not live: round lanes 0, 2, 3.
+    assert_eq!(lanes(&[0, 2, 3], 2, 1, 5), [2, 3, 0, 2, 3]);
+    // No stripe, one lane: where the pin says.
+    assert_eq!(lanes(&live, 2, 0, 4), [2; 4]);
+    assert_eq!(stripe_word(&live, 2, 0), 0);
+    assert_eq!(striped(&[0], stripe_word(&[0], 0, 4)), None);
+    // The word: the stripe in the low byte, the count above it.
+    assert_eq!(stripe_word(&live, 2, 4), ((2 * 4 + 1) << 8) | 4);
+    // The count wraps in its 24 bits, the stripe stays.
+    let word = 0xffff_ff05;
+    assert_eq!(striped(&live, word).unwrap().1, 5);
 }
 
 /// The keys of the maps as the programs build them.
@@ -696,12 +772,77 @@ mod in_kernel {
         }
     }
 
-    /// The steering (behind a block that gives each frame the hash in its
-    /// UDP source port, as a test run computes none of its own): a new
-    /// flow goes to the lane with the most score less its steps, a later
-    /// frame of it stays there, a new generation of the weights starts the
-    /// counts anew, without weights the static lane; a pin to a lane that
-    /// is not live is made anew; other peers, ports and non-UDP pass.
+    /// The program of the steering `steer` in the variant `access`, with
+    /// `maps`, behind a block that gives each frame the hash in its UDP
+    /// source port (a test run computes none of its own). `redirects`:
+    /// each redirect returns the index of its device instead (a test run
+    /// says nowhere where a packet would go).
+    fn steering(maps: &LaneMaps, steer: &Steer, access: Access, redirects: bool) -> OwnedFd {
+        let spec = HookSpec {
+            steer: Some(steer.clone()),
+            access,
+            count: false,
+            ..HookSpec::new(Direction::Egress)
+        };
+        // The hash from the source port, before the program.
+        let mut a = Asm::default();
+        a.mov(R6, R1);
+        let ok = a.label();
+        let h = read(&mut a, Access::Helper, (20, 2), -8, R5, ok);
+        h.ldx(&mut a, Size::H, R2, 0);
+        a.swap16(R2);
+        a.mov(R1, R6);
+        a.call(SET_HASH);
+        a.bind(ok);
+        a.mov(R1, R6);
+        let mut insns = a.finish();
+        let rest = program(&spec);
+        insns.extend(rest.into_iter().skip(1));
+        if redirects {
+            let mut a = Asm::default();
+            a.mov(R0, R1);
+            let ifindex = a.finish()[0];
+            for i in insns
+                .iter_mut()
+                .filter(|i| i.code == JMP | CALL && i.imm == REDIRECT)
+            {
+                *i = ifindex;
+            }
+        }
+        set_maps(
+            &mut insns,
+            &[
+                (MAP_LANES, maps.pins.fd().as_raw_fd()),
+                (MAP_LANE_W, maps.weights.fd().as_raw_fd()),
+                (MAP_LANE_TRIAL, maps.trials.fd().as_raw_fd()),
+            ],
+        );
+        let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
+        let load = || crate::sys::bpf::load(&insns, "test_steer").unwrap();
+        if access == Access::Direct && !direct_without {
+            restricted_perfmon(load)
+        } else {
+            restricted(load)
+        }
+    }
+
+    /// An IPv4 packet at offset 0 (a WireGuard device); its source address
+    /// 8.0.x.y makes the test run's Ethernet type IPv4.
+    fn packet(dst: Ipv4Addr, sport: u16, dport: u16, proto: u8) -> Vec<u8> {
+        let mut f = vec![0x45, 0, 0, 64, 0, 0, 0, 0, 64, proto, 0, 0, 8, 0, 0, 1];
+        f.extend_from_slice(&dst.octets());
+        f.extend_from_slice(&sport.to_be_bytes());
+        f.extend_from_slice(&dport.to_be_bytes());
+        f.extend_from_slice(&[0, 44, 0, 0]);
+        f.extend(std::iter::repeat_n(0u8, 36));
+        f
+    }
+
+    /// The steering: a new flow goes to the lane with the most score less
+    /// its steps, a later frame of it stays there, a new generation of the
+    /// weights starts the counts anew, without weights the static lane; a
+    /// pin to a lane that is not live is made anew; other peers, ports and
+    /// non-UDP pass.
     #[test]
     #[ignore = "needs CAP_BPF"]
     fn new_flows_follow_the_weights_and_stay_where_they_are_pinned() {
@@ -710,52 +851,7 @@ mod in_kernel {
         let steer = steer(true);
         let live = [0u8, 1, 2, 3];
         for access in Access::ALL {
-            let spec = HookSpec {
-                steer: Some(steer.clone()),
-                access,
-                count: false,
-                ..HookSpec::new(Direction::Egress)
-            };
-            // The hash from the source port, before the program.
-            let mut a = Asm::default();
-            a.mov(R6, R1);
-            let ok = a.label();
-            let h = read(&mut a, Access::Helper, (20, 2), -8, R5, ok);
-            h.ldx(&mut a, Size::H, R2, 0);
-            a.swap16(R2);
-            a.mov(R1, R6);
-            a.call(SET_HASH);
-            a.bind(ok);
-            a.mov(R1, R6);
-            let mut insns = a.finish();
-            let rest = program(&spec);
-            insns.extend(rest.into_iter().skip(1));
-            set_maps(
-                &mut insns,
-                &[
-                    (MAP_LANES, maps.pins.fd().as_raw_fd()),
-                    (MAP_LANE_W, maps.weights.fd().as_raw_fd()),
-                    (MAP_LANE_TRIAL, maps.trials.fd().as_raw_fd()),
-                ],
-            );
-            let direct_without = restricted(crate::sys::bpf::probe_direct).is_ok();
-            let load = || crate::sys::bpf::load(&insns, "test_steer").unwrap();
-            let prog = if access == Access::Direct && !direct_without {
-                restricted_perfmon(load)
-            } else {
-                restricted(load)
-            };
-            // An IPv4 packet at offset 0 (a WireGuard device); its source
-            // address 8.0.x.y makes the test run's Ethernet type IPv4.
-            let packet = |dst: Ipv4Addr, sport: u16, dport: u16, proto: u8| {
-                let mut f = vec![0x45, 0, 0, 64, 0, 0, 0, 0, 64, proto, 0, 0, 8, 0, 0, 1];
-                f.extend_from_slice(&dst.octets());
-                f.extend_from_slice(&sport.to_be_bytes());
-                f.extend_from_slice(&dport.to_be_bytes());
-                f.extend_from_slice(&[0, 44, 0, 0]);
-                f.extend(std::iter::repeat_n(0u8, 36));
-                f
-            };
+            let prog = steering(&maps, &steer, access, false);
             let pin = |hash: u16| {
                 restricted(|| maps.pins())
                     .unwrap()
@@ -777,6 +873,7 @@ mod in_kernel {
                 generation: 5,
                 score: [100, 400, 300, 50],
                 step: [10, 100, 100, 10],
+                ..Weights::default()
             };
             restricted(|| maps.set_weights(1, peer, &w)).unwrap();
             let mut new = [0u8; 4];
@@ -818,6 +915,92 @@ mod in_kernel {
                 assert_eq!(test_run(&prog, &f).unwrap(), (UNSPEC, f.clone()));
             }
             assert_eq!(pin(base + 41), None);
+        }
+    }
+
+    /// The striping (an experiment): with a stripe in the weights the
+    /// packets of one flow leave through the live lanes in turn, `stripe`
+    /// skbs through each, the first ones through the lane the weights chose
+    /// (which its pin keeps: the lane the pacer would read); without one,
+    /// all through that lane, also after the weights get one (a pin keeps
+    /// the stripe of its weights). Each redirect returns its device's index
+    /// here.
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn the_lanes_stripe_a_flow_where_the_weights_say_so() {
+        let maps = maps();
+        let peer = Ipv4Addr::new(10, 99, 0, 3);
+        let steer = steer(true);
+        let live = [0u8, 1, 2, 3];
+        // The lane of a return: lane 0 on through the network's device,
+        // the others by the index of their device.
+        let lane_of = |ret: u32| match ret {
+            UNSPEC => 0u8,
+            11 => 1,
+            12 => 2,
+            13 => 3,
+            other => panic!("returned {other}"),
+        };
+        for access in Access::ALL {
+            let prog = steering(&maps, &steer, access, true);
+            let send =
+                |sport: u16| lane_of(test_run(&prog, &packet(peer, sport, 51829, 17)).unwrap().0);
+            let flow = |sport: u16, n: usize| (0..n).map(|_| send(sport)).collect::<Vec<u8>>();
+            let word = |sport: u16| {
+                let key = PinKey {
+                    ifindex: 1,
+                    peer,
+                    hash: u32::from(sport),
+                };
+                let v = restricted(|| maps.pins.lookup(&key.to_bytes()))
+                    .unwrap()
+                    .unwrap();
+                (
+                    u32::from_ne_bytes(v[..4].try_into().unwrap()),
+                    u32::from_ne_bytes(v[4..8].try_into().unwrap()),
+                )
+            };
+            let base = 100 * (access as u16 + 1);
+            let weights = |generation: u32, stripe: u32| Weights {
+                generation,
+                stripe,
+                score: [100, 400, 300, 50],
+                step: [10, 100, 100, 10],
+            };
+            // No stripe: one lane, the one with the most room.
+            restricted(|| maps.set_weights(1, peer, &weights(1, 0))).unwrap();
+            assert_eq!(flow(base, 8), [1; 8], "{access:?}");
+            assert_eq!(word(base), (1, 0), "{access:?}");
+            // Stripe 1: every skb through the next live lane, from lane 1.
+            restricted(|| maps.set_weights(1, peer, &weights(2, 1))).unwrap();
+            assert_eq!(flow(base + 1, 9), [1, 2, 3, 0, 1, 2, 3, 0, 1], "{access:?}");
+            assert_eq!(
+                word(base + 1),
+                (1, stripe_word(&live, 1, 1) + 8 * 256),
+                "{access:?}: the pin keeps its lane, its count counts"
+            );
+            // The flow pinned without a stripe stays on its lane.
+            assert_eq!(flow(base, 4), [1; 4], "{access:?}");
+            // Stripes of 2 and 3, as the daemon's reckoning has it.
+            for (k, stripe) in [2u8, 3].into_iter().enumerate() {
+                let generation = 3 + u32::try_from(k).unwrap();
+                restricted(|| maps.set_weights(1, peer, &weights(generation, stripe.into())))
+                    .unwrap();
+                let sport = base + 2 + u16::try_from(k).unwrap();
+                let first = weights(generation, 0).choose(&live, [0; 4]);
+                let mut w = stripe_word(&live, first, stripe);
+                let mut want = vec![first];
+                for _ in 1..13 {
+                    let (lane, next) = striped(&live, w).unwrap();
+                    want.push(lane);
+                    w = next;
+                }
+                let got = flow(sport, 13);
+                assert_eq!(got, want, "{access:?}: stripe {stripe}");
+                for lane in live {
+                    assert!(got.contains(&lane), "{access:?}: stripe {stripe}");
+                }
+            }
         }
     }
 }

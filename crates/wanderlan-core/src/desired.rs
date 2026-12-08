@@ -291,6 +291,11 @@ pub struct LaneTunnelSpec {
     /// one with the least round trip as far as it is known
     /// ([`Runtime::lane_first`]), else 0.
     pub first: u8,
+    /// The skbs of a flow its steering sends through one lane before the
+    /// next takes over (an experiment, [`Runtime::lane_stripe`]); 0: every
+    /// flow on its one lane. With a stripe the pacer runs the tunnel as one
+    /// path (its programs know no lanes, [`crate::datapath`]).
+    pub stripe: u8,
 }
 
 /// A peer of a WireGuard device: the site at the other end of an encrypted
@@ -565,6 +570,11 @@ pub struct Runtime {
     /// box ([`crate::sys::lanes::rp_strict`]): what a lane decrypts goes to
     /// the network's device ([`WgLaneSpec::local`]).
     pub lanes_rp_strict: bool,
+    /// The lanes of every tunnel stripe its flows, this many skbs through
+    /// one lane before the next takes over (an experiment the daemon reads
+    /// at its start, [`crate::sys::lanes::STRIPE_ENV`]); 0: each flow stays
+    /// on its lane.
+    pub lane_stripe: u8,
 }
 
 impl Runtime {
@@ -1282,6 +1292,7 @@ fn lane_peers_of(
             .copied()
             .filter(|l| *l < agreed)
             .unwrap_or(0),
+        stripe: runtime.lane_stripe,
     });
 }
 
@@ -2628,6 +2639,36 @@ mod tests {
             steer.peers[0].lanes,
             [(1, lane("wlgx1")), (2, lane("wlgx2"))]
         );
+        // The lanes stripe the flows (an experiment): the steering stays
+        // as it is (the stripe is in its weights), the pacer's programs of
+        // the tunnels know no lanes (the pacer runs each as one path).
+        let pacer_lanes = |net: &crate::sys::fake::FakeNet, d: &Desired| {
+            d.wireguard[0]
+                .lane_tunnels
+                .iter()
+                .flat_map(|t| [Direction::Ingress, Direction::Egress].map(|dir| (t, dir)))
+                .map(|(t, dir)| net.hook(&t.tunnel, dir).unwrap())
+                .map(|h| (h.pacer, h.pacer_lanes.map(|l| l.n)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pacer_lanes(&net, &steering), [(true, Some(3)); 4]);
+        let mut striped = live.clone();
+        striped.lane_stripe = 2;
+        let striped = derive(&heim, &striped);
+        assert!(
+            striped.wireguard[0]
+                .lane_tunnels
+                .iter()
+                .all(|t| t.stripe == 2)
+        );
+        crate::reconcile::reconcile(&net, &striped, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            net.hook("wlgx", Direction::Egress).unwrap().steer,
+            Some(steer)
+        );
+        assert_eq!(pacer_lanes(&net, &striped), [(true, None); 4]);
         crate::reconcile::reconcile(&net, &server, |_| {})
             .await
             .unwrap();

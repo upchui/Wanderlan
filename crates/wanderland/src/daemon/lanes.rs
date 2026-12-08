@@ -755,7 +755,8 @@ impl Controller {
     /// it carries (before it has one: a ceiling) less the rate it sent
     /// since the last watch (all its traffic, from WireGuard's counters),
     /// weighed by its round trip ([`weights`]), so that new flows go where
-    /// there is room near the least round trip.
+    /// there is room near the least round trip; and the stripe of its flows
+    /// (an experiment, [`wanderlan_core::desired::LaneTunnelSpec::stripe`]).
     fn write_lane_weights(
         &mut self,
         spec: &WgSpec,
@@ -782,6 +783,7 @@ impl Controller {
             };
             let mut w = Weights {
                 generation: self.lane_gen,
+                stripe: u32::from(t.stripe),
                 ..Weights::default()
             };
             let sent = |lane: u8| -> Option<u64> {
