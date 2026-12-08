@@ -192,6 +192,16 @@ pub const HE_RETRANS: u8 = 1;
 pub const HE_WINDOW: u8 = 2;
 /// The time an echo of a timestamp told was not one.
 pub const HE_ODD: u8 = 3;
+/// A segment of it passed late: one the box never saw before, below what
+/// it sent (lost or reordered before the box).
+pub const HE_LATE: u8 = 4;
+/// The other side sent data on it.
+pub const HE_DATA: u8 = 5;
+// Conn::hold_ts, bits.
+/// [`Conn::ts_off`] holds a sample.
+pub const HT_LEARNED: u8 = 1;
+/// A segment passed late ([`HE_LATE`]).
+pub const HT_LATE: u8 = 2;
 
 /// A field of a layout: its size, and its bytes in the byte order of the
 /// host.
@@ -457,11 +467,13 @@ layout! {
         /// Ingress, with lanes: its lane's window bound its last allowance
         /// (1), or the tunnel's (0).
         bound: u8,
-        /// Egress, with the hold of the ACKs ([`super::win::HOLD_ENV`]): 1
-        /// once [`Conn::ts_off`] holds a sample.
+        /// Egress, with the hold of the ACKs ([`super::win::HOLD_ENV`]):
+        /// [`HT_LEARNED`] once [`Conn::ts_off`] holds a sample,
+        /// [`HT_LATE`] once a segment of it passed late.
         hold_ts: u8,
         /// Ingress, with the hold: why it ended for good ([`HE_RETRANS`],
-        /// [`HE_WINDOW`], [`HE_ODD`]; 0: it did not).
+        /// [`HE_WINDOW`], [`HE_ODD`], [`HE_LATE`], [`HE_DATA`]; 0: it did
+        /// not).
         hold_end: u8,
         /// Egress, with the hold: when the first timestamp came (ns >> 20,
         /// wrapping), where the hold's window starts.
@@ -670,7 +682,7 @@ pub fn sum_stat(cpus: &[TunStat]) -> TunStat {
         own_bytes fwd_bytes nontcp_bytes paceonly_bytes paceonly_new unk_acks acks rewritten
         lim_acks capped sk_fwd seterr lead_sum lead_b0 lead_b1 lead_b2 lead_b3 lead_b4 lead_b5
         rtt_sum rtt_cnt fsum fcnt bulk act act_own stale lim_acks_t hold_acks hold_us
-        hold_retrans hold_window hold_odd
+        hold_retrans hold_window hold_odd hold_late hold_data
     );
     out.hold_max = cpus.iter().map(|s| s.hold_max).max().unwrap_or(0);
     // The slots: (epoch, lowest RTT, highest RTT, peak in flight).
@@ -823,6 +835,11 @@ layout! {
         /// ... because the time its echo of a timestamp told was not one
         /// (in the future, or more than a second back).
         hold_odd: u64,
+        /// ... because a segment of it passed late (lost or reordered
+        /// before the box).
+        hold_late: u64,
+        /// ... because the other side sent data on it.
+        hold_data: u64,
     }
 }
 
@@ -1533,13 +1550,14 @@ mod tests {
     fn tun_stat_layout() {
         // rwlayout.py: STAT = "<q44Q" over STAT_FIELDS: 45 fields of 8 bytes,
         // then lim_acks_t and the counters of the hold of the ACKs.
-        assert_eq!(TunStat::SIZE, 416);
+        assert_eq!(TunStat::SIZE, 432);
         let names = "inflight delivered sent sent_segs retrans_segs retrans_ctl late_segs \
              dsack_segs dsack_ctl hole_full own_bytes fwd_bytes nontcp_bytes paceonly_bytes \
              paceonly_new unk_acks acks rewritten lim_acks capped sk_fwd seterr lead_sum \
              lead_b0 lead_b1 lead_b2 lead_b3 lead_b4 lead_b5 rtt_sum rtt_cnt fsum fcnt bulk \
              act act_own ep0 ep1 rtt_min0 rtt_min1 rtt_max0 rtt_max1 fmax0 fmax1 stale \
-             lim_acks_t hold_acks hold_us hold_max hold_retrans hold_window hold_odd";
+             lim_acks_t hold_acks hold_us hold_max hold_retrans hold_window hold_odd \
+             hold_late hold_data";
         let want: Vec<String> = names
             .split_whitespace()
             .enumerate()

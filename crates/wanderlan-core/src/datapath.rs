@@ -74,13 +74,8 @@ use crate::topology::is_tunnel_name;
 pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out = hooks_of(desired, actual);
     for spec in out.values_mut() {
-        // The hold of the ACKs (an experiment) comes second to everything
-        // else: where the kernel refused its program, the program is the
-        // one without it.
-        if spec.pacer_hold.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
-            spec.pacer_hold = None;
-        }
-        // The lanes come second to everything else of a program (a
+        // (The hold of the ACKs is left out already where the kernel
+        // refused it, [`hooks_of`].) The lanes come second to everything else of a program (a
         // kernel before 5.7 has no bpf_sk_assign): without them the
         // tunnels run on lane 0, whose health shows it; the pacer's
         // blocks then count every connection on lane 0.
@@ -320,8 +315,24 @@ pub fn pacer_notes(desired: &Desired, actual: &Actual) -> BTreeMap<String, Strin
     out
 }
 
-/// [`hooks`] in the helper variant.
+/// [`hooks`] in the helper variant, with the hold of the ACKs (an
+/// experiment, [`Actual::ack_hold`]) only where the kernel took the
+/// program with it: it comes second to everything else, so a refused one
+/// is the program without it (and [`lanes_applied`], [`pacer_notes`] and
+/// [`reduced_notes`] see it so, and blame neither the lanes nor the
+/// measuring for it).
 fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
+    let mut out = specs_of(desired, actual);
+    for spec in out.values_mut() {
+        if spec.pacer_hold.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
+            spec.pacer_hold = None;
+        }
+    }
+    out
+}
+
+/// The specs of [`hooks_of`] as the desired state asks for them.
+fn specs_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out: BTreeMap<(String, Direction), HookSpec> = BTreeMap::new();
     if actual.bpf_unavailable.is_some() {
         return out;
@@ -378,7 +389,7 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
                 .entry((tunnel.name.clone(), direction))
                 .or_insert_with(|| HookSpec::new(direction));
             spec.pacer = true;
-            spec.pacer_hold = crate::sys::win::hold_acks();
+            spec.pacer_hold = actual.ack_hold;
         }
         // The hash of its flow for every frame, before its tag goes in.
         out.entry((tunnel.name.clone(), Direction::Egress))
@@ -1905,6 +1916,46 @@ mod tests {
         let notes = pacer_notes(&d, &none);
         assert_eq!(notes.len(), d.tunnels.len());
         assert_eq!(notes[&tunnel], "no BPF programs on this kernel: no BPF");
+    }
+
+    /// The hold of the ACKs (an experiment) comes second to everything
+    /// else: where the kernel refused a program with it, that program runs
+    /// without it, and nothing else is blamed (not the measuring, not the
+    /// lanes: [`lanes_applied`] and [`pacer_notes`] go by [`hooks_of`]).
+    #[test]
+    fn a_refused_hold_of_the_acks_leaves_only_the_hold() {
+        let d = desired("haus3");
+        let tunnel = d.tunnels[0].name.clone();
+        let mut there = actual(&d, &[]);
+        let all = hooks(&d, &there);
+        there.ack_hold = Some(crate::sys::hook::AckHold {
+            ifindex: 99,
+            target_ns: 45_000_000,
+            window_ns: 3_000_000_000,
+        });
+        let held = hooks(&d, &there);
+        let (out, into) = (
+            (tunnel.clone(), Direction::Egress),
+            (tunnel.clone(), Direction::Ingress),
+        );
+        assert!(held[&out].pacer_hold.is_some() && held[&into].pacer_hold.is_some());
+        for (key, spec) in &held {
+            let without = HookSpec {
+                pacer_hold: None,
+                ..spec.clone()
+            };
+            assert_eq!(without, all[key]);
+        }
+        let mut refused = there.clone();
+        refused.hooks_refused =
+            [(held[&into].hash(), "load the BPF program: refused".into())].into();
+        let less = hooks(&d, &refused);
+        assert_eq!(less[&into], all[&into]);
+        assert_eq!(less[&out], held[&out]);
+        assert!(hooks_of(&d, &refused)[&into].pacer_hold.is_none());
+        assert!(pacer_notes(&d, &refused).is_empty());
+        assert!(reduced_notes(&d, &refused).is_empty());
+        assert_eq!(lanes_applied(&d, &refused), lanes_applied(&d, &there));
     }
 
     #[test]

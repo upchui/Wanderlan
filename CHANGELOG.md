@@ -581,13 +581,14 @@ is 1.2.x.
   horizon of fq). The lease of 3 s stays: a daemon that hangs leaves no
   tunnel steered for longer.
 - An experiment, off unless set: with
-  `WANDERLAN_ACK_HOLD=<ifb device>,<target ms>,<window ms>` in the
-  environment of the daemon, the ACKs of a TCP connection out of a tunnel
-  are held through an ifb with fq (made outside the daemon) to the time
-  the data they ack passed the box plus the target, for the first
-  `window` ms of the connection, so that a sender's slow start sees an
-  even round trip (see How it works). Unset, the programs stay as they
-  were, byte for byte.
+  `WANDERLAN_ACK_HOLD=<target ms>,<window ms>` in the environment of the
+  daemon (kernel 6.5 on), the ACKs of a TCP connection out of a tunnel
+  are held through the daemon's ifb `wlhold` with fq to the time the data
+  they ack passed the box plus the target, for the first `window` ms of
+  the connection, so that a sender's slow start sees an even round trip
+  (see How it works). Data of the other side, a retransmission and a
+  segment late at the box end it; data never waits behind a held ACK.
+  Unset, the programs stay as they were, byte for byte.
 
 ### The packets of a connection leave a tunnel from one source port
 

@@ -937,30 +937,59 @@ with a departure time (at most 1 s, the horizon of fq), then keeps the
 edges.
 
 **Holding the ACKs (an experiment).** With
-`WANDERLAN_ACK_HOLD=<device>,<target ms>,<window ms>` (say
-`wlhold,45,3000`) in the environment of the daemon, the programs of the
-tunnels hold the ACKs of a TCP connection for the first `window` ms of
-it, so that the sender's slow start (CUBIC's HyStart) sees an even round
-trip of about the target. Its data teaches the program the sender's
-clock of timestamps (the least of now less its TSval); a pure ACK leaves
-at the time the data it acks passed the box (from its TSecr) plus the
-target, at most 30 ms after it came, never before the ACK before it. The
-hold of a connection ends for good once its window passed, once it sent
-a segment again, or once an ACK tells a time that is none (in the
-future, more than a second back). A held frame (and while the hold is on
-every other frame of the connection) leaves through the device, an ifb
-with fq as its root qdisc that is made outside the daemon (`ip link add
-wlhold type ifb; ip link set wlhold up; tc qdisc add dev wlhold root fq
-flow_limit 10000 limit 100000`: fq drops what is beyond its limits); the
-ifb hands it back to the receive path of the tunnel, past its filters.
-No ACK is dropped or changed by it; the pacer measures before the hold.
-It needs the helper for departure times (`bpf_skb_set_tstamp`, 5.18 on);
-where it is missing, the device is not there or the value is not valid,
-the log says so and nothing is held: the programs are those without the
-switch, byte for byte. While it is set, the log has a line per tunnel
-every 10 s where something was held (`ACK hold`: the frames, the mean
-and longest hold, the holds ended by a retransmission, by the window
-and by an odd timestamp).
+`WANDERLAN_ACK_HOLD=<target ms>,<window ms>` (say `45,3000`) in the
+environment of the daemon, the programs of the tunnels hold the ACKs of
+a TCP connection for the first `window` ms of it, so that the sender's
+slow start (CUBIC's HyStart) sees an even round trip of about the
+target. Its data teaches the program the sender's clock of timestamps
+(the least of now less its TSval); a pure ACK leaves at the time the
+data it acks passed the box (from its TSecr) plus the target, at most
+30 ms after it came, never before the ACK before it. The hold of a
+connection ends for good once its window passed, once it sent a segment
+again, once a segment of it passed late (one the box never saw, below
+what it sent: lost or reordered before the box), once the other side
+sent data on it, or once an ACK tells a time that is none (in the
+future, more than a second back).
+
+Data from the other side never waits behind a held ACK: it ends the
+hold and passes at once (it acks at least what the held ACKs ack, which
+then come as old ones). A request whose answer follows its ACK (an HTTP
+request, a TLS ClientHello) gets its answer as without the hold: at most
+the ACK of the request is held, nothing behind it. A connection is not
+judged by how much it sent first: CUBIC's delay_min is the least round
+trip of all its ACKs, so a hold that began after the first ones would
+itself be the rise of the delay that ends the slow start (and iperf3
+sends 37 bytes on a connection before its bulk). What a held connection
+pays is the round trip of the target in place of its own while the hold
+is on.
+
+A held ACK (and while the hold is on every other frame of the connection
+without payload) leaves through `wlhold`, an ifb the daemon makes at its
+start (or takes where an ifb of that name is there; one of another kind
+is never taken), without IPv6, set up and with wanderlan's fq as its root
+(`limit 100000 flow_limit 10000`: room for every held frame; the 30 ms
+bound what waits there). The ifb hands it back to the receive path of
+the tunnel, past its filters. No ACK is dropped or changed by it; the
+pacer measures before the hold. Every 5 s the daemon puts the device
+back where it went (made anew with its index, set up, its fq back) and
+holds nothing while it cannot. It has no alias of wanderlan, so no
+reconcile or cleanup touches it; the daemon removes it when it stops,
+where it made it. The first ifb loads the module `ifb`, which then makes
+`ifb0` and `ifb1` as well (unless `options ifb numifbs=0`).
+
+It needs the helper for departure times (`bpf_skb_set_tstamp`, 5.18 on)
+and a kernel 6.5 or later: before, `bpf_redirect` from the incoming
+side does not mark the frame redirected and the ifb drops it (each held
+ACK would be lost). Where either is missing, the device cannot be put in
+place or the value is not valid, the log says so and nothing is held:
+the programs are those without the switch, byte for byte (also where the
+kernel refuses a program with the hold: it runs without the hold only).
+(The form of before, `<device>,<target ms>,<window ms>`, is taken too;
+the device is the daemon's all the same.) While it is set, the log has
+a line per tunnel every 10 s where something was held (`ACK hold`: the
+frames, the mean and longest hold, the holds ended by a retransmission,
+by a late segment, by data of the other side, by the window and by an
+odd timestamp).
 
 ## WireGuard lanes
 

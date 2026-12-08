@@ -1112,7 +1112,9 @@ struct HoldLog {
 impl HoldLog {
     /// A line every 10 s (info) where the hold did something since the last
     /// one: the frames held, how long (mean; the longest so far), the
-    /// connections whose hold ended and why.
+    /// connections whose hold ended and why (a connection whose other side
+    /// sends data is no bulk sender's: its hold ends at that data, mostly
+    /// before it held anything).
     #[allow(clippy::cast_precision_loss)]
     fn log(&mut self, device: &str, now: u64) {
         let Some(st) = self.read else {
@@ -1130,10 +1132,12 @@ impl HoldLog {
         let held = d(|s| s.hold_acks);
         let ended = [
             d(|s| s.hold_retrans),
+            d(|s| s.hold_late),
+            d(|s| s.hold_data),
             d(|s| s.hold_window),
             d(|s| s.hold_odd),
         ];
-        if held == 0 && ended == [0; 3] {
+        if held == 0 && ended == [0; 5] {
             return;
         }
         let mean_ms = if held == 0 {
@@ -1143,13 +1147,18 @@ impl HoldLog {
         };
         info!(
             "ACK hold {device}: {held} frames held since the last line (mean {mean_ms:.2} ms, longest so far {:.2} ms); \
-             holds ended by a retransmission {}, by the window {}, by an odd timestamp {} (in all: {} frames, {} {} {})",
+             holds ended by a retransmission {}, by a late segment {}, by data of the other side {}, by the window {}, \
+             by an odd timestamp {} (in all: {} frames, {} {} {} {} {})",
             st.hold_max as f64 / 1e3,
             ended[0],
             ended[1],
             ended[2],
+            ended[3],
+            ended[4],
             st.hold_acks,
             st.hold_retrans,
+            st.hold_late,
+            st.hold_data,
             st.hold_window,
             st.hold_odd,
         );

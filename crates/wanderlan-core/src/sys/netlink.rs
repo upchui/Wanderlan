@@ -94,6 +94,23 @@ impl Netlink {
             .take()
     }
 
+    /// Makes an ifb device `name` (down), with the index `index` where it
+    /// is not 0 (and free). The kernel loads the module ifb where it is
+    /// not there (which, loaded so, makes `ifb0` and `ifb1` as well unless
+    /// its option `numifbs` says otherwise).
+    pub async fn create_ifb(&self, name: &str, index: u32) -> SysResult<()> {
+        let mut builder = rtnetlink::LinkIfb::new(name);
+        if index != 0 {
+            builder = builder.index(index);
+        }
+        self.handle
+            .link()
+            .add(builder.build())
+            .execute()
+            .await
+            .map_err(|e| SysError::new(format!("create ifb {name}"), e))
+    }
+
     /// Remembers that the kernel has no per-VLAN counters per port.
     fn no_vlan_stats(&self, bridge: &str, why: &str) {
         if !self

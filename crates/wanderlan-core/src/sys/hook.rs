@@ -167,8 +167,8 @@ pub struct PacerLanes {
 /// The hold of the ACKs of the tunnels ([`super::win::HOLD_ENV`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AckHold {
-    /// The index of the device the held ACKs go through (an ifb with fq as
-    /// its root qdisc, made outside the daemon).
+    /// The index of the device the held ACKs go through (the daemon's ifb
+    /// with fq as its root qdisc, [`super::win::HOLD_DEVICE`]).
     pub ifindex: u32,
     /// The round-trip time the senders see while their ACKs are held: an
     /// ACK leaves this long after the data it acks passed the box (ns).

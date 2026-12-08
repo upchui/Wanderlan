@@ -784,6 +784,9 @@ pub async fn run(args: Args) -> Result<()> {
     crate::tuning::restore_recorded();
     crate::congestion::restore_recorded();
     let sys = LinuxSystem::connect().context("cannot open a netlink connection")?;
+    // The hold of the ACKs (an experiment, off unless set), before the
+    // networks make the programs of their tunnels.
+    let ack_hold = crate::ack_hold::start(&sys.net).await;
     let mut sigterm = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
     let mut sigint = signal(SignalKind::interrupt()).context("cannot handle SIGINT")?;
     let mut sighup = signal(SignalKind::hangup()).context("cannot handle SIGHUP")?;
@@ -819,6 +822,12 @@ pub async fn run(args: Args) -> Result<()> {
     host.set_file_problems(problems);
     // One for the box: a new uplink makes every network reconcile.
     tasks.push(("link watch", crate::link_watch::spawn(&sys, host.clone())));
+    if let Some(hold) = &ack_hold {
+        tasks.push((
+            "ACK hold",
+            crate::ack_hold::spawn(sys.net.clone(), host.clone(), hold.clone()),
+        ));
+    }
     // The maps of the measuring, made once for the run before the programs
     // of a tunnel need them (where that fails, why stays for the run), and
     // the thread that reads them.
@@ -944,6 +953,9 @@ pub async fn run(args: Args) -> Result<()> {
     }
     info!("Stopping; removing everything wanderlan created");
     let removed = teardown(&host, limit).await;
+    if let Some(hold) = &ack_hold {
+        crate::ack_hold::stop(&shared.sys.net, hold).await;
+    }
     // (What is left of TCX: nothing, but the names of the programs; the
     // directory of the pins goes with the cleanup after the service.)
     if let Err(e) = wanderlan_core::sys::tcx::clear(&wanderlan_core::sys::tcx::dir(), true) {
