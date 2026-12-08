@@ -929,6 +929,15 @@ mod tests {
                 ..HookSpec::new(Direction::Egress)
             });
         }
+        // The same with a stripe of its own (an experiment).
+        let mut striped = crate::sys::lanes::tests::steer(true);
+        for p in &mut striped.peers {
+            p.stripe = 4;
+        }
+        out.push(HookSpec {
+            steer: Some(striped),
+            ..HookSpec::new(Direction::Egress)
+        });
         out.push(HookSpec {
             to_base: Some(7),
             ..HookSpec::new(Direction::Ingress)

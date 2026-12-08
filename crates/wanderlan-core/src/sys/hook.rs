@@ -199,6 +199,11 @@ pub struct SteerPeer {
     /// The lane a new flow takes where the daemon wrote no weights (one of
     /// `lanes`, or 0).
     pub first: u8,
+    /// The stripe of a new flow's pin where the daemon wrote no weights
+    /// (an experiment, [`crate::desired::LaneTunnelSpec::stripe`]; with
+    /// weights, theirs): the flow goes round the live lanes from `first`
+    /// as it would with weights of this stripe. 0: it stays on `first`.
+    pub stripe: u8,
 }
 
 /// What the programs of an uplink do for the WireGuard lanes

@@ -588,6 +588,7 @@ fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Dire
                     .filter_map(|l| device(*l).map(|(_, index)| (*l, index)))
                     .collect(),
                 first: t.first,
+                stripe: t.stripe,
             })
             .filter(|p| !p.lanes.is_empty())
             .collect();

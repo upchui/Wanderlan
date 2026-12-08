@@ -73,17 +73,20 @@ pub(crate) fn steer(many: bool) -> Steer {
         inner: Ipv4Addr::new(10, 99, 0, 2),
         lanes: vec![(1, 11)],
         first: 1,
+        stripe: 0,
     }];
     if many {
         peers.push(SteerPeer {
             inner: Ipv4Addr::new(10, 99, 0, 3),
             lanes: vec![(1, 11), (2, 12), (3, 13)],
             first: 2,
+            stripe: 0,
         });
         peers.push(SteerPeer {
             inner: Ipv4Addr::new(10, 99, 0, 4),
             lanes: vec![(2, 12)],
             first: 0,
+            stripe: 0,
         });
     }
     Steer { port: 51829, peers }
@@ -918,6 +921,68 @@ mod in_kernel {
         }
     }
 
+    /// The lane of what a steering whose redirects return their device's
+    /// index ([`steering`]) returned: lane 0 on through the network's
+    /// device, the others by the index of their device (as in [`steer`]).
+    fn lane_of(ret: u32) -> u8 {
+        match ret {
+            UNSPEC => 0,
+            11 => 1,
+            12 => 2,
+            13 => 3,
+            other => panic!("returned {other}"),
+        }
+    }
+
+    /// The lanes of `n` frames of the flow `sport` to `peer` through `prog`
+    /// (a steering whose redirects return their device's index).
+    fn flow(prog: &OwnedFd, peer: Ipv4Addr, sport: u16, n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|_| lane_of(test_run(prog, &packet(peer, sport, 51829, 17)).unwrap().0))
+            .collect()
+    }
+
+    /// The pin of the flow `sport` to `peer` through the device 1: its lane
+    /// and its stripe word.
+    fn pin_of(maps: &LaneMaps, peer: Ipv4Addr, sport: u16) -> (u32, u32) {
+        let key = PinKey {
+            ifindex: 1,
+            peer,
+            hash: u32::from(sport),
+        };
+        let v = restricted(|| maps.pins.lookup(&key.to_bytes()))
+            .unwrap()
+            .unwrap();
+        (
+            u32::from_ne_bytes(v[..4].try_into().unwrap()),
+            u32::from_ne_bytes(v[4..8].try_into().unwrap()),
+        )
+    }
+
+    /// The lanes of the first `n` skbs of a flow pinned to `first` among
+    /// `live` with `stripe`, as the daemon's reckoning has them
+    /// ([`stripe_word`], [`striped`]).
+    fn rotation(live: &[u8], first: u8, stripe: u8, n: usize) -> Vec<u8> {
+        let mut w = stripe_word(live, first, stripe);
+        let mut out = vec![first];
+        for _ in 1..n {
+            let (lane, next) = striped(live, w).unwrap();
+            out.push(lane);
+            w = next;
+        }
+        out
+    }
+
+    /// The weights of the striping tests: lane 1 has the most room.
+    fn weights(generation: u32, stripe: u32) -> Weights {
+        Weights {
+            generation,
+            stripe,
+            score: [100, 400, 300, 50],
+            step: [10, 100, 100, 10],
+        }
+    }
+
     /// The striping (an experiment): with a stripe in the weights the
     /// packets of one flow leave through the live lanes in turn, `stripe`
     /// skbs through each, the first ones through the lane the weights chose
@@ -932,41 +997,11 @@ mod in_kernel {
         let peer = Ipv4Addr::new(10, 99, 0, 3);
         let steer = steer(true);
         let live = [0u8, 1, 2, 3];
-        // The lane of a return: lane 0 on through the network's device,
-        // the others by the index of their device.
-        let lane_of = |ret: u32| match ret {
-            UNSPEC => 0u8,
-            11 => 1,
-            12 => 2,
-            13 => 3,
-            other => panic!("returned {other}"),
-        };
         for access in Access::ALL {
             let prog = steering(&maps, &steer, access, true);
-            let send =
-                |sport: u16| lane_of(test_run(&prog, &packet(peer, sport, 51829, 17)).unwrap().0);
-            let flow = |sport: u16, n: usize| (0..n).map(|_| send(sport)).collect::<Vec<u8>>();
-            let word = |sport: u16| {
-                let key = PinKey {
-                    ifindex: 1,
-                    peer,
-                    hash: u32::from(sport),
-                };
-                let v = restricted(|| maps.pins.lookup(&key.to_bytes()))
-                    .unwrap()
-                    .unwrap();
-                (
-                    u32::from_ne_bytes(v[..4].try_into().unwrap()),
-                    u32::from_ne_bytes(v[4..8].try_into().unwrap()),
-                )
-            };
+            let flow = |sport: u16, n: usize| flow(&prog, peer, sport, n);
+            let word = |sport: u16| pin_of(&maps, peer, sport);
             let base = 100 * (access as u16 + 1);
-            let weights = |generation: u32, stripe: u32| Weights {
-                generation,
-                stripe,
-                score: [100, 400, 300, 50],
-                step: [10, 100, 100, 10],
-            };
             // No stripe: one lane, the one with the most room.
             restricted(|| maps.set_weights(1, peer, &weights(1, 0))).unwrap();
             assert_eq!(flow(base, 8), [1; 8], "{access:?}");
@@ -988,19 +1023,83 @@ mod in_kernel {
                     .unwrap();
                 let sport = base + 2 + u16::try_from(k).unwrap();
                 let first = weights(generation, 0).choose(&live, [0; 4]);
-                let mut w = stripe_word(&live, first, stripe);
-                let mut want = vec![first];
-                for _ in 1..13 {
-                    let (lane, next) = striped(&live, w).unwrap();
-                    want.push(lane);
-                    w = next;
-                }
                 let got = flow(sport, 13);
-                assert_eq!(got, want, "{access:?}: stripe {stripe}");
+                assert_eq!(
+                    got,
+                    rotation(&live, first, stripe, 13),
+                    "{access:?}: stripe {stripe}"
+                );
                 for lane in live {
                     assert!(got.contains(&lane), "{access:?}: stripe {stripe}");
                 }
             }
+        }
+    }
+
+    /// The striping before there are weights (the daemon writes the first
+    /// ones up to a watch after the lanes go live, and after every start):
+    /// a new flow is pinned to the static lane with the program's own
+    /// stripe and goes round the live lanes from there, as with weights of
+    /// that stripe, and keeps going round once weights come; weights of
+    /// generation 0 are none; other weights give the flows pinned after
+    /// them their stripe, not the program's.
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn before_there_are_weights_the_lanes_stripe_a_flow_as_the_program_says() {
+        let maps = maps();
+        let peer = Ipv4Addr::new(10, 99, 0, 3);
+        let mut steer = steer(true);
+        steer.peers[1].stripe = 2;
+        let first = steer.peers[1].first;
+        let live = [0u8, 1, 2, 3];
+        for access in Access::ALL {
+            let prog = steering(&maps, &steer, access, true);
+            let flow = |sport: u16, n: usize| flow(&prog, peer, sport, n);
+            let word = |sport: u16| pin_of(&maps, peer, sport);
+            let base = 100 * (access as u16 + 1);
+            // No weights: from the static lane, two skbs on each.
+            restricted(|| maps.forget_weights(1, peer)).unwrap();
+            let want = rotation(&live, first, 2, 17);
+            assert_eq!(flow(base, 13), want[..13], "{access:?}");
+            assert_eq!(
+                word(base),
+                (u32::from(first), stripe_word(&live, first, 2) + 12 * 256),
+                "{access:?}: the pin has the static lane and counts"
+            );
+            // Weights of generation 0: none.
+            restricted(|| maps.set_weights(1, peer, &weights(0, 0))).unwrap();
+            assert_eq!(flow(base + 1, 9), want[..9], "{access:?}: generation 0");
+            // Weights without a stripe: a new flow on the lane with the
+            // most room, there only; the flow pinned before goes on round.
+            restricted(|| maps.set_weights(1, peer, &weights(1, 0))).unwrap();
+            assert_eq!(flow(base + 2, 6), [1; 6], "{access:?}");
+            assert_eq!(word(base + 2), (1, 0), "{access:?}");
+            assert_eq!(flow(base, 4), want[13..], "{access:?}");
+            // Weights with a stripe of their own: theirs.
+            restricted(|| maps.set_weights(1, peer, &weights(2, 3))).unwrap();
+            assert_eq!(
+                flow(base + 3, 13),
+                rotation(&live, 1, 3, 13),
+                "{access:?}: the weights' stripe"
+            );
+        }
+    }
+
+    /// Without a stripe of its own, a program pins a flow without weights
+    /// to its static lane and keeps it there (the steering as before the
+    /// experiment).
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn without_weights_or_a_stripe_a_flow_stays_on_the_static_lane() {
+        let maps = maps();
+        let peer = Ipv4Addr::new(10, 99, 0, 3);
+        let steer = steer(true);
+        for access in Access::ALL {
+            let prog = steering(&maps, &steer, access, true);
+            let base = 100 * (access as u16 + 1);
+            restricted(|| maps.forget_weights(1, peer)).unwrap();
+            assert_eq!(flow(&prog, peer, base, 8), [2; 8], "{access:?}");
+            assert_eq!(pin_of(&maps, peer, base), (2, 0), "{access:?}");
         }
     }
 }

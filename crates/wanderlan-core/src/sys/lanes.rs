@@ -6,7 +6,7 @@
 //!
 //! | Block | Hook | Does |
 //! |---|---|---|
-//! | [`emit_steer`] | egress of `wlg<t>` | pins each new flow (the VXLAN packets to a peer's inner address, by their flow hash) to a live lane, by the weights the daemon writes ([`WEIGHTS_MAP`]: room per lane, less a step per new flow), and redirects it to that lane's device; where the weights stripe the flows ([`Weights::stripe`], an experiment, [`STRIPE_ENV`]) the later packets of a pinned flow go round the live lanes instead, `stripe` skbs on each |
+//! | [`emit_steer`] | egress of `wlg<t>` | pins each new flow (the VXLAN packets to a peer's inner address, by their flow hash) to a live lane, by the weights the daemon writes ([`WEIGHTS_MAP`]: room per lane, less a step per new flow), and redirects it to that lane's device; where the weights stripe the flows ([`Weights::stripe`], an experiment, [`STRIPE_ENV`]; before there are weights, the program's own stripe, [`SteerPeer::stripe`]) the later packets of a pinned flow go round the live lanes instead, `stripe` skbs on each |
 //! | [`emit_to_base`] | ingress of `wlg<t>L`, only under strict reverse path filtering ([`rp_strict`]) | redirects everything to the ingress of `wlg<t>`, where the source address of the peer has its route |
 //! | [`emit_ingress`] (mux, trials, pings) | ingress of every uplink, lane server | a marked WireGuard message to its WireGuard port: the mark cleared, the packet handed to the socket of its lane's device (`bpf_sk_assign`; it keeps its ports, so the host's firewall sees only the WireGuard port); a trial packet counted ([`TRIAL_MAP`]) and dropped; a ping with an armed token reflected as a pong |
 //! | [`emit_ingress`] (unmark) | ingress of every uplink, lane client | a reply from the server's WireGuard port to a lane's port on the wire: its ports back to what the lane device's peer expects (the server's lane device, the lane's own port) |
@@ -26,7 +26,7 @@
 //! others write nothing but the packet. The steering costs per packet one
 //! hash read and one lookup (the pin), striped or not: the weights are
 //! read per new flow only, and a pin keeps the stripe its flow was pinned
-//! with.
+//! with (that of the weights, or before there are any the program's own).
 //!
 //! The mark: WireGuard compares the first four bytes of a message (type and
 //! three reserved bytes) as one little-endian number with its types, so a
@@ -221,9 +221,10 @@ impl PinKey {
 /// The weights of the lanes of a tunnel ([`WEIGHTS_MAP`]), by lane: a new
 /// flow goes to the live lane with the most `score − new × step`, `new`
 /// the new flows the lane got in this generation; ties to the lower lane.
-/// Generation 0: no weights (the program takes its static lane, and
-/// stripes nothing). In the map: the generation at byte 0, the stripe at
-/// 4, the scores at 8, the steps at 24 (each a u32 in the host's order).
+/// Generation 0: no weights (the program takes its static lane and its
+/// own stripe, [`SteerPeer::stripe`]). In the map: the generation at byte
+/// 0, the stripe at 4, the scores at 8, the steps at 24 (each a u32 in the
+/// host's order).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Weights {
     pub generation: u32,
@@ -599,8 +600,17 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
     a.stx(Size::DW, R10, S_HASH, R2);
     a.sti(Size::DW, R10, S_KEY + 8, 0);
     a.movi(R7, i32::from(first));
+    // Without weights (before the daemon writes the first ones after the
+    // lanes go live, or after a start), the stripe of the code from the
+    // static lane, so that a flow pinned then stripes as later ones do.
+    let unweighed = stripe_word(&live, first, p.stripe);
     if live.len() > 1 {
-        a.sti(Size::DW, R10, S_STRIPE, 0);
+        a.sti(
+            Size::DW,
+            R10,
+            S_STRIPE,
+            i32::try_from(unweighed).unwrap_or(0),
+        );
         lookup(a, MAP_LANE_W, S_KEY);
         a.jmpi(JEQ, R0, 0, pin);
         a.mov(R8, R0);
@@ -661,9 +671,12 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
         a.alu(OR, R2, R9);
         a.stx(Size::DW, R10, S_VAL, R2);
         update(a, MAP_LANES, S_KEY, S_VAL);
-        // The stripe of the weights (an experiment): the pin's stripe word,
-        // the count from the place of its lane among the live ones
-        // ([`stripe_word`]).
+        // The stripe of the weights (an experiment), not that of the code:
+        // the pin's stripe word, the count from the place of its lane
+        // among the live ones ([`stripe_word`]).
+        if unweighed != 0 {
+            a.sti(Size::DW, R10, S_STRIPE, 0);
+        }
         a.ldx(Size::W, R2, R8, W_STRIPE);
         a.alui(AND, R2, 0xff);
         a.jmpi(JEQ, R2, 0, pin);

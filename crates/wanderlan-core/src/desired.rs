@@ -2640,8 +2640,10 @@ mod tests {
             [(1, lane("wlgx1")), (2, lane("wlgx2"))]
         );
         // The lanes stripe the flows (an experiment): the steering stays
-        // as it is (the stripe is in its weights), the pacer's programs of
-        // the tunnels know no lanes (the pacer runs each as one path).
+        // as it is but for its own stripe (of the flows it pins before the
+        // weights, which carry the stripe, are there), the pacer's
+        // programs of the tunnels know no lanes (the pacer runs each as
+        // one path).
         let pacer_lanes = |net: &crate::sys::fake::FakeNet, d: &Desired| {
             d.wireguard[0]
                 .lane_tunnels
@@ -2664,9 +2666,12 @@ mod tests {
         crate::reconcile::reconcile(&net, &striped, |_| {})
             .await
             .unwrap();
+        assert_eq!(steer.peers[0].stripe, 0);
+        let mut want = steer;
+        want.peers[0].stripe = 2;
         assert_eq!(
             net.hook("wlgx", Direction::Egress).unwrap().steer,
-            Some(steer)
+            Some(want)
         );
         assert_eq!(pacer_lanes(&net, &striped), [(true, None); 4]);
         crate::reconcile::reconcile(&net, &server, |_| {})
