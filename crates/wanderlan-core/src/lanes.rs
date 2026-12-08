@@ -31,17 +31,6 @@ use crate::topology::TunnelKind;
 /// The most lanes of a tunnel (lane 0 included).
 pub const LANES_MAX: u8 = 4;
 
-/// The data path of lanes (the programs that steer the flows of a tunnel
-/// to its lanes, bring the packets of a lane back to the network's device,
-/// and mark, unmark, mux and unmux them on the uplinks) is in this build.
-/// Without it every tunnel offers one lane, whatever is set, and the status
-/// says why ([`OFFER_NO_DATAPATH`]).
-pub const DATAPATH: bool = true;
-
-/// Why a box offers one lane where more are set, while [`DATAPATH`] is
-/// false.
-pub const OFFER_NO_DATAPATH: &str = "this version has no data path for lanes yet";
-
 /// What one end of a tunnel offers: how many lanes it can and, where it
 /// set a number for the tunnel, wants; or that it set nothing and follows
 /// the other end.

@@ -22,8 +22,9 @@ use wanderlan_core::lanes::Role;
 pub const ADMIT: Duration = Duration::from_secs(180);
 /// Rule A: a lane that sent more than [`STALL_BYTES`] since it last
 /// received, and received nothing for this long since: stalled. A peer that
-/// gets data answers within 10 s, with a keepalive at least.
-pub const STALL_AFTER: Duration = Duration::from_secs(15);
+/// gets data answers within 10 s (WireGuard's KEEPALIVE_TIMEOUT), with a
+/// keepalive at least; the daemon looks every second where there are lanes.
+pub const STALL_AFTER: Duration = Duration::from_secs(12);
 /// Rule A: what a lane sends in [`STALL_AFTER`] without data (its own
 /// keepalives, unanswered initiations) stays below this.
 pub const STALL_BYTES: u64 = 512;

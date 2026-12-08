@@ -1208,6 +1208,23 @@ impl Validator {
                 ));
             }
         }
+        // Lanes are WireGuard devices: of a tunnel in the clear, unused.
+        if let Some(me) = me {
+            for (id, n) in &local.lanes {
+                let peer = crate::topology::tunnels_for(network, me)
+                    .iter()
+                    .any(|t| t.peer.id == *id);
+                if peer && *n > 1 && !network.tunnel_encrypted(me, *id) {
+                    unused.push((
+                        format!("tunnels.{id}.lanes"),
+                        format!(
+                            "the tunnel to \"{}\" is not encrypted, and lanes are WireGuard devices; this lanes setting is not used until it is",
+                            network.label(*id)
+                        ),
+                    ));
+                }
+            }
+        }
         // Where this box reaches a peer instead of at its address in the
         // network: unused (and only warned about) where it cannot apply;
         // [`super::Config::reach`] then takes the address in the network.

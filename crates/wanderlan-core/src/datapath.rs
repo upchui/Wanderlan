@@ -112,6 +112,63 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
     out
 }
 
+/// What of the WireGuard lanes the programs carry as [`hooks`] gives them
+/// for `actual` (after a reconcile: what is in place).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LanesApplied {
+    /// Why the lanes cannot run on this box: the kernel refused a program
+    /// with their blocks (it runs without them), or no uplink takes their
+    /// programs. The box then offers one lane: the other end would send
+    /// into lanes nothing here takes.
+    pub refused: Option<String>,
+    /// At the lane client, by (peer, lane): the lanes whose mark is on the
+    /// uplinks. Only these lane peers get their endpoint: a handshake
+    /// before it would go out unmarked to the lane's own port.
+    pub marked: BTreeSet<(crate::identity::SiteId, u8)>,
+    /// The tunnels (by interface) whose pacer's programs know their lanes.
+    pub pacer: BTreeSet<String>,
+}
+
+/// [`LanesApplied`] of `desired` with the system as `actual` reads it.
+pub fn lanes_applied(desired: &Desired, actual: &Actual) -> LanesApplied {
+    let mut out = LanesApplied::default();
+    let tunnels: Vec<&crate::desired::LaneTunnelSpec> = desired
+        .wireguard
+        .iter()
+        .flat_map(|w| &w.lane_tunnels)
+        .collect();
+    if tunnels.is_empty() {
+        return out;
+    }
+    let all = hooks_of(desired, actual);
+    out.refused = all
+        .values()
+        .filter(|s| s.steer.is_some() || s.lanes.is_some() || s.pacer_lanes.is_some())
+        .find_map(|s| actual.hooks_refused.get(&s.hash()))
+        .map(|why| format!("the kernel refuses the programs of the lanes ({why})"));
+    if out.refused.is_none() && uplinks(desired, actual).is_empty() {
+        out.refused = Some("no uplink of the box takes the programs of the lanes".to_string());
+    }
+    for ((name, _), spec) in hooks(desired, actual) {
+        if spec.pacer_lanes.is_some() {
+            out.pacer.insert(name);
+        }
+        let Some(up) = &spec.lanes else {
+            continue;
+        };
+        for p in &up.peers {
+            let Some(t) = tunnels.iter().find(|t| {
+                t.server
+                    .is_some_and(|s| s.ip() == p.server && s.port() == p.port)
+            }) else {
+                continue;
+            };
+            out.marked.extend(p.lanes.iter().map(|w| (t.peer, w.lane)));
+        }
+    }
+    out
+}
+
 /// True if the kernel refused the program of `spec` (the helper variant)
 /// with the blocks of the pacer ([`pace_refused`]): it is loaded without
 /// them, before anything else of it is left out.
@@ -498,7 +555,7 @@ fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Dire
                     .iter()
                     .filter_map(|l| device(*l).map(|(_, index)| (*l, index)))
                     .collect(),
-                first: 0,
+                first: t.first,
             })
             .filter(|p| !p.lanes.is_empty())
             .collect();
@@ -903,9 +960,16 @@ pub fn uplinks<'a>(desired: &Desired, actual: &'a Actual) -> Vec<&'a LinkState> 
             .values()
             .any(|l| l.index == master && l.kind == LinkKind::Other("vrf".into()))
     };
-    // Without tunnels (none to learn for) as if over IPv4.
-    let v6 = transport_v6(desired);
-    let v4 = !v6 || plain(desired).any(|t| !t.params.family().is_v6());
+    // Without tunnels (none to learn for) as if over IPv4. The WireGuard
+    // lanes need the uplinks of their family too: at the lane client that
+    // of the server, at the lane server both (it does not know its
+    // clients').
+    let lanes = || desired.wireguard.iter().flat_map(|w| &w.lane_tunnels);
+    let lane_v6 = lanes().any(|t| t.server.is_none_or(|s| s.is_ipv6()));
+    let lane_v4 = lanes().any(|t| t.server.is_none_or(|s| s.is_ipv4()));
+    let plain_v6 = transport_v6(desired);
+    let v6 = plain_v6 || lane_v6;
+    let v4 = !plain_v6 || plain(desired).any(|t| !t.params.family().is_v6()) || lane_v4;
     actual
         .links
         .values()

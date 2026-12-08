@@ -1565,8 +1565,9 @@ fn wireguard_changes(spec: &WgSpec, link: &LinkState, device: &WgDevice) -> Vec<
 /// link of ours with its name goes first; one of another program is left
 /// alone: [`reconcile_seen`] takes that as a failure of the lane); then,
 /// of each device there, alias, MTU, key and port, the peers that change
-/// or go; then the new peers of all of them in one [`Change::AddWgPeers`],
-/// remote by remote (a remote whose peer on the network's device is new
+/// or go; then the new peers in a [`Change::AddWgPeers`] for the network's
+/// device and one for the lane devices (an error of the latter is the
+/// lanes'), remote by remote (a remote whose peer on the network's device is new
 /// waits until every lane device that carries it is there, so its lanes
 /// are made right after it); then, as of a device without lanes, the
 /// network's device up with its address and routes, and the lane devices
@@ -1689,7 +1690,7 @@ fn wireguard_with_lanes(
             l.peers.iter().any(|p| p.peer == remote) && !actual.wireguard.contains_key(&l.name)
         })
     };
-    let mut adds = Vec::new();
+    let (mut adds, mut lane_adds) = (Vec::new(), Vec::new());
     for base in &spec.peers {
         let remote = base.peer;
         let base_new = new
@@ -1702,7 +1703,12 @@ fn wireguard_with_lanes(
             .chain(spec.lanes.iter().map(|l| l.name.as_str()))
             .filter_map(|d| Some((d, new.get(d)?)))
         {
-            adds.extend(
+            let to = if dev == spec.name {
+                &mut adds
+            } else {
+                &mut lane_adds
+            };
+            to.extend(
                 peers
                     .iter()
                     .filter(|p| p.peer == remote)
@@ -1711,8 +1717,12 @@ fn wireguard_with_lanes(
         }
     }
     let mut out = pre;
-    if !adds.is_empty() {
-        out.push(Change::AddWgPeers { peers: adds });
+    // Those of the lane devices apart: an error there is the lanes', one
+    // of the network's device is not.
+    for peers in [adds, lane_adds] {
+        if !peers.is_empty() {
+            out.push(Change::AddWgPeers { peers });
+        }
     }
     out.extend(post);
     out.extend(lane_ups);
@@ -1720,9 +1730,9 @@ fn wireguard_with_lanes(
 }
 
 /// The lanes (tag of the network, lane) a change concerns where it fails:
-/// one on a lane device; of new peers of a network with lanes all of its
-/// lanes from 1 on (which entry failed is not known: the next round adds
-/// the peers of the network's device alone, as without lanes).
+/// one on a lane device; of new peers of lane devices all of the lanes of
+/// their networks from 1 on (which entry failed is not known). An error of
+/// the network's device is none of the lanes'.
 fn lanes_of(change: &Change) -> Vec<(char, u8)> {
     match change {
         Change::CreateWireguard { name, .. }
@@ -1731,7 +1741,9 @@ fn lanes_of(change: &Change) -> Vec<(char, u8)> {
         | Change::SetAlias { name, .. }
         | Change::SetMtu { name, .. }
         | Change::SetUp { name, .. } => lane_of_name(name).into_iter().collect(),
-        Change::AddWgPeers { peers } => {
+        Change::AddWgPeers { peers }
+            if peers.iter().all(|(dev, _)| lane_of_name(dev).is_some()) =>
+        {
             let tags: BTreeSet<char> = peers
                 .iter()
                 .filter_map(|(dev, _)| lane_of_name(dev))

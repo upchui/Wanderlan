@@ -1051,8 +1051,7 @@ pub enum SettingName {
     /// (extra WireGuard devices of the tunnel, each its own UDP flow on
     /// the path), `<site> 1` (never more than one), `<site> default`
     /// (follow what the other end sets). The tunnel gets as many as both
-    /// ends can; this version runs one (it has no data path for lanes
-    /// yet).
+    /// ends can (encrypted tunnels only).
     Lanes,
 }
 

@@ -536,8 +536,7 @@ each its own UDP flow on the path, for paths whose routers spread flows \
 over links of their own. The tunnel gets as many as both ends can: the \
 smaller of two set counts, the set count where the other end sets none, \
 one where neither sets it. `1` means never more than one, whatever the \
-other end sets. This version runs one lane on every tunnel: it has no \
-data path for lanes yet (the status says so). Lanes need no port \
+other end sets. Only an encrypted tunnel has lanes. Lanes need no port \
 forward and no firewall rule: on the wire they go to the WireGuard port \
 of the tunnel. `wanderlan settings lanes <site> <1-4>|default`. Older \
 versions refuse a local.toml with it: take it back before a downgrade."""

@@ -1410,6 +1410,10 @@ pub struct LaneStatus {
     pub rx_bytes: u64,
     #[serde(default)]
     pub tx_bytes: u64,
+    /// How long ago its peer was put into its device (s; `None`: not
+    /// known, an older daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_secs: Option<u64>,
     /// The rule of weak lanes found it weak: it takes no new flows until a
     /// re-roll.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

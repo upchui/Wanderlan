@@ -794,6 +794,11 @@ impl Controller {
             },
             None => None,
         };
+        // With lanes every second: a lane that stops is out of the steering
+        // a few seconds after the rules see it, not a watch later.
+        if !spec.lane_tunnels.is_empty() {
+            self.wg_watch_next = now + LANE_WATCH_EVERY;
+        }
         let lane_devices = if spec.lane_tunnels.is_empty() && spec.lanes.is_empty() {
             super::lanes::LaneDevices::new()
         } else {

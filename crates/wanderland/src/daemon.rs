@@ -377,6 +377,9 @@ const LEARN_KNOWN: Duration = Duration::from_secs(10);
 /// log (the early warning comes [`api::WgPeerStatus::FIRST_SECS`] after a
 /// peer is ready, this much later at most).
 const WG_WATCH_EVERY: Duration = Duration::from_secs(5);
+/// The same where a tunnel has WireGuard lanes: their health
+/// (`crate::lanes`) follows every second.
+const LANE_WATCH_EVERY: Duration = Duration::from_secs(1);
 /// A site that answered probes within this time (three probe rounds)
 /// counts as running: a join does not take over its entry.
 const ALIVE_WINDOW: Duration = Duration::from_secs(15);
@@ -632,7 +635,18 @@ struct Controller {
     /// The lowest WireGuard lane of the network that failed in a reconcile,
     /// with the error: this box offers fewer lanes from then on, until its
     /// daemon starts again (see `daemon/lanes.rs`).
-    lane_failure: Option<(u8, String)>,
+    lane_failure: Option<(u8, String, Instant)>,
+    /// Why the lanes cannot run on this box (`LanesApplied::refused`): it
+    /// offers one lane meanwhile.
+    lanes_refused: Option<String>,
+    /// The marks of lanes changed in the last reconcile: one more follows.
+    lanes_again: bool,
+    /// At the lane server, by (peer, lane): the port the client's lane
+    /// comes from (its endpoint there), for the pacer's lane laws.
+    lane_endpoints: BTreeMap<(SiteId, u8), u16>,
+    /// Until when each tunnel keeps the lanes it no longer agrees on
+    /// (`Runtime::lanes_kept`).
+    lane_kept_until: BTreeMap<SiteId, Instant>,
     /// When the reconciles put the peers of the lanes into their devices,
     /// by (peer, lane).
     lane_set: BTreeMap<(SiteId, u8), Instant>,
@@ -1067,6 +1081,10 @@ impl Controller {
             wg_watch: crate::wg_watch::WgWatch::default(),
             wg_watch_next: Instant::now(),
             lane_failure: None,
+            lanes_refused: None,
+            lanes_again: false,
+            lane_endpoints: BTreeMap::new(),
+            lane_kept_until: BTreeMap::new(),
             lane_set: BTreeMap::new(),
             lane_health: crate::lanes::LaneHealth::default(),
             lane_paused: BTreeMap::new(),
@@ -3653,6 +3671,11 @@ impl Controller {
         if result.is_ok() && std::mem::take(&mut self.upnp_rules_old) {
             result = self.reconcile_once().await;
         }
+        // The marks of lanes went in place: their peers get their
+        // endpoints now, not a reconcile later.
+        if result.is_ok() && std::mem::take(&mut self.lanes_again) {
+            result = self.reconcile_once().await;
+        }
         // The loop guard needs the ports even when not everything worked
         // (tunnels from before a restart forward traffic all the same); on
         // success `reconcile_once` has updated them.
@@ -3783,7 +3806,13 @@ impl Controller {
             return Ok(Vec::new());
         }
         if let Some(links) = &applied.links {
-            self.feed_pacer(&cfg, &desired, links, applied.shape.as_ref());
+            self.feed_pacer(
+                &cfg,
+                &desired,
+                links,
+                applied.shape.as_ref(),
+                &applied.lanes.pacer,
+            );
         }
         let changes = applied.changes;
         // The peers this put into the WireGuard device of the network.
@@ -3813,6 +3842,7 @@ impl Controller {
             }
         }
         self.lanes_failed(&applied.lanes_failed);
+        self.lanes_applied(applied.lanes);
         for conflict in &applied.conflicts {
             self.error_once(format!(
                 "Left out because another network on this box has it: {conflict}"
@@ -3908,6 +3938,7 @@ impl Controller {
         desired: &desired::Desired,
         links: &[wanderlan_core::sys::LinkState],
         shape: Option<&ShapeState>,
+        lanes: &BTreeSet<String>,
     ) {
         self.pacer_fed = desired
             .tunnels
@@ -3943,7 +3974,11 @@ impl Controller {
                     testing: false,
                     paced: owner == Some(Owner::Fq),
                     unpaced,
-                    lanes: pacer_lanes(desired, &t.name),
+                    lanes: if lanes.contains(&t.name) {
+                        pacer_lanes(desired, &t.name, &self.lane_endpoints)
+                    } else {
+                        Vec::new()
+                    },
                 };
                 Some((t.peer, tunnel))
             })
@@ -5351,7 +5386,11 @@ fn rule_port(
 /// The WireGuard lanes of tunnel `name` for its pacer, lane 0 first (none:
 /// a tunnel without lanes): each with its port on the wire at the lane
 /// client, and whether it takes new flows.
-fn pacer_lanes(desired: &desired::Desired, name: &str) -> Vec<crate::pacer::LaneFeed> {
+fn pacer_lanes(
+    desired: &desired::Desired,
+    name: &str,
+    endpoints: &BTreeMap<(SiteId, u8), u16>,
+) -> Vec<crate::pacer::LaneFeed> {
     let Some(t) = desired
         .wireguard
         .iter()
@@ -5363,7 +5402,15 @@ fn pacer_lanes(desired: &desired::Desired, name: &str) -> Vec<crate::pacer::Lane
     (0..t.lanes)
         .map(|lane| crate::pacer::LaneFeed {
             lane,
-            port: t.wire_ports.get(&lane).copied().unwrap_or(0),
+            // The lane's port on the wire: at the lane client the one it
+            // chose, at the lane server where the client's lane comes from
+            // (a re-roll there is a new path both ways too).
+            port: t
+                .wire_ports
+                .get(&lane)
+                .or_else(|| endpoints.get(&(t.peer, lane)))
+                .copied()
+                .unwrap_or(0),
             live: lane == 0 || t.live.contains(&lane),
         })
         .collect()

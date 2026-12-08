@@ -52,6 +52,9 @@ pub struct Applied {
     /// The WireGuard lanes of the network that failed (by lane, with the
     /// error): the reconcile left them out, and those after them.
     pub lanes_failed: BTreeMap<u8, String>,
+    /// What of the lanes the programs carry now (of the tunnels of the
+    /// network; why the box runs none).
+    pub lanes: wanderlan_core::datapath::LanesApplied,
 }
 
 impl Applied {
@@ -65,8 +68,32 @@ impl Applied {
             links: None,
             shape: None,
             lanes_failed: BTreeMap::new(),
+            lanes: wanderlan_core::datapath::LanesApplied::default(),
         }
     }
+}
+
+/// What of the lanes the programs carry (`all` the merged desired state,
+/// `actual` after the reconcile), for the network with the desired state
+/// `own`: its tunnels' marks and pacers.
+fn lanes_applied(
+    own: Option<&Desired>,
+    all: &Desired,
+    actual: &wanderlan_core::reconcile::Actual,
+) -> wanderlan_core::datapath::LanesApplied {
+    let Some(own) = own else {
+        return wanderlan_core::datapath::LanesApplied::default();
+    };
+    let tunnels: Vec<_> = own.wireguard.iter().flat_map(|w| &w.lane_tunnels).collect();
+    if tunnels.is_empty() {
+        return wanderlan_core::datapath::LanesApplied::default();
+    }
+    let mut out = wanderlan_core::datapath::lanes_applied(all, actual);
+    out.marked
+        .retain(|(peer, _)| tunnels.iter().any(|t| t.peer == *peer));
+    out.pacer
+        .retain(|name| tunnels.iter().any(|t| t.tunnel == *name));
+    out
 }
 
 /// Of the lane devices that failed (by name), those of the network with
@@ -472,7 +499,14 @@ impl Host {
         let mut ports = self.ports_lock();
         match desired {
             Some(d) => {
-                ports.insert(network.to_string(), merge::ports(d).collect());
+                // With the ports of its lane devices: no other network
+                // takes them (their merge does not count them: a lane
+                // yields to the ports of the other networks instead).
+                let lanes = d
+                    .wireguard
+                    .iter()
+                    .flat_map(|w| w.lanes.iter().map(|l| l.listen_port));
+                ports.insert(network.to_string(), merge::ports(d).chain(lanes).collect());
             }
             None => {
                 ports.remove(network);
@@ -552,6 +586,7 @@ impl Host {
                         ports: merged.has_ports(network),
                         waiting: false,
                         lanes_failed: lanes_of_network(own, &actual.lanes_failed),
+                        lanes: lanes_applied(own, &merged.desired, &actual),
                         links: Some(Arc::new(by_index(actual.links))),
                         shape: Some(actual.shape),
                     });

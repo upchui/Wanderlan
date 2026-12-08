@@ -35,13 +35,13 @@ impl Controller {
             n: 1,
             fewer: Some(why.to_string()),
         };
-        if !lanes::DATAPATH {
-            return one(lanes::OFFER_NO_DATAPATH);
-        }
         if let Some(why) = &self.runtime.wg_unavailable {
             return one(why);
         }
         if let Some(why) = &self.runtime.bpf_unavailable {
+            return one(why);
+        }
+        if let Some(why) = &self.lanes_refused {
             return one(why);
         }
         if let Some(dev) = &self.lane_gro_list {
@@ -60,14 +60,19 @@ impl Controller {
             fewer: None,
         };
         // Each lane takes a port of its own on the box (the tunnel port +
-        // 2 + the lane), which yields to the ports of the other networks.
+        // 2 + the lane), which yields to the ports of the other networks
+        // and to the network's own control port.
         let tunnel = cfg.tunnel_port();
+        let control = cfg.control_port();
         let owners = self.host.port_owners(&self.network);
         for lane in 1..lanes::LANES_MAX {
             let fewer = match config::lane_port_for(tunnel, lane) {
                 None => Some(format!(
                     "the tunnel port {tunnel} leaves no port for lane {lane}"
                 )),
+                Some(port) if port == control => {
+                    Some(format!("UDP {port} is the control port of this site"))
+                }
                 Some(port) => owners
                     .get(&port)
                     .map(|n| format!("UDP {port} belongs to network \"{n}\"")),
@@ -78,9 +83,15 @@ impl Controller {
             }
         }
         match &self.lane_failure {
-            Some((lane, why)) if *lane < cap.n => LaneCap {
+            Some((lane, why, at)) if *lane < cap.n && at.elapsed() < FAILURE_PAUSE => LaneCap {
                 n: *lane,
-                fewer: Some(format!("lane {lane} failed: {why}")),
+                fewer: Some(format!(
+                    "lane {lane} failed: {why}; tried again in {} min",
+                    FAILURE_PAUSE
+                        .saturating_sub(at.elapsed())
+                        .as_secs()
+                        .div_ceil(60)
+                )),
             },
             _ => cap,
         }
@@ -113,18 +124,46 @@ impl Controller {
         let Some((lane, why)) = failed.first_key_value() else {
             return;
         };
-        if self.lane_failure.as_ref().is_some_and(|(l, _)| l <= lane) {
+        if self
+            .lane_failure
+            .as_ref()
+            .is_some_and(|(l, _, at)| l <= lane && at.elapsed() < FAILURE_PAUSE)
+        {
             return;
         }
         self.events.warn(format!(
-            "WireGuard lane {lane} of network \"{}\" failed, this site offers {} lane{} from now on: {why}",
+            "WireGuard lane {lane} of network \"{}\" failed, this site offers {} lane{} for {} min: {why}",
             self.network,
             lane,
-            if *lane == 1 { "" } else { "s" }
+            if *lane == 1 { "" } else { "s" },
+            FAILURE_PAUSE.as_secs() / 60
         ));
-        self.lane_failure = Some((*lane, why.clone()));
+        self.lane_failure = Some((*lane, why.clone(), Instant::now()));
         if self.refresh_lane_offers() {
             self.publish();
+        }
+    }
+
+    /// What a reconcile left of the lanes' programs: the marks in place
+    /// (a lane peer of the lane client gets its endpoint with its mark,
+    /// right after: one more reconcile), and whether the box can run lanes
+    /// at all (else it offers one).
+    pub(super) fn lanes_applied(&mut self, applied: wanderlan_core::datapath::LanesApplied) {
+        if applied.marked != self.runtime.lane_marked {
+            self.runtime.lane_marked = applied.marked;
+            self.lanes_again = true;
+        }
+        if applied.refused != self.lanes_refused {
+            match &applied.refused {
+                Some(why) => self.events.warn(format!(
+                    "This site offers one WireGuard lane per tunnel: {why}"
+                )),
+                None => debug!("the programs of the lanes are in place again"),
+            }
+            self.lanes_refused = applied.refused;
+            if self.refresh_lane_offers() {
+                self.publish();
+            }
         }
     }
 
@@ -154,7 +193,21 @@ impl Controller {
         if offers == self.runtime.lane_offers {
             return false;
         }
+        let before: BTreeMap<SiteId, u8> = offers
+            .keys()
+            .map(|peer| (*peer, self.runtime.lanes_built(*peer)))
+            .collect();
         self.runtime.lane_offers = offers;
+        // Fewer lanes from here: the devices of the others stay a while
+        // ([`KEEP_AFTER_DROP`]), until the peer heard it and stopped
+        // sending there.
+        let until = Instant::now() + KEEP_AFTER_DROP;
+        for (peer, built) in before {
+            if self.runtime.lanes_agreed(peer) < built {
+                self.runtime.lanes_kept.insert(peer, built);
+                self.lane_kept_until.insert(peer, until);
+            }
+        }
         true
     }
 
@@ -214,7 +267,11 @@ impl Controller {
         let own = self.runtime.lane_offers.get(&peer).copied()?;
         let theirs = self.runtime.peer_lanes.get(&peer).copied();
         let set = self.lane_setting(peer);
-        if own.n <= 1 && theirs.is_none_or(|t| t.n <= 1 || t.follow) && set.is_none() {
+        // Nothing set at either end (a box that sets nothing follows, and
+        // offers what it could build): no lanes to show.
+        let theirs_set = theirs.is_some_and(|t| t.n > 1 && !t.follow);
+        let own_set = own.n > 1 && !own.follow;
+        if set.is_none() && !own_set && !theirs_set && self.runtime.lanes_agreed(peer) <= 1 {
             return None;
         }
         let cfg = self.config.as_ref()?;
@@ -250,6 +307,10 @@ impl Controller {
                         .map(|t| t.elapsed().unwrap_or_default().as_secs()),
                     rx_bytes: state.map_or(0, |s| s.rx_bytes),
                     tx_bytes: state.map_or(0, |s| s.tx_bytes),
+                    set_secs: self
+                        .lane_set
+                        .get(&(peer, l.lane))
+                        .map(|at| at.elapsed().as_secs()),
                     weak: self.lane_weak.contains_key(&(peer, l.lane)),
                     rerolls: self.lane_rerolls.count(peer, l.lane),
                 })
@@ -283,6 +344,64 @@ impl Controller {
     ) {
         let now = Instant::now();
         let mut again = self.gro_list_seen(links);
+        // A failed lane is tried again after its pause.
+        if self
+            .lane_failure
+            .as_ref()
+            .is_some_and(|(_, _, at)| at.elapsed() >= FAILURE_PAUSE)
+        {
+            self.lane_failure = None;
+            if self.refresh_lane_offers() {
+                self.publish();
+                again = true;
+            }
+        }
+        // Lanes kept after a drop go once the peer had time to hear it.
+        let kept = self.lane_kept_until.len();
+        self.lane_kept_until.retain(|_, until| *until > now);
+        if self.lane_kept_until.len() != kept {
+            let until = &self.lane_kept_until;
+            self.runtime
+                .lanes_kept
+                .retain(|peer, _| until.contains_key(peer));
+            again = true;
+        }
+        // What is kept of lanes that no tunnel has any more goes.
+        let tunnels: BTreeMap<SiteId, &wanderlan_core::desired::LaneTunnelSpec> =
+            spec.lane_tunnels.iter().map(|t| (t.peer, t)).collect();
+        self.runtime.lane_ports.retain(|(peer, _), _| {
+            tunnels
+                .get(peer)
+                .is_some_and(|t| t.role == lanes::Role::Client)
+        });
+        self.lane_tx
+            .retain(|(peer, _), _| tunnels.contains_key(peer));
+        // At the lane server, where each client's lane comes from (a new
+        // port there is a new path: the pacer's lane law starts anew).
+        let mut endpoints = BTreeMap::new();
+        for t in spec
+            .lane_tunnels
+            .iter()
+            .filter(|t| t.role == lanes::Role::Server)
+        {
+            for l in spec.lanes.iter().filter(|l| l.lane < t.lanes) {
+                let port = l
+                    .peers
+                    .iter()
+                    .find(|p| p.peer == t.peer)
+                    .and_then(|p| devices.get(&l.lane)?.1.peer(&p.set.public_key))
+                    .and_then(|s| s.endpoint)
+                    .map(|e| e.port());
+                if let Some(port) = port {
+                    endpoints.insert((t.peer, l.lane), port);
+                }
+            }
+        }
+        if endpoints != self.lane_endpoints {
+            self.lane_endpoints = endpoints;
+            again = true;
+        }
+        again |= self.lane_first(spec);
         again |= self.choose_lane_ports(spec);
         if let Some(index) = links.iter().find(|l| l.name == spec.name).map(|l| l.index) {
             self.write_lane_weights(spec, index, base, devices, now);
@@ -339,6 +458,11 @@ impl Controller {
                 FAILURE_PAUSE.as_secs() / 60
             ));
             self.lane_paused.insert(peer, (now + FAILURE_PAUSE, why));
+            // The next try takes new ports on the wire (the path of these
+            // may be what failed).
+            if matches!(failure, crate::lanes::Failure::NoHandshake(_)) {
+                self.forget_lane_ports(peer);
+            }
             offers_changed = true;
         }
         // A pause that ended.
@@ -386,14 +510,22 @@ impl Controller {
     /// network of wanderlan takes. Whether any was chosen (the lane peers
     /// get their endpoints with it).
     fn choose_lane_ports(&mut self, spec: &WgSpec) -> bool {
+        let wanted = spec
+            .lane_tunnels
+            .iter()
+            .filter(|t| t.role == lanes::Role::Client)
+            .any(|t| (1..t.lanes).any(|l| !self.runtime.lane_ports.contains_key(&(t.peer, l))));
+        if !wanted {
+            return false;
+        }
         let path = self.paths.lanes();
-        let mut file: crate::lanes::PortsFile = crate::files::read_optional(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        let unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let mut file = self.read_lane_ports();
+        let unix = unix_now();
+        // What is too old to take again goes from the file.
+        for kept in file.peers.values_mut() {
+            kept.retain(|k| unix.saturating_sub(k.t) < crate::lanes::PORTS_MAX_AGE.as_secs());
+        }
+        file.peers.retain(|_, kept| !kept.is_empty());
         let owners = self.host.port_owners(&self.network);
         let mut chosen = false;
         for t in spec
@@ -447,6 +579,67 @@ impl Controller {
             debug!("{e:#}");
         }
         chosen
+    }
+
+    /// The ports file of the lanes, as it is (empty where it is not).
+    fn read_lane_ports(&self) -> crate::lanes::PortsFile {
+        crate::files::read_optional(&self.paths.lanes())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// The tunnel to `peer` takes new ports on the wire for its lanes next
+    /// time: none kept, here or in the file.
+    fn forget_lane_ports(&mut self, peer: SiteId) {
+        self.runtime.lane_ports.retain(|(p, _), _| *p != peer);
+        let mut file = self.read_lane_ports();
+        if file.peers.remove(&peer.to_string()).is_some()
+            && let Ok(text) = serde_json::to_string_pretty(&file)
+            && let Err(e) = crate::files::write_atomic(&self.paths.lanes(), &text)
+        {
+            debug!("{e:#}");
+        }
+    }
+
+    /// The lane each tunnel's new flows take before the weights: the one
+    /// with the least round trip by its lane law, where one is clearly
+    /// below lane 0's (by max(1 ms, 4 %): the steering's program changes
+    /// with it). Whether it changed.
+    fn lane_first(&mut self, spec: &WgSpec) -> bool {
+        let mut first = BTreeMap::new();
+        for t in &spec.lane_tunnels {
+            let laws = self
+                .pacer
+                .status(&t.tunnel)
+                .map(|s| s.lanes)
+                .unwrap_or_default();
+            let rtt = |lane: u8| laws.iter().find(|l| l.lane == lane)?.rtt_min_ms;
+            let best = std::iter::once(0)
+                .chain(t.live.iter().copied())
+                .filter_map(|l| Some((l, rtt(l)?)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let now = self
+                .runtime
+                .lane_first
+                .get(&t.peer)
+                .copied()
+                .filter(|l| t.live.contains(l))
+                .unwrap_or(0);
+            let lane = match (best, rtt(now)) {
+                (Some((lane, r)), Some(now_rtt)) if r + (0.04 * now_rtt).max(1.0) < now_rtt => lane,
+                (Some((lane, _)), None) => lane,
+                _ => now,
+            };
+            if lane != 0 {
+                first.insert(t.peer, lane);
+            }
+        }
+        if first == self.runtime.lane_first {
+            return false;
+        }
+        self.runtime.lane_first = first;
+        true
     }
 
     /// The weights of the steering of each tunnel with live lanes
@@ -518,12 +711,19 @@ impl Controller {
                     })
                 });
                 let law = laws.iter().find(|l| l.lane == lane);
+                // What it carries: the law's edge over its least round
+                // trip (where the lane's path loses), or what it delivered
+                // at most lately where that is more.
+                let kib = |bps: f64| (bps / 8.0 / 1024.0).clamp(0.0, f64::from(u32::MAX)) as u32;
+                let edge = law.and_then(|l| {
+                    let rtt = l.rtt_min_ms.filter(|r| *r > 0.0)?;
+                    Some(kib(l.edge_bytes? as f64 * 8.0 / (rtt / 1e3)))
+                });
+                let delivered = law.and_then(|l| l.bandwidth_bps).map(|b| kib(b as f64));
                 lanes.push(LaneRoom {
                     lane,
                     rate,
-                    cap: law
-                        .and_then(|l| l.bandwidth_bps)
-                        .map(|bps| u32::try_from(bps / 8 / 1024).unwrap_or(u32::MAX)),
+                    cap: edge.max(delivered),
                     rtt_ms: law.and_then(|l| l.rtt_min_ms),
                 });
             }
@@ -537,6 +737,17 @@ impl Controller {
             }
         }
     }
+}
+
+/// How long a tunnel keeps the devices of lanes it no longer agrees on:
+/// two rounds of the probes that tell the peer.
+const KEEP_AFTER_DROP: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Seconds since the epoch.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// The room the steering gives a lane that sends nothing, KiB/s (about
@@ -555,24 +766,29 @@ struct LaneRoom {
 }
 
 /// The steering's score and step of each lane (delta §3.6): its room (what
-/// its law says it carries, else the ceiling, less what it sent) times f,
-/// 1 where its least round trip is within max(2 ms, 8 %) of the least of
-/// the lanes, else 1/4 (a lane on a slower path gets new flows only where
-/// it has four times the room: new flows, small ones above all, go to the
-/// lanes near the least round trip); each new flow takes an eighth of its
-/// cap times f off its score until the next weights.
+/// its law says it carries, less what it sent) times f, 1 where its least
+/// round trip is within max(2 ms, 8 %) of the least of the lanes, else 1/4
+/// (a lane on a slower path gets new flows only where it has four times
+/// the room: new flows, small ones above all, go to the lanes near the
+/// least round trip); each new flow takes an eighth of its cap times f off
+/// its score until the next weights. A lane its law does not know yet
+/// counts as carrying what the best known lane carries (none known: the
+/// ceiling), and, where the round trip of another is known, as far: it
+/// gets new flows to learn it, but not ahead of a lane known to be near.
 fn weights(lanes: &[LaneRoom]) -> Vec<(u32, u32)> {
     let least = lanes
         .iter()
         .filter_map(|l| l.rtt_ms)
         .fold(f64::INFINITY, f64::min);
+    let known = lanes.iter().filter_map(|l| l.cap).max();
     lanes
         .iter()
         .map(|l| {
-            let near = l
-                .rtt_ms
-                .is_none_or(|r| r <= least + (0.08 * least).max(2.0));
-            let cap = l.cap.unwrap_or(CEILING_KIB);
+            let near = match l.rtt_ms {
+                Some(r) => r <= least + (0.08 * least).max(2.0),
+                None => least.is_infinite(),
+            };
+            let cap = l.cap.or(known).unwrap_or(CEILING_KIB);
             let room = cap.saturating_sub(l.rate);
             let (score, step) = match (near, l.cap) {
                 (true, Some(cap)) => (room, (cap / 8).max(1)),
@@ -604,8 +820,8 @@ mod weight_tests {
     }
 
     /// New flows go where the room is, near the least round trip: a lane
-    /// 6 ms slower needs four times the room for the same score; before the
-    /// laws know a lane, the ceiling less what it sent.
+    /// 6 ms slower needs four times the room for the same score; a lane the
+    /// laws do not know yet never ahead of one known to be near.
     #[test]
     fn the_weights_are_the_room_near_the_least_round_trip() {
         let w = weights(&[
@@ -616,8 +832,13 @@ mod weight_tests {
         assert_eq!(w[0], (30_000, 5_000));
         assert_eq!(w[1], (11_250, 1_406));
         assert_eq!(w[2], (10_000, 5_000));
-        let w = weights(&[room(0, 100, None, None), room(1, 0, None, Some(20.0))]);
+        // Before the laws know a lane: the ceiling less what it sent.
+        let w = weights(&[room(0, 100, None, None), room(1, 0, None, None)]);
         assert_eq!(w[0], (CEILING_KIB - 100, STEP_KIB));
         assert_eq!(w[1], (CEILING_KIB, STEP_KIB));
+        // One known: the other counts as carrying as much, but far.
+        let w = weights(&[room(0, 0, Some(40_000), Some(24.0)), room(1, 0, None, None)]);
+        assert_eq!(w[0], (40_000, 5_000));
+        assert_eq!(w[1], (10_000, STEP_KIB / 4));
     }
 }

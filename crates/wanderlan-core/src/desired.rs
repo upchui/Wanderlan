@@ -264,6 +264,10 @@ pub struct LaneTunnelSpec {
     /// on the wire ([`Runtime::lane_ports`]); a lane without one has no
     /// peer yet.
     pub wire_ports: BTreeMap<u8, u16>,
+    /// The lane a new flow takes before the daemon weighs the lanes: the
+    /// one with the least round trip as far as it is known
+    /// ([`Runtime::lane_first`]), else 0.
+    pub first: u8,
 }
 
 /// A peer of a WireGuard device: the site at the other end of an encrypted
@@ -508,6 +512,14 @@ pub struct Runtime {
     /// The lanes (beyond 0) of each tunnel that take new flows: those that
     /// shook hands and did not stall ([`LaneTunnelSpec::live`]).
     pub lanes_live: BTreeMap<SiteId, BTreeSet<u8>>,
+    /// At the lane client, by (peer, lane): the lanes whose mark the
+    /// programs of the uplinks carry ([`crate::datapath::LanesApplied`]).
+    /// A lane peer gets its endpoint only then: its first handshake would
+    /// else leave unmarked, to the lane's own port on the server.
+    pub lane_marked: BTreeSet<(SiteId, u8)>,
+    /// The lane of each tunnel with the least round trip, where the daemon
+    /// knows it ([`LaneTunnelSpec::first`]).
+    pub lane_first: BTreeMap<SiteId, u8>,
 }
 
 impl Runtime {
@@ -979,10 +991,20 @@ pub fn derive_in(scope: &Scope, cfg: &Config, runtime: &Runtime) -> Desired {
         .collect();
     if runtime.conntrack && skips && encrypted {
         notrack.insert(wg_port);
-        // Those of the lanes alike (their ports on the box: on the wire the
-        // programs of the uplinks translate them, after connection
-        // tracking on the way out and before it on the way in).
-        notrack.extend(lanes.iter().map(|l| l.listen_port));
+        // Those of the lanes alike where this box is only the lane server
+        // (what comes in comes to the WireGuard port, what goes out leaves
+        // from a lane's port on the box, before the program of the uplink
+        // gives it the WireGuard port). A lane client keeps tracking them:
+        // its replies come back to its lanes' ports on the box (the
+        // program gives them back before connection tracking), which a
+        // stateful firewall lets in as answers.
+        if !lane_tunnels.is_empty()
+            && lane_tunnels
+                .iter()
+                .all(|t| t.role == crate::lanes::Role::Server)
+        {
+            notrack.extend(lanes.iter().map(|l| l.listen_port));
+        }
     }
     // A server sends to the tunnel port of each direct peer from a port per
     // flow (through NAT from its own: the rule above).
@@ -1143,7 +1165,12 @@ fn lane_peers_of(
                     continue;
                 };
                 wire_ports.insert(lane, *wire);
-                (Some(SocketAddr::new(t.server.ip(), port)), WG_KEEPALIVE)
+                // Where it is, once its packets leave marked.
+                if runtime.lane_marked.contains(&(t.peer, lane)) {
+                    (Some(SocketAddr::new(t.server.ip(), port)), WG_KEEPALIVE)
+                } else {
+                    (None, 0)
+                }
             }
             Role::Server => (None, 0),
         };
@@ -1177,6 +1204,12 @@ fn lane_peers_of(
         server: (t.role == Role::Client).then_some(t.server),
         peer_tunnel_port: t.peer_port,
         wire_ports,
+        first: runtime
+            .lane_first
+            .get(&t.peer)
+            .copied()
+            .filter(|l| *l < agreed)
+            .unwrap_or(0),
     });
 }
 
@@ -2290,15 +2323,22 @@ mod tests {
         assert_eq!(client.wireguard[0].lane_tunnels[0].role, Role::Client);
         rt.lane_ports.insert(("heim".into(), 1), 61001);
         rt.lane_ports.insert(("heim".into(), 2), 61002);
+        let ends = |client: &Desired| -> Vec<(Option<SocketAddr>, u16)> {
+            client.wireguard[0]
+                .lanes
+                .iter()
+                .map(|l| (l.peers[0].set.endpoint, l.peers[0].set.keepalive))
+                .collect()
+        };
+        // No endpoint before the uplinks' programs mark the lane: its
+        // first handshake would go unmarked to the lane's own port.
+        assert_eq!(ends(&derive(&nat1, &rt)), [(None, 0), (None, 0)]);
+        rt.lane_marked.insert(("heim".into(), 1));
+        rt.lane_marked.insert(("heim".into(), 2));
         let client = derive(&nat1, &rt);
         let wg1 = &client.wireguard[0];
-        let ends: Vec<(Option<SocketAddr>, u16)> = wg1
-            .lanes
-            .iter()
-            .map(|l| (l.peers[0].set.endpoint, l.peers[0].set.keepalive))
-            .collect();
         assert_eq!(
-            ends,
+            ends(&client),
             [
                 (Some("10.8.0.1:51825".parse().unwrap()), WG_KEEPALIVE),
                 (Some("10.8.0.1:51826".parse().unwrap()), WG_KEEPALIVE)
@@ -2308,8 +2348,9 @@ mod tests {
         assert_eq!(t.server, Some("10.8.0.1:51823".parse().unwrap()));
         assert_eq!(t.wire_ports, [(1, 61001), (2, 61002)].into());
 
-        // The reconcile at the server: the devices, then the peers remote
-        // by remote, each on lane 0 and its lanes.
+        // The reconcile at the server: the devices, then the peers on the
+        // network's device, then those of the lanes remote by remote (an
+        // error of the latter is the lanes' alone).
         let net = crate::sys::fake::FakeNet::new();
         net.add_physical("ens19");
         crate::reconcile::reconcile(&net, &server, |_| {})
@@ -2323,10 +2364,9 @@ mod tests {
         assert_eq!(
             peers_calls,
             [
-                "set_wg_peers wlgx +1 -0",
+                "set_wg_peers wlgx +2 -0",
                 "set_wg_peers wlgx1 +1 -0",
                 "set_wg_peers wlgx2 +1 -0",
-                "set_wg_peers wlgx +1 -0",
                 "set_wg_peers wlgx1 +1 -0",
                 "set_wg_peers wlgx2 +1 -0",
             ]

@@ -382,8 +382,6 @@ details and `lanes` in `wanderlan status --json` say what both ends
 offer, what they agreed and, in `fewer`, why the tunnel has fewer lanes
 than set here (see [WireGuard lanes](how-it-works.md#wireguard-lanes)):
 
-* **`this version has no data path for lanes yet`**: every tunnel runs
-  one lane; the setting waits for a later version.
 * **the other end offers fewer, or follows**: set `lanes` there too
   (`wanderlan settings lanes <site> <n>` on that box), or it is an older
   version, which offers none.

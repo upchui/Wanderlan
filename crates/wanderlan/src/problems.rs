@@ -203,16 +203,24 @@ pub fn problems(status: &Status) -> Vec<Problem> {
         .iter()
         .filter_map(|p| {
             let l = p.wireguard.as_ref()?.lanes.as_ref()?;
+            // Those set long enough ago (an older daemon says nothing of
+            // a lane's own: then that of lane 0).
+            let wg_set = p.wireguard.as_ref()?.set_secs;
             let waiting: Vec<String> = l
                 .lanes
                 .iter()
                 .filter(|x| x.state != "up" && x.handshake_secs.is_none())
+                .filter(|x| {
+                    x.set_secs
+                        .or(wg_set)
+                        .is_some_and(|s| s >= WgPeerStatus::SILENT_SECS)
+                })
                 .map(|x| x.lane.to_string())
                 .collect();
             let paused = l.fewer.as_deref().filter(|f| f.starts_with("lanes off"));
             match (waiting.is_empty(), paused) {
                 (_, Some(why)) => Some(format!("\"{}\": {why}", p.name)),
-                (false, None) if p.wireguard.as_ref()?.set_secs? >= WgPeerStatus::SILENT_SECS => {
+                (false, None) => {
                     Some(format!(
                         "lane {} to \"{}\": no WireGuard handshake for {} s (the tunnel runs on its other lanes)",
                         waiting.join(", "),

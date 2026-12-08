@@ -651,6 +651,9 @@ pub fn apply_lanes(
         (Some(1), _) => {
             format!("The tunnel to {label} has one WireGuard lane, whatever its other end sets")
         }
+        (Some(n), _) if !network.tunnel_encrypted(me, peer) => format!(
+            "The tunnel to {label} offers {n} WireGuard lanes once it is encrypted (lanes are WireGuard devices; it runs in the clear now)"
+        ),
         (Some(n), _) => format!(
             "The tunnel to {label} offers {n} WireGuard lanes; it gets as many as both ends can (the status says how many)"
         ),
@@ -1241,6 +1244,11 @@ mod tests {
             ..Site::new("lab", Ipv4Addr::new(10, 8, 0, 2))
         });
         let lab = network.sites[1].id;
+        assert_eq!(
+            apply_lanes(&network, &mut local, me, "lab", "3").unwrap(),
+            "The tunnel to lab offers 3 WireGuard lanes once it is encrypted (lanes are WireGuard devices; it runs in the clear now)"
+        );
+        network.set_tunnel_encrypted(me, lab, true);
         let mut set = |site: &str, value: &str| apply_lanes(&network, &mut local, me, site, value);
         assert_eq!(
             set("lab", "3").unwrap(),
