@@ -1134,6 +1134,30 @@ path, by the tunnel's law alone (no lane laws, no lanes under its line in
 the status). Only what the box sends is striped; the other end steers its
 own flows as it is set.
 
+**Resequencing (an experiment on top of striping).** With
+`WANDERLAN_LANE_RESEQ=D` (D in ms, 1 to 200; unset, 0 or anything else:
+off) the receiving box puts a striped flow back in order. The sending
+box writes the time a packet leaves (`CLOCK_MONOTONIC` in µs-sized ticks,
+32 bits) into the reserved bits of its VXLAN header, but only for the
+large packets of striped flows (1000 bytes or more, a plain VXLAN header,
+no UDP checksum); small ones (pure ACKs) stay on the flow's lane,
+unstamped, and never wait. The receiving box's programs on `wlgx` and its
+lane devices clear every stamp (Linux's VXLAN drops a header with
+reserved bits set, so **both boxes need the variable**), learn a tunnel's
+offset (the earliest arrival less stamp over the last 4 to 8 s: the two
+clocks plus the fastest lane's delay), and give each stamped packet the
+departure time stamp + offset + D (never more than D from now; one that
+came later than that passes at once). They hand it through the ifb
+`wlhold` of the hold of the ACKs, whose fq keeps each flow's packets
+sorted by that time, and the ifb hands it back to the receive path. So a
+striped flow leaves in the order it was sent, about D after the fastest
+lane could have brought it: D must cover the spread of the lanes' delays
+plus their jitter. The hold needs Linux 6.5 (`bpf_skb_set_tstamp` and an
+ifb that takes a redirect from the incoming side); below that, or without
+the ifb, the stamps are only cleared. The daemon logs per tunnel every
+10 s: stamped, held (mean, longest), late, only cleared, and how far
+behind the fastest lane they came.
+
 **The pacer with lanes.** Lanes lie on paths of different room, so the
 pacer runs a law per lane beside the tunnel's law: each lane's law for
 its own path (its window, edge, knee, probes, seed), the tunnel's law, as

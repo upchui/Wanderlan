@@ -787,6 +787,9 @@ pub async fn run(args: Args) -> Result<()> {
     // The hold of the ACKs (an experiment, off unless set), before the
     // networks make the programs of their tunnels.
     let ack_hold = crate::ack_hold::start(&sys.net).await;
+    // The resequencing of striped lanes (an experiment, off unless set),
+    // its device the same.
+    let reseq = crate::reseq::start(&sys.net).await;
     let mut sigterm = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
     let mut sigint = signal(SignalKind::interrupt()).context("cannot handle SIGINT")?;
     let mut sighup = signal(SignalKind::hangup()).context("cannot handle SIGHUP")?;
@@ -826,6 +829,12 @@ pub async fn run(args: Args) -> Result<()> {
         tasks.push((
             "ACK hold",
             crate::ack_hold::spawn(sys.net.clone(), host.clone(), hold.clone()),
+        ));
+    }
+    if let Some(r) = &reseq {
+        tasks.push((
+            "lane resequencing",
+            crate::reseq::spawn(sys.net.clone(), host.clone(), r.clone()),
         ));
     }
     // The maps of the measuring, made once for the run before the programs
@@ -955,6 +964,9 @@ pub async fn run(args: Args) -> Result<()> {
     let removed = teardown(&host, limit).await;
     if let Some(hold) = &ack_hold {
         crate::ack_hold::stop(&shared.sys.net, hold).await;
+    }
+    if let Some(r) = &reseq {
+        crate::reseq::stop(&shared.sys.net, r).await;
     }
     // (What is left of TCX: nothing, but the names of the programs; the
     // directory of the pins goes with the cleanup after the service.)

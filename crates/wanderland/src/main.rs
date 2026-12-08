@@ -31,6 +31,7 @@ mod perf;
 mod probe;
 mod random;
 mod rawframe;
+mod reseq;
 mod revisions;
 mod secure;
 mod shaping;
@@ -119,6 +120,7 @@ fn main() -> ExitCode {
             attach.why
         );
         stripe_lanes();
+        reseq_lanes();
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -167,6 +169,24 @@ fn stripe_lanes() {
     } else if let Some(v) = value.filter(|v| !matches!(v.trim(), "" | "0")) {
         tracing::warn!(
             "{STRIPE_ENV}={v} is no number of 1 to 255; each flow stays on its WireGuard lane"
+        );
+    }
+}
+
+/// The experiment of resequencing the striped lanes
+/// ([`wanderlan_core::sys::lanes::reseq::RESEQ_ENV`]): read once, said once
+/// where it is on (or where its value is none).
+fn reseq_lanes() {
+    use wanderlan_core::sys::lanes::reseq::{DELAY_MAX_MS, RESEQ_ENV, start};
+    let value = std::env::var(RESEQ_ENV).ok();
+    let delay = start(value.as_deref());
+    if delay > 0 {
+        tracing::info!(
+            "WireGuard lanes: the stamps of striped flows are sent and received, those received held up to {delay} ms ({RESEQ_ENV}={delay}, an experiment; it stamps only where the lanes stripe, and the other box needs it too)"
+        );
+    } else if let Some(v) = value.filter(|v| !matches!(v.trim(), "" | "0")) {
+        tracing::warn!(
+            "{RESEQ_ENV}={v} is no number of 1 to {DELAY_MAX_MS}; nothing is stamped or resequenced"
         );
     }
 }
