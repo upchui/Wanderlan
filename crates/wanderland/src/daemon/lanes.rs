@@ -415,6 +415,17 @@ impl Controller {
                 .get(peer)
                 .is_some_and(|t| t.role == lanes::Role::Client)
         });
+        // The replies to the port a lane left go after their while, or
+        // with the lane's port (`reroll_lane_port`).
+        let old = self.runtime.lane_ports_old.len();
+        let ports = &self.runtime.lane_ports;
+        self.lane_old_until
+            .retain(|key, until| *until > now && ports.contains_key(key));
+        let until = &self.lane_old_until;
+        self.runtime
+            .lane_ports_old
+            .retain(|key, _| until.contains_key(key));
+        again |= self.runtime.lane_ports_old.len() != old;
         self.lane_tx
             .retain(|(peer, _), _| tunnels.contains_key(peer));
         // At the lane server, where each client's lane comes from (a new
@@ -518,7 +529,7 @@ impl Controller {
                 self.peer_label(f.peer),
                 f.reason()
             ));
-            again |= self.reroll_lane_port(f.peer, f.lane);
+            again |= self.reroll_lane_port(f.peer, f.lane, now);
         }
         // A pause that ended.
         let before = self.lane_paused.len();
@@ -593,7 +604,7 @@ impl Controller {
                 if self.runtime.lane_ports.contains_key(&(t.peer, lane)) {
                     continue;
                 }
-                let taken: Vec<u16> = self.runtime.lane_ports.values().copied().collect();
+                let taken = self.taken_lane_ports();
                 let Some(port) = free_lane_port(kept.get(&lane).copied(), &taken, &owners) else {
                     continue;
                 };
@@ -618,6 +629,17 @@ impl Controller {
             self.write_lane_ports(&file);
         }
         chosen
+    }
+
+    /// The ports on the wire the lanes take: their own, and those they
+    /// left whose replies are still taken.
+    fn taken_lane_ports(&self) -> Vec<u16> {
+        self.runtime
+            .lane_ports
+            .values()
+            .chain(self.runtime.lane_ports_old.values())
+            .copied()
+            .collect()
     }
 
     /// The ports file of the lanes, as it is (empty where it is not).
@@ -653,11 +675,14 @@ impl Controller {
     /// server's lane by its port on the server's box; only the programs of
     /// the uplinks rewrite to the port on the wire), so its next
     /// handshake leaves from the new port, and the lane server learns it
-    /// from there. Whether it took one (the programs follow).
-    fn reroll_lane_port(&mut self, peer: SiteId, lane: u8) -> bool {
+    /// from there. The replies to its old port are taken for it
+    /// [`crate::lanes::OLD_PORT_KEPT`] longer: the lane server sends there
+    /// until a packet from the new port reached it. Whether it took one
+    /// (the programs follow).
+    fn reroll_lane_port(&mut self, peer: SiteId, lane: u8, now: Instant) -> bool {
         let owners = self.host.port_owners(&self.network);
         // (Its own port is among those taken: never the same again.)
-        let taken: Vec<u16> = self.runtime.lane_ports.values().copied().collect();
+        let taken = self.taken_lane_ports();
         let Some(port) = free_lane_port(None, &taken, &owners) else {
             return false;
         };
@@ -665,7 +690,11 @@ impl Controller {
             "WireGuard lane {lane} to \"{}\" takes port {port} on the wire",
             self.peer_label(peer)
         );
-        self.runtime.lane_ports.insert((peer, lane), port);
+        if let Some(old) = self.runtime.lane_ports.insert((peer, lane), port) {
+            self.runtime.lane_ports_old.insert((peer, lane), old);
+            self.lane_old_until
+                .insert((peer, lane), now + crate::lanes::OLD_PORT_KEPT);
+        }
         let mut file = self.read_lane_ports();
         let kept = file.peers.entry(peer.to_string()).or_default();
         kept.retain(|k| k.lane != lane);

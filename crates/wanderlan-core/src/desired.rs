@@ -210,6 +210,7 @@ impl WgSpec {
             t.lanes = t.lanes.min(from);
             t.live.retain(|l| *l < from);
             t.wire_ports.retain(|l, _| *l < from);
+            t.wire_old.retain(|l, _| *l < from);
         }
         out.lane_tunnels.retain(|t| t.lanes > 1);
         out
@@ -282,6 +283,10 @@ pub struct LaneTunnelSpec {
     /// on the wire ([`Runtime::lane_ports`]); a lane without one has no
     /// peer yet.
     pub wire_ports: BTreeMap<u8, u16>,
+    /// At the lane client, by lane: the port on the wire a lane had before
+    /// it took another ([`Runtime::lane_ports_old`]), whose replies the
+    /// programs still take for it.
+    pub wire_old: BTreeMap<u8, u16>,
     /// The lane a new flow takes before the daemon weighs the lanes: the
     /// one with the least round trip as far as it is known
     /// ([`Runtime::lane_first`]), else 0.
@@ -539,6 +544,12 @@ pub struct Runtime {
     /// wire, by (peer, lane), as the port trials chose it. A lane peer of
     /// the lane client waits for its port.
     pub lane_ports: BTreeMap<(SiteId, u8), u16>,
+    /// At the lane client, by (peer, lane): the port on the wire a lane
+    /// left a moment ago (it took another, the daemon's re-roll). The
+    /// lane server sends there until a packet from the new port reached
+    /// it: the programs of the uplinks still take its replies for the
+    /// lane meanwhile.
+    pub lane_ports_old: BTreeMap<(SiteId, u8), u16>,
     /// The lanes (beyond 0) of each tunnel that take new flows: those that
     /// shook hands and did not stall ([`LaneTunnelSpec::live`]).
     pub lanes_live: BTreeMap<SiteId, BTreeSet<u8>>,
@@ -1207,6 +1218,7 @@ fn lane_peers_of(
     }
     let agreed = runtime.lanes_agreed(t.peer);
     let mut wire_ports = BTreeMap::new();
+    let mut wire_old = BTreeMap::new();
     for lane in 1..built {
         let (endpoint, keepalive) = match t.role {
             Role::Client => {
@@ -1217,6 +1229,13 @@ fn lane_peers_of(
                     continue;
                 };
                 wire_ports.insert(lane, *wire);
+                if let Some(old) = runtime
+                    .lane_ports_old
+                    .get(&(t.peer, lane))
+                    .filter(|old| *old != wire)
+                {
+                    wire_old.insert(lane, *old);
+                }
                 // Where it is, once its packets leave marked.
                 if runtime.lane_marked.contains(&(t.peer, lane)) {
                     (Some(SocketAddr::new(t.server.ip(), port)), WG_KEEPALIVE)
@@ -1256,6 +1275,7 @@ fn lane_peers_of(
         server: (t.role == Role::Client).then_some(t.server),
         peer_tunnel_port: t.peer_port,
         wire_ports,
+        wire_old,
         first: runtime
             .lane_first
             .get(&t.peer)
@@ -2473,6 +2493,48 @@ mod tests {
         let t = &wg1.lane_tunnels[0];
         assert_eq!(t.server, Some("10.8.0.1:51823".parse().unwrap()));
         assert_eq!(t.wire_ports, [(1, 61001), (2, 61002)].into());
+        assert!(t.wire_old.is_empty());
+        // Lane 1 took another port on the wire a moment ago: the programs
+        // of the uplinks mark it with the new one and still take the
+        // server's replies to the old one for it (the server sends there
+        // until a packet from the new port reached it). An old port the
+        // same as the lane's own is none.
+        let mut rerolled = rt.clone();
+        rerolled.lane_ports.insert(("heim".into(), 1), 61011);
+        rerolled.lane_ports_old.insert(("heim".into(), 1), 61001);
+        rerolled.lane_ports_old.insert(("heim".into(), 2), 61002);
+        let client = derive(&nat1, &rerolled);
+        assert_eq!(
+            client.wireguard[0].lane_tunnels[0].wire_old,
+            [(1, 61001)].into()
+        );
+        let net = crate::sys::fake::FakeNet::new();
+        net.add_physical("ens19");
+        let eth0 = net.add_physical("eth0");
+        crate::sys::NetOps::update_link(
+            &net,
+            eth0,
+            &crate::sys::LinkUpdate {
+                up: Some(true),
+                ..crate::sys::LinkUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+        net.add_ipv4("eth0");
+        crate::reconcile::reconcile(&net, &client, |_| {})
+            .await
+            .unwrap();
+        let hook = net
+            .hook("eth0", crate::sys::tc::Direction::Ingress)
+            .and_then(|h| h.lanes)
+            .expect("the lanes of the uplink");
+        let wires: Vec<(u8, u16, Option<u16>)> = hook.peers[0]
+            .lanes
+            .iter()
+            .map(|w| (w.lane, w.wire, w.old))
+            .collect();
+        assert_eq!(wires, [(1, 61011, Some(61001)), (2, 61002, None)]);
 
         // The reconcile at the server: the devices, then the peers on the
         // network's device, then those of the lanes remote by remote (an

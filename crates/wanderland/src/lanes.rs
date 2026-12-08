@@ -43,6 +43,12 @@ pub const FIRST_HANDSHAKE: Duration = Duration::from_secs(60);
 /// long after each failure in a row, [`FAILURE_PAUSE`] at most
 /// ([`lane_retry`]).
 pub const LANE_RETRY: Duration = Duration::from_secs(2 * 60);
+/// A lane that took another port on the wire ([`LaneFailed`]) still gets
+/// the replies to its old one this long: the lane server sends there
+/// until a packet from the new port reached it (the lane's next
+/// handshake, or its keepalive within 25 s where its session runs). Less
+/// than [`LANE_RETRY`]: a lane has one old port at most.
+pub const OLD_PORT_KEPT: Duration = Duration::from_secs(60);
 /// The lane server takes this many changes of lane 0's endpoint within
 /// [`ROAM_WINDOW`] while lanes are agreed as a failure ("lane 0 roams"): a
 /// lane handshake that lost its mark on the way reached lane 0.
@@ -176,7 +182,8 @@ struct Track {
     set_at: Instant,
     /// At the lane client, while it waits: since when it waits on its
     /// port, and when it fails if no handshake comes ([`FIRST_HANDSHAKE`]
-    /// after it was put there, [`lane_retry`] after a failure).
+    /// after it was put there or first seen, the later; [`lane_retry`]
+    /// after a failure).
     wait_from: Instant,
     fail_at: Instant,
     /// Its failures in a row ([`LaneFailed`]); none once it shook hands.
@@ -348,14 +355,21 @@ impl LaneHealth {
 }
 
 impl Track {
-    /// A lane put into its device at `set_at`, first seen at `now`.
+    /// A lane put into its device at `set_at`, first seen at `now`. Its
+    /// first handshake has [`FIRST_HANDSHAKE`] from the later of the two:
+    /// `set_at` may be older than the lane's peer (the daemon did not see
+    /// its put: another network's reconcile did it, or a round that failed
+    /// after it; or none since the daemon's start). A handshake after
+    /// `set_at` admits it all the same: an older time only lets in more,
+    /// and a peer put there anew has none from before.
     fn new(set_at: Instant, now: Instant) -> Self {
+        let from = set_at.max(now);
         Self {
             state: LaneState::Waiting,
             since: set_at,
             set_at,
-            wait_from: set_at,
-            fail_at: set_at + FIRST_HANDSHAKE,
+            wait_from: from,
+            fail_at: from + FIRST_HANDSHAKE,
             failed: 0,
             rx: 0,
             tx_at_rx: 0,
@@ -848,6 +862,7 @@ mod tests {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut h = LaneHealth::default();
+        h.tick(at(0), &tunnel(Role::Client, at(0), sample(None, 0, 0)));
         let tick = h.tick(at(59), &tunnel(Role::Client, at(0), sample(None, 0, 444)));
         assert!(tick.failures.is_empty());
         let tick = h.tick(at(60), &tunnel(Role::Client, at(0), sample(None, 0, 592)));
@@ -916,6 +931,7 @@ mod tests {
             )
         };
         let waiting = || sample(None, 0, 1480);
+        h.tick(at(0), &read(waiting()));
         h.tick(at(20), &read(waiting()));
         assert_eq!(h.live(), [(PEER, [1, 3].into())].into());
         let tick = h.tick(at(59), &read(waiting()));
@@ -958,6 +974,7 @@ mod tests {
         // Lanes that shook hands and stalled since count as well: the path
         // and the other end took them.
         let mut h = LaneHealth::default();
+        h.tick(at(0), &three(at(0), [None, waiting(), waiting()]));
         h.tick(
             at(10),
             &three(at(0), [sample(Some(5), 100, 100), waiting(), waiting()]),
@@ -970,6 +987,66 @@ mod tests {
             tick.lanes_failed.iter().map(|f| f.lane).collect::<Vec<_>>(),
             [2, 3]
         );
+    }
+
+    /// A lane whose put the daemon did not see (another network's
+    /// reconcile did it, or a round that failed after it) has an older
+    /// time as its put, the daemon's start at worst. It still has 60 s
+    /// for its first handshake from when it is first seen, not none; a
+    /// handshake after that older time admits it.
+    #[test]
+    fn a_lane_put_at_an_older_time_has_its_minute_from_when_it_is_seen() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Seen first at 600 s, put "at 0": lanes 1 and 3 shake hands at
+        // once, lane 2 does not.
+        let read = || {
+            three(
+                at(0),
+                [
+                    sample(Some(1), 5000, 5000),
+                    sample(None, 0, 148),
+                    sample(Some(2), 5000, 5000),
+                ],
+            )
+        };
+        let mut h = LaneHealth::default();
+        let tick = h.tick(at(600), &read());
+        assert!(
+            tick.failures.is_empty() && tick.lanes_failed.is_empty(),
+            "{tick:?}"
+        );
+        assert_eq!(h.live(), [(PEER, [1, 3].into())].into());
+        let tick = h.tick(at(659), &read());
+        assert!(tick.lanes_failed.is_empty(), "{tick:?}");
+        let tick = h.tick(at(660), &read());
+        assert!(tick.failures.is_empty());
+        assert_eq!(
+            tick.lanes_failed,
+            [LaneFailed {
+                peer: PEER,
+                lane: 2,
+                failed: 1,
+                waited: FIRST_HANDSHAKE,
+                retry: LANE_RETRY,
+            }]
+        );
+        // No lane shook hands: the tunnel's lanes go off after 60 s from
+        // then, not at once.
+        let mut h = LaneHealth::default();
+        let tick = h.tick(at(600), &tunnel(Role::Client, at(0), sample(None, 0, 148)));
+        assert!(tick.failures.is_empty(), "{tick:?}");
+        let tick = h.tick(at(659), &tunnel(Role::Client, at(0), sample(None, 0, 592)));
+        assert!(tick.failures.is_empty(), "{tick:?}");
+        let tick = h.tick(at(660), &tunnel(Role::Client, at(0), sample(None, 0, 740)));
+        assert_eq!(tick.failures, [(PEER, Failure::NoHandshake)]);
+        // A handshake before it was seen, after its older time: up.
+        let mut h = LaneHealth::default();
+        h.tick(
+            at(600),
+            &tunnel(Role::Client, at(0), sample(Some(30), 300, 300)),
+        );
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Up));
     }
 
     /// The lane client puts a lane's peer into its device without an

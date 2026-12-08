@@ -677,10 +677,13 @@ is 1.2.x.
 - A lane of the lane client that gets no handshake within 60 s while
   another lane of its tunnel does fails alone: it takes another port on
   the wire and waits there, out of the steering (2 minutes, then 4, 8, 16
-  and every 30, a new port each time), and the other lanes carry on. Only
-  where no lane shakes hands are the tunnel's lanes off for 30 minutes. A
-  lane whose peer the lane server shook hands with before the client gave
-  it its endpoint counts that handshake (the change keeps the session).
+  and every 30, a new port each time; what the lane server still sends
+  to the old port reaches the lane for a minute), and the other lanes
+  carry on. Only where no lane shakes hands are the tunnel's lanes off
+  for 30 minutes. A lane whose peer the lane server shook hands with
+  before the client gave it its endpoint counts that handshake (the
+  change keeps the session), as does one during the rest of the
+  reconcile that put the peer there.
 - `wanderlan status` (and `--json`: `lanes` in `wireguard`) and the
   peer details show the offer, what the peer offers, the
   agreement, why there are fewer lanes than set, and each lane.

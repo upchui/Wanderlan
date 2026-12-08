@@ -608,7 +608,7 @@ fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Dire
                         local: device(*lane)?.0.listen_port,
                         remote: crate::config::lane_port_for(t.peer_tunnel_port, *lane)?,
                         wire: *wire,
-                        old: None,
+                        old: t.wire_old.get(lane).copied(),
                     })
                 })
                 .collect();

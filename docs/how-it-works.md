@@ -973,7 +973,10 @@ for 2 minutes, then 4, 8, 16 and every 30, a new port each time, until it
 shakes hands (`wanderlan status` says so at the lane); the other lanes
 carry on, and the two ends keep their agreement (it counts the lanes from
 lane 0 on, so one less would take the lanes above it along; the lane
-server learns the new port from the lane's next handshake). Where no lane
+server learns the new port from the lane's next packet, and what it sent
+to the old one meanwhile still reaches the lane for a minute). The 60 s
+count from when the lane's peer was put into its device, or from when
+the daemon first saw the lane where that is later. Where no lane
 of a client's tunnel gets a handshake within 60 s while lane 0 runs (the
 path or the other end drops or changes their packets, whatever their
 ports), or lane 0 of a server moves three times within a minute (the

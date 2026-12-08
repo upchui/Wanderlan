@@ -660,6 +660,9 @@ struct Controller {
     lane_weak: BTreeMap<(SiteId, u8), crate::lanes::Weak>,
     /// The re-rolls of the lanes' ports on the wire.
     lane_rerolls: crate::lanes::Rerolls,
+    /// Until when the programs still take the replies to the port on the
+    /// wire a lane left (`Runtime::lane_ports_old`), by (peer, lane).
+    lane_old_until: BTreeMap<(SiteId, u8), Instant>,
     /// The bytes each lane had sent at the last WireGuard watch, by
     /// (peer, lane), lane 0 the network's device: the rates the steering
     /// weighs.
@@ -1090,6 +1093,7 @@ impl Controller {
             lane_paused: BTreeMap::new(),
             lane_weak: BTreeMap::new(),
             lane_rerolls: crate::lanes::Rerolls::default(),
+            lane_old_until: BTreeMap::new(),
             lane_tx: BTreeMap::new(),
             lane_gen: 0,
             lane_gro_list: None,
@@ -2455,13 +2459,15 @@ impl Controller {
                 continue;
             };
             let set = std::slice::from_ref(&spec.set);
+            // (Before: a handshake right after counts.)
+            let put_at = Instant::now();
             match self
                 .sys
                 .set_wg_peers(link.index, &lane.name, set, &[spec.set.public_key])
                 .await
             {
                 Ok(()) => {
-                    self.lane_set.insert((peer, lane.lane), Instant::now());
+                    self.lane_set.insert((peer, lane.lane), put_at);
                 }
                 Err(e) => warn!("{e}"),
             }
@@ -3790,6 +3796,12 @@ impl Controller {
         // The wishes of the pacer for fq as this round reads them: one that
         // comes meanwhile makes the next (`every_second`).
         self.fq_wishes = wanderlan_core::sys::pacer_fq::generation(&self.network);
+        // The lane peers this round puts into their devices count as put
+        // there at its start: the reconcile goes on after it put them (its
+        // rounds until nothing changes, the programs), and a handshake in
+        // that while admits the lane (`step` in `crate::lanes` takes one
+        // after this time only).
+        let put_at = Instant::now();
         let applied = self
             .host
             .reconcile(&self.network, Some(desired.clone()), |c| {
@@ -3839,7 +3851,7 @@ impl Controller {
         self.lane_set.extend(
             crate::lanes::lanes_put(&changes)
                 .into_iter()
-                .map(|key| (key, now)),
+                .map(|key| (key, put_at)),
         );
         self.lanes_failed(&applied.lanes_failed);
         self.lanes_applied(applied.lanes);
