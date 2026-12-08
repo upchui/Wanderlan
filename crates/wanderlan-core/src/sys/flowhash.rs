@@ -103,4 +103,350 @@ mod tests {
         };
         assert!(!helpers(&incoming).contains(&GET_HASH_RECALC));
     }
+
+    /// The tests that need a real kernel (see the tests of
+    /// [`crate::sys::frag`]).
+    #[allow(unsafe_code)]
+    mod in_kernel {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+        use super::*;
+        use crate::sys::bpf::restricted_async;
+        use crate::sys::netlink::Netlink;
+        use crate::sys::tc::TcOps as _;
+        use crate::sys::{BridgeOptions, LinkUpdate, NetOps as _, VlanFlags, VxlanParams};
+
+        /// The tunnel port (where the tunnel packets go).
+        const DPORT: u16 = 47895;
+        const VNI: u32 = 4245;
+        /// The VLAN of the frames: untagged on the port they come in on,
+        /// tagged on the tunnel.
+        const VID: u16 = 14;
+        const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 95, 0, 1);
+        const REMOTE: Ipv4Addr = Ipv4Addr::new(10, 95, 0, 2);
+        /// The inner frames: UDP from SRC and the port of their flow to
+        /// DST, port 9.
+        const SRC: [u8; 4] = [10, 94, 0, 1];
+        const DST: [u8; 4] = [10, 94, 0, 2];
+        /// The flows (their source ports), and the sizes of the frames of
+        /// each (bytes of UDP payload).
+        const FLOWS: [u16; 8] = [6000, 6001, 6002, 6003, 6004, 6005, 6006, 6007];
+        const SIZES: [usize; 6] = [10, 100, 300, 600, 1000, 1400];
+
+        /// The source port of the tunnel packet of each frame, by flow and
+        /// size.
+        type Ports = BTreeMap<(u16, usize), u16>;
+
+        /// A packet socket on the interface `index`.
+        fn socket(index: u32) -> OwnedFd {
+            // SAFETY: plain socket calls; results checked.
+            unsafe {
+                let fd = libc::socket(
+                    libc::AF_PACKET,
+                    libc::SOCK_RAW,
+                    i32::from((libc::ETH_P_ALL as u16).to_be()),
+                );
+                assert!(fd >= 0, "socket");
+                let mut addr: libc::sockaddr_ll = std::mem::zeroed();
+                addr.sll_family = libc::AF_PACKET as u16;
+                addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
+                addr.sll_ifindex = i32::try_from(index).unwrap();
+                let len = std::mem::size_of::<libc::sockaddr_ll>() as u32;
+                assert_eq!(libc::bind(fd, (&raw const addr).cast(), len), 0, "bind");
+                let tv = libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 300_000,
+                };
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    (&raw const tv).cast(),
+                    std::mem::size_of::<libc::timeval>() as u32,
+                );
+                OwnedFd::from_raw_fd(fd)
+            }
+        }
+
+        fn send(fd: &OwnedFd, frame: &[u8]) {
+            // SAFETY: `frame` lives for the call.
+            let n = unsafe { libc::send(fd.as_raw_fd(), frame.as_ptr().cast(), frame.len(), 0) };
+            assert_eq!(usize::try_from(n).ok(), Some(frame.len()), "send");
+        }
+
+        /// An untagged frame of the flow from port `flow` with `size` bytes
+        /// of payload, to a MAC address the bridge does not know (it floods
+        /// the frame, into the tunnel too).
+        fn udp(flow: u16, size: usize) -> Vec<u8> {
+            let len = |n: usize| u16::try_from(n).unwrap().to_be_bytes();
+            let mut f = vec![2, 0, 0, 0, 0x0f, 0x11, 2, 0, 0, 0, 0x0f, 0x10, 8, 0];
+            f.extend_from_slice(&[0x45, 0]);
+            f.extend_from_slice(&len(20 + 8 + size));
+            f.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0]);
+            f.extend_from_slice(&SRC);
+            f.extend_from_slice(&DST);
+            f.extend_from_slice(&flow.to_be_bytes());
+            f.extend_from_slice(&9u16.to_be_bytes());
+            f.extend_from_slice(&len(8 + size));
+            f.extend_from_slice(&[0, 0]);
+            f.extend((0..size).map(|i| (i % 251) as u8));
+            f
+        }
+
+        /// The tunnel packets of the frames from SRC in VLAN VID that
+        /// arrive within the timeout: the flow and size of the frame inside
+        /// each, and its source port.
+        fn received(fd: &OwnedFd) -> Vec<(u16, usize, u16)> {
+            let mut out = Vec::new();
+            loop {
+                let mut buf = vec![0u8; 4096];
+                // SAFETY: `buf` lives for the call, with its length.
+                let n =
+                    unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+                let Ok(n) = usize::try_from(n) else { break };
+                let be = |at: usize| u16::from_be_bytes([buf[at], buf[at + 1]]);
+                // Outer Ethernet, IPv4 (no options) and UDP, VXLAN; the
+                // inner Ethernet header with its tag, IPv4 and UDP.
+                if n >= 96
+                    && be(12) == 0x0800
+                    && buf[14] == 0x45
+                    && buf[23] == 17
+                    && buf[30..34] == REMOTE.octets()
+                    && be(36) == DPORT
+                    && be(62) == 0x8100
+                    && be(64) & 0x0fff == VID
+                    && be(66) == 0x0800
+                    && buf[80..84] == SRC
+                {
+                    out.push((be(88), usize::from(be(92)) - 8, be(34)));
+                }
+            }
+            out
+        }
+
+        /// Sends a frame of every flow in every size into the bridge
+        /// through `tx`, flow by flow: the source ports of their tunnel
+        /// packets, captured through `rx`.
+        fn ports(tx: &OwnedFd, rx: &OwnedFd) -> Ports {
+            let mut out = Ports::new();
+            for flow in FLOWS {
+                for size in SIZES {
+                    send(tx, &udp(flow, size));
+                }
+                for (flow, size, port) in received(rx) {
+                    assert!(out.insert((flow, size), port).is_none(), "{flow}/{size}");
+                }
+            }
+            assert_eq!(
+                out.len(),
+                FLOWS.len() * SIZES.len(),
+                "every frame through the tunnel: {out:?}"
+            );
+            out
+        }
+
+        /// The source ports of each flow (over its sizes).
+        fn by_flow(ports: &Ports) -> BTreeMap<u16, BTreeSet<u16>> {
+            let mut out: BTreeMap<u16, BTreeSet<u16>> = BTreeMap::new();
+            for ((flow, _), port) in ports {
+                out.entry(*flow).or_default().insert(*port);
+            }
+            out
+        }
+
+        /// The source ports of each size (over the flows).
+        fn by_size(ports: &Ports) -> BTreeMap<usize, BTreeSet<u16>> {
+            let mut out: BTreeMap<usize, BTreeSet<u16>> = BTreeMap::new();
+            for ((_, size), port) in ports {
+                out.entry(*size).or_default().insert(*port);
+            }
+            out
+        }
+
+        /// In words: the ports of the first flow by size, those of the
+        /// flows in the second size, and how many ports each flow and each
+        /// size had.
+        fn describe(ports: &Ports) -> String {
+            let first: Vec<String> = SIZES
+                .iter()
+                .map(|s| format!("{s} B {}", ports[&(FLOWS[0], *s)]))
+                .collect();
+            let one: Vec<u16> = FLOWS.iter().map(|f| ports[&(*f, SIZES[1])]).collect();
+            let flows: Vec<usize> = by_flow(ports).values().map(BTreeSet::len).collect();
+            let sizes: Vec<usize> = by_size(ports).values().map(BTreeSet::len).collect();
+            format!(
+                "flow {} by size [{}]; the {} flows at {} B {one:?}; ports per flow {flows:?}, per size {sizes:?}",
+                FLOWS[0],
+                first.join(", "),
+                FLOWS.len(),
+                SIZES[1]
+            )
+        }
+
+        async fn index(net: &Netlink, name: &str) -> u32 {
+            net.links()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|l| l.name == name)
+                .unwrap()
+                .index
+        }
+
+        async fn up(net: &Netlink, index: u32) {
+            let update = LinkUpdate {
+                up: Some(true),
+                ..LinkUpdate::default()
+            };
+            net.update_link(index, &update).await.unwrap();
+        }
+
+        /// Frames that come into a bridge untagged on a port of VLAN 14
+        /// and go on into a tunnel that carries it tagged (any source
+        /// port, one per flow), as on a site: with the program on the way
+        /// out of the tunnel every frame of a flow leaves from one source
+        /// port, whatever its size, and the flows from ports of their own.
+        /// Without it the kernel picks the port by the length of the frame
+        /// (the dissector reads the IP header as the tag, see the module;
+        /// Linux 7.3 still does): the test shows what the running kernel
+        /// does there, and fails only where the program does not help. The
+        /// frames come in from a packet socket through a veth pair, without
+        /// a hash, as from a card that gives none. All with only the
+        /// capabilities of the service. (Kernels without VLAN filtering in
+        /// the bridge skip it: Raspberry Pi OS 11.)
+        #[test]
+        #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF"]
+        fn the_frames_of_a_flow_leave_from_one_source_port() {
+            let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            restricted_async(|| async move {
+                let net = Netlink::connect().unwrap();
+                // The underlay: wlha (LOCAL/24) -> wlhb, the remote a
+                // neighbour behind wlha.
+                net.create_veth("wlha", "wlhb", [2, 0, 0, 0, 0x0f, 1])
+                    .await
+                    .unwrap();
+                let (a, b) = (index(&net, "wlha").await, index(&net, "wlhb").await);
+                up(&net, a).await;
+                up(&net, b).await;
+                net.handle()
+                    .address()
+                    .add(a, IpAddr::V4(LOCAL), 24)
+                    .execute()
+                    .await
+                    .unwrap();
+                net.handle()
+                    .neighbours()
+                    .add(a, IpAddr::V4(REMOTE))
+                    .link_layer_address(&[2, 0, 0, 0, 0x0f, 2])
+                    .execute()
+                    .await
+                    .unwrap();
+                let params = VxlanParams {
+                    vni: VNI,
+                    port: DPORT,
+                    source_port: None,
+                    local: None,
+                };
+                net.create_vxlan("wlhvx", &params, false, 1450)
+                    .await
+                    .unwrap();
+                let vx = index(&net, "wlhvx").await;
+                net.set_tunnel_remote(
+                    vx,
+                    "wlhvx",
+                    DPORT,
+                    Some(SocketAddrV4::new(REMOTE, DPORT).into()),
+                )
+                .await
+                .unwrap();
+                // wlhp0 -> wlhp, a port of wlhbr with the tunnel.
+                net.create_veth("wlhp0", "wlhp", [2, 0, 0, 0, 0x0f, 3])
+                    .await
+                    .unwrap();
+                let (p0, p) = (index(&net, "wlhp0").await, index(&net, "wlhp").await);
+                let options = BridgeOptions {
+                    vlan_filtering: true,
+                    stp: false,
+                    default_pvid: 0,
+                    nf_call: false,
+                    vlan_stats: false,
+                };
+                if let Err(e) = net.create_bridge("wlhbr", &options).await {
+                    for link in [vx, a, p0] {
+                        net.delete_link(link).await.unwrap();
+                    }
+                    // The kernels of Raspberry Pi OS 11 have none.
+                    assert!(e.to_string().contains("os error 95"), "{e}");
+                    eprintln!("no VLAN filtering in this kernel: the test skipped");
+                    return;
+                }
+                let bridge = index(&net, "wlhbr").await;
+                for (port, flags) in [(p, VlanFlags::NATIVE), (vx, VlanFlags::TAGGED)] {
+                    let update = LinkUpdate {
+                        master: Some(Some(bridge)),
+                        ..LinkUpdate::default()
+                    };
+                    net.update_link(port, &update).await.unwrap();
+                    net.add_vlans(port, false, &[(VID, flags)]).await.unwrap();
+                }
+                for link in [p0, p, vx, bridge] {
+                    up(&net, link).await;
+                }
+                let (tx, rx) = (socket(p0), socket(b));
+                // (The bridge forwards as soon as its ports do.)
+                let mut through = false;
+                for _ in 0..20 {
+                    send(&tx, &udp(5999, 10));
+                    if !received(&rx).is_empty() {
+                        through = true;
+                        break;
+                    }
+                }
+                assert!(through, "through the bridge into the tunnel");
+
+                // Without the program: where the kernel misreads the frame,
+                // a flow leaves from a port per size, and all flows of one
+                // size from the same one.
+                let without = ports(&tx, &rx);
+                let by_length = by_flow(&without).values().all(|p| p.len() > 1)
+                    && by_size(&without).values().all(|p| p.len() == 1);
+                eprintln!(
+                    "kernel {release}, without the program: {}",
+                    describe(&without)
+                );
+                eprintln!(
+                    "kernel {release}: {}",
+                    if by_length {
+                        "picks the source port by the length of the frame, not by its flow"
+                    } else {
+                        "keeps the flows apart without the program (no misread tag)"
+                    }
+                );
+
+                // With it: one port per flow, the flows on ports of their own.
+                net.add_clsact(vx).await.unwrap();
+                let spec = HookSpec {
+                    flow_hash: true,
+                    ..HookSpec::new(Direction::Egress)
+                };
+                net.set_hook(vx, &spec).await.unwrap();
+                let with = ports(&tx, &rx);
+                eprintln!("kernel {release}, with the program: {}", describe(&with));
+                for (flow, p) in by_flow(&with) {
+                    assert_eq!(p.len(), 1, "flow {flow}: {}", describe(&with));
+                }
+                let all: BTreeSet<u16> = with.values().copied().collect();
+                assert!(all.len() > FLOWS.len() / 2, "{}", describe(&with));
+
+                for link in [bridge, vx, a, p0] {
+                    net.delete_link(link).await.unwrap();
+                }
+            });
+        }
+    }
 }
