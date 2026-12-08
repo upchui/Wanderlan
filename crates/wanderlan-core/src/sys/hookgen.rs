@@ -206,13 +206,22 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         mss::emit(&mut a, spec.access, clamp, spec.direction, next, drop);
         a.bind(next);
     }
+    // (The hold of the ACKs only with the pacer.)
+    let hold_acks = spec.pacer_hold.filter(|_| spec.pacer);
     if spec.pacer {
         let next = a.label();
         match spec.direction {
-            Direction::Egress => {
-                pace::emit(&mut a, spec.access, spec.stamp, spec.pacer_lanes, next)
+            Direction::Egress => pace::emit(
+                &mut a,
+                spec.access,
+                spec.stamp,
+                spec.pacer_lanes,
+                hold_acks,
+                next,
+            ),
+            Direction::Ingress => {
+                win::emit(&mut a, spec.access, spec.pacer_lanes, hold_acks, next, drop)
             }
-            Direction::Ingress => win::emit(&mut a, spec.access, spec.pacer_lanes, next, drop),
         }
         a.bind(next);
     }
@@ -238,7 +247,13 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         neigh::emit(&mut a, spec.access, n, next);
         a.bind(next);
     }
-    // Nothing (more) to do: on to the filters after ours.
+    // An ACK the hold of the ACKs holds leaves through its device; else
+    // nothing (more) to do: on to the filters after ours.
+    if let Some(h) = hold_acks
+        && spec.direction == Direction::Ingress
+    {
+        win::emit_release(&mut a, h);
+    }
     a.movi(R0, TC_ACT_UNSPEC);
     a.exit();
     // (Only where a block drops: the verifier takes no code that is never
@@ -477,8 +492,8 @@ mod tests {
     use super::*;
     use crate::config::Priority;
     use crate::sys::hook::{
-        BreakoutHook, BreakoutVlan, DhcpFrom, Divert, LEARN_KEY_SIZE, Learn, Mss, Neigh, SplitFrom,
-        ToPort, TunnelPackets,
+        AckHold, BreakoutHook, BreakoutVlan, DhcpFrom, Divert, LEARN_KEY_SIZE, Learn, Mss, Neigh,
+        SplitFrom, ToPort, TunnelPackets,
     };
     use crate::sys::storm::StormLimits;
     use crate::sys::tc::{Direction, TcAction};
@@ -708,6 +723,13 @@ mod tests {
             ]
         }
     }
+
+    /// The lanes of a tunnel for the pacer's blocks of the tests.
+    const PACER_LANES: crate::sys::hook::PacerLanes = crate::sys::hook::PacerLanes {
+        base: 77,
+        peer: std::net::Ipv4Addr::new(192, 0, 2, 2),
+        n: 3,
+    };
 
     fn specs() -> Vec<HookSpec> {
         let many: Vec<(u16, TcAction)> = (1..=300)
@@ -1033,6 +1055,40 @@ mod tests {
             pacer: true,
             ..HookSpec::new(Direction::Egress)
         });
+        // The hold of the ACKs (an experiment, with the helper of the
+        // departure times only): with the blocks of a tunnel's programs
+        // both ways (incoming the VLAN rules and the blocks after the
+        // pacer's, before its end), without and with lanes.
+        let hold = AckHold {
+            ifindex: 9,
+            target_ns: 45_000_000,
+            window_ns: 3_000_000_000,
+        };
+        for pacer_lanes in [None, Some(PACER_LANES)] {
+            out.push(HookSpec {
+                vlan: vec![(30, TcAction::Translate(130)), (40, TcAction::Drop)],
+                mss: Some(MSS),
+                breakout: BreakoutHook {
+                    learn6: trunk_in(0).learn6,
+                    ..BreakoutHook::default()
+                },
+                neigh: Some(Neigh { untagged_vid: None }),
+                pacer: true,
+                pacer_lanes,
+                pacer_hold: Some(hold),
+                stamp: Stamp::Helper,
+                ..HookSpec::new(Direction::Ingress)
+            });
+            out.push(HookSpec {
+                mss: Some(MSS),
+                flow_hash: true,
+                pacer: true,
+                pacer_lanes,
+                pacer_hold: Some(hold),
+                stamp: Stamp::Helper,
+                ..HookSpec::new(Direction::Egress)
+            });
+        }
         // Learning the devices: alone (a trunk port without a PVID, a
         // tunnel), after the VLAN rules and the breakouts of a trunk port
         // (its PVID 30), after the MSS and the routers of a tunnel.
@@ -1171,6 +1227,121 @@ mod tests {
                 assert!(!nat.is_empty() && counts.last() < nat.first());
             }
         }
+    }
+
+    /// With the hold of the ACKs the programs of the pacer are others
+    /// (their names say `hold`): the incoming one gives a held frame its
+    /// departure time and redirects it to the device of the hold, once, at
+    /// its end; the outgoing one redirects nothing. Without the pacer there
+    /// is no hold.
+    #[test]
+    fn the_hold_redirects_the_incoming_frames_only() {
+        let hold = AckHold {
+            ifindex: 9,
+            target_ns: 45_000_000,
+            window_ns: 3_000_000_000,
+        };
+        for direction in [Direction::Ingress, Direction::Egress] {
+            let without = HookSpec {
+                mss: Some(MSS),
+                pacer: true,
+                stamp: Stamp::Helper,
+                ..HookSpec::new(direction)
+            };
+            let with = HookSpec {
+                pacer_hold: Some(hold),
+                ..without.clone()
+            };
+            assert_ne!(with.hash(), without.hash());
+            assert!(with.tokens().contains("hold"), "{}", with.tokens());
+            let insns = program(&with);
+            let calls = |helper: i32| -> Vec<usize> {
+                (0..insns.len())
+                    .filter(|&at| insns[at].code == JMP | CALL && insns[at].imm == helper)
+                    .collect()
+            };
+            let redirects = calls(REDIRECT);
+            match direction {
+                Direction::Ingress => {
+                    assert_eq!(redirects.len(), 1);
+                    let at = redirects[0];
+                    assert_eq!((insns[at - 2].imm, insns[at - 1].imm), (9, 0));
+                    assert_eq!(insns[at + 1].code, JMP | EXIT);
+                    assert_eq!(calls(SKB_SET_TSTAMP).len(), 1);
+                    assert!(calls(SKB_SET_TSTAMP)[0] < at);
+                }
+                Direction::Egress => assert!(redirects.is_empty()),
+            }
+            let unpaced = HookSpec {
+                pacer: false,
+                ..with.clone()
+            };
+            let plain = HookSpec {
+                pacer: false,
+                ..without.clone()
+            };
+            assert_eq!(unpaced.hash(), plain.hash());
+        }
+    }
+
+    /// The programs of the pacer without the hold of the ACKs (the
+    /// experiment off, [`crate::sys::win::HOLD_ENV`]), as a tunnel has them
+    /// in each direction, variant, way of the departure times and with
+    /// lanes: their hashes, which name them, from their code.
+    fn pacer_hashes() -> Vec<u32> {
+        let lanes = PACER_LANES;
+        let mut out = Vec::new();
+        for direction in [Direction::Ingress, Direction::Egress] {
+            for access in Access::ALL {
+                for stamp in Stamp::ALL {
+                    for pacer_lanes in [None, Some(lanes)] {
+                        let spec = HookSpec {
+                            mss: Some(MSS),
+                            flow_hash: direction == Direction::Egress,
+                            neigh: (direction == Direction::Ingress)
+                                .then_some(Neigh { untagged_vid: None }),
+                            pacer: true,
+                            pacer_lanes,
+                            access,
+                            stamp,
+                            count: true,
+                            ..HookSpec::new(direction)
+                        };
+                        out.push(spec.hash());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Without the hold of the ACKs the programs of the pacer are those of
+    /// before it came (commit e552940), byte for byte: the same hashes, the
+    /// same names. (A change of the pacer's code changes them on purpose;
+    /// then these are its new ones.)
+    #[test]
+    fn without_the_hold_the_programs_stay_as_they_were() {
+        assert_eq!(
+            pacer_hashes(),
+            [
+                0x5bb2_a17f,
+                0x8eb9_75d3,
+                0x5bb2_a17f,
+                0x8eb9_75d3,
+                0xd253_baf5,
+                0x304b_0023,
+                0xd253_baf5,
+                0x304b_0023,
+                0x94ea_6551,
+                0x345e_d886,
+                0x0dc1_8fa4,
+                0x126d_4599,
+                0x8556_9b09,
+                0x83d4_f271,
+                0x3fb4_e884,
+                0xdb46_ef92,
+            ]
+        );
     }
 
     #[test]

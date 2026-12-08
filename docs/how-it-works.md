@@ -936,6 +936,32 @@ clears the steering of every tunnel and waits until nothing waits in fq
 with a departure time (at most 1 s, the horizon of fq), then keeps the
 edges.
 
+**Holding the ACKs (an experiment).** With
+`WANDERLAN_ACK_HOLD=<device>,<target ms>,<window ms>` (say
+`wlhold,45,3000`) in the environment of the daemon, the programs of the
+tunnels hold the ACKs of a TCP connection for the first `window` ms of
+it, so that the sender's slow start (CUBIC's HyStart) sees an even round
+trip of about the target. Its data teaches the program the sender's
+clock of timestamps (the least of now less its TSval); a pure ACK leaves
+at the time the data it acks passed the box (from its TSecr) plus the
+target, at most 30 ms after it came, never before the ACK before it. The
+hold of a connection ends for good once its window passed, once it sent
+a segment again, or once an ACK tells a time that is none (in the
+future, more than a second back). A held frame (and while the hold is on
+every other frame of the connection) leaves through the device, an ifb
+with fq as its root qdisc that is made outside the daemon (`ip link add
+wlhold type ifb; ip link set wlhold up; tc qdisc add dev wlhold root fq
+flow_limit 10000 limit 100000`: fq drops what is beyond its limits); the
+ifb hands it back to the receive path of the tunnel, past its filters.
+No ACK is dropped or changed by it; the pacer measures before the hold.
+It needs the helper for departure times (`bpf_skb_set_tstamp`, 5.18 on);
+where it is missing, the device is not there or the value is not valid,
+the log says so and nothing is held: the programs are those without the
+switch, byte for byte. While it is set, the log has a line per tunnel
+every 10 s where something was held (`ACK hold`: the frames, the mean
+and longest hold, the holds ended by a retransmission, by the window
+and by an odd timestamp).
+
 ## WireGuard lanes
 
 A router on the way may spread flows over links of their own by the

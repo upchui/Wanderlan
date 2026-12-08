@@ -74,6 +74,12 @@ use crate::topology::is_tunnel_name;
 pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out = hooks_of(desired, actual);
     for spec in out.values_mut() {
+        // The hold of the ACKs (an experiment) comes second to everything
+        // else: where the kernel refused its program, the program is the
+        // one without it.
+        if spec.pacer_hold.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
+            spec.pacer_hold = None;
+        }
         // The lanes come second to everything else of a program (a
         // kernel before 5.7 has no bpf_sk_assign): without them the
         // tunnels run on lane 0, whose health shows it; the pacer's
@@ -88,6 +94,7 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
         if without_pace(spec, actual) {
             spec.pacer = false;
             spec.pacer_lanes = None;
+            spec.pacer_hold = None;
         }
         if without_neigh(spec, actual) {
             spec.neigh = None;
@@ -225,6 +232,7 @@ pub fn reduced_notes(desired: &Desired, actual: &Actual) -> Vec<String> {
             if without_pace(&spec, actual) {
                 spec.pacer = false;
                 spec.pacer_lanes = None;
+                spec.pacer_hold = None;
             }
             (key, spec)
         })
@@ -363,11 +371,14 @@ fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction),
                 .prio
                 .clone_from(&tunnel.priority);
         }
-        // The measuring of the pacer, of every tunnel, both ways.
+        // The measuring of the pacer, of every tunnel, both ways (with the
+        // hold of the ACKs where the daemon turned it on, an experiment).
         for direction in [Direction::Ingress, Direction::Egress] {
-            out.entry((tunnel.name.clone(), direction))
-                .or_insert_with(|| HookSpec::new(direction))
-                .pacer = true;
+            let spec = out
+                .entry((tunnel.name.clone(), direction))
+                .or_insert_with(|| HookSpec::new(direction));
+            spec.pacer = true;
+            spec.pacer_hold = crate::sys::win::hold_acks();
         }
         // The hash of its flow for every frame, before its tag goes in.
         out.entry((tunnel.name.clone(), Direction::Egress))

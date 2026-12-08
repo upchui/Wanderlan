@@ -77,7 +77,7 @@ use wanderlan_core::api::{PacerLaneStatus, PacerStatus};
 use wanderlan_core::config::LossBudget;
 use wanderlan_core::sys::pacer::{
     CF_CUT, CF_MEASURE, CF_ON, CF_PACE, CtlLane, FlyLane, LANES_MAX, PH_MEASURE, PacerMaps,
-    TUN_MAP_SIZE, TunCtl, missing, monotonic_ns,
+    TUN_MAP_SIZE, TunCtl, TunStat, missing, monotonic_ns,
 };
 use wanderlan_core::sys::pacer_fq;
 use wanderlan_core::sys::shape::FqOptions;
@@ -1099,6 +1099,63 @@ fn found_edge(before: Option<&TickOut>, o: &TickOut) -> bool {
     ended || moved
 }
 
+/// What the log says of the hold of the ACKs of a tunnel (an experiment,
+/// [`wanderlan_core::sys::win::HOLD_ENV`]).
+#[derive(Debug, Default)]
+struct HoldLog {
+    /// The counters of the tunnel as its last tick read them.
+    read: Option<TunStat>,
+    /// Those of the last line, and its time (ns).
+    logged: Option<(u64, TunStat)>,
+}
+
+impl HoldLog {
+    /// A line every 10 s (info) where the hold did something since the last
+    /// one: the frames held, how long (mean; the longest so far), the
+    /// connections whose hold ended and why.
+    #[allow(clippy::cast_precision_loss)]
+    fn log(&mut self, device: &str, now: u64) {
+        let Some(st) = self.read else {
+            return;
+        };
+        if self
+            .logged
+            .is_some_and(|(at, _)| now.saturating_sub(at) < DEBUG_EVERY_NS)
+        {
+            return;
+        }
+        let before = self.logged.map(|(_, b)| b).unwrap_or_default();
+        self.logged = Some((now, st));
+        let d = |f: fn(&TunStat) -> u64| f(&st).wrapping_sub(f(&before));
+        let held = d(|s| s.hold_acks);
+        let ended = [
+            d(|s| s.hold_retrans),
+            d(|s| s.hold_window),
+            d(|s| s.hold_odd),
+        ];
+        if held == 0 && ended == [0; 3] {
+            return;
+        }
+        let mean_ms = if held == 0 {
+            0.0
+        } else {
+            d(|s| s.hold_us) as f64 / held as f64 / 1e3
+        };
+        info!(
+            "ACK hold {device}: {held} frames held since the last line (mean {mean_ms:.2} ms, longest so far {:.2} ms); \
+             holds ended by a retransmission {}, by the window {}, by an odd timestamp {} (in all: {} frames, {} {} {})",
+            st.hold_max as f64 / 1e3,
+            ended[0],
+            ended[1],
+            ended[2],
+            st.hold_acks,
+            st.hold_retrans,
+            st.hold_window,
+            st.hold_odd,
+        );
+    }
+}
+
 /// A tunnel the thread measures and steers.
 #[derive(Debug)]
 struct Tunnel {
@@ -1126,6 +1183,8 @@ struct Tunnel {
     missing: Option<String>,
     /// When the log had a line of it last (debug, ns).
     logged: Option<u64>,
+    /// What the log says of the hold of the ACKs (an experiment).
+    ack_hold: HoldLog,
     /// Its law, from its first connection while the budget is on.
     law: Option<Law>,
     /// What the law decided last, and its tick.
@@ -1279,6 +1338,7 @@ impl Tunnel {
             error: None,
             missing: None,
             logged: None,
+            ack_hold: HoldLog::default(),
             law: None,
             d: Decision::off(WHY_NO_TCP),
             out: None,
@@ -1409,6 +1469,7 @@ impl Tunnel {
         // (None until its programs counted a frame: the control is written
         // all the same, they count only once it is there.)
         let mut stat = maps.stat(self.spec.ifindex)?;
+        self.ack_hold.read = stat;
         let state = maps.state(self.spec.ifindex)?;
         let fly = maps.fly_lanes(self.spec.ifindex)?;
         // In flight what its programs read (the blocks of its lanes).
@@ -2150,6 +2211,9 @@ impl Tunnel {
     /// A line of the log every 10 s (debug).
     fn log(&mut self, device: &str, now: u64, lag_ms: f64) {
         self.log_law(device);
+        if wanderlan_core::sys::win::hold_acks().is_some() {
+            self.ack_hold.log(device, now);
+        }
         let Some((_, e)) = self.second.back() else {
             return;
         };

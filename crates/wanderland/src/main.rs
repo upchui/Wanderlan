@@ -50,7 +50,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
-use wanderlan_core::sys::{bpf, caps, tcx};
+use wanderlan_core::sys::hook::AckHold;
+use wanderlan_core::sys::{bpf, caps, tcx, win};
 
 use args::Args;
 
@@ -91,6 +92,7 @@ fn main() -> ExitCode {
     log_panics();
     if let Some(access) = access {
         tracing::info!("BPF programs: the frames are {}", access.summary());
+        hold_acks();
     }
     // Held until the process ends: a second daemon would steal the API
     // socket and tear down the network of the running one when it stops.
@@ -149,6 +151,47 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The hold of the ACKs, an experiment ([`win::HOLD_ENV`]): on where the
+/// variable is set and valid, its device exists and the programs set the
+/// departure times with the helper (`bpf_skb_set_tstamp`, which keeps the
+/// clock of the time through the redirect); else an error in the log and
+/// no ACK is held. Unset: nothing.
+fn hold_acks() {
+    let Some(value) = std::env::var_os(win::HOLD_ENV) else {
+        return;
+    };
+    let env = win::HOLD_ENV;
+    let value = value.to_string_lossy();
+    let (device, target_ms, window_ms) = match win::parse_hold(&value) {
+        Ok(hold) => hold,
+        Err(e) => {
+            tracing::error!("{env}={value}: {e}; no ACKs are held");
+            return;
+        }
+    };
+    if !matches!(caps::tstamp_decided(), Some(caps::Tstamp::Helper)) {
+        tracing::error!(
+            "{env}={value}: the programs do not set departure times with the helper (bpf_skb_set_tstamp) on this box; no ACKs are held"
+        );
+        return;
+    }
+    let ifindex = sockopt::ifindex(&device);
+    if ifindex == 0 {
+        tracing::error!(
+            "{env}={value}: there is no device {device} (an ifb with fq as its root qdisc); no ACKs are held"
+        );
+        return;
+    }
+    win::start_hold(AckHold {
+        ifindex,
+        target_ns: target_ms * 1_000_000,
+        window_ns: window_ms * 1_000_000,
+    });
+    tracing::warn!(
+        "{env}: an experiment: the ACKs of the TCP connections out of the tunnels are held to a round trip of {target_ms} ms for the first {window_ms} ms of each, through {device} (index {ifindex})"
+    );
 }
 
 /// Panics go to the journal with their location before the default hook

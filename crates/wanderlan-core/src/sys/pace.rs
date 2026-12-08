@@ -66,7 +66,7 @@
 //! where only blocks before the pacer's write (the storm limits).
 
 use super::bpf::*;
-use super::hook::PacerLanes;
+use super::hook::{AckHold, PacerLanes};
 use super::pacer::{
     CF_CUT, CF_MEASURE, CF_ON, CF_PACE, CN_OWN, CN_PACEONLY, CUT_TAG, HOLE0, HOLE1, HS_FIN, HS_SYN,
     HS_SYNACK, HS_WS, LEAD_BOUNDS_MS, LEAD_MAX_DEFAULT_NS, LEAD_RAMP_DEFAULT_NS, ST_DONE, ST_OURS,
@@ -155,6 +155,11 @@ pub(super) mod conn {
     pub(in crate::sys) const LIM_STREAK: i16 = 151;
     pub(in crate::sys) const LANE: i16 = 152;
     pub(in crate::sys) const BOUND: i16 = 153;
+    pub(in crate::sys) const HOLD_TS: i16 = 154;
+    pub(in crate::sys) const HOLD_END: i16 = 155;
+    pub(in crate::sys) const HOLD_T0: i16 = 156;
+    pub(in crate::sys) const TS_OFF: i16 = 160;
+    pub(in crate::sys) const HOLD_LAST: i16 = 168;
 }
 
 /// Where the fields of what the daemon says to the programs of a tunnel
@@ -262,6 +267,12 @@ pub(super) mod stat {
     pub(in crate::sys) const FMAX: [i16; 2] = [336, 344];
     pub(in crate::sys) const STALE: i16 = 352;
     pub(in crate::sys) const LIM_ACKS_T: i16 = 360;
+    pub(in crate::sys) const HOLD_ACKS: i16 = 368;
+    pub(in crate::sys) const HOLD_US: i16 = 376;
+    pub(in crate::sys) const HOLD_MAX: i16 = 384;
+    pub(in crate::sys) const HOLD_RETRANS: i16 = 392;
+    pub(in crate::sys) const HOLD_WINDOW: i16 = 400;
+    pub(in crate::sys) const HOLD_ODD: i16 = 408;
 }
 
 // The stack (offsets from r10).
@@ -986,12 +997,14 @@ fn free_rate(a: &mut Asm) {
 /// The block of the data into a tunnel (outgoing on it), r6 the skb: on to
 /// `next`, always, the frame as it was but for its departure time
 /// ([`departure`], written as `stamp` says). Nothing is left in the
-/// registers.
+/// registers. With the hold of the ACKs, its data teaches each connection
+/// the sender's clock of timestamps ([`super::win::hold_learn`]).
 pub(super) fn emit(
     a: &mut Asm,
     access: Access,
     stamp: Stamp,
     lanes: Option<PacerLanes>,
+    hold_acks: Option<AckHold>,
     next: Label,
 ) {
     let nontcp = a.label();
@@ -1151,6 +1164,9 @@ pub(super) fn emit(
     a.stx(Size::W, R8, conn::GEN_NXT, R2);
     a.stx(Size::W, R8, conn::GEN_SEEN, R3);
     a.bind(same);
+    if hold_acks.is_some() {
+        super::win::hold_learn(a);
+    }
     data(a, lanes, depart);
     a.bind(depart);
     departure(a, stamp, next);
@@ -1994,6 +2010,13 @@ mod tests {
                 ("holes", conn::HOLES, 1),
                 ("at_cap", conn::AT_CAP, 1),
                 ("lim_streak", conn::LIM_STREAK, 1),
+                ("lane", conn::LANE, 1),
+                ("bound", conn::BOUND, 1),
+                ("hold_ts", conn::HOLD_TS, 1),
+                ("hold_end", conn::HOLD_END, 1),
+                ("hold_t0", conn::HOLD_T0, 4),
+                ("ts_off", conn::TS_OFF, 8),
+                ("hold_last", conn::HOLD_LAST, 8),
             ],
         );
         check(
@@ -2074,6 +2097,13 @@ mod tests {
             ("act", stat::ACT, 8),
             ("act_own", stat::ACT_OWN, 8),
             ("stale", stat::STALE, 8),
+            ("lim_acks_t", stat::LIM_ACKS_T, 8),
+            ("hold_acks", stat::HOLD_ACKS, 8),
+            ("hold_us", stat::HOLD_US, 8),
+            ("hold_max", stat::HOLD_MAX, 8),
+            ("hold_retrans", stat::HOLD_RETRANS, 8),
+            ("hold_window", stat::HOLD_WINDOW, 8),
+            ("hold_odd", stat::HOLD_ODD, 8),
         ];
         for (i, at) in stat::LEAD_B.into_iter().enumerate() {
             counters.push((leak(format!("lead_b{i}")), at, 8));
@@ -3963,6 +3993,279 @@ mod tests {
                     assert_eq!(rig.state().cut, 0, "{port}: no cut");
                 }
             });
+        }
+
+        /// The hold of the ACKs (an experiment, [`crate::sys::win::HOLD_ENV`])
+        /// with the programs of the daemon on the real path of the kernel.
+        #[allow(unsafe_code)]
+        mod hold {
+            use std::os::fd::FromRawFd as _;
+            use std::time::Instant;
+
+            use super::*;
+            use crate::sys::hook::AckHold;
+            use crate::sys::netlink::Netlink;
+            use crate::sys::pacer::{TunCtl, kernel_maps};
+            use crate::sys::shape::{FqOptions, ShapeOps as _};
+            use crate::sys::tc::TcOps as _;
+            use crate::sys::{LinkUpdate, NetOps as _};
+
+            /// The target of the hold (below its cap of 30 ms, which would
+            /// bound it otherwise).
+            const TARGET_MS: u32 = 25;
+            /// The sender's clock of timestamps at the start of the test
+            /// (ms; any value).
+            const TS_BASE: u32 = 7_000_000;
+
+            /// A packet socket on interface `index` for `protocol` (host
+            /// order; 0: one that only sends), a receive timeout of 300 ms.
+            fn socket(index: u32, protocol: u16) -> OwnedFd {
+                // SAFETY: plain socket calls; results checked.
+                unsafe {
+                    let fd =
+                        libc::socket(libc::AF_PACKET, libc::SOCK_RAW, i32::from(protocol.to_be()));
+                    assert!(fd >= 0, "socket");
+                    let mut addr: libc::sockaddr_ll = std::mem::zeroed();
+                    addr.sll_family = libc::AF_PACKET as u16;
+                    addr.sll_protocol = protocol.to_be();
+                    addr.sll_ifindex = i32::try_from(index).unwrap();
+                    let len = std::mem::size_of::<libc::sockaddr_ll>() as u32;
+                    assert_eq!(libc::bind(fd, (&raw const addr).cast(), len), 0, "bind");
+                    let tv = libc::timeval {
+                        tv_sec: 0,
+                        tv_usec: 300_000,
+                    };
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVTIMEO,
+                        (&raw const tv).cast(),
+                        std::mem::size_of::<libc::timeval>() as u32,
+                    );
+                    OwnedFd::from_raw_fd(fd)
+                }
+            }
+
+            fn send(fd: &OwnedFd, frame: &[u8]) {
+                // SAFETY: `frame` lives for the call.
+                let n =
+                    unsafe { libc::send(fd.as_raw_fd(), frame.as_ptr().cast(), frame.len(), 0) };
+                assert_eq!(usize::try_from(n).ok(), Some(frame.len()), "send");
+            }
+
+            /// The frames from the other side of the connections (port
+            /// [`PORT`]) that arrive, `n` at most, each with when.
+            fn receive(fd: &OwnedFd, n: usize) -> Vec<(Instant, Vec<u8>)> {
+                let mut out = Vec::new();
+                while out.len() < n {
+                    let mut buf = vec![0u8; 2048];
+                    // SAFETY: `buf` lives for the call, with its length.
+                    let got = unsafe {
+                        libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0)
+                    };
+                    let at = Instant::now();
+                    let Ok(got) = usize::try_from(got) else { break };
+                    buf.truncate(got);
+                    if buf.len() >= 54 && buf[12..14] == [8, 0] && buf[34..36] == PORT.to_be_bytes()
+                    {
+                        out.push((at, buf));
+                    }
+                }
+                out
+            }
+
+            /// NOP NOP and the timestamp option.
+            fn ts(val: u32, ecr: u32) -> Vec<u8> {
+                let mut o = vec![1, 1, 8, 10];
+                o.extend(val.to_be_bytes());
+                o.extend(ecr.to_be_bytes());
+                o
+            }
+
+            /// Data of the local end with its timestamp `val`.
+            fn data(seq: u32, val: u32) -> Seg {
+                Seg {
+                    options: ts(val, 1),
+                    ..Seg::data(seq, 1000)
+                }
+            }
+
+            /// A pure ACK of the other end, `win` its mark, echoing `ecr`.
+            fn ack(ack: u32, win: u16, ecr: u32) -> Seg {
+                Seg::ack(ack, win, &ts(5, ecr))
+            }
+
+            /// The ms since `start`, on the sender's clock of timestamps.
+            fn clock(start: Instant) -> u32 {
+                TS_BASE + u32::try_from(start.elapsed().as_millis()).unwrap()
+            }
+
+            /// A veth pair whose end `wlhb` is the tunnel with the programs
+            /// of the daemon (both ways, the hold through the ifb `wlhold`
+            /// with fq, the tunnel measuring), frames out into it sent on
+            /// `wlhb`, frames back from it sent on `wlha`, what comes out
+            /// of the receive path of `wlhb` read there (the held frames
+            /// come back past its taps, to the sockets of a protocol).
+            ///
+            /// A connection opens, sends two segments 20 ms apart; then
+            /// back: an ACK of no connection, an ACK that echoes the
+            /// second segment (held to its time plus the target), one that
+            /// echoes the first (whose own time is earlier: no earlier than
+            /// the one before), a segment with payload (behind them) and
+            /// another ACK. The first at once, the four held ones after
+            /// about the target, in order, every frame as it was sent.
+            /// Then the connection sends a segment again: its hold ends
+            /// (counted), and its next ACK passes at once.
+            #[tokio::test]
+            #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF and the module ifb"]
+            async fn held_acks_come_out_after_the_target_in_order() {
+                if crate::sys::bpf::probe_tstamp().is_err() {
+                    println!("no bpf_skb_set_tstamp on this kernel: no hold of the ACKs");
+                    return;
+                }
+                let net = Netlink::connect().unwrap();
+                let (connection, handle, _) = rtnetlink::new_connection().unwrap();
+                tokio::spawn(connection);
+                handle
+                    .link()
+                    .add(rtnetlink::LinkIfb::new("wlhold").build())
+                    .execute()
+                    .await
+                    .expect("an ifb (the module ifb)");
+                net.create_veth("wlha", "wlhb", [2, 0, 0, 0, 0, 1])
+                    .await
+                    .unwrap();
+                let links = net.links().await.unwrap();
+                let index = |n: &str| links.iter().find(|l| l.name == n).unwrap().index;
+                let (a, b, ifb) = (index("wlha"), index("wlhb"), index("wlhold"));
+                for i in [a, b, ifb] {
+                    let up = LinkUpdate {
+                        up: Some(true),
+                        ..LinkUpdate::default()
+                    };
+                    net.update_link(i, &up).await.unwrap();
+                }
+                net.set_fq(ifb, FqOptions::default()).await.unwrap();
+                net.add_clsact(b).await.unwrap();
+                let hold = AckHold {
+                    ifindex: ifb,
+                    target_ns: TARGET_MS * 1_000_000,
+                    window_ns: 3_000_000_000,
+                };
+                for direction in [Direction::Ingress, Direction::Egress] {
+                    let spec = HookSpec {
+                        pacer_hold: Some(hold),
+                        stamp: Stamp::Helper,
+                        ..HookSpec::measuring(direction)
+                    };
+                    net.set_hook(b, &spec).await.unwrap();
+                }
+                let maps = kernel_maps().unwrap();
+                let ctl = TunCtl {
+                    lease_ns: u64::MAX,
+                    flags: CF_MEASURE,
+                    ..TunCtl::default()
+                };
+                maps.set_ctl(b, &ctl).unwrap();
+                let (out, back, seen) = (socket(b, 0), socket(a, 0), socket(b, 0x0800));
+                receive(&seen, usize::MAX);
+
+                let flow = Flow::v4(40_001);
+                let start = Instant::now();
+                let mss = u16::try_from(MSS).unwrap();
+                send(&out, &flow.out(&Seg::syn(ISN, 0, TH_SYN, Some(7), mss)));
+                let synack = Seg::syn(RISN, S0, TH_SYN | TH_ACK, Some(7), mss);
+                send(&back, &flow.back(&synack));
+                send(&out, &flow.out(&Seg::data(S0, 0)));
+                assert_eq!(receive(&seen, 1).len(), 1, "the SYN-ACK");
+                let v1 = clock(start);
+                send(&out, &flow.out(&data(S0, v1)));
+                std::thread::sleep(Duration::from_millis(20));
+                let v2 = clock(start);
+                send(&out, &flow.out(&data(S0 + 1000, v2)));
+                let second = Instant::now();
+
+                let other = Flow::v4(40_002).back(&ack(S0, 999, v2));
+                let sent = [
+                    other,
+                    flow.back(&ack(S0 + 1000, 1001, v2)),
+                    flow.back(&ack(S0 + 2000, 1002, v1)),
+                    flow.back(&Seg {
+                        options: ts(6, v2),
+                        flags: TH_ACK | TH_PSH,
+                        win: 1003,
+                        payload: 100,
+                        ..Seg::ack(S0 + 2000, 0, &[])
+                    }),
+                    flow.back(&ack(S0 + 2000, 1004, v2)),
+                ];
+                let sending = Instant::now();
+                for f in &sent {
+                    send(&back, f);
+                }
+                let came = receive(&seen, sent.len());
+                let frames: Vec<&Vec<u8>> = came.iter().map(|(_, f)| f).collect();
+                assert_eq!(
+                    frames,
+                    sent.iter().collect::<Vec<_>>(),
+                    "all, in order, as sent"
+                );
+                let ms = |at: Instant, from: Instant| at.duration_since(from).as_secs_f64() * 1e3;
+                let at_once = ms(came[0].0, sending);
+                assert!(
+                    at_once < 10.0,
+                    "the frame of no connection at once: {at_once:.2} ms"
+                );
+                // The second segment passed at `second` (its timestamp's ms
+                // up to 1 ms before): held until then plus the target.
+                let held = ms(came[1].0, second);
+                let target = f64::from(TARGET_MS);
+                assert!(
+                    (target - 1.5..target + 20.0).contains(&held),
+                    "held {held:.2} ms after its data, the target {target} ms"
+                );
+                let behind = ms(came[4].0, came[1].0);
+                assert!(behind < 5.0, "the others right behind it: {behind:.2} ms");
+                let stat = maps.stat(b).unwrap().expect("the counters of the tunnel");
+                assert_eq!(stat.hold_acks, 4, "{stat:?}");
+                assert!(
+                    stat.hold_max >= u64::from(TARGET_MS - 3) * 1000,
+                    "the longest hold {} µs",
+                    stat.hold_max
+                );
+                println!(
+                    "hold: no connection {at_once:.2} ms; the first held {held:.2} ms after its \
+                     data (target {target} ms), the last {behind:.2} ms behind it; counted {} \
+                     held, the longest {} µs",
+                    stat.hold_acks, stat.hold_max
+                );
+
+                // A segment sent again: the hold ends; the next ACK passes at
+                // once (the held ones out for longer than its drain).
+                std::thread::sleep(Duration::from_millis(5));
+                let v3 = clock(start);
+                send(&out, &flow.out(&data(S0 + 2000, v3)));
+                send(&out, &flow.out(&data(S0 + 2000, v3)));
+                let sending = Instant::now();
+                send(&back, &flow.back(&ack(S0 + 3000, 1005, v3)));
+                let came = receive(&seen, 1);
+                assert_eq!(came.len(), 1, "the ACK after the hold");
+                let at_once = ms(came[0].0, sending);
+                assert!(at_once < 10.0, "after the hold at once: {at_once:.2} ms");
+                let stat = maps.stat(b).unwrap().unwrap();
+                assert_eq!(
+                    (
+                        stat.hold_acks,
+                        stat.hold_retrans,
+                        stat.hold_window,
+                        stat.hold_odd
+                    ),
+                    (4, 1, 0, 0),
+                    "{stat:?}"
+                );
+                net.delete_link(a).await.unwrap();
+                net.delete_link(ifb).await.unwrap();
+            }
         }
     }
 

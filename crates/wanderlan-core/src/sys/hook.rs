@@ -125,6 +125,13 @@ pub struct HookSpec {
     /// and counters per lane, its allowance the smaller of its lane's and
     /// the tunnel's. `None`: no lane code at all.
     pub pacer_lanes: Option<PacerLanes>,
+    /// The hold of the ACKs (an experiment, with [`HookSpec::pacer`] and
+    /// [`super::win::HOLD_ENV`] only): outgoing, the data of a connection
+    /// teaches its pacer the sender's clock of timestamps
+    /// ([`super::pace`]); incoming, its ACKs leave through the device of
+    /// the hold at the time the data they ack passed plus the target
+    /// ([`super::win`]). `None`: no code of it at all.
+    pub pacer_hold: Option<AckHold>,
     /// How the pacer gives a frame its departure time: the variant the
     /// daemon decided at its start ([`super::caps::tstamp`]; a store where
     /// nothing decided it). Not in the name: the code, and with it the
@@ -155,6 +162,20 @@ pub struct PacerLanes {
     pub peer: std::net::Ipv4Addr,
     /// The lanes, lane 0 included (2 to 4).
     pub n: u8,
+}
+
+/// The hold of the ACKs of the tunnels ([`super::win::HOLD_ENV`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AckHold {
+    /// The index of the device the held ACKs go through (an ifb with fq as
+    /// its root qdisc, made outside the daemon).
+    pub ifindex: u32,
+    /// The round-trip time the senders see while their ACKs are held: an
+    /// ACK leaves this long after the data it acks passed the box (ns).
+    pub target_ns: u32,
+    /// How long a connection's ACKs are held, from its first timestamp on
+    /// (ns).
+    pub window_ns: u64,
 }
 
 /// Where the steering of a network's WireGuard device sends the flows of
@@ -628,6 +649,7 @@ impl HookSpec {
             neigh: None,
             pacer: false,
             pacer_lanes: None,
+            pacer_hold: None,
             stamp: Stamp::decided(),
             steer: None,
             to_base: None,
@@ -770,6 +792,9 @@ impl HookSpec {
             );
             if let Some(lanes) = self.pacer_lanes {
                 rest.push(format!("planes={}", lanes.n));
+            }
+            if self.pacer_hold.is_some() {
+                rest.push("hold".into());
             }
         }
         if let Some(port) = self.nat {
@@ -972,6 +997,19 @@ impl HookSpec {
                 }
                 .into(),
             );
+            if let Some(hold) = self.pacer_hold {
+                parts.push(match self.direction {
+                    Direction::Egress => {
+                        "the timestamps of the TCP data teach the hold of the ACKs".into()
+                    }
+                    Direction::Ingress => format!(
+                        "the TCP ACKs are held to a round trip of {} ms for {} ms of a connection (an experiment, through interface {})",
+                        hold.target_ns / 1_000_000,
+                        hold.window_ns / 1_000_000,
+                        hold.ifindex
+                    ),
+                });
+            }
         }
         if let Some(port) = self.nat {
             parts.push(format!(

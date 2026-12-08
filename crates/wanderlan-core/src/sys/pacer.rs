@@ -185,6 +185,13 @@ pub const LEAD_MAX_DEFAULT_NS: u32 = 20_000_000;
 pub const LEAD_RAMP_DEFAULT_NS: u32 = 3_000_000;
 /// What a zero in [`TunCtl::hold`] stands for (ns).
 pub const HOLD_DEFAULT_NS: u32 = 1_000_000_000;
+// Conn::hold_end (the hold of the ACKs, [`super::win::HOLD_ENV`]).
+/// The connection sent a segment again.
+pub const HE_RETRANS: u8 = 1;
+/// Its window passed.
+pub const HE_WINDOW: u8 = 2;
+/// The time an echo of a timestamp told was not one.
+pub const HE_ODD: u8 = 3;
 
 /// A field of a layout: its size, and its bytes in the byte order of the
 /// host.
@@ -450,10 +457,22 @@ layout! {
         /// Ingress, with lanes: its lane's window bound its last allowance
         /// (1), or the tunnel's (0).
         bound: u8,
-        /// Zero.
-        pad: u16,
-        /// Zero.
-        pad2: u32,
+        /// Egress, with the hold of the ACKs ([`super::win::HOLD_ENV`]): 1
+        /// once [`Conn::ts_off`] holds a sample.
+        hold_ts: u8,
+        /// Ingress, with the hold: why it ended for good ([`HE_RETRANS`],
+        /// [`HE_WINDOW`], [`HE_ODD`]; 0: it did not).
+        hold_end: u8,
+        /// Egress, with the hold: when the first timestamp came (ns >> 20,
+        /// wrapping), where the hold's window starts.
+        hold_t0: u32,
+        /// Egress, with the hold: the box's clock less the sender's
+        /// timestamp clock (`now - TSval x 10^6`, ns, the least of its
+        /// segments: the one that waited least on the way).
+        ts_off: i64,
+        /// Ingress, with the hold: the latest departure time an ACK of it
+        /// got on its way through the device of the hold (ns; 0: none).
+        hold_last: u64,
     }
 }
 
@@ -634,9 +653,10 @@ pub fn fly_of(bytes: &[u8]) -> Result<(TunState, [FlyLane; LANES_MAX]), String> 
 }
 
 /// The counters of a tunnel from the copies of every CPU: each count their
-/// sum (wrapping), the fields of each slot of the epoch from the CPUs whose
-/// slot has the latest epoch (the least of their lowest RTTs, the greatest
-/// of their highest and of their peaks in flight). `inflight` and
+/// sum (wrapping), the longest hold of an ACK the most of theirs, the fields
+/// of each slot of the epoch from the CPUs whose slot has the latest epoch
+/// (the least of their lowest RTTs, the greatest of their highest and of
+/// their peaks in flight). `inflight` and
 /// `retrans_ctl` are the programs' shared sums ([`FlyLane`]), 0 here.
 pub fn sum_stat(cpus: &[TunStat]) -> TunStat {
     let mut out = TunStat::default();
@@ -649,8 +669,10 @@ pub fn sum_stat(cpus: &[TunStat]) -> TunStat {
         delivered sent sent_segs retrans_segs late_segs dsack_segs dsack_ctl hole_full
         own_bytes fwd_bytes nontcp_bytes paceonly_bytes paceonly_new unk_acks acks rewritten
         lim_acks capped sk_fwd seterr lead_sum lead_b0 lead_b1 lead_b2 lead_b3 lead_b4 lead_b5
-        rtt_sum rtt_cnt fsum fcnt bulk act act_own stale lim_acks_t
+        rtt_sum rtt_cnt fsum fcnt bulk act act_own stale lim_acks_t hold_acks hold_us
+        hold_retrans hold_window hold_odd
     );
+    out.hold_max = cpus.iter().map(|s| s.hold_max).max().unwrap_or(0);
     // The slots: (epoch, lowest RTT, highest RTT, peak in flight).
     type Slot = (u64, u64, u64, i64);
     let slots = |s: &TunStat| -> [Slot; 2] {
@@ -785,6 +807,22 @@ layout! {
         /// tunnel's window bound it (`lim_acks` counts those its lane's
         /// window bound).
         lim_acks_t: u64,
+        /// With the hold of the ACKs ([`super::win::HOLD_ENV`]): the ACKs
+        /// (any frames of a connection) sent through the device of the
+        /// hold.
+        hold_acks: u64,
+        /// ... the time they were held, summed (µs).
+        hold_us: u64,
+        /// ... the longest (µs; the most of this CPU so far: [`sum_stat`]
+        /// takes the most of all).
+        hold_max: u64,
+        /// Connections whose hold ended because they sent a segment again.
+        hold_retrans: u64,
+        /// ... because its window passed.
+        hold_window: u64,
+        /// ... because the time its echo of a timestamp told was not one
+        /// (in the future, or more than a second back).
+        hold_odd: u64,
     }
 }
 
@@ -1376,8 +1414,8 @@ mod tests {
     #[test]
     fn conn_layout() {
         // rwlayout.py: CONN = "<5Q25I2H8B" over CONN_FIELDS, then the lane
-        // part (lane, bound, pad).
-        assert_eq!(Conn::SIZE, 160);
+        // part (lane, bound) and the hold of the ACKs.
+        assert_eq!(Conn::SIZE, 176);
         assert_eq!(
             fields(&Conn::layout()),
             "t_last@0:8 rtt_mark@8:8 last_ns@16:8 lim_ns@24:8 delivered@32:8 \
@@ -1388,7 +1426,7 @@ mod tests {
              gen_seen@124:4 gen_nxt@128:4 ns_per_kib@132:4 act_epoch@136:4 \
              mss@140:2 mss_in@142:2 hs_out@144:1 hs_in@145:1 rshift@146:1 state@147:1 \
              flags@148:1 holes@149:1 at_cap@150:1 lim_streak@151:1 lane@152:1 bound@153:1 \
-             pad@154:2 pad2@156:4"
+             hold_ts@154:1 hold_end@155:1 hold_t0@156:4 ts_off@160:8 hold_last@168:8"
         );
         let b = ramp(Conn::SIZE);
         let c = Conn::from_bytes(&b).unwrap();
@@ -1397,6 +1435,9 @@ mod tests {
         assert_eq!(c.act_epoch, u32_at(&b, 136));
         assert_eq!(c.mss_in, u16::from_ne_bytes([142, 143]));
         assert_eq!((c.hs_out, c.lim_streak), (144, 151));
+        assert_eq!((c.hold_ts, c.hold_end), (154, 155));
+        assert_eq!(c.ts_off.cast_unsigned(), u64_at(&b, 160));
+        assert_eq!(c.hold_last, u64_at(&b, 168));
         assert_eq!(c.to_bytes(), b);
     }
 
@@ -1491,14 +1532,14 @@ mod tests {
     #[test]
     fn tun_stat_layout() {
         // rwlayout.py: STAT = "<q44Q" over STAT_FIELDS: 45 fields of 8 bytes,
-        // then lim_acks_t.
-        assert_eq!(TunStat::SIZE, 368);
+        // then lim_acks_t and the counters of the hold of the ACKs.
+        assert_eq!(TunStat::SIZE, 416);
         let names = "inflight delivered sent sent_segs retrans_segs retrans_ctl late_segs \
              dsack_segs dsack_ctl hole_full own_bytes fwd_bytes nontcp_bytes paceonly_bytes \
              paceonly_new unk_acks acks rewritten lim_acks capped sk_fwd seterr lead_sum \
              lead_b0 lead_b1 lead_b2 lead_b3 lead_b4 lead_b5 rtt_sum rtt_cnt fsum fcnt bulk \
              act act_own ep0 ep1 rtt_min0 rtt_min1 rtt_max0 rtt_max1 fmax0 fmax1 stale \
-             lim_acks_t";
+             lim_acks_t hold_acks hold_us hold_max hold_retrans hold_window hold_odd";
         let want: Vec<String> = names
             .split_whitespace()
             .enumerate()

@@ -26,9 +26,19 @@
 //! The SACK option is looked for only where the options are not the
 //! timestamp alone (one load tells, most ACKs), up to 8 options as the
 //! prototype walks them, its blocks (at most 4) behind the walk once.
+//!
+//! The hold of the ACKs, an experiment ([`HOLD_ENV`], off unless set): the
+//! data of a connection teaches its entry the offset between the box's
+//! clock and the sender's clock of timestamps ([`hold_learn`], in the block
+//! of the data), and its pure ACKs leave through the device of the hold at
+//! the time the data they ack passed plus the target ([`hold`],
+//! [`emit_release`]), so the sender sees an even round-trip time during its
+//! slow start.
+
+use std::sync::OnceLock;
 
 use super::bpf::*;
-use super::hook::PacerLanes;
+use super::hook::{AckHold, PacerLanes};
 use super::pace::{
     ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_FLY, S_HDRW, S_KEY, S_L4, S_LCTL, S_NOW, S_OPT,
     S_PAY, S_SEG, S_X, SYN, add, add1, before, conn, ctl, ctl_lane, fly, fly_add, fly_load,
@@ -36,8 +46,8 @@ use super::pace::{
     syn_options, tracked, tstate,
 };
 use super::pacer::{
-    CF_MEASURE, CF_ON, CN_PACEONLY, CUT_TAG, HOLD_DEFAULT_NS, HS_FIN, HS_SYN, HS_SYNACK, HS_WS,
-    ST_CTRL, ST_OURS,
+    CF_MEASURE, CF_ON, CN_PACEONLY, CUT_TAG, HE_ODD, HE_RETRANS, HE_WINDOW, HOLD_DEFAULT_NS,
+    HS_FIN, HS_SYN, HS_SYNACK, HS_WS, ST_CTRL, ST_OURS,
 };
 use super::tc::Direction;
 
@@ -62,17 +72,29 @@ const S_EDGE: i16 = S_X[2];
 /// The edge the receiver advertised.
 const S_RCV_EDGE: i16 = S_X[3];
 
+/// The time a frame leaves through the device of the hold ([`hold`]; 0:
+/// it passes on as it is), for [`emit_release`] at the end of the program
+/// (a slot of [`S_X`] the block of the ACKs never uses, which no block
+/// after it writes).
+const S_HOLD: i16 = S_X[4];
+
 /// The block of the ACKs from a tunnel (incoming on it), r6 the skb: on to
 /// `next`, the frame as it was but for its window ([`window`]); on to
 /// `drop` where its checksum could not be kept right. Nothing is left in
-/// the registers.
+/// the registers. With the hold of the ACKs, [`S_HOLD`] holds the time the
+/// frame leaves through its device.
 pub(super) fn emit(
     a: &mut Asm,
     access: Access,
     lanes: Option<PacerLanes>,
+    hold_acks: Option<AckHold>,
     next: Label,
     drop: Label,
 ) {
+    if hold_acks.is_some() {
+        a.movi(R2, 0);
+        a.stx(Size::DW, R10, S_HOLD, R2);
+    }
     gate(a, next);
     parse(a, access, Direction::Ingress, next);
     lookup(a, MAP_CONN, S_KEY);
@@ -133,6 +155,9 @@ pub(super) fn emit(
     if let Some(lanes) = lanes {
         lane_point(a, lanes);
     }
+    if let Some(h) = hold_acks {
+        hold(a, h);
+    }
 
     reset(a, next);
     a.ldx(Size::DW, R2, R10, S_HDRW);
@@ -146,6 +171,276 @@ pub(super) fn emit(
     per_ack(a, lanes);
     rounds(a, lanes, next);
     window(a, lanes, next, drop);
+}
+
+/// The switch of the hold of the ACKs, an experiment:
+/// `WANDERLAN_ACK_HOLD=<device>,<target ms>,<window ms>` (say
+/// `wlhold,45,3000`) in the environment of the daemon. The pure ACKs of a
+/// TCP connection out of a tunnel then leave through the device (an ifb
+/// with fq as its root qdisc, made outside the daemon) at the time the data
+/// they ack passed the box plus the target, for the first `window` ms of
+/// the connection, so that the sender's slow start (CUBIC's HyStart) sees
+/// an even round-trip time. Unset or not valid, nothing changes: the
+/// programs are the same, byte for byte.
+pub const HOLD_ENV: &str = "WANDERLAN_ACK_HOLD";
+
+/// The most a target and a window of [`HOLD_ENV`] may be (ms).
+const HOLD_TARGET_MAX_MS: u32 = 1_000;
+const HOLD_WINDOW_MAX_MS: u64 = 600_000;
+
+/// What [`HOLD_ENV`] asks for: the device, the target and the window (ms,
+/// each at least 1); why not where it is not that.
+pub fn parse_hold(value: &str) -> Result<(String, u32, u64), String> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    let [device, target, window] = parts[..] else {
+        return Err("not <device>,<target ms>,<window ms>".to_string());
+    };
+    if device.is_empty() || device.len() >= 16 || device.contains(['/', ' ']) {
+        return Err(format!("{device:?} is no name of a device"));
+    }
+    let target: u32 = target
+        .parse()
+        .ok()
+        .filter(|t| (1..=HOLD_TARGET_MAX_MS).contains(t))
+        .ok_or_else(|| format!("the target {target:?} is not 1 to {HOLD_TARGET_MAX_MS} ms"))?;
+    let window: u64 = window
+        .parse()
+        .ok()
+        .filter(|w| (1..=HOLD_WINDOW_MAX_MS).contains(w))
+        .ok_or_else(|| format!("the window {window:?} is not 1 to {HOLD_WINDOW_MAX_MS} ms"))?;
+    Ok((device.to_string(), target, window))
+}
+
+/// The hold the daemon turned on ([`start_hold`]).
+static HOLD: OnceLock<AckHold> = OnceLock::new();
+
+/// Turns the hold of the ACKs on for the programs of the tunnels made from
+/// now on (at the start of the daemon; once per process, a later call
+/// changes nothing).
+pub fn start_hold(hold: AckHold) {
+    let _ = HOLD.set(hold);
+}
+
+/// The hold of the ACKs, where the daemon turned it on.
+pub fn hold_acks() -> Option<AckHold> {
+    HOLD.get().copied()
+}
+
+/// A held frame leaves at least this long after now (ns): fq on the device
+/// of the hold (6.12) sends a frame whose time has come at once, past the
+/// frames of its flow that wait for a time already come but not yet seen.
+const HOLD_LEAD_NS: i32 = 100_000;
+/// A frame is held at most this long (ns).
+const HOLD_CAP_NS: i32 = 30_000_000;
+/// After the hold of a connection ended, its frames go on through the
+/// device for this long past the time of the last held one (ns): behind
+/// those that may still wait there.
+const HOLD_DRAIN_NS: i32 = 2_000_000;
+/// The time the echo of a timestamp tells is one at most this far back
+/// (ns).
+const HOLD_BACK_NS: i32 = 1_000_000_000;
+/// A millisecond (a tick of the timestamps of TCP, as Linux sends them) in
+/// ns.
+const NS_PER_MS: i32 = 1_000_000;
+
+/// Outgoing, with the hold of the ACKs: the data of the connection (r8)
+/// whose opening the box saw (not made mid-stream), its hold not ended,
+/// with NOP NOP and its timestamp first among its options, teaches it the
+/// offset of the sender's clock of timestamps ([`conn::TS_OFF`]: the least
+/// of now less TSval × 10^6, that of the segment that waited least on its
+/// way here; 64 bits, multiplied), the first such segment also the start
+/// of its window ([`conn::HOLD_T0`]). r0 to r5 used.
+pub(super) fn hold_learn(a: &mut Asm) {
+    let done = a.label();
+    let first = a.label();
+    a.ldx(Size::B, R2, R8, conn::HOLD_END);
+    a.jmpi(JNE, R2, 0, done);
+    a.ldx(Size::B, R2, R8, conn::FLAGS);
+    a.alui(AND, R2, i32::from(CN_PACEONLY));
+    a.jmpi(JNE, R2, 0, done);
+    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.jmpi(JEQ, R2, 0, done);
+    timestamp(a, 4, done);
+    a.alui(MUL, R2, NS_PER_MS);
+    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.alu(SUB, R3, R2);
+    a.ldx(Size::B, R2, R8, conn::HOLD_TS);
+    a.jmpi(JEQ, R2, 0, first);
+    a.ldx(Size::DW, R2, R8, conn::TS_OFF);
+    a.jmp(JSLE, R2, R3, done);
+    a.stx(Size::DW, R8, conn::TS_OFF, R3);
+    a.ja(done);
+    a.bind(first);
+    a.stx(Size::DW, R8, conn::TS_OFF, R3);
+    a.ldx(Size::DW, R2, R10, S_NOW);
+    a.alui(RSH, R2, 20);
+    a.stx(Size::W, R8, conn::HOLD_T0, R2);
+    a.movi(R2, 1);
+    a.stx(Size::B, R8, conn::HOLD_TS, R2);
+    a.bind(done);
+}
+
+/// r2 = a value of the timestamp option of the segment (`at` 4: TSval, 8:
+/// TSecr; host order), where its options start with NOP NOP and the
+/// timestamp (as Linux sends them); else on to `none`. r0 to r5 used.
+fn timestamp(a: &mut Asm, at: i32, none: Label) {
+    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.alui(RSH, R2, 8);
+    a.alui(AND, R2, 0xff);
+    a.jmpi(JLT, R2, 32, none);
+    a.ldx(Size::DW, R2, R10, S_L4);
+    a.zext32(R2);
+    a.alui(ADD, R2, 20);
+    load_at(a, S_OPT, 4, none);
+    a.ldx(Size::W, R2, R10, S_OPT);
+    a.jmpi(JNE, R2, NOP_NOP_TS, none);
+    a.ldx(Size::DW, R2, R10, S_L4);
+    a.zext32(R2);
+    a.alui(ADD, R2, 20 + at);
+    load_at(a, S_OPT, 4, none);
+    a.ldx(Size::W, R2, R10, S_OPT);
+    a.swap32(R2);
+}
+
+/// Incoming, with the hold of the ACKs: [`S_HOLD`] = the time a frame of
+/// the connection (r8, r7 its counters) leaves through the device of the
+/// hold, or 0 where it passes on as it is.
+///
+/// While the hold is on: the offset learned ([`hold_learn`]), its window
+/// not passed, no segment of it sent again, and the time each ACK tells
+/// plausible. Once off it stays off (and counted why). While it is on,
+/// every frame of the connection goes through the device: a pure ACK (no
+/// payload, no SYN or RST) with its timestamp at the time the data it acks
+/// passed (its TSecr × 10^6 plus the offset) plus the target, any other
+/// frame at once; each no earlier than the one before ([`conn::HOLD_LAST`],
+/// the order kept), than now plus [`HOLD_LEAD_NS`], at most
+/// [`HOLD_CAP_NS`] ahead. After it, its frames go on through the device
+/// behind the last held one until [`HOLD_DRAIN_NS`] past its time. r0 to
+/// r5 used.
+fn hold(a: &mut Asm, h: AckHold) {
+    let done = a.label();
+    let drain = a.label();
+    let other = a.label();
+    let bounds = a.label();
+    let send = a.label();
+    let [by_window, by_retrans, by_odd] = [a.label(), a.label(), a.label()];
+    let window = u32::try_from(h.window_ns >> 20).unwrap_or(u32::MAX >> 1);
+    let target = i32::try_from(h.target_ns).unwrap_or(i32::MAX);
+    a.ldx(Size::B, R2, R8, conn::HOLD_END);
+    a.jmpi(JNE, R2, 0, drain);
+    a.ldx(Size::B, R2, R8, conn::HOLD_TS);
+    a.jmpi(JEQ, R2, 0, done);
+    // Its window (in units of 2^20 ns, wrapping), from its first
+    // timestamp; no segment sent again.
+    a.ldx(Size::DW, R2, R10, S_NOW);
+    a.alui(RSH, R2, 20);
+    a.ldx(Size::W, R3, R8, conn::HOLD_T0);
+    a.alu32(SUB, R2, R3);
+    a.jmp32i(JGE, R2, window, by_window);
+    a.ldx(Size::W, R2, R8, conn::RETRANS);
+    a.jmpi(JNE, R2, 0, by_retrans);
+    // A pure ACK with its timestamp: r2 = when the data it acks passed.
+    a.ldx(Size::DW, R2, R10, S_PAY);
+    a.jmpi(JNE, R2, 0, other);
+    a.ldx(Size::DW, R2, R10, S_HDRW);
+    a.alui(AND, R2, SYN | RST);
+    a.jmpi(JNE, R2, 0, other);
+    timestamp(a, 8, other);
+    a.alui(MUL, R2, NS_PER_MS);
+    a.ldx(Size::DW, R3, R8, conn::TS_OFF);
+    a.alu(ADD, R2, R3);
+    // Not in the future, at most a second back.
+    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.jmp(JGT, R2, R3, by_odd);
+    a.alu(SUB, R3, R2);
+    a.jmpi(JGT, R3, HOLD_BACK_NS, by_odd);
+    a.alui(ADD, R2, target);
+    a.ja(bounds);
+    a.bind(other);
+    a.movi(R2, 0);
+    // r2 no earlier than the last, than now and the lead; at most the cap
+    // ahead (the last is never beyond: it was capped by an earlier now).
+    a.bind(bounds);
+    let later = a.label();
+    a.ldx(Size::DW, R3, R8, conn::HOLD_LAST);
+    a.jmp(JGE, R2, R3, later);
+    a.mov(R2, R3);
+    a.bind(later);
+    let lead = a.label();
+    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.alui(ADD, R3, HOLD_LEAD_NS);
+    a.jmp(JGE, R2, R3, lead);
+    a.mov(R2, R3);
+    a.bind(lead);
+    let capped = a.label();
+    a.alui(ADD, R3, HOLD_CAP_NS - HOLD_LEAD_NS);
+    a.jmp(JLE, R2, R3, capped);
+    a.mov(R2, R3);
+    a.bind(capped);
+    a.stx(Size::DW, R8, conn::HOLD_LAST, R2);
+    a.ja(send);
+
+    // The hold ends for good: why, counted once.
+    for (label, why, field) in [
+        (by_window, HE_WINDOW, stat::HOLD_WINDOW),
+        (by_retrans, HE_RETRANS, stat::HOLD_RETRANS),
+        (by_odd, HE_ODD, stat::HOLD_ODD),
+    ] {
+        a.bind(label);
+        a.movi(R2, i32::from(why));
+        a.stx(Size::B, R8, conn::HOLD_END, R2);
+        add1(a, field, R2);
+        a.ja(drain);
+    }
+    // After it: through the device behind the last held frame while it may
+    // still wait there.
+    a.bind(drain);
+    a.ldx(Size::DW, R2, R8, conn::HOLD_LAST);
+    a.jmpi(JEQ, R2, 0, done);
+    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.mov(R4, R2);
+    a.alui(ADD, R4, HOLD_DRAIN_NS);
+    a.jmp(JGT, R3, R4, done);
+    let behind = a.label();
+    a.alui(ADD, R3, HOLD_LEAD_NS);
+    a.jmp(JGE, R2, R3, behind);
+    a.mov(R2, R3);
+    a.bind(behind);
+
+    // r2 the time: counted (the hold in µs, its sum and the most of this
+    // CPU's copy).
+    a.bind(send);
+    a.stx(Size::DW, R10, S_HOLD, R2);
+    add1(a, stat::HOLD_ACKS, R3);
+    a.ldx(Size::DW, R3, R10, S_NOW);
+    a.alu(SUB, R2, R3);
+    a.alui(DIV, R2, 1000);
+    add(a, stat::HOLD_US, R2);
+    a.ldx(Size::DW, R3, R7, stat::HOLD_MAX);
+    a.jmp(JGE, R3, R2, done);
+    a.stx(Size::DW, R7, stat::HOLD_MAX, R2);
+    a.bind(done);
+}
+
+/// The end of a program of the ACKs with the hold, where it passes the
+/// frame on (r6 the skb): a frame [`hold`] gave a time gets it as its
+/// departure time (`CLOCK_MONOTONIC`, which the redirect keeps) and leaves
+/// through the device of the hold, whose fq keeps it until then; the device
+/// hands it back to the receive path of the tunnel's interface, past its
+/// filters. One whose time the kernel did not take passes on as it is.
+pub(super) fn emit_release(a: &mut Asm, h: AckHold) {
+    let pass = a.label();
+    a.ldx(Size::DW, R2, R10, S_HOLD);
+    a.jmpi(JEQ, R2, 0, pass);
+    a.mov(R1, R6);
+    a.movi(R3, BPF_SKB_CLOCK_MONOTONIC);
+    a.call(SKB_SET_TSTAMP);
+    a.jmpi(JNE, R0, 0, pass);
+    a.movi(R1, i32::try_from(h.ifindex).unwrap_or(0));
+    a.movi(R2, 0);
+    a.call(REDIRECT);
+    a.exit();
+    a.bind(pass);
 }
 
 /// A RST (r8 the connection): it ends and its entry goes; on to `next`.
@@ -1137,4 +1432,39 @@ fn edge(a: &mut Asm, next: Label, release: Label, drop: Label) {
     a.stx(Size::B, R8, conn::STATE, R2);
     add1(a, stat::REWRITTEN, R2);
     a.ja(next);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_of_the_hold_is_a_device_a_target_and_a_window() {
+        assert_eq!(
+            parse_hold("wlhold,45,3000"),
+            Ok(("wlhold".to_string(), 45, 3000))
+        );
+        assert_eq!(
+            parse_hold(" wlhold , 1 , 600000 "),
+            Ok(("wlhold".to_string(), 1, 600_000))
+        );
+        for bad in [
+            "",
+            "wlhold",
+            "wlhold,45",
+            "wlhold,45,3000,1",
+            ",45,3000",
+            "a-name-far-too-long,45,3000",
+            "wl/hold,45,3000",
+            "wlhold,0,3000",
+            "wlhold,1001,3000",
+            "wlhold,-5,3000",
+            "wlhold,4.5,3000",
+            "wlhold,45,0",
+            "wlhold,45,600001",
+            "wlhold,45,3s",
+        ] {
+            assert!(parse_hold(bad).is_err(), "{bad:?}");
+        }
+    }
 }
