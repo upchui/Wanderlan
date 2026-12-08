@@ -2188,8 +2188,18 @@ impl Controller {
         {
             self.sync.renamed_from = Some(before.name.clone());
         }
+        let old_lanes = self.config.as_ref().map(|c| c.local.lanes.clone());
         self.config = cfg;
         self.config_id += 1;
+        // A lanes setting changed: the lanes are tried anew (a failed lane,
+        // the pause of a tunnel whose setting changed).
+        let new_lanes = self.config.as_ref().map(|c| c.local.lanes.clone());
+        if new_lanes != old_lanes {
+            self.lane_failure = None;
+            let (old, new) = (old_lanes.unwrap_or_default(), new_lanes.unwrap_or_default());
+            self.lane_paused
+                .retain(|peer, _| old.get(peer) == new.get(peer));
+        }
         // No tunnels without a configuration (a reset): the pacer forgets
         // them at once.
         if self.config.is_none() {

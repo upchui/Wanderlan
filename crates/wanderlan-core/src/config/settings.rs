@@ -608,6 +608,74 @@ pub fn show_loss_budgets(network: &Network, local: &Local) -> String {
     }
 }
 
+/// Sets the WireGuard lanes of the tunnel of this site `me` to `site` (a
+/// name or an identity): `value` is 1 to [`crate::lanes::LANES_MAX`], or
+/// `default` (follow what the other end sets: no entry). Returns what
+/// changed, in a sentence.
+pub fn apply_lanes(
+    network: &Network,
+    local: &mut Local,
+    me: SiteId,
+    site: &str,
+    value: &str,
+) -> Result<String, String> {
+    let max = crate::lanes::LANES_MAX;
+    let lanes = match value.trim() {
+        "default" | "" => None,
+        other => match other.parse::<u8>() {
+            Ok(n) if (1..=max).contains(&n) => Some(n),
+            _ => {
+                return Err(format!(
+                    "\"{other}\" is no number of lanes: 1 to {max}, or default (follow the other end)"
+                ));
+            }
+        },
+    };
+    let peer = network.find(site)?.id;
+    let label = network.label(peer);
+    let tunnel = topology::tunnels_for(network, me)
+        .iter()
+        .any(|t| t.peer.id == peer);
+    // `default` still removes the entry of a tunnel that is gone.
+    if !tunnel && !(lanes.is_none() && local.lanes.contains_key(&peer)) {
+        return Err(format!(
+            "this site has no tunnel to \"{label}\"; lanes are only for the tunnel to a peer"
+        ));
+    }
+    local.set_lanes(peer, lanes);
+    Ok(match (lanes, tunnel) {
+        (None, false) => format!("The lanes of the tunnel to {label} are removed"),
+        (None, true) => format!(
+            "The tunnel to {label} follows its other end again: as many WireGuard lanes as set there, one if nothing is"
+        ),
+        (Some(1), _) => {
+            format!("The tunnel to {label} has one WireGuard lane, whatever its other end sets")
+        }
+        (Some(n), _) => format!(
+            "The tunnel to {label} offers {n} WireGuard lanes; it gets as many as both ends can (the status says how many)"
+        ),
+    })
+}
+
+/// The WireGuard lanes of the tunnels, as shown: those set here by name,
+/// the others following their other end.
+pub fn show_lanes(network: &Network, local: &Local) -> String {
+    let mut set: Vec<String> = local
+        .lanes
+        .iter()
+        .map(|(id, n)| format!("{} {n}", network.label(*id)))
+        .collect();
+    set.sort();
+    if set.is_empty() {
+        "every tunnel follows its other end  (default)".into()
+    } else {
+        format!(
+            "{} (set here); the others follow their other end",
+            set.join(", ")
+        )
+    }
+}
+
 /// Sets where this box (site `me`) reaches `site` (a name or an
 /// identity): `value` is an IP address, or `default` (its address in the
 /// network, as is that address itself: no entry). Only for a site this box
@@ -1162,6 +1230,43 @@ mod tests {
         assert_eq!(
             show_loss_budgets(&network, &local),
             "auto (1 %) for every tunnel  (default)"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_gets_lanes_and_follows_again() {
+        let (mut network, mut local, me) = config();
+        network.sites.push(Site {
+            uplink: Some(me),
+            ..Site::new("lab", Ipv4Addr::new(10, 8, 0, 2))
+        });
+        let lab = network.sites[1].id;
+        let mut set = |site: &str, value: &str| apply_lanes(&network, &mut local, me, site, value);
+        assert_eq!(
+            set("lab", "3").unwrap(),
+            "The tunnel to lab offers 3 WireGuard lanes; it gets as many as both ends can (the status says how many)"
+        );
+        for wrong in ["0", "5", "two", "-1"] {
+            assert!(set("lab", wrong).unwrap_err().contains("1 to 4"), "{wrong}");
+        }
+        assert!(set("heim", "2").unwrap_err().contains("no tunnel to"));
+        assert!(set("nobody", "2").is_err());
+        assert_eq!(local.lanes(lab), Some(3));
+        assert_eq!(
+            show_lanes(&network, &local),
+            "lab 3 (set here); the others follow their other end"
+        );
+        let mut set = |site: &str, value: &str| apply_lanes(&network, &mut local, me, site, value);
+        assert_eq!(
+            set("lab", "1").unwrap(),
+            "The tunnel to lab has one WireGuard lane, whatever its other end sets"
+        );
+        assert_eq!(local.lanes(lab), Some(1), "one is kept");
+        apply_lanes(&network, &mut local, me, "lab", "default").unwrap();
+        assert!(local.lanes.is_empty(), "default is no entry");
+        assert_eq!(
+            show_lanes(&network, &local),
+            "every tunnel follows its other end  (default)"
         );
     }
 

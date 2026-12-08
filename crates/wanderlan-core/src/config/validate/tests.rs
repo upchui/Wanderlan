@@ -956,6 +956,64 @@ fn a_tunnel_has_a_loss_budget_of_its_own() {
 }
 
 #[test]
+fn a_tunnel_has_wireguard_lanes_of_its_own() {
+    let local = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nlanes = 3\n\n[tunnels.buero]\nloss_budget = \"off\"\nlanes = 1\n";
+    let outcome = load(EXAMPLE_NETWORK, local).expect("valid");
+    let Loaded::Configured(cfg) = outcome.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(cfg.local.lanes("heim".into()), Some(3));
+    // One is kept as written: never more than one, whatever the other end
+    // sets; a tunnel without the key follows its other end.
+    assert_eq!(cfg.local.lanes("buero".into()), Some(1));
+    assert_eq!(cfg.local.lanes("haus3".into()), None);
+    let rendered = render_local(&cfg.local, Some(&cfg.network));
+    let heim = crate::identity::SiteId::provisional("heim");
+    assert!(
+        rendered.contains(&format!(
+            "# The tunnel to \"heim\" has 3 WireGuard lanes (set here).\n[tunnels.\"{heim}\"]\nlanes = 3\n"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("loss_budget = \"off\"\nlanes = 1\n"),
+        "{rendered}"
+    );
+    let again = load(EXAMPLE_NETWORK, &rendered).expect("valid");
+    let Loaded::Configured(again) = again.loaded else {
+        panic!("configured")
+    };
+    assert_eq!(again.local, cfg.local);
+    // Out of range: an error at its line that says the range.
+    for wrong in ["0", "5", "\"2\""] {
+        let text =
+            format!("self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nlanes = {wrong}\n");
+        let err = single_error(EXAMPLE_NETWORK, &text);
+        assert_eq!(
+            (err.file, err.line),
+            (ConfigFile::Local, Some(5)),
+            "{wrong}: {err}"
+        );
+    }
+    let err = single_error(
+        EXAMPLE_NETWORK,
+        "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.heim]\nlanes = 5\n",
+    );
+    assert!(err.message.contains("between 1 and 4"), "{err}");
+    // A site that is no peer: a warning.
+    let nowhere = "self = \"haus2\"\ntrunk = \"ens19\"\n\n[tunnels.nowhere]\nlanes = 2\n";
+    let outcome = load(EXAMPLE_NETWORK, nowhere).expect("only a warning");
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("this lanes setting is not used")),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
 fn a_tunnel_can_be_reached_at_another_address() {
     use crate::identity::SiteId;
     // Alone in its table, and next to a mode.

@@ -276,6 +276,7 @@ struct RawLocalTunnel {
     trunk: Option<Spanned<RawPorts>>,
     mode: Option<Spanned<String>>,
     loss_budget: Option<Spanned<String>>,
+    lanes: Option<Spanned<i64>>,
     address: Option<Spanned<String>>,
 }
 
@@ -1717,6 +1718,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
     let mut tunnel_trunks = std::collections::BTreeMap::new();
     let mut tunnel_modes = std::collections::BTreeMap::new();
     let mut loss_budgets = std::collections::BTreeMap::new();
+    let mut lanes = std::collections::BTreeMap::new();
     let mut tunnel_addresses = std::collections::BTreeMap::new();
     for (site, tunnel) in raw.tunnels.unwrap_or_default() {
         // (The first key of the table names it in an error.)
@@ -1724,12 +1726,14 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
             &tunnel.trunk,
             &tunnel.mode,
             &tunnel.loss_budget,
+            &tunnel.lanes,
             &tunnel.address,
         ) {
             (Some(_), ..) => "trunk",
             (None, Some(_), ..) => "mode",
-            (None, None, Some(_), _) => "loss_budget",
-            (None, None, None, Some(_)) => "address",
+            (None, None, Some(_), ..) => "loss_budget",
+            (None, None, None, Some(_), _) => "lanes",
+            (None, None, None, None, Some(_)) => "address",
             _ => "trunk",
         };
         let r = Ref {
@@ -1787,6 +1791,16 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
                     format!("the loss budget of the tunnel to \"{name}\": {e}"),
                 ),
             }
+        }
+        // Its WireGuard lanes: 1 is kept as written (never more than one,
+        // not the same as following the other end, which is no entry).
+        let path = FieldPath::local(&format!("tunnels.{id}.lanes"));
+        if let Some(n) = lw.take(&path, tunnel.lanes).and_then(|v| {
+            lw.int_in_range(&path, v, 1, i64::from(crate::lanes::LANES_MAX))
+                .and_then(|v| u8::try_from(v).ok())
+        }) && lanes.insert(id, n).is_some()
+        {
+            twice(&mut lw, path);
         }
         // Where this box reaches that site (the validation checks it
         // against the network).
@@ -1920,6 +1934,7 @@ pub fn parse_local(text: &str, network: Option<&Network>) -> Result<ParsedLocal,
         tunnel_trunks,
         tunnel_modes,
         loss_budgets,
+        lanes,
         tunnel_addresses,
         commit_timeout,
         mtu_probe_interval,

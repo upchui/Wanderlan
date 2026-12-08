@@ -446,17 +446,19 @@ pub enum Command {
     /// `wanderlan settings tunnel-mode hq nat`,
     /// `wanderlan settings tunnel-address hq 203.0.113.20`,
     /// `wanderlan settings loss-budget hq 1%`,
+    /// `wanderlan settings lanes hq 3`,
     /// `wanderlan settings storm-vlan 20 5000`,
     /// `wanderlan settings priority 20 voice`.
     Settings {
         /// The setting to change; without it all are shown.
         setting: Option<SettingName>,
         /// Its value, or "default" (the network's). For tunnel-mode,
-        /// tunnel-address and loss-budget: the site at the other end of the
-        /// tunnel; for storm-vlan and priority: the VLAN.
+        /// tunnel-address, loss-budget and lanes: the site at the other end
+        /// of the tunnel; for storm-vlan and priority: the VLAN.
         value: Option<String>,
         /// For tunnel-mode: nat or auto; for tunnel-address: an IP address
         /// or default; for loss-budget: a share such as 1%, auto or off;
+        /// for lanes: 1 to 4 or default;
         /// for storm-vlan: frames/s, off or default; for priority: voice,
         /// video, bulk or default (without it: shown).
         mode: Option<String>,
@@ -1045,6 +1047,13 @@ pub enum SettingName {
     /// `<site> 1%` (0.1 % to 10 %), `<site> auto` (1 %), `<site> off`
     /// (only measured). The pacer of the tunnel holds its TCP to it.
     LossBudget,
+    /// The WireGuard lanes of the tunnel to a site: `<site> 2` to `4`
+    /// (extra WireGuard devices of the tunnel, each its own UDP flow on
+    /// the path), `<site> 1` (never more than one), `<site> default`
+    /// (follow what the other end sets). The tunnel gets as many as both
+    /// ends can; this version runs one (it has no data path for lanes
+    /// yet).
+    Lanes,
 }
 
 /// Whether a command line (without the program) that clap refuses is

@@ -375,6 +375,31 @@ slower with the steering than without, compare `wanderlan speedtest` both
 ways and say so in a report, with `wanderlan support` (the log has the
 phases, edges and probes of the law at the debug level).
 
+### Fewer WireGuard lanes than set
+
+`wanderlan inspect <site>` (a line `lanes:`), the row `Lanes` in the peer
+details and `lanes` in `wanderlan status --json` say what both ends
+offer, what they agreed and, in `fewer`, why the tunnel has fewer lanes
+than set here (see [WireGuard lanes](how-it-works.md#wireguard-lanes)):
+
+* **`this version has no data path for lanes yet`**: every tunnel runs
+  one lane; the setting waits for a later version.
+* **the other end offers fewer, or follows**: set `lanes` there too
+  (`wanderlan settings lanes <site> <n>` on that box), or it is an older
+  version, which offers none.
+* **`UDP … belongs to network …`**, **`the tunnel port … leaves no port
+  for lane …`**, **`lane … failed: …`**: the local port of a lane (tunnel port + 3 to + 5) is taken by
+  something else, or its device could not be made; the lanes from there
+  on are left out, lane 0 runs.
+* **`lanes off for … min more: …`**: no handshake on the lanes within
+  60 s while lane 0 ran, or lane 0 moved three times within a minute: the
+  path drops or changes the packets of the lanes. They are tried again
+  after 30 minutes; `wanderlan settings lanes <site> 1` keeps that tunnel
+  at one.
+
+`wanderlan check` warns of lanes without a handshake and of lanes that
+are off.
+
 ## Support bundle
 
 `wanderlan support` writes `wanderlan-support-<site>-<date>.tar.gz` (`-o`

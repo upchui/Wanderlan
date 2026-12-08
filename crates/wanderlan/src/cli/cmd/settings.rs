@@ -82,6 +82,7 @@ pub(crate) async fn settings(
                 None if *name == SettingName::LossBudget => {
                     settings::show_loss_budgets(&network, &local)
                 }
+                None if *name == SettingName::Lanes => settings::show_lanes(&network, &local),
                 None => settings::show_tunnel_modes(&network, &local),
             };
             if json {
@@ -97,8 +98,8 @@ pub(crate) async fn settings(
     };
     let Some(setting) = setting_of(name) else {
         // tunnel-mode <site> <nat|auto>, tunnel-address <site>
-        // <address|default>, loss-budget <site> <percent|auto|off>: a
-        // setting of one tunnel.
+        // <address|default>, loss-budget <site> <percent|auto|off>, lanes
+        // <site> <1-4|default>: a setting of one tunnel.
         let site = value.context("give the site at the other end of the tunnel")?;
         let Some(mode) = mode else {
             // The mode, the budget, or the address in use and where it
@@ -110,6 +111,12 @@ pub(crate) async fn settings(
                 SettingName::LossBudget => network
                     .find(site)
                     .map(|peer| local.loss_budget(peer.id).label()),
+                SettingName::Lanes => network.find(site).map(|peer| {
+                    local.lanes(peer.id).map_or_else(
+                        || "default (follows the other end)".to_string(),
+                        |n| n.to_string(),
+                    )
+                }),
                 _ => network
                     .find(site)
                     .map(|peer| local.tunnel_pin(peer.id).to_string()),
@@ -125,6 +132,7 @@ pub(crate) async fn settings(
             SettingName::LossBudget => {
                 settings::apply_loss_budget(&network, &mut local, me, site, mode)
             }
+            SettingName::Lanes => settings::apply_lanes(&network, &mut local, me, site, mode),
             _ => settings::apply_tunnel_mode(&network, &mut local, me, site, mode),
         }
         .map_err(|e| anyhow!(e))?;
@@ -215,7 +223,10 @@ fn setting_of(name: SettingName) -> Option<Setting> {
         SettingName::Storm => Setting::Storm,
         SettingName::StormVlan => Setting::StormVlans,
         SettingName::Priority => Setting::Priority,
-        SettingName::TunnelMode | SettingName::TunnelAddress | SettingName::LossBudget => {
+        SettingName::TunnelMode
+        | SettingName::TunnelAddress
+        | SettingName::LossBudget
+        | SettingName::Lanes => {
             return None;
         }
     })

@@ -52,7 +52,8 @@ pub enum FormKind {
     /// A port forward of a site (as it was: site and forward); `None` adds
     /// one.
     Forward(Option<(SiteId, Forward)>),
-    /// The loss budget of the tunnel of this box to a site (local.toml).
+    /// The loss budget and the lanes of the tunnel of this box to a site
+    /// (local.toml).
     LossBudget(SiteId),
 }
 
@@ -314,6 +315,7 @@ impl Form {
                 draft.local.tunnel_pin(site.id).as_str(),
             ));
             fields.push(loss_budget_field(draft.local.loss_budget(site.id)));
+            fields.push(lanes_field(draft.local.lanes(site.id)));
         }
         // Where this box reaches it (local.toml): only for a site this box
         // sends to, its server or another server (a client is answered
@@ -791,13 +793,19 @@ impl Form {
         )
     }
 
-    /// Form for the loss budget of the tunnel of this box to `site`
-    /// (local.toml): `b` in the details of a peer.
+    /// Form for the loss budget and the lanes of the tunnel of this box to
+    /// `site` (local.toml): `b` in the details of a peer.
     pub fn loss_budget(draft: &Draft, site: SiteId) -> Self {
-        let fields = vec![loss_budget_field(draft.local.loss_budget(site))];
+        let fields = vec![
+            loss_budget_field(draft.local.loss_budget(site)),
+            lanes_field(draft.local.lanes(site)),
+        ];
         Self::new(
             FormKind::LossBudget(site),
-            format!("Loss budget of the tunnel to {}", draft.network.label(site)),
+            format!(
+                "Loss budget and lanes of the tunnel to {}",
+                draft.network.label(site)
+            ),
             fields,
             draft,
         )
@@ -1257,6 +1265,9 @@ impl Form {
             FormKind::Site(Some(id)) | FormKind::LossBudget(id) if key == "loss_budget" => {
                 FieldPath::local(&format!("tunnels.{id}.loss_budget"))
             }
+            FormKind::Site(Some(id)) | FormKind::LossBudget(id) if key == "lanes" => {
+                FieldPath::local(&format!("tunnels.{id}.lanes"))
+            }
             FormKind::Site(_)
             | FormKind::Invite
             | FormKind::OwnVlans(_)
@@ -1362,6 +1373,11 @@ impl Form {
                 } else {
                     None
                 };
+                let lanes = if self.field("lanes").is_some_and(|f| f.touched) {
+                    Some(self.parse_lanes()?)
+                } else {
+                    None
+                };
                 // What was not touched stays as it is now: a sync may have
                 // changed it since the form was opened.
                 let touched = |key: &str| self.field(key).is_some_and(|f| f.touched);
@@ -1382,6 +1398,9 @@ impl Form {
                 }
                 if let (Some(id), Some(budget)) = (id, budget) {
                     candidate.local.set_loss_budget(id, budget);
+                }
+                if let (Some(id), Some(lanes)) = (id, lanes) {
+                    candidate.local.set_lanes(id, lanes);
                 }
                 // Where this box reaches it: empty, or its address in the
                 // network, is no entry; refused as by `wanderlan settings
@@ -1618,7 +1637,9 @@ impl Form {
                     return self.gone(&format!("Site {}", draft.network.label(id)));
                 }
                 let budget = self.parse_loss_budget()?;
+                let lanes = self.parse_lanes()?;
                 candidate.local.set_loss_budget(id, budget);
+                candidate.local.set_lanes(id, lanes);
             }
             FormKind::Breakout(old) => {
                 if let Some((site, vid)) = &old {
@@ -2028,6 +2049,26 @@ impl Form {
         }
     }
 
+    /// The lanes field: empty or `default` follows the other end.
+    fn parse_lanes(&mut self) -> Option<Option<u8>> {
+        let text = self.value("lanes");
+        let text = text.trim();
+        if text.is_empty() || text == "default" {
+            return Some(None);
+        }
+        let max = wanderlan_core::lanes::LANES_MAX;
+        match text.parse::<u8>() {
+            Ok(n) if (1..=max).contains(&n) => Some(Some(n)),
+            _ => {
+                self.set_error(
+                    "lanes",
+                    format!("1 to {max} lanes, or default (follow the other end)"),
+                );
+                None
+            }
+        }
+    }
+
     /// The own VLANs field: empty or "none" for none.
     fn parse_own_vlans(&mut self) -> Option<Option<VlanSet>> {
         let text = self.value("own_vlans");
@@ -2184,6 +2225,19 @@ fn loss_budget_field(budget: LossBudget) -> Field {
         "the share of retransmitted segments this box's tunnel to it may have: auto (1 %), \
          0.1% to 10%, or off (only measured); only on this box",
         budget.to_string(),
+    )
+}
+
+/// The field `lanes`: the WireGuard lanes of a tunnel of this box, as
+/// written (`default` follows the other end).
+fn lanes_field(lanes: Option<u8>) -> Field {
+    Field::text(
+        "lanes",
+        "Lanes",
+        "WireGuard lanes of this box's tunnel to it (each its own UDP flow on the path): 1 to 4, \
+         or default (as many as the other end sets); the tunnel gets as many as both ends can; \
+         only on this box",
+        lanes.map_or_else(|| "default".to_string(), |n| n.to_string()),
     )
 }
 
@@ -2357,7 +2411,7 @@ mod tests {
         let at = |d: &Draft, name: &str| d.network.sites.iter().position(|s| s.name == name);
         let mut form = Form::site(&d, at(&d, "lab"));
         let keys: Vec<&str> = form.fields.iter().rev().take(3).map(|f| f.key).collect();
-        assert_eq!(keys, ["tunnel_address", "loss_budget", "tunnel_mode"]);
+        assert_eq!(keys, ["tunnel_address", "lanes", "loss_budget"]);
         assert_eq!(form.value("tunnel_mode"), "auto");
         form.focus_on("tunnel_mode");
         press(&mut form, &d, KeyCode::Right);
@@ -2446,7 +2500,7 @@ mod tests {
         );
         assert_eq!(candidate.network_text(), d.network_text(), "only this box");
         let mut form = Form::loss_budget(&candidate, id("lab"));
-        assert_eq!(form.title, "Loss budget of the tunnel to lab");
+        assert_eq!(form.title, "Loss budget and lanes of the tunnel to lab");
         assert_eq!(form.value("loss_budget"), "1.5%");
         form.handle_key(&ctrl_u);
         let back = form.submit(&candidate).unwrap();
@@ -2460,6 +2514,26 @@ mod tests {
                 .is_some_and(|e| e.contains("0.1 % to 10 %")),
             "{error:?}"
         );
+        // The lanes beside it: default follows the other end (no entry).
+        let mut form = Form::loss_budget(&candidate, id("lab"));
+        assert_eq!(form.value("lanes"), "default");
+        form.focus_on("lanes");
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &candidate, "3");
+        let three = form.submit(&candidate).unwrap();
+        assert_eq!(three.local.lanes(id("lab")), Some(3));
+        assert_eq!(
+            three.network_text(),
+            candidate.network_text(),
+            "only this box"
+        );
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &candidate, "5");
+        assert!(form.submit(&candidate).is_none(), "above 4");
+        form.handle_key(&ctrl_u);
+        type_text(&mut form, &candidate, "default");
+        let back = form.submit(&three).unwrap();
+        assert!(back.local.lanes.is_empty());
     }
 
     #[test]

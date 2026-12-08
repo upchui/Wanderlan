@@ -469,12 +469,14 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 .filter(|(_, b)| **b != LossBudget::Auto)
                 .map(|(s, _)| s),
         )
+        .chain(local.lanes.keys())
         .copied()
         .collect();
     for site in sites {
         let trunk = local.tunnel_trunks.get(&site);
         let mode = local.tunnel_pin(site);
         let budget = local.loss_budget(site);
+        let lanes = local.lanes(site);
         let address = local.tunnel_address(site);
         let label = comment(&name(site));
         out.push('\n');
@@ -508,6 +510,13 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
                 );
             }
         }
+        if let Some(n) = lanes {
+            let _ = writeln!(
+                out,
+                "# The tunnel to \"{label}\" has {n} WireGuard lane{} (set here).",
+                if n == 1 { "" } else { "s" }
+            );
+        }
         // (No address of the network here: it would go stale with it.)
         if address.is_some() {
             let _ = writeln!(
@@ -524,6 +533,9 @@ pub fn render_local(local: &Local, network: Option<&Network>) -> String {
         }
         if budget != LossBudget::Auto {
             let _ = writeln!(out, "loss_budget = \"{budget}\"");
+        }
+        if let Some(n) = lanes {
+            let _ = writeln!(out, "lanes = {n}");
         }
         if let Some(address) = address {
             let _ = writeln!(out, "address = \"{address}\"");

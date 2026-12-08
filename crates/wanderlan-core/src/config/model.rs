@@ -1452,6 +1452,11 @@ pub struct Local {
     /// every other tunnel has [`LossBudget::Auto`], which is never kept
     /// here.
     pub loss_budgets: BTreeMap<SiteId, LossBudget>,
+    /// The WireGuard lanes of single tunnels (peer site → 1 to
+    /// [`crate::lanes::LANES_MAX`]), as set here; every other tunnel
+    /// follows what its other end sets (no entry). `1` is kept: it means
+    /// never more than one, which is not the same as following.
+    pub lanes: BTreeMap<SiteId, u8>,
     /// Where this box reaches single peers (peer site → address), instead
     /// of at their address in the network: e.g. the public address of a
     /// router in front of a server that forwards its ports. Never synced
@@ -1586,6 +1591,21 @@ impl Local {
         }
     }
 
+    /// The WireGuard lanes of the tunnel to `peer`, as set here (`None`:
+    /// it follows the other end).
+    pub fn lanes(&self, peer: SiteId) -> Option<u8> {
+        self.lanes.get(&peer).copied()
+    }
+
+    /// Sets the WireGuard lanes of the tunnel to `peer` (`None`: follow
+    /// the other end, no entry).
+    pub fn set_lanes(&mut self, peer: SiteId, lanes: Option<u8>) {
+        match lanes {
+            Some(n) => self.lanes.insert(peer, n),
+            None => self.lanes.remove(&peer),
+        };
+    }
+
     /// The address this box reaches `peer` at, as set here (`None`: its
     /// address in the network).
     pub fn tunnel_address(&self, peer: SiteId) -> Option<IpAddr> {
@@ -1613,8 +1633,8 @@ impl Local {
     }
 
     /// Follows a site that got another identity ([`Network::rekey`]): this
-    /// site itself, or the trunk, the mode, the loss budget and the address
-    /// of the tunnel to it.
+    /// site itself, or the trunk, the mode, the loss budget, the lanes and
+    /// the address of the tunnel to it.
     pub fn rekey(&mut self, old: SiteId, new: SiteId) {
         if self.self_id == Some(old) {
             self.self_id = Some(new);
@@ -1627,6 +1647,9 @@ impl Local {
         }
         if let Some(budget) = self.loss_budgets.remove(&old) {
             self.loss_budgets.insert(new, budget);
+        }
+        if let Some(lanes) = self.lanes.remove(&old) {
+            self.lanes.insert(new, lanes);
         }
         if let Some(address) = self.tunnel_addresses.remove(&old) {
             self.tunnel_addresses.insert(new, address);

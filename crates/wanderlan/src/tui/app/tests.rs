@@ -345,7 +345,7 @@ fn b_in_the_peer_details_sets_its_loss_budget_at_once() {
     app.update(key(KeyCode::Enter));
     app.update(ch('b'));
     assert!(
-        matches!(&app.modal, Some(Modal::Form(f)) if f.title == "Loss budget of the tunnel to office")
+        matches!(&app.modal, Some(Modal::Form(f)) if f.title == "Loss budget and lanes of the tunnel to office")
     );
     app.update(Msg::Key(KeyEvent::new(
         KeyCode::Char('u'),
@@ -1105,7 +1105,10 @@ fn a_restricted_site_changes_no_vlans() {
                 .filter(|f| f.enabled)
                 .map(|f| f.key)
                 .collect();
-            assert_eq!(enabled, ["tunnel_mode", "loss_budget", "tunnel_address"]);
+            assert_eq!(
+                enabled,
+                ["tunnel_mode", "loss_budget", "lanes", "tunnel_address"]
+            );
             assert_eq!(form.fields[form.focus].key, "tunnel_mode");
         }
         other => panic!("{other:?}"),

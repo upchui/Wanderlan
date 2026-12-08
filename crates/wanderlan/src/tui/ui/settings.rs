@@ -208,6 +208,12 @@ pub fn changed(old: &Draft, new: &Draft) -> String {
             let budget = new.local.loss_budget(site.id).label();
             out.push(format!("the loss budget of the tunnel to {name} {budget}"));
         }
+        if old.local.lanes(site.id) != new.local.lanes(site.id) {
+            out.push(match new.local.lanes(site.id) {
+                Some(n) => format!("the tunnel to {name} {n} lanes"),
+                None => format!("the lanes of the tunnel to {name} as its other end"),
+            });
+        }
     }
     match out.len() {
         0 => "a setting of this host".to_string(),

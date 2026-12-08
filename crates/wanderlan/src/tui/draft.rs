@@ -213,6 +213,7 @@ impl Draft {
             local_setting!(tunnel_trunks);
             local_setting!(tunnel_modes);
             local_setting!(loss_budgets);
+            local_setting!(lanes);
             local_setting!(tunnel_addresses);
             local_setting!(commit_timeout);
             local_setting!(mtu_probe_interval);
@@ -419,6 +420,13 @@ impl Draft {
                     .into_iter()
                     .filter(|k| l.loss_budget(**k) != self.local.loss_budget(**k))
                     .count()
+                + l.lanes
+                    .keys()
+                    .chain(self.local.lanes.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|k| l.lanes(**k) != self.local.lanes(**k))
+                    .count()
                 + l.tunnel_addresses
                     .keys()
                     .chain(self.local.tunnel_addresses.keys())
@@ -530,6 +538,22 @@ impl Draft {
                     ),
                 }
             });
+        let lanes = before
+            .lanes
+            .keys()
+            .chain(self.local.lanes.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| before.lanes(**id) != self.local.lanes(**id))
+            .map(|id| {
+                let name = self.network.label(*id);
+                match self.local.lanes(*id) {
+                    None => {
+                        format!("Lanes of the tunnel to {name} follow its other end (this box)")
+                    }
+                    Some(n) => format!("Lanes of the tunnel to {name}: {n} (this box)"),
+                }
+            });
         let addresses = before
             .tunnel_addresses
             .keys()
@@ -544,7 +568,7 @@ impl Draft {
                     None => format!("Reach {name} at its address again (this box)"),
                 }
             });
-        let mut changes: Vec<String> = modes.chain(budgets).chain(addresses).collect();
+        let mut changes: Vec<String> = modes.chain(budgets).chain(lanes).chain(addresses).collect();
         changes.sort();
         changes
     }

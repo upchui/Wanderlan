@@ -99,8 +99,7 @@ impl Controller {
     /// What is set here for the tunnel to `peer` (`None`: nothing, follow
     /// the other end).
     pub(super) fn lane_setting(&self, peer: SiteId) -> Option<u8> {
-        let _ = peer;
-        None
+        self.config.as_ref()?.local.lanes(peer)
     }
 
     /// The lanes of the network that failed in the last reconcile (by

@@ -595,6 +595,25 @@ is 1.2.x.
   connection's packets could take several and come in out of order. A
   tunnel through NAT was not affected: its program set the hash already.
 
+### A tunnel can be given WireGuard lanes, which this version does not run yet
+
+- `[tunnels."<identity>"] lanes = 1` to `4` in `local.toml`, `wanderlan
+  settings lanes <site> <n>|default`, or "Lanes" in the form of the site
+  and under `b` in the peer details of the terminal UI: the WireGuard
+  lanes of the tunnel to that site, extra WireGuard devices (`wlgx1` to
+  `wlgx3`, local UDP ports 51825 to 51827), each its own UDP flow on the
+  path, for paths whose routers spread flows over links of their own.
+  Without the key a tunnel follows its other end; `1` is never more than
+  one. The two ends offer their counts in the probes and the tunnel gets
+  as many as both can.
+- This version has no data path for lanes yet: every box offers one, so
+  every tunnel keeps its one WireGuard device and nothing on the wire
+  changes. `wanderlan status --json` (`lanes` in `wireguard`), `wanderlan
+  inspect` and the peer details show the offer, what the peer offers, the
+  agreement and why there are fewer lanes than set.
+- A box that set `lanes` must take it back before a downgrade: older
+  versions refuse a `local.toml` with it.
+
 ## [1.1.0] - 2026-11-30
 
 VLAN mappings on every kernel (tc, nftables or 8021q subinterfaces; Raspberry

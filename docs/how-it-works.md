@@ -887,6 +887,46 @@ clears the steering of every tunnel and waits until nothing waits in fq
 with a departure time (at most 1 s, the horizon of fq), then keeps the
 edges.
 
+## WireGuard lanes
+
+A router on the way may spread flows over links of their own by the
+addresses and ports of each packet (its 5-tuple), stably: one flow always
+takes the same link. An encrypted tunnel is one UDP flow, so it gets one
+of them. **Lanes** give a tunnel up to three more flows: extra WireGuard
+devices of the network (`wlgx1` to `wlgx3`; `wlg`, the tag of the network
+and the lane), with the key pair of `wlgx`, a preshared key of their own
+derived from that of the pair, and a local UDP port each (tunnel port + 3
+to + 5, 51825 to 51827 by default). Lane 0 is `wlgx` itself: the VXLAN
+tunnel, the probes and everything else stay there.
+
+**Agreement.** Each end offers a count per tunnel in its probes: the
+count set in `local.toml` (`[tunnels."<identity>"] lanes`, see
+[Configuration](configuration.md)), capped by what the box can (its
+kernel, free ports), or one that follows the other end. The tunnel gets
+the smaller of two set counts, the set count where the other end follows,
+and one where both follow or the other end says nothing (an older
+version). The lane client (the client of a client tunnel; of two servers
+the one with the smaller identity) sends to its lane server; the server
+answers where the packets come from.
+
+**Health.** Every 5 s the daemon reads the lane devices: a lane is
+waiting until its first handshake, up while it shakes hands and what it
+sends comes back, stalled when it sends more than 512 bytes beyond what
+it gets for 15 s, has no handshake for 240 s, or its device is gone. Where
+the lanes of a client get no handshake within 60 s while lane 0 runs (the
+path or the other end drops or changes their packets), or lane 0 of a
+server moves three times within a minute (the path changes the packets
+of the lanes so that the server takes them for lane 0), the lanes of
+that tunnel are off for 30 minutes. A lane that
+cannot be built (its port taken) is left out; lane 0 never waits for one.
+
+This version builds and shows all of this, but has **no data path for
+lanes yet**: every box offers one lane, so every tunnel keeps its one
+WireGuard device and nothing on the wire changes. `wanderlan status
+--json` (`lanes` in `wireguard`), `wanderlan inspect` and the peer details
+say what each end offers, what they agreed and why there are fewer lanes
+than set.
+
 ## Loops
 
 The network itself is loop-free: split horizon between the servers, a tree

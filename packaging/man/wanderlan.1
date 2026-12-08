@@ -666,7 +666,7 @@ How the change is applied; see \fBApplying a change\fR at the start of COMMANDS.
 .PP
 The settings of this site: shown, or one of them changed. They change this site only; every site sets its own.
 .PP
-Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings loss\-budget hq 1%\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
+Example: \fBwanderlan settings\fR, \fBwanderlan settings commit\-timeout 2m\fR, \fBwanderlan settings control\-port 52821 \-\-confirm\fR, \fBwanderlan settings tunnel\-mode hq nat\fR, \fBwanderlan settings tunnel\-address hq 203.0.113.20\fR, \fBwanderlan settings loss\-budget hq 1%\fR, \fBwanderlan settings lanes hq 3\fR, \fBwanderlan settings storm\-vlan 20 5000\fR, \fBwanderlan settings priority 20 voice\fR.
 .TP
 \fISETTING\fR
 The setting to change; without it all are shown.
@@ -731,13 +731,16 @@ Where this box reaches a site instead of at its address in the network: \fB<site
 .TP
 \fBloss\-budget\fR
 The share of retransmitted segments the tunnel to a site may have: \fB<site> 1%\fR (0.1 % to 10 %), \fB<site> auto\fR (1 %), \fB<site> off\fR (only measured). The pacer of the tunnel holds its TCP to it.
+.TP
+\fBlanes\fR
+The WireGuard lanes of the tunnel to a site: \fB<site> 2\fR to \fB4\fR (extra WireGuard devices of the tunnel, each its own UDP flow on the path), \fB<site> 1\fR (never more than one), \fB<site> default\fR (follow what the other end sets). The tunnel gets as many as both ends can; this version runs one (it has no data path for lanes yet).
 .RE
 .TP
 \fIVALUE\fR
-Its value, or "default" (the network's). For tunnel\-mode, tunnel\-address and loss\-budget: the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
+Its value, or "default" (the network's). For tunnel\-mode, tunnel\-address, loss\-budget and lanes: the site at the other end of the tunnel; for storm\-vlan and priority: the VLAN.
 .TP
 \fIMODE\fR
-For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
+For tunnel\-mode: nat or auto; for tunnel\-address: an IP address or default; for loss\-budget: a share such as 1%, auto or off; for lanes: 1 to 4 or default; for storm\-vlan: frames/s, off or default; for priority: voice, video, bulk or default (without it: shown).
 .TP
 \fB\-\-json\fR
 Print all settings as JSON.
@@ -1267,6 +1270,9 @@ How the tunnel from this box to that site runs: \fB"auto"\fR direct where the ot
 .TP
 \fBloss_budget\fR = \fI"auto", a share in percent or "off"\fR
 The share of segments sent again that the tunnel may cost: \fB"0.1%"\fR to \fB"10%"\fR (at most two decimals), \fB"auto"\fR (1 %) or \fB"off"\fR (measure only). The pacer of the tunnel holds the TCP through it to this budget: its window stays a headroom below where more is lost, and fq paces it; the status puts the retransmissions it counts next to the budget. \fBwanderlan settings loss\-budget <site> <percent>|auto|off\fR; \fB"auto"\fR is never written. Older versions refuse a local.toml with it: set it back to auto before a downgrade. Default: \fBauto (1 %)\fR.
+.TP
+\fBlanes\fR = \fIinteger, 1 to 4\fR
+The WireGuard lanes of the tunnel to that site: extra WireGuard devices of the tunnel (\fBwlgx1\fR to \fBwlgx3\fR, local UDP ports 51825 to 51827), each its own UDP flow on the path, for paths whose routers spread flows over links of their own. The tunnel gets as many as both ends can: the smaller of two set counts, the set count where the other end sets none, one where neither sets it. \fB1\fR means never more than one, whatever the other end sets. This version runs one lane on every tunnel: it has no data path for lanes yet (the status says so). Lanes need no port forward and no firewall rule: on the wire they go to the WireGuard port of the tunnel. \fBwanderlan settings lanes <site> <1\-4>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBnone: as the other end\fR.
 .TP
 \fBaddress\fR = \fIIP address\fR
 Where this box reaches that site, instead of at its address in the network: e.g. the public address of a router in front of it that forwards its ports to it with the same numbers (TCP 51821, UDP 51821 to 51823). Probes, sync, the tunnel, WireGuard and speed tests go there, on the ports of that site. \fBwanderlan join\fR writes it when the box joined at another address than the site's address in the network. Only for a site this box sends to (its server, another server), in the family of the network; elsewhere it is not used (a warning). Never synced. \fBwanderlan settings tunnel\-address <site> <address>|default\fR. Older versions refuse a local.toml with it: take it back before a downgrade. Default: \fBits address in the network\fR.

@@ -1190,7 +1190,8 @@ impl Validator {
                     .loss_budgets
                     .keys()
                     .map(|id| (id, "loss_budget", "loss budget")),
-            );
+            )
+            .chain(local.lanes.keys().map(|id| (id, "lanes", "lanes setting")));
         for (id, key, what) in per_tunnel {
             let is_peer = me.is_some_and(|me| {
                 crate::topology::tunnels_for(network, me)

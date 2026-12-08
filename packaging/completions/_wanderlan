@@ -620,9 +620,10 @@ storm-vlan\:"The limit of one VLAN instead of that of every VLAN\: \`<vlan> <fra
 priority\:"The class of a VLAN in the shaper of the tunnels (with shape)\: \`<vlan> voice\`, \`video\`, \`bulk\`, or \`default\` (best effort)"
 tunnel-mode\:"How this box'\''s tunnel to a site runs\: \`<site> nat\` always through NAT (one answered flow from tunnel port to tunnel port), \`<site> auto\` direct where the other end is reached, else through NAT (a client tunnel direct where its server reaches the client, between servers direct). An encrypted tunnel is one WireGuard flow either way\: there it counts only once the tunnel is plain"
 tunnel-address\:"Where this box reaches a site instead of at its address in the network\: \`<site> <address>\` (e.g. the public address of a router in front of it that forwards its ports with the same numbers), \`<site> default\` its address in the network again. Only for its server or another server, in the family of the network; never synced"
-loss-budget\:"The share of retransmitted segments the tunnel to a site may have\: \`<site> 1%\` (0.1 % to 10 %), \`<site> auto\` (1 %), \`<site> off\` (only measured). The pacer of the tunnel holds its TCP to it"))' \
-'::value -- Its value, or "default" (the network'\''s). For tunnel-mode, tunnel-address and loss-budget\: the site at the other end of the tunnel; for storm-vlan and priority\: the VLAN:_default' \
-'::mode -- For tunnel-mode\: nat or auto; for tunnel-address\: an IP address or default; for loss-budget\: a share such as 1%, auto or off; for storm-vlan\: frames/s, off or default; for priority\: voice, video, bulk or default (without it\: shown):_default' \
+loss-budget\:"The share of retransmitted segments the tunnel to a site may have\: \`<site> 1%\` (0.1 % to 10 %), \`<site> auto\` (1 %), \`<site> off\` (only measured). The pacer of the tunnel holds its TCP to it"
+lanes\:"The WireGuard lanes of the tunnel to a site\: \`<site> 2\` to \`4\` (extra WireGuard devices of the tunnel, each its own UDP flow on the path), \`<site> 1\` (never more than one), \`<site> default\` (follow what the other end sets). The tunnel gets as many as both ends can; this version runs one (it has no data path for lanes yet)"))' \
+'::value -- Its value, or "default" (the network'\''s). For tunnel-mode, tunnel-address, loss-budget and lanes\: the site at the other end of the tunnel; for storm-vlan and priority\: the VLAN:_default' \
+'::mode -- For tunnel-mode\: nat or auto; for tunnel-address\: an IP address or default; for loss-budget\: a share such as 1%, auto or off; for lanes\: 1 to 4 or default; for storm-vlan\: frames/s, off or default; for priority\: voice, video, bulk or default (without it\: shown):_default' \
 && ret=0
 ;;
 (trunk)
