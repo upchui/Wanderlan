@@ -451,12 +451,11 @@ impl Controller {
 
     /// The weights of the steering of each tunnel with live lanes
     /// ([`wanderlan_core::sys::lanes::Weights`]), a new generation every
-    /// watch: each live lane's score is its room, a ceiling less the rate
-    /// it sent since the last watch (all its traffic, from WireGuard's
-    /// counters), so that new flows go where the least is sent; each new
-    /// flow takes [`STEP_KIB`] off its lane until the next generation.
-    /// (The lane laws of the pacer replace the ceiling by what each lane
-    /// can carry, and weigh the round trips.)
+    /// watch: each live lane's score is its room, what its lane law says
+    /// it carries (before it has one: a ceiling) less the rate it sent
+    /// since the last watch (all its traffic, from WireGuard's counters),
+    /// weighed by its round trip ([`weights`]), so that new flows go where
+    /// there is room near the least round trip.
     fn write_lane_weights(
         &mut self,
         spec: &WgSpec,
@@ -498,8 +497,15 @@ impl Controller {
                     .public_key;
                 devices.get(&lane)?.1.peer(&key).map(|s| s.tx_bytes)
             };
-            for lane in std::iter::once(0).chain(t.live.iter().copied()) {
-                let i = usize::from(lane.min(3));
+            // What the pacer's lane laws measured of each lane.
+            let laws = self
+                .pacer
+                .status(&t.tunnel)
+                .map(|s| s.lanes)
+                .unwrap_or_default();
+            let live: Vec<u8> = std::iter::once(0).chain(t.live.iter().copied()).collect();
+            let mut lanes = Vec::with_capacity(live.len());
+            for &lane in &live {
                 let rate = sent(lane).map_or(0, |tx| {
                     let before = self.lane_tx.insert((t.peer, lane), (now, tx));
                     before.map_or(0, |(at, b)| {
@@ -511,8 +517,20 @@ impl Controller {
                         }
                     })
                 });
-                w.score[i] = CEILING_KIB.saturating_sub(rate);
-                w.step[i] = STEP_KIB;
+                let law = laws.iter().find(|l| l.lane == lane);
+                lanes.push(LaneRoom {
+                    lane,
+                    rate,
+                    cap: law
+                        .and_then(|l| l.bandwidth_bps)
+                        .map(|bps| u32::try_from(bps / 8 / 1024).unwrap_or(u32::MAX)),
+                    rtt_ms: law.and_then(|l| l.rtt_min_ms),
+                });
+            }
+            for (lane, (score, step)) in lanes.iter().zip(weights(&lanes)) {
+                let i = usize::from(lane.lane.min(3));
+                w.score[i] = score;
+                w.step[i] = step;
             }
             if let Err(e) = maps.set_weights(index, t.inner, &w) {
                 debug!("{e}");
@@ -525,7 +543,81 @@ impl Controller {
 /// 8 Gbit/s): above what one lane carries.
 const CEILING_KIB: u32 = 1 << 20;
 
+/// A live lane at the weights: what it sent lately (KiB/s, WireGuard's
+/// counters: all its traffic), what its law says it carries (KiB/s; `None`:
+/// no law yet) and its least round trip (ms).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LaneRoom {
+    lane: u8,
+    rate: u32,
+    cap: Option<u32>,
+    rtt_ms: Option<f64>,
+}
+
+/// The steering's score and step of each lane (delta §3.6): its room (what
+/// its law says it carries, else the ceiling, less what it sent) times f,
+/// 1 where its least round trip is within max(2 ms, 8 %) of the least of
+/// the lanes, else 1/4 (a lane on a slower path gets new flows only where
+/// it has four times the room: new flows, small ones above all, go to the
+/// lanes near the least round trip); each new flow takes an eighth of its
+/// cap times f off its score until the next weights.
+fn weights(lanes: &[LaneRoom]) -> Vec<(u32, u32)> {
+    let least = lanes
+        .iter()
+        .filter_map(|l| l.rtt_ms)
+        .fold(f64::INFINITY, f64::min);
+    lanes
+        .iter()
+        .map(|l| {
+            let near = l
+                .rtt_ms
+                .is_none_or(|r| r <= least + (0.08 * least).max(2.0));
+            let cap = l.cap.unwrap_or(CEILING_KIB);
+            let room = cap.saturating_sub(l.rate);
+            let (score, step) = match (near, l.cap) {
+                (true, Some(cap)) => (room, (cap / 8).max(1)),
+                (false, Some(cap)) => (room / 4, (cap / 32).max(1)),
+                (true, None) => (room, STEP_KIB),
+                (false, None) => (room / 4, STEP_KIB / 4),
+            };
+            (score, step)
+        })
+        .collect()
+}
+
 /// What each new flow takes off its lane's score until the next weights,
 /// KiB/s (about 128 Mbit/s): a lane that sends that much more than
 /// another gets one new flow less.
 const STEP_KIB: u32 = 16 << 10;
+
+#[cfg(test)]
+mod weight_tests {
+    use super::*;
+
+    fn room(lane: u8, rate: u32, cap: Option<u32>, rtt_ms: Option<f64>) -> LaneRoom {
+        LaneRoom {
+            lane,
+            rate,
+            cap,
+            rtt_ms,
+        }
+    }
+
+    /// New flows go where the room is, near the least round trip: a lane
+    /// 6 ms slower needs four times the room for the same score; before the
+    /// laws know a lane, the ceiling less what it sent.
+    #[test]
+    fn the_weights_are_the_room_near_the_least_round_trip() {
+        let w = weights(&[
+            room(0, 10_000, Some(40_000), Some(24.0)),
+            room(1, 0, Some(45_000), Some(30.0)),
+            room(2, 30_000, Some(40_000), Some(25.0)),
+        ]);
+        assert_eq!(w[0], (30_000, 5_000));
+        assert_eq!(w[1], (11_250, 1_406));
+        assert_eq!(w[2], (10_000, 5_000));
+        let w = weights(&[room(0, 100, None, None), room(1, 0, None, Some(20.0))]);
+        assert_eq!(w[0], (CEILING_KIB - 100, STEP_KIB));
+        assert_eq!(w[1], (CEILING_KIB, STEP_KIB));
+    }
+}

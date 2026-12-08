@@ -1202,6 +1202,7 @@ impl Lane {
         }
         if let Some(e) = &self.e {
             status.rate_bps = Some((e.r * 8.0).round() as u64);
+            status.bandwidth_bps = (e.bhat > 0.0).then(|| (e.bhat * 8.0).round() as u64);
             status.loss_permille = Some(e.loss_60s * 1000.0);
             status.rtt_min_ms = (e.r_min > 0.0).then_some(e.r_min * 1e3);
         }

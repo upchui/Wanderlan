@@ -1694,6 +1694,10 @@ pub struct PacerLaneStatus {
     /// TCP payload delivered on it in its last tick (bit/s).
     #[serde(default)]
     pub rate_bps: Option<u64>,
+    /// Its law's bandwidth estimate (bit/s): what the steering takes for
+    /// what the lane carries.
+    #[serde(default)]
+    pub bandwidth_bps: Option<u64>,
     /// Retransmitted per thousand segments over 60 s.
     #[serde(default)]
     pub loss_permille: Option<f64>,

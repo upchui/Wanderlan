@@ -4,9 +4,9 @@
 //! the choice of the ports the lanes take on the wire, the rule that finds
 //! a weak lane, and the file that keeps the chosen ports over a restart.
 //! All of it pure: the daemon feeds it what it reads.
-// The port trials and the pacer's lane laws feed the choice of ports, the
-// rule of weak lanes and the re-rolls; until they are built only the tests
-// use them.
+// The port trials feed the choice of ports, the rule of weak lanes and the
+// re-rolls (the pacer's lane laws feed the steering's weights already);
+// until the trials are built only the tests use them.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
