@@ -2674,6 +2674,48 @@ mod tests {
             Some(want)
         );
         assert_eq!(pacer_lanes(&net, &striped), [(true, None); 4]);
+        // Their resequencing (another experiment, on where the daemon
+        // turned it on): the striped flows' large packets stamped as they
+        // leave; every stamp cleared (and its packet held) on the network's
+        // device and on each lane device that hands on what it decrypts
+        // itself. Not striped: nothing stamped, still cleared.
+        let mut there = crate::reconcile::Actual::observe(&net).await.unwrap();
+        let reseq = crate::sys::hook::LaneReseq {
+            delay_ns: 10_000_000,
+            hold: Some(77),
+        };
+        there.lane_reseq = Some(reseq);
+        let wlgx = net.link("wlgx").unwrap().index;
+        let receive = crate::sys::hook::Reseq {
+            port: wg.inner_port,
+            base: wlgx,
+            delay_ns: reseq.delay_ns,
+            hold: reseq.hold,
+        };
+        for (d, stamp) in [(&striped, true), (&steering, false)] {
+            let hooks = crate::datapath::hooks(d, &there);
+            let out = &hooks[&("wlgx".to_string(), Direction::Egress)];
+            assert_eq!(out.steer.as_ref().map(|s| s.stamp), Some(stamp));
+            assert_eq!(out.reseq, None);
+            let into = |name: &str| {
+                hooks
+                    .get(&(name.to_string(), Direction::Ingress))
+                    .and_then(|h| h.reseq)
+            };
+            assert_eq!(into("wlgx"), Some(receive));
+            for l in &d.wireguard[0].lanes {
+                let want = l.local.then_some(receive);
+                assert_eq!(into(&l.name), want, "{}", l.name);
+            }
+            assert!(d.wireguard[0].lanes.iter().any(|l| l.local));
+        }
+        there.lane_reseq = None;
+        let hooks = crate::datapath::hooks(&striped, &there);
+        assert!(
+            hooks
+                .values()
+                .all(|h| h.reseq.is_none() && h.steer.as_ref().is_none_or(|s| !s.stamp))
+        );
         crate::reconcile::reconcile(&net, &server, |_| {})
             .await
             .unwrap();

@@ -8,12 +8,14 @@
 //! |---|---|---|
 //! | [`emit_steer`] | egress of `wlg<t>` | pins each new flow (the VXLAN packets to a peer's inner address, by their flow hash) to a live lane, by the weights the daemon writes ([`WEIGHTS_MAP`]: room per lane, less a step per new flow), and redirects it to that lane's device; where the weights stripe the flows ([`Weights::stripe`], an experiment, [`STRIPE_ENV`]; before there are weights, the program's own stripe, [`SteerPeer::stripe`]) the later packets of a pinned flow go round the live lanes instead, `stripe` skbs on each |
 //! | [`emit_to_base`] | ingress of `wlg<t>L`, only under strict reverse path filtering ([`rp_strict`]) | redirects everything to the ingress of `wlg<t>`, where the source address of the peer has its route |
+//! | [`reseq::emit_receive`] | ingress of `wlg<t>` and of each `wlg<t>L` without [`emit_to_base`], only with the resequencing (an experiment, [`reseq::RESEQ_ENV`]) | a VXLAN packet the steering of the other side stamped ([`reseq::emit_stamp`], with the striping) loses its stamp and waits in the device of the hold until the time it left plus `D` on this box's clock, so that the striped flows come out in the order they were sent |
 //! | [`emit_ingress`] (mux, trials, pings) | ingress of every uplink, lane server | a marked WireGuard message to its WireGuard port: the mark cleared, the packet handed to the socket of its lane's device (`bpf_sk_assign`; it keeps its ports, so the host's firewall sees only the WireGuard port); a trial packet counted ([`TRIAL_MAP`]) and dropped; a ping with an armed token reflected as a pong |
 //! | [`emit_ingress`] (unmark) | ingress of every uplink, lane client | a reply from the server's WireGuard port to a lane's port on the wire: its ports back to what the lane device's peer expects (the server's lane device, the lane's own port) |
 //! | [`emit_egress`] (mark) | egress of every uplink, lane client | a packet of a lane device to the server: source port the lane's port on the wire, destination the server's WireGuard port, the lane in reserved byte 1 of the WireGuard header |
 //! | [`emit_egress`] (unmux) | egress of every uplink, lane server | a packet from a lane device's port: source port the WireGuard port |
 //!
-//! None of them buffers or holds a packet; none writes a value all CPUs
+//! None of them buffers or holds a packet (but the experiment of the
+//! resequencing, [`reseq`]); none writes a value all CPUs
 //! write per packet: the steering writes per new flow (two map updates:
 //! the count of new flows racy by design, a lost one only weighs the next
 //! choice a little less; the pin only where there is none, so that two
@@ -526,10 +528,15 @@ pub(super) fn emit_steer(a: &mut Asm, access: Access, steer: &Steer, next: Label
     }
     a.ldx(Size::W, R2, R6, SKB_PROTOCOL);
     a.jmpi(JNE, R2, be16(0x0800), next);
-    let h = read(a, access, (0, 28), S_HDR, R5, next);
+    // (With the stamps of the resequencing, the VXLAN header too.)
+    let len = if steer.stamp { reseq::HDR_LEN } else { 28 };
+    let h = read(a, access, (0, len), S_HDR, R5, next);
     plain_udp(a, h, Fam { v6: false }, true, next);
     h.ldx(a, Size::H, R2, 22);
     a.jmpi(JNE, R2, port16(steer.port), next);
+    if steer.stamp {
+        reseq::emit_check(a, h);
+    }
     h.ldx(a, Size::W, R9, 16);
     let labels: Vec<Label> = steer.peers.iter().map(|_| a.label()).collect();
     for (p, l) in steer.peers.iter().zip(&labels) {
@@ -538,7 +545,7 @@ pub(super) fn emit_steer(a: &mut Asm, access: Access, steer: &Steer, next: Label
     a.ja(next);
     for (p, l) in steer.peers.iter().zip(labels) {
         a.bind(l);
-        steer_peer(a, p, next);
+        steer_peer(a, p, steer.stamp, next);
     }
 }
 
@@ -556,9 +563,12 @@ fn live(p: &SteerPeer) -> Vec<u8> {
     out
 }
 
-/// The steering of one peer, r9 its inner address (as on the wire).
-fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
+/// The steering of one peer, r9 its inner address (as on the wire); with
+/// `stamp` the packets of a striped flow that [`reseq::emit_check`] took
+/// are stamped, the others go on its lane.
+fn steer_peer(a: &mut Asm, p: &SteerPeer, stamp: bool, next: Label) {
     let live = live(p);
+    let stamp = stamp && live.len() > 1;
     let first = if live.contains(&p.first) { p.first } else { 0 };
     let send: Vec<(u8, Label)> = live.iter().map(|l| (*l, a.label())).collect();
     let fresh = a.label();
@@ -586,7 +596,7 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
     a.ldx(Size::W, R7, R0, 0);
     a.movi(R8, 0);
     if live.len() > 1 {
-        to_striped_lane(a, &send);
+        to_striped_lane(a, &send, stamp);
     }
     to_lane(a, &send, fresh);
 
@@ -714,6 +724,14 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
     a.jmpi(JEQ, R0, 0, pinned);
     a.ldx(Size::W, R7, R0, 0);
     a.bind(pinned);
+    if stamp {
+        // The first packet of a striped flow (r7 its lane stays).
+        let plain = a.label();
+        a.ldx(Size::DW, R2, R10, S_STRIPE);
+        a.jmpi(JEQ, R2, 0, plain);
+        reseq::emit_stamp(a);
+        a.bind(plain);
+    }
     let lost = a.label();
     to_lane(a, &send, lost);
     a.bind(lost);
@@ -739,8 +757,12 @@ fn steer_peer(a: &mut Asm, p: &SteerPeer, next: Label) {
 /// is a plain one, racy by design (as the counts of new flows): the
 /// packets of a flow mostly come from one CPU, and a count two CPUs lose
 /// only sends a packet to the lane before or after. r2 to r4 used, all of
-/// 32 bits (no division of 64 bits for the JIT of a 32-bit box).
-fn to_striped_lane(a: &mut Asm, send: &[(u8, Label)]) {
+/// 32 bits (no division of 64 bits for the JIT of a 32-bit box). With
+/// `stamp` (the resequencing, [`reseq`]) only a packet [`reseq::emit_check`]
+/// took goes round, stamped ([`reseq::emit_stamp`]: r0 to r5 and r7 used
+/// then); any other packet of the flow stays on its lane, unstamped, and
+/// leaves the count as it is.
+fn to_striped_lane(a: &mut Asm, send: &[(u8, Label)], stamp: bool) {
     let Some(((_, last), rest)) = send.split_last() else {
         return;
     };
@@ -749,6 +771,10 @@ fn to_striped_lane(a: &mut Asm, send: &[(u8, Label)]) {
     a.mov(R3, R2);
     a.alu32i(AND, R3, 0xff);
     a.jmpi(JEQ, R3, 0, pinned);
+    if stamp {
+        a.ldx(Size::DW, R4, R10, reseq::S_VX);
+        a.jmpi(JEQ, R4, 0, pinned);
+    }
     a.mov(R4, R2);
     a.alu32i(ADD, R4, 1 << 8);
     a.stx(Size::W, R0, PIN_STRIPE, R4);
@@ -758,6 +784,12 @@ fn to_striped_lane(a: &mut Asm, send: &[(u8, Label)]) {
     a.alu32i(RSH, R2, 8);
     a.alu32(DIV, R2, R3);
     a.alu32i(MOD, R2, u32::try_from(send.len()).unwrap_or(1));
+    if stamp {
+        // (The place among the live lanes past the calls of the stamp.)
+        a.mov(R7, R2);
+        reseq::emit_stamp(a);
+        a.mov(R2, R7);
+    }
     for (i, (_, label)) in rest.iter().enumerate() {
         a.jmpi(JEQ, R2, i32::try_from(i).unwrap_or(0), *label);
     }
@@ -1375,3 +1407,5 @@ pub fn rp_strict(root: &std::path::Path) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+pub mod reseq;

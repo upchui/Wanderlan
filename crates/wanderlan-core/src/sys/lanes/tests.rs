@@ -89,7 +89,11 @@ pub(crate) fn steer(many: bool) -> Steer {
             stripe: 0,
         });
     }
-    Steer { port: 51829, peers }
+    Steer {
+        port: 51829,
+        peers,
+        stamp: false,
+    }
 }
 
 #[test]
@@ -346,6 +350,7 @@ fn the_programs_of_the_lanes() {
         steer: Some(Steer {
             port: 1,
             peers: Vec::new(),
+            stamp: false,
         }),
         lanes: Some(UplinkLanes {
             l3: false,
@@ -1082,6 +1087,118 @@ mod in_kernel {
                 rotation(&live, 1, 3, 13),
                 "{access:?}: the weights' stripe"
             );
+        }
+    }
+
+    /// A VXLAN packet of `len` bytes to `dst` from the source port `sport`
+    /// (the flow hash of the tests), its UDP checksum `check` and the flags
+    /// of its VXLAN header `flags` (VNI 0x123456), at offset 0 (a WireGuard
+    /// device).
+    fn vxlan(dst: Ipv4Addr, sport: u16, len: u16, check: u16, flags: u8) -> Vec<u8> {
+        let mut f = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 8, 0, 0, 1];
+        f[2..4].copy_from_slice(&len.to_be_bytes());
+        f.extend_from_slice(&dst.octets());
+        f.extend_from_slice(&sport.to_be_bytes());
+        f.extend_from_slice(&51829u16.to_be_bytes());
+        f.extend_from_slice(&(len - 20).to_be_bytes());
+        f.extend_from_slice(&check.to_be_bytes());
+        f.extend_from_slice(&[flags, 0, 0, 0, 0x12, 0x34, 0x56, 0]);
+        f.resize(usize::from(len), 0xab);
+        f
+    }
+
+    /// The stamps of the resequencing (an experiment, [`reseq`]): the
+    /// large packets of a striped flow go round the lanes as before, each
+    /// with the time it left in its VXLAN header (the first one too, on
+    /// the flow's lane); a small one (a pure ACK), one with a UDP checksum
+    /// and one whose VXLAN header is not plain go on the flow's lane as
+    /// they are, and leave the count of the stripe as it is. Without the
+    /// stamps (or without a stripe) nothing is written.
+    #[test]
+    #[ignore = "needs CAP_BPF"]
+    fn the_large_packets_of_a_striped_flow_carry_the_time_they_leave() {
+        use crate::sys::pacer::monotonic_ns;
+        let maps = maps();
+        let peer = Ipv4Addr::new(10, 99, 0, 3);
+        let mut stamping = steer(true);
+        stamping.stamp = true;
+        stamping.peers[1].stripe = 1;
+        let first = stamping.peers[1].first;
+        let live = [0u8, 1, 2, 3];
+        for access in Access::ALL {
+            restricted(|| maps.forget_weights(1, peer)).unwrap();
+            let prog = steering(&maps, &stamping, access, true);
+            let base = 100 * (access as u16 + 1);
+            // One packet through the program: its lane, its VXLAN header,
+            // the ticks before and after.
+            let send = |f: &[u8]| {
+                let before = reseq::tick(monotonic_ns());
+                let (ret, out) = test_run(&prog, f).unwrap();
+                let after = reseq::tick(monotonic_ns());
+                assert_eq!(out.len(), f.len());
+                assert_eq!(out[..28], f[..28], "{access:?}: the headers stay");
+                assert_eq!(out[36..], f[36..], "{access:?}: the payload stays");
+                let h: [u8; 8] = out[28..36].try_into().unwrap();
+                (lane_of(ret), h, (before, after))
+            };
+            let plain = |f: &[u8]| -> [u8; 8] { f[28..36].try_into().unwrap() };
+            let big = vxlan(peer, base, 1400, 0, reseq::VXLAN_I);
+            let want = rotation(&live, first, 1, 6);
+            let mut lanes = Vec::new();
+            for (k, len) in [1400u16, 1000, 999, 1400, 1500].into_iter().enumerate() {
+                let f = vxlan(peer, base, len, 0, reseq::VXLAN_I);
+                let (lane, h, (before, after)) = send(&f);
+                if len < 1000 {
+                    assert_eq!(lane, first, "{access:?}: small, on the flow's lane");
+                    assert_eq!(h, plain(&f), "{access:?}: small, unstamped");
+                    continue;
+                }
+                lanes.push(lane);
+                let (stamp, cleared) = reseq::unstamped(h)
+                    .unwrap_or_else(|| panic!("{access:?}: packet {k} stamped: {h:02x?}"));
+                assert_eq!(cleared, plain(&f), "{access:?}");
+                assert!(
+                    !reseq::earlier(stamp, before) && !reseq::earlier(after, stamp),
+                    "{access:?}: the stamp {stamp} is the time it left ({before} to {after})"
+                );
+            }
+            assert_eq!(
+                lanes,
+                want[..4],
+                "{access:?}: round the lanes, the small one aside"
+            );
+            // Not plain, with a checksum: on the flow's lane, untouched.
+            for f in [
+                vxlan(peer, base, 1400, 0x1234, reseq::VXLAN_I),
+                vxlan(peer, base, 1400, 0, 0x88),
+            ] {
+                assert_eq!(send(&f).0, first, "{access:?}");
+                assert_eq!(send(&f).1, plain(&f), "{access:?}");
+            }
+            let (lane, h, _) = send(&big);
+            assert_eq!(lane, want[4], "{access:?}: they leave the count as it is");
+            assert!(reseq::unstamped(h).is_some(), "{access:?}");
+            // A flow without a stripe: its lane, unstamped.
+            let mut still = stamping.clone();
+            still.peers[1].stripe = 0;
+            let prog = steering(&maps, &still, access, true);
+            let f = vxlan(peer, base + 50, 1400, 0, reseq::VXLAN_I);
+            for _ in 0..3 {
+                let (ret, out) = test_run(&prog, &f).unwrap();
+                assert_eq!((lane_of(ret), out), (first, f.clone()), "{access:?}");
+            }
+            // Without the stamps: round the lanes, nothing written.
+            let mut unstamped = stamping.clone();
+            unstamped.stamp = false;
+            let prog = steering(&maps, &unstamped, access, true);
+            let f = vxlan(peer, base + 60, 1400, 0, reseq::VXLAN_I);
+            let mut lanes = Vec::new();
+            for _ in 0..4 {
+                let (ret, out) = test_run(&prog, &f).unwrap();
+                assert_eq!(out, f, "{access:?}");
+                lanes.push(lane_of(ret));
+            }
+            assert_eq!(lanes, want[..4], "{access:?}");
         }
     }
 

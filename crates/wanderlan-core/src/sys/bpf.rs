@@ -146,6 +146,12 @@ pub(super) const MAP_TUN_FLY: i32 = 14;
 pub(super) const MAP_LANES: i32 = 15;
 pub(super) const MAP_LANE_TRIAL: i32 = 16;
 pub(super) const MAP_LANE_W: i32 = 17;
+/// The maps of the resequencing of striped lanes (an experiment,
+/// [`super::lanes::reseq`]): the clock offset per tunnel
+/// ([`super::lanes::reseq::STATE_MAP`]) and its counters
+/// ([`super::lanes::reseq::STAT_MAP`]).
+pub(super) const MAP_RESEQ: i32 = 18;
+pub(super) const MAP_RESEQ_ST: i32 = 19;
 
 /// Access sizes.
 #[derive(Debug, Clone, Copy)]
@@ -777,6 +783,10 @@ pub(super) const CSUM_DIFF: i32 = 28;
 pub(super) const GET_HASH_RECALC: i32 = 34;
 pub(super) const SKB_CHANGE_TAIL: i32 = 38;
 pub(super) const SET_HASH_INVALID: i32 = 41;
+/// `bpf_skb_change_head(skb, len, 0)`: `len` zero bytes in front of the
+/// frame as its MAC header (an IP packet of a WireGuard device on its way
+/// to a device of Ethernet, the ifb of the resequencing).
+pub(super) const SKB_CHANGE_HEAD: i32 = 43;
 pub(super) const SET_HASH: i32 = 48;
 pub(super) const SKB_ADJUST_ROOM: i32 = 50;
 /// `bpf_skb_set_tstamp(skb, time, clock)` (5.18 on): the departure time of

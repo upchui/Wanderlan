@@ -92,6 +92,10 @@ pub struct Actual {
     /// on ([`crate::sys::win::hold_acks`]): the programs of the tunnels
     /// carry it ([`crate::datapath::hooks`]).
     pub ack_hold: Option<crate::sys::hook::AckHold>,
+    /// The resequencing of striped lanes, an experiment the daemon turned
+    /// on ([`crate::sys::lanes::reseq::state`]): the programs of the lanes
+    /// stamp and clear ([`crate::datapath::hooks`]).
+    pub lane_reseq: Option<crate::sys::hook::LaneReseq>,
     /// The root qdiscs (the shapers of the tunnels, [`crate::sys::shape`]).
     pub shape: ShapeState,
     /// The programs go on TCX links ([`crate::sys::tcx`]); else on filters
@@ -221,6 +225,7 @@ impl Actual {
             direct_refused: net.direct_refused(),
             hooks_refused: net.hooks_refused(),
             ack_hold: crate::sys::win::hold_acks(),
+            lane_reseq: crate::sys::lanes::reseq::state(),
             shape: net.shape_state().await,
             tcx: net.tcx(),
             wireguard,
@@ -2929,6 +2934,7 @@ async fn observe_for_teardown<N: System>(net: &N) -> Result<(Actual, Vec<String>
         direct_refused: BTreeSet::new(),
         hooks_refused: BTreeMap::new(),
         ack_hold: None,
+        lane_reseq: None,
         // (The tunnels take their shapers along.)
         shape: ShapeState::default(),
         tcx: false,

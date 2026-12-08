@@ -164,6 +164,9 @@ struct Uses {
     pacer: bool,
     /// Those of the WireGuard lanes ([`super::lanes::kernel_maps`]).
     lanes: bool,
+    /// Those of the resequencing of striped lanes
+    /// ([`super::lanes::reseq::kernel_maps`]).
+    reseq: bool,
 }
 
 impl Uses {
@@ -176,13 +179,14 @@ impl Uses {
             neigh: spec.neigh.is_some(),
             pacer: spec.pacer,
             lanes: hookgen::uses_lanes(spec),
+            reseq: hookgen::uses_reseq(spec),
         }
     }
 
     /// It uses a map whose programs a new daemon loads anew (not that of
     /// the counters: see the module doc).
     fn any(self) -> bool {
-        self.learn || self.routers6 || self.neigh || self.pacer || self.lanes
+        self.learn || self.routers6 || self.neigh || self.pacer || self.lanes || self.reseq
     }
 }
 
@@ -361,6 +365,11 @@ impl Programs {
         } else {
             None
         };
+        let reseq_maps = if uses.reseq {
+            Some(super::lanes::reseq::kernel_maps()?)
+        } else {
+            None
+        };
         let fd =
             load(hookgen::Maps {
                 learn: self.learn.as_ref().filter(|_| uses.learn).map(Map::fd),
@@ -380,6 +389,7 @@ impl Programs {
                 }),
                 pacer: pacer.as_ref().map(|m| m.fds()),
                 lanes: lane_maps.as_ref().map(|m| m.fds()),
+                reseq: reseq_maps.as_ref().map(|m| m.fds()),
             })?;
         let id = match super::bpf::prog_id(fd.as_fd()) {
             Ok(id) => Some(id),
@@ -1684,6 +1694,7 @@ mod tests {
             neigh: true,
             pacer: true,
             lanes: true,
+            reseq: true,
         };
         assert_eq!(
             without.fd(1, all, no, |_| panic!("loaded")),

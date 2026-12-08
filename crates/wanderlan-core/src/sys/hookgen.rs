@@ -145,6 +145,11 @@ pub(super) fn assemble(spec: &HookSpec) -> Asm {
         lanes::emit_to_base(&mut a, base);
         return a;
     }
+    if let Some(r) = &spec.reseq {
+        let next = a.label();
+        lanes::reseq::emit_receive(&mut a, spec.access, r, next, drop);
+        a.bind(next);
+    }
     if let Some(up) = &spec.lanes {
         let next = a.label();
         match spec.direction {
@@ -296,6 +301,13 @@ pub fn uses_lanes(spec: &HookSpec) -> bool {
             && spec.lanes.as_ref().is_some_and(|l| !l.serve.is_empty()))
 }
 
+/// True if the program for `spec` uses the maps of the resequencing of
+/// striped lanes ([`lanes::reseq::kernel_maps`]): it receives stamps and
+/// holds them (only clearing them needs no map but its counters).
+pub fn uses_reseq(spec: &HookSpec) -> bool {
+    spec.reseq.is_some()
+}
+
 /// One more in the counter `what` of the interface the program runs on
 /// (`__sk_buff.ifindex`: the program is the same on every interface), in
 /// the map of the counters (a placeholder, see [`load`]): one added to the
@@ -360,6 +372,9 @@ pub struct Maps<'a> {
     pub pacer: Option<PacerFds<'a>>,
     /// The maps of the WireGuard lanes ([`super::lanes`]).
     pub lanes: Option<lanes::LaneFds<'a>>,
+    /// The maps of the resequencing of striped lanes
+    /// ([`super::lanes::reseq`]).
+    pub reseq: Option<lanes::reseq::ReseqFds<'a>>,
 }
 
 /// The maps of the devices ([`super::neigh`]).
@@ -453,6 +468,16 @@ pub fn load(spec: &HookSpec, maps: Maps<'_>) -> Result<OwnedFd, LoadError> {
         fds.push((MAP_LANES, m.pins.as_raw_fd()));
         fds.push((MAP_LANE_W, m.weights.as_raw_fd()));
         fds.push((MAP_LANE_TRIAL, m.trials.as_raw_fd()));
+    }
+    if uses_reseq(spec) {
+        let Some(m) = maps.reseq else {
+            return Err(LoadError::other(
+                "load the BPF program: it receives the stamps of striped lanes, but has no maps for that"
+                    .into(),
+            ));
+        };
+        fds.push((MAP_RESEQ, m.state.as_raw_fd()));
+        fds.push((MAP_RESEQ_ST, m.stat.as_raw_fd()));
     }
     set_maps(&mut insns, &fds);
     super::bpf::load_program(&insns, &spec.program_name())
@@ -942,6 +967,34 @@ mod tests {
             to_base: Some(7),
             ..HookSpec::new(Direction::Ingress)
         });
+        // The resequencing of striped lanes (an experiment): the stamps of
+        // the steering (one tunnel, three with a stripe), the receive of a
+        // network's device or lane device with the device of the hold and
+        // without (it only clears the stamps).
+        let mut stamped = crate::sys::lanes::tests::steer(true);
+        stamped.stamp = true;
+        out.push(HookSpec {
+            steer: Some(stamped.clone()),
+            ..HookSpec::new(Direction::Egress)
+        });
+        for p in &mut stamped.peers {
+            p.stripe = 2;
+        }
+        out.push(HookSpec {
+            steer: Some(stamped),
+            ..HookSpec::new(Direction::Egress)
+        });
+        for hold in [Some(9), None] {
+            out.push(HookSpec {
+                reseq: Some(crate::sys::hook::Reseq {
+                    port: 51829,
+                    base: 7,
+                    delay_ns: 12_000_000,
+                    hold,
+                }),
+                ..HookSpec::new(Direction::Ingress)
+            });
+        }
         // The local breakouts: a trunk port (incoming: after its VLAN
         // rules; with a few exceptions and with the most), a tunnel (in,
         // out), a trunk port (out: one router and many), the port of a
@@ -1350,6 +1403,62 @@ mod tests {
                 0x6d4e_3c7c,
                 0x2d59_00a1,
                 0xa569_0d64,
+            ]
+        );
+    }
+
+    /// The programs of the lanes without the resequencing (the experiment
+    /// off, [`crate::sys::lanes::RESEQ_ENV`]): the steering of a network's
+    /// device (one tunnel, three, three with a stripe of their own) and a
+    /// lane device that hands everything to it, in each variant: their
+    /// hashes, from their code.
+    fn lane_hashes() -> Vec<u32> {
+        let mut striped = crate::sys::lanes::tests::steer(true);
+        for p in &mut striped.peers {
+            p.stripe = 4;
+        }
+        let mut out = Vec::new();
+        for access in Access::ALL {
+            for steer in [
+                crate::sys::lanes::tests::steer(false),
+                crate::sys::lanes::tests::steer(true),
+                striped.clone(),
+            ] {
+                let spec = HookSpec {
+                    steer: Some(steer),
+                    access,
+                    count: true,
+                    ..HookSpec::new(Direction::Egress)
+                };
+                out.push(spec.hash());
+            }
+            let spec = HookSpec {
+                to_base: Some(7),
+                access,
+                count: true,
+                ..HookSpec::new(Direction::Ingress)
+            };
+            out.push(spec.hash());
+        }
+        out
+    }
+
+    /// Without the resequencing the programs of the lanes are those of
+    /// before it came (with the striping of commit feaa6be), byte for
+    /// byte: the same hashes, the same names.
+    #[test]
+    fn without_the_resequencing_the_lanes_stay_as_they_were() {
+        assert_eq!(
+            lane_hashes(),
+            [
+                0x2dd5_cd65,
+                0xdb7e_6c1c,
+                0xff71_0aeb,
+                0xf7ef_f1ae,
+                0xf736_470a,
+                0xf0a5_14ff,
+                0x9e62_e506,
+                0xf7ef_f1ae,
             ]
         );
     }
@@ -1803,9 +1912,9 @@ mod tests {
     /// map lookup, update and delete, ktime, a random number, store bytes,
     /// l4 checksum, clone redirect, VLAN push and pop, redirect, csum diff,
     /// get hash, change tail, clear the hash, set hash, adjust room, l3
-    /// checksum, set the departure time.
-    const READ_ONLY: [i32; 22] = [
-        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 48, 50, 85, 86, 124, 192,
+    /// checksum, set the departure time, change head.
+    const READ_ONLY: [i32; 23] = [
+        1, 2, 3, 5, 7, 9, 10, 11, 13, 18, 19, 23, 28, 34, 38, 41, 43, 48, 50, 85, 86, 124, 192,
     ];
 
     /// The writes onto the stack of a program that the verifier refuses
@@ -2138,6 +2247,7 @@ mod tests {
             CLONE_REDIRECT
             | SKB_VLAN_PUSH
             | SKB_CHANGE_TAIL
+            | SKB_CHANGE_HEAD
             | SKB_SET_TSTAMP
             | lanes::SK_ASSIGN => 3,
             MAP_UPDATE_ELEM | SKB_LOAD_BYTES | SKB_ADJUST_ROOM => 4,
@@ -2295,6 +2405,9 @@ mod tests {
                         // (The lanes' weights and trial counts are only
                         // looked up by the programs.)
                         Some(Reg::Map(MAP_LANE_W | MAP_LANE_TRIAL)) => (8, 0),
+                        // (The resequencing: a new window, new counters.)
+                        Some(Reg::Map(MAP_RESEQ)) => (8, 16),
+                        Some(Reg::Map(MAP_RESEQ_ST)) => (8, 64),
                         _ => (8, 8),
                     };
                     let reads: Vec<(usize, i64)> = match i.imm {
@@ -2397,6 +2510,7 @@ mod tests {
             neigh: [[Map; 3]; 2],
             pacer: [KernelMaps; 2],
             lanes: [crate::sys::lanes::LaneMaps; 2],
+            reseq: [crate::sys::lanes::reseq::ReseqMaps; 2],
         }
 
         impl DaemonMaps {
@@ -2437,6 +2551,8 @@ mod tests {
                         maps
                     }),
                     lanes: [(), ()].map(|()| crate::sys::lanes::LaneMaps::create().unwrap()),
+                    reseq: [(), ()]
+                        .map(|()| crate::sys::lanes::reseq::ReseqMaps::create().unwrap()),
                 }
             }
 
@@ -2461,6 +2577,7 @@ mod tests {
                     neigh: spec.neigh.is_some().then(|| self.neigh(k)),
                     pacer: spec.pacer.then(|| self.pacer[k].fds()),
                     lanes: uses_lanes(spec).then(|| self.lanes[k].fds()),
+                    reseq: uses_reseq(spec).then(|| self.reseq[k].fds()),
                 }
             }
         }
@@ -2473,7 +2590,10 @@ mod tests {
             let mut refused = Vec::new();
             let helper = crate::sys::bpf::probe_tstamp().is_ok();
             for spec in specs() {
-                if spec.stamp == Stamp::Helper && !helper {
+                // (The hold of the resequencing sets the time with the
+                // helper too.)
+                let holds = spec.reseq.as_ref().is_some_and(|r| r.hold.is_some());
+                if (spec.stamp == Stamp::Helper || holds) && !helper {
                     continue;
                 }
                 let spec = HookSpec { access, ..spec };
@@ -2485,6 +2605,7 @@ mod tests {
                     neigh: Some(maps.neigh(0)),
                     pacer: Some(maps.pacer[0].fds()),
                     lanes: Some(maps.lanes[0].fds()),
+                    reseq: Some(maps.reseq[0].fds()),
                 };
                 let needs = maps.of(&spec, 0);
                 for without in [
@@ -2498,6 +2619,7 @@ mod tests {
                     needs.neigh.map(|_| Maps { neigh: None, ..all }),
                     needs.pacer.map(|_| Maps { pacer: None, ..all }),
                     needs.lanes.map(|_| Maps { lanes: None, ..all }),
+                    needs.reseq.map(|_| Maps { reseq: None, ..all }),
                 ]
                 .into_iter()
                 .flatten()
@@ -2542,7 +2664,10 @@ mod tests {
             let helper = restricted(crate::sys::bpf::probe_tstamp).is_ok();
             let reads: usize = specs()
                 .into_iter()
-                .filter(|spec| spec.stamp != Stamp::Helper || helper)
+                .filter(|spec| {
+                    let holds = spec.reseq.as_ref().is_some_and(|r| r.hold.is_some());
+                    (spec.stamp != Stamp::Helper && !holds) || helper
+                })
                 .map(|spec| {
                     program(&HookSpec {
                         access: Access::Direct,
@@ -3302,6 +3427,7 @@ mod tests {
                 neigh: None,
                 pacer: None,
                 lanes: None,
+                reseq: None,
             };
             let veth = through_veth(&maps);
             println!("--- bpf-cost begin ---");
@@ -3330,6 +3456,7 @@ mod tests {
                 neigh: None,
                 pacer: None,
                 lanes: None,
+                reseq: None,
             };
             let specs: Vec<(String, HookSpec, OwnedFd)> = programs()
                 .into_iter()

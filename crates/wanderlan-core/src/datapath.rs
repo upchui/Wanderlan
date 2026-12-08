@@ -86,6 +86,10 @@ pub fn hooks(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction)
             spec.lanes = None;
             spec.pacer_lanes = None;
         }
+        // (A refused resequencing that only clears: none at all.)
+        if spec.reseq.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
+            spec.reseq = None;
+        }
         if without_pace(spec, actual) {
             spec.pacer = false;
             spec.pacer_lanes = None;
@@ -320,12 +324,27 @@ pub fn pacer_notes(desired: &Desired, actual: &Actual) -> BTreeMap<String, Strin
 /// program with it: it comes second to everything else, so a refused one
 /// is the program without it (and [`lanes_applied`], [`pacer_notes`] and
 /// [`reduced_notes`] see it so, and blame neither the lanes nor the
-/// measuring for it).
+/// measuring for it). The same for the resequencing of striped lanes
+/// (another experiment, [`Actual::lane_reseq`]): a steering the kernel
+/// refused with the stamps steers without them, a receive it refused with
+/// the hold only clears the stamps.
 fn hooks_of(desired: &Desired, actual: &Actual) -> BTreeMap<(String, Direction), HookSpec> {
     let mut out = specs_of(desired, actual);
     for spec in out.values_mut() {
         if spec.pacer_hold.is_some() && actual.hooks_refused.contains_key(&spec.hash()) {
             spec.pacer_hold = None;
+        }
+        if spec.steer.as_ref().is_some_and(|s| s.stamp)
+            && actual.hooks_refused.contains_key(&spec.hash())
+            && let Some(steer) = &mut spec.steer
+        {
+            steer.stamp = false;
+        }
+        if spec.reseq.is_some_and(|r| r.hold.is_some())
+            && actual.hooks_refused.contains_key(&spec.hash())
+            && let Some(r) = &mut spec.reseq
+        {
+            r.hold = None;
         }
     }
     out
@@ -562,6 +581,7 @@ fn pacer_lanes_of(
 
 fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Direction), HookSpec>) {
     use crate::lanes::Role;
+    use crate::sys::hook::Reseq;
     let mut serve = Vec::new();
     let mut peers = Vec::new();
     for wg in desired
@@ -592,13 +612,36 @@ fn lanes_of(desired: &Desired, actual: &Actual, out: &mut BTreeMap<(String, Dire
             })
             .filter(|p| !p.lanes.is_empty())
             .collect();
+        // The resequencing of striped lanes (an experiment): the striped
+        // flows' large packets stamped as they leave, every stamp cleared
+        // (and its packet held) where the lanes hand on what they decrypt:
+        // the network's device, and each lane device that does not hand
+        // everything to it.
+        let reseq = actual.lane_reseq;
+        let stamp = reseq.is_some() && steer.iter().any(|p| p.stripe > 0);
         if !steer.is_empty() {
             out.entry((wg.name.clone(), Direction::Egress))
                 .or_insert_with(|| HookSpec::new(Direction::Egress))
                 .steer = Some(Steer {
                 port: wg.inner_port,
                 peers: steer,
+                stamp,
             });
+        }
+        if let Some(r) = reseq {
+            let receive = Reseq {
+                port: wg.inner_port,
+                base: base.index,
+                delay_ns: r.delay_ns,
+                hold: r.hold,
+            };
+            let devices = std::iter::once(wg.name.as_str())
+                .chain(wg.lanes.iter().filter(|l| l.local).map(|l| l.name.as_str()));
+            for name in devices.filter(|n| actual.links.contains_key(*n)) {
+                out.entry((name.to_string(), Direction::Ingress))
+                    .or_insert_with(|| HookSpec::new(Direction::Ingress))
+                    .reseq = Some(receive);
+            }
         }
         // Back to the network's device, where the lane cannot hand on
         // where it comes in.

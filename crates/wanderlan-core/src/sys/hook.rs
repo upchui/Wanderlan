@@ -150,6 +150,40 @@ pub struct HookSpec {
     /// (both directions of every uplink of a box with lanes,
     /// [`super::lanes`]).
     pub lanes: Option<UplinkLanes>,
+    /// The resequencing of the striped lanes (an experiment,
+    /// [`super::lanes::reseq`]): the stamped VXLAN packets the WireGuard
+    /// lanes decrypt lose their stamp and wait for their time in the
+    /// device of the hold (incoming frames of a network's WireGuard device
+    /// and of its lane devices).
+    pub reseq: Option<Reseq>,
+}
+
+/// The resequencing of the striped lanes of a network
+/// ([`super::lanes::reseq::emit_receive`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reseq {
+    /// The UDP port of the VXLAN tunnels inside.
+    pub port: u16,
+    /// The index of the network's WireGuard device (`wlg<t>`): with the
+    /// source address, the key of a tunnel's clock offset.
+    pub base: u32,
+    /// How long after the earliest a stamped packet can come it is let on
+    /// (ns): the spread of the lanes' one-way delays it evens out.
+    pub delay_ns: u32,
+    /// The index of the device of the hold (the ifb with fq,
+    /// [`super::win::HOLD_DEVICE`]); `None`: the stamps are only cleared
+    /// (no hold on this box: the kernel or the device), nothing waits.
+    pub hold: Option<u32>,
+}
+
+/// The resequencing as the daemon turned it on ([`super::lanes::reseq`]):
+/// what the reconcile makes the specs of the lanes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneReseq {
+    /// [`Reseq::delay_ns`].
+    pub delay_ns: u32,
+    /// [`Reseq::hold`].
+    pub hold: Option<u32>,
 }
 
 /// The lanes of a tunnel as its pacer sees them ([`super::pace`]).
@@ -187,6 +221,11 @@ pub struct Steer {
     pub port: u16,
     /// The tunnels with live lanes, by the inner address of the peer.
     pub peers: Vec<SteerPeer>,
+    /// The packets of a striped flow of 1000 bytes and more carry the time
+    /// they leave in their VXLAN header (an experiment,
+    /// [`super::lanes::reseq`]), for the resequencing of the other side;
+    /// the smaller ones (pure ACKs) stay on the flow's lane, unstamped.
+    pub stamp: bool,
 }
 
 /// A tunnel whose flows are steered to its lanes.
@@ -659,6 +698,7 @@ impl HookSpec {
             steer: None,
             to_base: None,
             lanes: None,
+            reseq: None,
         }
     }
 
@@ -693,6 +733,7 @@ impl HookSpec {
             && !self.pacer
             && self.steer.as_ref().is_none_or(|s| s.peers.is_empty())
             && self.to_base.is_none()
+            && self.reseq.is_none()
             && self
                 .lanes
                 .as_ref()
@@ -846,6 +887,15 @@ impl HookSpec {
                 })
                 .collect();
             rest.push(format!("steer={}", lanes.join(",")));
+            if steer.stamp {
+                rest.push("stamp".into());
+            }
+        }
+        if let Some(r) = &self.reseq {
+            rest.push(match r.hold {
+                Some(_) => format!("reseq={}us", r.delay_ns / 1000),
+                None => "reseq=clear".into(),
+            });
         }
         if let Some(base) = self.to_base {
             rest.push(format!("base={base}"));
@@ -1070,6 +1120,21 @@ impl HookSpec {
                 "new flows to {} are spread over the WireGuard lanes",
                 peers.join(", ")
             ));
+            if steer.stamp {
+                parts.push(
+                    "the large packets of a striped flow carry the time they leave (an experiment)"
+                        .into(),
+                );
+            }
+        }
+        if let Some(r) = &self.reseq {
+            parts.push(match r.hold {
+                Some(ifb) => format!(
+                    "the stamped packets the WireGuard lanes decrypt wait in interface {ifb} until {} ms after the earliest they could have come (an experiment)",
+                    f64::from(r.delay_ns) / 1e6
+                ),
+                None => "the stamps of the packets the WireGuard lanes decrypt are cleared (an experiment; nothing waits on this box)".into(),
+            });
         }
         if self.to_base.is_some() {
             parts.push(
