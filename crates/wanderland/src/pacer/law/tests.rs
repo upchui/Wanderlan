@@ -70,7 +70,10 @@
 //! line whose queue overflows below the edge, a seed far below the line.
 //! So have the start of a due probe, the end of W_lo and the probe after
 //! it, with uploads a few seconds apart: senders whose ACKs come in
-//! bunches, a W_lo after a second without a transfer, a W_lo T0 old.
+//! bunches, a W_lo after a second without a transfer (the daemon's idle
+//! ticks short of it, the next upload's first tick ending it), a W_lo T0
+//! old (not the competition mode's yield over a tick of the cubic class),
+//! and a law that stepped aside, which holds no other law's probe.
 
 use serde_json::Value;
 
@@ -1652,6 +1655,100 @@ fn a_device_s_cubic_that_pauses_for_a_tick_keeps_the_cubic_class_s_schedule() {
     }
 }
 
+/// The box's own bbr in the competition mode (its probes Tmax_comp apart,
+/// 20 s and more), its W_lo the yield beside an outside upload, set more
+/// than the cubic class's T0 ago. A device sends a little for a tick (the
+/// class cubic for it) with the senders at W: the cubic class's probe
+/// after its last W_lo (`lo_due`) was due at once, and its REFILL dropped
+/// the yield long before the mode's next probe. The mode stays over the
+/// switch, and so do the yield and the mode's schedule.
+#[test]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn a_tick_of_the_cubic_class_keeps_the_yield_of_the_competition_mode() {
+    let mut lossy = None;
+    let (mut law, _) = transfers_on(
+        Params::prototype_knee(),
+        Extra::default(),
+        |_| LINE_145,
+        None,
+        &[(1, Some(Senders::Bbr))],
+        170,
+        |k, law| {
+            if k == 100 {
+                // The yield test's verdict: someone took the room.
+                law.comp = Comp::On;
+                law.comp_on_since = law.t;
+                law.comp_t = INF;
+                law.comp_ref = law.w_hi;
+            }
+            // A loss event of the cruise at the window, in the competition
+            // mode's schedule.
+            let now = lossy.is_none()
+                && law.comp == Comp::On
+                && law.phase == Phase::Cruise
+                && law.interval > 20.0
+                && law.t - law.t_phase > 1.0;
+            if now {
+                lossy = Some(k);
+            }
+            20 * u64::from(now)
+        },
+    );
+    assert!(lossy.is_some(), "no loss event in the mode");
+    assert!(law.comp == Comp::On && law.phase == Phase::Cruise && law.w_lo < INF);
+    let line = LINE_145;
+    let mut switch = None;
+    for k in 171..=400 {
+        let t = f64::from(k) / 10.0;
+        let t0 = law.p.t0_cubic.max(law.p.k_t0 * law.tau_rec());
+        let now = switch.is_none()
+            && law.phase == Phase::Cruise
+            && law.kt.is_none()
+            && law.w_lo < INF
+            && t - law.lo_t >= t0 + 0.5;
+        if now {
+            switch = Some(k);
+        }
+        let f = law.w.trunc();
+        let delivered = (line.c * (f / (line.c * line.r0)).min(1.0) * 0.1).trunc();
+        let o = law.tick(&TickIn {
+            t,
+            dt: 0.1,
+            delivered,
+            inflight: f,
+            inflight_pk: f,
+            inflight_now: f,
+            rtt_sum: line.r0,
+            rtt_cnt: 1,
+            rtt_min: line.r0,
+            sent_segs: (delivered / MSS) as u64,
+            retrans_ctl_abs: law.retrans_abs,
+            n_bulk: 1,
+            at_allow: 1.0,
+            free: !now,
+            ..TickIn::default()
+        });
+        let Some(s) = switch else { continue };
+        assert!(
+            o.phase != Phase::Refill && o.w_lo.is_some() && o.bound,
+            "{:.1} s: {:?}",
+            t,
+            o.events
+        );
+        if k == s {
+            assert!(
+                o.events.iter().any(|e| e == "class cubic"),
+                "{:?}",
+                o.events
+            );
+        } else {
+            assert!(o.competition, "{:?}", o.events);
+            break;
+        }
+    }
+    assert!(switch.is_some(), "W_lo gone before T0: a probe of the mode");
+}
+
 /// Tick `k` of a near-idle tunnel as the daemon saw one (13 segments sent
 /// in a minute, 7 sent again for each one sent anew): a keepalive every
 /// 2 s, one segment in flight at `rtt`; a connection that retries into a
@@ -2213,6 +2310,71 @@ fn a_probe_is_due_t0_after_the_last_w_lo() {
         (lo..refill).all(|k| at(k).o.w_lo.is_some()),
         "W_lo kept until the probe"
     );
+}
+
+/// The daemon ticks an idle tunnel once a second after 10 idle ticks, the
+/// 10th of them about a second after the last busy one: here 0.9998 s (its
+/// clock does not tick exactly every 100 ms), short of the second W_lo
+/// waits for. The next upload starts 1.5 s after the last busy tick, and
+/// its first tick is the daemon's next: W_lo goes in it, before the
+/// upload's own in flight counts. Where that tick took its in flight
+/// first, W_lo carried over every gap of 1-2 s whose 10th idle tick fell
+/// short.
+#[test]
+fn a_w_lo_goes_where_the_next_transfer_ends_a_second_without_one() {
+    let plan = [(1, Some(CUBIC)), (300, None), (330, Some(CUBIC))];
+    let (mut law, ticks) = transfers(
+        |_| LINE_145,
+        None,
+        &plan,
+        345,
+        |k, law| {
+            if k == 300 {
+                law.interval = law.tmax();
+                law.t_probe = law.t + law.tmax();
+            }
+            if k == 334 { 300 } else { 0 }
+        },
+    );
+    let last = ticks.last().unwrap();
+    assert!(
+        last.o.phase == Phase::Cruise && last.o.w_lo.is_some() && last.f > 4.0 * MSS,
+        "{:?}",
+        last.o.events
+    );
+    let t_busy = law.t;
+    let mut t = t_busy;
+    for i in 1..=10 {
+        let at = t_busy + 0.1 * f64::from(i) - 2e-4;
+        let o = law.tick(&TickIn {
+            t: at,
+            dt: at - t,
+            ..TickIn::default()
+        });
+        t = at;
+        assert!(o.w_lo.is_some(), "idle tick {i}: {:?}", o.events);
+    }
+    let f = 20.0 * MSS;
+    let at = t_busy + 1.5;
+    let o = law.tick(&TickIn {
+        t: at,
+        dt: at - t,
+        delivered: f,
+        inflight: f,
+        inflight_pk: f,
+        inflight_now: f,
+        rtt_sum: LINE_145.r0,
+        rtt_cnt: 1,
+        rtt_min: LINE_145.r0,
+        sent_segs: 20,
+        ..TickIn::default()
+    });
+    assert!(
+        o.events.iter().any(|e| e == "W_lo gone (idle)") && o.w_lo.is_none(),
+        "{:?}",
+        o.events
+    );
+    assert!(o.w > last.o.w, "W {}, with W_lo {}", o.w, last.o.w);
 }
 
 /// The helpers that mirror Python: `sum` (Neumaier's compensated sum from
@@ -3150,5 +3312,93 @@ fn lanes_one_is_today_s_law() {
             );
         }
         let _ = got.law;
+    }
+}
+
+/// A law that stepped aside writes no window, and its W binds nothing. Its
+/// W and its next probe are those it had when it stepped aside (MEASURE
+/// schedules none): here a lane law whose senders came back after it
+/// stepped aside, held by the tunnel's window at 0.98 x the lane's old W,
+/// its next probe from before, long due. It read as bound, its probe the
+/// first due: the lanes gave it the turn in every tick, and the tunnel
+/// law, which acts, held its due probe and its knee tests for as long as
+/// that lasted (and the other way round, a tunnel law aside held an
+/// acting lane law). Now the acting law's probe starts once it is due,
+/// whichever of the two comes first in the turns.
+#[test]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn a_law_that_stepped_aside_holds_no_probe_of_a_law_that_acts() {
+    let line = LINE_145;
+    let bdp = line.c * line.r0;
+    let (tunnel, ticks) = transfers(|_| line, None, &[(1, Some(CUBIC))], 300, |_, _| 0);
+    assert_eq!(ticks.last().unwrap().o.phase, Phase::Cruise);
+    for aside_first in [false, true] {
+        let mut acting = tunnel.clone();
+        acting.t_probe = acting.t + 8.0;
+        let mut aside = lane_law(200e3, line.r0, 300);
+        aside.p.aside_after = 5.0;
+        aside.t_probe = 31.0;
+        let (ia, ix) = if aside_first { (1, 0) } else { (0, 1) };
+        let mut turns: Vec<Option<Turn>> = vec![None, None];
+        let mut refill = None;
+        for k in 301..=600_u32 {
+            let t = f64::from(k) / 10.0;
+            let hold = holds(&turns, t, u64::from(k));
+            let f = acting.w.trunc();
+            let delivered = (line.c * (f / bdp).min(1.0) * 0.1).trunc();
+            let rtt = line.r0 + (f - bdp).max(0.0) / line.c;
+            let o = acting.tick(&TickIn {
+                t,
+                dt: 0.1,
+                delivered,
+                inflight: f,
+                inflight_pk: f,
+                inflight_now: f,
+                rtt_sum: rtt,
+                rtt_cnt: 1,
+                rtt_min: rtt,
+                sent_segs: (delivered / MSS) as u64,
+                retrans_ctl_abs: acting.retrans_abs,
+                n_bulk: 1,
+                at_allow: 1.0,
+                hold: hold[ia],
+                ..TickIn::default()
+            });
+            if o.events.iter().any(|e| e == "REFILL") {
+                refill = Some(k);
+                break;
+            }
+            turns[ia] = Some(Turn::of(&o));
+            // The lane's senders: none until its law stepped aside, then
+            // at 0.98 x its W, without a queue or loss.
+            let on = !aside.act;
+            let g = if on { (0.98 * aside.w).trunc() } else { 0.0 };
+            let o = aside.tick(&TickIn {
+                t,
+                dt: 0.1,
+                delivered: g * 0.1 / line.r0,
+                inflight: g,
+                inflight_pk: g,
+                inflight_now: g,
+                rtt_sum: if on { line.r0 } else { 0.0 },
+                rtt_cnt: u64::from(on),
+                rtt_min: if on { line.r0 } else { 0.0 },
+                sent_segs: (g * 0.1 / line.r0 / MSS) as u64,
+                hold: hold[ix],
+                ..TickIn::default()
+            });
+            turns[ix] = Some(Turn::of(&o));
+            assert!(
+                k < 352 || (!o.act && o.t_probe < t),
+                "{t:.1} s: {:?}",
+                o.events
+            );
+        }
+        let refill = refill.expect("the acting law's probe");
+        assert!(
+            f64::from(refill) / 10.0 <= 40.0,
+            "its probe due at 38.0 s started at {:.1} s",
+            f64::from(refill) / 10.0
+        );
     }
 }

@@ -195,7 +195,9 @@ impl Turn {
     /// flight at its window, or most ACKs at its allowance). On the share
     /// of ACKs alone, a law whose window bound senders with few ACKs at the
     /// edge counted as unbound here: another law had the turn, and the
-    /// law held its due probe.
+    /// law held its due probe. A law that stepped aside is never bound (it
+    /// writes no window): its stale probe, the first due, held every other
+    /// law's.
     /// A seeded start runs only while its window binds: one whose senders
     /// stay below it (the lanes' windows bind them) holds no other law.
     pub fn of(o: &TickOut) -> Self {

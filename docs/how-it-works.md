@@ -789,7 +789,9 @@ user space; the end points keep their TCP.
   round trip, until the next probe. Where devices with CUBIC send, that
   probe comes 10 s (at least 10 round trips, and the time CUBIC needs to
   recover from a loss) after the last such second, once the bound holds
-  the senders, not at a doubled interval. And the bound goes once the
+  the senders, not at a doubled interval (not while the box's BBR yields
+  to an upload outside the tunnel, where the bound is that yield, even
+  when a device sends beside it for a moment). And the bound goes once the
   tunnel carried no transfer for a second (at least 10 round trips; a
   pause of a sender within its transfer is mostly shorter), except while
   the box's BBR yields to an upload outside the tunnel: the senders it
@@ -1037,8 +1039,9 @@ some lanes while the others stay within the budget they are those
 lanes' paths (their laws take them alone, the tunnel's window stays).
 One law of a tunnel probes or tests its knee at a time: of the laws
 whose window holds their senders (as the start of a probe reads it) the
-one whose probe is due first; a tunnel whose lanes are gone holds its
-probes for none. A lane's law starts from its seed (`pacer.json`, under `<interface>/<lane>@<port>`: a
+one whose probe is due first (a law that stepped aside sets no window
+and holds none); a tunnel whose lanes are gone holds its probes for
+none. A lane's law starts from its seed (`pacer.json`, under `<interface>/<lane>@<port>`: a
 lane on another port is another path and starts anew), else from the
 tunnel's whole edge (not split by the lanes: one connection on one lane
 would run at that part for many seconds, and the tunnel's window caps
