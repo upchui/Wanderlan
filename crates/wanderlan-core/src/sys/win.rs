@@ -23,6 +23,19 @@
 //! Else the window passes as it is, and the receiver's edge is the one a
 //! later rewrite never goes below.
 //!
+//! A subflow of MPTCP (an option of MPTCP in both halves of its handshake,
+//! whichever side opened it, [`ST_MPTCP`]) keeps the receiver's window: by
+//! RFC 8684 (and in Linux, `ack_update_msk`) the window of a subflow is
+//! that of the MPTCP connection, right of its DATA_ACK and shared by all
+//! its subflows, not the subflow's own. Its own share as the window of
+//! each subflow held the whole MPTCP connection to about one subflow's
+//! share. Everything else counts as for any connection: its in flight in
+//! the tunnel's sum (the others' allowances see it), what it delivered,
+//! its round trips and rounds, the departure times of its data (each
+//! subflow paced in its own sequence space, at the rate of its own
+//! rounds). A SYN with the option answered without it is TCP (MPTCP fell
+//! back) and steered as such.
+//!
 //! The SACK option is looked for only where the options are not the
 //! timestamp alone (one load tells, most ACKs), up to 8 options as the
 //! prototype walks them, its blocks (at most 4) behind the walk once.
@@ -40,14 +53,15 @@ use std::sync::{PoisonError, RwLock};
 use super::bpf::*;
 use super::hook::{AckHold, PacerLanes};
 use super::pace::{
-    ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_FLY, S_HDRW, S_KEY, S_L4, S_LCTL, S_NOW, S_OPT,
-    S_PAY, S_SEG, S_X, SYN, add, add1, before, conn, ctl, ctl_lane, fly, fly_add, fly_load,
+    ACK, FIN, HALF, OPT_SACK, RST, S_ACK, S_CTL, S_FLY, S_HDRW, S_KEY, S_L4, S_LCTL, S_MP, S_NOW,
+    S_OPT, S_PAY, S_SEG, S_X, SYN, add, add1, before, conn, ctl, ctl_lane, fly, fly_add, fly_load,
     fly_sum, gate, lane_point, lookup, not_before, opened, option, parse, retire, stat,
     syn_options, tracked, tstate,
 };
 use super::pacer::{
     CF_MEASURE, CF_ON, CN_PACEONLY, CUT_TAG, HE_DATA, HE_LATE, HE_ODD, HE_RETRANS, HE_WINDOW,
-    HOLD_DEFAULT_NS, HS_FIN, HS_SYN, HS_SYNACK, HS_WS, HT_LATE, HT_LEARNED, ST_CTRL, ST_OURS,
+    HOLD_DEFAULT_NS, HS_FIN, HS_MP, HS_SYN, HS_SYNACK, HS_WS, HT_LATE, HT_LEARNED, ST_CTRL,
+    ST_MPTCP, ST_OURS,
 };
 use super::shape::FqOptions;
 use super::tc::Direction;
@@ -133,6 +147,8 @@ pub(super) fn emit(
     a.alui(OR, R9, i32::from(HS_WS));
     a.mov(R3, R2);
     a.bind(unscaled);
+    a.ldx(Size::DW, R2, R10, S_MP);
+    a.alu(OR, R9, R2);
     a.stx(Size::B, R8, conn::HS_IN, R9);
     a.stx(Size::B, R8, conn::RSHIFT, R3);
     a.ldx(Size::DW, R2, R10, S_X[1]);
@@ -562,13 +578,15 @@ fn mss(a: &mut Asm) {
 
 /// The first ACK of a connection whose handshake the box saw (not made
 /// mid-stream): what a controller of its window starts from (the scale
-/// only where both sides sent the option; its allowance; its rounds; the
+/// only where both sides sent the option; a subflow of MPTCP, [`ST_MPTCP`],
+/// only where both sent an option of MPTCP; its allowance; its rounds; the
 /// edge of the handshake, not to go below). r2 the MSS; r2 to r4 used.
 fn control(a: &mut Asm) {
     let done = a.label();
     let scaled = a.label();
     let unscaled = a.label();
     let cap = a.label();
+    let plain = a.label();
     a.ldx(Size::B, R3, R8, conn::FLAGS);
     a.alui(AND, R3, i32::from(CN_PACEONLY));
     a.jmpi(JNE, R3, 0, done);
@@ -577,6 +595,14 @@ fn control(a: &mut Asm) {
     a.alui(AND, R4, i32::from(ST_CTRL));
     a.jmpi(JNE, R4, 0, done);
     a.alui(OR, R3, i32::from(ST_CTRL));
+    a.ldx(Size::B, R4, R8, conn::HS_OUT);
+    a.alui(AND, R4, i32::from(HS_MP));
+    a.jmpi(JEQ, R4, 0, plain);
+    a.ldx(Size::B, R4, R8, conn::HS_IN);
+    a.alui(AND, R4, i32::from(HS_MP));
+    a.jmpi(JEQ, R4, 0, plain);
+    a.alui(OR, R3, i32::from(ST_MPTCP));
+    a.bind(plain);
     a.stx(Size::B, R8, conn::STATE, R3);
     a.ldx(Size::B, R3, R8, conn::HS_OUT);
     a.alui(AND, R3, i32::from(HS_WS));
@@ -1183,14 +1209,18 @@ fn pace_interval(a: &mut Asm, lanes: Option<PacerLanes>) {
 }
 
 /// The window of the ACK of a connection (r8) whose handshake the box saw.
-/// Where the box acts ([`CF_ON`], not [`CF_MEASURE`], the lease holds):
-/// the allowance of the connection ([`allowance`]) and the edge it gives
-/// ([`edge`]: the window rewritten where that is left of the receiver's,
-/// on to `next`; on to `drop` where the checksum could not be kept right).
-/// Where it does not, or where the receiver's edge is the nearer one, the
-/// window passes as it is: the edge the sender sees is the receiver's, the
-/// one a later rewrite never goes below (`re_adv`), and the connection is
-/// not the box's ([`ST_OURS`]). r0 to r5 and r9 used.
+/// Where the box acts ([`CF_ON`], not [`CF_MEASURE`], the lease holds) and
+/// it is no subflow of MPTCP ([`ST_MPTCP`]): the allowance of the
+/// connection ([`allowance`]) and the edge it gives ([`edge`]: the window
+/// rewritten where that is left of the receiver's, on to `next`; on to
+/// `drop` where the checksum could not be kept right). Where it does not,
+/// for a subflow of MPTCP (its window is that of the MPTCP connection,
+/// right of the connection's DATA_ACK and shared by all its subflows: an
+/// allowance of the subflow's own would hold the whole connection to it),
+/// or where the receiver's edge is the nearer one, the window passes as it
+/// is: the edge the sender sees is the receiver's, the one a later rewrite
+/// never goes below (`re_adv`), and the connection is not the box's
+/// ([`ST_OURS`]). r0 to r5 and r9 used.
 fn window(a: &mut Asm, lanes: Option<PacerLanes>, next: Label, drop: Label) {
     let receivers = a.label();
     let release = a.label();
@@ -1201,6 +1231,9 @@ fn window(a: &mut Asm, lanes: Option<PacerLanes>, next: Label, drop: Label) {
     a.ldx(Size::DW, R2, R1, ctl::LEASE_NS);
     a.ldx(Size::DW, R3, R10, S_NOW);
     a.jmp(JGT, R3, R2, receivers);
+    a.ldx(Size::B, R2, R8, conn::STATE);
+    a.alui(AND, R2, i32::from(ST_MPTCP));
+    a.jmpi(JNE, R2, 0, receivers);
     allowance(a, lanes);
     edge(a, next, release, drop);
     // r2 = the receiver's edge: the ACK and its window, scaled.

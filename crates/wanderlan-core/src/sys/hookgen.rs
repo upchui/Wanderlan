@@ -1316,30 +1316,31 @@ mod tests {
     }
 
     /// Without the hold of the ACKs the programs of the pacer are those of
-    /// before it came (commit e552940), byte for byte: the same hashes, the
-    /// same names. (A change of the pacer's code changes them on purpose;
-    /// then these are its new ones.)
+    /// before it came, byte for byte: the same hashes, the same names. (A
+    /// change of the pacer's code changes them on purpose; then these are
+    /// its new ones: since commit e552940, the subflows of MPTCP that keep
+    /// the window of their receiver, [`crate::sys::pacer::ST_MPTCP`].)
     #[test]
     fn without_the_hold_the_programs_stay_as_they_were() {
         assert_eq!(
             pacer_hashes(),
             [
-                0x5bb2_a17f,
-                0x8eb9_75d3,
-                0x5bb2_a17f,
-                0x8eb9_75d3,
-                0xd253_baf5,
-                0x304b_0023,
-                0xd253_baf5,
-                0x304b_0023,
-                0x94ea_6551,
-                0x345e_d886,
-                0x0dc1_8fa4,
-                0x126d_4599,
-                0x8556_9b09,
-                0x83d4_f271,
-                0x3fb4_e884,
-                0xdb46_ef92,
+                0xed72_909d,
+                0xf9d9_4f3f,
+                0xed72_909d,
+                0xf9d9_4f3f,
+                0x2a01_7537,
+                0xefe6_bc89,
+                0x2a01_7537,
+                0xefe6_bc89,
+                0xcbe8_3a1e,
+                0xda6e_9638,
+                0xc27c_abaa,
+                0x4a83_c35c,
+                0x2da7_40d1,
+                0x6d4e_3c7c,
+                0x2d59_00a1,
+                0xa569_0d64,
             ]
         );
     }

@@ -738,6 +738,23 @@ the rate of the line instead of in a burst that overflows a buffer on the
 way. The box holds back no data of its own and nothing runs per packet in
 user space; the end points keep their TCP.
 
+A subflow of MPTCP (from a device with MPTCP behind the box or on the
+other side: Linux with `mptcpize`, Apple's devices for some services)
+keeps the window its receiver sent. That window is the one of the whole
+MPTCP connection, counted from its data ACK and shared by all its
+subflows (RFC 8684), not the subflow's own: a connection's share of the
+tunnel's window as the window of each subflow held the whole MPTCP
+connection to about that share (a TCP connection relayed into 4 subflows
+got 21–34 Mbit/s through a tunnel where TCP alone got 115–150). The
+programs tell a subflow by an option of MPTCP (`MP_CAPABLE` or
+`MP_JOIN`) in both halves of its handshake, whichever side opened it; one
+whose SYN-ACK has no such option fell back to TCP and is steered as TCP.
+Everything else holds for a subflow as for any connection: it counts in
+the tunnel's in flight (the others' shares leave room for it), its
+segments leave paced at the rate of its own rounds, and its losses count.
+How much it has in flight is up to its receiver and its sender's
+congestion control: the window of the tunnel does not bound it.
+
 * **The edge**: now and then the law probes with a little more in flight
   (every 10 s, doubling to every 60 s while the probes find the same
   edge, where devices with CUBIC send; every 2.5 s where only the box's

@@ -580,6 +580,13 @@ is 1.2.x.
   until nothing waits in fq with a departure time (at most 1 s, the
   horizon of fq). The lease of 3 s stays: a daemon that hangs leaves no
   tunnel steered for longer.
+- A subflow of MPTCP keeps the window its receiver sent: that window is
+  the MPTCP connection's, shared by all its subflows (RFC 8684), and the
+  share of one connection as the window of each subflow held a whole
+  MPTCP connection to about that share (a TCP connection relayed into 4
+  subflows got 21–34 Mbit/s where TCP alone got 115–150). The programs
+  tell one by an option of MPTCP in both halves of its handshake; it
+  still counts in the tunnel's in flight and its segments leave paced.
 - An experiment, off unless set: with
   `WANDERLAN_ACK_HOLD=<target ms>,<window ms>` in the environment of the
   daemon (kernel 6.5 on), the ACKs of a TCP connection out of a tunnel

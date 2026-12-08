@@ -16,7 +16,8 @@
 //! connections at once, as the sum in flight the programs keep loses what
 //! an eviction from the LRU hash takes ([`TunCtl::bias`] corrects it).
 //! With [`CF_ON`] the programs act as well: they rewrite the windows of
-//! the ACKs ([`super::win`]) and, with [`CF_PACE`] (fq the root qdisc of
+//! the ACKs ([`super::win`]; never those of a subflow of MPTCP,
+//! [`ST_MPTCP`]) and, with [`CF_PACE`] (fq the root qdisc of
 //! the tunnel), give the data departure times ([`super::pace`]). To stop,
 //! the daemon clears [`CF_ON`] (or sets [`CF_MEASURE`]), keeps [`CF_PACE`]
 //! and writes [`TunCtl::off_ns`]: what still comes drains behind what waits
@@ -126,6 +127,9 @@ pub const HS_SYNACK: u8 = 2;
 pub const HS_WS: u8 = 4;
 /// (`hs_out`) The local end sent its FIN.
 pub const HS_FIN: u8 = 8;
+/// The SYN or SYN-ACK had an option of MPTCP (kind 30: `MP_CAPABLE`,
+/// `MP_JOIN`).
+pub const HS_MP: u8 = 16;
 // Conn::state (written by the block of the ACKs).
 /// Both halves of the handshake were seen (its windows may be rewritten).
 pub const ST_CTRL: u8 = 1;
@@ -133,6 +137,11 @@ pub const ST_CTRL: u8 = 1;
 pub const ST_DONE: u8 = 2;
 /// The right edge the sender has is the box's (below the receiver's).
 pub const ST_OURS: u8 = 4;
+/// A subflow of MPTCP: both halves of its handshake carried an option of
+/// MPTCP ([`HS_MP`]). Its window is never rewritten: it is the window of
+/// the MPTCP connection, shared by all its subflows (RFC 8684), not
+/// its own (see [`super::win`]).
+pub const ST_MPTCP: u8 = 8;
 // Conn::flags (set where the entry is made).
 /// A socket of the box itself: the frame came in on no interface.
 pub const CN_OWN: u8 = 1;
@@ -451,7 +460,7 @@ layout! {
         hs_in: u8,
         /// Ingress: the window scale of the remote end.
         rshift: u8,
-        /// Ingress: [`ST_CTRL`], [`ST_DONE`], [`ST_OURS`].
+        /// Ingress: [`ST_CTRL`], [`ST_DONE`], [`ST_OURS`], [`ST_MPTCP`].
         state: u8,
         /// Where it is made: [`CN_OWN`], [`CN_PACEONLY`].
         flags: u8,

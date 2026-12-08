@@ -68,8 +68,9 @@
 use super::bpf::*;
 use super::hook::{AckHold, PacerLanes};
 use super::pacer::{
-    CF_CUT, CF_MEASURE, CF_ON, CF_PACE, CN_OWN, CN_PACEONLY, CUT_TAG, HOLE0, HOLE1, HS_FIN, HS_SYN,
-    HS_SYNACK, HS_WS, LEAD_BOUNDS_MS, LEAD_MAX_DEFAULT_NS, LEAD_RAMP_DEFAULT_NS, ST_DONE, ST_OURS,
+    CF_CUT, CF_MEASURE, CF_ON, CF_PACE, CN_OWN, CN_PACEONLY, CUT_TAG, HOLE0, HOLE1, HS_FIN, HS_MP,
+    HS_SYN, HS_SYNACK, HS_WS, LEAD_BOUNDS_MS, LEAD_MAX_DEFAULT_NS, LEAD_RAMP_DEFAULT_NS, ST_DONE,
+    ST_OURS,
 };
 use super::tc::Direction;
 
@@ -316,6 +317,10 @@ pub(super) const S_L4: i16 = -368;
 pub(super) const S_SEG: i16 = -376;
 /// The walks over the options and the arguments of [`old_data`].
 pub(super) const S_X: [i16; 5] = [-384, -392, -400, -408, -416];
+/// What the walk over the options of a SYN found of MPTCP ([`HS_MP`] or 0,
+/// [`syn_options`]), until the entry has it (a slot of [`S_X`] that
+/// [`opened`] leaves as it is).
+pub(super) const S_MP: i16 = S_X[3];
 /// The key of the connection ([`super::pacer::ConnKey`], 44 bytes), in
 /// words of 8 bytes.
 pub(super) const S_KEY: i16 = -464;
@@ -820,12 +825,14 @@ fn own(a: &mut Asm) {
     a.bind(not);
 }
 
-/// The kind of an option of TCP (EOL, NOP, MSS, window scale, SACK).
+/// The kind of an option of TCP (EOL, NOP, MSS, window scale, SACK,
+/// MPTCP).
 pub(super) const OPT_EOL: i32 = 0;
 pub(super) const OPT_NOP: i32 = 1;
 const OPT_MSS: i32 = 2;
 const OPT_WS: i32 = 3;
 pub(super) const OPT_SACK: i32 = 5;
+const OPT_MPTCP: i32 = 30;
 
 /// One step of a walk over the options of TCP (r9 the offset in the frame,
 /// up to the end of the TCP header in [`S_L4`]): on to `done` at its end,
@@ -857,17 +864,21 @@ pub(super) fn option(a: &mut Asm, done: Label, stepped: Label) {
 }
 
 /// The window scale and the MSS of a SYN: `S_X[0]` = the scale (0xff where
-/// none; at most 14), `S_X[1]` = the MSS (0 where none). The options are
-/// walked as the prototype walks them: from byte 20 while below the end of
-/// the header, the value of an option loaded on its own (1 byte for the
-/// scale, 2 for the MSS: an option of 3 bytes at the end of the frame, as
-/// a SYN without data ends with NOP WS, is read). r0 to r5 and r9 used.
+/// none; at most 14), `S_X[1]` = the MSS (0 where none); [`S_MP`] =
+/// [`HS_MP`] where it has an option of MPTCP (kind 30, any length and
+/// subtype: in a SYN or a SYN-ACK only `MP_CAPABLE` and `MP_JOIN` may
+/// be), else 0. The options are walked as the prototype walks them: from
+/// byte 20 while below the end of the header, the value of an option
+/// loaded on its own (1 byte for the scale, 2 for the MSS: an option of 3
+/// bytes at the end of the frame, as a SYN without data ends with NOP WS,
+/// is read). r0 to r5 and r9 used.
 pub(super) fn syn_options(a: &mut Asm) {
     let done = a.label();
     a.movi(R2, 0xff);
     a.stx(Size::DW, R10, S_X[0], R2);
     a.movi(R2, 0);
     a.stx(Size::DW, R10, S_X[1], R2);
+    a.stx(Size::DW, R10, S_MP, R2);
     a.ldx(Size::DW, R9, R10, S_L4);
     a.zext32(R9);
     a.alui(ADD, R9, TCP);
@@ -875,6 +886,7 @@ pub(super) fn syn_options(a: &mut Asm) {
         let stepped = a.label();
         let not_ws = a.label();
         let not_mss = a.label();
+        let not_mp = a.label();
         let ws_read = a.label();
         let mss_read = a.label();
         option(a, done, stepped);
@@ -907,7 +919,12 @@ pub(super) fn syn_options(a: &mut Asm) {
         a.bind(mss_read);
         a.alui(ADD, R9, 4);
         a.ja(stepped);
+        // MPTCP (30): its kind alone.
         a.bind(not_mss);
+        a.jmpi(JNE, R2, OPT_MPTCP, not_mp);
+        a.movi(R2, i32::from(HS_MP));
+        a.stx(Size::DW, R10, S_MP, R2);
+        a.bind(not_mp);
         a.alu(ADD, R9, R3);
         a.bind(stepped);
     }
@@ -1063,6 +1080,8 @@ pub(super) fn emit(
     a.jmpi(JEQ, R2, 0xff, unscaled);
     a.alui(OR, R9, i32::from(HS_WS));
     a.bind(unscaled);
+    a.ldx(Size::DW, R2, R10, S_MP);
+    a.alu(OR, R9, R2);
     a.stx(Size::B, R8, conn::HS_OUT, R9);
     a.ldx(Size::DW, R2, R10, S_HDRW);
     a.alui(RSH, R2, 32);
@@ -2152,7 +2171,7 @@ mod tests {
         use crate::sys::bpf::{SKB_SIZE, restricted, restricted_perfmon, test_run_skb};
         use crate::sys::hook::{HookSpec, PacerLanes};
         use crate::sys::hookgen;
-        use crate::sys::pacer::{ConnKey, KernelMaps, PacerMaps as _, ST_CTRL, ST_OURS};
+        use crate::sys::pacer::{ConnKey, KernelMaps, PacerMaps as _, ST_CTRL, ST_MPTCP, ST_OURS};
 
         /// The loopback interface of the test's network namespace: that of
         /// every frame of a test run (`__sk_buff.ifindex`), the tunnel here.
@@ -3828,6 +3847,135 @@ mod tests {
                 });
                 let ack = f.back(&Seg::ack(S0 + 10 * MSS, 32768, &[]));
                 assert_eq!(rig.answer(&ack), (TC_ACT_UNSPEC as u32, ack), "lapsed");
+            });
+        }
+
+        /// The options of MPTCP in a handshake, as Linux sends them: an
+        /// `MP_CAPABLE` of version 1 (HMAC-SHA256) in the SYN, with the key
+        /// of the side in the SYN-ACK; an `MP_JOIN` with a token and a
+        /// nonce in the SYN, a truncated HMAC and a nonce in the SYN-ACK.
+        const MP_CAPABLE_SYN: [u8; 4] = [30, 4, 0x01, 0x01];
+        const MP_CAPABLE_SYNACK: [u8; 12] = [30, 12, 0x01, 0x01, 1, 2, 3, 4, 5, 6, 7, 8];
+        const MP_JOIN_SYN: [u8; 12] = [30, 12, 0x10, 1, 9, 9, 9, 9, 1, 1, 1, 1];
+        const MP_JOIN_SYNACK: [u8; 16] = [30, 16, 0x10, 1, 7, 7, 7, 7, 7, 7, 7, 7, 2, 2, 2, 2];
+
+        /// A subflow of MPTCP keeps the window of its receiver: by RFC 8684
+        /// that is the window of the MPTCP connection, shared by all its
+        /// subflows, and an allowance of the subflow's own held the whole
+        /// connection to about it. An option of MPTCP in both halves of the
+        /// handshake makes one, whichever side opens it (`MP_CAPABLE` from
+        /// behind the box, its option last; `MP_JOIN` from the other side,
+        /// its option first): its ACKs pass as they came, while the window
+        /// of a TCP connection beside it is rewritten to its allowance,
+        /// which leaves the room of what the subflow has in flight (it
+        /// counts in the tunnel's sum as any connection). An option in the
+        /// SYN that the SYN-ACK does not answer (MPTCP fell back to TCP)
+        /// makes none.
+        #[test]
+        #[ignore = "needs CAP_BPF"]
+        fn a_subflow_of_mptcp_keeps_the_receiver_s_window() {
+            variants(|rig| {
+                rig.control(TunCtl {
+                    allow: 20 * MSS,
+                    fair: 20 * MSS,
+                    ..acting()
+                });
+                let mss = u16::try_from(MSS).unwrap();
+                // The SYN-ACKs with a window of 4 segments: the edge of the
+                // handshake holds no allowance back.
+                let small = u16::try_from(4 * MSS).unwrap();
+                let open = |f: Flow, syn: &[u8], synack: &[u8]| {
+                    let mut s = Seg::syn(ISN, 0, TH_SYN, Some(7), mss);
+                    s.options.extend(syn);
+                    rig.out(&f.out(&s), Meta::default());
+                    let mut s = Seg {
+                        win: small,
+                        ..Seg::syn(RISN, S0, TH_SYN | TH_ACK, Some(7), mss)
+                    };
+                    s.options.extend(synack);
+                    rig.back(&f.back(&s));
+                    let ack = Seg {
+                        win: 502,
+                        ..Seg::data(S0, 0)
+                    };
+                    rig.out(&f.out(&ack), Meta::default());
+                };
+                let passes = |f: Flow, ack: u32, what: &str| {
+                    let ack = f.back(&Seg::ack(ack, 32768, &[]));
+                    assert_eq!(rig.answer(&ack), (TC_ACT_UNSPEC as u32, ack), "{what}");
+                };
+
+                // A subflow from behind the box.
+                let sub = Flow::v4(40240);
+                open(sub, &MP_CAPABLE_SYN, &MP_CAPABLE_SYNACK);
+                let c = rig.conn(sub);
+                assert_eq!(
+                    (c.hs_out, c.hs_in),
+                    (HS_SYN | HS_WS | HS_MP, HS_SYNACK | HS_WS | HS_MP)
+                );
+                rig.data(sub, S0, 12, MSS);
+                passes(sub, S0 + 2 * MSS, "MP_CAPABLE");
+                let c = rig.conn(sub);
+                assert_eq!(c.state & (ST_CTRL | ST_MPTCP | ST_OURS), ST_CTRL | ST_MPTCP);
+                assert_eq!(c.re_adv, S0 + 2 * MSS + (32768 << 7), "the receiver's");
+                let s = rig.stat();
+                assert_eq!(
+                    (s.rewritten, s.inflight, s.delivered),
+                    (0, i64::from(10 * MSS), u64::from(2 * MSS))
+                );
+
+                // TCP beside it: its allowance is the room the subflow's
+                // 10 segments leave of 20, and the slack of 2.
+                let tcp = Flow::v4(40241);
+                open(tcp, &[], &[]);
+                rig.data(tcp, S0, 6, MSS);
+                let ack = tcp.back(&Seg::ack(S0 + 2 * MSS, 32768, &[]));
+                let (ret, out) = rig.answer(&ack);
+                assert_eq!(ret, TC_ACT_UNSPEC as u32);
+                assert_eq!(window_of(&out), (12 * MSS).div_ceil(128), "rewritten");
+                assert!(tcp_ok(&out), "the checksum right");
+                let c = rig.conn(tcp);
+                assert_eq!((c.hs_out & HS_MP, c.hs_in & HS_MP, c.cap), (0, 0, 12 * MSS));
+                assert_eq!(c.state & (ST_MPTCP | ST_OURS), ST_OURS);
+                assert_eq!(rig.stat().rewritten, 1);
+                passes(sub, S0 + 4 * MSS, "the subflow's next ACK");
+
+                // A subflow the other side opens, MP_JOIN first among the
+                // options.
+                let join = Flow::v4(40242);
+                let mut syn = Seg::syn(RISN, 0, TH_SYN, Some(7), mss);
+                syn.options = [&MP_JOIN_SYN[..], &syn.options[..]].concat();
+                rig.back(&join.back(&syn));
+                let mut synack = Seg {
+                    win: small,
+                    ..Seg::syn(ISN, RISN + 1, TH_SYN | TH_ACK, Some(7), mss)
+                };
+                synack.options = [&MP_JOIN_SYNACK[..], &synack.options[..]].concat();
+                rig.out(&join.out(&synack), Meta::default());
+                let c = rig.conn(join);
+                assert_eq!(
+                    (c.hs_in, c.hs_out),
+                    (HS_SYN | HS_WS | HS_MP, HS_SYNACK | HS_WS | HS_MP)
+                );
+                rig.data(join, S0, 4, MSS);
+                passes(join, S0 + MSS, "MP_JOIN");
+                assert_eq!(rig.conn(join).state & (ST_MPTCP | ST_OURS), ST_MPTCP);
+
+                // MPTCP that fell back: TCP.
+                let fallback = Flow::v4(40243);
+                open(fallback, &MP_CAPABLE_SYN, &[]);
+                rig.data(fallback, S0, 4, MSS);
+                let ack = fallback.back(&Seg::ack(S0 + MSS, 32768, &[]));
+                let (_, out) = rig.answer(&ack);
+                assert!(window_of(&out) < 32768, "rewritten");
+                let c = rig.conn(fallback);
+                assert_eq!((c.hs_out & HS_MP, c.hs_in & HS_MP), (HS_MP, 0));
+                assert_eq!(c.state & (ST_MPTCP | ST_OURS), ST_OURS);
+
+                // Each counts in the tunnel's sum: 8, 4, 3 and 3 segments.
+                let s = rig.stat();
+                assert_eq!((s.rewritten, s.inflight), (2, i64::from(18 * MSS)));
+                assert_eq!(rig.in_flight(), 18 * MSS);
             });
         }
 
