@@ -18,6 +18,12 @@
 //! the in flight is 0.97 x the window). And a switch of the class after
 //! the law's start starts the new class's schedule (no record meets it:
 //! the free records switch in their first tick, in STARTUP or SEEDED).
+//! And the cubic class's cruise sets W_lo over a second that lost more
+//! than the budget (`aside` meets it: its cruise after it acted lost 68 %
+//! of what it sent, at 8 x the line's edge, and W comes down by steps of
+//! 0.7 x until the probe that loss brought forward), and its next probe is
+//! due where W held its senders for T0 without that loss (no record meets
+//! it: knee tests or earlier probes end the runs).
 //! The inputs are short decimals, so the port is given the very same
 //! doubles; the random numbers of the probe schedule come from the same
 //! xorshift.
@@ -53,6 +59,9 @@
 //! Tests of a near-idle tunnel show it: its STARTUP sets no edge, the box's
 //! bbr keeps the edge it found, a law aside in a LAN stays aside; and the
 //! seed is the edge a law measured, aging from then.
+//! The cubic class's
+//! cruise W_lo and its probe after T0 at W have tests on that model: a
+//! line whose queue overflows below the edge, a seed far below the line.
 
 use serde_json::Value;
 
@@ -687,7 +696,10 @@ fn the_box_s_bbr_under_a_stale_window_is_held_to_the_budget() {
 /// segments (a receiver's GRO, a line that delivers in slots): the
 /// programs sample the in flight at an ACK after its bytes left, so the
 /// mean and the peak of a tick are that far below the sum in flight (read
-/// as it is at the end of the tick); 0 as in the recorder's model.
+/// as it is at the end of the tick); 0 as in the recorder's model. In a
+/// tick whose in flight passes its edge it drops `drop` of what it
+/// delivers on top of what passed (the bursts of senders faster than the
+/// line into its full queue); 0 as in the recorder's model.
 #[derive(Clone, Copy)]
 struct Line {
     c: f64,
@@ -695,12 +707,23 @@ struct Line {
     buf: f64,
     burst_at: f64,
     acked: f64,
+    drop: f64,
 }
 
 impl Line {
     /// The in flight past which it drops.
     fn edge(self) -> f64 {
         self.c * self.r0 + self.buf
+    }
+
+    /// The segments it drops of a tick with `f` in flight that delivered
+    /// `delivered` bytes, past `edge`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn lost(self, f: f64, edge: f64, delivered: f64) -> u64 {
+        if f <= edge {
+            return 0;
+        }
+        ((f - edge) / MSS) as u64 + (self.drop * delivered / MSS) as u64
     }
 }
 
@@ -718,11 +741,14 @@ enum Senders {
     Bbr,
 }
 
-/// A tick of the model: what the law decided, the in flight, the segments
-/// lost, whether the cut of the probe was reported in it.
+/// A tick of the model: what the law decided, the in flight, the bytes
+/// delivered, the segments sent and lost, whether the cut of the probe was
+/// reported in it.
 struct Tick {
     o: TickOut,
     f: f64,
+    delivered: f64,
+    sent: u64,
     lost: u64,
     cut: bool,
 }
@@ -781,10 +807,10 @@ fn on_a_line(
         } else {
             line.edge()
         };
-        let lost = ((f - edge).max(0.0) / MSS) as u64;
+        let delivered = (line.c * (f / bdp).min(1.0) * 0.1).trunc();
+        let lost = line.lost(f, edge, delivered);
         burst &= lost == 0;
         let bg = stray(&law);
-        let delivered = (line.c * (f / bdp).min(1.0) * 0.1).trunc();
         let rtt = line.r0 + (f - bdp).max(0.0) / line.c;
         let bound = w < INF && f >= 0.97 * w;
         let ctl = if law.act && f >= 0.8 * w { lost } else { 0 } + bg;
@@ -806,6 +832,7 @@ fn on_a_line(
             cut = Some((f * h_cut).trunc());
             cut_pending = Some((generation, f));
         }
+        let sent = (delivered / MSS) as u64 + lost + bg;
         let o = law.tick(&TickIn {
             t: f64::from(k) / 10.0,
             dt: 0.1,
@@ -816,7 +843,7 @@ fn on_a_line(
             rtt_sum: rtt,
             rtt_cnt: 1,
             rtt_min: rtt,
-            sent_segs: (delivered / MSS) as u64 + lost + bg,
+            sent_segs: sent,
             retrans_ctl: ctl,
             retrans_all: lost + bg,
             retrans_ctl_abs: rabs,
@@ -854,6 +881,8 @@ fn on_a_line(
         out.push(Tick {
             o,
             f,
+            delivered,
+            sent,
             lost,
             cut: cut_gen.is_some(),
         });
@@ -889,6 +918,7 @@ fn an_edge_that_a_slow_start_set_far_below_the_line_is_replaced_within_seconds()
         buf: 70e3,
         burst_at: 120e3,
         acked: 0.0,
+        drop: 0.0,
     };
     let senders = Senders::Cubic {
         iw: 10.0,
@@ -939,6 +969,7 @@ fn an_early_probe_over_a_right_edge_ends_at_its_cut() {
             buf: 40e3,
             burst_at: INF,
             acked: 0.0,
+            drop: 0.0,
         },
         Line {
             c: 1.25e9,
@@ -946,6 +977,7 @@ fn an_early_probe_over_a_right_edge_ends_at_its_cut() {
             buf: 52.5e3,
             burst_at: INF,
             acked: 0.0,
+            drop: 0.0,
         },
     ] {
         let ticks = on_a_line(line, senders, 100, |_| 0);
@@ -997,6 +1029,7 @@ fn the_box_s_bbr_finds_the_line_soon_after_an_early_startup_loss() {
         buf: 125e3,
         burst_at: 80e3,
         acked: 0.0,
+        drop: 0.0,
     };
     let ticks = on_a_line(line, Senders::Bbr, 250, |_| 0);
     let lost = first(&ticks, "STARTUP loss");
@@ -1029,6 +1062,7 @@ fn senders_that_do_not_follow_the_early_probe_set_no_lower_edge() {
         buf: 175e3,
         burst_at: 120e3,
         acked: 0.0,
+        drop: 0.0,
     };
     let senders = Senders::Cubic {
         iw: 10.0,
@@ -1084,6 +1118,7 @@ fn a_window_bound_sender_with_acks_of_4_segments_grows_a_small_window() {
         buf: 64e3,
         burst_at: 120e3,
         acked: 4.0,
+        drop: 0.0,
     };
     let senders = Senders::Cubic {
         iw: 14.0,
@@ -1177,19 +1212,21 @@ fn an_app_that_sends_less_than_the_window_does_not_grow_it() {
 }
 
 /// The recorder's model as `on_a_line` (its law, without noise), for
-/// `ticks`, with the senders of `plan`: each `(tick, senders)` starts
-/// those senders at that tick from their first window (the box's bbr from
-/// 10 segments), or with `None` stops them (the tunnel idle, its class
-/// kept, as the estimator keeps it while no connection sends).
-/// `before(k, law)` runs before tick `k` and says how many segments were
-/// lost before it (counted, not the line's).
+/// `ticks`, on the line `line(k)` in tick `k`, from the last edge of the
+/// tunnel 10 min ago where `seed` has one, with the senders of `plan`:
+/// each `(tick, senders)` starts those senders at that tick from their
+/// first window (the box's bbr from 10 segments), or with `None` stops
+/// them (the tunnel idle, its class kept, as the estimator keeps it while
+/// no connection sends). `before(k, law)` runs before tick `k` and says
+/// how many segments were lost before it (counted, not the line's).
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::float_cmp
 )]
 fn transfers(
-    line: Line,
+    line: impl Fn(u32) -> Line,
+    seed: Option<f64>,
     plan: &[(u32, Option<Senders>)],
     ticks: u32,
     mut before: impl FnMut(u32, &mut Law) -> u64,
@@ -1201,11 +1238,12 @@ fn transfers(
     let start = Start {
         mss: MSS,
         budget: 0.01,
-        probe_rtt: Some(line.r0),
+        probe_rtt: Some(line(1).r0),
+        last_w_hi: seed,
+        last_w_hi_age: seed.map(|_| 600.0),
         ..Start::default()
     };
     let mut law = Law::new(params, start, Rng::new(7));
-    let bdp = line.c * line.r0;
     let (mut senders, mut free) = (None, false);
     let mut cwnd = 0.0;
     let (mut slow_start, mut lost_prev) = (true, 0);
@@ -1214,6 +1252,8 @@ fn transfers(
     let (mut generation, mut at_gen, mut segs, mut h_cut) = (law.generation, 0, 3, 0.93);
     let mut out = Vec::new();
     for k in 1..=ticks {
+        let line = line(k);
+        let bdp = line.c * line.r0;
         let bg = before(k, &mut law);
         if let Some((_, s)) = plan.iter().find(|(at, _)| *at == k) {
             senders = *s;
@@ -1235,8 +1275,8 @@ fn transfers(
         } else {
             0.0
         };
-        let lost = ((f - line.edge()).max(0.0) / MSS) as u64;
         let delivered = (line.c * (f / bdp).min(1.0) * 0.1).trunc();
+        let lost = line.lost(f, line.edge(), delivered);
         let rtt = line.r0 + (f - bdp).max(0.0) / line.c;
         let bound = w < INF && f >= 0.97 * w;
         let ctl = if law.act && f >= 0.8 * w { lost } else { 0 } + bg;
@@ -1258,6 +1298,7 @@ fn transfers(
             cut = Some((f * h_cut).trunc());
             cut_pending = Some((generation, f));
         }
+        let sent = (delivered / MSS) as u64 + lost + bg;
         let o = law.tick(&TickIn {
             t: f64::from(k) / 10.0,
             dt: 0.1,
@@ -1268,7 +1309,7 @@ fn transfers(
             rtt_sum: if senders.is_some() { rtt } else { 0.0 },
             rtt_cnt: u64::from(senders.is_some()),
             rtt_min: if senders.is_some() { rtt } else { 0.0 },
-            sent_segs: (delivered / MSS) as u64 + lost + bg,
+            sent_segs: sent,
             retrans_ctl: ctl,
             retrans_all: lost + bg,
             retrans_ctl_abs: rabs,
@@ -1307,6 +1348,8 @@ fn transfers(
         out.push(Tick {
             o,
             f,
+            delivered,
+            sent,
             lost,
             cut: cut_gen.is_some(),
         });
@@ -1322,6 +1365,7 @@ const LINE_145: Line = Line {
     buf: 150e3,
     burst_at: INF,
     acked: 0.0,
+    drop: 0.0,
 };
 
 /// A device's CUBIC upload in the model.
@@ -1348,7 +1392,8 @@ const CUBIC: Senders = Senders::Cubic {
 fn the_box_s_bbr_after_a_device_s_cubic_upload_probes_on_the_free_class_s_schedule() {
     let switch = 840;
     let (_, ticks) = transfers(
-        LINE_145,
+        |_| LINE_145,
+        None,
         &[(1, Some(CUBIC)), (801, None), (switch, Some(Senders::Bbr))],
         950,
         |k, _| 40 * u64::from((switch + 3..switch + 8).contains(&k)),
@@ -1408,7 +1453,8 @@ fn a_device_s_cubic_after_the_box_s_bbr_probes_on_the_cubic_class_s_schedule() {
     let switch = 181;
     let mut lossy = None;
     let (_, ticks) = transfers(
-        LINE_145,
+        |_| LINE_145,
+        None,
         &[(1, Some(Senders::Bbr)), (171, None), (switch, Some(CUBIC))],
         500,
         |k, law| {
@@ -1468,7 +1514,7 @@ fn a_device_s_cubic_after_the_box_s_bbr_probes_on_the_cubic_class_s_schedule() {
 /// CUBIC every time it paused.
 #[test]
 fn a_device_s_cubic_that_pauses_for_a_tick_keeps_the_cubic_class_s_schedule() {
-    let (mut law, ticks) = transfers(LINE_145, &[(1, Some(CUBIC))], 840, |_, _| 0);
+    let (mut law, ticks) = transfers(|_| LINE_145, None, &[(1, Some(CUBIC))], 840, |_, _| 0);
     let last = &ticks.last().unwrap().o;
     assert_eq!(last.phase, Phase::Cruise);
     assert!(last.t_probe >= 120.0, "the next probe at {}", last.t_probe);
@@ -1578,7 +1624,8 @@ fn a_near_idle_tunnel_sets_no_edge_from_what_it_sends_again() {
 #[test]
 fn a_near_idle_tunnel_keeps_its_edge() {
     let (mut law, ticks) = transfers(
-        LINE_145,
+        |_| LINE_145,
+        None,
         &[(1, Some(Senders::Bbr)), (301, None)],
         400,
         |_, _| 0,
@@ -1734,6 +1781,122 @@ fn a_seed_is_the_measured_edge_and_ages_from_it() {
         Law::new(Params::default(), floor, Rng::new(1)).phase,
         Phase::Startup
     );
+}
+
+/// A line whose queue overflows below the edge: a device's CUBIC upload
+/// found the edge on a FIFO of 150 KB, then the FIFO holds 30 KB, and a
+/// full FIFO drops a fifth of what it delivers in that tick on top (the
+/// bursts of senders faster than the line). W (0.95 x the edge) is 1.15 x
+/// the line's new edge: the device's CUBIC overflows the line below W,
+/// cuts its window to 0.7 x and climbs back. law3 lost 1.7 % of what was
+/// sent for 90 s (the budget 1 %) at 89 % of the line; the probe that
+/// loss brought forward never started (the senders never filled W). The
+/// cubic class's cruise sets W_lo just below where they lost: the minute
+/// after loses 0.2 % at 99 % of the line, and the next probe clears W_lo
+/// and leaves an edge below the line's new one.
+#[test]
+fn a_line_whose_queue_overflows_below_the_edge_loses_no_more_than_the_budget() {
+    let shrink = 600;
+    let line = |k: u32| Line {
+        buf: if k >= shrink { 30e3 } else { LINE_145.buf },
+        drop: 0.2,
+        ..LINE_145
+    };
+    let (_, ticks) = transfers(line, None, &[(1, Some(CUBIC))], 1300, |_, _| 0);
+    let at = |k: u32| &ticks[k as usize - 1];
+    let before = &at(shrink - 1).o;
+    assert_eq!(before.phase, Phase::Cruise);
+    let edge = line(shrink).edge();
+    assert!(
+        edge < 0.95 * before.w,
+        "the new edge {edge}, W {}",
+        before.w
+    );
+    let lo = (shrink..shrink + 20)
+        .find(|&k| at(k).said("W_lo"))
+        .expect("W_lo");
+    let w_lo = at(lo).o.w_lo.unwrap();
+    assert!(
+        w_lo >= Params::default().lo_step * at(lo - 1).o.w && w_lo < edge,
+        "W_lo {w_lo}, W {}, the new edge {edge}",
+        at(lo - 1).o.w
+    );
+    let minute = &ticks[shrink as usize - 1..shrink as usize + 599];
+    let lost: u64 = minute.iter().map(|tk| tk.lost).sum();
+    let sent: u64 = minute.iter().map(|tk| tk.sent).sum();
+    let delivered: f64 = minute.iter().map(|tk| tk.delivered).sum();
+    assert!(float(lost) <= 0.01 * float(sent), "{lost} of {sent} lost");
+    assert!(
+        delivered >= 0.9 * 60.0 * LINE_145.c,
+        "{:.3} of the line",
+        delivered / (60.0 * LINE_145.c)
+    );
+    let probe = (lo..lo + 300)
+        .find(|&k| at(k).said("REFILL"))
+        .expect("a probe");
+    assert!(at(probe).o.w_lo.is_none(), "REFILL clears W_lo");
+    let found = (probe..probe + 100)
+        .find(|&k| at(k).said("DOWN"))
+        .expect("an edge");
+    let w_hi = at(found).o.w_hi.unwrap();
+    assert!(
+        w_hi < edge && w_hi >= 0.9 * edge,
+        "the edge {w_hi}, the line's {edge}"
+    );
+}
+
+/// A seed far below the line (the last edge 0.4 x the line's BDP, 10 min
+/// old) and a device's CUBIC upload that its W holds, the schedule's next
+/// probe a minute away (the interval at Tmax, as after probes that found
+/// the same edge). The senders fill W without loss, so the probe comes T0
+/// after they began to, and the edge is the line's 20 s after the start.
+/// On the schedule the first probe came at 49.5 s and the edge was the
+/// line's at 57.9 s: the upload had half the line for its first minute.
+#[test]
+fn a_seed_far_below_the_line_rises_by_a_probe_within_t0() {
+    let bdp = LINE_145.c * LINE_145.r0;
+    let (_, ticks) = transfers(
+        |_| LINE_145,
+        Some(0.4 * bdp),
+        &[(1, Some(CUBIC))],
+        300,
+        |k, law| {
+            if k == 1 {
+                law.interval = law.tmax();
+            }
+            0
+        },
+    );
+    let at = |k: u32| &ticks[k as usize - 1];
+    let full = (1..=300)
+        .find(|&k| at(k).said("seed full"))
+        .expect("seed full");
+    assert!(
+        at(full).o.t_probe >= 40.0,
+        "the schedule's probe at {}",
+        at(full).o.t_probe
+    );
+    let w = at(full).o.w;
+    let filled = (1..=300)
+        .find(|&k| at(k).f >= 0.97 * w)
+        .expect("the senders fill W");
+    let refill = (1..=300).find(|&k| at(k).said("REFILL")).expect("a probe");
+    assert!(
+        at(refill)
+            .o
+            .events
+            .iter()
+            .any(|e| e.starts_with("held at W")),
+        "the probe of the senders W held: {:?}",
+        at(refill).o.events
+    );
+    let after = f64::from(refill - filled) / 10.0;
+    assert!(
+        after <= Params::default().t0_cubic + 0.2,
+        "the probe {after} s after the senders filled W"
+    );
+    let edge = edge_at(&ticks, refill as usize, 0.9 * LINE_145.edge()).expect("the line's edge");
+    assert!(edge < 200, "the line's edge in tick {}", edge + 1);
 }
 
 /// The helpers that mirror Python: `sum` (Neumaier's compensated sum from

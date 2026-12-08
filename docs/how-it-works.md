@@ -718,8 +718,9 @@ way. The box holds back no data of its own and nothing runs per packet in
 user space; the end points keep their TCP.
 
 * **The edge**: now and then the law probes with a little more in flight
-  (every 10 s, doubling to every 60 s, where devices with CUBIC send;
-  every 2.5 s where only the box's own BBR sends; ± 20 % at random).
+  (every 10 s, doubling to every 60 s while the probes find the same
+  edge, where devices with CUBIC send; every 2.5 s where only the box's
+  own BBR sends; ± 20 % at random).
   Where the senders change class (the `class` of the status: a device's
   CUBIC upload ends and the box's own BBR begins one, or the other way),
   the new class's schedule starts with the change: its first probe comes
@@ -735,6 +736,12 @@ user space; the end points keep their TCP.
   sender reached the edge the window sets (an ACK that covers several
   segments, behind a receiver's GRO or a line that delivers in slots,
   keeps the measured in flight further below a small window). Where
+  devices with CUBIC fill the window so for 10 s (at least 10 round
+  trips, and the time CUBIC needs to recover from a probe's loss) at a
+  start from an edge or in the cruise, without a loss over the budget,
+  the next probe comes then, not at a doubled interval: they use all the
+  window gives them, and a line that got faster, or a start from an edge
+  below the line, waits no minute for the probe. Where
   a probe loses more than the budget, 0.98 × what was in flight then is
   the edge, and the window stays a headroom below it: 5 %, 2 % where only
   the box's own BBR sends, 15 % while that yields to an upload outside the
@@ -747,9 +754,21 @@ user space; the end points keep their TCP.
   box's BBR after a change of class: its start overshoots the line and
   loses, which says nothing of the window, and the probe due by then
   finds the edge (while BBR yields to an upload outside the tunnel each
-  loss of the cruise lowers the bound all the same); where the round
-  trip grows without loss (a queue in front of the line), knee tests
-  step the window back as long as the rate holds.
+  loss of the cruise lowers the bound all the same). Where devices with
+  CUBIC send, the bound counts the retransmissions of connections with
+  80 % of their share of the window in flight or more, over a second of
+  the cruise with enough of them: the window comes down to just below
+  what they had in flight when they lost, at most to 0.7 × the window per
+  such second and never below the last second's rate × the shortest
+  round trip, until the next probe. A device's CUBIC that overflows a
+  smaller queue on the way below the window (on a WAN tunnel 2.4 % of a
+  download sent again, at a budget of 1 %) is held just below where it
+  lost instead of losing on until a probe. That cuts no sender more than
+  its own loss did (CUBIC took 30 % of its window there); beside an
+  upload outside the tunnel each loss event costs a CUBIC flow a few
+  segments, under the budget over a second, and the bound stays away.
+  Where the round trip grows without loss (a queue in front of the
+  line), knee tests step the window back as long as the rate holds.
 * **The start**: a tunnel's law starts with its first connection: at the
   last edge of the tunnel less the headroom where a law measured that
   edge less than an hour ago (the edges are kept in `pacer.json` in the

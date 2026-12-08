@@ -54,11 +54,22 @@
 //! that retries into a dead host, 7 segments sent again for each one sent
 //! anew) the edge became 0.98 x 4 MSS, and a law in a LAN that stepped
 //! aside acted again at that window.
+//! And the cubic class's cruise has a W_lo too
+//! (see `cubic_lo`): a second whose counted retransmissions are more than
+//! the budget brings W to just below the in flight at which they
+//! happened, at most to 0.7 x W per such second. law3's cubic class
+//! answered a cruise loss only where W bound the senders (it brought the
+//! probe forward), and a device's CUBIC that overflowed the line below W
+//! lost 2.4 % of a download until a probe that never started. And the
+//! cubic class's next probe is due where W held its senders for T0
+//! without loss over the budget (see `held_due`): law3 kept its schedule,
+//! up to a minute away where the probes had found the same edge, and a
+//! seed below the line held a download at the seed for 12.7 s.
 //!
 //! Like BBRv3 it keeps an upper bound of the window, `W_hi` (inflight_hi:
-//! 0.98 x the data in flight when a probe ended on loss), a lower one for
-//! the box's own BBR, `W_lo` (inflight_lo: from a second that lost more
-//! than the budget), and on lines with a deep FIFO a knee (`W_knee`: the
+//! 0.98 x the data in flight when a probe ended on loss), a lower one,
+//! `W_lo` (inflight_lo: from a second of the cruise that lost more than
+//! the budget), and on lines with a deep FIFO a knee (`W_knee`: the
 //! window below which the rate falls). The tunnel cruises at the least of
 //! them less a headroom `h`, and probes now and then: back up to the edge
 //! (REFILL), then 1.5 % per tick (UP) until the losses pass the budget of
@@ -173,6 +184,9 @@ pub struct Params {
     pub lo_win: f64,
     pub bg_win: f64,
     pub rmin_win: f64,
+    /// The cubic class's W_lo comes down at most to this share of W per
+    /// second that lost more than the budget (BBRv3's beta).
+    pub lo_step: f64,
     /// Windows of at least this many RTTs.
     pub win_rtts: f64,
     /// The seed: REFILL after this long at it (s).
@@ -279,6 +293,7 @@ impl Default for Params {
             lo_win: 1.0,
             bg_win: 60.0,
             rmin_win: 10.0,
+            lo_step: 0.7,
             win_rtts: 10.0,
             seed_hold: 1.0,
             seed_full: 0.95,
@@ -549,7 +564,7 @@ pub struct Start {
 /// A tick of the ones that hold the last second (and the knee test's
 /// two): what the W_lo rule, the knee test and the rate before UP read;
 /// besides the controlled retransmissions (`l`) all of them, less the
-/// D-SACKed ones (`lall`).
+/// D-SACKed ones (`lall`); the mean in flight and its peak (`pk`).
 #[derive(Debug, Clone, Copy)]
 struct Win1 {
     t: f64,
@@ -557,6 +572,7 @@ struct Win1 {
     lall: u64,
     sent: u64,
     f: f64,
+    pk: f64,
     at_allow: f64,
     r: f64,
 }
@@ -704,6 +720,12 @@ pub struct Law {
     /// The free class's cruise loss over the budget counts the data sent
     /// after this (a switch into the class: its senders' start; -INF: all).
     lo_from: f64,
+    /// The cubic class: since when the senders fill W in SEEDED and the
+    /// cruise (none: they do not), and the controlled retransmissions and
+    /// the segments sent since (see `held`).
+    held_since: Option<f64>,
+    held_l: u64,
+    held_s: u64,
 }
 
 /// A value of Python's truth: neither none nor zero.
@@ -914,6 +936,9 @@ impl Law {
             t_probe: INF,
             t_due: INF,
             lo_from: -INF,
+            held_since: None,
+            held_l: 0,
+            held_s: 0,
             p,
         };
         // The seed.
@@ -1664,6 +1689,134 @@ impl Law {
         f >= self.p.f_full * self.w - slack || x.at_allow >= 0.5
     }
 
+    /// The run of ticks in which W holds the senders of the cubic class: in
+    /// SEEDED and the cruise, no knee test running, the senders fill W as
+    /// UP judges it (the tick's peak in flight `f_pk`, or most ACKs at the
+    /// allowance). It counts the controlled retransmissions `l` and the
+    /// segments sent; a tick that does not hold them ends it (see
+    /// `held_due`).
+    fn held(&mut self, x: &TickIn, l: u64, f_pk: f64) {
+        let held = self.cls == Class::Cubic
+            && matches!(self.phase, Phase::Seeded | Phase::Cruise)
+            && self.kt.is_none()
+            && self.filled(x, f_pk, self.p.up_slack * self.mss);
+        if !held {
+            self.held_since = None;
+            return;
+        }
+        if self.held_since.is_none() {
+            self.held_since = Some(self.t - x.dt);
+            (self.held_l, self.held_s) = (0, 0);
+        }
+        self.held_l += l;
+        self.held_s += x.sent_segs;
+    }
+
+    /// The cubic class's next probe is due where W held its senders for
+    /// T0 (at least 10 RTTs) and they lost no more than the budget then:
+    /// they use all W gives them, and the next probe was up to Tmax away
+    /// (the interval doubles while the probes find the same edge). law3
+    /// kept that schedule: on a WAN tunnel a device's download held at the
+    /// window of a seed below the line (67 Mbit/s on a line of about 90)
+    /// for 12.7 s without a probe, and after probes that found the same
+    /// edge a line that got faster stayed unused for up to a minute. A
+    /// CUBIC sender that W held for T0 recovered from the last probe's loss
+    /// (T0 is at least 1.5 tau_rec), so the probe costs it no more than
+    /// the schedule's after T0 did. A run that lost more than the budget
+    /// starts again (its loss brings the probe forward where it binds W,
+    /// see `cruise_tick`). Not in law3; no record meets it (their cruises
+    /// of the cubic class hold the senders for 10 s nowhere: knee tests
+    /// end the runs, or the probes come before).
+    fn held_due(&mut self, ev: &mut Vec<String>) {
+        let Some(since) = self.held_since else {
+            return;
+        };
+        let t = self.t;
+        if t - since < self.win(self.t0()) - 1e-9 {
+            return;
+        }
+        if float(self.held_l) > self.budget * float(self.held_s) {
+            self.held_since = Some(t);
+            (self.held_l, self.held_s) = (0, 0);
+            return;
+        }
+        if self.next_probe() > t {
+            self.t_probe = t;
+            ev.push(format!("held at W for {:.1} s: probe", t - since));
+        }
+    }
+
+    /// The cubic class's cruise loss over the budget, as BBRv3's
+    /// inflight_lo: over a full second of this cruise (the data sent after
+    /// DOWN, or after its last W_lo) whose controlled retransmissions are
+    /// more than the budget of what it sent, at least cut_min0 of them and
+    /// enough sent for the budget to allow cut_min0, W_lo comes down to
+    /// (1 - h) x 0.98 x the in flight at which they happened (as the free
+    /// class's: just below it), or 1 - their share of it where that is less
+    /// (the line carried no more of it): per tick that lost, the higher peak
+    /// of it and the tick before (the data left about a round trip before
+    /// it was sent again), weighted by its losses. Not below lo_step x W
+    /// (one step per such second, as BBRv3's beta) nor the BDP of the last
+    /// second's mean rate x R_min (a window that keeps the line busy). The
+    /// next REFILL clears it, as the free class's; the cruise loss at W
+    /// still brings that probe forward.
+    ///
+    /// A device's CUBIC whose in flight stays below W fills the line's
+    /// queue and overflows it below W: on a WAN tunnel 2.4 % of a download
+    /// (budget 1 %) sent again, the in flight below W between probes, and
+    /// law3's cubic class answers a cruise loss only where W binds (it
+    /// brings the probe forward). Its losses inflate b, the background
+    /// that the cut of a probe must pass (3 + 3 x b x the probe's age), so
+    /// the probes found no edge below and the cruise lost on.
+    ///
+    /// It cuts no CUBIC sender more than its own loss did: at a loss event
+    /// a sender cuts its window to 0.7 x what it had in flight, below
+    /// 0.931 x that; W binds it only once it grew back above W_lo, just
+    /// below where it lost, and holds it there instead of letting it
+    /// overflow again. Beside an upload outside the tunnel the overflows
+    /// cost each CUBIC flow a few segments per loss event, under the
+    /// budget over a second (law3's review: no W_lo for the cubic class,
+    /// as one of every loss event starved a device beside an outside
+    /// CUBIC): it does not fire there. Where the overflows lose more than
+    /// the budget (a sender outside that ignores loss), the device yields
+    /// just below its own loss point until the next probe, at least the
+    /// BDP of its rate.
+    fn cubic_lo(&mut self, w1: &[Win1], ev: &mut Vec<String>) {
+        let l1: u64 = w1.iter().map(|e| e.l).sum();
+        let s1: u64 = w1.iter().map(|e| e.sent).sum();
+        let least = float(self.p.cut_min0);
+        if float(l1) < least
+            || self.budget * float(s1) < least
+            || float(l1) <= self.budget * float(s1)
+        {
+            return;
+        }
+        let (mut sum, mut n, mut before) = (0.0, 0.0, None::<f64>);
+        for e in w1 {
+            if e.l > 0 {
+                let at = before.map_or(e.pk, |pk| pk.max(e.pk));
+                sum += float(e.l) * at;
+                n += float(e.l);
+            }
+            before = Some(e.pk);
+        }
+        let f_loss = sum / n;
+        let keep = ((1.0 - self.h()) * self.p.hi_factor).min(1.0 - float(l1) / float(s1));
+        let floor = (self.p.lo_step * self.w)
+            .max(self.bdp_est())
+            .max(4.0 * self.mss);
+        let lo = (keep * f_loss).max(floor);
+        if lo >= self.w {
+            return;
+        }
+        self.w_lo = self.w_lo.min(lo);
+        ev.push("W_lo".into());
+        let target = self.target();
+        self.set_w(target);
+        self.win1.clear();
+        self.held_since = None;
+    }
+
     // ---------------------------------------------------------------- the tick
 
     /// One tick: what the programs counted in it, and what they are to do.
@@ -1750,6 +1903,7 @@ impl Law {
             lall: x.retrans_all.saturating_sub(x.dsack_all),
             sent: x.sent_segs,
             f,
+            pk: f_pk,
             at_allow: x.at_allow,
             r,
         });
@@ -1778,6 +1932,7 @@ impl Law {
         if self.p.step_aside {
             self.need(x, &mut ev);
         }
+        self.held(x, l, f_pk);
         // The phases.
         let phase = self.phase;
         if phase.probes() {
@@ -2405,16 +2560,22 @@ impl Law {
             if s1 > 0 && float(l1) / float(s1) > self.budget / 4.0 && self.comp != Comp::On {
                 self.interval = self.t0();
             }
-        } else if l >= self.cut_min(Some(dt)) && self.filled(x, f, 0.0) && self.kt.is_none() {
-            // The edge moved: probe soon (where W bound the senders, as UP
-            // judges it: ACKs that cover several segments, or come in
-            // slots, hold the mean in flight below 0.97 x W).
-            self.interval = self.t0();
-            let tp = t + self.interval * self.rand();
-            if tp < self.next_probe() {
-                self.t_probe = tp;
-                ev.push(format!("cruise loss: probe at {tp:.1}"));
+        } else if self.kt.is_none() {
+            if l >= self.cut_min(Some(dt)) && self.filled(x, f, 0.0) {
+                // The edge moved: probe soon (where W bound the senders, as
+                // UP judges it: ACKs that cover several segments, or come
+                // in slots, hold the mean in flight below 0.97 x W).
+                self.interval = self.t0();
+                let tp = t + self.interval * self.rand();
+                if tp < self.next_probe() {
+                    self.t_probe = tp;
+                    ev.push(format!("cruise loss: probe at {tp:.1}"));
+                }
             }
+            if full {
+                self.cubic_lo(&w1, ev);
+            }
+            self.held_due(ev);
         }
         self.trigger(x, r, dt, ev);
         self.knee(x, r, l, ev);

@@ -528,7 +528,16 @@ is 1.2.x.
   where most ACKs come from connections at the edge it sets: at a small
   window ACKs that cover several segments (a receiver's GRO, a line that
   delivers in slots) kept the in flight measured at them below the test,
-  and no probe grew it.
+  and no probe grew it. Where devices with CUBIC send, a second of the
+  cruise in which connections near their share of the window lose more
+  than the budget brings the window to just below where they lost (at
+  most to 0.7 × it per second, never below the last second's rate × the
+  round trip) until the next probe: a device's CUBIC that overflowed a
+  smaller queue below the window lost 2.4 % of a download on a WAN
+  tunnel. And where the window holds them for 10 s without a loss over
+  the budget, the next probe comes then, not at the doubled interval up
+  to a minute away: a start from an edge below the line held a download
+  there for 12.7 s.
 - A handful of segments moves nothing: a loss counts as more than the
   budget only where the segments it is a share of hold three of the
   budget at least (those of the last second: 300 at 1 %), and the loss of
