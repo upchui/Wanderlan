@@ -306,7 +306,8 @@ impl Controller {
             .kind;
         let role = lanes::role(kind, cfg.self_id(), peer);
         let wanted = set.unwrap_or_else(|| theirs.map_or(1, |t| t.n));
-        let cap = self.tunnel_lane_cap(peer, role, Instant::now());
+        let now = Instant::now();
+        let cap = self.tunnel_lane_cap(peer, role, now);
         let lanes = spec
             .lanes
             .iter()
@@ -315,6 +316,7 @@ impl Controller {
                 let state = devices
                     .get(&l.lane)
                     .and_then(|(_, d)| d.peer(&p.set.public_key));
+                let failed = self.lane_health.failed(peer, l.lane, now.into_std());
                 Some(api::LaneStatus {
                     lane: l.lane,
                     state: self
@@ -338,6 +340,8 @@ impl Controller {
                         .map(|at| at.elapsed().as_secs()),
                     weak: self.lane_weak.contains_key(&(peer, l.lane)),
                     rerolls: self.lane_rerolls.count(peer, l.lane),
+                    failed: failed.map_or(0, |(n, _)| n),
+                    retry_secs: failed.map(|(_, left)| left.as_secs()),
                 })
             })
             .collect();
@@ -358,8 +362,9 @@ impl Controller {
 
     /// The health of the lanes, with the WireGuard watch: which lanes of
     /// each tunnel take new flows (a change reconciles: the steering
-    /// follows), and the failure rules, which pause the lanes of a tunnel
-    /// for [`FAILURE_PAUSE`].
+    /// follows), the rule that gives a lane without a handshake another
+    /// port on the wire, and the failure rules, which pause the lanes of a
+    /// tunnel for [`FAILURE_PAUSE`].
     pub(super) async fn tick_lanes(
         &mut self,
         spec: &WgSpec,
@@ -496,10 +501,24 @@ impl Controller {
             self.lane_paused.insert(peer, (now + FAILURE_PAUSE, why));
             // The next try takes new ports on the wire (the path of these
             // may be what failed).
-            if matches!(failure, crate::lanes::Failure::NoHandshake(_)) {
+            if failure == crate::lanes::Failure::NoHandshake {
                 self.forget_lane_ports(peer);
             }
             offers_changed = true;
+        }
+        // A lane that failed alone takes a new port on the wire at once
+        // (its 5-tuple may be what the path drops); it keeps its peer and
+        // waits there, out of the steering, and the tunnel keeps its other
+        // lanes and its agreement (the lanes are counted from lane 0 on:
+        // one less would take the lanes above it with it).
+        for f in tick.lanes_failed {
+            self.events.warn(format!(
+                "WireGuard lane {} to \"{}\": {}",
+                f.lane,
+                self.peer_label(f.peer),
+                f.reason()
+            ));
+            again |= self.reroll_lane_port(f.peer, f.lane);
         }
         // A pause that ended.
         let before = self.lane_paused.len();
@@ -554,7 +573,6 @@ impl Controller {
         if !wanted {
             return false;
         }
-        let path = self.paths.lanes();
         let mut file = self.read_lane_ports();
         let unix = unix_now();
         // What is too old to take again goes from the file.
@@ -576,19 +594,7 @@ impl Controller {
                     continue;
                 }
                 let taken: Vec<u16> = self.runtime.lane_ports.values().copied().collect();
-                let free = |port: u16| {
-                    !taken.contains(&port)
-                        && !owners.contains_key(&port)
-                        && std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok()
-                };
-                let port = kept.get(&lane).copied().filter(|p| free(*p)).or_else(|| {
-                    (0..32).find_map(|_| {
-                        let r = crate::random::bytes::<2>().ok()?;
-                        let port = 49152 + u16::from_ne_bytes(r) % 16384;
-                        free(port).then_some(port)
-                    })
-                });
-                let Some(port) = port else {
+                let Some(port) = free_lane_port(kept.get(&lane).copied(), &taken, &owners) else {
                     continue;
                 };
                 debug!(
@@ -608,11 +614,8 @@ impl Controller {
                 chosen = true;
             }
         }
-        if chosen
-            && let Ok(text) = serde_json::to_string_pretty(&file)
-            && let Err(e) = crate::files::write_atomic(&path, &text)
-        {
-            debug!("{e:#}");
+        if chosen {
+            self.write_lane_ports(&file);
         }
         chosen
     }
@@ -625,17 +628,56 @@ impl Controller {
             .unwrap_or_default()
     }
 
+    /// Writes the ports file of the lanes.
+    fn write_lane_ports(&self, file: &crate::lanes::PortsFile) {
+        if let Ok(text) = serde_json::to_string_pretty(file)
+            && let Err(e) = crate::files::write_atomic(&self.paths.lanes(), &text)
+        {
+            debug!("{e:#}");
+        }
+    }
+
     /// The tunnel to `peer` takes new ports on the wire for its lanes next
     /// time: none kept, here or in the file.
     fn forget_lane_ports(&mut self, peer: SiteId) {
         self.runtime.lane_ports.retain(|(p, _), _| *p != peer);
         let mut file = self.read_lane_ports();
-        if file.peers.remove(&peer.to_string()).is_some()
-            && let Ok(text) = serde_json::to_string_pretty(&file)
-            && let Err(e) = crate::files::write_atomic(&self.paths.lanes(), &text)
-        {
-            debug!("{e:#}");
+        if file.peers.remove(&peer.to_string()).is_some() {
+            self.write_lane_ports(&file);
         }
+    }
+
+    /// Lane `lane` of the tunnel to `peer` takes another port on the wire
+    /// at once, here and in the file (where none is free it keeps its
+    /// own): its peer stays as it is (the lane device's peer knows the
+    /// server's lane by its port on the server's box; only the programs of
+    /// the uplinks rewrite to the port on the wire), so its next
+    /// handshake leaves from the new port, and the lane server learns it
+    /// from there. Whether it took one (the programs follow).
+    fn reroll_lane_port(&mut self, peer: SiteId, lane: u8) -> bool {
+        let owners = self.host.port_owners(&self.network);
+        // (Its own port is among those taken: never the same again.)
+        let taken: Vec<u16> = self.runtime.lane_ports.values().copied().collect();
+        let Some(port) = free_lane_port(None, &taken, &owners) else {
+            return false;
+        };
+        debug!(
+            "WireGuard lane {lane} to \"{}\" takes port {port} on the wire",
+            self.peer_label(peer)
+        );
+        self.runtime.lane_ports.insert((peer, lane), port);
+        let mut file = self.read_lane_ports();
+        let kept = file.peers.entry(peer.to_string()).or_default();
+        kept.retain(|k| k.lane != lane);
+        kept.push(crate::lanes::KeptPort {
+            lane,
+            port,
+            score_bps: 0.0,
+            base_rtt_ms: 0.0,
+            t: unix_now(),
+        });
+        self.write_lane_ports(&file);
+        true
     }
 
     /// The lane each tunnel's new flows take before the weights: the one
@@ -778,6 +820,24 @@ impl Controller {
 /// How long a tunnel keeps the devices of lanes it no longer agrees on:
 /// two rounds of the probes that tell the peer.
 const KEEP_AFTER_DROP: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// A port on the wire for a lane: `kept` where it is free, else one at
+/// random in 49152–65535 that is: no other lane takes it (`taken`), no
+/// other network of wanderlan (`owners`), nothing on the box binds it.
+fn free_lane_port(kept: Option<u16>, taken: &[u16], owners: &BTreeMap<u16, String>) -> Option<u16> {
+    let free = |port: u16| {
+        !taken.contains(&port)
+            && !owners.contains_key(&port)
+            && std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok()
+    };
+    kept.filter(|p| free(*p)).or_else(|| {
+        (0..32).find_map(|_| {
+            let r = crate::random::bytes::<2>().ok()?;
+            let port = 49152 + u16::from_ne_bytes(r) % 16384;
+            free(port).then_some(port)
+        })
+    })
+}
 
 /// Seconds since the epoch.
 fn unix_now() -> u64 {

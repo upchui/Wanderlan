@@ -959,15 +959,28 @@ the one with the smaller identity) sends to its lane server; the server
 answers where the packets come from.
 
 **Health.** Every 5 s the daemon reads the lane devices: a lane is
-waiting until its first handshake, up while it shakes hands and what it
+waiting until its first handshake after its peer was put into its device
+(a later change of the peer there, such as the endpoint the lane client
+gives it once the lane's mark is in place, keeps its session, and the
+handshake of that session counts), up while it shakes hands and what it
 sends comes back, stalled when it sends more than 512 bytes beyond what
-it gets for 15 s, has no handshake for 240 s, or its device is gone. Where
-the lanes of a client get no handshake within 60 s while lane 0 runs (the
-path or the other end drops or changes their packets), or lane 0 of a
-server moves three times within a minute (the path changes the packets
-of the lanes so that the server takes them for lane 0), the lanes of
-that tunnel are off for 30 minutes. A lane that
-cannot be built (its port taken) is left out; lane 0 never waits for one.
+it gets for 15 s, has no handshake for 240 s, or its device is gone. A
+lane of a client that gets no handshake within 60 s while lane 0 runs and
+another lane of the tunnel shook hands fails alone: the path and the
+other end take the lanes, so what fails is this lane's 5-tuple. It takes
+another port on the wire at once and waits there, out of the steering,
+for 2 minutes, then 4, 8, 16 and every 30, a new port each time, until it
+shakes hands (`wanderlan status` says so at the lane); the other lanes
+carry on, and the two ends keep their agreement (it counts the lanes from
+lane 0 on, so one less would take the lanes above it along; the lane
+server learns the new port from the lane's next handshake). Where no lane
+of a client's tunnel gets a handshake within 60 s while lane 0 runs (the
+path or the other end drops or changes their packets, whatever their
+ports), or lane 0 of a server moves three times within a minute (the
+path changes the packets of the lanes so that the server takes them for
+lane 0), the lanes of that tunnel are off for 30 minutes (after no
+handshake, with new ports then). A lane that cannot be built (its port
+taken) is left out; lane 0 never waits for one.
 
 **On the wire.** Every lane reaches the lane server on its one WireGuard
 port: the uplinks of the lane client give a lane's packets a source port

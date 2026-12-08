@@ -1393,8 +1393,8 @@ pub struct LanesStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneStatus {
     pub lane: u8,
-    /// "waiting" (no handshake since it was set), "up" (takes new flows),
-    /// "stalled".
+    /// "waiting" (no handshake since it was put into its device), "up"
+    /// (takes new flows), "stalled".
     pub state: String,
     /// The UDP port of its device on this box.
     pub port: u16,
@@ -1421,6 +1421,16 @@ pub struct LaneStatus {
     /// How often it got a new port on the wire.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rerolls: u32,
+    /// At the lane client, of a lane that waits: how often in a row it got
+    /// no handshake within its time while another lane of the tunnel shook
+    /// hands (each time it took a new port on the wire; the other lanes
+    /// carry on).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed: u32,
+    /// Seconds it still waits on its port before it fails again (and takes
+    /// another), where it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_secs: Option<u64>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1461,6 +1471,18 @@ impl LaneStatus {
         let mut out = format!("lane {}: {}", self.lane, self.state);
         if self.weak {
             out.push_str(" (weak)");
+        }
+        if self.failed > 0 {
+            out.push_str(&format!(
+                " (no handshake in time {}: on a new port{})",
+                match self.failed {
+                    1 => "once".to_string(),
+                    n => format!("{n} times in a row"),
+                },
+                self.retry_secs
+                    .map(|s| format!(", another in {} min without one", s.div_ceil(60).max(1)))
+                    .unwrap_or_default()
+            ));
         }
         if let Some(secs) = self.handshake_secs {
             out.push_str(&format!(", handshake {secs} s ago"));
@@ -3072,6 +3094,19 @@ mod tests {
         assert_eq!(
             lanes.lanes[0].text(),
             "lane 1: up, handshake 40 s ago, 1.2 GB in, 900.0 MB out, UDP 51825 (61001 on the wire)"
+        );
+        // A lane that failed alone says so, and when it takes another port.
+        let failed = LaneStatus {
+            handshake_secs: None,
+            rx_bytes: 0,
+            tx_bytes: 1480,
+            failed: 2,
+            retry_secs: Some(200),
+            ..lane(2, "waiting")
+        };
+        assert_eq!(
+            failed.text(),
+            "lane 2: waiting (no handshake in time 2 times in a row: on a new port, another in 4 min without one), 0 B in, 1.5 KB out, UDP 51826 (61002 on the wire)"
         );
         // Without lanes nothing of them is in the JSON (older clients and
         // daemons read the rest as before).

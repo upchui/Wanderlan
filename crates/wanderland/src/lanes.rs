@@ -1,8 +1,9 @@
 //! The WireGuard lanes of the encrypted tunnels, as the daemon follows
 //! them ([`wanderlan_core::lanes`]): their health (which lanes take new
-//! flows), the two rules that switch the lanes of a tunnel off for a while,
-//! the choice of the ports the lanes take on the wire, the rule that finds
-//! a weak lane, and the file that keeps the chosen ports over a restart.
+//! flows), the rule that gives a lane without a handshake another port,
+//! the two rules that switch the lanes of a tunnel off for a while, the
+//! choice of the ports the lanes take on the wire, the rule that finds a
+//! weak lane, and the file that keeps the chosen ports over a restart.
 //! All of it pure: the daemon feeds it what it reads.
 // The port trials feed the choice of ports, the rule of weak lanes and the
 // re-rolls (the pacer's lane laws feed the steering's weights already);
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use wanderlan_core::identity::SiteId;
 use wanderlan_core::lanes::Role;
+use wanderlan_core::reconcile::Change;
 
 /// A session older than this carries no data (WireGuard's
 /// REJECT_AFTER_TIME): a lane is admitted on a younger handshake only.
@@ -32,8 +34,15 @@ pub const STALL_BYTES: u64 = 512;
 /// idle lane renews its session by about 205 s).
 pub const HANDSHAKE_MAX: Duration = Duration::from_secs(240);
 /// The lane client takes a lane that waits this long for its first
-/// handshake while lane 0 runs as a failure ("no handshake").
+/// handshake while lane 0 runs as a failure: of the lane alone where
+/// another lane of its tunnel shook hands ([`LaneFailed`]), else of all
+/// lanes of the tunnel ([`Failure::NoHandshake`]).
 pub const FIRST_HANDSHAKE: Duration = Duration::from_secs(60);
+/// A lane that failed alone takes a new port on the wire at once and
+/// waits this long for a handshake there before it fails again, twice as
+/// long after each failure in a row, [`FAILURE_PAUSE`] at most
+/// ([`lane_retry`]).
+pub const LANE_RETRY: Duration = Duration::from_secs(2 * 60);
 /// The lane server takes this many changes of lane 0's endpoint within
 /// [`ROAM_WINDOW`] while lanes are agreed as a failure ("lane 0 roams"): a
 /// lane handshake that lost its mark on the way reached lane 0.
@@ -42,6 +51,13 @@ pub const ROAMS: usize = 3;
 pub const ROAM_WINDOW: Duration = Duration::from_secs(60);
 /// How long the two failure rules switch the lanes of a tunnel off.
 pub const FAILURE_PAUSE: Duration = Duration::from_secs(30 * 60);
+
+/// How long a lane that failed alone `failed` times in a row (1 on) waits
+/// on its new port before it fails again: 2, 4, 8, 16, then 30 minutes.
+pub fn lane_retry(failed: u32) -> Duration {
+    let doublings = failed.saturating_sub(1).min(8);
+    LANE_RETRY.saturating_mul(1 << doublings).min(FAILURE_PAUSE)
+}
 
 /// The state of a lane (1 on) of a tunnel; lane 0 has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,8 +97,10 @@ pub struct LaneSample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     /// At the lane client: a lane waited [`FIRST_HANDSHAKE`] for its first
-    /// handshake while lane 0 ran.
-    NoHandshake(u8),
+    /// handshake while lane 0 ran, and no other lane of the tunnel shook
+    /// hands either (the path or the other end drops the lanes' packets,
+    /// whatever their port).
+    NoHandshake,
     /// At the lane server: lane 0's endpoint changed [`ROAMS`] times within
     /// [`ROAM_WINDOW`].
     Lane0Roams,
@@ -92,8 +110,8 @@ impl Failure {
     /// Why, for the status and the log.
     pub fn reason(self) -> String {
         match self {
-            Self::NoHandshake(lane) => format!(
-                "lane {lane} got no WireGuard handshake within {} s while lane 0 runs (the path or the other end drops or changes the marked packets)",
+            Self::NoHandshake => format!(
+                "no lane got a WireGuard handshake within {} s while lane 0 runs (the path or the other end drops or changes the marked packets)",
                 FIRST_HANDSHAKE.as_secs()
             ),
             Self::Lane0Roams => format!(
@@ -104,14 +122,65 @@ impl Failure {
     }
 }
 
+/// A lane of the lane client that got no handshake within its time while
+/// lane 0 ran and another lane of its tunnel shook hands: the path and the
+/// other end take the lanes, what failed is this lane's own (its 5-tuple
+/// on a path that drops it). It takes a new port on the wire and waits
+/// [`lane_retry`] for a handshake there; the other lanes carry on, and
+/// the agreement of the ends stays as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneFailed {
+    pub peer: SiteId,
+    pub lane: u8,
+    /// Its failures in a row, 1 on.
+    pub failed: u32,
+    /// How long it waited for a handshake this time.
+    pub waited: Duration,
+    /// How long it waits on its new port before it fails again.
+    pub retry: Duration,
+}
+
+impl LaneFailed {
+    /// Why and what follows, for the log (after the lane and the peer).
+    pub fn reason(&self) -> String {
+        let times = if self.failed > 1 {
+            format!(" ({} times in a row)", self.failed)
+        } else {
+            String::new()
+        };
+        format!(
+            "no WireGuard handshake within {} while lane 0 and another lane run{times}: it takes another port on the wire and waits {} there; the other lanes carry on",
+            duration_text(self.waited),
+            duration_text(self.retry)
+        )
+    }
+}
+
+/// "60 s", "2 min".
+fn duration_text(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 120 {
+        format!("{} min", secs.div_ceil(60))
+    } else {
+        format!("{secs} s")
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Track {
     state: LaneState,
     /// When it was set (Waiting) or stalled (Stalled): a handshake after
     /// that admits it.
     since: Instant,
-    /// When its peer was set.
+    /// When its peer was put into its device.
     set_at: Instant,
+    /// At the lane client, while it waits: since when it waits on its
+    /// port, and when it fails if no handshake comes ([`FIRST_HANDSHAKE`]
+    /// after it was put there, [`lane_retry`] after a failure).
+    wait_from: Instant,
+    fail_at: Instant,
+    /// Its failures in a row ([`LaneFailed`]); none once it shook hands.
+    failed: u32,
     /// The rx counter when it last grew, the tx counter then, and when.
     rx: u64,
     tx_at_rx: u64,
@@ -128,12 +197,13 @@ pub struct LaneHealth {
     roams: BTreeMap<SiteId, (Option<SocketAddr>, VecDeque<Instant>)>,
 }
 
-/// One round of [`LaneHealth::tick`]: whether the live lanes changed, and
-/// the failures found.
+/// One round of [`LaneHealth::tick`]: whether the live lanes changed, the
+/// tunnels whose lanes go off, and the lanes that failed alone.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Tick {
     pub changed: bool,
     pub failures: Vec<(SiteId, Failure)>,
+    pub lanes_failed: Vec<LaneFailed>,
 }
 
 /// What [`LaneHealth::tick`] takes of one tunnel with lanes.
@@ -144,8 +214,9 @@ pub struct TunnelSample {
     pub lane0_up: bool,
     /// Lane 0's endpoint as its device shows it.
     pub lane0_endpoint: Option<SocketAddr>,
-    /// Its lane peers (1 on) in their devices: when each was set, and what
-    /// was read (`None`: the device or the peer is not there).
+    /// Its lane peers (1 on) in their devices: when each was put there
+    /// ([`lanes_put`]), and what was read (`None`: the device or the peer
+    /// is not there).
     pub lanes: BTreeMap<u8, (Instant, Option<LaneSample>)>,
 }
 
@@ -155,6 +226,7 @@ impl LaneHealth {
     pub fn tick(&mut self, now: Instant, tunnels: &BTreeMap<SiteId, TunnelSample>) -> Tick {
         let before = self.live();
         let mut failures = Vec::new();
+        let mut lanes_failed = Vec::new();
         self.lanes.retain(|(peer, lane), _| {
             tunnels
                 .get(peer)
@@ -162,36 +234,60 @@ impl LaneHealth {
         });
         self.roams.retain(|peer, _| tunnels.contains_key(peer));
         for (peer, t) in tunnels {
+            let mut due = Vec::new();
             for (lane, (set_at, sample)) in &t.lanes {
                 let key = (*peer, *lane);
-                let track = self.lanes.entry(key).or_insert_with(|| Track {
-                    state: LaneState::Waiting,
-                    since: *set_at,
-                    set_at: *set_at,
-                    rx: 0,
-                    tx_at_rx: 0,
-                    rx_at: now,
-                    over_since: None,
-                });
-                // Set anew (a reset, a re-made device): waits again.
+                let track = self
+                    .lanes
+                    .entry(key)
+                    .or_insert_with(|| Track::new(*set_at, now));
+                // Put there anew (a reset, a re-made device): waits again.
                 if track.set_at != *set_at {
-                    *track = Track {
-                        state: LaneState::Waiting,
-                        since: *set_at,
-                        set_at: *set_at,
-                        rx: 0,
-                        tx_at_rx: 0,
-                        rx_at: now,
-                        over_since: None,
-                    };
+                    *track = Track::new(*set_at, now);
                 }
                 step(track, now, sample.as_ref());
                 if t.role == Role::Client
                     && t.lane0_up
                     && track.state == LaneState::Waiting
-                    && now.saturating_duration_since(track.set_at) >= FIRST_HANDSHAKE
+                    && now >= track.fail_at
                 {
-                    failures.push((*peer, Failure::NoHandshake(*lane)));
+                    due.push(*lane);
+                }
+            }
+            if !due.is_empty() {
+                // Another lane shook hands since it was put there (up, or
+                // stalled after): the path and the other end take the
+                // lanes, and what failed is the waiting lanes' own.
+                let shook = t.lanes.keys().any(|lane| {
+                    self.lanes
+                        .get(&(*peer, *lane))
+                        .is_some_and(|tr| tr.state != LaneState::Waiting)
+                });
+                if !shook {
+                    failures.push((*peer, Failure::NoHandshake));
+                }
+                for lane in due {
+                    let Some(track) = self.lanes.get_mut(&(*peer, lane)) else {
+                        continue;
+                    };
+                    let waited = now.saturating_duration_since(track.wait_from);
+                    track.wait_from = now;
+                    if !shook {
+                        // (The lanes go off: not again before they would
+                        // be back.)
+                        track.fail_at = now + FAILURE_PAUSE;
+                        continue;
+                    }
+                    track.failed = track.failed.saturating_add(1);
+                    let retry = lane_retry(track.failed);
+                    track.fail_at = now + retry;
+                    lanes_failed.push(LaneFailed {
+                        peer: *peer,
+                        lane,
+                        failed: track.failed,
+                        waited,
+                        retry,
+                    });
                 }
             }
             if t.role == Role::Server {
@@ -221,6 +317,7 @@ impl LaneHealth {
         Tick {
             changed: self.live() != before,
             failures,
+            lanes_failed,
         }
     }
 
@@ -239,6 +336,58 @@ impl LaneHealth {
     pub fn state(&self, peer: SiteId, lane: u8) -> Option<LaneState> {
         self.lanes.get(&(peer, lane)).map(|t| t.state)
     }
+
+    /// Of a lane that failed alone and still waits: its failures in a row
+    /// and how long it waits on its port before it fails again (at `now`).
+    pub fn failed(&self, peer: SiteId, lane: u8, now: Instant) -> Option<(u32, Duration)> {
+        self.lanes
+            .get(&(peer, lane))
+            .filter(|t| t.failed > 0 && t.state == LaneState::Waiting)
+            .map(|t| (t.failed, t.fail_at.saturating_duration_since(now)))
+    }
+}
+
+impl Track {
+    /// A lane put into its device at `set_at`, first seen at `now`.
+    fn new(set_at: Instant, now: Instant) -> Self {
+        Self {
+            state: LaneState::Waiting,
+            since: set_at,
+            set_at,
+            wait_from: set_at,
+            fail_at: set_at + FIRST_HANDSHAKE,
+            failed: 0,
+            rx: 0,
+            tx_at_rx: 0,
+            rx_at: now,
+            over_since: None,
+        }
+    }
+}
+
+/// The lane peers (by peer and lane) the changes of a reconcile put into
+/// their lane devices: the new ones ([`Change::AddWgPeers`]; a device
+/// made anew has only those). A lane peer that was there and changed
+/// ([`Change::SetWgPeers`]: at the lane client its endpoint and
+/// keepalive, once the lane's mark is in place) keeps its session and its
+/// last handshake, and that handshake still admits it: the other end may
+/// have shaken hands with it in between, before it had an endpoint here
+/// (the lane server's peer keeps the lane's port on the wire over a
+/// restart of the client), and that session is renewed only after 2
+/// minutes.
+pub fn lanes_put(changes: &[Change]) -> Vec<(SiteId, u8)> {
+    changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::AddWgPeers { peers } => Some(peers),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|(name, p)| {
+            let (_, lane) = wanderlan_core::topology::lane_of_name(name)?;
+            Some((p.peer, lane))
+        })
+        .collect()
 }
 
 /// One step of the state of a lane.
@@ -267,6 +416,7 @@ fn step(t: &mut Track, now: Instant, sample: Option<&LaneSample>) {
         LaneState::Waiting | LaneState::Stalled => {
             if shook(t.since) {
                 t.state = LaneState::Up;
+                t.failed = 0;
                 t.rx_at = now;
                 t.tx_at_rx = s.tx;
                 t.over_since = None;
@@ -701,7 +851,12 @@ mod tests {
         let tick = h.tick(at(59), &tunnel(Role::Client, at(0), sample(None, 0, 444)));
         assert!(tick.failures.is_empty());
         let tick = h.tick(at(60), &tunnel(Role::Client, at(0), sample(None, 0, 592)));
-        assert_eq!(tick.failures, [(PEER, Failure::NoHandshake(1))]);
+        assert_eq!(tick.failures, [(PEER, Failure::NoHandshake)]);
+        assert!(tick.lanes_failed.is_empty());
+        // Once: the lanes go off, and the next ticks before they do say
+        // nothing more.
+        let tick = h.tick(at(61), &tunnel(Role::Client, at(0), sample(None, 0, 740)));
+        assert!(tick.failures.is_empty() && tick.lanes_failed.is_empty());
         // The lane server never takes it so (it waits for the client).
         let mut h = LaneHealth::default();
         let tick = h.tick(at(600), &tunnel(Role::Server, at(0), sample(None, 0, 0)));
@@ -721,6 +876,165 @@ mod tests {
         assert!(roam(100, 1000).is_empty());
         assert!(roam(170, 2000).is_empty());
         assert!(roam(240, 1000).is_empty());
+    }
+
+    /// A client tunnel with lanes 1 to 3, all put into their devices at
+    /// `set`, as read.
+    fn three(set: Instant, lanes: [Option<LaneSample>; 3]) -> BTreeMap<SiteId, TunnelSample> {
+        let [l1, l2, l3] = lanes;
+        [(
+            PEER,
+            TunnelSample {
+                role: Role::Client,
+                lane0_up: true,
+                lane0_endpoint: None,
+                lanes: [(1, (set, l1)), (2, (set, l2)), (3, (set, l3))].into(),
+            },
+        )]
+        .into()
+    }
+
+    /// As on a real line after a restart of the client: lanes 1 and 3
+    /// shake hands within seconds, lane 2 gets none within 60 s. Only lane
+    /// 2 fails (it takes another port on the wire), lanes 1 and 3 stay up
+    /// and the tunnel's lanes stay on; lane 2 fails again after 2, 4, 8
+    /// and 16 minutes, then every 30, until it shakes hands.
+    #[test]
+    fn a_lane_without_a_handshake_fails_alone_where_the_others_shook_hands() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut h = LaneHealth::default();
+        // (Lanes 1 and 3 renew their sessions all along.)
+        let read = |two: Option<LaneSample>| {
+            three(
+                at(0),
+                [
+                    sample(Some(4), 5000, 5000),
+                    two,
+                    sample(Some(8), 5000, 5000),
+                ],
+            )
+        };
+        let waiting = || sample(None, 0, 1480);
+        h.tick(at(20), &read(waiting()));
+        assert_eq!(h.live(), [(PEER, [1, 3].into())].into());
+        let tick = h.tick(at(59), &read(waiting()));
+        assert!(tick.failures.is_empty() && tick.lanes_failed.is_empty());
+        let tick = h.tick(at(60), &read(waiting()));
+        assert!(tick.failures.is_empty(), "{:?}", tick.failures);
+        assert_eq!(
+            tick.lanes_failed,
+            [LaneFailed {
+                peer: PEER,
+                lane: 2,
+                failed: 1,
+                waited: FIRST_HANDSHAKE,
+                retry: LANE_RETRY,
+            }]
+        );
+        assert_eq!(h.live(), [(PEER, [1, 3].into())].into());
+        assert_eq!(
+            h.failed(PEER, 2, at(90)),
+            Some((1, Duration::from_secs(90)))
+        );
+        // On its new port it waits 2 minutes, then 4, 8, 16, 30, 30.
+        let mut s = 60;
+        for (failed, retry) in [(2, 4), (3, 8), (4, 16), (5, 30), (6, 30)] {
+            let wait = lane_retry(failed - 1).as_secs();
+            let tick = h.tick(at(s + wait - 1), &read(waiting()));
+            assert!(tick.lanes_failed.is_empty());
+            s += wait;
+            let tick = h.tick(at(s), &read(waiting()));
+            assert!(tick.failures.is_empty());
+            assert_eq!(tick.lanes_failed.len(), 1);
+            assert_eq!(tick.lanes_failed[0].failed, failed);
+            assert_eq!(tick.lanes_failed[0].retry, Duration::from_secs(retry * 60));
+        }
+        // It shakes hands: up, its failures gone.
+        let tick = h.tick(at(s + 5), &read(sample(Some(1), 300, 1700)));
+        assert!(tick.changed);
+        assert_eq!(h.live(), [(PEER, [1, 2, 3].into())].into());
+        assert_eq!(h.failed(PEER, 2, at(s + 5)), None);
+        // Lanes that shook hands and stalled since count as well: the path
+        // and the other end took them.
+        let mut h = LaneHealth::default();
+        h.tick(
+            at(10),
+            &three(at(0), [sample(Some(5), 100, 100), waiting(), waiting()]),
+        );
+        h.tick(at(11), &three(at(0), [None, waiting(), waiting()]));
+        assert_eq!(h.state(PEER, 1), Some(LaneState::Stalled));
+        let tick = h.tick(at(60), &three(at(0), [None, waiting(), waiting()]));
+        assert!(tick.failures.is_empty());
+        assert_eq!(
+            tick.lanes_failed.iter().map(|f| f.lane).collect::<Vec<_>>(),
+            [2, 3]
+        );
+    }
+
+    /// The lane client puts a lane's peer into its device without an
+    /// endpoint and gives it one a moment later, once the lane's mark is
+    /// in place; the lane server, whose peer kept the lane's port on the
+    /// wire over a restart of the client, may shake hands with it in
+    /// between. That handshake admits it: the change of its endpoint keeps
+    /// its session, and the session is renewed only after 2 minutes.
+    #[test]
+    fn a_handshake_before_a_lane_peer_got_its_endpoint_admits_it() {
+        use wanderlan_core::desired::WgPeerSpec;
+        use wanderlan_core::identity::WgSecret;
+        use wanderlan_core::sys::WgPeerSet;
+        let spec = |endpoint: Option<SocketAddr>, keepalive| WgPeerSpec {
+            tunnel: "vxx".into(),
+            peer: PEER,
+            peer_name: "hq".into(),
+            set: WgPeerSet {
+                public_key: [3; 32],
+                psk: WgSecret::from_bytes([4; 32]),
+                endpoint,
+                keepalive,
+                inner: std::net::Ipv4Addr::new(10, 99, 0, 1),
+            },
+        };
+        let add = [Change::AddWgPeers {
+            peers: vec![
+                ("wlgx".into(), spec(None, 0)),
+                ("wlgx2".into(), spec(None, 0)),
+            ],
+        }];
+        let endpoint = [Change::SetWgPeers {
+            name: "wlgx2".into(),
+            upsert: vec![spec(Some(SocketAddr::from(([192, 0, 2, 1], 51827))), 25)],
+            remove: Vec::new(),
+        }];
+        assert_eq!(lanes_put(&add), [(PEER, 2)]);
+        assert!(lanes_put(&endpoint).is_empty());
+        // Put there at 0 s, shaken hands with at 1 s, its endpoint at 2 s:
+        // up by the handshake of 1 s.
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut set = BTreeMap::new();
+        for (s, changes) in [(0, &add[..]), (2, &endpoint[..])] {
+            for key in lanes_put(changes) {
+                set.insert(key, at(s));
+            }
+        }
+        let mut h = LaneHealth::default();
+        let read = |s: u64| -> BTreeMap<SiteId, TunnelSample> {
+            [(
+                PEER,
+                TunnelSample {
+                    role: Role::Client,
+                    lane0_up: true,
+                    lane0_endpoint: None,
+                    lanes: [(2, (set[&(PEER, 2)], sample(Some(s - 1), 1600, 156)))].into(),
+                },
+            )]
+            .into()
+        };
+        h.tick(at(17), &read(17));
+        assert_eq!(h.state(PEER, 2), Some(LaneState::Up));
+        let tick = h.tick(at(62), &read(62));
+        assert!(tick.failures.is_empty() && tick.lanes_failed.is_empty());
     }
 
     fn trial(port: u16, mbit: f64, loss: f64, rtt: f64) -> Trial {

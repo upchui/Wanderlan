@@ -389,11 +389,20 @@ than set here (see [WireGuard lanes](how-it-works.md#wireguard-lanes)):
   for lane …`**, **`lane … failed: …`**: the local port of a lane (tunnel port + 3 to + 5) is taken by
   something else, or its device could not be made; the lanes from there
   on are left out, lane 0 runs.
-* **`lanes off for … min more: …`**: no handshake on the lanes within
+* **`lanes off for … min more: …`**: no handshake on any lane within
   60 s while lane 0 ran, or lane 0 moved three times within a minute: the
   path drops or changes the packets of the lanes. They are tried again
   after 30 minutes; `wanderlan settings lanes <site> 1` keeps that tunnel
   at one.
+
+A single lane that stays `waiting (no handshake in time …: on a new
+port, another in … min without one)` got no handshake while another lane
+of the tunnel did: the path drops that lane's port on the wire, or its
+handshakes went astray. The tunnel keeps its other lanes (new flows go
+only to lanes that are up); the lane took a new port at once and takes
+another after 2 minutes without a handshake there, then after 4, 8, 16
+and every 30, until one gets through. The log says each time
+(`WireGuard lane … to "…": no WireGuard handshake within …`).
 
 `wanderlan check` warns of lanes without a handshake and of lanes that
 are off.

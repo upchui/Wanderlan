@@ -3815,32 +3815,32 @@ impl Controller {
             );
         }
         let changes = applied.changes;
-        // The peers this put into the WireGuard device of the network.
+        // The peers this put into the WireGuard device of the network, and
+        // those it put into the lane devices (one that was there and
+        // changed keeps its session there: `crate::lanes::lanes_put`).
         let device = topology::wireguard_name(self.tag);
+        let now = Instant::now();
         for change in &changes {
-            let now = Instant::now();
             match change {
                 Change::SetWgPeers { name, upsert, .. } if *name == device => {
                     self.wg_set.extend(upsert.iter().map(|p| (p.peer, now)));
                 }
-                Change::SetWgPeers { name, upsert, .. } => {
-                    if let Some((_, lane)) = topology::lane_of_name(name) {
-                        self.lane_set
-                            .extend(upsert.iter().map(|p| ((p.peer, lane), now)));
-                    }
-                }
                 Change::AddWgPeers { peers } => {
-                    for (name, p) in peers {
-                        if *name == device {
-                            self.wg_set.insert(p.peer, now);
-                        } else if let Some((_, lane)) = topology::lane_of_name(name) {
-                            self.lane_set.insert((p.peer, lane), now);
-                        }
-                    }
+                    self.wg_set.extend(
+                        peers
+                            .iter()
+                            .filter(|(name, _)| *name == device)
+                            .map(|(_, p)| (p.peer, now)),
+                    );
                 }
                 _ => {}
             }
         }
+        self.lane_set.extend(
+            crate::lanes::lanes_put(&changes)
+                .into_iter()
+                .map(|key| (key, now)),
+        );
         self.lanes_failed(&applied.lanes_failed);
         self.lanes_applied(applied.lanes);
         for conflict in &applied.conflicts {
